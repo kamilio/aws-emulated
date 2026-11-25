@@ -39,6 +39,8 @@ output "version" { value = aws_lambda_function.app.version }
 
 variable "enabled" { default = true }
 variable "batch_size" { default = 2 }
+variable "filter_body" { default = "terraform invokes" }
+variable "filter_enabled" { default = true }
 resource "aws_sqs_queue" "source" {
   name                       = "rust-terraform-lambda-source"
   visibility_timeout_seconds = 30
@@ -52,6 +54,12 @@ resource "aws_lambda_event_source_mapping" "queue" {
   batch_size              = var.batch_size
   enabled                 = var.enabled
   function_response_types = ["ReportBatchItemFailures"]
+  dynamic "filter_criteria" {
+    for_each = var.filter_enabled ? [1] : []
+    content {
+      filter { pattern = jsonencode({ body = [var.filter_body] }) }
+    }
+  }
   tags = { Team = var.value }
 }
 output "mapping_id" { value = aws_lambda_event_source_mapping.queue.uuid }
