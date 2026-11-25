@@ -115,3 +115,71 @@ def test_network_interface_allocation_exhaustion_and_reserved_addresses(aws):
             ec2.delete_network_interface(NetworkInterfaceId=interface)
         ec2.delete_subnet(SubnetId=subnet)
         ec2.delete_vpc(VpcId=vpc)
+
+
+def test_route_tables_gateway_and_association_replacement(aws, network):
+    ec2 = aws("ec2")
+    vpc, subnets = network
+    gateway = ec2.create_internet_gateway()["InternetGateway"]["InternetGatewayId"]
+    tables = [ec2.create_route_table(VpcId=vpc)["RouteTable"]["RouteTableId"] for _ in range(2)]
+    association = None
+    attached = False
+    try:
+        ec2.attach_internet_gateway(InternetGatewayId=gateway, VpcId=vpc)
+        attached = True
+        with pytest.raises(ClientError) as error:
+            ec2.delete_internet_gateway(InternetGatewayId=gateway)
+        assert error.value.response["Error"]["Code"] == "DependencyViolation"
+        ec2.create_route(RouteTableId=tables[0], DestinationCidrBlock="0.0.0.7/0", GatewayId=gateway)
+        with pytest.raises(ClientError) as error:
+            ec2.create_route(RouteTableId=tables[0], DestinationCidrBlock="0.0.0.0/0", GatewayId=gateway)
+        assert error.value.response["Error"]["Code"] == "RouteAlreadyExists"
+        association = ec2.associate_route_table(RouteTableId=tables[0], SubnetId=subnets[0])["AssociationId"]
+        with pytest.raises(ClientError) as error:
+            ec2.delete_route_table(RouteTableId=tables[0])
+        assert error.value.response["Error"]["Code"] == "DependencyViolation"
+        old = association
+        association = ec2.replace_route_table_association(AssociationId=association, RouteTableId=tables[1])["NewAssociationId"]
+        assert association != old
+        found = ec2.describe_route_tables(Filters=[{"Name": "association.subnet-id", "Values": [subnets[0]]}])["RouteTables"]
+        assert [table["RouteTableId"] for table in found] == [tables[1]]
+        assert found[0]["Associations"][0]["RouteTableAssociationId"] == association
+        ec2.detach_internet_gateway(InternetGatewayId=gateway, VpcId=vpc)
+        attached = False
+        routes = ec2.describe_route_tables(RouteTableIds=[tables[0]])["RouteTables"][0]["Routes"]
+        assert next(r for r in routes if r["DestinationCidrBlock"] == "0.0.0.0/0")["State"] == "blackhole"
+        ec2.delete_route(RouteTableId=tables[0], DestinationCidrBlock="0.0.0.0/0")
+        with pytest.raises(ClientError):
+            ec2.delete_route(RouteTableId=tables[0], DestinationCidrBlock="10.88.0.0/16")
+    finally:
+        if association:
+            ec2.disassociate_route_table(AssociationId=association)
+        for table in tables:
+            ec2.delete_route_table(RouteTableId=table)
+        if attached:
+            ec2.detach_internet_gateway(InternetGatewayId=gateway, VpcId=vpc)
+        ec2.delete_internet_gateway(InternetGatewayId=gateway)
+
+
+def test_main_route_table_replacement_and_zone_ids(aws, network):
+    ec2 = aws("ec2")
+    vpc, _ = network
+    main = ec2.describe_route_tables(Filters=[{"Name": "vpc-id", "Values": [vpc]}, {"Name": "association.main", "Values": ["true"]}])["RouteTables"][0]
+    replacement = ec2.create_route_table(VpcId=vpc)["RouteTable"]["RouteTableId"]
+    association = ec2.replace_route_table_association(AssociationId=main["Associations"][0]["RouteTableAssociationId"], RouteTableId=replacement)["NewAssociationId"]
+    try:
+        table = ec2.describe_route_tables(RouteTableIds=[replacement])["RouteTables"][0]
+        assert table["Associations"][0]["Main"] is True
+        with pytest.raises(ClientError):
+            ec2.disassociate_route_table(AssociationId=association)
+    finally:
+        ec2.replace_route_table_association(AssociationId=association, RouteTableId=main["RouteTableId"])
+        ec2.delete_route_table(RouteTableId=replacement)
+    zones = ec2.describe_availability_zones()["AvailabilityZones"]
+    zone = zones[3]
+    subnet = ec2.create_subnet(VpcId=vpc, CidrBlock="10.88.20.0/24", AvailabilityZoneId=zone["ZoneId"])["Subnet"]
+    try:
+        assert subnet["AvailabilityZoneId"] == zone["ZoneId"]
+        assert subnet["AvailabilityZone"] == zone["ZoneName"]
+    finally:
+        ec2.delete_subnet(SubnetId=subnet["SubnetId"])

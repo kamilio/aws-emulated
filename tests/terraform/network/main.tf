@@ -81,3 +81,36 @@ resource "aws_network_interface" "app" {
 }
 
 output "private_ip" { value = aws_network_interface.app.private_ip }
+
+variable "route_table_index" {
+  type    = number
+  default = 0
+}
+
+variable "route_to_interface" {
+  type    = bool
+  default = false
+}
+
+resource "aws_internet_gateway" "app" {
+  vpc_id = aws_vpc.app.id
+  tags   = { Name = "local gateway" }
+}
+
+resource "aws_route_table" "app" {
+  count  = 2
+  vpc_id = aws_vpc.app.id
+  tags   = { Name = "local route table ${count.index}" }
+}
+
+resource "aws_route" "app" {
+  route_table_id         = aws_route_table.app[0].id
+  destination_cidr_block = "0.0.0.0/0"
+  gateway_id             = var.route_to_interface ? null : aws_internet_gateway.app.id
+  network_interface_id   = var.route_to_interface ? aws_network_interface.app.id : null
+}
+
+resource "aws_route_table_association" "app" {
+  subnet_id      = aws_subnet.app[0].id
+  route_table_id = aws_route_table.app[var.route_table_index].id
+}

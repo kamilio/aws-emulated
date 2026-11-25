@@ -105,6 +105,25 @@ pub fn handle(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<V
                     "The VPC has dependent resources",
                 ));
             }
+            if list(&tx, ctx, "internet-gateway")?.iter().any(|gateway| {
+                gateway["attachmentSet"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|a| a["vpcId"] == vpc)
+            }) || list(&tx, ctx, "route-table")?.iter().any(|table| {
+                table["vpcId"] == vpc
+                    && !table["associationSet"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .any(|a| a["main"] == true)
+            }) {
+                return Err(Error::new(
+                    "DependencyViolation",
+                    "VPC has an internet gateway or a custom route table",
+                ));
+            }
             for kind in ["security-group", "route-table", "network-acl"] {
                 for resource in list(&tx, ctx, kind)? {
                     if text(&resource, "vpcId") == vpc {
@@ -146,12 +165,29 @@ pub fn handle(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<V
                     ));
                 }
             }
-            let zone = input["AvailabilityZone"]
-                .as_str()
-                .map(str::to_owned)
-                .unwrap_or_else(|| format!("{}a", ctx.region));
-            if !zone.starts_with(&ctx.region) {
-                return Err(invalid("Availability zone is outside the request region"));
+            let zones = (b'a'..=b'f')
+                .map(|letter| format!("{}{}", ctx.region, letter as char))
+                .collect::<Vec<_>>();
+            let zone = if let Some(id) = input["AvailabilityZoneId"].as_str() {
+                zones
+                    .iter()
+                    .find(|zone| zone_id(zone) == id)
+                    .cloned()
+                    .ok_or_else(|| invalid("Unknown availability zone ID"))?
+            } else {
+                input["AvailabilityZone"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| zones[0].clone())
+            };
+            if !zones.contains(&zone)
+                || input["AvailabilityZone"]
+                    .as_str()
+                    .is_some_and(|name| name != zone)
+            {
+                return Err(invalid(
+                    "Availability zone is invalid or conflicts with its zone ID",
+                ));
             }
             let id = new_id("subnet");
             let subnet = json!({"subnetId":id,"subnetArn":format!("arn:{}:ec2:{}:{}:subnet/{}",ctx.partition(),ctx.region,ctx.account,id),"vpcId":vpc_id,"state":"available","cidrBlock":range.to_string(),"availableIpAddressCount":(1u64<<(32-range.prefix_len()))-5,"availabilityZone":zone,"availabilityZoneId":zone_id(&zone),"ownerId":ctx.account,"defaultForAz":false,"mapPublicIpOnLaunch":false,"assignIpv6AddressOnCreation":false,"ipv6Native":false,"enableDns64":false,"tagSet":tags(input,"subnet")?,"privateDnsNameOptionsOnLaunch":{"hostnameType":"ip-name","enableResourceNameDnsARecord":false,"enableResourceNameDnsAAAARecord":false}});
@@ -200,6 +236,19 @@ pub fn handle(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<V
                     .ok_or_else(|| Error::internal("Invalid network ACL state"))?
                     .retain(|a| text(a, "subnetId") != id);
                 save(&tx, ctx, "network-acl", text(&acl, "networkAclId"), &acl)?;
+            }
+            for mut table in list(&tx, ctx, "route-table")? {
+                table["associationSet"]
+                    .as_array_mut()
+                    .expect("route associations")
+                    .retain(|a| a["subnetId"] != id);
+                save(
+                    &tx,
+                    ctx,
+                    "route-table",
+                    text(&table, "routeTableId"),
+                    &table,
+                )?;
             }
             remove(&tx, ctx, "subnet", id)?;
             Ok(json!({"return":true}))
@@ -565,8 +614,294 @@ pub fn handle(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<V
         "DescribeSecurityGroupRules" => Ok(
             json!({"securityGroupRuleSet":selected(&tx,ctx,"security-group-rule","SecurityGroupRuleId",input)?}),
         ),
+        "CreateInternetGateway" => {
+            let id = new_id("igw");
+            let gateway = json!({"internetGatewayId":id,"ownerId":ctx.account,"attachmentSet":[],"tagSet":tags(input,"internet-gateway")?});
+            save(&tx, ctx, "internet-gateway", &id, &gateway)?;
+            Ok(json!({"internetGateway":gateway}))
+        }
+        "DescribeInternetGateways" => Ok(
+            json!({"internetGatewaySet":selected(&tx,ctx,"internet-gateway","InternetGatewayId",input)?}),
+        ),
+        "AttachInternetGateway" | "DetachInternetGateway" => {
+            let id = required(input, "InternetGatewayId")?;
+            let vpc = required(input, "VpcId")?;
+            load(&tx, ctx, "vpc", vpc)?;
+            let mut gateway = load(&tx, ctx, "internet-gateway", id)?;
+            if action == "AttachInternetGateway" {
+                if gateway["attachmentSet"]
+                    .as_array()
+                    .is_some_and(|v| !v.is_empty())
+                    || list(&tx, ctx, "internet-gateway")?.iter().any(|g| {
+                        g["attachmentSet"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .any(|a| a["vpcId"] == vpc)
+                    })
+                {
+                    return Err(Error::new(
+                        "Resource.AlreadyAssociated",
+                        "Internet gateway or VPC already has an attachment",
+                    ));
+                }
+                gateway["attachmentSet"] = json!([{"vpcId":vpc,"state":"available"}]);
+            } else {
+                if !gateway["attachmentSet"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|a| a["vpcId"] == vpc)
+                {
+                    return Err(Error::new(
+                        "Gateway.NotAttached",
+                        "Internet gateway is not attached to this VPC",
+                    ));
+                }
+                gateway["attachmentSet"] = json!([]);
+            }
+            save(&tx, ctx, "internet-gateway", id, &gateway)?;
+            Ok(json!({"return":true}))
+        }
+        "DeleteInternetGateway" => {
+            let id = required(input, "InternetGatewayId")?;
+            let gateway = load(&tx, ctx, "internet-gateway", id)?;
+            if gateway["attachmentSet"]
+                .as_array()
+                .is_some_and(|v| !v.is_empty())
+            {
+                return Err(Error::new(
+                    "DependencyViolation",
+                    "Internet gateway is still attached to a VPC",
+                ));
+            }
+            remove(&tx, ctx, "internet-gateway", id)?;
+            Ok(json!({"return":true}))
+        }
+        "CreateRouteTable" => {
+            let vpc_id = required(input, "VpcId")?;
+            let vpc = load(&tx, ctx, "vpc", vpc_id)?;
+            let id = new_id("rtb");
+            let table = json!({"routeTableId":id,"vpcId":vpc_id,"ownerId":ctx.account,"routeSet":[{"destinationCidrBlock":vpc["cidrBlock"],"gatewayId":"local","state":"active","origin":"CreateRouteTable"}],"associationSet":[],"propagatingVgwSet":[],"tagSet":tags(input,"route-table")?});
+            save(&tx, ctx, "route-table", &id, &table)?;
+            Ok(json!({"routeTable":table}))
+        }
+        "DeleteRouteTable" => {
+            let id = required(input, "RouteTableId")?;
+            let table = load(&tx, ctx, "route-table", id)?;
+            if table["associationSet"]
+                .as_array()
+                .is_some_and(|v| !v.is_empty())
+            {
+                return Err(Error::new(
+                    "DependencyViolation",
+                    "Route table has associations",
+                ));
+            }
+            remove(&tx, ctx, "route-table", id)?;
+            Ok(json!({"return":true}))
+        }
+        "AssociateRouteTable" => {
+            if input.get("GatewayId").is_some() {
+                return Err(Error::unsupported("Gateway route table associations"));
+            }
+            let id = required(input, "RouteTableId")?;
+            let subnet_id = required(input, "SubnetId")?;
+            let mut table = load(&tx, ctx, "route-table", id)?;
+            let subnet = load(&tx, ctx, "subnet", subnet_id)?;
+            if table["vpcId"] != subnet["vpcId"] {
+                return Err(invalid(
+                    "Subnet and route table must belong to the same VPC",
+                ));
+            }
+            if list(&tx, ctx, "route-table")?.iter().any(|table| {
+                table["associationSet"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|a| a["subnetId"] == subnet_id)
+            }) {
+                return Err(Error::new(
+                    "Resource.AlreadyAssociated",
+                    "Subnet already has an explicit route table association",
+                ));
+            }
+            let association = new_id("rtbassoc");
+            table["associationSet"].as_array_mut().expect("route associations").push(json!({"routeTableAssociationId":association,"routeTableId":id,"subnetId":subnet_id,"main":false,"associationState":{"state":"associated"}}));
+            save(&tx, ctx, "route-table", id, &table)?;
+            Ok(json!({"associationId":association,"associationState":{"state":"associated"}}))
+        }
+        "DisassociateRouteTable" | "ReplaceRouteTableAssociation" => {
+            let id = required(input, "AssociationId")?;
+            let (mut previous, mut association) = list(&tx, ctx, "route-table")?
+                .into_iter()
+                .find_map(|table| {
+                    let association = table["associationSet"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .find(|a| a["routeTableAssociationId"] == id)
+                        .cloned();
+                    association.map(|a| (table, a))
+                })
+                .ok_or_else(|| {
+                    Error::new(
+                        "InvalidAssociationID.NotFound",
+                        "Route table association does not exist",
+                    )
+                })?;
+            if action == "DisassociateRouteTable" && association["main"] == true {
+                return Err(Error::new(
+                    "InvalidParameterValue",
+                    "Cannot disassociate the main route table",
+                ));
+            }
+            previous["associationSet"]
+                .as_array_mut()
+                .expect("route associations")
+                .retain(|a| a["routeTableAssociationId"] != id);
+            save(
+                &tx,
+                ctx,
+                "route-table",
+                text(&previous, "routeTableId"),
+                &previous,
+            )?;
+            if action == "ReplaceRouteTableAssociation" {
+                let target_id = required(input, "RouteTableId")?;
+                let mut target = load(&tx, ctx, "route-table", target_id)?;
+                if target["vpcId"] != previous["vpcId"] {
+                    return Err(invalid("Route tables must belong to the same VPC"));
+                }
+                let new_id = new_id("rtbassoc");
+                association["routeTableAssociationId"] = json!(new_id);
+                association["routeTableId"] = json!(target_id);
+                target["associationSet"]
+                    .as_array_mut()
+                    .expect("route associations")
+                    .push(association);
+                save(&tx, ctx, "route-table", target_id, &target)?;
+                Ok(json!({"newAssociationId":new_id,"associationState":{"state":"associated"}}))
+            } else {
+                Ok(json!({"return":true}))
+            }
+        }
+        "CreateRoute" | "ReplaceRoute" | "DeleteRoute" => {
+            let id = required(input, "RouteTableId")?;
+            let mut table = load(&tx, ctx, "route-table", id)?;
+            if input.get("DestinationIpv6CidrBlock").is_some()
+                || input.get("DestinationPrefixListId").is_some()
+            {
+                return Err(Error::unsupported("IPv6 and prefix-list routes"));
+            }
+            let destination = required(input, "DestinationCidrBlock")?
+                .parse::<Ipv4Net>()
+                .map_err(|_| invalid("Invalid route destination CIDR"))?
+                .trunc()
+                .to_string();
+            let existing = table["routeSet"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|r| r["destinationCidrBlock"] == destination);
+            if existing.is_some_and(|r| r["origin"] == "CreateRouteTable") {
+                return Err(invalid("Cannot change the VPC local route"));
+            }
+            if action == "CreateRoute" && existing.is_some() {
+                return Err(Error::new(
+                    "RouteAlreadyExists",
+                    "A route with this destination already exists",
+                ));
+            }
+            if action != "CreateRoute" && existing.is_none() {
+                return Err(Error::new("InvalidRoute.NotFound", "Route does not exist"));
+            }
+            let route = if action == "DeleteRoute" {
+                None
+            } else {
+                let supplied = [
+                    "GatewayId",
+                    "NetworkInterfaceId",
+                    "NatGatewayId",
+                    "InstanceId",
+                    "VpcPeeringConnectionId",
+                    "TransitGatewayId",
+                    "EgressOnlyInternetGatewayId",
+                    "VpcEndpointId",
+                    "LocalGatewayId",
+                    "CarrierGatewayId",
+                    "CoreNetworkArn",
+                    "OdbNetworkArn",
+                ]
+                .into_iter()
+                .filter(|field| input.get(*field).is_some())
+                .collect::<Vec<_>>();
+                if supplied.len() != 1 {
+                    return Err(invalid("Exactly one route target is required"));
+                }
+                let field = supplied[0];
+                let target = required(input, field)?;
+                let key = match field {
+                    "GatewayId" => {
+                        let gateway = load(&tx, ctx, "internet-gateway", target)?;
+                        if !gateway["attachmentSet"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .any(|a| a["vpcId"] == table["vpcId"])
+                        {
+                            return Err(invalid(
+                                "Internet gateway is not attached to this route table's VPC",
+                            ));
+                        }
+                        "gatewayId"
+                    }
+                    "NetworkInterfaceId" => {
+                        let interface = load(&tx, ctx, "network-interface", target)?;
+                        if interface["vpcId"] != table["vpcId"] {
+                            return Err(invalid(
+                                "Network interface and route table must belong to the same VPC",
+                            ));
+                        }
+                        "networkInterfaceId"
+                    }
+                    _ => return Err(Error::unsupported(field)),
+                };
+                Some(
+                    json!({"destinationCidrBlock":destination,key:target,"state":"active","origin":"CreateRoute"}),
+                )
+            };
+            let routes = table["routeSet"].as_array_mut().expect("table routes");
+            routes.retain(|r| r["destinationCidrBlock"] != destination);
+            if let Some(route) = route {
+                routes.push(route);
+            }
+            save(&tx, ctx, "route-table", id, &table)?;
+            Ok(json!({"return":true}))
+        }
         "DescribeRouteTables" => {
-            Ok(json!({"routeTableSet":selected(&tx,ctx,"route-table","RouteTableId",input)?}))
+            let mut tables = selected(&tx, ctx, "route-table", "RouteTableId", input)?;
+            for table in &mut tables {
+                let vpc = table["vpcId"].clone();
+                for route in table["routeSet"].as_array_mut().expect("table routes") {
+                    let active = if let Some(id) = route["networkInterfaceId"].as_str() {
+                        load(&tx, ctx, "network-interface", id).is_ok()
+                    } else if let Some(id) = route["gatewayId"].as_str().filter(|id| *id != "local")
+                    {
+                        load(&tx, ctx, "internet-gateway", id).is_ok_and(|g| {
+                            g["attachmentSet"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .any(|a| a["vpcId"] == vpc)
+                        })
+                    } else {
+                        true
+                    };
+                    route["state"] = json!(if active { "active" } else { "blackhole" });
+                }
+            }
+            Ok(json!({"routeTableSet":tables}))
         }
         "DescribeNetworkAcls" => {
             Ok(json!({"networkAclSet":selected(&tx,ctx,"network-acl","NetworkAclId",input)?}))
@@ -874,6 +1209,7 @@ fn missing(kind: &str, id: &str) -> Error {
         "route-table" => "InvalidRouteTableID.NotFound",
         "network-acl" => "InvalidNetworkAclID.NotFound",
         "network-interface" => "InvalidNetworkInterfaceID.NotFound",
+        "internet-gateway" => "InvalidInternetGatewayID.NotFound",
         _ => "InvalidID.NotFound",
     };
     Error::new(code, format!("The {kind} '{id}' does not exist"))
@@ -943,7 +1279,12 @@ fn selected(
             "network-acl-id" => "networkAclId",
             "is-egress" => "isEgress",
             "security-group-rule-id" => "securityGroupRuleId",
-            "association.main" => "association.main",
+            "association.main"
+            | "association.subnet-id"
+            | "association.route-table-association-id"
+            | "attachment.vpc-id"
+            | "attachment.state" => name,
+            "internet-gateway-id" => "internetGatewayId",
             "tag-key" => "tag-key",
             _ if name.starts_with("tag:") => name,
             _ => {
@@ -976,12 +1317,27 @@ fn selected(
                     .flatten()
                     .map(|group| text(group, "groupId").to_owned())
                     .collect()
-            } else if key == "association.main" {
-                row["associationSet"]
+            } else if key.starts_with("association.") || key.starts_with("attachment.") {
+                let (collection, field) = match key {
+                    "association.main" => ("associationSet", "main"),
+                    "association.subnet-id" => ("associationSet", "subnetId"),
+                    "association.route-table-association-id" => {
+                        ("associationSet", "routeTableAssociationId")
+                    }
+                    "attachment.vpc-id" => ("attachmentSet", "vpcId"),
+                    _ => ("attachmentSet", "state"),
+                };
+                row[collection]
                     .as_array()
                     .into_iter()
                     .flatten()
-                    .map(|a| a["main"].to_string())
+                    .filter_map(|a| a.get(field))
+                    .map(|value| {
+                        value
+                            .as_str()
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| value.to_string())
+                    })
                     .collect()
             } else {
                 vec![
@@ -1122,6 +1478,7 @@ fn kind_for_id(id: &str) -> Result<&'static str, Error> {
         ("rtb-", "route-table"),
         ("acl-", "network-acl"),
         ("eni-", "network-interface"),
+        ("igw-", "internet-gateway"),
     ] {
         if id.starts_with(prefix) {
             return Ok(kind);

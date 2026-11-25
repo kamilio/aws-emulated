@@ -42,7 +42,7 @@ Credentials select local state; they are not authenticated against AWS. A twelve
 | Service | Implemented and exercised | Material gaps |
 | --- | --- | --- |
 | SQS | Standard/FIFO queues, send/receive/delete, batches, visibility, long polling, delay, deduplication, dead letters, attributes, tags, JSON and Query/XML, restart persistence | Partial validation and policy semantics; no encryption or IAM enforcement; incomplete API coverage |
-| EC2 | VPCs, subnets, security groups and rules, network interfaces with IPv4 allocation, secondary addresses and attributes, tags, filters, DNS attributes; default route-table and ACL metadata | No instances, workload execution, traffic routing or firewall enforcement; most EC2 APIs absent |
+| EC2 | VPCs, subnets, security groups and rules, network interfaces with IPv4 allocation, secondary addresses and attributes, tags, filters, DNS attributes; route tables, subnet/main associations, IPv4 routes, internet gateways, and default ACL metadata | No instances, workload execution, traffic routing or firewall enforcement; most EC2 APIs absent |
 | MSK | Cluster/configuration CRUD, revisions, tags, v1/v2 reads, nodes, bootstrap brokers; real Kafka topics, replication, produce/consume, consumer groups, crash recovery | PLAINTEXT/unauthenticated only; no serverless, TLS/SASL/IAM, cluster updates or scaling; incomplete pagination and configuration coverage |
 | STS | `GetCallerIdentity` | Other STS operations |
 
@@ -64,7 +64,7 @@ terraform -chdir=tests/terraform/core destroy \
   -var=endpoint=http://127.0.0.1:4566
 ```
 
-The combined fixture exercises VPCs, subnets, security-group rules, standard/dead-letter queues, and MSK configuration/cluster creation. Apply, zero-change refresh, refresh after server restart, and destroy have been exercised. Separate SQS and networking fixtures also exercise updates, including growing and shrinking an interface’s secondary IPv4 allocation. Actual production Terraform has not been applied or verified.
+The combined fixture exercises VPCs, subnets, security-group rules, standard/dead-letter queues, and MSK configuration/cluster creation. Apply, zero-change refresh, refresh after server restart, and destroy have been exercised. Separate SQS and networking fixtures also exercise updates, including growing and shrinking an interface’s secondary IPv4 allocation, replacing route-table associations, and switching route targets. Actual production Terraform has not been applied or verified.
 
 ## Tests
 
