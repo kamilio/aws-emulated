@@ -101,6 +101,15 @@ impl Store {
                 tags TEXT NOT NULL,
                 PRIMARY KEY(account,region,name,version)
             );
+            CREATE TABLE IF NOT EXISTS lambda_policies (
+                account TEXT NOT NULL,
+                region TEXT NOT NULL,
+                name TEXT NOT NULL,
+                qualifier TEXT NOT NULL,
+                document TEXT NOT NULL,
+                revision TEXT NOT NULL,
+                PRIMARY KEY(account,region,name,qualifier)
+            );
             CREATE TABLE IF NOT EXISTS lambda_aliases (
                 account TEXT NOT NULL,
                 region TEXT NOT NULL,

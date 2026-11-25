@@ -81,7 +81,7 @@ pub(super) fn handle(
         ("DELETE", Some(alias)) => {
             get(db, ctx, name, alias)?;
             let tx = db.unchecked_transaction()?;
-            remove_events(&tx, ctx, name, Some(alias))?;
+            remove_targets(&tx, ctx, name, Some(alias))?;
             tx.execute("DELETE FROM lambda_aliases WHERE account=?1 AND region=?2 AND name=?3 AND alias=?4", params![ctx.account,ctx.region,name,alias])?;
             tx.commit()?;
             Ok(StatusCode::NO_CONTENT.into_response())

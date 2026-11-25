@@ -2,6 +2,7 @@
 mod aliases;
 mod code;
 mod events;
+mod policy;
 pub use events::{claim_event, recover_events};
 #[cfg(feature = "sqs")]
 mod mappings;
@@ -371,6 +372,36 @@ fn dispatch(
             &input,
         );
     }
+    if parts[0] == "2015-03-31" && action == "policy" {
+        if !exists(&db, ctx, &name, &version)? {
+            return Err(not_found("Function not found"));
+        }
+        if parts.len() > 5 {
+            return Err(Error::unsupported("Lambda policy path"));
+        }
+        if version == "$LATEST"
+            && (query.contains_key("Qualifier") || parts[2].ends_with(":$LATEST"))
+        {
+            return Err(if *method == Method::POST {
+                invalid(
+                    "Policies cannot be attached to $LATEST; omit the qualifier for a function policy",
+                )
+            } else {
+                not_found("Policy not found")
+            });
+        }
+        return policy::handle(
+            &db,
+            ctx,
+            &name,
+            &version,
+            method,
+            parts.get(4).map(String::as_str),
+            &query,
+            &input,
+        );
+    }
+
     let (mut config, mut code, tags) = load(&db, ctx, &name, &version, false)?;
     if parts[0] == "2019-09-25" && action == "event-invoke-config" {
         return events::configuration(
@@ -419,7 +450,7 @@ fn dispatch(
                 if query.contains_key("Qualifier") || parts[2].ends_with(":$LATEST") {
                     return Err(invalid("Cannot delete $LATEST using a qualifier"));
                 }
-                remove_events(&tx, ctx, &name, None)?;
+                remove_targets(&tx, ctx, &name, None)?;
                 tx.execute(
                     "DELETE FROM lambda_aliases WHERE account=?1 AND region=?2 AND name=?3",
                     params![ctx.account, ctx.region, name],
@@ -432,7 +463,7 @@ fn dispatch(
                 if aliases::protects(&tx, ctx, &name, &version)? {
                     return Err(conflict("Function version is referenced by an alias"));
                 }
-                remove_events(&tx, ctx, &name, Some(&version))?;
+                remove_targets(&tx, ctx, &name, Some(&version))?;
                 tx.execute("DELETE FROM lambda_functions WHERE account=?1 AND region=?2 AND name=?3 AND version=?4", params![ctx.account,ctx.region,name,version])?;
             }
             tx.commit()?;
@@ -743,12 +774,13 @@ fn function_arn(ctx: &Context, name: &str, qualifier: &str) -> String {
         format!("{base}:{qualifier}")
     }
 }
-fn remove_events(
+fn remove_targets(
     db: &Connection,
     ctx: &Context,
     name: &str,
     version: Option<&str>,
 ) -> Result<(), Error> {
+    db.execute("DELETE FROM lambda_policies WHERE account=?1 AND region=?2 AND name=?3 AND (?4 IS NULL OR qualifier=?4)",params![ctx.account,ctx.region,name,version])?;
     for table in ["lambda_event_configs", "lambda_events"] {
         db.execute(&format!("DELETE FROM {table} WHERE account=?1 AND region=?2 AND name=?3 AND (?4 IS NULL OR version=?4)"),params![ctx.account,ctx.region,name,version])?;
     }
