@@ -1,4 +1,6 @@
 pub(crate) mod instances;
+mod metadata;
+pub(crate) use metadata::request as metadata_request;
 
 use crate::{
     App,
@@ -936,6 +938,9 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
                     }
                 }
                 resource["tagSet"] = json!(tags);
+                if kind == "instance" {
+                    metadata::validate_tags(&resource)?;
+                }
                 save(&tx, ctx, kind, &id, &resource)?;
             }
             Ok(json!({"return":true}))
@@ -1306,6 +1311,7 @@ fn missing(kind: &str, id: &str) -> Error {
         "internet-gateway" => "InvalidInternetGatewayID.NotFound",
         "instance" => "InvalidInstanceID.NotFound",
         "volume" => "InvalidVolume.NotFound",
+        "iam-instance-profile-association" => "InvalidAssociationID.NotFound",
         _ => "InvalidID.NotFound",
     };
     Error::new(code, format!("The {kind} '{id}' does not exist"))

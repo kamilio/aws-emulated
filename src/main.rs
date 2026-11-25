@@ -554,6 +554,10 @@ async fn dispatch(
     body: Bytes,
 ) -> Response {
     #[cfg(feature = "ec2")]
+    if let Some(response) = ec2::metadata_request(&app, &method, &uri, &headers) {
+        return response;
+    }
+    #[cfg(feature = "ec2")]
     if method == Method::GET
         && let Some(response) = ec2::instances::seed(&app, &uri)
     {

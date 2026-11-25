@@ -19,7 +19,7 @@ pub mod secretsmanager;
 #[cfg(feature = "iam")]
 pub mod iam;
 
-#[cfg(feature = "sts")]
+#[cfg(any(feature = "sts", feature = "ec2"))]
 pub mod sts;
 
 #[cfg(feature = "ssm")]

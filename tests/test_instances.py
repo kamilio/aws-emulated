@@ -55,8 +55,8 @@ def test_real_guest_lifecycle_and_crash_recovery(emulator, vm_tools):
     # A first-boot random value detects accidentally replacing the persistent disk.
     script = Path("tests/terraform/instance/user-data.sh").read_text().replace("cat > /etc/systemd", "cat /proc/sys/kernel/random/uuid >> /srv/app/index.html\ncat > /etc/systemd")
     script = script.replace("cat > /etc/systemd", "hostname -I >> /srv/app/index.html\ncat > /etc/systemd")
-    script = script.replace("mkdir -p /srv/app", "if ip route get 169.254.169.254 >/dev/null 2>&1; then exit 1; fi\nmkdir -p /srv/app")
-    arguments = dict(ImageId=AMI, MinCount=1, MaxCount=1, InstanceType="t3.micro", SubnetId=subnet, SecurityGroupIds=[group], UserData=script, ClientToken="persistent-launch")
+    script = script.replace("mkdir -p /srv/app", "python3 - <<'METADATA'\nimport urllib.request, urllib.error\ntry: urllib.request.urlopen('http://169.254.169.254/latest/meta-data/instance-id',timeout=5)\nexcept urllib.error.HTTPError as error: assert error.code == 403\nelse: raise AssertionError('Disabled metadata endpoint served data')\nMETADATA\nmkdir -p /srv/app")
+    arguments = dict(ImageId=AMI, MinCount=1, MaxCount=1, InstanceType="t3.micro", SubnetId=subnet, SecurityGroupIds=[group], UserData=script, ClientToken="persistent-launch", MetadataOptions={"HttpEndpoint":"disabled"})
     instance = ec2.run_instances(**arguments)["Instances"][0]
     id = instance["InstanceId"]
     ip = instance["PublicIpAddress"]

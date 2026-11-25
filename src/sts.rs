@@ -237,6 +237,12 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
         }
         _ => unreachable!(),
     };
+    result["Credentials"] = issue(&tx, &mut session, duration)?;
+    tx.commit()?;
+    Ok(result)
+}
+
+fn issue(db: &Connection, session: &mut Value, duration: i64) -> Result<Value, Error> {
     let id = format!(
         "ASIA{}",
         &uuid::Uuid::new_v4().simple().to_string().to_uppercase()[..16]
@@ -259,13 +265,60 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
     session["SecretAccessKey"] = json!(secret);
     session["SessionToken"] = json!(token);
     session["Expiration"] = json!(expiration.timestamp());
-    tx.execute(
+    db.execute(
         "INSERT INTO local_credentials(id,account,document) VALUES(?1,?2,?3)",
-        params![id, required(&session, "Account")?, session.to_string()],
+        params![id, required(session, "Account")?, session.to_string()],
     )?;
-    result["Credentials"] = json!({"AccessKeyId":id,"SecretAccessKey":secret,"SessionToken":token,"Expiration":expiration.to_rfc3339_opts(chrono::SecondsFormat::Secs,true)});
-    tx.commit()?;
-    Ok(result)
+    Ok(
+        json!({"AccessKeyId":id,"SecretAccessKey":secret,"SessionToken":token,"Expiration":expiration.to_rfc3339_opts(chrono::SecondsFormat::Secs,true)}),
+    )
+}
+
+/// Issue the credentials EC2 makes available to one local instance profile.
+#[cfg(feature = "ec2")]
+pub fn instance_credentials(
+    db: &Connection,
+    ctx: &Context,
+    role_arn: &str,
+    instance: &str,
+) -> Result<Value, Error> {
+    let role = role(db, ctx, role_arn)?;
+    let service = if ctx.partition() == "aws-cn" {
+        "ec2.amazonaws.com.cn"
+    } else {
+        "ec2.amazonaws.com"
+    };
+    let source_arn = format!(
+        "arn:{}:ec2:{}:{}:instance/{instance}",
+        ctx.partition(),
+        ctx.region,
+        ctx.account
+    );
+    let source = json!({"Service":service,"SourceArn":source_arn,"SourceAccount":ctx.account});
+    let identity = json!({"Account":ctx.account});
+    trust(
+        &role,
+        ctx,
+        &identity,
+        &source,
+        &json!({"RoleSessionName":instance}),
+        "sts:AssumeRole",
+        None,
+    )?;
+    let name = required(&role, "RoleName")?;
+    let tags = role["Tags"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| {
+            Some((
+                v["Key"].as_str()?.to_owned(),
+                v["Value"].as_str()?.to_owned(),
+            ))
+        })
+        .collect::<BTreeMap<_, _>>();
+    let mut session = json!({"Account":ctx.account,"Partition":ctx.partition(),"Status":"Active","Arn":format!("arn:{}:sts::{}:assumed-role/{name}/{instance}",ctx.partition(),ctx.account),"UserId":format!("{}:{instance}",required(&role,"RoleId")?),"RoleArn":role_arn,"SessionType":"Role","PrincipalTags":tags,"SessionTags":{},"TransitiveTagKeys":[]});
+    issue(db, &mut session, 21600)
 }
 
 fn role(db: &Connection, ctx: &Context, arn: &str) -> Result<Value, Error> {
@@ -341,6 +394,14 @@ fn trust(
         let matched = if let Some(definition) = definition {
             if definition == "*" {
                 true
+            } else if let Some(service) = string(source, "Service") {
+                definition
+                    .get("Service")
+                    .map(strings)
+                    .transpose()?
+                    .unwrap_or_default()
+                    .iter()
+                    .any(|v| v == service)
             } else {
                 let principals = definition
                     .get("AWS")
@@ -408,7 +469,17 @@ fn conditions_match(
             .ok_or_else(|| invalid("Invalid trust condition values"))?
         {
             let actual = match key.to_ascii_lowercase().as_str() {
-                "aws:principalarn" => Some(principal.to_owned()),
+                "aws:principalarn" => {
+                    if source.get("Service").is_some() {
+                        None
+                    } else {
+                        Some(principal.to_owned())
+                    }
+                }
+                "aws:sourcearn" => string(source, "SourceArn").map(str::to_owned),
+                "aws:sourceaccount" => string(source, "SourceAccount").map(str::to_owned),
+                "aws:principalservicename" => string(source, "Service").map(str::to_owned),
+                "aws:principalisawsservice" => Some(source.get("Service").is_some().to_string()),
                 "aws:principalaccount" => Some(ctx.account.clone()),
                 "aws:userid" => string(identity, "UserId").map(str::to_owned),
                 "aws:multifactorauthpresent" => source.get("SessionToken").map(|_| "false".into()),

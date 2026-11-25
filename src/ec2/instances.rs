@@ -358,25 +358,26 @@ async fn qmp(port: u16, command: &str) -> Result<Value, Error> {
 }
 
 pub fn handles(action: &str) -> bool {
-    matches!(
-        action,
-        "RunInstances"
-            | "DescribeInstances"
-            | "StartInstances"
-            | "StopInstances"
-            | "RebootInstances"
-            | "TerminateInstances"
-            | "DescribeInstanceAttribute"
-            | "ModifyInstanceAttribute"
-            | "DescribeInstanceStatus"
-            | "DescribeInstanceCreditSpecifications"
-            | "GetConsoleOutput"
-            | "DescribeImages"
-            | "DescribeInstanceTypes"
-            | "DescribeVolumes"
-            | "DeleteVolume"
-            | "DescribeVolumesModifications"
-    )
+    super::metadata::handles(action)
+        || matches!(
+            action,
+            "RunInstances"
+                | "DescribeInstances"
+                | "StartInstances"
+                | "StopInstances"
+                | "RebootInstances"
+                | "TerminateInstances"
+                | "DescribeInstanceAttribute"
+                | "ModifyInstanceAttribute"
+                | "DescribeInstanceStatus"
+                | "DescribeInstanceCreditSpecifications"
+                | "GetConsoleOutput"
+                | "DescribeImages"
+                | "DescribeInstanceTypes"
+                | "DescribeVolumes"
+                | "DeleteVolume"
+                | "DescribeVolumesModifications"
+        )
 }
 
 fn attributes(db: &Connection, ctx: &Context, id: &str) -> Result<Value, Error> {
@@ -428,7 +429,6 @@ async fn run(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<Value, Erro
     })?;
     for field in [
         "LaunchTemplate.",
-        "IamInstanceProfile.",
         "KeyName",
         "Ipv6",
         "InstanceMarketOptions.",
@@ -452,12 +452,6 @@ async fn run(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<Value, Erro
         .is_some_and(|value| value != "default")
     {
         return Err(Error::unsupported("Dedicated instance tenancy"));
-    }
-    if input["MetadataOptions.HttpEndpoint"]
-        .as_str()
-        .is_some_and(|value| !value.is_empty() && value != "disabled")
-    {
-        return Err(Error::unsupported("EC2 instance metadata endpoint"));
     }
     if input["InstanceInitiatedShutdownBehavior"]
         .as_str()
@@ -662,7 +656,11 @@ async fn run(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<Value, Erro
             text(&interface, "networkInterfaceId"),
             &interface,
         )?;
-        let mut instance = json!({"instanceId":id,"reservationId":new_id("r"),"imageId":image,"instanceType":instance_type,"instanceState":state(0,"pending"),"launchTime":now,"architecture":"x86_64","virtualizationType":"hvm","hypervisor":"xen","rootDeviceType":"ebs","rootDeviceName":"/dev/vda","subnetId":interface["subnetId"],"vpcId":interface["vpcId"],"privateIpAddress":interface["privateIpAddress"],"privateDnsName":interface["privateDnsName"],"dnsName":"","sourceDestCheck":true,"ebsOptimized":false,"enaSupport":true,"placement":{"availabilityZone":subnet["availabilityZone"],"tenancy":"default"},"monitoring":{"state":"disabled"},"groupSet":interface["groupSet"],"networkInterfaceSet":[interface],"blockDeviceMapping":[{"deviceName":"/dev/vda","ebs":{"volumeId":volume,"status":"attached","attachTime":now,"deleteOnTermination":delete_on_termination}}],"metadataOptions":{"state":"applied","httpEndpoint":"disabled","httpTokens":"optional","httpPutResponseHopLimit":1,"httpProtocolIpv6":"disabled","instanceMetadataTags":"disabled"},"maintenanceOptions":{"autoRecovery":"default"},"privateDnsNameOptions":{"hostnameType":"ip-name","enableResourceNameDnsARecord":false,"enableResourceNameDnsAAAARecord":false},"cpuOptions":{"coreCount":1,"threadsPerCore":cpus},"tagSet":tags(input,"instance")?});
+        let mut instance = json!({"instanceId":id,"reservationId":new_id("r"),"imageId":image,"instanceType":instance_type,"instanceState":state(0,"pending"),"launchTime":now,"architecture":"x86_64","virtualizationType":"hvm","hypervisor":"xen","rootDeviceType":"ebs","rootDeviceName":"/dev/vda","subnetId":interface["subnetId"],"vpcId":interface["vpcId"],"privateIpAddress":interface["privateIpAddress"],"privateDnsName":interface["privateDnsName"],"dnsName":"","sourceDestCheck":true,"ebsOptimized":false,"enaSupport":true,"placement":{"availabilityZone":subnet["availabilityZone"],"tenancy":"default"},"monitoring":{"state":"disabled"},"groupSet":interface["groupSet"],"networkInterfaceSet":[interface],"blockDeviceMapping":[{"deviceName":"/dev/vda","ebs":{"volumeId":volume,"status":"attached","attachTime":now,"deleteOnTermination":delete_on_termination}}],"maintenanceOptions":{"autoRecovery":"default"},"privateDnsNameOptions":{"hostnameType":"ip-name","enableResourceNameDnsARecord":false,"enableResourceNameDnsAAAARecord":false},"cpuOptions":{"coreCount":1,"threadsPerCore":cpus},"tagSet":tags(input,"instance")?});
+        instance["metadataOptions"] =
+            super::metadata::options(&Value::Null, input, "MetadataOptions.")?;
+        super::metadata::validate_tags(&instance)?;
+        super::metadata::attach(&tx, ctx, &mut instance, input)?;
         if public {
             instance["ipAddress"] = json!(local_address);
             instance["dnsName"] = json!(local_address);
@@ -852,6 +850,7 @@ fn finish_termination(
     id: &str,
     instance: &mut Value,
 ) -> Result<(), Error> {
+    super::metadata::clear(db, ctx, id)?;
     for interface in instance["networkInterfaceSet"]
         .as_array()
         .into_iter()
@@ -923,6 +922,9 @@ fn read_or_modify(app: &App, ctx: &Context, action: &str, input: &Value) -> Resu
     let mut db = app.store.lock()?;
     let tx = db.transaction()?;
     let result = match action {
+        action if super::metadata::handles(action) => {
+            super::metadata::control(&tx, ctx, action, input)?
+        }
         "DescribeInstances" => {
             let instances = selected(&tx, ctx, "instance", "InstanceId", input)?;
             let mut reservations: BTreeMap<String, Vec<Value>> = BTreeMap::new();
@@ -962,7 +964,9 @@ fn read_or_modify(app: &App, ctx: &Context, action: &str, input: &Value) -> Resu
                 }
                 "sourceDestCheck" | "instanceType" | "rootDeviceName" | "ebsOptimized"
                 | "enaSupport" => json!({"instanceId":id,field:{"value":instance[field]}}),
-                "groupSet" | "blockDeviceMapping" => json!({"instanceId":id,field:instance[field]}),
+                "groupSet" | "blockDeviceMapping" => {
+                    json!({"instanceId":id,field:instance[field]})
+                }
                 _ => return Err(Error::unsupported(field)),
             }
         }
@@ -1182,10 +1186,7 @@ pub fn seed(app: &App, uri: &axum::http::Uri) -> Option<Response> {
                 text(&instance, "privateIpAddress").replace('.', "-")
             ),
             "user-data" => text(&attrs, "userData").to_owned(),
-            "vendor-data" => format!(
-                "#cloud-config\n{}\n",
-                json!({"bootcmd":[["ip","route","replace","blackhole","169.254.169.254/32"],["ip","-6","route","replace","blackhole","fd00:ec2::254/128"]]})
-            ),
+            "vendor-data" => super::metadata::vendor(app, &instance, &attrs)?,
             "network-config" => {
                 "version: 2\nethernets:\n  primary:\n    match:\n      name: en*\n    dhcp4: true\n"
                     .into()
