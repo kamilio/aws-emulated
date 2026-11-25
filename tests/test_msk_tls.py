@@ -230,3 +230,25 @@ def test_unsupported_authentication_is_rejected_without_creating_clusters(emulat
     assert kafka.list_clusters()['ClusterInfoList'] == []
     ec2.delete_subnet(SubnetId=subnet)
     ec2.delete_vpc(VpcId=vpc)
+
+
+def test_changed_advertised_host_reissues_leaf_certificate_without_changing_ca(emulator):
+    process, endpoint, state = emulator('--endpoint', 'http://first.example.invalid:4566')
+    kafka, arn, _, _, _ = cluster(endpoint)
+    brokers, _ = active(kafka, arn)
+    ca = state.with_suffix('.msk') / 'ca.crt'
+    original_ca = ca.read_bytes()
+    context = ssl.create_default_context(cafile=str(ca))
+    def connect(brokers, hostname):
+        port = int(brokers['BootstrapBrokerStringTls'].split(',')[0].rsplit(':', 1)[1])
+        return context.wrap_socket(socket.create_connection(('127.0.0.1', port), timeout=3), server_hostname=hostname)
+    with connect(brokers, 'first.example.invalid') as connection:
+        assert connection.version() in ['TLSv1.2', 'TLSv1.3']
+    process.terminate(); process.wait(timeout=30)
+    emulator('--endpoint', 'http://second.example.invalid:4566')
+    brokers, _ = active(kafka, arn)
+    assert all(value.startswith('second.example.invalid:') for value in brokers['BootstrapBrokerStringTls'].split(','))
+    assert ca.read_bytes() == original_ca
+    with connect(brokers, 'second.example.invalid') as connection:
+        assert connection.version() in ['TLSv1.2', 'TLSv1.3']
+    kafka.delete_cluster(ClusterArn=arn)

@@ -88,7 +88,31 @@ pub async fn ensure_certificate(root: &Path, directory: &Path, host: &str) -> Re
     }
     if directory.join("server.identity.pem").exists() {
         export_identity(directory, "server")?;
-        return Ok(());
+        let mut verify = Command::new("openssl");
+        verify
+            .kill_on_drop(true)
+            .args(["verify", "-CAfile"])
+            .arg(&ca)
+            .arg(if host.parse::<IpAddr>().is_ok() {
+                "-verify_ip"
+            } else {
+                "-verify_hostname"
+            })
+            .arg(host)
+            .arg(&certificate)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        if tokio::time::timeout(Duration::from_secs(30), verify.status())
+            .await
+            .map_err(|_| failure("OpenSSL verification timed out"))?
+            .map_err(failure)?
+            .success()
+        {
+            return Ok(());
+        }
+        // Preserve client trust when the advertised host changes or a leaf expires.
+        // The previous identity remains committed until its replacement is complete.
     }
     let staged_key = directory.join("server.key.pending");
     let staged_cert = directory.join("server.crt.pending");
