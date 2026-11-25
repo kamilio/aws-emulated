@@ -77,6 +77,13 @@ impl Request {
             Some("iam") => "iam",
             Some("sts") => "sts",
             Some("sns") => "sns",
+            Some("rds") => "rds",
+            _ if form
+                .get("Version")
+                .is_some_and(|version| version == "2014-10-31") =>
+            {
+                "rds"
+            }
             _ if form
                 .get("Version")
                 .is_some_and(|version| version == "2010-03-31") =>
@@ -98,7 +105,7 @@ impl Request {
             }
             _ => "sqs",
         };
-        if matches!(service, "iam" | "sts" | "sns") {
+        if matches!(service, "iam" | "sts" | "sns" | "rds") {
             return Ok(Self {
                 service: service.into(),
                 action,
@@ -228,6 +235,10 @@ pub fn respond(service: &str, action: &str, query: bool, result: Result<Value, E
     #[cfg(feature = "dynamodb")]
     if service == "dynamodb" {
         return aws_mock::dynamodb::respond(result);
+    }
+    #[cfg(feature = "rds")]
+    if service == "rds" {
+        return aws_mock::rds::respond(action, result);
     }
     let request_id = uuid::Uuid::new_v4().to_string();
     #[cfg(feature = "ec2")]

@@ -88,6 +88,8 @@ impl Store {
                 connection.execute(&format!("ALTER TABLE {table} ADD COLUMN size INTEGER"), [])?;
             }
         }
+        #[cfg(feature = "rds")]
+        connection.execute_batch("CREATE TABLE IF NOT EXISTS rds_resources (account TEXT NOT NULL, region TEXT NOT NULL, kind TEXT NOT NULL, name TEXT NOT NULL, document TEXT NOT NULL, PRIMARY KEY(account,region,kind,name));")?;
         #[cfg(feature = "logs")]
         connection.execute_batch(
             "CREATE TABLE IF NOT EXISTS logs_groups (

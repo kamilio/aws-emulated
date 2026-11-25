@@ -1,0 +1,153 @@
+use super::*;
+
+pub(super) fn family(value: &str) -> Result<(), Error> {
+    if value != "postgres16" {
+        return Err(invalid(
+            "Only the postgres16 parameter group family is supported",
+        ));
+    }
+    Ok(())
+}
+pub(super) fn default_group(ctx: &Context) -> Value {
+    json!({"DBParameterGroupName":"default.postgres16","DBParameterGroupFamily":"postgres16","Description":"Default parameter group for postgres16","DBParameterGroupArn":arn(ctx,"pg","default.postgres16"),"Tags":{},"Parameters":{}})
+}
+
+// This is the supported local PostgreSQL subset, not the full AWS engine catalog.
+fn defaults() -> BTreeMap<String, Value> {
+    [
+        ("max_connections","100","static","integer","6-262143"),
+        ("shared_buffers","2048","static","integer","16-1073741823"),
+        ("work_mem","4096","dynamic","integer","64-2147483647"),
+        ("maintenance_work_mem","65536","dynamic","integer","1024-2147483647"),
+        ("statement_timeout","0","dynamic","integer","0-2147483647"),
+        ("idle_in_transaction_session_timeout","0","dynamic","integer","0-2147483647"),
+        ("log_min_duration_statement","-1","dynamic","integer","-1-2147483647"),
+        ("log_statement","none","dynamic","string","none,ddl,mod,all"),
+        ("rds.force_ssl","1","dynamic","boolean","0,1"),
+    ].into_iter().map(|(name,value,apply,kind,allowed)| (name.into(),json!({"ParameterName":name,"ParameterValue":value,"Source":"engine-default","ApplyType":apply,"DataType":kind,"AllowedValues":allowed,"IsModifiable":true,"MinimumEngineVersion":"16","ApplyMethod":"pending-reboot"}))).collect()
+}
+
+pub(super) fn handle(
+    db: &Connection,
+    ctx: &Context,
+    action: &str,
+    input: &Value,
+) -> Result<Value, Error> {
+    if action == "DescribeEngineDefaultParameters" {
+        no_filters(input)?;
+        family(required(input, "DBParameterGroupFamily")?)?;
+        let mut result = page(
+            ctx,
+            action,
+            input,
+            "Parameters",
+            defaults().into_values().collect(),
+        )?;
+        result["DBParameterGroupFamily"] = json!("postgres16");
+        return Ok(json!({"EngineDefaults":result}));
+    }
+    let name = required(input, "DBParameterGroupName")?.to_lowercase();
+    let mut document = load(db, ctx, "pg", &name)?;
+    if action == "DescribeDBParameters" {
+        no_filters(input)?;
+        let source = text(input, "Source");
+        if source.is_some_and(|s| !matches!(s, "user" | "system" | "engine-default")) {
+            return Err(invalid("Invalid parameter Source"));
+        }
+        let mut values = defaults();
+        for (name, parameter) in document["Parameters"]
+            .as_object()
+            .ok_or_else(|| Error::internal("Invalid parameter group state"))?
+        {
+            values.insert(name.clone(), parameter.clone());
+        }
+        return page(
+            ctx,
+            action,
+            input,
+            "Parameters",
+            values
+                .into_values()
+                .filter(|v| source.is_none_or(|s| v["Source"] == s))
+                .collect(),
+        );
+    }
+    mutable(&name)?;
+    let reset = action == "ResetDBParameterGroup";
+    let reset_all = match text(input, "ResetAllParameters") {
+        None | Some("false") => false,
+        Some("true") => true,
+        _ => return Err(invalid("ResetAllParameters must be true or false")),
+    };
+    let members = members(input, "Parameters")?;
+    if reset_all && !members.is_empty() {
+        return Err(Error::new(
+            "InvalidParameterCombination",
+            "Choose ResetAllParameters or Parameters",
+        ));
+    }
+    if (!reset_all && members.is_empty()) || members.len() > 20 {
+        return Err(invalid("Parameters must contain 1 to 20 entries"));
+    }
+    let parameters = document["Parameters"]
+        .as_object_mut()
+        .ok_or_else(|| Error::internal("Invalid parameter group state"))?;
+    if reset_all {
+        parameters.clear();
+    }
+    let defaults = defaults();
+    let mut seen = BTreeSet::new();
+    for parameter in members.into_values() {
+        let name = required(&parameter, "ParameterName")?;
+        if !seen.insert(name.to_owned()) {
+            return Err(invalid("Duplicate parameter name"));
+        }
+        let mut value = defaults
+            .get(name)
+            .cloned()
+            .ok_or_else(|| invalid(format!("Unsupported local PostgreSQL parameter {name}")))?;
+        let method = required(&parameter, "ApplyMethod")?;
+        if !matches!(method, "immediate" | "pending-reboot")
+            || (value["ApplyType"] == "static" && method != "pending-reboot")
+        {
+            return Err(invalid(
+                "Static parameters require pending-reboot; dynamic parameters accept immediate or pending-reboot",
+            ));
+        }
+        if reset {
+            parameters.remove(name);
+            continue;
+        }
+        let requested = required(&parameter, "ParameterValue")?;
+        validate(&value, requested)?;
+        value["ParameterValue"] = json!(requested);
+        value["ApplyMethod"] = json!(method);
+        value["Source"] = json!("user");
+        parameters.insert(name.to_owned(), value);
+    }
+    save(db, ctx, "pg", &name, &document)?;
+    Ok(json!({"DBParameterGroupName":name}))
+}
+fn validate(parameter: &Value, value: &str) -> Result<(), Error> {
+    let allowed = required(parameter, "AllowedValues")?;
+    let valid = if parameter["DataType"] == "integer" {
+        let split = allowed[1..]
+            .find('-')
+            .map(|i| i + 1)
+            .expect("catalog integer range");
+        let low = allowed[..split].parse::<i64>().expect("lower bound");
+        let high = allowed[split + 1..].parse::<i64>().expect("upper bound");
+        value
+            .parse::<i64>()
+            .is_ok_and(|n| (low..=high).contains(&n))
+    } else {
+        allowed.split(',').any(|v| v == value)
+    };
+    if !valid {
+        return Err(invalid(format!(
+            "{} must be {allowed}",
+            required(parameter, "ParameterName")?
+        )));
+    }
+    Ok(())
+}

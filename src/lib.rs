@@ -39,3 +39,6 @@ pub mod lambda;
 
 #[cfg(feature = "logs")]
 pub mod logs;
+
+#[cfg(feature = "rds")]
+pub mod rds;

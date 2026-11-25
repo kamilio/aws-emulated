@@ -16,6 +16,8 @@ use aws_mock::kms;
 use aws_mock::lambda;
 #[cfg(feature = "logs")]
 use aws_mock::logs;
+#[cfg(feature = "rds")]
+use aws_mock::rds;
 #[cfg(feature = "s3")]
 use aws_mock::s3;
 #[cfg(feature = "secretsmanager")]
@@ -301,6 +303,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     ("dynamodb", cfg!(feature = "dynamodb")),
                     ("lambda", cfg!(feature = "lambda")),
                     ("logs", cfg!(feature = "logs")),
+                    ("rds", cfg!(feature = "rds")),
                     ("kms", cfg!(feature = "kms")),
                     ("iam", cfg!(feature = "iam")),
                     ("secretsmanager", cfg!(feature = "secretsmanager")),
@@ -429,6 +432,8 @@ async fn dispatch(
     }
     tracing::debug!(service = %request.service, action = %request.action, region = %context.region, "AWS request");
     let result = match request.service.as_str() {
+        #[cfg(feature = "rds")]
+        "rds" => rds::handle(&app.store, &context, &request.action, &request.input),
         #[cfg(feature = "logs")]
         "logs" => logs::handle(&app.store, &context, &request.action, &request.input),
         #[cfg(feature = "dynamodb")]

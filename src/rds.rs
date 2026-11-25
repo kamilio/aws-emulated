@@ -1,0 +1,452 @@
+//! RDS PostgreSQL configuration resources, independently selectable with `rds`.
+use crate::{Context, Error, Store};
+use axum::http::StatusCode;
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+
+mod parameters;
+mod protocol;
+pub use protocol::{respond, router};
+
+/// Handle an RDS Query action. Input keys retain the AWS form field names.
+pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
+    let mut db = store.lock()?;
+    let tx = db.transaction()?;
+    let result = match action {
+        "CreateDBSubnetGroup" | "ModifyDBSubnetGroup" => {
+            let name = name(input, "DBSubnetGroupName")?;
+            let mut document = if action == "CreateDBSubnetGroup" {
+                absent(&tx, ctx, "subgrp", &name)?;
+                json!({"DBSubnetGroupName":name,"DBSubnetGroupArn":arn(ctx,"subgrp",&name),"Tags":tags(input)?,"SupportedNetworkTypes":["IPV4"]})
+            } else {
+                load(&tx, ctx, "subgrp", &name)?
+            };
+            if action == "CreateDBSubnetGroup" || input.get("DBSubnetGroupDescription").is_some() {
+                document["DBSubnetGroupDescription"] =
+                    json!(description(input, "DBSubnetGroupDescription")?);
+            }
+            let (vpc, subnets) = subnets(&tx, ctx, input)?;
+            document["VpcId"] = json!(vpc);
+            document["Subnets"] = json!(subnets);
+            document["SubnetGroupStatus"] = json!("Complete");
+            save(&tx, ctx, "subgrp", &name, &document)?;
+            json!({"DBSubnetGroup":public(document)})
+        }
+        "CreateDBParameterGroup" => {
+            let name = name(input, "DBParameterGroupName")?;
+            parameters::family(required(input, "DBParameterGroupFamily")?)?;
+            absent(&tx, ctx, "pg", &name)?;
+            let document = json!({"DBParameterGroupName":name,"DBParameterGroupFamily":"postgres16","Description":description(input,"Description")?,"DBParameterGroupArn":arn(ctx,"pg",&name),"Tags":tags(input)?,"Parameters":{}});
+            save(&tx, ctx, "pg", &name, &document)?;
+            json!({"DBParameterGroup":public(document)})
+        }
+        "CopyDBParameterGroup" => {
+            let source = required(input, "SourceDBParameterGroupIdentifier")?;
+            let source = if source.starts_with("arn:") {
+                let (kind, name) = resource(ctx, source)?;
+                if kind != "pg" {
+                    return Err(invalid("Expected a parameter group ARN"));
+                }
+                name
+            } else {
+                source
+            };
+            let mut document = load(&tx, ctx, "pg", &source.to_lowercase())?;
+            let name = name(input, "TargetDBParameterGroupIdentifier")?;
+            absent(&tx, ctx, "pg", &name)?;
+            document["DBParameterGroupName"] = json!(name);
+            document["DBParameterGroupArn"] = json!(arn(ctx, "pg", &name));
+            document["Description"] =
+                json!(description(input, "TargetDBParameterGroupDescription")?);
+            document["Tags"] = json!(tags(input)?);
+            save(&tx, ctx, "pg", &name, &document)?;
+            json!({"DBParameterGroup":public(document)})
+        }
+        "DescribeDBSubnetGroups" | "DescribeDBParameterGroups" => {
+            no_filters(input)?;
+            let (kind, key) = if action == "DescribeDBSubnetGroups" {
+                ("subgrp", "DBSubnetGroup")
+            } else {
+                ("pg", "DBParameterGroup")
+            };
+            let values = if let Some(name) = text(input, &format!("{key}Name")) {
+                vec![load(&tx, ctx, kind, &name.to_lowercase())?]
+            } else {
+                let mut values = list(&tx, ctx, kind)?;
+                if kind == "pg" {
+                    values.push(parameters::default_group(ctx));
+                }
+                values.sort_by_key(|v| {
+                    v[format!("{key}Name")]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned()
+                });
+                values
+            };
+            page(
+                ctx,
+                action,
+                input,
+                &format!("{key}s"),
+                values.into_iter().map(public).collect(),
+            )?
+        }
+        "DeleteDBSubnetGroup" | "DeleteDBParameterGroup" => {
+            let (kind, key) = if action == "DeleteDBSubnetGroup" {
+                ("subgrp", "DBSubnetGroupName")
+            } else {
+                ("pg", "DBParameterGroupName")
+            };
+            let name = required(input, key)?.to_lowercase();
+            load(&tx, ctx, kind, &name)?;
+            if kind == "pg" {
+                mutable(&name)?;
+            }
+            tx.execute(
+                "DELETE FROM rds_resources WHERE account=?1 AND region=?2 AND kind=?3 AND name=?4",
+                params![ctx.account, ctx.region, kind, name],
+            )?;
+            json!({})
+        }
+        "DescribeDBParameters"
+        | "DescribeEngineDefaultParameters"
+        | "ModifyDBParameterGroup"
+        | "ResetDBParameterGroup" => parameters::handle(&tx, ctx, action, input)?,
+        "AddTagsToResource" | "RemoveTagsFromResource" | "ListTagsForResource" => {
+            no_filters(input)?;
+            let (kind, name) = resource(ctx, required(input, "ResourceName")?)?;
+            let mut document = load(&tx, ctx, kind, name)?;
+            let mut current: BTreeMap<String, String> =
+                serde_json::from_value(document["Tags"].clone())?;
+            if action == "AddTagsToResource" {
+                if kind == "pg" {
+                    mutable(name)?;
+                }
+                current.extend(tags(input)?);
+                if current.len() > 50 {
+                    return Err(invalid("A resource can have at most 50 tags"));
+                }
+            } else if action == "RemoveTagsFromResource" {
+                if kind == "pg" {
+                    mutable(name)?;
+                }
+                for key in members(input, "TagKeys")?.into_values() {
+                    current.remove(required(&key, "Value")?);
+                }
+            }
+            if action != "ListTagsForResource" {
+                document["Tags"] = json!(current);
+                save(&tx, ctx, kind, name, &document)?;
+                json!({})
+            } else {
+                json!({"TagList":current.into_iter().map(|(k,v)|json!({"Key":k,"Value":v})).collect::<Vec<_>>()})
+            }
+        }
+        _ => return Err(Error::unsupported(action)),
+    };
+    tx.commit()?;
+    Ok(result)
+}
+
+fn subnets(db: &Connection, ctx: &Context, input: &Value) -> Result<(String, Vec<Value>), Error> {
+    let ids = members(input, "SubnetIds")?;
+    if ids.is_empty() {
+        return Err(invalid("SubnetIds is required"));
+    }
+    if ids.len() > 20 {
+        return Err(Error::new(
+            "DBSubnetQuotaExceededFault",
+            "At most 20 subnets are supported",
+        ));
+    }
+    let exists: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='ec2_resources')",
+        [],
+        |r| r.get(0),
+    )?;
+    let mut vpc = None;
+    let mut zones = BTreeSet::new();
+    let mut seen = BTreeSet::new();
+    let mut values = Vec::new();
+    for item in ids.into_values() {
+        let id = required(&item, "Value")?;
+        if !seen.insert(id.to_owned()) {
+            continue;
+        }
+        let document: Option<String> = if exists {
+            db.query_row("SELECT document FROM ec2_resources WHERE account=?1 AND region=?2 AND kind='subnet' AND id=?3",params![ctx.account,ctx.region,id],|r|r.get(0)).optional()?
+        } else {
+            None
+        };
+        let subnet: Value = serde_json::from_str(&document.ok_or_else(|| {
+            Error::new(
+                "InvalidSubnet",
+                "Subnet does not exist in this account and region",
+            )
+        })?)?;
+        let subnet_vpc = required(&subnet, "vpcId")?.to_owned();
+        if vpc.as_ref().is_some_and(|v| v != &subnet_vpc) {
+            return Err(Error::new(
+                "InvalidSubnet",
+                "All subnets must belong to the same VPC",
+            ));
+        }
+        vpc = Some(subnet_vpc);
+        zones.insert(required(&subnet, "availabilityZone")?.to_owned());
+        values.push(json!({"SubnetIdentifier":id,"SubnetAvailabilityZone":{"Name":subnet["availabilityZone"]},"SubnetStatus":"Active"}));
+    }
+    if zones.len() < 2 {
+        return Err(Error::new(
+            "DBSubnetGroupDoesNotCoverEnoughAZs",
+            "Subnets must cover at least two availability zones",
+        ));
+    }
+    values.sort_by_key(|v| {
+        v["SubnetIdentifier"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned()
+    });
+    Ok((vpc.expect("validated subnets"), values))
+}
+
+fn load(db: &Connection, ctx: &Context, kind: &str, name: &str) -> Result<Value, Error> {
+    if kind == "pg" && name == "default.postgres16" {
+        return Ok(parameters::default_group(ctx));
+    }
+    let document: Option<String> = db.query_row("SELECT document FROM rds_resources WHERE account=?1 AND region=?2 AND kind=?3 AND name=?4",params![ctx.account,ctx.region,kind,name],|r|r.get(0)).optional()?;
+    let document = document.ok_or_else(|| {
+        let mut error = Error::new(
+            if kind == "pg" {
+                "DBParameterGroupNotFound"
+            } else {
+                "DBSubnetGroupNotFoundFault"
+            },
+            "RDS resource does not exist",
+        );
+        error.status = StatusCode::NOT_FOUND;
+        error
+    })?;
+    Ok(serde_json::from_str(&document)?)
+}
+fn list(db: &Connection, ctx: &Context, kind: &str) -> Result<Vec<Value>, Error> {
+    let mut statement=db.prepare("SELECT document FROM rds_resources WHERE account=?1 AND region=?2 AND kind=?3 ORDER BY name")?;
+    statement
+        .query_map(params![ctx.account, ctx.region, kind], |r| {
+            r.get::<_, String>(0)
+        })?
+        .map(|v| Ok(serde_json::from_str(&v?)?))
+        .collect()
+}
+fn absent(db: &Connection, ctx: &Context, kind: &str, name: &str) -> Result<(), Error> {
+    match load(db, ctx, kind, name) {
+        Ok(_) => Err(Error::new(
+            if kind == "pg" {
+                "DBParameterGroupAlreadyExists"
+            } else {
+                "DBSubnetGroupAlreadyExists"
+            },
+            "RDS resource already exists",
+        )),
+        Err(error) if error.status == StatusCode::NOT_FOUND => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+fn save(
+    db: &Connection,
+    ctx: &Context,
+    kind: &str,
+    name: &str,
+    document: &Value,
+) -> Result<(), Error> {
+    db.execute("INSERT INTO rds_resources(account,region,kind,name,document) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(account,region,kind,name) DO UPDATE SET document=excluded.document",params![ctx.account,ctx.region,kind,name,document.to_string()])?;
+    Ok(())
+}
+fn public(mut document: Value) -> Value {
+    if let Some(map) = document.as_object_mut() {
+        map.remove("Tags");
+        map.remove("Parameters");
+    }
+    document
+}
+fn arn(ctx: &Context, kind: &str, name: &str) -> String {
+    format!(
+        "arn:{}:rds:{}:{}:{kind}:{name}",
+        ctx.partition(),
+        ctx.region,
+        ctx.account
+    )
+}
+fn resource<'a>(ctx: &Context, value: &'a str) -> Result<(&'a str, &'a str), Error> {
+    let prefix = format!(
+        "arn:{}:rds:{}:{}:",
+        ctx.partition(),
+        ctx.region,
+        ctx.account
+    );
+    let (kind, name) = value
+        .strip_prefix(&prefix)
+        .and_then(|v| v.split_once(':'))
+        .ok_or_else(|| invalid("Resource ARN does not belong to this account and region"))?;
+    if !matches!(kind, "pg" | "subgrp") || name.is_empty() {
+        return Err(invalid("Unsupported RDS resource ARN"));
+    }
+    Ok((kind, name))
+}
+fn mutable(name: &str) -> Result<(), Error> {
+    if name.starts_with("default.") {
+        return Err(invalid(
+            "Default parameter groups cannot be modified or deleted",
+        ));
+    }
+    Ok(())
+}
+fn name(input: &Value, key: &str) -> Result<String, Error> {
+    let value = required(input, key)?.to_lowercase();
+    let subnet = key == "DBSubnetGroupName";
+    if value.len() > 255
+        || !value.as_bytes()[0].is_ascii_alphabetic()
+        || !value.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || if subnet {
+                    b" ._-".contains(&b)
+                } else {
+                    b == b'-'
+                }
+        })
+        || (!subnet && (value.ends_with('-') || value.contains("--")))
+        || value == "default"
+    {
+        return Err(invalid(format!("Invalid {key}")));
+    }
+    Ok(value)
+}
+fn description<'a>(input: &'a Value, key: &str) -> Result<&'a str, Error> {
+    let value = required(input, key)?;
+    if value.len() > 255 || value.chars().any(char::is_control) {
+        return Err(invalid(
+            "Descriptions must contain 1 to 255 printable characters",
+        ));
+    }
+    Ok(value)
+}
+fn tags(input: &Value) -> Result<BTreeMap<String, String>, Error> {
+    let mut tags = BTreeMap::new();
+    for tag in members(input, "Tags")?.into_values() {
+        let key = required(&tag, "Key")?;
+        let value = text(&tag, "Value").unwrap_or_default();
+        if key.chars().count() > 128
+            || value.chars().count() > 256
+            || key.to_lowercase().starts_with("aws:")
+            || key.to_lowercase().starts_with("rds:")
+            || !key
+                .chars()
+                .chain(value.chars())
+                .all(|c| c.is_alphanumeric() || c.is_whitespace() || "_.:/=+-@".contains(c))
+        {
+            return Err(invalid("Invalid RDS tag"));
+        }
+        if tags.insert(key.to_owned(), value.to_owned()).is_some() {
+            return Err(invalid("Duplicate tag key"));
+        }
+    }
+    if tags.len() > 50 {
+        return Err(invalid("A resource can have at most 50 tags"));
+    }
+    Ok(tags)
+}
+fn members(input: &Value, prefix: &str) -> Result<BTreeMap<usize, Value>, Error> {
+    let member = match prefix {
+        "Tags" => "Tag",
+        "Parameters" => "Parameter",
+        "SubnetIds" => "SubnetIdentifier",
+        _ => "member",
+    };
+    let mut values = BTreeMap::new();
+    for (key, value) in input
+        .as_object()
+        .ok_or_else(|| invalid("Expected Query fields"))?
+    {
+        if let Some(tail) = key.strip_prefix(&format!("{prefix}.{member}.")) {
+            let (index, field) = tail.split_once('.').unwrap_or((tail, "Value"));
+            let index = index
+                .parse::<usize>()
+                .ok()
+                .filter(|i| *i > 0)
+                .ok_or_else(|| invalid("Invalid Query list index"))?;
+            values.entry(index).or_insert_with(|| json!({}))[field] = value.clone();
+        }
+    }
+    Ok(values)
+}
+fn no_filters(input: &Value) -> Result<(), Error> {
+    if input
+        .as_object()
+        .is_some_and(|v| v.keys().any(|k| k.starts_with("Filters.")))
+    {
+        return Err(invalid("Filters are not supported for this action"));
+    }
+    Ok(())
+}
+fn page(
+    ctx: &Context,
+    action: &str,
+    input: &Value,
+    key: &str,
+    values: Vec<Value>,
+) -> Result<Value, Error> {
+    let limit = text(input, "MaxRecords")
+        .map(|v| {
+            v.parse::<usize>()
+                .ok()
+                .filter(|n| (20..=100).contains(n))
+                .ok_or_else(|| invalid("MaxRecords must be 20 to 100"))
+        })
+        .transpose()?
+        .unwrap_or(100);
+    let mut query = input.clone();
+    let query = query
+        .as_object_mut()
+        .ok_or_else(|| invalid("Expected Query fields"))?;
+    query.remove("Marker");
+    query.remove("MaxRecords");
+    let binding = json!({"account":ctx.account,"region":ctx.region,"action":action,"query":query});
+    let start = if let Some(marker) = text(input, "Marker") {
+        let bytes = URL_SAFE_NO_PAD
+            .decode(marker)
+            .map_err(|_| invalid("Invalid Marker"))?;
+        let token: Value = serde_json::from_slice(&bytes).map_err(|_| invalid("Invalid Marker"))?;
+        if token["binding"] != binding {
+            return Err(invalid("Marker belongs to another request"));
+        }
+        token["offset"]
+            .as_u64()
+            .and_then(|v| usize::try_from(v).ok())
+            .filter(|n| *n <= values.len())
+            .ok_or_else(|| invalid("Invalid Marker"))?
+    } else {
+        0
+    };
+    let end = start.saturating_add(limit).min(values.len());
+    let mut result = json!({key:values[start..end]});
+    if end < values.len() {
+        result["Marker"] = json!(URL_SAFE_NO_PAD.encode(serde_json::to_vec(
+            &json!({"binding":binding,"offset":end})
+        )?));
+    }
+    Ok(result)
+}
+fn text<'a>(input: &'a Value, key: &str) -> Option<&'a str> {
+    input[key].as_str()
+}
+fn required<'a>(input: &'a Value, key: &str) -> Result<&'a str, Error> {
+    text(input, key)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| invalid(format!("Missing {key}")))
+}
+fn invalid(message: impl Into<String>) -> Error {
+    Error::new("InvalidParameterValue", message)
+}
