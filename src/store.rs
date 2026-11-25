@@ -26,6 +26,14 @@ impl Store {
         connection.pragma_update(None, "journal_mode", "WAL")?;
         connection.pragma_update(None, "foreign_keys", true)?;
         connection.busy_timeout(std::time::Duration::from_secs(5))?;
+        #[cfg(feature = "kinesis")]
+        connection.execute_batch("CREATE TABLE IF NOT EXISTS kinesis_streams (id INTEGER PRIMARY KEY AUTOINCREMENT,account TEXT NOT NULL,region TEXT NOT NULL,name TEXT NOT NULL,document TEXT NOT NULL,tags TEXT NOT NULL,UNIQUE(account,region,name));
+            CREATE TABLE IF NOT EXISTS kinesis_shards (stream INTEGER NOT NULL REFERENCES kinesis_streams(id) ON DELETE CASCADE,shard TEXT NOT NULL,document TEXT NOT NULL,PRIMARY KEY(stream,shard));
+            CREATE TABLE IF NOT EXISTS kinesis_records (seq INTEGER PRIMARY KEY AUTOINCREMENT,stream INTEGER NOT NULL,shard TEXT NOT NULL,partition_key TEXT NOT NULL,data BLOB NOT NULL,arrival REAL NOT NULL,FOREIGN KEY(stream,shard) REFERENCES kinesis_shards(stream,shard) ON DELETE CASCADE);
+            CREATE INDEX IF NOT EXISTS kinesis_records_stream_shard ON kinesis_records(stream,shard,seq);
+            CREATE INDEX IF NOT EXISTS kinesis_records_retention ON kinesis_records(stream,arrival);
+            CREATE TABLE IF NOT EXISTS kinesis_tokens (token TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,kind TEXT NOT NULL,document TEXT NOT NULL,expires REAL NOT NULL);
+            CREATE INDEX IF NOT EXISTS kinesis_tokens_expiry ON kinesis_tokens(expires);")?;
         #[cfg(feature = "route53")]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS route53_zones (id TEXT PRIMARY KEY,account TEXT NOT NULL,name TEXT NOT NULL,reference TEXT NOT NULL,document TEXT NOT NULL,internal TEXT NOT NULL,UNIQUE(account,reference));
             CREATE TABLE IF NOT EXISTS route53_records (zone TEXT NOT NULL REFERENCES route53_zones(id) ON DELETE CASCADE,name TEXT NOT NULL,kind TEXT NOT NULL,document TEXT NOT NULL,PRIMARY KEY(zone,name,kind));

@@ -66,3 +66,6 @@ pub mod route53;
 
 #[cfg(feature = "elasticache")]
 pub mod elasticache;
+
+#[cfg(feature = "kinesis")]
+pub mod kinesis;

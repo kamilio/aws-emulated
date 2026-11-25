@@ -15,7 +15,7 @@ name = "s3"
 required-features = ["s3"]
 
 [features]
-default = ["cli", "s3", "sqs", "ec2", "autoscaling", "elbv2", "acm", "route53", "elasticache", "msk", "sts", "kms", "secretsmanager", "iam", "ssm", "sns", "dynamodb", "lambda", "logs", "rds", "cloudwatch", "eventbridge", "stepfunctions", "apigatewayv2"]
+default = ["cli", "s3", "sqs", "ec2", "autoscaling", "elbv2", "acm", "route53", "elasticache", "msk", "sts", "kms", "secretsmanager", "iam", "ssm", "sns", "dynamodb", "kinesis", "lambda", "logs", "rds", "cloudwatch", "eventbridge", "stepfunctions", "apigatewayv2"]
 cli = ["dep:clap", "dep:tracing-subscriber", "dep:quick-xml"]
 s3 = ["dep:base64", "dep:md-5", "dep:chrono", "dep:percent-encoding", "dep:roxmltree", "dep:crc", "dep:sha1", "dep:sha2", "dep:quick-xml"]
 sqs = ["dep:base64", "dep:md-5", "dep:sha2", "dep:aes-gcm"]
@@ -32,6 +32,7 @@ secretsmanager = ["dep:base64"]
 iam = ["dep:chrono", "dep:percent-encoding", "dep:sha2"]
 ssm = ["dep:base64", "dep:regex"]
 sns = ["dep:base64", "dep:chrono", "dep:sha2", "dep:ipnet"]
+kinesis = ["dep:base64", "dep:md-5"]
 dynamodb = ["dep:base64", "dep:bigdecimal", "dep:crc", "dep:sha2"]
 lambda = ["dep:hyper", "dep:hyper-util", "dep:ipnet", "dep:hmac", "dep:base64", "dep:chrono", "dep:sha2", "dep:percent-encoding", "dep:zip", "dep:tar", "tokio/process"]
 

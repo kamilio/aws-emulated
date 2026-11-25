@@ -1,0 +1,225 @@
+use super::*;
+use base64::{Engine, engine::general_purpose::STANDARD};
+use md5::{Digest, Md5};
+
+pub(super) fn sequence(id: i64) -> String {
+    format!("{id:056}")
+}
+fn parse_sequence(value: &str) -> Result<i64, Error> {
+    if value.is_empty() || value.len() > 129 || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(invalid("Invalid sequence number"));
+    }
+    value
+        .parse()
+        .map_err(|_| invalid("Unknown sequence number"))
+}
+pub(super) fn put(
+    db: &Connection,
+    stream: &Stream,
+    action: &str,
+    input: &Value,
+) -> Result<Value, Error> {
+    let batch = if action == "PutRecords" {
+        input["Records"]
+            .as_array()
+            .filter(|v| !v.is_empty() && v.len() <= 500)
+            .ok_or_else(|| invalid("PutRecords requires 1 to 500 records"))?
+            .iter()
+            .collect::<Vec<_>>()
+    } else {
+        vec![input]
+    };
+    let shards = shards(db, stream.id)?;
+    let mut entries = vec![];
+    let mut size = 0;
+    for entry in batch {
+        let key = required(entry, "PartitionKey")?;
+        if key.chars().count() > 256 {
+            return Err(invalid("PartitionKey exceeds 256 characters"));
+        }
+        let data = STANDARD
+            .decode(
+                entry["Data"]
+                    .as_str()
+                    .ok_or_else(|| invalid("Data is required"))?,
+            )
+            .map_err(|_| invalid("Invalid base64 Data"))?;
+        let bytes = data.len() + key.len();
+        if bytes > stream.doc["MaxRecordSizeInKiB"].as_u64().unwrap_or(1024) as usize * 1024 {
+            return Err(invalid(
+                "Record exceeds configured size including its partition key",
+            ));
+        }
+        size += bytes;
+        let hash = if let Some(hash) = entry.get("ExplicitHashKey") {
+            let hash = hash
+                .as_str()
+                .ok_or_else(|| invalid("Invalid ExplicitHashKey"))?;
+            if hash.is_empty() || !hash.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(invalid("Invalid ExplicitHashKey"));
+            }
+            hash.parse::<u128>()
+                .map_err(|_| invalid("ExplicitHashKey exceeds 128 bits"))?
+        } else {
+            u128::from_be_bytes(Md5::digest(key.as_bytes()).into())
+        };
+        let shard = shards
+            .iter()
+            .find(|s| {
+                s["HashKeyRange"]["StartingHashKey"]
+                    .as_str()
+                    .and_then(|v| v.parse::<u128>().ok())
+                    .is_some_and(|v| hash >= v)
+                    && s["HashKeyRange"]["EndingHashKey"]
+                        .as_str()
+                        .and_then(|v| v.parse::<u128>().ok())
+                        .is_some_and(|v| hash <= v)
+            })
+            .ok_or_else(|| Error::internal("No writable shard"))?;
+        let shard = required(shard, "ShardId")?;
+        if let Some(previous) = entry.get("SequenceNumberForOrdering") {
+            let seq = parse_sequence(
+                previous
+                    .as_str()
+                    .ok_or_else(|| invalid("Invalid SequenceNumberForOrdering"))?,
+            )?;
+            let exists:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM kinesis_records WHERE stream=?1 AND shard=?2 AND seq=?3)",params![stream.id,shard,seq],|r|r.get(0))?;
+            if !exists {
+                return Err(invalid(
+                    "SequenceNumberForOrdering belongs to no retained record in this shard",
+                ));
+            }
+        }
+        entries.push((key.to_owned(), data, shard.to_owned()));
+    }
+    if size > 10 * 1024 * 1024 {
+        return Err(invalid(
+            "PutRecords exceeds 10 MiB including partition keys",
+        ));
+    }
+    let mut result = vec![];
+    for (key, data, shard) in entries {
+        db.execute("INSERT INTO kinesis_records(stream,shard,partition_key,data,arrival) VALUES(?1,?2,?3,?4,?5)",params![stream.id,shard,key,data,now()])?;
+        result.push(json!({"ShardId":shard,"SequenceNumber":sequence(db.last_insert_rowid())}));
+    }
+    if action == "PutRecord" {
+        let mut value = result.remove(0);
+        value["EncryptionType"] = json!("NONE");
+        Ok(value)
+    } else {
+        Ok(json!({"Records":result,"FailedRecordCount":0,"EncryptionType":"NONE"}))
+    }
+}
+pub(super) fn iterator(
+    db: &Connection,
+    ctx: &Context,
+    stream: &Stream,
+    input: &Value,
+) -> Result<Value, Error> {
+    let shard = required(input, "ShardId")?;
+    let exists: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM kinesis_shards WHERE stream=?1 AND shard=?2)",
+        params![stream.id, shard],
+        |r| r.get(0),
+    )?;
+    if !exists {
+        return Err(Error::new("ResourceNotFoundException", "Shard not found"));
+    }
+    let kind = required(input, "ShardIteratorType")?;
+    if input.get("Timestamp").is_some() && kind != "AT_TIMESTAMP"
+        || input.get("StartingSequenceNumber").is_some()
+            && !matches!(kind, "AT_SEQUENCE_NUMBER" | "AFTER_SEQUENCE_NUMBER")
+    {
+        return Err(invalid("Iterator position does not match its type"));
+    }
+    let latest = || -> Result<i64, Error> {
+        Ok(db.query_row(
+            "SELECT COALESCE(max(seq),0) FROM kinesis_records WHERE stream=?1 AND shard=?2",
+            params![stream.id, shard],
+            |r| r.get(0),
+        )?)
+    };
+    let after = match kind {
+        "TRIM_HORIZON" => 0,
+        "LATEST" => latest()?,
+        "AT_SEQUENCE_NUMBER" | "AFTER_SEQUENCE_NUMBER" => {
+            let seq = parse_sequence(required(input, "StartingSequenceNumber")?)?;
+            let exists:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM kinesis_records WHERE stream=?1 AND shard=?2 AND seq=?3)",params![stream.id,shard,seq],|r|r.get(0))?;
+            if !exists {
+                return Err(invalid(
+                    "Sequence number does not belong to a retained record in this shard",
+                ));
+            }
+            if kind == "AT_SEQUENCE_NUMBER" {
+                seq - 1
+            } else {
+                seq
+            }
+        }
+        "AT_TIMESTAMP" => {
+            let timestamp = input["Timestamp"]
+                .as_f64()
+                .filter(|v| v.is_finite() && *v >= 0.0 && *v <= now())
+                .ok_or_else(|| invalid("Timestamp must not be in the future"))?;
+            let first: Option<i64> = db.query_row(
+                "SELECT min(seq) FROM kinesis_records WHERE stream=?1 AND shard=?2 AND arrival>=?3",
+                params![stream.id, shard, timestamp],
+                |r| r.get(0),
+            )?;
+            first.map(|v| v - 1).unwrap_or(latest()?)
+        }
+        _ => return Err(invalid("Invalid ShardIteratorType")),
+    };
+    Ok(
+        json!({"ShardIterator":token(db,ctx,"iterator",json!({"StreamARN":stream.doc["StreamARN"],"id":stream.id,"shard":shard,"after":after}))?}),
+    )
+}
+pub(super) fn get(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
+    let mut saved = untoken(db, ctx, "iterator", required(input, "ShardIterator")?)?;
+    let stream = load(db, ctx, &saved)?;
+    if stream.id != saved["id"].as_i64().unwrap_or(-1) {
+        return Err(invalid("Stream was replaced"));
+    }
+    if input
+        .get("StreamARN")
+        .is_some_and(|v| v != &stream.doc["StreamARN"])
+    {
+        return Err(invalid("StreamARN does not match iterator"));
+    }
+    let limit = number(input, "Limit", 10000, 1, 10000)?;
+    let after = saved["after"]
+        .as_i64()
+        .ok_or_else(|| Error::internal("Invalid saved iterator"))?;
+    let shard = required(&saved, "shard")?.to_owned();
+    let cutoff = now() - stream.doc["RetentionPeriodHours"].as_f64().unwrap_or(24.0) * 3600.0;
+    db.execute(
+        "DELETE FROM kinesis_records WHERE stream=?1 AND arrival<?2",
+        params![stream.id, cutoff],
+    )?;
+    let mut stmt=db.prepare("SELECT seq,partition_key,data,arrival FROM kinesis_records WHERE stream=?1 AND shard=?2 AND seq>?3 ORDER BY seq LIMIT ?4")?;
+    let mut rows = stmt.query(params![stream.id, shard, after, limit as i64])?;
+    let mut size = 0;
+    let mut records = vec![];
+    let mut position = after;
+    let mut arrival = now();
+    while let Some(row) = rows.next()? {
+        let data: Vec<u8> = row.get(2)?;
+        let key: String = row.get(1)?;
+        size += data.len() + key.len();
+        if size > 10 * 1024 * 1024 {
+            break;
+        }
+        position = row.get(0)?;
+        arrival = row.get(3)?;
+        records.push(json!({"SequenceNumber":sequence(position),"PartitionKey":key,"Data":STANDARD.encode(data),"ApproximateArrivalTimestamp":arrival,"EncryptionType":"NONE"}));
+    }
+    let latest: f64 = db.query_row(
+        "SELECT COALESCE(max(arrival),?3) FROM kinesis_records WHERE stream=?1 AND shard=?2",
+        params![stream.id, shard, arrival],
+        |r| r.get(0),
+    )?;
+    saved["after"] = json!(position);
+    Ok(
+        json!({"Records":records,"NextShardIterator":token(db,ctx,"iterator",saved)?,"MillisBehindLatest":((latest-arrival).max(0.0)*1000.0) as u64}),
+    )
+}
