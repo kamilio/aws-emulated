@@ -1,3 +1,4 @@
+mod chunked;
 mod multipart;
 
 use crate::{Context, Error, Store};
@@ -92,7 +93,15 @@ pub fn handle(
     headers: &HeaderMap,
     body: Bytes,
 ) -> Response {
-    let result = dispatch(store, ctx, method, uri, headers, &body);
+    let result = if header(headers, "content-encoding")
+        .split(',')
+        .any(|value| value.trim().eq_ignore_ascii_case("aws-chunked"))
+    {
+        chunked::decode(headers, &body)
+            .and_then(|(headers, body)| dispatch(store, ctx, method, uri, &headers, &body))
+    } else {
+        dispatch(store, ctx, method, uri, headers, &body)
+    };
     let mut response = result.unwrap_or_else(|error| {
         xml_response(
             error.status,
@@ -718,12 +727,6 @@ fn object_operation(
         } else {
             body
         };
-        if header(headers, "content-encoding")
-            .split(',')
-            .any(|s| s.trim() == "aws-chunked")
-        {
-            return Err(Error::unsupported("S3 aws-chunked payload encoding"));
-        }
         let algorithm = if !header(headers, "x-amz-checksum-algorithm").is_empty() {
             header(headers, "x-amz-checksum-algorithm")
         } else {

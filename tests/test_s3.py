@@ -231,3 +231,47 @@ def test_incomplete_multipart_upload_survives_crash(emulator):
     assert result["VersionId"] != "null"
     assert s3.get_object(Bucket=bucket, Key="data")["Body"].read() == b"persistent part"
     assert not s3.list_multipart_uploads(Bucket=bucket).get("Uploads")
+
+
+def test_sdk_chunked_upload_and_invalid_trailers_preserve_existing_object(bucket):
+    import io
+    from botocore.httpchecksum import AwsChunkedWrapper, Crc32Checksum
+
+    s3, bucket = bucket
+    data = b"chunked AWS upload\x00\xff" * 8
+    wrapped = AwsChunkedWrapper(io.BytesIO(data), checksum_cls=Crc32Checksum, checksum_name="x-amz-checksum-crc32", chunk_size=13).read()
+    headers = {"Content-Encoding": "aws-chunked", "x-amz-decoded-content-length": str(len(data)), "x-amz-trailer": "x-amz-checksum-crc32", "x-amz-content-sha256": "STREAMING-UNSIGNED-PAYLOAD-TRAILER"}
+    url = f"{s3.meta.endpoint_url}/{bucket}/streamed"
+    response = requests.put(url, data=wrapped, headers=headers, timeout=5)
+    assert response.status_code == 200, response.text
+    obj = s3.get_object(Bucket=bucket, Key="streamed", ChecksumMode="ENABLED")
+    assert obj["Body"].read() == data
+    assert "ContentEncoding" not in obj
+    assert obj["ContentLength"] == len(data)
+    bad = wrapped.replace(obj["ChecksumCRC32"].encode(), b"AAAAAA==")
+    for payload, request_headers, code in [(bad, headers, "BadDigest"), (wrapped[:-4], headers, "IncompleteBody"), (wrapped, {**headers, "x-amz-decoded-content-length": str(len(data) + 1)}, "IncompleteBody")]:
+        response = requests.put(url, data=payload, headers=request_headers, timeout=5)
+        assert response.status_code == 400, response.text
+        assert f"<Code>{code}</Code>" in response.text
+        assert s3.get_object(Bucket=bucket, Key="streamed")["Body"].read() == data
+
+
+def test_chunked_upload_preserves_other_content_encoding_and_supports_parts(bucket):
+    import gzip
+    import io
+    from botocore.httpchecksum import AwsChunkedWrapper, Sha256Checksum
+
+    s3, bucket = bucket
+    data = gzip.compress(b"compressed application data")
+    wrapped = AwsChunkedWrapper(io.BytesIO(data), checksum_cls=Sha256Checksum, checksum_name="x-amz-checksum-sha256", chunk_size=7).read()
+    headers = {"Content-Encoding": "gzip,aws-chunked", "x-amz-decoded-content-length": str(len(data)), "x-amz-trailer": "x-amz-checksum-sha256"}
+    response = requests.put(f"{s3.meta.endpoint_url}/{bucket}/compressed", data=wrapped, headers=headers, timeout=5)
+    assert response.status_code == 200, response.text
+    obj = s3.get_object(Bucket=bucket, Key="compressed")
+    assert obj["ContentEncoding"] == "gzip"
+    assert obj["Body"].read() == data
+    upload = s3.create_multipart_upload(Bucket=bucket, Key="multipart-stream", ChecksumAlgorithm="SHA256")["UploadId"]
+    response = requests.put(f"{s3.meta.endpoint_url}/{bucket}/multipart-stream", params={"uploadId": upload, "partNumber": 1}, data=wrapped, headers={**headers, "Content-Encoding": "aws-chunked"}, timeout=5)
+    assert response.status_code == 200, response.text
+    s3.complete_multipart_upload(Bucket=bucket, Key="multipart-stream", UploadId=upload, MultipartUpload={"Parts": [{"PartNumber": 1, "ETag": response.headers["etag"]}]})
+    assert s3.get_object(Bucket=bucket, Key="multipart-stream")["Body"].read() == data
