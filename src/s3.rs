@@ -1,6 +1,8 @@
 mod chunked;
 mod encryption;
 mod multipart;
+mod notifications;
+pub use notifications::deliver;
 
 use crate::{Context, Error, Store};
 use axum::{
@@ -276,7 +278,9 @@ fn dispatch(
         }
         let config: Value = serde_json::from_str(&configuration)?;
         if key.is_empty() {
-            bucket_operation(&tx, ctx, method, bucket, &region, &query, &config, body)?
+            bucket_operation(
+                &tx, ctx, method, bucket, &region, &query, headers, &config, body,
+            )?
         } else {
             object_operation(&tx, method, bucket, key, &query, headers, &config, body)?
         }
@@ -293,9 +297,15 @@ fn bucket_operation(
     bucket: &str,
     region: &str,
     query: &BTreeMap<String, String>,
+    headers: &HeaderMap,
     config: &Value,
     body: &[u8],
 ) -> Result<Response, Error> {
+    if query.contains_key("notification") {
+        return notifications::configuration(
+            db, ctx, method, bucket, region, headers, config, body,
+        );
+    }
     if query.contains_key("uploads") && method == Method::GET {
         return multipart::list(db, bucket, query);
     }
@@ -848,6 +858,19 @@ fn object_operation(
             &tags,
             modified,
         )?;
+        notifications::emit(
+            db,
+            bucket,
+            key,
+            config,
+            if copy {
+                "ObjectCreated:Copy"
+            } else {
+                "ObjectCreated:Put"
+            },
+            &version,
+            Some((data.len(), &etag)),
+        )?;
         let mut result = vec![("etag", etag.clone())];
         result.extend(
             stored_headers
@@ -1192,11 +1215,23 @@ fn delete_object(
     config: &Value,
 ) -> Result<(String, bool), Error> {
     if let Some(version) = version {
-        let marker = load_object(db, bucket, key, Some(version), false)?.is_some_and(|o| o.deleted);
+        let existing = load_object(db, bucket, key, Some(version), false)?;
+        let marker = existing.as_ref().is_some_and(|o| o.deleted);
         db.execute(
             "DELETE FROM s3_objects WHERE bucket=?1 AND key=?2 AND version=?3",
             params![bucket, key, version],
         )?;
+        if existing.is_some() {
+            notifications::emit(
+                db,
+                bucket,
+                key,
+                config,
+                "ObjectRemoved:Delete",
+                version,
+                None,
+            )?;
+        }
         return Ok((version.into(), marker));
     }
     if config.get("versioning").is_some() {
@@ -1215,12 +1250,32 @@ fn delete_object(
             "UPDATE s3_objects SET deleted=1 WHERE bucket=?1 AND key=?2 AND version=?3",
             params![bucket, key, id],
         )?;
+        notifications::emit(
+            db,
+            bucket,
+            key,
+            config,
+            "ObjectRemoved:DeleteMarkerCreated",
+            &id,
+            None,
+        )?;
         return Ok((id, true));
     }
-    db.execute(
+    let removed = db.execute(
         "DELETE FROM s3_objects WHERE bucket=?1 AND key=?2",
         params![bucket, key],
     )?;
+    if removed > 0 {
+        notifications::emit(
+            db,
+            bucket,
+            key,
+            config,
+            "ObjectRemoved:Delete",
+            "null",
+            None,
+        )?;
+    }
     Ok(("null".into(), false))
 }
 

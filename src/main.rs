@@ -205,6 +205,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     msk::scram::reconcile(&app, true).await?;
     #[cfg(feature = "ec2")]
     ec2::instances::restore(&app).await?;
+    #[cfg(feature = "s3")]
+    let s3_notifications = {
+        let app = Arc::downgrade(&app);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_millis(100));
+            loop {
+                interval.tick().await;
+                let Some(app) = app.upgrade() else {
+                    break;
+                };
+                match aws_mock::s3::deliver(&app.store) {
+                    #[cfg(feature = "sqs")]
+                    Ok(count) if count > 0 => app.messages.notify_waiters(),
+                    Ok(_) => {}
+                    Err(error) => tracing::error!(%error, "S3 notification delivery failed"),
+                }
+            }
+        })
+    };
     #[cfg(feature = "stepfunctions")]
     let workflow_worker = {
         let app = Arc::downgrade(&app);
@@ -467,6 +486,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         workflow_tasks.abort();
         let _ = workflow_tasks.await;
+    }
+    #[cfg(feature = "s3")]
+    {
+        s3_notifications.abort();
+        let _ = s3_notifications.await;
     }
     #[cfg(feature = "stepfunctions")]
     workflow_worker.abort();

@@ -342,6 +342,15 @@ pub(super) fn object(
         )?;
     }
     db.execute("DELETE FROM s3_uploads WHERE id=?1", [id])?;
+    notifications::emit(
+        db,
+        bucket,
+        key,
+        config,
+        "ObjectCreated:CompleteMultipartUpload",
+        &version,
+        Some((data.len(), &etag)),
+    )?;
     let mut response = xml_response(
         StatusCode::OK,
         "CompleteMultipartUploadResult",

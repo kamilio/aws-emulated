@@ -1044,13 +1044,23 @@ pub(crate) fn receive_matching(
 }
 
 /// Deliver within the caller's transaction so acknowledgement and queue insertion are atomic.
-#[cfg(any(feature = "sns", feature = "lambda", feature = "eventbridge"))]
+#[cfg(any(
+    feature = "sns",
+    feature = "lambda",
+    feature = "eventbridge",
+    feature = "s3"
+))]
 pub(crate) fn send_to_arn(db: &Connection, arn: &str, input: &Value) -> Result<Value, Error> {
     let (ctx, queue) = queue_from_arn(db, arn)?;
     send(db, &ctx, &queue, input)
 }
 
-#[cfg(any(feature = "sns", feature = "lambda", feature = "eventbridge"))]
+#[cfg(any(
+    feature = "sns",
+    feature = "lambda",
+    feature = "eventbridge",
+    feature = "s3"
+))]
 fn queue_from_arn(db: &Connection, arn: &str) -> Result<(Context, Queue), Error> {
     let fields: Vec<_> = arn.split(':').collect();
     if fields.len() != 6 || fields[0] != "arn" || fields[2] != "sqs" || fields[4].len() != 12 {

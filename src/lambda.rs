@@ -985,7 +985,7 @@ fn precondition(message: &str) -> Error {
 }
 
 /// Queue a service-triggered invocation inside the caller's transaction.
-#[cfg(feature = "eventbridge")]
+#[cfg(any(feature = "eventbridge", feature = "s3"))]
 pub(crate) fn enqueue_event(
     db: &Connection,
     ctx: &Context,
@@ -1000,4 +1000,19 @@ pub(crate) fn enqueue_event(
     let (name, version) = resolve(ctx, arn, None)?;
     let executed = aliases::version(db, ctx, &name, &version, true)?;
     events::enqueue(db, ctx, &name, &version, &executed, payload)
+}
+
+#[cfg(feature = "s3")]
+pub(crate) fn validate_event_target(
+    db: &Connection,
+    ctx: &Context,
+    arn: &str,
+) -> Result<(), Error> {
+    let (name, qualifier) = resolve(ctx, arn, None)?;
+    let version = aliases::version(db, ctx, &name, &qualifier, true)?;
+    if exists(db, ctx, &name, &version)? {
+        Ok(())
+    } else {
+        Err(not_found("Function not found"))
+    }
 }
