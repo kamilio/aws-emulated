@@ -1,4 +1,4 @@
-//! Persistent SNS topics, subscriptions and local SQS deliveries.
+//! Persistent SNS topics, subscriptions and local SQS/Lambda deliveries.
 mod filter;
 use crate::{Context, Error, Store};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Handle SNS Query parameters. SQS fan-out is drained by `deliver` when SQS is enabled.
+/// Handle SNS Query parameters. Pending fan-out is drained by `deliver`.
 pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
     let mut db = store.lock()?;
     let tx = db.transaction()?;
@@ -236,14 +236,25 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                     }
                     "Subscribe" => {
                         let protocol = required(input, "Protocol")?;
-                        if protocol != "sqs" {
-                            return Err(Error::unsupported("SNS subscription protocol"));
-                        }
                         let endpoint = required(input, "Endpoint")?;
-                        validate_queue_arn(endpoint, ctx.partition())?;
-                        if endpoint.ends_with(".fifo") && topic["Attributes"]["FifoTopic"] != "true"
-                        {
-                            return Err(invalid("FIFO queues require a FIFO topic"));
+                        match protocol {
+                            "sqs" => {
+                                validate_queue_arn(endpoint, ctx.partition())?;
+                                if endpoint.ends_with(".fifo")
+                                    && topic["Attributes"]["FifoTopic"] != "true"
+                                {
+                                    return Err(invalid("FIFO queues require a FIFO topic"));
+                                }
+                            }
+                            "lambda" => {
+                                validate_lambda_arn(endpoint, ctx)?;
+                                if topic["Attributes"]["FifoTopic"] == "true" {
+                                    return Err(invalid(
+                                        "Lambda subscriptions require a standard topic",
+                                    ));
+                                }
+                            }
+                            _ => return Err(Error::unsupported("SNS subscription protocol")),
                         }
                         let existing:Option<String>=tx.query_row("SELECT document FROM sns_subscriptions WHERE topic=?1 AND json_extract(document,'$.Protocol')=?2 AND json_extract(document,'$.Endpoint')=?3",params![arn,protocol,endpoint],|row|row.get(0)).optional()?;
                         let mut subscription = if let Some(value) = existing {
@@ -331,8 +342,8 @@ pub(crate) fn publish(db: &Connection, ctx: &Context, input: &Value) -> Result<V
     let arn = required(input, "TopicArn")?;
     let mut topic = load_topic(db, ctx, arn)?;
     let message = required(input, "Message")?;
-    let selected = match input["MessageStructure"].as_str() {
-        None => message.to_owned(),
+    let structured = match input["MessageStructure"].as_str() {
+        None => None,
         Some("json") => {
             let value = parse_json(message)?;
             let object = value
@@ -341,8 +352,8 @@ pub(crate) fn publish(db: &Connection, ctx: &Context, input: &Value) -> Result<V
             if object.values().any(|value| !value.is_string()) {
                 return Err(invalid("Structured messages must contain string values"));
             }
-            let default = required(&value, "default")?;
-            value["sqs"].as_str().unwrap_or(default).to_owned()
+            required(&value, "default")?;
+            Some(value)
         }
         _ => return Err(invalid("Invalid MessageStructure")),
     };
@@ -424,10 +435,16 @@ pub(crate) fn publish(db: &Connection, ctx: &Context, input: &Value) -> Result<V
         .collect::<Result<Vec<_>, _>>()?;
     for row in rows {
         let subscription: Value = serde_json::from_str(&row)?;
+        let protocol = required(&subscription, "Protocol")?;
+        let selected = structured.as_ref().map_or(message, |value| {
+            value[protocol]
+                .as_str()
+                .unwrap_or_else(|| value["default"].as_str().expect("validated default"))
+        });
         if let Some(policy) = subscription["Attributes"]["FilterPolicy"].as_str() {
             let policy = parse_json(policy)?;
             let values = if subscription["Attributes"]["FilterPolicyScope"] == "MessageBody" {
-                serde_json::from_str::<Value>(&selected).unwrap_or(Value::Null)
+                serde_json::from_str::<Value>(selected).unwrap_or(Value::Null)
             } else {
                 attribute_values(&attributes)?
             };
@@ -443,10 +460,17 @@ pub(crate) fn publish(db: &Connection, ctx: &Context, input: &Value) -> Result<V
             if let Some(subject) = subject {
                 envelope["Subject"] = json!(subject);
             }
-            if !attributes.as_object().expect("attributes").is_empty() {
+            if protocol == "lambda" || !attributes.as_object().expect("attributes").is_empty() {
                 let mut values = serde_json::Map::new();
                 for (name, value) in attributes.as_object().expect("attributes") {
-                    values.insert(name.clone(),json!({"Type":value["DataType"],"Value":value.get("StringValue").or_else(||value.get("BinaryValue"))}));
+                    let kind = if protocol == "lambda"
+                        && matches!(value["DataType"].as_str(), Some("Number" | "String.Array"))
+                    {
+                        json!("String")
+                    } else {
+                        value["DataType"].clone()
+                    };
+                    values.insert(name.clone(),json!({"Type":kind,"Value":value.get("StringValue").or_else(||value.get("BinaryValue"))}));
                 }
                 envelope["MessageAttributes"] = json!(values);
             }
@@ -473,8 +497,7 @@ pub(crate) fn publish(db: &Connection, ctx: &Context, input: &Value) -> Result<V
     Ok(result)
 }
 
-/// Attempt pending SQS deliveries. A successful queue write and its acknowledgement commit together.
-#[cfg(feature = "sqs")]
+/// Transfer pending messages into the destination queue atomically with their acknowledgements.
 pub fn deliver(store: &Store) -> Result<usize, Error> {
     let mut db = store.lock()?;
     let tx = db.transaction()?;
@@ -493,9 +516,11 @@ pub fn deliver(store: &Store) -> Result<usize, Error> {
     drop(statement);
     let mut count = 0;
     for (id, endpoint, document, attempts, subscription) in rows {
+        #[allow(unused_mut)]
         let mut input: Value = serde_json::from_str(&document)?;
+        let subscription: Value = serde_json::from_str(&subscription)?;
         tx.execute_batch("SAVEPOINT sns_delivery")?;
-        let result = crate::sqs::send_to_arn(&tx, &endpoint, &input);
+        let result = send(&tx, &endpoint, &input, &subscription);
         match result {
             Ok(_) => {
                 tx.execute_batch("RELEASE sns_delivery")?;
@@ -504,7 +529,14 @@ pub fn deliver(store: &Store) -> Result<usize, Error> {
             }
             Err(error) => {
                 tx.execute_batch("ROLLBACK TO sns_delivery; RELEASE sns_delivery")?;
-                let subscription: Value = serde_json::from_str(&subscription)?;
+                if error.code == "ServiceDisabled" {
+                    tx.execute(
+                        "UPDATE sns_deliveries SET available=?2,last_error=?3 WHERE id=?1",
+                        params![id, now() + 1000, error.to_string()],
+                    )?;
+                    continue;
+                }
+                #[cfg(feature = "sqs")]
                 if attempts >= 4
                     && let Some(policy) = subscription["Attributes"]["RedrivePolicy"].as_str()
                 {
@@ -549,6 +581,42 @@ pub fn deliver(store: &Store) -> Result<usize, Error> {
     tx.commit()?;
     Ok(count)
 }
+fn send(
+    _db: &Connection,
+    _endpoint: &str,
+    _input: &Value,
+    subscription: &Value,
+) -> Result<(), Error> {
+    match required(subscription, "Protocol")? {
+        #[cfg(feature = "sqs")]
+        "sqs" => {
+            crate::sqs::send_to_arn(_db, _endpoint, _input)?;
+            Ok(())
+        }
+        #[cfg(feature = "lambda")]
+        "lambda" => {
+            let parts: Vec<_> = _endpoint.split(':').collect();
+            let ctx = Context {
+                account: parts[4].into(),
+                region: parts[3].into(),
+                endpoint: String::new(),
+                identity: None,
+                access_key: String::new(),
+            };
+            let mut envelope: Value = serde_json::from_str(required(_input, "MessageBody")?)?;
+            if envelope.get("Subject").is_none() {
+                envelope["Subject"] = Value::Null;
+            }
+            let event = json!({"Records":[{"EventSource":"aws:sns","EventVersion":"1.0","EventSubscriptionArn":subscription["SubscriptionArn"],"Sns":envelope}]}).to_string();
+            crate::lambda::enqueue_event(_db, &ctx, _endpoint, event.as_bytes())
+        }
+        _ => Err(Error::new(
+            "ServiceDisabled",
+            "The SNS destination service is not enabled in this build",
+        )),
+    }
+}
+
 fn load_topic(db: &Connection, ctx: &Context, arn: &str) -> Result<Value, Error> {
     let value: Option<String> = db
         .query_row(
@@ -655,6 +723,11 @@ fn topic_attribute(topic: &mut Value, key: &str, value: &str) -> Result<(), Erro
 fn subscription_attribute(subscription: &mut Value, key: &str, value: &str) -> Result<(), Error> {
     match key {
         "RawMessageDelivery" => {
+            if subscription["Protocol"] == "lambda" && value == "true" {
+                return Err(invalid(
+                    "Lambda subscriptions do not support raw message delivery",
+                ));
+            }
             if !matches!(value, "true" | "false") {
                 return Err(invalid("RawMessageDelivery must be true or false"));
             }
@@ -708,6 +781,34 @@ fn subscription_attribute(subscription: &mut Value, key: &str, value: &str) -> R
         }
     }
     subscription["Attributes"][key] = json!(value);
+    Ok(())
+}
+fn validate_lambda_arn(arn: &str, ctx: &Context) -> Result<(), Error> {
+    let fields: Vec<_> = arn.split(':').collect();
+    if !(fields.len() == 7 || fields.len() == 8)
+        || fields[0] != "arn"
+        || fields[1] != ctx.partition()
+        || fields[2] != "lambda"
+        || fields[3] != ctx.region
+        || fields[4] != ctx.account
+        || fields[5] != "function"
+        || fields[6].is_empty()
+        || fields[6].len() > 64
+        || !fields[6]
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c))
+        || (fields.len() == 8
+            && (fields[7].is_empty()
+                || fields[7].len() > 128
+                || (fields[7] != "$LATEST"
+                    && !fields[7]
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c)))))
+    {
+        return Err(invalid(
+            "Lambda endpoints must be function ARNs in this account and region",
+        ));
+    }
     Ok(())
 }
 fn validate_queue_arn(arn: &str, partition: &str) -> Result<(), Error> {

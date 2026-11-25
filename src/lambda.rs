@@ -992,7 +992,7 @@ fn precondition(message: &str) -> Error {
 }
 
 /// Queue a service-triggered invocation inside the caller's transaction.
-#[cfg(any(feature = "eventbridge", feature = "s3"))]
+#[cfg(any(feature = "eventbridge", feature = "s3", feature = "sns"))]
 pub(crate) fn enqueue_event(
     db: &Connection,
     ctx: &Context,

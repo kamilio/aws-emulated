@@ -362,7 +362,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let broker_monitor = tokio::spawn(msk::monitor(Arc::downgrade(&app)));
     #[cfg(feature = "msk")]
     let scram_monitor = tokio::spawn(msk::scram::monitor(Arc::downgrade(&app)));
-    #[cfg(all(feature = "sns", feature = "sqs"))]
+    #[cfg(feature = "sns")]
     let notification_worker = {
         let app = Arc::downgrade(&app);
         tokio::spawn(async move {
@@ -373,6 +373,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     break;
                 };
                 match sns::deliver(&app.store) {
+                    #[cfg(feature = "sqs")]
                     Ok(count) if count > 0 => app.messages.notify_waiters(),
                     Ok(_) => {}
                     Err(error) => tracing::error!(%error, "SNS delivery failed"),
@@ -528,7 +529,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         lambda_worker.abort();
         let _ = lambda_worker.await;
     }
-    #[cfg(all(feature = "sns", feature = "sqs"))]
+    #[cfg(feature = "sns")]
     {
         notification_worker.abort();
         let _ = notification_worker.await;
