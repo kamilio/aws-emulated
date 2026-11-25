@@ -1,5 +1,7 @@
 mod runtime;
-pub(crate) use runtime::monitor;
+#[cfg(feature = "elbv2")]
+mod targets;
+pub(crate) use runtime::{monitor, recover};
 
 use crate::{App, ec2};
 use aws_mock::{Context, Error};
@@ -176,7 +178,6 @@ fn configure(
             "LaunchConfigurationName",
             "InstanceId",
             "LoadBalancerNames.",
-            "TargetGroupARNs.",
             "LifecycleHookSpecificationList.",
             "TrafficSources.",
             "InstanceMaintenancePolicy.",
@@ -192,6 +193,13 @@ fn configure(
             return Err(Error::unsupported(key));
         }
     }
+    if create || input.get("HealthCheckType").is_some() {
+        let health = input["HealthCheckType"].as_str().unwrap_or("EC2");
+        if !matches!(health, "EC2" | "ELB") || (health == "ELB" && !cfg!(feature = "elbv2")) {
+            return Err(Error::unsupported("HealthCheckType"));
+        }
+        group["HealthCheckType"] = json!(health);
+    }
     let strategy = "AvailabilityZoneDistribution.CapacityDistributionStrategy";
     if input[strategy]
         .as_str()
@@ -202,14 +210,13 @@ fn configure(
     group["AvailabilityZoneDistribution"] =
         json!({"CapacityDistributionStrategy":"balanced-best-effort"});
     for (key, expected) in [
-        ("HealthCheckType", "EC2"),
         ("DesiredCapacityType", "units"),
         ("DeletionProtection", "none"),
     ] {
         if input[key].as_str().is_some_and(|v| v != expected) {
             return Err(Error::unsupported(key));
         }
-        if input.get(key).is_some() || (create && key == "HealthCheckType") {
+        if input.get(key).is_some() {
             group[key] = json!(expected);
         }
     }
@@ -341,6 +348,19 @@ fn configure(
         }
         group["TerminationPolicies"] = json!(policies);
     }
+    let target_groups = strings(input, "TargetGroupARNs");
+    if !target_groups.is_empty() {
+        #[cfg(feature = "elbv2")]
+        targets::validate(db, ctx, group, &target_groups)?;
+        #[cfg(not(feature = "elbv2"))]
+        return Err(Error::unsupported(
+            "Load-balancer target groups require the elbv2 module",
+        ));
+        #[cfg(feature = "elbv2")]
+        {
+            group["TargetGroupARNs"] = json!(target_groups.into_iter().collect::<BTreeSet<_>>());
+        }
+    }
     if let Some(role) = input.get("ServiceLinkedRoleARN") {
         group["ServiceLinkedRoleARN"] = role.clone();
     }
@@ -378,7 +398,12 @@ pub(crate) fn handle(
                     .map(|v| tag(v, name))
                     .collect::<Result<Vec<_>, _>>()?
             );
-            save(&tx, ctx, &group, &json!({"memberTimes":{},"nextAttempt":0}))?;
+            save(
+                &tx,
+                ctx,
+                &group,
+                &json!({"memberTimes":{},"nextAttempt":0,"createdWithTargets":group["TargetGroupARNs"]}),
+            )?;
             json!({})
         }
         "DescribeAutoScalingGroups" => {
@@ -512,6 +537,51 @@ pub(crate) fn handle(
             }
             save(&tx, ctx, &group, &internal)?;
             json!({})
+        }
+        #[cfg(feature = "elbv2")]
+        "AttachLoadBalancerTargetGroups"
+        | "DetachLoadBalancerTargetGroups"
+        | "DescribeLoadBalancerTargetGroups" => {
+            let name = required(input, "AutoScalingGroupName")?;
+            let (mut group, mut internal) = load(&tx, ctx, name)?;
+            if action == "DescribeLoadBalancerTargetGroups" {
+                paginate(
+                    ctx,
+                    action,
+                    input,
+                    "LoadBalancerTargetGroups",
+                    targets::describe(&tx, ctx, &group, &internal)?,
+                )?
+            } else {
+                if internal["deleting"] == true {
+                    return Err(Error::new(
+                        "ResourceContention",
+                        "Group deletion is in progress",
+                    ));
+                }
+                let arns = strings(input, "TargetGroupARNs");
+                if arns.is_empty() || arns.len() > 10 {
+                    return Err(invalid("Specify one to ten target groups"));
+                }
+                let mut existing = group["TargetGroupARNs"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect::<BTreeSet<_>>();
+                if action == "AttachLoadBalancerTargetGroups" {
+                    targets::validate(&tx, ctx, &group, &arns)?;
+                    existing.extend(arns);
+                } else {
+                    for arn in arns {
+                        existing.remove(&arn);
+                    }
+                }
+                group["TargetGroupARNs"] = json!(existing);
+                targets::reconcile(&tx, ctx, &group, &mut internal)?;
+                save(&tx, ctx, &group, &internal)?;
+                json!({})
+            }
         }
         "CreateOrUpdateTags" | "DeleteTags" => {
             for change in members(input, "Tags") {

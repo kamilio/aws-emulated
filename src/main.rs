@@ -212,6 +212,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     msk::scram::reconcile(&app, true).await?;
     #[cfg(feature = "ec2")]
     ec2::instances::restore(&app).await?;
+    #[cfg(feature = "autoscaling")]
+    autoscaling::recover(&app)?;
     #[cfg(feature = "elbv2")]
     elbv2::restore(&app)?;
     #[cfg(feature = "elbv2")]

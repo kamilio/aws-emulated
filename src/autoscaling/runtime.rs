@@ -112,6 +112,56 @@ fn prepare_launch(
         json!({"kind":"launch","id":id,"request":request,"template":{"LaunchTemplateId":template["launchTemplateId"],"LaunchTemplateName":template["launchTemplateName"],"Version":template["version"]},"subnet":subnet,"protected":group["NewInstancesProtectedFromScaleIn"]}),
     )
 }
+fn health_start(internal: &Value, id: &str) -> i64 {
+    internal["healthStarts"][id]
+        .as_i64()
+        .or_else(|| internal["memberTimes"][id].as_i64())
+        .unwrap_or(0)
+}
+pub(crate) fn recover(app: &App) -> Result<(), Error> {
+    let mut db = app.store.lock()?;
+    let tx = db.transaction()?;
+    let rows = {
+        let mut statement = tx.prepare("SELECT account,region,name FROM autoscaling_groups")?;
+        statement
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    let now = chrono::Utc::now().timestamp();
+    for (account, region, name) in rows {
+        let ctx = Context {
+            account,
+            region,
+            endpoint: app.endpoint.clone(),
+            identity: None,
+            access_key: String::new(),
+        };
+        let (group, mut internal) = load(&tx, &ctx, &name)?;
+        if group["HealthCheckType"] != "ELB" {
+            continue;
+        }
+        if !internal["healthStarts"].is_object() {
+            internal["healthStarts"] = json!({});
+        }
+        for member in group["Instances"].as_array().into_iter().flatten() {
+            let id = required(member, "InstanceId")?;
+            if ec2::load(&tx, &ctx, "instance", id)
+                .is_ok_and(|i| i["instanceState"]["name"] == "running")
+            {
+                internal["healthStarts"][id] = json!(now);
+            }
+        }
+        save(&tx, &ctx, &group, &internal)?;
+    }
+    tx.commit()?;
+    Ok(())
+}
 fn claim(app: &App) -> Result<Option<Job>, Error> {
     let mut db = app.store.lock()?;
     let tx = db.transaction()?;
@@ -146,6 +196,9 @@ fn claim(app: &App) -> Result<Option<Job>, Error> {
             continue;
         }
         if let Some(task) = internal.get("task") {
+            if task["readyAt"].as_i64().unwrap_or(0) > chrono::Utc::now().timestamp_millis() {
+                continue;
+            }
             let job = Job {
                 ctx,
                 name,
@@ -169,7 +222,14 @@ fn claim(app: &App) -> Result<Option<Job>, Error> {
                     removed.insert(id.to_owned());
                 }
                 Ok(instance) => {
-                    if instance["instanceState"]["name"] == "stopped" {
+                    #[cfg(feature = "elbv2")]
+                    let target_unhealthy = group["HealthCheckType"] == "ELB"
+                        && now - health_start(&internal, id)
+                            >= group["HealthCheckGracePeriod"].as_i64().unwrap_or(0)
+                        && targets::unhealthy(&tx, &ctx, &group, id)?;
+                    #[cfg(not(feature = "elbv2"))]
+                    let target_unhealthy = false;
+                    if instance["instanceState"]["name"] == "stopped" || target_unhealthy {
                         member["HealthStatus"] = json!("Unhealthy");
                     }
                 }
@@ -188,11 +248,16 @@ fn claim(app: &App) -> Result<Option<Job>, Error> {
             if let Some(bypass) = internal["bypassGrace"].as_object_mut() {
                 bypass.remove(id);
             }
+            if let Some(starts) = internal["healthStarts"].as_object_mut() {
+                starts.remove(id);
+            }
             if let Some(subnets) = internal["subnets"].as_object_mut() {
                 subnets.remove(id);
             }
         }
         group["Instances"] = json!(members);
+        #[cfg(feature = "elbv2")]
+        targets::reconcile(&tx, &ctx, &group, &mut internal)?;
         if deleting && members.is_empty() {
             tx.execute(
                 "DELETE FROM autoscaling_groups WHERE account=?1 AND region=?2 AND name=?3",
@@ -205,11 +270,7 @@ fn claim(app: &App) -> Result<Option<Job>, Error> {
         let unhealthy = members.iter().find(|m| {
             m["HealthStatus"] == "Unhealthy"
                 && (internal["bypassGrace"][text(m, "InstanceId")] == true
-                    || now
-                        - internal["memberTimes"][text(m, "InstanceId")]
-                            .as_i64()
-                            .unwrap_or(0)
-                        >= grace)
+                    || now - health_start(&internal, text(m, "InstanceId")) >= grace)
         });
         let terminate = if deleting {
             members.first()
@@ -260,11 +321,29 @@ fn claim(app: &App) -> Result<Option<Job>, Error> {
             None
         };
         if let Some(task) = task {
+            #[cfg(feature = "elbv2")]
+            let task = {
+                let mut task = task;
+                targets::reconcile(&tx, &ctx, &group, &mut internal)?;
+                if task["kind"] == "terminate" {
+                    task["readyAt"] = json!(targets::termination_deadline(
+                        &tx,
+                        &ctx,
+                        &group,
+                        &internal,
+                        required(&task, "instance")?
+                    )?);
+                }
+                task
+            };
             let doc = json!({"ActivityId":id,"AutoScalingGroupName":name,"Description":if task["kind"]=="launch"{"Launching an EC2 instance"}else{"Terminating an EC2 instance"},"Cause":if deleting{"Deleting the Auto Scaling group"}else{"Reconciling instance health and desired capacity"},"StartTime":chrono::Utc::now().to_rfc3339(),"StatusCode":"InProgress","Progress":0,"Details":"{}"});
             activity(&tx, &ctx, &name, &id, &doc)?;
             internal["task"] = task.clone();
             save(&tx, &ctx, &group, &internal)?;
             tx.commit()?;
+            if task["readyAt"].as_i64().unwrap_or(0) > chrono::Utc::now().timestamp_millis() {
+                return Ok(None);
+            }
             return Ok(Some(Job { ctx, name, task }));
         }
         save(&tx, &ctx, &group, &internal)?;
@@ -339,6 +418,9 @@ async fn deliver(app: &Arc<App>, job: Job) -> Result<(), Error> {
                 if let Some(bypass) = internal["bypassGrace"].as_object_mut() {
                     bypass.remove(id);
                 }
+                if let Some(starts) = internal["healthStarts"].as_object_mut() {
+                    starts.remove(id);
+                }
                 if let Some(subnets) = internal["subnets"].as_object_mut() {
                     subnets.remove(id);
                 }
@@ -368,6 +450,8 @@ async fn deliver(app: &Arc<App>, job: Job) -> Result<(), Error> {
     doc["EndTime"] = json!(chrono::Utc::now().to_rfc3339());
     activity(&tx, &job.ctx, &job.name, text(&job.task, "id"), &doc)?;
     internal.as_object_mut().expect("internal").remove("task");
+    #[cfg(feature = "elbv2")]
+    targets::reconcile(&tx, &job.ctx, &group, &mut internal)?;
     save(&tx, &job.ctx, &group, &internal)?;
     tx.commit()?;
     Ok(())

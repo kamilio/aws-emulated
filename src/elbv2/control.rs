@@ -616,7 +616,9 @@ pub(super) fn handle(
             }
             "DeleteTargetGroup" => {
                 let id = required(input, "TargetGroupArn")?;
-                if !associations(&tx, ctx, id)?.is_empty() {
+                let asg_table: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='autoscaling_groups')",[],|r|r.get(0))?;
+                let asg_attached = asg_table && tx.query_row("SELECT EXISTS(SELECT 1 FROM autoscaling_groups, json_each(json_extract(document,'$.TargetGroupARNs')) WHERE account=?1 AND region=?2 AND json_each.value=?3)",params![ctx.account,ctx.region,id],|r|r.get::<_,bool>(0))?;
+                if asg_attached || !associations(&tx, ctx, id)?.is_empty() {
                     return Err(Error::new(
                         "ResourceInUse",
                         "Target group is referenced by a listener or rule",
@@ -815,93 +817,9 @@ pub(super) fn handle(
                 json!({"Rules":result})
             }
             "RegisterTargets" | "DeregisterTargets" | "DescribeTargetHealth" => {
-                let (group, mut private) =
-                    load(&tx, ctx, "targetgroup", required(input, "TargetGroupArn")?)?;
-                let selected = list(input, "Targets")
-                    .iter()
-                    .map(|t| target(t, &group))
-                    .collect::<Result<Vec<_>, _>>()?;
-                let now = chrono::Utc::now().timestamp_millis();
-                let mut rows = list(&private, "targets");
-                if action == "RegisterTargets" {
-                    for value in selected {
-                        let id = required(&value, "Id")?;
-                        if group["TargetType"] == "instance" {
-                            let instance = ec2::load(&tx, ctx, "instance", id)
-                                .map_err(|e| Error::new("InvalidTarget", e.message))?;
-                            if instance["vpcId"] != group["VpcId"]
-                                || matches!(
-                                    text(&instance["instanceState"], "name"),
-                                    "terminated" | "shutting-down"
-                                )
-                            {
-                                return Err(Error::new(
-                                    "InvalidTarget",
-                                    "Instance is unavailable or belongs to another VPC",
-                                ));
-                            }
-                        } else if id.parse::<std::net::Ipv4Addr>().is_err() {
-                            return Err(Error::new(
-                                "InvalidTarget",
-                                "Target ID must be an IPv4 address",
-                            ));
-                        }
-                        if rows.iter().any(|t| {
-                            t["Target"]["Id"] == value["Id"]
-                                && t["Target"]["Port"] == value["Port"]
-                                && t.get("removeAt").is_none()
-                        }) {
-                            continue;
-                        }
-                        rows.retain(|t| {
-                            t["Target"]["Id"] != value["Id"] || t["Target"]["Port"] != value["Port"]
-                        });
-                        rows.push(json!({"Target":value,"generation":uuid::Uuid::new_v4().to_string(),"nextCheck":0,"successes":0,"failures":0,"health":{"State":"initial","Reason":"Elb.RegistrationInProgress","Description":"Target registration is in progress"}}));
-                    }
-                    private["targets"] = json!(rows);
-                    save(&tx, ctx, "targetgroup", &group, &private)?;
-                    json!({})
-                } else if action == "DeregisterTargets" {
-                    let delay = text(
-                        &private["attributes"],
-                        "deregistration_delay.timeout_seconds",
-                    )
-                    .parse::<i64>()
-                    .unwrap_or(300)
-                        * 1000;
-                    for row in &mut rows {
-                        if selected.iter().any(|v| {
-                            v["Id"] == row["Target"]["Id"] && v["Port"] == row["Target"]["Port"]
-                        }) && row.get("removeAt").is_none()
-                        {
-                            row["removeAt"] = json!(now + delay);
-                            row["health"] = json!({"State":"draining","Reason":"Target.DeregistrationInProgress","Description":"Target deregistration is in progress"});
-                        }
-                    }
-                    rows.retain(|r| r["removeAt"].as_i64().is_none_or(|time| time > now));
-                    private["targets"] = json!(rows);
-                    save(&tx, ctx, "targetgroup", &group, &private)?;
-                    json!({})
-                } else {
-                    let attached =
-                        !associations(&tx, ctx, required(&group, "TargetGroupArn")?)?.is_empty();
-                    let selected = if selected.is_empty() {
-                        rows.iter()
-                            .filter(|r| r["removeAt"].as_i64().is_none_or(|time| time > now))
-                            .map(|r| r["Target"].clone())
-                            .collect()
-                    } else {
-                        selected
-                    };
-                    let result=selected.into_iter().map(|target|{
-                        let row=rows.iter().find(|r|r["Target"]["Id"]==target["Id"]&&r["Target"]["Port"]==target["Port"]&&r["removeAt"].as_i64().is_none_or(|time|time>now));
-                        let health=match row{None=>json!({"State":"unused","Reason":"Target.NotRegistered","Description":"Target is not registered"}),Some(r) if r.get("removeAt").is_some()=>r["health"].clone(),Some(_) if !attached=>json!({"State":"unused","Reason":"Target.NotInUse","Description":"Target group is not attached to a load balancer"}),Some(r)=>r["health"].clone()};
-                        let port=if group["HealthCheckPort"]=="traffic-port"{target["Port"].to_string()}else{text(&group,"HealthCheckPort").to_owned()};
-                        json!({"Target":target,"HealthCheckPort":port,"TargetHealth":health})
-                    }).collect::<Vec<_>>();
-                    json!({"TargetHealthDescriptions":result})
-                }
+                targets(&tx, ctx, action, input)?
             }
+
             "DescribeLoadBalancerAttributes"
             | "ModifyLoadBalancerAttributes"
             | "DescribeTargetGroupAttributes"
@@ -982,5 +900,99 @@ pub(super) fn handle(
         app.load_balancers
             .start(app, ctx.clone(), &listener, socket)?;
     }
+    Ok(result)
+}
+
+pub(crate) fn targets(
+    db: &Connection,
+    ctx: &Context,
+    action: &str,
+    input: &Value,
+) -> Result<Value, Error> {
+    let (group, mut private) = load(db, ctx, "targetgroup", required(input, "TargetGroupArn")?)?;
+    let selected = list(input, "Targets")
+        .iter()
+        .map(|t| target(t, &group))
+        .collect::<Result<Vec<_>, _>>()?;
+    let now = chrono::Utc::now().timestamp_millis();
+    let mut rows = list(&private, "targets");
+    let result = if action == "RegisterTargets" {
+        for value in selected {
+            let id = required(&value, "Id")?;
+            if group["TargetType"] == "instance" {
+                let instance = ec2::load(db, ctx, "instance", id)
+                    .map_err(|e| Error::new("InvalidTarget", e.message))?;
+                if instance["vpcId"] != group["VpcId"]
+                    || matches!(
+                        text(&instance["instanceState"], "name"),
+                        "terminated" | "shutting-down"
+                    )
+                {
+                    return Err(Error::new(
+                        "InvalidTarget",
+                        "Instance is unavailable or belongs to another VPC",
+                    ));
+                }
+            } else if id.parse::<std::net::Ipv4Addr>().is_err() {
+                return Err(Error::new(
+                    "InvalidTarget",
+                    "Target ID must be an IPv4 address",
+                ));
+            }
+            if rows.iter().any(|t| {
+                t["Target"]["Id"] == value["Id"]
+                    && t["Target"]["Port"] == value["Port"]
+                    && t.get("removeAt").is_none()
+            }) {
+                continue;
+            }
+            rows.retain(|t| {
+                t["Target"]["Id"] != value["Id"] || t["Target"]["Port"] != value["Port"]
+            });
+            rows.push(json!({"Target":value,"generation":uuid::Uuid::new_v4().to_string(),"nextCheck":0,"successes":0,"failures":0,"health":{"State":"initial","Reason":"Elb.RegistrationInProgress","Description":"Target registration is in progress"}}));
+        }
+        private["targets"] = json!(rows);
+        save(db, ctx, "targetgroup", &group, &private)?;
+        json!({})
+    } else if action == "DeregisterTargets" {
+        let delay = text(
+            &private["attributes"],
+            "deregistration_delay.timeout_seconds",
+        )
+        .parse::<i64>()
+        .unwrap_or(300)
+            * 1000;
+        for row in &mut rows {
+            if selected
+                .iter()
+                .any(|v| v["Id"] == row["Target"]["Id"] && v["Port"] == row["Target"]["Port"])
+                && row.get("removeAt").is_none()
+            {
+                row["removeAt"] = json!(now + delay);
+                row["health"] = json!({"State":"draining","Reason":"Target.DeregistrationInProgress","Description":"Target deregistration is in progress"});
+            }
+        }
+        rows.retain(|r| r["removeAt"].as_i64().is_none_or(|time| time > now));
+        private["targets"] = json!(rows);
+        save(db, ctx, "targetgroup", &group, &private)?;
+        json!({})
+    } else {
+        let attached = !associations(db, ctx, required(&group, "TargetGroupArn")?)?.is_empty();
+        let selected = if selected.is_empty() {
+            rows.iter()
+                .filter(|r| r["removeAt"].as_i64().is_none_or(|time| time > now))
+                .map(|r| r["Target"].clone())
+                .collect()
+        } else {
+            selected
+        };
+        let result=selected.into_iter().map(|target|{
+            let row=rows.iter().find(|r|r["Target"]["Id"]==target["Id"]&&r["Target"]["Port"]==target["Port"]&&r["removeAt"].as_i64().is_none_or(|time|time>now));
+            let health=match row{None=>json!({"State":"unused","Reason":"Target.NotRegistered","Description":"Target is not registered"}),Some(r) if r.get("removeAt").is_some()=>r["health"].clone(),Some(_) if !attached=>json!({"State":"unused","Reason":"Target.NotInUse","Description":"Target group is not attached to a load balancer"}),Some(r)=>r["health"].clone()};
+            let port=if group["HealthCheckPort"]=="traffic-port"{target["Port"].to_string()}else{text(&group,"HealthCheckPort").to_owned()};
+            json!({"Target":target,"HealthCheckPort":port,"TargetHealth":health})
+        }).collect::<Vec<_>>();
+        json!({"TargetHealthDescriptions":result})
+    };
     Ok(result)
 }

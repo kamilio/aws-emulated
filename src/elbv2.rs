@@ -1,4 +1,6 @@
 mod control;
+#[cfg(feature = "autoscaling")]
+pub(crate) use control::targets as update_targets;
 mod runtime;
 pub(crate) use runtime::{Listeners, monitor, restore};
 
@@ -110,7 +112,12 @@ fn missing(kind: &str) -> Error {
         format!("{kind} does not exist"),
     )
 }
-fn load(db: &Connection, ctx: &Context, kind: &str, arn: &str) -> Result<(Value, Value), Error> {
+pub(crate) fn load(
+    db: &Connection,
+    ctx: &Context,
+    kind: &str,
+    arn: &str,
+) -> Result<(Value, Value), Error> {
     let row:Option<(String,String)>=db.query_row("SELECT document,internal FROM elbv2_resources WHERE account=?1 AND region=?2 AND kind=?3 AND arn=?4",params![ctx.account,ctx.region,kind,arn],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
     let (doc, internal) = row.ok_or_else(|| missing(kind))?;
     Ok((
