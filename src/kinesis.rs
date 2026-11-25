@@ -1,5 +1,6 @@
 //! Persistent Kinesis streams and ordered shard records.
 mod records;
+mod resharding;
 use crate::{Context, Error, Store};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Map, Value, json};
@@ -250,6 +251,9 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
             let doc = json!({"StreamName":name,"StreamARN":format!("arn:{}:kinesis:{}:{}:stream/{name}",ctx.partition(),ctx.region,ctx.account),"StreamStatus":"ACTIVE","StreamModeDetails":{"StreamMode":mode},"RetentionPeriodHours":24,"StreamCreationTimestamp":(now()*1000.0).floor()/1000.0,"EnhancedMonitoring":[{"ShardLevelMetrics":[]}],"EncryptionType":"NONE","OpenShardCount":count,"ConsumerCount":0,"MaxRecordSizeInKiB":max_record_size});
             tx.execute("INSERT INTO kinesis_streams(account,region,name,document,tags) VALUES(?1,?2,?3,?4,?5)",params![ctx.account,ctx.region,name,doc.to_string(),serde_json::to_string(&tags)?])?;
             let id = tx.last_insert_rowid();
+            let created = doc["StreamCreationTimestamp"]
+                .as_f64()
+                .expect("creation timestamp");
             for i in 0..count {
                 let boundary = |i: u64| {
                     u128::MAX / u128::from(count) * u128::from(i)
@@ -264,8 +268,8 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                 let shard = format!("shardId-{i:012}");
                 let doc = json!({"ShardId":shard,"HashKeyRange":{"StartingHashKey":start.to_string(),"EndingHashKey":end.to_string()},"SequenceNumberRange":{"StartingSequenceNumber":records::sequence(0)}});
                 tx.execute(
-                    "INSERT INTO kinesis_shards(stream,shard,document) VALUES(?1,?2,?3)",
-                    params![id, shard, doc.to_string()],
+                    "INSERT INTO kinesis_shards(stream,shard,document,created) VALUES(?1,?2,?3,?4)",
+                    params![id, shard, doc.to_string(), created],
                 )?;
             }
             json!({})
@@ -305,7 +309,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
             result
         }
         "DescribeLimits" => {
-            json!({"ShardLimit":10000,"OpenShardCount":tx.query_row("SELECT count(*) FROM kinesis_shards JOIN kinesis_streams ON stream=id WHERE account=?1 AND region=?2",params![ctx.account,ctx.region],|r|r.get::<_,i64>(0))?,"OnDemandStreamCount":tx.query_row("SELECT count(*) FROM kinesis_streams WHERE account=?1 AND region=?2 AND json_extract(document,'$.StreamModeDetails.StreamMode')='ON_DEMAND'",params![ctx.account,ctx.region],|r|r.get::<_,i64>(0))?,"OnDemandStreamCountLimit":50})
+            json!({"ShardLimit":10000,"OpenShardCount":tx.query_row("SELECT count(*) FROM kinesis_shards JOIN kinesis_streams ON stream=id WHERE account=?1 AND region=?2 AND closed IS NULL",params![ctx.account,ctx.region],|r|r.get::<_,i64>(0))?,"OnDemandStreamCount":tx.query_row("SELECT count(*) FROM kinesis_streams WHERE account=?1 AND region=?2 AND json_extract(document,'$.StreamModeDetails.StreamMode')='ON_DEMAND'",params![ctx.account,ctx.region],|r|r.get::<_,i64>(0))?,"OnDemandStreamCountLimit":50})
         }
         "GetRecords" => records::get(&tx, ctx, input)?,
         "ListShards" => list_shards(&tx, ctx, input)?,
@@ -319,6 +323,9 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                 ],
             )?;
             match action {
+                "SplitShard" | "MergeShards" | "UpdateShardCount" => {
+                    resharding::handle(&tx, &mut stream, action, input)?
+                }
                 "DescribeStreamSummary" => json!({"StreamDescriptionSummary":stream.doc}),
                 "DescribeStream" => {
                     let limit = number(input, "Limit", 100, 1, 10000)? as usize;
@@ -425,7 +432,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
 }
 fn list_shards(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
     let limit = number(input, "MaxResults", 1000, 1, 10000)? as usize;
-    let (stream, start) = if let Some(next) = input["NextToken"].as_str() {
+    let (stream, start, at, from) = if let Some(next) = input["NextToken"].as_str() {
         if [
             "StreamName",
             "StreamARN",
@@ -443,7 +450,12 @@ fn list_shards(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, E
         if stream.id != saved["id"].as_i64().unwrap_or(-1) {
             return Err(invalid("Stream was replaced"));
         }
-        (stream, required(&saved, "start")?.to_owned())
+        (
+            stream,
+            required(&saved, "start")?.to_owned(),
+            saved["at"].as_f64(),
+            saved["from"].as_f64().unwrap_or(0.0),
+        )
     } else {
         let stream = load(db, ctx, input)?;
         if let Some(timestamp) = input.get("StreamCreationTimestamp")
@@ -451,24 +463,50 @@ fn list_shards(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, E
         {
             return Err(invalid("StreamCreationTimestamp does not match"));
         }
+        let trim = (now() - stream.doc["RetentionPeriodHours"].as_f64().unwrap_or(24.0) * 3600.0)
+            .max(
+                stream.doc["StreamCreationTimestamp"]
+                    .as_f64()
+                    .unwrap_or(0.0),
+            );
         let mut start = input["ExclusiveStartShardId"]
             .as_str()
             .unwrap_or_default()
             .to_owned();
+        let mut at = None;
+        let mut from = trim;
         if let Some(filter) = input.get("ShardFilter") {
+            if input.get("ExclusiveStartShardId").is_some() {
+                return Err(invalid("ShardFilter excludes ExclusiveStartShardId"));
+            }
             match required(filter, "Type")? {
-                "AT_TRIM_HORIZON" | "FROM_TRIM_HORIZON" | "AT_LATEST" => {}
+                "AT_TRIM_HORIZON" => at = Some(trim),
+                "FROM_TRIM_HORIZON" => {}
+                "AT_LATEST" => at = Some(now()),
                 "AFTER_SHARD_ID" => start = required(filter, "ShardId")?.into(),
-                _ => return Err(Error::unsupported("Kinesis timestamp shard filters")),
+                kind @ ("AT_TIMESTAMP" | "FROM_TIMESTAMP") => {
+                    let time = filter["Timestamp"]
+                        .as_f64()
+                        .filter(|t| t.is_finite() && *t >= 0.0 && *t <= now())
+                        .ok_or_else(|| invalid("Invalid shard filter timestamp"))?;
+                    from = time.max(trim);
+                    if kind == "AT_TIMESTAMP" {
+                        at = Some(from);
+                    }
+                }
+                _ => return Err(invalid("Invalid shard filter type")),
             }
         }
-        (stream, start)
+        (stream, start, at, from)
     };
-    let mut selected: Vec<_> = shards(db, stream.id)?
-        .into_iter()
-        .filter(|s| s["ShardId"].as_str().unwrap_or_default() > start.as_str())
-        .take(limit + 1)
-        .collect();
+    let mut stmt=db.prepare("SELECT document FROM kinesis_shards WHERE stream=?1 AND shard>?2 AND (closed IS NULL OR closed>?3) AND (?4 IS NULL OR (created<=?4 AND (closed IS NULL OR closed>?4))) ORDER BY shard LIMIT ?5")?;
+    let mut selected = stmt
+        .query_map(
+            params![stream.id, start, from, at, (limit + 1) as i64],
+            |r| r.get::<_, String>(0),
+        )?
+        .map(|r| Ok(serde_json::from_str::<Value>(&r?)?))
+        .collect::<Result<Vec<_>, Error>>()?;
     let more = selected.len() > limit;
     if more {
         selected.pop();
@@ -479,7 +517,7 @@ fn list_shards(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, E
             db,
             ctx,
             "shards",
-            json!({"StreamARN":stream.doc["StreamARN"],"id":stream.id,"start":selected.last().unwrap()["ShardId"]})
+            json!({"StreamARN":stream.doc["StreamARN"],"id":stream.id,"start":selected.last().unwrap()["ShardId"],"at":at,"from":from})
         )?);
     }
     Ok(result)

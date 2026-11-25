@@ -34,6 +34,18 @@ impl Store {
             CREATE INDEX IF NOT EXISTS kinesis_records_retention ON kinesis_records(stream,arrival);
             CREATE TABLE IF NOT EXISTS kinesis_tokens (token TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,kind TEXT NOT NULL,document TEXT NOT NULL,expires REAL NOT NULL);
             CREATE INDEX IF NOT EXISTS kinesis_tokens_expiry ON kinesis_tokens(expires);")?;
+        #[cfg(feature = "kinesis")]
+        if !connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('kinesis_shards') WHERE name='created')",
+            [],
+            |r| r.get::<_, bool>(0),
+        )? {
+            connection.execute_batch("BEGIN;
+                ALTER TABLE kinesis_shards ADD COLUMN created REAL NOT NULL DEFAULT 0;
+                ALTER TABLE kinesis_shards ADD COLUMN closed REAL;
+                UPDATE kinesis_shards SET created=(SELECT json_extract(document,'$.StreamCreationTimestamp') FROM kinesis_streams WHERE id=stream);
+                COMMIT;")?;
+        }
         #[cfg(feature = "route53")]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS route53_zones (id TEXT PRIMARY KEY,account TEXT NOT NULL,name TEXT NOT NULL,reference TEXT NOT NULL,document TEXT NOT NULL,internal TEXT NOT NULL,UNIQUE(account,reference));
             CREATE TABLE IF NOT EXISTS route53_records (zone TEXT NOT NULL REFERENCES route53_zones(id) ON DELETE CASCADE,name TEXT NOT NULL,kind TEXT NOT NULL,document TEXT NOT NULL,PRIMARY KEY(zone,name,kind));

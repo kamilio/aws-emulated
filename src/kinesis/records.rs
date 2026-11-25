@@ -29,7 +29,14 @@ pub(super) fn put(
     } else {
         vec![input]
     };
-    let shards = shards(db, stream.id)?;
+    let shards: Vec<_> = shards(db, stream.id)?
+        .into_iter()
+        .filter(|s| {
+            s["SequenceNumberRange"]
+                .get("EndingSequenceNumber")
+                .is_none()
+        })
+        .collect();
     let mut entries = vec![];
     let mut size = 0;
     for entry in batch {
@@ -145,9 +152,10 @@ pub(super) fn iterator(
         "AT_SEQUENCE_NUMBER" | "AFTER_SEQUENCE_NUMBER" => {
             let seq = parse_sequence(required(input, "StartingSequenceNumber")?)?;
             let exists:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM kinesis_records WHERE stream=?1 AND shard=?2 AND seq=?3)",params![stream.id,shard,seq],|r|r.get(0))?;
-            if !exists {
+            let start: String = db.query_row("SELECT json_extract(document,'$.SequenceNumberRange.StartingSequenceNumber') FROM kinesis_shards WHERE stream=?1 AND shard=?2", params![stream.id,shard], |r|r.get(0))?;
+            if !exists && seq != parse_sequence(&start)? {
                 return Err(invalid(
-                    "Sequence number does not belong to a retained record in this shard",
+                    "Sequence number does not belong to a retained record or shard starting position",
                 ));
             }
             if kind == "AT_SEQUENCE_NUMBER" {
@@ -218,6 +226,25 @@ pub(super) fn get(db: &Connection, ctx: &Context, input: &Value) -> Result<Value
         params![stream.id, shard, arrival],
         |r| r.get(0),
     )?;
+    let remaining: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM kinesis_records WHERE stream=?1 AND shard=?2 AND seq>?3)",
+        params![stream.id, shard, position],
+        |r| r.get(0),
+    )?;
+    let closed: bool = db.query_row(
+        "SELECT closed IS NOT NULL FROM kinesis_shards WHERE stream=?1 AND shard=?2",
+        params![stream.id, shard],
+        |r| r.get(0),
+    )?;
+    if closed && !remaining {
+        let children: Vec<_> = shards(db,stream.id)?.into_iter().filter(|s|s["ParentShardId"]==shard || s["AdjacentParentShardId"]==shard).map(|s| {
+            let parents: Vec<_> = ["ParentShardId","AdjacentParentShardId"].into_iter().filter_map(|key|s.get(key).cloned()).collect();
+            json!({"ShardId":s["ShardId"],"ParentShards":parents,"HashKeyRange":s["HashKeyRange"]})
+        }).collect();
+        return Ok(
+            json!({"Records":records,"NextShardIterator":null,"ChildShards":children,"MillisBehindLatest":0}),
+        );
+    }
     saved["after"] = json!(position);
     Ok(
         json!({"Records":records,"NextShardIterator":token(db,ctx,"iterator",saved)?,"MillisBehindLatest":((latest-arrival).max(0.0)*1000.0) as u64}),

@@ -36,10 +36,21 @@ def test_terraform_kinesis_traffic_import_update_restart_destroy(emulator,tmp_pa
     process.kill();process.wait(timeout=10);emulator(executable=os.environ.get('AWS_MOCK_TEST_KINESIS_ONLY'))
     assert api.get_records(ShardIterator=saved)['Records'][0]['Data']==b'from-terraform'
     assert 'No changes' in run('plan','-detailed-exitcode')
-    variables+=['-var=environment=staging','-var=retention=48']
+    variables+=['-var=environment=staging','-var=retention=48','-var=shards=4']
     run('apply','-auto-approve')
     assert 'No changes' in run('plan','-detailed-exitcode')
     assert api.describe_stream_summary(StreamName=name)['StreamDescriptionSummary']['RetentionPeriodHours']==48
     assert {t['Key']:t['Value'] for t in api.list_tags_for_stream(StreamName=name)['Tags']}=={'ManagedBy':'Terraform','Environment':'staging'}
+    assert api.describe_stream_summary(StreamName=name)['StreamDescriptionSummary']['OpenShardCount']==4
+    page=api.get_records(ShardIterator=saved)
+    assert page['Records'][0]['Data']==b'from-terraform' and page.get('NextShardIterator') is None
+    assert len(page['ChildShards'])==2
+    fresh=api.put_record(StreamName=name,Data=b'after-scale',PartitionKey='events')
+    assert fresh['ShardId']!=response['ShardId']
+    variables[-1]='-var=shards=2'
+    run('apply','-auto-approve')
+    assert 'No changes' in run('plan','-detailed-exitcode')
+    assert api.describe_stream_summary(StreamName=name)['StreamDescriptionSummary']['OpenShardCount']==2
+    assert api.get_records(ShardIterator=iterator(api,fresh['ShardId'],name=name))['Records'][0]['Data']==b'after-scale'
     run('destroy','-auto-approve')
     assert api.list_streams()['StreamNames']==[]

@@ -6,6 +6,7 @@ terraform {
 variable "endpoint" { type = string }
 variable "environment" { default = "development" }
 variable "retention" { default = 24 }
+variable "shards" { default = 2 }
 provider "aws" {
   region                      = "us-east-1"
   access_key                  = "test"
@@ -21,7 +22,7 @@ provider "aws" {
 }
 resource "aws_kinesis_stream" "events" {
   name             = "terraform-events"
-  shard_count      = 2
+  shard_count      = var.shards
   retention_period = var.retention
   encryption_type  = "NONE"
   stream_mode_details { stream_mode = "PROVISIONED" }
