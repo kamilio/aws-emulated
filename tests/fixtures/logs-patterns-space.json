@@ -1,0 +1,1909 @@
+{
+  "source": "floci-io/floci revision 0b232e7f0605ca8702c7cf1130efc7916d370e38",
+  "captures": [
+    {
+      "file": "filter-pattern-aws-boundaries.json",
+      "source": "AWS CloudWatch Logs TestMetricFilter",
+      "capturedAt": "2026-09-16T08:35:06.272542+00:00",
+      "region": "eu-west-1",
+      "endpoint": "https://logs.eu-west-1.amazonaws.com",
+      "inputs": "Synthetic only. No resource writes or user logs.",
+      "eventNumberBase": 1,
+      "reference": "https://docs.aws.amazon.com/AmazonCloudWatchLogs/latest/APIReference/API_TestMetricFilter.html"
+    },
+    {
+      "file": "filter-pattern-aws-edges.json",
+      "source": "AWS CloudWatch Logs TestMetricFilter",
+      "capturedAt": "2026-09-16T08:29:15.333461+00:00",
+      "region": "eu-west-1",
+      "endpoint": "https://logs.eu-west-1.amazonaws.com",
+      "inputs": "Synthetic only. No resource writes or user logs.",
+      "eventNumberBase": 1,
+      "reference": "https://docs.aws.amazon.com/AmazonCloudWatchLogs/latest/APIReference/API_TestMetricFilter.html"
+    },
+    {
+      "file": "filter-pattern-aws.json",
+      "source": "AWS CloudWatch Logs TestMetricFilter",
+      "capturedAt": "2026-09-16T08:26:23.333750+00:00",
+      "region": "eu-west-1",
+      "endpoint": "https://logs.eu-west-1.amazonaws.com",
+      "inputs": "Synthetic only. No resource writes or user logs.",
+      "eventNumberBase": 1,
+      "reference": "https://docs.aws.amazon.com/AmazonCloudWatchLogs/latest/APIReference/API_TestMetricFilter.html"
+    }
+  ],
+  "cases": [
+    {
+      "id": "edge-quoted-order-space",
+      "request": {
+        "filterPattern": "[a>\"1\", b]",
+        "logEventMessages": [
+          "2 x",
+          "0 x"
+        ]
+      },
+      "error": {
+        "code": "InvalidParameterException",
+        "message": "Invalid metric filter pattern"
+      }
+    },
+    {
+      "id": "edge-space-quote-trailing",
+      "request": {
+        "filterPattern": "[a, b]",
+        "logEventMessages": [
+          "x \"y\" ",
+          "x [y] ",
+          "x y ",
+          "x  ",
+          "x \"\"",
+          "x []"
+        ]
+      },
+      "response": {
+        "matches": [
+          {
+            "eventNumber": 1,
+            "eventMessage": "x \"y\" ",
+            "extractedValues": {
+              "$a": "x",
+              "$b": "y"
+            }
+          },
+          {
+            "eventNumber": 2,
+            "eventMessage": "x [y] ",
+            "extractedValues": {
+              "$a": "x",
+              "$b": "y"
+            }
+          },
+          {
+            "eventNumber": 3,
+            "eventMessage": "x y ",
+            "extractedValues": {
+              "$a": "x",
+              "$b": "y"
+            }
+          },
+          {
+            "eventNumber": 5,
+            "eventMessage": "x \"\"",
+            "extractedValues": {
+              "$a": "x",
+              "$b": ""
+            }
+          },
+          {
+            "eventNumber": 6,
+            "eventMessage": "x []",
+            "extractedValues": {
+              "$a": "x",
+              "$b": ""
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "edge-space-incomplete",
+      "request": {
+        "filterPattern": "[a, b, c]",
+        "logEventMessages": [
+          "x \"y z",
+          "x [y z",
+          "x \"y z q",
+          "x [y z q"
+        ]
+      },
+      "response": {
+        "matches": [
+          {
+            "eventNumber": 1,
+            "eventMessage": "x \"y z",
+            "extractedValues": {
+              "$a": "x",
+              "$b": "\"y",
+              "$c": "z"
+            }
+          },
+          {
+            "eventNumber": 2,
+            "eventMessage": "x [y z",
+            "extractedValues": {
+              "$a": "x",
+              "$b": "[y",
+              "$c": "z"
+            }
+          },
+          {
+            "eventNumber": 3,
+            "eventMessage": "x \"y z q",
+            "extractedValues": {
+              "$a": "x",
+              "$b": "\"y",
+              "$c": "z q"
+            }
+          },
+          {
+            "eventNumber": 4,
+            "eventMessage": "x [y z q",
+            "extractedValues": {
+              "$a": "x",
+              "$b": "[y",
+              "$c": "z q"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "space-fields",
+      "request": {
+        "filterPattern": "[a, b, c]",
+        "logEventMessages": [
+          "ERROR",
+          "ERROR one",
+          "ERROR one two",
+          "WARN one",
+          "INFO one",
+          "a \"two words\" c",
+          "a [two words] c",
+          "a \"two words\"",
+          "a [two words]",
+          "a  b   c ",
+          "a\tb\tc",
+          "a \"unclosed",
+          "a [unclosed",
+          "a \"b\"c d",
+          "one",
+          "1 2",
+          "1.0 2",
+          "a b c d"
+        ]
+      },
+      "response": {
+        "matches": [
+          {
+            "eventNumber": 3,
+            "eventMessage": "ERROR one two",
+            "extractedValues": {
+              "$a": "ERROR",
+              "$b": "one",
+              "$c": "two"
+            }
+          },
+          {
+            "eventNumber": 6,
+            "eventMessage": "a \"two words\" c",
+            "extractedValues": {
+              "$a": "a",
+              "$b": "two words",
+              "$c": "c"
+            }
+          },
+          {
+            "eventNumber": 7,
+            "eventMessage": "a [two words] c",
+            "extractedValues": {
+              "$a": "a",
+              "$b": "two words",
+              "$c": "c"
+            }
+          },
+          {
+            "eventNumber": 10,
+            "eventMessage": "a  b   c ",
+            "extractedValues": {
+              "$a": "a",
+              "$b": "b",
+              "$c": "c"
+            }
+          },
+          {
+            "eventNumber": 11,
+            "eventMessage": "a\tb\tc",
+            "extractedValues": {
+              "$a": "a",
+              "$b": "b",
+              "$c": "c"
+            }
+          },
+          {
+            "eventNumber": 14,
+            "eventMessage": "a \"b\"c d",
+            "extractedValues": {
+              "$a": "a",
+              "$b": "b",
+              "$c": "c d"
+            }
+          },
+          {
+            "eventNumber": 18,
+            "eventMessage": "a b c d",
+            "extractedValues": {
+              "$a": "a",
+              "$b": "b",
+              "$c": "c d"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "space-last-rest",
+      "request": {
+        "filterPattern": "[a, rest]",
+        "logEventMessages": [
+          "ERROR",
+          "ERROR one",
+          "ERROR one two",
+          "WARN one",
+          "INFO one",
+          "a \"two words\" c",
+          "a [two words] c",
+          "a \"two words\"",
+          "a [two words]",
+          "a  b   c ",
+          "a\tb\tc",
+          "a \"unclosed",
+          "a [unclosed",
+          "a \"b\"c d",
+          "one",
+          "1 2",
+          "1.0 2",
+          "a b c d"
+        ]
+      },
+      "response": {
+        "matches": [
+          {
+            "eventNumber": 2,
+            "eventMessage": "ERROR one",
+            "extractedValues": {
+              "$rest": "one",
+              "$a": "ERROR"
+            }
+          },
+          {
+            "eventNumber": 3,
+            "eventMessage": "ERROR one two",
+            "extractedValues": {
+              "$rest": "one two",
+              "$a": "ERROR"
+            }
+          },
+          {
+            "eventNumber": 4,
+            "eventMessage": "WARN one",
+            "extractedValues": {
+              "$rest": "one",
+              "$a": "WARN"
+            }
+          },
+          {
+            "eventNumber": 5,
+            "eventMessage": "INFO one",
+            "extractedValues": {
+              "$rest": "one",
+              "$a": "INFO"
+            }
+          },
+          {
+            "eventNumber": 6,
+            "eventMessage": "a \"two words\" c",
+            "extractedValues": {
+              "$rest": "\"two words\" c",
+              "$a": "a"
+            }
+          },
+          {
+            "eventNumber": 7,
+            "eventMessage": "a [two words] c",
+            "extractedValues": {
+              "$rest": "[two words] c",
+              "$a": "a"
+            }
+          },
+          {
+            "eventNumber": 8,
+            "eventMessage": "a \"two words\"",
+            "extractedValues": {
+              "$rest": "two words",
+              "$a": "a"
+            }
+          },
+          {
+            "eventNumber": 9,
+            "eventMessage": "a [two words]",
+            "extractedValues": {
+              "$rest": "two words",
+              "$a": "a"
+            }
+          },
+          {
+            "eventNumber": 10,
+            "eventMessage": "a  b   c ",
+            "extractedValues": {
+              "$rest": "b   c ",
+              "$a": "a"
+            }
+          },
+          {
+            "eventNumber": 11,
+            "eventMessage": "a\tb\tc",
+            "extractedValues": {
+              "$rest": "b\tc",
+              "$a": "a"
+            }
+          },
+          {
+            "eventNumber": 12,
+            "eventMessage": "a \"unclosed",
+            "extractedValues": {
+              "$rest": "\"unclosed",
+              "$a": "a"
+            }
+          },
+          {
+            "eventNumber": 13,
+            "eventMessage": "a [unclosed",
+            "extractedValues": {
+              "$rest": "[unclosed",
+              "$a": "a"
+            }
+          },
+          {
+            "eventNumber": 14,
+            "eventMessage": "a \"b\"c d",
+            "extractedValues": {
+              "$rest": "\"b\"c d",
+              "$a": "a"
+            }
+          },
+          {
+            "eventNumber": 16,
+            "eventMessage": "1 2",
+            "extractedValues": {
+              "$rest": "2",
+              "$a": "1"
+            }
+          },
+          {
+            "eventNumber": 17,
+            "eventMessage": "1.0 2",
+            "extractedValues": {
+              "$rest": "2",
+              "$a": "1.0"
+            }
+          },
+          {
+            "eventNumber": 18,
+            "eventMessage": "a b c d",
+            "extractedValues": {
+              "$rest": "b c d",
+              "$a": "a"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "space-single",
+      "request": {
+        "filterPattern": "[a]",
+        "logEventMessages": [
+          "ERROR",
+          "ERROR one",
+          "ERROR one two",
+          "WARN one",
+          "INFO one",
+          "a \"two words\" c",
+          "a [two words] c",
+          "a \"two words\"",
+          "a [two words]",
+          "a  b   c ",
+          "a\tb\tc",
+          "a \"unclosed",
+          "a [unclosed",
+          "a \"b\"c d",
+          "one",
+          "1 2",
+          "1.0 2",
+          "a b c d"
+        ]
+      },
+      "response": {
+        "matches": [
+          {
+            "eventNumber": 1,
+            "eventMessage": "ERROR",
+            "extractedValues": {
+              "$a": "ERROR"
+            }
+          },
+          {
+            "eventNumber": 2,
+            "eventMessage": "ERROR one",
+            "extractedValues": {
+              "$a": "ERROR one"
+            }
+          },
+          {
+            "eventNumber": 3,
+            "eventMessage": "ERROR one two",
+            "extractedValues": {
+              "$a": "ERROR one two"
+            }
+          },
+          {
+            "eventNumber": 4,
+            "eventMessage": "WARN one",
+            "extractedValues": {
+              "$a": "WARN one"
+            }
+          },
+          {
+            "eventNumber": 5,
+            "eventMessage": "INFO one",
+            "extractedValues": {
+              "$a": "INFO one"
+            }
+          },
+          {
+            "eventNumber": 6,
+            "eventMessage": "a \"two words\" c",
+            "extractedValues": {
+              "$a": "a \"two words\" c"
+            }
+          },
+          {
+            "eventNumber": 7,
+            "eventMessage": "a [two words] c",
+            "extractedValues": {
+              "$a": "a [two words] c"
+            }
+          },
+          {
+            "eventNumber": 8,
+            "eventMessage": "a \"two words\"",
+            "extractedValues": {
+              "$a": "a \"two words\""
+            }
+          },
+          {
+            "eventNumber": 9,
+            "eventMessage": "a [two words]",
+            "extractedValues": {
+              "$a": "a [two words]"
+            }
+          },
+          {
+            "eventNumber": 10,
+            "eventMessage": "a  b   c ",
+            "extractedValues": {
+              "$a": "a  b   c "
+            }
+          },
+          {
+            "eventNumber": 11,
+            "eventMessage": "a\tb\tc",
+            "extractedValues": {
+              "$a": "a\tb\tc"
+            }
+          },
+          {
+            "eventNumber": 12,
+            "eventMessage": "a \"unclosed",
+            "extractedValues": {
+              "$a": "a \"unclosed"
+            }
+          },
+          {
+            "eventNumber": 13,
+            "eventMessage": "a [unclosed",
+            "extractedValues": {
+              "$a": "a [unclosed"
+            }
+          },
+          {
+            "eventNumber": 14,
+            "eventMessage": "a \"b\"c d",
+            "extractedValues": {
+              "$a": "a \"b\"c d"
+            }
+          },
+          {
+            "eventNumber": 15,
+            "eventMessage": "one",
+            "extractedValues": {
+              "$a": "one"
+            }
+          },
+          {
+            "eventNumber": 16,
+            "eventMessage": "1 2",
+            "extractedValues": {
+              "$a": "1 2"
+            }
+          },
+          {
+            "eventNumber": 17,
+            "eventMessage": "1.0 2",
+            "extractedValues": {
+              "$a": "1.0 2"
+            }
+          },
+          {
+            "eventNumber": 18,
+            "eventMessage": "a b c d",
+            "extractedValues": {
+              "$a": "a b c d"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "space-empty",
+      "request": {
+        "filterPattern": "[]",
+        "logEventMessages": [
+          "ERROR",
+          "ERROR one",
+          "ERROR one two",
+          "WARN one",
+          "INFO one",
+          "a \"two words\" c",
+          "a [two words] c",
+          "a \"two words\"",
+          "a [two words]",
+          "a  b   c ",
+          "a\tb\tc",
+          "a \"unclosed",
+          "a [unclosed",
+          "a \"b\"c d",
+          "one",
+          "1 2",
+          "1.0 2",
+          "a b c d"
+        ]
+      },
+      "response": {
+        "matches": [
+          {
+            "eventNumber": 1,
+            "eventMessage": "ERROR",
+            "extractedValues": {
+              "$1": "ERROR"
+            }
+          },
+          {
+            "eventNumber": 2,
+            "eventMessage": "ERROR one",
+            "extractedValues": {
+              "$1": "ERROR",
+              "$2": "one"
+            }
+          },
+          {
+            "eventNumber": 3,
+            "eventMessage": "ERROR one two",
+            "extractedValues": {
+              "$1": "ERROR",
+              "$2": "one",
+              "$3": "two"
+            }
+          },
+          {
+            "eventNumber": 4,
+            "eventMessage": "WARN one",
+            "extractedValues": {
+              "$1": "WARN",
+              "$2": "one"
+            }
+          },
+          {
+            "eventNumber": 5,
+            "eventMessage": "INFO one",
+            "extractedValues": {
+              "$1": "INFO",
+              "$2": "one"
+            }
+          },
+          {
+            "eventNumber": 6,
+            "eventMessage": "a \"two words\" c",
+            "extractedValues": {
+              "$1": "a",
+              "$2": "two words",
+              "$3": "c"
+            }
+          },
+          {
+            "eventNumber": 7,
+            "eventMessage": "a [two words] c",
+            "extractedValues": {
+              "$1": "a",
+              "$2": "two words",
+              "$3": "c"
+            }
+          },
+          {
+            "eventNumber": 8,
+            "eventMessage": "a \"two words\"",
+            "extractedValues": {
+              "$1": "a",
+              "$2": "two words"
+            }
+          },
+          {
+            "eventNumber": 9,
+            "eventMessage": "a [two words]",
+            "extractedValues": {
+              "$1": "a",
+              "$2": "two words"
+            }
+          },
+          {
+            "eventNumber": 10,
+            "eventMessage": "a  b   c ",
+            "extractedValues": {
+              "$1": "a",
+              "$2": "b",
+              "$3": "c"
+            }
+          },
+          {
+            "eventNumber": 11,
+            "eventMessage": "a\tb\tc",
+            "extractedValues": {
+              "$1": "a",
+              "$2": "b",
+              "$3": "c"
+            }
+          },
+          {
+            "eventNumber": 12,
+            "eventMessage": "a \"unclosed",
+            "extractedValues": {
+              "$1": "a",
+              "$2": "\"unclosed"
+            }
+          },
+          {
+            "eventNumber": 13,
+            "eventMessage": "a [unclosed",
+            "extractedValues": {
+              "$1": "a",
+              "$2": "[unclosed"
+            }
+          },
+          {
+            "eventNumber": 14,
+            "eventMessage": "a \"b\"c d",
+            "extractedValues": {
+              "$4": "d",
+              "$1": "a",
+              "$2": "b",
+              "$3": "c"
+            }
+          },
+          {
+            "eventNumber": 15,
+            "eventMessage": "one",
+            "extractedValues": {
+              "$1": "one"
+            }
+          },
+          {
+            "eventNumber": 16,
+            "eventMessage": "1 2",
+            "extractedValues": {
+              "$1": "1",
+              "$2": "2"
+            }
+          },
+          {
+            "eventNumber": 17,
+            "eventMessage": "1.0 2",
+            "extractedValues": {
+              "$1": "1.0",
+              "$2": "2"
+            }
+          },
+          {
+            "eventNumber": 18,
+            "eventMessage": "a b c d",
+            "extractedValues": {
+              "$4": "d",
+              "$1": "a",
+              "$2": "b",
+              "$3": "c"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "space-leading-ellipsis",
+      "request": {
+        "filterPattern": "[..., last]",
+        "logEventMessages": [
+          "ERROR",
+          "ERROR one",
+          "ERROR one two",
+          "WARN one",
+          "INFO one",
+          "a \"two words\" c",
+          "a [two words] c",
+          "a \"two words\"",
+          "a [two words]",
+          "a  b   c ",
+          "a\tb\tc",
+          "a \"unclosed",
+          "a [unclosed",
+          "a \"b\"c d",
+          "one",
+          "1 2",
+          "1.0 2",
+          "a b c d"
+        ]
+      },
+      "response": {
+        "matches": [
+          {
+            "eventNumber": 1,
+            "eventMessage": "ERROR",
+            "extractedValues": {
+              "$last": "ERROR"
+            }
+          },
+          {
+            "eventNumber": 2,
+            "eventMessage": "ERROR one",
+            "extractedValues": {
+              "$1": "ERROR",
+              "$last": "one"
+            }
+          },
+          {
+            "eventNumber": 3,
+            "eventMessage": "ERROR one two",
+            "extractedValues": {
+              "$1": "ERROR",
+              "$2": "one",
+              "$last": "two"
+            }
+          },
+          {
+            "eventNumber": 4,
+            "eventMessage": "WARN one",
+            "extractedValues": {
+              "$1": "WARN",
+              "$last": "one"
+            }
+          },
+          {
+            "eventNumber": 5,
+            "eventMessage": "INFO one",
+            "extractedValues": {
+              "$1": "INFO",
+              "$last": "one"
+            }
+          },
+          {
+            "eventNumber": 6,
+            "eventMessage": "a \"two words\" c",
+            "extractedValues": {
+              "$1": "a",
+              "$2": "two words",
+              "$last": "c"
+            }
+          },
+          {
+            "eventNumber": 7,
+            "eventMessage": "a [two words] c",
+            "extractedValues": {
+              "$1": "a",
+              "$2": "two words",
+              "$last": "c"
+            }
+          },
+          {
+            "eventNumber": 8,
+            "eventMessage": "a \"two words\"",
+            "extractedValues": {
+              "$1": "a",
+              "$last": "two words"
+            }
+          },
+          {
+            "eventNumber": 9,
+            "eventMessage": "a [two words]",
+            "extractedValues": {
+              "$1": "a",
+              "$last": "two words"
+            }
+          },
+          {
+            "eventNumber": 10,
+            "eventMessage": "a  b   c ",
+            "extractedValues": {
+              "$1": "a",
+              "$2": "b",
+              "$last": "c"
+            }
+          },
+          {
+            "eventNumber": 11,
+            "eventMessage": "a\tb\tc",
+            "extractedValues": {
+              "$1": "a",
+              "$2": "b",
+              "$last": "c"
+            }
+          },
+          {
+            "eventNumber": 12,
+            "eventMessage": "a \"unclosed",
+            "extractedValues": {
+              "$1": "a",
+              "$last": "\"unclosed"
+            }
+          },
+          {
+            "eventNumber": 13,
+            "eventMessage": "a [unclosed",
+            "extractedValues": {
+              "$1": "a",
+              "$last": "[unclosed"
+            }
+          },
+          {
+            "eventNumber": 14,
+            "eventMessage": "a \"b\"c d",
+            "extractedValues": {
+              "$1": "a",
+              "$2": "b",
+              "$last": "d",
+              "$3": "c"
+            }
+          },
+          {
+            "eventNumber": 15,
+            "eventMessage": "one",
+            "extractedValues": {
+              "$last": "one"
+            }
+          },
+          {
+            "eventNumber": 16,
+            "eventMessage": "1 2",
+            "extractedValues": {
+              "$1": "1",
+              "$last": "2"
+            }
+          },
+          {
+            "eventNumber": 17,
+            "eventMessage": "1.0 2",
+            "extractedValues": {
+              "$1": "1.0",
+              "$last": "2"
+            }
+          },
+          {
+            "eventNumber": 18,
+            "eventMessage": "a b c d",
+            "extractedValues": {
+              "$1": "a",
+              "$2": "b",
+              "$last": "d",
+              "$3": "c"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "space-middle-ellipsis",
+      "request": {
+        "filterPattern": "[first, ..., last]",
+        "logEventMessages": [
+          "ERROR",
+          "ERROR one",
+          "ERROR one two",
+          "WARN one",
+          "INFO one",
+          "a \"two words\" c",
+          "a [two words] c",
+          "a \"two words\"",
+          "a [two words]",
+          "a  b   c ",
+          "a\tb\tc",
+          "a \"unclosed",
+          "a [unclosed",
+          "a \"b\"c d",
+          "one",
+          "1 2",
+          "1.0 2",
+          "a b c d"
+        ]
+      },
+      "response": {
+        "matches": [
+          {
+            "eventNumber": 2,
+            "eventMessage": "ERROR one",
+            "extractedValues": {
+              "$first": "ERROR",
+              "$last": "one"
+            }
+          },
+          {
+            "eventNumber": 3,
+            "eventMessage": "ERROR one two",
+            "extractedValues": {
+              "$first": "ERROR",
+              "$2": "one",
+              "$last": "two"
+            }
+          },
+          {
+            "eventNumber": 4,
+            "eventMessage": "WARN one",
+            "extractedValues": {
+              "$first": "WARN",
+              "$last": "one"
+            }
+          },
+          {
+            "eventNumber": 5,
+            "eventMessage": "INFO one",
+            "extractedValues": {
+              "$first": "INFO",
+              "$last": "one"
+            }
+          },
+          {
+            "eventNumber": 6,
+            "eventMessage": "a \"two words\" c",
+            "extractedValues": {
+              "$first": "a",
+              "$2": "two words",
+              "$last": "c"
+            }
+          },
+          {
+            "eventNumber": 7,
+            "eventMessage": "a [two words] c",
+            "extractedValues": {
+              "$first": "a",
+              "$2": "two words",
+              "$last": "c"
+            }
+          },
+          {
+            "eventNumber": 8,
+            "eventMessage": "a \"two words\"",
+            "extractedValues": {
+              "$first": "a",
+              "$last": "two words"
+            }
+          },
+          {
+            "eventNumber": 9,
+            "eventMessage": "a [two words]",
+            "extractedValues": {
+              "$first": "a",
+              "$last": "two words"
+            }
+          },
+          {
+            "eventNumber": 10,
+            "eventMessage": "a  b   c ",
+            "extractedValues": {
+              "$first": "a",
+              "$2": "b",
+              "$last": "c"
+            }
+          },
+          {
+            "eventNumber": 11,
+            "eventMessage": "a\tb\tc",
+            "extractedValues": {
+              "$first": "a",
+              "$2": "b",
+              "$last": "c"
+            }
+          },
+          {
+            "eventNumber": 12,
+            "eventMessage": "a \"unclosed",
+            "extractedValues": {
+              "$first": "a",
+              "$last": "\"unclosed"
+            }
+          },
+          {
+            "eventNumber": 13,
+            "eventMessage": "a [unclosed",
+            "extractedValues": {
+              "$first": "a",
+              "$last": "[unclosed"
+            }
+          },
+          {
+            "eventNumber": 14,
+            "eventMessage": "a \"b\"c d",
+            "extractedValues": {
+              "$first": "a",
+              "$2": "b",
+              "$last": "d",
+              "$3": "c"
+            }
+          },
+          {
+            "eventNumber": 16,
+            "eventMessage": "1 2",
+            "extractedValues": {
+              "$first": "1",
+              "$last": "2"
+            }
+          },
+          {
+            "eventNumber": 17,
+            "eventMessage": "1.0 2",
+            "extractedValues": {
+              "$first": "1.0",
+              "$last": "2"
+            }
+          },
+          {
+            "eventNumber": 18,
+            "eventMessage": "a b c d",
+            "extractedValues": {
+              "$first": "a",
+              "$2": "b",
+              "$last": "d",
+              "$3": "c"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "space-trailing-ellipsis",
+      "request": {
+        "filterPattern": "[first, ...]",
+        "logEventMessages": [
+          "ERROR",
+          "ERROR one",
+          "ERROR one two",
+          "WARN one",
+          "INFO one",
+          "a \"two words\" c",
+          "a [two words] c",
+          "a \"two words\"",
+          "a [two words]",
+          "a  b   c ",
+          "a\tb\tc",
+          "a \"unclosed",
+          "a [unclosed",
+          "a \"b\"c d",
+          "one",
+          "1 2",
+          "1.0 2",
+          "a b c d"
+        ]
+      },
+      "response": {
+        "matches": [
+          {
+            "eventNumber": 1,
+            "eventMessage": "ERROR",
+            "extractedValues": {
+              "$first": "ERROR"
+            }
+          },
+          {
+            "eventNumber": 2,
+            "eventMessage": "ERROR one",
+            "extractedValues": {
+              "$first": "ERROR",
+              "$2": "one"
+            }
+          },
+          {
+            "eventNumber": 3,
+            "eventMessage": "ERROR one two",
+            "extractedValues": {
+              "$first": "ERROR",
+              "$2": "one",
+              "$3": "two"
+            }
+          },
+          {
+            "eventNumber": 4,
+            "eventMessage": "WARN one",
+            "extractedValues": {
+              "$first": "WARN",
+              "$2": "one"
+            }
+          },
+          {
+            "eventNumber": 5,
+            "eventMessage": "INFO one",
+            "extractedValues": {
+              "$first": "INFO",
+              "$2": "one"
+            }
+          },
+          {
+            "eventNumber": 6,
+            "eventMessage": "a \"two words\" c",
+            "extractedValues": {
+              "$first": "a",
+              "$2": "two words",
+              "$3": "c"
+            }
+          },
+          {
+            "eventNumber": 7,
+            "eventMessage": "a [two words] c",
+            "extractedValues": {
+              "$first": "a",
+              "$2": "two words",
+              "$3": "c"
+            }
+          },
+          {
+            "eventNumber": 8,
+            "eventMessage": "a \"two words\"",
+            "extractedValues": {
+              "$first": "a",
+              "$2": "two words"
+            }
+          },
+          {
+            "eventNumber": 9,
+            "eventMessage": "a [two words]",
+            "extractedValues": {
+              "$first": "a",
+              "$2": "two words"
+            }
+          },
+          {
+            "eventNumber": 10,
+            "eventMessage": "a  b   c ",
+            "extractedValues": {
+              "$first": "a",
+              "$2": "b",
+              "$3": "c"
+            }
+          },
+          {
+            "eventNumber": 11,
+            "eventMessage": "a\tb\tc",
+            "extractedValues": {
+              "$first": "a",
+              "$2": "b",
+              "$3": "c"
+            }
+          },
+          {
+            "eventNumber": 12,
+            "eventMessage": "a \"unclosed",
+            "extractedValues": {
+              "$first": "a",
+              "$2": "\"unclosed"
+            }
+          },
+          {
+            "eventNumber": 13,
+            "eventMessage": "a [unclosed",
+            "extractedValues": {
+              "$first": "a",
+              "$2": "[unclosed"
+            }
+          },
+          {
+            "eventNumber": 14,
+            "eventMessage": "a \"b\"c d",
+            "extractedValues": {
+              "$4": "d",
+              "$first": "a",
+              "$2": "b",
+              "$3": "c"
+            }
+          },
+          {
+            "eventNumber": 15,
+            "eventMessage": "one",
+            "extractedValues": {
+              "$first": "one"
+            }
+          },
+          {
+            "eventNumber": 16,
+            "eventMessage": "1 2",
+            "extractedValues": {
+              "$first": "1",
+              "$2": "2"
+            }
+          },
+          {
+            "eventNumber": 17,
+            "eventMessage": "1.0 2",
+            "extractedValues": {
+              "$first": "1.0",
+              "$2": "2"
+            }
+          },
+          {
+            "eventNumber": 18,
+            "eventMessage": "a b c d",
+            "extractedValues": {
+              "$4": "d",
+              "$first": "a",
+              "$2": "b",
+              "$3": "c"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "space-unnamed",
+      "request": {
+        "filterPattern": "[, b,]",
+        "logEventMessages": [
+          "ERROR",
+          "ERROR one",
+          "ERROR one two",
+          "WARN one",
+          "INFO one",
+          "a \"two words\" c",
+          "a [two words] c",
+          "a \"two words\"",
+          "a [two words]",
+          "a  b   c ",
+          "a\tb\tc",
+          "a \"unclosed",
+          "a [unclosed",
+          "a \"b\"c d",
+          "one",
+          "1 2",
+          "1.0 2",
+          "a b c d"
+        ]
+      },
+      "response": {
+        "matches": [
+          {
+            "eventNumber": 3,
+            "eventMessage": "ERROR one two",
+            "extractedValues": {
+              "$1": "ERROR",
+              "$b": "one",
+              "$3": "two"
+            }
+          },
+          {
+            "eventNumber": 6,
+            "eventMessage": "a \"two words\" c",
+            "extractedValues": {
+              "$1": "a",
+              "$b": "two words",
+              "$3": "c"
+            }
+          },
+          {
+            "eventNumber": 7,
+            "eventMessage": "a [two words] c",
+            "extractedValues": {
+              "$1": "a",
+              "$b": "two words",
+              "$3": "c"
+            }
+          },
+          {
+            "eventNumber": 10,
+            "eventMessage": "a  b   c ",
+            "extractedValues": {
+              "$1": "a",
+              "$b": "b",
+              "$3": "c"
+            }
+          },
+          {
+            "eventNumber": 11,
+            "eventMessage": "a\tb\tc",
+            "extractedValues": {
+              "$1": "a",
+              "$b": "b",
+              "$3": "c"
+            }
+          },
+          {
+            "eventNumber": 14,
+            "eventMessage": "a \"b\"c d",
+            "extractedValues": {
+              "$1": "a",
+              "$b": "b",
+              "$3": "c d"
+            }
+          },
+          {
+            "eventNumber": 18,
+            "eventMessage": "a b c d",
+            "extractedValues": {
+              "$1": "a",
+              "$b": "b",
+              "$3": "c d"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "space-trailing-comma",
+      "request": {
+        "filterPattern": "[a,]",
+        "logEventMessages": [
+          "ERROR",
+          "ERROR one",
+          "ERROR one two",
+          "WARN one",
+          "INFO one",
+          "a \"two words\" c",
+          "a [two words] c",
+          "a \"two words\"",
+          "a [two words]",
+          "a  b   c ",
+          "a\tb\tc",
+          "a \"unclosed",
+          "a [unclosed",
+          "a \"b\"c d",
+          "one",
+          "1 2",
+          "1.0 2",
+          "a b c d"
+        ]
+      },
+      "response": {
+        "matches": [
+          {
+            "eventNumber": 2,
+            "eventMessage": "ERROR one",
+            "extractedValues": {
+              "$a": "ERROR",
+              "$2": "one"
+            }
+          },
+          {
+            "eventNumber": 3,
+            "eventMessage": "ERROR one two",
+            "extractedValues": {
+              "$a": "ERROR",
+              "$2": "one two"
+            }
+          },
+          {
+            "eventNumber": 4,
+            "eventMessage": "WARN one",
+            "extractedValues": {
+              "$a": "WARN",
+              "$2": "one"
+            }
+          },
+          {
+            "eventNumber": 5,
+            "eventMessage": "INFO one",
+            "extractedValues": {
+              "$a": "INFO",
+              "$2": "one"
+            }
+          },
+          {
+            "eventNumber": 6,
+            "eventMessage": "a \"two words\" c",
+            "extractedValues": {
+              "$a": "a",
+              "$2": "\"two words\" c"
+            }
+          },
+          {
+            "eventNumber": 7,
+            "eventMessage": "a [two words] c",
+            "extractedValues": {
+              "$a": "a",
+              "$2": "[two words] c"
+            }
+          },
+          {
+            "eventNumber": 8,
+            "eventMessage": "a \"two words\"",
+            "extractedValues": {
+              "$a": "a",
+              "$2": "two words"
+            }
+          },
+          {
+            "eventNumber": 9,
+            "eventMessage": "a [two words]",
+            "extractedValues": {
+              "$a": "a",
+              "$2": "two words"
+            }
+          },
+          {
+            "eventNumber": 10,
+            "eventMessage": "a  b   c ",
+            "extractedValues": {
+              "$a": "a",
+              "$2": "b   c "
+            }
+          },
+          {
+            "eventNumber": 11,
+            "eventMessage": "a\tb\tc",
+            "extractedValues": {
+              "$a": "a",
+              "$2": "b\tc"
+            }
+          },
+          {
+            "eventNumber": 12,
+            "eventMessage": "a \"unclosed",
+            "extractedValues": {
+              "$a": "a",
+              "$2": "\"unclosed"
+            }
+          },
+          {
+            "eventNumber": 13,
+            "eventMessage": "a [unclosed",
+            "extractedValues": {
+              "$a": "a",
+              "$2": "[unclosed"
+            }
+          },
+          {
+            "eventNumber": 14,
+            "eventMessage": "a \"b\"c d",
+            "extractedValues": {
+              "$a": "a",
+              "$2": "\"b\"c d"
+            }
+          },
+          {
+            "eventNumber": 16,
+            "eventMessage": "1 2",
+            "extractedValues": {
+              "$a": "1",
+              "$2": "2"
+            }
+          },
+          {
+            "eventNumber": 17,
+            "eventMessage": "1.0 2",
+            "extractedValues": {
+              "$a": "1.0",
+              "$2": "2"
+            }
+          },
+          {
+            "eventNumber": 18,
+            "eventMessage": "a b c d",
+            "extractedValues": {
+              "$a": "a",
+              "$2": "b c d"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "space-constraint",
+      "request": {
+        "filterPattern": "[level=ERROR, rest]",
+        "logEventMessages": [
+          "ERROR",
+          "ERROR one",
+          "ERROR one two",
+          "WARN one",
+          "INFO one",
+          "a \"two words\" c",
+          "a [two words] c",
+          "a \"two words\"",
+          "a [two words]",
+          "a  b   c ",
+          "a\tb\tc",
+          "a \"unclosed",
+          "a [unclosed",
+          "a \"b\"c d",
+          "one",
+          "1 2",
+          "1.0 2",
+          "a b c d"
+        ]
+      },
+      "response": {
+        "matches": [
+          {
+            "eventNumber": 2,
+            "eventMessage": "ERROR one",
+            "extractedValues": {
+              "$level": "ERROR",
+              "$rest": "one"
+            }
+          },
+          {
+            "eventNumber": 3,
+            "eventMessage": "ERROR one two",
+            "extractedValues": {
+              "$level": "ERROR",
+              "$rest": "one two"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "space-or",
+      "request": {
+        "filterPattern": "[level=ERROR || level=WARN, rest]",
+        "logEventMessages": [
+          "ERROR",
+          "ERROR one",
+          "ERROR one two",
+          "WARN one",
+          "INFO one",
+          "a \"two words\" c",
+          "a [two words] c",
+          "a \"two words\"",
+          "a [two words]",
+          "a  b   c ",
+          "a\tb\tc",
+          "a \"unclosed",
+          "a [unclosed",
+          "a \"b\"c d",
+          "one",
+          "1 2",
+          "1.0 2",
+          "a b c d"
+        ]
+      },
+      "response": {
+        "matches": [
+          {
+            "eventNumber": 2,
+            "eventMessage": "ERROR one",
+            "extractedValues": {
+              "$level": "ERROR",
+              "$rest": "one"
+            }
+          },
+          {
+            "eventNumber": 3,
+            "eventMessage": "ERROR one two",
+            "extractedValues": {
+              "$level": "ERROR",
+              "$rest": "one two"
+            }
+          },
+          {
+            "eventNumber": 4,
+            "eventMessage": "WARN one",
+            "extractedValues": {
+              "$level": "WARN",
+              "$rest": "one"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "space-numeric",
+      "request": {
+        "filterPattern": "[a=1, rest]",
+        "logEventMessages": [
+          "ERROR",
+          "ERROR one",
+          "ERROR one two",
+          "WARN one",
+          "INFO one",
+          "a \"two words\" c",
+          "a [two words] c",
+          "a \"two words\"",
+          "a [two words]",
+          "a  b   c ",
+          "a\tb\tc",
+          "a \"unclosed",
+          "a [unclosed",
+          "a \"b\"c d",
+          "one",
+          "1 2",
+          "1.0 2",
+          "a b c d"
+        ]
+      },
+      "response": {
+        "matches": [
+          {
+            "eventNumber": 16,
+            "eventMessage": "1 2",
+            "extractedValues": {
+              "$rest": "2",
+              "$a": "1"
+            }
+          },
+          {
+            "eventNumber": 17,
+            "eventMessage": "1.0 2",
+            "extractedValues": {
+              "$rest": "2",
+              "$a": "1.0"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "space-quoted-numeric",
+      "request": {
+        "filterPattern": "[a=\"1\", rest]",
+        "logEventMessages": [
+          "ERROR",
+          "ERROR one",
+          "ERROR one two",
+          "WARN one",
+          "INFO one",
+          "a \"two words\" c",
+          "a [two words] c",
+          "a \"two words\"",
+          "a [two words]",
+          "a  b   c ",
+          "a\tb\tc",
+          "a \"unclosed",
+          "a [unclosed",
+          "a \"b\"c d",
+          "one",
+          "1 2",
+          "1.0 2",
+          "a b c d"
+        ]
+      },
+      "response": {
+        "matches": [
+          {
+            "eventNumber": 16,
+            "eventMessage": "1 2",
+            "extractedValues": {
+              "$rest": "2",
+              "$a": "1"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "space-cross-field",
+      "request": {
+        "filterPattern": "[a=ERROR || b=one, b]",
+        "logEventMessages": [
+          "ERROR",
+          "ERROR one",
+          "ERROR one two",
+          "WARN one",
+          "INFO one",
+          "a \"two words\" c",
+          "a [two words] c",
+          "a \"two words\"",
+          "a [two words]",
+          "a  b   c ",
+          "a\tb\tc",
+          "a \"unclosed",
+          "a [unclosed",
+          "a \"b\"c d",
+          "one",
+          "1 2",
+          "1.0 2",
+          "a b c d"
+        ]
+      },
+      "error": {
+        "code": "InvalidParameterException",
+        "message": "Multiple variables used in a single filter. Var1 : a, Var2 : b"
+      }
+    },
+    {
+      "id": "space-duplicate",
+      "request": {
+        "filterPattern": "[a, a]",
+        "logEventMessages": [
+          "ERROR",
+          "ERROR one",
+          "ERROR one two",
+          "WARN one",
+          "INFO one",
+          "a \"two words\" c",
+          "a [two words] c",
+          "a \"two words\"",
+          "a [two words]",
+          "a  b   c ",
+          "a\tb\tc",
+          "a \"unclosed",
+          "a [unclosed",
+          "a \"b\"c d",
+          "one",
+          "1 2",
+          "1.0 2",
+          "a b c d"
+        ]
+      },
+      "error": {
+        "code": "InvalidParameterException",
+        "message": "Duplicate field 'a'"
+      }
+    },
+    {
+      "id": "space-invalid-name",
+      "request": {
+        "filterPattern": "[1a]",
+        "logEventMessages": [
+          "ERROR",
+          "ERROR one",
+          "ERROR one two",
+          "WARN one",
+          "INFO one",
+          "a \"two words\" c",
+          "a [two words] c",
+          "a \"two words\"",
+          "a [two words]",
+          "a  b   c ",
+          "a\tb\tc",
+          "a \"unclosed",
+          "a [unclosed",
+          "a \"b\"c d",
+          "one",
+          "1 2",
+          "1.0 2",
+          "a b c d"
+        ]
+      },
+      "error": {
+        "code": "InvalidParameterException",
+        "message": "Invalid character(s) in term '1a'"
+      }
+    },
+    {
+      "id": "space-double-ellipsis",
+      "request": {
+        "filterPattern": "[a, ..., b, ...]",
+        "logEventMessages": [
+          "ERROR",
+          "ERROR one",
+          "ERROR one two",
+          "WARN one",
+          "INFO one",
+          "a \"two words\" c",
+          "a [two words] c",
+          "a \"two words\"",
+          "a [two words]",
+          "a  b   c ",
+          "a\tb\tc",
+          "a \"unclosed",
+          "a [unclosed",
+          "a \"b\"c d",
+          "one",
+          "1 2",
+          "1.0 2",
+          "a b c d"
+        ]
+      },
+      "error": {
+        "code": "InvalidParameterException",
+        "message": "Duplicate field '...'"
+      }
+    },
+    {
+      "id": "space-bad-operator",
+      "request": {
+        "filterPattern": "[a == 1]",
+        "logEventMessages": [
+          "ERROR",
+          "ERROR one",
+          "ERROR one two",
+          "WARN one",
+          "INFO one",
+          "a \"two words\" c",
+          "a [two words] c",
+          "a \"two words\"",
+          "a [two words]",
+          "a  b   c ",
+          "a\tb\tc",
+          "a \"unclosed",
+          "a [unclosed",
+          "a \"b\"c d",
+          "one",
+          "1 2",
+          "1.0 2",
+          "a b c d"
+        ]
+      },
+      "error": {
+        "code": "InvalidParameterException",
+        "message": "Invalid metric filter pattern"
+      }
+    },
+    {
+      "id": "space-regex",
+      "request": {
+        "filterPattern": "[a=%ERR%, rest]",
+        "logEventMessages": [
+          "ERROR",
+          "ERROR one",
+          "ERROR one two",
+          "WARN one",
+          "INFO one",
+          "a \"two words\" c",
+          "a [two words] c",
+          "a \"two words\"",
+          "a [two words]",
+          "a  b   c ",
+          "a\tb\tc",
+          "a \"unclosed",
+          "a [unclosed",
+          "a \"b\"c d",
+          "one",
+          "1 2",
+          "1.0 2",
+          "a b c d"
+        ]
+      },
+      "response": {
+        "matches": [
+          {
+            "eventNumber": 2,
+            "eventMessage": "ERROR one",
+            "extractedValues": {
+              "$rest": "one",
+              "$a": "ERROR"
+            }
+          },
+          {
+            "eventNumber": 3,
+            "eventMessage": "ERROR one two",
+            "extractedValues": {
+              "$rest": "one two",
+              "$a": "ERROR"
+            }
+          }
+        ]
+      }
+    }
+  ]
+}

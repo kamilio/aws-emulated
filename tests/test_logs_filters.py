@@ -7,7 +7,7 @@ from botocore.exceptions import ClientError
 
 from test_logs import client, messages, setup
 
-CASES = [case for kind in ['text','json'] for case in json.loads(Path(f'tests/fixtures/logs-patterns-{kind}.json').read_text())['cases']]
+CASES = [case for kind in ['text','json','space'] for case in json.loads(Path(f'tests/fixtures/logs-patterns-{kind}.json').read_text())['cases']]
 
 
 def test_logs_patterns_match_recorded_aws_responses(emulator):
@@ -61,7 +61,7 @@ def test_logs_filter_byte_pages_validation_and_ascii_regex_classes(emulator, nam
         assert [m['eventMessage'] for m in result['matches']]==expected
     for invalid in [[],['x']*51,[4],['']]:
         with pytest.raises(ClientError,match='InvalidParameterException'):api.test_metric_filter(filterPattern='',logEventMessages=invalid)
-    with pytest.raises(ClientError,match='NotImplemented'):api.filter_log_events(logGroupName=name,filterPattern='[ip, status]')
+    assert messages(api.filter_log_events(logGroupName=name,filterPattern='[ip, status]')) == []
 
 
 def test_logs_json_patterns_boolean_precedence_selectors_and_paging(emulator, name):
@@ -79,3 +79,25 @@ def test_logs_json_patterns_boolean_precedence_selectors_and_paging(emulator, na
     for pattern in ['{ $.a[*].b[*] = 1 }','{ $.a[*] = 1 || $.b[*] = 1 || $.c[*] = 1 || $.d[*] = 1 }','{ '+'('*40+'$.a = 1'+')'*40+' }']:
         with pytest.raises(ClientError,match='InvalidParameterException'):api.test_metric_filter(filterPattern=pattern,logEventMessages=['{}'])
     assert api.test_metric_filter(filterPattern='{ $.a < 1e2147483647 }',logEventMessages=['{"a":1}'])['matches'][0]['eventNumber']==1
+
+
+def test_logs_access_log_fields_and_extracted_values(emulator, name):
+    _,endpoint,_=emulator();api=client(endpoint);setup(api,name)
+    lines=[
+        '127.0.0.1 - alice [25/Nov/2026:12:00:00 +0000] "GET /missing HTTP/1.1" 404 123',
+        '127.0.0.1 - bob [25/Nov/2026:12:00:01 +0000] "GET /ok HTTP/1.1" 200 1200',
+        '127.0.0.1 - alice [25/Nov/2026:12:00:02 +0000] "GET /denied HTTP/1.1" 403 20',
+        '127.0.0.1 - alice [25/Nov/2026:12:00:03 +0000] "GET /large HTTP/1.1" 429 2e2',
+    ]
+    pattern='[ip, ident, user, timestamp, request, status = 4*, bytes >= 100]'
+    now=int(time.time()*1000)
+    api.put_log_events(logGroupName=name,logStreamName='app',logEvents=[{'timestamp':now+i,'message':line} for i,line in enumerate(lines)])
+    pages=list(api.get_paginator('filter_log_events').paginate(logGroupName=name,filterPattern=pattern,PaginationConfig={'PageSize':1}))
+    assert [message for page in pages for message in messages(page)] == [lines[0],lines[3]]
+    matched=api.test_metric_filter(filterPattern=pattern,logEventMessages=lines)['matches']
+    assert [event['eventNumber'] for event in matched]==[1,4]
+    assert matched[0]['extractedValues']=={'$ip':'127.0.0.1','$ident':'-','$user':'alice','$timestamp':'25/Nov/2026:12:00:00 +0000','$request':'GET /missing HTTP/1.1','$status':'404','$bytes':'123'}
+    result=api.test_metric_filter(filterPattern='[first, ..., last=%done%]',logEventMessages=['α middle words done'])['matches']
+    assert result[0]['extractedValues']=={'$first':'α','$2':'middle','$3':'words','$last':'done'}
+    for pattern in ['[a=%1%,b=%2%,c=%3%]','[a=(1)]','[a IS NULL]']:
+        with pytest.raises(ClientError,match='InvalidParameterException'):api.test_metric_filter(filterPattern=pattern,logEventMessages=['1 2 3'])

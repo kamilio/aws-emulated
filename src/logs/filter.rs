@@ -1,8 +1,9 @@
 use super::*;
-mod json;
+mod structured;
 
 pub(super) enum Pattern {
-    Json(json::JsonPattern),
+    Json(structured::JsonPattern),
+    Space(structured::SpacePattern),
     Terms {
         required: Vec<String>,
         optional: Vec<String>,
@@ -17,12 +18,10 @@ impl Pattern {
         }
         let pattern = pattern.trim();
         if pattern.starts_with('{') {
-            return Ok(Self::Json(json::JsonPattern::parse(pattern)?));
+            return Ok(Self::Json(structured::JsonPattern::parse(pattern)?));
         }
         if pattern.starts_with('[') {
-            return Err(Error::unsupported(
-                "Space-delimited CloudWatch Logs filter patterns",
-            ));
+            return Ok(Self::Space(structured::SpacePattern::parse(pattern)?));
         }
         if let Some(body) = pattern.strip_prefix('%') {
             let (body, trailing) = body
@@ -100,6 +99,7 @@ impl Pattern {
         match self {
             Self::Regex(regex) => regex.is_match(message),
             Self::Json(pattern) => pattern.matches(message),
+            Self::Space(pattern) => pattern.matches(message).is_some(),
             Self::Terms {
                 required,
                 optional,
@@ -112,6 +112,12 @@ impl Pattern {
                         && !excluded.iter().any(|term| message.contains(term))
                 }
             }
+        }
+    }
+    fn extracted(&self, message: &str) -> Option<Value> {
+        match self {
+            Self::Space(pattern) => pattern.extracted(message),
+            _ => self.matches(message).then(|| json!({})),
         }
     }
 }
@@ -201,9 +207,10 @@ pub(super) fn test(input: &Value) -> Result<Value, Error> {
             .as_str()
             .filter(|message| !message.is_empty() && message.len() <= 1048576)
             .ok_or_else(|| invalid("Invalid log event message"))?;
-        if pattern.matches(message) {
-            matches
-                .push(json!({"eventNumber":index + 1,"eventMessage":message,"extractedValues":{}}));
+        if let Some(values) = pattern.extracted(message) {
+            matches.push(
+                json!({"eventNumber":index + 1,"eventMessage":message,"extractedValues":values}),
+            );
         }
     }
     Ok(json!({"matches":matches}))

@@ -7,6 +7,7 @@ enum Condition {
     And(Vec<Condition>),
     Or(Vec<Condition>),
     Check(Selector, Predicate),
+    Field(Option<(Operator, Literal)>),
 }
 struct Selector(Vec<Segment>);
 enum Segment {
@@ -41,6 +42,8 @@ impl JsonPattern {
             at: 0,
             wildcards: 0,
             regexes: 0,
+            space: false,
+            field: None,
         };
         parser.expect('{')?;
         let condition = parser.expression(0)?;
@@ -61,6 +64,7 @@ impl Condition {
         match self {
             Self::And(parts) => parts.iter().all(|part| part.matches(root)),
             Self::Or(parts) => parts.iter().any(|part| part.matches(root)),
+            Self::Field(_) => unreachable!("field condition in JSON pattern"),
             Self::Check(selector, predicate) => {
                 let (values, wildcard_parent) = selector.resolve(root);
                 match predicate {
@@ -84,6 +88,17 @@ impl Condition {
                     }
                 }
             }
+        }
+    }
+}
+impl Condition {
+    fn matches_field(&self, value: &str) -> bool {
+        match self {
+            Self::And(parts) => parts.iter().all(|part| part.matches_field(value)),
+            Self::Or(parts) => parts.iter().any(|part| part.matches_field(value)),
+            Self::Field(None) => true,
+            Self::Field(Some((op, literal))) => literal.matches_text(*op, value),
+            Self::Check(..) => unreachable!("JSON condition in field pattern"),
         }
     }
 }
@@ -151,10 +166,16 @@ impl Literal {
             .as_str()
             .map(str::to_owned)
             .unwrap_or_else(|| number_text(value.as_number().expect("number")));
+        self.matches_text(op, &text)
+    }
+    fn matches_text(&self, op: Operator, text: &str) -> bool {
         let matched = match self {
-            Self::Text(pattern) => wildcard(&text, pattern),
-            Self::Regex(regex) => regex.is_match(&text),
-            Self::Number(..) => unreachable!(),
+            Self::Text(pattern) => wildcard(text, pattern),
+            Self::Regex(regex) => regex.is_match(text),
+            Self::Number(_, number) => {
+                return number_value(text)
+                    .map_or(op == Operator::Ne, |actual| compare(op, actual.cmp(number)));
+            }
         };
         if op == Operator::Ne {
             !matched
@@ -213,6 +234,8 @@ struct Parser {
     at: usize,
     wildcards: usize,
     regexes: usize,
+    space: bool,
+    field: Option<String>,
 }
 impl Parser {
     fn peek(&self) -> Option<char> {
@@ -303,6 +326,9 @@ impl Parser {
             self.expect(')')?;
             return Ok(inner);
         }
+        if self.space {
+            return self.field_atom();
+        }
         let selector = self.selector()?;
         self.spaces();
         let predicate = if self.peek().is_some_and(char::is_alphabetic) {
@@ -317,25 +343,46 @@ impl Parser {
                 _ => return Err(invalid("Invalid JSON filter predicate")),
             }
         } else {
-            let op = [
-                ("!=", Operator::Ne),
-                ("<=", Operator::Le),
-                (">=", Operator::Ge),
-                ("=", Operator::Eq),
-                ("<", Operator::Lt),
-                (">", Operator::Gt),
-            ]
-            .into_iter()
-            .find_map(|(text, op)| self.consume(text).then_some(op))
-            .ok_or_else(|| invalid("Missing comparison operator"))?;
-            let literal = self.literal()?;
-            if !matches!(op, Operator::Eq | Operator::Ne) && !matches!(literal, Literal::Number(..))
-            {
-                return Err(invalid("Ordering requires a numeric literal"));
-            }
+            let (op, literal) = self.comparison()?;
             Predicate::Compare(op, literal)
         };
         Ok(Condition::Check(selector, predicate))
+    }
+    fn comparison(&mut self) -> Result<(Operator, Literal), Error> {
+        let op = [
+            ("!=", Operator::Ne),
+            ("<=", Operator::Le),
+            (">=", Operator::Ge),
+            ("=", Operator::Eq),
+            ("<", Operator::Lt),
+            (">", Operator::Gt),
+        ]
+        .into_iter()
+        .find_map(|(text, op)| self.consume(text).then_some(op))
+        .ok_or_else(|| invalid("Missing comparison operator"))?;
+        let literal = self.literal()?;
+        if !matches!(op, Operator::Eq | Operator::Ne) && !matches!(literal, Literal::Number(..)) {
+            return Err(invalid("Ordering requires a numeric literal"));
+        }
+        Ok((op, literal))
+    }
+    fn field_atom(&mut self) -> Result<Condition, Error> {
+        self.spaces();
+        if !self.peek().is_some_and(|c| c.is_alphabetic() || c == '_') {
+            return Err(invalid("Invalid field name"));
+        }
+        let name = self.take(|c| c.is_alphanumeric() || c == '_');
+        if self.field.as_ref().is_some_and(|field| field != &name) {
+            return Err(invalid("A field condition cannot refer to another field"));
+        }
+        self.field = Some(name);
+        self.spaces();
+        let predicate = if self.peek().is_some_and(|c| "=!<>".contains(c)) {
+            Some(self.comparison()?)
+        } else {
+            None
+        };
+        Ok(Condition::Field(predicate))
     }
     fn selector(&mut self) -> Result<Selector, Error> {
         self.expect('$')?;
@@ -408,22 +455,11 @@ impl Parser {
             }
             return Ok(Literal::Regex(compile_regex(&body)?));
         }
-        let text = self.take(|c| !c.is_whitespace() && !"&|)}".contains(c));
-        static NUMBER: OnceLock<regex::Regex> = OnceLock::new();
-        if NUMBER
-            .get_or_init(|| {
-                regex::Regex::new(r"^[+-]?(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$")
-                    .expect("numeric grammar")
-            })
-            .is_match(&text)
-        {
-            if let Some((_, exponent)) = text.split_once(['e', 'E']) {
-                exponent
-                    .parse::<i32>()
-                    .map_err(|_| invalid("Numeric exponent is out of range"))?;
-            }
+        let delimiters = if self.space { ",]&|)" } else { "&|)}" };
+        let text = self.take(|c| !c.is_whitespace() && !delimiters.contains(c));
+        if number_syntax(&text) {
             let number =
-                BigDecimal::from_str(&text).map_err(|_| invalid("Invalid numeric literal"))?;
+                number_value(&text).ok_or_else(|| invalid("Numeric literal is out of range"))?;
             return Ok(Literal::Number(text, number));
         }
         if text.is_empty()
@@ -435,5 +471,160 @@ impl Parser {
             return Err(invalid("Invalid unquoted comparison value"));
         }
         Ok(Literal::Text(text))
+    }
+}
+
+fn number_syntax(text: &str) -> bool {
+    static NUMBER: OnceLock<regex::Regex> = OnceLock::new();
+    NUMBER
+        .get_or_init(|| {
+            regex::Regex::new(r"^[+-]?(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$")
+                .expect("numeric grammar")
+        })
+        .is_match(text)
+}
+fn number_value(text: &str) -> Option<BigDecimal> {
+    if !number_syntax(text) {
+        return None;
+    }
+    if let Some((_, exponent)) = text.split_once(['e', 'E']) {
+        exponent.parse::<i32>().ok()?;
+    }
+    BigDecimal::from_str(text).ok()
+}
+
+pub(in crate::logs) struct SpacePattern {
+    before: Vec<Entry>,
+    after: Vec<Entry>,
+    ellipsis: bool,
+}
+struct Entry {
+    name: Option<String>,
+    condition: Option<Condition>,
+}
+impl SpacePattern {
+    pub(super) fn parse(text: &str) -> Result<Self, Error> {
+        let mut parser = Parser {
+            chars: text.chars().collect(),
+            at: 0,
+            wildcards: 0,
+            regexes: 0,
+            space: true,
+            field: None,
+        };
+        parser.expect('[')?;
+        let mut pattern = Self {
+            before: Vec::new(),
+            after: Vec::new(),
+            ellipsis: false,
+        };
+        let mut names = std::collections::BTreeSet::new();
+        if parser.consume("]") {
+            pattern.ellipsis = true;
+        } else {
+            loop {
+                parser.spaces();
+                if parser.consume("...") {
+                    if pattern.ellipsis {
+                        return Err(invalid("Only one ellipsis is allowed"));
+                    }
+                    pattern.ellipsis = true;
+                } else {
+                    parser.field = None;
+                    let condition = if matches!(parser.peek(), Some(',' | ']')) {
+                        None
+                    } else {
+                        Some(parser.expression(0)?)
+                    };
+                    let name = parser.field.take();
+                    if let Some(name) = &name
+                        && !names.insert(name.clone())
+                    {
+                        return Err(invalid("Duplicate field name"));
+                    }
+                    let entries = if pattern.ellipsis {
+                        &mut pattern.after
+                    } else {
+                        &mut pattern.before
+                    };
+                    entries.push(Entry { name, condition });
+                }
+                if parser.consume("]") {
+                    break;
+                }
+                parser.expect(',')?;
+            }
+        }
+        parser.spaces();
+        if parser.peek().is_some() {
+            return Err(invalid("Unexpected text after space-delimited filter"));
+        }
+        Ok(pattern)
+    }
+    fn entry(&self, position: usize, count: usize) -> Option<&Entry> {
+        self.before.get(position).or_else(|| {
+            position
+                .checked_sub(count - self.after.len())
+                .and_then(|index| self.after.get(index))
+        })
+    }
+    pub(super) fn matches<'a>(&self, message: &'a str) -> Option<Vec<&'a str>> {
+        let mut fields = Vec::new();
+        let mut rest = message;
+        while !rest.trim_start().is_empty() {
+            rest = rest.trim_start();
+            let first = rest.chars().next().expect("field");
+            let close = match first {
+                '"' => Some('"'),
+                '[' => Some(']'),
+                _ => None,
+            };
+            let quoted_end = close.and_then(|close| rest[1..].find(close).map(|index| index + 2));
+            let end =
+                quoted_end.unwrap_or_else(|| rest.find(char::is_whitespace).unwrap_or(rest.len()));
+            if !self.ellipsis
+                && fields.len() + 1 == self.before.len()
+                && !rest[end..].trim().is_empty()
+            {
+                fields.push(rest);
+                break;
+            }
+            fields.push(if quoted_end.is_some() {
+                &rest[1..end - 1]
+            } else {
+                &rest[..end]
+            });
+            rest = &rest[end..];
+        }
+        if fields.len() < self.before.len() + self.after.len()
+            || (!self.ellipsis && fields.len() != self.before.len())
+        {
+            return None;
+        }
+        for (index, field) in fields.iter().enumerate() {
+            if let Some(condition) = self
+                .entry(index, fields.len())
+                .and_then(|entry| entry.condition.as_ref())
+                && !condition.matches_field(field)
+            {
+                return None;
+            }
+        }
+        Some(fields)
+    }
+    pub(super) fn extracted(&self, message: &str) -> Option<Value> {
+        let fields = self.matches(message)?;
+        let values = fields
+            .iter()
+            .enumerate()
+            .map(|(index, value)| {
+                let key = self
+                    .entry(index, fields.len())
+                    .and_then(|entry| entry.name.as_ref())
+                    .map_or_else(|| format!("${}", index + 1), |name| format!("${name}"));
+                (key, json!(value))
+            })
+            .collect::<serde_json::Map<_, _>>();
+        Some(Value::Object(values))
     }
 }
