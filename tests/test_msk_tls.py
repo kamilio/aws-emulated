@@ -49,7 +49,8 @@ def settings(brokers, ca=None):
 
 def kafka_roundtrip(config, topic, payload):
     admin = AdminClient(config)
-    admin.create_topics([NewTopic(topic, num_partitions=2, replication_factor=2)])[topic].result(timeout=15)
+    # Initial partition elections can exceed the short socket timeout on local brokers.
+    admin.create_topics([NewTopic(topic, num_partitions=2, replication_factor=2)], request_timeout=20, operation_timeout=15)[topic].result(timeout=25)
     metadata = admin.list_topics(topic, timeout=10)
     assert len(metadata.brokers) == 2
     assert all(len(p.replicas) == 2 for p in metadata.topics[topic].partitions.values())
@@ -194,8 +195,8 @@ def test_legacy_plaintext_broker_state_restores_without_tls_fields(emulator):
     with sqlite3.connect(state) as db:
         saved = json.loads(db.execute('SELECT brokers FROM msk_clusters WHERE arn=?', [arn]).fetchone()[0])
         for broker in saved:
-            del broker['kafka_tls']
-            del broker['backend_tls']
+            for key in list(broker):
+                if key not in ['kafka', 'backend', 'rpc', 'admin']: del broker[key]
         db.execute('UPDATE msk_clusters SET brokers=? WHERE arn=?', [json.dumps(saved), arn])
     emulator()
     restored, _ = active(kafka, arn)
@@ -215,7 +216,6 @@ def test_unsupported_authentication_is_rejected_without_creating_clusters(emulat
         BrokerNodeGroupInfo={'ClientSubnets': [subnet], 'InstanceType': 'kafka.t3.small'})
     for authentication, code in [
         ({'Sasl': {'Iam': {'Enabled': True}}}, 'NotImplemented'),
-        ({'Sasl': {'Scram': {'Enabled': True}}}, 'NotImplemented'),
         ({'Tls': {'Enabled': True}}, 'NotImplemented'),
         ({'Tls': {'CertificateAuthorityArnList': ['arn:aws:acm-pca:us-east-1:000000000000:certificate-authority/test']}}, 'NotImplemented'),
         ({'Unauthenticated': {'Enabled': False}}, 'BadRequestException'),
@@ -227,6 +227,19 @@ def test_unsupported_authentication_is_rejected_without_creating_clusters(emulat
     with pytest.raises(ClientError) as error:
         kafka.create_cluster(**request, EncryptionInfo={'EncryptionInTransit': {'ClientBroker': 'INVALID'}})
     assert error.value.response['Error']['Code'] == 'BadRequestException'
+    assert kafka.list_clusters()['ClusterInfoList'] == []
+    with pytest.raises(ClientError) as error:
+        kafka.create_cluster(**request, ClientAuthentication={'Sasl': {'Scram': {'Enabled': True}}},
+            EncryptionInfo={'EncryptionInTransit': {'ClientBroker': 'PLAINTEXT'}})
+    assert error.value.response['Error']['Code'] == 'BadRequestException'
+    import requests
+    raw = {'clusterName': 'invalid-auth', 'kafkaVersion': '3.9.x', 'numberOfBrokerNodes': 1,
+        'brokerNodeGroupInfo': {'clientSubnets': [subnet], 'instanceType': 'kafka.t3.small'}}
+    for auth in ['invalid', {'sasl': True}, {'sasl': {'scram': []}},
+        {'sasl': {'iam': {'enabled': 'true'}}}, {'tls': {'enabled': 'true'}},
+        {'unauthenticated': {'enabled': 1}}, {'tls': {'certificateAuthorityArnList': 'invalid'}}]:
+        response = requests.post(endpoint + '/v1/clusters', json=dict(raw, clientAuthentication=auth), timeout=5)
+        assert response.status_code == 400, response.text
     assert kafka.list_clusters()['ClusterInfoList'] == []
     ec2.delete_subnet(SubnetId=subnet)
     ec2.delete_vpc(VpcId=vpc)

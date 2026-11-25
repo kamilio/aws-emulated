@@ -301,6 +301,12 @@ impl Store {
                 brokers TEXT NOT NULL,
                 UNIQUE(account, region, name)
             );
+            CREATE TABLE IF NOT EXISTS msk_scram (
+                cluster_arn TEXT NOT NULL REFERENCES msk_clusters(arn) ON DELETE CASCADE,
+                secret_arn TEXT NOT NULL,
+                info TEXT NOT NULL,
+                PRIMARY KEY(cluster_arn,secret_arn)
+            );
             CREATE TABLE IF NOT EXISTS msk_operations (
                 account TEXT NOT NULL,
                 region TEXT NOT NULL,

@@ -201,12 +201,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     app.function_urls.restore()?;
     #[cfg(feature = "msk")]
     msk::restore(&app).await?;
+    #[cfg(feature = "msk")]
+    msk::scram::reconcile(&app, true).await?;
     #[cfg(feature = "ec2")]
     ec2::instances::restore(&app).await?;
     #[cfg(feature = "ec2")]
     let instance_monitor = tokio::spawn(ec2::instances::monitor(Arc::downgrade(&app)));
     #[cfg(feature = "msk")]
     let broker_monitor = tokio::spawn(msk::monitor(Arc::downgrade(&app)));
+    #[cfg(feature = "msk")]
+    let scram_monitor = tokio::spawn(msk::scram::monitor(Arc::downgrade(&app)));
     #[cfg(all(feature = "sns", feature = "sqs"))]
     let notification_worker = {
         let app = Arc::downgrade(&app);
@@ -360,6 +364,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     instance_monitor.abort();
     #[cfg(feature = "ec2")]
     let _ = instance_monitor.await;
+    #[cfg(feature = "msk")]
+    scram_monitor.abort();
+    #[cfg(feature = "msk")]
+    let _ = scram_monitor.await;
     #[cfg(feature = "msk")]
     broker_monitor.abort();
     #[cfg(feature = "msk")]
