@@ -21,7 +21,7 @@ fn path(source: &str) -> Result<Vec<Part>, Error> {
             } else if !field.is_empty()
                 && field
                     .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+                    .all(|b| b.is_ascii_alphanumeric() || b"_-/".contains(&b))
             {
                 parts.push(Part::Field(field.into()));
             } else {
@@ -48,7 +48,7 @@ fn path(source: &str) -> Result<Vec<Part>, Error> {
     }
     Ok(parts)
 }
-fn select(source: &str, event: &Value) -> Result<Option<Value>, Error> {
+pub(super) fn select(source: &str, event: &Value) -> Result<Option<Value>, Error> {
     let mut values = vec![event];
     for part in path(source)? {
         let mut next = Vec::new();

@@ -44,10 +44,19 @@ fn service<'a>(ctx: &Context, resource: &'a str) -> Result<&'a str, Error> {
     }
     if parts[3] != ctx.region || parts[4] != ctx.account {
         return Err(invalid(
-            "SQS, SNS and Lambda targets must belong to this account and region",
+            "SQS, SNS, Lambda and Kinesis targets must belong to this account and region",
         ));
     }
     match parts[2] {
+        "kinesis" if parts.len() == 6 => {
+            name(
+                parts[5]
+                    .strip_prefix("stream/")
+                    .ok_or_else(|| invalid("Invalid Kinesis stream ARN"))?,
+                128,
+            )?;
+            Ok("kinesis")
+        }
         "sqs" if parts.len() == 6 => Ok("sqs"),
         "sns" if parts.len() == 6 && !resource.ends_with(".fifo") => Ok("sns"),
         "lambda"
@@ -58,7 +67,7 @@ fn service<'a>(ctx: &Context, resource: &'a str) -> Result<&'a str, Error> {
             Ok("lambda")
         }
         _ => Err(Error::unsupported(
-            "EventBridge target type; supported targets are event buses, SQS, standard SNS and Lambda",
+            "EventBridge target type; supported targets are event buses, SQS, standard SNS, Lambda and Kinesis",
         )),
     }
 }
@@ -87,7 +96,6 @@ fn validate(ctx: &Context, target: &Value) -> Result<(), Error> {
         role(ctx, v)?;
     }
     for field in [
-        "KinesisParameters",
         "RunCommandParameters",
         "EcsParameters",
         "BatchParameters",
@@ -98,6 +106,21 @@ fn validate(ctx: &Context, target: &Value) -> Result<(), Error> {
     ] {
         if target.get(field).is_some() {
             return Err(Error::unsupported(&format!("EventBridge {field}")));
+        }
+    }
+    if let Some(parameters) = target.get("KinesisParameters") {
+        if kind != "kinesis" || !parameters.is_object() {
+            return Err(invalid(
+                "KinesisParameters requires a Kinesis stream target",
+            ));
+        }
+        if !parameters["PartitionKeyPath"]
+            .as_str()
+            .is_some_and(|v| v.chars().count() <= 256)
+        {
+            return Err(invalid(
+                "PartitionKeyPath must be text of at most 256 characters",
+            ));
         }
     }
     if let Some(sqs) = target.get("SqsParameters") {
@@ -276,7 +299,13 @@ pub(super) fn enqueue(
     Ok(())
 }
 
-fn send(_db: &Connection, ctx: &Context, target: &Value, _payload: &str) -> Result<(), Error> {
+fn send(
+    _db: &Connection,
+    ctx: &Context,
+    target: &Value,
+    _payload: &str,
+    _event: &Value,
+) -> Result<(), Error> {
     match service(ctx, required(target, "Arn")?)? {
         "events" => {
             let parts: Vec<_> = required(target, "Arn")?.split(':').collect();
@@ -299,6 +328,25 @@ fn send(_db: &Connection, ctx: &Context, target: &Value, _payload: &str) -> Resu
                 &event,
                 true,
             )
+        }
+        #[cfg(feature = "kinesis")]
+        "kinesis" => {
+            let partition =
+                if let Some(path) = target["KinesisParameters"]["PartitionKeyPath"].as_str() {
+                    super::input::select(path, _event)
+                        .ok()
+                        .flatten()
+                        .unwrap_or_else(|| json!({}))
+                        .to_string()
+                } else {
+                    required(_event, "id")?.to_owned()
+                };
+            crate::kinesis::put_record(
+                _db,
+                ctx,
+                &json!({"StreamARN":target["Arn"],"PartitionKey":partition,"Data":base64::engine::general_purpose::STANDARD.encode(_payload)}),
+            )?;
+            Ok(())
         }
         #[cfg(feature = "sqs")]
         "sqs" => {
@@ -446,7 +494,7 @@ pub fn tick(store: &Store) -> Result<usize, Error> {
             ))
         } else {
             super::input::apply(&target, &event, &rule, created)
-                .and_then(|payload| send(&tx, &ctx, &target, &payload))
+                .and_then(|payload| send(&tx, &ctx, &target, &payload, &event))
         };
         match outcome {
             Ok(()) => {

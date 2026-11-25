@@ -221,6 +221,12 @@ fn stream_mode(input: &Value) -> Result<&str, Error> {
     }
 }
 
+/// Insert a record in the caller's transaction, together with its delivery acknowledgement.
+#[cfg(feature = "eventbridge")]
+pub(crate) fn put_record(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
+    records::put(db, &load(db, ctx, input)?, "PutRecord", input)
+}
+
 pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
     if !input.is_object() {
         return Err(invalid("Expected an object"));
