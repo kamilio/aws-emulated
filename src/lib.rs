@@ -57,3 +57,6 @@ pub mod stepfunctions;
 
 #[cfg(feature = "apigatewayv2")]
 pub mod apigatewayv2;
+
+#[cfg(feature = "acm")]
+pub mod acm;

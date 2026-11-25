@@ -95,6 +95,7 @@ impl Request {
                 "Logs" | "Logs_20140328" => "logs",
                 "DynamoDB_20120810" => "dynamodb",
                 "TrentService" => "kms",
+                "CertificateManager" => "acm",
                 _ => prefix,
             };
             if service == "cloudwatch" && action == "PutMetricData" && body.len() > 1024 * 1024 {

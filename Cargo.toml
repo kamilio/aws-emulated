@@ -15,13 +15,14 @@ name = "s3"
 required-features = ["s3"]
 
 [features]
-default = ["cli", "s3", "sqs", "ec2", "autoscaling", "elbv2", "msk", "sts", "kms", "secretsmanager", "iam", "ssm", "sns", "dynamodb", "lambda", "logs", "rds", "cloudwatch", "eventbridge", "stepfunctions", "apigatewayv2"]
+default = ["cli", "s3", "sqs", "ec2", "autoscaling", "elbv2", "acm", "msk", "sts", "kms", "secretsmanager", "iam", "ssm", "sns", "dynamodb", "lambda", "logs", "rds", "cloudwatch", "eventbridge", "stepfunctions", "apigatewayv2"]
 cli = ["dep:clap", "dep:tracing-subscriber", "dep:quick-xml"]
 s3 = ["dep:base64", "dep:md-5", "dep:chrono", "dep:percent-encoding", "dep:roxmltree", "dep:crc", "dep:sha1", "dep:sha2", "dep:quick-xml"]
 sqs = ["dep:base64", "dep:md-5", "dep:sha2", "dep:aes-gcm"]
 ec2 = ["dep:percent-encoding", "dep:base64", "dep:chrono", "dep:glob", "dep:ipnet", "dep:nix", "tokio/process"]
 autoscaling = ["ec2"]
 elbv2 = ["ec2", "dep:reqwest", "dep:regex", "axum/http2"]
+acm = ["dep:base64", "dep:x509-parser", "dep:tokio-rustls"]
 msk = ["dep:tokio-rustls", "ec2", "dep:bytes", "dep:kafka-protocol", "dep:reqwest", "dep:sha2", "dep:serde", "dep:percent-encoding"]
 sts = ["dep:chrono", "dep:base64"]
 kms = ["dep:aes-gcm", "dep:base64", "dep:chrono"]
@@ -44,6 +45,7 @@ stepfunctions = ["dep:base64", "dep:chrono", "dep:sha2", "dep:regex", "dep:serde
 apigatewayv2 = ["dep:base64", "dep:chrono", "dep:percent-encoding", "dep:reqwest", "dep:serde_yaml_ng", "dep:ring"]
 
 [dependencies]
+x509-parser = { version = "0.18", features = ["verify"], optional = true }
 ring = { version = "0.17", optional = true }
 serde_yaml_ng = { version = "0.10", optional = true }
 serde_json_path = { version = "0.7", optional = true }

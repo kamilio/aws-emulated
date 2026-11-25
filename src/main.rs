@@ -456,6 +456,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     ("states", cfg!(feature = "stepfunctions")),
                     ("rds", cfg!(feature = "rds")),
                     ("kms", cfg!(feature = "kms")),
+                    ("acm", cfg!(feature = "acm")),
                     ("iam", cfg!(feature = "iam")),
                     ("secretsmanager", cfg!(feature = "secretsmanager")),
                     ("sqs", cfg!(feature = "sqs")),
@@ -697,6 +698,8 @@ async fn dispatch(
         }
         #[cfg(feature = "iam")]
         "iam" => iam::handle(&app.store, &context, &request.action, &request.input),
+        #[cfg(feature = "acm")]
+        "acm" => aws_mock::acm::handle(&app.store, &context, &request.action, &request.input),
         #[cfg(feature = "kms")]
         "kms" => kms::handle(&app.store, &context, &request.action, &request.input),
         #[cfg(feature = "sqs")]
