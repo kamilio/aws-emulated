@@ -22,8 +22,10 @@ use tokio::process::{Child, Command};
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Broker {
-    kafka: u16,
-    backend: u16,
+    kafka: Option<u16>,
+    backend: Option<u16>,
+    kafka_tls: Option<u16>,
+    backend_tls: Option<u16>,
     rpc: u16,
     admin: u16,
 }
@@ -69,20 +71,45 @@ impl Brokers {
             .join(format!("{:x}", Sha256::digest(arn.as_bytes())))
     }
 
-    async fn start(&self, arn: &str, brokers: &[Broker], properties: &Value) -> Result<(), Error> {
+    async fn start(
+        &self,
+        arn: &str,
+        brokers: &[Broker],
+        properties: &Value,
+        info: &Value,
+    ) -> Result<(), Error> {
         let root = self.directory(arn);
         fs::create_dir_all(&root).map_err(runtime_error)?;
+        let cluster_tls = info["encryptionInfo"]["encryptionInTransit"]["inCluster"]
+            .as_bool()
+            .unwrap_or(true);
+        let tls = if cluster_tls || brokers.iter().any(|b| b.kafka_tls.is_some()) {
+            aws_mock::tls::ensure_certificate(&self.root, &root, &self.host).await?;
+            Some(tls_acceptor(&root)?)
+        } else {
+            None
+        };
         let mut children = vec![];
         let mut proxies = tokio::task::JoinSet::new();
         for broker in brokers {
-            let listener = tokio::net::TcpListener::bind((self.bind, broker.kafka))
-                .await
-                .map_err(runtime_error)?;
-            let backend = broker.backend;
-            let count = brokers.len();
-            proxies.spawn(async move {
-                crate::kafka::serve(listener, backend, count).await;
-            });
+            for (port, backend, encrypted) in [
+                (broker.kafka, broker.backend, false),
+                (broker.kafka_tls, broker.backend_tls, true),
+            ] {
+                let (port, backend) = match (port, backend) {
+                    (Some(port), Some(backend)) => (port, backend),
+                    (None, None) => continue,
+                    _ => return Err(runtime_error("Incomplete Kafka listener state")),
+                };
+                let listener = tokio::net::TcpListener::bind((self.bind, port))
+                    .await
+                    .map_err(runtime_error)?;
+                let count = brokers.len();
+                let acceptor = if encrypted { tls.clone() } else { None };
+                proxies.spawn(async move {
+                    crate::kafka::serve(listener, backend, count, acceptor).await;
+                });
+            }
         }
         for (index, broker) in brokers.iter().enumerate() {
             let directory = root.join(index.to_string());
@@ -94,14 +121,29 @@ impl Brokers {
             } else {
                 json!([{"host":{"address":"127.0.0.1","port":brokers[0].rpc}}])
             };
-            let config = json!({"redpanda":{
+            let mut config = json!({"redpanda":{
                 "data_directory":directory.join("data"),"node_id":index,"seed_servers":seeds,
                 "rpc_server":{"address":"127.0.0.1","port":broker.rpc},
-                "kafka_api":[{"address":"127.0.0.1","port":broker.backend}],
-                "advertised_kafka_api":[{"address":self.host.trim_matches(['[', ']']),"port":broker.kafka}],
+                "kafka_api":[],
+                "advertised_kafka_api":[],
                 "admin":[{"address":"127.0.0.1","port":broker.admin}],
                 "developer_mode":true,"enable_metrics_reporter":false
             }});
+            for (name, backend, port) in [
+                ("plaintext", broker.backend, broker.kafka),
+                ("tls", broker.backend_tls, broker.kafka_tls),
+            ] {
+                if let (Some(backend), Some(port)) = (backend, port) {
+                    config["redpanda"]["kafka_api"]
+                        .as_array_mut()
+                        .expect("listeners")
+                        .push(json!({"name":name,"address":"127.0.0.1","port":backend}));
+                    config["redpanda"]["advertised_kafka_api"].as_array_mut().expect("listeners").push(json!({"name":name,"address":self.host.trim_matches(['[',']']),"port":port}));
+                }
+            }
+            if cluster_tls {
+                config["redpanda"]["rpc_server_tls"] = json!({"enabled":true,"require_client_auth":true,"key_file":root.join("server.key"),"cert_file":root.join("server.crt"),"truststore_file":self.root.join("ca.crt")});
+            }
             fs::write(&configuration, serde_json::to_vec_pretty(&config)?)
                 .map_err(runtime_error)?;
             let log = File::options()
@@ -184,6 +226,31 @@ impl Brokers {
                     .send()
                     .await;
                 if !response.is_ok_and(|r| r.status().is_success()) {
+                    ready = false;
+                    break;
+                }
+                // Process readiness precedes controller election after a restart.
+                // Every listener must know the controller before clients use ACTIVE.
+                let controller = self
+                    .http
+                    .get(format!(
+                        "http://127.0.0.1:{}/v1/partitions/redpanda/controller/0",
+                        broker.admin
+                    ))
+                    .send()
+                    .await;
+                let controller = match controller {
+                    Ok(response) if response.status().is_success() => {
+                        response.json::<Value>().await.ok()
+                    }
+                    _ => None,
+                };
+                if !controller.is_some_and(|value| {
+                    value["leader_id"].as_i64().is_some_and(|id| id >= 0)
+                        && value["replicas"]
+                            .as_array()
+                            .is_some_and(|nodes| nodes.len() == brokers.len())
+                }) {
                     ready = false;
                     break;
                 }
@@ -539,13 +606,7 @@ async fn create_cluster(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<
     if !count.is_multiple_of(subnets.len()) {
         return Err(bad("Broker count must be a multiple of the subnet count"));
     }
-    if input["encryptionInfo"]["encryptionInTransit"]["clientBroker"] != "PLAINTEXT"
-        || input["clientAuthentication"]["unauthenticated"]["enabled"] != true
-    {
-        return Err(Error::unsupported(
-            "MSK TLS and SASL listeners; this build currently requires PLAINTEXT with unauthenticated enabled",
-        ));
-    }
+    let encryption = transport(input)?;
     let arn = format!(
         "arn:{}:kafka:{}:{}:cluster/{}/{}-1",
         ctx.partition(),
@@ -554,7 +615,7 @@ async fn create_cluster(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<
         name,
         uuid::Uuid::new_v4()
     );
-    let (brokers, properties) = {
+    let (brokers, properties, info) = {
         let mut db = app.store.lock()?;
         let tx = db.transaction()?;
         let exists: bool = tx.query_row(
@@ -612,31 +673,32 @@ async fn create_cluster(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<
             }
         }
         let properties = configuration_properties(&tx, ctx, input.get("configurationInfo"))?;
-        let mut listeners = vec![];
-        for index in 0..count * 4 {
-            let bind = if index % 4 == 0 {
-                app.brokers.bind
-            } else {
-                IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
-            };
-            listeners.push(TcpListener::bind((bind, 0)).map_err(runtime_error)?);
+        let mut listeners = Vec::new();
+        let mut allocate = |bind| -> Result<u16, Error> {
+            let listener = TcpListener::bind((bind, 0)).map_err(runtime_error)?;
+            let port = listener.local_addr().map_err(runtime_error)?.port();
+            listeners.push(listener);
+            Ok(port)
+        };
+        let loopback = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+        let plaintext = encryption["clientBroker"] != "TLS";
+        let tls = encryption["clientBroker"] != "PLAINTEXT";
+        let mut brokers = Vec::new();
+        for _ in 0..count {
+            brokers.push(Broker {
+                kafka: plaintext.then(|| allocate(app.brokers.bind)).transpose()?,
+                backend: plaintext.then(|| allocate(loopback)).transpose()?,
+                kafka_tls: tls.then(|| allocate(app.brokers.bind)).transpose()?,
+                backend_tls: tls.then(|| allocate(loopback)).transpose()?,
+                rpc: allocate(loopback)?,
+                admin: allocate(loopback)?,
+            });
         }
-        let ports = listeners
-            .iter()
-            .map(|l| l.local_addr().map(|a| a.port()).map_err(runtime_error))
-            .collect::<Result<Vec<_>, _>>()?;
-        let brokers = ports
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|p| Broker {
-                kafka: p[0],
-                backend: p[1],
-                rpc: p[2],
-                admin: p[3],
-            })
-            .collect::<Vec<_>>();
         let mut info = input.clone();
+        if !info["encryptionInfo"].is_object() {
+            info["encryptionInfo"] = json!({});
+        }
+        info["encryptionInfo"]["encryptionInTransit"] = encryption;
         info["clusterArn"] = json!(arn);
         info["clusterType"] = json!("PROVISIONED");
         info["state"] = json!("CREATING");
@@ -659,7 +721,7 @@ async fn create_cluster(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<
         }
         tx.execute("INSERT INTO msk_clusters(account,region,arn,name,info,brokers) VALUES (?1,?2,?3,?4,?5,?6)",params![ctx.account,ctx.region,arn,name,info.to_string(),serde_json::to_string(&brokers)?])?;
         tx.commit()?;
-        (brokers, properties)
+        (brokers, properties, info)
     };
     let task_app = Arc::clone(app);
     let task_arn = arn.clone();
@@ -673,7 +735,7 @@ async fn create_cluster(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<
     let task = tokio::spawn(async move {
         let result = task_app
             .brokers
-            .start(&task_arn, &brokers, &properties)
+            .start(&task_arn, &brokers, &properties, &info)
             .await;
         let update = (|| -> Result<(), Error> {
             let db = task_app.store.lock()?;
@@ -843,9 +905,27 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
                 |r| r.get(0),
             )?;
             let brokers: Vec<Broker> = serde_json::from_str(&value)?;
-            Ok(
-                json!({"bootstrapBrokerString":brokers.iter().map(|b| format!("{}:{}",app.brokers.host,b.kafka)).collect::<Vec<_>>().join(",")}),
-            )
+            let mut result = json!({});
+            for (field, encrypted) in [
+                ("bootstrapBrokerString", false),
+                ("bootstrapBrokerStringTls", true),
+            ] {
+                let endpoints = brokers
+                    .iter()
+                    .filter_map(|broker| {
+                        if encrypted {
+                            broker.kafka_tls
+                        } else {
+                            broker.kafka
+                        }
+                    })
+                    .map(|port| format!("{}:{port}", app.brokers.host))
+                    .collect::<Vec<_>>();
+                if !endpoints.is_empty() {
+                    result[field] = json!(endpoints.join(","));
+                }
+            }
+            Ok(result)
         }
         "ListClusters" | "ListClustersV2" => {
             let mut statement = tx.prepare(
@@ -886,7 +966,7 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
             )?;
             let brokers: Vec<Broker> = serde_json::from_str(&value)?;
             Ok(
-                json!({"nodeInfoList":brokers.iter().enumerate().map(|(i,b)| json!({"nodeType":"BROKER","brokerNodeInfo":{"brokerId":i,"endpoints":[format!("{}:{}",app.brokers.host,b.kafka)],"clientSubnet":info["brokerNodeGroupInfo"]["clientSubnets"][i%info["brokerNodeGroupInfo"]["clientSubnets"].as_array().map(Vec::len).unwrap_or(1)]}})).collect::<Vec<_>>()}),
+                json!({"nodeInfoList":brokers.iter().enumerate().map(|(i,b)| json!({"nodeType":"BROKER","brokerNodeInfo":{"brokerId":i,"endpoints":([b.kafka,b.kafka_tls].into_iter().flatten().map(|port|format!("{}:{port}",app.brokers.host)).collect::<Vec<_>>()),"clientSubnet":info["brokerNodeGroupInfo"]["clientSubnets"][i%info["brokerNodeGroupInfo"]["clientSubnets"].as_array().map(Vec::len).unwrap_or(1)]}})).collect::<Vec<_>>()}),
             )
         }
         "CreateConfiguration" => {
@@ -1109,7 +1189,7 @@ pub async fn restore(app: &App) -> Result<(), Error> {
             configuration_properties(&db, &context, info.get("configurationInfo"))?
         };
         let brokers: Vec<Broker> = serde_json::from_str(&brokers)?;
-        match app.brokers.start(&arn, &brokers, &properties).await {
+        match app.brokers.start(&arn, &brokers, &properties, &info).await {
             Ok(()) => info["state"] = json!("ACTIVE"),
             Err(error) => {
                 tracing::error!(%arn,message=%error.message,"Could not restore MSK cluster");
@@ -1176,4 +1256,61 @@ pub async fn monitor(app: std::sync::Weak<App>) {
             }
         }
     }
+}
+
+fn transport(input: &Value) -> Result<Value, Error> {
+    let settings = &input["encryptionInfo"]["encryptionInTransit"];
+    let mode = match settings.get("clientBroker") {
+        None => "TLS",
+        Some(value) => value
+            .as_str()
+            .filter(|v| matches!(*v, "TLS" | "TLS_PLAINTEXT" | "PLAINTEXT"))
+            .ok_or_else(|| bad("Invalid clientBroker encryption setting"))?,
+    };
+    let encrypted = match settings.get("inCluster") {
+        None => true,
+        Some(value) => value
+            .as_bool()
+            .ok_or_else(|| bad("inCluster must be a boolean"))?,
+    };
+    let auth = &input["clientAuthentication"];
+    if auth["sasl"]["iam"]["enabled"] == true || auth["sasl"]["scram"]["enabled"] == true {
+        return Err(Error::unsupported("MSK SASL authentication"));
+    }
+    if auth["tls"]["enabled"] == true
+        || auth["tls"]["certificateAuthorityArnList"]
+            .as_array()
+            .is_some_and(|v| !v.is_empty())
+    {
+        return Err(Error::unsupported("MSK client certificate authentication"));
+    }
+    if auth["unauthenticated"]
+        .get("enabled")
+        .is_some_and(|v| v != true)
+    {
+        return Err(bad(
+            "An authentication method must be enabled; only unauthenticated clients are supported currently",
+        ));
+    }
+    Ok(json!({"clientBroker":mode,"inCluster":encrypted}))
+}
+fn tls_acceptor(directory: &std::path::Path) -> Result<tokio_rustls::TlsAcceptor, Error> {
+    use tokio_rustls::rustls::{
+        self,
+        pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
+    };
+    let certificates = CertificateDer::pem_file_iter(directory.join("server.crt"))
+        .map_err(runtime_error)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(runtime_error)?;
+    let key = PrivateKeyDer::from_pem_file(directory.join("server.key")).map_err(runtime_error)?;
+    let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(runtime_error)?
+    .with_no_client_auth()
+    .with_single_cert(certificates, key)
+    .map_err(runtime_error)?;
+    Ok(tokio_rustls::TlsAcceptor::from(Arc::new(config)))
 }

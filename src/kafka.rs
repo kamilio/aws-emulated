@@ -8,27 +8,37 @@ use kafka_protocol::{
 };
 use std::io;
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::{
-        TcpListener, TcpStream,
-        tcp::{OwnedReadHalf, OwnedWriteHalf},
-    },
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    net::{TcpListener, TcpStream, tcp::OwnedWriteHalf},
     task::JoinSet,
 };
 
 const MAX_FRAME: usize = 100 * 1024 * 1024;
 
-pub async fn serve(listener: TcpListener, backend: u16, broker_count: usize) {
+pub async fn serve(
+    listener: TcpListener,
+    backend: u16,
+    broker_count: usize,
+    tls: Option<tokio_rustls::TlsAcceptor>,
+) {
     let mut connections = JoinSet::new();
     loop {
         tokio::select! {
             accepted=listener.accept()=>{
                 match accepted {
-                    Ok((client,_))=>{ connections.spawn(async move {
-                        if let Err(error)=connect(client,backend,broker_count).await {
-                            tracing::debug!(%error,"Kafka connection closed");
-                        }
-                    }); },
+                    Ok((client,_))=>{
+                        let tls=tls.clone();
+                        connections.spawn(async move {
+                            let result=if let Some(tls)=tls {
+                                match tokio::time::timeout(std::time::Duration::from_secs(5),tls.accept(client)).await {
+                                    Ok(Ok(client))=>connect(client,backend,broker_count).await,
+                                    Ok(Err(error))=>Err(error),
+                                    Err(_)=>Err(io::Error::new(io::ErrorKind::TimedOut,"Kafka TLS handshake timed out")),
+                                }
+                            } else {connect(client,backend,broker_count).await};
+                            if let Err(error)=result {tracing::debug!(%error,"Kafka connection closed");}
+                        });
+                    },
                     Err(error)=>{ tracing::error!(%error,"Kafka listener failed");return; }
                 }
             }
@@ -37,9 +47,13 @@ pub async fn serve(listener: TcpListener, backend: u16, broker_count: usize) {
     }
 }
 
-async fn connect(client: TcpStream, backend: u16, broker_count: usize) -> io::Result<()> {
+async fn connect(
+    client: impl AsyncRead + AsyncWrite + Unpin,
+    backend: u16,
+    broker_count: usize,
+) -> io::Result<()> {
     let server = TcpStream::connect(("127.0.0.1", backend)).await?;
-    let (client_read, mut client_write) = client.into_split();
+    let (client_read, mut client_write) = tokio::io::split(client);
     let (mut server_read, server_write) = server.into_split();
     tokio::try_join!(forward(client_read, server_write, broker_count), async {
         tokio::io::copy(&mut server_read, &mut client_write).await?;
@@ -49,7 +63,7 @@ async fn connect(client: TcpStream, backend: u16, broker_count: usize) -> io::Re
 }
 
 async fn forward(
-    mut source: OwnedReadHalf,
+    mut source: impl AsyncRead + Unpin,
     mut target: OwnedWriteHalf,
     broker_count: usize,
 ) -> io::Result<()> {

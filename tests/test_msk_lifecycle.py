@@ -80,7 +80,7 @@ def test_broker_messages_and_offsets_survive_restart(emulator, crash):
         consumer.close()
     del producer, admin
     with sqlite3.connect(database) as db:
-        ports = [port for broker in json.loads(db.execute("SELECT brokers FROM msk_clusters").fetchone()[0]) for port in broker.values()]
+        ports = [port for broker in json.loads(db.execute("SELECT brokers FROM msk_clusters").fetchone()[0]) for port in broker.values() if port is not None]
     process.send_signal(signal.SIGKILL if crash else signal.SIGTERM)
     process.wait(timeout=30)
     _, restored_endpoint, _ = emulator()
@@ -96,21 +96,21 @@ def test_broker_messages_and_offsets_survive_restart(emulator, crash):
         consumer.close()
     kafka.delete_cluster(ClusterArn=arn)
     assert_closed(ports)
-    assert not list(database.with_suffix(".msk").iterdir())
+    assert not [p for p in database.with_suffix(".msk").iterdir() if p.is_dir()]
 
 
 def test_delete_during_startup_releases_brokers(emulator):
     _, endpoint, database = emulator()
     kafka, arn = create_cluster(endpoint)
     with sqlite3.connect(database) as db:
-        ports = [port for broker in json.loads(db.execute("SELECT brokers FROM msk_clusters").fetchone()[0]) for port in broker.values()]
+        ports = [port for broker in json.loads(db.execute("SELECT brokers FROM msk_clusters").fetchone()[0]) for port in broker.values() if port is not None]
     kafka.delete_cluster(ClusterArn=arn)
     with pytest.raises(ClientError) as error:
         kafka.describe_cluster(ClusterArn=arn)
     assert error.value.response["Error"]["Code"] == "NotFoundException"
     assert_closed(ports)
     time.sleep(0.3)
-    assert not list(database.with_suffix(".msk").iterdir())
+    assert not [p for p in database.with_suffix(".msk").iterdir() if p.is_dir()]
 
 
 def test_broker_failure_is_reported_and_connections_close(emulator):
@@ -118,7 +118,7 @@ def test_broker_failure_is_reported_and_connections_close(emulator):
     kafka, arn = create_cluster(endpoint)
     wait_active(kafka, arn)
     with sqlite3.connect(database) as db:
-        ports = [port for broker in json.loads(db.execute("SELECT brokers FROM msk_clusters").fetchone()[0]) for port in broker.values()]
+        ports = [port for broker in json.loads(db.execute("SELECT brokers FROM msk_clusters").fetchone()[0]) for port in broker.values() if port is not None]
     pidfile = next(database.with_suffix(".msk").glob("*/0/data/pid.lock"))
     os.kill(int(pidfile.read_text()), signal.SIGKILL)
     deadline = time.monotonic() + 5
@@ -146,7 +146,7 @@ def test_restart_finishes_interrupted_deletion(emulator):
     process.wait(timeout=10)
     emulator()
     assert kafka.list_clusters()["ClusterInfoList"] == []
-    assert not list(database.with_suffix(".msk").iterdir())
+    assert not [p for p in database.with_suffix(".msk").iterdir() if p.is_dir()]
 
 
 def test_second_process_cannot_open_live_state(emulator):
