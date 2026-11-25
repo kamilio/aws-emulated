@@ -1,6 +1,5 @@
 import json
 import os
-import re
 import signal
 import socket
 import sqlite3
@@ -15,47 +14,6 @@ from botocore.config import Config
 from botocore.exceptions import ClientError
 from confluent_kafka import Consumer, Producer, TopicPartition
 from confluent_kafka.admin import AdminClient, NewTopic
-
-
-@pytest.fixture
-def emulator(tmp_path):
-    metadata = json.loads(subprocess.check_output(["cargo", "metadata", "--no-deps", "--format-version", "1"]))
-    binary = Path(metadata["target_directory"]) / "debug" / "aws-mock"
-    redpanda = os.environ.get("AWS_MOCK_REDPANDA", str(Path(".tools/redpanda/run").resolve()))
-    database = tmp_path / "state.sqlite"
-    log = tmp_path / "server.log"
-    processes = []
-    endpoint = None
-
-    def start():
-        nonlocal endpoint
-        with log.open("w") as output:
-            process = subprocess.Popen([str(binary), "--bind", endpoint.removeprefix("http://") if endpoint else "127.0.0.1:0", "--data", str(database), "--redpanda", redpanda], stdout=output, stderr=output)
-        processes.append(process)
-        deadline = time.monotonic() + 90
-        while time.monotonic() < deadline:
-            assert process.poll() is None, log.read_text()
-            match = re.search(r"address=(127\.0\.0\.1:\d+)", log.read_text())
-            if match:
-                endpoint = f"http://{match.group(1)}"
-                try:
-                    if requests.get(f"{endpoint}/health", timeout=1).status_code == 200:
-                        return process, endpoint, database
-                except requests.ConnectionError:
-                    pass
-            time.sleep(0.05)
-        raise AssertionError(log.read_text())
-
-    yield start
-    for process in processes:
-        if process.poll() is None:
-            process.terminate()
-            try:
-                process.wait(timeout=30)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait(timeout=10)
-                raise
 
 
 def client(service, endpoint):

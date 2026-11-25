@@ -28,6 +28,13 @@ struct Args {
     endpoint: Option<String>,
     #[arg(long, env = "AWS_MOCK_REDPANDA", default_value = "redpanda")]
     redpanda: PathBuf,
+    #[arg(long, env = "AWS_MOCK_QEMU", default_value = "qemu-system-x86_64")]
+    qemu: PathBuf,
+    #[arg(long, env = "AWS_MOCK_QEMU_IMG", default_value = "qemu-img")]
+    qemu_img: PathBuf,
+    /// Map an AWS AMI ID to a local x86_64 cloud image: ami-0123456789abcdef0=/path/image.qcow2.
+    #[arg(long, env = "AWS_MOCK_EC2_IMAGE", value_delimiter = ',')]
+    ec2_image: Vec<String>,
 }
 
 struct App {
@@ -35,6 +42,8 @@ struct App {
     endpoint: String,
     messages: Notify,
     brokers: msk::Brokers,
+    instances: ec2::instances::Instances,
+    api_port: u16,
 }
 
 #[tokio::main]
@@ -71,8 +80,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         endpoint: endpoint.as_str().trim_end_matches('/').to_owned(),
         messages: Notify::new(),
         brokers: msk::Brokers::new(args.redpanda, args.data.with_extension("msk"))?,
+        instances: ec2::instances::Instances::new(
+            args.qemu,
+            args.qemu_img,
+            args.ec2_image,
+            args.data.with_extension("ec2"),
+        )?,
+        api_port: address.port(),
     });
     msk::restore(&app).await?;
+    ec2::instances::restore(&app).await?;
+    let instance_monitor = tokio::spawn(ec2::instances::monitor(Arc::downgrade(&app)));
     let broker_monitor = tokio::spawn(msk::monitor(Arc::downgrade(&app)));
     let router = Router::new()
         .route(
@@ -88,8 +106,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let result = axum::serve(listener, router)
         .with_graceful_shutdown(shutdown())
         .await;
+    instance_monitor.abort();
+    let _ = instance_monitor.await;
     broker_monitor.abort();
     let _ = broker_monitor.await;
+    app.instances.stop_all().await;
     app.brokers.stop_all().await;
     result?;
     Ok(())
@@ -117,6 +138,11 @@ async fn dispatch(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    if method == Method::GET
+        && let Some(response) = ec2::instances::seed(&app, &uri)
+    {
+        return response;
+    }
     let context = protocol::Context::from_request(&headers, &uri, &app.endpoint);
     let request = match protocol::Request::parse(&method, &uri, &headers, &body) {
         Ok(request) => request,
@@ -125,7 +151,7 @@ async fn dispatch(
     tracing::debug!(service = %request.service, action = %request.action, region = %context.region, "AWS request");
     let result = match request.service.as_str() {
         "sqs" => sqs::handle(&app, &context, &request.action, request.input).await,
-        "ec2" => ec2::handle(&app, &context, &request.action, &request.input),
+        "ec2" => ec2::handle(&app, &context, &request.action, &request.input).await,
         "kafka" => msk::handle(&app, &context, &request.action, request.input).await,
         "sts" if request.action == "GetCallerIdentity" => Ok(serde_json::json!({
             "Account":context.account, "Arn":format!("arn:{}:iam::{}:root", context.partition(), context.account), "UserId":context.account

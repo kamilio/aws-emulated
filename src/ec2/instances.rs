@@ -1,0 +1,1316 @@
+use super::*;
+use base64::Engine;
+use std::{
+    collections::HashMap,
+    fs,
+    path::PathBuf,
+    process::Stdio,
+    sync::{Arc, Mutex, Weak},
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    net::TcpStream,
+    process::{Child, Command},
+};
+
+pub struct Instances {
+    qemu: PathBuf,
+    qemu_img: PathBuf,
+    images: HashMap<String, PathBuf>,
+    root: PathBuf,
+    children: Mutex<HashMap<String, Child>>,
+    operations: tokio::sync::Mutex<()>,
+}
+
+impl Instances {
+    pub fn new(
+        qemu: PathBuf,
+        qemu_img: PathBuf,
+        images: Vec<String>,
+        root: PathBuf,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        fs::create_dir_all(&root)?;
+        let mut mapped = HashMap::new();
+        for image in images {
+            let (id, path) = image
+                .split_once('=')
+                .ok_or("--ec2-image requires AMI_ID=PATH")?;
+            if !id.strip_prefix("ami-").is_some_and(|suffix| {
+                matches!(suffix.len(), 8 | 17) && suffix.bytes().all(|b| b.is_ascii_hexdigit())
+            }) {
+                return Err("Invalid AMI ID in --ec2-image".into());
+            }
+            let path = fs::canonicalize(path)?;
+            if !path.is_file() {
+                return Err("EC2 image must be a file".into());
+            }
+            if mapped.insert(id.to_owned(), path).is_some() {
+                return Err("Duplicate EC2 image mapping".into());
+            }
+        }
+        Ok(Self {
+            qemu,
+            qemu_img,
+            images: mapped,
+            root: fs::canonicalize(root)?,
+            children: Mutex::new(HashMap::new()),
+            operations: tokio::sync::Mutex::new(()),
+        })
+    }
+
+    fn directory(&self, id: &str) -> PathBuf {
+        self.root.join(id)
+    }
+
+    async fn prepare_disk(&self, id: &str, image: &str, size: u64) -> Result<(), Error> {
+        let source = self.images.get(image).ok_or_else(|| {
+            Error::new(
+                "InvalidAMIID.NotFound",
+                "Map the requested AMI to a local cloud image with --ec2-image AMI_ID=PATH",
+            )
+        })?;
+        let root = self.directory(id);
+        fs::create_dir_all(&root).map_err(runtime_error)?;
+        let disk = root.join("root.qcow2");
+        if disk.exists() {
+            return Ok(());
+        }
+        let info = Command::new(&self.qemu_img)
+            .args(["info", "--output=json"])
+            .arg(source)
+            .output()
+            .await
+            .map_err(runtime_error)?;
+        if !info.status.success() {
+            return Err(runtime_error(String::from_utf8_lossy(&info.stderr)));
+        }
+        let info: Value = serde_json::from_slice(&info.stdout)?;
+        if info["format"] != "qcow2" {
+            return Err(invalid("The mapped image must use qcow2 format"));
+        }
+        if info["virtual-size"]
+            .as_u64()
+            .is_none_or(|bytes| bytes > size * 1024 * 1024 * 1024)
+        {
+            return Err(invalid("Root volume is smaller than the mapped image"));
+        }
+        let result = Command::new(&self.qemu_img)
+            .args(["create", "-f", "qcow2", "-F", "qcow2", "-b"])
+            .arg(source)
+            .arg(disk)
+            .arg(format!("{size}G"))
+            .output()
+            .await
+            .map_err(runtime_error)?;
+        if !result.status.success() {
+            return Err(runtime_error(String::from_utf8_lossy(&result.stderr)));
+        }
+        Ok(())
+    }
+
+    async fn start(&self, instance: &Value, attrs: &Value, api_port: u16) -> Result<(), Error> {
+        let id = text(instance, "instanceId");
+        let directory = self.directory(id);
+        let port = attrs["qmpPort"]
+            .as_u64()
+            .ok_or_else(|| Error::internal("Missing VM control port"))? as u16;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        // A broker/VM parent-death signal is asynchronous: wait for an old VM to
+        // release its control port before reusing the disk after an emulator crash.
+        while TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
+            if tokio::time::Instant::now() >= deadline {
+                return Err(runtime_error("Previous VM has not stopped"));
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let log = fs::File::options()
+            .create(true)
+            .append(true)
+            .open(directory.join("qemu.log"))
+            .map_err(runtime_error)?;
+        let mut net = format!(
+            "user,id=net0,net={},host={},dns={},dhcpstart={}",
+            text(attrs, "network"),
+            text(attrs, "gateway"),
+            text(attrs, "dns"),
+            text(instance, "privateIpAddress")
+        );
+        for port in attrs["ports"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_u64)
+        {
+            net.push_str(&format!(
+                ",hostfwd=tcp:{}:{port}-:{port}",
+                text(attrs, "localAddress")
+            ));
+        }
+        let block = json!({"driver":"qcow2","node-name":"root","file":{"driver":"file","filename":directory.join("root.qcow2")}});
+        let (cpus, memory) = instance_size(text(instance, "instanceType"))
+            .ok_or_else(|| Error::unsupported("Instance type"))?;
+        let mut command = Command::new(&self.qemu);
+        command
+            .kill_on_drop(true)
+            .args([
+                "-accel",
+                "tcg,thread=multi",
+                "-machine",
+                "q35",
+                "-cpu",
+                "max",
+                "-smp",
+                &cpus.to_string(),
+                "-m",
+                &memory.to_string(),
+                "-display",
+                "none",
+                "-vga",
+                "none",
+                "-monitor",
+                "none",
+                "-serial",
+            ])
+            .arg(format!("file:{}", directory.join("console.log").display()))
+            .arg("-qmp")
+            .arg(format!("tcp:127.0.0.1:{port},server=on,wait=off"))
+            .arg("-blockdev")
+            .arg(block.to_string())
+            .args(["-device", "virtio-blk-pci,drive=root", "-netdev"])
+            .arg(net)
+            .arg("-device")
+            .arg(format!(
+                "virtio-net-pci,netdev=net0,romfile=,mac={}",
+                text(&instance["networkInterfaceSet"][0], "macAddress")
+            ))
+            .arg("-smbios")
+            .arg(format!(
+                "type=1,serial=ds=nocloud-net;s=http://{}:{api_port}/__aws_mock/ec2/{id}/{}/",
+                text(attrs, "gateway"),
+                text(attrs, "seedToken")
+            ))
+            .stdin(Stdio::null())
+            .stdout(log.try_clone().map_err(runtime_error)?)
+            .stderr(log);
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::process::CommandExt;
+            let parent = nix::unistd::getpid();
+            // Only async-signal-safe syscalls execute between fork and exec.
+            unsafe {
+                command.as_std_mut().pre_exec(move || {
+                    nix::sys::prctl::set_pdeathsig(nix::sys::signal::Signal::SIGTERM)
+                        .map_err(std::io::Error::from)?;
+                    if nix::unistd::getppid() != parent {
+                        return Err(std::io::Error::from(nix::errno::Errno::ECHILD));
+                    }
+                    Ok(())
+                });
+            }
+        }
+        let mut child = command.spawn().map_err(runtime_error)?;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            if let Some(status) = child.try_wait().map_err(runtime_error)? {
+                return Err(runtime_error(format!(
+                    "QEMU exited ({status}); see {}",
+                    directory.join("qemu.log").display()
+                )));
+            }
+            if qmp(port, "query-status").await.is_ok() {
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                let _ = child.kill().await;
+                return Err(runtime_error("QEMU control endpoint did not become ready"));
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        self.children
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(id.to_owned(), child);
+        Ok(())
+    }
+
+    async fn stop(&self, id: &str, attrs: &Value, graceful: bool) {
+        let child = self
+            .children
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(id);
+        if let Some(mut child) = child {
+            if graceful {
+                let _ = qmp(
+                    attrs["qmpPort"].as_u64().unwrap_or(0) as u16,
+                    "system_powerdown",
+                )
+                .await;
+                if tokio::time::timeout(Duration::from_secs(30), child.wait())
+                    .await
+                    .is_ok()
+                {
+                    return;
+                }
+            }
+            if let Some(pid) = child.id() {
+                let _ = nix::sys::signal::kill(
+                    nix::unistd::Pid::from_raw(pid as i32),
+                    nix::sys::signal::Signal::SIGTERM,
+                );
+            }
+            if tokio::time::timeout(Duration::from_secs(10), child.wait())
+                .await
+                .is_err()
+            {
+                let _ = child.kill().await;
+            }
+        }
+    }
+
+    pub async fn stop_all(&self) {
+        let children = std::mem::take(
+            &mut *self
+                .children
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        for (_, mut child) in children {
+            if let Some(pid) = child.id() {
+                let _ = nix::sys::signal::kill(
+                    nix::unistd::Pid::from_raw(pid as i32),
+                    nix::sys::signal::Signal::SIGTERM,
+                );
+            }
+            if tokio::time::timeout(Duration::from_secs(10), child.wait())
+                .await
+                .is_err()
+            {
+                let _ = child.kill().await;
+            }
+        }
+    }
+}
+
+fn instance_size(kind: &str) -> Option<(u16, u64)> {
+    match kind {
+        "t2.micro" => Some((1, 1024)),
+        "t2.small" => Some((1, 2048)),
+        "t3.micro" => Some((2, 1024)),
+        "t3.small" => Some((2, 2048)),
+        "t3.medium" => Some((2, 4096)),
+        _ => None,
+    }
+}
+
+fn runtime_error(error: impl std::fmt::Display) -> Error {
+    Error::internal(error.to_string())
+}
+
+async fn qmp(port: u16, command: &str) -> Result<Value, Error> {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let stream = TcpStream::connect(("127.0.0.1", port)).await?;
+        let (read, mut write) = stream.into_split();
+        let mut lines = BufReader::new(read).lines();
+        lines
+            .next_line()
+            .await?
+            .ok_or_else(|| std::io::Error::other("QMP disconnected"))?;
+        for operation in ["qmp_capabilities", command] {
+            write
+                .write_all(format!("{}\n", json!({"execute":operation})).as_bytes())
+                .await?;
+            loop {
+                let line = lines
+                    .next_line()
+                    .await?
+                    .ok_or_else(|| std::io::Error::other("QMP disconnected"))?;
+                let value: Value = serde_json::from_str(&line)?;
+                if value.get("error").is_some() {
+                    return Err(std::io::Error::other(value.to_string()));
+                }
+                if let Some(result) = value.get("return") {
+                    if operation == command {
+                        return Ok(result.clone());
+                    }
+                    break;
+                }
+            }
+        }
+        Err(std::io::Error::other("QMP sent no result"))
+    })
+    .await
+    .map_err(runtime_error)?
+    .map_err(runtime_error)
+}
+
+pub fn handles(action: &str) -> bool {
+    matches!(
+        action,
+        "RunInstances"
+            | "DescribeInstances"
+            | "StartInstances"
+            | "StopInstances"
+            | "RebootInstances"
+            | "TerminateInstances"
+            | "DescribeInstanceAttribute"
+            | "ModifyInstanceAttribute"
+            | "DescribeInstanceStatus"
+            | "DescribeInstanceCreditSpecifications"
+            | "GetConsoleOutput"
+            | "DescribeImages"
+            | "DescribeInstanceTypes"
+            | "DescribeVolumes"
+            | "DeleteVolume"
+            | "DescribeVolumesModifications"
+    )
+}
+
+fn attributes(db: &Connection, ctx: &Context, id: &str) -> Result<Value, Error> {
+    let value:String=db.query_row("SELECT attributes FROM ec2_resources WHERE account=?1 AND region=?2 AND kind='instance' AND id=?3",params![ctx.account,ctx.region,id],|r|r.get(0))?;
+    Ok(serde_json::from_str(&value)?)
+}
+fn save_attributes(db: &Connection, ctx: &Context, id: &str, attrs: &Value) -> Result<(), Error> {
+    db.execute("UPDATE ec2_resources SET attributes=?1 WHERE account=?2 AND region=?3 AND kind='instance' AND id=?4",params![attrs.to_string(),ctx.account,ctx.region,id])?;
+    Ok(())
+}
+fn state(code: u32, name: &str) -> Value {
+    json!({"code":code,"name":name})
+}
+
+pub async fn handle(
+    app: &Arc<App>,
+    ctx: &Context,
+    action: &str,
+    input: &Value,
+) -> Result<Value, Error> {
+    match action {
+        "RunInstances" => run(app, ctx, input).await,
+        "StartInstances" | "StopInstances" | "TerminateInstances" | "RebootInstances" => {
+            transition(app, ctx, action, input).await
+        }
+        _ => read_or_modify(app, ctx, action, input),
+    }
+}
+
+async fn run(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<Value, Error> {
+    let _operation = app.instances.operations.lock().await;
+    let image = required(input, "ImageId")?;
+    if !app.instances.images.contains_key(image) {
+        return Err(Error::new(
+            "InvalidAMIID.NotFound",
+            "Map the requested AMI to a local cloud image with --ec2-image AMI_ID=PATH",
+        ));
+    }
+    if input["MinCount"].as_str() != Some("1") || input["MaxCount"].as_str() != Some("1") {
+        return Err(Error::unsupported(
+            "Launching multiple EC2 instances in one request",
+        ));
+    }
+    let instance_type = input["InstanceType"].as_str().unwrap_or("t3.micro");
+    let (cpus, _) = instance_size(instance_type).ok_or_else(|| {
+        Error::unsupported(
+            "This VM runtime currently supports t2.micro/small and t3.micro/small/medium",
+        )
+    })?;
+    for field in [
+        "LaunchTemplate.",
+        "IamInstanceProfile.",
+        "KeyName",
+        "Ipv6",
+        "InstanceMarketOptions.",
+    ] {
+        if input
+            .as_object()
+            .into_iter()
+            .flatten()
+            .any(|(key, _)| key.starts_with(field))
+        {
+            return Err(Error::unsupported(field));
+        }
+    }
+    for field in ["HibernationOptions.Configured", "EnclaveOptions.Enabled"] {
+        if input[field] == "true" {
+            return Err(Error::unsupported(field));
+        }
+    }
+    if input["Placement.Tenancy"]
+        .as_str()
+        .is_some_and(|value| value != "default")
+    {
+        return Err(Error::unsupported("Dedicated instance tenancy"));
+    }
+    if input["MetadataOptions.HttpEndpoint"]
+        .as_str()
+        .is_some_and(|value| !value.is_empty() && value != "disabled")
+    {
+        return Err(Error::unsupported("EC2 instance metadata endpoint"));
+    }
+    if input["InstanceInitiatedShutdownBehavior"]
+        .as_str()
+        .is_some_and(|value| !value.is_empty() && value != "stop")
+    {
+        return Err(Error::unsupported("Instance-initiated termination"));
+    }
+    if input["Monitoring.Enabled"] == "true" {
+        return Err(Error::unsupported("Detailed EC2 monitoring"));
+    }
+    let user_data = base64::engine::general_purpose::STANDARD
+        .decode(input["UserData"].as_str().unwrap_or_default())
+        .map_err(|_| invalid("Invalid base64 user data"))?;
+    let user_data = String::from_utf8(user_data).map_err(|_| invalid("User data must be UTF-8"))?;
+    let (instance, attrs, size) = {
+        let mut db = app.store.lock()?;
+        let tx = db.transaction()?;
+        if let Some(token) = input["ClientToken"].as_str() {
+            let mut stmt=tx.prepare("SELECT document,attributes FROM ec2_resources WHERE account=?1 AND region=?2 AND kind='instance' AND json_extract(attributes,'$.clientToken')=?3")?;
+            if let Some((document, attrs)) = stmt
+                .query_row(params![ctx.account, ctx.region, token], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .optional()?
+            {
+                let attrs: Value = serde_json::from_str(&attrs)?;
+                if attrs["request"] != *input {
+                    return Err(Error::new(
+                        "IdempotentParameterMismatch",
+                        "Client token was used with different parameters",
+                    ));
+                }
+                let instance: Value = serde_json::from_str(&document)?;
+                return Ok(
+                    json!({"reservationId":instance["reservationId"],"ownerId":ctx.account,"instancesSet":[instance]}),
+                );
+            }
+        }
+        let interfaces = indexed(input, "NetworkInterface");
+        if interfaces.len() > 1 {
+            return Err(Error::unsupported("Multiple instance network interfaces"));
+        }
+        let spec = interfaces.first();
+        if spec.is_some_and(|s| text(s, "DeviceIndex") != "0") {
+            return Err(invalid(
+                "Primary network interface DeviceIndex must be zero",
+            ));
+        }
+        let (mut interface, created) = if let Some(id) =
+            spec.and_then(|s| s["NetworkInterfaceId"].as_str())
+        {
+            if input.get("SubnetId").is_some() || !values(input, "SecurityGroupId").is_empty() {
+                return Err(invalid(
+                    "Cannot combine an existing network interface with SubnetId or SecurityGroupIds",
+                ));
+            }
+            let interface = load(&tx, ctx, "network-interface", id)?;
+            if interface["status"] != "available" {
+                return Err(Error::new(
+                    "InvalidNetworkInterface.InUse",
+                    "Network interface is already attached",
+                ));
+            }
+            (interface, false)
+        } else {
+            let mut interface_input = spec.cloned().unwrap_or_else(|| input.clone());
+            if let Some(spec) = spec {
+                for (index, group) in values(spec, "SecurityGroupId").iter().enumerate() {
+                    interface_input[format!("SecurityGroupId.{}", index + 1)] = json!(group);
+                }
+            }
+            for field in [
+                "AssociatePublicIpAddress",
+                "DeviceIndex",
+                "DeleteOnTermination",
+            ] {
+                interface_input
+                    .as_object_mut()
+                    .expect("network interface request")
+                    .remove(field);
+            }
+            (create_interface(&tx, ctx, &interface_input)?, true)
+        };
+        let subnet = load(&tx, ctx, "subnet", text(&interface, "subnetId"))?;
+        if input["Placement.AvailabilityZone"]
+            .as_str()
+            .is_some_and(|zone| !zone.is_empty() && zone != text(&subnet, "availabilityZone"))
+        {
+            return Err(invalid("Instance placement differs from its subnet"));
+        }
+        let mappings = indexed(input, "BlockDeviceMapping");
+        if mappings.len() > 1 {
+            return Err(Error::unsupported("Additional instance block devices"));
+        }
+        let mapping = mappings.first().cloned().unwrap_or_else(|| json!({}));
+        if mapping["Ebs.Encrypted"] == "true" || mapping.get("Ebs.KmsKeyId").is_some() {
+            return Err(Error::unsupported("Encrypted EBS volumes"));
+        }
+        let size = mapping["Ebs.VolumeSize"]
+            .as_str()
+            .unwrap_or("8")
+            .parse::<u64>()
+            .ok()
+            .filter(|size| *size >= 3 && *size <= 16384)
+            .ok_or_else(|| invalid("Invalid root volume size"))?;
+        let id = new_id("i");
+        let bytes = uuid::Uuid::new_v4().into_bytes();
+        let local_address = format!(
+            "127.{}.{}.{}",
+            64 + bytes[0] % 64,
+            bytes[1],
+            1 + bytes[2] % 254
+        );
+        if !created && spec.is_some_and(|s| s["AssociatePublicIpAddress"] == "true") {
+            return Err(invalid(
+                "Cannot automatically assign a public address to an existing interface",
+            ));
+        }
+        let public = spec
+            .and_then(|s| s["AssociatePublicIpAddress"].as_str())
+            .map(boolean)
+            .transpose()?
+            .unwrap_or(created && subnet["mapPublicIpOnLaunch"] == true);
+        let mut ports = std::collections::BTreeSet::new();
+        if public {
+            for rule in list(&tx, ctx, "security-group-rule")? {
+                if rule["isEgress"] != false
+                    || !interface["groupSet"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .any(|g| g["groupId"] == rule["groupId"])
+                    || !matches!(text(&rule, "ipProtocol"), "tcp" | "6")
+                {
+                    continue;
+                }
+                if let (Some(from), Some(to)) = (rule["fromPort"].as_u64(), rule["toPort"].as_u64())
+                {
+                    if from == 0 || to < from || to > 65535 || to - from > 127 {
+                        return Err(Error::unsupported(
+                            "Publishing TCP port ranges larger than 128 ports",
+                        ));
+                    }
+                    ports.extend(from..=to);
+                }
+            }
+        }
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(runtime_error)?;
+        let qmp_port = listener.local_addr().map_err(runtime_error)?.port();
+        let volume = new_id("vol");
+        let now = chrono::Utc::now().to_rfc3339();
+        let delete_on_termination = mapping["Ebs.DeleteOnTermination"]
+            .as_str()
+            .map(boolean)
+            .transpose()?
+            .unwrap_or(true);
+        let volume_type = mapping["Ebs.VolumeType"].as_str().unwrap_or("gp3");
+        let (iops, throughput) = match volume_type {
+            "gp3" => {
+                let iops = mapping["Ebs.Iops"]
+                    .as_str()
+                    .unwrap_or("3000")
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|value| (3000..=80000).contains(value))
+                    .ok_or_else(|| invalid("Invalid gp3 IOPS"))?;
+                let throughput = mapping["Ebs.Throughput"]
+                    .as_str()
+                    .unwrap_or("125")
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|value| (125..=2000).contains(value))
+                    .ok_or_else(|| invalid("Invalid gp3 throughput"))?;
+                (iops, Some(throughput))
+            }
+            "gp2" => {
+                if mapping.get("Ebs.Iops").is_some() || mapping.get("Ebs.Throughput").is_some() {
+                    return Err(invalid(
+                        "IOPS and throughput cannot be specified for gp2 volumes",
+                    ));
+                }
+                ((size * 3).clamp(100, 16000), None)
+            }
+            _ => {
+                return Err(Error::unsupported(
+                    "Only gp2 and gp3 root volumes are currently supported",
+                ));
+            }
+        };
+        let volume_info = json!({"volumeId":volume,"size":size,"availabilityZone":subnet["availabilityZone"],"status":"in-use","volumeType":volume_type,"encrypted":false,"iops":iops,"throughput":throughput,"multiAttachEnabled":false,"createTime":now,"attachmentSet":[{"volumeId":volume,"instanceId":id,"device":"/dev/vda","status":"attached","attachTime":now,"deleteOnTermination":delete_on_termination}],"tagSet":tags(input,"volume")?});
+        save(&tx, ctx, "volume", &volume, &volume_info)?;
+        tx.execute("UPDATE ec2_resources SET attributes=?1 WHERE account=?2 AND region=?3 AND kind='volume' AND id=?4", params![json!({"diskInstanceId":id}).to_string(), ctx.account, ctx.region, volume])?;
+        interface["status"] = json!("in-use");
+        interface["attachment"] = json!({"attachmentId":new_id("eni-attach"),"instanceId":id,"instanceOwnerId":ctx.account,"deviceIndex":0,"networkCardIndex":0,"status":"attached","attachTime":now,"deleteOnTermination":spec.and_then(|s|s["DeleteOnTermination"].as_str()).map(boolean).transpose()?.unwrap_or(created)});
+        if public {
+            interface["association"] = json!({"publicIp":local_address,"publicDnsName":local_address,"ipOwnerId":ctx.account});
+        }
+        save(
+            &tx,
+            ctx,
+            "network-interface",
+            text(&interface, "networkInterfaceId"),
+            &interface,
+        )?;
+        let mut instance = json!({"instanceId":id,"reservationId":new_id("r"),"imageId":image,"instanceType":instance_type,"instanceState":state(0,"pending"),"launchTime":now,"architecture":"x86_64","virtualizationType":"hvm","hypervisor":"xen","rootDeviceType":"ebs","rootDeviceName":"/dev/vda","subnetId":interface["subnetId"],"vpcId":interface["vpcId"],"privateIpAddress":interface["privateIpAddress"],"privateDnsName":interface["privateDnsName"],"dnsName":"","sourceDestCheck":true,"ebsOptimized":false,"enaSupport":true,"placement":{"availabilityZone":subnet["availabilityZone"],"tenancy":"default"},"monitoring":{"state":"disabled"},"groupSet":interface["groupSet"],"networkInterfaceSet":[interface],"blockDeviceMapping":[{"deviceName":"/dev/vda","ebs":{"volumeId":volume,"status":"attached","attachTime":now,"deleteOnTermination":delete_on_termination}}],"metadataOptions":{"state":"applied","httpEndpoint":"disabled","httpTokens":"optional","httpPutResponseHopLimit":1,"httpProtocolIpv6":"disabled","instanceMetadataTags":"disabled"},"maintenanceOptions":{"autoRecovery":"default"},"privateDnsNameOptions":{"hostnameType":"ip-name","enableResourceNameDnsARecord":false,"enableResourceNameDnsAAAARecord":false},"cpuOptions":{"coreCount":1,"threadsPerCore":cpus},"tagSet":tags(input,"instance")?});
+        if public {
+            instance["ipAddress"] = json!(local_address);
+            instance["dnsName"] = json!(local_address);
+        }
+        let attrs = json!({"createdInterfaceId":if created {interface["networkInterfaceId"].clone()} else {Value::Null},"clientToken":input["ClientToken"],"request":input,"userData":user_data,"seedToken":uuid::Uuid::new_v4().simple().to_string(),"network":subnet["cidrBlock"],"gateway":std::net::Ipv4Addr::from(u32::from(cidr(text(&subnet,"cidrBlock"))?.network())+1).to_string(),"dns":std::net::Ipv4Addr::from(u32::from(cidr(text(&subnet,"cidrBlock"))?.network())+2).to_string(),"qmpPort":qmp_port,"localAddress":local_address,"ports":ports,"disableApiTermination":input["DisableApiTermination"].as_str().map(boolean).transpose()?.unwrap_or(false),"disableApiStop":input["DisableApiStop"].as_str().map(boolean).transpose()?.unwrap_or(false),"instanceInitiatedShutdownBehavior":"stop"});
+        save(&tx, ctx, "instance", &id, &instance)?;
+        save_attributes(&tx, ctx, &id, &attrs)?;
+        tx.commit()?;
+        (instance, attrs, size)
+    };
+    let id = text(&instance, "instanceId");
+    let result = async {
+        app.instances.prepare_disk(id, image, size).await?;
+        app.instances.start(&instance, &attrs, app.api_port).await
+    }
+    .await;
+    let mut instance = instance;
+    let mut db = app.store.lock()?;
+    if let Err(error) = result {
+        let tx = db.transaction()?;
+        let id = text(&instance, "instanceId").to_owned();
+        for mapping in instance["blockDeviceMapping"]
+            .as_array_mut()
+            .into_iter()
+            .flatten()
+        {
+            mapping["ebs"]["deleteOnTermination"] = json!(true);
+        }
+        // Launch failure must retain caller-owned interfaces and remove interfaces
+        // allocated by this request, regardless of successful-launch termination flags.
+        for interface in instance["networkInterfaceSet"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            let mut interface = load(
+                &tx,
+                ctx,
+                "network-interface",
+                text(interface, "networkInterfaceId"),
+            )?;
+            interface["attachment"]["deleteOnTermination"] =
+                json!(attrs["createdInterfaceId"] == interface["networkInterfaceId"]);
+            save(
+                &tx,
+                ctx,
+                "network-interface",
+                text(&interface, "networkInterfaceId"),
+                &interface,
+            )?;
+        }
+        finish_termination(app, &tx, ctx, &id, &mut instance)?;
+        remove(&tx, ctx, "instance", &id)?;
+        tx.commit()?;
+        return Err(error);
+    }
+    instance["instanceState"] = state(16, "running");
+    save(
+        &db,
+        ctx,
+        "instance",
+        text(&instance, "instanceId"),
+        &instance,
+    )?;
+    Ok(
+        json!({"reservationId":instance["reservationId"],"ownerId":ctx.account,"instancesSet":[instance]}),
+    )
+}
+
+async fn transition(
+    app: &Arc<App>,
+    ctx: &Context,
+    action: &str,
+    input: &Value,
+) -> Result<Value, Error> {
+    let _operation = app.instances.operations.lock().await;
+    let ids = values(input, "InstanceId");
+    if ids.is_empty() {
+        return Err(invalid("InstanceId is required"));
+    }
+    let instances = {
+        let db = app.store.lock()?;
+        ids.iter()
+            .map(|id| Ok((load(&db, ctx, "instance", id)?, attributes(&db, ctx, id)?)))
+            .collect::<Result<Vec<_>, Error>>()?
+    };
+    for (instance, attrs) in &instances {
+        if action == "TerminateInstances" && attrs["disableApiTermination"] == true {
+            return Err(Error::new(
+                "OperationNotPermitted",
+                "Instance termination protection is enabled",
+            ));
+        }
+        if action == "StopInstances" && attrs["disableApiStop"] == true {
+            return Err(Error::new(
+                "OperationNotPermitted",
+                "Instance stop protection is enabled",
+            ));
+        }
+        if matches!(
+            action,
+            "StartInstances" | "StopInstances" | "RebootInstances"
+        ) && instance["instanceState"]["name"] == "terminated"
+        {
+            return Err(Error::new(
+                "IncorrectInstanceState",
+                "Instance is terminated",
+            ));
+        }
+        if action == "RebootInstances" && instance["instanceState"]["name"] != "running" {
+            return Err(Error::new(
+                "IncorrectInstanceState",
+                "Instance is not running",
+            ));
+        }
+    }
+    let mut results = vec![];
+    for (mut instance, attrs) in instances {
+        let id = text(&instance, "instanceId").to_owned();
+        let previous = instance["instanceState"].clone();
+        match action {
+            "StartInstances" => {
+                if previous["name"] != "running" {
+                    app.instances.start(&instance, &attrs, app.api_port).await?;
+                    instance["instanceState"] = state(16, "running");
+                    instance
+                        .as_object_mut()
+                        .expect("instance")
+                        .remove("stateReason");
+                }
+            }
+            "RebootInstances" => {
+                qmp(
+                    attrs["qmpPort"].as_u64().unwrap_or(0) as u16,
+                    "system_reset",
+                )
+                .await?;
+            }
+            "StopInstances" | "TerminateInstances" => {
+                let terminating = action == "TerminateInstances";
+                if previous["name"] != "terminated" {
+                    instance["instanceState"] = if terminating {
+                        state(32, "shutting-down")
+                    } else {
+                        state(64, "stopping")
+                    };
+                    {
+                        let db = app.store.lock()?;
+                        save(&db, ctx, "instance", &id, &instance)?;
+                    }
+                    app.instances
+                        .stop(&id, &attrs, input["Force"] != "true")
+                        .await;
+                    if terminating {
+                        let mut db = app.store.lock()?;
+                        let tx = db.transaction()?;
+                        finish_termination(app, &tx, ctx, &id, &mut instance)?;
+                        tx.commit()?;
+                    } else {
+                        instance["instanceState"] = state(80, "stopped");
+                    }
+                }
+            }
+            _ => unreachable!(),
+        }
+        {
+            let db = app.store.lock()?;
+            save(&db, ctx, "instance", &id, &instance)?;
+        }
+        results.push(json!({"instanceId":id,"previousState":previous,"currentState":instance["instanceState"]}));
+    }
+    Ok(if action == "RebootInstances" {
+        json!({"return":true})
+    } else {
+        json!({"instancesSet":results})
+    })
+}
+
+fn finish_termination(
+    app: &App,
+    db: &Connection,
+    ctx: &Context,
+    id: &str,
+    instance: &mut Value,
+) -> Result<(), Error> {
+    for interface in instance["networkInterfaceSet"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        let mut interface = load(
+            db,
+            ctx,
+            "network-interface",
+            text(interface, "networkInterfaceId"),
+        )?;
+        if interface["attachment"]["deleteOnTermination"] == true {
+            remove(
+                db,
+                ctx,
+                "network-interface",
+                text(&interface, "networkInterfaceId"),
+            )?;
+            update_subnet_capacity(db, ctx, text(&interface, "subnetId"))?;
+        } else {
+            interface["status"] = json!("available");
+            interface
+                .as_object_mut()
+                .expect("interface")
+                .remove("attachment");
+            if interface["association"]["publicIp"] == instance["ipAddress"] {
+                interface
+                    .as_object_mut()
+                    .expect("interface")
+                    .remove("association");
+            }
+            save(
+                db,
+                ctx,
+                "network-interface",
+                text(&interface, "networkInterfaceId"),
+                &interface,
+            )?;
+        }
+    }
+    let mut keep_disk = false;
+    for mapping in instance["blockDeviceMapping"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        let volume_id = text(&mapping["ebs"], "volumeId");
+        if mapping["ebs"]["deleteOnTermination"] == true {
+            remove(db, ctx, "volume", volume_id)?;
+        } else {
+            keep_disk = true;
+            let mut volume = load(db, ctx, "volume", volume_id)?;
+            volume["status"] = json!("available");
+            volume["attachmentSet"] = json!([]);
+            save(db, ctx, "volume", volume_id, &volume)?;
+        }
+    }
+    if !keep_disk && app.instances.directory(id).exists() {
+        fs::remove_dir_all(app.instances.directory(id)).map_err(runtime_error)?;
+    }
+    instance["networkInterfaceSet"] = json!([]);
+    instance["blockDeviceMapping"] = json!([]);
+    instance["instanceState"] = state(48, "terminated");
+    save(db, ctx, "instance", id, instance)?;
+    Ok(())
+}
+
+fn read_or_modify(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
+    let mut db = app.store.lock()?;
+    let tx = db.transaction()?;
+    let result = match action {
+        "DescribeInstances" => {
+            let instances = selected(&tx, ctx, "instance", "InstanceId", input)?;
+            let mut reservations: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+            for mut instance in instances {
+                for interface in instance["networkInterfaceSet"]
+                    .as_array_mut()
+                    .into_iter()
+                    .flatten()
+                {
+                    *interface = load(
+                        &tx,
+                        ctx,
+                        "network-interface",
+                        text(interface, "networkInterfaceId"),
+                    )?;
+                }
+                reservations
+                    .entry(text(&instance, "reservationId").to_owned())
+                    .or_default()
+                    .push(instance);
+            }
+            json!({"reservationSet":reservations.into_iter().map(|(id,instances)|json!({"reservationId":id,"ownerId":ctx.account,"instancesSet":instances})).collect::<Vec<_>>()})
+        }
+        "DescribeInstanceAttribute" => {
+            let id = required(input, "InstanceId")?;
+            let instance = load(&tx, ctx, "instance", id)?;
+            let attrs = attributes(&tx, ctx, id)?;
+            let field = required(input, "Attribute")?;
+            match field {
+                "userData" => {
+                    json!({"instanceId":id,"userData":{"value":base64::engine::general_purpose::STANDARD.encode(text(&attrs,"userData"))}})
+                }
+                "disableApiTermination"
+                | "disableApiStop"
+                | "instanceInitiatedShutdownBehavior" => {
+                    json!({"instanceId":id,field:{"value":attrs[field]}})
+                }
+                "sourceDestCheck" | "instanceType" | "rootDeviceName" | "ebsOptimized"
+                | "enaSupport" => json!({"instanceId":id,field:{"value":instance[field]}}),
+                "groupSet" | "blockDeviceMapping" => json!({"instanceId":id,field:instance[field]}),
+                _ => return Err(Error::unsupported(field)),
+            }
+        }
+        "ModifyInstanceAttribute" => {
+            let id = required(input, "InstanceId")?;
+            let mut instance = load(&tx, ctx, "instance", id)?;
+            if instance["instanceState"]["name"] == "terminated" {
+                return Err(Error::new(
+                    "IncorrectInstanceState",
+                    "Instance is terminated",
+                ));
+            }
+            let mut attrs = attributes(&tx, ctx, id)?;
+            let mut changed = false;
+            for (field, key) in [
+                ("DisableApiTermination.Value", "disableApiTermination"),
+                ("DisableApiStop.Value", "disableApiStop"),
+            ] {
+                if let Some(value) = input[field].as_str() {
+                    attrs[key] = json!(boolean(value)?);
+                    changed = true;
+                }
+            }
+            if let Some(value) = input["SourceDestCheck.Value"].as_str() {
+                instance["sourceDestCheck"] = json!(boolean(value)?);
+                if let Some(interface) = instance["networkInterfaceSet"]
+                    .as_array()
+                    .and_then(|v| v.first())
+                {
+                    let mut interface = load(
+                        &tx,
+                        ctx,
+                        "network-interface",
+                        text(interface, "networkInterfaceId"),
+                    )?;
+                    interface["sourceDestCheck"] = instance["sourceDestCheck"].clone();
+                    save(
+                        &tx,
+                        ctx,
+                        "network-interface",
+                        text(&interface, "networkInterfaceId"),
+                        &interface,
+                    )?;
+                }
+                changed = true;
+            }
+            if let Some(data) = input["UserData.Value"].as_str() {
+                if instance["instanceState"]["name"] != "stopped" {
+                    return Err(Error::new(
+                        "IncorrectInstanceState",
+                        "Stop the instance before changing user data",
+                    ));
+                }
+                attrs["userData"] = json!(
+                    String::from_utf8(
+                        base64::engine::general_purpose::STANDARD
+                            .decode(data)
+                            .map_err(|_| invalid("Invalid user data"))?
+                    )
+                    .map_err(|_| invalid("User data must be UTF-8"))?
+                );
+                changed = true;
+            }
+            if !changed {
+                return Err(Error::unsupported("Requested instance attribute update"));
+            }
+            save(&tx, ctx, "instance", id, &instance)?;
+            save_attributes(&tx, ctx, id, &attrs)?;
+            json!({"return":true})
+        }
+        "DescribeInstanceStatus" => {
+            let mut instances = selected(&tx, ctx, "instance", "InstanceId", input)?;
+            if input["IncludeAllInstances"] != "true" {
+                instances.retain(|i| i["instanceState"]["name"] == "running");
+            }
+            json!({"instanceStatusSet":instances.iter().map(|i|json!({"instanceId":i["instanceId"],"availabilityZone":i["placement"]["availabilityZone"],"instanceState":i["instanceState"],"instanceStatus":{"status":if i["instanceState"]["name"]=="running"{"ok"}else{"not-applicable"},"details":[]},"systemStatus":{"status":if i["instanceState"]["name"]=="running"{"ok"}else{"not-applicable"},"details":[]}})).collect::<Vec<_>>()})
+        }
+        "DescribeInstanceCreditSpecifications" => {
+            json!({"instanceCreditSpecificationSet":selected(&tx,ctx,"instance","InstanceId",input)?.iter().map(|i|json!({"instanceId":i["instanceId"],"cpuCredits":"unlimited"})).collect::<Vec<_>>()})
+        }
+        "DeleteVolume" => {
+            let id = required(input, "VolumeId")?;
+            let volume = load(&tx, ctx, "volume", id)?;
+            if volume["status"] != "available" {
+                return Err(Error::new(
+                    "VolumeInUse",
+                    "The volume is attached to an instance",
+                ));
+            }
+            let attrs: String = tx.query_row("SELECT attributes FROM ec2_resources WHERE account=?1 AND region=?2 AND kind='volume' AND id=?3", params![ctx.account, ctx.region, id], |row| row.get(0))?;
+            let attrs: Value = serde_json::from_str(&attrs)?;
+            if let Some(instance) = attrs["diskInstanceId"].as_str() {
+                let instance = load(&tx, ctx, "instance", instance)?;
+                if instance["instanceState"]["name"] != "terminated" {
+                    return Err(Error::new(
+                        "VolumeInUse",
+                        "The volume still belongs to an instance",
+                    ));
+                }
+                let directory = app.instances.directory(text(&instance, "instanceId"));
+                if directory.exists() {
+                    fs::remove_dir_all(directory).map_err(runtime_error)?;
+                }
+            }
+            remove(&tx, ctx, "volume", id)?;
+            json!({"return":true})
+        }
+        "DescribeVolumes" => json!({"volumeSet":selected(&tx,ctx,"volume","VolumeId",input)?}),
+        "DescribeVolumesModifications" => json!({"volumeModificationSet":[]}),
+        "GetConsoleOutput" => {
+            let id = required(input, "InstanceId")?;
+            load(&tx, ctx, "instance", id)?;
+            let path = app.instances.directory(id).join("console.log");
+            let content = if path.exists() {
+                use std::io::{Read, Seek, SeekFrom};
+                let mut file = fs::File::open(path).map_err(runtime_error)?;
+                let offset = file
+                    .metadata()
+                    .map_err(runtime_error)?
+                    .len()
+                    .saturating_sub(64 * 1024);
+                file.seek(SeekFrom::Start(offset)).map_err(runtime_error)?;
+                let mut bytes = vec![];
+                file.take(64 * 1024)
+                    .read_to_end(&mut bytes)
+                    .map_err(runtime_error)?;
+                bytes
+            } else {
+                vec![]
+            };
+            json!({"instanceId":id,"timestamp":chrono::Utc::now().to_rfc3339(),"output":base64::engine::general_purpose::STANDARD.encode(content)})
+        }
+        "DescribeInstanceTypes" => {
+            let mut kinds = values(input, "InstanceType");
+            if kinds.is_empty() {
+                kinds = ["t2.micro", "t2.small", "t3.micro", "t3.small", "t3.medium"]
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect();
+            }
+            let mut types = vec![];
+            for kind in kinds {
+                let (cpus, memory) =
+                    instance_size(&kind).ok_or_else(|| invalid("Unknown instance type"))?;
+                types.push(json!({"instanceType":kind,"currentGeneration":true,"freeTierEligible":kind.ends_with(".micro"),"supportedUsageClasses":["on-demand"],"supportedRootDeviceTypes":["ebs"],"supportedVirtualizationTypes":["hvm"],"burstablePerformanceSupported":true,"vCpuInfo":{"defaultVCpus":cpus,"defaultCores":1,"defaultThreadsPerCore":cpus},"memoryInfo":{"sizeInMiB":memory},"processorInfo":{"supportedArchitectures":["x86_64"]},"networkInfo":{"maximumNetworkInterfaces":if kind.ends_with(".micro"){2}else{3},"ipv4AddressesPerInterface":if kind.ends_with(".micro"){2}else{4},"ipv6Supported":true}}));
+            }
+            json!({"instanceTypeSet":types})
+        }
+        "DescribeImages" => {
+            let ids = values(input, "ImageId");
+            for id in &ids {
+                if !app.instances.images.contains_key(id) {
+                    return Err(Error::new(
+                        "InvalidAMIID.NotFound",
+                        format!("AMI {id} is not mapped"),
+                    ));
+                }
+            }
+            let mut images=app.instances.images.iter().filter(|(id,_)|ids.is_empty()||ids.contains(id)).map(|(id,path)|json!({"imageId":id,"imageState":"available","name":path.file_stem().and_then(|s|s.to_str()).unwrap_or("local"),"description":"Local x86_64 cloud image","imageOwnerId":ctx.account,"isPublic":false,"architecture":"x86_64","virtualizationType":"hvm","rootDeviceType":"ebs","rootDeviceName":"/dev/vda","enaSupport":true,"imageType":"machine","creationDate":fs::metadata(path).and_then(|meta|meta.modified()).map(|modified|chrono::DateTime::<chrono::Utc>::from(modified).to_rfc3339()).unwrap_or_default(),"blockDeviceMapping":[{"deviceName":"/dev/vda","ebs":{"volumeSize":8,"volumeType":"gp3","deleteOnTermination":true,"encrypted":false}}]})).collect::<Vec<_>>();
+            let owners = values(input, "Owner");
+            if !owners.is_empty()
+                && !owners
+                    .iter()
+                    .any(|owner| owner == "self" || owner == &ctx.account)
+            {
+                images.clear();
+            }
+            for filter in indexed(input, "Filter") {
+                let field = match text(&filter, "Name") {
+                    "name" => "name",
+                    "state" => "imageState",
+                    "architecture" => "architecture",
+                    "virtualization-type" => "virtualizationType",
+                    "root-device-type" => "rootDeviceType",
+                    "image-id" => "imageId",
+                    other => return Err(Error::unsupported(other)),
+                };
+                let patterns = values(&filter, "Value")
+                    .into_iter()
+                    .map(|p| glob::Pattern::new(&p).map_err(|_| invalid("Invalid image filter")))
+                    .collect::<Result<Vec<_>, _>>()?;
+                images.retain(|image| patterns.iter().any(|p| p.matches(text(image, field))));
+            }
+            json!({"imagesSet":images})
+        }
+        _ => return Err(Error::unsupported(action)),
+    };
+    tx.commit()?;
+    Ok(result)
+}
+
+pub fn seed(app: &App, uri: &axum::http::Uri) -> Option<Response> {
+    let path = uri.path().strip_prefix("/__aws_mock/ec2/")?;
+    let parts = path.split('/').collect::<Vec<_>>();
+    let response = (|| -> Result<Response, Error> {
+        if parts.len() != 3 {
+            return Err(invalid("Invalid cloud-init path"));
+        }
+        let db = app.store.lock()?;
+        let value: Option<(String, String)> = db
+            .query_row(
+                "SELECT document,attributes FROM ec2_resources WHERE kind='instance' AND id=?1",
+                [parts[0]],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let (instance, attrs) = value.ok_or_else(|| missing("instance", parts[0]))?;
+        let instance: Value = serde_json::from_str(&instance)?;
+        let attrs: Value = serde_json::from_str(&attrs)?;
+        if attrs["seedToken"] != parts[1] || instance["instanceState"]["name"] == "terminated" {
+            return Err(invalid("Invalid cloud-init token"));
+        }
+        let body = match parts[2] {
+            "meta-data" => format!(
+                "instance-id: {}\nlocal-hostname: ip-{}\n",
+                parts[0],
+                text(&instance, "privateIpAddress").replace('.', "-")
+            ),
+            "user-data" => text(&attrs, "userData").to_owned(),
+            "vendor-data" => format!(
+                "#cloud-config\n{}\n",
+                json!({"bootcmd":[["ip","route","replace","blackhole","169.254.169.254/32"],["ip","-6","route","replace","blackhole","fd00:ec2::254/128"]]})
+            ),
+            "network-config" => {
+                "version: 2\nethernets:\n  primary:\n    match:\n      name: en*\n    dhcp4: true\n"
+                    .into()
+            }
+            _ => return Err(invalid("Unknown cloud-init resource")),
+        };
+        Ok(([("content-type", "text/plain")], body).into_response())
+    })();
+    Some(response.unwrap_or_else(|_| (StatusCode::NOT_FOUND, "Not found").into_response()))
+}
+
+pub async fn restore(app: &Arc<App>) -> Result<(), Error> {
+    let rows = {
+        let db = app.store.lock()?;
+        let mut statement = db.prepare(
+            "SELECT account,region,id,document,attributes FROM ec2_resources WHERE kind='instance'",
+        )?;
+        statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    for (account, region, id, document, attrs) in rows {
+        let ctx = Context {
+            account,
+            region,
+            endpoint: app.endpoint.clone(),
+        };
+        let mut instance: Value = serde_json::from_str(&document)?;
+        let attrs: Value = serde_json::from_str(&attrs)?;
+        match text(&instance["instanceState"], "name") {
+            "running" | "pending" => {
+                let result = async {
+                    let size = {
+                        let db = app.store.lock()?;
+                        let id = text(&instance["blockDeviceMapping"][0]["ebs"], "volumeId");
+                        load(&db, &ctx, "volume", id)?["size"]
+                            .as_u64()
+                            .ok_or_else(|| Error::internal("Missing root volume size"))?
+                    };
+                    app.instances
+                        .prepare_disk(&id, text(&instance, "imageId"), size)
+                        .await?;
+                    app.instances.start(&instance, &attrs, app.api_port).await
+                }
+                .await;
+                if let Err(error) = result {
+                    tracing::error!(%id,%error,"Could not restore EC2 instance");
+                    instance["instanceState"] = state(80, "stopped");
+                    instance["stateReason"] =
+                        json!({"code":"Client.InternalError","message":error.message});
+                } else {
+                    instance["instanceState"] = state(16, "running");
+                }
+                let db = app.store.lock()?;
+                save(&db, &ctx, "instance", &id, &instance)?;
+            }
+            "stopping" => {
+                instance["instanceState"] = state(80, "stopped");
+                let db = app.store.lock()?;
+                save(&db, &ctx, "instance", &id, &instance)?;
+            }
+            "shutting-down" => {
+                transition(
+                    app,
+                    &ctx,
+                    "TerminateInstances",
+                    &json!({"InstanceId.1":id,"Force":"true"}),
+                )
+                .await?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+pub async fn monitor(app: Weak<App>) {
+    let mut interval = tokio::time::interval(Duration::from_secs(1));
+    loop {
+        interval.tick().await;
+        let Some(app) = app.upgrade() else {
+            return;
+        };
+        let _operation = app.instances.operations.lock().await;
+        let exited = {
+            let mut children = app
+                .instances
+                .children
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let ids = children
+                .iter_mut()
+                .filter_map(|(id, child)| {
+                    child
+                        .try_wait()
+                        .ok()
+                        .flatten()
+                        .map(|status| (id.clone(), status))
+                })
+                .collect::<Vec<_>>();
+            for (id, _) in &ids {
+                children.remove(id);
+            }
+            ids
+        };
+        for (id, status) in exited {
+            let result = (|| -> Result<(), Error> {
+                let db = app.store.lock()?;
+                let value:Option<(String,String,String)>=db.query_row("SELECT account,region,document FROM ec2_resources WHERE kind='instance' AND id=?1",[&id],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?))).optional()?;
+                let Some((account, region, document)) = value else {
+                    return Ok(());
+                };
+                let mut instance: Value = serde_json::from_str(&document)?;
+                if instance["instanceState"]["name"] == "running" {
+                    instance["instanceState"] = state(80, "stopped");
+                    instance["stateReason"] = json!({"code":if status.success(){"Client.InstanceInitiatedShutdown"}else{"Client.InternalError"},"message":format!("QEMU exited: {status}")});
+                    save(
+                        &db,
+                        &Context {
+                            account,
+                            region,
+                            endpoint: app.endpoint.clone(),
+                        },
+                        "instance",
+                        &id,
+                        &instance,
+                    )?;
+                }
+                Ok(())
+            })();
+            if let Err(error) = result {
+                tracing::error!(%id,%error,"Cannot record VM exit");
+            }
+        }
+    }
+}

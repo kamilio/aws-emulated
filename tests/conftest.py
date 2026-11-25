@@ -1,3 +1,11 @@
+import json
+import re
+import subprocess
+import time
+from pathlib import Path
+
+import requests
+
 import os
 import uuid
 
@@ -66,3 +74,47 @@ def network(aws):
                 if error.response["Error"]["Code"] != "InvalidSubnetID.NotFound":
                     raise
         ec2.delete_vpc(VpcId=vpc)
+
+
+@pytest.fixture
+def emulator(tmp_path):
+    metadata = json.loads(subprocess.check_output(["cargo", "metadata", "--no-deps", "--format-version", "1"]))
+    binary = Path(metadata["target_directory"]) / "debug" / "aws-mock"
+    redpanda = os.environ.get("AWS_MOCK_REDPANDA", str(Path(".tools/redpanda/run").resolve()))
+    database = tmp_path / "state.sqlite"
+    log = tmp_path / "server.log"
+    processes = []
+    endpoint = None
+    extra_arguments = ()
+
+    def start(*arguments):
+        nonlocal endpoint, extra_arguments
+        if arguments:
+            extra_arguments = arguments
+        with log.open("w") as output:
+            process = subprocess.Popen([str(binary), "--bind", endpoint.removeprefix("http://") if endpoint else "127.0.0.1:0", "--data", str(database), "--redpanda", redpanda, *extra_arguments], stdout=output, stderr=output)
+        processes.append(process)
+        deadline = time.monotonic() + 90
+        while time.monotonic() < deadline:
+            assert process.poll() is None, log.read_text()
+            match = re.search(r"address=(127\.0\.0\.1:\d+)", log.read_text())
+            if match:
+                endpoint = f"http://{match.group(1)}"
+                try:
+                    if requests.get(f"{endpoint}/health", timeout=1).status_code == 200:
+                        return process, endpoint, database
+                except requests.ConnectionError:
+                    pass
+            time.sleep(0.05)
+        raise AssertionError(log.read_text())
+
+    yield start
+    for process in processes:
+        if process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=10)
+                raise

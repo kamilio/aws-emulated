@@ -8,6 +8,8 @@ def test_vpc_subnets_and_filters(aws, network):
     ec2.create_tags(Resources=[vpc], Tags=[{"Key": "Name", "Value": "local-vpc"}])
     described = ec2.describe_vpcs(VpcIds=[vpc])["Vpcs"][0]
     assert described["CidrBlock"] == "10.88.0.0/16"
+    found_tags = ec2.describe_tags(Filters=[{"Name": "resource-id", "Values": [vpc]}, {"Name": "key", "Values": ["Name"]}])["Tags"]
+    assert found_tags == [{"ResourceId": vpc, "ResourceType": "vpc", "Key": "Name", "Value": "local-vpc"}]
     assert {tag["Key"]: tag["Value"] for tag in described["Tags"]}["Name"] == "local-vpc"
     listed = ec2.describe_subnets(Filters=[{"Name": "vpc-id", "Values": [vpc]}])["Subnets"]
     assert {subnet["SubnetId"] for subnet in listed} == set(subnets)

@@ -1,3 +1,5 @@
+pub(crate) mod instances;
+
 use crate::{
     App,
     protocol::{Context, Error},
@@ -11,7 +13,19 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
-pub fn handle(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
+pub async fn handle(
+    app: &std::sync::Arc<App>,
+    ctx: &Context,
+    action: &str,
+    input: &Value,
+) -> Result<Value, Error> {
+    if instances::handles(action) {
+        return instances::handle(app, ctx, action, input).await;
+    }
+    control(app, ctx, action, input)
+}
+
+fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
     let mut db = app.store.lock()?;
     let tx = db.transaction()?;
     let result = match action {
@@ -451,59 +465,7 @@ pub fn handle(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<V
             Ok(json!({"return":true}))
         }
         "CreateNetworkInterface" => {
-            reject_unsupported_interface_fields(input)?;
-            let subnet_id = required(input, "SubnetId")?;
-            let subnet = load(&tx, ctx, "subnet", subnet_id)?;
-            let groups = interface_groups(
-                &tx,
-                ctx,
-                text(&subnet, "vpcId"),
-                values(input, "SecurityGroupId"),
-            )?;
-            let mut addresses = indexed(input, "PrivateIpAddresses");
-            if let Some(primary) = input.get("PrivateIpAddress") {
-                if !addresses.is_empty() {
-                    return Err(invalid(
-                        "Specify PrivateIpAddress or PrivateIpAddresses, not both",
-                    ));
-                }
-                addresses.push(json!({"PrivateIpAddress":primary,"Primary":"true"}));
-            }
-            let primary_count = addresses
-                .iter()
-                .filter(|a| text(a, "Primary") == "true")
-                .count();
-            if primary_count > 1 || (!addresses.is_empty() && primary_count != 1) {
-                return Err(invalid("Exactly one address must be primary"));
-            }
-            let requested = addresses
-                .iter()
-                .map(|a| required(a, "PrivateIpAddress").map(str::to_owned))
-                .collect::<Result<Vec<_>, _>>()?;
-            let secondary = input["SecondaryPrivateIpAddressCount"]
-                .as_str()
-                .unwrap_or("0")
-                .parse::<usize>()
-                .map_err(|_| invalid("Invalid secondary address count"))?;
-            let ips = allocate_ips(
-                &tx,
-                ctx,
-                &subnet,
-                &requested,
-                secondary
-                    .checked_add(usize::from(addresses.is_empty()))
-                    .ok_or_else(|| invalid("Invalid secondary address count"))?,
-            )?;
-            let primary = addresses
-                .iter()
-                .find(|a| text(a, "Primary") == "true")
-                .map(|a| text(a, "PrivateIpAddress"))
-                .unwrap_or(&ips[0]);
-            let id = new_id("eni");
-            let interface = json!({"networkInterfaceId":id,"subnetId":subnet_id,"vpcId":subnet["vpcId"],"availabilityZone":subnet["availabilityZone"],"ownerId":ctx.account,"requesterManaged":false,"status":"available","description":input["Description"].as_str().unwrap_or_default(),"interfaceType":"interface","macAddress":format!("02:00:{}:{}:{}:{}",&id[4..6],&id[6..8],&id[8..10],&id[10..12]),"privateIpAddress":primary,"privateDnsName":private_dns(primary,&ctx.region),"sourceDestCheck":true,"groupSet":groups,"privateIpAddressesSet":ips.iter().map(|ip| json!({"privateIpAddress":ip,"privateDnsName":private_dns(ip,&ctx.region),"primary":ip==primary})).collect::<Vec<_>>(),"ipv6AddressesSet":[],"tagSet":tags(input,"network-interface")?});
-            save(&tx, ctx, "network-interface", &id, &interface)?;
-            update_subnet_capacity(&tx, ctx, subnet_id)?;
-            Ok(json!({"networkInterface":interface}))
+            Ok(json!({"networkInterface":create_interface(&tx, ctx, input)?}))
         }
         "DescribeNetworkInterfaceAttribute" => {
             let id = required(input, "NetworkInterfaceId")?;
@@ -906,6 +868,47 @@ pub fn handle(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<V
         "DescribeNetworkAcls" => {
             Ok(json!({"networkAclSet":selected(&tx,ctx,"network-acl","NetworkAclId",input)?}))
         }
+        "DescribeTags" => {
+            let mut statement = tx.prepare("SELECT kind,id,document FROM ec2_resources WHERE account=?1 AND region=?2 ORDER BY id")?;
+            let rows = statement
+                .query_map(params![ctx.account, ctx.region], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut found = vec![];
+            for (kind, id, document) in rows {
+                let document: Value = serde_json::from_str(&document)?;
+                for tag in document["tagSet"].as_array().into_iter().flatten() {
+                    found.push(json!({"resourceId":id,"resourceType":kind,"key":tag["key"],"value":tag["value"]}));
+                }
+            }
+            for filter in indexed(input, "Filter") {
+                let key = match required(&filter, "Name")? {
+                    "resource-id" => "resourceId",
+                    "resource-type" => "resourceType",
+                    "key" => "key",
+                    "value" => "value",
+                    _ => return Err(invalid("Unknown tag filter")),
+                };
+                let patterns = values(&filter, "Value")
+                    .into_iter()
+                    .map(|pattern| {
+                        glob::Pattern::new(&pattern)
+                            .map_err(|_| invalid("Invalid tag filter pattern"))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                found.retain(|tag| {
+                    patterns
+                        .iter()
+                        .any(|pattern| pattern.matches(text(tag, key)))
+                });
+            }
+            Ok(json!({"tagSet":found}))
+        }
         "CreateTags" | "DeleteTags" => {
             let resources = values(input, "ResourceId");
             let changes = indexed(input, "Tag");
@@ -943,6 +946,62 @@ pub fn handle(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<V
     }?;
     tx.commit()?;
     Ok(result)
+}
+
+fn create_interface(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
+    reject_unsupported_interface_fields(input)?;
+    let subnet_id = required(input, "SubnetId")?;
+    let subnet = load(db, ctx, "subnet", subnet_id)?;
+    let groups = interface_groups(
+        db,
+        ctx,
+        text(&subnet, "vpcId"),
+        values(input, "SecurityGroupId"),
+    )?;
+    let mut addresses = indexed(input, "PrivateIpAddresses");
+    if let Some(primary) = input.get("PrivateIpAddress") {
+        if !addresses.is_empty() {
+            return Err(invalid(
+                "Specify PrivateIpAddress or PrivateIpAddresses, not both",
+            ));
+        }
+        addresses.push(json!({"PrivateIpAddress":primary,"Primary":"true"}));
+    }
+    let primary_count = addresses
+        .iter()
+        .filter(|a| text(a, "Primary") == "true")
+        .count();
+    if primary_count > 1 || (!addresses.is_empty() && primary_count != 1) {
+        return Err(invalid("Exactly one address must be primary"));
+    }
+    let requested = addresses
+        .iter()
+        .map(|a| required(a, "PrivateIpAddress").map(str::to_owned))
+        .collect::<Result<Vec<_>, _>>()?;
+    let secondary = input["SecondaryPrivateIpAddressCount"]
+        .as_str()
+        .unwrap_or("0")
+        .parse::<usize>()
+        .map_err(|_| invalid("Invalid secondary address count"))?;
+    let ips = allocate_ips(
+        db,
+        ctx,
+        &subnet,
+        &requested,
+        secondary
+            .checked_add(usize::from(addresses.is_empty()))
+            .ok_or_else(|| invalid("Invalid secondary address count"))?,
+    )?;
+    let primary = addresses
+        .iter()
+        .find(|a| text(a, "Primary") == "true")
+        .map(|a| text(a, "PrivateIpAddress"))
+        .unwrap_or(&ips[0]);
+    let id = new_id("eni");
+    let interface = json!({"networkInterfaceId":id,"subnetId":subnet_id,"vpcId":subnet["vpcId"],"availabilityZone":subnet["availabilityZone"],"ownerId":ctx.account,"requesterManaged":false,"status":"available","description":input["Description"].as_str().unwrap_or_default(),"interfaceType":"interface","macAddress":format!("02:00:{}:{}:{}:{}",&id[4..6],&id[6..8],&id[8..10],&id[10..12]),"privateIpAddress":primary,"privateDnsName":private_dns(primary,&ctx.region),"sourceDestCheck":true,"groupSet":groups,"privateIpAddressesSet":ips.iter().map(|ip| json!({"privateIpAddress":ip,"privateDnsName":private_dns(ip,&ctx.region),"primary":ip==primary})).collect::<Vec<_>>(),"ipv6AddressesSet":[],"tagSet":tags(input,"network-interface")?});
+    save(db, ctx, "network-interface", &id, &interface)?;
+    update_subnet_capacity(db, ctx, subnet_id)?;
+    Ok(interface)
 }
 
 fn reject_unsupported_interface_fields(input: &Value) -> Result<(), Error> {
@@ -1210,6 +1269,8 @@ fn missing(kind: &str, id: &str) -> Error {
         "network-acl" => "InvalidNetworkAclID.NotFound",
         "network-interface" => "InvalidNetworkInterfaceID.NotFound",
         "internet-gateway" => "InvalidInternetGatewayID.NotFound",
+        "instance" => "InvalidInstanceID.NotFound",
+        "volume" => "InvalidVolume.NotFound",
         _ => "InvalidID.NotFound",
     };
     Error::new(code, format!("The {kind} '{id}' does not exist"))
@@ -1263,6 +1324,11 @@ fn selected(
             "vpc-id" => "vpcId",
             "subnet-id" => "subnetId",
             "network-interface-id" => "networkInterfaceId",
+            "instance-id" => "instanceId",
+            "instance-type" => "instanceType",
+            "image-id" => "imageId",
+            "volume-id" => "volumeId",
+            "instance-state-name" => "instanceState.name",
             "private-ip-address" => "privateIpAddress",
             "status" => "status",
             "description" => "description",
@@ -1310,6 +1376,8 @@ fn selected(
                     .flatten()
                     .map(|t| text(t, "key").into())
                     .collect()
+            } else if key == "instanceState.name" {
+                vec![text(&row["instanceState"], "name").to_owned()]
             } else if key == "groupId" && row.get("groupSet").is_some() {
                 row["groupSet"]
                     .as_array()
@@ -1479,6 +1547,8 @@ fn kind_for_id(id: &str) -> Result<&'static str, Error> {
         ("acl-", "network-acl"),
         ("eni-", "network-interface"),
         ("igw-", "internet-gateway"),
+        ("i-", "instance"),
+        ("vol-", "volume"),
     ] {
         if id.starts_with(prefix) {
             return Ok(kind);

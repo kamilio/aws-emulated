@@ -2,7 +2,7 @@
 
 A Rust AWS emulator under development, intended to replace Floci for local development. The HTTP control plane and persistent state are implemented in Rust. MSK launches native Redpanda processes for actual Kafka traffic; no JVM is required.
 
-**This is an early implementation, not a complete Floci replacement.** Passing the included Terraform fixtures does not establish compatibility with arbitrary production Terraform. EC2 instances and application workloads do not run yet.
+**This is an early implementation, not a complete Floci replacement.** Passing the included Terraform fixtures does not establish compatibility with arbitrary production Terraform. EC2 can now run a small set of x86_64 cloud images in QEMU; production environments still require many unsupported services and behaviors.
 
 ## Run locally
 
@@ -33,7 +33,7 @@ aws sqs create-queue --queue-name jobs
 
 `--endpoint` controls URLs returned by the API, such as SQS queue URLs. Kafka listeners currently advertise loopback addresses and support clients on the same host only. The equivalent environment variables are `AWS_MOCK_BIND`, `AWS_MOCK_DATA`, `AWS_MOCK_ENDPOINT`, and `AWS_MOCK_REDPANDA`.
 
-State lives in the SQLite database, its WAL files, and the adjacent `.msk` directory. Keep these together. One process can own a database at a time. Graceful shutdown stops brokers; Linux parent-death signals also stop them if the emulator crashes. Restart preserves broker addresses, messages, and committed consumer offsets. Deleting a cluster removes its broker data.
+State lives in the SQLite database, its WAL files, and the adjacent `.msk` and `.ec2` directories. Keep these together. One process can own a database at a time. Graceful shutdown stops brokers; Linux parent-death signals also stop them if the emulator crashes. Restart preserves broker addresses, messages, and committed consumer offsets. Deleting a cluster removes its broker data.
 
 Credentials select local state; they are not authenticated against AWS. A twelve-digit access key selects that local account ID; other access keys use `000000000000`. The signing region selects region-specific state. IAM authorization is not enforced. Bind to loopback for local use.
 
@@ -42,13 +42,43 @@ Credentials select local state; they are not authenticated against AWS. A twelve
 | Service | Implemented and exercised | Material gaps |
 | --- | --- | --- |
 | SQS | Standard/FIFO queues, send/receive/delete, batches, visibility, long polling, delay, deduplication, dead letters, attributes, tags, JSON and Query/XML, restart persistence | Partial validation and policy semantics; no encryption or IAM enforcement; incomplete API coverage |
-| EC2 | VPCs, subnets, security groups and rules, network interfaces with IPv4 allocation, secondary addresses and attributes, tags, filters, DNS attributes; route tables, subnet/main associations, IPv4 routes, internet gateways, and default ACL metadata | No instances, workload execution, traffic routing or firewall enforcement; most EC2 APIs absent |
+| EC2 | VPCs, subnets, security groups and rules, network interfaces with IPv4 allocation, secondary addresses and attributes, tags, filters, DNS attributes; route tables, subnet/main associations, IPv4 routes, internet gateways, and default ACL metadata; QEMU instance launch/stop/start/termination, console output, root volumes and crash recovery | No VPC traffic routing or firewall enforcement; most EC2 APIs absent; see VM limits below |
 | MSK | Cluster/configuration CRUD, revisions, tags, v1/v2 reads, nodes, bootstrap brokers; real Kafka topics, replication, produce/consume, consumer groups, crash recovery | PLAINTEXT/unauthenticated only; no serverless, TLS/SASL/IAM, cluster updates or scaling; incomplete pagination and configuration coverage |
 | STS | `GetCallerIdentity` | Other STS operations |
 
 MSK supports `auto.create.topics.enable` and `default.replication.factor` configuration properties. Other properties fail explicitly. `kafkaVersion` is control-plane metadata, not a selection of a different broker binary. Redpanda implements Kafka's protocol and does not reproduce every Apache Kafka behavior. A small Rust proxy translates even replication counts in `CreateTopics` into explicit assignments, which Redpanda accepts.
 
 Other Floci services, including S3, DynamoDB, IAM, KMS, Lambda, ECS, RDS, ELB, and CloudWatch, remain unimplemented.
+
+## EC2 workloads
+
+Install QEMU and a checksum-pinned Debian 12 cloud image locally, without root or Docker (the installer currently supports Ubuntu 24.04 x86_64):
+
+```sh
+python3 scripts/install-ec2-runtime.py
+cargo run --locked -- \
+  --qemu "$PWD/.tools/qemu/run" \
+  --qemu-img "$PWD/.tools/qemu/img" \
+  --ec2-image "ami-00000000000000001=$PWD/.tools/images/debian-12-genericcloud-amd64.qcow2"
+```
+
+Repeat `--ec2-image AMI_ID=PATH` to map additional AMI IDs to appropriate local qcow2 cloud images. An unmapped AMI fails explicitly. These mappings do not download or reproduce the original AWS AMI. Keep backing image files at their original paths while instances or retained root volumes exist. QEMU is a separate runtime with its own [license](https://www.qemu.org/docs/master/about/license.html).
+
+The current runtime supports `t2.micro`, `t2.small`, `t3.micro`, `t3.small`, and `t3.medium`, allocating their advertised CPU and memory sizes. It uses software emulation and does not require KVM. Cloud-init executes user data inside the guest. A persistent qcow2 overlay backs each gp2/gp3 root volume. Stop/start and emulator crash recovery keep that disk and the local access address. A root volume with `DeleteOnTermination=false` remains available until `DeleteVolume` removes it.
+
+Public instances receive a loopback address. Explicit TCP ingress port ranges on their security groups are forwarded to the guest at launch; ranges larger than 128 ports are rejected. Returned private IPs are assigned to the guests, but each guest currently has its own userspace network: VPC routing, direct communication between guests, live security-group updates, UDP forwarding, and complete firewall enforcement are not implemented.
+
+IAM instance profiles, SSH key-pair injection, ARM images, multiple ENIs, additional EBS attachments, encrypted EBS, launch templates, spot instances, hibernation, and detailed monitoring remain unsupported. IMDS is disabled; an explicitly enabled metadata endpoint fails. Cloud-init vendor data adds blackhole routes for AWS metadata addresses. The guest network is not a security sandbox. CPU credit accounting and EBS performance limits are not emulated.
+
+The instance Terraform fixture creates a Linux systemd service that answers HTTP on port 8080:
+
+```sh
+terraform -chdir=tests/terraform/instance init
+terraform -chdir=tests/terraform/instance apply
+terraform -chdir=tests/terraform/instance output public_ip
+# GET http://<public_ip>:8080/ after the guest finishes booting.
+terraform -chdir=tests/terraform/instance destroy
+```
 
 ## Terraform verification
 
@@ -64,7 +94,7 @@ terraform -chdir=tests/terraform/core destroy \
   -var=endpoint=http://127.0.0.1:4566
 ```
 
-The combined fixture exercises VPCs, subnets, security-group rules, standard/dead-letter queues, and MSK configuration/cluster creation. Apply, zero-change refresh, refresh after server restart, and destroy have been exercised. Separate SQS and networking fixtures also exercise updates, including growing and shrinking an interface’s secondary IPv4 allocation, replacing route-table associations, and switching route targets. Actual production Terraform has not been applied or verified.
+The combined fixture exercises VPCs, subnets, security-group rules, standard/dead-letter queues, and MSK configuration/cluster creation. Apply, zero-change refresh, refresh after server restart, and destroy have been exercised. Separate SQS and networking fixtures also exercise updates, including growing and shrinking an interface’s secondary IPv4 allocation, replacing route-table associations, and switching route targets. The instance fixture also passed apply, a real guest HTTP request, zero-change refresh before and after emulator restart, and destroy. Actual production Terraform has not been applied or verified.
 
 ## Tests
 
@@ -77,7 +107,7 @@ cargo fmt --check
 cargo clippy -- -D warnings
 ```
 
-The server must already be running. Lifecycle tests start isolated additional processes and require Redpanda at `.tools/redpanda/run` or `AWS_MOCK_REDPANDA`. Temporary test files stay under `.work/`; remove them after testing. Tests cover real Kafka traffic and recovery, SQS receipts after a crash, deletion during startup, interrupted deletion, and broker failure reporting.
+The server must already be running. Lifecycle tests start isolated additional processes and require Redpanda at `.tools/redpanda/run` or `AWS_MOCK_REDPANDA`. VM tests require QEMU and the installed Debian image; `AWS_MOCK_QEMU`, `AWS_MOCK_QEMU_IMG`, and `AWS_MOCK_TEST_IMAGE` can select other local installations. VM tests explicitly skip if those prerequisites are absent. Temporary test files stay under `.work/`; remove them after testing. Tests cover real Kafka traffic and recovery, SQS receipts after a crash, deletion during startup, interrupted deletion, and broker failure reporting. VM tests launch a real HTTP service, verify a first-boot random value survives stop/start and a process crash, test termination protection and retained volumes, and check that failed launches release newly allocated resources while preserving caller-owned interfaces.
 
 Floci's upstream Python SQS compatibility suite also passed (17 tests) against this implementation at Floci revision `0b232e7f0605ca8702c7cf1130efc7916d370e38`.
 
