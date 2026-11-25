@@ -22,10 +22,12 @@ provider "aws" {
   skip_credentials_validation = true
   skip_metadata_api_check     = true
   skip_requesting_account_id  = true
+  s3_use_path_style           = true
   endpoints {
     kinesis = var.endpoint
     lambda  = var.endpoint
     sqs     = var.endpoint
+    s3      = var.endpoint
     sns     = var.endpoint
     sts     = var.endpoint
   }
@@ -50,6 +52,14 @@ resource "aws_sns_topic_subscription" "dead" {
   protocol             = "sqs"
   endpoint             = aws_sqs_queue.dead.arn
   raw_message_delivery = true
+}
+resource "aws_s3_bucket" "dead" {
+  bucket        = "rust-terraform-stream-dead"
+  force_destroy = true
+}
+resource "aws_s3_bucket_versioning" "dead" {
+  bucket = aws_s3_bucket.dead.id
+  versioning_configuration { status = "Enabled" }
 }
 resource "aws_lambda_function" "app" {
   function_name    = "rust-terraform-stream-worker"
@@ -84,7 +94,7 @@ resource "aws_lambda_event_source_mapping" "stream" {
   bisect_batch_on_function_error     = var.bisect
   tumbling_window_in_seconds         = 0
   destination_config {
-    on_failure { destination_arn = var.destination == "sns" ? aws_sns_topic.dead.arn : aws_sqs_queue.dead.arn }
+    on_failure { destination_arn = var.destination == "s3" ? aws_s3_bucket.dead.arn : var.destination == "sns" ? aws_sns_topic.dead.arn : aws_sqs_queue.dead.arn }
   }
   tags = { Team = var.value }
 }
@@ -94,3 +104,5 @@ output "audit_url" { value = aws_sqs_queue.audit.url }
 output "version" { value = aws_lambda_function.app.version }
 
 output "dead_url" { value = aws_sqs_queue.dead.url }
+
+output "dead_bucket" { value = aws_s3_bucket.dead.id }

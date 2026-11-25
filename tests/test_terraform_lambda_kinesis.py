@@ -8,6 +8,7 @@ import pytest
 from test_lambda_runtime import client, deployment
 from test_lambda_kinesis import settled, write
 from test_lambda_kinesis_bisection import POISON
+from test_lambda_kinesis_s3 import objects, read
 from test_lambda_sqs import receive
 from test_sns import client as service
 
@@ -77,6 +78,17 @@ def test_terraform_kinesis_lambda_execution_import_update_reshard_restart_destro
         assert record['requestContext']['condition']=='RetryAttemptsExhausted'
         assert record['KinesisBatchInfo']['startSequenceNumber']==record['KinesisBatchInfo']['endSequenceNumber']==bad
         settled(database,current['mapping_id'],good)
+        variables+=['-var=destination=s3']
+        run('apply','-auto-approve');assert 'No changes' in run('plan','-detailed-exitcode')
+        bad=write(kinesis,current['stream'],b'poison')
+        invoked=receive(sqs,current['audit_url'])
+        s3=service(endpoint,'s3');obj=objects(s3,current['dead_bucket'])[0]
+        record,response=read(s3,current['dead_bucket'],obj)
+        assert json.loads(record['payload'])=={'Records':invoked['records']}
+        assert record['KinesisBatchInfo']['startSequenceNumber']==bad
+        assert response['VersionId']!='null'
+        settled(database,current['mapping_id'],bad)
+
     run('destroy','-auto-approve')
     assert api.list_event_source_mappings()['EventSourceMappings']==[]
     assert api.list_functions()['Functions']==[]
@@ -84,3 +96,4 @@ def test_terraform_kinesis_lambda_execution_import_update_reshard_restart_destro
     assert sqs.list_queues().get('QueueUrls',[])==[]
 
     assert service(endpoint,'sns').list_topics()['Topics']==[]
+    assert service(endpoint,'s3').list_buckets()['Buckets']==[]
