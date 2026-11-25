@@ -283,6 +283,10 @@ impl Store {
         #[cfg(all(feature = "lambda", feature = "kinesis"))]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS lambda_stream_sources (mapping TEXT PRIMARY KEY REFERENCES lambda_mappings(id) ON DELETE CASCADE,stream INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS lambda_stream_shards (mapping TEXT NOT NULL REFERENCES lambda_stream_sources(mapping) ON DELETE CASCADE,shard TEXT NOT NULL,checkpoint INTEGER NOT NULL DEFAULT 0,window_started REAL,batch_end INTEGER,next_poll REAL NOT NULL DEFAULT 0,done INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(mapping,shard));")?;
+        #[cfg(all(feature = "lambda", feature = "kinesis"))]
+        if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('lambda_stream_shards') WHERE name='failures')", [], |r| r.get::<_, bool>(0))? {
+            connection.execute("ALTER TABLE lambda_stream_shards ADD COLUMN failures INTEGER NOT NULL DEFAULT 0", [])?;
+        }
         #[cfg(feature = "dynamodb")]
         connection.execute_batch(
             "CREATE TABLE IF NOT EXISTS dynamodb_tables (
