@@ -61,15 +61,23 @@ pub fn handle(
         }
         let mut db = store.lock()?;
         let tx = db.transaction()?;
-        let output = control::dispatch(&tx, &ctx, method, uri, &input)?;
+        let output = if *method == Method::GET
+            && uri.path().starts_with("/v2/apis/")
+            && uri.path().split('/').nth(4) == Some("exports")
+        {
+            openapi::export(&tx, &ctx, uri)?
+        } else {
+            let (status, value) = control::dispatch(&tx, &ctx, method, uri, &input)?;
+            if status == StatusCode::NO_CONTENT {
+                status.into_response()
+            } else {
+                (status, axum::Json(value)).into_response()
+            }
+        };
         tx.commit()?;
         Ok(output)
     })();
-    let mut response = match result {
-        Ok((status, _value)) if status == StatusCode::NO_CONTENT => status.into_response(),
-        Ok((status, value)) => (status, axum::Json(value)).into_response(),
-        Err(error) => error_response(error),
-    };
+    let mut response = result.unwrap_or_else(error_response);
     response.headers_mut().insert(
         "x-amzn-requestid",
         uuid::Uuid::new_v4().to_string().parse().expect("UUID"),

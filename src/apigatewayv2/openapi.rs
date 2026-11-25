@@ -1,4 +1,6 @@
+mod export;
 use super::*;
+pub(super) use export::export;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) fn import(
@@ -87,7 +89,7 @@ pub(super) fn import(
     let mut warnings = Vec::new();
     let mut imported = Vec::new();
     for (path, item) in paths {
-        if !path.starts_with('/') {
+        if !path.starts_with('/') && path != "$default" {
             return Err(invalid("OpenAPI paths must start with /"));
         }
         let item = resolve(&document, item)?;
@@ -144,10 +146,11 @@ pub(super) fn import(
             if operation.get("servers").is_some() || item.get("servers").is_some() {
                 return Err(Error::unsupported("Operation/path server overrides"));
             }
-            let default = operation
-                .get("isDefaultRoute")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
+            let default = path == "$default"
+                || operation
+                    .get("isDefaultRoute")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
             if operation
                 .get("isDefaultRoute")
                 .is_some_and(|v| !v.is_boolean())
