@@ -1,5 +1,6 @@
 //! Modular Route 53 hosted zones and DNS record management.
 mod control;
+pub mod dns;
 use crate::{Context, Error, Store};
 use axum::{
     body::Bytes,
