@@ -223,6 +223,48 @@ fn record(
 ) -> Value {
     json!({"kinesis":{"kinesisSchemaVersion":"1.0","partitionKey":key,"sequenceNumber":sequence(seq),"data":base64::engine::general_purpose::STANDARD.encode(data),"approximateArrivalTimestamp":arrival},"eventSource":"aws:kinesis","eventVersion":"1.0","eventID":format!("{shard}:{}",sequence(seq)),"eventName":"aws:kinesis:record","invokeIdentityArn":role,"awsRegion":job.ctx.region,"eventSourceARN":job.document["EventSourceArn"]})
 }
+fn expired_payload(
+    db: &Connection,
+    job: &Mapping,
+    stream: i64,
+    shard: &str,
+    expired: &[(i64, f64)],
+) -> Result<(usize, String), Error> {
+    let version = match aliases::version(db, &job.ctx, &job.name, &job.version, false) {
+        Ok(version) => version,
+        Err(error) if error.code == "ResourceNotFoundException" => job.version.clone(),
+        Err(error) => return Err(error),
+    };
+    let role:Option<String>=db.query_row("SELECT json_extract(configuration,'$.Role') FROM lambda_functions WHERE account=?1 AND region=?2 AND name=?3 AND version=?4",params![job.ctx.account,job.ctx.region,job.name,version],|r|r.get(0)).optional()?;
+    let role = json!(role);
+    let mut stmt=db.prepare("SELECT seq,partition_key,data,arrival FROM kinesis_records WHERE stream=?1 AND shard=?2 AND seq>=?3 AND seq<=?4 ORDER BY seq")?;
+    let mut rows = stmt.query(params![
+        stream,
+        shard,
+        expired.first().expect("expired records").0,
+        expired.last().expect("expired records").0
+    ])?;
+    let mut records = Vec::new();
+    let mut size = 14;
+    while let Some(row) = rows.next()? {
+        let value = record(
+            row.get(0)?,
+            row.get(1)?,
+            row.get(2)?,
+            row.get(3)?,
+            shard,
+            job,
+            &role,
+        );
+        size += serde_json::to_vec(&value)?.len() + 1;
+        // Even a single record too large for invocation can be retained in S3.
+        if size > 6 * 1024 * 1024 && !records.is_empty() {
+            break;
+        }
+        records.push(value);
+    }
+    Ok((records.len(), json!({"Records":records}).to_string()))
+}
 fn acknowledged(
     records: &[(i64, Value)],
     body: &[u8],
@@ -378,21 +420,31 @@ pub(super) async fn run(job: &Mapping, store: &Store, runtimes: &Runtimes) -> Re
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
             drop(stmt);
-            let expired = &rows[..rows
+            let mut expired = &rows[..rows
                 .iter()
                 .take_while(|(_, arrival)| *arrival < cutoff)
                 .count()];
+            let payload = if !expired.is_empty() && destinations::is_s3(job) {
+                let (count, payload) = expired_payload(&tx, job, stream, &shard, expired)?;
+                expired = &expired[..count];
+                Some(payload)
+            } else {
+                None
+            };
             if let Some((last, _)) = expired.last() {
                 let finished = batch_end.is_none_or(|end| end <= *last);
                 let end = if finished { pending.pop() } else { batch_end };
                 if destinations::configured(job) {
-                    let record = destinations::record(
+                    let mut record = destinations::record(
                         job,
                         &shard,
                         expired,
                         "MaximumRecordAgeExceeded",
                         failures,
                     );
+                    if let Some(payload) = payload {
+                        record["payload"] = json!(payload);
+                    }
                     destinations::save(
                         &tx,
                         job,
@@ -545,6 +597,12 @@ pub(super) async fn run(job: &Mapping, store: &Store, runtimes: &Runtimes) -> Re
             .collect();
         let mut record =
             destinations::record(job, &shard, &failed, "RetryAttemptsExhausted", failures);
+        if destinations::is_s3(job) {
+            record["payload"] = json!(
+                json!({"Records":records.iter().map(|(_,record)|record).collect::<Vec<_>>()} )
+                    .to_string()
+            );
+        }
         record["requestContext"]["requestId"] = json!(request_id);
         record["responseContext"] = json!({"statusCode":200,"executedVersion":function["Version"]});
         if result.failed {

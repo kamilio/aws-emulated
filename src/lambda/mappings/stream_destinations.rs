@@ -50,6 +50,23 @@ fn validate(db: &Connection, ctx: &Context, arn: &str) -> Result<(), Error> {
     if arn.contains(":sqs:") {
         return events::validate_destination(db, ctx, arn);
     }
+    if let Some(_bucket) = arn.strip_prefix(&format!("arn:{}:s3:::", ctx.partition())) {
+        #[cfg(feature = "s3")]
+        {
+            crate::s3::lambda_destination_bucket(db, ctx, _bucket).map_err(|error| {
+                if error.status.is_client_error() {
+                    invalid(&error.message)
+                } else {
+                    error
+                }
+            })?;
+            return Ok(());
+        }
+        #[cfg(not(feature = "s3"))]
+        return Err(Error::unsupported(
+            "Lambda S3 destinations require the s3 feature",
+        ));
+    }
     let prefix = format!(
         "arn:{}:sns:{}:{}:",
         ctx.partition(),
@@ -58,7 +75,7 @@ fn validate(db: &Connection, ctx: &Context, arn: &str) -> Result<(), Error> {
     );
     let name = arn.strip_prefix(&prefix).ok_or_else(|| {
         Error::unsupported(
-            "Stream failure destinations other than SQS or SNS in the function account and region",
+            "Stream failure destinations other than SQS, SNS or S3 in the function account and region",
         )
     })?;
     if name.ends_with(".fifo") {
@@ -86,6 +103,11 @@ pub(super) fn configured(job: &Mapping) -> bool {
         .as_str()
         .is_some_and(|v| !v.is_empty())
 }
+pub(super) fn is_s3(job: &Mapping) -> bool {
+    job.document["DestinationConfig"]["OnFailure"]["Destination"]
+        .as_str()
+        .is_some_and(|v| v.split(':').nth(2) == Some("s3"))
+}
 pub(super) fn record(
     job: &Mapping,
     shard: &str,
@@ -110,6 +132,17 @@ pub(super) fn save(
     record: Value,
 ) -> Result<(), Error> {
     progress["record"] = record;
+    if is_s3(job) {
+        let at = chrono::Utc::now();
+        progress["key"] = json!(format!(
+            "aws/lambda/{}/{}/{}/{}-{}",
+            job.id,
+            shard,
+            at.format("%Y/%m/%d"),
+            at.format("%Y-%m-%dT%H.%M.%S"),
+            uuid::Uuid::new_v4()
+        ));
+    }
     progress["destination"] = job.document["DestinationConfig"]["OnFailure"]["Destination"].clone();
     db.execute(
         "UPDATE lambda_stream_shards SET discard=?3 WHERE mapping=?1 AND shard=?2",
@@ -130,7 +163,7 @@ pub(super) fn finish(db: &Connection, job: &Mapping) -> Result<bool, Error> {
     let document: Value = serde_json::from_str(&document)?;
     let arn = required(&document, "destination")?;
     db.execute_batch("SAVEPOINT stream_destination")?;
-    let result = send(db, job, arn, &document["record"]);
+    let result = send(db, job, arn, &document["record"], &document["key"]);
     let mut status = required(&document, "result")?.to_owned();
     if let Err(error) = result {
         db.execute_batch("ROLLBACK TO stream_destination")?;
@@ -148,7 +181,13 @@ pub(super) fn finish(db: &Connection, job: &Mapping) -> Result<bool, Error> {
     db.execute("UPDATE lambda_mappings SET claimed=0,next_poll=?2,document=json_set(document,'$.LastProcessingResult',?3) WHERE id=?1",params![job.id,now()+0.1,status])?;
     Ok(true)
 }
-fn send(_db: &Connection, _job: &Mapping, arn: &str, _record: &Value) -> Result<(), Error> {
+fn send(
+    _db: &Connection,
+    _job: &Mapping,
+    arn: &str,
+    _record: &Value,
+    _key: &Value,
+) -> Result<(), Error> {
     match arn.split(':').nth(2) {
         #[cfg(feature = "sqs")]
         Some("sqs") => {
@@ -161,6 +200,23 @@ fn send(_db: &Connection, _job: &Mapping, arn: &str, _record: &Value) -> Result<
                 _db,
                 &_job.ctx,
                 &json!({"TopicArn":arn,"Message":_record.to_string()}),
+            )?;
+            Ok(())
+        }
+        #[cfg(feature = "s3")]
+        Some("s3") => {
+            let bucket = arn
+                .strip_prefix(&format!("arn:{}:s3:::", _job.ctx.partition()))
+                .ok_or_else(|| invalid("Invalid S3 destination ARN"))?;
+            let key = _key
+                .as_str()
+                .ok_or_else(|| Error::internal("Missing S3 failure object key"))?;
+            crate::s3::put_lambda_failure(
+                _db,
+                &_job.ctx,
+                bucket,
+                key,
+                _record.to_string().as_bytes(),
             )?;
             Ok(())
         }

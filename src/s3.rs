@@ -633,6 +633,64 @@ fn load_object(
     .transpose()
 }
 
+#[cfg(all(feature = "lambda", feature = "kinesis"))]
+pub(crate) fn lambda_destination_bucket(
+    db: &Connection,
+    ctx: &Context,
+    bucket: &str,
+) -> Result<Value, Error> {
+    let (owner, region, configuration): (String, String, String) = db
+        .query_row(
+            "SELECT account,region,configuration FROM s3_buckets WHERE name=?1",
+            [bucket],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?
+        .ok_or_else(|| {
+            s3_error(
+                StatusCode::NOT_FOUND,
+                "NoSuchBucket",
+                "The destination bucket does not exist",
+            )
+        })?;
+    if owner != ctx.account || region != ctx.region {
+        return Err(s3_error(
+            StatusCode::FORBIDDEN,
+            "AccessDenied",
+            "The destination bucket must belong to the function account and region",
+        ));
+    }
+    Ok(serde_json::from_str(&configuration)?)
+}
+
+// Reuse ordinary PUT behavior within the caller's checkpoint transaction.
+#[cfg(all(feature = "lambda", feature = "kinesis"))]
+pub(crate) fn put_lambda_failure(
+    db: &Connection,
+    ctx: &Context,
+    bucket: &str,
+    key: &str,
+    body: &[u8],
+) -> Result<(), Error> {
+    let config = lambda_destination_bucket(db, ctx, bucket)?;
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "content-type",
+        axum::http::HeaderValue::from_static("application/json"),
+    );
+    object_operation(
+        db,
+        &Method::PUT,
+        bucket,
+        key,
+        &BTreeMap::new(),
+        &headers,
+        &config,
+        body,
+    )?;
+    Ok(())
+}
+
 // Lambda copies the selected object into its own deployment storage. Reuse the
 // object reader so versions, delete markers and KMS decryption stay consistent.
 #[cfg(feature = "lambda")]
