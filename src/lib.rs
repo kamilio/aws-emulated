@@ -31,3 +31,6 @@ pub mod sns;
 
 #[cfg(feature = "dynamodb")]
 pub mod dynamodb;
+
+#[cfg(feature = "lambda")]
+pub mod lambda;

@@ -15,7 +15,7 @@ name = "s3"
 required-features = ["s3"]
 
 [features]
-default = ["cli", "s3", "sqs", "ec2", "msk", "sts", "kms", "secretsmanager", "iam", "ssm", "sns", "dynamodb"]
+default = ["cli", "s3", "sqs", "ec2", "msk", "sts", "kms", "secretsmanager", "iam", "ssm", "sns", "dynamodb", "lambda"]
 cli = ["dep:clap", "dep:tracing-subscriber", "dep:quick-xml"]
 s3 = ["dep:base64", "dep:md-5", "dep:chrono", "dep:percent-encoding", "dep:roxmltree", "dep:crc", "dep:sha1", "dep:sha2", "dep:quick-xml"]
 sqs = ["dep:base64", "dep:md-5", "dep:sha2", "dep:aes-gcm"]
@@ -28,6 +28,7 @@ iam = ["dep:chrono", "dep:percent-encoding", "dep:sha2"]
 ssm = ["dep:base64", "dep:regex"]
 sns = ["dep:base64", "dep:chrono", "dep:sha2", "dep:ipnet"]
 dynamodb = ["dep:base64", "dep:bigdecimal", "dep:crc", "dep:sha2"]
+lambda = ["dep:base64", "dep:chrono", "dep:sha2", "dep:percent-encoding", "dep:zip", "dep:tar", "tokio/process"]
 
 [dependencies]
 axum = "0.8"
@@ -58,6 +59,9 @@ roxmltree = { version = "0.21", optional = true }
 crc = { version = "3", optional = true }
 sha1 = { version = "0.10", optional = true }
 aes-gcm = { version = "0.10", optional = true }
+
+zip = { version = "9.8", default-features = false, features = ["deflate"], optional = true }
+tar = { version = "0.4", optional = true }
 
 [profile.dev]
 debug = 0

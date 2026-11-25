@@ -42,6 +42,7 @@ Credentials select local state; they are not authenticated against AWS. A twelve
 | Service | Implemented and exercised | Material gaps |
 | --- | --- | --- |
 | S3 | Persistent buckets and objects, versions/delete markers, conditional writes, byte ranges, checksums, copies, tags, listing/pagination, presigned URL routing, persistent multipart uploads and part checksums, AWS chunked payload decoding, optional SSE-KMS, multipart copies and individual-part reads; Terraform bucket configuration and objects | Lifecycle/replication/notifications and signature/policy enforcement absent; 128 MiB object/request limit |
+| Lambda | Persistent ZIP deployments, Python/Node configuration, immutable versions, code downloads, tags and account/region isolation | Invocation runtime and event sources are not yet integrated; no aliases, layers, image/S3 deployments, VPC attachment or CloudWatch delivery |
 | DynamoDB | Persistent tables, tags, typed items, put/get/delete/update, conditions, batches, atomic transactions, ordered queries, GSI/LSI projections, filtered scans and pagination; Terraform table/item lifecycle and S3-backend locks | No streams, TTL expiration, backups/PITR, global tables, encryption or policy enforcement; incomplete batch capacity/response-limit behavior |
 | SQS | Standard/FIFO queues, send/receive/delete, batches, visibility, long polling, delay, deduplication, dead letters, attributes, tags, managed/KMS message encryption, JSON and Query/XML, restart persistence | Partial validation and policy semantics; no IAM enforcement or KMS data-key cache; incomplete API coverage |
 | SNS | Persistent standard/FIFO topics and SQS subscriptions, raw/enveloped delivery, filters, tags/policies, batches, deduplication, durable retries and dead letters | SQS delivery only; no HTTP/email/SMS/mobile/Lambda/Firehose delivery, signed notification envelopes, topic encryption, archives/replay, feedback logs or policy enforcement |
@@ -55,11 +56,11 @@ Credentials select local state; they are not authenticated against AWS. A twelve
 
 MSK supports `auto.create.topics.enable` and `default.replication.factor` configuration properties. Other properties fail explicitly. `kafkaVersion` is control-plane metadata, not a selection of a different broker binary. Redpanda implements Kafka's protocol and does not reproduce every Apache Kafka behavior. A small Rust proxy translates even replication counts in `CreateTopics` into explicit assignments, which Redpanda accepts.
 
-Other Floci services, including Lambda, ECS, RDS, ELB, and CloudWatch, remain unimplemented.
+Other Floci services, including ECS, RDS, ELB, and CloudWatch, remain unimplemented.
 
 ## Select services or embed a module
 
-Cargo features select the services included in the build: `s3`, `sqs`, `ec2`, `msk`, `sts`, `kms`, `secretsmanager`, `iam`, `ssm`, `sns`, and `dynamodb`. The default build includes them all. `msk` also enables `ec2` because clusters validate their VPC subnets and security groups. `cli` includes the executable and command-line parser.
+Cargo features select the services included in the build: `s3`, `sqs`, `ec2`, `msk`, `sts`, `kms`, `secretsmanager`, `iam`, `ssm`, `sns`, `dynamodb`, and `lambda`. The default build includes them all. `msk` also enables `ec2` because clusters validate their VPC subnets and security groups. `cli` includes the executable and command-line parser.
 
 Run only S3:
 

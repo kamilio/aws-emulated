@@ -12,6 +12,8 @@ use aws_mock::dynamodb;
 use aws_mock::iam;
 #[cfg(feature = "kms")]
 use aws_mock::kms;
+#[cfg(feature = "lambda")]
+use aws_mock::lambda;
 #[cfg(feature = "s3")]
 use aws_mock::s3;
 #[cfg(feature = "secretsmanager")]
@@ -174,6 +176,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     ("s3", cfg!(feature = "s3")),
                     ("ssm", cfg!(feature = "ssm")),
                     ("dynamodb", cfg!(feature = "dynamodb")),
+                    ("lambda", cfg!(feature = "lambda")),
                     ("kms", cfg!(feature = "kms")),
                     ("iam", cfg!(feature = "iam")),
                     ("secretsmanager", cfg!(feature = "secretsmanager")),
@@ -247,6 +250,10 @@ async fn dispatch(
         return response;
     }
     let mut context = protocol::Context::from_request(&headers, &uri, &app.endpoint);
+    #[cfg(feature = "lambda")]
+    if lambda::is_request(&uri) {
+        return lambda::handle(&app.store, &context, &method, &uri, &headers, body);
+    }
     #[cfg(feature = "s3")]
     if s3::is_request(&method, &uri, &headers) {
         return s3::handle(&app.store, &context, &method, &uri, &headers, body);

@@ -88,6 +88,20 @@ impl Store {
                 connection.execute(&format!("ALTER TABLE {table} ADD COLUMN size INTEGER"), [])?;
             }
         }
+        #[cfg(feature = "lambda")]
+        connection.execute_batch(
+            "CREATE TABLE IF NOT EXISTS lambda_functions (
+                account TEXT NOT NULL,
+                region TEXT NOT NULL,
+                name TEXT NOT NULL,
+                version TEXT NOT NULL,
+                configuration TEXT NOT NULL,
+                next_version INTEGER NOT NULL DEFAULT 0,
+                code BLOB NOT NULL,
+                tags TEXT NOT NULL,
+                PRIMARY KEY(account,region,name,version)
+            );",
+        )?;
         #[cfg(feature = "dynamodb")]
         connection.execute_batch(
             "CREATE TABLE IF NOT EXISTS dynamodb_tables (

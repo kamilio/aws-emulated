@@ -1,0 +1,601 @@
+//! Optional persistent Lambda deployment and version management.
+mod code;
+use crate::{Context, Error, Store};
+use axum::{
+    body::Bytes,
+    http::{HeaderMap, Method, StatusCode, Uri},
+    response::{IntoResponse, Response},
+};
+use base64::Engine;
+use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+pub fn is_request(uri: &Uri) -> bool {
+    [
+        "/2015-03-31/",
+        "/2017-03-31/",
+        "/2017-10-31/",
+        "/2019-09-30/",
+        "/2020-06-30/",
+        "/2021-07-20/",
+    ]
+    .iter()
+    .any(|prefix| uri.path().starts_with(prefix))
+}
+
+pub fn handle(
+    store: &Store,
+    ctx: &Context,
+    method: &Method,
+    uri: &Uri,
+    headers: &HeaderMap,
+    body: Bytes,
+) -> Response {
+    let result = (|| {
+        let mut ctx = ctx.clone();
+        ctx.resolve_credentials(store, headers, uri)?;
+        dispatch(store, &ctx, method, uri, &body)
+    })();
+    let mut response = match result {
+        Ok(response) => response,
+        Err(error) => error.json_response(),
+    };
+    response.headers_mut().insert(
+        "x-amzn-requestid",
+        uuid::Uuid::new_v4()
+            .to_string()
+            .parse()
+            .expect("request ID"),
+    );
+    response
+}
+
+fn dispatch(
+    store: &Store,
+    ctx: &Context,
+    method: &Method,
+    uri: &Uri,
+    body: &[u8],
+) -> Result<Response, Error> {
+    let parts: Vec<String> = uri
+        .path()
+        .trim_end_matches('/')
+        .split('/')
+        .skip(1)
+        .map(|part| {
+            percent_encoding::percent_decode_str(part)
+                .decode_utf8()
+                .map(|s| s.into_owned())
+                .map_err(|_| invalid("Invalid path encoding"))
+        })
+        .collect::<Result<_, _>>()?;
+    let query: std::collections::BTreeMap<String, String> =
+        url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes())
+            .into_owned()
+            .collect();
+    let input: Value = if body.is_empty() {
+        json!({})
+    } else {
+        serde_json::from_slice(body).map_err(|_| invalid("Invalid JSON request"))?
+    };
+    let mut db = store.lock()?;
+    if parts.len() == 2 && parts[0] == "2015-03-31" && parts[1] == "functions" {
+        return match *method {
+            Method::POST => {
+                let name = required(&input, "FunctionName")?;
+                validate_name(name)?;
+                if exists(&db, ctx, name, "$LATEST")? {
+                    return Err(conflict("Function already exists"));
+                }
+                let code = code::decode(&input["Code"])?;
+                let config = configuration(ctx, name, &input, None, &code)?;
+                let tags = input.get("Tags").cloned().unwrap_or(json!({}));
+                validate_tags(&tags)?;
+                let tx = db.transaction()?;
+                save(&tx, ctx, &config, &code, &tags)?;
+                let config = if input["Publish"].as_bool() == Some(true) {
+                    publish(&tx, ctx, name, &input)?
+                } else {
+                    config
+                };
+                tx.commit()?;
+                Ok((StatusCode::CREATED, axum::Json(config)).into_response())
+            }
+            Method::GET => {
+                if query.get("FunctionVersion").is_some_and(|v| v != "ALL") {
+                    return Err(invalid("FunctionVersion must be ALL"));
+                }
+                let all = query.contains_key("FunctionVersion");
+                let mut statement = db.prepare("SELECT configuration FROM lambda_functions WHERE account=?1 AND region=?2 AND (?3 OR version='$LATEST') ORDER BY name, CASE WHEN version='$LATEST' THEN 0 ELSE CAST(version AS INTEGER) END")?;
+                let values = statement
+                    .query_map(params![ctx.account, ctx.region, all], |r| {
+                        r.get::<_, String>(0)
+                    })?
+                    .map(|r| Ok(serde_json::from_str::<Value>(&r?)?))
+                    .collect::<Result<Vec<_>, Error>>()?;
+                Ok(axum::Json(page(values, "Functions", &query)?).into_response())
+            }
+            _ => Err(Error::unsupported("Lambda functions method")),
+        };
+    }
+    if parts.len() < 3 {
+        return Err(Error::unsupported("Lambda path"));
+    }
+    if parts[0] == "2017-03-31" && parts[1] == "tags" && parts.len() == 3 {
+        let (name, qualifier) = resolve(ctx, &parts[2], None)?;
+        if qualifier != "$LATEST" {
+            return Err(invalid("Tags apply to unqualified functions"));
+        }
+        let (_, _, mut tags) = load(&db, ctx, &name, "$LATEST")?;
+        match *method {
+            Method::GET => return Ok(axum::Json(json!({"Tags": tags})).into_response()),
+            Method::POST => {
+                validate_tags(&input["Tags"])?;
+                tags.as_object_mut()
+                    .expect("tags object")
+                    .extend(input["Tags"].as_object().expect("validated tags").clone());
+                validate_tags(&tags)?;
+            }
+            Method::DELETE => {
+                for (_, key) in
+                    url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes())
+                        .filter(|(k, _)| k == "tagKeys")
+                {
+                    tags.as_object_mut()
+                        .expect("tags object")
+                        .remove(key.as_ref());
+                }
+            }
+            _ => return Err(Error::unsupported("Lambda tags method")),
+        }
+        db.execute("UPDATE lambda_functions SET tags=?1 WHERE account=?2 AND region=?3 AND name=?4 AND version='$LATEST'", params![tags.to_string(),ctx.account,ctx.region,name])?;
+        return Ok(StatusCode::NO_CONTENT.into_response());
+    }
+    if parts[1] != "functions" {
+        return Err(Error::unsupported("Lambda path"));
+    }
+    let (name, version) = resolve(ctx, &parts[2], query.get("Qualifier").map(String::as_str))?;
+    let action = parts.get(3).map(String::as_str).unwrap_or("");
+    let (mut config, mut code, tags) = load(&db, ctx, &name, &version)?;
+    if parts[0] == "2021-07-20" && action == "runtime-management-config" && *method == Method::GET {
+        return Ok(axum::Json(
+            json!({"UpdateRuntimeOn":"Auto", "FunctionArn":config["FunctionArn"]}),
+        )
+        .into_response());
+    }
+    if parts[0] == "2020-06-30" && action == "code-signing-config" && *method == Method::GET {
+        return Ok(axum::Json(json!({"FunctionName":name})).into_response());
+    }
+    if parts[0] != "2015-03-31" {
+        return Err(Error::unsupported("Lambda API version or operation"));
+    }
+    match (method.as_str(), action) {
+        ("GET", "") => {
+            let encoded =
+                percent_encoding::utf8_percent_encode(&name, percent_encoding::NON_ALPHANUMERIC);
+            let credential = format!("{}/local/{}/lambda/aws4_request", ctx.account, ctx.region);
+            let query = url::form_urlencoded::Serializer::new(String::new())
+                .append_pair("Qualifier", &version)
+                .append_pair("X-Amz-Credential", &credential)
+                .finish();
+            Ok(axum::Json(json!({"Configuration":config,"Code":{"RepositoryType":"S3","Location":format!("{}/2015-03-31/functions/{encoded}/code?{query}",ctx.endpoint)},"Tags":tags})).into_response())
+        }
+        ("GET", "code") => Ok(([("content-type", "application/zip")], code).into_response()),
+        ("GET", "configuration") => Ok(axum::Json(config).into_response()),
+        ("DELETE", "") => {
+            revision(&config, query.get("RevisionId").map(String::as_str))?;
+            if version == "$LATEST" {
+                if query.contains_key("Qualifier") || parts[2].ends_with(":$LATEST") {
+                    return Err(invalid("Cannot delete $LATEST using a qualifier"));
+                }
+                db.execute(
+                    "DELETE FROM lambda_functions WHERE account=?1 AND region=?2 AND name=?3",
+                    params![ctx.account, ctx.region, name],
+                )?;
+            } else {
+                db.execute("DELETE FROM lambda_functions WHERE account=?1 AND region=?2 AND name=?3 AND version=?4", params![ctx.account,ctx.region,name,version])?;
+            }
+            Ok(StatusCode::NO_CONTENT.into_response())
+        }
+        ("PUT", "configuration" | "code") => {
+            if version != "$LATEST" {
+                return Err(invalid("Published versions cannot be modified"));
+            }
+            revision(&config, input.get("RevisionId").and_then(Value::as_str))?;
+            if action == "code" {
+                if input["DryRun"].as_bool() == Some(true) {
+                    return Err(Error::unsupported("Lambda UpdateFunctionCode DryRun"));
+                }
+                code = code::decode(&input)?;
+                config = configuration(ctx, &name, &input, Some(&config), &code)?;
+            } else {
+                config = configuration(ctx, &name, &input, Some(&config), &code)?;
+            }
+            let tx = db.transaction()?;
+            save(&tx, ctx, &config, &code, &tags)?;
+            let config = if input["Publish"].as_bool() == Some(true) {
+                publish(&tx, ctx, &name, &json!({}))?
+            } else {
+                config
+            };
+            tx.commit()?;
+            Ok(axum::Json(config).into_response())
+        }
+        ("POST", "versions") => {
+            if version != "$LATEST" {
+                return Err(invalid("PublishVersion requires an unqualified function"));
+            }
+            let tx = db.transaction()?;
+            let config = publish(&tx, ctx, &name, &input)?;
+            tx.commit()?;
+            Ok((StatusCode::CREATED, axum::Json(config)).into_response())
+        }
+        ("GET", "versions") => {
+            let mut statement = db.prepare("SELECT configuration FROM lambda_functions WHERE account=?1 AND region=?2 AND name=?3 ORDER BY CASE WHEN version='$LATEST' THEN 0 ELSE CAST(version AS INTEGER) END")?;
+            let values = statement
+                .query_map(params![ctx.account, ctx.region, name], |r| {
+                    r.get::<_, String>(0)
+                })?
+                .map(|r| Ok(serde_json::from_str::<Value>(&r?)?))
+                .collect::<Result<Vec<_>, Error>>()?;
+            Ok(axum::Json(page(values, "Versions", &query)?).into_response())
+        }
+        _ => Err(Error::unsupported("Lambda operation")),
+    }
+}
+
+fn configuration(
+    ctx: &Context,
+    name: &str,
+    input: &Value,
+    previous: Option<&Value>,
+    code: &[u8],
+) -> Result<Value, Error> {
+    if input.get("PackageType").is_some_and(|v| v != "Zip") {
+        return Err(Error::unsupported("Lambda image package"));
+    }
+    for field in [
+        "CapacityProviderConfig",
+        "DurableConfig",
+        "RuntimeConfig",
+        "AcceleratorConfig",
+        "ImageConfig",
+    ] {
+        if input.get(field).is_some() {
+            return Err(Error::unsupported(&format!("Lambda {field}")));
+        }
+    }
+    for field in ["Layers", "FileSystemConfigs"] {
+        if input
+            .get(field)
+            .is_some_and(|v| v.as_array().is_none_or(|a| !a.is_empty()))
+        {
+            return Err(Error::unsupported(&format!("Lambda {field}")));
+        }
+    }
+    for (field, subfield) in [
+        ("VpcConfig", "SubnetIds"),
+        ("VpcConfig", "SecurityGroupIds"),
+    ] {
+        if input[field]
+            .get(subfield)
+            .is_some_and(|v| v.as_array().is_none_or(|a| !a.is_empty()))
+        {
+            return Err(Error::unsupported("Lambda VPC attachment"));
+        }
+    }
+    for field in ["KMSKeyArn", "CodeSigningConfigArn"] {
+        if input
+            .get(field)
+            .is_some_and(|v| v.as_str().is_none_or(|s| !s.is_empty()))
+        {
+            return Err(Error::unsupported(&format!("Lambda {field}")));
+        }
+    }
+    if input["DeadLetterConfig"]
+        .get("TargetArn")
+        .is_some_and(|v| v != "")
+    {
+        return Err(Error::unsupported("Lambda dead-letter delivery"));
+    }
+    if input["TracingConfig"]
+        .get("Mode")
+        .is_some_and(|v| v != "PassThrough")
+    {
+        return Err(Error::unsupported("Lambda active tracing"));
+    }
+    if input["SnapStart"]
+        .get("ApplyOn")
+        .is_some_and(|v| v != "None")
+    {
+        return Err(Error::unsupported("Lambda SnapStart"));
+    }
+    if input.get("LoggingConfig").is_some() {
+        return Err(Error::unsupported(
+            "Lambda CloudWatch logging configuration",
+        ));
+    }
+    let mut config = previous.cloned().unwrap_or_else(|| json!({"FunctionName":name,"FunctionArn":format!("arn:{}:lambda:{}:{}:function:{name}",ctx.partition(),ctx.region,ctx.account),"Version":"$LATEST","Description":"","Timeout":3,"MemorySize":128,"Architectures":["x86_64"],"EphemeralStorage":{"Size":512},"TracingConfig":{"Mode":"PassThrough"},"PackageType":"Zip","State":"Active","LastUpdateStatus":"Successful","Layers":[]}));
+    for field in [
+        "Runtime",
+        "Role",
+        "Handler",
+        "Description",
+        "Timeout",
+        "MemorySize",
+        "Environment",
+        "Architectures",
+        "EphemeralStorage",
+    ] {
+        if let Some(value) = input.get(field) {
+            config[field] = value.clone();
+        }
+    }
+    let runtime = required(&config, "Runtime")?;
+    if !matches!(
+        runtime,
+        "python3.11"
+            | "python3.12"
+            | "python3.13"
+            | "python3.14"
+            | "nodejs20.x"
+            | "nodejs22.x"
+            | "nodejs24.x"
+            | "nodejs18.x"
+    ) {
+        return Err(Error::unsupported(
+            "Lambda runtime (Python 3.11–3.14 and Node 18–24 are supported)",
+        ));
+    }
+    let role = required(&config, "Role")?;
+    if !role.starts_with(&format!(
+        "arn:{}:iam::{}:role/",
+        ctx.partition(),
+        ctx.account
+    )) || role.ends_with('/')
+    {
+        return Err(invalid(
+            "Role must be an IAM role ARN in the function account",
+        ));
+    }
+    let handler = required(&config, "Handler")?;
+    if !handler.contains('.') || handler.chars().any(char::is_whitespace) || handler.len() > 128 {
+        return Err(invalid("Invalid handler"));
+    }
+    if config["Architectures"] != json!(["x86_64"]) {
+        return Err(Error::unsupported("Lambda non-x86_64 architecture"));
+    }
+    for (field, min, max) in [("Timeout", 1, 900), ("MemorySize", 128, 10240)] {
+        if config[field].as_u64().is_none_or(|v| v < min || v > max) {
+            return Err(invalid(&format!("{field} must be between {min} and {max}")));
+        }
+    }
+    if config["EphemeralStorage"]["Size"] != 512 {
+        return Err(Error::unsupported("Lambda custom ephemeral storage size"));
+    }
+    if config["Description"].as_str().is_none_or(|v| v.len() > 256) {
+        return Err(invalid("Description must be at most 256 bytes"));
+    }
+    if let Some(environment) = config.get("Environment") {
+        let vars = environment["Variables"]
+            .as_object()
+            .ok_or_else(|| invalid("Environment.Variables must be an object"))?;
+        let mut size = 0;
+        for (key, value) in vars {
+            if key.len() < 2
+                || !key.as_bytes()[0].is_ascii_alphabetic()
+                || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            {
+                return Err(invalid("Invalid environment variable name"));
+            }
+            if key.starts_with("AWS_LAMBDA_")
+                || matches!(
+                    key.as_str(),
+                    "AWS_REGION"
+                        | "AWS_DEFAULT_REGION"
+                        | "AWS_ACCESS_KEY_ID"
+                        | "AWS_SECRET_ACCESS_KEY"
+                        | "AWS_SESSION_TOKEN"
+                        | "AWS_EXECUTION_ENV"
+                        | "_X_AMZN_TRACE_ID"
+                )
+                || matches!(
+                    key.as_str(),
+                    "_HANDLER" | "LAMBDA_TASK_ROOT" | "LAMBDA_RUNTIME_DIR"
+                )
+            {
+                return Err(invalid("Reserved Lambda environment variable"));
+            }
+            size += key.len()
+                + value
+                    .as_str()
+                    .ok_or_else(|| invalid("Environment values must be strings"))?
+                    .len();
+        }
+        if size > 4096 {
+            return Err(invalid("Environment exceeds 4 KiB"));
+        }
+        if vars.is_empty() {
+            config
+                .as_object_mut()
+                .expect("config")
+                .remove("Environment");
+        }
+    }
+    config["CodeSize"] = json!(code.len());
+    config["CodeSha256"] =
+        json!(base64::engine::general_purpose::STANDARD.encode(Sha256::digest(code)));
+    config["LastModified"] = json!(
+        chrono::Utc::now()
+            .format("%Y-%m-%dT%H:%M:%S%.3f+0000")
+            .to_string()
+    );
+    config["RevisionId"] = json!(uuid::Uuid::new_v4().to_string());
+    Ok(config)
+}
+
+fn publish(db: &Connection, ctx: &Context, name: &str, input: &Value) -> Result<Value, Error> {
+    let (mut config, code, tags) = load(db, ctx, name, "$LATEST")?;
+    revision(&config, input.get("RevisionId").and_then(Value::as_str))?;
+    if input
+        .get("CodeSha256")
+        .is_some_and(|v| v != &config["CodeSha256"])
+    {
+        return Err(precondition("CodeSha256 does not match"));
+    }
+    let next: i64 = db.query_row("UPDATE lambda_functions SET next_version=next_version+1 WHERE account=?1 AND region=?2 AND name=?3 AND version='$LATEST' RETURNING next_version",params![ctx.account,ctx.region,name],|r| r.get(0))?;
+    config["Version"] = json!(next.to_string());
+    config["FunctionArn"] = json!(format!(
+        "{}:{next}",
+        config["FunctionArn"].as_str().expect("function ARN")
+    ));
+    config["RevisionId"] = json!(uuid::Uuid::new_v4().to_string());
+    if let Some(description) = input.get("Description") {
+        if description.as_str().is_none_or(|s| s.len() > 256) {
+            return Err(invalid("Invalid description"));
+        }
+        config["Description"] = description.clone();
+    }
+    save(db, ctx, &config, &code, &tags)?;
+    Ok(config)
+}
+
+fn save(
+    db: &Connection,
+    ctx: &Context,
+    config: &Value,
+    code: &[u8],
+    tags: &Value,
+) -> Result<(), Error> {
+    db.execute("INSERT INTO lambda_functions(account,region,name,version,configuration,code,tags) VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(account,region,name,version) DO UPDATE SET configuration=excluded.configuration,code=excluded.code,tags=excluded.tags",params![ctx.account,ctx.region,config["FunctionName"].as_str(),config["Version"].as_str(),config.to_string(),code,tags.to_string()])?;
+    Ok(())
+}
+
+fn load(
+    db: &Connection,
+    ctx: &Context,
+    name: &str,
+    version: &str,
+) -> Result<(Value, Vec<u8>, Value), Error> {
+    let row = db.query_row("SELECT configuration,code,tags FROM lambda_functions WHERE account=?1 AND region=?2 AND name=?3 AND version=?4",params![ctx.account,ctx.region,name,version],|r| Ok((r.get::<_,String>(0)?,r.get::<_,Vec<u8>>(1)?,r.get::<_,String>(2)?))).optional()?.ok_or_else(|| not_found("Function not found"))?;
+    Ok((
+        serde_json::from_str(&row.0)?,
+        row.1,
+        serde_json::from_str(&row.2)?,
+    ))
+}
+fn exists(db: &Connection, ctx: &Context, name: &str, version: &str) -> Result<bool, Error> {
+    Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM lambda_functions WHERE account=?1 AND region=?2 AND name=?3 AND version=?4)",params![ctx.account,ctx.region,name,version],|r| r.get(0))?)
+}
+fn resolve(ctx: &Context, raw: &str, qualifier: Option<&str>) -> Result<(String, String), Error> {
+    let raw = if raw.starts_with("arn:") {
+        raw.strip_prefix(&format!(
+            "arn:{}:lambda:{}:{}:function:",
+            ctx.partition(),
+            ctx.region,
+            ctx.account
+        ))
+        .ok_or_else(|| not_found("Function not found"))?
+    } else {
+        raw
+    };
+    let mut parts = raw.split(':');
+    let name = parts.next().unwrap_or_default();
+    validate_name(name)?;
+    let suffix = parts.next();
+    if parts.next().is_some() || suffix.zip(qualifier).is_some_and(|(a, b)| a != b) {
+        return Err(invalid("Invalid function qualifier"));
+    }
+    let version = qualifier.or(suffix).unwrap_or("$LATEST");
+    if version != "$LATEST"
+        && (version.is_empty()
+            || !version.bytes().all(|b| b.is_ascii_digit())
+            || version.starts_with('0'))
+    {
+        return Err(not_found("Function version or alias not found"));
+    }
+    Ok((name.into(), version.into()))
+}
+fn page(
+    values: Vec<Value>,
+    field: &str,
+    query: &std::collections::BTreeMap<String, String>,
+) -> Result<Value, Error> {
+    let start = query
+        .get("Marker")
+        .map(|v| v.parse::<usize>().map_err(|_| invalid("Invalid marker")))
+        .transpose()?
+        .unwrap_or(0);
+    let count = query
+        .get("MaxItems")
+        .map(|v| v.parse::<usize>().map_err(|_| invalid("Invalid MaxItems")))
+        .transpose()?
+        .unwrap_or(50);
+    if count == 0 || count > 10000 || start > values.len() {
+        return Err(invalid("Invalid pagination parameters"));
+    }
+    let end = (start + count.min(50)).min(values.len());
+    let mut result = json!({field:values[start..end]});
+    if end < values.len() {
+        result["NextMarker"] = json!(end.to_string());
+    }
+    Ok(result)
+}
+fn validate_name(name: &str) -> Result<(), Error> {
+    if name.is_empty()
+        || name.len() > 64
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(invalid("Invalid function name"));
+    }
+    Ok(())
+}
+fn validate_tags(tags: &Value) -> Result<(), Error> {
+    let tags = tags
+        .as_object()
+        .ok_or_else(|| invalid("Tags must be an object"))?;
+    if tags.len() > 50
+        || tags.iter().any(|(k, v)| {
+            k.is_empty()
+                || k.len() > 128
+                || k.starts_with("aws:")
+                || v.as_str().is_none_or(|s| s.len() > 256)
+        })
+    {
+        return Err(invalid("Invalid tags"));
+    }
+    Ok(())
+}
+fn required<'a>(input: &'a Value, key: &str) -> Result<&'a str, Error> {
+    input[key]
+        .as_str()
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| invalid(&format!("{key} is required")))
+}
+fn revision(config: &Value, revision: Option<&str>) -> Result<(), Error> {
+    if revision.is_some_and(|r| config["RevisionId"] != r) {
+        return Err(precondition("RevisionId does not match"));
+    }
+    Ok(())
+}
+fn invalid(message: &str) -> Error {
+    Error::new("InvalidParameterValueException", message)
+}
+fn not_found(message: &str) -> Error {
+    let mut error = Error::new("ResourceNotFoundException", message);
+    error.status = StatusCode::NOT_FOUND;
+    error
+}
+fn conflict(message: &str) -> Error {
+    let mut error = Error::new("ResourceConflictException", message);
+    error.status = StatusCode::CONFLICT;
+    error
+}
+fn precondition(message: &str) -> Error {
+    let mut error = Error::new("PreconditionFailedException", message);
+    error.status = StatusCode::PRECONDITION_FAILED;
+    error
+}
