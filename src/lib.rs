@@ -13,3 +13,6 @@ pub mod kms;
 
 #[cfg(feature = "secretsmanager")]
 pub mod secretsmanager;
+
+#[cfg(feature = "iam")]
+pub mod iam;

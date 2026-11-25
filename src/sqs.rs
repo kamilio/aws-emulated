@@ -58,6 +58,7 @@ pub async fn handle(app: &App, ctx: &Context, action: &str, input: Value) -> Res
         "GetQueueUrl" => {
             let name = required(&input, "QueueName")?;
             let mut owner = Context {
+                identity: None,
                 account: ctx.account.clone(),
                 region: ctx.region.clone(),
                 endpoint: ctx.endpoint.clone(),

@@ -10,6 +10,8 @@ use aws_mock::s3;
 #[cfg(feature = "sqs")]
 mod sqs;
 use aws_mock::Store;
+#[cfg(feature = "iam")]
+use aws_mock::iam;
 #[cfg(feature = "kms")]
 use aws_mock::kms;
 #[cfg(feature = "secretsmanager")]
@@ -59,7 +61,8 @@ struct App {
             feature = "sqs",
             feature = "ec2",
             feature = "kms",
-            feature = "secretsmanager"
+            feature = "secretsmanager",
+            feature = "iam"
         )),
         allow(dead_code)
     )]
@@ -144,6 +147,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let services = [
                     ("s3", cfg!(feature = "s3")),
                     ("kms", cfg!(feature = "kms")),
+                    ("iam", cfg!(feature = "iam")),
                     ("secretsmanager", cfg!(feature = "secretsmanager")),
                     ("sqs", cfg!(feature = "sqs")),
                     ("ec2", cfg!(feature = "ec2")),
@@ -208,7 +212,7 @@ async fn dispatch(
     {
         return response;
     }
-    let context = protocol::Context::from_request(&headers, &uri, &app.endpoint);
+    let mut context = protocol::Context::from_request(&headers, &uri, &app.endpoint);
     #[cfg(feature = "s3")]
     if s3::is_request(&method, &uri, &headers) {
         return s3::handle(&app.store, &context, &method, &uri, &headers, body);
@@ -217,12 +221,17 @@ async fn dispatch(
         Ok(request) => request,
         Err(error) => return error.json_response(),
     };
+    if let Err(error) = context.resolve_credentials(&app.store, &headers, &uri) {
+        return protocol::respond(&request.service, &request.action, request.query, Err(error));
+    }
     tracing::debug!(service = %request.service, action = %request.action, region = %context.region, "AWS request");
     let result = match request.service.as_str() {
         #[cfg(feature = "secretsmanager")]
         "secretsmanager" => {
             secretsmanager::handle(&app.store, &context, &request.action, &request.input)
         }
+        #[cfg(feature = "iam")]
+        "iam" => iam::handle(&app.store, &context, &request.action, &request.input),
         #[cfg(feature = "kms")]
         "kms" => kms::handle(&app.store, &context, &request.action, &request.input),
         #[cfg(feature = "sqs")]
@@ -232,9 +241,9 @@ async fn dispatch(
         #[cfg(feature = "msk")]
         "kafka" => msk::handle(&app, &context, &request.action, request.input).await,
         #[cfg(feature = "sts")]
-        "sts" if request.action == "GetCallerIdentity" => Ok(serde_json::json!({
+        "sts" if request.action == "GetCallerIdentity" => Ok(context.identity.clone().unwrap_or_else(|| serde_json::json!({
             "Account":context.account, "Arn":format!("arn:{}:iam::{}:root", context.partition(), context.account), "UserId":context.account
-        })),
+        }))),
         _ => Err(protocol::Error::unsupported(&request.action)),
     };
     protocol::respond(&request.service, &request.action, request.query, result)

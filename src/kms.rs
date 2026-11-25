@@ -37,7 +37,8 @@ pub fn router(
                         .and_then(|target| target.strip_prefix("TrentService."))
                         .ok_or_else(|| Error::new("InvalidAction", "Missing KMS action"))?;
                     let input: Value = serde_json::from_slice(&body)?;
-                    let context = Context::from_request(&headers, &uri, "");
+                    let mut context = Context::from_request(&headers, &uri, "");
+                    context.resolve_credentials(&store, &headers, &uri)?;
                     handle(&store, &context, action, &input)
                 })();
                 let mut response = match result {

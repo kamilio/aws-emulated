@@ -204,6 +204,25 @@ impl Store {
                 PRIMARY KEY(arn,id)
             );",
         )?;
+        #[cfg(any(feature = "iam", feature = "sts"))]
+        connection.execute_batch(
+            "CREATE TABLE IF NOT EXISTS local_credentials (
+                id TEXT PRIMARY KEY,
+                account TEXT NOT NULL,
+                document TEXT NOT NULL
+            );",
+        )?;
+        #[cfg(feature = "iam")]
+        connection.execute_batch(
+            "CREATE TABLE IF NOT EXISTS iam_resources (
+                account TEXT NOT NULL,
+                partition TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                name TEXT NOT NULL COLLATE NOCASE,
+                document TEXT NOT NULL,
+                PRIMARY KEY(account,partition,kind,name)
+            );",
+        )?;
         Ok(Self {
             connection: Mutex::new(connection),
             _lock: lock,

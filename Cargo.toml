@@ -15,7 +15,7 @@ name = "s3"
 required-features = ["s3"]
 
 [features]
-default = ["cli", "s3", "sqs", "ec2", "msk", "sts", "kms", "secretsmanager"]
+default = ["cli", "s3", "sqs", "ec2", "msk", "sts", "kms", "secretsmanager", "iam"]
 cli = ["dep:clap", "dep:tracing-subscriber", "dep:quick-xml"]
 s3 = ["dep:base64", "dep:md-5", "dep:chrono", "dep:percent-encoding", "dep:roxmltree", "dep:crc", "dep:sha1", "dep:sha2", "dep:quick-xml"]
 sqs = ["dep:base64", "dep:md-5", "dep:sha2"]
@@ -24,6 +24,7 @@ msk = ["ec2", "dep:bytes", "dep:kafka-protocol", "dep:reqwest", "dep:sha2", "dep
 sts = []
 kms = ["dep:aes-gcm", "dep:base64", "dep:chrono"]
 secretsmanager = ["dep:base64"]
+iam = ["dep:chrono", "dep:percent-encoding", "dep:sha2"]
 
 [dependencies]
 axum = "0.8"

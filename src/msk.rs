@@ -661,6 +661,7 @@ async fn create_cluster(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<
     let task_app = Arc::clone(app);
     let task_arn = arn.clone();
     let context = Context {
+        identity: None,
         account: ctx.account.clone(),
         region: ctx.region.clone(),
         endpoint: ctx.endpoint.clone(),
@@ -1093,6 +1094,7 @@ pub async fn restore(app: &App) -> Result<(), Error> {
             continue;
         }
         let context = Context {
+            identity: None,
             account,
             region,
             endpoint: app.endpoint.clone(),

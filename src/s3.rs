@@ -94,15 +94,18 @@ pub fn handle(
     headers: &HeaderMap,
     body: Bytes,
 ) -> Response {
-    let result = if header(headers, "content-encoding")
-        .split(',')
-        .any(|value| value.trim().eq_ignore_ascii_case("aws-chunked"))
-    {
-        chunked::decode(headers, &body)
-            .and_then(|(headers, body)| dispatch(store, ctx, method, uri, &headers, &body))
-    } else {
-        dispatch(store, ctx, method, uri, headers, &body)
-    };
+    let mut ctx = ctx.clone();
+    let result = ctx.resolve_credentials(store, headers, uri).and_then(|_| {
+        if header(headers, "content-encoding")
+            .split(',')
+            .any(|value| value.trim().eq_ignore_ascii_case("aws-chunked"))
+        {
+            chunked::decode(headers, &body)
+                .and_then(|(headers, body)| dispatch(store, &ctx, method, uri, &headers, &body))
+        } else {
+            dispatch(store, &ctx, method, uri, headers, &body)
+        }
+    });
     let mut response = result.unwrap_or_else(|error| {
         xml_response(
             error.status,

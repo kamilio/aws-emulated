@@ -8,6 +8,7 @@ fn identity(db: &Connection, bucket: &str) -> Result<Context, Error> {
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
     Ok(Context {
+        identity: None,
         account,
         region,
         endpoint: String::new(),

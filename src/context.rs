@@ -5,10 +5,12 @@ use axum::{
 
 use serde_json::json;
 
+#[derive(Clone)]
 pub struct Context {
     pub account: String,
     pub region: String,
     pub endpoint: String,
+    pub identity: Option<serde_json::Value>,
 }
 
 impl Context {
@@ -44,7 +46,132 @@ impl Context {
                 .unwrap_or("us-east-1")
                 .into(),
             endpoint: endpoint.into(),
+            identity: None,
         }
+    }
+
+    /// Resolve locally issued credentials. AWS signatures and IAM policies are not enforced.
+    pub fn resolve_credentials(
+        &mut self,
+        store: &crate::Store,
+        headers: &HeaderMap,
+        uri: &Uri,
+    ) -> Result<(), Error> {
+        use rusqlite::OptionalExtension;
+        let auth = headers
+            .get("authorization")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default();
+        let key = auth
+            .split("Credential=")
+            .nth(1)
+            .and_then(|value| value.split('/').next())
+            .map(str::to_owned)
+            .or_else(|| {
+                uri.query().and_then(|query| {
+                    url::form_urlencoded::parse(query.as_bytes())
+                        .find(|(key, _)| key == "X-Amz-Credential" || key == "AWSAccessKeyId")
+                        .map(|(_, value)| value.split('/').next().unwrap_or_default().to_owned())
+                })
+            })
+            .unwrap_or_default();
+        if !key.starts_with("AKIA") && !key.starts_with("ASIA") {
+            return Ok(());
+        }
+        let rejected = |code: &str, message: &str| Error {
+            code: code.into(),
+            message: message.into(),
+            status: StatusCode::FORBIDDEN,
+        };
+        let db = store.lock()?;
+        let exists: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='local_credentials')", [], |row| row.get(0))?;
+        let document: Option<String> = if exists {
+            db.query_row(
+                "SELECT document FROM local_credentials WHERE id=?1",
+                [&key],
+                |row| row.get(0),
+            )
+            .optional()?
+        } else {
+            None
+        };
+        let Some(document) = document else {
+            return Ok(());
+        };
+        let mut credential: serde_json::Value = serde_json::from_str(&document)?;
+        if credential["Status"] != "Active"
+            || credential["Partition"].as_str() != Some(self.partition())
+        {
+            return Err(rejected(
+                "InvalidClientTokenId",
+                "The local access key is inactive or belongs to another partition",
+            ));
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock")
+            .as_secs_f64();
+        if credential["Expiration"]
+            .as_f64()
+            .is_some_and(|expiry| expiry <= now)
+        {
+            return Err(rejected("ExpiredToken", "The local session has expired"));
+        }
+        if let Some(expected) = credential["SessionToken"].as_str() {
+            let token = headers
+                .get("x-amz-security-token")
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned)
+                .or_else(|| {
+                    uri.query().and_then(|query| {
+                        url::form_urlencoded::parse(query.as_bytes())
+                            .find(|(key, _)| {
+                                key == "X-Amz-Security-Token" || key == "SecurityToken"
+                            })
+                            .map(|(_, value)| value.into_owned())
+                    })
+                });
+            if token.as_deref() != Some(expected) {
+                return Err(rejected(
+                    "InvalidClientTokenId",
+                    "The local session token is missing or invalid",
+                ));
+            }
+        }
+        self.account = credential["Account"]
+            .as_str()
+            .ok_or_else(|| Error::internal("Invalid credential account"))?
+            .into();
+        self.identity = Some(
+            json!({"Account":self.account,"Arn":credential["Arn"],"UserId":credential["UserId"]}),
+        );
+        if key.starts_with("AKIA") {
+            let service = auth
+                .split("Credential=")
+                .nth(1)
+                .and_then(|credential| credential.split('/').nth(3))
+                .map(str::to_owned)
+                .or_else(|| {
+                    uri.query().and_then(|query| {
+                        url::form_urlencoded::parse(query.as_bytes())
+                            .find(|(key, _)| key == "X-Amz-Credential")
+                            .and_then(|(_, value)| value.split('/').nth(3).map(str::to_owned))
+                    })
+                })
+                .unwrap_or_else(|| "s3".into());
+            credential["LastUsedDate"] = json!(now);
+            credential["LastUsedRegion"] = json!(if service == "iam" {
+                "N/A"
+            } else {
+                &self.region
+            });
+            credential["LastUsedService"] = json!(service);
+            db.execute(
+                "UPDATE local_credentials SET document=?2 WHERE id=?1",
+                rusqlite::params![key, credential.to_string()],
+            )?;
+        }
+        Ok(())
     }
 
     pub fn partition(&self) -> &str {

@@ -35,7 +35,7 @@ aws sqs create-queue --queue-name jobs
 
 State lives in the SQLite database, its WAL files, and the adjacent `.msk` and `.ec2` directories. Keep these together. One process can own a database at a time. Graceful shutdown stops brokers; Linux parent-death signals also stop them if the emulator crashes. Restart preserves broker addresses, messages, and committed consumer offsets. Deleting a cluster removes its broker data.
 
-Credentials select local state; they are not authenticated against AWS. A twelve-digit access key selects that local account ID; other access keys use `000000000000`. The signing region selects region-specific state. IAM authorization is not enforced. Bind to loopback for local use.
+Credentials select local state; they are not authenticated against AWS. A twelve-digit access key selects that local account ID; other unissued keys use `000000000000`. Keys created by local IAM select their recorded user and account across services, track usage, and respect inactive/deleted status after restarts. Deleted keys retain a revocation record without the secret key. AWS signatures are not verified. The signing region selects region-specific state. IAM authorization is not enforced. Bind to loopback for local use.
 
 ## Implemented coverage
 
@@ -47,15 +47,16 @@ Credentials select local state; they are not authenticated against AWS. A twelve
 | MSK | Cluster/configuration CRUD, revisions, tags, v1/v2 reads, nodes, bootstrap brokers; real Kafka topics, replication, produce/consume, consumer groups, crash recovery | PLAINTEXT/unauthenticated only; no serverless, TLS/SASL/IAM, cluster updates or scaling; incomplete pagination and configuration coverage |
 | KMS | Persistent symmetric keys and aliases, AES-256-GCM encrypt/decrypt/re-encrypt, data keys, encryption context, tags/policies, enable/disable, scheduled deletion and rotation settings; Terraform key/alias lifecycle | No asymmetric/HMAC keys, grants, IAM/policy enforcement, imported/multi-region keys or automatic key-material rotation; local ciphertext format |
 | Secrets Manager | Persistent string/binary versions, optional KMS encryption, idempotent writes, staging labels, tags, policies, filtering/pagination, deletion and restore; Terraform secret/version/policy lifecycle | Plaintext storage without an explicit KMS key; no rotation execution, replication, policy enforcement or policy safety validation |
-| STS | `GetCallerIdentity` | Other STS operations |
+| IAM | Persistent users, roles, groups, instance profiles, managed/inline policies, versions, attachments, permissions-boundary metadata, tags, access keys and usage; bundled AWS-managed policy catalog; Terraform lifecycle | No policy/trust enforcement, service-linked roles, OIDC/SAML providers, MFA, login profiles or complete API coverage; EC2 profile attachment remains unsupported |
+| STS | `GetCallerIdentity`, including locally issued IAM user keys | Other STS operations |
 
 MSK supports `auto.create.topics.enable` and `default.replication.factor` configuration properties. Other properties fail explicitly. `kafkaVersion` is control-plane metadata, not a selection of a different broker binary. Redpanda implements Kafka's protocol and does not reproduce every Apache Kafka behavior. A small Rust proxy translates even replication counts in `CreateTopics` into explicit assignments, which Redpanda accepts.
 
-Other Floci services, including DynamoDB, IAM, Lambda, ECS, RDS, ELB, and CloudWatch, remain unimplemented.
+Other Floci services, including DynamoDB, Lambda, ECS, RDS, ELB, and CloudWatch, remain unimplemented.
 
 ## Select services or embed a module
 
-Cargo features select the services included in the build: `s3`, `sqs`, `ec2`, `msk`, `sts`, `kms`, and `secretsmanager`. The default build includes them all. `msk` also enables `ec2` because clusters validate their VPC subnets and security groups. `cli` includes the executable and command-line parser.
+Cargo features select the services included in the build: `s3`, `sqs`, `ec2`, `msk`, `sts`, `kms`, `secretsmanager`, and `iam`. The default build includes them all. `msk` also enables `ec2` because clusters validate their VPC subnets and security groups. `cli` includes the executable and command-line parser.
 
 Run only S3:
 
@@ -107,6 +108,16 @@ Secret values without an explicit key are stored as plaintext in the local datab
 
 The Terraform fixture exercises secret creation, policy attachment, version reads, value replacement, zero-change refresh before and after a crash, and destroy. SDK tests also check stage movement, binary values, idempotent retries, rejected-update rollback, recovery windows, filtering and isolation. Floci's 13 Secrets Manager tests pass against both the standalone service and an external Rust program embedding its router. The plain-secret SDK/Terraform checks also pass with only `cli,secretsmanager` enabled. Additional checks cover encrypted versions, key state and key changes, ciphertext-context mismatches, and KMS-backed Terraform secrets.
 
+## IAM coverage
+
+Use `--no-default-features --features cli,iam` for an IAM-only server. IAM state is global within each local account and AWS partition, while other services retain their regional behavior. It persists users, groups, role trust documents, instance profiles, inline policies, managed policy versions and attachments, permissions-boundary metadata, tags, and access keys. Dependencies prevent deleting attached policies, populated groups/profiles, or users with live access keys. User/group renames preserve memberships and issued-key identity.
+
+The bundle includes 1,594 AWS-managed policies from the inspected Floci revision. Known ARNs resolve to their published default documents and version metadata; unknown policies fail, and AWS-managed policies cannot be modified. Only the bundled default versions are available for those policies. The policy data's sources and MIT license notices are in [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt). The catalog is excluded from builds without `iam`.
+
+Policies, trust documents and permissions boundaries are stored, but authorization is not enforced. IAM access keys are local credentials, not AWS credentials. A selected service can use previously issued keys from the same database without including the IAM module. No EC2 instance-profile attachment or role-session issuance is implemented yet.
+
+The Terraform fixture creates users, groups, memberships, access keys, roles, inline and managed policies, policy attachments and instance profiles. It verifies AWS-managed policy data sources, policy-version updates, zero-change refresh after restart and destroy. Floci's 23 IAM tests pass; additional SDK tests cover dependency failures, versions, global/account/partition scope, renames, malformed requests, credential revocation and persistence. The IAM-only build passes its SDK and Terraform lifecycle checks. A separate S3-only check verifies issued keys and revocation records survive switching service builds.
+
 ## EC2 workloads
 
 Install QEMU and a checksum-pinned Debian 12 cloud image locally, without root or Docker (the installer currently supports Ubuntu 24.04 x86_64):
@@ -127,7 +138,7 @@ Public instances receive a loopback address. Explicit TCP ingress port ranges on
 
 For guest applications to reach SQS and Kafka, bind the emulator to a host IPv4 address reachable from the guest, for example `--bind 192.168.1.20:4566`, and use `AWS_ENDPOINT_URL=http://192.168.1.20:4566` in both Terraform's local provider configuration and the guest application. Substitute your actual host address; keep it outside the guest subnet CIDR. The default advertised endpoint then uses that address. If using `--endpoint`, its hostname must resolve to this host from both environments, and the Kafka listener ports must also be reachable. Loopback endpoints work for host clients only. Binding a host interface exposes these unauthenticated local services on that interface.
 
-IAM instance profiles, SSH key-pair injection, ARM images, multiple ENIs, additional EBS attachments, encrypted EBS, launch templates, spot instances, hibernation, and detailed monitoring remain unsupported. IMDS is disabled; an explicitly enabled metadata endpoint fails. Cloud-init vendor data adds blackhole routes for AWS metadata addresses. The guest network is not a security sandbox. CPU credit accounting and EBS performance limits are not emulated.
+Attaching IAM instance profiles to VMs, SSH key-pair injection, ARM images, multiple ENIs, additional EBS attachments, encrypted EBS, launch templates, spot instances, hibernation, and detailed monitoring remain unsupported. IMDS is disabled; an explicitly enabled metadata endpoint fails. Cloud-init vendor data adds blackhole routes for AWS metadata addresses. The guest network is not a security sandbox. CPU credit accounting and EBS performance limits are not emulated.
 
 The instance Terraform fixture creates a Linux systemd service that answers HTTP on port 8080:
 

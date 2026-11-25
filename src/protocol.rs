@@ -15,7 +15,8 @@ pub struct Request {
             feature = "sqs",
             feature = "ec2",
             feature = "kms",
-            feature = "secretsmanager"
+            feature = "secretsmanager",
+            feature = "iam"
         )),
         allow(dead_code)
     )]
@@ -68,13 +69,33 @@ impl Request {
             .and_then(|h| h.to_str().ok())
             .and_then(|auth| auth.split("Credential=").nth(1))
             .and_then(|credential| credential.split('/').nth(3));
-        let service = if signing_service == Some("ec2") {
-            "ec2"
-        } else if action == "GetCallerIdentity" {
-            "sts"
-        } else {
-            "sqs"
+        let service = match signing_service {
+            Some("ec2") => "ec2",
+            Some("iam") => "iam",
+            Some("sts") => "sts",
+            _ if form
+                .get("Version")
+                .is_some_and(|version| version == "2010-05-08") =>
+            {
+                "iam"
+            }
+            _ if action == "GetCallerIdentity"
+                || form
+                    .get("Version")
+                    .is_some_and(|version| version == "2011-06-15") =>
+            {
+                "sts"
+            }
+            _ => "sqs",
         };
+        if matches!(service, "iam" | "sts") {
+            return Ok(Self {
+                service: service.into(),
+                action,
+                input: serde_json::to_value(form)?,
+                query: true,
+            });
+        }
         #[cfg(feature = "ec2")]
         if service == "ec2" {
             return Ok(Self {
@@ -215,17 +236,17 @@ pub fn respond(service: &str, action: &str, query: bool, result: Result<Value, E
         None
     };
     let mut response = if query {
-        let namespace = if service == "sts" {
-            "https://sts.amazonaws.com/doc/2011-06-15/"
-        } else {
-            "http://queue.amazonaws.com/doc/2012-11-05/"
+        let namespace = match service {
+            "sts" => "https://sts.amazonaws.com/doc/2011-06-15/",
+            "iam" => "https://iam.amazonaws.com/doc/2010-05-08/",
+            _ => "http://queue.amazonaws.com/doc/2012-11-05/",
         };
         match result {
             Ok(body) => {
                 let mut xml = format!("<{action}Response xmlns=\"{namespace}\"><{action}Result>");
                 if let Some(map) = body.as_object() {
                     for (key, value) in map {
-                        write_xml(&mut xml, key, value, action);
+                        write_xml(&mut xml, key, value, action, service != "sqs");
                     }
                 }
                 xml.push_str(&format!("</{action}Result><ResponseMetadata><RequestId>{request_id}</RequestId></ResponseMetadata></{action}Response>"));
@@ -275,8 +296,11 @@ pub fn respond(service: &str, action: &str, query: bool, result: Result<Value, E
     response
 }
 
-fn write_xml(out: &mut String, key: &str, value: &Value, action: &str) {
+fn write_xml(out: &mut String, key: &str, value: &Value, action: &str, wrapped_lists: bool) {
     if let Some(array) = value.as_array() {
+        if wrapped_lists {
+            out.push_str(&format!("<{key}>"));
+        }
         let item = match key {
             "Messages" => "Message",
             "QueueUrls" | "queueUrls" => "QueueUrl",
@@ -290,7 +314,10 @@ fn write_xml(out: &mut String, key: &str, value: &Value, action: &str) {
             _ => "member",
         };
         for value in array {
-            write_xml(out, item, value, action);
+            write_xml(out, item, value, action, wrapped_lists);
+        }
+        if wrapped_lists {
+            out.push_str(&format!("</{key}>"));
         }
     } else if let Some(map) = value.as_object() {
         if key == "Attributes" || key == "Tags" {
@@ -316,7 +343,7 @@ fn write_xml(out: &mut String, key: &str, value: &Value, action: &str) {
                 if let Some(fields) = value.as_object() {
                     for field in ["DataType", "StringValue", "BinaryValue"] {
                         if let Some(value) = fields.get(field) {
-                            write_xml(out, field, value, action);
+                            write_xml(out, field, value, action, wrapped_lists);
                         }
                     }
                 }
@@ -325,7 +352,7 @@ fn write_xml(out: &mut String, key: &str, value: &Value, action: &str) {
         } else {
             out.push_str(&format!("<{key}>"));
             for (key, value) in map {
-                write_xml(out, key, value, action);
+                write_xml(out, key, value, action, wrapped_lists);
             }
             out.push_str(&format!("</{key}>"));
         }

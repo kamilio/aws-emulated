@@ -1217,6 +1217,7 @@ pub async fn restore(app: &Arc<App>) -> Result<(), Error> {
     };
     for (account, region, id, document, attrs) in rows {
         let ctx = Context {
+            identity: None,
             account,
             region,
             endpoint: app.endpoint.clone(),
@@ -1315,6 +1316,7 @@ pub async fn monitor(app: Weak<App>) {
                     save(
                         &db,
                         &Context {
+                            identity: None,
                             account,
                             region,
                             endpoint: app.endpoint.clone(),
