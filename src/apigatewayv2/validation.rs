@@ -1,0 +1,307 @@
+use super::*;
+pub(super) fn tags(value: &Value) -> Result<(), Error> {
+    let tags = value
+        .as_object()
+        .ok_or_else(|| invalid("tags must be an object"))?;
+    if tags.len() > 50
+        || tags.iter().any(|(k, v)| {
+            k.is_empty()
+                || k.len() > 128
+                || k.starts_with("aws:")
+                || v.as_str().is_none_or(|v| v.len() > 256)
+        })
+    {
+        return Err(invalid("Invalid tags"));
+    }
+    Ok(())
+}
+pub(super) fn validate(kind: &str, value: &Value) -> Result<(), Error> {
+    let fields: &[&str] = match kind {
+        "apis" => &[
+            "apiId",
+            "apiEndpoint",
+            "createdDate",
+            "apiGatewayManaged",
+            "name",
+            "protocolType",
+            "description",
+            "corsConfiguration",
+            "disableExecuteApiEndpoint",
+            "disableSchemaValidation",
+            "ipAddressType",
+            "routeKey",
+            "routeSelectionExpression",
+            "target",
+            "tags",
+            "version",
+        ],
+        "integrations" => &[
+            "integrationId",
+            "integrationType",
+            "integrationUri",
+            "integrationMethod",
+            "payloadFormatVersion",
+            "timeoutInMillis",
+            "connectionType",
+            "description",
+        ],
+        "routes" => &[
+            "routeId",
+            "routeKey",
+            "target",
+            "authorizationType",
+            "apiKeyRequired",
+            "operationName",
+            "apiGatewayManaged",
+        ],
+        "stages" => &[
+            "stageName",
+            "autoDeploy",
+            "deploymentId",
+            "description",
+            "stageVariables",
+            "tags",
+            "defaultRouteSettings",
+            "routeSettings",
+            "createdDate",
+            "lastUpdatedDate",
+            "apiGatewayManaged",
+        ],
+        "deployments" => &[
+            "deploymentId",
+            "description",
+            "stageName",
+            "autoDeployed",
+            "createdDate",
+            "deploymentStatus",
+        ],
+        _ => return Err(Error::unsupported(kind)),
+    };
+    for (key, v) in value
+        .as_object()
+        .ok_or_else(|| invalid("Expected object"))?
+    {
+        if !fields.contains(&key.as_str()) {
+            return Err(Error::unsupported(&format!("{kind}.{key}")));
+        }
+        match key.as_str() {
+            "tags" => tags(v)?,
+            "disableExecuteApiEndpoint"
+            | "disableSchemaValidation"
+            | "autoDeploy"
+            | "apiKeyRequired"
+            | "apiGatewayManaged"
+            | "autoDeployed" => {
+                if !v.is_boolean() {
+                    return Err(invalid(format!("{key} must be a boolean")));
+                }
+            }
+            "timeoutInMillis" => {
+                if v.as_u64().is_none_or(|n| !(50..=30000).contains(&n)) {
+                    return Err(invalid("timeoutInMillis must be between 50 and 30000"));
+                }
+            }
+            "stageVariables" => {
+                let vars = v
+                    .as_object()
+                    .ok_or_else(|| invalid("stageVariables must be an object"))?;
+                if vars.len() > 100
+                    || vars.iter().any(|(k, v)| {
+                        k.is_empty()
+                            || k.len() > 64
+                            || !k.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+                            || v.as_str().is_none_or(|v| v.len() > 512)
+                    })
+                {
+                    return Err(invalid("Invalid stage variables"));
+                }
+            }
+            "corsConfiguration" => cors(v)?,
+            "defaultRouteSettings" | "routeSettings" => {
+                if !v.is_object() || !v.as_object().expect("object").is_empty() {
+                    return Err(Error::unsupported(key));
+                }
+            }
+            _ => {
+                if !v.is_string() {
+                    return Err(invalid(format!("{key} must be a string")));
+                }
+            }
+        }
+    }
+    if value
+        .get("name")
+        .is_some_and(|v| v.as_str().is_none_or(|s| s.is_empty() || s.len() > 128))
+    {
+        return Err(invalid("Invalid API name"));
+    }
+    if value.get("protocolType").is_some_and(|v| v != "HTTP") {
+        return Err(Error::unsupported("WebSocket APIs"));
+    }
+    if value.get("ipAddressType").is_some_and(|v| v != "ipv4") {
+        return Err(Error::unsupported("Dual-stack APIs"));
+    }
+    if value
+        .get("routeSelectionExpression")
+        .is_some_and(|v| v != "$request.method $request.path")
+    {
+        return Err(invalid("HTTP APIs require $request.method $request.path"));
+    }
+    if value["disableSchemaValidation"] == true {
+        return Err(Error::unsupported("disableSchemaValidation"));
+    }
+    if value["apiKeyRequired"] == true
+        || value.get("authorizationType").is_some_and(|v| v != "NONE")
+    {
+        return Err(Error::unsupported("Route authorization"));
+    }
+    if let Some(key) = value["routeKey"].as_str() {
+        route(key)?;
+    }
+    if let Some(stage) = value["stageName"].as_str() {
+        if stage != "$default"
+            && (stage.is_empty()
+                || stage.len() > 128
+                || !stage
+                    .bytes()
+                    .all(|v| v.is_ascii_alphanumeric() || b"_-".contains(&v)))
+        {
+            return Err(invalid("Invalid stage name"));
+        }
+    }
+    if kind == "integrations" {
+        if value
+            .get("integrationType")
+            .is_some_and(|v| v != "AWS_PROXY" && v != "HTTP_PROXY")
+        {
+            return Err(Error::unsupported("Integration type"));
+        }
+        if value.get("connectionType").is_some_and(|v| v != "INTERNET") {
+            return Err(Error::unsupported("Private integrations"));
+        }
+        if value
+            .get("payloadFormatVersion")
+            .is_some_and(|v| v != "1.0" && v != "2.0")
+        {
+            return Err(invalid("Invalid payloadFormatVersion"));
+        }
+        if let Some(method) = value["integrationMethod"].as_str() {
+            if ![
+                "ANY", "GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS",
+            ]
+            .contains(&method)
+            {
+                return Err(invalid("Invalid integrationMethod"));
+            }
+        }
+        if let Some(uri) = value["integrationUri"].as_str() {
+            if value["integrationType"] == "AWS_PROXY" {
+                lambda_arn(uri)?;
+                if value.get("integrationMethod").is_some_and(|v| v != "POST") {
+                    return Err(invalid("Lambda integrations require POST"));
+                }
+            } else if value["integrationType"] == "HTTP_PROXY" {
+                let url = url::Url::parse(uri).map_err(|_| invalid("Invalid integration URI"))?;
+                if !matches!(url.scheme(), "http" | "https")
+                    || url.host_str().is_none()
+                    || !url.username().is_empty()
+                    || url.password().is_some()
+                    || url.fragment().is_some()
+                {
+                    return Err(invalid("Invalid HTTP integration URI"));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+pub(super) fn lambda_arn(uri: &str) -> Result<&str, Error> {
+    let arn = if uri.contains(":apigateway:") {
+        uri.split_once("/functions/")
+            .and_then(|(_, s)| s.strip_suffix("/invocations"))
+            .ok_or_else(|| invalid("Invalid Lambda integration URI"))?
+    } else {
+        uri
+    };
+    let parts = arn.split(':').collect::<Vec<_>>();
+    if parts.len() < 7
+        || parts.len() > 8
+        || parts[0] != "arn"
+        || parts[2] != "lambda"
+        || parts[5] != "function"
+        || parts[6].is_empty()
+    {
+        return Err(invalid("Expected a Lambda function ARN"));
+    }
+    Ok(arn)
+}
+fn route(key: &str) -> Result<(), Error> {
+    if key == "$default" {
+        return Ok(());
+    }
+    let (method, path) = key
+        .split_once(' ')
+        .ok_or_else(|| invalid("Invalid routeKey"))?;
+    if ![
+        "ANY", "GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS",
+    ]
+    .contains(&method)
+        || !path.starts_with('/')
+        || path.contains([' ', '?', '#'])
+    {
+        return Err(invalid("Invalid routeKey"));
+    }
+    let mut names = std::collections::BTreeSet::new();
+    let segments = path.split('/').collect::<Vec<_>>();
+    for (i, segment) in segments.iter().enumerate() {
+        if segment.contains(['{', '}']) {
+            let name = segment
+                .strip_prefix('{')
+                .and_then(|v| v.strip_suffix('}'))
+                .ok_or_else(|| invalid("Invalid route parameter"))?;
+            if name.ends_with('+') && i != segments.len() - 1 {
+                return Err(invalid("Greedy route parameter must be last"));
+            }
+            let name = name.trim_end_matches('+');
+            if name.is_empty()
+                || !name.bytes().all(|v| v.is_ascii_alphanumeric() || v == b'_')
+                || !names.insert(name)
+            {
+                return Err(invalid("Invalid route parameter"));
+            }
+        }
+    }
+    Ok(())
+}
+fn cors(value: &Value) -> Result<(), Error> {
+    for (key, v) in value
+        .as_object()
+        .ok_or_else(|| invalid("corsConfiguration must be an object"))?
+    {
+        match key.as_str() {
+            "allowCredentials" => {
+                if !v.is_boolean() {
+                    return Err(invalid("allowCredentials must be a boolean"));
+                }
+            }
+            "maxAge" => {
+                if v.as_u64().is_none_or(|v| v > 86400) {
+                    return Err(invalid("Invalid CORS maxAge"));
+                }
+            }
+            "allowOrigins" | "allowMethods" | "allowHeaders" | "exposeHeaders" => {
+                if v.as_array().is_none_or(|v| {
+                    v.len() > 100
+                        || v.iter().any(|v| {
+                            v.as_str()
+                                .is_none_or(|v| v.is_empty() || v.contains(['\r', '\n']))
+                        })
+                }) {
+                    return Err(invalid("Invalid CORS list"));
+                }
+            }
+            _ => return Err(invalid("Invalid CORS field")),
+        }
+    }
+    Ok(())
+}

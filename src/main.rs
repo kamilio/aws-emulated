@@ -448,6 +448,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     ("ec2", cfg!(feature = "ec2")),
                     ("sts", cfg!(feature = "sts")),
                     ("kafka", cfg!(feature = "msk")),
+                    ("apigatewayv2", cfg!(feature = "apigatewayv2")),
                 ]
                 .into_iter()
                 .filter(|(_, enabled)| *enabled)
@@ -569,6 +570,10 @@ async fn dispatch(
             body,
         )
         .await;
+    }
+    #[cfg(feature = "apigatewayv2")]
+    if aws_mock::apigatewayv2::is_request(&uri, &headers) {
+        return aws_mock::apigatewayv2::handle(&app.store, &context, &method, &uri, &headers, body);
     }
     #[cfg(feature = "s3")]
     if s3::is_request(&method, &uri, &headers) {

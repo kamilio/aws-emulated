@@ -26,6 +26,18 @@ impl Store {
         connection.pragma_update(None, "journal_mode", "WAL")?;
         connection.pragma_update(None, "foreign_keys", true)?;
         connection.busy_timeout(std::time::Duration::from_secs(5))?;
+        #[cfg(feature = "apigatewayv2")]
+        connection.execute_batch(
+            "CREATE TABLE IF NOT EXISTS apigateway_apis (
+            id TEXT PRIMARY KEY, account TEXT NOT NULL, region TEXT NOT NULL, document TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS apigateway_scope ON apigateway_apis(account,region,id);
+        CREATE TABLE IF NOT EXISTS apigateway_resources (
+            api TEXT NOT NULL REFERENCES apigateway_apis(id) ON DELETE CASCADE,
+            kind TEXT NOT NULL, id TEXT NOT NULL, document TEXT NOT NULL, snapshot TEXT,
+            PRIMARY KEY(api,kind,id)
+        );",
+        )?;
         #[cfg(feature = "s3")]
         connection.execute_batch(
             "CREATE TABLE IF NOT EXISTS s3_buckets (

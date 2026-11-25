@@ -54,3 +54,6 @@ pub mod eventbridge;
 
 #[cfg(feature = "stepfunctions")]
 pub mod stepfunctions;
+
+#[cfg(feature = "apigatewayv2")]
+pub mod apigatewayv2;

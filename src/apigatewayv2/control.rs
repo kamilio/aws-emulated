@@ -1,0 +1,418 @@
+use super::*;
+
+pub(super) fn dispatch(
+    db: &Connection,
+    ctx: &Context,
+    method: &Method,
+    uri: &Uri,
+    input: &Value,
+) -> Result<(StatusCode, Value), Error> {
+    let path = uri
+        .path()
+        .trim_end_matches('/')
+        .split('/')
+        .skip(1)
+        .map(|v| {
+            percent_encoding::percent_decode_str(v)
+                .decode_utf8()
+                .map(|v| v.into_owned())
+                .map_err(|_| invalid("Invalid path"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if path.get(1).is_some_and(|v| v == "tags") {
+        return tags(db, ctx, method, uri, &path[2..].join("/"), input);
+    }
+    let mut status = StatusCode::OK;
+    let output = if path.len() == 2 {
+        if *method == Method::GET {
+            let mut stmt = db.prepare("SELECT id,document FROM apigateway_apis WHERE account=?1 AND region=?2 ORDER BY id")?;
+            let rows = stmt
+                .query_map(params![ctx.account, ctx.region], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            let rows = rows
+                .into_iter()
+                .map(|(id, doc)| Ok((id, serde_json::from_str(&doc)?)))
+                .collect::<Result<Vec<_>, Error>>()?;
+            page(ctx, uri, rows)?
+        } else if *method == Method::POST {
+            validation::validate("apis", input)?;
+            required(input, "name")?;
+            required(input, "protocolType")?;
+            let id = id();
+            let mut value = json!({"apiId":id,"name":input["name"],"protocolType":"HTTP","routeSelectionExpression":"$request.method $request.path","apiGatewayManaged":false,"disableExecuteApiEndpoint":false,"createdDate":now(),"tags":{}});
+            merge(&mut value, input);
+            value.as_object_mut().expect("object").remove("target");
+            value.as_object_mut().expect("object").remove("routeKey");
+            db.execute(
+                "INSERT INTO apigateway_apis(id,account,region,document) VALUES(?1,?2,?3,?4)",
+                params![id, ctx.account, ctx.region, value.to_string()],
+            )?;
+            if let Some(target) = input.get("target") {
+                let integration_id = super::id();
+                let lambda = target.as_str().is_some_and(|v| v.starts_with("arn:"));
+                let integration = json!({"integrationId":integration_id,"integrationType":if lambda {"AWS_PROXY"} else {"HTTP_PROXY"},"integrationUri":target,"integrationMethod":if lambda {"POST"} else {"ANY"},"payloadFormatVersion":"2.0","connectionType":"INTERNET","timeoutInMillis":30000});
+                validation::validate("integrations", &integration)?;
+                save(db, &id, "integrations", &integration_id, &integration)?;
+                let route_id = super::id();
+                let route = json!({"routeId":route_id,"routeKey":input.get("routeKey").cloned().unwrap_or(json!("$default")),"target":format!("integrations/{integration_id}"),"authorizationType":"NONE","apiGatewayManaged":true});
+                validation::validate("routes", &route)?;
+                save(db, &id, "routes", &route_id, &route)?;
+                let stage = json!({"stageName":"$default","autoDeploy":true,"apiGatewayManaged":true,"createdDate":now(),"lastUpdatedDate":now(),"tags":{},"stageVariables":{},"defaultRouteSettings":{}});
+                save(db, &id, "stages", "$default", &stage)?;
+                auto_deploy(db, &id)?;
+            }
+            status = StatusCode::CREATED;
+            endpoint(ctx, value)
+        } else {
+            return Err(Error::unsupported(method.as_str()));
+        }
+    } else {
+        let api_id = path.get(2).ok_or_else(missing)?;
+        let mut api_value = api(db, ctx, api_id)?;
+        if path.len() == 3 {
+            match method.as_str() {
+                "GET" => endpoint(ctx, api_value),
+                "PATCH" => {
+                    validation::validate("apis", input)?;
+                    for key in ["protocolType", "target", "routeKey"] {
+                        if input.get(key).is_some() {
+                            return Err(invalid(format!("Cannot update {key}")));
+                        }
+                    }
+                    merge(&mut api_value, input);
+                    db.execute(
+                        "UPDATE apigateway_apis SET document=?2 WHERE id=?1",
+                        params![api_id, api_value.to_string()],
+                    )?;
+                    auto_deploy(db, api_id)?;
+                    endpoint(ctx, api_value)
+                }
+                "DELETE" => {
+                    db.execute("DELETE FROM apigateway_apis WHERE id=?1", [api_id])?;
+                    status = StatusCode::NO_CONTENT;
+                    json!({})
+                }
+                _ => return Err(Error::unsupported(method.as_str())),
+            }
+        } else {
+            let kind = &path[3];
+            let key = match kind.as_str() {
+                "integrations" => "integrationId",
+                "routes" => "routeId",
+                "stages" => "stageName",
+                "deployments" => "deploymentId",
+                _ => return Err(Error::unsupported(kind)),
+            };
+            if path.len() > 5 {
+                return Err(Error::unsupported(uri.path()));
+            }
+            if path.len() == 4 && *method == Method::GET {
+                page(ctx, uri, resources(db, api_id, kind)?)?
+            } else if path.len() == 4 && *method == Method::POST {
+                validation::validate(kind, input)?;
+                let id = if kind == "stages" {
+                    required(input, "stageName")?.into()
+                } else {
+                    super::id()
+                };
+                if kind == "stages" && resource(db, api_id, kind, &id).is_ok() {
+                    return Err(conflict("Stage already exists"));
+                }
+                let mut value = match kind.as_str() {
+                    "integrations" => {
+                        required(input, "integrationType")?;
+                        required(input, "integrationUri")?;
+                        json!({"connectionType":"INTERNET","timeoutInMillis":30000,"payloadFormatVersion":"1.0"})
+                    }
+                    "routes" => {
+                        required(input, "routeKey")?;
+                        json!({"authorizationType":"NONE","apiGatewayManaged":false})
+                    }
+                    "stages" => {
+                        json!({"autoDeploy":false,"createdDate":now(),"lastUpdatedDate":now(),"tags":{},"stageVariables":{},"defaultRouteSettings":{}})
+                    }
+                    _ => {
+                        json!({"autoDeployed":false,"createdDate":now(),"deploymentStatus":"DEPLOYED"})
+                    }
+                };
+                merge(&mut value, input);
+                value[key] = json!(id);
+                relations(db, api_id, kind, &id, &value, input)?;
+                if kind == "deployments" {
+                    let snapshot = snapshot(db, api_id)?;
+                    if snapshot["routes"].as_array().is_none_or(Vec::is_empty) {
+                        return Err(invalid("Cannot deploy an API with no routes"));
+                    }
+                    value.as_object_mut().expect("object").remove("stageName");
+                    save(db, api_id, kind, &id, &value)?;
+                    db.execute("UPDATE apigateway_resources SET snapshot=?3 WHERE api=?1 AND kind='deployments' AND id=?2",params![api_id,id,snapshot.to_string()])?;
+                    if let Some(stage) = input["stageName"].as_str() {
+                        let mut stage_value = resource(db, api_id, "stages", stage)?;
+                        stage_value["deploymentId"] = json!(id);
+                        stage_value["lastUpdatedDate"] = json!(now());
+                        save(db, api_id, "stages", stage, &stage_value)?;
+                    }
+                } else {
+                    save(db, api_id, kind, &id, &value)?;
+                    auto_deploy(db, api_id)?;
+                }
+                status = StatusCode::CREATED;
+                resource(db, api_id, kind, &id)?
+            } else if path.len() == 5 {
+                let id = &path[4];
+                let mut value = resource(db, api_id, kind, id)?;
+                match method.as_str() {
+                    "GET" => value,
+                    "PATCH" => {
+                        validation::validate(kind, input)?;
+                        if input.get(key).is_some() {
+                            return Err(invalid("Resource identifier cannot be changed"));
+                        }
+                        merge(&mut value, input);
+                        relations(db, api_id, kind, id, &value, input)?;
+                        if kind == "stages" {
+                            value["lastUpdatedDate"] = json!(now());
+                        }
+                        save(db, api_id, kind, id, &value)?;
+                        if kind != "deployments" {
+                            auto_deploy(db, api_id)?;
+                        }
+                        resource(db, api_id, kind, id)?
+                    }
+                    "DELETE" => {
+                        if kind == "deployments"
+                            && resources(db, api_id, "stages")?
+                                .iter()
+                                .any(|(_, v)| v["deploymentId"] == *id)
+                        {
+                            return Err(conflict("Deployment is still referenced by a stage"));
+                        }
+                        db.execute(
+                            "DELETE FROM apigateway_resources WHERE api=?1 AND kind=?2 AND id=?3",
+                            params![api_id, kind, id],
+                        )?;
+                        if kind != "deployments" {
+                            auto_deploy(db, api_id)?;
+                        }
+                        status = StatusCode::NO_CONTENT;
+                        json!({})
+                    }
+                    _ => return Err(Error::unsupported(method.as_str())),
+                }
+            } else {
+                return Err(Error::unsupported(uri.path()));
+            }
+        }
+    };
+    Ok((status, output))
+}
+fn merge(value: &mut Value, input: &Value) {
+    for (k, v) in input.as_object().expect("input object") {
+        value[k] = v.clone();
+    }
+}
+fn endpoint(ctx: &Context, mut value: Value) -> Value {
+    value["apiEndpoint"] = json!(format!(
+        "{}/_aws/apigateway/{}",
+        ctx.endpoint,
+        value["apiId"].as_str().expect("API ID")
+    ));
+    value
+}
+fn relations(
+    db: &Connection,
+    api: &str,
+    kind: &str,
+    id: &str,
+    value: &Value,
+    input: &Value,
+) -> Result<(), Error> {
+    validation::validate(kind, value)?;
+    if kind == "routes" {
+        if let Some(target) = value["target"].as_str().filter(|v| !v.is_empty()) {
+            resource(
+                db,
+                api,
+                "integrations",
+                target
+                    .strip_prefix("integrations/")
+                    .ok_or_else(|| invalid("Invalid integration target"))?,
+            )?;
+        }
+        if resources(db, api, kind)?
+            .iter()
+            .any(|(other, v)| other != id && v["routeKey"] == value["routeKey"])
+        {
+            return Err(conflict("Route already exists"));
+        }
+    }
+    if kind == "stages" {
+        if value["autoDeploy"] == true && input.get("deploymentId").is_some() {
+            return Err(invalid(
+                "Cannot set deploymentId when autoDeploy is enabled",
+            ));
+        }
+        if let Some(deployment) = value["deploymentId"].as_str().filter(|v| !v.is_empty()) {
+            resource(db, api, "deployments", deployment)?;
+        }
+    }
+    if kind == "deployments"
+        && let Some(stage) = value["stageName"].as_str()
+    {
+        if resource(db, api, "stages", stage)?["autoDeploy"] == true {
+            return Err(invalid("Cannot manually deploy an autoDeploy stage"));
+        }
+    }
+    Ok(())
+}
+fn snapshot(db: &Connection, api_id: &str) -> Result<Value, Error> {
+    let doc: String = db.query_row(
+        "SELECT document FROM apigateway_apis WHERE id=?1",
+        [api_id],
+        |r| r.get(0),
+    )?;
+    Ok(
+        json!({"api":serde_json::from_str::<Value>(&doc)?,"routes":resources(db,api_id,"routes")?.into_iter().map(|(_,v)|v).collect::<Vec<_>>(),"integrations":resources(db,api_id,"integrations")?.into_iter().map(|(_,v)|v).collect::<Vec<_>>()}),
+    )
+}
+fn auto_deploy(db: &Connection, api: &str) -> Result<(), Error> {
+    let stages = resources(db, api, "stages")?
+        .into_iter()
+        .filter(|(_, v)| v["autoDeploy"] == true)
+        .collect::<Vec<_>>();
+    if stages.is_empty() {
+        return Ok(());
+    }
+    let snapshot = snapshot(db, api)?;
+    if snapshot["routes"].as_array().is_none_or(Vec::is_empty) {
+        return Ok(());
+    }
+    let snapshot = snapshot.to_string();
+    for (stage_id, mut stage) in stages {
+        if let Some(previous) = stage["deploymentId"].as_str() {
+            let old: Option<String> = db.query_row("SELECT snapshot FROM apigateway_resources WHERE api=?1 AND kind='deployments' AND id=?2",params![api,previous],|r|r.get(0)).optional()?.flatten();
+            if old.as_deref() == Some(&snapshot) {
+                continue;
+            }
+        }
+        let id = id();
+        let deployment = json!({"deploymentId":id,"autoDeployed":true,"createdDate":now(),"deploymentStatus":"DEPLOYED"});
+        save(db, api, "deployments", &id, &deployment)?;
+        db.execute("UPDATE apigateway_resources SET snapshot=?3 WHERE api=?1 AND kind='deployments' AND id=?2",params![api,id,snapshot])?;
+        stage["deploymentId"] = json!(id);
+        stage["lastUpdatedDate"] = json!(now());
+        save(db, api, "stages", &stage_id, &stage)?;
+    }
+    Ok(())
+}
+fn page(ctx: &Context, uri: &Uri, rows: Vec<(String, Value)>) -> Result<Value, Error> {
+    let query = url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes())
+        .collect::<std::collections::BTreeMap<_, _>>();
+    let size = query
+        .get("maxResults")
+        .map(|v| {
+            v.parse::<usize>()
+                .map_err(|_| invalid("Invalid maxResults"))
+        })
+        .transpose()?
+        .unwrap_or(100);
+    if !(1..=500).contains(&size) {
+        return Err(invalid("maxResults must be between 1 and 500"));
+    }
+    let scope = format!("{}:{}:{}", ctx.account, ctx.region, uri.path());
+    let after = if let Some(token) = query.get("nextToken") {
+        let raw = URL_SAFE_NO_PAD
+            .decode(token.as_bytes())
+            .map_err(|_| invalid("Invalid nextToken"))?;
+        let value: Value =
+            serde_json::from_slice(&raw).map_err(|_| invalid("Invalid nextToken"))?;
+        if value["scope"] != scope {
+            return Err(invalid("Invalid nextToken scope"));
+        }
+        Some(required(&value, "after")?.to_owned())
+    } else {
+        None
+    };
+    let mut rows = rows
+        .into_iter()
+        .filter(|(id, _)| after.as_ref().is_none_or(|after| id > after))
+        .take(size + 1)
+        .collect::<Vec<_>>();
+    let more = rows.len() > size;
+    rows.truncate(size);
+    let mut output = json!({"items":rows.iter().map(|(_,v)| if uri.path() == "/v2/apis" { endpoint(ctx,v.clone()) } else { v.clone() }).collect::<Vec<_>>()});
+    if more {
+        output["nextToken"] = json!(
+            URL_SAFE_NO_PAD
+                .encode(json!({"scope":scope,"after":rows.last().expect("page").0}).to_string())
+        );
+    }
+    Ok(output)
+}
+fn tags(
+    db: &Connection,
+    ctx: &Context,
+    method: &Method,
+    uri: &Uri,
+    arn: &str,
+    input: &Value,
+) -> Result<(StatusCode, Value), Error> {
+    let prefix = format!("arn:{}:apigateway:{}::/apis/", ctx.partition(), ctx.region);
+    let parts = arn
+        .strip_prefix(&prefix)
+        .ok_or_else(missing)?
+        .split('/')
+        .collect::<Vec<_>>();
+    let id = parts[0];
+    let mut value = api(db, ctx, id)?;
+    let stage = if parts.len() == 3 && parts[1] == "stages" {
+        value = resource(db, id, "stages", parts[2])?;
+        Some(parts[2])
+    } else if parts.len() == 1 {
+        None
+    } else {
+        return Err(missing());
+    };
+    if *method == Method::GET {
+        return Ok((
+            StatusCode::OK,
+            json!({"tags":value.get("tags").cloned().unwrap_or(json!({}))}),
+        ));
+    }
+    if *method == Method::POST {
+        validation::tags(&input["tags"])?;
+        if !value["tags"].is_object() {
+            value["tags"] = json!({});
+        }
+        merge(&mut value["tags"], &input["tags"]);
+        validation::tags(&value["tags"])?;
+    } else if *method == Method::DELETE {
+        for (_, key) in url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes())
+            .filter(|(k, _)| k == "tagKeys")
+        {
+            if let Some(tags) = value["tags"].as_object_mut() {
+                tags.remove(key.as_ref());
+            }
+        }
+    } else {
+        return Err(Error::unsupported(method.as_str()));
+    }
+    if let Some(stage) = stage {
+        save(db, id, "stages", stage, &value)?;
+    } else {
+        db.execute(
+            "UPDATE apigateway_apis SET document=?2 WHERE id=?1",
+            params![id, value.to_string()],
+        )?;
+    }
+    Ok((
+        if *method == Method::POST {
+            StatusCode::CREATED
+        } else {
+            StatusCode::NO_CONTENT
+        },
+        json!({}),
+    ))
+}

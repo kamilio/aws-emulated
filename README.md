@@ -77,7 +77,7 @@ Other Floci services, including ECS and ELB, remain unimplemented.
 
 ## Select services or embed a module
 
-Cargo features select the services included in the build: `s3`, `sqs`, `ec2`, `msk`, `sts`, `kms`, `secretsmanager`, `iam`, `ssm`, `sns`, `dynamodb`, `lambda`, `logs`, `rds`, `cloudwatch`, `eventbridge`, and `stepfunctions`. The default build includes them all. `msk` also enables `ec2` because clusters validate their VPC subnets and security groups. `cli` includes the executable and command-line parser.
+Cargo features select the services included in the build: `s3`, `sqs`, `ec2`, `msk`, `sts`, `kms`, `secretsmanager`, `iam`, `ssm`, `sns`, `dynamodb`, `lambda`, `logs`, `rds`, `cloudwatch`, `eventbridge`, `stepfunctions`, and `apigatewayv2`. The default build includes them all. `msk` also enables `ec2` because clusters validate their VPC subnets and security groups. `cli` includes the executable and command-line parser.
 
 Run only S3:
 
@@ -446,3 +446,9 @@ Floci's upstream Python SQS compatibility suite also passed (17 tests) against t
 [Amazon's AWS Emulator](https://github.com/aws/aws-emulator) is already written in Rust. Revision `e8acdae86a2a6ae6965f9efbd405b2a7ce4a00e8` was inspected and a reduced service router was built for comparison. The initial 19 shared SQS, EC2, and MSK SDK tests passed against it. Expanded checks exposed gaps in that revision: `UnassignPrivateIpAddresses` returns `NotImplemented`, and deleting a subnet used by an MSK cluster succeeds. Its Smithy models helped identify wire details such as legacy SQS error codes and MSK response shapes.
 
 The comparison does not certify either implementation against real AWS. Amazon publishes its own [known fidelity gaps](https://github.com/aws/aws-emulator/tree/main/issues) and [documentation](https://docs.aws.amazon.com/emulator/latest/userguide/what-is-service.html). Its documented standalone endpoint uses HTTPS, its service state is in memory, and its EC2 shell emulation does not provide arbitrary application execution. This project does not depend on or launch Amazon's emulator.
+
+### HTTP API Gateway
+
+Select `--no-default-features --features cli,apigatewayv2` for the HTTP API Gateway v2 control plane. API, route, HTTP/Lambda proxy integration, stage, deployment and tag configuration persists per account and region. Manual stages retain immutable route/integration snapshots; auto-deploy stages receive new snapshots when configuration changes. Quick-create APIs create an integration, `$default` route and auto-deploy stage. API deletion cascades to its resources. Deployment deletion fails while a stage references it.
+
+This increment provides configuration APIs only; request invocation is being implemented. WebSocket APIs, authorizers, IAM route authorization, VPC links, custom domains, request/response mappings, route throttling, and access logging are not yet supported. Unsupported behavioral settings fail explicitly. The service does not enforce management IAM policies.
