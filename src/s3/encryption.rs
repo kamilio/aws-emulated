@@ -9,6 +9,7 @@ fn identity(db: &Connection, bucket: &str) -> Result<Context, Error> {
     )?;
     Ok(Context {
         identity: None,
+        access_key: String::new(),
         account,
         region,
         endpoint: String::new(),

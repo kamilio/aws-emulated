@@ -1218,6 +1218,7 @@ pub async fn restore(app: &Arc<App>) -> Result<(), Error> {
     for (account, region, id, document, attrs) in rows {
         let ctx = Context {
             identity: None,
+            access_key: String::new(),
             account,
             region,
             endpoint: app.endpoint.clone(),
@@ -1317,6 +1318,7 @@ pub async fn monitor(app: Weak<App>) {
                         &db,
                         &Context {
                             identity: None,
+                            access_key: String::new(),
                             account,
                             region,
                             endpoint: app.endpoint.clone(),

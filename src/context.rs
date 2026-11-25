@@ -11,6 +11,7 @@ pub struct Context {
     pub region: String,
     pub endpoint: String,
     pub identity: Option<serde_json::Value>,
+    pub access_key: String,
 }
 
 impl Context {
@@ -47,6 +48,7 @@ impl Context {
                 .into(),
             endpoint: endpoint.into(),
             identity: None,
+            access_key: parts.first().copied().unwrap_or_default().into(),
         }
     }
 
@@ -62,19 +64,7 @@ impl Context {
             .get("authorization")
             .and_then(|value| value.to_str().ok())
             .unwrap_or_default();
-        let key = auth
-            .split("Credential=")
-            .nth(1)
-            .and_then(|value| value.split('/').next())
-            .map(str::to_owned)
-            .or_else(|| {
-                uri.query().and_then(|query| {
-                    url::form_urlencoded::parse(query.as_bytes())
-                        .find(|(key, _)| key == "X-Amz-Credential" || key == "AWSAccessKeyId")
-                        .map(|(_, value)| value.split('/').next().unwrap_or_default().to_owned())
-                })
-            })
-            .unwrap_or_default();
+        let key = &self.access_key;
         if !key.starts_with("AKIA") && !key.starts_with("ASIA") {
             return Ok(());
         }
@@ -88,7 +78,7 @@ impl Context {
         let document: Option<String> = if exists {
             db.query_row(
                 "SELECT document FROM local_credentials WHERE id=?1",
-                [&key],
+                [key],
                 |row| row.get(0),
             )
             .optional()?
@@ -126,7 +116,9 @@ impl Context {
                     uri.query().and_then(|query| {
                         url::form_urlencoded::parse(query.as_bytes())
                             .find(|(key, _)| {
-                                key == "X-Amz-Security-Token" || key == "SecurityToken"
+                                key == "X-Amz-Security-Token"
+                                    || key == "SecurityToken"
+                                    || key == "x-amz-security-token"
                             })
                             .map(|(_, value)| value.into_owned())
                     })
@@ -145,20 +137,31 @@ impl Context {
         self.identity = Some(
             json!({"Account":self.account,"Arn":credential["Arn"],"UserId":credential["UserId"]}),
         );
-        if key.starts_with("AKIA") {
-            let service = auth
-                .split("Credential=")
-                .nth(1)
-                .and_then(|credential| credential.split('/').nth(3))
-                .map(str::to_owned)
-                .or_else(|| {
-                    uri.query().and_then(|query| {
-                        url::form_urlencoded::parse(query.as_bytes())
-                            .find(|(key, _)| key == "X-Amz-Credential")
-                            .and_then(|(_, value)| value.split('/').nth(3).map(str::to_owned))
-                    })
+        let service = auth
+            .split("Credential=")
+            .nth(1)
+            .and_then(|credential| credential.split('/').nth(3))
+            .map(str::to_owned)
+            .or_else(|| {
+                uri.query().and_then(|query| {
+                    url::form_urlencoded::parse(query.as_bytes())
+                        .find(|(key, _)| key == "X-Amz-Credential")
+                        .and_then(|(_, value)| value.split('/').nth(3).map(str::to_owned))
                 })
-                .unwrap_or_else(|| "s3".into());
+            })
+            .unwrap_or_else(|| "s3".into());
+        if service == "iam"
+            && matches!(
+                credential["SessionType"].as_str(),
+                Some("Federation" | "Session")
+            )
+        {
+            return Err(rejected(
+                "InvalidClientTokenId",
+                "The security token included in the request is invalid",
+            ));
+        }
+        if key.starts_with("AKIA") {
             credential["LastUsedDate"] = json!(now);
             credential["LastUsedRegion"] = json!(if service == "iam" {
                 "N/A"

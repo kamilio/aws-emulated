@@ -16,6 +16,8 @@ use aws_mock::iam;
 use aws_mock::kms;
 #[cfg(feature = "secretsmanager")]
 use aws_mock::secretsmanager;
+#[cfg(feature = "sts")]
+use aws_mock::sts;
 
 use axum::{
     Router,
@@ -241,9 +243,7 @@ async fn dispatch(
         #[cfg(feature = "msk")]
         "kafka" => msk::handle(&app, &context, &request.action, request.input).await,
         #[cfg(feature = "sts")]
-        "sts" if request.action == "GetCallerIdentity" => Ok(context.identity.clone().unwrap_or_else(|| serde_json::json!({
-            "Account":context.account, "Arn":format!("arn:{}:iam::{}:root", context.partition(), context.account), "UserId":context.account
-        }))),
+        "sts" => sts::handle(&app.store, &context, &request.action, &request.input),
         _ => Err(protocol::Error::unsupported(&request.action)),
     };
     protocol::respond(&request.service, &request.action, request.query, result)

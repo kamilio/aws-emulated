@@ -662,6 +662,7 @@ async fn create_cluster(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<
     let task_arn = arn.clone();
     let context = Context {
         identity: None,
+        access_key: String::new(),
         account: ctx.account.clone(),
         region: ctx.region.clone(),
         endpoint: ctx.endpoint.clone(),
@@ -1095,6 +1096,7 @@ pub async fn restore(app: &App) -> Result<(), Error> {
         }
         let context = Context {
             identity: None,
+            access_key: String::new(),
             account,
             region,
             endpoint: app.endpoint.clone(),

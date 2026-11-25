@@ -655,7 +655,7 @@ fn object_operation(
                 | "AWSAccessKeyId"
                 | "Signature"
                 | "Expires"
-        ) && !key.starts_with("X-Amz-")
+        ) && !auth_query(key)
             && !key.starts_with("response-")
     }) {
         return Err(Error::unsupported("S3 object subresource"));
@@ -1588,7 +1588,16 @@ fn child_text<'a>(node: roxmltree::Node<'a, '_>, name: &str) -> Option<&'a str> 
         .and_then(|node| node.text())
 }
 fn auth_query(key: &str) -> bool {
-    key.starts_with("X-Amz-") || matches!(key, "AWSAccessKeyId" | "Signature" | "Expires" | "x-id")
+    key.starts_with("X-Amz-")
+        || matches!(
+            key,
+            "AWSAccessKeyId"
+                | "Signature"
+                | "Expires"
+                | "x-id"
+                | "SecurityToken"
+                | "x-amz-security-token"
+        )
 }
 fn header<'a>(headers: &'a HeaderMap, name: &str) -> &'a str {
     headers
