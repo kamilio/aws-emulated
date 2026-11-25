@@ -121,6 +121,7 @@ impl Databases {
                 }
                 document["DBInstanceStatus"] = json!("available");
                 document["Local"]["Initialized"] = json!(true);
+                parameters::applied(&mut document);
                 save_instance(store, &ctx, &document)?;
             }
         }
@@ -173,31 +174,7 @@ impl Databases {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         self.certificates(&directory).await?;
-        let settings = &document["Local"]["Parameters"];
-        let mut config = format!(
-            "listen_addresses = {}\nport = {}\nunix_socket_directories = '.'\npassword_encryption = 'scram-sha-256'\nssl = on\nssl_cert_file = '../server.crt'\nssl_key_file = '../server.key'\nlog_min_error_statement = panic\n",
-            quote(&self.bind.to_string()),
-            document["Endpoint"]["Port"]
-        );
-        for (name, value) in settings
-            .as_object()
-            .ok_or_else(|| runtime_error("Invalid saved PostgreSQL settings"))?
-        {
-            if name == "rds.force_ssl" {
-                continue;
-            }
-            config.push_str(&format!(
-                "{name} = {}\n",
-                quote(required(value, "ParameterValue")?)
-            ));
-        }
-        private_write(&data.join("postgresql.conf"), config.as_bytes())?;
-        let transport = if settings["rds.force_ssl"]["ParameterValue"] == "0" {
-            "host"
-        } else {
-            "hostssl"
-        };
-        private_write(&data.join("pg_hba.conf"),format!("local all all trust\nhost all rdsadmin 0.0.0.0/0 reject\nhost all rdsadmin ::/0 reject\n{transport} all all 0.0.0.0/0 scram-sha-256\n{transport} all all ::/0 scram-sha-256\n").as_bytes())?;
+        self.configure(document)?;
         let log = OpenOptions::new()
             .create(true)
             .append(true)
@@ -273,6 +250,83 @@ impl Databases {
         live.insert(id.into(), child);
         Ok(())
     }
+    fn configure(&self, document: &Value) -> Result<(), Error> {
+        let data = self.directory(document)?.join("pgdata");
+        let settings = &document["Local"]["Parameters"];
+        let mut config = format!(
+            "listen_addresses = {}\nport = {}\nunix_socket_directories = '.'\npassword_encryption = 'scram-sha-256'\nssl = on\nssl_cert_file = '../server.crt'\nssl_key_file = '../server.key'\nlog_min_error_statement = panic\n",
+            quote(&self.bind.to_string()),
+            document["Endpoint"]["Port"]
+        );
+        for (name, value) in settings
+            .as_object()
+            .ok_or_else(|| runtime_error("Invalid saved PostgreSQL settings"))?
+        {
+            if name == "rds.force_ssl" {
+                continue;
+            }
+            config.push_str(&format!(
+                "{name} = {}\n",
+                quote(required(value, "ParameterValue")?)
+            ));
+        }
+        replace_configuration(&data.join("postgresql.conf"), config.as_bytes())?;
+        let transport = if settings["rds.force_ssl"]["ParameterValue"] == "0" {
+            "host"
+        } else {
+            "hostssl"
+        };
+        replace_configuration(&data.join("pg_hba.conf"),format!("local all all trust\nhost all rdsadmin 0.0.0.0/0 reject\nhost all rdsadmin ::/0 reject\n{transport} all all 0.0.0.0/0 scram-sha-256\n{transport} all all ::/0 scram-sha-256\n").as_bytes())?;
+        Ok(())
+    }
+    async fn reload(&self, document: &Value) -> Result<(), Error> {
+        let data = self.directory(document)?.join("pgdata");
+        let port = document["Endpoint"]["Port"]
+            .as_u64()
+            .ok_or_else(|| runtime_error("Invalid database port"))?;
+        let before = self
+            .sql(&data, port, "SELECT pg_conf_load_time()::text;")
+            .await?;
+        self.configure(document)?;
+        self.sql(&data, port, "SELECT pg_reload_conf();").await?;
+        for _ in 0..100 {
+            let result=self.sql(&data,port,"SELECT json_build_object('loaded',pg_conf_load_time()::text,'errors',(SELECT count(*) FROM pg_file_settings WHERE error IS NOT NULL),'hba_errors',(SELECT count(*) FROM pg_hba_file_rules WHERE error IS NOT NULL));").await?;
+            let result: Value = serde_json::from_str(result.trim())?;
+            if result["errors"] != 0 || result["hba_errors"] != 0 {
+                return Err(runtime_error(
+                    "PostgreSQL rejected a parameter group configuration",
+                ));
+            }
+            if result["loaded"].as_str() != Some(before.trim()) {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        Err(runtime_error("PostgreSQL configuration reload timed out"))
+    }
+    async fn reload_pending(&self, store: &Store, ctx: &Context) -> Result<(), Error> {
+        let instances = list(&*store.lock()?, ctx, "db")?;
+        let mut failure = None;
+        for mut instance in instances {
+            if instance["Local"]["ReloadPending"] != true
+                || instance["DBInstanceStatus"] != "available"
+            {
+                continue;
+            }
+            match self.reload(&instance).await {
+                Ok(()) => parameters::applied(&mut instance),
+                Err(error) => {
+                    instance["DBParameterGroups"][0]["ParameterApplyStatus"] =
+                        json!("failed-to-apply");
+                    if failure.is_none() {
+                        failure = Some(error);
+                    }
+                }
+            }
+            save_instance(store, ctx, &instance)?;
+        }
+        failure.map_or(Ok(()), Err)
+    }
     async fn sql(&self, data: &Path, port: u64, sql: &str) -> Result<String, Error> {
         let mut command = self.command("psql");
         command
@@ -289,6 +343,7 @@ impl Databases {
             .current_dir(data)
             .env("PGCONNECT_TIMEOUT", "2")
             .env("PGPORT", port.to_string())
+            .env("PGOPTIONS", "-c statement_timeout=0 -c lock_timeout=5000")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
@@ -433,6 +488,17 @@ pub async fn dispatch(
 ) -> Result<Value, Error> {
     let mut live = databases.children.lock().await;
     match action {
+        "ModifyDBParameterGroup" | "ResetDBParameterGroup" => {
+            let result = {
+                let mut db = store.lock()?;
+                let tx = db.transaction()?;
+                let result = parameters::handle(&tx, ctx, action, input)?;
+                tx.commit()?;
+                result
+            };
+            databases.reload_pending(store, ctx).await?;
+            Ok(result)
+        }
         "CreateDBInstance" => {
             if required(input, "Engine")? != "postgres" {
                 return Err(Error::unsupported(
@@ -455,6 +521,7 @@ pub async fn dispatch(
             }
             document["DBInstanceStatus"] = json!("available");
             document["Local"]["Initialized"] = json!(true);
+            parameters::applied(&mut document);
             save_instance(store, ctx, &document)?;
             Ok(json!({"DBInstance":public(document)}))
         }
@@ -646,6 +713,9 @@ pub async fn dispatch(
                     ));
                 }
             }
+            if matches!(action, "StartDBInstance" | "RebootDBInstance") {
+                parameters::reboot(&mut document)?;
+            }
             document["DBInstanceStatus"] = json!(match action {
                 "StopDBInstance" => "stopping",
                 "StartDBInstance" => "starting",
@@ -668,6 +738,7 @@ pub async fn dispatch(
                     return Err(error);
                 }
                 document["DBInstanceStatus"] = json!("available");
+                parameters::applied(&mut document);
                 save_instance(store, ctx, &document)?;
             } else if action == "StopDBInstance" {
                 document["DBInstanceStatus"] = json!("stopped");
@@ -969,4 +1040,10 @@ async fn stop_child(child: &mut Child) {
         let _ = child.kill().await;
         let _ = child.wait().await;
     }
+}
+
+fn replace_configuration(path: &Path, data: &[u8]) -> Result<(), Error> {
+    let staging = path.with_added_extension("next");
+    private_write(&staging, data)?;
+    fs::rename(staging, path).map_err(runtime_error)
 }

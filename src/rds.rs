@@ -115,10 +115,19 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
             )?;
             json!({})
         }
-        "DescribeDBParameters"
-        | "DescribeEngineDefaultParameters"
-        | "ModifyDBParameterGroup"
-        | "ResetDBParameterGroup" => parameters::handle(&tx, ctx, action, input)?,
+        "DescribeDBParameters" | "DescribeEngineDefaultParameters" => {
+            parameters::handle(&tx, ctx, action, input)?
+        }
+        "ModifyDBParameterGroup" | "ResetDBParameterGroup" => {
+            // The configuration-only router has no runtime manager to reload instances.
+            check_group_use(
+                &tx,
+                ctx,
+                "pg",
+                &required(input, "DBParameterGroupName")?.to_lowercase(),
+            )?;
+            parameters::handle(&tx, ctx, action, input)?
+        }
         "AddTagsToResource" | "RemoveTagsFromResource" | "ListTagsForResource" => {
             no_filters(input)?;
             let (kind, name) = resource(ctx, required(input, "ResourceName")?)?;
@@ -491,7 +500,7 @@ fn check_group_use(db: &Connection, ctx: &Context, kind: &str, name: &str) -> Re
                 } else {
                     "InvalidDBSubnetGroupStateFault"
                 },
-                "A DB instance uses this group; modifying or deleting an attached group is not supported yet",
+                "A DB instance uses this group",
             ));
         }
     }

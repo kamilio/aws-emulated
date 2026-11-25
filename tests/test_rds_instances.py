@@ -180,7 +180,7 @@ def test_native_parameter_values_and_bootstrap_password_logging(emulator, postgr
     assert sql(postgres, instance, state, 'SHOW max_connections; SHOW shared_buffers; SHOW statement_timeout;') == '42\n32MB\n250ms'
     assert sql(postgres, instance, state, 'SELECT 123;', ssl='disable') == '123'
     assert 'statement timeout' in sql(postgres, instance, state, 'SELECT pg_sleep(2);', success=False)
-    error('InvalidDBParameterGroupState', api.modify_db_parameter_group, DBParameterGroupName='tuned', Parameters=[{'ParameterName': 'log_statement', 'ParameterValue': 'none', 'ApplyMethod': 'immediate'}])
+    error('InvalidDBParameterGroupState', api.delete_db_parameter_group, DBParameterGroupName='tuned')
     api.modify_db_instance(DBInstanceIdentifier='application', ApplyImmediately=True, MasterUserPassword='rotated-logged-password')
     assert sql(postgres, instance, state, 'SELECT 456;', password='rotated-logged-password') == '456'
     logs = next(state.with_suffix('.rds').glob('*/postgres.log')).read_text()

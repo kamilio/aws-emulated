@@ -38,13 +38,21 @@ def test_terraform_postgres_sql_restart_update_destroy(emulator, postgres, tmp_p
     process.kill(); process.wait(timeout=10); emulator()
     assert 'No changes' in run('plan', '-detailed-exitcode', *variables)
     assert sql(postgres, instance, state, 'SELECT name FROM items;', password='terraform-local-password') == 'Terraform SQL'
-    variables += ['-var=database_password=rotated-terraform-password', '-var=database_protected=true']
+    variables += ['-var=max_connections=120', '-var=log_statement=all', '-var=database_password=rotated-terraform-password', '-var=database_protected=true']
     run('apply', '-auto-approve', *variables)
     assert 'No changes' in run('plan', '-detailed-exitcode', *variables)
     assert sql(postgres, instance, state, 'SELECT name FROM items;', password='rotated-terraform-password') == 'Terraform SQL'
+    assert sql(postgres, instance, state, 'SHOW max_connections; SHOW log_statement;', password='rotated-terraform-password') == '100\nall'
+    assert api.describe_db_instances(DBInstanceIdentifier='local-postgres')['DBInstances'][0]['DBParameterGroups'][0]['ParameterApplyStatus'] == 'pending-reboot'
+    api.reboot_db_instance(DBInstanceIdentifier='local-postgres')
+    assert sql(postgres, instance, state, 'SHOW max_connections;', password='rotated-terraform-password') == '120'
     error('InvalidParameterValue', api.delete_db_instance, DBInstanceIdentifier='local-postgres', SkipFinalSnapshot=True)
     variables[-1] = '-var=database_protected=false'
     run('apply', '-auto-approve', *variables)
+    variables[variables.index('-var=log_statement=all')] = '-var=log_statement=remove'
+    run('apply', '-auto-approve', *variables)
+    assert 'No changes' in run('plan', '-detailed-exitcode', *variables)
+    assert sql(postgres, instance, state, 'SHOW max_connections; SHOW log_statement;', password='rotated-terraform-password') == '120\nnone'
     run('destroy', '-auto-approve', *variables)
     assert api.describe_db_instances()['DBInstances'] == []
     assert api.describe_db_subnet_groups()['DBSubnetGroups'] == []

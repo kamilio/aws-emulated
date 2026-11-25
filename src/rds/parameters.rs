@@ -73,7 +73,6 @@ pub(super) fn handle(
         );
     }
     mutable(&name)?;
-    check_group_use(db, ctx, "pg", &name)?;
     let reset = action == "ResetDBParameterGroup";
     let reset_all = match text(input, "ResetAllParameters") {
         None | Some("false") => false,
@@ -97,6 +96,15 @@ pub(super) fn handle(
         parameters.clear();
     }
     let defaults = defaults();
+    let mut changes = BTreeMap::new();
+    if reset_all {
+        for (key, parameter) in &defaults {
+            changes.insert(
+                key.clone(),
+                (parameter.clone(), parameter["ApplyType"] == "dynamic"),
+            );
+        }
+    }
     let mut seen = BTreeSet::new();
     for parameter in members.into_values() {
         let name = required(&parameter, "ParameterName")?;
@@ -116,6 +124,7 @@ pub(super) fn handle(
             ));
         }
         if reset {
+            changes.insert(name.to_owned(), (value, method == "immediate"));
             parameters.remove(name);
             continue;
         }
@@ -124,9 +133,49 @@ pub(super) fn handle(
         value["ParameterValue"] = json!(requested);
         value["ApplyMethod"] = json!(method);
         value["Source"] = json!("user");
+        changes.insert(name.to_owned(), (value.clone(), method == "immediate"));
         parameters.insert(name.to_owned(), value);
     }
     save(db, ctx, "pg", &name, &document)?;
+    for mut instance in list(db, ctx, "db")? {
+        if !instance["DBParameterGroups"]
+            .as_array()
+            .is_some_and(|groups| groups.iter().any(|g| g["DBParameterGroupName"] == name))
+        {
+            continue;
+        }
+        if !instance["Local"]["PendingParameters"].is_object() {
+            instance["Local"]["PendingParameters"] = json!({});
+        }
+        for (key, (value, immediate)) in &changes {
+            if *immediate {
+                instance["Local"]["Parameters"][key] = value.clone();
+                instance["Local"]["PendingParameters"]
+                    .as_object_mut()
+                    .expect("pending parameters")
+                    .remove(key);
+                instance["Local"]["ReloadPending"] =
+                    json!(instance["DBInstanceStatus"] == "available");
+            } else if instance["Local"]["Parameters"][key]["ParameterValue"]
+                == value["ParameterValue"]
+            {
+                instance["Local"]["PendingParameters"]
+                    .as_object_mut()
+                    .expect("pending parameters")
+                    .remove(key);
+            } else {
+                instance["Local"]["PendingParameters"][key] = value.clone();
+            }
+        }
+        status(&mut instance);
+        save(
+            db,
+            ctx,
+            "db",
+            required(&instance, "DBInstanceIdentifier")?,
+            &instance,
+        )?;
+    }
     Ok(json!({"DBParameterGroupName":name}))
 }
 fn validate(parameter: &Value, value: &str) -> Result<(), Error> {
@@ -150,5 +199,42 @@ fn validate(parameter: &Value, value: &str) -> Result<(), Error> {
             required(parameter, "ParameterName")?
         )));
     }
+    Ok(())
+}
+
+// Effective settings persist independently of deferred settings, so restarting the
+// emulator does not implicitly apply a pending-reboot API change.
+pub(super) fn status(instance: &mut Value) {
+    instance["DBParameterGroups"][0]["ParameterApplyStatus"] =
+        json!(if instance["Local"]["ReloadPending"] == true {
+            "applying"
+        } else if instance["Local"]["PendingParameters"]
+            .as_object()
+            .is_some_and(|p| !p.is_empty())
+        {
+            "pending-reboot"
+        } else {
+            "in-sync"
+        });
+}
+pub(super) fn applied(instance: &mut Value) {
+    instance["Local"]["ReloadPending"] = json!(false);
+    status(instance);
+}
+pub(super) fn reboot(instance: &mut Value) -> Result<(), Error> {
+    let pending = instance["Local"]
+        .as_object_mut()
+        .ok_or_else(|| Error::internal("Invalid database runtime state"))?
+        .remove("PendingParameters");
+    if let Some(pending) = pending {
+        let Value::Object(pending) = pending else {
+            return Err(Error::internal("Invalid pending database parameters"));
+        };
+        instance["Local"]["Parameters"]
+            .as_object_mut()
+            .ok_or_else(|| Error::internal("Invalid database parameters"))?
+            .extend(pending);
+    }
+    status(instance);
     Ok(())
 }
