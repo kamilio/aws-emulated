@@ -48,7 +48,33 @@ impl Store {
                 tags TEXT NOT NULL,
                 UNIQUE(bucket,key,version)
             );
-            CREATE INDEX IF NOT EXISTS s3_object_keys ON s3_objects(bucket,key,id);",
+            CREATE INDEX IF NOT EXISTS s3_object_keys ON s3_objects(bucket,key,id);
+            CREATE TABLE IF NOT EXISTS s3_uploads (
+                id TEXT PRIMARY KEY,
+                bucket TEXT NOT NULL REFERENCES s3_buckets(name) ON DELETE CASCADE,
+                key TEXT NOT NULL,
+                created INTEGER NOT NULL,
+                headers TEXT NOT NULL,
+                tags TEXT NOT NULL,
+                algorithm TEXT NOT NULL,
+                checksum_type TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS s3_upload_parts (
+                upload_id TEXT NOT NULL REFERENCES s3_uploads(id) ON DELETE CASCADE,
+                number INTEGER NOT NULL,
+                body BLOB NOT NULL,
+                etag TEXT NOT NULL,
+                checksum TEXT NOT NULL,
+                modified INTEGER NOT NULL,
+                PRIMARY KEY(upload_id,number)
+            );
+            CREATE TABLE IF NOT EXISTS s3_object_parts (
+                object_id INTEGER NOT NULL REFERENCES s3_objects(id) ON DELETE CASCADE,
+                number INTEGER NOT NULL,
+                size INTEGER NOT NULL,
+                checksum TEXT NOT NULL,
+                PRIMARY KEY(object_id,number)
+            );",
         )?;
         #[cfg(feature = "sqs")]
         connection.execute_batch(

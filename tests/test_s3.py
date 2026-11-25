@@ -164,3 +164,70 @@ def test_local_account_isolation_and_legacy_presigned_url(bucket):
     finally:
         other.delete_object(Bucket=target, Key="own")
         other.delete_bucket(Bucket=target)
+
+
+def test_multipart_rejects_invalid_completion_and_can_abort(bucket):
+    s3, bucket = bucket
+    upload = s3.create_multipart_upload(Bucket=bucket, Key="incomplete", ChecksumAlgorithm="SHA256")["UploadId"]
+    try:
+        part = s3.upload_part(Bucket=bucket, Key="incomplete", UploadId=upload, PartNumber=1, Body=b"small", ChecksumAlgorithm="SHA256")
+        assert s3.list_multipart_uploads(Bucket=bucket)["Uploads"][0]["UploadId"] == upload
+        with pytest.raises(ClientError) as error:
+            s3.complete_multipart_upload(Bucket=bucket, Key="incomplete", UploadId=upload, MultipartUpload={"Parts": [{"PartNumber": 1, "ETag": '"wrong"'}]})
+        assert error.value.response["Error"]["Code"] == "InvalidPart"
+        second = s3.upload_part(Bucket=bucket, Key="incomplete", UploadId=upload, PartNumber=2, Body=b"last", ChecksumAlgorithm="SHA256")
+        with pytest.raises(ClientError) as error:
+            s3.complete_multipart_upload(Bucket=bucket, Key="incomplete", UploadId=upload, MultipartUpload={"Parts": [{"PartNumber": index, "ETag": item["ETag"]} for index, item in enumerate([part, second], 1)]})
+        assert error.value.response["Error"]["Code"] == "EntityTooSmall"
+        pages = list(s3.get_paginator("list_parts").paginate(Bucket=bucket, Key="incomplete", UploadId=upload, PaginationConfig={"PageSize": 1}))
+        assert [item["PartNumber"] for page in pages for item in page["Parts"]] == [1, 2]
+        assert not s3.list_objects_v2(Bucket=bucket).get("Contents")
+    finally:
+        s3.abort_multipart_upload(Bucket=bucket, Key="incomplete", UploadId=upload)
+    with pytest.raises(ClientError) as error:
+        s3.list_parts(Bucket=bucket, Key="incomplete", UploadId=upload)
+    assert error.value.response["Error"]["Code"] == "NoSuchUpload"
+
+
+def test_multipart_full_object_crc_and_metadata(bucket):
+    import zlib
+
+    s3, bucket = bucket
+    upload = s3.create_multipart_upload(Bucket=bucket, Key="complete", ChecksumAlgorithm="CRC32", ChecksumType="FULL_OBJECT", Metadata={"source": "multipart"}, Tagging="env=local", ContentType="text/plain")["UploadId"]
+    first = b"x" * (5 * 1024 * 1024)
+    last = b"last"
+    parts = []
+    for number, data in enumerate([first, last], 1):
+        part = s3.upload_part(Bucket=bucket, Key="complete", UploadId=upload, PartNumber=number, Body=data, ChecksumAlgorithm="CRC32")
+        parts.append({"PartNumber": number, "ETag": part["ETag"], "ChecksumCRC32": part["ChecksumCRC32"]})
+    checksum = base64.b64encode(zlib.crc32(first + last).to_bytes(4, "big")).decode()
+    s3.complete_multipart_upload(Bucket=bucket, Key="complete", UploadId=upload, MultipartUpload={"Parts": parts}, ChecksumCRC32=checksum, ChecksumType="FULL_OBJECT")
+    result = s3.get_object(Bucket=bucket, Key="complete", ChecksumMode="ENABLED")
+    assert result["ChecksumCRC32"] == checksum
+    assert result["ChecksumType"] == "FULL_OBJECT"
+    assert result["Metadata"] == {"source": "multipart"}
+    assert result["ContentType"] == "text/plain"
+    assert result["Body"].read() == first + last
+    assert s3.get_object_tagging(Bucket=bucket, Key="complete")["TagSet"] == [{"Key": "env", "Value": "local"}]
+    attributes = s3.get_object_attributes(Bucket=bucket, Key="complete", ObjectAttributes=["ObjectParts"], MaxParts=1)
+    assert attributes["ObjectParts"]["TotalPartsCount"] == 2
+    assert attributes["ObjectParts"]["IsTruncated"] is True
+    assert attributes["ObjectParts"]["NextPartNumberMarker"] == 1
+
+
+def test_incomplete_multipart_upload_survives_crash(emulator):
+    process, endpoint, _ = emulator()
+    s3 = boto3.client("s3", endpoint_url=endpoint, aws_access_key_id="test", aws_secret_access_key="test", region_name="us-east-1", config=Config(retries={"max_attempts": 0}))
+    bucket = "persistent-upload"
+    s3.create_bucket(Bucket=bucket)
+    s3.put_bucket_versioning(Bucket=bucket, VersioningConfiguration={"Status": "Enabled"})
+    upload = s3.create_multipart_upload(Bucket=bucket, Key="data", ChecksumAlgorithm="SHA256")["UploadId"]
+    part = s3.upload_part(Bucket=bucket, Key="data", UploadId=upload, PartNumber=1, Body=b"persistent part", ChecksumAlgorithm="SHA256")
+    process.kill()
+    process.wait(timeout=10)
+    emulator()
+    assert s3.list_parts(Bucket=bucket, Key="data", UploadId=upload)["Parts"][0]["ETag"] == part["ETag"]
+    result = s3.complete_multipart_upload(Bucket=bucket, Key="data", UploadId=upload, MultipartUpload={"Parts": [{"PartNumber": 1, "ETag": part["ETag"], "ChecksumSHA256": part["ChecksumSHA256"]}]})
+    assert result["VersionId"] != "null"
+    assert s3.get_object(Bucket=bucket, Key="data")["Body"].read() == b"persistent part"
+    assert not s3.list_multipart_uploads(Bucket=bucket).get("Uploads")

@@ -1,0 +1,491 @@
+use super::*;
+
+struct Upload {
+    key: String,
+    headers: BTreeMap<String, String>,
+    tags: String,
+    algorithm: String,
+    checksum_type: String,
+}
+
+fn load(db: &Connection, bucket: &str, key: &str, id: &str) -> Result<Upload, Error> {
+    let row=db.query_row("SELECT key,headers,tags,algorithm,checksum_type FROM s3_uploads WHERE bucket=?1 AND id=?2 AND key=?3",params![bucket,id,key],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?))).optional()?.ok_or_else(||s3_error(StatusCode::NOT_FOUND,"NoSuchUpload","The specified multipart upload does not exist"))?;
+    Ok(Upload {
+        key: row.0,
+        headers: serde_json::from_str(&row.1)?,
+        tags: row.2,
+        algorithm: row.3,
+        checksum_type: row.4,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn object(
+    db: &Connection,
+    method: &Method,
+    bucket: &str,
+    key: &str,
+    query: &BTreeMap<String, String>,
+    headers: &HeaderMap,
+    config: &Value,
+    body: &[u8],
+) -> Result<Response, Error> {
+    if query.contains_key("uploads") && method == Method::POST {
+        let metadata = metadata(headers)?;
+        let tags = tag_header(header(headers, "x-amz-tagging"))?;
+        let algorithm = match header(headers, "x-amz-checksum-algorithm") {
+            "" => "crc64nvme",
+            value => value,
+        };
+        let algorithm = algorithm.to_ascii_lowercase();
+        digest(&algorithm, &[])?;
+        let checksum_type = match header(headers, "x-amz-checksum-type") {
+            "" => {
+                if algorithm == "crc64nvme" {
+                    "FULL_OBJECT"
+                } else {
+                    "COMPOSITE"
+                }
+            }
+            value => value,
+        };
+        if !matches!(checksum_type, "FULL_OBJECT" | "COMPOSITE")
+            || checksum_type == "FULL_OBJECT" && matches!(algorithm.as_str(), "sha1" | "sha256")
+            || checksum_type == "COMPOSITE" && algorithm == "crc64nvme"
+        {
+            return Err(invalid(
+                "The checksum type is not supported by this algorithm",
+            ));
+        }
+        let id = uuid::Uuid::new_v4().to_string();
+        db.execute("INSERT INTO s3_uploads(id,bucket,key,created,headers,tags,algorithm,checksum_type) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",params![id,bucket,key,now(),serde_json::to_string(&metadata)?,tags,algorithm,checksum_type])?;
+        let mut response = xml_response(
+            StatusCode::OK,
+            "InitiateMultipartUploadResult",
+            &format!(
+                "{}{}{}",
+                field("Bucket", bucket),
+                field("Key", key),
+                field("UploadId", &id)
+            ),
+        );
+        response.headers_mut().insert(
+            "x-amz-checksum-algorithm",
+            algorithm
+                .to_ascii_uppercase()
+                .parse()
+                .expect("checksum algorithm"),
+        );
+        response.headers_mut().insert(
+            "x-amz-checksum-type",
+            checksum_type.parse().expect("checksum type"),
+        );
+        return Ok(response);
+    }
+    let id = query
+        .get("uploadId")
+        .ok_or_else(|| invalid("Missing uploadId"))?;
+    let upload = load(db, bucket, key, id)?;
+    if method == Method::DELETE {
+        db.execute("DELETE FROM s3_uploads WHERE id=?1", [id])?;
+        return response(StatusCode::NO_CONTENT, &[], Vec::new());
+    }
+    if method == Method::PUT {
+        if headers.contains_key("x-amz-copy-source") {
+            return Err(Error::unsupported("S3 UploadPartCopy"));
+        }
+        let part = query
+            .get("partNumber")
+            .and_then(|s| s.parse::<i32>().ok())
+            .filter(|n| (1..=10000).contains(n))
+            .ok_or_else(|| invalid("partNumber must be between 1 and 10000"))?;
+        let checksum = digest(&upload.algorithm, body)?;
+        let checksum_header = format!("x-amz-checksum-{}", upload.algorithm);
+        if headers.contains_key(&checksum_header) && header(headers, &checksum_header) != checksum {
+            return Err(s3_error(
+                StatusCode::BAD_REQUEST,
+                "BadDigest",
+                "The part checksum does not match",
+            ));
+        }
+        let requested = header(headers, "x-amz-sdk-checksum-algorithm");
+        if !requested.is_empty() && !requested.eq_ignore_ascii_case(&upload.algorithm) {
+            return Err(invalid("Part checksum algorithm differs from the upload"));
+        }
+        if !header(headers, "content-md5").is_empty()
+            && header(headers, "content-md5") != STANDARD.encode(Md5::digest(body))
+        {
+            return Err(s3_error(
+                StatusCode::BAD_REQUEST,
+                "BadDigest",
+                "Content-MD5 does not match the part",
+            ));
+        }
+        let etag = format!("\"{:x}\"", Md5::digest(body));
+        db.execute("INSERT INTO s3_upload_parts(upload_id,number,body,etag,checksum,modified) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(upload_id,number) DO UPDATE SET body=excluded.body,etag=excluded.etag,checksum=excluded.checksum,modified=excluded.modified",params![id,part,body,etag,checksum,now()])?;
+        return response(
+            StatusCode::OK,
+            &[("etag", etag), (&checksum_header, checksum)],
+            Vec::new(),
+        );
+    }
+    if method == Method::GET {
+        return list_parts(db, bucket, id, &upload, query);
+    }
+    if method != Method::POST {
+        return Err(Error::unsupported("S3 multipart method"));
+    }
+    let document = xml(body)?;
+    let requested = document
+        .descendants()
+        .filter(|n| n.has_tag_name("Part"))
+        .collect::<Vec<_>>();
+    if requested.is_empty() || requested.len() > 10000 {
+        return Err(invalid("CompleteMultipartUpload requires 1 to 10000 parts"));
+    }
+    let existing = load_object(db, bucket, key, None, false)?;
+    conditions(headers, existing.as_ref().filter(|o| !o.deleted), false)?;
+    let mut data = Vec::new();
+    let mut part_checksums = Vec::new();
+    let mut part_md5 = Vec::new();
+    let mut parts = Vec::new();
+    let mut previous = 0;
+    for (index, entry) in requested.iter().enumerate() {
+        let number = child_text(*entry, "PartNumber")
+            .and_then(|s| s.parse::<i32>().ok())
+            .filter(|n| (1..=10000).contains(n))
+            .ok_or_else(|| invalid("Invalid part number"))?;
+        if number <= previous {
+            return Err(s3_error(
+                StatusCode::BAD_REQUEST,
+                "InvalidPartOrder",
+                "Parts must be in ascending order",
+            ));
+        }
+        previous = number;
+        let (body, etag, checksum): (Vec<u8>, String, String) = db
+            .query_row(
+                "SELECT body,etag,checksum FROM s3_upload_parts WHERE upload_id=?1 AND number=?2",
+                params![id, number],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?
+            .ok_or_else(|| {
+                s3_error(
+                    StatusCode::BAD_REQUEST,
+                    "InvalidPart",
+                    "The specified part does not exist",
+                )
+            })?;
+        if child_text(*entry, "ETag")
+            .is_none_or(|value| value.trim_matches('"') != etag.trim_matches('"'))
+        {
+            return Err(s3_error(
+                StatusCode::BAD_REQUEST,
+                "InvalidPart",
+                "The specified ETag does not match the part",
+            ));
+        }
+        let checksum_field = checksum_field(&format!("x-amz-checksum-{}", upload.algorithm))
+            .expect("supported algorithm");
+        if child_text(*entry, checksum_field).is_some_and(|value| value != checksum) {
+            return Err(s3_error(
+                StatusCode::BAD_REQUEST,
+                "InvalidPart",
+                "The specified checksum does not match the part",
+            ));
+        }
+        if index + 1 < requested.len() && body.len() < 5 * 1024 * 1024 {
+            return Err(s3_error(
+                StatusCode::BAD_REQUEST,
+                "EntityTooSmall",
+                "All parts except the last must be at least 5 MiB",
+            ));
+        }
+        if data.len() + body.len() > 128 * 1024 * 1024 {
+            return Err(s3_error(
+                StatusCode::BAD_REQUEST,
+                "EntityTooLarge",
+                "This build buffers multipart objects and limits them to 128 MiB",
+            ));
+        }
+        part_md5.extend_from_slice(&Md5::digest(&body));
+        part_checksums.extend_from_slice(
+            &STANDARD
+                .decode(&checksum)
+                .map_err(|_| Error::internal("Invalid stored checksum"))?,
+        );
+        parts.push((number, body.len() as i64, checksum));
+        data.extend(body);
+    }
+    let etag = format!("\"{:x}-{}\"", Md5::digest(part_md5), parts.len());
+    let checksum = if upload.checksum_type == "COMPOSITE" {
+        format!(
+            "{}-{}",
+            digest(&upload.algorithm, &part_checksums)?,
+            parts.len()
+        )
+    } else {
+        digest(&upload.algorithm, &data)?
+    };
+    let checksum_header = format!("x-amz-checksum-{}", upload.algorithm);
+    if headers.contains_key(&checksum_header) && header(headers, &checksum_header) != checksum {
+        return Err(s3_error(
+            StatusCode::BAD_REQUEST,
+            "BadDigest",
+            "The supplied object checksum does not match",
+        ));
+    }
+    let mut stored = upload.headers;
+    stored.insert(checksum_header.clone(), checksum.clone());
+    stored.insert("x-amz-checksum-type".into(), upload.checksum_type.clone());
+    let version = write_object(
+        db,
+        bucket,
+        key,
+        config,
+        &data,
+        &etag,
+        &stored,
+        &upload.tags,
+        now(),
+    )?;
+    let object_id = db.last_insert_rowid();
+    for (number, size, checksum) in &parts {
+        db.execute(
+            "INSERT INTO s3_object_parts(object_id,number,size,checksum) VALUES(?1,?2,?3,?4)",
+            params![object_id, number, size, checksum],
+        )?;
+    }
+    db.execute("DELETE FROM s3_uploads WHERE id=?1", [id])?;
+    let mut response = xml_response(
+        StatusCode::OK,
+        "CompleteMultipartUploadResult",
+        &format!(
+            "{}{}{}{}{}",
+            field("Bucket", bucket),
+            field("Key", key),
+            field("ETag", &etag),
+            field(
+                checksum_field(&checksum_header).expect("supported algorithm"),
+                &checksum
+            ),
+            field("ChecksumType", &upload.checksum_type)
+        ),
+    );
+    response.headers_mut().insert(
+        "x-amz-checksum-type",
+        upload.checksum_type.parse().expect("checksum type"),
+    );
+    if config.get("versioning").is_some() {
+        response
+            .headers_mut()
+            .insert("x-amz-version-id", version.parse().expect("version ID"));
+    }
+    Ok(response)
+}
+
+fn list_parts(
+    db: &Connection,
+    bucket: &str,
+    id: &str,
+    upload: &Upload,
+    query: &BTreeMap<String, String>,
+) -> Result<Response, Error> {
+    let marker = query
+        .get("part-number-marker")
+        .map(|s| s.parse::<i32>())
+        .transpose()
+        .map_err(|_| invalid("Invalid part-number-marker"))?
+        .unwrap_or(0);
+    let max = query
+        .get("max-parts")
+        .map(|s| s.parse::<usize>())
+        .transpose()
+        .map_err(|_| invalid("Invalid max-parts"))?
+        .unwrap_or(1000)
+        .min(1000);
+    let mut statement=db.prepare("SELECT number,etag,length(body),checksum,modified FROM s3_upload_parts WHERE upload_id=?1 AND number>?2 ORDER BY number")?;
+    let rows = statement
+        .query_map(params![id, marker], |r| {
+            Ok((
+                r.get::<_, i32>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, i64>(4)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    let truncated = max > 0 && rows.len() > max;
+    let mut content = format!(
+        "{}{}{}{}{}{}{}",
+        field("Bucket", bucket),
+        field("Key", &upload.key),
+        field("UploadId", id),
+        field("PartNumberMarker", &marker.to_string()),
+        field("MaxParts", &max.to_string()),
+        field("IsTruncated", if truncated { "true" } else { "false" }),
+        field("ChecksumAlgorithm", &upload.algorithm.to_ascii_uppercase())
+    );
+    for (index, (number, etag, size, checksum, modified)) in rows.into_iter().take(max).enumerate()
+    {
+        content.push_str(&format!(
+            "<Part>{}{}{}{}{}</Part>",
+            field("PartNumber", &number.to_string()),
+            field("ETag", &etag),
+            field("Size", &size.to_string()),
+            field("LastModified", &timestamp(modified)),
+            field(
+                checksum_field(&format!("x-amz-checksum-{}", upload.algorithm)).expect("algorithm"),
+                &checksum
+            )
+        ));
+        if truncated && index + 1 == max {
+            content.push_str(&field("NextPartNumberMarker", &number.to_string()));
+        }
+    }
+    Ok(xml_response(StatusCode::OK, "ListPartsResult", &content))
+}
+
+pub(super) fn list(
+    db: &Connection,
+    bucket: &str,
+    query: &BTreeMap<String, String>,
+) -> Result<Response, Error> {
+    if query.contains_key("delimiter") {
+        return Err(Error::unsupported("S3 multipart listing delimiter"));
+    }
+    let prefix = query.get("prefix").map(String::as_str).unwrap_or_default();
+    let marker = query
+        .get("key-marker")
+        .map(String::as_str)
+        .unwrap_or_default();
+    let id_marker = query
+        .get("upload-id-marker")
+        .map(String::as_str)
+        .unwrap_or_default();
+    let max = query
+        .get("max-uploads")
+        .map(|s| s.parse::<usize>())
+        .transpose()
+        .map_err(|_| invalid("Invalid max-uploads"))?
+        .unwrap_or(1000)
+        .min(1000);
+    let mut statement =
+        db.prepare("SELECT id,key,created FROM s3_uploads WHERE bucket=?1 ORDER BY key,id")?;
+    let rows = statement
+        .query_map([bucket], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    let rows = rows
+        .into_iter()
+        .filter(|(id, key, _)| {
+            key.starts_with(prefix)
+                && (key.as_str() > marker
+                    || key == marker && !id_marker.is_empty() && id.as_str() > id_marker)
+        })
+        .collect::<Vec<_>>();
+    let truncated = max > 0 && rows.len() > max;
+    let mut content = format!(
+        "{}{}{}{}",
+        field("Bucket", bucket),
+        field("Prefix", prefix),
+        field("MaxUploads", &max.to_string()),
+        field("IsTruncated", if truncated { "true" } else { "false" })
+    );
+    for (index, (id, key, created)) in rows.into_iter().take(max).enumerate() {
+        content.push_str(&format!(
+            "<Upload>{}{}{}{}</Upload>",
+            field("Key", &key),
+            field("UploadId", &id),
+            field("Initiated", &timestamp(created)),
+            field("StorageClass", "STANDARD")
+        ));
+        if truncated && index + 1 == max {
+            content.push_str(&format!(
+                "{}{}",
+                field("NextKeyMarker", &key),
+                field("NextUploadIdMarker", &id)
+            ));
+        }
+    }
+    Ok(xml_response(
+        StatusCode::OK,
+        "ListMultipartUploadsResult",
+        &content,
+    ))
+}
+
+pub(super) fn attributes(
+    db: &Connection,
+    bucket: &str,
+    key: &str,
+    version: &str,
+    headers: &HeaderMap,
+) -> Result<String, Error> {
+    if !header(headers, "x-amz-object-attributes")
+        .split(',')
+        .any(|s| s.trim() == "ObjectParts")
+    {
+        return Ok(String::new());
+    }
+    let marker = header(headers, "x-amz-part-number-marker")
+        .parse::<i32>()
+        .unwrap_or(0);
+    let max = header(headers, "x-amz-max-parts")
+        .parse::<usize>()
+        .unwrap_or(1000)
+        .min(1000);
+    let mut statement=db.prepare("SELECT p.number,p.size,p.checksum,o.headers FROM s3_object_parts p JOIN s3_objects o ON o.id=p.object_id WHERE o.bucket=?1 AND o.key=?2 AND o.version=?3 ORDER BY p.number")?;
+    let rows = statement
+        .query_map(params![bucket, key, version], |r| {
+            Ok((
+                r.get::<_, i32>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    if rows.is_empty() {
+        return Ok(String::new());
+    }
+    let total = rows.len();
+    let rows = rows
+        .into_iter()
+        .filter(|(number, _, _, _)| *number > marker)
+        .collect::<Vec<_>>();
+    let truncated = max > 0 && rows.len() > max;
+    let mut content = format!(
+        "<ObjectParts>{}{}{}{}",
+        field("PartsCount", &total.to_string()),
+        field("PartNumberMarker", &marker.to_string()),
+        field("MaxParts", &max.to_string()),
+        field("IsTruncated", if truncated { "true" } else { "false" })
+    );
+    for (index, (number, size, checksum, headers)) in rows.into_iter().take(max).enumerate() {
+        let headers: BTreeMap<String, String> = serde_json::from_str(&headers)?;
+        let field_name = headers
+            .keys()
+            .filter_map(|name| checksum_field(name))
+            .find(|name| *name != "ChecksumType")
+            .ok_or_else(|| Error::internal("Missing multipart checksum algorithm"))?;
+        content.push_str(&format!(
+            "<Part>{}{}{}</Part>",
+            field("PartNumber", &number.to_string()),
+            field("Size", &size.to_string()),
+            field(field_name, &checksum)
+        ));
+        if truncated && index + 1 == max {
+            content.push_str(&field("NextPartNumberMarker", &number.to_string()));
+        }
+    }
+    content.push_str("</ObjectParts>");
+    Ok(content)
+}

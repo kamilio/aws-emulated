@@ -1,3 +1,5 @@
+mod multipart;
+
 use crate::{Context, Error, Store};
 use axum::{
     body::Bytes,
@@ -280,6 +282,9 @@ fn bucket_operation(
     config: &Value,
     body: &[u8],
 ) -> Result<Response, Error> {
+    if query.contains_key("uploads") && method == Method::GET {
+        return multipart::list(db, bucket, query);
+    }
     if query.keys().any(|key| {
         !auth_query(key)
             && !matches!(
@@ -624,6 +629,9 @@ fn object_operation(
                 | "attributes"
                 | "uploads"
                 | "uploadId"
+                | "partNumber"
+                | "part-number-marker"
+                | "max-parts"
                 | "x-id"
                 | "AWSAccessKeyId"
                 | "Signature"
@@ -635,7 +643,13 @@ fn object_operation(
     }
     let version = query.get("versionId").map(String::as_str);
     if query.contains_key("uploads") || query.contains_key("uploadId") {
-        return Err(Error::unsupported("S3 multipart upload"));
+        return multipart::object(db, method, bucket, key, query, headers, config, body);
+    }
+    if query.contains_key("partNumber")
+        || query.contains_key("part-number-marker")
+        || query.contains_key("max-parts")
+    {
+        return Err(Error::unsupported("S3 object part reads"));
     }
     if method == Method::DELETE && !query.contains_key("tagging") {
         let existing = load_object(db, bucket, key, version, false)?;
@@ -656,40 +670,8 @@ fn object_operation(
         }
         let existing = load_object(db, bucket, key, None, false)?;
         conditions(headers, existing.as_ref().filter(|o| !o.deleted), false)?;
-        let mut stored_headers: BTreeMap<String, String> = headers
-            .iter()
-            .filter(|(name, _)| {
-                name.as_str().starts_with("x-amz-meta-")
-                    || matches!(
-                        name.as_str(),
-                        "content-type"
-                            | "content-encoding"
-                            | "content-disposition"
-                            | "content-language"
-                            | "cache-control"
-                            | "expires"
-                    )
-            })
-            .map(|(name, value)| {
-                Ok((
-                    name.to_string(),
-                    value
-                        .to_str()
-                        .map_err(|_| invalid("Invalid metadata header"))?
-                        .to_owned(),
-                ))
-            })
-            .collect::<Result<_, Error>>()?;
+        let mut stored_headers = metadata(headers)?;
         let mut tags = tag_header(header(headers, "x-amz-tagging"))?;
-        if !header(headers, "x-amz-server-side-encryption").is_empty()
-            && header(headers, "x-amz-server-side-encryption") != "AES256"
-            || headers.contains_key("x-amz-server-side-encryption-customer-algorithm")
-        {
-            return Err(Error::unsupported("S3 KMS or customer encryption"));
-        }
-        if headers.contains_key("x-amz-object-lock-mode") {
-            return Err(Error::unsupported("S3 object locking"));
-        }
         let copy = !header(headers, "x-amz-copy-source").is_empty();
         let source;
         let data = if copy {
@@ -795,10 +777,6 @@ fn object_operation(
                 "Content-MD5 does not match the object",
             ));
         }
-        stored_headers
-            .entry("content-type".into())
-            .or_insert_with(|| "binary/octet-stream".into());
-        stored_headers.insert("x-amz-server-side-encryption".into(), "AES256".into());
         let etag = format!("\"{:x}\"", Md5::digest(data));
         let modified = now();
         let version = write_object(
@@ -926,12 +904,22 @@ fn object_operation(
         let mut checksums = String::new();
         for (key, value) in &object.headers {
             if let Some(name) = checksum_field(key) {
-                checksums.push_str(&field(name, value));
+                checksums.push_str(&field(
+                    name,
+                    value.split_once('-').map(|(sum, _)| sum).unwrap_or(value),
+                ));
             }
         }
         if !checksums.is_empty() {
             content.push_str(&format!("<Checksum>{checksums}</Checksum>"));
         }
+        content.push_str(&multipart::attributes(
+            db,
+            bucket,
+            key,
+            &object.version,
+            headers,
+        )?);
         return Ok(xml_response(
             StatusCode::OK,
             "GetObjectAttributesOutput",
@@ -974,6 +962,48 @@ fn object_operation(
         object.body
     };
     response(status, &result, data)
+}
+
+fn metadata(headers: &HeaderMap) -> Result<BTreeMap<String, String>, Error> {
+    let mut stored: BTreeMap<String, String> = headers
+        .iter()
+        .filter(|(name, _)| {
+            name.as_str().starts_with("x-amz-meta-")
+                || matches!(
+                    name.as_str(),
+                    "content-type"
+                        | "content-encoding"
+                        | "content-disposition"
+                        | "content-language"
+                        | "cache-control"
+                        | "expires"
+                )
+        })
+        .map(|(name, value)| {
+            Ok((
+                name.to_string(),
+                value
+                    .to_str()
+                    .map_err(|_| invalid("Invalid metadata header"))?
+                    .to_owned(),
+            ))
+        })
+        .collect::<Result<_, Error>>()?;
+
+    if !header(headers, "x-amz-server-side-encryption").is_empty()
+        && header(headers, "x-amz-server-side-encryption") != "AES256"
+        || headers.contains_key("x-amz-server-side-encryption-customer-algorithm")
+    {
+        return Err(Error::unsupported("S3 KMS or customer encryption"));
+    }
+    if headers.contains_key("x-amz-object-lock-mode") {
+        return Err(Error::unsupported("S3 object locking"));
+    }
+    stored
+        .entry("content-type".into())
+        .or_insert_with(|| "binary/octet-stream".into());
+    stored.insert("x-amz-server-side-encryption".into(), "AES256".into());
+    Ok(stored)
 }
 
 #[allow(clippy::too_many_arguments)]
