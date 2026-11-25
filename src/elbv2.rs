@@ -2,6 +2,7 @@ mod control;
 #[cfg(feature = "autoscaling")]
 pub(crate) use control::targets as update_targets;
 mod runtime;
+mod tls;
 pub(crate) use runtime::{Listeners, monitor, restore};
 
 use crate::{App, ec2};

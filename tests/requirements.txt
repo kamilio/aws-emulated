@@ -4,3 +4,4 @@ requests==2.34.2
 confluent-kafka==2.16.2
 kafka-python==2.3.2
 cryptography==50.0.2
+h2==4.3.0

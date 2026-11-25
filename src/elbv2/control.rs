@@ -146,7 +146,8 @@ fn attributes(kind: &str, private: &mut Value, input: &Value) -> Result<Value, E
                 "loadbalancer",
                 "deletion_protection.enabled"
                 | "routing.http.preserve_host_header.enabled"
-                | "routing.http.xff_client_port.enabled",
+                | "routing.http.xff_client_port.enabled"
+                | "routing.http2.enabled",
             ) => matches!(value, "true" | "false"),
             ("loadbalancer", "idle_timeout.timeout_seconds") => {
                 value.parse::<u64>().is_ok_and(|n| (1..=4000).contains(&n))
@@ -568,6 +569,9 @@ pub(super) fn handle(
                             continue;
                         }
                     }
+                    if kind == "listener" {
+                        doc = super::tls::public_listener(doc);
+                    }
                     documents.push(doc);
                 }
                 if kind == "rule" {
@@ -727,23 +731,21 @@ pub(super) fn handle(
                 let old_port = listener["Port"].clone();
                 let lb_id = required(&listener, "LoadBalancerArn")?;
                 let (lb, _) = load(&tx, ctx, "loadbalancer", lb_id)?;
-                for key in [
-                    "SslPolicy",
-                    "Certificates",
-                    "AlpnPolicy",
-                    "MutualAuthentication",
-                ] {
+                for key in ["AlpnPolicy", "MutualAuthentication"] {
                     if input.get(key).is_some() {
                         return Err(Error::unsupported(key));
                     }
                 }
                 if creating || input.get("Protocol").is_some() {
                     let protocol = required(input, "Protocol")?;
-                    if protocol != "HTTP" {
-                        return Err(Error::unsupported("Only HTTP listeners are supported"));
+                    if !["HTTP", "HTTPS"].contains(&protocol) {
+                        return Err(Error::unsupported(
+                            "Only HTTP and HTTPS listeners are supported",
+                        ));
                     }
                     listener["Protocol"] = json!(protocol);
                 }
+                super::tls::validate(&tx, ctx, &mut listener, input)?;
                 if creating || input.get("Port").is_some() {
                     listener["Port"] = json!(integer(input, "Port", 0, 1, 65535)?);
                 }
@@ -770,10 +772,12 @@ pub(super) fn handle(
                     {
                         if creating
                             && other["Protocol"] == listener["Protocol"]
+                            && other["Certificates"][0] == listener["Certificates"][0]
+                            && other["SslPolicy"] == listener["SslPolicy"]
                             && action_settings(&other["DefaultActions"])
                                 == action_settings(&listener["DefaultActions"])
                         {
-                            return Ok(json!({"Listeners":[other]}));
+                            return Ok(json!({"Listeners":[super::tls::public_listener(other)]}));
                         }
                         return Err(Error::new(
                             "DuplicateListener",
@@ -798,7 +802,7 @@ pub(super) fn handle(
                     &rule,
                     &json!({"listener":listener["ListenerArn"],"tags":[]}),
                 )?;
-                json!({"Listeners":[listener]})
+                json!({"Listeners":[super::tls::public_listener(listener)]})
             }
             "DeleteListener" => {
                 let id = required(input, "ListenerArn")?;
@@ -978,6 +982,12 @@ pub(super) fn handle(
                 } else {
                     json!({})
                 }
+            }
+            "DescribeSSLPolicies" => super::tls::policies(ctx, input)?,
+            "AddListenerCertificates"
+            | "RemoveListenerCertificates"
+            | "DescribeListenerCertificates" => {
+                super::tls::update_certificates(&tx, ctx, action, input)?
             }
             "DescribeAccountLimits" => {
                 json!({"Limits":[{"Name":"application-load-balancers","Max":"50"},{"Name":"target-groups","Max":"3000"},{"Name":"listeners-per-application-load-balancer","Max":"50"},{"Name":"rules-per-application-load-balancer","Max":"100"}]})

@@ -1,6 +1,6 @@
 use super::*;
 use axum::{
-    Router,
+    Extension, Router,
     body::Bytes,
     extract::{ConnectInfo, DefaultBodyLimit, State},
     http::{HeaderMap, Method, StatusCode, Uri},
@@ -57,15 +57,43 @@ impl Listeners {
         let router = Router::new()
             .fallback(invoke)
             .layer(DefaultBodyLimit::max(LIMIT))
-            .with_state(state);
+            .with_state(state.clone());
         let task = tokio::spawn(async move {
-            if let Err(error) = axum::serve(
-                socket,
-                router.into_make_service_with_connect_info::<SocketAddr>(),
-            )
-            .await
-            {
-                tracing::error!(%error,"Load balancer listener stopped");
+            let mut connections = tokio::task::JoinSet::new();
+            loop {
+                tokio::select! {
+                    _ = connections.join_next(), if !connections.is_empty() => {},
+                    accepted = socket.accept() => {
+                        let (stream, peer) = match accepted {
+                            Ok(value) => value,
+                            Err(error) => {
+                                tracing::error!(%error, "Load balancer accept failed");
+                                tokio::time::sleep(Duration::from_millis(100)).await;
+                                continue;
+                            }
+                        };
+                        let state = state.clone();
+                        let router = router.clone();
+                        connections.spawn(async move {
+                            let config = (|| {
+                                let app = state.app.upgrade().ok_or_else(|| Error::internal("Load balancer stopped"))?;
+                                let db = app.store.lock()?;
+                                let (listener, _) = load(&db, &state.ctx, "listener", &state.listener)?;
+                                let (_, lb) = load(&db, &state.ctx, "loadbalancer", required(&listener,"LoadBalancerArn")?)?;
+                                let http2 = lb["attributes"]["routing.http2.enabled"] != "false";
+                                let tls = if listener["Protocol"] == "HTTPS" {Some(super::tls::configuration(&db,&state.ctx,&listener,http2)?)} else {None};
+                                Ok::<_,Error>((tls,http2))
+                            })();
+                            let (tls,http2) = match config {Ok(config)=>config,Err(error)=>{tracing::debug!(%error,"Listener configuration failed");return}};
+                            let scheme = if tls.is_some() {axum::http::uri::Scheme::HTTPS} else {axum::http::uri::Scheme::HTTP};
+                            let router = router.layer(Extension(ConnectInfo(peer))).layer(Extension(scheme));
+                            if let Some(config) = tls {
+                                let accepted = tokio::time::timeout(Duration::from_secs(10),tokio_rustls::TlsAcceptor::from(config).accept(stream)).await;
+                                if let Ok(Ok(stream)) = accepted {connection(stream,router,http2).await;}
+                            } else {connection(stream,router,http2).await;}
+                        });
+                    }
+                }
             }
         });
         let mut tasks = self
@@ -102,6 +130,23 @@ impl Listeners {
 impl Drop for Listeners {
     fn drop(&mut self) {
         self.stop_all();
+    }
+}
+async fn connection<I>(stream: I, router: Router, http2: bool)
+where
+    I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let builder =
+        hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new());
+    let builder = if http2 { builder } else { builder.http1_only() };
+    if let Err(error) = builder
+        .serve_connection(
+            hyper_util::rt::TokioIo::new(stream),
+            hyper_util::service::TowerToHyperService::new(router),
+        )
+        .await
+    {
+        tracing::debug!(%error,"Load balancer connection closed");
     }
 }
 struct Endpoint {
@@ -288,15 +333,33 @@ fn hop(name: &str, headers: &HeaderMap) -> bool {
 async fn invoke(
     State(endpoint): State<Arc<Endpoint>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Extension(scheme): Extension<axum::http::uri::Scheme>,
     method: Method,
     uri: Uri,
-    headers: HeaderMap,
+    mut headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    if let Some(authority) = uri.authority() {
+        match authority.as_str().parse() {
+            Ok(host) => {
+                headers.insert("host", host);
+            }
+            Err(_) => return StatusCode::BAD_REQUEST.into_response(),
+        }
+    }
     let Some(app) = endpoint.app.upgrade() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    let result = serve(&app, &endpoint, peer, method, &uri, &headers, body).await;
+    let result = serve(
+        &app,
+        &endpoint,
+        peer,
+        (method, scheme),
+        &uri,
+        &headers,
+        body,
+    )
+    .await;
     match result {
         Ok(response) => response,
         Err(error) => {
@@ -314,7 +377,7 @@ async fn serve(
     app: &Arc<App>,
     endpoint: &Endpoint,
     peer: SocketAddr,
-    method: Method,
+    (method, scheme): (Method, axum::http::uri::Scheme),
     uri: &Uri,
     headers: &HeaderMap,
     body: Bytes,
@@ -369,7 +432,7 @@ async fn serve(
             let query = uri.query().unwrap_or_default();
             let expand = |value: &str| {
                 value
-                    .replace("#{protocol}", "http")
+                    .replace("#{protocol}", scheme.as_str())
                     .replace("#{host}", hostname)
                     .replace("#{port}", &port)
                     .replace("#{path}", path)
@@ -467,7 +530,10 @@ async fn serve(
             if let Some(value) = forwarded_for {
                 forwarded.insert("x-forwarded-for", value);
             }
-            forwarded.insert("x-forwarded-proto", "http".parse().expect("protocol"));
+            forwarded.insert(
+                "x-forwarded-proto",
+                scheme.as_str().parse().expect("protocol"),
+            );
             forwarded.insert(
                 "x-forwarded-port",
                 listener["Port"].to_string().parse().expect("port"),
@@ -476,7 +542,7 @@ async fn serve(
                 && let Some(host) = headers.get("host").and_then(|v| v.to_str().ok())
             {
                 let host = host.split(':').next().unwrap_or(host);
-                let host = if listener["Port"] == 80 {
+                let host = if listener["Port"] == 80 || listener["Port"] == 443 {
                     host.to_owned()
                 } else {
                     format!("{host}:{}", listener["Port"])
