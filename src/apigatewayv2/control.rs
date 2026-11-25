@@ -160,6 +160,7 @@ pub(super) fn dispatch(
             let key = match kind.as_str() {
                 "integrations" => "integrationId",
                 "routes" => "routeId",
+                "authorizers" => "authorizerId",
                 "stages" => "stageName",
                 "deployments" => "deploymentId",
                 _ => return Err(Error::unsupported(kind)),
@@ -184,6 +185,11 @@ pub(super) fn dispatch(
                         required(input, "integrationType")?;
                         required(input, "integrationUri")?;
                         json!({"connectionType":"INTERNET","timeoutInMillis":30000,"payloadFormatVersion":"1.0"})
+                    }
+                    "authorizers" => {
+                        required(input, "authorizerType")?;
+                        required(input, "name")?;
+                        json!({})
                     }
                     "routes" => {
                         required(input, "routeKey")?;
@@ -229,7 +235,15 @@ pub(super) fn dispatch(
                         if input.get(key).is_some() {
                             return Err(invalid("Resource identifier cannot be changed"));
                         }
-                        merge(&mut value, input);
+                        let mut patch = input.clone();
+                        if kind == "authorizers"
+                            && let Some(configuration) = input.get("jwtConfiguration")
+                        {
+                            let mut merged = value["jwtConfiguration"].clone();
+                            merge(&mut merged, configuration);
+                            patch["jwtConfiguration"] = merged;
+                        }
+                        merge(&mut value, &patch);
                         relations(db, api_id, kind, id, &value, input)?;
                         if kind == "stages" {
                             value["lastUpdatedDate"] = json!(now());
@@ -241,6 +255,13 @@ pub(super) fn dispatch(
                         resource(db, api_id, kind, id)?
                     }
                     "DELETE" => {
+                        if kind == "authorizers"
+                            && resources(db, api_id, "routes")?
+                                .iter()
+                                .any(|(_, v)| v["authorizerId"] == *id)
+                        {
+                            return Err(conflict("Authorizer is still referenced by a route"));
+                        }
                         if kind == "integrations"
                             && resources(db, api_id, "routes")?
                                 .iter()
@@ -305,7 +326,31 @@ fn relations(
     input: &Value,
 ) -> Result<(), Error> {
     validation::validate(kind, value)?;
+    if kind == "authorizers" {
+        required(value, "name")?;
+        required(value, "authorizerType")?;
+        authorizers::identity_sources(&value["identitySource"])?;
+        authorizers::jwt_configuration(&value["jwtConfiguration"])?;
+        required(&value["jwtConfiguration"], "issuer")?;
+        if value["jwtConfiguration"].get("audience").is_none() {
+            return Err(invalid("JWT audience is required"));
+        }
+    }
     if kind == "routes" {
+        if value["authorizationType"] == "JWT" {
+            let authorizer = resource(db, api, "authorizers", required(value, "authorizerId")?)?;
+            if authorizer["authorizerType"] != "JWT" {
+                return Err(invalid("JWT route requires a JWT authorizer"));
+            }
+        } else if value["authorizerId"]
+            .as_str()
+            .is_some_and(|v| !v.is_empty())
+            || value["authorizationScopes"]
+                .as_array()
+                .is_some_and(|v| !v.is_empty())
+        {
+            return Err(invalid("Authorizer and scopes require JWT authorization"));
+        }
         if let Some(target) = value["target"].as_str().filter(|v| !v.is_empty()) {
             resource(
                 db,
@@ -369,7 +414,7 @@ fn snapshot(db: &Connection, api_id: &str) -> Result<Value, Error> {
         |r| r.get(0),
     )?;
     Ok(
-        json!({"api":serde_json::from_str::<Value>(&doc)?,"routes":resources(db,api_id,"routes")?.into_iter().map(|(_,v)|v).collect::<Vec<_>>(),"integrations":resources(db,api_id,"integrations")?.into_iter().map(|(_,v)|v).collect::<Vec<_>>()}),
+        json!({"api":serde_json::from_str::<Value>(&doc)?,"routes":resources(db,api_id,"routes")?.into_iter().map(|(_,v)|v).collect::<Vec<_>>(),"integrations":resources(db,api_id,"integrations")?.into_iter().map(|(_,v)|v).collect::<Vec<_>>(),"authorizers":resources(db,api_id,"authorizers")?.into_iter().map(|(_,v)|v).collect::<Vec<_>>()}),
     )
 }
 pub(super) fn auto_deploy(db: &Connection, api: &str) -> Result<(), Error> {

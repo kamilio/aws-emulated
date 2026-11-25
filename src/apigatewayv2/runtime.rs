@@ -15,6 +15,8 @@ struct Request<'a> {
     route: Value,
     parameters: BTreeMap<String, String>,
     #[cfg_attr(not(feature = "lambda"), allow(dead_code))]
+    authorization: Option<Value>,
+    #[cfg_attr(not(feature = "lambda"), allow(dead_code))]
     raw_path: &'a str,
     peer: SocketAddr,
     method: &'a Method,
@@ -58,9 +60,16 @@ pub async fn invoke(
             return Ok(response);
         }
         let (route,parameters) = select_route(snapshot["routes"].as_array().ok_or_else(missing)?,method,route_path)?.ok_or_else(missing)?;
+        let authorization = if route["authorizationType"] == "JWT" {
+            let authorizer = snapshot["authorizers"].as_array().and_then(|values| values.iter().find(|v|v["authorizerId"]==route["authorizerId"])).ok_or_else(||failure(StatusCode::INTERNAL_SERVER_ERROR,"Authorizer is unavailable"))?;
+            match authorizers::authorize(store,authorizer,route,headers,uri).await {
+                Ok(value) => Some(value),
+                Err(error) => {let mut response=error_response(error); if let Some(cors)=cors {cors_headers(&mut response,cors,headers,false);} return Ok(response);}
+            }
+        } else {None};
         let target = route["target"].as_str().and_then(|v|v.strip_prefix("integrations/")).ok_or_else(||failure(StatusCode::INTERNAL_SERVER_ERROR,"Internal Server Error"))?;
         let integration = snapshot["integrations"].as_array().and_then(|v|v.iter().find(|v|v["integrationId"]==target)).ok_or_else(||failure(StatusCode::INTERNAL_SERVER_ERROR,"Internal Server Error"))?;
-        let request = Request{ctx,api:api_id.into(),stage,route:route.clone(),parameters,raw_path,peer,method,uri,headers,body,id:id.clone()};
+        let request = Request{ctx,api:api_id.into(),stage,route:route.clone(),parameters,authorization,raw_path,peer,method,uri,headers,body,id:id.clone()};
         let mut integration = integration.clone();
         let mut target = required(&integration,"integrationUri")?.to_owned();
         if let Some(vars) = request.stage["stageVariables"].as_object() { for (key,value) in vars { target = target.replace(&format!("${{stageVariables.{key}}}"),value.as_str().expect("stage variable")); } }

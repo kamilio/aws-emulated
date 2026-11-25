@@ -88,6 +88,7 @@ pub(super) fn import(
         .ok_or_else(|| invalid("paths must be an object"))?;
     let mut warnings = Vec::new();
     let mut imported = Vec::new();
+    let mut authorizers = BTreeMap::new();
     for (path, item) in paths {
         if !path.starts_with('/') && path != "$default" {
             return Err(invalid("OpenAPI paths must start with /"));
@@ -121,17 +122,6 @@ pub(super) fn import(
             let operation = resolve(&document, operation)?;
             if !operation.is_object() {
                 return Err(invalid("Invalid OpenAPI operation"));
-            }
-            let security = operation
-                .get("security")
-                .or_else(|| document.get("security"));
-            if let Some(security) = security {
-                if security.as_array().is_none_or(|v| {
-                    v.iter()
-                        .any(|v| v.as_object().is_none_or(|v| !v.is_empty()))
-                }) {
-                    return Err(Error::unsupported("OpenAPI route authorization"));
-                }
             }
             for key in operation
                 .as_object()
@@ -175,6 +165,12 @@ pub(super) fn import(
                 )
             };
             let mut route = json!({"routeKey":route_key});
+            if let Some((name, configuration, scopes)) = security(&document, operation)? {
+                route["authorizationType"] = json!("JWT");
+                route["authorizerId"] = json!(name);
+                route["authorizationScopes"] = scopes;
+                authorizers.insert(name, configuration);
+            }
             if let Some(name) = operation.get("operationId") {
                 route["operationName"] = name.clone();
             }
@@ -209,7 +205,7 @@ pub(super) fn import(
             }
         }
         db.execute(
-            "DELETE FROM apigateway_resources WHERE api=?1 AND kind IN ('routes','integrations')",
+            "DELETE FROM apigateway_resources WHERE api=?1 AND kind IN ('routes','integrations','authorizers')",
             [api],
         )?;
     } else {
@@ -230,8 +226,24 @@ pub(super) fn import(
         &api_input,
     )?;
     let api_id = required(&created, "apiId")?;
+    let mut authorizer_ids = BTreeMap::new();
+    for (name, configuration) in authorizers {
+        let (_, created) = control::dispatch(
+            db,
+            ctx,
+            &Method::POST,
+            &format!("/v2/apis/{api_id}/authorizers")
+                .parse()
+                .expect("authorizer path"),
+            &configuration,
+        )?;
+        authorizer_ids.insert(name, created["authorizerId"].clone());
+    }
     let mut shared = BTreeMap::<String, String>::new();
     for (mut route, integration) in imported {
+        if let Some(name) = route["authorizerId"].as_str() {
+            route["authorizerId"] = authorizer_ids[name].clone();
+        }
         if let Some((reference, integration)) = integration {
             let id = if let Some(id) = reference.as_ref().and_then(|key| shared.get(key)) {
                 id.clone()
@@ -360,4 +372,60 @@ fn basepath(document: &Value, mode: &str) -> Result<String, Error> {
     } else {
         format!("/{path}")
     })
+}
+
+fn security(document: &Value, operation: &Value) -> Result<Option<(String, Value, Value)>, Error> {
+    let Some(security) = operation
+        .get("security")
+        .or_else(|| document.get("security"))
+    else {
+        return Ok(None);
+    };
+    let security = security
+        .as_array()
+        .ok_or_else(|| invalid("security must be an array"))?;
+    if security.is_empty() {
+        return Ok(None);
+    }
+    if security.len() != 1 {
+        return Err(Error::unsupported("Multiple OpenAPI security alternatives"));
+    }
+    let security = security[0]
+        .as_object()
+        .ok_or_else(|| invalid("Invalid security requirement"))?;
+    if security.is_empty() {
+        return Ok(None);
+    }
+    if security.len() != 1 {
+        return Err(Error::unsupported("Multiple authorizers on one route"));
+    }
+    let (name, scopes) = security.iter().next().expect("one requirement");
+    let scheme = document["components"]["securitySchemes"]
+        .get(name)
+        .ok_or_else(|| invalid("Missing OpenAPI security scheme"))?;
+    let scheme = resolve(document, scheme)?;
+    if !matches!(scheme["type"].as_str(), Some("oauth2" | "http" | "apiKey")) {
+        return Err(Error::unsupported("OpenAPI security scheme type"));
+    }
+    let extension = scheme
+        .get("x-amazon-apigateway-authorizer")
+        .ok_or_else(|| Error::unsupported("OpenAPI security scheme without an authorizer"))?;
+    if !extension["type"]
+        .as_str()
+        .is_some_and(|v| v.eq_ignore_ascii_case("jwt"))
+    {
+        return Err(Error::unsupported("OpenAPI authorizer type"));
+    }
+    for key in extension
+        .as_object()
+        .ok_or_else(|| invalid("Invalid OpenAPI authorizer"))?
+        .keys()
+    {
+        if !["type", "identitySource", "jwtConfiguration"].contains(&key.as_str()) {
+            return Err(Error::unsupported(&format!("OpenAPI authorizer {key}")));
+        }
+    }
+    let configuration = json!({"name":name,"authorizerType":"JWT","identitySource":[required(extension,"identitySource")?],"jwtConfiguration":extension["jwtConfiguration"]});
+    validation::validate("authorizers", &configuration)?;
+    Ok(Some((name.clone(), configuration, scopes.clone())))
 }

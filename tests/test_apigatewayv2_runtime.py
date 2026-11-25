@@ -182,7 +182,7 @@ def test_standalone_http_proxy_and_disabled_lambda_persistence(emulator, backend
     assert requests.get(created['ApiEndpoint'], timeout=5).json()['path'] == '/standalone'
     with sqlite3.connect(database) as db:
         tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-    assert tables == {'apigateway_apis', 'apigateway_resources'}
+    assert tables == {'apigateway_apis', 'apigateway_resources', 'apigateway_jwks'}
 
 
 def test_last_route_deletion_releases_empty_snapshot_and_preserves_manual_stage(emulator, backend):

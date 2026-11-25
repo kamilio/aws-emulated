@@ -45,7 +45,7 @@ def test_import_reimport_atomic_replacement_and_manual_snapshot(emulator, backen
     assert api.get_stage(ApiId=aid, StageName='$default')['DeploymentId'] == current
     broken = copy.deepcopy(replacement)
     broken['paths']['/replacement/{id}']['get']['security'] = [{'jwt':['orders.read']}]
-    error('NotImplemented', api.reimport_api, ApiId=aid, Body=json.dumps(broken))
+    error('BadRequestException', api.reimport_api, ApiId=aid, Body=json.dumps(broken))
     process.kill(); process.wait(timeout=10); emulator()
     assert requests.get(url + '/replacement/13', timeout=5).json()['path'] == '/second/orders/13'
     assert requests.get(url + '/manual/orders/13', timeout=5).json()['path'] == '/first/orders/13'

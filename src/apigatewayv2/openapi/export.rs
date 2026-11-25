@@ -38,7 +38,7 @@ pub(in crate::apigatewayv2) fn export(
         _ => return Err(invalid("Invalid includeExtensions")),
     };
     let stage = query.get("stageName").map(|v| v.as_ref());
-    let (configuration, routes, integrations) = if let Some(stage) = stage {
+    let (configuration, routes, integrations, authorizers) = if let Some(stage) = stage {
         let stage = resource(db, &api_id, "stages", stage)?;
         if let Some(deployment) = stage["deploymentId"].as_str() {
             let raw:String=db.query_row("SELECT snapshot FROM apigateway_resources WHERE api=?1 AND kind='deployments' AND id=?2",params![api_id,deployment],|r|r.get(0)).optional()?.ok_or_else(missing)?;
@@ -53,9 +53,13 @@ pub(in crate::apigatewayv2) fn export(
                     .as_array()
                     .cloned()
                     .ok_or_else(|| Error::internal("Invalid deployment snapshot"))?,
+                snapshot["authorizers"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default(),
             )
         } else {
-            (current.clone(), Vec::new(), Vec::new())
+            (current.clone(), Vec::new(), Vec::new(), Vec::new())
         }
     } else {
         (
@@ -65,6 +69,10 @@ pub(in crate::apigatewayv2) fn export(
                 .map(|(_, v)| v)
                 .collect(),
             resources(db, &api_id, "integrations")?
+                .into_iter()
+                .map(|(_, v)| v)
+                .collect(),
+            resources(db, &api_id, "authorizers")?
                 .into_iter()
                 .map(|(_, v)| v)
                 .collect(),
@@ -122,6 +130,20 @@ pub(in crate::apigatewayv2) fn export(
         };
         let mut operation =
             json!({"responses":{"default":{"description":format!("Default response for {key}")}}});
+        if route["authorizationType"] == "JWT" {
+            let id = required(&route, "authorizerId")?;
+            let authorizer = authorizers
+                .iter()
+                .find(|v| v["authorizerId"] == id)
+                .ok_or_else(|| Error::internal("Missing deployed authorizer"))?;
+            let mut scheme = json!({"type":"oauth2","flows":{}});
+            if extensions {
+                scheme["x-amazon-apigateway-authorizer"] = json!({"type":"jwt","identitySource":authorizer["identitySource"][0],"jwtConfiguration":authorizer["jwtConfiguration"]});
+            }
+            document["components"]["securitySchemes"][id] = scheme;
+            operation["security"] =
+                json!([{id:route.get("authorizationScopes").cloned().unwrap_or(json!([]))}]);
+        }
         if key == "$default" {
             operation["isDefaultRoute"] = json!(true);
         }
@@ -169,7 +191,7 @@ pub(in crate::apigatewayv2) fn export(
         document["paths"][path][operation_key] = operation;
     }
     if components.as_object().is_some_and(|v| !v.is_empty()) {
-        document["components"] = json!({"x-amazon-apigateway-integrations":components});
+        document["components"]["x-amazon-apigateway-integrations"] = components;
     }
     let (content_type, body) = if format == "JSON" {
         ("application/json", serde_json::to_string(&document)?)

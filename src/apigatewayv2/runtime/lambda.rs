@@ -107,6 +107,13 @@ fn event(request: &Request<'_>, version: &str) -> Value {
     let now = chrono::Utc::now();
     let time = now.format("%d/%b/%Y:%H:%M:%S %z").to_string();
     let mut context = json!({"accountId":request.ctx.account,"apiId":request.api,"domainName":endpoint.host_str().unwrap_or("localhost"),"domainPrefix":request.api,"requestId":request.id,"stage":request.stage["stageName"]});
+    if let Some(authorization) = &request.authorization {
+        context["authorizer"] = if version == "2.0" {
+            json!({"jwt":authorization})
+        } else {
+            authorization.clone()
+        };
+    }
     let mut event = if version == "2.0" {
         context["routeKey"] = request.route["routeKey"].clone();
         context["time"] = json!(time);

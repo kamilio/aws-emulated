@@ -52,9 +52,18 @@ pub(super) fn validate(kind: &str, value: &Value) -> Result<(), Error> {
             "routeKey",
             "target",
             "authorizationType",
+            "authorizerId",
+            "authorizationScopes",
             "apiKeyRequired",
             "operationName",
             "apiGatewayManaged",
+        ],
+        "authorizers" => &[
+            "authorizerId",
+            "authorizerType",
+            "name",
+            "identitySource",
+            "jwtConfiguration",
         ],
         "stages" => &[
             "stageName",
@@ -88,6 +97,20 @@ pub(super) fn validate(kind: &str, value: &Value) -> Result<(), Error> {
         }
         match key.as_str() {
             "tags" => tags(v)?,
+            "identitySource" => authorizers::identity_sources(v)?,
+            "jwtConfiguration" => authorizers::jwt_configuration(v)?,
+            "authorizationScopes" => {
+                if v.as_array().is_none_or(|v| {
+                    v.len() > 10
+                        || v.iter().any(|v| {
+                            v.as_str().is_none_or(|v| {
+                                v.is_empty() || v.len() > 100 || v.chars().any(char::is_whitespace)
+                            })
+                        })
+                }) {
+                    return Err(invalid("Invalid authorizationScopes"));
+                }
+            }
             "disableExecuteApiEndpoint"
             | "disableSchemaValidation"
             | "autoDeploy"
@@ -159,9 +182,14 @@ pub(super) fn validate(kind: &str, value: &Value) -> Result<(), Error> {
         return Err(Error::unsupported("disableSchemaValidation"));
     }
     if value["apiKeyRequired"] == true
-        || value.get("authorizationType").is_some_and(|v| v != "NONE")
+        || value
+            .get("authorizationType")
+            .is_some_and(|v| v != "NONE" && v != "JWT")
     {
         return Err(Error::unsupported("Route authorization"));
+    }
+    if value.get("authorizerType").is_some_and(|v| v != "JWT") {
+        return Err(Error::unsupported("Authorizer type"));
     }
     if let Some(key) = value["routeKey"].as_str() {
         route(key)?;
