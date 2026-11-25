@@ -1,4 +1,5 @@
 mod chunked;
+mod cors;
 mod encryption;
 mod lifecycle;
 pub use lifecycle::expire;
@@ -86,7 +87,7 @@ pub fn is_request(method: &Method, uri: &Uri, headers: &HeaderMap) -> bool {
     }
     matches!(
         *method,
-        Method::GET | Method::HEAD | Method::PUT | Method::DELETE
+        Method::GET | Method::HEAD | Method::PUT | Method::DELETE | Method::OPTIONS
     ) || (method == Method::POST
         && !header(headers, "content-type").starts_with("application/x-www-form-urlencoded"))
 }
@@ -112,22 +113,24 @@ pub fn handle(
             dispatch(store, &ctx, method, uri, headers, &body)
         }
     });
-    let mut response = result.unwrap_or_else(|error| {
-        xml_response(
-            error.status,
-            "Error",
-            &format!(
-                "{}{}{}",
-                field("Code", &error.code),
-                field("Message", &error.message),
-                field("RequestId", &uuid::Uuid::new_v4().to_string())
-            ),
-        )
-    });
+    let mut response = result.unwrap_or_else(error_response);
     if method == Method::HEAD {
         *response.body_mut() = axum::body::Body::empty();
     }
     response
+}
+
+fn error_response(error: Error) -> Response {
+    xml_response(
+        error.status,
+        "Error",
+        &format!(
+            "{}{}{}",
+            field("Code", &error.code),
+            field("Message", &error.message),
+            field("RequestId", &uuid::Uuid::new_v4().to_string())
+        ),
+    )
 }
 
 fn dispatch(
@@ -280,13 +283,26 @@ fn dispatch(
             ));
         }
         let config: Value = serde_json::from_str(&configuration)?;
-        if key.is_empty() {
+        let operation = if method == Method::OPTIONS {
+            cors::preflight(&config, headers)
+        } else if key.is_empty() {
             bucket_operation(
                 &tx, ctx, method, bucket, &region, &query, headers, &config, body,
-            )?
+            )
         } else {
-            object_operation(&tx, method, bucket, key, &query, headers, &config, body)?
-        }
+            object_operation(&tx, method, bucket, key, &query, headers, &config, body)
+        };
+        let mut response = match operation {
+            Ok(response) => response,
+            Err(error) => {
+                tx.rollback()?;
+                let mut response = error_response(error);
+                cors::apply(&config, method, headers, &mut response)?;
+                return Ok(response);
+            }
+        };
+        cors::apply(&config, method, headers, &mut response)?;
+        response
     };
     tx.commit()?;
     Ok(result)
@@ -532,6 +548,7 @@ fn bucket_operation(
                         }
                     }
                     "tagging" => validate_tags(&document, 50)?,
+                    "cors" => cors::validate(body)?,
                     "encryption" => {
                         if document.descendants().any(|n| {
                             n.has_tag_name("SSEAlgorithm")
