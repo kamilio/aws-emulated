@@ -1,5 +1,6 @@
 //! Persistent DynamoDB tables and typed items, selectable independently of other services.
 mod expressions;
+mod indexes;
 mod query;
 mod update;
 mod values;
@@ -142,9 +143,9 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                     reject_features(input)?;
                     for field in [
                         "KeySchema",
-                        "AttributeDefinitions",
-                        "GlobalSecondaryIndexUpdates",
                         "ReplicaUpdates",
+                        "GlobalSecondaryIndexes",
+                        "LocalSecondaryIndexes",
                     ] {
                         if input.get(field).is_some() {
                             return Err(Error::unsupported(field));
@@ -154,6 +155,12 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                         .as_str()
                         .or_else(|| table.description["BillingModeSummary"]["BillingMode"].as_str())
                         .unwrap_or("PROVISIONED");
+                    if billing == "PAY_PER_REQUEST" && input.get("ProvisionedThroughput").is_some()
+                    {
+                        return Err(invalid(
+                            "On-demand tables do not accept provisioned throughput",
+                        ));
+                    }
                     let provisioned = input
                         .get("ProvisionedThroughput")
                         .unwrap_or(&table.description["ProvisionedThroughput"]);
@@ -179,6 +186,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                             }
                         }
                     }
+                    indexes::update(&mut table, input)?;
                     save(&tx, &table)?;
                     json!({"TableDescription":describe(&tx,&table)?})
                 }
@@ -268,6 +276,26 @@ fn describe(db: &Connection, table: &Table) -> Result<Value, Error> {
     let mut value = table.description.clone();
     value["ItemCount"] = json!(count);
     value["TableSizeBytes"] = json!(size);
+    for collection in ["GlobalSecondaryIndexes", "LocalSecondaryIndexes"] {
+        if let Some(indexes) = value[collection].as_array_mut() {
+            for index in indexes {
+                let mut count = 0;
+                let mut size = 0;
+                let mut statement =
+                    db.prepare("SELECT item FROM dynamodb_items WHERE table_id=?1")?;
+                for item in statement.query_map([table.id], |row| row.get::<_, String>(0))? {
+                    let item: Value = serde_json::from_str(&item?)?;
+                    if let Some(mut projected) = indexes::projected(table, index, &item) {
+                        count += 1;
+                        size += values::item(&mut projected)?;
+                    }
+                }
+                index["ItemCount"] = json!(count);
+                index["IndexSizeBytes"] = json!(size);
+            }
+        }
+    }
+
     let on_demand = value["BillingModeSummary"]["BillingMode"] == "PAY_PER_REQUEST";
     value["WarmThroughput"] = json!({
         "ReadUnitsPerSecond": if on_demand { json!(12000) } else { value["ProvisionedThroughput"]["ReadCapacityUnits"].clone() },
@@ -278,8 +306,6 @@ fn describe(db: &Connection, table: &Table) -> Result<Value, Error> {
 }
 fn reject_features(input: &Value) -> Result<(), Error> {
     for field in [
-        "GlobalSecondaryIndexes",
-        "LocalSecondaryIndexes",
         "StreamSpecification",
         "SSESpecification",
         "OnDemandThroughput",
@@ -363,48 +389,23 @@ fn create(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error>
         return Err(invalid("Invalid TableName"));
     }
     reject_features(input)?;
-    let keys = input["KeySchema"]
-        .as_array()
-        .filter(|keys| (1..=2).contains(&keys.len()))
-        .ok_or_else(|| invalid("KeySchema requires a HASH key and optional RANGE key"))?;
-    let mut names = BTreeSet::new();
-    let mut roles = BTreeSet::new();
-    for key in keys {
-        let name = required(key, "AttributeName")?;
-        let role = required(key, "KeyType")?;
-        if name.len() > 255
-            || !matches!(role, "HASH" | "RANGE")
-            || !names.insert(name)
-            || !roles.insert(role)
-        {
-            return Err(invalid("Invalid KeySchema"));
-        }
-    }
-    if !roles.contains("HASH") {
-        return Err(invalid("A HASH key is required"));
-    }
-    let definitions = input["AttributeDefinitions"]
-        .as_array()
-        .ok_or_else(|| invalid("AttributeDefinitions is required"))?;
-    let mut defined = BTreeSet::new();
-    for definition in definitions {
-        if !matches!(definition["AttributeType"].as_str(), Some("S" | "N" | "B"))
-            || !defined.insert(required(definition, "AttributeName")?)
-        {
-            return Err(invalid("Invalid AttributeDefinitions"));
-        }
-    }
-    if defined != names {
-        return Err(invalid("AttributeDefinitions must match the key schema"));
-    }
+    let keys = &input["KeySchema"];
+    indexes::schema(keys)?;
+    let definitions = &input["AttributeDefinitions"];
     let billing = input["BillingMode"].as_str().unwrap_or("PROVISIONED");
+    if billing == "PAY_PER_REQUEST" && input.get("ProvisionedThroughput").is_some() {
+        return Err(invalid(
+            "On-demand tables do not accept provisioned throughput",
+        ));
+    }
     let throughput = throughput(billing, &input["ProvisionedThroughput"])?;
     let tags = tags(&input["Tags"])?;
     let protected = input
         .get("DeletionProtectionEnabled")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let description = json!({"TableName":name,"TableArn":arn(ctx,name),"TableId":uuid::Uuid::new_v4().to_string(),"TableStatus":"ACTIVE","CreationDateTime":now(),"AttributeDefinitions":definitions,"KeySchema":keys,"ProvisionedThroughput":throughput,"BillingModeSummary":{"BillingMode":billing},"DeletionProtectionEnabled":protected,"TableClassSummary":table_class(input.get("TableClass").unwrap_or(&json!("STANDARD")))?});
+    let mut description = json!({"TableName":name,"TableArn":arn(ctx,name),"TableId":uuid::Uuid::new_v4().to_string(),"TableStatus":"ACTIVE","CreationDateTime":now(),"AttributeDefinitions":definitions,"KeySchema":keys,"ProvisionedThroughput":throughput,"BillingModeSummary":{"BillingMode":billing},"DeletionProtectionEnabled":protected,"TableClassSummary":table_class(input.get("TableClass").unwrap_or(&json!("STANDARD")))?});
+    indexes::declare(&mut description, input, false)?;
     match load(db, ctx, name) {
         Ok(_) => return Err(Error::new("ResourceInUseException", "Table already exists")),
         Err(error) if error.code == "ResourceNotFoundException" => {}
@@ -483,15 +484,14 @@ fn condition(input: &Value, existing: Option<&Value>) -> Result<(), Error> {
     }
     Ok(())
 }
-fn projection(input: &Value, item: Value) -> Result<Value, Error> {
+fn projection_attributes(input: &Value) -> Result<Option<BTreeSet<String>>, Error> {
     let Some(expression) = input.get("ProjectionExpression") else {
         if input.get("AttributesToGet").is_some() {
             return Err(Error::unsupported("AttributesToGet"));
         }
-        return Ok(item);
+        return Ok(None);
     };
-    let mut selected = Map::new();
-    let mut seen = BTreeSet::new();
+    let mut names = BTreeSet::new();
     for field in expression
         .as_str()
         .ok_or_else(|| invalid("ProjectionExpression must be a string"))?
@@ -508,15 +508,24 @@ fn projection(input: &Value, item: Value) -> Result<Value, Error> {
         } else {
             field
         };
-        if !seen.insert(field) {
+        if !names.insert(field.to_owned()) {
             return Err(invalid("Duplicate projection path"));
         }
-        if let Some(value) = item.get(field) {
-            selected.insert(field.into(), value.clone());
-        }
     }
-    Ok(Value::Object(selected))
+    Ok(Some(names))
 }
+fn projection(input: &Value, item: Value) -> Result<Value, Error> {
+    let Some(names) = projection_attributes(input)? else {
+        return Ok(item);
+    };
+    Ok(Value::Object(
+        names
+            .into_iter()
+            .filter_map(|name| item.get(&name).map(|value| (name.clone(), value.clone())))
+            .collect(),
+    ))
+}
+
 fn item_action(
     db: &Connection,
     table: &Table,
@@ -550,6 +559,7 @@ fn item_action(
             result["Attributes"] = old;
         }
         if action == "PutItem" {
+            indexes::validate_item(table, &value)?;
             db.execute("INSERT INTO dynamodb_items(table_id,key,item,size) VALUES(?1,?2,?3,?4) ON CONFLICT(table_id,key) DO UPDATE SET item=excluded.item,size=excluded.size",params![table.id,key,value.to_string(),size as i64])?;
         } else {
             db.execute(
@@ -630,6 +640,9 @@ fn batch(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Result<
 }
 
 fn scan(db: &Connection, table: &Table, input: &Value) -> Result<Value, Error> {
+    if input.get("IndexName").is_some() {
+        return indexes::scan(db, table, input);
+    }
     for field in ["IndexName", "ScanFilter", "Segment", "TotalSegments"] {
         if input.get(field).is_some() {
             return Err(Error::unsupported(field));

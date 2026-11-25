@@ -1,21 +1,23 @@
 use super::{
     Table,
     expressions::{self, Condition, Operand, Part},
-    invalid, key, limit, projection, stored, values,
+    indexes, invalid, key, limit, projection, projection_attributes, stored, values,
 };
 use crate::Error;
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
-use std::cmp::Ordering;
+use std::{cmp::Ordering, collections::BTreeSet};
 
 pub(super) fn handle(db: &Connection, table: &Table, input: &Value) -> Result<Value, Error> {
-    if input.get("IndexName").is_some() {
-        return Err(Error::unsupported("Index queries"));
-    }
+    let index = indexes::selected(table, input)?;
     if input.get("QueryFilter").is_some() {
         return Err(Error::unsupported("Legacy QueryFilter"));
     }
-    let schema = table.description["KeySchema"].as_array().expect("schema");
+    let schema = index
+        .map(|(index, _)| &index["KeySchema"])
+        .unwrap_or(&table.description["KeySchema"])
+        .as_array()
+        .expect("schema");
     let hash = schema
         .iter()
         .find(|field| field["KeyType"] == "HASH")
@@ -104,34 +106,57 @@ pub(super) fn handle(db: &Connection, table: &Table, input: &Value) -> Result<Va
     }
     let hash_value = hash_value.ok_or_else(|| invalid("Partition key equality is required"))?;
     let filter = expressions::parse(input, "FilterExpression")?;
-    if filter
-        .as_ref()
-        .is_some_and(|filter| uses(filter, hash) || range.is_some_and(|range| uses(filter, range)))
+    let mut filter_attributes = BTreeSet::new();
+    if let Some(filter) = &filter {
+        attributes(filter, &mut filter_attributes);
+    }
+    if filter_attributes.contains(hash)
+        || range.is_some_and(|range| filter_attributes.contains(range))
     {
         return Err(invalid(
             "Query filters cannot reference primary key attributes",
         ));
     }
-    projection(input, json!({}))?;
-    let select =
-        input["Select"]
-            .as_str()
-            .unwrap_or(if input.get("ProjectionExpression").is_some() {
-                "SPECIFIC_ATTRIBUTES"
-            } else {
-                "ALL_ATTRIBUTES"
-            });
-    if !matches!(select, "ALL_ATTRIBUTES" | "SPECIFIC_ATTRIBUTES" | "COUNT")
-        || (select != "SPECIFIC_ATTRIBUTES" && input.get("ProjectionExpression").is_some())
+    let projection_names = projection_attributes(input)?;
+    let select = input["Select"]
+        .as_str()
+        .unwrap_or(if projection_names.is_some() {
+            "SPECIFIC_ATTRIBUTES"
+        } else if index.is_some() {
+            "ALL_PROJECTED_ATTRIBUTES"
+        } else {
+            "ALL_ATTRIBUTES"
+        });
+    if !matches!(
+        select,
+        "ALL_ATTRIBUTES" | "ALL_PROJECTED_ATTRIBUTES" | "SPECIFIC_ATTRIBUTES" | "COUNT"
+    ) || (select != "SPECIFIC_ATTRIBUTES" && projection_names.is_some())
+        || (select == "ALL_PROJECTED_ATTRIBUTES" && index.is_none())
     {
         return Err(invalid("Invalid Select and projection combination"));
+    }
+    if let Some((index, true)) = index
+        && let Some(names) = indexes::projected_names(table, index)
+        && (select == "ALL_ATTRIBUTES"
+            || projection_names
+                .as_ref()
+                .is_some_and(|requested| !requested.is_subset(&names))
+            || !filter_attributes.is_subset(&names))
+    {
+        return Err(invalid(
+            "Global secondary indexes can read only projected attributes",
+        ));
     }
     let limit = limit(input, "Limit", i64::MAX, i64::MAX)?;
     let forward = input["ScanIndexForward"].as_bool().unwrap_or(true);
     let start = if let Some(start) = input.get("ExclusiveStartKey") {
         let mut start = start.clone();
         values::item(&mut start)?;
-        key(table, &start, true)?;
+        if let Some((index, _)) = index {
+            indexes::validate_cursor(table, index, &start)?;
+        } else {
+            key(table, &start, true)?;
+        }
         if start[hash] != hash_value {
             return Err(invalid("ExclusiveStartKey is outside the partition"));
         }
@@ -139,24 +164,49 @@ pub(super) fn handle(db: &Connection, table: &Table, input: &Value) -> Result<Va
     } else {
         None
     };
-    let mut statement=db.prepare("SELECT key,size FROM dynamodb_items WHERE table_id=?1 AND EXISTS(SELECT 1 FROM json_each(dynamodb_items.key) WHERE json_each.key=?2 AND json_each.value=?3)")?;
+    let sql = if index.is_some() {
+        "SELECT key,size,item FROM dynamodb_items WHERE table_id=?1 AND EXISTS(SELECT 1 FROM json_each(dynamodb_items.item) WHERE json_each.key=?2 AND json_each.value=?3)"
+    } else {
+        "SELECT key,size,NULL FROM dynamodb_items WHERE table_id=?1 AND EXISTS(SELECT 1 FROM json_each(dynamodb_items.key) WHERE json_each.key=?2 AND json_each.value=?3)"
+    };
+    let mut statement = db.prepare(sql)?;
     let rows = statement.query_map(params![table.id, hash, hash_value.to_string()], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, i64>(1)?,
+            row.get::<_, Option<String>>(2)?,
+        ))
     })?;
     let mut keys = Vec::new();
     for row in rows {
-        let (key, size) = row?;
-        let value: Value = serde_json::from_str(&key)?;
+        let (key, mut size, item) = row?;
+        let value = if let Some((index, _)) = index {
+            let item: Value = serde_json::from_str(item.as_deref().expect("index item"))?;
+            let Some(mut projected) = indexes::projected(table, index, &item) else {
+                continue;
+            };
+            size = values::item(&mut projected)? as i64;
+            indexes::cursor(table, index, &item)
+        } else {
+            serde_json::from_str(&key)?
+        };
         if condition.evaluate(&value) {
             keys.push((key, value, size));
         }
     }
     drop(statement);
-    if let Some(range) = range {
-        keys.sort_by(|a, b| {
-            expressions::compare(&a.1[range], &b.1[range]).expect("validated sort keys")
-        });
-    }
+    keys.sort_by(|a, b| {
+        range
+            .map(|range| {
+                expressions::compare(&a.1[range], &b.1[range]).expect("validated sort keys")
+            })
+            .unwrap_or(Ordering::Equal)
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    let start_base = start
+        .as_ref()
+        .map(|start| key(table, start, false))
+        .transpose()?;
     if !forward {
         keys.reverse();
     }
@@ -172,7 +222,8 @@ pub(super) fn handle(db: &Connection, table: &Table, input: &Value) -> Result<Va
                 .map(|range| {
                     expressions::compare(&value[range], &start[range]).expect("validated sort keys")
                 })
-                .unwrap_or(Ordering::Equal);
+                .unwrap_or(Ordering::Equal)
+                .then_with(|| key.cmp(start_base.as_ref().expect("cursor base key")));
             if (forward && order != Ordering::Greater) || (!forward && order != Ordering::Less) {
                 continue;
             }
@@ -185,9 +236,25 @@ pub(super) fn handle(db: &Connection, table: &Table, input: &Value) -> Result<Va
         scanned += 1;
         size += item_size;
         last = Some(value);
-        if filter.as_ref().is_none_or(|filter| filter.evaluate(&item)) {
+        let projected = index.and_then(|(index, _)| indexes::projected(table, index, &item));
+        let filter_item = if index.is_some_and(|(_, global)| global) {
+            projected.as_ref().expect("indexed item")
+        } else {
+            &item
+        };
+        if filter
+            .as_ref()
+            .is_none_or(|filter| filter.evaluate(filter_item))
+        {
             matched += 1;
             if select != "COUNT" {
+                let item = if index.is_some_and(|(_, global)| global)
+                    || select == "ALL_PROJECTED_ATTRIBUTES"
+                {
+                    projected.expect("indexed item")
+                } else {
+                    item
+                };
                 items.push(projection(input, item)?);
             }
         }
@@ -215,24 +282,43 @@ fn split<'a>(condition: &'a Condition, predicates: &mut Vec<&'a Condition>) {
         _ => predicates.push(condition),
     }
 }
-fn uses(condition: &Condition, name: &str) -> bool {
-    let operand = |value: &Operand| match value {
-        Operand::Path(path) | Operand::Size(path) => {
-            matches!(path.first(),Some(Part::Name(root)) if root==name)
+pub(super) fn attributes(condition: &Condition, names: &mut BTreeSet<String>) {
+    fn operand(value: &Operand, names: &mut BTreeSet<String>) {
+        if let Operand::Path(path) | Operand::Size(path) = value
+            && let Some(Part::Name(name)) = path.first()
+        {
+            names.insert(name.clone());
         }
-        _ => false,
-    };
+    }
     match condition {
         Condition::And(left, right) | Condition::Or(left, right) => {
-            uses(left, name) || uses(right, name)
+            attributes(left, names);
+            attributes(right, names);
         }
-        Condition::Not(node) => uses(node, name),
-        Condition::Compare(left, _, right) => operand(left) || operand(right),
-        Condition::Between(value, low, high) => operand(value) || operand(low) || operand(high),
-        Condition::In(value, options) => operand(value) || options.iter().any(operand),
-        Condition::Function(_, args) => args.iter().any(operand),
+        Condition::Not(node) => attributes(node, names),
+        Condition::Compare(left, _, right) => {
+            operand(left, names);
+            operand(right, names);
+        }
+        Condition::Between(value, low, high) => {
+            operand(value, names);
+            operand(low, names);
+            operand(high, names);
+        }
+        Condition::In(value, options) => {
+            operand(value, names);
+            for option in options {
+                operand(option, names);
+            }
+        }
+        Condition::Function(_, args) => {
+            for arg in args {
+                operand(arg, names);
+            }
+        }
     }
 }
+
 fn condition(input: &Value) -> Result<Condition, Error> {
     if input.get("KeyConditionExpression").is_some() {
         if input.get("KeyConditions").is_some() {

@@ -7,7 +7,8 @@ import boto3
 import pytest
 
 
-def test_terraform_dynamodb_table_item_updates_and_restart(emulator, tmp_path):
+@pytest.mark.parametrize("indexes", [False, True], ids=["table", "indexes"])
+def test_terraform_dynamodb_table_item_updates_and_restart(emulator, tmp_path, indexes):
     terraform = shutil.which("terraform") or str(Path(".tools/terraform").resolve())
     if not Path(terraform).is_file():
         pytest.skip("Terraform is required")
@@ -22,7 +23,7 @@ def test_terraform_dynamodb_table_item_updates_and_restart(emulator, tmp_path):
         return result.stdout + result.stderr
 
     run("init", "-lockfile=readonly")
-    variables = ["-var=endpoint=" + endpoint]
+    variables = ["-var=endpoint=" + endpoint, "-var=enable_indexes=" + str(indexes).lower()]
     run("apply", "-auto-approve", *variables)
     assert "No changes" in run("plan", "-detailed-exitcode", *variables)
     outputs = json.loads(subprocess.check_output([terraform, "output", "-json"], cwd=work))
@@ -33,11 +34,16 @@ def test_terraform_dynamodb_table_item_updates_and_restart(emulator, tmp_path):
     process.wait(timeout=10)
     emulator()
     assert "No changes" in run("plan", "-detailed-exitcode", *variables)
-    variables += ["-var=value=staging", "-var=billing_mode=PROVISIONED"]
+    variables += ["-var=value=staging", "-var=billing_mode=PROVISIONED", "-var=index_rank=2"]
     run("apply", "-auto-approve", *variables)
     assert "No changes" in run("plan", "-detailed-exitcode", *variables)
     assert ddb.get_item(TableName=arn, Key=key)["Item"]["value"] == {"S": "staging"}
     assert ddb.describe_table(TableName=arn)["Table"]["ProvisionedThroughput"]["WriteCapacityUnits"] == 8
     assert {tag["Key"]: tag["Value"] for tag in ddb.list_tags_of_resource(ResourceArn=arn)["Tags"]} == {"Environment": "local", "Team": "staging"}
+    if indexes:
+        result = ddb.query(TableName=arn, IndexName="by-group", KeyConditionExpression="#group=:group", ExpressionAttributeNames={"#group": "group"}, ExpressionAttributeValues={":group": {"S": "configuration"}})
+        assert result["Items"] == [{"pk": {"S": "configuration"}, "sk": {"N": "1"}, "group": {"S": "configuration"}, "rank": {"N": "2"}, "value": {"S": "staging"}}]
+        local = ddb.query(TableName=arn, IndexName="by-local", KeyConditionExpression="pk=:pk", ExpressionAttributeValues={":pk": {"S": "configuration"}}, ConsistentRead=True)
+        assert local["Items"] == [{"pk": {"S": "configuration"}, "sk": {"N": "1"}, "local": {"N": "2"}}]
     run("destroy", "-auto-approve", *variables)
     assert ddb.list_tables()["TableNames"] == []
