@@ -45,6 +45,43 @@ fn history(db: &Connection, execution: &str, kind: &str, details: Value) -> Resu
     )?;
     Ok(())
 }
+pub(super) fn task_history(
+    db: &Connection,
+    execution: &str,
+    resource: &str,
+    phase: &str,
+    mut details: Value,
+    ctx: &Context,
+) -> Result<(), Error> {
+    let direct = resource.split(':').nth(2) == Some("lambda");
+    if direct {
+        if phase == "Scheduled" {
+            details["resource"] = json!(resource);
+            details["input"] = details["parameters"].clone();
+            details["inputDetails"] = json!({"truncated": false});
+            details
+                .as_object_mut()
+                .expect("details")
+                .remove("parameters");
+        } else if phase == "Started" {
+            details = Value::Null;
+        }
+        history(db, execution, &format!("LambdaFunction{phase}"), details)
+    } else {
+        let (service, operation, sdk) = definition::task(resource)?;
+        details["resourceType"] = json!(if sdk {
+            format!("aws-sdk:{service}")
+        } else {
+            service.into()
+        });
+        details["resource"] = json!(operation);
+        if phase == "Scheduled" {
+            details["region"] = json!(ctx.region);
+        }
+        history(db, execution, &format!("Task{phase}"), details)
+    }
+}
+
 fn execution(db: &Connection, ctx: &Context, resource_arn: &str) -> Result<Value, Error> {
     resource(ctx, resource_arn, "execution")?;
     let raw:String=db.query_row("SELECT document FROM stepfunctions_executions WHERE account=?1 AND region=?2 AND arn=?3",params![ctx.account,ctx.region,resource_arn],|r|r.get(0)).optional()?.ok_or_else(||Error::new("ExecutionDoesNotExist","Execution does not exist"))?;
@@ -76,6 +113,10 @@ fn complete(
         "TIMED_OUT" => "ExecutionTimedOut",
         _ => "ExecutionFailed",
     };
+    db.execute(
+        "DELETE FROM stepfunctions_tasks WHERE execution=?1",
+        [required(doc, "executionArn")?],
+    )?;
     history(db, required(doc, "executionArn")?, kind, details)
 }
 pub(super) fn handle(
@@ -449,7 +490,9 @@ fn step(
     let original = runtime["data"].clone();
     let filtered = data::filter(state.get("InputPath"), &original, &context)?;
     size(&filtered)?;
-    let input = if let Some(parameters) = state.get("Parameters") {
+    let input = if let Some(task) = runtime["task"].as_str() {
+        tasks::input(db, task)?
+    } else if let Some(parameters) = state.get("Parameters") {
         data::template(parameters, &filtered, &context)?
     } else {
         filtered.clone()
@@ -550,49 +593,101 @@ fn step(
         }
         "Task" => {
             let resource = required(state, "Resource")?;
-            let (service, operation, _) = definition::task(resource)?;
+            let (service, _, _) = definition::task(resource)?;
+            if resource.split(':').nth(1) != Some(ctx.partition()) {
+                return Err(Error::new(
+                    "States.TaskFailed",
+                    "Task resource belongs to another partition",
+                ));
+            }
+            if service == "lambda"
+                && resource.split(':').nth(2) == Some("states")
+                && matches!(
+                    input.get("Payload"),
+                    Some(Value::Bool(_) | Value::Number(_))
+                )
+            {
+                return Err(Error::new(
+                    "States.Runtime",
+                    "The Payload parameter must be a string, object, array or null",
+                ));
+            }
+            let cached = runtime["task"].as_str().map(str::to_owned);
             let enabled = service == "sqs" && cfg!(feature = "sqs")
                 || service == "sns" && cfg!(feature = "sns")
-                || service == "dynamodb" && cfg!(feature = "dynamodb");
-            if !enabled {
+                || service == "dynamodb" && cfg!(feature = "dynamodb")
+                || service == "lambda" && cfg!(feature = "lambda");
+            if !enabled && cached.is_none() {
                 return Err(Error::new(
                     "ServiceDisabled",
                     "The workflow task service is not enabled in this build",
                 ));
             }
-            if let Some(path) = state.get("TimeoutSecondsPath")
-                && !data::select(path.as_str().expect("path"), &filtered, &context)?
+            let timeout = if let Some(path) = state.get("TimeoutSecondsPath") {
+                data::select(path.as_str().expect("path"), &filtered, &context)?
                     .as_u64()
-                    .is_some_and(|v| v > 0)
-            {
-                return Err(Error::new(
-                    "States.Runtime",
-                    "Task timeout must be a positive integer",
-                ));
-            }
-            history(
-                db,
-                required(doc, "executionArn")?,
-                "TaskScheduled",
-                json!({"resourceType":service,"resource":operation,"region":ctx.region,"parameters":input.to_string()}),
-            )?;
-            history(
-                db,
-                required(doc, "executionArn")?,
-                "TaskStarted",
-                json!({"resourceType":service,"resource":operation}),
-            )?;
-            db.execute_batch("SAVEPOINT workflow_task")?;
-            let result = task(db, ctx, resource, &input);
-            match result {
-                Ok(result) => {
-                    db.execute_batch("RELEASE workflow_task")?;
-                    size(&result)?;
-                    history(
+                    .filter(|v| *v > 0 && *v <= 99999999)
+                    .ok_or_else(|| {
+                        Error::new("States.Runtime", "Task timeout must be a positive integer")
+                    })?
+            } else {
+                state["TimeoutSeconds"].as_u64().unwrap_or(31536000)
+            };
+            let result = if let Some(id) = cached {
+                match tasks::poll(db, &id, clock)? {
+                    tasks::Poll::Pending(deadline) => return Ok(deadline),
+                    tasks::Poll::Finished(result) => {
+                        runtime.as_object_mut().expect("runtime").remove("task");
+                        result
+                    }
+                }
+            } else {
+                task_history(
+                    db,
+                    required(doc, "executionArn")?,
+                    resource,
+                    "Scheduled",
+                    json!({"parameters":input.to_string(),"timeoutInSeconds":timeout}),
+                    ctx,
+                )?;
+                if service == "lambda" {
+                    let deadline = clock + timeout as f64;
+                    runtime["task"] = json!(tasks::schedule(
                         db,
                         required(doc, "executionArn")?,
-                        "TaskSucceeded",
-                        json!({"resourceType":service,"resource":operation,"output":result.to_string(),"outputDetails":{"truncated":false}}),
+                        resource,
+                        &input,
+                        deadline
+                    )?);
+                    return Ok(deadline);
+                }
+                task_history(
+                    db,
+                    required(doc, "executionArn")?,
+                    resource,
+                    "Started",
+                    json!({}),
+                    ctx,
+                )?;
+                db.execute_batch("SAVEPOINT workflow_task")?;
+                let result = task(db, ctx, resource, &input);
+                if result.is_ok() {
+                    db.execute_batch("RELEASE workflow_task")?;
+                } else {
+                    db.execute_batch("ROLLBACK TO workflow_task; RELEASE workflow_task")?;
+                }
+                result
+            };
+            match result {
+                Ok(result) => {
+                    size(&result)?;
+                    task_history(
+                        db,
+                        required(doc, "executionArn")?,
+                        resource,
+                        "Succeeded",
+                        json!({"output":result.to_string(),"outputDetails":{"truncated":false}}),
+                        ctx,
                     )?;
                     let result = if let Some(selector) = state.get("ResultSelector") {
                         data::template(selector, &result, &context)?
@@ -603,15 +698,20 @@ fn step(
                     data::merge(state.get("ResultPath"), &original, result)?
                 }
                 Err(error) => {
-                    db.execute_batch("ROLLBACK TO workflow_task; RELEASE workflow_task")?;
                     if error.status.is_server_error() {
                         return Err(error);
                     }
-                    history(
+                    task_history(
                         db,
                         required(doc, "executionArn")?,
-                        "TaskFailed",
-                        json!({"resourceType":service,"resource":operation,"error":error.code,"cause":error.message}),
+                        resource,
+                        if error.code == "States.Timeout" {
+                            "TimedOut"
+                        } else {
+                            "Failed"
+                        },
+                        json!({"error":error.code,"cause":error.message}),
+                        ctx,
                     )?;
                     return task_failure(db, doc, runtime, state, &error, clock);
                 }

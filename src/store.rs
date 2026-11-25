@@ -601,6 +601,12 @@ impl Store {
                 UNIQUE(account,region,machine,name)
             );
             CREATE INDEX IF NOT EXISTS stepfunctions_executions_due ON stepfunctions_executions(status,available);
+            CREATE TABLE IF NOT EXISTS stepfunctions_tasks (
+                id TEXT PRIMARY KEY, execution TEXT NOT NULL REFERENCES stepfunctions_executions(arn) ON DELETE CASCADE,
+                resource TEXT NOT NULL, input TEXT NOT NULL, deadline REAL NOT NULL,
+                claimed INTEGER NOT NULL DEFAULT 0, version TEXT, outcome TEXT, completed REAL
+            );
+            CREATE INDEX IF NOT EXISTS stepfunctions_tasks_pending ON stepfunctions_tasks(claimed,deadline);
             CREATE TABLE IF NOT EXISTS stepfunctions_history (
                 execution TEXT NOT NULL REFERENCES stepfunctions_executions(arn) ON DELETE CASCADE,
                 id INTEGER NOT NULL, document TEXT NOT NULL, PRIMARY KEY(execution,id)

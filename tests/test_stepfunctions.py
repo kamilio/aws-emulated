@@ -203,7 +203,7 @@ def test_definition_validation_and_explicit_unsupported_features(emulator):
     for definition in ['{', '{}', json.dumps({'StartAt': 'Missing', 'States': {'Done': {'Type': 'Succeed'}}}), json.dumps({'StartAt': 'Done', 'States': {'Done': {'Type': 'Pass', 'Next': 'missing'}}})]:
         assert api.validate_state_machine_definition(definition=definition)['result'] == 'FAIL'
         with pytest.raises(ClientError, match='InvalidDefinition'): api.create_state_machine(name='invalid', definition=definition, roleArn=ROLE)
-    for state in [{'Type': 'Map', 'End': True}, {'Type': 'Task', 'Resource': 'arn:aws:states:::lambda:invoke', 'End': True}]:
+    for state in [{'Type': 'Map', 'End': True}, {'Type': 'Task', 'Resource': 'arn:aws:states:::ecs:runTask', 'End': True}]:
         with pytest.raises(ClientError, match='NotImplemented'): machine(api, {'Unsupported': state})
     with pytest.raises(ClientError, match='NotImplemented'): machine(api, type='EXPRESS')
     assert api.list_state_machines()['stateMachines'] == []
@@ -265,7 +265,7 @@ def test_workflow_only_build_creates_only_its_own_tables(emulator):
     import requests
     assert requests.get(endpoint + '/health', timeout=5).json()['services'] == {'states': 'running'}
     with sqlite3.connect(state_file) as db:
-        assert {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")} == {'stepfunctions_machines', 'stepfunctions_versions', 'stepfunctions_aliases', 'stepfunctions_executions', 'stepfunctions_history'}
+        assert {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")} == {'stepfunctions_machines', 'stepfunctions_versions', 'stepfunctions_aliases', 'stepfunctions_executions', 'stepfunctions_history', 'stepfunctions_tasks'}
 
 
 def test_alias_pins_running_version_and_machine_deletion_keeps_execution(emulator):

@@ -8,8 +8,11 @@ use std::collections::BTreeMap;
 mod data;
 mod definition;
 mod executions;
+mod tasks;
 mod versions;
 pub use executions::tick;
+#[cfg(feature = "lambda")]
+pub use tasks::{claim_task, recover_tasks};
 fn invalid(message: impl Into<String>) -> Error {
     Error::new("ValidationException", message)
 }

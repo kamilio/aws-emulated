@@ -1,0 +1,200 @@
+use super::*;
+
+pub(super) enum Poll {
+    Pending(f64),
+    Finished(Result<Value, Error>),
+}
+pub(super) fn input(db: &Connection, id: &str) -> Result<Value, Error> {
+    let raw: String = db.query_row(
+        "SELECT input FROM stepfunctions_tasks WHERE id=?1",
+        [id],
+        |r| r.get(0),
+    )?;
+    Ok(serde_json::from_str(&raw)?)
+}
+pub(super) fn schedule(
+    db: &Connection,
+    execution: &str,
+    resource: &str,
+    input: &Value,
+    deadline: f64,
+) -> Result<String, Error> {
+    let id = uuid::Uuid::new_v4().to_string();
+    db.execute("INSERT INTO stepfunctions_tasks(id,execution,resource,input,deadline) VALUES(?1,?2,?3,?4,?5)",params![id,execution,resource,input.to_string(),deadline])?;
+    Ok(id)
+}
+pub(super) fn poll(db: &Connection, id: &str, clock: f64) -> Result<Poll, Error> {
+    let (deadline, outcome, completed): (f64, Option<String>, Option<f64>) = db.query_row(
+        "SELECT deadline,outcome,completed FROM stepfunctions_tasks WHERE id=?1",
+        [id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    let result = if let Some(outcome) = outcome.filter(|_| completed.is_some_and(|v| v <= deadline))
+    {
+        let outcome: Value = serde_json::from_str(&outcome)?;
+        if let Some(error) = outcome.get("error") {
+            Err(Error::new(
+                required(error, "code")?,
+                required(error, "message")?,
+            ))
+        } else {
+            Ok(outcome["result"].clone())
+        }
+    } else if clock >= deadline {
+        Err(Error::new(
+            "States.Timeout",
+            "Lambda task exceeded its timeout",
+        ))
+    } else {
+        return Ok(Poll::Pending(deadline));
+    };
+    db.execute("DELETE FROM stepfunctions_tasks WHERE id=?1", [id])?;
+    Ok(Poll::Finished(result))
+}
+#[cfg(feature = "lambda")]
+pub fn recover_tasks(store: &Store) -> Result<(), Error> {
+    store.lock()?.execute(
+        "UPDATE stepfunctions_tasks SET claimed=0 WHERE outcome IS NULL",
+        [],
+    )?;
+    Ok(())
+}
+/// A claimed external task. Its result is saved before the workflow consumes it.
+#[cfg(feature = "lambda")]
+pub struct Task {
+    id: String,
+    execution: String,
+    ctx: Context,
+    resource: String,
+    input: Value,
+    version: Option<String>,
+}
+#[cfg(feature = "lambda")]
+pub fn claim_task(store: &Store, endpoint: &str) -> Result<Option<Task>, Error> {
+    let mut db = store.lock()?;
+    let tx = db.transaction()?;
+    let row=tx.query_row("SELECT t.id,t.execution,e.account,e.region,t.resource,t.input,t.version FROM stepfunctions_tasks t JOIN stepfunctions_executions e ON e.arn=t.execution WHERE t.claimed=0 AND t.outcome IS NULL AND t.deadline>?1 AND e.status='RUNNING' ORDER BY t.rowid LIMIT 1",[now()],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?,r.get::<_,Option<String>>(6)?))).optional()?;
+    let Some((id, execution, account, region, resource, input, version)) = row else {
+        return Ok(None);
+    };
+    let task = Task {
+        id,
+        execution,
+        ctx: Context {
+            account,
+            region,
+            endpoint: endpoint.into(),
+            identity: None,
+            access_key: String::new(),
+        },
+        resource,
+        input: serde_json::from_str(&input)?,
+        version,
+    };
+    tx.execute(
+        "UPDATE stepfunctions_tasks SET claimed=1 WHERE id=?1",
+        [&task.id],
+    )?;
+    executions::task_history(
+        &tx,
+        &task.execution,
+        &task.resource,
+        "Started",
+        json!({}),
+        &task.ctx,
+    )?;
+    tx.commit()?;
+    Ok(Some(task))
+}
+#[cfg(feature = "lambda")]
+impl Task {
+    pub async fn deliver(
+        self,
+        store: &Store,
+        runtimes: &crate::lambda::Runtimes,
+    ) -> Result<(), Error> {
+        // Preparing and async acknowledgement happen under the same transaction as the
+        // pinned version. The runtime itself must never run with the database lock held.
+        let prepared = (|| {
+            let mut db = store.lock()?;
+            let tx = db.transaction()?;
+            let live:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM stepfunctions_tasks t JOIN stepfunctions_executions e ON e.arn=t.execution WHERE t.id=?1 AND t.deadline>?2 AND e.status='RUNNING')",params![self.id,now()],|r|r.get(0))?;
+            if !live {
+                return Ok(None);
+            }
+            let parameters = if self.resource.split(':').nth(2) == Some("lambda") {
+                json!({"FunctionName":self.resource,"Payload":self.input})
+            } else {
+                self.input.clone()
+            };
+            let invocation = crate::lambda::WorkflowInvocation::prepare(
+                &tx,
+                &self.ctx,
+                &parameters,
+                self.version.as_deref(),
+            )
+            .map_err(|e| {
+                Error::new(
+                    &format!(
+                        "Lambda.{}",
+                        if e.code == "InternalError" {
+                            "ServiceException"
+                        } else {
+                            &e.code
+                        }
+                    ),
+                    e.message,
+                )
+            })?;
+            tx.execute(
+                "UPDATE stepfunctions_tasks SET version=?2 WHERE id=?1",
+                params![self.id, invocation.version()],
+            )?;
+            if invocation.asynchronous {
+                let result = invocation.enqueue(&tx, &self.id)?;
+                self.save(&tx, &json!({"result":result}), now())?;
+                tx.commit()?;
+                return Ok(None);
+            }
+            tx.commit()?;
+            Ok(Some(invocation))
+        })();
+        let result = match prepared {
+            Ok(None) => return Ok(()),
+            Ok(Some(invocation)) => invocation.invoke(runtimes, &self.id).await,
+            Err(error) => Err(error),
+        };
+        let completed = now();
+        let outcome = match result {
+            Ok(result) => {
+                json!({"result":if self.resource.split(':').nth(2)==Some("lambda"){result["Payload"].clone()}else{result}})
+            }
+            Err(error) => json!({"error":{"code":error.code,"message":error.message}}),
+        };
+        // Keep a returned response in memory while a local SQLite write is unavailable;
+        // never invoke again merely because recording that response failed.
+        loop {
+            let result = (|| {
+                let mut db = store.lock()?;
+                let tx = db.transaction()?;
+                self.save(&tx, &outcome, completed)?;
+                tx.commit()?;
+                Ok::<_, Error>(())
+            })();
+            match result {
+                Ok(()) => return Ok(()),
+                Err(error) => {
+                    tracing::warn!(%error,task=%self.id,"Workflow task response persistence will retry");
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                }
+            }
+        }
+    }
+    fn save(&self, db: &Connection, outcome: &Value, completed: f64) -> Result<(), Error> {
+        let changed=db.execute("UPDATE stepfunctions_tasks SET outcome=?2,completed=?3 WHERE id=?1 AND outcome IS NULL",params![self.id,outcome.to_string(),completed])?;
+        if changed > 0 {
+            db.execute("UPDATE stepfunctions_executions SET available=?2 WHERE arn=?1 AND status='RUNNING'",params![self.execution,now()])?;
+        }
+        Ok(())
+    }
+}

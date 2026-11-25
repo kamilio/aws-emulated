@@ -2,6 +2,10 @@
 mod aliases;
 mod code;
 mod events;
+#[cfg(feature = "stepfunctions")]
+mod workflow;
+#[cfg(feature = "stepfunctions")]
+pub(crate) use workflow::Invocation as WorkflowInvocation;
 mod policy;
 mod urls;
 pub use events::{claim_event, recover_events};

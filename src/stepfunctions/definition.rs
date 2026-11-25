@@ -7,6 +7,10 @@ fn positive(value: &Value, maximum: u64) -> bool {
 }
 pub(super) fn task(resource: &str) -> Result<(&str, &str, bool), Error> {
     let parts: Vec<_> = resource.split(':').collect();
+    if matches!(parts.as_slice(), ["arn", "aws" | "aws-cn" | "aws-us-gov", "lambda", _, _, "function", name] | ["arn", "aws" | "aws-cn" | "aws-us-gov", "lambda", _, _, "function", name, _] if !name.is_empty())
+    {
+        return Ok(("lambda", "invoke", false));
+    }
     if parts.len() < 7
         || parts[0] != "arn"
         || !matches!(parts[1], "aws" | "aws-cn" | "aws-us-gov")
@@ -27,7 +31,8 @@ pub(super) fn task(resource: &str) -> Result<(&str, &str, bool), Error> {
     };
     if !matches!(
         (service, action),
-        ("sqs", "sendMessage")
+        ("lambda", "invoke")
+            | ("sqs", "sendMessage")
             | ("sns", "publish")
             | (
                 "dynamodb",

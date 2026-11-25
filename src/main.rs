@@ -224,6 +224,44 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         })
     };
+    #[cfg(all(feature = "stepfunctions", feature = "lambda"))]
+    aws_mock::stepfunctions::recover_tasks(&app.store)?;
+    #[cfg(all(feature = "stepfunctions", feature = "lambda"))]
+    let workflow_tasks = {
+        let app = Arc::downgrade(&app);
+        tokio::spawn(async move {
+            let mut tasks = tokio::task::JoinSet::new();
+            let mut interval = tokio::time::interval(std::time::Duration::from_millis(100));
+            loop {
+                tokio::select! {
+                    _ = interval.tick() => {},
+                    result = tasks.join_next(), if !tasks.is_empty() => {
+                        if let Some(Err(error)) = result { tracing::error!(%error,"Workflow task worker failed"); }
+                    }
+                }
+                let Some(app) = app.upgrade() else {
+                    break;
+                };
+                while tasks.len() < 8 {
+                    match aws_mock::stepfunctions::claim_task(&app.store, &app.endpoint) {
+                        Ok(Some(task)) => {
+                            let app = app.clone();
+                            tasks.spawn(async move {
+                                if let Err(error) = task.deliver(&app.store, &app.functions).await {
+                                    tracing::error!(%error,"Workflow task delivery failed");
+                                }
+                            });
+                        }
+                        Ok(None) => break,
+                        Err(error) => {
+                            tracing::error!(%error,"Unable to claim workflow task");
+                            break;
+                        }
+                    }
+                }
+            }
+        })
+    };
     #[cfg(feature = "eventbridge")]
     let event_worker = {
         let app = Arc::downgrade(&app);
@@ -425,6 +463,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     instance_monitor.abort();
     #[cfg(feature = "ec2")]
     let _ = instance_monitor.await;
+    #[cfg(all(feature = "stepfunctions", feature = "lambda"))]
+    {
+        workflow_tasks.abort();
+        let _ = workflow_tasks.await;
+    }
     #[cfg(feature = "stepfunctions")]
     workflow_worker.abort();
     #[cfg(feature = "stepfunctions")]
