@@ -88,6 +88,33 @@ impl Store {
                 connection.execute(&format!("ALTER TABLE {table} ADD COLUMN size INTEGER"), [])?;
             }
         }
+        #[cfg(feature = "logs")]
+        connection.execute_batch(
+            "CREATE TABLE IF NOT EXISTS logs_groups (
+                id TEXT PRIMARY KEY,
+                account TEXT NOT NULL,
+                region TEXT NOT NULL,
+                name TEXT NOT NULL,
+                document TEXT NOT NULL,
+                tags TEXT NOT NULL,
+                UNIQUE(account,region,name)
+            );
+            CREATE TABLE IF NOT EXISTS logs_streams (
+                id TEXT PRIMARY KEY,
+                group_id TEXT NOT NULL REFERENCES logs_groups(id) ON DELETE CASCADE,
+                name TEXT NOT NULL,
+                document TEXT NOT NULL,
+                UNIQUE(group_id,name)
+            );
+            CREATE TABLE IF NOT EXISTS logs_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                stream_id TEXT NOT NULL REFERENCES logs_streams(id) ON DELETE CASCADE,
+                timestamp INTEGER NOT NULL,
+                ingested INTEGER NOT NULL,
+                message TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS logs_event_order ON logs_events(stream_id,timestamp,ingested,id);",
+        )?;
         #[cfg(feature = "lambda")]
         connection.execute_batch(
             "CREATE TABLE IF NOT EXISTS lambda_functions (

@@ -36,3 +36,6 @@ pub mod dynamodb;
 
 #[cfg(feature = "lambda")]
 pub mod lambda;
+
+#[cfg(feature = "logs")]
+pub mod logs;

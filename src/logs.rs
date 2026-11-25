@@ -1,0 +1,573 @@
+//! Persistent CloudWatch Logs groups, streams and event ingestion.
+use crate::{Context, Error, Store};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::{Value, json};
+mod events;
+
+/// Open CloudWatch Logs without enabling other service modules.
+pub fn router(
+    data: impl AsRef<std::path::Path>,
+) -> Result<axum::Router, Box<dyn std::error::Error>> {
+    use axum::{
+        body::Bytes,
+        extract::{DefaultBodyLimit, State},
+        http::{HeaderMap, Method, Uri},
+        response::IntoResponse,
+    };
+    let store = std::sync::Arc::new(Store::open(data.as_ref())?);
+    Ok(axum::Router::new()
+        .fallback(
+            |State(store): State<std::sync::Arc<Store>>,
+             method: Method,
+             uri: Uri,
+             headers: HeaderMap,
+             body: Bytes| async move {
+                let result = (|| {
+                    if method != Method::POST {
+                        return Err(Error::unsupported("Logs HTTP method"));
+                    }
+                    let action = headers
+                        .get("x-amz-target")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|v| {
+                            v.strip_prefix("Logs_20140328.")
+                                .or_else(|| v.strip_prefix("Logs."))
+                        })
+                        .ok_or_else(|| invalid("Missing Logs action"))?;
+                    let input: Value = serde_json::from_slice(&body)?;
+                    let mut ctx = Context::from_request(&headers, &uri, "");
+                    ctx.resolve_credentials(&store, &headers, &uri)?;
+                    handle(&store, &ctx, action, &input)
+                })();
+                let mut response = match result {
+                    Ok(value) => axum::Json(value).into_response(),
+                    Err(error) => error.json_response(),
+                };
+                response.headers_mut().insert(
+                    "content-type",
+                    "application/x-amz-json-1.1".parse().expect("content type"),
+                );
+                response.headers_mut().insert(
+                    "x-amzn-requestid",
+                    uuid::Uuid::new_v4()
+                        .to_string()
+                        .parse()
+                        .expect("request ID"),
+                );
+                response
+            },
+        )
+        .layer(DefaultBodyLimit::max(8 * 1024 * 1024))
+        .with_state(store))
+}
+
+pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
+    if !input.is_object() {
+        return Err(invalid("Input must be an object"));
+    }
+    let mut db = store.lock()?;
+    let tx = db.transaction()?;
+    // Expiration is immediate locally; AWS can retain expired storage for up to 72 hours.
+    tx.execute("DELETE FROM logs_events WHERE id IN (SELECT e.id FROM logs_events e JOIN logs_streams s ON s.id=e.stream_id JOIN logs_groups g ON g.id=s.group_id WHERE g.account=?1 AND g.region=?2 AND json_extract(g.document,'$.retentionInDays') IS NOT NULL AND e.timestamp < ?3-json_extract(g.document,'$.retentionInDays')*86400000)",params![ctx.account,ctx.region,now()])?;
+    let result = match action {
+        "CreateLogGroup" => {
+            let name = required(input, "logGroupName")?;
+            valid_group(name)?;
+            if input.get("kmsKeyId").is_some() {
+                return Err(Error::unsupported("CloudWatch Logs KMS encryption"));
+            }
+            let class = input
+                .get("logGroupClass")
+                .map(|v| v.as_str().ok_or_else(|| invalid("Invalid logGroupClass")))
+                .transpose()?
+                .unwrap_or("STANDARD");
+            if !matches!(class, "STANDARD" | "INFREQUENT_ACCESS" | "DELIVERY") {
+                return Err(invalid("Invalid logGroupClass"));
+            }
+            if class != "STANDARD" {
+                return Err(Error::unsupported("Non-standard log group classes"));
+            }
+            let protected = boolean(input, "deletionProtectionEnabled", false)?;
+            let tags = input.get("tags").cloned().unwrap_or(json!({}));
+            valid_tags(&tags)?;
+            let arn = arn(ctx, name);
+            let document = json!({"logGroupName":name,"creationTime":now(),"arn":format!("{arn}:*"),"logGroupArn":arn,"metricFilterCount":0,"storedBytes":0,"logGroupClass":class,"deletionProtectionEnabled":protected});
+            if tx.execute("INSERT OR IGNORE INTO logs_groups(id,account,region,name,document,tags) VALUES(?1,?2,?3,?4,?5,?6)",params![uuid::Uuid::new_v4().to_string(),ctx.account,ctx.region,name,document.to_string(),tags.to_string()])?==0 {return Err(Error::new("ResourceAlreadyExistsException","Log group already exists"));}
+            json!({})
+        }
+        "DescribeLogGroups" => describe_groups(&tx, ctx, input)?,
+        "DeleteLogGroup" => {
+            let (id, group) = group(&tx, ctx, required(input, "logGroupName")?)?;
+            if group["deletionProtectionEnabled"] == true {
+                return Err(Error::new(
+                    "ValidationException",
+                    "Log group has deletion protection enabled",
+                ));
+            }
+            tx.execute("DELETE FROM logs_groups WHERE id=?1", [id])?;
+            json!({})
+        }
+        "PutRetentionPolicy" | "DeleteRetentionPolicy" | "PutLogGroupDeletionProtection" => {
+            let name = required(
+                input,
+                if action == "PutLogGroupDeletionProtection" {
+                    "logGroupIdentifier"
+                } else {
+                    "logGroupName"
+                },
+            )?;
+            let (id, mut value) = group(&tx, ctx, name)?;
+            match action {
+                "PutRetentionPolicy" => {
+                    let days = input["retentionInDays"]
+                        .as_u64()
+                        .ok_or_else(|| invalid("Invalid retentionInDays"))?;
+                    if ![
+                        1, 3, 5, 7, 14, 30, 60, 90, 120, 150, 180, 365, 400, 545, 731, 1096, 1827,
+                        2192, 2557, 2922, 3288, 3653,
+                    ]
+                    .contains(&days)
+                    {
+                        return Err(invalid("Invalid retentionInDays"));
+                    }
+                    value["retentionInDays"] = json!(days);
+                }
+                "DeleteRetentionPolicy" => {
+                    value
+                        .as_object_mut()
+                        .expect("group")
+                        .remove("retentionInDays");
+                }
+                _ => {
+                    if !input["deletionProtectionEnabled"].is_boolean() {
+                        return Err(invalid("deletionProtectionEnabled is required"));
+                    }
+                    value["deletionProtectionEnabled"] = input["deletionProtectionEnabled"].clone();
+                }
+            }
+            tx.execute(
+                "UPDATE logs_groups SET document=?2 WHERE id=?1",
+                params![id, value.to_string()],
+            )?;
+            json!({})
+        }
+        "TagLogGroup"
+        | "UntagLogGroup"
+        | "ListTagsLogGroup"
+        | "TagResource"
+        | "UntagResource"
+        | "ListTagsForResource" => {
+            let modern = matches!(
+                action,
+                "TagResource" | "UntagResource" | "ListTagsForResource"
+            );
+            let name = required(
+                input,
+                if modern {
+                    "resourceArn"
+                } else {
+                    "logGroupName"
+                },
+            )?;
+            if modern && !name.starts_with("arn:") {
+                return Err(invalid("resourceArn must be a log group ARN"));
+            }
+            let (id, _) = group(&tx, ctx, name)?;
+            let tags: String =
+                tx.query_row("SELECT tags FROM logs_groups WHERE id=?1", [&id], |r| {
+                    r.get(0)
+                })?;
+            let mut tags: Value = serde_json::from_str(&tags)?;
+            if action.starts_with("List") {
+                json!({"tags":tags})
+            } else {
+                if action.starts_with("Untag") {
+                    let keys = input[if modern { "tagKeys" } else { "tags" }]
+                        .as_array()
+                        .ok_or_else(|| invalid("Tag keys are required"))?;
+                    if keys.len() > 50 {
+                        return Err(invalid("Too many tag keys"));
+                    }
+                    for key in keys {
+                        tags.as_object_mut().expect("tags").remove(
+                            key.as_str()
+                                .ok_or_else(|| invalid("Tag keys must be strings"))?,
+                        );
+                    }
+                } else {
+                    valid_tags(&input["tags"])?;
+                    for (key, value) in input["tags"].as_object().expect("tags") {
+                        tags[key] = value.clone();
+                    }
+                    valid_tags(&tags)?;
+                }
+                tx.execute(
+                    "UPDATE logs_groups SET tags=?2 WHERE id=?1",
+                    params![id, tags.to_string()],
+                )?;
+                json!({})
+            }
+        }
+        "CreateLogStream" => {
+            let (group_id, group) = group(&tx, ctx, required(input, "logGroupName")?)?;
+            let name = required(input, "logStreamName")?;
+            valid_stream(name)?;
+            let document = json!({"logStreamName":name,"creationTime":now(),"arn":format!("{}:log-stream:{name}",required(&group,"logGroupArn")?),"storedBytes":0});
+            if tx.execute(
+                "INSERT OR IGNORE INTO logs_streams(id,group_id,name,document) VALUES(?1,?2,?3,?4)",
+                params![
+                    uuid::Uuid::new_v4().to_string(),
+                    group_id,
+                    name,
+                    document.to_string()
+                ],
+            )? == 0
+            {
+                return Err(Error::new(
+                    "ResourceAlreadyExistsException",
+                    "Log stream already exists",
+                ));
+            }
+            json!({})
+        }
+        "DeleteLogStream" => {
+            let (group_id, _) = group(&tx, ctx, required(input, "logGroupName")?)?;
+            let (id, _) = stream(&tx, &group_id, required(input, "logStreamName")?)?;
+            tx.execute("DELETE FROM logs_streams WHERE id=?1", [id])?;
+            json!({})
+        }
+        "DescribeLogStreams" => describe_streams(&tx, ctx, input)?,
+        "PutLogEvents" => events::put(&tx, ctx, input)?,
+        "GetLogEvents" | "FilterLogEvents" => events::read(&tx, ctx, action, input)?,
+        _ => return Err(Error::unsupported(action)),
+    };
+    tx.commit()?;
+    Ok(result)
+}
+
+fn describe_groups(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
+    if input["includeLinkedAccounts"] == true || input.get("accountIdentifiers").is_some() {
+        return Err(Error::unsupported("Linked-account log groups"));
+    }
+    let prefix = optional(input, "logGroupNamePrefix")?;
+    let pattern = optional(input, "logGroupNamePattern")?;
+    if prefix.is_some() && pattern.is_some() {
+        return Err(invalid("Specify a name prefix or pattern, not both"));
+    }
+    let class = optional(input, "logGroupClass")?;
+    if class.is_some_and(|class| !matches!(class, "STANDARD" | "INFREQUENT_ACCESS" | "DELIVERY")) {
+        return Err(invalid("Invalid logGroupClass"));
+    }
+    let identifiers = input
+        .get("logGroupIdentifiers")
+        .map(|v| {
+            v.as_array()
+                .ok_or_else(|| invalid("Invalid logGroupIdentifiers"))
+        })
+        .transpose()?;
+    if identifiers.is_some_and(|v| v.is_empty() || v.len() > 50 || v.iter().any(|v| !v.is_string()))
+    {
+        return Err(invalid("Invalid logGroupIdentifiers"));
+    }
+    let mut statement = db.prepare(
+        "SELECT id,name,document FROM logs_groups WHERE account=?1 AND region=?2 ORDER BY name",
+    )?;
+    let rows = statement
+        .query_map(params![ctx.account, ctx.region], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut values = Vec::new();
+    for (id, name, document) in rows {
+        let mut value: Value = serde_json::from_str(&document)?;
+        if prefix.is_some_and(|p| !name.starts_with(p))
+            || pattern.is_some_and(|p| !name.contains(p))
+            || class.is_some_and(|c| value["logGroupClass"] != c)
+        {
+            continue;
+        }
+        if identifiers.is_some_and(|ids| {
+            !ids.iter()
+                .any(|v| v == &name || v == &value["logGroupArn"] || v == &value["arn"])
+        }) {
+            continue;
+        }
+        let size:i64=db.query_row("SELECT COALESCE(SUM(length(CAST(message AS BLOB))),0) FROM logs_events e JOIN logs_streams s ON s.id=e.stream_id WHERE s.group_id=?1",[id],|r|r.get(0))?;
+        value["storedBytes"] = json!(size);
+        if pattern.is_some() {
+            value = json!({"logGroupName":value["logGroupName"],"creationTime":value["creationTime"],"arn":value["arn"]});
+        }
+        values.push((name, value));
+    }
+    page(
+        ctx,
+        "DescribeLogGroups",
+        input,
+        "",
+        values,
+        "logGroups",
+        false,
+    )
+}
+fn describe_streams(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
+    let (id, _) = selected_group(db, ctx, input)?;
+    let prefix = optional(input, "logStreamNamePrefix")?;
+    let order = optional(input, "orderBy")?.unwrap_or("LogStreamName");
+    if !matches!(order, "LogStreamName" | "LastEventTime")
+        || (prefix.is_some() && order == "LastEventTime")
+    {
+        return Err(invalid("Invalid stream ordering with prefix"));
+    }
+    let descending = boolean(input, "descending", false)?;
+    let mut statement =
+        db.prepare("SELECT name,document FROM logs_streams WHERE group_id=?1 ORDER BY name")?;
+    let rows = statement
+        .query_map([&id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut values = Vec::new();
+    for (name, document) in rows {
+        if prefix.is_some_and(|prefix| !name.starts_with(prefix)) {
+            continue;
+        }
+        let value: Value = serde_json::from_str(&document)?;
+        let key = if order == "LogStreamName" {
+            name
+        } else {
+            format!(
+                "{:020}:{name}",
+                value["lastEventTimestamp"].as_i64().unwrap_or(0)
+            )
+        };
+        values.push((key, value));
+    }
+    page(
+        ctx,
+        "DescribeLogStreams",
+        input,
+        &id,
+        values,
+        "logStreams",
+        descending,
+    )
+}
+fn page(
+    ctx: &Context,
+    action: &str,
+    input: &Value,
+    id: &str,
+    mut values: Vec<(String, Value)>,
+    field: &str,
+    descending: bool,
+) -> Result<Value, Error> {
+    let limit = limit(input, 50)?;
+    let scope = scope(ctx, action, input, id);
+    let marker = token(input, &scope)?
+        .map(|value| required(&value, "key").map(str::to_owned))
+        .transpose()?;
+    values.sort_by(|a, b| {
+        if descending {
+            b.0.cmp(&a.0)
+        } else {
+            a.0.cmp(&b.0)
+        }
+    });
+    values.retain(|(key, _)| {
+        marker.as_ref().is_none_or(|marker| {
+            if descending {
+                key < marker
+            } else {
+                key > marker
+            }
+        })
+    });
+    let next = if values.len() > limit {
+        Some(encode(&scope, json!({"key":values[limit-1].0})))
+    } else {
+        None
+    };
+    let mut result =
+        json!({field:values.into_iter().take(limit).map(|(_,value)|value).collect::<Vec<_>>()});
+    if let Some(next) = next {
+        result["nextToken"] = json!(next);
+    }
+    Ok(result)
+}
+fn group(db: &Connection, ctx: &Context, name: &str) -> Result<(String, Value), Error> {
+    let prefix = format!(
+        "arn:{}:logs:{}:{}:log-group:",
+        ctx.partition(),
+        ctx.region,
+        ctx.account
+    );
+    let name = if name.starts_with("arn:") {
+        name.strip_prefix(&prefix)
+            .ok_or_else(not_found)?
+            .strip_suffix(":*")
+            .unwrap_or_else(|| name.strip_prefix(&prefix).expect("prefix"))
+    } else {
+        name
+    };
+    let row: Option<(String, String)> = db
+        .query_row(
+            "SELECT id,document FROM logs_groups WHERE account=?1 AND region=?2 AND name=?3",
+            params![ctx.account, ctx.region, name],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let (id, document) = row.ok_or_else(not_found)?;
+    Ok((id, serde_json::from_str(&document)?))
+}
+fn selected_group(db: &Connection, ctx: &Context, input: &Value) -> Result<(String, Value), Error> {
+    match (
+        optional(input, "logGroupName")?,
+        optional(input, "logGroupIdentifier")?,
+    ) {
+        (Some(name), None) | (None, Some(name)) => group(db, ctx, name),
+        _ => Err(invalid("Specify exactly one log group name or identifier")),
+    }
+}
+fn stream(db: &Connection, group: &str, name: &str) -> Result<(String, Value), Error> {
+    let row: Option<(String, String)> = db
+        .query_row(
+            "SELECT id,document FROM logs_streams WHERE group_id=?1 AND name=?2",
+            params![group, name],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let (id, document) = row.ok_or_else(not_found)?;
+    Ok((id, serde_json::from_str(&document)?))
+}
+fn arn(ctx: &Context, name: &str) -> String {
+    format!(
+        "arn:{}:logs:{}:{}:log-group:{name}",
+        ctx.partition(),
+        ctx.region,
+        ctx.account
+    )
+}
+fn now() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
+fn required<'a>(input: &'a Value, key: &str) -> Result<&'a str, Error> {
+    optional(input, key)?
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| invalid(format!("{key} is required")))
+}
+fn optional<'a>(input: &'a Value, key: &str) -> Result<Option<&'a str>, Error> {
+    input
+        .get(key)
+        .map(|v| {
+            v.as_str()
+                .ok_or_else(|| invalid(format!("{key} must be a string")))
+        })
+        .transpose()
+}
+fn boolean(input: &Value, key: &str, default: bool) -> Result<bool, Error> {
+    input
+        .get(key)
+        .map(|v| {
+            v.as_bool()
+                .ok_or_else(|| invalid(format!("{key} must be Boolean")))
+        })
+        .transpose()
+        .map(|v| v.unwrap_or(default))
+}
+fn valid_group(name: &str) -> Result<(), Error> {
+    if name.is_empty()
+        || name.len() > 512
+        || name.starts_with("aws/")
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".-_/#".contains(&b))
+    {
+        Err(invalid("Invalid log group name"))
+    } else {
+        Ok(())
+    }
+}
+fn valid_stream(name: &str) -> Result<(), Error> {
+    if name.is_empty() || name.chars().count() > 512 || name.contains([':', '*']) {
+        Err(invalid("Invalid log stream name"))
+    } else {
+        Ok(())
+    }
+}
+fn valid_tags(tags: &Value) -> Result<(), Error> {
+    let tags = tags
+        .as_object()
+        .ok_or_else(|| invalid("Tags must be an object"))?;
+    if tags.len() > 50 {
+        return Err(Error::new(
+            "TooManyTagsException",
+            "At most 50 tags are allowed",
+        ));
+    }
+    for (key, value) in tags {
+        if key.is_empty()
+            || key.chars().count() > 128
+            || key.to_ascii_lowercase().starts_with("aws:")
+            || value.as_str().is_none_or(|v| v.chars().count() > 256)
+        {
+            return Err(invalid("Invalid tag"));
+        }
+    }
+    Ok(())
+}
+fn limit(input: &Value, max: usize) -> Result<usize, Error> {
+    input
+        .get("limit")
+        .map(|v| {
+            v.as_u64()
+                .filter(|v| *v > 0 && *v <= max as u64)
+                .map(|v| v as usize)
+                .ok_or_else(|| invalid("Invalid limit"))
+        })
+        .transpose()
+        .map(|v| v.unwrap_or(max))
+}
+fn scope(ctx: &Context, action: &str, input: &Value, id: &str) -> Value {
+    let mut input = input.clone();
+    let fields = input.as_object_mut().expect("input");
+    fields.remove("nextToken");
+    fields.remove("limit");
+    if matches!(action, "GetLogEvents" | "FilterLogEvents") {
+        fields.remove("startFromHead");
+    }
+    json!([ctx.account, ctx.region, action, id, input])
+}
+fn encode(scope: &Value, mut cursor: Value) -> String {
+    cursor["scope"] = scope.clone();
+    cursor["expires"] = json!(now() + 86400000);
+    URL_SAFE_NO_PAD.encode(cursor.to_string())
+}
+fn token(input: &Value, scope: &Value) -> Result<Option<Value>, Error> {
+    let Some(value) = optional(input, "nextToken")? else {
+        return Ok(None);
+    };
+    let value: Value = serde_json::from_slice(
+        &URL_SAFE_NO_PAD
+            .decode(value)
+            .map_err(|_| invalid("Invalid nextToken"))?,
+    )
+    .map_err(|_| invalid("Invalid nextToken"))?;
+    if value["scope"] != *scope || value["expires"].as_i64().is_none_or(|v| v < now()) {
+        return Err(invalid("Invalid or expired nextToken"));
+    }
+    Ok(Some(value))
+}
+fn invalid(message: impl Into<String>) -> Error {
+    Error::new("InvalidParameterException", message)
+}
+fn not_found() -> Error {
+    Error::new(
+        "ResourceNotFoundException",
+        "The specified log group or stream does not exist",
+    )
+}

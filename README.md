@@ -42,6 +42,7 @@ Credentials select local state; they are not authenticated against AWS. A twelve
 | Service | Implemented and exercised | Material gaps |
 | --- | --- | --- |
 | S3 | Persistent buckets and objects, versions/delete markers, conditional writes, byte ranges, checksums, copies, tags, listing/pagination, presigned URL routing, persistent multipart uploads and part checksums, AWS chunked payload decoding, optional SSE-KMS, multipart copies and individual-part reads; Terraform bucket configuration and objects | Lifecycle/replication/notifications and signature/policy enforcement absent; 128 MiB object/request limit |
+| CloudWatch Logs | Persistent STANDARD log groups, streams, tags, deletion protection, retention, concurrent event ingestion, timestamp/stream filtering and bidirectional pagination; Terraform group/stream lifecycle | No filter patterns, Logs Insights, subscriptions, metrics, KMS encryption, non-standard classes, linked accounts or IAM enforcement; Lambda delivery is not connected yet |
 | Lambda | Persistent direct/S3 ZIP deployments, immutable versions and weighted aliases, resource policies, code downloads, tags and real synchronous/asynchronous Python/Node execution in official AWS images; warm state, Runtime API context/errors, timeouts, log tails, durable retries, SQS destinations, SQS event-source mappings and public/private buffered Function URLs; Terraform lifecycle | Linux Docker host networking; one execution at a time per function version; no stream/Kafka event sources, filters, streaming Function URLs, layers, image deployments, VPC attachment or CloudWatch delivery |
 | DynamoDB | Persistent tables, tags, typed items, put/get/delete/update, conditions, batches, atomic transactions, ordered queries, GSI/LSI projections, filtered scans and pagination; Terraform table/item lifecycle and S3-backend locks | No streams, TTL expiration, backups/PITR, global tables, encryption or policy enforcement; incomplete batch capacity/response-limit behavior |
 | SQS | Standard/FIFO queues, send/receive/delete, batches, visibility, long polling, delay, deduplication, dead letters, attributes, tags, managed/KMS message encryption, JSON and Query/XML, restart persistence | Partial validation and policy semantics; no IAM enforcement or KMS data-key cache; incomplete API coverage |
@@ -56,11 +57,11 @@ Credentials select local state; they are not authenticated against AWS. A twelve
 
 MSK supports `auto.create.topics.enable` and `default.replication.factor` configuration properties. Other properties fail explicitly. `kafkaVersion` is control-plane metadata, not a selection of a different broker binary. Redpanda implements Kafka's protocol and does not reproduce every Apache Kafka behavior. A small Rust proxy translates even replication counts in `CreateTopics` into explicit assignments, which Redpanda accepts.
 
-Other Floci services, including ECS, RDS, ELB, and CloudWatch, remain unimplemented.
+Other Floci services, including ECS, RDS, ELB, and CloudWatch Metrics, remain unimplemented.
 
 ## Select services or embed a module
 
-Cargo features select the services included in the build: `s3`, `sqs`, `ec2`, `msk`, `sts`, `kms`, `secretsmanager`, `iam`, `ssm`, `sns`, `dynamodb`, and `lambda`. The default build includes them all. `msk` also enables `ec2` because clusters validate their VPC subnets and security groups. `cli` includes the executable and command-line parser.
+Cargo features select the services included in the build: `s3`, `sqs`, `ec2`, `msk`, `sts`, `kms`, `secretsmanager`, `iam`, `ssm`, `sns`, `dynamodb`, `lambda`, and `logs`. The default build includes them all. `msk` also enables `ec2` because clusters validate their VPC subnets and security groups. `cli` includes the executable and command-line parser.
 
 Run only S3:
 
@@ -84,7 +85,15 @@ let router = aws_mock::s3::router("data/s3.sqlite", "http://127.0.0.1:4566")?;
 axum::serve(listener, router).await?;
 ```
 
-The caller supplies Axum and Tokio. A complete executable example is in [examples/s3.rs](examples/s3.rs); run it with `cargo run --no-default-features --features s3 --example s3`. The S3 library build excludes Kafka protocol, VM support, Redpanda's HTTP client, and CLI dependencies. KMS also has an embedded router: select `features = ["kms"]` and call `aws_mock::kms::router("data/kms.sqlite")`. Its endpoint is independent of S3. Secrets Manager similarly exposes `aws_mock::secretsmanager::router("data/secrets.sqlite")` with only `features = ["secretsmanager"]`. Parameter Store exposes `aws_mock::ssm::router("data/parameters.sqlite")` with `features = ["ssm"]`. DynamoDB exposes `aws_mock::dynamodb::router("data/dynamodb.sqlite")` with `features = ["dynamodb"]`. Other services currently support selection in the standalone build; their embedded router APIs are still to come.
+The caller supplies Axum and Tokio. A complete executable example is in [examples/s3.rs](examples/s3.rs); run it with `cargo run --no-default-features --features s3 --example s3`. The S3 library build excludes Kafka protocol, VM support, Redpanda's HTTP client, and CLI dependencies. KMS also has an embedded router: select `features = ["kms"]` and call `aws_mock::kms::router("data/kms.sqlite")`. Its endpoint is independent of S3. Secrets Manager similarly exposes `aws_mock::secretsmanager::router("data/secrets.sqlite")` with only `features = ["secretsmanager"]`. Parameter Store exposes `aws_mock::ssm::router("data/parameters.sqlite")` with `features = ["ssm"]`. DynamoDB exposes `aws_mock::dynamodb::router("data/dynamodb.sqlite")` with `features = ["dynamodb"]`. CloudWatch Logs exposes `aws_mock::logs::router("data/logs.sqlite")` with `features = ["logs"]`. Other services currently support selection in the standalone build; their embedded router APIs are still to come.
+
+## CloudWatch Logs
+
+Use `--no-default-features --features cli,logs` for a Logs-only server, or embed its router with the `logs` library feature. JSON requests using the SDK's `Logs_20140328` target prefix and Floci's documented `Logs` prefix share the same API. Log groups, streams, tags and events persist per account and region. Terraform's log-group and log-stream lifecycle covers default/explicit tags, retention updates, deletion protection, restart, zero-change plans and destroy.
+
+`PutLogEvents` ignores sequence tokens, supports concurrent batches, enforces chronological order, the 10,000-event and 1 MiB UTF-8-plus-overhead batch limits, and a 24-hour span for events inside the 14-day/two-hour ingestion window, including retention-expired events. It reports old, retention-expired and future event indexes while storing valid events. Invalid batches make no partial writes. Retention removes expired events on Logs requests; unlike AWS's delayed storage cleanup, local deletion is immediate. Log group deletion cascades to its streams and events unless deletion protection is enabled.
+
+`GetLogEvents` supports time ranges, forward/backward tokens and polling an initially empty stream. `FilterLogEvents` currently supports time ranges and stream names/prefixes without a nonempty filter pattern. Its end time is inclusive; `GetLogEvents` excludes events at its end time. Pages are bounded by event count and 1 MiB, and tokens remain scoped to the request/account/region and resource generation across restarts, expiring after 24 hours. Descending filtering requires a start time on or after January 1, 2024. Nonempty filter patterns, Logs Insights, subscriptions, metric filters, KMS encryption, non-standard classes, linked accounts, data protection and authorization are not implemented; requested unsupported operations fail explicitly. Lambda output still remains in Docker logs until log delivery is connected.
 
 ## Lambda
 

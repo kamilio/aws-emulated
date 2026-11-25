@@ -44,6 +44,7 @@ impl Request {
             let service = match prefix {
                 "AmazonSQS" => "sqs",
                 "AmazonSSM" => "ssm",
+                "Logs" | "Logs_20140328" => "logs",
                 "DynamoDB_20120810" => "dynamodb",
                 "TrentService" => "kms",
                 _ => prefix,
@@ -290,7 +291,7 @@ pub fn respond(service: &str, action: &str, query: bool, result: Result<Value, E
             Err(error) => error.json_response(),
         }
     };
-    if matches!(service, "kms" | "secretsmanager" | "ssm") {
+    if matches!(service, "kms" | "secretsmanager" | "ssm" | "logs") {
         response.headers_mut().insert(
             "content-type",
             "application/x-amz-json-1.1".parse().expect("content type"),
