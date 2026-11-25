@@ -1,25 +1,90 @@
 use super::*;
 use std::io::{Cursor, Read};
 
-pub(super) fn decode(input: &Value) -> Result<Vec<u8>, Error> {
-    if input.get("S3Bucket").is_some() || input.get("ImageUri").is_some() {
+pub(super) fn decode(db: &Connection, ctx: &Context, input: &Value) -> Result<Vec<u8>, Error> {
+    if input
+        .get("SourceKMSKeyArn")
+        .is_some_and(|value| value != "")
+    {
         return Err(Error::unsupported(
-            "Lambda S3 and container-image deployment sources",
+            "Lambda deployment encryption with SourceKMSKeyArn",
         ));
     }
-    let encoded = input["ZipFile"]
-        .as_str()
-        .ok_or_else(|| invalid("Code.ZipFile is required"))?;
-    let code = base64::engine::general_purpose::STANDARD
-        .decode(encoded)
-        .map_err(|_| invalid("ZipFile must be base64 encoded"))?;
-    if code.len() > 50 * 1024 * 1024 {
+    let sources = ["ZipFile", "S3Bucket", "ImageUri"]
+        .iter()
+        .filter(|key| input.get(**key).is_some())
+        .count();
+    if sources != 1 {
         return Err(invalid(
-            "Deployment ZIP exceeds the 50 MiB direct-upload limit",
+            "Specify exactly one deployment source: ZipFile, S3Bucket or ImageUri",
         ));
     }
+    if input.get("S3Bucket").is_none()
+        && ["S3Key", "S3ObjectVersion"]
+            .iter()
+            .any(|key| input.get(*key).is_some())
+    {
+        return Err(invalid("S3Key and S3ObjectVersion require S3Bucket"));
+    }
+    let code = if input.get("S3Bucket").is_some() {
+        let bucket = required(input, "S3Bucket")?;
+        let key = required(input, "S3Key")?;
+        let version = input
+            .get("S3ObjectVersion")
+            .map(|_| required(input, "S3ObjectVersion"))
+            .transpose()?;
+        s3_code(db, ctx, bucket, key, version)?
+    } else if input.get("ImageUri").is_some() {
+        return Err(Error::unsupported(
+            "Lambda container-image deployment sources",
+        ));
+    } else {
+        let encoded = required(input, "ZipFile")?;
+        let code = base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .map_err(|_| invalid("ZipFile must be base64 encoded"))?;
+        if code.len() > 50 * 1024 * 1024 {
+            return Err(invalid(
+                "Deployment ZIP exceeds the 50 MiB direct-upload limit",
+            ));
+        }
+        code
+    };
     archive(&code)?;
     Ok(code)
+}
+
+#[cfg(feature = "s3")]
+fn s3_code(
+    db: &Connection,
+    ctx: &Context,
+    bucket: &str,
+    key: &str,
+    version: Option<&str>,
+) -> Result<Vec<u8>, Error> {
+    crate::s3::deployment_object(db, ctx, bucket, key, version).map_err(|error| {
+        if error.status.is_server_error() {
+            error
+        } else {
+            invalid(&format!(
+                "Error occurred while GetObject. S3 Error Code: {}. S3 Error Message: {}",
+                error.code, error.message
+            ))
+        }
+    })
+}
+
+#[cfg(not(feature = "s3"))]
+fn s3_code(
+    _: &Connection,
+    _: &Context,
+    _: &str,
+    _: &str,
+    _: Option<&str>,
+) -> Result<Vec<u8>, Error> {
+    Err(Error::unsupported(
+        "Lambda S3 deployments require the s3 feature",
+    ))
 }
 
 // Convert validated ZIP entries into a Docker-copy archive. No deployment path is

@@ -622,6 +622,60 @@ fn load_object(
     .transpose()
 }
 
+// Lambda copies the selected object into its own deployment storage. Reuse the
+// object reader so versions, delete markers and KMS decryption stay consistent.
+#[cfg(feature = "lambda")]
+pub(crate) fn deployment_object(
+    db: &Connection,
+    ctx: &Context,
+    bucket: &str,
+    key: &str,
+    version: Option<&str>,
+) -> Result<Vec<u8>, Error> {
+    let (owner, region): (String, String) = db
+        .query_row(
+            "SELECT account,region FROM s3_buckets WHERE name=?1",
+            [bucket],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?
+        .ok_or_else(|| {
+            s3_error(
+                StatusCode::NOT_FOUND,
+                "NoSuchBucket",
+                "The specified bucket does not exist",
+            )
+        })?;
+    if owner != ctx.account {
+        return Err(s3_error(
+            StatusCode::FORBIDDEN,
+            "AccessDenied",
+            "The bucket belongs to a different local account",
+        ));
+    }
+    if region != ctx.region {
+        return Err(s3_error(
+            StatusCode::BAD_REQUEST,
+            "InvalidRequest",
+            "The deployment bucket must be in the function's region",
+        ));
+    }
+    let object = load_object(db, bucket, key, version, true)?
+        .filter(|object| !object.deleted)
+        .ok_or_else(|| {
+            s3_error(
+                StatusCode::NOT_FOUND,
+                if version.is_some() {
+                    "NoSuchVersion"
+                } else {
+                    "NoSuchKey"
+                },
+                "The deployment object does not exist or is a delete marker",
+            )
+        })?;
+    Ok(object.body)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn object_operation(
     db: &Connection,

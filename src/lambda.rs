@@ -266,7 +266,7 @@ fn dispatch(
                 if exists(&db, ctx, name, "$LATEST")? {
                     return Err(conflict("Function already exists"));
                 }
-                let code = code::decode(&input["Code"])?;
+                let code = code::decode(&db, ctx, &input["Code"])?;
                 let config = configuration(ctx, name, &input, None, &code)?;
                 let tags = input.get("Tags").cloned().unwrap_or(json!({}));
                 validate_tags(&tags)?;
@@ -400,7 +400,7 @@ fn dispatch(
                 if input["DryRun"].as_bool() == Some(true) {
                     return Err(Error::unsupported("Lambda UpdateFunctionCode DryRun"));
                 }
-                code = code::decode(&input)?;
+                code = code::decode(&db, ctx, &input)?;
                 config = configuration(ctx, &name, &input, Some(&config), &code)?;
             } else {
                 config = configuration(ctx, &name, &input, Some(&config), &code)?;
