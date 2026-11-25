@@ -119,3 +119,75 @@ def test_acm_list_filters_pagination_and_tokens(emulator):
     error('InvalidArgsException', api.list_certificates, NextToken=page['NextToken'], SortOrder='DESCENDING')
     error('InvalidArgsException', client(endpoint, region='eu-west-1').list_certificates, NextToken=page['NextToken'])
     error('InvalidArgsException', api.list_certificates, NextToken='invalid-token')
+
+
+@pytest.mark.parametrize('algorithm', ['RSA_2048','EC_prime256v1','EC_secp384r1'])
+def test_acm_requested_certificates_have_real_keys_chain_and_validation(emulator, algorithm):
+    _, endpoint, _ = emulator(); api = client(endpoint)
+    arn = api.request_certificate(DomainName='App.Example.com', SubjectAlternativeNames=['*.example.com','example.com','app.example.com'], ValidationMethod='DNS', KeyAlgorithm=algorithm, Tags=[{'Key':'Purpose','Value':'local'}])['CertificateArn']
+    doc = api.describe_certificate(CertificateArn=arn)['Certificate']
+    assert doc['Type'] == 'AMAZON_ISSUED' and doc['Status'] == 'ISSUED' and doc['KeyAlgorithm'] == algorithm
+    assert doc['DomainName'] == 'app.example.com'
+    assert doc['SubjectAlternativeNames'] == ['app.example.com','*.example.com','example.com']
+    assert 'ImportedAt' not in doc and doc['IssuedAt'] >= doc['CreatedAt']
+    validation = {v['DomainName']:v for v in doc['DomainValidationOptions']}
+    assert validation['*.example.com']['ResourceRecord'] == validation['example.com']['ResourceRecord']
+    assert all(v['ValidationStatus'] == 'SUCCESS' and v['ValidationMethod'] == 'DNS' and 'ValidationEmails' not in v for v in validation.values())
+    result = api.get_certificate(CertificateArn=arn)
+    cert = x509.load_pem_x509_certificate(result['Certificate'].encode())
+    root = x509.load_pem_x509_certificate(result['CertificateChain'].encode())
+    cert.verify_directly_issued_by(root)
+    assert cert.public_key().key_size == {'RSA_2048':2048,'EC_prime256v1':256,'EC_secp384r1':384}[algorithm]
+    assert root.subject != cert.subject
+    rows = api.list_certificates(Includes={'keyTypes':[algorithm]})['CertificateSummaryList']
+    assert rows[0]['CertificateArn'] == arn and 'ImportedAt' not in rows[0] and 'IssuedAt' in rows[0]
+    error('ValidationException',api.import_certificate,CertificateArn=arn,**material(certificate(algorithm='ec' if algorithm!='RSA_2048' else 'rsa')))
+
+
+def test_acm_request_idempotency_ca_persistence_and_expiration(emulator):
+    import sqlite3
+    from concurrent.futures import ThreadPoolExecutor
+    process, endpoint, database = emulator(); api = client(endpoint)
+    args = dict(DomainName='retry.example.com',KeyAlgorithm='EC_prime256v1',IdempotencyToken='retry_123',ValidationMethod='DNS')
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        arns = list(pool.map(lambda _:client(endpoint).request_certificate(**args)['CertificateArn'],range(6)))
+    assert len(set(arns)) == 1
+    arn = arns[0]; first = api.get_certificate(CertificateArn=arn)
+    process.kill();process.wait(timeout=10);emulator()
+    assert api.request_certificate(**args)['CertificateArn'] == arn
+    assert api.get_certificate(CertificateArn=arn)['Certificate'] == first['Certificate']
+    other = api.request_certificate(**{**args,'DomainName':'second.example.com'})['CertificateArn']
+    assert other != arn and api.get_certificate(CertificateArn=other)['CertificateChain'] == first['CertificateChain']
+    with sqlite3.connect(database) as db:
+        db.execute('UPDATE acm_requests SET expires=0')
+    later = api.request_certificate(**args)['CertificateArn']
+    assert later not in [arn,other]
+    api.delete_certificate(CertificateArn=later)
+    assert api.request_certificate(**args)['CertificateArn'] != later
+    other_region = client(endpoint,region='eu-west-1')
+    regional = other_region.request_certificate(**args)['CertificateArn']
+    assert other_region.describe_certificate(CertificateArn=regional)['Certificate']['DomainValidationOptions'][0]['ResourceRecord'] == api.describe_certificate(CertificateArn=arn)['Certificate']['DomainValidationOptions'][0]['ResourceRecord']
+
+
+def test_acm_request_email_metadata_and_rejects_invalid_requests(emulator):
+    _, endpoint, database = emulator(); api = client(endpoint)
+    for values in [dict(DomainName='not-a-domain'),dict(DomainName='a.*.example.com'),dict(DomainName='127.0.0.1'),dict(DomainName='bad..example.com'),dict(DomainName='app.example.com',KeyAlgorithm='RSA_4096'),dict(DomainName='app.example.com',IdempotencyToken='invalid-token')]:
+        error('ValidationException',api.request_certificate,**values)
+    error('InvalidDomainValidationOptionsException',api.request_certificate,DomainName='app.example.com',DomainValidationOptions=[{'DomainName':'app.example.com','ValidationDomain':'unrelated.com'}])
+    assert api.list_certificates()['CertificateSummaryList'] == []
+    arn = api.request_certificate(DomainName='app.example.com',SubjectAlternativeNames=['*.other.example.com'],KeyAlgorithm='EC_prime256v1',ValidationMethod='EMAIL',DomainValidationOptions=[{'DomainName':'app.example.com','ValidationDomain':'example.com'}])['CertificateArn']
+    rows = api.describe_certificate(CertificateArn=arn)['Certificate']['DomainValidationOptions']
+    assert rows[0]['ValidationEmails'] == [f'{name}@example.com' for name in ['admin','administrator','hostmaster','postmaster','webmaster']]
+    assert rows[1]['ValidationEmails'][0] == 'admin@other.example.com'
+    assert all('ResourceRecord' not in row and row['ValidationStatus']=='SUCCESS' for row in rows)
+
+
+def test_acm_self_signed_chain_and_signature_verification(emulator):
+    _,endpoint,_=emulator();api=client(endpoint)
+    pair=certificate();values=material(pair,[pair])
+    arn=api.import_certificate(**values)['CertificateArn']
+    assert api.get_certificate(CertificateArn=arn)['CertificateChain'].encode()==values['CertificateChain']
+    damaged=bytearray(pair[0].public_bytes(serialization.Encoding.DER));damaged[-1]^=1
+    damaged=x509.load_der_x509_certificate(bytes(damaged)).public_bytes(serialization.Encoding.PEM)
+    error('ValidationException',api.import_certificate,CertificateArn=arn,Certificate=damaged,PrivateKey=values['PrivateKey'])
+    assert api.get_certificate(CertificateArn=arn)['Certificate'].encode()==values['Certificate']

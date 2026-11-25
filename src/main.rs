@@ -699,7 +699,15 @@ async fn dispatch(
         #[cfg(feature = "iam")]
         "iam" => iam::handle(&app.store, &context, &request.action, &request.input),
         #[cfg(feature = "acm")]
-        "acm" => aws_mock::acm::handle(&app.store, &context, &request.action, &request.input),
+        "acm" => {
+            aws_mock::acm::dispatch(
+                app.store.clone(),
+                context.clone(),
+                request.action.clone(),
+                request.input.clone(),
+            )
+            .await
+        }
         #[cfg(feature = "kms")]
         "kms" => kms::handle(&app.store, &context, &request.action, &request.input),
         #[cfg(feature = "sqs")]

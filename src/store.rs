@@ -27,7 +27,9 @@ impl Store {
         connection.pragma_update(None, "foreign_keys", true)?;
         connection.busy_timeout(std::time::Duration::from_secs(5))?;
         #[cfg(feature = "acm")]
-        connection.execute_batch("CREATE TABLE IF NOT EXISTS acm_certificates (account TEXT NOT NULL,region TEXT NOT NULL,arn TEXT NOT NULL,document TEXT NOT NULL,material TEXT NOT NULL,tags TEXT NOT NULL,PRIMARY KEY(account,region,arn));")?;
+        connection.execute_batch("CREATE TABLE IF NOT EXISTS acm_certificates (account TEXT NOT NULL,region TEXT NOT NULL,arn TEXT NOT NULL,document TEXT NOT NULL,material TEXT NOT NULL,tags TEXT NOT NULL,PRIMARY KEY(account,region,arn));
+            CREATE TABLE IF NOT EXISTS acm_authority (id INTEGER PRIMARY KEY CHECK(id=1),material TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS acm_requests (account TEXT NOT NULL,region TEXT NOT NULL,token TEXT NOT NULL,fingerprint TEXT NOT NULL,arn TEXT NOT NULL,expires INTEGER NOT NULL,PRIMARY KEY(account,region,token,fingerprint),FOREIGN KEY(account,region,arn) REFERENCES acm_certificates(account,region,arn) ON DELETE CASCADE);")?;
         #[cfg(feature = "elbv2")]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS elbv2_resources (
             account TEXT NOT NULL,region TEXT NOT NULL,kind TEXT NOT NULL,arn TEXT NOT NULL,document TEXT NOT NULL,internal TEXT NOT NULL,

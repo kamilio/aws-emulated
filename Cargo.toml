@@ -22,7 +22,7 @@ sqs = ["dep:base64", "dep:md-5", "dep:sha2", "dep:aes-gcm"]
 ec2 = ["dep:percent-encoding", "dep:base64", "dep:chrono", "dep:glob", "dep:ipnet", "dep:nix", "tokio/process"]
 autoscaling = ["ec2"]
 elbv2 = ["ec2", "acm", "dep:reqwest", "dep:regex", "axum/http2", "dep:hyper", "dep:hyper-util", "hyper-util/server-auto", "hyper-util/service"]
-acm = ["dep:base64", "dep:x509-parser", "dep:tokio-rustls"]
+acm = ["dep:base64", "dep:x509-parser", "dep:tokio-rustls", "dep:rcgen", "dep:rsa", "dep:rand", "dep:sha2"]
 msk = ["dep:tokio-rustls", "ec2", "dep:bytes", "dep:kafka-protocol", "dep:reqwest", "dep:sha2", "dep:serde", "dep:percent-encoding"]
 sts = ["dep:chrono", "dep:base64"]
 kms = ["dep:aes-gcm", "dep:base64", "dep:chrono"]
@@ -45,6 +45,9 @@ stepfunctions = ["dep:base64", "dep:chrono", "dep:sha2", "dep:regex", "dep:serde
 apigatewayv2 = ["dep:base64", "dep:chrono", "dep:percent-encoding", "dep:reqwest", "dep:serde_yaml_ng", "dep:ring"]
 
 [dependencies]
+rcgen = { version = "0.14", features = ["x509-parser"], optional = true }
+rsa = { version = "0.9", optional = true }
+rand = { version = "0.8", optional = true }
 x509-parser = { version = "0.18", features = ["verify"], optional = true }
 ring = { version = "0.17", optional = true }
 serde_yaml_ng = { version = "0.10", optional = true }

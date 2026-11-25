@@ -207,3 +207,23 @@ def test_tls_acm_only_switch_preserves_certificate_references(emulator):
     assert request(lb['DNSName'],port,root)[2].serial_number == replacement[0].serial_number
     api.delete_listener(ListenerArn=listener['ListenerArn'])
     acm.delete_certificate(CertificateArn=arn)
+
+
+def test_requested_certificate_serves_trusted_tls_across_restart(emulator):
+    process,endpoint,_=emulator();api=client(endpoint);acm=acm_client(endpoint)
+    _,subnets=network(ec2_client(endpoint))
+    lb=api.create_load_balancer(Name='issued-tls',Subnets=subnets)['LoadBalancers'][0]
+    arn=acm.request_certificate(DomainName='issued.local',SubjectAlternativeNames=['*.apps.local'],ValidationMethod='DNS',KeyAlgorithm='EC_secp384r1')['CertificateArn']
+    material=acm.get_certificate(CertificateArn=arn)
+    root=(x509.load_pem_x509_certificate(material['CertificateChain'].encode()),None)
+    leaf=x509.load_pem_x509_certificate(material['Certificate'].encode())
+    port=free_port()
+    api.create_listener(LoadBalancerArn=lb['LoadBalancerArn'],Port=port,Protocol='HTTPS',SslPolicy=POLICY,Certificates=[{'CertificateArn':arn}],DefaultActions=[{'Type':'fixed-response','FixedResponseConfig':{'StatusCode':'200','MessageBody':'local issuance'}}])
+    for host in ['issued.local','one.apps.local']:
+        _,body,peer,_=request(lb['DNSName'],port,root,name=host)
+        assert body==b'local issuance' and peer.serial_number==leaf.serial_number
+    with pytest.raises(ssl.SSLCertVerificationError):request(lb['DNSName'],port,root,name='nested.one.apps.local')
+    process.kill();process.wait(timeout=10);emulator()
+    assert request(lb['DNSName'],port,root,name='issued.local')[2].serial_number==leaf.serial_number
+    second=acm.request_certificate(DomainName='another.local',KeyAlgorithm='EC_prime256v1')['CertificateArn']
+    assert acm.get_certificate(CertificateArn=second)['CertificateChain']==material['CertificateChain']

@@ -1,4 +1,5 @@
 //! Persistent imported certificates, independently selectable from other services.
+mod issuance;
 use crate::{Context, Error, Store};
 use base64::{
     Engine,
@@ -85,9 +86,11 @@ fn metadata(material: &Value) -> Result<Value, Error> {
             return Err(invalid("Certificate is expired or not yet valid"));
         }
     }
-    for pair in parsed.windows(2) {
+    for (index, pair) in parsed.windows(2).enumerate() {
+        let repeated_self_signed =
+            key.cert[index] == key.cert[index + 1] && pair[0].issuer() == pair[0].subject();
         if pair[0].issuer() != pair[1].subject()
-            || !pair[1].is_ca()
+            || (!pair[1].is_ca() && !repeated_self_signed)
             || pair[0]
                 .verify_signature(Some(pair[1].public_key()))
                 .is_err()
@@ -95,13 +98,19 @@ fn metadata(material: &Value) -> Result<Value, Error> {
             return Err(invalid("Invalid certificate chain or issuer signature"));
         }
     }
+    if let Some(last) = parsed.last()
+        && last.issuer() == last.subject()
+        && last.verify_signature(None).is_err()
+    {
+        return Err(invalid("Invalid self-signed certificate signature"));
+    }
     let cert = &parsed[0];
     let public = cert
         .public_key()
         .parsed()
         .map_err(|_| invalid("Unsupported public key"))?;
     let algorithm = match public {
-        PublicKey::RSA(ref k) if [1024, 2048, 3072, 4096].contains(&k.key_size()) => {
+        PublicKey::RSA(ref k) if [2048, 3072, 4096].contains(&k.key_size()) => {
             format!("RSA_{}", k.key_size())
         }
         PublicKey::EC(ref k) if [256, 384].contains(&k.key_size()) => {
@@ -300,6 +309,9 @@ fn tag_values(tags: BTreeMap<String, String>) -> Result<Value, Error> {
 }
 /// Handle the ACM JSON 1.1 protocol. Private keys are never returned by read APIs.
 pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
+    if action == "RequestCertificate" {
+        return issuance::request(store, ctx, input);
+    }
     let mut db = store.lock()?;
     let tx = db.transaction()?;
     let result = match action {
@@ -552,9 +564,12 @@ fn list(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
             "NotAfter",
             "CreatedAt",
             "ImportedAt",
+            "IssuedAt",
             "RenewalEligibility",
         ] {
-            summary[key] = doc[key].clone()
+            if let Some(value) = doc.get(key) {
+                summary[key] = value.clone();
+            }
         }
         let sans = doc["SubjectAlternativeNames"].as_array().expect("SANs");
         summary["SubjectAlternativeNameSummaries"] =
@@ -602,6 +617,21 @@ fn list(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
     Ok(result)
 }
 
+/// Dispatch requests without running RSA key generation on an async runtime worker.
+pub async fn dispatch(
+    store: std::sync::Arc<Store>,
+    ctx: Context,
+    action: String,
+    input: Value,
+) -> Result<Value, Error> {
+    if action == "RequestCertificate" {
+        tokio::task::spawn_blocking(move || handle(&store, &ctx, &action, &input))
+            .await
+            .map_err(|e| Error::internal(e.to_string()))?
+    } else {
+        handle(&store, &ctx, &action, &input)
+    }
+}
 /// Open only ACM as an Axum router.
 pub fn router(
     data: impl AsRef<std::path::Path>,
@@ -620,7 +650,7 @@ pub fn router(
              uri: Uri,
              headers: HeaderMap,
              body: Bytes| async move {
-                let result = (|| {
+                let request = (|| {
                     if method != Method::POST {
                         return Err(Error::unsupported("ACM HTTP method"));
                     }
@@ -632,8 +662,12 @@ pub fn router(
                     let input = serde_json::from_slice(&body)?;
                     let mut ctx = Context::from_request(&headers, &uri, "");
                     ctx.resolve_credentials(&store, &headers, &uri)?;
-                    handle(&store, &ctx, action, &input)
+                    Ok((ctx, action.to_owned(), input))
                 })();
+                let result = match request {
+                    Ok((ctx, action, input)) => dispatch(store, ctx, action, input).await,
+                    Err(error) => Err(error),
+                };
                 let mut response = match result {
                     Ok(value) => axum::Json(value).into_response(),
                     Err(error) => error.json_response(),
