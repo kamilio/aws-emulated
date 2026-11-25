@@ -410,7 +410,7 @@ pub(super) fn scan(
     input: &Value,
 ) -> Result<Value, Error> {
     let (index, global) = selected(table, input)?.expect("IndexName was supplied");
-    for field in ["ScanFilter", "Segment", "TotalSegments"] {
+    for field in ["Segment", "TotalSegments"] {
         if input.get(field).is_some() {
             return Err(Error::unsupported(field));
         }
@@ -430,7 +430,8 @@ pub(super) fn scan(
     {
         return Err(invalid("Invalid Select and projection combination"));
     }
-    let filter = super::expressions::parse(input, "FilterExpression")?;
+    let filter = super::expressions::parse(input, "FilterExpression")?
+        .or(super::legacy::conditions(input, "ScanFilter")?);
     if global && let Some(names) = projected_names(table, index) {
         let mut filter_names = BTreeSet::new();
         if let Some(filter) = &filter {

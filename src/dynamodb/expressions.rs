@@ -325,8 +325,22 @@ pub(super) fn read<'a>(item: &'a Value, path: &[Part]) -> Option<&'a Value> {
 }
 pub(super) fn projection_paths(input: &Value) -> Result<Option<Vec<Path>>, Error> {
     let Some(source) = input.get("ProjectionExpression") else {
-        if input.get("AttributesToGet").is_some() {
-            return Err(Error::unsupported("AttributesToGet"));
+        if let Some(attributes) = input.get("AttributesToGet") {
+            let attributes = attributes
+                .as_array()
+                .filter(|names| !names.is_empty())
+                .ok_or_else(|| invalid("AttributesToGet must be a nonempty list"))?;
+            let paths = attributes
+                .iter()
+                .map(|name| {
+                    name.as_str()
+                        .filter(|name| !name.is_empty() && name.len() <= 65535)
+                        .map(|name| vec![Part::Name(name.into())])
+                        .ok_or_else(|| invalid("Invalid attribute name in AttributesToGet"))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            validate_paths(&paths)?;
+            return Ok(Some(paths));
         }
         return Ok(None);
     };
@@ -555,7 +569,20 @@ impl Condition {
                             false
                         }
                     }
-                    "contains" => {
+                    "contains" | "legacy_contains" => {
+                        if name == "legacy_contains"
+                            && let (Some(left), Some(right)) =
+                                (left["B"].as_str(), right["B"].as_str())
+                        {
+                            return STANDARD
+                                .decode(left)
+                                .ok()
+                                .zip(STANDARD.decode(right).ok())
+                                .is_some_and(|(left, right)| {
+                                    right.is_empty()
+                                        || left.windows(right.len()).any(|part| part == right)
+                                });
+                        }
                         if let (Some(left), Some(right)) = (left["S"].as_str(), right["S"].as_str())
                         {
                             return left.contains(right);

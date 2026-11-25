@@ -1,6 +1,7 @@
 //! Persistent DynamoDB tables and typed items, selectable independently of other services.
 mod expressions;
 mod indexes;
+mod legacy;
 mod query;
 mod update;
 mod values;
@@ -97,6 +98,7 @@ struct Table {
 }
 
 pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
+    legacy::validate_generation(input)?;
     let mut db = store.lock()?;
     let tx = db.transaction()?;
     let result = match action {
@@ -502,10 +504,11 @@ fn stored(db: &Connection, table: &Table, key: &str) -> Result<Option<Value>, Er
         .transpose()
 }
 fn condition(input: &Value, existing: Option<&Value>) -> Result<(), Error> {
-    if input.get("Expected").is_some() {
-        return Err(Error::unsupported("Legacy Expected conditions"));
-    }
-    if let Some(condition) = expressions::parse(input, "ConditionExpression")?
+    let condition = match expressions::parse(input, "ConditionExpression")? {
+        Some(condition) => Some(condition),
+        None => legacy::conditions(input, "Expected")?,
+    };
+    if let Some(condition) = condition
         && !condition.evaluate(existing.unwrap_or(&Value::Null))
     {
         return Err(Error::new(
@@ -588,6 +591,18 @@ fn batch(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Result<
         .as_object()
         .filter(|requests| !requests.is_empty())
         .ok_or_else(|| invalid("RequestItems must be a nonempty map"))?;
+    if action == "BatchGetItem"
+        && requests
+            .values()
+            .any(|request| request.get("AttributesToGet").is_some())
+        && requests
+            .values()
+            .any(|request| request.get("ProjectionExpression").is_some())
+    {
+        return Err(invalid(
+            "Cannot combine expression and legacy projections in a batch",
+        ));
+    }
     let mut count = 0;
     let mut seen = BTreeSet::new();
     let mut responses = Map::new();
@@ -653,26 +668,28 @@ fn scan(db: &Connection, table: &Table, input: &Value) -> Result<Value, Error> {
     if input.get("IndexName").is_some() {
         return indexes::scan(db, table, input);
     }
-    for field in ["IndexName", "ScanFilter", "Segment", "TotalSegments"] {
+    for field in ["IndexName", "Segment", "TotalSegments"] {
         if input.get(field).is_some() {
             return Err(Error::unsupported(field));
         }
     }
-    let select =
-        input["Select"]
-            .as_str()
-            .unwrap_or(if input.get("ProjectionExpression").is_some() {
-                "SPECIFIC_ATTRIBUTES"
-            } else {
-                "ALL_ATTRIBUTES"
-            });
+    let select = input["Select"].as_str().unwrap_or(
+        if input.get("ProjectionExpression").is_some() || input.get("AttributesToGet").is_some() {
+            "SPECIFIC_ATTRIBUTES"
+        } else {
+            "ALL_ATTRIBUTES"
+        },
+    );
     if !matches!(select, "ALL_ATTRIBUTES" | "SPECIFIC_ATTRIBUTES" | "COUNT")
-        || (select != "SPECIFIC_ATTRIBUTES" && input.get("ProjectionExpression").is_some())
+        || (select != "SPECIFIC_ATTRIBUTES"
+            && (input.get("ProjectionExpression").is_some()
+                || input.get("AttributesToGet").is_some()))
     {
         return Err(invalid("Invalid Select and projection combination"));
     }
     projection(input, json!({}))?;
-    let filter = expressions::parse(input, "FilterExpression")?;
+    let filter =
+        expressions::parse(input, "FilterExpression")?.or(legacy::conditions(input, "ScanFilter")?);
     let limit = limit(input, "Limit", i64::MAX, i64::MAX)?;
     let start = if let Some(start) = input.get("ExclusiveStartKey") {
         let mut start = start.clone();

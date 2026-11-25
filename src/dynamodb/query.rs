@@ -10,9 +10,6 @@ use std::{cmp::Ordering, collections::BTreeSet};
 
 pub(super) fn handle(db: &Connection, table: &Table, input: &Value) -> Result<Value, Error> {
     let index = indexes::selected(table, input)?;
-    if input.get("QueryFilter").is_some() {
-        return Err(Error::unsupported("Legacy QueryFilter"));
-    }
     let schema = index
         .map(|(index, _)| &index["KeySchema"])
         .unwrap_or(&table.description["KeySchema"])
@@ -105,7 +102,8 @@ pub(super) fn handle(db: &Connection, table: &Table, input: &Value) -> Result<Va
         }
     }
     let hash_value = hash_value.ok_or_else(|| invalid("Partition key equality is required"))?;
-    let filter = expressions::parse(input, "FilterExpression")?;
+    let filter = expressions::parse(input, "FilterExpression")?
+        .or(super::legacy::conditions(input, "QueryFilter")?);
     let mut filter_attributes = BTreeSet::new();
     if let Some(filter) = &filter {
         attributes(filter, &mut filter_attributes);
