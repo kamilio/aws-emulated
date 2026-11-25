@@ -42,6 +42,7 @@ Credentials select local state; they are not authenticated against AWS. A twelve
 | Service | Implemented and exercised | Material gaps |
 | --- | --- | --- |
 | S3 | Persistent buckets and objects, versions/delete markers, conditional writes, byte ranges, checksums, copies, tags, listing/pagination, presigned URL routing, persistent multipart uploads and part checksums, AWS chunked payload decoding, optional SSE-KMS, multipart copies and individual-part reads; Terraform bucket configuration and objects | Lifecycle/replication/notifications and signature/policy enforcement absent; 128 MiB object/request limit |
+| CloudWatch Metrics | Persistent metric ingestion, values/counts and statistic sets, standard statistics, high-resolution reads, dimensions and unit filtering, catalog and metric-data pagination; JSON and Query/XML with gzip | No alarms, dashboards, metric math, extended statistics, entity metrics, automatic service metrics, retention rollups or IAM enforcement |
 | CloudWatch Logs | Persistent STANDARD log groups, streams, tags, deletion protection, retention, concurrent event ingestion, text, regex, JSON, space-delimited and timestamp/stream filtering, pattern testing and bidirectional pagination; Terraform group/stream lifecycle | No Logs Insights, subscriptions, metrics, KMS encryption, non-standard classes, linked accounts or IAM enforcement |
 | Lambda | Persistent direct/S3 ZIP deployments, immutable versions and weighted aliases, resource policies, code downloads, tags and real synchronous/asynchronous Python/Node execution in official AWS images; warm state, Runtime API context/errors, timeouts, log tails, durable retries, SQS destinations, SQS event-source mappings, public/private buffered Function URLs and persistent CloudWatch log delivery; Terraform lifecycle | Linux Docker host networking; one execution at a time per function version; no stream/Kafka event sources, filters, streaming Function URLs, layers, image deployments or VPC attachment |
 | DynamoDB | Persistent tables, tags, typed items, put/get/delete/update, conditions, batches, atomic transactions, ordered queries, GSI/LSI projections, filtered scans and pagination; Terraform table/item lifecycle and S3-backend locks | No streams, TTL expiration, backups/PITR, global tables, encryption or policy enforcement; incomplete batch capacity/response-limit behavior |
@@ -70,11 +71,11 @@ Associate `AmazonMSK_` Secrets Manager secrets encrypted with a customer-managed
 
 The SCRAM Terraform fixture in `tests/terraform/msk-scram` covers encrypted secret creation, association import, actual authenticated Kafka traffic, username/password rotation, restart, zero-change plans and destruction. MSK's automatic secret resource-policy installation and complete service quotas are not emulated.
 
-Other Floci services, including ECS, ELB, and CloudWatch Metrics, remain unimplemented.
+Other Floci services, including ECS and ELB, remain unimplemented.
 
 ## Select services or embed a module
 
-Cargo features select the services included in the build: `s3`, `sqs`, `ec2`, `msk`, `sts`, `kms`, `secretsmanager`, `iam`, `ssm`, `sns`, `dynamodb`, `lambda`, `logs`, and `rds`. The default build includes them all. `msk` also enables `ec2` because clusters validate their VPC subnets and security groups. `cli` includes the executable and command-line parser.
+Cargo features select the services included in the build: `s3`, `sqs`, `ec2`, `msk`, `sts`, `kms`, `secretsmanager`, `iam`, `ssm`, `sns`, `dynamodb`, `lambda`, `logs`, `rds`, and `cloudwatch`. The default build includes them all. `msk` also enables `ec2` because clusters validate their VPC subnets and security groups. `cli` includes the executable and command-line parser.
 
 Run only S3:
 
@@ -122,6 +123,12 @@ The endpoint uses the configured API hostname and a separately allocated Postgre
 Connections use PostgreSQL's SCRAM authentication and require TLS by default (`rds.force_ssl=1`). The instance master has LOGIN, CREATEDB and CREATEROLE, but is not a PostgreSQL superuser and cannot read host files through SQL. Bootstrap credentials pass through a private temporary SQL file and stdin; after successful initialization only PostgreSQL's password verifier remains. `ModifyDBInstance` rotates passwords and changes deletion protection and supported metadata immediately; deferred modifications, renames, group reassignment and port changes are unsupported. Automated backups require `BackupRetentionPeriod=0`, and deletion requires `SkipFinalSnapshot=true`. This implementation does not provide snapshots, replicas, storage encryption, managed secrets or IAM database login.
 
 Trust the persistent local CA at `state.rds/ca.crt`, for example `PGSSLROOTCERT=/absolute/path/state.rds/ca.crt PGSSLMODE=verify-full`. Server certificates cover the advertised hostname/IP and localhost; the local CA is not an AWS CA. The CA lasts ten years and server certificates 825 days; automatic certificate rotation is not implemented. An incomplete CA/key pair fails visibly instead of silently replacing client trust. The embedded `rds::router` currently serves configuration resources; applications can construct `rds::Databases` and call the async `rds::dispatch` for instance operations, with `recover` and `stop_all` at application startup/shutdown.
+
+## CloudWatch Metrics
+
+Select `--no-default-features --features cli,cloudwatch` for a standalone metrics endpoint. `PutMetricData` accepts scalar values, weighted values/counts, or statistic sets; a failed entry rolls back the whole batch. Metric identities include the account, region, namespace, name and sorted dimensions. `ListMetrics` supports dimension subsets and scoped pagination. `GetMetricStatistics` requires exact dimensions and returns the requested standard statistics, grouping different units separately. `GetMetricData` supports `MetricStat` queries, scan order and pagination; a continuation excludes samples submitted after its first page. Data persists through restarts and module selection.
+
+Both JSON and legacy Query/XML requests are supported, including SDK gzip compression. Standard-resolution samples are excluded from sub-minute reads; high-resolution samples support 1, 5, 10, 20 and 30-second periods. Extended statistics and metric math fail explicitly. Metrics are available immediately locally; AWS visibility delays, retention rollups, automatic service metrics, alarms and dashboards are not yet implemented.
 
 ## CloudWatch Logs
 

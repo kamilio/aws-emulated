@@ -135,6 +135,7 @@ dependencies = [
  "chrono",
  "clap",
  "crc",
+ "flate2",
  "glob",
  "hmac",
  "hyper",

@@ -45,3 +45,6 @@ pub mod rds;
 
 #[cfg(any(feature = "rds", feature = "msk"))]
 pub mod tls;
+
+#[cfg(feature = "cloudwatch")]
+pub mod cloudwatch;

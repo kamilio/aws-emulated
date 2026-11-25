@@ -453,6 +453,31 @@ impl Store {
                 PRIMARY KEY(account,partition,kind,name)
             );",
         )?;
+        #[cfg(feature = "cloudwatch")]
+        connection.execute_batch(
+            "CREATE TABLE IF NOT EXISTS cloudwatch_metrics (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                account TEXT NOT NULL,
+                region TEXT NOT NULL,
+                namespace TEXT NOT NULL,
+                name TEXT NOT NULL,
+                dimensions TEXT NOT NULL,
+                updated REAL NOT NULL,
+                UNIQUE(account,region,namespace,name,dimensions)
+            );
+            CREATE TABLE IF NOT EXISTS cloudwatch_samples (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                metric INTEGER NOT NULL REFERENCES cloudwatch_metrics(id) ON DELETE CASCADE,
+                timestamp REAL NOT NULL,
+                unit TEXT NOT NULL,
+                resolution INTEGER NOT NULL,
+                sample_count REAL NOT NULL,
+                sum REAL NOT NULL,
+                minimum REAL NOT NULL,
+                maximum REAL NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS cloudwatch_samples_time ON cloudwatch_samples(metric,timestamp);",
+        )?;
         Ok(Self {
             connection: Mutex::new(connection),
             _lock: lock,

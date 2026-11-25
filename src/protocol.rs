@@ -31,6 +31,27 @@ impl Request {
         headers: &HeaderMap,
         body: &[u8],
     ) -> Result<Self, Error> {
+        #[cfg(feature = "cloudwatch")]
+        let decoded;
+        #[cfg(feature = "cloudwatch")]
+        let body = if headers.get("content-encoding").is_some_and(|v| v == "gzip") {
+            use std::io::Read;
+            let mut output = Vec::new();
+            flate2::read::GzDecoder::new(body)
+                .take(1024 * 1024 + 1)
+                .read_to_end(&mut output)
+                .map_err(|_| Error::new("InvalidParameterValue", "Invalid gzip request body"))?;
+            if output.len() > 1024 * 1024 {
+                return Err(Error::new(
+                    "RequestEntityTooLarge",
+                    "Decompressed request exceeds 1 MiB",
+                ));
+            }
+            decoded = output;
+            decoded.as_slice()
+        } else {
+            body
+        };
         #[cfg(feature = "msk")]
         if (uri.path().starts_with("/v1/") || uri.path().starts_with("/api/v2/"))
             && let Some(request) = crate::msk::request(method, uri, body)?
@@ -43,12 +64,19 @@ impl Request {
                 .ok_or_else(|| Error::new("InvalidAction", "Invalid X-Amz-Target"))?;
             let service = match prefix {
                 "AmazonSQS" => "sqs",
+                "GraniteServiceVersion20100801" => "cloudwatch",
                 "AmazonSSM" => "ssm",
                 "Logs" | "Logs_20140328" => "logs",
                 "DynamoDB_20120810" => "dynamodb",
                 "TrentService" => "kms",
                 _ => prefix,
             };
+            if service == "cloudwatch" && body.len() > 1024 * 1024 {
+                return Err(Error::new(
+                    "RequestEntityTooLarge",
+                    "CloudWatch request exceeds 1 MiB",
+                ));
+            }
             return Ok(Self {
                 service: service.into(),
                 action: action.into(),
@@ -78,6 +106,8 @@ impl Request {
             Some("sts") => "sts",
             Some("sns") => "sns",
             Some("rds") => "rds",
+            Some("monitoring") => "cloudwatch",
+            _ if form.get("Version").is_some_and(|v| v == "2010-08-01") => "cloudwatch",
             _ if form
                 .get("Version")
                 .is_some_and(|version| version == "2014-10-31") =>
@@ -105,6 +135,21 @@ impl Request {
             }
             _ => "sqs",
         };
+        #[cfg(feature = "cloudwatch")]
+        if service == "cloudwatch" {
+            if encoded.len() > 1024 * 1024 {
+                return Err(Error::new(
+                    "RequestEntityTooLarge",
+                    "CloudWatch request exceeds 1 MiB",
+                ));
+            }
+            return Ok(Self {
+                service: service.into(),
+                action,
+                input: aws_mock::cloudwatch::query(&form)?,
+                query: true,
+            });
+        }
         if matches!(service, "iam" | "sts" | "sns" | "rds") {
             return Ok(Self {
                 service: service.into(),
@@ -232,6 +277,12 @@ fn query_fields(form: &BTreeMap<String, String>) -> Result<serde_json::Map<Strin
 }
 
 pub fn respond(service: &str, action: &str, query: bool, result: Result<Value, Error>) -> Response {
+    #[cfg(feature = "cloudwatch")]
+    let result = if service == "cloudwatch" && query {
+        result.map(aws_mock::cloudwatch::query_timestamps)
+    } else {
+        result
+    };
     #[cfg(feature = "dynamodb")]
     if service == "dynamodb" {
         return aws_mock::dynamodb::respond(result);
@@ -262,6 +313,7 @@ pub fn respond(service: &str, action: &str, query: bool, result: Result<Value, E
     };
     let mut response = if query {
         let namespace = match service {
+            "cloudwatch" => "http://monitoring.amazonaws.com/doc/2010-08-01/",
             "sts" => "https://sts.amazonaws.com/doc/2011-06-15/",
             "sns" => "http://sns.amazonaws.com/doc/2010-03-31/",
             "iam" => "https://iam.amazonaws.com/doc/2010-05-08/",

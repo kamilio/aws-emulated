@@ -321,6 +321,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     ("dynamodb", cfg!(feature = "dynamodb")),
                     ("lambda", cfg!(feature = "lambda")),
                     ("logs", cfg!(feature = "logs")),
+                    ("cloudwatch", cfg!(feature = "cloudwatch")),
                     ("rds", cfg!(feature = "rds")),
                     ("kms", cfg!(feature = "kms")),
                     ("iam", cfg!(feature = "iam")),
@@ -466,6 +467,10 @@ async fn dispatch(
                 &request.input,
             )
             .await
+        }
+        #[cfg(feature = "cloudwatch")]
+        "cloudwatch" => {
+            aws_mock::cloudwatch::handle(&app.store, &context, &request.action, &request.input)
         }
         #[cfg(feature = "logs")]
         "logs" => logs::handle(&app.store, &context, &request.action, &request.input),
