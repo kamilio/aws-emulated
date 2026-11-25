@@ -87,17 +87,17 @@ def emulator(tmp_path):
     endpoint = None
     extra_arguments = ()
 
-    def start(*arguments):
+    def start(*arguments, bind="127.0.0.1"):
         nonlocal endpoint, extra_arguments
         if arguments:
             extra_arguments = arguments
         with log.open("w") as output:
-            process = subprocess.Popen([str(binary), "--bind", endpoint.removeprefix("http://") if endpoint else "127.0.0.1:0", "--data", str(database), "--redpanda", redpanda, *extra_arguments], stdout=output, stderr=output)
+            process = subprocess.Popen([str(binary), "--bind", endpoint.removeprefix("http://") if endpoint else f"{bind}:0", "--data", str(database), "--redpanda", redpanda, *extra_arguments], stdout=output, stderr=output)
         processes.append(process)
         deadline = time.monotonic() + 90
         while time.monotonic() < deadline:
             assert process.poll() is None, log.read_text()
-            match = re.search(r"address=(127\.0\.0\.1:\d+)", log.read_text())
+            match = re.search(r"address=([0-9.]+:\d+)", log.read_text())
             if match:
                 endpoint = f"http://{match.group(1)}"
                 try:

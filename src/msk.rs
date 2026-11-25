@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     fs::{self, File},
-    net::TcpListener,
+    net::{IpAddr, TcpListener},
     path::PathBuf,
     process::Stdio,
     sync::{Arc, Mutex},
@@ -31,6 +31,8 @@ struct Broker {
 pub struct Brokers {
     executable: PathBuf,
     root: PathBuf,
+    bind: IpAddr,
+    host: String,
     children: Mutex<HashMap<String, Vec<Child>>>,
     tasks: Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
     proxies: Mutex<HashMap<String, tokio::task::JoinSet<()>>>,
@@ -39,10 +41,17 @@ pub struct Brokers {
 }
 
 impl Brokers {
-    pub fn new(executable: PathBuf, root: PathBuf) -> Result<Self, Box<dyn std::error::Error>> {
+    pub fn new(
+        executable: PathBuf,
+        root: PathBuf,
+        bind: IpAddr,
+        host: String,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         fs::create_dir_all(&root)?;
         Ok(Self {
             executable,
+            bind,
+            host,
             root: fs::canonicalize(root)?,
             children: Mutex::new(HashMap::new()),
             tasks: Mutex::new(HashMap::new()),
@@ -66,7 +75,7 @@ impl Brokers {
         let mut children = vec![];
         let mut proxies = tokio::task::JoinSet::new();
         for broker in brokers {
-            let listener = tokio::net::TcpListener::bind(("127.0.0.1", broker.kafka))
+            let listener = tokio::net::TcpListener::bind((self.bind, broker.kafka))
                 .await
                 .map_err(runtime_error)?;
             let backend = broker.backend;
@@ -89,7 +98,7 @@ impl Brokers {
                 "data_directory":directory.join("data"),"node_id":index,"seed_servers":seeds,
                 "rpc_server":{"address":"127.0.0.1","port":broker.rpc},
                 "kafka_api":[{"address":"127.0.0.1","port":broker.backend}],
-                "advertised_kafka_api":[{"address":"127.0.0.1","port":broker.kafka}],
+                "advertised_kafka_api":[{"address":self.host.trim_matches(['[', ']']),"port":broker.kafka}],
                 "admin":[{"address":"127.0.0.1","port":broker.admin}],
                 "developer_mode":true,"enable_metrics_reporter":false
             }});
@@ -601,8 +610,13 @@ async fn create_cluster(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<
         }
         let properties = configuration_properties(&tx, ctx, input.get("configurationInfo"))?;
         let mut listeners = vec![];
-        for _ in 0..count * 4 {
-            listeners.push(TcpListener::bind("127.0.0.1:0").map_err(runtime_error)?);
+        for index in 0..count * 4 {
+            let bind = if index % 4 == 0 {
+                app.brokers.bind
+            } else {
+                IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+            };
+            listeners.push(TcpListener::bind((bind, 0)).map_err(runtime_error)?);
         }
         let ports = listeners
             .iter()
@@ -825,7 +839,7 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
             )?;
             let brokers: Vec<Broker> = serde_json::from_str(&value)?;
             Ok(
-                json!({"bootstrapBrokerString":brokers.iter().map(|b| format!("127.0.0.1:{}",b.kafka)).collect::<Vec<_>>().join(",")}),
+                json!({"bootstrapBrokerString":brokers.iter().map(|b| format!("{}:{}",app.brokers.host,b.kafka)).collect::<Vec<_>>().join(",")}),
             )
         }
         "ListClusters" | "ListClustersV2" => {
@@ -867,7 +881,7 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
             )?;
             let brokers: Vec<Broker> = serde_json::from_str(&value)?;
             Ok(
-                json!({"nodeInfoList":brokers.iter().enumerate().map(|(i,b)| json!({"nodeType":"BROKER","brokerNodeInfo":{"brokerId":i,"endpoints":[format!("127.0.0.1:{}",b.kafka)],"clientSubnet":info["brokerNodeGroupInfo"]["clientSubnets"][i%info["brokerNodeGroupInfo"]["clientSubnets"].as_array().map(Vec::len).unwrap_or(1)]}})).collect::<Vec<_>>()}),
+                json!({"nodeInfoList":brokers.iter().enumerate().map(|(i,b)| json!({"nodeType":"BROKER","brokerNodeInfo":{"brokerId":i,"endpoints":[format!("{}:{}",app.brokers.host,b.kafka)],"clientSubnet":info["brokerNodeGroupInfo"]["clientSubnets"][i%info["brokerNodeGroupInfo"]["clientSubnets"].as_array().map(Vec::len).unwrap_or(1)]}})).collect::<Vec<_>>()}),
             )
         }
         "CreateConfiguration" => {

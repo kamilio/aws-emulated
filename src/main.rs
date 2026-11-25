@@ -43,7 +43,7 @@ struct App {
     messages: Notify,
     brokers: msk::Brokers,
     instances: ec2::instances::Instances,
-    api_port: u16,
+    api_address: SocketAddr,
 }
 
 #[tokio::main]
@@ -79,14 +79,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         store,
         endpoint: endpoint.as_str().trim_end_matches('/').to_owned(),
         messages: Notify::new(),
-        brokers: msk::Brokers::new(args.redpanda, args.data.with_extension("msk"))?,
+        brokers: msk::Brokers::new(
+            args.redpanda,
+            args.data.with_extension("msk"),
+            address.ip(),
+            endpoint
+                .host()
+                .expect("validated endpoint host")
+                .to_string(),
+        )?,
         instances: ec2::instances::Instances::new(
             args.qemu,
             args.qemu_img,
             args.ec2_image,
             args.data.with_extension("ec2"),
         )?,
-        api_port: address.port(),
+        api_address: address,
     });
     msk::restore(&app).await?;
     ec2::instances::restore(&app).await?;

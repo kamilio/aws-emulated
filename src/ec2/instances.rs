@@ -109,7 +109,12 @@ impl Instances {
         Ok(())
     }
 
-    async fn start(&self, instance: &Value, attrs: &Value, api_port: u16) -> Result<(), Error> {
+    async fn start(
+        &self,
+        instance: &Value,
+        attrs: &Value,
+        api_address: std::net::SocketAddr,
+    ) -> Result<(), Error> {
         let id = text(instance, "instanceId");
         let directory = self.directory(id);
         let port = attrs["qmpPort"]
@@ -147,6 +152,14 @@ impl Instances {
                 text(attrs, "localAddress")
             ));
         }
+        // QEMU's virtual gateway aliases host loopback. With an explicit host
+        // interface, fetch cloud-init from that interface instead.
+        let seed_host = if api_address.ip().is_loopback() || api_address.ip().is_unspecified() {
+            text(attrs, "gateway").parse().map_err(runtime_error)?
+        } else {
+            api_address.ip()
+        };
+        let seed_address = std::net::SocketAddr::new(seed_host, api_address.port());
         let block = json!({"driver":"qcow2","node-name":"root","file":{"driver":"file","filename":directory.join("root.qcow2")}});
         let (cpus, memory) = instance_size(text(instance, "instanceType"))
             .ok_or_else(|| Error::unsupported("Instance type"))?;
@@ -186,8 +199,7 @@ impl Instances {
             ))
             .arg("-smbios")
             .arg(format!(
-                "type=1,serial=ds=nocloud-net;s=http://{}:{api_port}/__aws_mock/ec2/{id}/{}/",
-                text(attrs, "gateway"),
+                "type=1,serial=ds=nocloud-net;s=http://{seed_address}/__aws_mock/ec2/{id}/{}/",
                 text(attrs, "seedToken")
             ))
             .stdin(Stdio::null())
@@ -664,7 +676,9 @@ async fn run(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<Value, Erro
     let id = text(&instance, "instanceId");
     let result = async {
         app.instances.prepare_disk(id, image, size).await?;
-        app.instances.start(&instance, &attrs, app.api_port).await
+        app.instances
+            .start(&instance, &attrs, app.api_address)
+            .await
     }
     .await;
     let mut instance = instance;
@@ -774,7 +788,9 @@ async fn transition(
         match action {
             "StartInstances" => {
                 if previous["name"] != "running" {
-                    app.instances.start(&instance, &attrs, app.api_port).await?;
+                    app.instances
+                        .start(&instance, &attrs, app.api_address)
+                        .await?;
                     instance["instanceState"] = state(16, "running");
                     instance
                         .as_object_mut()
@@ -1220,7 +1236,9 @@ pub async fn restore(app: &Arc<App>) -> Result<(), Error> {
                     app.instances
                         .prepare_disk(&id, text(&instance, "imageId"), size)
                         .await?;
-                    app.instances.start(&instance, &attrs, app.api_port).await
+                    app.instances
+                        .start(&instance, &attrs, app.api_address)
+                        .await
                 }
                 .await;
                 if let Err(error) = result {

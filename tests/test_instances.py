@@ -164,3 +164,131 @@ def test_retained_root_volume_can_be_deleted_after_termination(emulator, vm_tool
             ec2.terminate_instances(InstanceIds=[id], Force=True)
         ec2.delete_subnet(SubnetId=subnet)
         ec2.delete_vpc(VpcId=vpc)
+
+
+def test_guest_uses_sqs_and_kafka_from_shared_host_endpoint(emulator, vm_tools, tmp_path):
+    import functools
+    import importlib.util
+    import json
+    import socket
+    import threading
+    import zipfile
+    from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+
+    from confluent_kafka import Consumer, Producer, TopicPartition
+    from confluent_kafka.admin import AdminClient, NewTopic
+    from test_msk_lifecycle import client, wait_active
+
+    # Connecting UDP selects a local interface without sending any packets.
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        try:
+            sock.connect(("192.0.2.1", 80))
+            host = sock.getsockname()[0]
+        except OSError:
+            pytest.skip("Guest service test requires a host IPv4 interface")
+    qemu, qemu_img, image = vm_tools
+    process, endpoint, _ = emulator("--qemu", qemu, "--qemu-img", qemu_img, "--ec2-image", f"{AMI}={image}", bind=host)
+    ec2 = ec2_client(endpoint)
+    sqs = client("sqs", endpoint)
+    kafka = client("kafka", endpoint)
+    vpc = ec2.create_vpc(CidrBlock="10.99.0.0/16")["Vpc"]["VpcId"]
+    subnet = ec2.create_subnet(VpcId=vpc, CidrBlock="10.99.0.0/24")["Subnet"]["SubnetId"]
+    group = ec2.create_security_group(GroupName="guest", Description="HTTP result", VpcId=vpc)["GroupId"]
+    ec2.authorize_security_group_ingress(GroupId=group, IpPermissions=[{"IpProtocol": "tcp", "FromPort": 8080, "ToPort": 8080, "IpRanges": [{"CidrIp": "127.0.0.0/8"}]}])
+    cluster = kafka.create_cluster(ClusterName="guest", KafkaVersion="3.9.x", NumberOfBrokerNodes=1, BrokerNodeGroupInfo={"ClientSubnets": [subnet], "InstanceType": "kafka.t3.small"}, ClientAuthentication={"Unauthenticated": {"Enabled": True}}, EncryptionInfo={"EncryptionInTransit": {"ClientBroker": "PLAINTEXT", "InCluster": True}})["ClusterArn"]
+    brokers = wait_active(kafka, cluster)
+    assert brokers.startswith(host + ":")
+    admin = AdminClient({"bootstrap.servers": brokers})
+    for future in admin.create_topics([NewTopic(name, num_partitions=1, replication_factor=1) for name in ("guest-input", "guest-output")]).values():
+        future.result(timeout=10)
+    input_queue = sqs.create_queue(QueueName="guest-input")["QueueUrl"]
+    output_queue = sqs.create_queue(QueueName="guest-output")["QueueUrl"]
+    config = dict(endpoint=endpoint, cluster=cluster, brokers=brokers, input_queue=input_queue, output_queue=output_queue)
+    # Bundle already-installed clients so a booted VM needs no package mirror or
+    # Internet access. Extracting preserves botocore's filesystem model loading.
+    bundle = tmp_path / "application.zip"
+    with zipfile.ZipFile(bundle, "w", zipfile.ZIP_DEFLATED) as archive:
+        for name in ("boto3", "botocore", "s3transfer", "jmespath", "dateutil", "urllib3", "kafka", "six"):
+            spec = importlib.util.find_spec(name)
+            root = Path(spec.origin)
+            if spec.submodule_search_locations:
+                root = root.parent
+                for path in root.rglob("*"):
+                    if path.is_file() and "__pycache__" not in path.parts:
+                        archive.write(path, path.relative_to(root.parent))
+            else:
+                archive.write(root, root.name)
+        archive.write("tests/fixtures/guest_aws_app.py", "app.py")
+        archive.writestr("config.json", json.dumps(config))
+    server = ThreadingHTTPServer((host, 0), functools.partial(SimpleHTTPRequestHandler, directory=str(tmp_path)))
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    url = f"http://{host}:{server.server_port}/application.zip"
+    script = f'''#!/bin/sh
+set -eu
+mkdir -p /opt/aws-test
+python3 - <<'INSTALL'
+import io, urllib.request, zipfile
+with urllib.request.urlopen({url!r}, timeout=30) as response:
+    zipfile.ZipFile(io.BytesIO(response.read())).extractall('/opt/aws-test')
+INSTALL
+cat > /etc/systemd/system/aws-test.service <<'UNIT'
+[Unit]
+After=network-online.target
+Wants=network-online.target
+[Service]
+ExecStart=/usr/bin/python3 /opt/aws-test/app.py
+StandardOutput=journal+console
+StandardError=journal+console
+[Install]
+WantedBy=multi-user.target
+UNIT
+systemctl daemon-reload
+systemctl enable aws-test
+sync
+systemctl start aws-test
+'''
+    instance = None
+    try:
+        for index, payload in enumerate(["first-boot", "after-crash"]):
+            sqs.send_message(QueueUrl=input_queue, MessageBody=payload)
+            producer = Producer({"bootstrap.servers": brokers})
+            errors = []
+            producer.produce("guest-input", value=payload.encode(), on_delivery=lambda error, _: errors.append(error) if error else None)
+            assert producer.flush(10) == 0
+            assert not errors
+            if index == 0:
+                instance = ec2.run_instances(ImageId=AMI, MinCount=1, MaxCount=1, InstanceType="t3.micro", NetworkInterfaces=[{"DeviceIndex": 0, "SubnetId": subnet, "Groups": [group], "AssociatePublicIpAddress": True}], UserData=script)["Instances"][0]
+            else:
+                process.kill()
+                process.wait(timeout=10)
+                _, restored_endpoint, _ = emulator()
+                assert restored_endpoint == endpoint
+                assert wait_active(kafka, cluster) == brokers
+            result = json.loads(wait_application(instance["PublicIpAddress"], ec2, instance["InstanceId"]))
+            assert "error" not in result, result
+            assert result == {"payload": payload, "brokers": brokers, "queue": input_queue}
+            message = sqs.receive_message(QueueUrl=output_queue, WaitTimeSeconds=5)["Messages"][0]
+            assert message["Body"] == "guest:" + payload
+            sqs.delete_message(QueueUrl=output_queue, ReceiptHandle=message["ReceiptHandle"])
+            consumer = Consumer({"bootstrap.servers": brokers, "group.id": "host-verification", "enable.auto.commit": False})
+            try:
+                consumer.assign([TopicPartition("guest-output", 0, index)])
+                message = consumer.poll(10)
+                assert message is not None and not message.error(), message
+                assert message.key() == b"guest"
+                assert message.value() == payload.encode()
+            finally:
+                consumer.close()
+    finally:
+        if instance:
+            ec2.terminate_instances(InstanceIds=[instance["InstanceId"]], Force=True)
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+        kafka.delete_cluster(ClusterArn=cluster)
+        sqs.delete_queue(QueueUrl=input_queue)
+        sqs.delete_queue(QueueUrl=output_queue)
+        ec2.delete_security_group(GroupId=group)
+        ec2.delete_subnet(SubnetId=subnet)
+        ec2.delete_vpc(VpcId=vpc)
