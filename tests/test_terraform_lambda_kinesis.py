@@ -43,11 +43,12 @@ def test_terraform_kinesis_lambda_execution_import_update_reshard_restart_destro
     imported=subprocess.run([terraform,'import','-input=false','-no-color',*variables,'aws_lambda_event_source_mapping.stream',values['mapping_id']],cwd=work,text=True,capture_output=True,timeout=120)
     assert imported.returncode==0,imported.stdout+imported.stderr
     assert 'No changes' in run('plan','-detailed-exitcode')
-    variables+=['-var=enabled=false','-var=batch_size=3','-var=window=2','-var=value=staging','-var=shards=2','-var=retries=2','-var=record_age=120']
+    variables+=['-var=enabled=false','-var=batch_size=3','-var=window=2','-var=value=staging','-var=shards=2','-var=retries=2','-var=record_age=120','-var=bisect=true']
     run('apply','-auto-approve');assert 'No changes' in run('plan','-detailed-exitcode')
     updated=output();assert updated['version']!=values['version']
     mapping=api.get_event_source_mapping(UUID=updated['mapping_id'])
     assert mapping['State']=='Disabled' and mapping['BatchSize']==3 and mapping['MaximumBatchingWindowInSeconds']==2
+    assert mapping['BisectBatchOnFunctionError'] is True
     assert mapping['MaximumRetryAttempts']==2 and mapping['MaximumRecordAgeInSeconds']==120
     assert api.list_tags(Resource=mapping['EventSourceMappingArn'])['Tags']=={'Environment':'local','Team':'staging'}
     if os.environ.get('AWS_MOCK_TEST_LAMBDA')=='1':pending=write(kinesis,updated['stream'],b'waiting-for-enable')

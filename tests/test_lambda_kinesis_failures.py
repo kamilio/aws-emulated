@@ -25,7 +25,7 @@ def test_lambda_kinesis_failure_configuration_rejects_invalid_values_atomically(
     _,endpoint,_=emulator();api,_,_,arn,_=setup(endpoint,name)
     mapping=api.create_event_source_mapping(FunctionName=name,EventSourceArn=arn,StartingPosition='TRIM_HORIZON',Enabled=False,MaximumRetryAttempts=2,MaximumRecordAgeInSeconds=60)
     mid=mapping['UUID']
-    for key,values in [('MaximumRetryAttempts',[-2,10001,1.5,True]),('MaximumRecordAgeInSeconds',[-2,0,59,604801,True])]:
+    for key,values in [('MaximumRetryAttempts',[-2,10001,1.5,True]),('MaximumRecordAgeInSeconds',[-2,0,59,604801,True]),('BisectBatchOnFunctionError',[0,1,'true'])]:
         for value in values:
             response=requests.put(endpoint+'/2015-03-31/event-source-mappings/'+mid,json={key:value,'BatchSize':4},timeout=5)
             assert response.status_code==400,response.text
@@ -124,7 +124,9 @@ def test_lambda_kinesis_retry_schema_migrates_existing_checkpoints(emulator,name
     process,endpoint,database=emulator();api,kinesis,_,arn,_=setup(endpoint,name)
     mapping=api.create_event_source_mapping(FunctionName=name,EventSourceArn=arn,StartingPosition='LATEST',Enabled=False)
     seq=write(kinesis,name,b'pending');process.kill();process.wait(timeout=10)
-    with sqlite3.connect(database) as db:db.execute('ALTER TABLE lambda_stream_shards DROP COLUMN failures')
+    with sqlite3.connect(database) as db:
+        db.execute('ALTER TABLE lambda_stream_shards DROP COLUMN failures')
+        db.execute('ALTER TABLE lambda_stream_shards DROP COLUMN pending')
     emulator()
     assert state(database,mapping['UUID'])==(0,None,0)
     with sqlite3.connect(database) as db:assert db.execute('SELECT seq FROM kinesis_records').fetchone()[0]==int(seq)

@@ -113,7 +113,6 @@ pub(super) fn configuration(
     }
     for (key, expected) in [
         ("ParallelizationFactor", json!(1)),
-        ("BisectBatchOnFunctionError", json!(false)),
         ("TumblingWindowInSeconds", json!(0)),
     ] {
         if doc[key] != expected {
@@ -121,6 +120,9 @@ pub(super) fn configuration(
                 "Kinesis event-source mapping {key}"
             )));
         }
+    }
+    if !doc["BisectBatchOnFunctionError"].is_boolean() {
+        return Err(invalid("BisectBatchOnFunctionError must be a boolean"));
     }
     if !doc["MaximumRetryAttempts"]
         .as_i64()
@@ -269,7 +271,7 @@ fn acknowledged(
 }
 pub(super) async fn run(job: &Mapping, store: &Store, runtimes: &Runtimes) -> Result<(), Error> {
     let source = required(&job.document, "EventSourceArn")?;
-    let (shard, checkpoint, failures, records, function, code) = {
+    let (shard, checkpoint, failures, mut pending, records, function, code) = {
         let mut db = store.lock()?;
         let tx = db.transaction()?;
         let revision: Option<i64> = tx
@@ -344,11 +346,21 @@ pub(super) async fn run(job: &Mapping, store: &Store, runtimes: &Runtimes) -> Re
             tx.commit()?;
             return Ok(());
         };
+        let (failures, pending): (i64, String) = tx.query_row(
+            "SELECT failures,pending FROM lambda_stream_shards WHERE mapping=?1 AND shard=?2",
+            params![job.id, shard],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let mut pending: Vec<i64> = serde_json::from_str(&pending)?;
         let has_data:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM kinesis_records WHERE stream=?1 AND shard=?2 AND seq>?3 AND (?4 IS NULL OR seq<=?4))",params![stream,shard,checkpoint,batch_end],|r|r.get(0))?;
         if !has_data {
             let checkpoint = batch_end.unwrap_or(checkpoint).max(checkpoint);
             let remaining:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM kinesis_records WHERE stream=?1 AND shard=?2 AND seq>?3)",params![stream,shard,checkpoint],|r|r.get(0))?;
-            tx.execute("UPDATE lambda_stream_shards SET checkpoint=?3,done=?4,window_started=NULL,batch_end=NULL,failures=0,next_poll=?5 WHERE mapping=?1 AND shard=?2",params![job.id,shard,checkpoint,closed&&!remaining,now()+0.2])?;
+            if !remaining {
+                pending.clear();
+            }
+            let end = pending.pop();
+            tx.execute("UPDATE lambda_stream_shards SET checkpoint=?3,done=?4,window_started=NULL,batch_end=?6,failures=0,next_poll=?5,pending=?7 WHERE mapping=?1 AND shard=?2",params![job.id,shard,checkpoint,closed&&!remaining,now()+0.2,end,serde_json::to_string(&pending)?])?;
             tx.execute(
                 "UPDATE lambda_mappings SET claimed=0,next_poll=?2 WHERE id=?1",
                 params![job.id, now() + 0.1],
@@ -357,11 +369,6 @@ pub(super) async fn run(job: &Mapping, store: &Store, runtimes: &Runtimes) -> Re
             return Ok(());
         }
         let batch = job.document["BatchSize"].as_i64().expect("batch size");
-        let failures: i64 = tx.query_row(
-            "SELECT failures FROM lambda_stream_shards WHERE mapping=?1 AND shard=?2",
-            params![job.id, shard],
-            |r| r.get(0),
-        )?;
         let age = job.document["MaximumRecordAgeInSeconds"]
             .as_i64()
             .unwrap_or(-1);
@@ -379,8 +386,9 @@ pub(super) async fn run(job: &Mapping, store: &Store, runtimes: &Runtimes) -> Re
                 .take_while(|(_, arrival)| *arrival < cutoff)
                 .last()
             {
-                let end = batch_end.filter(|end| end > last);
-                tx.execute("UPDATE lambda_stream_shards SET checkpoint=?3,window_started=NULL,batch_end=?4,failures=?5,next_poll=?6 WHERE mapping=?1 AND shard=?2",params![job.id,shard,last,end,if end.is_some(){failures}else{0},now()+0.1])?;
+                let finished = batch_end.is_none_or(|end| end <= *last);
+                let end = if finished { pending.pop() } else { batch_end };
+                tx.execute("UPDATE lambda_stream_shards SET checkpoint=?3,window_started=NULL,batch_end=?4,failures=?5,next_poll=?6,pending=?7 WHERE mapping=?1 AND shard=?2",params![job.id,shard,last,end,if finished{0}else{failures},now()+0.1,serde_json::to_string(&pending)?])?;
                 tx.execute("UPDATE lambda_mappings SET claimed=0,next_poll=?2,document=json_set(document,'$.LastProcessingResult','Discarded records exceeding MaximumRecordAgeInSeconds') WHERE id=?1",params![job.id,now()+0.1])?;
                 tx.commit()?;
                 return Ok(());
@@ -440,7 +448,11 @@ pub(super) async fn run(job: &Mapping, store: &Store, runtimes: &Runtimes) -> Re
                 >= job.document["MaximumBatchingWindowInSeconds"]
                     .as_f64()
                     .unwrap_or(0.0);
-        tx.execute("UPDATE lambda_stream_shards SET window_started=?3,next_poll=?4,batch_end=?5 WHERE mapping=?1 AND shard=?2",params![job.id,shard,started,now()+0.2,if ready {Some(records.last().expect("records").0)}else{batch_end}])?;
+        let end = records.last().expect("records").0;
+        if ready && let Some(previous) = batch_end.filter(|previous| *previous > end) {
+            pending.push(previous);
+        }
+        tx.execute("UPDATE lambda_stream_shards SET window_started=?3,next_poll=?4,batch_end=?5,pending=?6 WHERE mapping=?1 AND shard=?2",params![job.id,shard,started,now()+0.2,if ready {Some(end)}else{batch_end},serde_json::to_string(&pending)?])?;
         if !ready {
             tx.execute(
                 "UPDATE lambda_mappings SET claimed=0,next_poll=?2 WHERE id=?1",
@@ -451,7 +463,9 @@ pub(super) async fn run(job: &Mapping, store: &Store, runtimes: &Runtimes) -> Re
         }
         let code:Vec<u8>=tx.query_row("SELECT code FROM lambda_functions WHERE account=?1 AND region=?2 AND name=?3 AND version=?4",params![job.ctx.account,job.ctx.region,job.name,version],|r|r.get(0))?;
         tx.commit()?;
-        (shard, checkpoint, failures, records, function, code)
+        (
+            shard, checkpoint, failures, pending, records, function, code,
+        )
     };
     let payload =
         serde_json::to_vec(&json!({"Records":records.iter().map(|(_,v)|v).collect::<Vec<_>>()}))?;
@@ -476,20 +490,30 @@ pub(super) async fn run(job: &Mapping, store: &Store, runtimes: &Runtimes) -> Re
         checkpoint,
     );
     let success = acknowledged == records.last().expect("records").0;
-    let failures = if success {
+    let bisect =
+        result.failed && job.document["BisectBatchOnFunctionError"] == true && records.len() > 1;
+    let failures = if success || bisect {
         0
     } else {
         failures.saturating_add(1)
     };
     let retries = job.document["MaximumRetryAttempts"].as_i64().unwrap_or(-1);
-    let exhausted = !success && retries >= 0 && failures > retries;
+    let exhausted = !success && !bisect && retries >= 0 && failures > retries;
     if exhausted {
         acknowledged = records.last().expect("records").0;
     }
     let finished = success || exhausted;
+    let end = if bisect {
+        pending.push(records.last().expect("records").0);
+        Some(records[records.len() / 2 - 1].0)
+    } else if finished {
+        pending.pop()
+    } else {
+        Some(records.last().expect("records").0)
+    };
     let mut db = store.lock()?;
     let tx = db.transaction()?;
-    tx.execute("UPDATE lambda_stream_shards SET checkpoint=max(checkpoint,?3),window_started=NULL,batch_end=?4,next_poll=?5,failures=?6 WHERE mapping=?1 AND shard=?2",params![job.id,shard,acknowledged,if finished{None}else{Some(records.last().expect("records").0)},now()+if finished{0.1}else{1.0},if finished{0}else{failures}])?;
+    tx.execute("UPDATE lambda_stream_shards SET checkpoint=max(checkpoint,?3),window_started=NULL,batch_end=?4,next_poll=?5,failures=?6,pending=?7 WHERE mapping=?1 AND shard=?2",params![job.id,shard,acknowledged,end,now()+if finished{0.1}else{1.0},if finished{0}else{failures},serde_json::to_string(&pending)?])?;
     tx.execute("UPDATE lambda_mappings SET claimed=0,next_poll=?2,document=json_set(document,'$.LastProcessingResult',?3) WHERE id=?1",params![job.id,now()+0.1,if success{"OK"}else if exhausted{"Discarded records exceeding MaximumRetryAttempts"}else{"PROBLEM: Function call failed"}])?;
     tx.commit()?;
     Ok(())

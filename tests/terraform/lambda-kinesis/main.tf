@@ -11,6 +11,7 @@ variable "batch_size" { default = 2 }
 variable "window" { default = 1 }
 variable "shards" { default = 1 }
 variable "retries" { default = -1 }
+variable "bisect" { default = false }
 variable "record_age" { default = -1 }
 provider "aws" {
   region                      = "us-east-1"
@@ -65,7 +66,7 @@ resource "aws_lambda_event_source_mapping" "stream" {
   parallelization_factor             = 1
   maximum_retry_attempts             = var.retries
   maximum_record_age_in_seconds      = var.record_age
-  bisect_batch_on_function_error     = false
+  bisect_batch_on_function_error     = var.bisect
   tumbling_window_in_seconds         = 0
   tags                               = { Team = var.value }
 }

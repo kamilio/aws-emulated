@@ -287,6 +287,10 @@ impl Store {
         if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('lambda_stream_shards') WHERE name='failures')", [], |r| r.get::<_, bool>(0))? {
             connection.execute("ALTER TABLE lambda_stream_shards ADD COLUMN failures INTEGER NOT NULL DEFAULT 0", [])?;
         }
+        #[cfg(all(feature = "lambda", feature = "kinesis"))]
+        if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('lambda_stream_shards') WHERE name='pending')", [], |r| r.get::<_, bool>(0))? {
+            connection.execute("ALTER TABLE lambda_stream_shards ADD COLUMN pending TEXT NOT NULL DEFAULT '[]'", [])?;
+        }
         #[cfg(feature = "dynamodb")]
         connection.execute_batch(
             "CREATE TABLE IF NOT EXISTS dynamodb_tables (
