@@ -696,6 +696,14 @@ async fn dispatch(
     if aws_mock::route53::is_request(&uri, &headers) {
         return aws_mock::route53::handle(&app.store, &context, &method, &uri, &headers, body);
     }
+    #[cfg(feature = "kinesis")]
+    if headers
+        .get("x-amz-target")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.starts_with("Kinesis_20131202."))
+    {
+        return aws_mock::kinesis::http(&app.store, &context, &method, &uri, &headers, body);
+    }
     #[cfg(feature = "s3")]
     if s3::is_request(&method, &uri, &headers) {
         return s3::handle(&app.store, &context, &method, &uri, &headers, body);
@@ -766,10 +774,6 @@ async fn dispatch(
         }
         #[cfg(feature = "logs")]
         "logs" => logs::handle(&app.store, &context, &request.action, &request.input),
-        #[cfg(feature = "kinesis")]
-        "kinesis" => {
-            aws_mock::kinesis::handle(&app.store, &context, &request.action, &request.input)
-        }
         #[cfg(feature = "dynamodb")]
         "dynamodb" => dynamodb::handle(&app.store, &context, &request.action, &request.input),
         #[cfg(feature = "sns")]

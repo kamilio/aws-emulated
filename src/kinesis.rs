@@ -1,4 +1,5 @@
 //! Persistent Kinesis streams and ordered shard records.
+mod cbor;
 mod records;
 mod resharding;
 use crate::{Context, Error, Store};
@@ -21,26 +22,48 @@ pub fn router(
              uri: Uri,
              headers: HeaderMap,
              body: Bytes| async move {
-                let result = (|| {
-                    if method != Method::POST {
-                        return Err(invalid("Kinesis requires POST"));
-                    }
-                    let action = headers
-                        .get("x-amz-target")
-                        .and_then(|v| v.to_str().ok())
-                        .and_then(|v| v.strip_prefix("Kinesis_20131202."))
-                        .ok_or_else(|| invalid("Missing Kinesis action"))?;
-                    let input = serde_json::from_slice(&body)
-                        .map_err(|_| Error::new("SerializationException", "Invalid JSON"))?;
-                    let mut ctx = Context::from_request(&headers, &uri, "");
-                    ctx.resolve_credentials(&store, &headers, &uri)?;
-                    handle(&store, &ctx, action, &input)
-                })();
-                respond(result)
+                let ctx = Context::from_request(&headers, &uri, "");
+                http(&store, &ctx, &method, &uri, &headers, body)
             },
         )
         .layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024))
         .with_state(store))
+}
+
+/// Serve both Kinesis wire encodings with the same credential and operation handling.
+pub fn http(
+    store: &Store,
+    ctx: &Context,
+    method: &axum::http::Method,
+    uri: &axum::http::Uri,
+    headers: &axum::http::HeaderMap,
+    body: axum::body::Bytes,
+) -> axum::response::Response {
+    let binary = cbor::requested(headers);
+    let action = headers
+        .get("x-amz-target")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Kinesis_20131202."))
+        .unwrap_or_default();
+    let result = (|| {
+        if method != axum::http::Method::POST || action.is_empty() {
+            return Err(invalid("Kinesis requires POST with an action"));
+        }
+        let input = if binary {
+            cbor::decode(&body)?
+        } else {
+            serde_json::from_slice(&body)
+                .map_err(|_| Error::new("SerializationException", "Invalid JSON"))?
+        };
+        let mut ctx = ctx.clone();
+        ctx.resolve_credentials(store, headers, uri)?;
+        handle(store, &ctx, action, &input)
+    })();
+    if binary {
+        cbor::respond(action, result)
+    } else {
+        respond(result)
+    }
 }
 
 pub fn respond(result: Result<Value, Error>) -> axum::response::Response {
