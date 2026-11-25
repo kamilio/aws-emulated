@@ -101,53 +101,17 @@ impl Store {
                 tags TEXT NOT NULL,
                 PRIMARY KEY(account,region,name,version)
             );
-            CREATE TABLE IF NOT EXISTS lambda_event_configs (
+            CREATE TABLE IF NOT EXISTS lambda_aliases (
                 account TEXT NOT NULL,
                 region TEXT NOT NULL,
                 name TEXT NOT NULL,
-                version TEXT NOT NULL,
+                alias TEXT NOT NULL,
                 document TEXT NOT NULL,
-                PRIMARY KEY(account,region,name,version),
-                FOREIGN KEY(account,region,name,version) REFERENCES lambda_functions(account,region,name,version) ON DELETE CASCADE
-            );
-            CREATE TABLE IF NOT EXISTS lambda_events (
-                id TEXT PRIMARY KEY,
-                account TEXT NOT NULL,
-                region TEXT NOT NULL,
-                name TEXT NOT NULL,
-                version TEXT NOT NULL,
-                payload BLOB NOT NULL,
-                created REAL NOT NULL,
-                available REAL NOT NULL,
-                claimed INTEGER NOT NULL DEFAULT 0,
-                attempts INTEGER NOT NULL DEFAULT 0,
-                failures INTEGER NOT NULL DEFAULT 0,
-                terminal TEXT,
-                response BLOB,
-                FOREIGN KEY(account,region,name,version) REFERENCES lambda_functions(account,region,name,version) ON DELETE CASCADE
-            );
-            CREATE INDEX IF NOT EXISTS lambda_events_ready ON lambda_events(claimed,available);",
-        )?;
-        #[cfg(all(feature = "lambda", feature = "sqs"))]
-        connection.execute_batch(
-            "CREATE TABLE IF NOT EXISTS lambda_mappings (
-                id TEXT PRIMARY KEY,
-                account TEXT NOT NULL,
-                region TEXT NOT NULL,
-                source TEXT NOT NULL,
-                name TEXT NOT NULL,
-                version TEXT NOT NULL,
-                document TEXT NOT NULL,
-                tags TEXT NOT NULL,
-                pending TEXT NOT NULL DEFAULT '[]',
-                window_started REAL,
-                claimed INTEGER NOT NULL DEFAULT 0,
-                next_poll REAL NOT NULL DEFAULT 0,
-                revision INTEGER NOT NULL DEFAULT 0,
-                UNIQUE(account,region,source,name,version),
-                FOREIGN KEY(account,region,name,version) REFERENCES lambda_functions(account,region,name,version) ON DELETE CASCADE
+                PRIMARY KEY(account,region,name,alias)
             );",
         )?;
+        #[cfg(feature = "lambda")]
+        lambda_targets(&connection)?;
         #[cfg(feature = "dynamodb")]
         connection.execute_batch(
             "CREATE TABLE IF NOT EXISTS dynamodb_tables (
@@ -426,4 +390,58 @@ impl Store {
             .lock()
             .map_err(|_| crate::Error::internal("State lock is poisoned"))
     }
+}
+
+// Targets may be aliases, and event-source mappings outlive their functions.
+// Rebuild the former exact-version foreign keys atomically, preserving all rows,
+// including mappings in a database opened by a build without the SQS feature.
+#[cfg(feature = "lambda")]
+fn lambda_targets(connection: &Connection) -> rusqlite::Result<()> {
+    let tx = connection.unchecked_transaction()?;
+    for (table, columns) in [
+        (
+            "lambda_event_configs",
+            "account TEXT NOT NULL, region TEXT NOT NULL, name TEXT NOT NULL, version TEXT NOT NULL, document TEXT NOT NULL, PRIMARY KEY(account,region,name,version)",
+        ),
+        (
+            "lambda_events",
+            "id TEXT PRIMARY KEY, account TEXT NOT NULL, region TEXT NOT NULL, name TEXT NOT NULL, version TEXT NOT NULL, payload BLOB NOT NULL, created REAL NOT NULL, available REAL NOT NULL, claimed INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0, failures INTEGER NOT NULL DEFAULT 0, terminal TEXT, response BLOB",
+        ),
+        (
+            "lambda_mappings",
+            "id TEXT PRIMARY KEY, account TEXT NOT NULL, region TEXT NOT NULL, source TEXT NOT NULL, name TEXT NOT NULL, version TEXT NOT NULL, document TEXT NOT NULL, tags TEXT NOT NULL, pending TEXT NOT NULL DEFAULT '[]', window_started REAL, claimed INTEGER NOT NULL DEFAULT 0, next_poll REAL NOT NULL DEFAULT 0, revision INTEGER NOT NULL DEFAULT 0, UNIQUE(account,region,source,name,version)",
+        ),
+    ] {
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+            [table],
+            |r| r.get(0),
+        )?;
+        if table == "lambda_mappings" && !cfg!(feature = "sqs") && !exists {
+            continue;
+        }
+        let constrained: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_foreign_key_list(?1))",
+            [table],
+            |r| r.get(0),
+        )?;
+        if constrained {
+            tx.execute_batch(&format!(
+                "ALTER TABLE {table} RENAME TO {table}_previous;
+                CREATE TABLE {table} ({columns});
+                INSERT INTO {table} SELECT * FROM {table}_previous;
+                DROP TABLE {table}_previous;"
+            ))?;
+        } else {
+            tx.execute_batch(&format!("CREATE TABLE IF NOT EXISTS {table} ({columns});"))?;
+        }
+    }
+    let executed: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('lambda_events') WHERE name='executed_version')", [], |r| r.get(0))?;
+    if !executed {
+        tx.execute_batch("ALTER TABLE lambda_events ADD COLUMN executed_version TEXT;")?;
+    }
+    tx.execute_batch(
+        "CREATE INDEX IF NOT EXISTS lambda_events_ready ON lambda_events(claimed,available);",
+    )?;
+    tx.commit()
 }

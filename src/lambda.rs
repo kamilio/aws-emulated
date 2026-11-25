@@ -1,4 +1,5 @@
 //! Optional persistent Lambda deployment and version management.
+mod aliases;
 mod code;
 mod events;
 pub use events::{claim_event, recover_events};
@@ -81,7 +82,7 @@ pub async fn handle(
                     .collect();
             let (name, version) =
                 resolve(&ctx, &parts[2], query.get("Qualifier").map(String::as_str))?;
-            let (config, code, _) = load(&*store.lock()?, &ctx, &name, &version)?;
+            let (config, code, _) = load(&*store.lock()?, &ctx, &name, &version, true)?;
             let header = |key| headers.get(key).and_then(|v| v.to_str().ok());
             let invocation_type = header("x-amz-invocation-type").unwrap_or("RequestResponse");
             match invocation_type {
@@ -119,7 +120,14 @@ pub async fn handle(
                 )
             })?;
             if invocation_type == "Event" {
-                events::enqueue(store, &ctx, &name, &version, &payload)?;
+                events::enqueue(
+                    store,
+                    &ctx,
+                    &name,
+                    &version,
+                    required(&config, "Version")?,
+                    &payload,
+                )?;
                 return Ok(StatusCode::ACCEPTED.into_response());
             }
             let client_context = if let Some(encoded) = header("x-amz-client-context") {
@@ -143,9 +151,14 @@ pub async fn handle(
                 .await?;
             let mut response =
                 ([("content-type", "application/json")], output.body).into_response();
-            response
-                .headers_mut()
-                .insert("x-amz-executed-version", version.parse().expect("version"));
+            response.headers_mut().insert(
+                "x-amz-executed-version",
+                config["Version"]
+                    .as_str()
+                    .expect("version")
+                    .parse()
+                    .expect("version header"),
+            );
             if output.failed {
                 response.headers_mut().insert(
                     "x-amz-function-error",
@@ -167,7 +180,7 @@ pub async fn handle(
         if parts.len() >= 3
             && parts[0] == "2015-03-31"
             && parts[1] == "functions"
-            && (*method == Method::DELETE
+            && ((*method == Method::DELETE && parts.len() == 3)
                 || (*method == Method::PUT
                     && parts
                         .get(3)
@@ -309,7 +322,7 @@ fn dispatch(
         if qualifier != "$LATEST" {
             return Err(invalid("Tags apply to unqualified functions"));
         }
-        let (_, _, mut tags) = load(&db, ctx, &name, "$LATEST")?;
+        let (_, _, mut tags) = load(&db, ctx, &name, "$LATEST", false)?;
         match *method {
             Method::GET => return Ok(axum::Json(json!({"Tags": tags})).into_response()),
             Method::POST => {
@@ -339,12 +352,32 @@ fn dispatch(
     }
     let (name, version) = resolve(ctx, &parts[2], query.get("Qualifier").map(String::as_str))?;
     let action = parts.get(3).map(String::as_str).unwrap_or("");
-    let (mut config, mut code, tags) = load(&db, ctx, &name, &version)?;
+    if parts[0] == "2015-03-31" && action == "aliases" {
+        if version != "$LATEST" || parts.len() > 5 {
+            return Err(invalid(
+                "Aliases require an unqualified function and a valid alias path",
+            ));
+        }
+        if !exists(&db, ctx, &name, "$LATEST")? {
+            return Err(not_found("Function not found"));
+        }
+        return aliases::handle(
+            &db,
+            ctx,
+            &name,
+            method,
+            parts.get(4).map(String::as_str),
+            &query,
+            &input,
+        );
+    }
+    let (mut config, mut code, tags) = load(&db, ctx, &name, &version, false)?;
     if parts[0] == "2019-09-25" && action == "event-invoke-config" {
         return events::configuration(
             &db,
             ctx,
             &config,
+            &version,
             method,
             parts.get(4).map(String::as_str),
             &query,
@@ -369,7 +402,7 @@ fn dispatch(
                 percent_encoding::utf8_percent_encode(&name, percent_encoding::NON_ALPHANUMERIC);
             let credential = format!("{}/local/{}/lambda/aws4_request", ctx.account, ctx.region);
             let query = url::form_urlencoded::Serializer::new(String::new())
-                .append_pair("Qualifier", &version)
+                .append_pair("Qualifier", config["Version"].as_str().expect("version"))
                 .append_pair("X-Amz-Credential", &credential)
                 .finish();
             Ok(axum::Json(json!({"Configuration":config,"Code":{"RepositoryType":"S3","Location":format!("{}/2015-03-31/functions/{encoded}/code?{query}",ctx.endpoint)},"Tags":tags})).into_response())
@@ -378,17 +411,31 @@ fn dispatch(
         ("GET", "configuration") => Ok(axum::Json(config).into_response()),
         ("DELETE", "") => {
             revision(&config, query.get("RevisionId").map(String::as_str))?;
+            if version != "$LATEST" && !version.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(invalid("Use DeleteAlias to delete an alias"));
+            }
+            let tx = db.transaction()?;
             if version == "$LATEST" {
                 if query.contains_key("Qualifier") || parts[2].ends_with(":$LATEST") {
                     return Err(invalid("Cannot delete $LATEST using a qualifier"));
                 }
-                db.execute(
+                remove_events(&tx, ctx, &name, None)?;
+                tx.execute(
+                    "DELETE FROM lambda_aliases WHERE account=?1 AND region=?2 AND name=?3",
+                    params![ctx.account, ctx.region, name],
+                )?;
+                tx.execute(
                     "DELETE FROM lambda_functions WHERE account=?1 AND region=?2 AND name=?3",
                     params![ctx.account, ctx.region, name],
                 )?;
             } else {
-                db.execute("DELETE FROM lambda_functions WHERE account=?1 AND region=?2 AND name=?3 AND version=?4", params![ctx.account,ctx.region,name,version])?;
+                if aliases::protects(&tx, ctx, &name, &version)? {
+                    return Err(conflict("Function version is referenced by an alias"));
+                }
+                remove_events(&tx, ctx, &name, Some(&version))?;
+                tx.execute("DELETE FROM lambda_functions WHERE account=?1 AND region=?2 AND name=?3 AND version=?4", params![ctx.account,ctx.region,name,version])?;
             }
+            tx.commit()?;
             Ok(StatusCode::NO_CONTENT.into_response())
         }
         ("PUT", "configuration" | "code") => {
@@ -629,7 +676,7 @@ fn configuration(
 }
 
 fn publish(db: &Connection, ctx: &Context, name: &str, input: &Value) -> Result<Value, Error> {
-    let (mut config, code, tags) = load(db, ctx, name, "$LATEST")?;
+    let (mut config, code, tags) = load(db, ctx, name, "$LATEST", false)?;
     revision(&config, input.get("RevisionId").and_then(Value::as_str))?;
     if input
         .get("CodeSha256")
@@ -669,17 +716,43 @@ fn load(
     db: &Connection,
     ctx: &Context,
     name: &str,
-    version: &str,
+    qualifier: &str,
+    weighted: bool,
 ) -> Result<(Value, Vec<u8>, Value), Error> {
+    let version = aliases::version(db, ctx, name, qualifier, weighted)?;
     let row = db.query_row("SELECT configuration,code,tags FROM lambda_functions WHERE account=?1 AND region=?2 AND name=?3 AND version=?4",params![ctx.account,ctx.region,name,version],|r| Ok((r.get::<_,String>(0)?,r.get::<_,Vec<u8>>(1)?,r.get::<_,String>(2)?))).optional()?.ok_or_else(|| not_found("Function not found"))?;
-    Ok((
-        serde_json::from_str(&row.0)?,
-        row.1,
-        serde_json::from_str(&row.2)?,
-    ))
+    let mut config: Value = serde_json::from_str(&row.0)?;
+    if qualifier != version {
+        config["FunctionArn"] = json!(function_arn(ctx, name, qualifier));
+    }
+    Ok((config, row.1, serde_json::from_str(&row.2)?))
 }
 fn exists(db: &Connection, ctx: &Context, name: &str, version: &str) -> Result<bool, Error> {
-    Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM lambda_functions WHERE account=?1 AND region=?2 AND name=?3 AND version=?4)",params![ctx.account,ctx.region,name,version],|r| r.get(0))?)
+    Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM lambda_functions WHERE account=?1 AND region=?2 AND name=?3 AND version=?4) OR EXISTS(SELECT 1 FROM lambda_aliases WHERE account=?1 AND region=?2 AND name=?3 AND alias=?4)",params![ctx.account,ctx.region,name,version],|r| r.get(0))?)
+}
+fn function_arn(ctx: &Context, name: &str, qualifier: &str) -> String {
+    let base = format!(
+        "arn:{}:lambda:{}:{}:function:{name}",
+        ctx.partition(),
+        ctx.region,
+        ctx.account
+    );
+    if qualifier == "$LATEST" {
+        base
+    } else {
+        format!("{base}:{qualifier}")
+    }
+}
+fn remove_events(
+    db: &Connection,
+    ctx: &Context,
+    name: &str,
+    version: Option<&str>,
+) -> Result<(), Error> {
+    for table in ["lambda_event_configs", "lambda_events"] {
+        db.execute(&format!("DELETE FROM {table} WHERE account=?1 AND region=?2 AND name=?3 AND (?4 IS NULL OR version=?4)"),params![ctx.account,ctx.region,name,version])?;
+    }
+    Ok(())
 }
 fn resolve(ctx: &Context, raw: &str, qualifier: Option<&str>) -> Result<(String, String), Error> {
     let raw = if raw.starts_with("arn:") {
@@ -690,6 +763,9 @@ fn resolve(ctx: &Context, raw: &str, qualifier: Option<&str>) -> Result<(String,
             ctx.account
         ))
         .ok_or_else(|| not_found("Function not found"))?
+    } else if raw.contains(":function:") {
+        raw.strip_prefix(&format!("{}:function:", ctx.account))
+            .ok_or_else(|| not_found("Function not found"))?
     } else {
         raw
     };
@@ -701,12 +777,14 @@ fn resolve(ctx: &Context, raw: &str, qualifier: Option<&str>) -> Result<(String,
         return Err(invalid("Invalid function qualifier"));
     }
     let version = qualifier.or(suffix).unwrap_or("$LATEST");
-    if version != "$LATEST"
-        && (version.is_empty()
-            || !version.bytes().all(|b| b.is_ascii_digit())
-            || version.starts_with('0'))
-    {
-        return Err(not_found("Function version or alias not found"));
+    if version != "$LATEST" {
+        if version.bytes().all(|b| b.is_ascii_digit()) {
+            if version.is_empty() || version.starts_with('0') {
+                return Err(not_found("Function version not found"));
+            }
+        } else {
+            aliases::validate(version)?;
+        }
     }
     Ok((name.into(), version.into()))
 }

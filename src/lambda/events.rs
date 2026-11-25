@@ -16,14 +16,15 @@ pub(super) fn enqueue(
     ctx: &Context,
     name: &str,
     version: &str,
+    executed_version: &str,
     payload: &[u8],
 ) -> Result<(), Error> {
     let db = store.lock()?;
-    if !exists(&db, ctx, name, version)? {
+    if !exists(&db, ctx, name, version)? || !exists(&db, ctx, name, executed_version)? {
         return Err(not_found("Function not found"));
     }
     let time = now();
-    db.execute("INSERT INTO lambda_events(id,account,region,name,version,payload,created,available) VALUES(?1,?2,?3,?4,?5,?6,?7,?7)",params![uuid::Uuid::new_v4().to_string(),ctx.account,ctx.region,name,version,payload,time])?;
+    db.execute("INSERT INTO lambda_events(id,account,region,name,version,payload,created,available,executed_version) VALUES(?1,?2,?3,?4,?5,?6,?7,?7,?8)",params![uuid::Uuid::new_v4().to_string(),ctx.account,ctx.region,name,version,payload,time,executed_version])?;
     Ok(())
 }
 
@@ -32,13 +33,13 @@ pub(super) fn configuration(
     db: &Connection,
     ctx: &Context,
     function: &Value,
+    version: &str,
     method: &Method,
     suffix: Option<&str>,
     query: &BTreeMap<String, String>,
     input: &Value,
 ) -> Result<Response, Error> {
     let name = function["FunctionName"].as_str().expect("function name");
-    let version = function["Version"].as_str().expect("function version");
     if suffix == Some("list") && *method == Method::GET {
         let mut statement=db.prepare("SELECT document FROM lambda_event_configs WHERE account=?1 AND region=?2 AND name=?3 ORDER BY version")?;
         let values = statement
@@ -72,7 +73,7 @@ pub(super) fn configuration(
                         .ok_or_else(|| not_found("Event invocation configuration not found"))?,
                 )?
             } else {
-                defaults()
+                json!({"DestinationConfig":{"OnSuccess":{},"OnFailure":{}}})
             };
             for (field, min, max) in [
                 ("MaximumRetryAttempts", 0, 2),
@@ -112,7 +113,11 @@ pub(super) fn configuration(
                     };
                 }
             }
-            config["FunctionArn"] = function["FunctionArn"].clone();
+            config["FunctionArn"] = if version == "$LATEST" {
+                json!(format!("{}:$LATEST", required(function, "FunctionArn")?))
+            } else {
+                function["FunctionArn"].clone()
+            };
             config["LastModified"] = json!(now());
             db.execute("INSERT INTO lambda_event_configs(account,region,name,version,document) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(account,region,name,version) DO UPDATE SET document=excluded.document",params![ctx.account,ctx.region,name,version,config.to_string()])?;
             Ok(axum::Json(config).into_response())
@@ -178,6 +183,7 @@ pub struct Event {
     terminal: Option<String>,
     response: Option<Vec<u8>>,
     settings: Value,
+    executed_version: Option<String>,
 }
 
 /// Claim at most one event per function version; unrelated functions may execute concurrently.
@@ -185,16 +191,21 @@ pub fn claim_event(store: &Store, endpoint: &str) -> Result<Option<Event>, Error
     let mut db = store.lock()?;
     let tx = db.transaction()?;
     let time = now();
-    let event=tx.query_row("SELECT e.id,e.account,e.region,e.name,e.version,e.payload,e.created,e.attempts,e.failures,e.terminal,e.response,c.document FROM lambda_events e LEFT JOIN lambda_event_configs c ON c.account=e.account AND c.region=e.region AND c.name=e.name AND c.version=e.version WHERE e.claimed=0 AND (e.available<=?1 OR e.created+COALESCE(json_extract(c.document,'$.MaximumEventAgeInSeconds'),21600)<=?1) AND NOT EXISTS(SELECT 1 FROM lambda_events active WHERE active.claimed=1 AND active.account=e.account AND active.region=e.region AND active.name=e.name AND active.version=e.version) ORDER BY e.available,e.created,e.id LIMIT 1",[time],|row|{
-        Ok((Event { id:row.get(0)?,ctx:Context { account:row.get(1)?,region:row.get(2)?,endpoint:endpoint.into(),identity:None,access_key:String::new() },name:row.get(3)?,version:row.get(4)?,payload:row.get(5)?,created:row.get(6)?,attempts:row.get(7)?,failures:row.get(8)?,terminal:row.get(9)?,response:row.get(10)?,settings:Value::Null },row.get::<_,Option<String>>(11)?))
+    let event=tx.query_row("SELECT e.id,e.account,e.region,e.name,e.version,e.payload,e.created,e.attempts,e.failures,e.terminal,e.response,c.document,e.executed_version FROM lambda_events e LEFT JOIN lambda_event_configs c ON c.account=e.account AND c.region=e.region AND c.name=e.name AND c.version=e.version WHERE e.claimed=0 AND (e.available<=?1 OR e.created+COALESCE(json_extract(c.document,'$.MaximumEventAgeInSeconds'),21600)<=?1) AND NOT EXISTS(SELECT 1 FROM lambda_events active WHERE active.claimed=1 AND active.account=e.account AND active.region=e.region AND active.name=e.name AND active.version=e.version) ORDER BY e.available,e.created,e.id LIMIT 1",[time],|row|{
+        Ok((Event { id:row.get(0)?,ctx:Context { account:row.get(1)?,region:row.get(2)?,endpoint:endpoint.into(),identity:None,access_key:String::new() },name:row.get(3)?,version:row.get(4)?,payload:row.get(5)?,created:row.get(6)?,attempts:row.get(7)?,failures:row.get(8)?,terminal:row.get(9)?,response:row.get(10)?,settings:Value::Null,executed_version:row.get(12)? },row.get::<_,Option<String>>(11)?))
     }).optional()?;
     let Some((mut event, settings)) = event else {
         return Ok(None);
     };
-    event.settings = settings
-        .map(|s| serde_json::from_str(&s))
-        .transpose()?
-        .unwrap_or_else(defaults);
+    event.settings = defaults();
+    if let Some(settings) = settings {
+        let settings: serde_json::Map<String, Value> = serde_json::from_str(&settings)?;
+        event
+            .settings
+            .as_object_mut()
+            .expect("event settings")
+            .extend(settings);
+    }
     tx.execute(
         "UPDATE lambda_events SET claimed=1 WHERE id=?1",
         [&event.id],
@@ -224,11 +235,6 @@ impl Event {
         result
     }
     async fn run(&mut self, store: &Store, runtimes: &Runtimes) -> Result<(), Error> {
-        let (config, code, _) = match load(&*store.lock()?, &self.ctx, &self.name, &self.version) {
-            Ok(value) => value,
-            Err(error) if error.status == StatusCode::NOT_FOUND => return Ok(()),
-            Err(error) => return Err(error),
-        };
         if self.terminal.is_none() {
             let expires = self.created
                 + self.settings["MaximumEventAgeInSeconds"]
@@ -242,10 +248,32 @@ impl Event {
                     )?);
                 }
             } else {
+                let loaded = {
+                    let db = store.lock()?;
+                    load(
+                        &db,
+                        &self.ctx,
+                        &self.name,
+                        self.executed_version.as_deref().unwrap_or(&self.version),
+                        true,
+                    )
+                };
+                let (mut config, code, _) = match loaded {
+                    Ok(value) => value,
+                    Err(error) if error.status == StatusCode::NOT_FOUND => {
+                        store
+                            .lock()?
+                            .execute("DELETE FROM lambda_events WHERE id=?1", [&self.id])?;
+                        return Ok(());
+                    }
+                    Err(error) => return Err(error),
+                };
+                config["FunctionArn"] = json!(function_arn(&self.ctx, &self.name, &self.version));
+                self.executed_version = Some(required(&config, "Version")?.into());
                 self.attempts += 1;
                 store.lock()?.execute(
-                    "UPDATE lambda_events SET attempts=?1 WHERE id=?2",
-                    params![self.attempts, self.id],
+                    "UPDATE lambda_events SET attempts=?1,executed_version=?2 WHERE id=?3",
+                    params![self.attempts, self.executed_version, self.id],
                 )?;
                 let output = runtimes
                     .invoke(
@@ -300,12 +328,12 @@ impl Event {
             return Ok(());
         }
         if let Some(destination) = destination {
-            let mut response_context = json!({"statusCode":200,"executedVersion":self.version});
+            let mut response_context = json!({"statusCode":200,"executedVersion":self.executed_version.as_deref().unwrap_or(&self.version)});
             if !success {
                 response_context["functionError"] = json!("Unhandled");
             }
             let response = self.response.as_deref().unwrap_or(b"null");
-            let record = json!({"version":"1.0","timestamp":chrono::Utc::now().to_rfc3339(),"requestContext":{"requestId":self.id,"functionArn":config["FunctionArn"],"condition":self.terminal,"approximateInvokeCount":self.attempts},"requestPayload":serde_json::from_slice::<Value>(&self.payload)?,"responseContext":response_context,"responsePayload":serde_json::from_slice::<Value>(response).unwrap_or(json!(String::from_utf8_lossy(response)))});
+            let record = json!({"version":"1.0","timestamp":chrono::Utc::now().to_rfc3339(),"requestContext":{"requestId":self.id,"functionArn":function_arn(&self.ctx,&self.name,&self.version),"condition":self.terminal,"approximateInvokeCount":self.attempts},"requestPayload":serde_json::from_slice::<Value>(&self.payload)?,"responseContext":response_context,"responsePayload":serde_json::from_slice::<Value>(response).unwrap_or(json!(String::from_utf8_lossy(response)))});
             #[cfg(feature = "sqs")]
             {
                 tx.execute_batch("SAVEPOINT lambda_destination")?;

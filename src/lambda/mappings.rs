@@ -219,7 +219,7 @@ fn configuration(
         .or_else(|| previous.and_then(|p| p["FunctionArn"].as_str()))
         .ok_or_else(|| invalid("FunctionName is required"))?;
     let (name, version) = resolve(ctx, target, None)?;
-    let (function, _, _) = load(db, ctx, &name, &version)?;
+    let (function, _, _) = load(db, ctx, &name, &version, false)?;
     let arn = required(&document, "EventSourceArn")?;
     let prefix = format!(
         "arn:{}:sqs:{}:{}:",
@@ -243,7 +243,7 @@ fn configuration(
         .as_str()
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(30);
-    if visibility < function["Timeout"].as_u64().expect("function timeout") {
+    if visibility < aliases::timeout(db, ctx, &name, &version)? as u64 {
         return Err(invalid(
             "Queue visibility timeout must be at least the function timeout",
         ));
@@ -426,7 +426,7 @@ impl Mapping {
         result
     }
     async fn run(&mut self, store: &Store, runtimes: &Runtimes) -> Result<(), Error> {
-        let timeout:i64=store.lock()?.query_row("SELECT json_extract(configuration,'$.Timeout') FROM lambda_functions WHERE account=?1 AND region=?2 AND name=?3 AND version=?4",params![self.ctx.account,self.ctx.region,self.name,self.version],|row|row.get(0)).optional()?.ok_or_else(||not_found("Mapping function no longer exists"))?;
+        let timeout = aliases::timeout(&*store.lock()?, &self.ctx, &self.name, &self.version)?;
         let previous_receipts = self
             .pending
             .iter()
@@ -542,7 +542,8 @@ impl Mapping {
         if !ready {
             return Ok(());
         }
-        let (function, code, _) = load(&*store.lock()?, &self.ctx, &self.name, &self.version)?;
+        let (function, code, _) =
+            load(&*store.lock()?, &self.ctx, &self.name, &self.version, true)?;
         let timeout = function["Timeout"].as_u64().expect("timeout");
         let payload = serde_json::to_vec(
             &json!({"Records":self.pending.iter().map(|m|record(m,&source,&self.ctx.region)).collect::<Vec<_>>()}),

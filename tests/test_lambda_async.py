@@ -21,7 +21,7 @@ def test_lambda_event_configuration_lifecycle_and_versions(emulator, name):
     config = api.put_function_event_invoke_config(FunctionName=name, MaximumRetryAttempts=1, MaximumEventAgeInSeconds=120)
     assert config['MaximumRetryAttempts'] == 1
     assert config['MaximumEventAgeInSeconds'] == 120
-    assert config['FunctionArn'].endswith(':function:' + name)
+    assert config['FunctionArn'].endswith(':function:' + name + ':$LATEST')
     api.put_function_event_invoke_config(FunctionName=name, Qualifier='1', MaximumRetryAttempts=0)
     api.update_function_event_invoke_config(FunctionName=name, MaximumRetryAttempts=2)
     assert api.get_function_event_invoke_config(FunctionName=name)['MaximumEventAgeInSeconds'] == 120
@@ -37,7 +37,7 @@ def test_lambda_event_configuration_lifecycle_and_versions(emulator, name):
     emulator()
     assert api.get_function_event_invoke_config(FunctionName=name, Qualifier='1')['MaximumRetryAttempts'] == 0
     api.put_function_event_invoke_config(FunctionName=name, MaximumRetryAttempts=0)
-    assert api.get_function_event_invoke_config(FunctionName=name)['MaximumEventAgeInSeconds'] == 21600
+    assert 'MaximumEventAgeInSeconds' not in api.get_function_event_invoke_config(FunctionName=name)
     api.delete_function_event_invoke_config(FunctionName=name)
     assert len(api.list_function_event_invoke_configs(FunctionName=name)['FunctionEventInvokeConfigs']) == 1
     api.delete_function(FunctionName=name, Qualifier='1')
