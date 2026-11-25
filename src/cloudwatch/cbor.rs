@@ -109,15 +109,15 @@ fn encode(value: Value, timestamp: bool) -> Result<Cbor, Error> {
         Value::Object(map) => Cbor::Map(
             map.into_iter()
                 .map(|(key, value)| {
-                    let timestamp =
-                        matches!(key.as_str(), "Timestamp" | "Timestamps" | "LastModified");
+                    let timestamp = key.ends_with("Timestamp")
+                        || matches!(key.as_str(), "Timestamps" | "LastModified");
                     Ok((Cbor::Text(key), encode(value, timestamp)?))
                 })
                 .collect::<Result<_, Error>>()?,
         ),
     })
 }
-pub fn respond(result: Result<Value, Error>) -> Response {
+pub fn respond(action: &str, result: Result<Value, Error>) -> Response {
     let query_error = result.as_ref().err().map(|error| {
         format!(
             "{};{}",
@@ -136,7 +136,9 @@ pub fn respond(result: Result<Value, Error>) -> Response {
                 "InvalidParameterValue" => "InvalidParameterValueException",
                 "InvalidParameterCombination" => "InvalidParameterCombinationException",
                 "InvalidParameterInput" => "DashboardInvalidInputError",
-                "ResourceNotFound" => "DashboardNotFoundError",
+                "ResourceNotFound" if action == "GetDashboard" => "DashboardNotFoundError",
+                "InvalidFormat" => "InvalidFormatFault",
+                "LimitExceeded" => "LimitExceededFault",
                 "MissingParameter" => "MissingRequiredParameterException",
                 "InternalError" => "InternalServiceFault",
                 code => code,
@@ -155,7 +157,7 @@ pub fn respond(result: Result<Value, Error>) -> Response {
     })();
     let mut response = match bytes {
         Ok(bytes) => (status, bytes).into_response(),
-        Err(error) => return respond(Err(error)),
+        Err(error) => return respond(action, Err(error)),
     };
     if let Some(error) = query_error.and_then(|value| value.parse().ok()) {
         response.headers_mut().insert("x-amzn-query-error", error);

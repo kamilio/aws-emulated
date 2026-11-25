@@ -5,6 +5,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
+pub mod alarms;
 pub mod cbor;
 mod dashboards;
 mod protocol;
@@ -117,6 +118,21 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
         "ListMetrics" => list(&tx, ctx, input),
         "GetMetricStatistics" => statistics(&tx, ctx, input),
         "GetMetricData" => data(&tx, ctx, input),
+        "PutMetricAlarm"
+        | "DescribeAlarms"
+        | "DescribeAlarmsForMetric"
+        | "DeleteAlarms"
+        | "EnableAlarmActions"
+        | "DisableAlarmActions"
+        | "SetAlarmState"
+        | "DescribeAlarmHistory" => alarms::handle(&tx, ctx, action, input),
+        "TagResource" | "UntagResource" | "ListTagsForResource"
+            if input["ResourceARN"]
+                .as_str()
+                .is_some_and(|v| v.contains(":alarm:")) =>
+        {
+            alarms::handle(&tx, ctx, action, input)
+        }
         "PutDashboard"
         | "GetDashboard"
         | "DeleteDashboards"

@@ -30,7 +30,7 @@ fn missing(code: &str) -> Error {
     error.status = axum::http::StatusCode::NOT_FOUND;
     error
 }
-fn tags(value: Option<&Value>) -> Result<BTreeMap<String, String>, Error> {
+pub(super) fn tags(value: Option<&Value>) -> Result<BTreeMap<String, String>, Error> {
     let mut tags = BTreeMap::new();
     if let Some(value) = value {
         for tag in value

@@ -205,6 +205,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     msk::scram::reconcile(&app, true).await?;
     #[cfg(feature = "ec2")]
     ec2::instances::restore(&app).await?;
+    #[cfg(feature = "cloudwatch")]
+    let alarm_monitor = {
+        let app = Arc::downgrade(&app);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
+            loop {
+                interval.tick().await;
+                let Some(app) = app.upgrade() else {
+                    break;
+                };
+                if let Err(error) = aws_mock::cloudwatch::alarms::tick(&app.store) {
+                    tracing::error!(%error,"CloudWatch alarm evaluation failed");
+                }
+            }
+        })
+    };
     #[cfg(feature = "ec2")]
     let instance_monitor = tokio::spawn(ec2::instances::monitor(Arc::downgrade(&app)));
     #[cfg(feature = "msk")]
@@ -365,6 +381,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     instance_monitor.abort();
     #[cfg(feature = "ec2")]
     let _ = instance_monitor.await;
+    #[cfg(feature = "cloudwatch")]
+    alarm_monitor.abort();
+    #[cfg(feature = "cloudwatch")]
+    let _ = alarm_monitor.await;
     #[cfg(feature = "msk")]
     scram_monitor.abort();
     #[cfg(feature = "msk")]
@@ -439,8 +459,8 @@ async fn dispatch(
         Ok(request) => request,
         Err(error) => {
             #[cfg(feature = "cloudwatch")]
-            if aws_mock::cloudwatch::cbor::action(&uri).is_some() {
-                return aws_mock::cloudwatch::cbor::respond(Err(error));
+            if let Some(action) = aws_mock::cloudwatch::cbor::action(&uri) {
+                return aws_mock::cloudwatch::cbor::respond(action, Err(error));
             }
             #[cfg(feature = "dynamodb")]
             if headers
@@ -459,7 +479,7 @@ async fn dispatch(
     if let Err(error) = context.resolve_credentials(&app.store, &headers, &uri) {
         #[cfg(feature = "cloudwatch")]
         if request.cbor {
-            return aws_mock::cloudwatch::cbor::respond(Err(error));
+            return aws_mock::cloudwatch::cbor::respond(&request.action, Err(error));
         }
         return protocol::respond(&request.service, &request.action, request.query, Err(error));
     }
@@ -517,7 +537,7 @@ async fn dispatch(
     };
     #[cfg(feature = "cloudwatch")]
     if request.cbor {
-        return aws_mock::cloudwatch::cbor::respond(result);
+        return aws_mock::cloudwatch::cbor::respond(&request.action, result);
     }
     protocol::respond(&request.service, &request.action, request.query, result)
 }

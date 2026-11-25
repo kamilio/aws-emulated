@@ -23,10 +23,19 @@ pub fn query(form: &BTreeMap<String, String>) -> Result<Value, Error> {
                     | "Minimum"
                     | "Maximum"
                     | "MaxDatapoints"
+                    | "MaxRecords"
+                    | "EvaluationPeriods"
+                    | "DatapointsToAlarm"
+                    | "Threshold"
+                    | "StartDate"
+                    | "EndDate"
             ) || (leaf == "Value" && parts.first() == Some(&"MetricData") && parts.len() == 4)
                 || parts.contains(&"Values")
                 || parts.contains(&"Counts");
-        let value = if matches!(leaf, "Timestamp" | "StartTime" | "EndTime") {
+        let value = if matches!(
+            leaf,
+            "Timestamp" | "StartTime" | "EndTime" | "StartDate" | "EndDate"
+        ) {
             let time = chrono::DateTime::parse_from_rfc3339(value)
                 .map_err(|_| invalid(format!("Invalid {leaf}")))?;
             json!(time.timestamp_millis() as f64 / 1000.0)
@@ -35,7 +44,10 @@ pub fn query(form: &BTreeMap<String, String>) -> Result<Value, Error> {
                 .ok()
                 .filter(Value::is_number)
                 .ok_or_else(|| invalid(format!("Invalid {leaf}")))?
-        } else if matches!(leaf, "ReturnData" | "IncludeLinkedAccounts") {
+        } else if matches!(
+            leaf,
+            "ReturnData" | "IncludeLinkedAccounts" | "ActionsEnabled"
+        ) {
             match value.as_str() {
                 "true" => json!(true),
                 "false" => json!(false),
@@ -93,7 +105,7 @@ pub fn query_timestamps(mut value: Value) -> Value {
         match value {
             Value::Object(map) => {
                 for (key, value) in map {
-                    if matches!(key.as_str(), "Timestamp" | "LastModified") {
+                    if key.ends_with("Timestamp") || key == "LastModified" {
                         timestamp(value);
                     } else if key == "Timestamps" {
                         if let Some(array) = value.as_array_mut() {

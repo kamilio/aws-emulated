@@ -324,7 +324,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
     Ok(result)
 }
 
-fn publish(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
+pub(crate) fn publish(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
     if input.get("PhoneNumber").is_some() || input.get("TargetArn").is_some() {
         return Err(Error::unsupported("SNS direct SMS and mobile push"));
     }

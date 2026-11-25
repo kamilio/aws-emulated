@@ -1,0 +1,862 @@
+use super::{
+    Connection, Context, Error, OptionalExtension, STATISTICS, Store, Value, cursor, dimensions,
+    invalid, json, now, number, params, required, scope, text, token, unit,
+};
+use std::collections::{BTreeMap, HashSet};
+const STATES: [&str; 3] = ["OK", "ALARM", "INSUFFICIENT_DATA"];
+const COMPARISONS: [&str; 4] = [
+    "GreaterThanThreshold",
+    "GreaterThanOrEqualToThreshold",
+    "LessThanThreshold",
+    "LessThanOrEqualToThreshold",
+];
+
+fn missing(code: &str) -> Error {
+    let mut e = Error::new(code, "The specified alarm does not exist");
+    e.status = axum::http::StatusCode::NOT_FOUND;
+    e
+}
+fn load(db: &Connection, ctx: &Context, name: &str) -> Result<Value, Error> {
+    let saved: Option<String> = db
+        .query_row(
+            "SELECT document FROM cloudwatch_alarms WHERE account=?1 AND region=?2 AND name=?3",
+            params![ctx.account, ctx.region, name],
+            |r| r.get(0),
+        )
+        .optional()?;
+    serde_json::from_str(&saved.ok_or_else(|| missing("ResourceNotFound"))?).map_err(Into::into)
+}
+fn save(db: &Connection, ctx: &Context, alarm: &Value) -> Result<(), Error> {
+    db.execute(
+        "UPDATE cloudwatch_alarms SET document=?4 WHERE account=?1 AND region=?2 AND name=?3",
+        params![
+            ctx.account,
+            ctx.region,
+            required(alarm, "AlarmName")?,
+            alarm.to_string()
+        ],
+    )?;
+    Ok(())
+}
+fn history(
+    db: &Connection,
+    ctx: &Context,
+    name: &str,
+    kind: &str,
+    summary: &str,
+    data: Value,
+) -> Result<(), Error> {
+    db.execute("INSERT INTO cloudwatch_alarm_history(account,region,name,timestamp,kind,summary,data) VALUES (?1,?2,?3,?4,?5,?6,?7)",params![ctx.account,ctx.region,name,now(),kind,summary,data.to_string()])?;
+    Ok(())
+}
+fn names(input: &Value) -> Result<Vec<String>, Error> {
+    input["AlarmNames"]
+        .as_array()
+        .filter(|v| !v.is_empty() && v.len() <= 100)
+        .ok_or_else(|| invalid("AlarmNames must contain 1 to 100 names"))?
+        .iter()
+        .map(|v| text(&json!({"AlarmName":v}), "AlarmName", 255))
+        .collect()
+}
+fn page_limit(input: &Value) -> Result<usize, Error> {
+    match input.get("MaxRecords") {
+        None => Ok(100),
+        Some(v) => v
+            .as_u64()
+            .filter(|v| *v > 0 && *v <= 100)
+            .map(|v| v as usize)
+            .ok_or_else(|| invalid("MaxRecords must be between 1 and 100")),
+    }
+}
+fn iso(time: f64) -> String {
+    chrono::DateTime::from_timestamp_millis((time * 1000.0) as i64)
+        .expect("current timestamp")
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+fn put(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
+    let name = text(input, "AlarmName", 255)?;
+    for field in [
+        "Metrics",
+        "ExtendedStatistic",
+        "ThresholdMetricId",
+        "EvaluationCriteria",
+        "EvaluationInterval",
+        "EvaluationWindow",
+        "WarmUpConfiguration",
+        "ActionConfiguration",
+    ] {
+        if input.get(field).is_some() {
+            return Err(Error::unsupported(
+                format!("CloudWatch alarm {field}").as_str(),
+            ));
+        }
+    }
+    let namespace = text(input, "Namespace", 255)?;
+    let metric = text(input, "MetricName", 255)?;
+    let statistic = required(input, "Statistic")?;
+    if !STATISTICS.contains(&statistic) {
+        return Err(invalid("Invalid Statistic"));
+    }
+    let period = input["Period"]
+        .as_i64()
+        .filter(|v| *v > 0 && (*v % 60 == 0 || matches!(*v, 10 | 20 | 30)))
+        .ok_or_else(|| invalid("Alarm Period must be 10, 20, 30, or a positive multiple of 60"))?;
+    let periods = input["EvaluationPeriods"]
+        .as_i64()
+        .filter(|v| *v > 0)
+        .ok_or_else(|| invalid("EvaluationPeriods must be positive"))?;
+    let max_window = if period < 3600 { 86400 } else { 604800 };
+    if period.checked_mul(periods).is_none_or(|v| v > max_window) {
+        return Err(invalid(
+            "Alarm evaluation window exceeds its supported duration",
+        ));
+    }
+    if input
+        .get("DatapointsToAlarm")
+        .is_some_and(|v| !v.as_i64().is_some_and(|v| v > 0 && v <= periods))
+    {
+        return Err(invalid(
+            "DatapointsToAlarm must be between 1 and EvaluationPeriods",
+        ));
+    }
+    let threshold = number(&input["Threshold"], "Threshold")?;
+    let comparison = required(input, "ComparisonOperator")?;
+    if !COMPARISONS.contains(&comparison) {
+        return Err(Error::unsupported("CloudWatch anomaly detection alarms"));
+    }
+    let missing = input
+        .get("TreatMissingData")
+        .map(|v| {
+            v.as_str()
+                .filter(|v| matches!(*v, "breaching" | "notBreaching" | "missing" | "ignore"))
+                .ok_or_else(|| invalid("Invalid TreatMissingData"))
+        })
+        .transpose()?
+        .unwrap_or("missing");
+    let enabled = input
+        .get("ActionsEnabled")
+        .map(|v| {
+            v.as_bool()
+                .ok_or_else(|| invalid("ActionsEnabled must be a boolean"))
+        })
+        .transpose()?
+        .unwrap_or(true);
+    let dims = dimensions(input)?;
+    unit(input)?;
+    if input
+        .get("AlarmDescription")
+        .is_some_and(|v| !v.as_str().is_some_and(|v| v.len() <= 1024))
+    {
+        return Err(invalid("AlarmDescription must be at most 1024 characters"));
+    }
+    if input
+        .get("EvaluateLowSampleCountPercentile")
+        .is_some_and(|v| {
+            !v.as_str()
+                .is_some_and(|v| matches!(v, "evaluate" | "ignore"))
+        })
+    {
+        return Err(invalid("Invalid EvaluateLowSampleCountPercentile"));
+    }
+    let mut alarm = json!({"AlarmName":name,"AlarmArn":format!("arn:{}:cloudwatch:{}:{}:alarm:{name}",ctx.partition(),ctx.region,ctx.account),"AlarmConfigurationUpdatedTimestamp":now(),"ActionsEnabled":enabled,"Namespace":namespace,"MetricName":metric,"Dimensions":dims,"Statistic":statistic,"Period":period,"EvaluationPeriods":periods,"Threshold":threshold,"ComparisonOperator":comparison,"TreatMissingData":missing});
+    for key in [
+        "AlarmDescription",
+        "Unit",
+        "DatapointsToAlarm",
+        "EvaluateLowSampleCountPercentile",
+    ] {
+        if let Some(value) = input.get(key) {
+            alarm[key] = value.clone();
+        }
+    }
+    let prefix = format!(
+        "arn:{}:sns:{}:{}:",
+        ctx.partition(),
+        ctx.region,
+        ctx.account
+    );
+    for field in ["AlarmActions", "OKActions", "InsufficientDataActions"] {
+        let actions = input.get(field).cloned().unwrap_or(json!([]));
+        for action in actions
+            .as_array()
+            .filter(|v| v.len() <= 5)
+            .ok_or_else(|| invalid("At most 5 actions are allowed per state"))?
+        {
+            let arn = action
+                .as_str()
+                .ok_or_else(|| invalid("Alarm actions must be ARNs"))?;
+            if !arn.starts_with(&prefix) || arn.len() == prefix.len() {
+                return Err(Error::unsupported(
+                    "Only SNS alarm actions in the alarm's account and region are supported",
+                ));
+            }
+        }
+        alarm[field] = actions;
+    }
+    let tags = super::dashboards::tags(input.get("Tags"))?;
+    let existing = match load(db, ctx, &name) {
+        Ok(value) => Some(value),
+        Err(e) if e.code == "ResourceNotFound" => None,
+        Err(e) => return Err(e),
+    };
+    if let Some(existing) = &existing {
+        for key in [
+            "StateValue",
+            "StateReason",
+            "StateReasonData",
+            "StateUpdatedTimestamp",
+            "StateTransitionedTimestamp",
+        ] {
+            if let Some(value) = existing.get(key) {
+                alarm[key] = value.clone();
+            }
+        }
+    } else {
+        alarm["StateValue"] = json!("INSUFFICIENT_DATA");
+        alarm["StateReason"] = json!("Unchecked: Initial alarm creation");
+        alarm["StateUpdatedTimestamp"] = json!(now());
+        alarm["StateTransitionedTimestamp"] = alarm["StateUpdatedTimestamp"].clone();
+    }
+    db.execute("INSERT INTO cloudwatch_alarms(account,region,name,document,tags) VALUES (?1,?2,?3,?4,?5) ON CONFLICT(account,region,name) DO UPDATE SET document=excluded.document,evaluated_boundary=0,evaluated_sample=0",params![ctx.account,ctx.region,name,alarm.to_string(),serde_json::to_string(&tags)?])?;
+    history(
+        db,
+        ctx,
+        &name,
+        "ConfigurationUpdate",
+        if existing.is_some() {
+            "Alarm updated"
+        } else {
+            "Alarm created"
+        },
+        json!({"version":"1.0","type":if existing.is_some(){"Update"}else{"Create"},"updatedAlarm":alarm}),
+    )?;
+    Ok(json!({}))
+}
+
+pub(super) fn handle(
+    db: &Connection,
+    ctx: &Context,
+    action: &str,
+    input: &Value,
+) -> Result<Value, Error> {
+    match action {
+        "PutMetricAlarm" => put(db, ctx, input),
+        "DescribeAlarms" | "DescribeAlarmsForMetric" => describe(db, ctx, action, input),
+        "DescribeAlarmHistory" => describe_history(db, ctx, input),
+        "DeleteAlarms" | "EnableAlarmActions" | "DisableAlarmActions" => {
+            for name in names(input)? {
+                let mut alarm = match load(db, ctx, &name) {
+                    Ok(value) => value,
+                    Err(e) if e.code == "ResourceNotFound" => continue,
+                    Err(e) => return Err(e),
+                };
+                if action == "DeleteAlarms" {
+                    db.execute(
+                        "DELETE FROM cloudwatch_alarms WHERE account=?1 AND region=?2 AND name=?3",
+                        params![ctx.account, ctx.region, name],
+                    )?;
+                    history(
+                        db,
+                        ctx,
+                        &name,
+                        "ConfigurationUpdate",
+                        "Alarm deleted",
+                        json!({"version":"1.0","type":"Delete"}),
+                    )?;
+                } else {
+                    alarm["ActionsEnabled"] = json!(action == "EnableAlarmActions");
+                    alarm["AlarmConfigurationUpdatedTimestamp"] = json!(now());
+                    save(db, ctx, &alarm)?;
+                    history(
+                        db,
+                        ctx,
+                        &name,
+                        "ConfigurationUpdate",
+                        "Alarm actions updated",
+                        json!({"version":"1.0","type":"Update","updatedAlarm":alarm}),
+                    )?;
+                }
+            }
+            Ok(json!({}))
+        }
+        "SetAlarmState" => {
+            let name = required(input, "AlarmName")?;
+            let mut alarm = load(db, ctx, name)?;
+            let state = required(input, "StateValue")?;
+            if !STATES.contains(&state) {
+                return Err(invalid("Invalid StateValue"));
+            }
+            let reason = text(input, "StateReason", 1023)?;
+            let reason_data = input
+                .get("StateReasonData")
+                .map(|v| {
+                    let value = v.as_str().filter(|v| v.len() <= 4000).ok_or_else(|| {
+                        Error::new(
+                            "InvalidFormat",
+                            "StateReasonData must be a JSON string of at most 4000 characters",
+                        )
+                    })?;
+                    serde_json::from_str::<Value>(value).map_err(|_| {
+                        Error::new("InvalidFormat", "StateReasonData must be valid JSON")
+                    })?;
+                    Ok::<_, Error>(value.to_owned())
+                })
+                .transpose()?;
+            transition(db, ctx, &mut alarm, state, &reason, reason_data)?;
+            let (_, sample) = metric(db, ctx, &alarm)?;
+            let cadence = if alarm["Period"].as_i64().expect("period") < 60 {
+                10
+            } else {
+                60
+            };
+            db.execute("UPDATE cloudwatch_alarms SET evaluated_boundary=?4,evaluated_sample=?5 WHERE account=?1 AND region=?2 AND name=?3",params![ctx.account,ctx.region,name,(now() as i64/cadence)*cadence,sample])?;
+            Ok(json!({}))
+        }
+        "TagResource" | "UntagResource" | "ListTagsForResource" => {
+            let prefix = format!(
+                "arn:{}:cloudwatch:{}:{}:alarm:",
+                ctx.partition(),
+                ctx.region,
+                ctx.account
+            );
+            let name = required(input, "ResourceARN")?
+                .strip_prefix(&prefix)
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| missing("ResourceNotFoundException"))?;
+            let saved: Option<String> = db
+                .query_row(
+                    "SELECT tags FROM cloudwatch_alarms WHERE account=?1 AND region=?2 AND name=?3",
+                    params![ctx.account, ctx.region, name],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let mut tags: BTreeMap<String, String> =
+                serde_json::from_str(&saved.ok_or_else(|| missing("ResourceNotFoundException"))?)?;
+            if action == "ListTagsForResource" {
+                return Ok(
+                    json!({"Tags":tags.into_iter().map(|(key,value)|json!({"Key":key,"Value":value})).collect::<Vec<_>>()}),
+                );
+            }
+            if action == "TagResource" {
+                if input.get("Tags").is_none() {
+                    return Err(invalid("Tags is required"));
+                }
+                tags.extend(super::dashboards::tags(input.get("Tags"))?);
+                if tags.len() > 50 {
+                    return Err(invalid("An alarm can have at most 50 tags"));
+                }
+            } else {
+                for key in input["TagKeys"]
+                    .as_array()
+                    .filter(|v| v.len() <= 50)
+                    .ok_or_else(|| invalid("TagKeys must contain at most 50 entries"))?
+                {
+                    tags.remove(key.as_str().ok_or_else(|| invalid("Invalid tag key"))?);
+                }
+            }
+            db.execute(
+                "UPDATE cloudwatch_alarms SET tags=?4 WHERE account=?1 AND region=?2 AND name=?3",
+                params![ctx.account, ctx.region, name, serde_json::to_string(&tags)?],
+            )?;
+            Ok(json!({}))
+        }
+        _ => Err(Error::unsupported(action)),
+    }
+}
+fn describe(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
+    for field in ["ChildrenOfAlarmName", "ParentsOfAlarmName"] {
+        if input.get(field).is_some() {
+            return Err(Error::unsupported(
+                "CloudWatch composite alarm relationships",
+            ));
+        }
+    }
+    let filter_names = input.get("AlarmNames").map(|_| names(input)).transpose()?;
+    if filter_names.is_some() && input.get("AlarmNamePrefix").is_some() {
+        return Err(invalid("AlarmNames and AlarmNamePrefix cannot be combined"));
+    }
+    let prefix = input
+        .get("AlarmNamePrefix")
+        .map(|v| v.as_str().ok_or_else(|| invalid("Invalid AlarmNamePrefix")))
+        .transpose()?
+        .unwrap_or("");
+    let state = input
+        .get("StateValue")
+        .map(|v| {
+            v.as_str()
+                .filter(|v| STATES.contains(v))
+                .ok_or_else(|| invalid("Invalid StateValue"))
+        })
+        .transpose()?;
+    let action_prefix = input
+        .get("ActionPrefix")
+        .map(|v| v.as_str().ok_or_else(|| invalid("Invalid ActionPrefix")))
+        .transpose()?;
+    let include = if let Some(types) = input.get("AlarmTypes") {
+        let types = types
+            .as_array()
+            .ok_or_else(|| invalid("Invalid AlarmTypes"))?;
+        if types.iter().any(|v| {
+            !v.as_str()
+                .is_some_and(|v| matches!(v, "MetricAlarm" | "CompositeAlarm" | "LogAlarm"))
+        }) {
+            return Err(invalid("Invalid AlarmTypes"));
+        }
+        types.iter().any(|v| v == "MetricAlarm")
+    } else {
+        true
+    };
+    let dims = if action == "DescribeAlarmsForMetric" {
+        text(input, "Namespace", 255)?;
+        text(input, "MetricName", 255)?;
+        unit(input)?;
+        if input
+            .get("Statistic")
+            .is_some_and(|v| !v.as_str().is_some_and(|v| STATISTICS.contains(&v)))
+        {
+            return Err(invalid("Invalid Statistic"));
+        }
+        if input
+            .get("Period")
+            .is_some_and(|v| !v.as_i64().is_some_and(|v| v > 0))
+        {
+            return Err(invalid("Period must be positive"));
+        }
+        Some(dimensions(input)?)
+    } else {
+        None
+    };
+    let mut statement = db.prepare(
+        "SELECT document FROM cloudwatch_alarms WHERE account=?1 AND region=?2 ORDER BY name",
+    )?;
+    let mut alarms = Vec::new();
+    for row in statement.query_map(params![ctx.account, ctx.region], |r| r.get::<_, String>(0))? {
+        let alarm: Value = serde_json::from_str(&row?)?;
+        let name = required(&alarm, "AlarmName")?;
+        if !include
+            || !name.starts_with(prefix)
+            || filter_names
+                .as_ref()
+                .is_some_and(|v| !v.iter().any(|v| v == name))
+            || state.is_some_and(|v| alarm["StateValue"] != v)
+        {
+            continue;
+        }
+        if action_prefix.is_some_and(|prefix| {
+            !["OKActions", "AlarmActions", "InsufficientDataActions"]
+                .iter()
+                .any(|key| {
+                    alarm[*key].as_array().is_some_and(|v| {
+                        v.iter()
+                            .any(|v| v.as_str().is_some_and(|v| v.starts_with(prefix)))
+                    })
+                })
+        }) {
+            continue;
+        }
+        if let Some(dims) = &dims {
+            if alarm["Namespace"] != input["Namespace"]
+                || alarm["MetricName"] != input["MetricName"]
+                || alarm["Dimensions"] != *dims
+            {
+                continue;
+            }
+            if ["Statistic", "ExtendedStatistic", "Period", "Unit"]
+                .iter()
+                .any(|k| input.get(*k).is_some_and(|v| alarm[*k] != *v))
+            {
+                continue;
+            }
+        }
+        alarms.push(alarm);
+    }
+    if action == "DescribeAlarmsForMetric" {
+        return Ok(json!({"MetricAlarms":alarms}));
+    }
+    let limit = page_limit(input)?;
+    let scope = scope(ctx, action, input);
+    let (offset, _) = cursor(input, &scope)?.unwrap_or((0, 0));
+    let more = alarms.len().saturating_sub(offset) > limit;
+    let mut result = json!({"MetricAlarms":alarms.into_iter().skip(offset).take(limit).collect::<Vec<_>>(),"CompositeAlarms":[]});
+    if more {
+        result["NextToken"] = token(&scope, offset + limit, 0);
+    }
+    Ok(result)
+}
+fn describe_history(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
+    if input.get("AlarmContributorId").is_some() {
+        return Err(Error::unsupported("CloudWatch contributor alarms"));
+    }
+    let limit = page_limit(input)?;
+    let start = input
+        .get("StartDate")
+        .map(|v| number(v, "StartDate"))
+        .transpose()?
+        .unwrap_or(now() - 30.0 * 86400.0)
+        .max(now() - 30.0 * 86400.0);
+    let end = input
+        .get("EndDate")
+        .map(|v| number(v, "EndDate"))
+        .transpose()?
+        .unwrap_or(f64::MAX);
+    let ascending = match input.get("ScanBy") {
+        None => false,
+        Some(v) if v == "TimestampDescending" => false,
+        Some(v) if v == "TimestampAscending" => true,
+        _ => return Err(invalid("Invalid ScanBy")),
+    };
+    let kind = input
+        .get("HistoryItemType")
+        .map(|v| {
+            v.as_str()
+                .filter(|v| {
+                    matches!(
+                        *v,
+                        "ConfigurationUpdate"
+                            | "StateUpdate"
+                            | "Action"
+                            | "AlarmContributorAction"
+                            | "AlarmContributorStateUpdate"
+                    )
+                })
+                .ok_or_else(|| invalid("Invalid HistoryItemType"))
+        })
+        .transpose()?;
+    let name = input
+        .get("AlarmName")
+        .map(|v| v.as_str().ok_or_else(|| invalid("Invalid AlarmName")))
+        .transpose()?;
+    if let Some(types) = input.get("AlarmTypes") {
+        let types = types
+            .as_array()
+            .ok_or_else(|| invalid("Invalid AlarmTypes"))?;
+        if types.iter().any(|v| {
+            !v.as_str()
+                .is_some_and(|v| matches!(v, "MetricAlarm" | "CompositeAlarm" | "LogAlarm"))
+        }) {
+            return Err(invalid("Invalid AlarmTypes"));
+        }
+        if !types.iter().any(|v| v == "MetricAlarm") {
+            return Ok(json!({"AlarmHistoryItems":[]}));
+        }
+    }
+    let scope = scope(ctx, "DescribeAlarmHistory", input);
+    let (offset, watermark) = cursor(input, &scope)?.unwrap_or((
+        0,
+        db.query_row(
+            "SELECT COALESCE(MAX(id),0) FROM cloudwatch_alarm_history",
+            [],
+            |r| r.get(0),
+        )?,
+    ));
+    let mut statement=db.prepare(&format!("SELECT name,timestamp,kind,summary,data FROM cloudwatch_alarm_history WHERE account=?1 AND region=?2 AND timestamp>=?3 AND timestamp<=?4 AND (?5 IS NULL OR name=?5) AND (?6 IS NULL OR kind=?6) AND id<=?7 ORDER BY id {} LIMIT ?8 OFFSET ?9",if ascending{"ASC"}else{"DESC"}))?;
+    let mut rows=statement.query_map(params![ctx.account,ctx.region,start,end,name,kind,watermark,(limit+1) as i64,offset as i64],|r|Ok(json!({"AlarmName":r.get::<_,String>(0)?,"AlarmType":"MetricAlarm","Timestamp":r.get::<_,f64>(1)?,"HistoryItemType":r.get::<_,String>(2)?,"HistorySummary":r.get::<_,String>(3)?,"HistoryData":r.get::<_,String>(4)?})))?.collect::<Result<Vec<_>,_>>()?;
+    let more = rows.len() > limit;
+    rows.truncate(limit);
+    let mut result = json!({"AlarmHistoryItems":rows});
+    if more {
+        result["NextToken"] = token(&scope, offset + limit, watermark);
+    }
+    Ok(result)
+}
+
+fn transition(
+    db: &Connection,
+    ctx: &Context,
+    alarm: &mut Value,
+    state: &str,
+    reason: &str,
+    reason_data: Option<String>,
+) -> Result<(), Error> {
+    let old = json!({"stateValue":alarm["StateValue"],"stateReason":alarm["StateReason"],"stateReasonData":alarm.get("StateReasonData").and_then(Value::as_str).and_then(|v|serde_json::from_str::<Value>(v).ok())});
+    let changed = alarm["StateValue"] != state;
+    alarm["StateValue"] = json!(state);
+    alarm["StateReason"] = json!(reason);
+    alarm["StateUpdatedTimestamp"] = json!(now());
+    if let Some(data) = reason_data {
+        alarm["StateReasonData"] = json!(data);
+    } else {
+        alarm
+            .as_object_mut()
+            .expect("alarm")
+            .remove("StateReasonData");
+    }
+    if changed {
+        alarm["StateTransitionedTimestamp"] = alarm["StateUpdatedTimestamp"].clone();
+    }
+    save(db, ctx, alarm)?;
+    if !changed {
+        return Ok(());
+    }
+    let name = required(alarm, "AlarmName")?;
+    history(
+        db,
+        ctx,
+        name,
+        "StateUpdate",
+        &format!(
+            "Alarm updated from {} to {state}",
+            old["stateValue"].as_str().expect("state")
+        ),
+        json!({"version":"1.0","oldState":old,"newState":{"stateValue":state,"stateReason":reason,"stateReasonData":alarm.get("StateReasonData").and_then(Value::as_str).and_then(|v|serde_json::from_str::<Value>(v).ok())}}),
+    )?;
+    if alarm["ActionsEnabled"] != true {
+        return Ok(());
+    }
+    let field = match state {
+        "ALARM" => "AlarmActions",
+        "OK" => "OKActions",
+        _ => "InsufficientDataActions",
+    };
+    let mut trigger = json!({});
+    for key in [
+        "MetricName",
+        "Namespace",
+        "Statistic",
+        "Unit",
+        "Period",
+        "EvaluationPeriods",
+        "DatapointsToAlarm",
+        "ComparisonOperator",
+        "Threshold",
+        "TreatMissingData",
+        "EvaluateLowSampleCountPercentile",
+    ] {
+        if let Some(v) = alarm.get(key) {
+            trigger[key] = v.clone();
+        }
+    }
+    trigger["StatisticType"] = json!("Statistic");
+    trigger["Dimensions"] = json!(
+        alarm["Dimensions"]
+            .as_array()
+            .expect("dimensions")
+            .iter()
+            .map(|v| json!({"name":v["Name"],"value":v["Value"]}))
+            .collect::<Vec<_>>()
+    );
+    let message=json!({"AlarmName":name,"AlarmDescription":alarm["AlarmDescription"],"AWSAccountId":ctx.account,"AlarmArn":alarm["AlarmArn"],"NewStateValue":state,"NewStateReason":reason,"StateChangeTime":iso(now()),"Region":ctx.region,"OldStateValue":old["stateValue"],"OKActions":alarm["OKActions"],"AlarmActions":alarm["AlarmActions"],"InsufficientDataActions":alarm["InsufficientDataActions"],"Trigger":trigger}).to_string();
+    let subject = format!("{state}: \"{name}\" in {}", ctx.region)
+        .chars()
+        .take(100)
+        .collect::<String>();
+    let mut targets = HashSet::new();
+    for target in alarm[field].as_array().expect("actions") {
+        let target = target.as_str().expect("ARN");
+        if targets.insert(target) {
+            db.execute("INSERT INTO cloudwatch_alarm_actions(account,region,name,target,message,subject,available) VALUES (?1,?2,?3,?4,?5,?6,?7)",params![ctx.account,ctx.region,name,target,message,subject,now()])?;
+        }
+    }
+    Ok(())
+}
+fn metric(db: &Connection, ctx: &Context, alarm: &Value) -> Result<(Option<i64>, i64), Error> {
+    let id:Option<i64>=db.query_row("SELECT id FROM cloudwatch_metrics WHERE account=?1 AND region=?2 AND namespace=?3 AND name=?4 AND dimensions=?5",params![ctx.account,ctx.region,required(alarm,"Namespace")?,required(alarm,"MetricName")?,alarm["Dimensions"].to_string()],|r|r.get(0)).optional()?;
+    let sample = db.query_row(
+        "SELECT COALESCE(MAX(id),0) FROM cloudwatch_samples WHERE metric=?1",
+        [id],
+        |r| r.get(0),
+    )?;
+    Ok((id, sample))
+}
+fn evaluate(
+    db: &Connection,
+    ctx: &Context,
+    alarm: &mut Value,
+    id: Option<i64>,
+    end: i64,
+) -> Result<(), Error> {
+    let period = alarm["Period"].as_i64().expect("period");
+    let n = alarm["EvaluationPeriods"].as_i64().expect("periods");
+    let m = alarm["DatapointsToAlarm"].as_i64().unwrap_or(n);
+    let start = end - (n + 2) * period;
+    let mut statement=db.prepare("SELECT CAST((timestamp-?1)/?2 AS INTEGER),unit,SUM(sample_count),SUM(sum),MIN(minimum),MAX(maximum) FROM cloudwatch_samples WHERE metric=?3 AND timestamp>=?1 AND timestamp<?4 AND (?5 IS NULL OR unit=?5) AND (resolution=1 OR ?2>=60) GROUP BY 1,2 ORDER BY 1 DESC,2")?;
+    let mut units = HashSet::new();
+    let mut points = Vec::new();
+    let statistic = required(alarm, "Statistic")?;
+    for row in statement.query_map(
+        params![start, period, id, end, alarm["Unit"].as_str()],
+        |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, f64>(2)?,
+                r.get::<_, f64>(3)?,
+                r.get::<_, f64>(4)?,
+                r.get::<_, f64>(5)?,
+            ))
+        },
+    )? {
+        let (bucket, unit, count, sum, min, max) = row?;
+        units.insert(unit);
+        let value = match statistic {
+            "Average" => sum / count,
+            "Sum" => sum,
+            "SampleCount" => count,
+            "Minimum" => min,
+            _ => max,
+        };
+        points.push(json!({"timestamp":iso((start+bucket*period) as f64),"sampleCount":count,"value":value}));
+    }
+    if units.len() > 1 {
+        return transition(
+            db,
+            ctx,
+            alarm,
+            "INSUFFICIENT_DATA",
+            "The metric contains multiple units; specify Unit for alarm evaluation",
+            None,
+        );
+    }
+    points.truncate(n as usize);
+    let threshold = alarm["Threshold"].as_f64().expect("threshold");
+    let operator = required(alarm, "ComparisonOperator")?;
+    let breaching = points
+        .iter()
+        .filter(|point| {
+            let v = point["value"].as_f64().expect("value");
+            match operator {
+                "GreaterThanThreshold" => v > threshold,
+                "GreaterThanOrEqualToThreshold" => v >= threshold,
+                "LessThanThreshold" => v < threshold,
+                _ => v <= threshold,
+            }
+        })
+        .count() as i64;
+    let absent = n - points.len() as i64;
+    let state = if breaching >= m {
+        "ALARM"
+    } else if n - absent - breaching > n - m {
+        "OK"
+    } else {
+        match alarm["TreatMissingData"].as_str().expect("missing policy") {
+            "breaching" => {
+                if breaching + absent >= m {
+                    "ALARM"
+                } else {
+                    "OK"
+                }
+            }
+            "notBreaching" => "OK",
+            "ignore" => return Ok(()),
+            _ => "INSUFFICIENT_DATA",
+        }
+    };
+    let reason = format!(
+        "{breaching} of {n} evaluated datapoints breached threshold {threshold}; {absent} datapoints were missing (required: {m})"
+    );
+    let data=json!({"version":"1.0","queryDate":iso(now()),"startDate":iso(start as f64),"statistic":statistic,"period":period,"threshold":threshold,"recentDatapoints":points.iter().map(|p|p["value"].clone()).collect::<Vec<_>>(),"evaluatedDatapoints":points}).to_string();
+    transition(db, ctx, alarm, state, &reason, Some(data))
+}
+
+/// Evaluate due alarms and atomically transfer pending notifications into SNS's outbox.
+pub fn tick(store: &Store) -> Result<(), Error> {
+    let mut db = store.lock()?;
+    let tx = db.transaction()?;
+    let rows = {
+        let mut statement=tx.prepare("SELECT account,region,document,evaluated_boundary,evaluated_sample FROM cloudwatch_alarms ORDER BY account,region,name")?;
+        statement
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, i64>(4)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    for (account, region, document, evaluated_boundary, evaluated_sample) in rows {
+        let ctx = Context {
+            account,
+            region,
+            endpoint: String::new(),
+            identity: None,
+            access_key: String::new(),
+        };
+        let mut alarm: Value = serde_json::from_str(&document)?;
+        let period = alarm["Period"].as_i64().expect("period");
+        let cadence = if period < 60 { 10 } else { 60 };
+        let boundary = (now() as i64 / cadence) * cadence;
+        let (id, sample) = metric(&tx, &ctx, &alarm)?;
+        if boundary == evaluated_boundary && sample == evaluated_sample {
+            continue;
+        }
+        evaluate(&tx, &ctx, &mut alarm, id, boundary)?;
+        tx.execute("UPDATE cloudwatch_alarms SET evaluated_boundary=?4,evaluated_sample=?5 WHERE account=?1 AND region=?2 AND name=?3",params![ctx.account,ctx.region,required(&alarm,"AlarmName")?,boundary,sample])?;
+    }
+    #[cfg(feature = "sns")]
+    deliver(&tx)?;
+    tx.commit()?;
+    Ok(())
+}
+#[cfg(feature = "sns")]
+fn deliver(db: &Connection) -> Result<(), Error> {
+    use sha2::{Digest, Sha256};
+    let rows = {
+        let mut statement=db.prepare("SELECT id,account,region,name,target,message,subject,attempts,last_error FROM cloudwatch_alarm_actions WHERE available<=?1 ORDER BY id LIMIT 100")?;
+        statement
+            .query_map([now()], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, u32>(7)?,
+                    r.get::<_, Option<String>>(8)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    for (id, account, region, name, target, message, subject, attempts, previous_error) in rows {
+        let ctx = Context {
+            account,
+            region,
+            endpoint: String::new(),
+            identity: None,
+            access_key: String::new(),
+        };
+        let mut input = json!({"TopicArn":target,"Message":message,"Subject":subject});
+        if target.ends_with(".fifo") {
+            input["MessageGroupId"] = json!(format!(
+                "{:x}",
+                Sha256::digest(format!("{}:{}:{name}", ctx.account, ctx.region).as_bytes())
+            ));
+            input["MessageDeduplicationId"] = json!(format!("cloudwatch-alarm-{id}"));
+        }
+        db.execute_batch("SAVEPOINT cloudwatch_action")?;
+        match crate::sns::publish(db, &ctx, &input) {
+            Ok(_) => {
+                db.execute_batch("RELEASE cloudwatch_action")?;
+                db.execute("DELETE FROM cloudwatch_alarm_actions WHERE id=?1", [id])?;
+                history(
+                    db,
+                    &ctx,
+                    &name,
+                    "Action",
+                    &format!("Successfully executed action {target}"),
+                    json!({"version":"1.0","actionState":"Succeeded","notificationResource":target}),
+                )?;
+            }
+            Err(error) => {
+                db.execute_batch("ROLLBACK TO cloudwatch_action; RELEASE cloudwatch_action")?;
+                let message = error.to_string();
+                if previous_error.as_deref() != Some(&message) {
+                    history(
+                        db,
+                        &ctx,
+                        &name,
+                        "Action",
+                        &format!("Failed to execute action {target}"),
+                        json!({"version":"1.0","actionState":"Failed","notificationResource":target,"error":message}),
+                    )?;
+                }
+                db.execute("UPDATE cloudwatch_alarm_actions SET attempts=?2,available=?3,last_error=?4 WHERE id=?1",params![id,attempts.saturating_add(1),now()+((1_u64<<attempts.min(6)).min(60)) as f64,message])?;
+            }
+        }
+    }
+    Ok(())
+}

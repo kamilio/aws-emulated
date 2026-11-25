@@ -485,6 +485,39 @@ impl Store {
                 modified REAL NOT NULL,
                 tags TEXT NOT NULL,
                 PRIMARY KEY(account,partition,name)
+            );
+            CREATE TABLE IF NOT EXISTS cloudwatch_alarms (
+                account TEXT NOT NULL,
+                region TEXT NOT NULL,
+                name TEXT NOT NULL,
+                document TEXT NOT NULL,
+                tags TEXT NOT NULL,
+                evaluated_boundary INTEGER NOT NULL DEFAULT 0,
+                evaluated_sample INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY(account,region,name)
+            );
+            CREATE TABLE IF NOT EXISTS cloudwatch_alarm_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                account TEXT NOT NULL,
+                region TEXT NOT NULL,
+                name TEXT NOT NULL,
+                timestamp REAL NOT NULL,
+                kind TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                data TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS cloudwatch_alarm_history_owner ON cloudwatch_alarm_history(account,region,name,id);
+            CREATE TABLE IF NOT EXISTS cloudwatch_alarm_actions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                account TEXT NOT NULL,
+                region TEXT NOT NULL,
+                name TEXT NOT NULL,
+                target TEXT NOT NULL,
+                message TEXT NOT NULL,
+                subject TEXT NOT NULL,
+                available REAL NOT NULL,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                last_error TEXT
             );",
         )?;
         Ok(Self {
