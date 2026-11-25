@@ -269,7 +269,7 @@ fn route(key: &str) -> Result<(), Error> {
             if name.ends_with('+') && i != segments.len() - 1 {
                 return Err(invalid("Greedy route parameter must be last"));
             }
-            let name = name.trim_end_matches('+');
+            let name = name.strip_suffix('+').unwrap_or(name);
             if name.is_empty()
                 || !name.bytes().all(|v| v.is_ascii_alphanumeric() || v == b'_')
                 || !names.insert(name)

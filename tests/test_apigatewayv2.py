@@ -102,3 +102,17 @@ def test_s3_signed_paths_are_not_hijacked(emulator):
     response = requests.get(endpoint + '/v2/apis', headers={'Authorization': 'AWS4-HMAC-SHA256 Credential=test/20261125/us-east-1/s3/aws4_request, SignedHeaders=host, Signature=test'}, timeout=5)
     assert response.status_code == 404
     assert '<Code>NoSuchBucket</Code>' in response.text
+
+
+def test_route_parameter_conflicts_and_failed_updates_are_atomic(emulator):
+    _, endpoint, _ = emulator(); api = client(endpoint, 'apigatewayv2')
+    created, integration, _ = setup(api)
+    aid, target = created['ApiId'], 'integrations/' + integration['IntegrationId']
+    first = api.create_route(ApiId=aid, RouteKey='GET /orders/{id}/items', Target=target)
+    error('BadRequestException', api.create_route, ApiId=aid, RouteKey='GET /orders/{name}/billing', Target=target)
+    error('BadRequestException', api.create_route, ApiId=aid, RouteKey='GET /{proxy++}', Target=target)
+    second = api.create_route(ApiId=aid, RouteKey='GET /orders/latest', Target=target)
+    error('BadRequestException', api.update_route, ApiId=aid, RouteId=second['RouteId'], RouteKey='GET /orders/{name}')
+    assert api.get_route(ApiId=aid, RouteId=second['RouteId'])['RouteKey'] == 'GET /orders/latest'
+    api.create_route(ApiId=aid, RouteKey='POST /orders/{name}', Target=target)
+    assert len(api.get_routes(ApiId=aid)['Items']) == 4

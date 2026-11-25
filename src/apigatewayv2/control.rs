@@ -199,6 +199,13 @@ pub(super) fn dispatch(
                         resource(db, api_id, kind, id)?
                     }
                     "DELETE" => {
+                        if kind == "integrations"
+                            && resources(db, api_id, "routes")?
+                                .iter()
+                                .any(|(_, v)| v["target"] == format!("integrations/{id}"))
+                        {
+                            return Err(conflict("Integration is still referenced by a route"));
+                        }
                         if kind == "deployments"
                             && resources(db, api_id, "stages")?
                                 .iter()
@@ -258,11 +265,31 @@ fn relations(
                     .ok_or_else(|| invalid("Invalid integration target"))?,
             )?;
         }
-        if resources(db, api, kind)?
-            .iter()
-            .any(|(other, v)| other != id && v["routeKey"] == value["routeKey"])
-        {
-            return Err(conflict("Route already exists"));
+        let key = required(value, "routeKey")?;
+        for (other, route) in resources(db, api, kind)? {
+            if other == id {
+                continue;
+            }
+            let other_key = required(&route, "routeKey")?;
+            if key == other_key {
+                return Err(conflict("Route already exists"));
+            }
+            if let (Some((method, path)), Some((other_method, other_path))) =
+                (key.split_once(' '), other_key.split_once(' '))
+            {
+                if method != other_method {
+                    continue;
+                }
+                for (segment, other) in path.split('/').zip(other_path.split('/')) {
+                    if segment == other {
+                        continue;
+                    }
+                    if segment.starts_with('{') && other.starts_with('{') {
+                        return Err(invalid("Route parameters conflict at the same path level"));
+                    }
+                    break;
+                }
+            }
         }
     }
     if kind == "stages" {
@@ -302,25 +329,35 @@ fn auto_deploy(db: &Connection, api: &str) -> Result<(), Error> {
     if stages.is_empty() {
         return Ok(());
     }
-    let snapshot = snapshot(db, api)?;
-    if snapshot["routes"].as_array().is_none_or(Vec::is_empty) {
-        return Ok(());
-    }
-    let snapshot = snapshot.to_string();
-    for (stage_id, mut stage) in stages {
+    let snapshot = snapshot(db, api)?.to_string();
+    let mut pending = Vec::new();
+    let mut existing = None;
+    for (stage_id, stage) in stages {
         if let Some(previous) = stage["deploymentId"].as_str() {
             let old: Option<String> = db.query_row("SELECT snapshot FROM apigateway_resources WHERE api=?1 AND kind='deployments' AND id=?2",params![api,previous],|r|r.get(0)).optional()?.flatten();
             if old.as_deref() == Some(&snapshot) {
+                existing = Some(previous.to_owned());
                 continue;
             }
         }
-        let id = id();
-        let deployment = json!({"deploymentId":id,"autoDeployed":true,"createdDate":now(),"deploymentStatus":"DEPLOYED"});
-        save(db, api, "deployments", &id, &deployment)?;
-        db.execute("UPDATE apigateway_resources SET snapshot=?3 WHERE api=?1 AND kind='deployments' AND id=?2",params![api,id,snapshot])?;
-        stage["deploymentId"] = json!(id);
-        stage["lastUpdatedDate"] = json!(now());
-        save(db, api, "stages", &stage_id, &stage)?;
+        pending.push((stage_id, stage));
+    }
+    if !pending.is_empty() {
+        let id = match existing {
+            Some(id) => id,
+            None => {
+                let id = id();
+                let deployment = json!({"deploymentId":id,"autoDeployed":true,"createdDate":now(),"deploymentStatus":"DEPLOYED"});
+                save(db, api, "deployments", &id, &deployment)?;
+                db.execute("UPDATE apigateway_resources SET snapshot=?3 WHERE api=?1 AND kind='deployments' AND id=?2",params![api,id,snapshot])?;
+                id
+            }
+        };
+        for (stage_id, mut stage) in pending {
+            stage["deploymentId"] = json!(id);
+            stage["lastUpdatedDate"] = json!(now());
+            save(db, api, "stages", &stage_id, &stage)?;
+        }
     }
     Ok(())
 }

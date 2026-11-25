@@ -183,3 +183,31 @@ def test_standalone_http_proxy_and_disabled_lambda_persistence(emulator, backend
     with sqlite3.connect(database) as db:
         tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     assert tables == {'apigateway_apis', 'apigateway_resources'}
+
+
+def test_last_route_deletion_releases_empty_snapshot_and_preserves_manual_stage(emulator, backend):
+    process, endpoint, _ = emulator(); api = client(endpoint, 'apigatewayv2')
+    created, integration, route = setup(api, backend + '/snapshot')
+    aid, url = created['ApiId'], created['ApiEndpoint']
+    api.create_stage(ApiId=aid, StageName='$default', AutoDeploy=True)
+    api.create_stage(ApiId=aid, StageName='automatic', AutoDeploy=True)
+    old = api.get_stage(ApiId=aid, StageName='$default')['DeploymentId']
+    assert api.get_stage(ApiId=aid, StageName='automatic')['DeploymentId'] == old
+    api.create_stage(ApiId=aid, StageName='manual', DeploymentId=old)
+    from test_apigatewayv2 import error
+    error('ConflictException', api.delete_integration, ApiId=aid, IntegrationId=integration['IntegrationId'])
+    assert requests.get(url + '/request', timeout=5).json()['path'] == '/snapshot'
+    api.delete_route(ApiId=aid, RouteId=route['RouteId'])
+    current = api.get_stage(ApiId=aid, StageName='$default')['DeploymentId']
+    assert current != old
+    assert api.get_stage(ApiId=aid, StageName='automatic')['DeploymentId'] == current
+    assert api.get_stage(ApiId=aid, StageName='manual')['DeploymentId'] == old
+    api.delete_integration(ApiId=aid, IntegrationId=integration['IntegrationId'])
+    process.kill(); process.wait(timeout=10); emulator()
+    for stage in ['', '/automatic']:
+        assert requests.get(url + stage + '/request', timeout=5).status_code == 404
+    assert requests.get(url + '/manual/request', timeout=5).json()['path'] == '/snapshot'
+    count = len(api.get_deployments(ApiId=aid)['Items'])
+    error('BadRequestException', api.create_deployment, ApiId=aid, StageName='manual')
+    assert len(api.get_deployments(ApiId=aid)['Items']) == count
+    assert api.get_stage(ApiId=aid, StageName='manual')['DeploymentId'] == old
