@@ -12,15 +12,14 @@ fn now() -> f64 {
 }
 
 pub(super) fn enqueue(
-    store: &Store,
+    db: &Connection,
     ctx: &Context,
     name: &str,
     version: &str,
     executed_version: &str,
     payload: &[u8],
 ) -> Result<(), Error> {
-    let db = store.lock()?;
-    if !exists(&db, ctx, name, version)? || !exists(&db, ctx, name, executed_version)? {
+    if !exists(db, ctx, name, version)? || !exists(db, ctx, name, executed_version)? {
         return Err(not_found("Function not found"));
     }
     let time = now();

@@ -88,6 +88,7 @@ impl Request {
                 .ok_or_else(|| Error::new("InvalidAction", "Invalid X-Amz-Target"))?;
             let service = match prefix {
                 "AmazonSQS" => "sqs",
+                "AWSEvents" => "events",
                 "GraniteServiceVersion20100801" => "cloudwatch",
                 "AmazonSSM" => "ssm",
                 "Logs" | "Logs_20140328" => "logs",

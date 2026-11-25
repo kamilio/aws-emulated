@@ -128,7 +128,7 @@ pub async fn handle(
             })?;
             if invocation_type == "Event" {
                 events::enqueue(
-                    store,
+                    &*store.lock()?,
                     &ctx,
                     &name,
                     &version,
@@ -978,4 +978,22 @@ fn precondition(message: &str) -> Error {
     let mut error = Error::new("PreconditionFailedException", message);
     error.status = StatusCode::PRECONDITION_FAILED;
     error
+}
+
+/// Queue a service-triggered invocation inside the caller's transaction.
+#[cfg(feature = "eventbridge")]
+pub(crate) fn enqueue_event(
+    db: &Connection,
+    ctx: &Context,
+    arn: &str,
+    payload: &[u8],
+) -> Result<(), Error> {
+    if payload.len() > 1024 * 1024 {
+        return Err(invalid("Async Lambda payload exceeds 1 MiB"));
+    }
+    serde_json::from_slice::<Value>(payload)
+        .map_err(|_| invalid("Invocation payload must be JSON"))?;
+    let (name, version) = resolve(ctx, arn, None)?;
+    let executed = aliases::version(db, ctx, &name, &version, true)?;
+    events::enqueue(db, ctx, &name, &version, &executed, payload)
 }

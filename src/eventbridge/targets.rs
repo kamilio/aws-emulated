@@ -1,0 +1,412 @@
+use super::*;
+
+pub(super) fn role(ctx: &Context, value: &Value) -> Result<(), Error> {
+    let prefix = format!("arn:{}:iam::{}:role/", ctx.partition(), ctx.account);
+    if !value
+        .as_str()
+        .is_some_and(|v| v.starts_with(&prefix) && v.len() > prefix.len() && v.len() <= 1600)
+    {
+        return Err(invalid("RoleArn must identify a local account role"));
+    }
+    Ok(())
+}
+fn service<'a>(ctx: &Context, resource: &'a str) -> Result<&'a str, Error> {
+    let parts: Vec<_> = resource.split(':').collect();
+    if resource.len() > 1600
+        || parts.len() < 6
+        || parts[0] != "arn"
+        || parts[1] != ctx.partition()
+        || parts[3] != ctx.region
+        || parts[4] != ctx.account
+        || parts[5].is_empty()
+    {
+        return Err(invalid(
+            "Targets must belong to this account, region and partition",
+        ));
+    }
+    match parts[2] {
+        "sqs" if parts.len() == 6 => Ok("sqs"),
+        "sns" if parts.len() == 6 && !resource.ends_with(".fifo") => Ok("sns"),
+        "lambda"
+            if (parts.len() == 7 || parts.len() == 8)
+                && parts[5] == "function"
+                && !parts[6].is_empty() =>
+        {
+            Ok("lambda")
+        }
+        _ => Err(Error::unsupported(
+            "EventBridge target type; supported targets are SQS, standard SNS and Lambda",
+        )),
+    }
+}
+fn validate(ctx: &Context, target: &Value) -> Result<(), Error> {
+    name(required(target, "Id")?, 64)?;
+    let kind = service(ctx, required(target, "Arn")?)?;
+    if let Some(v) = target.get("RoleArn") {
+        role(ctx, v)?;
+    }
+    for field in [
+        "KinesisParameters",
+        "RunCommandParameters",
+        "EcsParameters",
+        "BatchParameters",
+        "HttpParameters",
+        "RedshiftDataParameters",
+        "SageMakerPipelineParameters",
+        "AppSyncParameters",
+    ] {
+        if target.get(field).is_some() {
+            return Err(Error::unsupported(&format!("EventBridge {field}")));
+        }
+    }
+    if let Some(sqs) = target.get("SqsParameters") {
+        if !sqs.is_object() {
+            return Err(invalid("SqsParameters must be an object"));
+        }
+        if kind != "sqs" {
+            return Err(invalid("SqsParameters requires an SQS target"));
+        }
+        if let Some(group) = sqs.get("MessageGroupId")
+            && !group.as_str().is_some_and(|v| {
+                !v.is_empty() && v.len() <= 100 && v.bytes().all(|b| b.is_ascii_graphic())
+            })
+        {
+            return Err(invalid("Invalid MessageGroupId"));
+        }
+    }
+    if required(target, "Arn")?.ends_with(".fifo")
+        && target["SqsParameters"]["MessageGroupId"].as_str().is_none()
+    {
+        return Err(invalid("FIFO SQS targets require MessageGroupId"));
+    }
+    if let Some(retry) = target.get("RetryPolicy") {
+        if !retry.is_object() {
+            return Err(invalid("RetryPolicy must be an object"));
+        }
+        for (key, min, max) in [
+            ("MaximumRetryAttempts", 0, 185),
+            ("MaximumEventAgeInSeconds", 60, 86400),
+        ] {
+            if retry
+                .get(key)
+                .is_some_and(|v| !v.as_u64().is_some_and(|v| v >= min && v <= max))
+            {
+                return Err(invalid(format!("Invalid {key}")));
+            }
+        }
+    }
+    if let Some(dlq) = target.get("DeadLetterConfig") {
+        if !dlq.is_object() {
+            return Err(invalid("DeadLetterConfig must be an object"));
+        }
+        if let Some(arn) = dlq.get("Arn") {
+            let arn = arn
+                .as_str()
+                .ok_or_else(|| invalid("Invalid dead-letter ARN"))?;
+            if service(ctx, arn)? != "sqs" || arn.ends_with(".fifo") {
+                return Err(invalid("Dead letters require a standard SQS queue"));
+            }
+        }
+    }
+    super::input::validate(target)
+}
+pub(super) fn handle(
+    db: &Connection,
+    ctx: &Context,
+    action: &str,
+    input: &Value,
+) -> Result<Value, Error> {
+    let selected = bus_name(ctx, input.get("EventBusName"))?;
+    bus(db, ctx, &selected)?;
+    let n = required(input, "Rule")?;
+    rule(db, ctx, &selected, n)?;
+    if action == "ListTargetsByRule" {
+        let mut stmt=db.prepare("SELECT document FROM eventbridge_targets WHERE account=?1 AND region=?2 AND bus=?3 AND rule=?4 ORDER BY id")?;
+        let values = stmt
+            .query_map(params![ctx.account, ctx.region, selected, n], |r| {
+                r.get::<_, String>(0)
+            })?
+            .map(|r| Ok(serde_json::from_str(&r?)?))
+            .collect::<Result<Vec<Value>, Error>>()?;
+        return page(ctx, action, input, values, "Targets");
+    }
+    let values = input[if action == "PutTargets" {
+        "Targets"
+    } else {
+        "Ids"
+    }]
+    .as_array()
+    .filter(|v| !v.is_empty() && v.len() <= 100)
+    .ok_or_else(|| invalid("Supply 1 to 100 targets or IDs"))?;
+    let mut failures = Vec::new();
+    for value in values {
+        let result = (|| {
+            if action == "RemoveTargets" {
+                let id = value
+                    .as_str()
+                    .ok_or_else(|| invalid("Target IDs must be strings"))?;
+                name(id, 64)?;
+                db.execute("DELETE FROM eventbridge_targets WHERE account=?1 AND region=?2 AND bus=?3 AND rule=?4 AND id=?5",params![ctx.account,ctx.region,selected,n,id])?;
+            } else {
+                validate(ctx, value)?;
+                let id = required(value, "Id")?;
+                let count:i64=db.query_row("SELECT count(*) FROM eventbridge_targets WHERE account=?1 AND region=?2 AND bus=?3 AND rule=?4 AND id<>?5",params![ctx.account,ctx.region,selected,n,id],|r|r.get(0))?;
+                if count >= 5 {
+                    return Err(Error::new(
+                        "LimitExceededException",
+                        "At most five targets per rule",
+                    ));
+                }
+                db.execute("INSERT INTO eventbridge_targets(account,region,bus,rule,id,document) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(account,region,bus,rule,id) DO UPDATE SET document=excluded.document",params![ctx.account,ctx.region,selected,n,id,value.to_string()])?;
+            }
+            Ok::<_, Error>(())
+        })();
+        if let Err(error) = result {
+            if error.status == axum::http::StatusCode::INTERNAL_SERVER_ERROR {
+                return Err(error);
+            }
+            failures.push(json!({"TargetId":if action=="PutTargets"{value["Id"].clone()}else{value.clone()},"ErrorCode":error.code,"ErrorMessage":error.message}));
+        }
+    }
+    Ok(json!({"FailedEntryCount":failures.len(),"FailedEntries":failures}))
+}
+pub(super) fn route(
+    db: &Connection,
+    ctx: &Context,
+    selected: &str,
+    event: &Value,
+) -> Result<(), Error> {
+    // Publishing to a nonexistent bus succeeds but has no recipients, as on AWS.
+    let mut stmt=db.prepare("SELECT document FROM eventbridge_rules WHERE account=?1 AND region=?2 AND bus=?3 ORDER BY name")?;
+    let rules = stmt
+        .query_map(params![ctx.account, ctx.region, selected], |r| {
+            r.get::<_, String>(0)
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    let created = now();
+    for document in rules {
+        let rule: Value = serde_json::from_str(&document)?;
+        if rule["State"] == "DISABLED"
+            || !pattern::matches(&pattern::parse(required(&rule, "EventPattern")?)?, event)
+        {
+            continue;
+        }
+        let mut stmt=db.prepare("SELECT document FROM eventbridge_targets WHERE account=?1 AND region=?2 AND bus=?3 AND rule=?4 ORDER BY id")?;
+        for target in stmt.query_map(
+            params![ctx.account, ctx.region, selected, required(&rule, "Name")?],
+            |r| r.get::<_, String>(0),
+        )? {
+            db.execute("INSERT INTO eventbridge_deliveries(account,region,rule,target,event,created,available) VALUES(?1,?2,?3,?4,?5,?6,?6)",params![ctx.account,ctx.region,rule.to_string(),target?,event.to_string(),created])?;
+        }
+    }
+    Ok(())
+}
+fn send(_db: &Connection, ctx: &Context, target: &Value, _payload: &str) -> Result<(), Error> {
+    match service(ctx, required(target, "Arn")?)? {
+        #[cfg(feature = "sqs")]
+        "sqs" => {
+            let mut input = json!({"MessageBody":_payload});
+            if let Some(group) = target["SqsParameters"].get("MessageGroupId") {
+                input["MessageGroupId"] = group.clone();
+            }
+            crate::sqs::send_to_arn(_db, required(target, "Arn")?, &input)?;
+            Ok(())
+        }
+        #[cfg(feature = "sns")]
+        "sns" => {
+            crate::sns::publish(
+                _db,
+                ctx,
+                &json!({"TopicArn":target["Arn"],"Message":_payload}),
+            )?;
+            Ok(())
+        }
+        #[cfg(feature = "lambda")]
+        "lambda" => {
+            crate::lambda::enqueue_event(_db, ctx, required(target, "Arn")?, _payload.as_bytes())
+        }
+        _ => Err(Error::new(
+            "ServiceDisabled",
+            "The EventBridge target service is not enabled in this build",
+        )),
+    }
+}
+#[allow(clippy::too_many_arguments)]
+fn dead_letter(
+    _db: &Connection,
+    _ctx: &Context,
+    _target: &Value,
+    _rule: &Value,
+    _event: &Value,
+    _error: &Error,
+    _attempts: i64,
+    _condition: &str,
+) -> Result<(), Error> {
+    #[cfg(feature = "sqs")]
+    {
+        let Some(arn) = _target["DeadLetterConfig"]["Arn"].as_str() else {
+            return Ok(());
+        };
+        let mut attrs = json!({});
+        for (key, value) in [
+            ("RULE_ARN", required(_rule, "Arn")?.to_owned()),
+            ("TARGET_ARN", required(_target, "Arn")?.to_owned()),
+            (
+                "ERROR_CODE",
+                if _error.code.contains("NotFound")
+                    || _error.code.contains("NonExistent")
+                    || _error.code == "QueueDoesNotExist"
+                {
+                    "NO_RESOURCE"
+                } else if _error.code.contains("AccessDenied") {
+                    "NO_PERMISSIONS"
+                } else if _error.code.contains("Throttl")
+                    || _error.code == "TooManyRequestsException"
+                {
+                    "THROTTLING"
+                } else if _error.status.is_server_error() {
+                    "INTERNAL_ERROR"
+                } else {
+                    "INVALID_PARAMETER"
+                }
+                .into(),
+            ),
+            ("ERROR_MESSAGE", _error.message.clone()),
+            ("RETRY_ATTEMPTS", _attempts.to_string()),
+            ("EXHAUSTED_RETRY_CONDITION", _condition.into()),
+        ] {
+            if key == "EXHAUSTED_RETRY_CONDITION" && value.is_empty() {
+                continue;
+            }
+            attrs[key] = json!({"DataType":"String","StringValue":value});
+        }
+        crate::sqs::send_to_arn(
+            _db,
+            arn,
+            &json!({"MessageBody":_event.to_string(),"MessageAttributes":attrs}),
+        )?;
+        Ok(())
+    }
+    #[cfg(not(feature = "sqs"))]
+    if _target["DeadLetterConfig"]["Arn"].is_string() {
+        Err(Error::new(
+            "ServiceDisabled",
+            "EventBridge dead letters require SQS",
+        ))
+    } else {
+        Ok(())
+    }
+}
+/// Transfer accepted events into target outboxes atomically with delivery acknowledgements.
+pub fn tick(store: &Store) -> Result<usize, Error> {
+    let mut db = store.lock()?;
+    let tx = db.transaction()?;
+    let clock = now();
+    let rows = {
+        let mut stmt=tx.prepare("SELECT id,account,region,rule,target,event,created,attempts,terminal_error FROM eventbridge_deliveries WHERE available<=?1 ORDER BY id LIMIT 100")?;
+        stmt.query_map([clock], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, f64>(6)?,
+                r.get::<_, i64>(7)?,
+                r.get::<_, Option<String>>(8)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?
+    };
+    let mut sent = 0;
+    for (id, account, region, rule, target, event, created, attempts, terminal) in rows {
+        let ctx = Context {
+            account,
+            region,
+            endpoint: String::new(),
+            identity: None,
+            access_key: String::new(),
+        };
+        let rule: Value = serde_json::from_str(&rule)?;
+        let target: Value = serde_json::from_str(&target)?;
+        let event: Value = serde_json::from_str(&event)?;
+        let age = target["RetryPolicy"]["MaximumEventAgeInSeconds"]
+            .as_f64()
+            .unwrap_or(86400.0);
+        tx.execute_batch("SAVEPOINT eventbridge_delivery")?;
+        let terminal: Option<Value> = terminal.map(|v| serde_json::from_str(&v)).transpose()?;
+        let outcome = if let Some(terminal) = &terminal {
+            Err(Error::new(
+                required(terminal, "Code")?,
+                required(terminal, "Message")?,
+            ))
+        } else if clock - created >= age {
+            Err(Error::new(
+                "EventAgeExceeded",
+                "Event exceeded MaximumEventAgeInSeconds",
+            ))
+        } else {
+            super::input::apply(&target, &event, &rule, created)
+                .and_then(|payload| send(&tx, &ctx, &target, &payload))
+        };
+        match outcome {
+            Ok(()) => {
+                tx.execute_batch("RELEASE eventbridge_delivery")?;
+                tx.execute("DELETE FROM eventbridge_deliveries WHERE id=?1", [id])?;
+                sent += 1;
+            }
+            Err(error) => {
+                tx.execute_batch("ROLLBACK TO eventbridge_delivery; RELEASE eventbridge_delivery")?;
+                if error.code == "ServiceDisabled" {
+                    tx.execute(
+                        "UPDATE eventbridge_deliveries SET available=?2,last_error=?3 WHERE id=?1",
+                        params![id, clock + 1.0, error.to_string()],
+                    )?;
+                    continue;
+                }
+                let expired = clock - created >= age;
+                let limit = target["RetryPolicy"]["MaximumRetryAttempts"]
+                    .as_i64()
+                    .unwrap_or(185);
+                let retryable = error.status.is_server_error()
+                    || matches!(
+                        error.code.as_str(),
+                        "ThrottlingException" | "TooManyRequestsException"
+                    );
+                if terminal.is_some() || expired || !retryable || attempts >= limit {
+                    let condition = terminal
+                        .as_ref()
+                        .and_then(|v| v["Condition"].as_str())
+                        .unwrap_or(if expired {
+                            "MaximumEventAgeInSeconds"
+                        } else if attempts >= limit {
+                            "MaximumRetryAttempts"
+                        } else {
+                            ""
+                        });
+                    tx.execute_batch("SAVEPOINT eventbridge_dead_letter")?;
+                    match dead_letter(
+                        &tx, &ctx, &target, &rule, &event, &error, attempts, condition,
+                    ) {
+                        Ok(()) => {
+                            tx.execute_batch("RELEASE eventbridge_dead_letter")?;
+                            tx.execute("DELETE FROM eventbridge_deliveries WHERE id=?1", [id])?;
+                            sent += 1;
+                        }
+                        Err(dlq_error) => {
+                            tx.execute_batch("ROLLBACK TO eventbridge_dead_letter; RELEASE eventbridge_dead_letter")?;
+                            // Retain failed dead letters locally so a temporarily unavailable queue can recover.
+                            tx.execute("UPDATE eventbridge_deliveries SET available=?2,last_error=?3,terminal_error=?4 WHERE id=?1",params![id,clock+60.0,dlq_error.to_string(),json!({"Code":error.code,"Message":error.message,"Condition":condition}).to_string()])?;
+                            tracing::warn!(%dlq_error,id,"EventBridge dead-letter delivery will retry");
+                        }
+                    }
+                } else {
+                    tx.execute("UPDATE eventbridge_deliveries SET attempts=?2,available=?3,last_error=?4 WHERE id=?1",params![id,attempts+1,clock+(1i64<<attempts.min(6)).min(60) as f64,error.to_string()])?;
+                }
+            }
+        }
+    }
+    tx.commit()?;
+    Ok(sent)
+}

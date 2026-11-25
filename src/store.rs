@@ -476,6 +476,33 @@ impl Store {
                 PRIMARY KEY(account,partition,kind,name)
             );",
         )?;
+        #[cfg(feature = "eventbridge")]
+        connection.execute_batch(
+            "CREATE TABLE IF NOT EXISTS eventbridge_buses (
+                account TEXT NOT NULL, region TEXT NOT NULL, name TEXT NOT NULL,
+                document TEXT NOT NULL, tags TEXT NOT NULL,
+                PRIMARY KEY(account,region,name)
+            );
+            CREATE TABLE IF NOT EXISTS eventbridge_rules (
+                account TEXT NOT NULL, region TEXT NOT NULL, bus TEXT NOT NULL, name TEXT NOT NULL,
+                document TEXT NOT NULL, tags TEXT NOT NULL,
+                PRIMARY KEY(account,region,bus,name),
+                FOREIGN KEY(account,region,bus) REFERENCES eventbridge_buses(account,region,name) ON DELETE CASCADE
+            );
+            CREATE TABLE IF NOT EXISTS eventbridge_targets (
+                account TEXT NOT NULL, region TEXT NOT NULL, bus TEXT NOT NULL, rule TEXT NOT NULL, id TEXT NOT NULL,
+                document TEXT NOT NULL,
+                PRIMARY KEY(account,region,bus,rule,id),
+                FOREIGN KEY(account,region,bus,rule) REFERENCES eventbridge_rules(account,region,bus,name) ON DELETE CASCADE
+            );
+            CREATE TABLE IF NOT EXISTS eventbridge_deliveries (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, account TEXT NOT NULL, region TEXT NOT NULL,
+                rule TEXT NOT NULL, target TEXT NOT NULL, event TEXT NOT NULL,
+                created REAL NOT NULL, available REAL NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
+                last_error TEXT, terminal_error TEXT
+            );
+            CREATE INDEX IF NOT EXISTS eventbridge_deliveries_due ON eventbridge_deliveries(available,id);"
+        )?;
         #[cfg(feature = "cloudwatch")]
         connection.execute_batch(
             "CREATE TABLE IF NOT EXISTS cloudwatch_metrics (

@@ -48,3 +48,6 @@ pub mod tls;
 
 #[cfg(feature = "cloudwatch")]
 pub mod cloudwatch;
+
+#[cfg(feature = "eventbridge")]
+pub mod eventbridge;

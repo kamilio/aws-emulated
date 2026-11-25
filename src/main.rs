@@ -205,6 +205,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     msk::scram::reconcile(&app, true).await?;
     #[cfg(feature = "ec2")]
     ec2::instances::restore(&app).await?;
+    #[cfg(feature = "eventbridge")]
+    let event_worker = {
+        let app = Arc::downgrade(&app);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_millis(100));
+            loop {
+                interval.tick().await;
+                let Some(app) = app.upgrade() else {
+                    break;
+                };
+                match aws_mock::eventbridge::tick(&app.store) {
+                    #[cfg(feature = "sqs")]
+                    Ok(count) if count > 0 => app.messages.notify_waiters(),
+                    Ok(_) => {}
+                    Err(error) => tracing::error!(%error,"EventBridge delivery failed"),
+                }
+            }
+        })
+    };
     #[cfg(feature = "cloudwatch")]
     let alarm_monitor = {
         let app = Arc::downgrade(&app);
@@ -342,6 +361,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     ("lambda", cfg!(feature = "lambda")),
                     ("logs", cfg!(feature = "logs")),
                     ("cloudwatch", cfg!(feature = "cloudwatch")),
+                    ("events", cfg!(feature = "eventbridge")),
                     ("rds", cfg!(feature = "rds")),
                     ("kms", cfg!(feature = "kms")),
                     ("iam", cfg!(feature = "iam")),
@@ -385,6 +405,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     instance_monitor.abort();
     #[cfg(feature = "ec2")]
     let _ = instance_monitor.await;
+    #[cfg(feature = "eventbridge")]
+    event_worker.abort();
+    #[cfg(feature = "eventbridge")]
+    let _ = event_worker.await;
     #[cfg(feature = "cloudwatch")]
     alarm_monitor.abort();
     #[cfg(feature = "cloudwatch")]
@@ -499,6 +523,10 @@ async fn dispatch(
                 &request.input,
             )
             .await
+        }
+        #[cfg(feature = "eventbridge")]
+        "events" => {
+            aws_mock::eventbridge::handle(&app.store, &context, &request.action, &request.input)
         }
         #[cfg(feature = "cloudwatch")]
         "cloudwatch" => {
