@@ -103,9 +103,38 @@ pub(super) fn object(
         return response(StatusCode::NO_CONTENT, &[], Vec::new());
     }
     if method == Method::PUT {
-        if headers.contains_key("x-amz-copy-source") {
-            return Err(Error::unsupported("S3 UploadPartCopy"));
-        }
+        let copied = headers
+            .contains_key("x-amz-copy-source")
+            .then(|| copy_source(db, bucket, headers))
+            .transpose()?;
+        let body = if let Some(source) = &copied {
+            if let Some(range) = headers.get("x-amz-copy-source-range") {
+                if source.size < 5 * 1024 * 1024 {
+                    return Err(s3_error(
+                        StatusCode::BAD_REQUEST,
+                        "InvalidRequest",
+                        "The copy source is too small for a byte-range copy",
+                    ));
+                }
+                let (start, end) = range
+                    .to_str()
+                    .ok()
+                    .and_then(|value| value.strip_prefix("bytes="))
+                    .and_then(|value| value.split_once('-'))
+                    .and_then(|(start, end)| {
+                        Some((start.parse::<usize>().ok()?, end.parse::<usize>().ok()?))
+                    })
+                    .filter(|(start, end)| start <= end && *end < source.size)
+                    .ok_or_else(|| {
+                        invalid("Copy range must be bytes=first-last within the source object")
+                    })?;
+                &source.body[start..=end]
+            } else {
+                source.body.as_slice()
+            }
+        } else {
+            body
+        };
         let part = query
             .get("partNumber")
             .and_then(|s| s.parse::<i32>().ok())
@@ -135,7 +164,35 @@ pub(super) fn object(
         }
         let etag = format!("\"{:x}\"", Md5::digest(body));
         let encrypted = encryption::encode(db, bucket, key, &upload.headers, body)?;
-        db.execute("INSERT INTO s3_upload_parts(upload_id,number,body,etag,checksum,modified,size) VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(upload_id,number) DO UPDATE SET body=excluded.body,etag=excluded.etag,checksum=excluded.checksum,modified=excluded.modified,size=excluded.size",params![id,part,encrypted.as_deref().unwrap_or(body),etag,checksum,now(),body.len() as i64])?;
+        let modified = now();
+        db.execute("INSERT INTO s3_upload_parts(upload_id,number,body,etag,checksum,modified,size) VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(upload_id,number) DO UPDATE SET body=excluded.body,etag=excluded.etag,checksum=excluded.checksum,modified=excluded.modified,size=excluded.size",params![id,part,encrypted.as_deref().unwrap_or(body),etag,checksum,modified,body.len() as i64])?;
+        let mut response = if let Some(source) = &copied {
+            let mut response = xml_response(
+                StatusCode::OK,
+                "CopyPartResult",
+                &format!(
+                    "{}{}{}",
+                    field("ETag", &etag),
+                    field("LastModified", &timestamp(modified)),
+                    field(
+                        checksum_field(&checksum_header).expect("supported checksum"),
+                        &checksum
+                    )
+                ),
+            );
+            if source.version != "null" {
+                response.headers_mut().insert(
+                    "x-amz-copy-source-version-id",
+                    source
+                        .version
+                        .parse()
+                        .map_err(|_| invalid("Invalid source version"))?,
+                );
+            }
+            response
+        } else {
+            response(StatusCode::OK, &[], Vec::new())?
+        };
         let mut result = vec![("etag", etag), (checksum_header.as_str(), checksum)];
         result.extend(
             upload
@@ -144,7 +201,16 @@ pub(super) fn object(
                 .filter(|(name, _)| name.starts_with("x-amz-server-side-encryption"))
                 .map(|(name, value)| (name.as_str(), value.clone())),
         );
-        return response(StatusCode::OK, &result, Vec::new());
+        for (name, value) in result {
+            response.headers_mut().insert(
+                axum::http::HeaderName::from_bytes(name.as_bytes())
+                    .map_err(|_| invalid("Invalid response header"))?,
+                value
+                    .parse()
+                    .map_err(|_| invalid("Invalid response header"))?,
+            );
+        }
+        return Ok(response);
     }
     if method == Method::GET {
         return list_parts(db, bucket, id, &upload, query);

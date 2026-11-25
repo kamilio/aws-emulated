@@ -689,41 +689,8 @@ fn object_operation(
         let mut stored_headers = metadata(db, bucket, headers, config)?;
         let mut tags = tag_header(header(headers, "x-amz-tagging"))?;
         let copy = !header(headers, "x-amz-copy-source").is_empty();
-        let source;
-        let data = if copy {
-            let encoded = header(headers, "x-amz-copy-source");
-            let (path, query) = encoded.split_once('?').unwrap_or((encoded, ""));
-            let path = decode(path)?;
-            let (source_bucket, source_key) = path
-                .trim_start_matches('/')
-                .split_once('/')
-                .ok_or_else(|| invalid("Invalid copy source"))?;
-            let same_account: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM s3_buckets WHERE name=?1 AND account=(SELECT account FROM s3_buckets WHERE name=?2))",params![source_bucket,bucket],|r|r.get(0))?;
-            if !same_account {
-                return Err(s3_error(
-                    StatusCode::FORBIDDEN,
-                    "AccessDenied",
-                    "The copy source is not owned by this local account",
-                ));
-            }
-            let source_version = url::form_urlencoded::parse(query.as_bytes())
-                .find(|(k, _)| k == "versionId")
-                .map(|(_, v)| v.into_owned());
-            source = load_object(
-                db,
-                source_bucket,
-                source_key,
-                source_version.as_deref(),
-                true,
-            )?
-            .filter(|o| !o.deleted)
-            .ok_or_else(|| {
-                s3_error(
-                    StatusCode::NOT_FOUND,
-                    "NoSuchKey",
-                    "The copy source does not exist",
-                )
-            })?;
+        let source = copy.then(|| copy_source(db, bucket, headers)).transpose()?;
+        let data = if let Some(source) = &source {
             if header(headers, "x-amz-metadata-directive") != "REPLACE" {
                 stored_headers.retain(|name, _| name.starts_with("x-amz-server-side-encryption"));
                 stored_headers.extend(
@@ -818,6 +785,10 @@ fn object_operation(
             result.push(("x-amz-version-id", version));
         }
         if copy {
+            let source = source.as_ref().expect("copy source");
+            if source.version != "null" {
+                result.push(("x-amz-copy-source-version-id", source.version.clone()));
+            }
             let mut content = format!(
                 "{}{}",
                 field("ETag", &etag),
@@ -982,6 +953,76 @@ fn object_operation(
         object.body
     };
     response(status, &result, data)
+}
+
+fn copy_source(db: &Connection, bucket: &str, headers: &HeaderMap) -> Result<Object, Error> {
+    if headers.contains_key("x-amz-copy-source-server-side-encryption-customer-algorithm") {
+        return Err(Error::unsupported("S3 customer encryption"));
+    }
+    let encoded = header(headers, "x-amz-copy-source");
+    let (path, query) = encoded.split_once('?').unwrap_or((encoded, ""));
+    let path = decode(path)?;
+    let (source_bucket, source_key) = path
+        .trim_start_matches('/')
+        .split_once('/')
+        .ok_or_else(|| invalid("Invalid copy source"))?;
+    let same_account: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM s3_buckets WHERE name=?1 AND account=(SELECT account FROM s3_buckets WHERE name=?2))",params![source_bucket,bucket],|r|r.get(0))?;
+    if !same_account {
+        return Err(s3_error(
+            StatusCode::FORBIDDEN,
+            "AccessDenied",
+            "The copy source is not owned by this local account",
+        ));
+    }
+    if let Some(owner) = headers.get("x-amz-source-expected-bucket-owner") {
+        let actual: String = db.query_row(
+            "SELECT account FROM s3_buckets WHERE name=?1",
+            [source_bucket],
+            |row| row.get(0),
+        )?;
+        if owner.to_str().unwrap_or_default() != actual {
+            return Err(s3_error(
+                StatusCode::FORBIDDEN,
+                "AccessDenied",
+                "Unexpected copy source owner",
+            ));
+        }
+    }
+    let version = url::form_urlencoded::parse(query.as_bytes())
+        .find(|(key, _)| key == "versionId")
+        .map(|(_, value)| value.into_owned());
+    let source = load_object(db, source_bucket, source_key, version.as_deref(), true)?
+        .filter(|object| !object.deleted)
+        .ok_or_else(|| {
+            s3_error(
+                StatusCode::NOT_FOUND,
+                if version.is_some() {
+                    "NoSuchVersion"
+                } else {
+                    "NoSuchKey"
+                },
+                "The copy source does not exist",
+            )
+        })?;
+    let mut preconditions = HeaderMap::new();
+    for name in [
+        "if-match",
+        "if-none-match",
+        "if-modified-since",
+        "if-unmodified-since",
+    ] {
+        if let Some(value) = headers.get(format!("x-amz-copy-source-{name}")) {
+            preconditions.insert(axum::http::HeaderName::from_static(name), value.clone());
+        }
+    }
+    conditions(&preconditions, Some(&source), true).map_err(|_| {
+        s3_error(
+            StatusCode::PRECONDITION_FAILED,
+            "PreconditionFailed",
+            "Copy source condition failed",
+        )
+    })?;
+    Ok(source)
 }
 
 fn metadata(

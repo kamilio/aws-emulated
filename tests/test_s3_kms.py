@@ -139,3 +139,19 @@ def test_invalid_encryption_requests_preserve_existing_data(encrypted):
         with pytest.raises(ClientError):
             s3.put_object(Bucket=bucket, Key="preserved", Body=b"replacement", **options)
         assert s3.get_object(Bucket=bucket, Key="preserved")["Body"].read() == b"keep this object"
+
+
+def test_multipart_copy_reencrypts_with_destination_key(encrypted):
+    s3, kms, first, bucket, _, _ = encrypted
+    second = kms.create_key()["KeyMetadata"]
+    s3.put_object(Bucket=bucket, Key="source", Body=b"encrypted source")
+    upload = s3.create_multipart_upload(Bucket=bucket, Key="destination", ServerSideEncryption="aws:kms", SSEKMSKeyId=second["Arn"], ChecksumAlgorithm="SHA256")["UploadId"]
+    result = s3.upload_part_copy(Bucket=bucket, Key="destination", UploadId=upload, PartNumber=1, CopySource={"Bucket": bucket, "Key": "source"})
+    assert result["SSEKMSKeyId"] == second["Arn"]
+    part = result["CopyPartResult"]
+    kms.disable_key(KeyId=first["KeyId"])
+    with pytest.raises(ClientError) as error:
+        s3.upload_part_copy(Bucket=bucket, Key="destination", UploadId=upload, PartNumber=1, CopySource={"Bucket": bucket, "Key": "source"})
+    assert error.value.response["Error"]["Code"] == "KMS.DisabledException"
+    s3.complete_multipart_upload(Bucket=bucket, Key="destination", UploadId=upload, MultipartUpload={"Parts": [{"PartNumber": 1, "ETag": part["ETag"], "ChecksumSHA256": part["ChecksumSHA256"]}]})
+    assert s3.get_object(Bucket=bucket, Key="destination")["Body"].read() == b"encrypted source"

@@ -275,3 +275,57 @@ def test_chunked_upload_preserves_other_content_encoding_and_supports_parts(buck
     assert response.status_code == 200, response.text
     s3.complete_multipart_upload(Bucket=bucket, Key="multipart-stream", UploadId=upload, MultipartUpload={"Parts": [{"PartNumber": 1, "ETag": response.headers["etag"]}]})
     assert s3.get_object(Bucket=bucket, Key="multipart-stream")["Body"].read() == data
+
+
+def test_multipart_copy_versions_ranges_and_failed_replacement(bucket):
+    s3, bucket = bucket
+    s3.put_bucket_versioning(Bucket=bucket, VersioningConfiguration={"Status": "Enabled"})
+    data = b"A" * (5 * 1024 * 1024) + b"copied tail"
+    key = "source/λ ?%+"
+    source = s3.put_object(Bucket=bucket, Key=key, Body=data)
+    s3.put_object(Bucket=bucket, Key=key, Body=b"newer version")
+    upload = s3.create_multipart_upload(Bucket=bucket, Key="copied", ChecksumAlgorithm="SHA256")["UploadId"]
+    try:
+        parts = []
+        for number, (start, end) in enumerate([(0, 5 * 1024 * 1024 - 1), (5 * 1024 * 1024, len(data) - 1)], 1):
+            result = s3.upload_part_copy(Bucket=bucket, Key="copied", UploadId=upload, PartNumber=number, CopySource={"Bucket": bucket, "Key": key, "VersionId": source["VersionId"]}, CopySourceRange=f"bytes={start}-{end}", CopySourceIfMatch=source["ETag"], ExpectedSourceBucketOwner="000000000000")
+            assert result["CopySourceVersionId"] == source["VersionId"]
+            part = result["CopyPartResult"]
+            assert part["ChecksumSHA256"] == base64.b64encode(hashlib.sha256(data[start:end + 1]).digest()).decode()
+            parts.append({"PartNumber": number, "ETag": part["ETag"], "ChecksumSHA256": part["ChecksumSHA256"]})
+        for extra, code in [({"CopySourceIfMatch": '"wrong"'}, "PreconditionFailed"), ({"CopySourceIfNoneMatch": source["ETag"]}, "PreconditionFailed"), ({"ExpectedSourceBucketOwner": "111222333444"}, "AccessDenied"), ({"CopySourceRange": "bytes=0-999999999"}, "InvalidArgument")]:
+            with pytest.raises(ClientError) as error:
+                s3.upload_part_copy(Bucket=bucket, Key="copied", UploadId=upload, PartNumber=1, CopySource={"Bucket": bucket, "Key": key, "VersionId": source["VersionId"]}, **extra)
+            assert error.value.response["Error"]["Code"] == code
+            assert s3.list_parts(Bucket=bucket, Key="copied", UploadId=upload)["Parts"][0]["ETag"] == parts[0]["ETag"]
+        s3.complete_multipart_upload(Bucket=bucket, Key="copied", UploadId=upload, MultipartUpload={"Parts": parts})
+        assert s3.get_object(Bucket=bucket, Key="copied")["Body"].read() == data
+    finally:
+        uploads = s3.list_multipart_uploads(Bucket=bucket).get("Uploads", [])
+        if any(item["UploadId"] == upload for item in uploads):
+            s3.abort_multipart_upload(Bucket=bucket, Key="copied", UploadId=upload)
+
+
+def test_copy_source_preconditions_preserve_destination(bucket):
+    import datetime
+    s3, bucket = bucket
+    source = s3.put_object(Bucket=bucket, Key="source", Body=b"source")
+    s3.put_object(Bucket=bucket, Key="destination", Body=b"keep")
+    future = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=1)
+    past = future - datetime.timedelta(days=2)
+    for extra in [{"CopySourceIfMatch": '"wrong"'}, {"CopySourceIfNoneMatch": source["ETag"]}, {"CopySourceIfModifiedSince": future}, {"CopySourceIfUnmodifiedSince": past}]:
+        with pytest.raises(ClientError) as error:
+            s3.copy_object(Bucket=bucket, Key="destination", CopySource={"Bucket": bucket, "Key": "source"}, **extra)
+        assert error.value.response["Error"]["Code"] == "PreconditionFailed"
+        assert s3.get_object(Bucket=bucket, Key="destination")["Body"].read() == b"keep"
+    s3.copy_object(Bucket=bucket, Key="destination", CopySource={"Bucket": bucket, "Key": "source"}, CopySourceIfMatch=source["ETag"], CopySourceIfUnmodifiedSince=past)
+    assert s3.get_object(Bucket=bucket, Key="destination")["Body"].read() == b"source"
+
+
+def test_boto3_managed_multipart_copy(bucket):
+    from boto3.s3.transfer import TransferConfig
+    s3, bucket = bucket
+    data = b"transfer source " * (6 * 1024 * 1024 // 16)
+    s3.put_object(Bucket=bucket, Key="source", Body=data)
+    s3.copy({"Bucket": bucket, "Key": "source"}, bucket, "managed-copy", Config=TransferConfig(multipart_threshold=5 * 1024 * 1024, multipart_chunksize=5 * 1024 * 1024))
+    assert s3.get_object(Bucket=bucket, Key="managed-copy")["Body"].read() == data
