@@ -64,6 +64,9 @@ def test_real_postgres_tls_sql_stop_start_crash_recovery_delete(emulator, postgr
     assert stopped['Endpoint'] == instance['Endpoint']
     with pytest.raises(ConnectionRefusedError): socket.create_connection((instance['Endpoint']['Address'], instance['Endpoint']['Port']), timeout=1)
     assert not Path(f'/proc/{pgpid}').exists()
+    # Older RDS state stores certificate/key pairs without committed identities.
+    (state.with_suffix('.rds') / 'ca.identity.pem').unlink()
+    (directories[0].parent / 'server.identity.pem').unlink()
     process.kill(); process.wait(timeout=10); process, _, _ = emulator()
     assert api.describe_db_instances(DBInstanceIdentifier='application')['DBInstances'][0]['DBInstanceStatus'] == 'stopped'
     with socket.socket() as occupied:

@@ -42,3 +42,6 @@ pub mod logs;
 
 #[cfg(feature = "rds")]
 pub mod rds;
+
+#[cfg(any(feature = "rds", feature = "msk"))]
+pub mod tls;

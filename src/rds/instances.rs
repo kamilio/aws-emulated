@@ -173,7 +173,7 @@ impl Databases {
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        self.certificates(&directory).await?;
+        crate::tls::ensure_certificate(&self.root, &directory, &self.host).await?;
         self.configure(document)?;
         let log = OpenOptions::new()
             .create(true)
@@ -368,88 +368,6 @@ impl Databases {
         tokio::time::timeout(Duration::from_secs(10), result)
             .await
             .map_err(|_| runtime_error("PostgreSQL admin command timed out"))?
-    }
-    async fn certificates(&self, directory: &Path) -> Result<(), Error> {
-        let ca = self.root.join("ca.crt");
-        let key = self.root.join("ca.key");
-        if !ca.exists() && !key.exists() {
-            output(
-                Command::new("openssl")
-                    .args([
-                        "req",
-                        "-x509",
-                        "-newkey",
-                        "rsa:2048",
-                        "-nodes",
-                        "-days",
-                        "3650",
-                        "-subj",
-                        "/CN=aws-emulated local RDS",
-                        "-addext",
-                        "basicConstraints=critical,CA:TRUE",
-                        "-addext",
-                        "keyUsage=critical,keyCertSign,cRLSign",
-                    ])
-                    .arg("-keyout")
-                    .arg(&key)
-                    .arg("-out")
-                    .arg(&ca),
-            )
-            .await?;
-        }
-        if !ca.exists() || !key.exists() {
-            return Err(runtime_error(
-                "Incomplete RDS certificate authority; refusing to replace existing client trust",
-            ));
-        }
-        let certificate = directory.join("server.crt");
-        let server_key = directory.join("server.key");
-        if certificate.exists() && server_key.exists() {
-            return Ok(());
-        }
-        output(
-            Command::new("openssl")
-                .args([
-                    "req",
-                    "-new",
-                    "-newkey",
-                    "rsa:2048",
-                    "-nodes",
-                    "-subj",
-                    "/CN=aws-emulated PostgreSQL",
-                ])
-                .arg("-keyout")
-                .arg(&server_key)
-                .arg("-out")
-                .arg(directory.join("server.csr")),
-        )
-        .await?;
-        let san = if self.host.parse::<IpAddr>().is_ok() {
-            format!("IP:{}", self.host)
-        } else {
-            format!("DNS:{}", self.host)
-        };
-        private_write(&directory.join("server.ext"),format!("basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectAltName={san},DNS:localhost,IP:127.0.0.1,IP:::1\n").as_bytes())?;
-        output(
-            Command::new("openssl")
-                .args(["x509", "-req", "-days", "825", "-sha256"])
-                .arg("-in")
-                .arg(directory.join("server.csr"))
-                .arg("-CA")
-                .arg(ca)
-                .arg("-CAkey")
-                .arg(key)
-                .arg("-set_serial")
-                .arg(format!("0x{}", uuid::Uuid::new_v4().simple()))
-                .arg("-extfile")
-                .arg(directory.join("server.ext"))
-                .arg("-out")
-                .arg(&certificate),
-        )
-        .await?;
-        fs::remove_file(directory.join("server.csr")).map_err(runtime_error)?;
-        fs::remove_file(directory.join("server.ext")).map_err(runtime_error)?;
-        Ok(())
     }
     async fn remove(&self, document: &Value) -> Result<(), Error> {
         let path = self.directory(document)?;
