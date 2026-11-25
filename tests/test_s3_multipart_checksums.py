@@ -75,3 +75,40 @@ def test_legacy_upload_schema_retains_parts_and_algorithm_constraint(emulator, n
         s3.upload_part(Bucket=name, Key='legacy', UploadId=upload, PartNumber=1, Body=b'wrong algorithm', ChecksumCRC32=crc32(b'wrong algorithm'))
     s3.complete_multipart_upload(Bucket=name, Key='legacy', UploadId=upload, MultipartUpload={'Parts': [{'PartNumber': 1, 'ETag': part['ETag'], 'ChecksumSHA256': part['ChecksumSHA256']}]})
     assert s3.get_object(Bucket=name, Key='legacy')['Body'].read() == b'saved part'
+
+
+def test_completion_rejects_wrong_part_digest_mode_and_algorithm_without_losing_upload(emulator, name):
+    _, endpoint, _ = emulator(); s3 = client(endpoint, 's3')
+    s3.create_bucket(Bucket=name)
+    upload = s3.create_multipart_upload(Bucket=name, Key='complete')['UploadId']
+    body = b'completion integrity'
+    part = s3.upload_part(Bucket=name, Key='complete', UploadId=upload, PartNumber=1, Body=body)
+    selected = {'PartNumber': 1, 'ETag': part['ETag']}
+    for changes, part_changes, code in [
+        ({}, {'ChecksumCRC32': crc32(b'wrong')}, 'InvalidPart'),
+        ({'ChecksumType': 'COMPOSITE'}, {}, 'InvalidRequest'),
+        ({'ChecksumSHA256': base64.b64encode(hashlib.sha256(body).digest()).decode()}, {}, 'BadDigest'),
+        ({'MpuObjectSize': len(body) + 1}, {}, 'InvalidRequest'),
+    ]:
+        with pytest.raises(ClientError, match=code):
+            s3.complete_multipart_upload(Bucket=name, Key='complete', UploadId=upload, MultipartUpload={'Parts': [selected | part_changes]}, **changes)
+        assert s3.list_parts(Bucket=name, Key='complete', UploadId=upload)['Parts'][0]['ETag'] == part['ETag']
+    s3.complete_multipart_upload(Bucket=name, Key='complete', UploadId=upload, MultipartUpload={'Parts': [selected]}, MpuObjectSize=len(body))
+    assert s3.get_object(Bucket=name, Key='complete')['Body'].read() == body
+
+
+def test_composite_completion_requires_part_checksums_and_accepts_checksum_without_suffix(emulator, name):
+    _, endpoint, _ = emulator(); s3 = client(endpoint, 's3')
+    s3.create_bucket(Bucket=name)
+    upload = s3.create_multipart_upload(Bucket=name, Key='composite', ChecksumAlgorithm='SHA256')['UploadId']
+    body = b'composite integrity'
+    part = s3.upload_part(Bucket=name, Key='composite', UploadId=upload, PartNumber=1, Body=body, ChecksumAlgorithm='SHA256')
+    selected = {'PartNumber': 1, 'ETag': part['ETag']}
+    with pytest.raises(ClientError, match='InvalidRequest'):
+        s3.complete_multipart_upload(Bucket=name, Key='composite', UploadId=upload, MultipartUpload={'Parts': [selected]})
+    selected['ChecksumSHA256'] = part['ChecksumSHA256']
+    checksum = base64.b64encode(hashlib.sha256(hashlib.sha256(body).digest()).digest()).decode()
+    with pytest.raises(ClientError, match='BadDigest'):
+        s3.complete_multipart_upload(Bucket=name, Key='composite', UploadId=upload, MultipartUpload={'Parts': [selected]}, ChecksumSHA256=checksum + '-2')
+    completed = s3.complete_multipart_upload(Bucket=name, Key='composite', UploadId=upload, MultipartUpload={'Parts': [selected]}, ChecksumSHA256=checksum)
+    assert completed['ChecksumSHA256'] == checksum + '-1'

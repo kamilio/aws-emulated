@@ -232,6 +232,15 @@ pub(super) fn object(
     if method != Method::POST {
         return Err(Error::unsupported("S3 multipart method"));
     }
+    if !header(headers, "x-amz-checksum-type").is_empty()
+        && header(headers, "x-amz-checksum-type") != upload.checksum_type
+    {
+        return Err(s3_error(
+            StatusCode::BAD_REQUEST,
+            "InvalidRequest",
+            "ChecksumType differs from the initiated upload",
+        ));
+    }
     let document = xml(body)?;
     let requested = document
         .descendants()
@@ -284,13 +293,33 @@ pub(super) fn object(
                 "The specified ETag does not match the part",
             ));
         }
-        let checksum_field = checksum_field(&format!("x-amz-checksum-{}", upload.algorithm))
-            .expect("supported algorithm");
-        if child_text(*entry, checksum_field).is_some_and(|value| value != checksum) {
+        let mut supplied = false;
+        for algorithm in ["sha256", "sha1", "crc32", "crc32c", "crc64nvme"] {
+            let field =
+                checksum_field(&format!("x-amz-checksum-{algorithm}")).expect("supported checksum");
+            if let Some(expected) = child_text(*entry, field) {
+                supplied = true;
+                if upload.algorithm_explicit && algorithm != upload.algorithm {
+                    return Err(s3_error(
+                        StatusCode::BAD_REQUEST,
+                        "BadDigest",
+                        "The part checksum algorithm differs from the upload",
+                    ));
+                }
+                if expected != digest(algorithm, &body)? {
+                    return Err(s3_error(
+                        StatusCode::BAD_REQUEST,
+                        "InvalidPart",
+                        "The specified checksum does not match the part",
+                    ));
+                }
+            }
+        }
+        if upload.algorithm_explicit && upload.checksum_type == "COMPOSITE" && !supplied {
             return Err(s3_error(
                 StatusCode::BAD_REQUEST,
-                "InvalidPart",
-                "The specified checksum does not match the part",
+                "InvalidRequest",
+                "Composite uploads require a checksum for each completed part",
             ));
         }
         if index + 1 < requested.len() && body.len() < 5 * 1024 * 1024 {
@@ -327,11 +356,33 @@ pub(super) fn object(
         digest(&upload.algorithm, &data)?
     };
     let checksum_header = format!("x-amz-checksum-{}", upload.algorithm);
-    if headers.contains_key(&checksum_header) && header(headers, &checksum_header) != checksum {
+    for algorithm in ["sha256", "sha1", "crc32", "crc32c", "crc64nvme"] {
+        let name = format!("x-amz-checksum-{algorithm}");
+        if headers.contains_key(&name) {
+            let expected = header(headers, &name);
+            let matches = algorithm == upload.algorithm
+                && (expected == checksum
+                    || upload.checksum_type == "COMPOSITE"
+                        && Some(expected) == checksum.rsplit_once('-').map(|(value, _)| value));
+            if !matches {
+                return Err(s3_error(
+                    StatusCode::BAD_REQUEST,
+                    "BadDigest",
+                    "The supplied object checksum does not match",
+                ));
+            }
+        }
+    }
+    if headers.contains_key("x-amz-mp-object-size")
+        && header(headers, "x-amz-mp-object-size")
+            .parse::<usize>()
+            .ok()
+            != Some(data.len())
+    {
         return Err(s3_error(
             StatusCode::BAD_REQUEST,
-            "BadDigest",
-            "The supplied object checksum does not match",
+            "InvalidRequest",
+            "MpuObjectSize differs from the assembled object size",
         ));
     }
     let mut stored = upload.headers;

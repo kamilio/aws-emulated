@@ -177,7 +177,7 @@ def test_multipart_rejects_invalid_completion_and_can_abort(bucket):
         assert error.value.response["Error"]["Code"] == "InvalidPart"
         second = s3.upload_part(Bucket=bucket, Key="incomplete", UploadId=upload, PartNumber=2, Body=b"last", ChecksumAlgorithm="SHA256")
         with pytest.raises(ClientError) as error:
-            s3.complete_multipart_upload(Bucket=bucket, Key="incomplete", UploadId=upload, MultipartUpload={"Parts": [{"PartNumber": index, "ETag": item["ETag"]} for index, item in enumerate([part, second], 1)]})
+            s3.complete_multipart_upload(Bucket=bucket, Key="incomplete", UploadId=upload, MultipartUpload={"Parts": [{"PartNumber": index, "ETag": item["ETag"], "ChecksumSHA256": item["ChecksumSHA256"]} for index, item in enumerate([part, second], 1)]})
         assert error.value.response["Error"]["Code"] == "EntityTooSmall"
         pages = list(s3.get_paginator("list_parts").paginate(Bucket=bucket, Key="incomplete", UploadId=upload, PaginationConfig={"PageSize": 1}))
         assert [item["PartNumber"] for page in pages for item in page["Parts"]] == [1, 2]
@@ -273,7 +273,7 @@ def test_chunked_upload_preserves_other_content_encoding_and_supports_parts(buck
     upload = s3.create_multipart_upload(Bucket=bucket, Key="multipart-stream", ChecksumAlgorithm="SHA256")["UploadId"]
     response = requests.put(f"{s3.meta.endpoint_url}/{bucket}/multipart-stream", params={"uploadId": upload, "partNumber": 1}, data=wrapped, headers={**headers, "Content-Encoding": "aws-chunked"}, timeout=5)
     assert response.status_code == 200, response.text
-    s3.complete_multipart_upload(Bucket=bucket, Key="multipart-stream", UploadId=upload, MultipartUpload={"Parts": [{"PartNumber": 1, "ETag": response.headers["etag"]}]})
+    s3.complete_multipart_upload(Bucket=bucket, Key="multipart-stream", UploadId=upload, MultipartUpload={"Parts": [{"PartNumber": 1, "ETag": response.headers["etag"], "ChecksumSHA256": response.headers["x-amz-checksum-sha256"]}]})
     assert s3.get_object(Bucket=bucket, Key="multipart-stream")["Body"].read() == data
 
 
