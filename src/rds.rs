@@ -6,6 +6,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
+mod instances;
+pub use instances::{Databases, dispatch};
 mod parameters;
 mod protocol;
 pub use protocol::{respond, router};
@@ -21,6 +23,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                 absent(&tx, ctx, "subgrp", &name)?;
                 json!({"DBSubnetGroupName":name,"DBSubnetGroupArn":arn(ctx,"subgrp",&name),"Tags":tags(input)?,"SupportedNetworkTypes":["IPV4"]})
             } else {
+                check_group_use(&tx, ctx, "subgrp", &name)?;
                 load(&tx, ctx, "subgrp", &name)?
             };
             if action == "CreateDBSubnetGroup" || input.get("DBSubnetGroupDescription").is_some() {
@@ -105,6 +108,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
             if kind == "pg" {
                 mutable(&name)?;
             }
+            check_group_use(&tx, ctx, kind, &name)?;
             tx.execute(
                 "DELETE FROM rds_resources WHERE account=?1 AND region=?2 AND kind=?3 AND name=?4",
                 params![ctx.account, ctx.region, kind, name],
@@ -222,6 +226,8 @@ fn load(db: &Connection, ctx: &Context, kind: &str, name: &str) -> Result<Value,
         let mut error = Error::new(
             if kind == "pg" {
                 "DBParameterGroupNotFound"
+            } else if kind == "db" {
+                "DBInstanceNotFound"
             } else {
                 "DBSubnetGroupNotFoundFault"
             },
@@ -246,6 +252,8 @@ fn absent(db: &Connection, ctx: &Context, kind: &str, name: &str) -> Result<(), 
         Ok(_) => Err(Error::new(
             if kind == "pg" {
                 "DBParameterGroupAlreadyExists"
+            } else if kind == "db" {
+                "DBInstanceAlreadyExists"
             } else {
                 "DBSubnetGroupAlreadyExists"
             },
@@ -267,7 +275,20 @@ fn save(
 }
 fn public(mut document: Value) -> Value {
     if let Some(map) = document.as_object_mut() {
-        map.remove("Tags");
+        if let Some(tags) = map.remove("Tags")
+            && map.contains_key("DBInstanceIdentifier")
+            && let Some(tags) = tags.as_object()
+        {
+            map.insert(
+                "TagList".into(),
+                json!(
+                    tags.iter()
+                        .map(|(key, value)| json!({"Key":key,"Value":value}))
+                        .collect::<Vec<_>>()
+                ),
+            );
+        }
+        map.remove("Local");
         map.remove("Parameters");
     }
     document
@@ -291,7 +312,7 @@ fn resource<'a>(ctx: &Context, value: &'a str) -> Result<(&'a str, &'a str), Err
         .strip_prefix(&prefix)
         .and_then(|v| v.split_once(':'))
         .ok_or_else(|| invalid("Resource ARN does not belong to this account and region"))?;
-    if !matches!(kind, "pg" | "subgrp") || name.is_empty() {
+    if !matches!(kind, "pg" | "subgrp" | "db") || name.is_empty() {
         return Err(invalid("Unsupported RDS resource ARN"));
     }
     Ok((kind, name))
@@ -361,8 +382,11 @@ fn tags(input: &Value) -> Result<BTreeMap<String, String>, Error> {
 fn members(input: &Value, prefix: &str) -> Result<BTreeMap<usize, Value>, Error> {
     let member = match prefix {
         "Tags" => "Tag",
+        "Filters" => "Filter",
+        "Values" => "Value",
         "Parameters" => "Parameter",
         "SubnetIds" => "SubnetIdentifier",
+        "VpcSecurityGroupIds" => "VpcSecurityGroupId",
         _ => "member",
     };
     let mut values = BTreeMap::new();
@@ -449,4 +473,27 @@ fn required<'a>(input: &'a Value, key: &str) -> Result<&'a str, Error> {
 }
 fn invalid(message: impl Into<String>) -> Error {
     Error::new("InvalidParameterValue", message)
+}
+
+fn check_group_use(db: &Connection, ctx: &Context, kind: &str, name: &str) -> Result<(), Error> {
+    for instance in list(db, ctx, "db")? {
+        let referenced = if kind == "pg" {
+            instance["DBParameterGroups"]
+                .as_array()
+                .is_some_and(|groups| groups.iter().any(|g| g["DBParameterGroupName"] == name))
+        } else {
+            instance["DBSubnetGroup"]["DBSubnetGroupName"] == name
+        };
+        if referenced {
+            return Err(Error::new(
+                if kind == "pg" {
+                    "InvalidDBParameterGroupState"
+                } else {
+                    "InvalidDBSubnetGroupStateFault"
+                },
+                "A DB instance uses this group; modifying or deleting an attached group is not supported yet",
+            ));
+        }
+    }
+    Ok(())
 }

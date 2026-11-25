@@ -235,6 +235,7 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
             let id = required(input, "SubnetId")?;
             load(&tx, ctx, "subnet", id)?;
             check_msk_dependency(&tx, ctx, "clientSubnets", id)?;
+            check_rds_dependency(&tx, ctx, "$.DBSubnetGroup.Subnets", "SubnetIdentifier", id)?;
             if list(&tx, ctx, "network-interface")?
                 .iter()
                 .any(|eni| eni["subnetId"] == id)
@@ -316,6 +317,7 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
                 ));
             }
             check_msk_dependency(&tx, ctx, "securityGroups", id)?;
+            check_rds_dependency(&tx, ctx, "$.VpcSecurityGroups", "VpcSecurityGroupId", id)?;
             if list(&tx, ctx, "network-interface")?.iter().any(|eni| {
                 eni["groupSet"]
                     .as_array()
@@ -1145,6 +1147,31 @@ fn update_subnet_capacity(db: &Connection, ctx: &Context, id: &str) -> Result<()
     subnet["availableIpAddressCount"] =
         json!((1u64 << (32 - range.prefix_len())) - 5 - used as u64);
     save(db, ctx, "subnet", id, &subnet)
+}
+
+fn check_rds_dependency(
+    db: &Connection,
+    ctx: &Context,
+    path: &str,
+    field: &str,
+    id: &str,
+) -> Result<(), Error> {
+    let catalog: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='rds_resources')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !catalog {
+        return Ok(());
+    }
+    let exists:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM rds_resources, json_each(json_extract(document,?3)) WHERE account=?1 AND region=?2 AND kind='db' AND json_extract(json_each.value,?4)=?5)",params![ctx.account,ctx.region,path,format!("$.{field}"),id],|r|r.get(0))?;
+    if exists {
+        return Err(Error::new(
+            "DependencyViolation",
+            "An RDS instance uses this resource",
+        ));
+    }
+    Ok(())
 }
 
 fn check_msk_dependency(

@@ -13,7 +13,7 @@ pub(super) fn default_group(ctx: &Context) -> Value {
 }
 
 // This is the supported local PostgreSQL subset, not the full AWS engine catalog.
-fn defaults() -> BTreeMap<String, Value> {
+pub(super) fn defaults() -> BTreeMap<String, Value> {
     [
         ("max_connections","100","static","integer","6-262143"),
         ("shared_buffers","2048","static","integer","16-1073741823"),
@@ -73,6 +73,7 @@ pub(super) fn handle(
         );
     }
     mutable(&name)?;
+    check_group_use(db, ctx, "pg", &name)?;
     let reset = action == "ResetDBParameterGroup";
     let reset_all = match text(input, "ResetAllParameters") {
         None | Some("false") => false,

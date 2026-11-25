@@ -1,0 +1,51 @@
+import os
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+from test_rds import client, error
+from test_rds_instances import postgres, sql
+
+pytestmark = pytest.mark.skipif(os.environ.get('AWS_MOCK_TEST_RDS') != '1', reason='Set AWS_MOCK_TEST_RDS=1 for native PostgreSQL integration')
+
+
+def test_terraform_postgres_sql_restart_update_destroy(emulator, postgres, tmp_path):
+    terraform = shutil.which('terraform') or str(Path('.tools/terraform').resolve())
+    if not Path(terraform).is_file(): pytest.skip('Terraform is required')
+    process, endpoint, state = emulator('--postgres-bin', str(postgres))
+    api = client(endpoint)
+    work = tmp_path / 'terraform'
+    shutil.copytree('tests/terraform/rds-instance', work)
+    def run(*args):
+        result = subprocess.run([terraform, *args, '-input=false', '-no-color'], cwd=work, text=True, capture_output=True, timeout=180)
+        assert result.returncode == 0, result.stdout + result.stderr
+        return result.stdout + result.stderr
+    run('init', '-lockfile=readonly')
+    variables = ['-var=endpoint=' + endpoint]
+    run('apply', '-auto-approve', *variables)
+    assert 'No changes' in run('plan', '-detailed-exitcode', *variables)
+    instance = api.describe_db_instances(DBInstanceIdentifier='local-postgres')['DBInstances'][0]
+    assert instance['DBSubnetGroup']['DBSubnetGroupName'] == 'local-database'
+    assert len(instance['VpcSecurityGroups']) == 1
+    ec2=client(endpoint,'ec2')
+    error('DependencyViolation', ec2.delete_subnet, SubnetId=instance['DBSubnetGroup']['Subnets'][0]['SubnetIdentifier'])
+    error('DependencyViolation', ec2.delete_security_group, GroupId=instance['VpcSecurityGroups'][0]['VpcSecurityGroupId'])
+    assert sql(postgres, instance, state, 'SHOW max_connections;', password='terraform-local-password') == '100'
+    sql(postgres, instance, state, "CREATE TABLE items (name text); INSERT INTO items VALUES ('Terraform SQL');", password='terraform-local-password')
+    error('InvalidDBParameterGroupState', api.delete_db_parameter_group, DBParameterGroupName='local-postgres')
+    error('InvalidDBSubnetGroupStateFault', api.delete_db_subnet_group, DBSubnetGroupName='local-database')
+    process.kill(); process.wait(timeout=10); emulator()
+    assert 'No changes' in run('plan', '-detailed-exitcode', *variables)
+    assert sql(postgres, instance, state, 'SELECT name FROM items;', password='terraform-local-password') == 'Terraform SQL'
+    variables += ['-var=database_password=rotated-terraform-password', '-var=database_protected=true']
+    run('apply', '-auto-approve', *variables)
+    assert 'No changes' in run('plan', '-detailed-exitcode', *variables)
+    assert sql(postgres, instance, state, 'SELECT name FROM items;', password='rotated-terraform-password') == 'Terraform SQL'
+    error('InvalidParameterValue', api.delete_db_instance, DBInstanceIdentifier='local-postgres', SkipFinalSnapshot=True)
+    variables[-1] = '-var=database_protected=false'
+    run('apply', '-auto-approve', *variables)
+    run('destroy', '-auto-approve', *variables)
+    assert api.describe_db_instances()['DBInstances'] == []
+    assert api.describe_db_subnet_groups()['DBSubnetGroups'] == []
+    assert client(endpoint, 'ec2').describe_subnets()['Subnets'] == []

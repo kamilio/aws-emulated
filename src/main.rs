@@ -53,6 +53,9 @@ struct Args {
     data: PathBuf,
     #[arg(long, env = "AWS_MOCK_ENDPOINT")]
     endpoint: Option<String>,
+    #[cfg(feature = "rds")]
+    #[arg(long, env = "AWS_MOCK_POSTGRES_BIN")]
+    postgres_bin: Option<PathBuf>,
     #[cfg(feature = "msk")]
     #[arg(long, env = "AWS_MOCK_REDPANDA", default_value = "redpanda")]
     redpanda: PathBuf,
@@ -93,6 +96,8 @@ struct App {
     )]
     store: Arc<Store>,
     endpoint: String,
+    #[cfg(feature = "rds")]
+    databases: rds::Databases,
     #[cfg(feature = "lambda")]
     functions: Arc<lambda::Runtimes>,
     #[cfg(feature = "lambda")]
@@ -155,6 +160,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ),
         #[cfg(feature = "lambda")]
         functions,
+        #[cfg(feature = "rds")]
+        databases: rds::Databases::new(
+            args.postgres_bin.unwrap_or_default(),
+            &args.data,
+            address.ip(),
+            endpoint.host().expect("endpoint host").to_string(),
+        )?,
         store,
         endpoint: endpoint.as_str().trim_end_matches('/').to_owned(),
         #[cfg(feature = "sqs")]
@@ -179,6 +191,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         #[cfg(feature = "ec2")]
         api_address: address,
     });
+    #[cfg(feature = "rds")]
+    app.databases.recover(&app.store).await?;
     #[cfg(all(feature = "lambda", feature = "logs"))]
     if let Err(error) = app.functions.recover_logs().await {
         tracing::warn!(%error,"Pending Lambda logs will be recovered when Docker is available");
@@ -354,6 +368,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     app.instances.stop_all().await;
     #[cfg(feature = "msk")]
     app.brokers.stop_all().await;
+    #[cfg(feature = "rds")]
+    app.databases.stop_all().await;
     #[cfg(feature = "lambda")]
     {
         app.function_urls.stop_all().await;
@@ -433,7 +449,16 @@ async fn dispatch(
     tracing::debug!(service = %request.service, action = %request.action, region = %context.region, "AWS request");
     let result = match request.service.as_str() {
         #[cfg(feature = "rds")]
-        "rds" => rds::handle(&app.store, &context, &request.action, &request.input),
+        "rds" => {
+            rds::dispatch(
+                &app.store,
+                &app.databases,
+                &context,
+                &request.action,
+                &request.input,
+            )
+            .await
+        }
         #[cfg(feature = "logs")]
         "logs" => logs::handle(&app.store, &context, &request.action, &request.input),
         #[cfg(feature = "dynamodb")]

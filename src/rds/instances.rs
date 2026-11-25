@@ -1,0 +1,972 @@
+//! Native PostgreSQL instances. The PostgreSQL processes own the SQL data plane.
+use super::*;
+use std::{
+    collections::HashMap,
+    fs::{self, OpenOptions},
+    net::{IpAddr, TcpListener},
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
+use tokio::{
+    io::AsyncWriteExt,
+    process::{Child, Command},
+    sync::Mutex,
+};
+
+/// PostgreSQL runtime settings and owned child processes.
+pub struct Databases {
+    bin: PathBuf,
+    root: PathBuf,
+    bind: IpAddr,
+    host: String,
+    children: Mutex<HashMap<String, Child>>,
+}
+impl Databases {
+    pub fn new(
+        bin: PathBuf,
+        data: &Path,
+        bind: IpAddr,
+        host: String,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let root = data.with_extension("rds");
+        private_directory(&root)?;
+        Ok(Self {
+            bin: if bin.as_os_str().is_empty() {
+                bin
+            } else {
+                fs::canonicalize(bin)?
+            },
+            root: fs::canonicalize(root)?,
+            bind,
+            host: host.trim_matches(['[', ']']).to_owned(),
+            children: Mutex::new(HashMap::new()),
+        })
+    }
+    fn directory(&self, document: &Value) -> Result<PathBuf, Error> {
+        let id = required(&document["Local"], "Id")?;
+        uuid::Uuid::parse_str(id)
+            .map_err(|_| Error::internal("Invalid database directory identifier"))?;
+        Ok(self.root.join(id))
+    }
+    fn command(&self, name: &str) -> Command {
+        let mut command = Command::new(self.bin.join(name));
+        command.kill_on_drop(true);
+        command
+            .env_remove("PGPASSWORD")
+            .env_remove("PGSERVICE")
+            .env_remove("PGSERVICEFILE")
+            .env_remove("PGOPTIONS")
+            .env_remove("PGHOSTADDR");
+        command
+    }
+    async fn version(&self) -> Result<String, Error> {
+        let output = output(self.command("postgres").arg("--version")).await?;
+        let version = output
+            .split_whitespace()
+            .find(|v| v.starts_with("16."))
+            .ok_or_else(|| invalid("The configured PostgreSQL runtime must be version 16"))?;
+        Ok(version.into())
+    }
+    /// Recover running instances before accepting API requests. Saved ports never change.
+    pub async fn recover(&self, store: &Store) -> Result<(), Error> {
+        let mut live = self.children.lock().await;
+        let rows = {
+            let db = store.lock()?;
+            let mut query =
+                db.prepare("SELECT account,region,document FROM rds_resources WHERE kind='db'")?;
+            query
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        for (account, region, document) in rows {
+            let mut document: Value = serde_json::from_str(&document)?;
+            let ctx = Context {
+                account,
+                region,
+                endpoint: String::new(),
+                identity: None,
+                access_key: String::new(),
+            };
+            if document["DBInstanceStatus"] == "deleting" {
+                self.remove(&document).await?;
+                store.lock()?.execute("DELETE FROM rds_resources WHERE account=?1 AND region=?2 AND kind='db' AND name=?3",params![ctx.account,ctx.region,required(&document,"DBInstanceIdentifier")?])?;
+                continue;
+            }
+            if document["DBInstanceStatus"] == "stopping" {
+                document["DBInstanceStatus"] = json!("stopped");
+                save_instance(store, &ctx, &document)?;
+            }
+            if matches!(
+                text(&document, "DBInstanceStatus"),
+                Some("available" | "starting" | "creating" | "rebooting")
+            ) || (document["DBInstanceStatus"] == "failed"
+                && document["Local"]["Initialized"] == true)
+            {
+                if let Err(error) = self.start(&mut live, &document).await {
+                    if document["DBInstanceStatus"] == "creating" {
+                        tracing::warn!(%error, "Interrupted PostgreSQL creation could not be recovered");
+                        document["DBInstanceStatus"] = json!("failed");
+                        save_instance(store, &ctx, &document)?;
+                        continue;
+                    }
+                    self.stop_children(&mut live).await;
+                    return Err(error);
+                }
+                document["DBInstanceStatus"] = json!("available");
+                document["Local"]["Initialized"] = json!(true);
+                save_instance(store, &ctx, &document)?;
+            }
+        }
+        Ok(())
+    }
+    pub async fn stop_all(&self) {
+        self.stop_children(&mut *self.children.lock().await).await;
+    }
+    async fn stop_children(&self, live: &mut HashMap<String, Child>) {
+        for (_, mut child) in live.drain() {
+            stop_child(&mut child).await;
+        }
+    }
+    async fn start(
+        &self,
+        live: &mut HashMap<String, Child>,
+        document: &Value,
+    ) -> Result<(), Error> {
+        let id = required(&document["Local"], "Id")?;
+        if let Some(child) = live.get_mut(id) {
+            if child.try_wait().map_err(runtime_error)?.is_none() {
+                return Ok(());
+            }
+            live.remove(id);
+        }
+        let directory = self.directory(document)?;
+        let data = directory.join("pgdata");
+        if !data.join("PG_VERSION").exists() {
+            if document["DBInstanceStatus"] != "creating"
+                || !directory.join("bootstrap.sql").exists()
+            {
+                return Err(runtime_error(
+                    "PostgreSQL data directory is missing; refusing to initialize over a saved instance",
+                ));
+            }
+            output(self.command("initdb").arg("-D").arg(&data).args([
+                "--username=rdsadmin",
+                "--auth-local=trust",
+                "--auth-host=scram-sha-256",
+                "--encoding=UTF8",
+                "--locale=C",
+            ]))
+            .await?;
+        }
+        // The old postmaster can still be shutting down after its parent died.
+        for _ in 0..200 {
+            if !data.join("postmaster.pid").exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        self.certificates(&directory).await?;
+        let settings = &document["Local"]["Parameters"];
+        let mut config = format!(
+            "listen_addresses = {}\nport = {}\nunix_socket_directories = '.'\npassword_encryption = 'scram-sha-256'\nssl = on\nssl_cert_file = '../server.crt'\nssl_key_file = '../server.key'\nlog_min_error_statement = panic\n",
+            quote(&self.bind.to_string()),
+            document["Endpoint"]["Port"]
+        );
+        for (name, value) in settings
+            .as_object()
+            .ok_or_else(|| runtime_error("Invalid saved PostgreSQL settings"))?
+        {
+            if name == "rds.force_ssl" {
+                continue;
+            }
+            config.push_str(&format!(
+                "{name} = {}\n",
+                quote(required(value, "ParameterValue")?)
+            ));
+        }
+        private_write(&data.join("postgresql.conf"), config.as_bytes())?;
+        let transport = if settings["rds.force_ssl"]["ParameterValue"] == "0" {
+            "host"
+        } else {
+            "hostssl"
+        };
+        private_write(&data.join("pg_hba.conf"),format!("local all all trust\nhost all rdsadmin 0.0.0.0/0 reject\nhost all rdsadmin ::/0 reject\n{transport} all all 0.0.0.0/0 scram-sha-256\n{transport} all all ::/0 scram-sha-256\n").as_bytes())?;
+        let log = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(directory.join("postgres.log"))
+            .map_err(runtime_error)?;
+        let mut command = self.command("postgres");
+        command
+            .arg("-D")
+            .arg(&data)
+            .current_dir(&data)
+            .stdin(Stdio::null())
+            .stdout(log.try_clone().map_err(runtime_error)?)
+            .stderr(log);
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::process::CommandExt;
+            let parent = nix::unistd::getpid();
+            // Only async-signal-safe prctl/getppid operations run before exec.
+            unsafe {
+                command.as_std_mut().pre_exec(move || {
+                    nix::sys::prctl::set_pdeathsig(nix::sys::signal::Signal::SIGINT)
+                        .map_err(std::io::Error::from)?;
+                    if nix::unistd::getppid() != parent {
+                        return Err(std::io::Error::from(nix::errno::Errno::ECHILD));
+                    }
+                    Ok(())
+                });
+            }
+        }
+        let mut child = command.spawn().map_err(runtime_error)?;
+        let started = async {
+            for _ in 0..200 {
+                if child.try_wait().map_err(runtime_error)?.is_some() {
+                    return Err(runtime_error(
+                        "PostgreSQL exited during startup; inspect its postgres.log",
+                    ));
+                }
+                if self
+                    .sql(
+                        &data,
+                        document["Endpoint"]["Port"]
+                            .as_u64()
+                            .expect("database port"),
+                        "SELECT 1;\n",
+                    )
+                    .await
+                    .is_ok()
+                {
+                    let bootstrap = directory.join("bootstrap.sql");
+                    if bootstrap.exists() {
+                        let sql = fs::read_to_string(&bootstrap).map_err(runtime_error)?;
+                        self.sql(
+                            &data,
+                            document["Endpoint"]["Port"]
+                                .as_u64()
+                                .expect("database port"),
+                            &sql,
+                        )
+                        .await?;
+                        fs::remove_file(bootstrap).map_err(runtime_error)?;
+                    }
+                    return Ok(());
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(runtime_error("PostgreSQL startup timed out"))
+        }
+        .await;
+        if let Err(error) = started {
+            stop_child(&mut child).await;
+            return Err(error);
+        }
+        live.insert(id.into(), child);
+        Ok(())
+    }
+    async fn sql(&self, data: &Path, port: u64, sql: &str) -> Result<String, Error> {
+        let mut command = self.command("psql");
+        command
+            .args([
+                "--no-psqlrc",
+                "--quiet",
+                "--no-align",
+                "--tuples-only",
+                "--set=ON_ERROR_STOP=1",
+                "--host=/proc/self/cwd",
+                "--username=rdsadmin",
+                "--dbname=postgres",
+            ])
+            .current_dir(data)
+            .env("PGCONNECT_TIMEOUT", "2")
+            .env("PGPORT", port.to_string())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut child = command.spawn().map_err(runtime_error)?;
+        let sql = format!("SET log_statement='none'; SET log_min_duration_statement=-1;\n{sql}");
+        let result = async {
+            let mut stdin = child
+                .stdin
+                .take()
+                .ok_or_else(|| runtime_error("Missing PostgreSQL admin input"))?;
+            stdin
+                .write_all(sql.as_bytes())
+                .await
+                .map_err(runtime_error)?;
+            drop(stdin);
+            let result = child.wait_with_output().await.map_err(runtime_error)?;
+            if !result.status.success() {
+                return Err(runtime_error("PostgreSQL admin command failed"));
+            }
+            Ok(String::from_utf8_lossy(&result.stdout).into_owned())
+        };
+        tokio::time::timeout(Duration::from_secs(10), result)
+            .await
+            .map_err(|_| runtime_error("PostgreSQL admin command timed out"))?
+    }
+    async fn certificates(&self, directory: &Path) -> Result<(), Error> {
+        let ca = self.root.join("ca.crt");
+        let key = self.root.join("ca.key");
+        if !ca.exists() && !key.exists() {
+            output(
+                Command::new("openssl")
+                    .args([
+                        "req",
+                        "-x509",
+                        "-newkey",
+                        "rsa:2048",
+                        "-nodes",
+                        "-days",
+                        "3650",
+                        "-subj",
+                        "/CN=aws-emulated local RDS",
+                        "-addext",
+                        "basicConstraints=critical,CA:TRUE",
+                        "-addext",
+                        "keyUsage=critical,keyCertSign,cRLSign",
+                    ])
+                    .arg("-keyout")
+                    .arg(&key)
+                    .arg("-out")
+                    .arg(&ca),
+            )
+            .await?;
+        }
+        if !ca.exists() || !key.exists() {
+            return Err(runtime_error(
+                "Incomplete RDS certificate authority; refusing to replace existing client trust",
+            ));
+        }
+        let certificate = directory.join("server.crt");
+        let server_key = directory.join("server.key");
+        if certificate.exists() && server_key.exists() {
+            return Ok(());
+        }
+        output(
+            Command::new("openssl")
+                .args([
+                    "req",
+                    "-new",
+                    "-newkey",
+                    "rsa:2048",
+                    "-nodes",
+                    "-subj",
+                    "/CN=aws-emulated PostgreSQL",
+                ])
+                .arg("-keyout")
+                .arg(&server_key)
+                .arg("-out")
+                .arg(directory.join("server.csr")),
+        )
+        .await?;
+        let san = if self.host.parse::<IpAddr>().is_ok() {
+            format!("IP:{}", self.host)
+        } else {
+            format!("DNS:{}", self.host)
+        };
+        private_write(&directory.join("server.ext"),format!("basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectAltName={san},DNS:localhost,IP:127.0.0.1,IP:::1\n").as_bytes())?;
+        output(
+            Command::new("openssl")
+                .args(["x509", "-req", "-days", "825", "-sha256"])
+                .arg("-in")
+                .arg(directory.join("server.csr"))
+                .arg("-CA")
+                .arg(ca)
+                .arg("-CAkey")
+                .arg(key)
+                .arg("-set_serial")
+                .arg(format!("0x{}", uuid::Uuid::new_v4().simple()))
+                .arg("-extfile")
+                .arg(directory.join("server.ext"))
+                .arg("-out")
+                .arg(&certificate),
+        )
+        .await?;
+        fs::remove_file(directory.join("server.csr")).map_err(runtime_error)?;
+        fs::remove_file(directory.join("server.ext")).map_err(runtime_error)?;
+        Ok(())
+    }
+    async fn remove(&self, document: &Value) -> Result<(), Error> {
+        let path = self.directory(document)?;
+        let pid_file = path.join("pgdata/postmaster.pid");
+        for attempt in 0..200 {
+            let running = fs::read_to_string(&pid_file)
+                .ok()
+                .and_then(|text| text.lines().next()?.parse::<i32>().ok())
+                .is_some_and(|pid| {
+                    nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_ok()
+                });
+            if !running {
+                break;
+            }
+            if attempt == 199 {
+                return Err(runtime_error(
+                    "Previous PostgreSQL process still owns this data directory",
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        if path.exists() {
+            fs::remove_dir_all(path).map_err(runtime_error)?;
+        }
+        Ok(())
+    }
+}
+
+/// Dispatch RDS operations, including actual PostgreSQL instance lifecycle.
+pub async fn dispatch(
+    store: &Store,
+    databases: &Databases,
+    ctx: &Context,
+    action: &str,
+    input: &Value,
+) -> Result<Value, Error> {
+    let mut live = databases.children.lock().await;
+    match action {
+        "CreateDBInstance" => {
+            if required(input, "Engine")? != "postgres" {
+                return Err(Error::unsupported(
+                    "Only native PostgreSQL 16 instances are supported",
+                ));
+            }
+            let version = databases.version().await?;
+            let (mut document, sql) = {
+                let db = store.lock()?;
+                create(&db, databases, ctx, input, &version)?
+            };
+            let directory = databases.directory(&document)?;
+            private_directory(&directory).map_err(runtime_error)?;
+            private_write(&directory.join("bootstrap.sql"), sql.as_bytes())?;
+            save_instance(store, ctx, &document)?;
+            if let Err(error) = databases.start(&mut live, &document).await {
+                document["DBInstanceStatus"] = json!("failed");
+                save_instance(store, ctx, &document)?;
+                return Err(error);
+            }
+            document["DBInstanceStatus"] = json!("available");
+            document["Local"]["Initialized"] = json!(true);
+            save_instance(store, ctx, &document)?;
+            Ok(json!({"DBInstance":public(document)}))
+        }
+        "ModifyDBInstance" => {
+            let name = instance_name(ctx, required(input, "DBInstanceIdentifier")?)?;
+            let mut document = load(&*store.lock()?, ctx, "db", &name)?;
+            if !matches!(
+                text(&document, "DBInstanceStatus"),
+                Some("available" | "stopped")
+            ) {
+                return Err(Error::new(
+                    "InvalidDBInstanceState",
+                    "Instance must be available or stopped",
+                ));
+            }
+            for (key, value) in input
+                .as_object()
+                .ok_or_else(|| invalid("Expected Query fields"))?
+            {
+                match key.as_str() {
+                    "Action" | "Version" | "DBInstanceIdentifier" | "MasterUserPassword" => {}
+                    "ApplyImmediately" if value == "true" => {}
+                    "ApplyImmediately" => {
+                        return Err(Error::unsupported(
+                            "Deferred RDS modifications; set ApplyImmediately=true",
+                        ));
+                    }
+                    "DeletionProtection"
+                    | "AutoMinorVersionUpgrade"
+                    | "CopyTagsToSnapshot"
+                    | "PubliclyAccessible" => {
+                        document[key] = json!(match value.as_str() {
+                            Some("true") => true,
+                            Some("false") => false,
+                            _ => return Err(invalid(format!("Invalid {key}"))),
+                        })
+                    }
+                    "DBInstanceClass" => {
+                        let class = value
+                            .as_str()
+                            .filter(|v| v.starts_with("db."))
+                            .ok_or_else(|| invalid("Invalid DBInstanceClass"))?;
+                        document[key] = json!(class);
+                    }
+                    "AllocatedStorage" => {
+                        let storage = value
+                            .as_str()
+                            .and_then(|v| v.parse::<u64>().ok())
+                            .filter(|n| *n >= document["AllocatedStorage"].as_u64().unwrap_or(20))
+                            .ok_or_else(|| invalid("AllocatedStorage cannot shrink"))?;
+                        document[key] = json!(storage);
+                    }
+                    "PreferredBackupWindow" | "PreferredMaintenanceWindow" => {
+                        document[key] = json!(required(input, key)?)
+                    }
+                    _ => return Err(Error::unsupported(&format!("RDS ModifyDBInstance {key}"))),
+                }
+            }
+            if input.get("MasterUserPassword").is_some() {
+                if document["DBInstanceStatus"] != "available" {
+                    return Err(Error::new(
+                        "InvalidDBInstanceState",
+                        "Password changes require an available local instance",
+                    ));
+                }
+                let password = master_password(input)?;
+                let data = databases.directory(&document)?.join("pgdata");
+                databases
+                    .sql(
+                        &data,
+                        document["Endpoint"]["Port"]
+                            .as_u64()
+                            .expect("database port"),
+                        &format!(
+                            "ALTER ROLE {} PASSWORD {};",
+                            identifier(required(&document, "MasterUsername")?),
+                            quote(password)
+                        ),
+                    )
+                    .await?;
+            }
+            save_instance(store, ctx, &document)?;
+            Ok(json!({"DBInstance":public(document)}))
+        }
+        "DescribeDBInstances" => {
+            let db = store.lock()?;
+            let mut documents = if let Some(id) = text(input, "DBInstanceIdentifier") {
+                vec![load(&db, ctx, "db", &instance_name(ctx, id)?)?]
+            } else {
+                list(&db, ctx, "db")?
+            };
+            for filter in members(input, "Filters")?.into_values() {
+                let name = required(&filter, "Name")?;
+                if !matches!(
+                    name,
+                    "db-instance-id" | "dbi-resource-id" | "engine" | "db-cluster-id" | "domain"
+                ) {
+                    return Err(invalid(format!("Unsupported DB instance filter {name}")));
+                }
+                let values: Vec<_> = members(&filter, "Values")?
+                    .into_values()
+                    .map(|v| Ok(required(&v, "Value")?.to_owned()))
+                    .collect::<Result<_, Error>>()?;
+                if values.is_empty() {
+                    return Err(invalid("Filter Values cannot be empty"));
+                }
+                documents.retain(|d| {
+                    values.iter().any(|v| match name {
+                        "db-instance-id" => {
+                            d["DBInstanceIdentifier"] == v.to_lowercase()
+                                || d["DBInstanceArn"] == *v
+                        }
+                        "dbi-resource-id" => d["DbiResourceId"] == *v,
+                        "engine" => d["Engine"] == *v,
+                        _ => false,
+                    })
+                });
+            }
+            for document in &mut documents {
+                if document["DBInstanceStatus"] == "available" {
+                    let id = required(&document["Local"], "Id")?;
+                    let running = if let Some(child) = live.get_mut(id) {
+                        child.try_wait().map_err(runtime_error)?.is_none()
+                    } else {
+                        false
+                    };
+                    if !running {
+                        document["DBInstanceStatus"] = json!("failed");
+                        save(
+                            &db,
+                            ctx,
+                            "db",
+                            required(document, "DBInstanceIdentifier")?,
+                            document,
+                        )?;
+                    }
+                }
+            }
+            page(
+                ctx,
+                action,
+                input,
+                "DBInstances",
+                documents.into_iter().map(public).collect(),
+            )
+        }
+        "StopDBInstance" | "StartDBInstance" | "RebootDBInstance" | "DeleteDBInstance" => {
+            for key in input
+                .as_object()
+                .ok_or_else(|| invalid("Expected Query fields"))?
+                .keys()
+            {
+                if !matches!(
+                    key.as_str(),
+                    "Action"
+                        | "Version"
+                        | "DBInstanceIdentifier"
+                        | "SkipFinalSnapshot"
+                        | "DeleteAutomatedBackups"
+                        | "ForceFailover"
+                ) {
+                    return Err(Error::unsupported(&format!("{action} {key}")));
+                }
+            }
+            if text(input, "ForceFailover") == Some("true") {
+                return Err(Error::unsupported("RDS failover"));
+            }
+            let name = instance_name(ctx, required(input, "DBInstanceIdentifier")?)?;
+            let mut document = load(&*store.lock()?, ctx, "db", &name)?;
+            if action == "DeleteDBInstance" {
+                if document["DeletionProtection"] == true {
+                    return Err(invalid("Deletion protection is enabled"));
+                }
+                if text(input, "SkipFinalSnapshot") != Some("true") {
+                    return Err(Error::unsupported(
+                        "RDS final snapshots; set SkipFinalSnapshot=true",
+                    ));
+                }
+            } else {
+                let expected = if action == "StartDBInstance" {
+                    "stopped"
+                } else {
+                    "available"
+                };
+                if document["DBInstanceStatus"] != expected {
+                    return Err(Error::new(
+                        "InvalidDBInstanceState",
+                        format!("Instance must be {expected}"),
+                    ));
+                }
+            }
+            document["DBInstanceStatus"] = json!(match action {
+                "StopDBInstance" => "stopping",
+                "StartDBInstance" => "starting",
+                "RebootDBInstance" => "rebooting",
+                _ => "deleting",
+            });
+            save_instance(store, ctx, &document)?;
+            let id = required(&document["Local"], "Id")?.to_owned();
+            if let Some(mut child) = live.remove(&id) {
+                stop_child(&mut child).await;
+            }
+            if matches!(action, "StartDBInstance" | "RebootDBInstance") {
+                if let Err(error) = databases.start(&mut live, &document).await {
+                    document["DBInstanceStatus"] = json!(if action == "StartDBInstance" {
+                        "stopped"
+                    } else {
+                        "failed"
+                    });
+                    save_instance(store, ctx, &document)?;
+                    return Err(error);
+                }
+                document["DBInstanceStatus"] = json!("available");
+                save_instance(store, ctx, &document)?;
+            } else if action == "StopDBInstance" {
+                document["DBInstanceStatus"] = json!("stopped");
+                save_instance(store, ctx, &document)?;
+            } else {
+                databases.remove(&document).await?;
+                store.lock()?.execute("DELETE FROM rds_resources WHERE account=?1 AND region=?2 AND kind='db' AND name=?3",params![ctx.account,ctx.region,name])?;
+            }
+            Ok(json!({"DBInstance":public(document)}))
+        }
+        _ => handle(store, ctx, action, input),
+    }
+}
+
+fn create(
+    db: &Connection,
+    runtime: &Databases,
+    ctx: &Context,
+    input: &Value,
+    version: &str,
+) -> Result<(Value, String), Error> {
+    let name = name(input, "DBInstanceIdentifier")?;
+    if name.len() > 63 {
+        return Err(invalid("DBInstanceIdentifier cannot exceed 63 characters"));
+    }
+    absent(db, ctx, "db", &name)?;
+    if required(input, "Engine")? != "postgres" {
+        return Err(Error::unsupported(
+            "Only native PostgreSQL 16 instances are supported",
+        ));
+    }
+    if text(input, "EngineVersion").is_some_and(|v| v != "16" && v != version) {
+        return Err(invalid(format!(
+            "The installed PostgreSQL engine version is {version}"
+        )));
+    }
+    for (key, value) in input
+        .as_object()
+        .ok_or_else(|| invalid("Expected Query fields"))?
+    {
+        let field = key.split('.').next().unwrap_or(key);
+        match field {
+            "Action"
+            | "Version"
+            | "Engine"
+            | "EngineVersion"
+            | "DBInstanceIdentifier"
+            | "DBInstanceClass"
+            | "AllocatedStorage"
+            | "StorageType"
+            | "MasterUsername"
+            | "MasterUserPassword"
+            | "DBName"
+            | "DBSubnetGroupName"
+            | "DBParameterGroupName"
+            | "VpcSecurityGroupIds"
+            | "AvailabilityZone"
+            | "Port"
+            | "Tags"
+            | "DeletionProtection"
+            | "AutoMinorVersionUpgrade"
+            | "CopyTagsToSnapshot"
+            | "PubliclyAccessible"
+            | "PreferredBackupWindow"
+            | "PreferredMaintenanceWindow" => {}
+            "MultiAZ"
+            | "StorageEncrypted"
+            | "EnableIAMDatabaseAuthentication"
+            | "EnablePerformanceInsights"
+            | "ManageMasterUserPassword"
+            | "EnableCustomerOwnedIp"
+            | "DedicatedLogVolume"
+                if value == "false" => {}
+            "BackupRetentionPeriod" | "MonitoringInterval" | "MaxAllocatedStorage"
+                if value == "0" => {}
+            "LicenseModel" if value == "postgresql-license" => {}
+            "NetworkType" if value == "IPV4" => {}
+            "DatabaseInsightsMode" if value == "standard" => {}
+            "EngineLifecycleSupport" if value == "open-source-rds-extended-support-disabled" => {}
+            _ => return Err(Error::unsupported(&format!("RDS CreateDBInstance {field}"))),
+        }
+    }
+    let class = required(input, "DBInstanceClass")?;
+    if !class.starts_with("db.") {
+        return Err(invalid("DBInstanceClass must start with db."));
+    }
+    let storage = text(input, "AllocatedStorage")
+        .unwrap_or("20")
+        .parse::<u64>()
+        .ok()
+        .filter(|n| *n >= 20)
+        .ok_or_else(|| invalid("AllocatedStorage must be at least 20 GiB"))?;
+    let storage_type = text(input, "StorageType").unwrap_or("gp2");
+    if !matches!(storage_type, "gp2" | "gp3" | "standard") {
+        return Err(Error::unsupported("RDS provisioned IOPS storage"));
+    }
+    let username = required(input, "MasterUsername")?;
+    if username.len() > 16
+        || !username.as_bytes()[0].is_ascii_alphabetic()
+        || !username
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        || matches!(username.to_lowercase().as_str(), "rdsadmin" | "public")
+    {
+        return Err(invalid("Invalid PostgreSQL master username"));
+    }
+    let password = master_password(input)?;
+    let database = text(input, "DBName").unwrap_or("postgres");
+    if database.is_empty()
+        || database.len() > 63
+        || !database.as_bytes()[0].is_ascii_alphabetic()
+        || !database.bytes().all(|b| b.is_ascii_alphanumeric())
+        || matches!(database, "template0" | "template1")
+    {
+        return Err(invalid("Invalid DBName"));
+    }
+    let group = text(input, "DBParameterGroupName")
+        .unwrap_or("default.postgres16")
+        .to_lowercase();
+    let parameters = load(db, ctx, "pg", &group)?;
+    let mut settings = super::parameters::defaults();
+    for (name, parameter) in parameters["Parameters"]
+        .as_object()
+        .ok_or_else(|| runtime_error("Invalid parameter group"))?
+    {
+        settings.insert(name.clone(), parameter.clone());
+    }
+    let port = if let Some(port) = text(input, "Port") {
+        port.parse::<u16>()
+            .ok()
+            .filter(|p| *p >= 1150)
+            .ok_or_else(|| invalid("Port must be 1150 to 65535"))?
+    } else {
+        TcpListener::bind((runtime.bind, 0))
+            .map_err(runtime_error)?
+            .local_addr()
+            .map_err(runtime_error)?
+            .port()
+    };
+    let mut document = json!({"DBInstanceIdentifier":name,"DBInstanceArn":arn(ctx,"db",&name),"DbiResourceId":format!("db-{}",uuid::Uuid::new_v4().simple().to_string().to_uppercase()),"DBInstanceStatus":"creating","DBInstanceClass":class,"Engine":"postgres","EngineVersion":version,"MasterUsername":username,"DBName":database,"AllocatedStorage":storage,"StorageType":storage_type,"StorageEncrypted":false,"BackupRetentionPeriod":0,"MultiAZ":false,"Endpoint":{"Address":runtime.host,"Port":port,"HostedZoneId":"LOCAL"},"DBParameterGroups":[{"DBParameterGroupName":group,"ParameterApplyStatus":"in-sync"}],"VpcSecurityGroups":[],"DBSecurityGroups":[],"OptionGroupMemberships":[],"PendingModifiedValues":{},"ReadReplicaDBInstanceIdentifiers":[],"ReadReplicaDBClusterIdentifiers":[],"IAMDatabaseAuthenticationEnabled":false,"PerformanceInsightsEnabled":false,"MonitoringInterval":0,"LicenseModel":"postgresql-license","NetworkType":"IPV4","MaxAllocatedStorage":0,"InstanceCreateTime":chrono::Utc::now().to_rfc3339(),"PreferredBackupWindow":text(input,"PreferredBackupWindow").unwrap_or("00:00-00:30"),"PreferredMaintenanceWindow":text(input,"PreferredMaintenanceWindow").unwrap_or("sun:01:00-sun:01:30"),"Tags":tags(input)?,"Local":{"Id":uuid::Uuid::new_v4().to_string(),"Parameters":settings}});
+    for (key, default) in [
+        ("DeletionProtection", false),
+        ("PubliclyAccessible", false),
+        ("CopyTagsToSnapshot", false),
+        ("AutoMinorVersionUpgrade", true),
+    ] {
+        document[key] = json!(match text(input, key) {
+            None => default,
+            Some("true") => true,
+            Some("false") => false,
+            _ => return Err(invalid(format!("Invalid {key}"))),
+        });
+    }
+    if let Some(group) = text(input, "DBSubnetGroupName") {
+        let group = load(db, ctx, "subgrp", &group.to_lowercase())?;
+        let mut fields = json!({});
+        for (i, subnet) in group["Subnets"]
+            .as_array()
+            .ok_or_else(|| runtime_error("Invalid subnet group"))?
+            .iter()
+            .enumerate()
+        {
+            fields[format!("SubnetIds.SubnetIdentifier.{}", i + 1)] =
+                subnet["SubnetIdentifier"].clone();
+        }
+        subnets(db, ctx, &fields)?;
+        let requested = text(input, "AvailabilityZone");
+        let zones: Vec<_> = group["Subnets"]
+            .as_array()
+            .expect("validated group")
+            .iter()
+            .filter_map(|s| s["SubnetAvailabilityZone"]["Name"].as_str())
+            .collect();
+        if requested.is_some_and(|z| !zones.contains(&z)) {
+            return Err(invalid("AvailabilityZone is not in the subnet group"));
+        }
+        document["AvailabilityZone"] = json!(requested.unwrap_or(zones[0]));
+        document["DBSubnetGroup"] = public(group);
+    } else {
+        document["AvailabilityZone"] =
+            json!(text(input, "AvailabilityZone").unwrap_or(&format!("{}a", ctx.region)));
+    }
+    let security_groups = members(input, "VpcSecurityGroupIds")?;
+    for group in security_groups.into_values() {
+        let id = required(&group, "Value")?;
+        let vpc = required(&document["DBSubnetGroup"], "VpcId")?;
+        let resource:Option<String>=db.query_row("SELECT document FROM ec2_resources WHERE account=?1 AND region=?2 AND kind='security-group' AND id=?3",params![ctx.account,ctx.region,id],|r|r.get(0)).optional()?;
+        let resource: Value = serde_json::from_str(
+            &resource.ok_or_else(|| invalid("Security group does not exist"))?,
+        )?;
+        if resource["vpcId"] != vpc {
+            return Err(invalid("Security group must belong to the database VPC"));
+        }
+        document["VpcSecurityGroups"]
+            .as_array_mut()
+            .expect("security groups")
+            .push(json!({"VpcSecurityGroupId":id,"Status":"active"}));
+    }
+    // The application master is not a PostgreSQL superuser and cannot read host files.
+    let sql = format!(
+        "SELECT format('CREATE ROLE %I LOGIN CREATEDB CREATEROLE', {user}) WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname={user})\n\\gexec\nALTER ROLE {identifier} PASSWORD {password};\nSELECT format('CREATE DATABASE %I OWNER %I', {database}, {user}) WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname={database})\n\\gexec\nALTER DATABASE {db_identifier} OWNER TO {identifier};\n",
+        user = quote(username),
+        identifier = identifier(username),
+        password = quote(password),
+        database = quote(database),
+        db_identifier = identifier(database)
+    );
+    Ok((document, sql))
+}
+fn master_password(input: &Value) -> Result<&str, Error> {
+    let password = required(input, "MasterUserPassword")?;
+    if !(8..=128).contains(&password.len())
+        || !password
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && !b"/@\"".contains(&b))
+    {
+        return Err(invalid(
+            "PostgreSQL master passwords require 8 to 128 printable ASCII characters excluding /, @, double quotes and spaces",
+        ));
+    }
+    Ok(password)
+}
+fn instance_name(ctx: &Context, value: &str) -> Result<String, Error> {
+    if value.starts_with("arn:") {
+        let (kind, name) = resource(ctx, value)?;
+        if kind != "db" {
+            return Err(invalid("Expected DB instance ARN"));
+        }
+        Ok(name.into())
+    } else {
+        Ok(value.to_lowercase())
+    }
+}
+fn save_instance(store: &Store, ctx: &Context, document: &Value) -> Result<(), Error> {
+    save(
+        &*store.lock()?,
+        ctx,
+        "db",
+        required(document, "DBInstanceIdentifier")?,
+        document,
+    )
+}
+fn quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+fn identifier(value: &str) -> String {
+    format!("\"{}\"", value.replace('"', "\"\""))
+}
+fn runtime_error(message: impl std::fmt::Display) -> Error {
+    Error::internal(format!("PostgreSQL runtime: {message}"))
+}
+fn private_directory(path: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+fn private_write(path: &Path, data: &[u8]) -> Result<(), Error> {
+    use std::io::Write;
+    let mut options = OpenOptions::new();
+    options.create(true).truncate(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path).map_err(runtime_error)?;
+    file.write_all(data).map_err(runtime_error)?;
+    file.sync_all().map_err(runtime_error)
+}
+async fn output(command: &mut Command) -> Result<String, Error> {
+    command.kill_on_drop(true).stdin(Stdio::null());
+    let output = tokio::time::timeout(Duration::from_secs(30), command.output())
+        .await
+        .map_err(|_| runtime_error("Runtime tool timed out"))?
+        .map_err(runtime_error)?;
+    if !output.status.success() {
+        return Err(runtime_error(String::from_utf8_lossy(&output.stderr)));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+async fn stop_child(child: &mut Child) {
+    if child.try_wait().ok().flatten().is_some() {
+        return;
+    }
+    if let Some(pid) = child.id() {
+        let _ = nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(pid as i32),
+            nix::sys::signal::Signal::SIGINT,
+        );
+    }
+    if tokio::time::timeout(Duration::from_secs(10), child.wait())
+        .await
+        .is_err()
+    {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+    }
+}

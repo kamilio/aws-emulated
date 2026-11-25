@@ -48,7 +48,7 @@ pub fn respond(action: &str, result: Result<Value, Error>) -> Response {
             let mut xml = format!("<{action}Response xmlns=\"{namespace}\"><{action}Result>");
             if let Some(map) = body.as_object() {
                 for (key, value) in map {
-                    write(&mut xml, key, value, "");
+                    write(&mut xml, key, value);
                 }
             }
             xml.push_str(&format!("</{action}Result><ResponseMetadata><RequestId>{id}</RequestId></ResponseMetadata></{action}Response>"));
@@ -78,7 +78,7 @@ pub fn respond(action: &str, result: Result<Value, Error>) -> Response {
     )
         .into_response()
 }
-fn write(out: &mut String, key: &str, value: &Value, parent: &str) {
+fn write(out: &mut String, key: &str, value: &Value) {
     if value.is_null() {
         return;
     }
@@ -86,21 +86,22 @@ fn write(out: &mut String, key: &str, value: &Value, parent: &str) {
     match value {
         Value::Array(values) => {
             let item = match key {
+                "DBInstances" => "DBInstance",
+                "VpcSecurityGroups" => "VpcSecurityGroupMembership",
                 "DBSubnetGroups" => "DBSubnetGroup",
                 "Subnets" => "Subnet",
-                "DBParameterGroups" if parent == "DBInstance" => "DBParameterGroupStatus",
                 "DBParameterGroups" => "DBParameterGroup",
                 "Parameters" => "Parameter",
                 "TagList" => "Tag",
                 _ => "member",
             };
             for value in values {
-                write(out, item, value, key);
+                write(out, item, value);
             }
         }
         Value::Object(map) => {
             for (field, value) in map {
-                write(out, field, value, key);
+                write(out, field, value);
             }
         }
         Value::String(value) => out.push_str(&escape(value)),
