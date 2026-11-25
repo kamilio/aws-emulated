@@ -80,7 +80,6 @@ def network(aws):
 def emulator(tmp_path):
     metadata = json.loads(subprocess.check_output(["cargo", "metadata", "--no-deps", "--format-version", "1"]))
     binary = Path(metadata["target_directory"]) / "debug" / "aws-mock"
-    supports_brokers = "--redpanda" in subprocess.check_output([str(binary), "--help"], text=True)
     redpanda = os.environ.get("AWS_MOCK_REDPANDA", str(Path(".tools/redpanda/run").resolve()))
     database = tmp_path / "state.sqlite"
     log = tmp_path / "server.log"
@@ -88,11 +87,13 @@ def emulator(tmp_path):
     endpoint = None
     extra_arguments = ()
 
-    def start(*arguments, bind="127.0.0.1"):
+    def start(*arguments, bind="127.0.0.1", executable=None):
         nonlocal endpoint, extra_arguments
         if arguments:
             extra_arguments = arguments
-        command = [str(binary), "--bind", endpoint.removeprefix("http://") if endpoint else f"{bind}:0", "--data", str(database)]
+        executable = str(executable or binary)
+        supports_brokers = "--redpanda" in subprocess.check_output([executable, "--help"], text=True)
+        command = [executable, "--bind", endpoint.removeprefix("http://") if endpoint else f"{bind}:0", "--data", str(database)]
         if supports_brokers:
             command += ["--redpanda", redpanda]
         with log.open("w") as output:

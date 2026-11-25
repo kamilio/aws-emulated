@@ -4,6 +4,7 @@ use std::{
     net::IpAddr,
     sync::{Arc, Mutex},
 };
+mod authorization;
 mod http;
 mod signature;
 
@@ -176,8 +177,7 @@ impl Urls {
                     }
                 }
                 match required(&config, "AuthType")? {
-                    "NONE" => {}
-                    "AWS_IAM" => return Err(Error::unsupported("Signed AWS_IAM Function URLs")),
+                    "NONE" | "AWS_IAM" => {}
                     _ => return Err(invalid("AuthType must be NONE or AWS_IAM")),
                 }
                 match required(&config, "InvokeMode")? {

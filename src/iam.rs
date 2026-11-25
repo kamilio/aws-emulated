@@ -1,6 +1,7 @@
 //! Persistent local IAM identities, policies, groups, and instance profiles.
 mod entities;
 mod policies;
+use crate::iam_catalog::catalog;
 use crate::{Context, Error, Store};
 use axum::http::StatusCode;
 use entities::{access_keys, entity_action, key_action};
@@ -8,7 +9,7 @@ use policies::policy_action;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, sync::OnceLock};
+use std::collections::BTreeMap;
 
 /// Handle an IAM Query action. Input retains the form field names sent by AWS clients.
 pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
@@ -382,13 +383,6 @@ fn present(db: &Connection, ctx: &Context, kind: &str, value: &Value) -> Result<
         );
     }
     Ok(result)
-}
-fn catalog() -> &'static BTreeMap<String, Value> {
-    static CATALOG: OnceLock<BTreeMap<String, Value>> = OnceLock::new();
-    CATALOG.get_or_init(|| {
-        serde_json::from_str(include_str!("iam/managed-policies.json"))
-            .expect("bundled policy catalog")
-    })
 }
 fn policy(db: &Connection, ctx: &Context, arn: &str) -> Result<Value, Error> {
     let prefix = format!("arn:{}:iam::aws:policy/", ctx.partition());

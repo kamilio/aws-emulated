@@ -85,7 +85,7 @@ def test_url_signed_http_and_presigned_paths_use_public_grants(emulator,name,run
     api=client(endpoint)
     create(api,name,SOURCE)
     url=api.create_function_url_config(FunctionName=name,AuthType='NONE')['FunctionUrl']
-    assert send(signed(url)).status_code == 403
+    assert send(signed(url,key='111222333444')).status_code == 403
     public(api,name)
     body='snow 雪'.encode()
     for path in ['', 'a%20path/%E9%9B%AA?z=last&x=two&x=one&empty=&space=a%20b', 'a//b/', 'percent%2520literal']:
@@ -98,7 +98,7 @@ def test_url_signed_http_and_presigned_paths_use_public_grants(emulator,name,run
     curl=subprocess.run(['curl','--silent','--show-error','--fail-with-body','--max-time','90','--aws-sigv4','aws:amz:us-east-1:lambda','--user','test:test','--data-binary','curl payload',url+'curl'],capture_output=True,text=True)
     assert curl.returncode == 0,curl.stderr+curl.stdout
     assert json.loads(curl.stdout)['event']['body'] == 'curl payload'
-    presigned=signed(url+'a%20path?space=a%20b',query=True)
+    presigned=signed(url+'a%20path?space=a%20b',query=True,key='111222333444')
     assert send(presigned).status_code == 202
     process.kill()
     process.wait(timeout=10)

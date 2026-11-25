@@ -1,5 +1,7 @@
 //! Persistent AWS service modules. Disable default features to select services.
 mod context;
+#[cfg(any(feature = "iam", feature = "lambda"))]
+mod iam_catalog;
 mod store;
 
 pub use context::{Context, Error};

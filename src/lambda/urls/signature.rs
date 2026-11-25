@@ -4,7 +4,7 @@ use sha2::{Digest, Sha256};
 
 type HmacSha256 = Hmac<Sha256>;
 
-/// Verify a presented SigV4 credential before a public URL evaluates its grants.
+/// Verify a presented SigV4 credential before a URL evaluates its grants.
 pub(super) fn verify(
     store: &Store,
     target: &Context,
@@ -12,7 +12,7 @@ pub(super) fn verify(
     uri: &Uri,
     headers: &HeaderMap,
     body: &[u8],
-) -> Result<(), Error> {
+) -> Result<Option<Context>, Error> {
     let denied = http::forbidden;
     let query: Vec<_> = uri
         .query()
@@ -51,7 +51,7 @@ pub(super) fn verify(
         || fields.contains_key("X-Amz-Signature");
     let header_signed = authorization.is_some_and(|value| value.starts_with("AWS4-"));
     if !query_signed && !header_signed {
-        return Ok(());
+        return Ok(None);
     }
     if query_signed && header_signed {
         return Err(denied());
@@ -259,7 +259,12 @@ pub(super) fn verify(
     }
     let mut caller = Context::from_request(&credential_headers, uri, &target.endpoint);
     caller.resolve_credentials(store, &credential_headers, uri)?;
-    Ok(())
+    if caller.identity.is_none() {
+        caller.identity = Some(
+            json!({"Account":caller.account,"Arn":format!("arn:{}:iam::{}:root",caller.partition(),caller.account),"UserId":caller.account}),
+        );
+    }
+    Ok(Some(caller))
 }
 
 fn one_header<'a>(headers: &'a HeaderMap, name: &str) -> Result<Option<&'a str>, Error> {

@@ -226,6 +226,8 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                 session["Arn"] = json!(arn);
                 session["UserId"] = json!(id);
                 session["SessionType"] = json!("Federation");
+                session["IssuerArn"] = identity["Arn"].clone();
+                session["IssuerId"] = identity["UserId"].clone();
                 session["SessionTags"] = json!(session_tags(input)?);
                 (
                     if root { duration.min(3600) } else { duration },

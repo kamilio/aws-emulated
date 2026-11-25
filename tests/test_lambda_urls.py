@@ -59,7 +59,7 @@ def test_url_configuration_lifecycle_pagination_and_isolation(emulator,name):
         assert requests.get(config['FunctionUrl'],timeout=5).status_code == 403
     with pytest.raises(ClientError,match='ResourceConflictException'):
         api.create_function_url_config(FunctionName=name,AuthType='NONE')
-    for options in [dict(AuthType='AWS_IAM'),dict(InvokeMode='RESPONSE_STREAM'),dict(Cors={'MaxAge':86401})]:
+    for options in [dict(AuthType='invalid'),dict(InvokeMode='RESPONSE_STREAM'),dict(Cors={'MaxAge':86401})]:
         with pytest.raises(ClientError): api.update_function_url_config(FunctionName=name,**options)
         assert api.get_function_url_config(FunctionName=name)['LastModifiedTime'] == first['LastModifiedTime']
     for qualifier in ['1','$LATEST']:

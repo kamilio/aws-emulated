@@ -113,15 +113,10 @@ async fn invoke(
         return Ok(response);
     }
     let result = async {
-    if config["AuthType"] != "NONE" {
-        return Err(Error::unsupported("Signed AWS_IAM Function URLs"));
-    }
-    super::signature::verify(&state.store, &ctx, method, uri, headers, &body)?;
+    let caller = super::signature::verify(&state.store, &ctx, method, uri, headers, &body)?;
     let (function, code, _) = {
         let db = state.store.lock()?;
-        if !public(&db, &ctx, &name, &qualifier)? {
-            return Err(forbidden());
-        }
+        super::authorization::authorize(&db, &ctx, &name, &qualifier, required(&config, "AuthType")?, caller.as_ref(), peer.ip())?;
         load(&db, &ctx, &name, &qualifier, true)?
     };
     let url = url::Url::parse(required(&config, "FunctionUrl")?)
@@ -143,6 +138,11 @@ async fn invoke(
         url.port_or_known_default().expect("URL port").to_string(),
     );
     let mut event = json!({"version":"2.0","routeKey":"$default","rawPath":uri.path(),"rawQueryString":uri.query().unwrap_or_default(),"headers":request_headers,"requestContext":{"accountId":ctx.account,"apiId":state.id,"domainName":url.host_str().expect("host"),"domainPrefix":state.id,"http":{"method":method.as_str(),"path":percent_encoding::percent_decode_str(uri.path()).decode_utf8_lossy(),"protocol":format!("{version:?}"),"sourceIp":peer.ip().to_string(),"userAgent":headers.get("user-agent").and_then(|v|v.to_str().ok()).unwrap_or("")},"requestId":request_id,"routeKey":"$default","stage":"$default","time":now.format("%d/%b/%Y:%H:%M:%S %z").to_string(),"timeEpoch":now.timestamp_millis()},"isBase64Encoded":false});
+    if config["AuthType"] == "AWS_IAM" {
+        let caller = caller.as_ref().expect("authenticated caller");
+        let identity = caller.identity.as_ref().expect("caller identity");
+        event["requestContext"]["authorizer"] = json!({"iam":{"accessKey":caller.access_key,"accountId":caller.account,"userArn":identity["Arn"],"userId":identity["UserId"]}});
+    }
     let mut query = BTreeMap::<String, String>::new();
     for (key, value) in url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes()) {
         query
@@ -246,49 +246,6 @@ fn bad_gateway() -> Error {
     let mut error = Error::internal("Invalid Lambda HTTP response or handler failure");
     error.status = StatusCode::BAD_GATEWAY;
     error
-}
-
-fn public(db: &Connection, ctx: &Context, name: &str, qualifier: &str) -> Result<bool, Error> {
-    let document:Option<String>=db.query_row("SELECT document FROM lambda_policies WHERE account=?1 AND region=?2 AND name=?3 AND qualifier=?4",params![ctx.account,ctx.region,name,qualifier],|r|r.get(0)).optional()?;
-    let Some(document) = document else {
-        return Ok(false);
-    };
-    let policy: Value = serde_json::from_str(&document)?;
-    let statements = policy["Statement"]
-        .as_array()
-        .ok_or_else(|| Error::internal("Invalid Lambda policy"))?;
-    Ok(["lambda:InvokeFunctionUrl", "lambda:InvokeFunction"]
-        .iter()
-        .all(|action| {
-            statements.iter().any(|s| {
-                s["Effect"] == "Allow"
-                    && s["Principal"] == "*"
-                    && s["Resource"] == function_arn(ctx, name, qualifier)
-                    && (s["Action"] == *action || s["Action"] == "lambda:*" || s["Action"] == "*")
-                    && s.get("Condition").is_none_or(|conditions| {
-                        conditions.as_object().is_some_and(|conditions| {
-                            conditions.iter().all(|(operator, entries)| {
-                                entries.as_object().is_some_and(|entries| {
-                                    entries.iter().all(|(key, value)| {
-                                        matches!(
-                                            (operator.as_str(), key.as_str(), value.as_str()),
-                                            (
-                                                "StringEquals",
-                                                "lambda:FunctionUrlAuthType",
-                                                Some("NONE")
-                                            ) | (
-                                                "Bool",
-                                                "lambda:InvokedViaFunctionUrl",
-                                                Some("true")
-                                            )
-                                        )
-                                    })
-                                })
-                            })
-                        })
-                    })
-            })
-        }))
 }
 
 fn response(body: &[u8]) -> Result<Response, Error> {
