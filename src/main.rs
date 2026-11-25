@@ -205,6 +205,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     msk::scram::reconcile(&app, true).await?;
     #[cfg(feature = "ec2")]
     ec2::instances::restore(&app).await?;
+    #[cfg(feature = "stepfunctions")]
+    let workflow_worker = {
+        let app = Arc::downgrade(&app);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_millis(100));
+            loop {
+                interval.tick().await;
+                let Some(app) = app.upgrade() else {
+                    break;
+                };
+                match aws_mock::stepfunctions::tick(&app.store) {
+                    #[cfg(feature = "sqs")]
+                    Ok(count) if count > 0 => app.messages.notify_waiters(),
+                    Ok(_) => {}
+                    Err(error) => tracing::error!(%error,"Step Functions execution failed"),
+                }
+            }
+        })
+    };
     #[cfg(feature = "eventbridge")]
     let event_worker = {
         let app = Arc::downgrade(&app);
@@ -362,6 +381,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     ("logs", cfg!(feature = "logs")),
                     ("cloudwatch", cfg!(feature = "cloudwatch")),
                     ("events", cfg!(feature = "eventbridge")),
+                    ("states", cfg!(feature = "stepfunctions")),
                     ("rds", cfg!(feature = "rds")),
                     ("kms", cfg!(feature = "kms")),
                     ("iam", cfg!(feature = "iam")),
@@ -405,6 +425,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     instance_monitor.abort();
     #[cfg(feature = "ec2")]
     let _ = instance_monitor.await;
+    #[cfg(feature = "stepfunctions")]
+    workflow_worker.abort();
+    #[cfg(feature = "stepfunctions")]
+    let _ = workflow_worker.await;
     #[cfg(feature = "eventbridge")]
     event_worker.abort();
     #[cfg(feature = "eventbridge")]
@@ -523,6 +547,10 @@ async fn dispatch(
                 &request.input,
             )
             .await
+        }
+        #[cfg(feature = "stepfunctions")]
+        "states" => {
+            aws_mock::stepfunctions::handle(&app.store, &context, &request.action, &request.input)
         }
         #[cfg(feature = "eventbridge")]
         "events" => {

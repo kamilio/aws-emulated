@@ -1,0 +1,576 @@
+use super::*;
+pub(super) fn bad(message: impl Into<String>) -> Error {
+    Error::new("InvalidDefinition", message)
+}
+fn positive(value: &Value, maximum: u64) -> bool {
+    value.as_u64().is_some_and(|v| v > 0 && v <= maximum)
+}
+pub(super) fn task(resource: &str) -> Result<(&str, &str, bool), Error> {
+    let parts: Vec<_> = resource.split(':').collect();
+    if parts.len() < 7
+        || parts[0] != "arn"
+        || !matches!(parts[1], "aws" | "aws-cn" | "aws-us-gov")
+        || parts[2] != "states"
+        || !parts[3].is_empty()
+        || !parts[4].is_empty()
+    {
+        return Err(Error::unsupported("Step Functions task resource"));
+    }
+    let (service, action, sdk) = if parts.len() == 8 && parts[5] == "aws-sdk" {
+        (parts[6], parts[7], true)
+    } else if parts.len() == 7 {
+        (parts[5], parts[6], false)
+    } else {
+        return Err(Error::unsupported(
+            "Step Functions task integration pattern",
+        ));
+    };
+    if !matches!(
+        (service, action),
+        ("sqs", "sendMessage")
+            | ("sns", "publish")
+            | (
+                "dynamodb",
+                "getItem" | "putItem" | "updateItem" | "deleteItem"
+            )
+    ) {
+        return Err(Error::unsupported(&format!(
+            "Step Functions {service}:{action}"
+        )));
+    }
+    Ok((service, action, sdk))
+}
+pub(super) fn validate(raw: &str) -> Result<Value, Error> {
+    if raw.is_empty() || raw.len() > 1024 * 1024 {
+        return Err(bad("Definition must contain 1 to 1048576 bytes"));
+    }
+    let definition: Value =
+        serde_json::from_str(raw).map_err(|e| bad(format!("Invalid definition JSON: {e}")))?;
+    let root = definition
+        .as_object()
+        .ok_or_else(|| bad("Definition must be an object"))?;
+    for key in root.keys() {
+        if ![
+            "StartAt",
+            "States",
+            "Comment",
+            "Version",
+            "TimeoutSeconds",
+            "QueryLanguage",
+        ]
+        .contains(&key.as_str())
+        {
+            return Err(Error::unsupported(&format!("ASL field {key}")));
+        }
+    }
+    if definition
+        .get("QueryLanguage")
+        .is_some_and(|v| v != "JSONPath")
+    {
+        return Err(Error::unsupported("Step Functions JSONata"));
+    }
+    if definition.get("Version").is_some_and(|v| v != "1.0") {
+        return Err(bad("Version must be 1.0"));
+    }
+    if definition
+        .get("TimeoutSeconds")
+        .is_some_and(|v| !positive(v, 99999999))
+    {
+        return Err(bad("Invalid workflow TimeoutSeconds"));
+    }
+    let states = definition["States"]
+        .as_object()
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| bad("States must be a nonempty object"))?;
+    let start = definition["StartAt"]
+        .as_str()
+        .filter(|v| states.contains_key(*v))
+        .ok_or_else(|| bad("StartAt must name a state"))?;
+    let mut terminal = false;
+    let mut edges: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for (n, state) in states {
+        if n.is_empty() || n.chars().count() > 128 {
+            return Err(bad("State names contain 1 to 128 characters"));
+        }
+        let state = state
+            .as_object()
+            .ok_or_else(|| bad("States must be objects"))?;
+        let kind = state
+            .get("Type")
+            .and_then(Value::as_str)
+            .ok_or_else(|| bad("State Type is required"))?;
+        if !matches!(
+            kind,
+            "Pass" | "Task" | "Choice" | "Wait" | "Succeed" | "Fail"
+        ) {
+            return Err(Error::unsupported(&format!("ASL {kind} state")));
+        }
+        let mut transitions = Vec::new();
+        for key in state.keys() {
+            let allowed = matches!(
+                key.as_str(),
+                "Type" | "Comment" | "InputPath" | "OutputPath" | "QueryLanguage"
+            ) || matches!(kind, "Pass" | "Task" | "Wait")
+                && matches!(key.as_str(), "Next" | "End")
+                || matches!(kind, "Pass" | "Task")
+                    && matches!(key.as_str(), "Parameters" | "ResultPath")
+                || kind == "Pass" && key == "Result"
+                || kind == "Task"
+                    && matches!(
+                        key.as_str(),
+                        "Resource"
+                            | "ResultSelector"
+                            | "Retry"
+                            | "Catch"
+                            | "TimeoutSeconds"
+                            | "TimeoutSecondsPath"
+                    )
+                || kind == "Wait"
+                    && matches!(
+                        key.as_str(),
+                        "Seconds" | "SecondsPath" | "Timestamp" | "TimestampPath"
+                    )
+                || kind == "Choice" && matches!(key.as_str(), "Choices" | "Default")
+                || kind == "Fail"
+                    && matches!(key.as_str(), "Error" | "Cause" | "ErrorPath" | "CausePath");
+            if !allowed {
+                return Err(Error::unsupported(&format!("ASL {kind}.{key}")));
+            }
+        }
+        if state.get("QueryLanguage").is_some_and(|v| v != "JSONPath") {
+            return Err(Error::unsupported("Step Functions JSONata"));
+        }
+        for key in ["InputPath", "OutputPath", "ResultPath"] {
+            if let Some(value) = state.get(key)
+                && !value.is_null()
+            {
+                let path = value
+                    .as_str()
+                    .ok_or_else(|| bad(format!("{key} must be a path or null")))?;
+                if key == "ResultPath" {
+                    data::reference(path).map_err(|e| bad(e.message))?;
+                } else {
+                    data::validate_path(path).map_err(|e| bad(e.message))?;
+                }
+            }
+        }
+        for key in ["Parameters", "ResultSelector"] {
+            if let Some(value) = state.get(key) {
+                if !value.is_object() {
+                    return Err(bad(format!("{key} must be an object")));
+                }
+                data::validate_template(value).map_err(|e| {
+                    if e.code == "NotImplemented" {
+                        e
+                    } else {
+                        bad(e.message)
+                    }
+                })?;
+            }
+        }
+        if matches!(kind, "Succeed" | "Fail") {
+            terminal = true;
+        } else if kind != "Choice" {
+            if state.get("Next").is_some() == state.get("End").is_some() {
+                return Err(bad(format!(
+                    "State {n} requires exactly one of Next or End"
+                )));
+            }
+            if let Some(next) = state.get("Next") {
+                transitions.push(
+                    next.as_str()
+                        .ok_or_else(|| bad("Next must be a state name"))?,
+                );
+            }
+            if let Some(end) = state.get("End") {
+                if end != true {
+                    return Err(bad("End must be true"));
+                }
+                terminal = true;
+            }
+        }
+        match kind {
+            "Task" => {
+                task(
+                    state
+                        .get("Resource")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| bad("Task Resource is required"))?,
+                )?;
+                if state
+                    .get("TimeoutSeconds")
+                    .is_some_and(|v| !positive(v, 99999999))
+                {
+                    return Err(bad("Invalid task TimeoutSeconds"));
+                }
+                if state.contains_key("TimeoutSeconds") && state.contains_key("TimeoutSecondsPath")
+                {
+                    return Err(bad("Only one task timeout may be supplied"));
+                }
+                if let Some(path) = state.get("TimeoutSecondsPath") {
+                    data::reference(path.as_str().ok_or_else(|| bad("Invalid timeout path"))?)
+                        .map_err(|e| bad(e.message))?;
+                }
+                for key in ["Retry", "Catch"] {
+                    if let Some(entries) = state.get(key) {
+                        let entries = entries
+                            .as_array()
+                            .ok_or_else(|| bad(format!("{key} must be an array")))?;
+                        for (index, entry) in entries.iter().enumerate() {
+                            let errors = entry["ErrorEquals"]
+                                .as_array()
+                                .filter(|v| {
+                                    !v.is_empty()
+                                        && v.iter()
+                                            .all(|e| e.as_str().is_some_and(|v| !v.is_empty()))
+                                })
+                                .ok_or_else(|| bad("ErrorEquals must list error names"))?;
+                            if errors.iter().any(|v| v == "States.ALL")
+                                && (errors.len() != 1 || index + 1 != entries.len())
+                            {
+                                return Err(bad("States.ALL must stand alone in the last handler"));
+                            }
+                            if key == "Catch" {
+                                transitions.push(
+                                    entry["Next"]
+                                        .as_str()
+                                        .ok_or_else(|| bad("Catch Next is required"))?,
+                                );
+                                if let Some(path) = entry.get("ResultPath")
+                                    && !path.is_null()
+                                {
+                                    data::reference(
+                                        path.as_str()
+                                            .ok_or_else(|| bad("Invalid catch ResultPath"))?,
+                                    )
+                                    .map_err(|e| bad(e.message))?;
+                                }
+                            } else {
+                                for key in ["IntervalSeconds", "MaxDelaySeconds"] {
+                                    if entry.get(key).is_some_and(|v| !positive(v, 99999999)) {
+                                        return Err(bad(format!("Invalid {key}")));
+                                    }
+                                }
+                                if entry
+                                    .get("MaxAttempts")
+                                    .is_some_and(|v| !v.as_u64().is_some_and(|v| v <= 99999999))
+                                {
+                                    return Err(bad("Invalid MaxAttempts"));
+                                }
+                                if entry
+                                    .get("BackoffRate")
+                                    .is_some_and(|v| !v.as_f64().is_some_and(|v| v >= 1.0))
+                                {
+                                    return Err(bad("Invalid BackoffRate"));
+                                }
+                                if entry
+                                    .get("JitterStrategy")
+                                    .is_some_and(|v| v != "NONE" && v != "FULL")
+                                {
+                                    return Err(bad("Invalid JitterStrategy"));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            "Choice" => {
+                let choices = state
+                    .get("Choices")
+                    .and_then(Value::as_array)
+                    .filter(|v| !v.is_empty())
+                    .ok_or_else(|| bad("Choice requires nonempty Choices"))?;
+                for choice in choices {
+                    validate_choice(choice, true)?;
+                    transitions.push(
+                        choice["Next"]
+                            .as_str()
+                            .ok_or_else(|| bad("Choice Next is required"))?,
+                    );
+                }
+                if let Some(next) = state.get("Default") {
+                    transitions.push(
+                        next.as_str()
+                            .ok_or_else(|| bad("Default must be a state name"))?,
+                    );
+                }
+            }
+            "Wait" => {
+                if ["Seconds", "SecondsPath", "Timestamp", "TimestampPath"]
+                    .iter()
+                    .filter(|k| state.contains_key(**k))
+                    .count()
+                    != 1
+                {
+                    return Err(bad("Wait requires exactly one duration or timestamp"));
+                }
+                if state
+                    .get("Seconds")
+                    .is_some_and(|v| !v.as_u64().is_some_and(|v| v <= 99999999))
+                {
+                    return Err(bad("Invalid Wait Seconds"));
+                }
+                if let Some(v) = state.get("Timestamp")
+                    && !v
+                        .as_str()
+                        .is_some_and(|v| chrono::DateTime::parse_from_rfc3339(v).is_ok())
+                {
+                    return Err(bad("Invalid Wait Timestamp"));
+                }
+                for key in ["SecondsPath", "TimestampPath"] {
+                    if let Some(path) = state.get(key) {
+                        data::reference(path.as_str().ok_or_else(|| bad("Invalid Wait path"))?)
+                            .map_err(|e| bad(e.message))?;
+                    }
+                }
+            }
+            "Fail" => {
+                for key in ["Error", "Cause"] {
+                    let path = format!("{key}Path");
+                    if state.contains_key(key) && state.contains_key(&path) {
+                        return Err(bad(format!("{key} and {path} are mutually exclusive")));
+                    }
+                    if state.get(key).is_some_and(|v| !v.is_string()) {
+                        return Err(bad(format!("{key} must be a string")));
+                    }
+                    if let Some(path) = state.get(&path) {
+                        data::reference(path.as_str().ok_or_else(|| bad("Invalid failure path"))?)
+                            .map_err(|e| bad(e.message))?;
+                    }
+                }
+            }
+            _ => {}
+        }
+        for next in &transitions {
+            if !states.contains_key(*next) {
+                return Err(bad(format!("State {n} references missing state {next}")));
+            }
+        }
+        edges.insert(n, transitions);
+    }
+    if !terminal {
+        return Err(bad("Workflow requires a terminal state"));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let mut pending = vec![start];
+    while let Some(n) = pending.pop() {
+        if seen.insert(n) {
+            pending.extend(edges[n].iter().copied());
+        }
+    }
+    if seen.len() != states.len() {
+        return Err(bad("Workflow contains unreachable states"));
+    }
+    Ok(definition)
+}
+const COMPARATORS: &[&str] = &[
+    "StringEquals",
+    "StringLessThan",
+    "StringGreaterThan",
+    "StringLessThanEquals",
+    "StringGreaterThanEquals",
+    "StringMatches",
+    "NumericEquals",
+    "NumericLessThan",
+    "NumericGreaterThan",
+    "NumericLessThanEquals",
+    "NumericGreaterThanEquals",
+    "BooleanEquals",
+    "TimestampEquals",
+    "TimestampLessThan",
+    "TimestampGreaterThan",
+    "TimestampLessThanEquals",
+    "TimestampGreaterThanEquals",
+    "IsNull",
+    "IsPresent",
+    "IsNumeric",
+    "IsString",
+    "IsBoolean",
+    "IsTimestamp",
+];
+fn validate_choice(choice: &Value, top: bool) -> Result<(), Error> {
+    let map = choice
+        .as_object()
+        .ok_or_else(|| bad("Choice rule must be an object"))?;
+    if top && !choice["Next"].is_string() {
+        return Err(bad("Choice rule requires Next"));
+    }
+    let logical = ["And", "Or", "Not"]
+        .iter()
+        .filter(|k| map.contains_key(**k))
+        .copied()
+        .collect::<Vec<_>>();
+    if !logical.is_empty() {
+        if logical.len() != 1
+            || map
+                .keys()
+                .any(|k| k != logical[0] && !(top && k == "Next") && k != "Comment")
+        {
+            return Err(bad("Invalid logical choice"));
+        }
+        if logical[0] == "Not" {
+            validate_choice(&choice["Not"], false)?;
+        } else {
+            for rule in choice[logical[0]]
+                .as_array()
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| bad("Logical choice needs rules"))?
+            {
+                validate_choice(rule, false)?;
+            }
+        }
+        return Ok(());
+    }
+    data::reference(
+        choice["Variable"]
+            .as_str()
+            .ok_or_else(|| bad("Choice Variable is required"))?
+            .strip_prefix('$')
+            .filter(|v| v.starts_with('$'))
+            .unwrap_or(choice["Variable"].as_str().expect("variable")),
+    )
+    .map_err(|e| bad(e.message))?;
+    let comparisons = map
+        .keys()
+        .filter(|k| !matches!(k.as_str(), "Next" | "Variable" | "Comment"))
+        .collect::<Vec<_>>();
+    if comparisons.len() != 1 {
+        return Err(bad("A choice comparison needs exactly one operator"));
+    }
+    let key = comparisons[0];
+    let op = key.strip_suffix("Path").unwrap_or(key);
+    if !COMPARATORS.contains(&op) {
+        return Err(bad(format!("Unknown choice comparator {key}")));
+    }
+    let expected = &choice[key];
+    if key.ends_with("Path") {
+        if op.starts_with("Is") || op == "StringMatches" {
+            return Err(bad("Invalid path comparator"));
+        }
+        data::reference(
+            expected
+                .as_str()
+                .ok_or_else(|| bad("Invalid comparator path"))?,
+        )
+        .map_err(|e| bad(e.message))?;
+    } else if (op.starts_with("Is") || op == "BooleanEquals") && !expected.is_boolean()
+        || op.starts_with("Numeric") && !expected.is_number()
+        || (op.starts_with("String") || op.starts_with("Timestamp")) && !expected.is_string()
+    {
+        return Err(bad("Invalid choice comparison value"));
+    }
+    Ok(())
+}
+pub(super) fn choice(choice: &Value, input: &Value, context: &Value) -> Result<bool, Error> {
+    for key in ["And", "Or"] {
+        if let Some(rules) = choice[key].as_array() {
+            for rule in rules {
+                let result = self::choice(rule, input, context)?;
+                if key == "And" && !result {
+                    return Ok(false);
+                }
+                if key == "Or" && result {
+                    return Ok(true);
+                }
+            }
+            return Ok(key == "And");
+        }
+    }
+    if let Some(rule) = choice.get("Not") {
+        return self::choice(rule, input, context).map(|v| !v);
+    }
+    let value = data::select(required(choice, "Variable")?, input, context);
+    let (operator, expected) = choice
+        .as_object()
+        .expect("choice")
+        .iter()
+        .find(|(k, _)| !matches!(k.as_str(), "Next" | "Variable" | "Comment"))
+        .expect("comparison");
+    if operator == "IsPresent" {
+        return Ok(value.is_ok() == expected.as_bool().expect("boolean"));
+    }
+    let value = value?;
+    let expected = if operator.ends_with("Path") {
+        data::select(expected.as_str().expect("path"), input, context)?
+    } else {
+        expected.clone()
+    };
+    let operator = operator.strip_suffix("Path").unwrap_or(operator);
+    if operator.starts_with("Is") {
+        let result = match operator {
+            "IsNull" => value.is_null(),
+            "IsString" => value.is_string(),
+            "IsNumeric" => value.is_number(),
+            "IsBoolean" => value.is_boolean(),
+            "IsTimestamp" => value
+                .as_str()
+                .is_some_and(|v| chrono::DateTime::parse_from_rfc3339(v).is_ok()),
+            _ => false,
+        };
+        return Ok(result == expected.as_bool().expect("boolean"));
+    }
+    if operator == "StringMatches" {
+        let Some(value) = value.as_str() else {
+            return Ok(false);
+        };
+        let mut regex = String::from("(?s)^");
+        let mut chars = expected.as_str().expect("pattern").chars();
+        while let Some(c) = chars.next() {
+            if c == '*' {
+                regex.push_str(".*");
+            } else if c == '\\' {
+                regex.push_str(&regex::escape(
+                    &chars
+                        .next()
+                        .ok_or_else(|| {
+                            Error::new("States.Runtime", "Invalid StringMatches escape")
+                        })?
+                        .to_string(),
+                ));
+            } else {
+                regex.push_str(&regex::escape(&c.to_string()));
+            }
+        }
+        regex.push('$');
+        return Ok(regex::Regex::new(&regex)
+            .map_err(|e| Error::new("States.Runtime", e.to_string()))?
+            .is_match(value));
+    }
+    let comparison = if operator.starts_with("String") {
+        value.as_str().zip(expected.as_str()).map(|(a, b)| a.cmp(b))
+    } else if operator.starts_with("Numeric") {
+        value
+            .as_f64()
+            .zip(expected.as_f64())
+            .and_then(|(a, b)| a.partial_cmp(&b))
+    } else if operator.starts_with("Boolean") {
+        value
+            .as_bool()
+            .zip(expected.as_bool())
+            .map(|(a, b)| a.cmp(&b))
+    } else {
+        value
+            .as_str()
+            .and_then(|v| chrono::DateTime::parse_from_rfc3339(v).ok())
+            .zip(
+                expected
+                    .as_str()
+                    .and_then(|v| chrono::DateTime::parse_from_rfc3339(v).ok()),
+            )
+            .map(|(a, b)| a.cmp(&b))
+    };
+    let Some(order) = comparison else {
+        return Ok(false);
+    };
+    Ok(if operator.ends_with("LessThanEquals") {
+        order.is_le()
+    } else if operator.ends_with("GreaterThanEquals") {
+        order.is_ge()
+    } else if operator.ends_with("LessThan") {
+        order.is_lt()
+    } else if operator.ends_with("GreaterThan") {
+        order.is_gt()
+    } else {
+        order.is_eq()
+    })
+}

@@ -757,3 +757,20 @@ fn scan(db: &Connection, table: &Table, input: &Value) -> Result<Value, Error> {
     }
     Ok(result)
 }
+
+/// Run a workflow's optimized item operation in the caller's transaction.
+#[cfg(feature = "stepfunctions")]
+pub(crate) fn workflow_task(
+    db: &Connection,
+    ctx: &Context,
+    action: &str,
+    input: &Value,
+) -> Result<Value, Error> {
+    legacy::validate_generation(input)?;
+    let table = load(db, ctx, required(input, "TableName")?)?;
+    match action {
+        "PutItem" | "GetItem" | "DeleteItem" => item_action(db, &table, action, input),
+        "UpdateItem" => update::handle(db, &table, input),
+        _ => Err(Error::unsupported(action)),
+    }
+}

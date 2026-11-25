@@ -1,0 +1,688 @@
+use super::*;
+fn payload(raw: &str) -> Result<Value, Error> {
+    if raw.len() > 262144 {
+        return Err(Error::new(
+            "InvalidExecutionInput",
+            "Execution input exceeds 256 KiB",
+        ));
+    }
+    serde_json::from_str(raw).map_err(|e| Error::new("InvalidExecutionInput", e.to_string()))
+}
+fn size(value: &Value) -> Result<(), Error> {
+    if value.to_string().len() > 262144 {
+        Err(Error::new(
+            "States.DataLimitExceeded",
+            "Workflow data exceeds 256 KiB",
+        ))
+    } else {
+        Ok(())
+    }
+}
+fn stamp(clock: f64) -> String {
+    chrono::DateTime::from_timestamp_millis((clock * 1000.0) as i64)
+        .expect("timestamp")
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+fn history(db: &Connection, execution: &str, kind: &str, details: Value) -> Result<(), Error> {
+    let previous: i64 = db.query_row(
+        "SELECT COALESCE(max(id),0) FROM stepfunctions_history WHERE execution=?1",
+        [execution],
+        |r| r.get(0),
+    )?;
+    let mut event =
+        json!({"timestamp":now(),"type":kind,"id":previous+1,"previousEventId":previous});
+    if !details.is_null() {
+        let key = format!(
+            "{}{}EventDetails",
+            kind[..1].to_ascii_lowercase(),
+            &kind[1..]
+        );
+        event[key] = details;
+    }
+    db.execute(
+        "INSERT INTO stepfunctions_history(execution,id,document) VALUES(?1,?2,?3)",
+        params![execution, previous + 1, event.to_string()],
+    )?;
+    Ok(())
+}
+fn execution(db: &Connection, ctx: &Context, resource_arn: &str) -> Result<Value, Error> {
+    resource(ctx, resource_arn, "execution")?;
+    let raw:String=db.query_row("SELECT document FROM stepfunctions_executions WHERE account=?1 AND region=?2 AND arn=?3",params![ctx.account,ctx.region,resource_arn],|r|r.get(0)).optional()?.ok_or_else(||Error::new("ExecutionDoesNotExist","Execution does not exist"))?;
+    Ok(serde_json::from_str(&raw)?)
+}
+fn complete(
+    db: &Connection,
+    doc: &mut Value,
+    status: &str,
+    output: Option<&Value>,
+    error: Option<&Error>,
+) -> Result<(), Error> {
+    doc["status"] = json!(status);
+    doc["stopDate"] = json!(now());
+    let mut details = json!({});
+    if let Some(output) = output {
+        doc["output"] = json!(output.to_string());
+        doc["outputDetails"] = json!({"included":true});
+        details = json!({"output":output.to_string(),"outputDetails":{"truncated":false}});
+    }
+    if let Some(error) = error {
+        doc["error"] = json!(error.code);
+        doc["cause"] = json!(error.message);
+        details = json!({"error":error.code,"cause":error.message});
+    }
+    let kind = match status {
+        "SUCCEEDED" => "ExecutionSucceeded",
+        "ABORTED" => "ExecutionAborted",
+        "TIMED_OUT" => "ExecutionTimedOut",
+        _ => "ExecutionFailed",
+    };
+    history(db, required(doc, "executionArn")?, kind, details)
+}
+pub(super) fn handle(
+    db: &Connection,
+    ctx: &Context,
+    action: &str,
+    input: &Value,
+) -> Result<Value, Error> {
+    if action == "StartExecution" {
+        let resource_arn = required(input, "stateMachineArn")?;
+        let (snapshot, version, alias) = versions::resolve(db, ctx, resource_arn, true)?;
+        let machine_name = required(&snapshot, "name")?;
+        let generated = uuid::Uuid::new_v4().to_string();
+        let n = input
+            .get("name")
+            .map(|v| v.as_str().ok_or_else(|| invalid("Invalid execution name")))
+            .transpose()?
+            .unwrap_or(&generated);
+        name(n)?;
+        let raw = input
+            .get("input")
+            .map(|v| {
+                v.as_str()
+                    .ok_or_else(|| invalid("input must be a JSON string"))
+            })
+            .transpose()?
+            .unwrap_or("{}");
+        let data = payload(raw)?;
+        let base = arn(ctx, "stateMachine", machine_name);
+        let execution_arn = arn(ctx, "execution", &format!("{machine_name}:{n}"));
+        let previous: Option<String> = db
+            .query_row(
+                "SELECT document FROM stepfunctions_executions WHERE arn=?1",
+                [&execution_arn],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(previous) = previous {
+            let doc: Value = serde_json::from_str(&previous)?;
+            if doc["status"] == "RUNNING" && doc["input"] == raw {
+                return Ok(
+                    json!({"executionArn":doc["executionArn"],"startDate":doc["startDate"]}),
+                );
+            }
+            return Err(Error::new(
+                "ExecutionAlreadyExists",
+                "Execution name has already been used",
+            ));
+        }
+        let clock = now();
+        let definition: Value = serde_json::from_str(required(&snapshot, "definition")?)?;
+        let mut doc = json!({"executionArn":execution_arn,"stateMachineArn":base,"name":n,"status":"RUNNING","startDate":clock,"input":raw,"inputDetails":{"included":true},"redriveCount":0,"redriveStatus":"NOT_REDRIVABLE","redriveStatusReason":"Execution redrive is not supported locally"});
+        if let Some(version) = version {
+            doc["stateMachineVersionArn"] = json!(version);
+        }
+        if let Some(alias) = alias {
+            doc["stateMachineAliasArn"] = json!(alias);
+        }
+        if let Some(trace) = input.get("traceHeader") {
+            doc["traceHeader"] = trace.clone();
+        }
+        let runtime = json!({"state":definition["StartAt"],"data":data,"entered":false,"attempts":{},"retryCount":0});
+        db.execute("INSERT INTO stepfunctions_executions(arn,account,region,machine,name,document,snapshot,runtime,status,available,created) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'RUNNING',?9,?9)",params![execution_arn,ctx.account,ctx.region,base,n,doc.to_string(),snapshot.to_string(),runtime.to_string(),clock])?;
+        history(
+            db,
+            &execution_arn,
+            "ExecutionStarted",
+            json!({"input":raw,"inputDetails":{"truncated":false},"roleArn":snapshot["roleArn"]}),
+        )?;
+        return Ok(json!({"executionArn":execution_arn,"startDate":clock}));
+    }
+    if action == "ListExecutions" {
+        let resource_arn = required(input, "stateMachineArn")?;
+        let selected = resource(ctx, resource_arn, "stateMachine")?;
+        let n = selected.split(':').next().expect("name");
+        machine(db, ctx, n)?;
+        let mut stmt=db.prepare("SELECT document FROM stepfunctions_executions WHERE account=?1 AND region=?2 AND machine=?3 ORDER BY created DESC,arn")?;
+        let mut values = Vec::new();
+        for row in stmt.query_map(
+            params![ctx.account, ctx.region, arn(ctx, "stateMachine", n)],
+            |r| r.get::<_, String>(0),
+        )? {
+            let mut doc: Value = serde_json::from_str(&row?)?;
+            if selected.contains(':')
+                && doc["stateMachineVersionArn"] != resource_arn
+                && doc["stateMachineAliasArn"] != resource_arn
+            {
+                continue;
+            }
+            if input
+                .get("statusFilter")
+                .is_some_and(|v| v != &doc["status"])
+            {
+                continue;
+            }
+            doc.as_object_mut().expect("execution").retain(|k, _| {
+                [
+                    "executionArn",
+                    "stateMachineArn",
+                    "name",
+                    "status",
+                    "startDate",
+                    "stopDate",
+                    "stateMachineVersionArn",
+                    "stateMachineAliasArn",
+                    "redriveCount",
+                ]
+                .contains(&k.as_str())
+            });
+            values.push(doc);
+        }
+        return page(ctx, action, input, values, "executions");
+    }
+    let resource_arn = required(input, "executionArn")?;
+    let mut doc = execution(db, ctx, resource_arn)?;
+    match action {
+        "DescribeExecution" => Ok(doc),
+        "DescribeStateMachineForExecution" => {
+            let snapshot: String = db.query_row(
+                "SELECT snapshot FROM stepfunctions_executions WHERE arn=?1",
+                [resource_arn],
+                |r| r.get(0),
+            )?;
+            let mut snapshot = public(serde_json::from_str(&snapshot)?);
+            snapshot["stateMachineArn"] = doc["stateMachineArn"].clone();
+            snapshot["updateDate"] = doc["startDate"].clone();
+            Ok(snapshot)
+        }
+        "StopExecution" => {
+            if doc["status"] == "RUNNING" {
+                let error = Error::new(
+                    input["error"].as_str().unwrap_or("ExecutionAborted"),
+                    input["cause"]
+                        .as_str()
+                        .unwrap_or("Execution stopped by caller"),
+                );
+                complete(db, &mut doc, "ABORTED", None, Some(&error))?;
+                db.execute(
+                    "UPDATE stepfunctions_executions SET status='ABORTED',document=?2 WHERE arn=?1",
+                    params![resource_arn, doc.to_string()],
+                )?;
+            }
+            Ok(json!({"stopDate":doc["stopDate"]}))
+        }
+        "GetExecutionHistory" => {
+            let reverse = input["reverseOrder"].as_bool().unwrap_or(false);
+            let order = if reverse { "DESC" } else { "ASC" };
+            let mut stmt = db.prepare(&format!(
+                "SELECT document FROM stepfunctions_history WHERE execution=?1 ORDER BY id {order}"
+            ))?;
+            let mut values = Vec::new();
+            for row in stmt.query_map([resource_arn], |r| r.get::<_, String>(0))? {
+                let mut event: Value = serde_json::from_str(&row?)?;
+                if input["includeExecutionData"] == false {
+                    for details in event
+                        .as_object_mut()
+                        .expect("history")
+                        .values_mut()
+                        .filter_map(Value::as_object_mut)
+                    {
+                        for field in ["input", "output"] {
+                            details.remove(field);
+                        }
+                    }
+                }
+                values.push(event);
+            }
+            page(ctx, action, input, values, "events")
+        }
+        _ => Err(Error::unsupported(action)),
+    }
+}
+fn context(doc: &Value, snapshot: &Value, runtime: &Value) -> Result<Value, Error> {
+    Ok(
+        json!({"Execution":{"Id":doc["executionArn"],"Input":serde_json::from_str::<Value>(required(doc,"input")?)?,"Name":doc["name"],"RoleArn":snapshot["roleArn"],"StartTime":stamp(doc["startDate"].as_f64().expect("start"))},"StateMachine":{"Id":doc["stateMachineArn"],"Name":snapshot["name"]},"State":{"Name":runtime["state"],"EnteredTime":stamp(runtime["enteredAt"].as_f64().expect("entered")),"RetryCount":runtime["retryCount"]}}),
+    )
+}
+fn advance(
+    db: &Connection,
+    doc: &mut Value,
+    runtime: &mut Value,
+    state: &Value,
+    output: Value,
+    next: Option<&str>,
+) -> Result<(), Error> {
+    size(&output)?;
+    history(
+        db,
+        required(doc, "executionArn")?,
+        &format!("{}StateExited", required(state, "Type")?),
+        json!({"name":runtime["state"],"output":output.to_string(),"outputDetails":{"truncated":false}}),
+    )?;
+    if let Some(next) = next {
+        *runtime = json!({"state":next,"data":output,"entered":false,"attempts":{},"retryCount":0});
+    } else {
+        complete(db, doc, "SUCCEEDED", Some(&output), None)?;
+    }
+    Ok(())
+}
+fn catches(errors: &Value, code: &str) -> bool {
+    if code == "States.Runtime" {
+        return false;
+    }
+    errors.as_array().expect("errors").iter().any(|v| {
+        v == code
+            || v == "States.ALL" && !matches!(code, "States.Runtime" | "States.DataLimitExceeded")
+            || v == "States.TaskFailed"
+                && !matches!(
+                    code,
+                    "States.Timeout" | "States.Runtime" | "States.DataLimitExceeded"
+                )
+    })
+}
+fn task_failure(
+    db: &Connection,
+    doc: &mut Value,
+    runtime: &mut Value,
+    state: &Value,
+    error: &Error,
+    clock: f64,
+) -> Result<f64, Error> {
+    if let Some(retries) = state["Retry"].as_array() {
+        for (i, retry) in retries.iter().enumerate() {
+            if catches(&retry["ErrorEquals"], &error.code) {
+                let key = i.to_string();
+                let attempt = runtime["attempts"][&key].as_u64().unwrap_or(0);
+                if attempt >= retry["MaxAttempts"].as_u64().unwrap_or(3) {
+                    break;
+                }
+                let mut delay = (retry["IntervalSeconds"].as_f64().unwrap_or(1.0)
+                    * retry["BackoffRate"]
+                        .as_f64()
+                        .unwrap_or(2.0)
+                        .powf(attempt as f64))
+                .min(retry["MaxDelaySeconds"].as_f64().unwrap_or(99999999.0));
+                if retry["JitterStrategy"] == "FULL" {
+                    delay *= uuid::Uuid::new_v4().as_u128() as f64 / u128::MAX as f64;
+                }
+                runtime["attempts"][key] = json!(attempt + 1);
+                runtime["retryCount"] = json!(runtime["retryCount"].as_u64().unwrap_or(0) + 1);
+                return Ok(clock + delay);
+            }
+        }
+    }
+    if let Some(handlers) = state["Catch"].as_array() {
+        for handler in handlers {
+            if catches(&handler["ErrorEquals"], &error.code) {
+                let result = json!({"Error":error.code,"Cause":error.message});
+                let output = data::merge(handler.get("ResultPath"), &runtime["data"], result)?;
+                advance(
+                    db,
+                    doc,
+                    runtime,
+                    state,
+                    output,
+                    Some(required(handler, "Next")?),
+                )?;
+                return Ok(clock);
+            }
+        }
+    }
+    complete(db, doc, "FAILED", None, Some(error))?;
+    Ok(clock)
+}
+fn task(
+    _db: &Connection,
+    ctx: &Context,
+    resource_arn: &str,
+    input: &Value,
+) -> Result<Value, Error> {
+    let (service, _action, _sdk) = definition::task(resource_arn)?;
+    if resource_arn.split(':').nth(1) != Some(ctx.partition()) {
+        return Err(Error::new(
+            "States.TaskFailed",
+            "Task resource belongs to another partition",
+        ));
+    }
+    if !input.is_object() {
+        return Err(Error::new(
+            "States.Runtime",
+            "Task parameters must be an object",
+        ));
+    }
+    #[allow(unused_mut, unused_variables)]
+    let mut input = input.clone();
+    let result = match service {
+        #[cfg(feature = "sqs")]
+        "sqs" => {
+            if !_sdk && input.get("MessageBody").is_some() && !input["MessageBody"].is_string() {
+                input["MessageBody"] = json!(input["MessageBody"].to_string());
+            }
+            crate::sqs::workflow_send(_db, ctx, &input)
+        }
+        #[cfg(feature = "sns")]
+        "sns" => {
+            if !_sdk && input.get("Message").is_some() && !input["Message"].is_string() {
+                input["Message"] = json!(input["Message"].to_string());
+            }
+            crate::sns::publish(_db, ctx, &input)
+        }
+        #[cfg(feature = "dynamodb")]
+        "dynamodb" => {
+            let action = format!("{}{}", _action[..1].to_ascii_uppercase(), &_action[1..]);
+            crate::dynamodb::workflow_task(_db, ctx, &action, &input)
+        }
+        _ => Err(Error::new(
+            "ServiceDisabled",
+            "The workflow task service is not enabled in this build",
+        )),
+    };
+    result.map_err(|error: Error| {
+        if error.status.is_server_error() || error.code == "ServiceDisabled" {
+            error
+        } else {
+            Error::new(
+                &format!(
+                    "{}.{}",
+                    match (service, _sdk) {
+                        ("sqs", false) => "SQS",
+                        ("sns", false) => "SNS",
+                        ("dynamodb", false) => "DynamoDB",
+                        ("sqs", true) => "Sqs",
+                        ("sns", true) => "Sns",
+                        _ => "DynamoDb",
+                    },
+                    error.code
+                ),
+                error.message,
+            )
+        }
+    })
+}
+fn step(
+    db: &Connection,
+    ctx: &Context,
+    doc: &mut Value,
+    snapshot: &Value,
+    runtime: &mut Value,
+    clock: f64,
+) -> Result<f64, Error> {
+    let definition: Value = serde_json::from_str(required(snapshot, "definition")?)?;
+    if clock
+        >= doc["startDate"].as_f64().expect("start")
+            + definition["TimeoutSeconds"].as_f64().unwrap_or(31536000.0)
+    {
+        complete(
+            db,
+            doc,
+            "TIMED_OUT",
+            None,
+            Some(&Error::new(
+                "States.Timeout",
+                "Execution exceeded its timeout",
+            )),
+        )?;
+        return Ok(clock);
+    }
+    let state = &definition["States"][required(runtime, "state")?];
+    let kind = required(state, "Type")?;
+    if runtime["entered"] != true {
+        history(
+            db,
+            required(doc, "executionArn")?,
+            &format!("{kind}StateEntered"),
+            json!({"name":runtime["state"],"input":runtime["data"].to_string(),"inputDetails":{"truncated":false}}),
+        )?;
+        runtime["entered"] = json!(true);
+        runtime["enteredAt"] = json!(clock);
+    }
+    let context = context(doc, snapshot, runtime)?;
+    let original = runtime["data"].clone();
+    let filtered = data::filter(state.get("InputPath"), &original, &context)?;
+    size(&filtered)?;
+    let input = if let Some(parameters) = state.get("Parameters") {
+        data::template(parameters, &filtered, &context)?
+    } else {
+        filtered.clone()
+    };
+    size(&input)?;
+    let mut next = state["Next"].as_str();
+    let output = match kind {
+        "Pass" => data::merge(
+            state.get("ResultPath"),
+            &original,
+            state.get("Result").cloned().unwrap_or(input),
+        )?,
+        "Succeed" => input,
+        "Fail" => {
+            let mut parts = Vec::new();
+            for key in ["Error", "Cause"] {
+                let value = if let Some(path) = state.get(format!("{key}Path")) {
+                    data::select(required(&json!({"path":path}), "path")?, &input, &context)?
+                } else {
+                    state.get(key).cloned().unwrap_or(json!(if key == "Error" {
+                        "States.Failed"
+                    } else {
+                        "Workflow entered a Fail state"
+                    }))
+                };
+                parts.push(
+                    value
+                        .as_str()
+                        .ok_or_else(|| {
+                            Error::new("States.Runtime", "Failure paths must select strings")
+                        })?
+                        .to_owned(),
+                );
+            }
+            complete(
+                db,
+                doc,
+                "FAILED",
+                None,
+                Some(&Error::new(&parts[0], &parts[1])),
+            )?;
+            return Ok(clock);
+        }
+        "Choice" => {
+            next = state["Default"].as_str();
+            for choice in state["Choices"].as_array().expect("choices") {
+                if definition::choice(choice, &input, &context)? {
+                    next = choice["Next"].as_str();
+                    break;
+                }
+            }
+            if next.is_none() {
+                return Err(Error::new(
+                    "States.NoChoiceMatched",
+                    "No choice matched and no Default was provided",
+                ));
+            }
+            input
+        }
+        "Wait" => {
+            if runtime.get("waitUntil").is_none() {
+                let until = if state.get("Seconds").is_some() || state.get("SecondsPath").is_some()
+                {
+                    let seconds = if let Some(path) = state.get("SecondsPath") {
+                        data::select(path.as_str().expect("path"), &input, &context)?
+                    } else {
+                        state["Seconds"].clone()
+                    };
+                    clock
+                        + seconds.as_u64().filter(|v| *v <= 99999999).ok_or_else(|| {
+                            Error::new(
+                                "States.Runtime",
+                                "Wait seconds must be a nonnegative integer",
+                            )
+                        })? as f64
+                } else {
+                    let timestamp = if let Some(path) = state.get("TimestampPath") {
+                        data::select(path.as_str().expect("path"), &input, &context)?
+                    } else {
+                        state["Timestamp"].clone()
+                    };
+                    chrono::DateTime::parse_from_rfc3339(timestamp.as_str().ok_or_else(|| {
+                        Error::new("States.Runtime", "Wait timestamp must be a string")
+                    })?)
+                    .map_err(|_| Error::new("States.Runtime", "Invalid wait timestamp"))?
+                    .timestamp() as f64
+                };
+                runtime["waitUntil"] = json!(until);
+            }
+            let until = runtime["waitUntil"].as_f64().expect("wait");
+            if until > clock {
+                return Ok(until.min(
+                    doc["startDate"].as_f64().expect("start")
+                        + definition["TimeoutSeconds"].as_f64().unwrap_or(31536000.0),
+                ));
+            }
+            input
+        }
+        "Task" => {
+            let resource = required(state, "Resource")?;
+            let (service, operation, _) = definition::task(resource)?;
+            let enabled = service == "sqs" && cfg!(feature = "sqs")
+                || service == "sns" && cfg!(feature = "sns")
+                || service == "dynamodb" && cfg!(feature = "dynamodb");
+            if !enabled {
+                return Err(Error::new(
+                    "ServiceDisabled",
+                    "The workflow task service is not enabled in this build",
+                ));
+            }
+            if let Some(path) = state.get("TimeoutSecondsPath")
+                && !data::select(path.as_str().expect("path"), &filtered, &context)?
+                    .as_u64()
+                    .is_some_and(|v| v > 0)
+            {
+                return Err(Error::new(
+                    "States.Runtime",
+                    "Task timeout must be a positive integer",
+                ));
+            }
+            history(
+                db,
+                required(doc, "executionArn")?,
+                "TaskScheduled",
+                json!({"resourceType":service,"resource":operation,"region":ctx.region,"parameters":input.to_string()}),
+            )?;
+            history(
+                db,
+                required(doc, "executionArn")?,
+                "TaskStarted",
+                json!({"resourceType":service,"resource":operation}),
+            )?;
+            db.execute_batch("SAVEPOINT workflow_task")?;
+            let result = task(db, ctx, resource, &input);
+            match result {
+                Ok(result) => {
+                    db.execute_batch("RELEASE workflow_task")?;
+                    size(&result)?;
+                    history(
+                        db,
+                        required(doc, "executionArn")?,
+                        "TaskSucceeded",
+                        json!({"resourceType":service,"resource":operation,"output":result.to_string(),"outputDetails":{"truncated":false}}),
+                    )?;
+                    let result = if let Some(selector) = state.get("ResultSelector") {
+                        data::template(selector, &result, &context)?
+                    } else {
+                        result
+                    };
+                    size(&result)?;
+                    data::merge(state.get("ResultPath"), &original, result)?
+                }
+                Err(error) => {
+                    db.execute_batch("ROLLBACK TO workflow_task; RELEASE workflow_task")?;
+                    if error.status.is_server_error() {
+                        return Err(error);
+                    }
+                    history(
+                        db,
+                        required(doc, "executionArn")?,
+                        "TaskFailed",
+                        json!({"resourceType":service,"resource":operation,"error":error.code,"cause":error.message}),
+                    )?;
+                    return task_failure(db, doc, runtime, state, &error, clock);
+                }
+            }
+        }
+        _ => return Err(Error::unsupported(kind)),
+    };
+    let output = data::filter(state.get("OutputPath"), &output, &context)?;
+    advance(db, doc, runtime, state, output, next)?;
+    Ok(clock)
+}
+/// Advance due workflows; task effects and their checkpoints share a transaction.
+pub fn tick(store: &Store) -> Result<usize, Error> {
+    let mut db = store.lock()?;
+    let tx = db.transaction()?;
+    let clock = now();
+    let rows = {
+        let mut stmt=tx.prepare("SELECT arn,account,region,document,snapshot,runtime FROM stepfunctions_executions WHERE status='RUNNING' AND available<=?1 ORDER BY available,arn LIMIT 100")?;
+        stmt.query_map([clock], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?
+    };
+    let count = rows.len();
+    for (arn, account, region, document, snapshot, runtime) in rows {
+        let ctx = Context {
+            account,
+            region,
+            endpoint: String::new(),
+            identity: None,
+            access_key: String::new(),
+        };
+        let mut doc: Value = serde_json::from_str(&document)?;
+        let snapshot: Value = serde_json::from_str(&snapshot)?;
+        let mut runtime: Value = serde_json::from_str(&runtime)?;
+        let history_count: i64 = tx.query_row(
+            "SELECT count(*) FROM stepfunctions_history WHERE execution=?1",
+            [&arn],
+            |r| r.get(0),
+        )?;
+        let outcome = if history_count >= 24990 {
+            Err(Error::new(
+                "States.HistoryLimitExceeded",
+                "Execution history exceeded its local limit",
+            ))
+        } else {
+            step(&tx, &ctx, &mut doc, &snapshot, &mut runtime, clock)
+        };
+        let available = match outcome {
+            Ok(available) => available,
+            Err(error) if error.code == "ServiceDisabled" => clock + 1.0,
+            Err(error) if error.status.is_server_error() => return Err(error),
+            Err(error) => {
+                complete(&tx, &mut doc, "FAILED", None, Some(&error))?;
+                clock
+            }
+        };
+        let definition: Value = serde_json::from_str(required(&snapshot, "definition")?)?;
+        let available = available.min(
+            doc["startDate"].as_f64().expect("start")
+                + definition["TimeoutSeconds"].as_f64().unwrap_or(31536000.0),
+        );
+        tx.execute("UPDATE stepfunctions_executions SET document=?2,runtime=?3,status=?4,available=?5 WHERE arn=?1",params![arn,doc.to_string(),runtime.to_string(),required(&doc,"status")?,available])?;
+    }
+    tx.commit()?;
+    Ok(count)
+}

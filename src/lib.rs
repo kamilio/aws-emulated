@@ -51,3 +51,6 @@ pub mod cloudwatch;
 
 #[cfg(feature = "eventbridge")]
 pub mod eventbridge;
+
+#[cfg(feature = "stepfunctions")]
+pub mod stepfunctions;

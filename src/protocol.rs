@@ -89,6 +89,7 @@ impl Request {
             let service = match prefix {
                 "AmazonSQS" => "sqs",
                 "AWSEvents" => "events",
+                "AWSStepFunctions" => "states",
                 "GraniteServiceVersion20100801" => "cloudwatch",
                 "AmazonSSM" => "ssm",
                 "Logs" | "Logs_20140328" => "logs",

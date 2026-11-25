@@ -577,6 +577,35 @@ impl Store {
                 last_error TEXT
             );",
         )?;
+        #[cfg(feature = "stepfunctions")]
+        connection.execute_batch(
+            "CREATE TABLE IF NOT EXISTS stepfunctions_machines (
+                account TEXT NOT NULL, region TEXT NOT NULL, name TEXT NOT NULL,
+                document TEXT NOT NULL, tags TEXT NOT NULL,
+                PRIMARY KEY(account,region,name)
+            );
+            CREATE TABLE IF NOT EXISTS stepfunctions_versions (
+                account TEXT NOT NULL, region TEXT NOT NULL, name TEXT NOT NULL, version INTEGER NOT NULL,
+                document TEXT NOT NULL, PRIMARY KEY(account,region,name,version),
+                FOREIGN KEY(account,region,name) REFERENCES stepfunctions_machines(account,region,name) ON DELETE CASCADE
+            );
+            CREATE TABLE IF NOT EXISTS stepfunctions_aliases (
+                account TEXT NOT NULL, region TEXT NOT NULL, name TEXT NOT NULL, alias TEXT NOT NULL,
+                document TEXT NOT NULL, PRIMARY KEY(account,region,name,alias),
+                FOREIGN KEY(account,region,name) REFERENCES stepfunctions_machines(account,region,name) ON DELETE CASCADE
+            );
+            CREATE TABLE IF NOT EXISTS stepfunctions_executions (
+                arn TEXT PRIMARY KEY, account TEXT NOT NULL, region TEXT NOT NULL, machine TEXT NOT NULL, name TEXT NOT NULL,
+                document TEXT NOT NULL, snapshot TEXT NOT NULL, runtime TEXT NOT NULL,
+                status TEXT NOT NULL, available REAL NOT NULL, created REAL NOT NULL,
+                UNIQUE(account,region,machine,name)
+            );
+            CREATE INDEX IF NOT EXISTS stepfunctions_executions_due ON stepfunctions_executions(status,available);
+            CREATE TABLE IF NOT EXISTS stepfunctions_history (
+                execution TEXT NOT NULL REFERENCES stepfunctions_executions(arn) ON DELETE CASCADE,
+                id INTEGER NOT NULL, document TEXT NOT NULL, PRIMARY KEY(execution,id)
+            );"
+        )?;
         Ok(Self {
             connection: Mutex::new(connection),
             _lock: lock,

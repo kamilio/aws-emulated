@@ -1130,3 +1130,10 @@ pub(crate) fn settle_lambda_batch(
     }
     Ok(())
 }
+
+/// Publish a workflow task inside the workflow checkpoint transaction.
+#[cfg(feature = "stepfunctions")]
+pub(crate) fn workflow_send(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
+    let queue = find_queue(db, ctx, required(input, "QueueUrl")?)?;
+    send(db, ctx, &queue, input)
+}
