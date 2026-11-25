@@ -180,16 +180,18 @@ def test_gzip_query_body_and_invalid_or_oversized_compression(emulator):
         assert response.status_code == 400, response.text
 
 
-def test_cloudwatch_only_build_and_shared_database_preserve_other_modules(emulator):
+def test_cloudwatch_only_build_and_shared_database_preserve_other_modules(emulator, monkeypatch):
     import os
     import sqlite3
     binary = os.environ.get('AWS_MOCK_CLOUDWATCH_ONLY_BINARY')
     if not binary: pytest.skip('Set AWS_MOCK_CLOUDWATCH_ONLY_BINARY to a cli,cloudwatch build')
+    import botocore.model
+    monkeypatch.setattr(botocore.model, 'PRIORITY_ORDERED_SUPPORTED_PROTOCOLS', ['smithy-rpc-v2-cbor', *botocore.model.PRIORITY_ORDERED_SUPPORTED_PROTOCOLS])
     process, endpoint, state = emulator(executable=binary)
     assert requests.get(endpoint + '/health', timeout=5).json()['services'] == {'cloudwatch': 'running'}
     with sqlite3.connect(state) as db:
         tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-    assert tables == {'cloudwatch_metrics', 'cloudwatch_samples', 'sqlite_sequence'}
+    assert tables == {'cloudwatch_metrics', 'cloudwatch_samples', 'cloudwatch_dashboards', 'sqlite_sequence'}
     api = client(endpoint)
     start = timestamp()
     api.put_metric_data(Namespace='Development', MetricData=[{'MetricName': 'Requests', 'Value': 42, 'Timestamp': start}])

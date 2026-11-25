@@ -641,6 +641,8 @@ pub fn request(method: &Method, uri: &Uri, body: &[u8]) -> Result<Option<Request
         action: action.into(),
         input,
         query: false,
+        #[cfg(feature = "cloudwatch")]
+        cbor: false,
     }))
 }
 

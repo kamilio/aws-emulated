@@ -476,7 +476,16 @@ impl Store {
                 minimum REAL NOT NULL,
                 maximum REAL NOT NULL
             );
-            CREATE INDEX IF NOT EXISTS cloudwatch_samples_time ON cloudwatch_samples(metric,timestamp);",
+            CREATE INDEX IF NOT EXISTS cloudwatch_samples_time ON cloudwatch_samples(metric,timestamp);
+            CREATE TABLE IF NOT EXISTS cloudwatch_dashboards (
+                account TEXT NOT NULL,
+                partition TEXT NOT NULL,
+                name TEXT NOT NULL,
+                body TEXT NOT NULL,
+                modified REAL NOT NULL,
+                tags TEXT NOT NULL,
+                PRIMARY KEY(account,partition,name)
+            );",
         )?;
         Ok(Self {
             connection: Mutex::new(connection),

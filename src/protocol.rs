@@ -22,6 +22,8 @@ pub struct Request {
     )]
     pub input: Value,
     pub query: bool,
+    #[cfg(feature = "cloudwatch")]
+    pub cbor: bool,
 }
 
 impl Request {
@@ -38,13 +40,13 @@ impl Request {
             use std::io::Read;
             let mut output = Vec::new();
             flate2::read::GzDecoder::new(body)
-                .take(1024 * 1024 + 1)
+                .take(8 * 1024 * 1024 + 1)
                 .read_to_end(&mut output)
                 .map_err(|_| Error::new("InvalidParameterValue", "Invalid gzip request body"))?;
-            if output.len() > 1024 * 1024 {
+            if output.len() > 8 * 1024 * 1024 {
                 return Err(Error::new(
                     "RequestEntityTooLarge",
-                    "Decompressed request exceeds 1 MiB",
+                    "Decompressed request exceeds 8 MiB",
                 ));
             }
             decoded = output;
@@ -52,6 +54,28 @@ impl Request {
         } else {
             body
         };
+        #[cfg(feature = "cloudwatch")]
+        if let Some(action) = aws_mock::cloudwatch::cbor::action(uri) {
+            if method != Method::POST || action.is_empty() || action.contains('/') {
+                return Err(Error::new(
+                    "InvalidAction",
+                    "Invalid CloudWatch CBOR operation",
+                ));
+            }
+            if action == "PutMetricData" && body.len() > 1024 * 1024 {
+                return Err(Error::new(
+                    "RequestEntityTooLarge",
+                    "CloudWatch request exceeds 1 MiB",
+                ));
+            }
+            return Ok(Self {
+                service: "cloudwatch".into(),
+                action: action.into(),
+                input: aws_mock::cloudwatch::cbor::decode(body)?,
+                query: false,
+                cbor: true,
+            });
+        }
         #[cfg(feature = "msk")]
         if (uri.path().starts_with("/v1/") || uri.path().starts_with("/api/v2/"))
             && let Some(request) = crate::msk::request(method, uri, body)?
@@ -71,7 +95,7 @@ impl Request {
                 "TrentService" => "kms",
                 _ => prefix,
             };
-            if service == "cloudwatch" && body.len() > 1024 * 1024 {
+            if service == "cloudwatch" && action == "PutMetricData" && body.len() > 1024 * 1024 {
                 return Err(Error::new(
                     "RequestEntityTooLarge",
                     "CloudWatch request exceeds 1 MiB",
@@ -82,6 +106,8 @@ impl Request {
                 action: action.into(),
                 input: serde_json::from_slice(body)?,
                 query: false,
+                #[cfg(feature = "cloudwatch")]
+                cbor: false,
             });
         }
         let encoded = if method == Method::GET {
@@ -137,7 +163,7 @@ impl Request {
         };
         #[cfg(feature = "cloudwatch")]
         if service == "cloudwatch" {
-            if encoded.len() > 1024 * 1024 {
+            if action == "PutMetricData" && encoded.len() > 1024 * 1024 {
                 return Err(Error::new(
                     "RequestEntityTooLarge",
                     "CloudWatch request exceeds 1 MiB",
@@ -148,6 +174,8 @@ impl Request {
                 action,
                 input: aws_mock::cloudwatch::query(&form)?,
                 query: true,
+                #[cfg(feature = "cloudwatch")]
+                cbor: false,
             });
         }
         if matches!(service, "iam" | "sts" | "sns" | "rds") {
@@ -156,6 +184,8 @@ impl Request {
                 action,
                 input: serde_json::to_value(form)?,
                 query: true,
+                #[cfg(feature = "cloudwatch")]
+                cbor: false,
             });
         }
         #[cfg(feature = "ec2")]
@@ -165,6 +195,8 @@ impl Request {
                 action,
                 input: serde_json::to_value(form)?,
                 query: true,
+                #[cfg(feature = "cloudwatch")]
+                cbor: false,
             });
         }
         let mut input = query_fields(&form)?;
@@ -202,6 +234,8 @@ impl Request {
             action,
             input: Value::Object(input),
             query: true,
+            #[cfg(feature = "cloudwatch")]
+            cbor: false,
         })
     }
 }
@@ -336,8 +370,14 @@ pub fn respond(service: &str, action: &str, query: bool, result: Result<Value, E
                 } else {
                     &error.code
                 };
+                let mut details = String::new();
+                if service == "cloudwatch" {
+                    for (key, value) in &error.details {
+                        write_xml(&mut details, key, value, action, true);
+                    }
+                }
                 let xml = format!(
-                    "<ErrorResponse xmlns=\"{namespace}\"><Error><Type>Sender</Type><Code>{}</Code><Message>{}</Message></Error><RequestId>{request_id}</RequestId></ErrorResponse>",
+                    "<ErrorResponse xmlns=\"{namespace}\"><Error><Type>Sender</Type><Code>{}</Code><Message>{}</Message>{details}</Error><RequestId>{request_id}</RequestId></ErrorResponse>",
                     escape(code),
                     escape(&error.message)
                 );

@@ -438,6 +438,10 @@ async fn dispatch(
     let request = match protocol::Request::parse(&method, &uri, &headers, &body) {
         Ok(request) => request,
         Err(error) => {
+            #[cfg(feature = "cloudwatch")]
+            if aws_mock::cloudwatch::cbor::action(&uri).is_some() {
+                return aws_mock::cloudwatch::cbor::respond(Err(error));
+            }
             #[cfg(feature = "dynamodb")]
             if headers
                 .get("x-amz-target")
@@ -453,6 +457,10 @@ async fn dispatch(
         }
     };
     if let Err(error) = context.resolve_credentials(&app.store, &headers, &uri) {
+        #[cfg(feature = "cloudwatch")]
+        if request.cbor {
+            return aws_mock::cloudwatch::cbor::respond(Err(error));
+        }
         return protocol::respond(&request.service, &request.action, request.query, Err(error));
     }
     tracing::debug!(service = %request.service, action = %request.action, region = %context.region, "AWS request");
@@ -507,5 +515,9 @@ async fn dispatch(
         "sts" => sts::handle(&app.store, &context, &request.action, &request.input),
         _ => Err(protocol::Error::unsupported(&request.action)),
     };
+    #[cfg(feature = "cloudwatch")]
+    if request.cbor {
+        return aws_mock::cloudwatch::cbor::respond(result);
+    }
     protocol::respond(&request.service, &request.action, request.query, result)
 }

@@ -5,6 +5,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
+pub mod cbor;
+mod dashboards;
 mod protocol;
 pub use protocol::{query, query_timestamps};
 
@@ -115,6 +117,13 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
         "ListMetrics" => list(&tx, ctx, input),
         "GetMetricStatistics" => statistics(&tx, ctx, input),
         "GetMetricData" => data(&tx, ctx, input),
+        "PutDashboard"
+        | "GetDashboard"
+        | "DeleteDashboards"
+        | "ListDashboards"
+        | "TagResource"
+        | "UntagResource"
+        | "ListTagsForResource" => dashboards::handle(&tx, ctx, action, input),
         _ => Err(Error::unsupported(action)),
     }?;
     tx.commit()?;

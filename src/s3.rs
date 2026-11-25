@@ -71,6 +71,7 @@ pub fn is_request(method: &Method, uri: &Uri, headers: &HeaderMap) -> bool {
     if uri.path().starts_with("/v1/")
         || uri.path().starts_with("/api/v2/")
         || headers.contains_key("x-amz-target")
+        || header(headers, "smithy-protocol") == "rpc-v2-cbor"
     {
         return false;
     }

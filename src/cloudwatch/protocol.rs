@@ -10,21 +10,22 @@ pub fn query(form: &BTreeMap<String, String>) -> Result<Value, Error> {
         }
         let parts = key.split('.').collect::<Vec<_>>();
         let leaf = *parts.last().expect("field");
-        let numeric = matches!(
-            leaf,
-            "Timestamp"
-                | "StartTime"
-                | "EndTime"
-                | "Period"
-                | "StorageResolution"
-                | "SampleCount"
-                | "Sum"
-                | "Minimum"
-                | "Maximum"
-                | "MaxDatapoints"
-        ) || (leaf == "Value" && !parts.contains(&"Dimensions"))
-            || parts.contains(&"Values")
-            || parts.contains(&"Counts");
+        let numeric =
+            matches!(
+                leaf,
+                "Timestamp"
+                    | "StartTime"
+                    | "EndTime"
+                    | "Period"
+                    | "StorageResolution"
+                    | "SampleCount"
+                    | "Sum"
+                    | "Minimum"
+                    | "Maximum"
+                    | "MaxDatapoints"
+            ) || (leaf == "Value" && parts.first() == Some(&"MetricData") && parts.len() == 4)
+                || parts.contains(&"Values")
+                || parts.contains(&"Counts");
         let value = if matches!(leaf, "Timestamp" | "StartTime" | "EndTime") {
             let time = chrono::DateTime::parse_from_rfc3339(value)
                 .map_err(|_| invalid(format!("Invalid {leaf}")))?;
@@ -92,7 +93,7 @@ pub fn query_timestamps(mut value: Value) -> Value {
         match value {
             Value::Object(map) => {
                 for (key, value) in map {
-                    if key == "Timestamp" {
+                    if matches!(key.as_str(), "Timestamp" | "LastModified") {
                         timestamp(value);
                     } else if key == "Timestamps" {
                         if let Some(array) = value.as_array_mut() {
