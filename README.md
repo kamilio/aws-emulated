@@ -133,7 +133,19 @@ terraform -chdir=tests/terraform/core destroy \
   -var=endpoint=http://127.0.0.1:4566
 ```
 
-The combined fixture exercises VPCs, subnets, security-group rules, standard/dead-letter queues, and MSK configuration/cluster creation. Apply, zero-change refresh, refresh after server restart, and destroy have been exercised. Separate SQS and networking fixtures also exercise updates, including growing and shrinking an interface’s secondary IPv4 allocation, replacing route-table associations, and switching route targets. The instance fixture also passed apply, a real guest HTTP request, zero-change refresh before and after emulator restart, and destroy. Actual production Terraform has not been applied or verified.
+The combined fixture exercises VPCs, subnets, security-group rules, standard/dead-letter queues, and MSK configuration/cluster creation. Apply, zero-change refresh, refresh after server restart, and destroy have been exercised. Separate SQS and networking fixtures also exercise updates, including growing and shrinking an interface’s secondary IPv4 allocation, replacing route-table associations, and switching route targets. The instance fixture also passed apply, a real guest HTTP request, zero-change refresh before and after emulator restart, and destroy. The S3 fixture passed create, zero-change refresh after switching to the S3-only build, an object-content update, and destroy. A separate S3 backend test verifies Terraform state storage, lock conflicts, emulator crash recovery, and destroy without an AWS provider. Actual production Terraform has not been applied or verified.
+
+For the Terraform S3 state backend, start the S3-only server and create the local state bucket, then use the supplied local backend configuration:
+
+```sh
+AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test AWS_DEFAULT_REGION=us-east-1 \
+  aws --endpoint-url http://127.0.0.1:4566 s3api create-bucket --bucket rust-terraform-state
+terraform -chdir=tests/terraform/s3-backend init -backend-config=local.tfbackend
+terraform -chdir=tests/terraform/s3-backend apply
+terraform -chdir=tests/terraform/s3-backend destroy
+```
+
+The backend uses native S3 lock files (`use_lockfile = true`). The state bucket remains after destroying the test resource, as it would with a remote Terraform backend.
 
 ## Tests
 
