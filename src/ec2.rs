@@ -1153,6 +1153,14 @@ fn check_msk_dependency(
     field: &str,
     id: &str,
 ) -> Result<(), Error> {
+    let catalog: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='msk_clusters')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !catalog {
+        return Ok(());
+    }
     let exists: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM msk_clusters, json_each(json_extract(info, ?3)) WHERE account=?1 AND region=?2 AND json_each.value=?4)", params![ctx.account,ctx.region,format!("$.brokerNodeGroupInfo.{field}"),id], |row| row.get(0))?;
     if exists {
         return Err(Error::new(
