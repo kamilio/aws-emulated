@@ -146,6 +146,10 @@ impl Source {
             Self::DynamoDb(_) => {
                 let mut event: Value = serde_json::from_str(&row.get::<_, String>(2)?)?;
                 event["eventSourceARN"] = job.document["EventSourceArn"].clone();
+                if let Some(identity) = event.get_mut("userIdentity") {
+                    *identity =
+                        json!({"type":identity["Type"],"principalId":identity["PrincipalId"]});
+                }
                 Ok(event)
             }
             Self::Kinesis(_) => {

@@ -323,6 +323,10 @@ impl Store {
                 size INTEGER NOT NULL,
                 PRIMARY KEY(table_id,key)
             );
+            CREATE TABLE IF NOT EXISTS dynamodb_ttl (
+                table_id INTEGER PRIMARY KEY REFERENCES dynamodb_tables(id) ON DELETE CASCADE,
+                attribute TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS dynamodb_streams (
                 id INTEGER PRIMARY KEY AUTOINCREMENT, table_id INTEGER NOT NULL,
                 account TEXT NOT NULL, region TEXT NOT NULL, name TEXT NOT NULL,

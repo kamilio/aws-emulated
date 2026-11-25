@@ -119,6 +119,7 @@ pub(super) fn emit(
     key: &str,
     old: Option<&Value>,
     new: Option<&Value>,
+    ttl: bool,
 ) -> Result<(), Error> {
     if table.description["StreamSpecification"]["StreamEnabled"] != true {
         return Ok(());
@@ -172,6 +173,9 @@ pub(super) fn emit(
     }
     data["SizeBytes"] = json!(size);
     let mut event = json!({"eventID":uuid::Uuid::new_v4().simple().to_string(),"eventName":if old.is_none(){"INSERT"}else if new.is_none(){"REMOVE"}else{"MODIFY"},"eventVersion":"1.1","eventSource":"aws:dynamodb","awsRegion":region,"dynamodb":data});
+    if ttl {
+        event["userIdentity"] = json!({"Type":"Service","PrincipalId":"dynamodb.amazonaws.com"});
+    }
     db.execute(
         "INSERT INTO dynamodb_stream_records(stream,document,created,size) VALUES(?1,'{}',?2,?3)",
         params![stream, at, size as i64],
@@ -199,6 +203,7 @@ fn token(db: &Connection, ctx: &Context, stream: i64, position: i64) -> Result<S
 }
 /// Serve the DynamoDB Streams JSON 1.0 API using the same account/region state as DynamoDB.
 pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
+    expire(store)?;
     let mut db = store.lock()?;
     let tx = db.transaction()?;
     prune(&tx)?;

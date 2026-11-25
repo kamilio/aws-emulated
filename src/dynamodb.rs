@@ -5,6 +5,8 @@ mod legacy;
 mod query;
 pub mod streams;
 mod transactions;
+mod ttl;
+pub use ttl::expire;
 mod update;
 mod values;
 use crate::{Context, Error, Store};
@@ -108,6 +110,7 @@ struct Table {
 
 pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
     legacy::validate_generation(input)?;
+    expire(store)?;
     let mut db = store.lock()?;
     let tx = db.transaction()?;
     let result = match action {
@@ -235,8 +238,8 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                     save(&tx, &table)?;
                     json!({"TableDescription":describe(&tx,&table)?})
                 }
-                "DescribeTimeToLive" => {
-                    json!({"TimeToLiveDescription":{"TimeToLiveStatus":"DISABLED"}})
+                "DescribeTimeToLive" | "UpdateTimeToLive" => {
+                    ttl::handle(&tx, &table, action, input)?
                 }
                 "DescribeContinuousBackups" => {
                     json!({"ContinuousBackupsDescription":{"ContinuousBackupsStatus":"ENABLED","PointInTimeRecoveryDescription":{"PointInTimeRecoveryStatus":"DISABLED"}}})
@@ -596,10 +599,10 @@ fn item_action(
         }
         if action == "PutItem" {
             indexes::validate_item(table, &value)?;
-            streams::emit(db, table, &key, old.as_ref(), Some(&value))?;
+            streams::emit(db, table, &key, old.as_ref(), Some(&value), false)?;
             db.execute("INSERT INTO dynamodb_items(table_id,key,item,size) VALUES(?1,?2,?3,?4) ON CONFLICT(table_id,key) DO UPDATE SET item=excluded.item,size=excluded.size",params![table.id,key,value.to_string(),size as i64])?;
         } else {
-            streams::emit(db, table, &key, old.as_ref(), None)?;
+            streams::emit(db, table, &key, old.as_ref(), None, false)?;
             db.execute(
                 "DELETE FROM dynamodb_items WHERE table_id=?1 AND key=?2",
                 params![table.id, key],
