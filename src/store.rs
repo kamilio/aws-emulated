@@ -101,6 +101,16 @@ impl Store {
                 tags TEXT NOT NULL,
                 PRIMARY KEY(account,region,name,version)
             );
+            CREATE TABLE IF NOT EXISTS lambda_urls (
+                id TEXT PRIMARY KEY,
+                account TEXT NOT NULL,
+                region TEXT NOT NULL,
+                name TEXT NOT NULL,
+                qualifier TEXT NOT NULL,
+                port INTEGER NOT NULL UNIQUE,
+                document TEXT NOT NULL,
+                UNIQUE(account,region,name,qualifier)
+            );
             CREATE TABLE IF NOT EXISTS lambda_policies (
                 account TEXT NOT NULL,
                 region TEXT NOT NULL,

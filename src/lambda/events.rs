@@ -283,6 +283,7 @@ impl Event {
                         self.payload.clone().into(),
                         None,
                         false,
+                        &uuid::Uuid::new_v4().to_string(),
                     )
                     .await?;
                 self.response = Some(output.body.to_vec());

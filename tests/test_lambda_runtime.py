@@ -60,6 +60,7 @@ def test_lambda_official_runtime_warm_context_errors_versions_and_cleanup(emulat
     assert response['StatusCode'] == 200
     assert 'FunctionError' not in response
     assert response['ExecutedVersion'] == '$LATEST'
+    assert response['ResponseMetadata']['RequestId'] == first['request_id']
     assert first['counter'] == 1
     assert first['event'] == {'message':'one'}
     assert first['version'] == '$LATEST'

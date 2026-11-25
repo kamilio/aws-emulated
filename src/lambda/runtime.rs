@@ -151,6 +151,7 @@ impl Runtimes {
         serde_json::from_slice(&output.stdout)
             .map_err(|_| Error::internal("Invalid Docker container state"))
     }
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn invoke(
         &self,
         ctx: &Context,
@@ -159,6 +160,7 @@ impl Runtimes {
         payload: Bytes,
         client_context: Option<String>,
         logs: bool,
+        request_id: &str,
     ) -> Result<Output, Error> {
         self.recover().await?;
         let key = format!(
@@ -227,7 +229,7 @@ impl Runtimes {
             .ok_or_else(|| Error::internal("Invalid runtime clock"))?
             .to_rfc3339();
         let timeout = config["Timeout"].as_u64().expect("timeout");
-        let id = uuid::Uuid::new_v4().to_string();
+        let id = request_id.to_owned();
         let (result, receiver) = oneshot::channel();
         runtime
             .sender

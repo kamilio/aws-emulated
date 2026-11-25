@@ -3,7 +3,9 @@ mod aliases;
 mod code;
 mod events;
 mod policy;
+mod urls;
 pub use events::{claim_event, recover_events};
+pub use urls::Urls;
 #[cfg(feature = "sqs")]
 mod mappings;
 mod runtime;
@@ -53,20 +55,24 @@ pub fn is_request(uri: &Uri, headers: &HeaderMap) -> bool {
         "/2019-09-25/",
         "/2020-06-30/",
         "/2021-07-20/",
+        "/2021-10-31/",
     ]
     .iter()
     .any(|prefix| uri.path().starts_with(prefix))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn handle(
     store: &Store,
     runtimes: &Runtimes,
+    urls: &Urls,
     ctx: &Context,
     method: &Method,
     uri: &Uri,
     headers: &HeaderMap,
     body: Bytes,
 ) -> Response {
+    let request_id = uuid::Uuid::new_v4().to_string();
     let result = async {
         let mut ctx = ctx.clone();
         ctx.resolve_credentials(store, headers, uri)?;
@@ -148,7 +154,15 @@ pub async fn handle(
                 None
             };
             let output = runtimes
-                .invoke(&ctx, &config, &code, payload, client_context, logs)
+                .invoke(
+                    &ctx,
+                    &config,
+                    &code,
+                    payload,
+                    client_context,
+                    logs,
+                    &request_id,
+                )
                 .await?;
             let mut response =
                 ([("content-type", "application/json")], output.body).into_response();
@@ -176,6 +190,9 @@ pub async fn handle(
                 );
             }
             return Ok(response);
+        }
+        if parts.first().is_some_and(|part| part == "2021-10-31") {
+            return urls.configure(&ctx, method, uri, &parts, &body);
         }
         let response = dispatch(store, &ctx, method, uri, &body)?;
         if parts.len() >= 3
@@ -212,13 +229,9 @@ pub async fn handle(
         Ok(response) => response,
         Err(error) => error.json_response(),
     };
-    response.headers_mut().insert(
-        "x-amzn-requestid",
-        uuid::Uuid::new_v4()
-            .to_string()
-            .parse()
-            .expect("request ID"),
-    );
+    response
+        .headers_mut()
+        .insert("x-amzn-requestid", request_id.parse().expect("request ID"));
     response
 }
 
@@ -780,6 +793,7 @@ fn remove_targets(
     name: &str,
     version: Option<&str>,
 ) -> Result<(), Error> {
+    db.execute("DELETE FROM lambda_urls WHERE account=?1 AND region=?2 AND name=?3 AND (?4 IS NULL OR qualifier=?4)",params![ctx.account,ctx.region,name,version])?;
     db.execute("DELETE FROM lambda_policies WHERE account=?1 AND region=?2 AND name=?3 AND (?4 IS NULL OR qualifier=?4)",params![ctx.account,ctx.region,name,version])?;
     for table in ["lambda_event_configs", "lambda_events"] {
         db.execute(&format!("DELETE FROM {table} WHERE account=?1 AND region=?2 AND name=?3 AND (?4 IS NULL OR version=?4)"),params![ctx.account,ctx.region,name,version])?;

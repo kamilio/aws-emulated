@@ -87,10 +87,12 @@ struct App {
         )),
         allow(dead_code)
     )]
-    store: Store,
+    store: Arc<Store>,
     endpoint: String,
     #[cfg(feature = "lambda")]
-    functions: lambda::Runtimes,
+    functions: Arc<lambda::Runtimes>,
+    #[cfg(feature = "lambda")]
+    function_urls: lambda::Urls,
     #[cfg(feature = "sqs")]
     messages: Notify,
     #[cfg(feature = "msk")]
@@ -110,7 +112,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .init();
     let args = Args::parse();
-    let store = Store::open(&args.data)?;
+    let store = Arc::new(Store::open(&args.data)?);
     let listener = tokio::net::TcpListener::bind(args.bind).await?;
     let address = listener.local_addr()?;
     let endpoint = args.endpoint.unwrap_or_else(|| {
@@ -130,14 +132,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         return Err("--endpoint must be an HTTP(S) origin".into());
     }
+    #[cfg(feature = "lambda")]
+    let functions = Arc::new(lambda::Runtimes::new(
+        args.docker,
+        &args.data,
+        address.ip(),
+        args.lambda_runtime_host,
+    )?);
     let app = Arc::new(App {
         #[cfg(feature = "lambda")]
-        functions: lambda::Runtimes::new(
-            args.docker,
-            &args.data,
+        function_urls: lambda::Urls::new(
+            store.clone(),
+            functions.clone(),
             address.ip(),
-            args.lambda_runtime_host,
-        )?,
+            endpoint.as_str().trim_end_matches('/').to_owned(),
+        ),
+        #[cfg(feature = "lambda")]
+        functions,
         store,
         endpoint: endpoint.as_str().trim_end_matches('/').to_owned(),
         #[cfg(feature = "sqs")]
@@ -162,6 +173,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         #[cfg(feature = "ec2")]
         api_address: address,
     });
+    #[cfg(feature = "lambda")]
+    app.function_urls.restore()?;
     #[cfg(feature = "msk")]
     msk::restore(&app).await?;
     #[cfg(feature = "ec2")]
@@ -330,7 +343,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(feature = "msk")]
     app.brokers.stop_all().await;
     #[cfg(feature = "lambda")]
-    app.functions.stop_all().await;
+    {
+        app.function_urls.stop_all().await;
+        app.functions.stop_all().await;
+    }
     result?;
     Ok(())
 }
@@ -369,6 +385,7 @@ async fn dispatch(
         return lambda::handle(
             &app.store,
             &app.functions,
+            &app.function_urls,
             &context,
             &method,
             &uri,

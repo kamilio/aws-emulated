@@ -548,7 +548,16 @@ impl Mapping {
         let payload = serde_json::to_vec(
             &json!({"Records":self.pending.iter().map(|m|record(m,&source,&self.ctx.region)).collect::<Vec<_>>()}),
         )?;
-        let invocation = runtimes.invoke(&self.ctx, &function, &code, payload.into(), None, false);
+        let request_id = uuid::Uuid::new_v4().to_string();
+        let invocation = runtimes.invoke(
+            &self.ctx,
+            &function,
+            &code,
+            payload.into(),
+            None,
+            false,
+            &request_id,
+        );
         tokio::pin!(invocation);
         let output = loop {
             tokio::select! {
