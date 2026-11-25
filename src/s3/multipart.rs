@@ -5,17 +5,19 @@ struct Upload {
     headers: BTreeMap<String, String>,
     tags: String,
     algorithm: String,
+    algorithm_explicit: bool,
     checksum_type: String,
 }
 
 fn load(db: &Connection, bucket: &str, key: &str, id: &str) -> Result<Upload, Error> {
-    let row=db.query_row("SELECT key,headers,tags,algorithm,checksum_type FROM s3_uploads WHERE bucket=?1 AND id=?2 AND key=?3",params![bucket,id,key],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?))).optional()?.ok_or_else(||s3_error(StatusCode::NOT_FOUND,"NoSuchUpload","The specified multipart upload does not exist"))?;
+    let row=db.query_row("SELECT key,headers,tags,algorithm,checksum_type,algorithm_explicit FROM s3_uploads WHERE bucket=?1 AND id=?2 AND key=?3",params![bucket,id,key],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,bool>(5)?))).optional()?.ok_or_else(||s3_error(StatusCode::NOT_FOUND,"NoSuchUpload","The specified multipart upload does not exist"))?;
     Ok(Upload {
         key: row.0,
         headers: serde_json::from_str(&row.1)?,
         tags: row.2,
         algorithm: row.3,
         checksum_type: row.4,
+        algorithm_explicit: row.5,
     })
 }
 
@@ -58,7 +60,7 @@ pub(super) fn object(
             ));
         }
         let id = uuid::Uuid::new_v4().to_string();
-        db.execute("INSERT INTO s3_uploads(id,bucket,key,created,headers,tags,algorithm,checksum_type) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",params![id,bucket,key,now(),serde_json::to_string(&metadata)?,tags,algorithm,checksum_type])?;
+        db.execute("INSERT INTO s3_uploads(id,bucket,key,created,headers,tags,algorithm,checksum_type,algorithm_explicit) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",params![id,bucket,key,now(),serde_json::to_string(&metadata)?,tags,algorithm,checksum_type,!header(headers,"x-amz-checksum-algorithm").is_empty()])?;
         let mut response = xml_response(
             StatusCode::OK,
             "InitiateMultipartUploadResult",
@@ -142,16 +144,28 @@ pub(super) fn object(
             .ok_or_else(|| invalid("partNumber must be between 1 and 10000"))?;
         let checksum = digest(&upload.algorithm, body)?;
         let checksum_header = format!("x-amz-checksum-{}", upload.algorithm);
-        if headers.contains_key(&checksum_header) && header(headers, &checksum_header) != checksum {
-            return Err(s3_error(
-                StatusCode::BAD_REQUEST,
-                "BadDigest",
-                "The part checksum does not match",
-            ));
+        let mut supplied = false;
+        for algorithm in ["sha256", "sha1", "crc32", "crc32c", "crc64nvme"] {
+            let name = format!("x-amz-checksum-{algorithm}");
+            if headers.contains_key(&name) {
+                supplied = true;
+                if header(headers, &name) != digest(algorithm, body)? {
+                    return Err(s3_error(
+                        StatusCode::BAD_REQUEST,
+                        "BadDigest",
+                        "The part checksum does not match",
+                    ));
+                }
+            }
         }
-        let requested = header(headers, "x-amz-sdk-checksum-algorithm");
-        if !requested.is_empty() && !requested.eq_ignore_ascii_case(&upload.algorithm) {
+        if upload.algorithm_explicit && supplied && !headers.contains_key(&checksum_header) {
             return Err(invalid("Part checksum algorithm differs from the upload"));
+        }
+        // Concrete checksum headers take precedence over the SDK's helper hint.
+        if !header(headers, "x-amz-sdk-checksum-algorithm").is_empty() && !supplied {
+            return Err(invalid(
+                "ChecksumAlgorithm requires a checksum or decoded checksum trailer",
+            ));
         }
         if !header(headers, "content-md5").is_empty()
             && header(headers, "content-md5") != STANDARD.encode(Md5::digest(body))

@@ -58,7 +58,8 @@ impl Store {
                 headers TEXT NOT NULL,
                 tags TEXT NOT NULL,
                 algorithm TEXT NOT NULL,
-                checksum_type TEXT NOT NULL
+                checksum_type TEXT NOT NULL,
+                algorithm_explicit INTEGER NOT NULL DEFAULT 1
             );
             CREATE TABLE IF NOT EXISTS s3_upload_parts (
                 upload_id TEXT NOT NULL REFERENCES s3_uploads(id) ON DELETE CASCADE,
@@ -91,6 +92,11 @@ impl Store {
             if !columns.iter().any(|name| name == "size") {
                 connection.execute(&format!("ALTER TABLE {table} ADD COLUMN size INTEGER"), [])?;
             }
+        }
+        #[cfg(feature = "s3")]
+        if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('s3_uploads') WHERE name='algorithm_explicit')", [], |row| row.get::<_, bool>(0))? {
+            // Existing uploads used their stored algorithm as an explicit constraint.
+            connection.execute("ALTER TABLE s3_uploads ADD COLUMN algorithm_explicit INTEGER NOT NULL DEFAULT 1", [])?;
         }
         #[cfg(feature = "rds")]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS rds_resources (account TEXT NOT NULL, region TEXT NOT NULL, kind TEXT NOT NULL, name TEXT NOT NULL, document TEXT NOT NULL, PRIMARY KEY(account,region,kind,name));")?;

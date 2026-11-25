@@ -46,7 +46,7 @@ def test_queue_notification_put_copy_multipart_versions_and_filter(emulator, nam
     s3.put_object(Bucket=name, Key='uploads/not.txt', Body=b'filtered')
     s3.copy_object(Bucket=name, Key='uploads/copy.json', CopySource={'Bucket': name, 'Key': 'uploads/first + ü.json'})
     assert records(sqs, url)[0]['eventName'] == 'ObjectCreated:Copy'
-    upload = s3.create_multipart_upload(Bucket=name, Key='uploads/multi.json', ChecksumAlgorithm='CRC32')['UploadId']
+    upload = s3.create_multipart_upload(Bucket=name, Key='uploads/multi.json')['UploadId']
     part = s3.upload_part(Bucket=name, Key='uploads/multi.json', UploadId=upload, PartNumber=1, Body=b'multipart')
     assert messages(sqs, url, wait=1) == []
     s3.complete_multipart_upload(Bucket=name, Key='uploads/multi.json', UploadId=upload, MultipartUpload={'Parts': [{'PartNumber': 1, 'ETag': part['ETag']}]})
