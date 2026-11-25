@@ -26,6 +26,10 @@ impl Store {
         connection.pragma_update(None, "journal_mode", "WAL")?;
         connection.pragma_update(None, "foreign_keys", true)?;
         connection.busy_timeout(std::time::Duration::from_secs(5))?;
+        #[cfg(feature = "route53")]
+        connection.execute_batch("CREATE TABLE IF NOT EXISTS route53_zones (id TEXT PRIMARY KEY,account TEXT NOT NULL,name TEXT NOT NULL,reference TEXT NOT NULL,document TEXT NOT NULL,internal TEXT NOT NULL,UNIQUE(account,reference));
+            CREATE TABLE IF NOT EXISTS route53_records (zone TEXT NOT NULL REFERENCES route53_zones(id) ON DELETE CASCADE,name TEXT NOT NULL,kind TEXT NOT NULL,document TEXT NOT NULL,PRIMARY KEY(zone,name,kind));
+            CREATE TABLE IF NOT EXISTS route53_changes (id TEXT PRIMARY KEY,account TEXT NOT NULL,document TEXT NOT NULL);")?;
         #[cfg(feature = "acm")]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS acm_certificates (account TEXT NOT NULL,region TEXT NOT NULL,arn TEXT NOT NULL,document TEXT NOT NULL,material TEXT NOT NULL,tags TEXT NOT NULL,PRIMARY KEY(account,region,arn));
             CREATE TABLE IF NOT EXISTS acm_authority (id INTEGER PRIMARY KEY CHECK(id=1),material TEXT NOT NULL);

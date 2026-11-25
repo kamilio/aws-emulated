@@ -1,0 +1,283 @@
+//! Modular Route 53 hosted zones and DNS record management.
+mod control;
+use crate::{Context, Error, Store};
+use axum::{
+    body::Bytes,
+    http::{HeaderMap, Method, StatusCode, Uri},
+    response::{IntoResponse, Response},
+};
+use hickory_proto::rr::{Name, RData, RecordType};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::str::FromStr;
+
+fn invalid(message: impl Into<String>) -> Error {
+    Error::new("InvalidInput", message)
+}
+fn required<'a>(input: &'a Value, key: &str) -> Result<&'a str, Error> {
+    input[key]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| invalid(format!("{key} is required")))
+}
+fn text<'a>(input: &'a Value, key: &str) -> &'a str {
+    input[key].as_str().unwrap_or_default()
+}
+fn list(input: &Value, key: &str) -> Vec<Value> {
+    input[key].as_array().cloned().unwrap_or_default()
+}
+fn integer(input: &Value, key: &str, default: u64, max: u64) -> Result<u64, Error> {
+    match input.get(key) {
+        None => Ok(default),
+        Some(v) => v
+            .as_u64()
+            .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+            .filter(|n| *n <= max)
+            .ok_or_else(|| invalid(format!("Invalid {key}"))),
+    }
+}
+fn boolean(input: &Value, key: &str, default: bool) -> Result<bool, Error> {
+    match input.get(key) {
+        None => Ok(default),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(Value::String(s)) if s == "true" => Ok(true),
+        Some(Value::String(s)) if s == "false" => Ok(false),
+        _ => Err(invalid(format!("Invalid {key}"))),
+    }
+}
+fn dns_name(value: &str) -> Result<String, Error> {
+    let mut name = Name::from_ascii(value).map_err(|_| invalid("Invalid DNS name"))?;
+    name.set_fqdn(true);
+    if name.is_root() {
+        return Err(invalid("Root DNS names are not supported"));
+    }
+    Ok(name.to_lowercase().to_ascii())
+}
+fn id(value: &str) -> &str {
+    value.rsplit('/').next().unwrap_or(value)
+}
+fn load(db: &Connection, ctx: &Context, identifier: &str) -> Result<(Value, Value), Error> {
+    let row: Option<(String, String)> = db
+        .query_row(
+            "SELECT document,internal FROM route53_zones WHERE account=?1 AND id=?2",
+            params![ctx.account, id(identifier)],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let (doc, private) = row.ok_or_else(|| {
+        let mut error = Error::new("NoSuchHostedZone", "Hosted zone does not exist");
+        error.status = StatusCode::NOT_FOUND;
+        error
+    })?;
+    Ok((serde_json::from_str(&doc)?, serde_json::from_str(&private)?))
+}
+fn save(db: &Connection, zone: &Value, private: &Value) -> Result<(), Error> {
+    db.execute(
+        "UPDATE route53_zones SET document=?1,internal=?2 WHERE id=?3",
+        params![
+            zone.to_string(),
+            private.to_string(),
+            id(required(zone, "Id")?)
+        ],
+    )?;
+    Ok(())
+}
+fn records(db: &Connection, zone: &str) -> Result<Vec<Value>, Error> {
+    let mut stmt = db.prepare("SELECT document FROM route53_records WHERE zone=?1")?;
+    stmt.query_map([id(zone)], |r| r.get::<_, String>(0))?
+        .map(|v| Ok(serde_json::from_str(&v?)?))
+        .collect()
+}
+fn change(db: &Connection, ctx: &Context, comment: &str) -> Result<Value, Error> {
+    let identifier = format!(
+        "C{}",
+        uuid::Uuid::new_v4().simple().to_string().to_uppercase()
+    );
+    let doc = json!({"Id":format!("/change/{identifier}"),"Status":"INSYNC","SubmittedAt":chrono::Utc::now().to_rfc3339(),"Comment":comment});
+    db.execute(
+        "INSERT INTO route53_changes(id,account,document) VALUES(?1,?2,?3)",
+        params![identifier, ctx.account, doc.to_string()],
+    )?;
+    Ok(doc)
+}
+fn member(key: &str) -> Option<&'static str> {
+    match key {
+        "Changes" => Some("Change"),
+        "ResourceRecords" => Some("ResourceRecord"),
+        "ResourceRecordSets" => Some("ResourceRecordSet"),
+        "HostedZones" => Some("HostedZone"),
+        "HostedZoneSummaries" => Some("HostedZoneSummary"),
+        "VPCs" => Some("VPC"),
+        "NameServers" => Some("NameServer"),
+        "Tags" | "AddTags" => Some("Tag"),
+        "RemoveTagKeys" => Some("Key"),
+        _ => None,
+    }
+}
+fn decode(body: &[u8]) -> Result<Value, Error> {
+    if body.is_empty() {
+        return Ok(json!({}));
+    }
+    let raw = std::str::from_utf8(body).map_err(|_| invalid("XML must be UTF-8"))?;
+    let xml = roxmltree::Document::parse(raw).map_err(|_| invalid("Malformed XML request"))?;
+    node_value(xml.root_element(), 0)
+}
+fn node_value(node: roxmltree::Node<'_, '_>, depth: usize) -> Result<Value, Error> {
+    if depth > 32 {
+        return Err(invalid("XML nesting exceeds 32 levels"));
+    }
+    let children = node
+        .children()
+        .filter(roxmltree::Node::is_element)
+        .collect::<Vec<_>>();
+    if let Some(expected) = member(node.tag_name().name()) {
+        if children.iter().any(|n| n.tag_name().name() != expected) {
+            return Err(invalid("Invalid XML list member"));
+        }
+        return Ok(json!(
+            children
+                .into_iter()
+                .map(|n| node_value(n, depth + 1))
+                .collect::<Result<Vec<_>, _>>()?
+        ));
+    }
+    if children.is_empty() {
+        return Ok(json!(node.text().unwrap_or_default()));
+    }
+    let mut out = serde_json::Map::new();
+    for child in children {
+        if out
+            .insert(
+                child.tag_name().name().to_owned(),
+                node_value(child, depth + 1)?,
+            )
+            .is_some()
+        {
+            return Err(invalid("Duplicate XML field"));
+        }
+    }
+    Ok(Value::Object(out))
+}
+fn escape(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+fn encode(value: &Value) -> String {
+    fn field(key: &str, value: &Value, out: &mut String) {
+        if value.is_null() {
+            return;
+        }
+        out.push_str(&format!("<{key}>"));
+        match value {
+            Value::Object(map) => {
+                for (k, v) in map {
+                    field(k, v, out)
+                }
+            }
+            Value::Array(rows) => {
+                for row in rows {
+                    field(member(key).unwrap_or("member"), row, out)
+                }
+            }
+            Value::String(s) => out.push_str(&escape(s)),
+            _ => out.push_str(&value.to_string()),
+        }
+        out.push_str(&format!("</{key}>"));
+    }
+    let mut out = String::new();
+    if let Some(map) = value.as_object() {
+        for (key, value) in map {
+            field(key, value, &mut out)
+        }
+    }
+    out
+}
+pub fn is_request(uri: &Uri, headers: &HeaderMap) -> bool {
+    let service = headers
+        .get("authorization")
+        .and_then(|h| h.to_str().ok())
+        .and_then(|a| a.split("Credential=").nth(1))
+        .and_then(|c| c.split('/').nth(3))
+        .map(str::to_owned)
+        .or_else(|| {
+            url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes())
+                .find(|(k, _)| k == "X-Amz-Credential")
+                .and_then(|(_, v)| v.split('/').nth(3).map(str::to_owned))
+        });
+    if url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes())
+        .any(|(k, _)| k == "AWSAccessKeyId")
+    {
+        return false;
+    }
+    service.is_none_or(|s| s == "route53") && uri.path().starts_with("/2013-04-01/")
+}
+pub fn handle(
+    store: &Store,
+    ctx: &Context,
+    method: &Method,
+    uri: &Uri,
+    headers: &HeaderMap,
+    body: Bytes,
+) -> Response {
+    let mut ctx = ctx.clone();
+    let result: Result<(StatusCode, &'static str, Value), Error> = (|| {
+        ctx.resolve_credentials(store, headers, uri)?;
+        let input = decode(&body)?;
+        let query = url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes())
+            .map(|(k, v)| (k.into_owned(), json!(v)))
+            .collect::<serde_json::Map<_, _>>();
+        let mut db = store.lock()?;
+        let tx = db.transaction()?;
+        let (status, action, output) =
+            control::dispatch(&tx, &ctx, method, uri.path(), &Value::Object(query), &input)?;
+        tx.commit()?;
+        Ok((status, action, output))
+    })();
+    let (status, root, output) = match result {
+        Ok((status, action, output)) => (status, format!("{action}Response"), output),
+        Err(error) => (
+            error.status,
+            "ErrorResponse".to_owned(),
+            json!({"Error":{"Code":error.code,"Message":error.message,"Type":"Sender"},"RequestId":uuid::Uuid::new_v4().to_string()}),
+        ),
+    };
+    let xml = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><{root} xmlns=\"https://route53.amazonaws.com/doc/2013-04-01/\">{}</{root}>",
+        encode(&output)
+    );
+    let mut response = (status, [("content-type", "text/xml")], xml).into_response();
+    if status == StatusCode::CREATED
+        && let Some(zone) = output["HostedZone"]["Id"].as_str()
+    {
+        response.headers_mut().insert(
+            "location",
+            format!("/2013-04-01{zone}").parse().expect("zone location"),
+        );
+    }
+    response
+}
+/// Embed only the Route 53 HTTP API.
+pub fn router(
+    data: impl AsRef<std::path::Path>,
+) -> Result<axum::Router, Box<dyn std::error::Error>> {
+    use axum::extract::State;
+    let store = std::sync::Arc::new(Store::open(data.as_ref())?);
+    Ok(axum::Router::new()
+        .fallback(
+            |State(store): State<std::sync::Arc<Store>>,
+             method: Method,
+             uri: Uri,
+             headers: HeaderMap,
+             body: Bytes| async move {
+                let ctx = Context::from_request(&headers, &uri, "");
+                handle(&store, &ctx, &method, &uri, &headers, body)
+            },
+        )
+        .layer(axum::extract::DefaultBodyLimit::max(4 * 1024 * 1024))
+        .with_state(store))
+}

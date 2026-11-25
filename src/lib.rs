@@ -60,3 +60,6 @@ pub mod apigatewayv2;
 
 #[cfg(feature = "acm")]
 pub mod acm;
+
+#[cfg(feature = "route53")]
+pub mod route53;

@@ -1,0 +1,91 @@
+import boto3
+import pytest
+from botocore.config import Config
+from botocore.exceptions import ClientError
+
+from test_launch_templates import error
+
+
+def client(endpoint, region='us-east-1', key='test'):
+    return boto3.client('route53',endpoint_url=endpoint,region_name=region,aws_access_key_id=key,aws_secret_access_key='test',config=Config(retries={'max_attempts':0}))
+
+
+def change(api,zone,*entries):
+    return api.change_resource_record_sets(HostedZoneId=zone,ChangeBatch={'Changes':[{'Action':action,'ResourceRecordSet':record} for action,record in entries]})
+
+
+def record(name,kind='A',values=('192.0.2.10',),ttl=60):
+    return {'Name':name,'Type':kind,'TTL':ttl,'ResourceRecords':[{'Value':v} for v in values]}
+
+
+def test_route53_zones_records_tags_global_scope_restart_and_delete(emulator):
+    process,endpoint,_=emulator();api=client(endpoint)
+    response=api.create_hosted_zone(Name='Example.TEST',CallerReference='first-zone',HostedZoneConfig={'Comment':'local & persistent'})
+    zone=response['HostedZone']['Id']
+    assert response['HostedZone']['Name']=='example.test.' and response['HostedZone']['ResourceRecordSetCount']==2
+    assert response['HostedZone']['Config']=={'PrivateZone':False,'Comment':'local & persistent'}
+    assert len(response['DelegationSet']['NameServers'])==4
+    assert response['ResponseMetadata']['HTTPStatusCode']==201
+    assert api.get_change(Id=response['ChangeInfo']['Id'])['ChangeInfo']['Status']=='INSYNC'
+    api.change_tags_for_resource(ResourceType='hostedzone',ResourceId=zone.split('/')[-1],AddTags=[{'Key':'Environment','Value':'local & test'}])
+    assert api.list_tags_for_resource(ResourceType='hostedzone',ResourceId=zone)['ResourceTagSet']['Tags']==[{'Key':'Environment','Value':'local & test'}]
+    a=record('www.example.test',values=('192.0.2.10','192.0.2.11'))
+    cname=record('alias.example.test','CNAME',('www.example.test.',))
+    txt=record('_validation.example.test','TXT',('"first string" "second string"','"literal & <xml>"'))
+    response=change(api,zone,('CREATE',a),('CREATE',cname),('CREATE',txt))
+    assert api.get_change(Id=response['ChangeInfo']['Id'])['ChangeInfo']['Status']=='INSYNC'
+    assert api.get_hosted_zone(Id=zone)['HostedZone']['ResourceRecordSetCount']==5
+    assert client(endpoint,region='eu-west-1').get_hosted_zone(Id=zone)['HostedZone']['Id']==zone
+    other=client(endpoint,key='222222222222')
+    error('NoSuchHostedZone',other.get_hosted_zone,Id=zone)
+    assert other.list_hosted_zones()['HostedZones']==[]
+    rows=[r for p in api.get_paginator('list_resource_record_sets').paginate(HostedZoneId=zone,PaginationConfig={'PageSize':'1'}) for r in p['ResourceRecordSets']]
+    assert len(rows)==5 and next(r for r in rows if r['Type']=='TXT')['ResourceRecords']==txt['ResourceRecords']
+    error('HostedZoneNotEmpty',api.delete_hosted_zone,Id=zone)
+    api.update_hosted_zone_comment(Id=zone,Comment='updated')
+    process.kill();process.wait(timeout=10);emulator()
+    assert api.get_hosted_zone(Id=zone)['HostedZone']['Config']['Comment']=='updated'
+    assert api.list_resource_record_sets(HostedZoneId=zone)['ResourceRecordSets']==rows
+    # Delete matching records with case/trailing-dot and value-order differences.
+    a['Name']='WWW.EXAMPLE.TEST.';a['ResourceRecords'].reverse()
+    cname['ResourceRecords']=[{'Value':'WWW.EXAMPLE.TEST.'}]
+    change(api,zone,('DELETE',a),('DELETE',cname),('DELETE',txt))
+    api.delete_hosted_zone(Id=zone)
+    with pytest.raises(ClientError) as caught:api.get_hosted_zone(Id=zone)
+    assert caught.value.response['Error']['Code']=='NoSuchHostedZone' and caught.value.response['ResponseMetadata']['HTTPStatusCode']==404
+
+
+def test_route53_batch_rollback_alias_comparison_and_validation(emulator):
+    _,endpoint,_=emulator();api=client(endpoint)
+    zone=api.create_hosted_zone(Name='atomic.test',CallerReference='atomic')['HostedZone']['Id']
+    marker=record('marker.atomic.test','TXT',('"must roll back"',))
+    existing=record('target.atomic.test')
+    alias={'Name':'alias.atomic.test','Type':'A','AliasTarget':{'HostedZoneId':zone.split('/')[-1],'DNSName':'target.atomic.test','EvaluateTargetHealth':False}}
+    change(api,zone,('CREATE',existing),('CREATE',alias))
+    before=api.list_resource_record_sets(HostedZoneId=zone)['ResourceRecordSets']
+    for invalid_record in [record('outside.test'),record('atomic.test','CNAME',('elsewhere.test.',)),record('target.atomic.test','CNAME',('elsewhere.test.',)),record('bad.atomic.test',values=('not-an-ip',))]:
+        error('InvalidChangeBatch',lambda:change(api,zone,('CREATE',marker),('CREATE',invalid_record)))
+        assert api.list_resource_record_sets(HostedZoneId=zone)['ResourceRecordSets']==before
+    mismatch={**alias,'AliasTarget':{**alias['AliasTarget'],'EvaluateTargetHealth':True}}
+    error('InvalidChangeBatch',lambda:change(api,zone,('CREATE',marker),('DELETE',mismatch)))
+    assert api.list_resource_record_sets(HostedZoneId=zone)['ResourceRecordSets']==before
+    alias['AliasTarget']['DNSName']='TARGET.ATOMIC.TEST.'
+    change(api,zone,('DELETE',alias))
+    apex=[r for r in before if r['Type']=='SOA'][0]
+    error('InvalidChangeBatch',lambda:change(api,zone,('DELETE',apex)))
+
+
+def test_route53_hosted_zone_pagination_and_reference_conflicts(emulator):
+    _,endpoint,_=emulator();api=client(endpoint)
+    zones=[api.create_hosted_zone(Name=name,CallerReference=str(i))['HostedZone'] for i,name in enumerate(['example.test','child.example.test','a.test','example.test'])]
+    all_zones=[z for page in api.get_paginator('list_hosted_zones').paginate(PaginationConfig={'PageSize':'1'}) for z in page['HostedZones']]
+    assert {z['Id'] for z in all_zones}=={z['Id'] for z in zones}
+    byname=[];query={'MaxItems':'1'}
+    while True:
+        page=api.list_hosted_zones_by_name(**query);byname+=page['HostedZones']
+        if not page['IsTruncated']:break
+        query={'MaxItems':'1','DNSName':page['NextDNSName'],'HostedZoneId':page['NextHostedZoneId']}
+    assert [z['Name'] for z in byname]==['a.test.','example.test.','example.test.','child.example.test.']
+    error('HostedZoneAlreadyExists',api.create_hosted_zone,Name='different.test',CallerReference='0')
+    assert api.get_hosted_zone_count()['HostedZoneCount']==4
+    error('InvalidInput',api.list_hosted_zones,Marker='unknown')

@@ -1,0 +1,596 @@
+use super::*;
+fn missing(code: &str, message: &str) -> Error {
+    let mut e = Error::new(code, message);
+    e.status = StatusCode::NOT_FOUND;
+    e
+}
+fn sort_name(name: &str) -> String {
+    name.trim_end_matches('.')
+        .split('.')
+        .rev()
+        .collect::<Vec<_>>()
+        .join(".")
+        + "."
+}
+fn zone_view(db: &Connection, zone: &Value) -> Result<Value, Error> {
+    let mut zone = zone.clone();
+    zone["ResourceRecordSetCount"] = json!(records(db, required(&zone, "Id")?)?.len());
+    Ok(zone)
+}
+fn zones(db: &Connection, ctx: &Context) -> Result<Vec<(Value, Value)>, Error> {
+    let mut stmt =
+        db.prepare("SELECT document,internal FROM route53_zones WHERE account=?1 ORDER BY id")?;
+    stmt.query_map([&ctx.account], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    })?
+    .map(|v| {
+        let (a, b) = v?;
+        Ok((serde_json::from_str(&a)?, serde_json::from_str(&b)?))
+    })
+    .collect()
+}
+fn vpc(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
+    let vpc = required(input, "VPCId")?;
+    let region = required(input, "VPCRegion")?;
+    let exists: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='ec2_resources' AND type='table')",
+        [],
+        |r| r.get(0),
+    )?;
+    let found=exists && db.query_row("SELECT EXISTS(SELECT 1 FROM ec2_resources WHERE account=?1 AND region=?2 AND kind='vpc' AND id=?3)",params![ctx.account,region,vpc],|r|r.get::<_,bool>(0))?;
+    if !found {
+        return Err(Error::new(
+            "InvalidVPCId",
+            "The VPC does not exist in this account and region",
+        ));
+    }
+    Ok(json!({"VPCId":vpc,"VPCRegion":region}))
+}
+fn associate_conflict(
+    db: &Connection,
+    ctx: &Context,
+    name: &str,
+    vpc: &Value,
+    except: &str,
+) -> Result<(), Error> {
+    for (zone, private) in zones(db, ctx)? {
+        if zone["Name"] == name && zone["Id"] != except && list(&private, "VPCs").contains(vpc) {
+            return Err(Error::new(
+                "ConflictingDomainExists",
+                "VPC is associated with another hosted zone of this name",
+            ));
+        }
+    }
+    Ok(())
+}
+fn canonical_record(input: &Value, zone: &str) -> Result<Value, Error> {
+    let fail = |message: &str| Error::new("InvalidChangeBatch", message);
+    let name = dns_name(required(input, "Name")?).map_err(|_| fail("Invalid record name"))?;
+    if name != zone && !name.ends_with(&format!(".{zone}")) {
+        return Err(fail("Record name is outside the hosted zone"));
+    }
+    let kind = required(input, "Type")?;
+    if ![
+        "A", "AAAA", "CNAME", "NS", "SOA", "MX", "TXT", "PTR", "SRV", "CAA", "NAPTR", "TLSA",
+        "SSHFP", "SVCB", "HTTPS",
+    ]
+    .contains(&kind)
+    {
+        return Err(fail("Unsupported record type"));
+    }
+    for key in input
+        .as_object()
+        .ok_or_else(|| fail("Invalid record"))?
+        .keys()
+    {
+        if ![
+            "Name",
+            "Type",
+            "TTL",
+            "ResourceRecords",
+            "AliasTarget",
+            "MultiValueAnswer",
+        ]
+        .contains(&key.as_str())
+        {
+            return Err(Error::unsupported(&format!("Route 53 record field {key}")));
+        }
+    }
+    if boolean(input, "MultiValueAnswer", false)? {
+        return Err(Error::unsupported("Route 53 multivalue routing"));
+    }
+    let mut doc = json!({"Name":name,"Type":kind});
+    if input.get("AliasTarget").is_some() {
+        if input.get("TTL").is_some() || input.get("ResourceRecords").is_some() {
+            return Err(fail("Alias records cannot include TTL or resource values"));
+        }
+        if !["A", "AAAA"].contains(&kind) {
+            return Err(Error::unsupported("Route 53 aliases other than A and AAAA"));
+        }
+        let target = &input["AliasTarget"];
+        doc["AliasTarget"] = json!({"DNSName":dns_name(required(target,"DNSName")?)?,"HostedZoneId":id(required(target,"HostedZoneId")?),"EvaluateTargetHealth":boolean(target,"EvaluateTargetHealth",false)?});
+    } else {
+        if input.get("TTL").is_none() {
+            return Err(fail("TTL is required"));
+        }
+        doc["TTL"] = json!(integer(input, "TTL", 0, 2147483647)?);
+        let values = input["ResourceRecords"]
+            .as_array()
+            .filter(|v| !v.is_empty() && v.len() <= 1000)
+            .ok_or_else(|| fail("ResourceRecords must contain 1 to 1000 values"))?;
+        if (kind == "CNAME" || kind == "SOA") && values.len() != 1 {
+            return Err(fail("CNAME and SOA require exactly one value"));
+        }
+        if kind == "CNAME" && name == zone {
+            return Err(fail("A CNAME cannot replace the zone apex"));
+        }
+        if kind == "SOA" && name != zone {
+            return Err(fail("SOA is allowed only at the zone apex"));
+        }
+        let mut records = vec![];
+        let mut normalized = std::collections::BTreeSet::new();
+        for value in values {
+            let value = required(value, "Value")?;
+            let data = RData::try_from_str(
+                RecordType::from_str(kind).map_err(|_| fail("Invalid record type"))?,
+                value,
+            )
+            .map_err(|_| fail("Invalid resource record value"))?;
+            let canonical = match kind {
+                "CNAME" | "NS" | "PTR" | "MX" | "SRV" | "SOA" => {
+                    data.to_string().to_ascii_lowercase()
+                }
+                _ => data.to_string(),
+            };
+            if !normalized.insert(canonical) {
+                return Err(fail("Duplicate resource record value"));
+            }
+            records.push(json!({"Value":value}));
+        }
+        doc["ResourceRecords"] = json!(records);
+    }
+    Ok(doc)
+}
+fn equivalent(a: &Value, b: &Value) -> bool {
+    if a["Name"] != b["Name"]
+        || a["Type"] != b["Type"]
+        || a["TTL"] != b["TTL"]
+        || a["AliasTarget"] != b["AliasTarget"]
+    {
+        return false;
+    }
+    let kind = text(a, "Type");
+    let values = |doc: &Value| {
+        list(doc, "ResourceRecords")
+            .iter()
+            .map(|v| {
+                let raw = text(v, "Value");
+                let normalized = RecordType::from_str(kind)
+                    .ok()
+                    .and_then(|t| RData::try_from_str(t, raw).ok())
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| raw.to_owned());
+                if ["CNAME", "NS", "PTR", "MX", "SRV", "SOA"].contains(&kind) {
+                    normalized.to_ascii_lowercase()
+                } else {
+                    normalized
+                }
+            })
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    values(a) == values(b)
+}
+fn put_record(db: &Connection, zone: &str, record: &Value) -> Result<(), Error> {
+    db.execute("INSERT INTO route53_records(zone,name,kind,document) VALUES(?1,?2,?3,?4) ON CONFLICT(zone,name,kind) DO UPDATE SET document=excluded.document",params![id(zone),required(record,"Name")?,required(record,"Type")?,record.to_string()])?;
+    Ok(())
+}
+fn batch(db: &Connection, ctx: &Context, identifier: &str, input: &Value) -> Result<Value, Error> {
+    let (zone, _) = load(db, ctx, identifier)?;
+    let name = required(&zone, "Name")?;
+    let batch = &input["ChangeBatch"];
+    let changes = batch["Changes"]
+        .as_array()
+        .filter(|v| !v.is_empty() && v.len() <= 1000)
+        .ok_or_else(|| {
+            Error::new(
+                "InvalidChangeBatch",
+                "Changes must contain 1 to 1000 entries",
+            )
+        })?;
+    for change in changes {
+        let record = canonical_record(&change["ResourceRecordSet"], name)?;
+        let existing = records(db, identifier)?;
+        let previous = existing
+            .iter()
+            .find(|v| v["Name"] == record["Name"] && v["Type"] == record["Type"]);
+        match required(change, "Action")? {
+            "CREATE" | "UPSERT" => {
+                if change["Action"] == "CREATE" && previous.is_some() {
+                    return Err(Error::new(
+                        "InvalidChangeBatch",
+                        "Record set already exists",
+                    ));
+                }
+                if existing.iter().any(|r| {
+                    r["Name"] == record["Name"]
+                        && r["Type"] != record["Type"]
+                        && (r["Type"] == "CNAME" || record["Type"] == "CNAME")
+                }) {
+                    return Err(Error::new(
+                        "InvalidChangeBatch",
+                        "CNAME cannot coexist with another record type",
+                    ));
+                }
+                put_record(db, identifier, &record)?;
+            }
+            "DELETE" => {
+                if record["Name"] == name && (record["Type"] == "NS" || record["Type"] == "SOA") {
+                    return Err(Error::new(
+                        "InvalidChangeBatch",
+                        "Apex NS and SOA records cannot be deleted",
+                    ));
+                }
+                if previous.is_none_or(|p| !equivalent(p, &record)) {
+                    return Err(Error::new(
+                        "InvalidChangeBatch",
+                        "Deletion must match the existing record set",
+                    ));
+                }
+                db.execute(
+                    "DELETE FROM route53_records WHERE zone=?1 AND name=?2 AND kind=?3",
+                    params![
+                        id(identifier),
+                        record["Name"].as_str(),
+                        record["Type"].as_str()
+                    ],
+                )?;
+            }
+            _ => return Err(Error::new("InvalidChangeBatch", "Invalid change action")),
+        }
+    }
+    Ok(json!({"ChangeInfo":change(db,ctx,text(batch,"Comment"))?}))
+}
+fn max_items(query: &Value) -> Result<usize, Error> {
+    let n = integer(query, "maxitems", 100, 1000)?;
+    if n == 0 {
+        return Err(invalid("maxitems must be positive"));
+    }
+    Ok(n as usize)
+}
+pub(super) fn dispatch(
+    db: &Connection,
+    ctx: &Context,
+    method: &Method,
+    path: &str,
+    query: &Value,
+    input: &Value,
+) -> Result<(StatusCode, &'static str, Value), Error> {
+    let path = path
+        .strip_prefix("/2013-04-01/")
+        .ok_or_else(|| invalid("Invalid Route 53 path"))?
+        .trim_end_matches('/');
+    let decoded = path
+        .split('/')
+        .map(|part| {
+            percent_encoding::percent_decode_str(part)
+                .decode_utf8()
+                .map(|s| s.into_owned())
+                .map_err(|_| invalid("Invalid path encoding"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let parts = decoded.iter().map(|s| id(s)).collect::<Vec<_>>();
+    let mut status = StatusCode::OK;
+    let (action, result) = match (method.as_str(), parts.as_slice()) {
+        ("POST", ["hostedzone"]) => {
+            let name = dns_name(required(input, "Name")?)?;
+            if name.starts_with("*.") {
+                return Err(invalid("Hosted zone names cannot be wildcards"));
+            }
+            let reference = required(input, "CallerReference")?;
+            if reference.len() > 128 {
+                return Err(invalid("CallerReference exceeds 128 bytes"));
+            }
+            if input.get("DelegationSetId").is_some() {
+                return Err(Error::unsupported("Reusable delegation sets"));
+            }
+            if text(&input["HostedZoneConfig"], "Comment").len() > 256 {
+                return Err(invalid("Comment exceeds 256 bytes"));
+            }
+            let vpc = input
+                .get("VPC")
+                .map(|v| self::vpc(db, ctx, v))
+                .transpose()?;
+            if input["HostedZoneConfig"].get("PrivateZone").is_some()
+                && boolean(&input["HostedZoneConfig"], "PrivateZone", false)? != vpc.is_some()
+            {
+                return Err(invalid("PrivateZone requires a VPC association"));
+            }
+            if let Some(vpc) = &vpc {
+                associate_conflict(db, ctx, &name, vpc, "")?
+            }
+            if db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM route53_zones WHERE account=?1 AND reference=?2)",
+                params![ctx.account, reference],
+                |r| r.get::<_, bool>(0),
+            )? {
+                let mut error = Error::new(
+                    "HostedZoneAlreadyExists",
+                    "CallerReference has already been used",
+                );
+                error.status = StatusCode::CONFLICT;
+                return Err(error);
+            }
+            let identifier = format!(
+                "Z{}",
+                &uuid::Uuid::new_v4().simple().to_string().to_uppercase()[..20]
+            );
+            let zone = json!({"Id":format!("/hostedzone/{identifier}"),"Name":name,"CallerReference":reference,"Config":{"PrivateZone":vpc.is_some(),"Comment":text(&input["HostedZoneConfig"],"Comment")},"ResourceRecordSetCount":2});
+            let delegation = json!({"NameServers":["ns-1.aws-emulated.invalid.","ns-2.aws-emulated.invalid.","ns-3.aws-emulated.invalid.","ns-4.aws-emulated.invalid."]});
+            let private =
+                json!({"VPCs":vpc.iter().collect::<Vec<_>>(),"DelegationSet":delegation,"Tags":[]});
+            db.execute("INSERT INTO route53_zones(id,account,name,reference,document,internal) VALUES(?1,?2,?3,?4,?5,?6)",params![identifier,ctx.account,name,reference,zone.to_string(),private.to_string()])?;
+            put_record(
+                db,
+                &identifier,
+                &json!({"Name":name,"Type":"NS","TTL":172800,"ResourceRecords":delegation["NameServers"].as_array().expect("nameservers").iter().map(|name|json!({"Value":name})).collect::<Vec<_>>()}),
+            )?;
+            put_record(
+                db,
+                &identifier,
+                &json!({"Name":name,"Type":"SOA","TTL":900,"ResourceRecords":[{"Value":format!("ns-1.aws-emulated.invalid. hostmaster.{name} 1 7200 900 1209600 86400")}]}),
+            )?;
+            let mut result = json!({"HostedZone":zone,"ChangeInfo":change(db,ctx,"")?});
+            if let Some(vpc) = vpc {
+                result["VPC"] = vpc
+            } else {
+                result["DelegationSet"] = delegation
+            }
+            status = StatusCode::CREATED;
+            ("CreateHostedZone", result)
+        }
+        ("GET", ["hostedzone", identifier]) => {
+            let (zone, private) = load(db, ctx, identifier)?;
+            let mut result = json!({"HostedZone":zone_view(db,&zone)?});
+            if zone["Config"]["PrivateZone"] == true {
+                result["VPCs"] = private["VPCs"].clone()
+            } else {
+                result["DelegationSet"] = private["DelegationSet"].clone()
+            }
+            ("GetHostedZone", result)
+        }
+        ("DELETE", ["hostedzone", identifier]) => {
+            let (zone, _) = load(db, ctx, identifier)?;
+            if records(db, identifier)?
+                .iter()
+                .any(|r| r["Name"] != zone["Name"] || !["NS", "SOA"].contains(&text(r, "Type")))
+            {
+                return Err(Error::new(
+                    "HostedZoneNotEmpty",
+                    "Delete resource records before deleting the hosted zone",
+                ));
+            }
+            db.execute("DELETE FROM route53_zones WHERE id=?1", [identifier])?;
+            ("DeleteHostedZone", json!({"ChangeInfo":change(db,ctx,"")?}))
+        }
+        ("POST", ["hostedzone", identifier]) => {
+            let (mut zone, private) = load(db, ctx, identifier)?;
+            if let Some(comment) = input.get("Comment") {
+                if comment.as_str().is_none_or(|s| s.len() > 256) {
+                    return Err(invalid("Invalid comment"));
+                }
+                zone["Config"]["Comment"] = comment.clone();
+                save(db, &zone, &private)?;
+            }
+            (
+                "UpdateHostedZoneComment",
+                json!({"HostedZone":zone_view(db,&zone)?}),
+            )
+        }
+        ("GET", ["hostedzonecount"]) => (
+            "GetHostedZoneCount",
+            json!({"HostedZoneCount":zones(db,ctx)?.len()}),
+        ),
+        ("GET", ["hostedzone"]) | ("GET", ["hostedzonesbyname"]) => {
+            let byname = parts[0] == "hostedzonesbyname";
+            let max = max_items(query)?;
+            if query.get("delegationsetid").is_some() {
+                return Err(Error::unsupported("Reusable delegation sets"));
+            }
+            let mut rows = zones(db, ctx)?
+                .into_iter()
+                .map(|(z, _)| zone_view(db, &z))
+                .collect::<Result<Vec<_>, _>>()?;
+            if let Some(kind) = query["hostedzonetype"].as_str() {
+                if kind != "PrivateHostedZone" {
+                    return Err(invalid("Invalid hostedzonetype"));
+                }
+                rows.retain(|z| z["Config"]["PrivateZone"] == true)
+            }
+            if byname {
+                rows.sort_by_key(|z| (sort_name(text(z, "Name")), text(z, "Id").to_owned()));
+            }
+            let start = if byname {
+                if query.get("hostedzoneid").is_some() && query.get("dnsname").is_none() {
+                    return Err(invalid("dnsname is required with hostedzoneid"));
+                }
+                if let Some(name) = query["dnsname"].as_str() {
+                    let key = (
+                        sort_name(&dns_name(name)?),
+                        format!("/hostedzone/{}", id(text(query, "hostedzoneid"))),
+                    );
+                    rows.iter()
+                        .position(|z| (sort_name(text(z, "Name")), text(z, "Id").to_owned()) >= key)
+                        .unwrap_or(rows.len())
+                } else {
+                    0
+                }
+            } else if let Some(marker) = query["marker"].as_str() {
+                rows.iter()
+                    .position(|z| id(text(z, "Id")) == id(marker))
+                    .ok_or_else(|| invalid("Invalid marker"))?
+            } else {
+                0
+            };
+            let end = (start + max).min(rows.len());
+            let mut result = json!({"HostedZones":rows[start..end],"IsTruncated":end<rows.len(),"MaxItems":max.to_string()});
+            if byname {
+                for (q, r) in [("dnsname", "DNSName"), ("hostedzoneid", "HostedZoneId")] {
+                    if let Some(v) = query.get(q) {
+                        result[r] = v.clone()
+                    }
+                }
+                if end < rows.len() {
+                    result["NextDNSName"] = rows[end]["Name"].clone();
+                    result["NextHostedZoneId"] = json!(id(text(&rows[end], "Id")))
+                }
+            } else {
+                result["Marker"] = json!(text(query, "marker"));
+                if end < rows.len() {
+                    result["NextMarker"] = json!(id(text(&rows[end], "Id")))
+                }
+            }
+            (
+                if byname {
+                    "ListHostedZonesByName"
+                } else {
+                    "ListHostedZones"
+                },
+                result,
+            )
+        }
+        ("POST", ["hostedzone", identifier, "rrset"]) => (
+            "ChangeResourceRecordSets",
+            batch(db, ctx, identifier, input)?,
+        ),
+        ("GET", ["hostedzone", identifier, "rrset"]) => {
+            load(db, ctx, identifier)?;
+            let mut rows = records(db, identifier)?;
+            rows.sort_by_key(|r| (sort_name(text(r, "Name")), text(r, "Type").to_owned()));
+            if query.get("identifier").is_some() {
+                return Err(Error::unsupported("Routing policy record sets"));
+            }
+            if query.get("type").is_some() && query.get("name").is_none() {
+                return Err(invalid("name is required with type"));
+            }
+            let start = if let Some(name) = query["name"].as_str() {
+                let key = (sort_name(&dns_name(name)?), text(query, "type").to_owned());
+                rows.iter()
+                    .position(|r| (sort_name(text(r, "Name")), text(r, "Type").to_owned()) >= key)
+                    .unwrap_or(rows.len())
+            } else {
+                0
+            };
+            let max = max_items(query)?;
+            let end = (start + max).min(rows.len());
+            let mut result = json!({"ResourceRecordSets":rows[start..end],"IsTruncated":end<rows.len(),"MaxItems":max.to_string()});
+            if end < rows.len() {
+                result["NextRecordName"] = rows[end]["Name"].clone();
+                result["NextRecordType"] = rows[end]["Type"].clone()
+            }
+            ("ListResourceRecordSets", result)
+        }
+        ("GET", ["change", identifier]) => {
+            let doc: Option<String> = db
+                .query_row(
+                    "SELECT document FROM route53_changes WHERE account=?1 AND id=?2",
+                    params![ctx.account, identifier],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let doc: Value = serde_json::from_str(
+                &doc.ok_or_else(|| missing("NoSuchChange", "Change does not exist"))?,
+            )?;
+            ("GetChange", json!({"ChangeInfo":doc}))
+        }
+        ("GET" | "POST", ["tags", "hostedzone", identifier]) => {
+            let (zone, mut private) = load(db, ctx, identifier)?;
+            if method == Method::POST {
+                let mut tags = list(&private, "Tags")
+                    .iter()
+                    .map(|t| (text(t, "Key").to_owned(), text(t, "Value").to_owned()))
+                    .collect::<BTreeMap<_, _>>();
+                for key in list(input, "RemoveTagKeys") {
+                    tags.remove(key.as_str().ok_or_else(|| invalid("Invalid tag key"))?);
+                }
+                for tag in list(input, "AddTags") {
+                    let key = required(&tag, "Key")?;
+                    let value = text(&tag, "Value");
+                    if key.chars().count() > 128
+                        || value.chars().count() > 256
+                        || key.to_ascii_lowercase().starts_with("aws:")
+                    {
+                        return Err(invalid("Invalid tag"));
+                    }
+                    tags.insert(key.to_owned(), value.to_owned());
+                }
+                if tags.len() > 50 {
+                    return Err(invalid("At most 50 tags are supported"));
+                }
+                private["Tags"] = json!(
+                    tags.into_iter()
+                        .map(|(k, v)| json!({"Key":k,"Value":v}))
+                        .collect::<Vec<_>>()
+                );
+                save(db, &zone, &private)?;
+                ("ChangeTagsForResource", json!({}))
+            } else {
+                (
+                    "ListTagsForResource",
+                    json!({"ResourceTagSet":{"ResourceType":"hostedzone","ResourceId":identifier,"Tags":private["Tags"]}}),
+                )
+            }
+        }
+        ("POST", ["hostedzone", identifier, "associatevpc"])
+        | ("POST", ["hostedzone", identifier, "disassociatevpc"]) => {
+            let (zone, mut private) = load(db, ctx, identifier)?;
+            if zone["Config"]["PrivateZone"] != true {
+                return Err(Error::new(
+                    "PublicZoneVPCAssociation",
+                    "Public zones cannot be associated with VPCs",
+                ));
+            }
+            let vpc = vpc(db, ctx, &input["VPC"])?;
+            let mut vpcs = list(&private, "VPCs");
+            let adding = parts[2] == "associatevpc";
+            if adding {
+                associate_conflict(db, ctx, text(&zone, "Name"), &vpc, text(&zone, "Id"))?;
+                if !vpcs.contains(&vpc) {
+                    vpcs.push(vpc)
+                }
+            } else {
+                if !vpcs.contains(&vpc) {
+                    return Err(Error::new(
+                        "VPCAssociationNotFound",
+                        "VPC is not associated with this zone",
+                    ));
+                }
+                if vpcs.len() == 1 {
+                    return Err(Error::new(
+                        "LastVPCAssociation",
+                        "Cannot remove the last VPC association",
+                    ));
+                }
+                vpcs.retain(|v| *v != vpc);
+            }
+            private["VPCs"] = json!(vpcs);
+            save(db, &zone, &private)?;
+            (
+                if adding {
+                    "AssociateVPCWithHostedZone"
+                } else {
+                    "DisassociateVPCFromHostedZone"
+                },
+                json!({"ChangeInfo":change(db,ctx,text(input,"Comment"))?}),
+            )
+        }
+        ("GET", ["hostedzone", identifier, "dnssec"]) => {
+            load(db, ctx, identifier)?;
+            (
+                "GetDNSSEC",
+                json!({"Status":{"ServeSignature":"NOT_SIGNING"},"KeySigningKeys":[]}),
+            )
+        }
+        _ => return Err(Error::unsupported("Route 53 operation")),
+    };
+    Ok((status, action, result))
+}
