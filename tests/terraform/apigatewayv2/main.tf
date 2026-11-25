@@ -69,3 +69,11 @@ output "endpoint" { value = aws_apigatewayv2_api.application.api_endpoint }
 output "integration" { value = aws_apigatewayv2_integration.backend.id }
 output "route" { value = aws_apigatewayv2_route.order.id }
 output "deployment" { value = aws_apigatewayv2_deployment.release.id }
+
+resource "aws_apigatewayv2_api" "quick" {
+  name          = "quick-created"
+  protocol_type = "HTTP"
+  target        = "${var.backend}/quick/${var.environment}"
+  route_key     = "GET /${var.environment}"
+}
+output "quick_endpoint" { value = aws_apigatewayv2_api.quick.api_endpoint }

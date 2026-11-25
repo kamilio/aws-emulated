@@ -57,6 +57,9 @@ pub(super) fn dispatch(
             validation::validate("apis", input)?;
             required(input, "name")?;
             required(input, "protocolType")?;
+            if input.get("routeKey").is_some() && input.get("target").is_none() {
+                return Err(invalid("routeKey requires a quick-create target"));
+            }
             let id = id();
             let mut value = json!({"apiId":id,"name":input["name"],"protocolType":"HTTP","routeSelectionExpression":"$request.method $request.path","apiKeySelectionExpression":"$request.header.x-api-key","ipAddressType":"ipv4","apiGatewayManaged":false,"disableExecuteApiEndpoint":false,"createdDate":now(),"tags":{}});
             merge(&mut value, input);
@@ -68,9 +71,8 @@ pub(super) fn dispatch(
             )?;
             if let Some(target) = input.get("target") {
                 let integration_id = super::id();
-                let lambda = target.as_str().is_some_and(|v| v.starts_with("arn:"));
-                let integration = json!({"integrationId":integration_id,"integrationType":if lambda {"AWS_PROXY"} else {"HTTP_PROXY"},"integrationUri":target,"integrationMethod":if lambda {"POST"} else {"ANY"},"payloadFormatVersion":"2.0","connectionType":"INTERNET","timeoutInMillis":30000});
-                validation::validate("integrations", &integration)?;
+                let mut integration = json!({"integrationId":integration_id,"apiGatewayManaged":true,"connectionType":"INTERNET","timeoutInMillis":30000});
+                quick_target(&mut integration, target)?;
                 save(db, &id, "integrations", &integration_id, &integration)?;
                 let route_id = super::id();
                 let route = json!({"routeId":route_id,"routeKey":input.get("routeKey").cloned().unwrap_or(json!("$default")),"target":format!("integrations/{integration_id}"),"authorizationType":"NONE","apiGatewayManaged":true});
@@ -93,12 +95,49 @@ pub(super) fn dispatch(
                 "GET" => endpoint(ctx, api_value),
                 "PATCH" => {
                     validation::validate("apis", input)?;
-                    for key in ["protocolType", "target", "routeKey"] {
-                        if input.get(key).is_some() {
-                            return Err(invalid(format!("Cannot update {key}")));
+                    if input.get("protocolType").is_some() {
+                        return Err(invalid("Cannot update protocolType"));
+                    }
+                    if input.get("target").is_some() || input.get("routeKey").is_some() {
+                        let (route_id, mut route) = resources(db, api_id, "routes")?
+                            .into_iter()
+                            .find(|(_, v)| v["apiGatewayManaged"] == true)
+                            .ok_or_else(|| invalid("API has no quick-create route"))?;
+                        if let Some(target) = input.get("target") {
+                            let (integration_id, mut integration) =
+                                match resources(db, api_id, "integrations")?
+                                    .into_iter()
+                                    .find(|(_, v)| v["apiGatewayManaged"] == true)
+                                {
+                                    Some(value) => value,
+                                    // The first release identified quick-create resources by their managed route.
+                                    None => {
+                                        let integration_id = required(&route, "target")?
+                                            .strip_prefix("integrations/")
+                                            .ok_or_else(|| {
+                                                invalid("Invalid quick-create integration")
+                                            })?;
+                                        (
+                                            integration_id.to_owned(),
+                                            resource(db, api_id, "integrations", integration_id)?,
+                                        )
+                                    }
+                                };
+                            quick_target(&mut integration, target)?;
+                            save(db, api_id, "integrations", &integration_id, &integration)?;
+                        }
+                        if let Some(key) = input.get("routeKey") {
+                            route["routeKey"] = key.clone();
+                            relations(db, api_id, "routes", &route_id, &route, input)?;
+                            save(db, api_id, "routes", &route_id, &route)?;
                         }
                     }
                     merge(&mut api_value, input);
+                    api_value.as_object_mut().expect("object").remove("target");
+                    api_value
+                        .as_object_mut()
+                        .expect("object")
+                        .remove("routeKey");
                     db.execute(
                         "UPDATE apigateway_apis SET document=?2 WHERE id=?1",
                         params![api_id, api_value.to_string()],
@@ -231,6 +270,15 @@ pub(super) fn dispatch(
         }
     };
     Ok((status, output))
+}
+fn quick_target(value: &mut Value, target: &Value) -> Result<(), Error> {
+    let lambda = target.as_str().is_some_and(|v| v.starts_with("arn:"));
+    value["integrationType"] = json!(if lambda { "AWS_PROXY" } else { "HTTP_PROXY" });
+    value["integrationMethod"] = json!(if lambda { "POST" } else { "ANY" });
+    value["payloadFormatVersion"] = json!(if lambda { "2.0" } else { "1.0" });
+    value["integrationUri"] = target.clone();
+    value["apiGatewayManaged"] = json!(true);
+    validation::validate("integrations", value)
 }
 fn merge(value: &mut Value, input: &Value) {
     for (k, v) in input.as_object().expect("input object") {

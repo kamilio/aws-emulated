@@ -38,6 +38,7 @@ pub(super) fn validate(kind: &str, value: &Value) -> Result<(), Error> {
         ],
         "integrations" => &[
             "integrationId",
+            "apiGatewayManaged",
             "integrationType",
             "integrationUri",
             "integrationMethod",
@@ -200,6 +201,15 @@ pub(super) fn validate(kind: &str, value: &Value) -> Result<(), Error> {
             {
                 return Err(invalid("Invalid integrationMethod"));
             }
+        }
+        if value["integrationType"] == "HTTP_PROXY"
+            && value
+                .get("payloadFormatVersion")
+                .is_some_and(|v| v != "1.0")
+        {
+            return Err(invalid(
+                "HTTP proxy integrations require payloadFormatVersion 1.0",
+            ));
         }
         if let Some(uri) = value["integrationUri"].as_str() {
             if value["integrationType"] == "AWS_PROXY" {

@@ -211,3 +211,37 @@ def test_last_route_deletion_releases_empty_snapshot_and_preserves_manual_stage(
     error('BadRequestException', api.create_deployment, ApiId=aid, StageName='manual')
     assert len(api.get_deployments(ApiId=aid)['Items']) == count
     assert api.get_stage(ApiId=aid, StageName='manual')['DeploymentId'] == old
+
+
+def test_quick_create_target_and_route_updates_preserve_snapshots_and_rollback(emulator, backend):
+    from test_apigatewayv2 import error
+    process, endpoint, _ = emulator(); api = client(endpoint, 'apigatewayv2')
+    created = api.create_api(Name='quick', ProtocolType='HTTP', Target=backend + '/old', RouteKey='GET /old')
+    aid, url = created['ApiId'], created['ApiEndpoint']
+    original_integration = api.get_integrations(ApiId=aid)['Items'][0]
+    original_route = api.get_routes(ApiId=aid)['Items'][0]
+    assert original_integration['PayloadFormatVersion'] == '1.0' and original_integration['ApiGatewayManaged'] is True
+    old = api.get_stage(ApiId=aid, StageName='$default')['DeploymentId']
+    api.create_stage(ApiId=aid, StageName='manual', DeploymentId=old)
+    api.update_api(ApiId=aid, Target=backend + '/new', RouteKey='POST /new', Name='updated')
+    assert api.get_routes(ApiId=aid)['Items'][0]['RouteId'] == original_route['RouteId']
+    assert api.get_integrations(ApiId=aid)['Items'][0]['IntegrationId'] == original_integration['IntegrationId']
+    assert requests.get(url + '/old', timeout=5).status_code == 404
+    assert requests.post(url + '/new', timeout=5).json()['path'] == '/new'
+    assert requests.get(url + '/manual/old', timeout=5).json()['path'] == '/old'
+    current = api.get_stage(ApiId=aid, StageName='$default')['DeploymentId']
+    error('BadRequestException', api.update_api, ApiId=aid, Target='ftp://invalid', Name='must rollback')
+    api.create_route(ApiId=aid, RouteKey='POST /conflict', Target='integrations/' + original_integration['IntegrationId'])
+    current = api.get_stage(ApiId=aid, StageName='$default')['DeploymentId']
+    error('ConflictException', api.update_api, ApiId=aid, Target=backend + '/must-rollback', RouteKey='POST /conflict')
+    assert api.get_api(ApiId=aid)['Name'] == 'updated'
+    assert api.get_integrations(ApiId=aid)['Items'][0]['IntegrationUri'] == backend + '/new'
+    assert api.get_stage(ApiId=aid, StageName='$default')['DeploymentId'] == current
+    process.kill(); process.wait(timeout=10); emulator()
+    assert requests.post(url + '/new', timeout=5).json()['path'] == '/new'
+    assert requests.get(url + '/manual/old', timeout=5).json()['path'] == '/old'
+    api.update_api(ApiId=aid, Target='arn:aws:lambda:us-east-1:000000000000:function:missing')
+    integration = api.get_integrations(ApiId=aid)['Items'][0]
+    assert integration['IntegrationType'] == 'AWS_PROXY' and integration['PayloadFormatVersion'] == '2.0' and integration['IntegrationMethod'] == 'POST'
+    api.update_api(ApiId=aid, Target=backend + '/restored')
+    assert requests.post(url + '/new', timeout=5).json()['path'] == '/restored'

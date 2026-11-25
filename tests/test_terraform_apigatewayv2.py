@@ -22,6 +22,7 @@ def test_terraform_http_api_import_update_restart_destroy(emulator, tmp_path, ba
     run('init', '-lockfile=readonly'); variables = ['-var=endpoint=' + endpoint, '-var=backend=' + backend]
     run('apply', '-auto-approve', *variables)
     first = outputs()
+    assert requests.get(first['quick_endpoint'] + '/development', timeout=5).json()['path'] == '/quick/development'
     assert 'No changes' in run('plan', '-detailed-exitcode', *variables)
     for stage in ['', '/release']:
         assert requests.get(first['endpoint'] + stage + '/orders/one', timeout=5).json()['path'] == '/development/one'
@@ -34,6 +35,8 @@ def test_terraform_http_api_import_update_restart_destroy(emulator, tmp_path, ba
     run('apply', '-auto-approve', *variables)
     assert 'No changes' in run('plan', '-detailed-exitcode', *variables)
     second = outputs(); assert second['deployment'] != first['deployment']
+    assert requests.get(second['quick_endpoint'] + '/development', timeout=5).status_code == 404
+    assert requests.get(second['quick_endpoint'] + '/staging', timeout=5).json()['path'] == '/quick/staging'
     process.kill(); process.wait(timeout=10); emulator()
     assert 'No changes' in run('plan', '-detailed-exitcode', *variables)
     for stage in ['', '/release']:
