@@ -53,7 +53,16 @@ pub(super) fn handle(db: &Connection, table: &Table, input: &Value) -> Result<Va
         }
         operations
     } else {
-        expression(input, &item)?
+        expression(input)?
+            .into_iter()
+            .map(|(path, action, value)| {
+                Ok((
+                    path,
+                    action,
+                    value.map(|value| value.evaluate(&item)).transpose()?,
+                ))
+            })
+            .collect::<Result<Vec<_>, Error>>()?
     };
     let changed: Vec<_> = operations.iter().map(|(path, _, _)| path.clone()).collect();
     expressions::validate_paths(&changed)?;
@@ -255,10 +264,17 @@ fn write(item: &mut Value, path: &[Part], value: Option<Value>) -> Result<(), Er
     Ok(())
 }
 
-fn expression(
-    input: &Value,
-    original: &Value,
-) -> Result<Vec<(Path, String, Option<Value>)>, Error> {
+pub(super) fn validate(input: &Value) -> Result<(), Error> {
+    let operations = expression(input)?;
+    expressions::validate_paths(
+        &operations
+            .into_iter()
+            .map(|(path, _, _)| path)
+            .collect::<Vec<_>>(),
+    )
+}
+
+fn expression(input: &Value) -> Result<Vec<(Path, String, Option<ValueExpression>)>, Error> {
     let source = input["UpdateExpression"]
         .as_str()
         .ok_or_else(|| invalid("UpdateExpression or AttributeUpdates is required"))?;
@@ -280,22 +296,9 @@ fn expression(
                     let value = if matches!(parser.peek(), Some("+" | "-")) {
                         let operator = parser.take()?;
                         let right = ValueExpression::parse(&mut parser, 0)?;
-                        let left = left.evaluate(original)?;
-                        let right = right.evaluate(original)?;
-                        let (Some(left), Some(right)) = (left["N"].as_str(), right["N"].as_str())
-                        else {
-                            return Err(invalid("Arithmetic operands must be numbers"));
-                        };
-                        let left = BigDecimal::from_str(left).expect("validated number");
-                        let right = BigDecimal::from_str(right).expect("validated number");
-                        let result = if operator == "+" {
-                            left + right
-                        } else {
-                            left - right
-                        };
-                        json!({"N":values::number(&result.to_string())?})
+                        ValueExpression::Arithmetic(Box::new(left), operator, Box::new(right))
                     } else {
-                        left.evaluate(original)?
+                        left
                     };
                     Some(value)
                 }
@@ -306,7 +309,7 @@ fn expression(
                     let Operand::Literal(value) = parser.operand()? else {
                         unreachable!("value placeholder")
                     };
-                    Some(value)
+                    Some(ValueExpression::Literal(value))
                 }
                 "REMOVE" => None,
                 _ => unreachable!("validated clause"),
@@ -332,6 +335,7 @@ enum ValueExpression {
     Path(Path),
     IfNotExists(Path, Box<Self>),
     ListAppend(Box<Self>, Box<Self>),
+    Arithmetic(Box<Self>, String, Box<Self>),
 }
 impl ValueExpression {
     fn parse(parser: &mut Parser<'_>, depth: usize) -> Result<Self, Error> {
@@ -371,6 +375,21 @@ impl ValueExpression {
                 Some(value) => Ok(value.clone()),
                 None => fallback.evaluate(original),
             },
+            Self::Arithmetic(left, operator, right) => {
+                let left = left.evaluate(original)?;
+                let right = right.evaluate(original)?;
+                let (Some(left), Some(right)) = (left["N"].as_str(), right["N"].as_str()) else {
+                    return Err(invalid("Arithmetic operands must be numbers"));
+                };
+                let left = BigDecimal::from_str(left).expect("validated number");
+                let right = BigDecimal::from_str(right).expect("validated number");
+                let result = if operator == "+" {
+                    left + right
+                } else {
+                    left - right
+                };
+                Ok(json!({"N":values::number(&result.to_string())?}))
+            }
             Self::ListAppend(left, right) => {
                 let left = left.evaluate(original)?;
                 let right = right.evaluate(original)?;

@@ -105,6 +105,15 @@ impl Store {
                 item TEXT NOT NULL,
                 size INTEGER NOT NULL,
                 PRIMARY KEY(table_id,key)
+            );
+            CREATE TABLE IF NOT EXISTS dynamodb_transactions (
+                account TEXT NOT NULL,
+                region TEXT NOT NULL,
+                token TEXT NOT NULL,
+                fingerprint TEXT NOT NULL,
+                response TEXT NOT NULL,
+                expires REAL NOT NULL,
+                PRIMARY KEY(account,region,token)
             );",
         )?;
         #[cfg(feature = "sqs")]

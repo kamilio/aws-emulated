@@ -50,7 +50,7 @@ pub(super) fn item(value: &mut Value) -> Result<usize, Error> {
     Ok(size)
 }
 
-fn attribute(value: &mut Value, depth: usize) -> Result<usize, Error> {
+pub(super) fn attribute(value: &mut Value, depth: usize) -> Result<usize, Error> {
     if depth > 32 {
         return Err(invalid("Document nesting exceeds 32 levels"));
     }

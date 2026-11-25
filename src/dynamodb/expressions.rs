@@ -46,6 +46,53 @@ pub(super) fn parse(input: &Value, field: &str) -> Result<Option<Condition>, Err
     Ok(Some(condition))
 }
 
+pub(super) fn validate_bindings(input: &Value, fields: &[&str]) -> Result<(), Error> {
+    let mut used = std::collections::BTreeSet::new();
+    for field in fields {
+        if let Some(source) = input.get(field) {
+            let mut parser = Parser::new(
+                source
+                    .as_str()
+                    .ok_or_else(|| invalid("Expression must be a string"))?,
+                input,
+            )?;
+            while parser.peek().is_some() {
+                let token = parser.take()?;
+                if token.starts_with(['#', ':']) {
+                    used.insert(token);
+                }
+            }
+        }
+    }
+    for (field, prefix) in [
+        ("ExpressionAttributeNames", '#'),
+        ("ExpressionAttributeValues", ':'),
+    ] {
+        if let Some(map) = input.get(field) {
+            let map = map
+                .as_object()
+                .filter(|map| !map.is_empty())
+                .ok_or_else(|| invalid(format!("{field} must be a nonempty map")))?;
+            for key in map.keys() {
+                if !key.starts_with(prefix)
+                    || key.len() < 2
+                    || !key[1..]
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+                {
+                    return Err(invalid(format!("Invalid expression placeholder {key}")));
+                }
+                if !used.contains(key) {
+                    return Err(invalid(format!(
+                        "Value provided in {field} unused in expressions: {key}"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(super) struct Parser<'a> {
     tokens: Vec<String>,
     position: usize,

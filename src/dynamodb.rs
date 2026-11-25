@@ -3,6 +3,7 @@ mod expressions;
 mod indexes;
 mod legacy;
 mod query;
+mod transactions;
 mod update;
 mod values;
 use crate::{Context, Error, Store};
@@ -104,6 +105,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
     let tx = db.transaction()?;
     let result = match action {
         "CreateTable" => create(&tx, ctx, input)?,
+        "TransactGetItems" | "TransactWriteItems" => transactions::handle(&tx, ctx, action, input)?,
         "ListTables" => {
             let limit = limit(input, "Limit", 100, 100)?;
             let start = input["ExclusiveStartTableName"]
