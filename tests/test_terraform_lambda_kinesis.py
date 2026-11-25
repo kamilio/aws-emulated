@@ -6,7 +6,8 @@ from pathlib import Path
 
 import pytest
 from test_lambda_runtime import client, deployment
-from test_lambda_kinesis import SOURCE, settled, write
+from test_lambda_kinesis import settled, write
+from test_lambda_kinesis_bisection import POISON
 from test_lambda_sqs import receive
 from test_sns import client as service
 
@@ -18,7 +19,7 @@ def test_terraform_kinesis_lambda_execution_import_update_reshard_restart_destro
     api,kinesis,sqs=client(endpoint),service(endpoint,'kinesis'),service(endpoint,'sqs')
     work=tmp_path/'terraform'
     shutil.copytree('tests/terraform/lambda-kinesis',work,ignore=shutil.ignore_patterns('.terraform','terraform.tfstate*'))
-    (work/'function.zip').write_bytes(deployment(SOURCE))
+    (work/'function.zip').write_bytes(deployment(POISON))
     variables=['-var=endpoint='+endpoint]
     def run(*args,variable=True):
         result=subprocess.run([terraform,*args,'-input=false','-no-color',*(variables if variable else [])],cwd=work,text=True,capture_output=True,timeout=150)
@@ -43,11 +44,12 @@ def test_terraform_kinesis_lambda_execution_import_update_reshard_restart_destro
     imported=subprocess.run([terraform,'import','-input=false','-no-color',*variables,'aws_lambda_event_source_mapping.stream',values['mapping_id']],cwd=work,text=True,capture_output=True,timeout=120)
     assert imported.returncode==0,imported.stdout+imported.stderr
     assert 'No changes' in run('plan','-detailed-exitcode')
-    variables+=['-var=enabled=false','-var=batch_size=3','-var=window=2','-var=value=staging','-var=shards=2','-var=retries=2','-var=record_age=120','-var=bisect=true']
+    variables+=['-var=enabled=false','-var=batch_size=3','-var=window=2','-var=value=staging','-var=shards=2','-var=retries=2','-var=record_age=120','-var=bisect=true','-var=destination=sns']
     run('apply','-auto-approve');assert 'No changes' in run('plan','-detailed-exitcode')
     updated=output();assert updated['version']!=values['version']
     mapping=api.get_event_source_mapping(UUID=updated['mapping_id'])
     assert mapping['State']=='Disabled' and mapping['BatchSize']==3 and mapping['MaximumBatchingWindowInSeconds']==2
+    assert ':sns:' in mapping['DestinationConfig']['OnFailure']['Destination']
     assert mapping['BisectBatchOnFunctionError'] is True
     assert mapping['MaximumRetryAttempts']==2 and mapping['MaximumRecordAgeInSeconds']==120
     assert api.list_tags(Resource=mapping['EventSourceMappingArn'])['Tags']=={'Environment':'local','Team':'staging'}
@@ -62,8 +64,23 @@ def test_terraform_kinesis_lambda_execution_import_update_reshard_restart_destro
         assert result['version']==updated['version']
         settled(database,updated['mapping_id'],pending)
     consume(updated,'after-restart-and-reshard')
+    if os.environ.get('AWS_MOCK_TEST_LAMBDA')=='1':
+        variables+=['-var=mode=poison','-var=retries=0']
+        run('apply','-auto-approve');assert 'No changes' in run('plan','-detailed-exitcode')
+        current=output()
+        bad=write(kinesis,current['stream'],b'poison');good=write(kinesis,current['stream'],b'healthy')
+        for ids in [[bad,good],[bad],[good]]:
+            result=receive(sqs,current['audit_url'])
+            assert [r['kinesis']['sequenceNumber'] for r in result['records']]==ids
+            assert result['version']==current['version']
+        record=receive(sqs,current['dead_url'])
+        assert record['requestContext']['condition']=='RetryAttemptsExhausted'
+        assert record['KinesisBatchInfo']['startSequenceNumber']==record['KinesisBatchInfo']['endSequenceNumber']==bad
+        settled(database,current['mapping_id'],good)
     run('destroy','-auto-approve')
     assert api.list_event_source_mappings()['EventSourceMappings']==[]
     assert api.list_functions()['Functions']==[]
     assert kinesis.list_streams()['StreamNames']==[]
     assert sqs.list_queues().get('QueueUrls',[])==[]
+
+    assert service(endpoint,'sns').list_topics()['Topics']==[]

@@ -12,6 +12,8 @@ variable "window" { default = 1 }
 variable "shards" { default = 1 }
 variable "retries" { default = -1 }
 variable "bisect" { default = false }
+variable "mode" { default = "success" }
+variable "destination" { default = "sqs" }
 variable "record_age" { default = -1 }
 provider "aws" {
   region                      = "us-east-1"
@@ -24,6 +26,7 @@ provider "aws" {
     kinesis = var.endpoint
     lambda  = var.endpoint
     sqs     = var.endpoint
+    sns     = var.endpoint
     sts     = var.endpoint
   }
   default_tags { tags = { Environment = "local" } }
@@ -36,6 +39,18 @@ resource "aws_kinesis_stream" "source" {
 resource "aws_sqs_queue" "audit" {
   name = "rust-terraform-stream-audit"
 }
+resource "aws_sqs_queue" "dead" {
+  name = "rust-terraform-stream-dead"
+}
+resource "aws_sns_topic" "dead" {
+  name = "rust-terraform-stream-dead"
+}
+resource "aws_sns_topic_subscription" "dead" {
+  topic_arn            = aws_sns_topic.dead.arn
+  protocol             = "sqs"
+  endpoint             = aws_sqs_queue.dead.arn
+  raw_message_delivery = true
+}
 resource "aws_lambda_function" "app" {
   function_name    = "rust-terraform-stream-worker"
   role             = "arn:aws:iam::000000000000:role/lambda-role"
@@ -47,7 +62,7 @@ resource "aws_lambda_function" "app" {
   description      = var.value
   timeout          = 10
   memory_size      = 256
-  environment { variables = { GREETING = var.value, AUDIT = aws_sqs_queue.audit.url } }
+  environment { variables = { GREETING = var.value, AUDIT = aws_sqs_queue.audit.url, MODE = var.mode } }
   tags = { Team = var.value }
 }
 resource "aws_lambda_alias" "live" {
@@ -68,9 +83,14 @@ resource "aws_lambda_event_source_mapping" "stream" {
   maximum_record_age_in_seconds      = var.record_age
   bisect_batch_on_function_error     = var.bisect
   tumbling_window_in_seconds         = 0
-  tags                               = { Team = var.value }
+  destination_config {
+    on_failure { destination_arn = var.destination == "sns" ? aws_sns_topic.dead.arn : aws_sqs_queue.dead.arn }
+  }
+  tags = { Team = var.value }
 }
 output "mapping_id" { value = aws_lambda_event_source_mapping.stream.uuid }
 output "stream" { value = aws_kinesis_stream.source.name }
 output "audit_url" { value = aws_sqs_queue.audit.url }
 output "version" { value = aws_lambda_function.app.version }
+
+output "dead_url" { value = aws_sqs_queue.dead.url }
