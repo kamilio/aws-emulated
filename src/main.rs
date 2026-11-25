@@ -58,6 +58,17 @@ struct Args {
     #[cfg(feature = "ec2")]
     #[arg(long, env = "AWS_MOCK_QEMU_IMG", default_value = "qemu-img")]
     qemu_img: PathBuf,
+    #[cfg(feature = "lambda")]
+    #[arg(long, env = "AWS_MOCK_DOCKER", default_value = "docker")]
+    docker: PathBuf,
+    /// Address of this process as seen from Lambda containers on the Docker host network.
+    #[cfg(feature = "lambda")]
+    #[arg(
+        long,
+        env = "AWS_MOCK_LAMBDA_RUNTIME_HOST",
+        default_value = "127.0.0.1"
+    )]
+    lambda_runtime_host: String,
     /// Map an AWS AMI ID to a local x86_64 cloud image: ami-0123456789abcdef0=/path/image.qcow2.
     #[cfg(feature = "ec2")]
     #[arg(long, env = "AWS_MOCK_EC2_IMAGE", value_delimiter = ',')]
@@ -78,6 +89,8 @@ struct App {
     )]
     store: Store,
     endpoint: String,
+    #[cfg(feature = "lambda")]
+    functions: lambda::Runtimes,
     #[cfg(feature = "sqs")]
     messages: Notify,
     #[cfg(feature = "msk")]
@@ -118,6 +131,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("--endpoint must be an HTTP(S) origin".into());
     }
     let app = Arc::new(App {
+        #[cfg(feature = "lambda")]
+        functions: lambda::Runtimes::new(
+            args.docker,
+            &args.data,
+            address.ip(),
+            args.lambda_runtime_host,
+        )?,
         store,
         endpoint: endpoint.as_str().trim_end_matches('/').to_owned(),
         #[cfg(feature = "sqs")]
@@ -217,6 +237,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     app.instances.stop_all().await;
     #[cfg(feature = "msk")]
     app.brokers.stop_all().await;
+    #[cfg(feature = "lambda")]
+    app.functions.stop_all().await;
     result?;
     Ok(())
 }
@@ -251,8 +273,17 @@ async fn dispatch(
     }
     let mut context = protocol::Context::from_request(&headers, &uri, &app.endpoint);
     #[cfg(feature = "lambda")]
-    if lambda::is_request(&uri) {
-        return lambda::handle(&app.store, &context, &method, &uri, &headers, body);
+    if lambda::is_request(&uri, &headers) {
+        return lambda::handle(
+            &app.store,
+            &app.functions,
+            &context,
+            &method,
+            &uri,
+            &headers,
+            body,
+        )
+        .await;
     }
     #[cfg(feature = "s3")]
     if s3::is_request(&method, &uri, &headers) {

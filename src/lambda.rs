@@ -1,5 +1,6 @@
 //! Optional persistent Lambda deployment and version management.
 mod code;
+mod runtime;
 use crate::{Context, Error, Store};
 use axum::{
     body::Bytes,
@@ -7,11 +8,35 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use base64::Engine;
+pub use runtime::Runtimes;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-pub fn is_request(uri: &Uri) -> bool {
+pub fn is_request(uri: &Uri, headers: &HeaderMap) -> bool {
+    if url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes())
+        .any(|(key, _)| key == "AWSAccessKeyId")
+    {
+        return false;
+    }
+    let credential = headers
+        .get("authorization")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split("Credential=").nth(1))
+        .and_then(|value| value.split(',').next())
+        .map(str::to_owned)
+        .or_else(|| {
+            url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes())
+                .find(|(key, _)| key == "X-Amz-Credential")
+                .map(|(_, value)| value.into_owned())
+        });
+    if credential
+        .as_deref()
+        .and_then(|value| value.split('/').nth(3))
+        .is_some_and(|service| service != "lambda")
+    {
+        return false;
+    }
     [
         "/2015-03-31/",
         "/2017-03-31/",
@@ -24,19 +49,136 @@ pub fn is_request(uri: &Uri) -> bool {
     .any(|prefix| uri.path().starts_with(prefix))
 }
 
-pub fn handle(
+pub async fn handle(
     store: &Store,
+    runtimes: &Runtimes,
     ctx: &Context,
     method: &Method,
     uri: &Uri,
     headers: &HeaderMap,
     body: Bytes,
 ) -> Response {
-    let result = (|| {
+    let result = async {
         let mut ctx = ctx.clone();
         ctx.resolve_credentials(store, headers, uri)?;
-        dispatch(store, &ctx, method, uri, &body)
-    })();
+        let parts = path_parts(uri)?;
+        if parts.len() == 4
+            && parts[0] == "2015-03-31"
+            && parts[1] == "functions"
+            && parts[3] == "invocations"
+            && *method == Method::POST
+        {
+            let query: std::collections::BTreeMap<_, _> =
+                url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes())
+                    .into_owned()
+                    .collect();
+            let (name, version) =
+                resolve(&ctx, &parts[2], query.get("Qualifier").map(String::as_str))?;
+            let (config, code, _) = load(&*store.lock()?, &ctx, &name, &version)?;
+            let header = |key| headers.get(key).and_then(|v| v.to_str().ok());
+            let invocation_type = header("x-amz-invocation-type").unwrap_or("RequestResponse");
+            match invocation_type {
+                "DryRun" => return Ok(StatusCode::NO_CONTENT.into_response()),
+                "Event" => return Err(Error::unsupported("Lambda asynchronous invocation")),
+                "RequestResponse" => {}
+                _ => return Err(invalid("Invalid invocation type")),
+            }
+            let logs = match header("x-amz-log-type").unwrap_or("None") {
+                "None" => false,
+                "Tail" => true,
+                _ => return Err(invalid("Invalid log type")),
+            };
+            if body.len() > 6 * 1024 * 1024 {
+                let mut error = Error::new(
+                    "RequestTooLargeException",
+                    "Synchronous invocation exceeds 6 MiB",
+                );
+                error.status = StatusCode::PAYLOAD_TOO_LARGE;
+                return Err(error);
+            }
+            let payload = if body.is_empty() {
+                Bytes::from_static(b"{}")
+            } else {
+                body
+            };
+            serde_json::from_slice::<Value>(&payload).map_err(|_| {
+                Error::new(
+                    "InvalidRequestContentException",
+                    "Invocation payload must be JSON",
+                )
+            })?;
+            let client_context = if let Some(encoded) = header("x-amz-client-context") {
+                if encoded.len() > 3583 {
+                    return Err(invalid("ClientContext exceeds 3583 encoded bytes"));
+                }
+                let decoded = base64::engine::general_purpose::STANDARD
+                    .decode(encoded)
+                    .map_err(|_| invalid("ClientContext must be base64 JSON"))?;
+                let value: Value = serde_json::from_slice(&decoded)
+                    .map_err(|_| invalid("ClientContext must be base64 JSON"))?;
+                if !value.is_object() {
+                    return Err(invalid("ClientContext must be an object"));
+                }
+                Some(serde_json::to_string(&value).expect("client context JSON"))
+            } else {
+                None
+            };
+            let output = runtimes
+                .invoke(&ctx, &config, &code, payload, client_context, logs)
+                .await?;
+            let mut response =
+                ([("content-type", "application/json")], output.body).into_response();
+            response
+                .headers_mut()
+                .insert("x-amz-executed-version", version.parse().expect("version"));
+            if output.failed {
+                response.headers_mut().insert(
+                    "x-amz-function-error",
+                    "Unhandled".parse().expect("error header"),
+                );
+            }
+            if logs {
+                response.headers_mut().insert(
+                    "x-amz-log-result",
+                    base64::engine::general_purpose::STANDARD
+                        .encode(output.logs)
+                        .parse()
+                        .expect("log header"),
+                );
+            }
+            return Ok(response);
+        }
+        let response = dispatch(store, &ctx, method, uri, &body)?;
+        if parts.len() >= 3
+            && parts[0] == "2015-03-31"
+            && parts[1] == "functions"
+            && (*method == Method::DELETE
+                || (*method == Method::PUT
+                    && parts
+                        .get(3)
+                        .is_some_and(|p| matches!(p.as_str(), "code" | "configuration"))))
+        {
+            let query: std::collections::BTreeMap<_, _> =
+                url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes())
+                    .into_owned()
+                    .collect();
+            let (name, version) =
+                resolve(&ctx, &parts[2], query.get("Qualifier").map(String::as_str))?;
+            runtimes
+                .invalidate(
+                    &ctx,
+                    &name,
+                    if *method == Method::DELETE && version == "$LATEST" {
+                        None
+                    } else {
+                        Some(&version)
+                    },
+                )
+                .await;
+        }
+        Ok::<_, Error>(response)
+    }
+    .await;
     let mut response = match result {
         Ok(response) => response,
         Err(error) => error.json_response(),
@@ -51,15 +193,8 @@ pub fn handle(
     response
 }
 
-fn dispatch(
-    store: &Store,
-    ctx: &Context,
-    method: &Method,
-    uri: &Uri,
-    body: &[u8],
-) -> Result<Response, Error> {
-    let parts: Vec<String> = uri
-        .path()
+fn path_parts(uri: &Uri) -> Result<Vec<String>, Error> {
+    uri.path()
         .trim_end_matches('/')
         .split('/')
         .skip(1)
@@ -69,7 +204,17 @@ fn dispatch(
                 .map(|s| s.into_owned())
                 .map_err(|_| invalid("Invalid path encoding"))
         })
-        .collect::<Result<_, _>>()?;
+        .collect()
+}
+
+fn dispatch(
+    store: &Store,
+    ctx: &Context,
+    method: &Method,
+    uri: &Uri,
+    body: &[u8],
+) -> Result<Response, Error> {
+    let parts = path_parts(uri)?;
     let query: std::collections::BTreeMap<String, String> =
         url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes())
             .into_owned()

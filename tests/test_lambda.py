@@ -124,3 +124,20 @@ def test_lambda_persistence_and_isolation(emulator, name):
     assert original.get_function(FunctionName=name)['Tags'] == {'persist':'yes'}
     assert original.get_function_configuration(FunctionName=name, Qualifier='1')['Version'] == '1'
     original.delete_function(FunctionName=name)
+
+
+def test_lambda_routes_do_not_capture_signed_s3_requests(emulator):
+    import boto3
+    _, endpoint, _ = emulator()
+    if 's3' not in requests.get(endpoint + '/health', timeout=5).json()['services']:
+        pytest.skip('S3 must be enabled')
+    s3 = boto3.client('s3', endpoint_url=endpoint, region_name='us-east-1', aws_access_key_id='test', aws_secret_access_key='test')
+    bucket = '2015-03-31'
+    key = 'functions/collision'
+    s3.create_bucket(Bucket=bucket)
+    s3.put_object(Bucket=bucket, Key=key, Body=b's3 data')
+    assert s3.get_object(Bucket=bucket, Key=key)['Body'].read() == b's3 data'
+    url = s3.generate_presigned_url('get_object', Params={'Bucket':bucket,'Key':key})
+    assert requests.get(url, timeout=5).content == b's3 data'
+    s3.delete_object(Bucket=bucket, Key=key)
+    s3.delete_bucket(Bucket=bucket)

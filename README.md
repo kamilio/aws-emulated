@@ -42,7 +42,7 @@ Credentials select local state; they are not authenticated against AWS. A twelve
 | Service | Implemented and exercised | Material gaps |
 | --- | --- | --- |
 | S3 | Persistent buckets and objects, versions/delete markers, conditional writes, byte ranges, checksums, copies, tags, listing/pagination, presigned URL routing, persistent multipart uploads and part checksums, AWS chunked payload decoding, optional SSE-KMS, multipart copies and individual-part reads; Terraform bucket configuration and objects | Lifecycle/replication/notifications and signature/policy enforcement absent; 128 MiB object/request limit |
-| Lambda | Persistent ZIP deployments, Python/Node configuration, immutable versions, code downloads, tags and account/region isolation | Invocation runtime and event sources are not yet integrated; no aliases, layers, image/S3 deployments, VPC attachment or CloudWatch delivery |
+| Lambda | Persistent ZIP deployments, immutable versions, code downloads, tags and real synchronous Python/Node execution in official AWS images; warm state, Runtime API context/errors, timeouts and log tails; Terraform lifecycle | Linux Docker host networking; one execution at a time per function version; no asynchronous invocation, event sources, aliases, layers, image/S3 deployments, VPC attachment or CloudWatch delivery |
 | DynamoDB | Persistent tables, tags, typed items, put/get/delete/update, conditions, batches, atomic transactions, ordered queries, GSI/LSI projections, filtered scans and pagination; Terraform table/item lifecycle and S3-backend locks | No streams, TTL expiration, backups/PITR, global tables, encryption or policy enforcement; incomplete batch capacity/response-limit behavior |
 | SQS | Standard/FIFO queues, send/receive/delete, batches, visibility, long polling, delay, deduplication, dead letters, attributes, tags, managed/KMS message encryption, JSON and Query/XML, restart persistence | Partial validation and policy semantics; no IAM enforcement or KMS data-key cache; incomplete API coverage |
 | SNS | Persistent standard/FIFO topics and SQS subscriptions, raw/enveloped delivery, filters, tags/policies, batches, deduplication, durable retries and dead letters | SQS delivery only; no HTTP/email/SMS/mobile/Lambda/Firehose delivery, signed notification envelopes, topic encryption, archives/replay, feedback logs or policy enforcement |
@@ -85,6 +85,28 @@ axum::serve(listener, router).await?;
 ```
 
 The caller supplies Axum and Tokio. A complete executable example is in [examples/s3.rs](examples/s3.rs); run it with `cargo run --no-default-features --features s3 --example s3`. The S3 library build excludes Kafka protocol, VM support, Redpanda's HTTP client, and CLI dependencies. KMS also has an embedded router: select `features = ["kms"]` and call `aws_mock::kms::router("data/kms.sqlite")`. Its endpoint is independent of S3. Secrets Manager similarly exposes `aws_mock::secretsmanager::router("data/secrets.sqlite")` with only `features = ["secretsmanager"]`. Parameter Store exposes `aws_mock::ssm::router("data/parameters.sqlite")` with `features = ["ssm"]`. DynamoDB exposes `aws_mock::dynamodb::router("data/dynamodb.sqlite")` with `features = ["dynamodb"]`. Other services currently support selection in the standalone build; their embedded router APIs are still to come.
+
+## Lambda
+
+Select `cli,lambda` for a standalone Lambda server. Deployments, configuration, tags and immutable versions persist in SQLite. Create/update operations validate ZIPs before changing state; archives cannot escape their destination or contain links. Terraform's Lambda function create, refresh, update, publish and destroy lifecycle is exercised with the real AWS provider.
+
+Synchronous invocation launches the matching official `public.ecr.aws/lambda/python` or `public.ecr.aws/lambda/nodejs` image through Docker. Docker is required only when invoking a function. The daemon is selected using the normal Docker CLI environment/context (`DOCKER_HOST` works); `--docker` / `AWS_MOCK_DOCKER` selects the executable. Missing images are pulled by Docker on first invocation. Pull them in advance to avoid client timeouts during downloads. Runtime images carry their own licenses.
+
+```sh
+docker pull public.ecr.aws/lambda/python:3.11
+cargo run --no-default-features --features cli,lambda -- \
+  --bind 127.0.0.1:4566 --data data/lambda.sqlite
+```
+
+Containers use the Linux Docker daemon's host network and run as UID/GID 1000 with root-owned deployment files, a 512 MiB temporary filesystem and the configured memory limit. Temporary files currently use RAM and count against that memory limit, unlike AWS's disk-backed ephemeral storage. The Rust server implements the Lambda Runtime API directly: handlers receive real request context, and exceptions are distinguished from successful JSON containing error-shaped fields. `LogType=Tail` returns up to 4 KiB of container output; Docker logs rotate at 1 MiB with two files. These logs do not go to CloudWatch.
+
+Python 3.11 and Node 18 are exercised with official images. Python 3.12–3.14 and Node 20/22/24 select their respective official images but have not yet been exercised here; their Amazon Linux 2023 base requires a newer virtual CPU than the available test Docker VM. Only x86_64 ZIP runtimes are accepted. Other runtime languages, ARM, custom ephemeral storage, layers, VPC/filesystem attachment, active tracing, SnapStart and deployment encryption are unsupported.
+
+By default the runtime connects to `127.0.0.1`, which works with a local Linux Docker daemon. For a daemon in a VM or another machine, set `--lambda-runtime-host` / `AWS_MOCK_LAMBDA_RUNTIME_HOST` to an address of the emulator reachable from that daemon's host network, and bind the emulator accordingly. Each runtime listens on a separate dynamic TCP port using the emulator's bind IP. Docker copy transfers deployment contents without host bind mounts. Deadlines and log cursors use the container's clock, while timeout duration is enforced by Rust.
+
+Function SDKs receive local account credentials, region and `AWS_ENDPOINT_URL` pointing at this emulator. Loopback endpoints are translated to the configured runtime host; an explicit `AWS_ENDPOINT_URL` function environment value overrides the default. IAM role permission enforcement is not implemented. Host networking does not reproduce Lambda VPC isolation.
+
+Each function version keeps one warm container and serializes invocations; separate functions and versions can run concurrently. Updates replace the warm `$LATEST` runtime. Delete and graceful shutdown remove owned containers. After a crash, the first invocation removes containers labeled for that database before starting new ones; crash-time container termination is not immediate. Runtime initialization failures, handler exceptions, process exits, memory exhaustion and timeout failures are returned as invocation errors. Asynchronous `Event` invocation currently fails explicitly. There are no event-source mappings, aliases, reserved/provisioned concurrency, function URLs or resource policies yet.
 
 ## DynamoDB
 
