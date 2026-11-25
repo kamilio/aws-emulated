@@ -241,6 +241,7 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
             check_msk_dependency(&tx, ctx, "clientSubnets", id)?;
             check_elbv2_dependency(&tx, ctx, "$.AvailabilityZones", "$.SubnetId", id)?;
             check_rds_dependency(&tx, ctx, "$.DBSubnetGroup.Subnets", "SubnetIdentifier", id)?;
+            check_elasticache_dependency(&tx, ctx, "$.Local.SubnetIds", "$", id)?;
             if list(&tx, ctx, "network-interface")?
                 .iter()
                 .any(|eni| eni["subnetId"] == id)
@@ -324,6 +325,7 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
             check_msk_dependency(&tx, ctx, "securityGroups", id)?;
             check_elbv2_dependency(&tx, ctx, "$.SecurityGroups", "$", id)?;
             check_rds_dependency(&tx, ctx, "$.VpcSecurityGroups", "VpcSecurityGroupId", id)?;
+            check_elasticache_dependency(&tx, ctx, "$.SecurityGroups", "$.SecurityGroupId", id)?;
             if list(&tx, ctx, "network-interface")?.iter().any(|eni| {
                 eni["groupSet"]
                     .as_array()
@@ -1181,6 +1183,31 @@ fn check_elbv2_dependency(
         return Err(Error::new(
             "DependencyViolation",
             "Resource is in use by a load balancer",
+        ));
+    }
+    Ok(())
+}
+
+fn check_elasticache_dependency(
+    db: &Connection,
+    ctx: &Context,
+    path: &str,
+    field: &str,
+    id: &str,
+) -> Result<(), Error> {
+    let table: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='elasticache_resources')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !table {
+        return Ok(());
+    }
+    let used: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM elasticache_resources, json_each(json_extract(document,?3)) WHERE account=?1 AND region=?2 AND kind='cluster' AND CASE WHEN ?4='$' THEN json_each.value ELSE json_extract(json_each.value,?4) END = ?5)",params![ctx.account,ctx.region,path,field,id],|r|r.get(0))?;
+    if used {
+        return Err(Error::new(
+            "DependencyViolation",
+            "Resource is in use by a cache cluster",
         ));
     }
     Ok(())

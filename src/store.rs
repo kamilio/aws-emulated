@@ -143,6 +143,8 @@ impl Store {
             // Existing uploads used their stored algorithm as an explicit constraint.
             connection.execute("ALTER TABLE s3_uploads ADD COLUMN algorithm_explicit INTEGER NOT NULL DEFAULT 1", [])?;
         }
+        #[cfg(feature = "elasticache")]
+        connection.execute_batch("CREATE TABLE IF NOT EXISTS elasticache_resources (account TEXT NOT NULL,region TEXT NOT NULL,kind TEXT NOT NULL,name TEXT NOT NULL,document TEXT NOT NULL,PRIMARY KEY(account,region,kind,name));")?;
         #[cfg(feature = "rds")]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS rds_resources (account TEXT NOT NULL, region TEXT NOT NULL, kind TEXT NOT NULL, name TEXT NOT NULL, document TEXT NOT NULL, PRIMARY KEY(account,region,kind,name));")?;
         #[cfg(feature = "logs")]

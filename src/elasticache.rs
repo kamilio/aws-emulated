@@ -1,0 +1,580 @@
+//! Persistent ElastiCache configuration and native Redis cache clusters.
+use crate::{Context, Error, Store};
+use axum::http::StatusCode;
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+mod runtime;
+pub use runtime::{Caches, dispatch};
+mod protocol;
+pub use protocol::{respond, router};
+
+/// Handle configuration operations; cluster execution uses `dispatch` and `Caches`.
+pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
+    let mut db = store.lock()?;
+    let tx = db.transaction()?;
+    let result = match action {
+        "CreateCacheSubnetGroup" | "ModifyCacheSubnetGroup" => {
+            let name = name(input, "CacheSubnetGroupName")?;
+            let mut doc = if action.starts_with("Create") {
+                absent(&tx, ctx, "subnetgroup", &name)?;
+                json!({"CacheSubnetGroupName":name,"ARN":arn(ctx,"subnetgroup",&name),"Tags":tags(input)?,"SupportedNetworkTypes":["ipv4"]})
+            } else {
+                check_group_use(&tx, ctx, "subnetgroup", &name)?;
+                load(&tx, ctx, "subnetgroup", &name)?
+            };
+            if action.starts_with("Create") || input.get("CacheSubnetGroupDescription").is_some() {
+                doc["CacheSubnetGroupDescription"] =
+                    json!(description(input, "CacheSubnetGroupDescription")?);
+            }
+            if action.starts_with("Create")
+                || input
+                    .as_object()
+                    .expect("query")
+                    .keys()
+                    .any(|k| k.starts_with("SubnetIds."))
+            {
+                let mut subnets = vec![];
+                let mut vpc = None;
+                let mut seen = BTreeSet::new();
+                for value in members(input, "SubnetIds")?.into_values() {
+                    let id = required(&value, "Value")?;
+                    if !seen.insert(id.to_owned()) {
+                        return Err(invalid("Duplicate subnet"));
+                    }
+                    let subnet = network(&tx, ctx, "subnet", id)?;
+                    let current = required(&subnet, "vpcId")?;
+                    if vpc.as_deref().is_some_and(|v| v != current) {
+                        return Err(invalid("Subnets must belong to one VPC"));
+                    }
+                    vpc = Some(current.to_owned());
+                    subnets.push(json!({"SubnetIdentifier":id,"SubnetAvailabilityZone":{"Name":subnet["availabilityZone"]},"SupportedNetworkTypes":["ipv4"]}));
+                }
+                if subnets.is_empty() || subnets.len() > 50 {
+                    return Err(invalid("Supply 1 to 50 subnets"));
+                }
+                doc["VpcId"] = json!(vpc);
+                doc["Subnets"] = json!(subnets);
+            }
+            save(&tx, ctx, "subnetgroup", &name, &doc)?;
+            json!({"CacheSubnetGroup":public(doc)})
+        }
+        "CreateCacheParameterGroup" => {
+            let name = name(input, "CacheParameterGroupName")?;
+            if required(input, "CacheParameterGroupFamily")? != "redis7" {
+                return Err(Error::unsupported(
+                    "Only redis7 parameter groups are implemented",
+                ));
+            }
+            absent(&tx, ctx, "parametergroup", &name)?;
+            let doc = json!({"CacheParameterGroupName":name,"CacheParameterGroupFamily":"redis7","Description":description(input,"Description")?,"IsGlobal":false,"ARN":arn(ctx,"parametergroup",&name),"Tags":tags(input)?,"Parameters":{}});
+            save(&tx, ctx, "parametergroup", &name, &doc)?;
+            json!({"CacheParameterGroup":public(doc)})
+        }
+        "DescribeCacheSubnetGroups" | "DescribeCacheParameterGroups" => {
+            let (kind, key) = if action == "DescribeCacheSubnetGroups" {
+                ("subnetgroup", "CacheSubnetGroup")
+            } else {
+                ("parametergroup", "CacheParameterGroup")
+            };
+            let mut values = if let Some(name) = text(input, &format!("{key}Name")) {
+                vec![load(&tx, ctx, kind, &name.to_lowercase())?]
+            } else {
+                let mut values = list(&tx, ctx, kind)?;
+                if kind == "parametergroup" {
+                    values.push(default_group(ctx));
+                }
+                values
+            };
+            values.sort_by_key(|v| {
+                v[format!("{key}Name")]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned()
+            });
+            page(
+                ctx,
+                action,
+                input,
+                &format!("{key}s"),
+                values.into_iter().map(public).collect(),
+            )?
+        }
+        "DeleteCacheSubnetGroup" | "DeleteCacheParameterGroup" => {
+            let (kind, key) = if action == "DeleteCacheSubnetGroup" {
+                ("subnetgroup", "CacheSubnetGroupName")
+            } else {
+                ("parametergroup", "CacheParameterGroupName")
+            };
+            let name = required(input, key)?.to_lowercase();
+            mutable(&name)?;
+            load(&tx, ctx, kind, &name)?;
+            check_group_use(&tx, ctx, kind, &name)?;
+            remove(&tx, ctx, kind, &name)?;
+            json!({})
+        }
+        "DescribeCacheParameters" | "DescribeEngineDefaultParameters" => {
+            parameter_read(&tx, ctx, action, input)?
+        }
+        "ModifyCacheParameterGroup" | "ResetCacheParameterGroup" => {
+            let name = required(input, "CacheParameterGroupName")?.to_lowercase();
+            // A configuration-only router cannot apply updates to running native nodes.
+            check_group_use(&tx, ctx, "parametergroup", &name)?;
+            parameter_change(&tx, ctx, action, input)?
+        }
+        "DescribeCacheEngineVersions" => {
+            let version = json!({"Engine":"redis","EngineVersion":"7.0.15","CacheParameterGroupFamily":"redis7","CacheEngineDescription":"Redis","CacheEngineVersionDescription":"Redis 7.0.15"});
+            let values = if ["Engine", "CacheParameterGroupFamily"]
+                .iter()
+                .any(|k| text(input, k).is_some_and(|v| version[*k] != v))
+                || text(input, "EngineVersion").is_some_and(|v| !matches!(v, "7.0" | "7.0.15"))
+            {
+                vec![]
+            } else {
+                vec![version]
+            };
+            page(ctx, action, input, "CacheEngineVersions", values)?
+        }
+        "AddTagsToResource" | "RemoveTagsFromResource" | "ListTagsForResource" => {
+            let (kind, name) = resource(ctx, required(input, "ResourceName")?)?;
+            let mut doc = load(&tx, ctx, kind, name)?;
+            let mut current: BTreeMap<String, String> =
+                serde_json::from_value(doc["Tags"].clone())?;
+            if action == "AddTagsToResource" {
+                mutable(name)?;
+                current.extend(tags(input)?);
+            }
+            if action == "RemoveTagsFromResource" {
+                mutable(name)?;
+                for value in members(input, "TagKeys")?.into_values() {
+                    current.remove(required(&value, "Value")?);
+                }
+            }
+            if current.len() > 50 {
+                return Err(Error::new(
+                    "TagQuotaPerResourceExceeded",
+                    "At most 50 tags are allowed",
+                ));
+            }
+            if action != "ListTagsForResource" {
+                doc["Tags"] = json!(current);
+                save(&tx, ctx, kind, name, &doc)?;
+            }
+            json!({"TagList":current.into_iter().map(|(k,v)|json!({"Key":k,"Value":v})).collect::<Vec<_>>()})
+        }
+        _ => return Err(Error::unsupported(action)),
+    };
+    tx.commit()?;
+    Ok(result)
+}
+fn default_group(ctx: &Context) -> Value {
+    json!({"CacheParameterGroupName":"default.redis7","CacheParameterGroupFamily":"redis7","Description":"Default parameter group for redis7","IsGlobal":false,"ARN":arn(ctx,"parametergroup","default.redis7"),"Tags":{},"Parameters":{}})
+}
+fn defaults() -> BTreeMap<String, Value> {
+    [("maxmemory-policy","volatile-lru","string","volatile-lru,allkeys-lru,volatile-lfu,allkeys-lfu,volatile-random,allkeys-random,volatile-ttl,noeviction"),("timeout","0","integer","0-31536000"),("tcp-keepalive","300","integer","0-300"),("notify-keyspace-events","","string","AKEg$lshztdxe"),("maxmemory-samples","5","integer","1-10")].into_iter().map(|(n,v,t,a)|(n.into(),json!({"ParameterName":n,"ParameterValue":v,"Source":"system","DataType":t,"AllowedValues":a,"IsModifiable":true,"MinimumEngineVersion":"7.0","ChangeType":"immediate"}))).collect()
+}
+fn settings(doc: &Value) -> BTreeMap<String, String> {
+    let mut values: BTreeMap<_, _> = defaults()
+        .into_iter()
+        .map(|(k, v)| (k, v["ParameterValue"].as_str().expect("default").into()))
+        .collect();
+    for (k, v) in doc["Parameters"].as_object().expect("parameters") {
+        values.insert(
+            k.clone(),
+            v["ParameterValue"].as_str().expect("parameter").into(),
+        );
+    }
+    values
+}
+fn parameter_read(
+    db: &Connection,
+    ctx: &Context,
+    action: &str,
+    input: &Value,
+) -> Result<Value, Error> {
+    let engine = action == "DescribeEngineDefaultParameters";
+    let mut values = defaults();
+    if engine {
+        if required(input, "CacheParameterGroupFamily")? != "redis7" {
+            return Err(invalid("Unsupported parameter group family"));
+        }
+    } else {
+        let doc = load(
+            db,
+            ctx,
+            "parametergroup",
+            &required(input, "CacheParameterGroupName")?.to_lowercase(),
+        )?;
+        for (k, v) in doc["Parameters"].as_object().expect("parameters") {
+            values.insert(k.clone(), v.clone());
+        }
+    }
+    let source = text(input, "Source");
+    if source.is_some_and(|v| !matches!(v, "user" | "system")) {
+        return Err(invalid("Source must be user or system"));
+    }
+    let mut result = page(
+        ctx,
+        action,
+        input,
+        "Parameters",
+        values
+            .into_values()
+            .filter(|v| source.is_none_or(|s| v["Source"] == s))
+            .collect(),
+    )?;
+    result["CacheNodeTypeSpecificParameters"] = json!([]);
+    if engine {
+        result["CacheParameterGroupFamily"] = json!("redis7");
+        Ok(json!({"EngineDefaults":result}))
+    } else {
+        Ok(result)
+    }
+}
+fn parameter_change(
+    db: &Connection,
+    ctx: &Context,
+    action: &str,
+    input: &Value,
+) -> Result<Value, Error> {
+    let name = required(input, "CacheParameterGroupName")?.to_lowercase();
+    mutable(&name)?;
+    let mut doc = load(db, ctx, "parametergroup", &name)?;
+    let reset = action == "ResetCacheParameterGroup";
+    let all = boolean(input, "ResetAllParameters", false)?;
+    let entries = members(input, "ParameterNameValues")?;
+    if all && (!reset || !entries.is_empty()) {
+        return Err(invalid("Choose ResetAllParameters or ParameterNameValues"));
+    }
+    if (!all && entries.is_empty()) || entries.len() > 20 {
+        return Err(invalid("Supply 1 to 20 parameters"));
+    }
+    if all {
+        doc["Parameters"] = json!({});
+    }
+    let catalog = defaults();
+    let mut seen = BTreeSet::new();
+    for parameter in entries.into_values() {
+        let key = required(&parameter, "ParameterName")?;
+        if !seen.insert(key.to_owned()) {
+            return Err(invalid("Duplicate parameter"));
+        }
+        let mut definition = catalog
+            .get(key)
+            .cloned()
+            .ok_or_else(|| invalid(format!("Unsupported Redis parameter {key}")))?;
+        if reset {
+            doc["Parameters"]
+                .as_object_mut()
+                .expect("parameters")
+                .remove(key);
+            continue;
+        }
+        let value =
+            text(&parameter, "ParameterValue").ok_or_else(|| invalid("Missing ParameterValue"))?;
+        let allowed = required(&definition, "AllowedValues")?;
+        let valid = if definition["DataType"] == "integer" {
+            let (low, high) = allowed.split_once('-').expect("range");
+            value.parse::<u64>().is_ok_and(|v| {
+                v >= low.parse().expect("minimum") && v <= high.parse().expect("maximum")
+            })
+        } else if key == "notify-keyspace-events" {
+            value.bytes().all(|b| allowed.as_bytes().contains(&b))
+        } else {
+            allowed.split(',').any(|v| v == value)
+        };
+        if !valid {
+            return Err(invalid(format!("Invalid value for {key}")));
+        }
+        definition["ParameterValue"] = json!(value);
+        definition["Source"] = json!("user");
+        doc["Parameters"][key] = definition;
+    }
+    save(db, ctx, "parametergroup", &name, &doc)?;
+    for mut cluster in list(db, ctx, "cluster")? {
+        if cluster["CacheParameterGroup"]["CacheParameterGroupName"] == name {
+            cluster["CacheParameterGroup"]["ParameterApplyStatus"] = json!("applying");
+            save(
+                db,
+                ctx,
+                "cluster",
+                required(&cluster, "CacheClusterId")?,
+                &cluster,
+            )?;
+        }
+    }
+    Ok(json!({"CacheParameterGroupName":name}))
+}
+fn network(db: &Connection, ctx: &Context, kind: &str, id: &str) -> Result<Value, Error> {
+    let table: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='ec2_resources')",
+        [],
+        |r| r.get(0),
+    )?;
+    let value: Option<String> = if table {
+        db.query_row("SELECT document FROM ec2_resources WHERE account=?1 AND region=?2 AND kind=?3 AND id=?4",params![ctx.account,ctx.region,kind,id],|r|r.get(0)).optional()?
+    } else {
+        None
+    };
+    serde_json::from_str(&value.ok_or_else(|| {
+        invalid(format!(
+            "EC2 {kind} {id} does not exist in this account and region"
+        ))
+    })?)
+    .map_err(Into::into)
+}
+fn load(db: &Connection, ctx: &Context, kind: &str, name: &str) -> Result<Value, Error> {
+    if kind == "parametergroup" && name == "default.redis7" {
+        return Ok(default_group(ctx));
+    }
+    let doc:Option<String>=db.query_row("SELECT document FROM elasticache_resources WHERE account=?1 AND region=?2 AND kind=?3 AND name=?4",params![ctx.account,ctx.region,kind,name],|r|r.get(0)).optional()?;
+    let doc = doc.ok_or_else(|| {
+        let mut error = Error::new(
+            match kind {
+                "cluster" => "CacheClusterNotFound",
+                "parametergroup" => "CacheParameterGroupNotFound",
+                _ => "CacheSubnetGroupNotFoundFault",
+            },
+            "ElastiCache resource does not exist",
+        );
+        error.status = StatusCode::NOT_FOUND;
+        error
+    })?;
+    serde_json::from_str(&doc).map_err(Into::into)
+}
+fn absent(db: &Connection, ctx: &Context, kind: &str, name: &str) -> Result<(), Error> {
+    match load(db, ctx, kind, name) {
+        Ok(_) => Err(Error::new(
+            match kind {
+                "cluster" => "CacheClusterAlreadyExists",
+                "parametergroup" => "CacheParameterGroupAlreadyExists",
+                _ => "CacheSubnetGroupAlreadyExists",
+            },
+            "ElastiCache resource already exists",
+        )),
+        Err(e) if e.status == StatusCode::NOT_FOUND => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+fn list(db: &Connection, ctx: &Context, kind: &str) -> Result<Vec<Value>, Error> {
+    let mut stmt=db.prepare("SELECT document FROM elasticache_resources WHERE account=?1 AND region=?2 AND kind=?3 ORDER BY name")?;
+    stmt.query_map(params![ctx.account, ctx.region, kind], |r| {
+        r.get::<_, String>(0)
+    })?
+    .map(|r| Ok(serde_json::from_str(&r?)?))
+    .collect()
+}
+fn save(db: &Connection, ctx: &Context, kind: &str, name: &str, doc: &Value) -> Result<(), Error> {
+    db.execute("INSERT INTO elasticache_resources(account,region,kind,name,document) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(account,region,kind,name) DO UPDATE SET document=excluded.document",params![ctx.account,ctx.region,kind,name,doc.to_string()])?;
+    Ok(())
+}
+fn remove(db: &Connection, ctx: &Context, kind: &str, name: &str) -> Result<(), Error> {
+    db.execute(
+        "DELETE FROM elasticache_resources WHERE account=?1 AND region=?2 AND kind=?3 AND name=?4",
+        params![ctx.account, ctx.region, kind, name],
+    )?;
+    Ok(())
+}
+fn public(mut doc: Value) -> Value {
+    for key in ["Tags", "Local", "Parameters"] {
+        doc.as_object_mut().expect("document").remove(key);
+    }
+    doc
+}
+fn arn(ctx: &Context, kind: &str, name: &str) -> String {
+    format!(
+        "arn:{}:elasticache:{}:{}:{kind}:{name}",
+        ctx.partition(),
+        ctx.region,
+        ctx.account
+    )
+}
+fn resource<'a>(ctx: &Context, value: &'a str) -> Result<(&'a str, &'a str), Error> {
+    let prefix = format!(
+        "arn:{}:elasticache:{}:{}:",
+        ctx.partition(),
+        ctx.region,
+        ctx.account
+    );
+    let (kind, name) = value
+        .strip_prefix(&prefix)
+        .and_then(|v| v.split_once(':'))
+        .ok_or_else(|| invalid("ARN must belong to this account and region"))?;
+    if !matches!(kind, "cluster" | "subnetgroup" | "parametergroup") || name.is_empty() {
+        return Err(invalid("Invalid ElastiCache ARN"));
+    }
+    Ok((kind, name))
+}
+fn name(input: &Value, key: &str) -> Result<String, Error> {
+    let value = required(input, key)?.to_lowercase();
+    if value.len() > if key == "CacheClusterId" { 50 } else { 255 }
+        || !value.as_bytes()[0].is_ascii_alphabetic()
+        || !value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        || value.ends_with('-')
+        || value.contains("--")
+    {
+        return Err(invalid(format!("Invalid {key}")));
+    }
+    Ok(value)
+}
+fn mutable(name: &str) -> Result<(), Error> {
+    if name.starts_with("default.") {
+        Err(invalid(
+            "Default parameter groups cannot be modified or deleted",
+        ))
+    } else {
+        Ok(())
+    }
+}
+fn description<'a>(input: &'a Value, key: &str) -> Result<&'a str, Error> {
+    let value = required(input, key)?;
+    if value.len() > 255 || value.chars().any(char::is_control) {
+        return Err(invalid(
+            "Descriptions require 1 to 255 printable characters",
+        ));
+    }
+    Ok(value)
+}
+fn check_group_use(db: &Connection, ctx: &Context, kind: &str, name: &str) -> Result<(), Error> {
+    if list(db, ctx, "cluster")?.iter().any(|v| {
+        if kind == "parametergroup" {
+            v["CacheParameterGroup"]["CacheParameterGroupName"] == name
+        } else {
+            v["CacheSubnetGroupName"] == name
+        }
+    }) {
+        Err(Error::new(
+            if kind == "parametergroup" {
+                "InvalidCacheParameterGroupState"
+            } else {
+                "CacheSubnetGroupInUse"
+            },
+            "A cache cluster uses this group",
+        ))
+    } else {
+        Ok(())
+    }
+}
+fn boolean(input: &Value, key: &str, default: bool) -> Result<bool, Error> {
+    match text(input, key) {
+        None => Ok(default),
+        Some("true") => Ok(true),
+        Some("false") => Ok(false),
+        _ => Err(invalid(format!("Invalid {key}"))),
+    }
+}
+fn tags(input: &Value) -> Result<BTreeMap<String, String>, Error> {
+    let mut tags = BTreeMap::new();
+    for tag in members(input, "Tags")?.into_values() {
+        let key = required(&tag, "Key")?;
+        let value = text(&tag, "Value").unwrap_or_default();
+        if key.chars().count() > 128
+            || value.chars().count() > 256
+            || key.to_lowercase().starts_with("aws:")
+            || key.to_lowercase().starts_with("elasticache:")
+            || !key
+                .chars()
+                .chain(value.chars())
+                .all(|c| c.is_alphanumeric() || c.is_whitespace() || "_.:/=+-@".contains(c))
+        {
+            return Err(invalid("Invalid ElastiCache tag"));
+        }
+        if tags.insert(key.to_owned(), value.to_owned()).is_some() {
+            return Err(invalid("Duplicate tag key"));
+        }
+    }
+    if tags.len() > 50 {
+        return Err(invalid("A resource can have at most 50 tags"));
+    }
+    Ok(tags)
+}
+fn members(input: &Value, prefix: &str) -> Result<BTreeMap<usize, Value>, Error> {
+    let member = match prefix {
+        "Tags" => "Tag",
+        "Filters" => "Filter",
+        "Values" => "Value",
+        "ParameterNameValues" => "ParameterNameValue",
+        "SubnetIds" => "SubnetIdentifier",
+        "SecurityGroupIds" => "SecurityGroupId",
+        "CacheNodeIdsToReboot" => "CacheNodeId",
+        _ => "member",
+    };
+    let mut values = BTreeMap::new();
+    for (key, value) in input
+        .as_object()
+        .ok_or_else(|| invalid("Expected Query fields"))?
+    {
+        if let Some(tail) = key.strip_prefix(&format!("{prefix}.{member}.")) {
+            let (index, field) = tail.split_once('.').unwrap_or((tail, "Value"));
+            let index = index
+                .parse::<usize>()
+                .ok()
+                .filter(|i| *i > 0)
+                .ok_or_else(|| invalid("Invalid Query list index"))?;
+            values.entry(index).or_insert_with(|| json!({}))[field] = value.clone();
+        }
+    }
+    Ok(values)
+}
+fn page(
+    ctx: &Context,
+    action: &str,
+    input: &Value,
+    key: &str,
+    values: Vec<Value>,
+) -> Result<Value, Error> {
+    let limit = text(input, "MaxRecords")
+        .map(|v| {
+            v.parse::<usize>()
+                .ok()
+                .filter(|n| (20..=100).contains(n))
+                .ok_or_else(|| invalid("MaxRecords must be 20 to 100"))
+        })
+        .transpose()?
+        .unwrap_or(100);
+    let mut query = input.clone();
+    let query = query
+        .as_object_mut()
+        .ok_or_else(|| invalid("Expected Query fields"))?;
+    query.remove("Marker");
+    query.remove("MaxRecords");
+    let binding = json!({"account":ctx.account,"region":ctx.region,"action":action,"query":query});
+    let start = if let Some(marker) = text(input, "Marker") {
+        let bytes = URL_SAFE_NO_PAD
+            .decode(marker)
+            .map_err(|_| invalid("Invalid Marker"))?;
+        let token: Value = serde_json::from_slice(&bytes).map_err(|_| invalid("Invalid Marker"))?;
+        if token["binding"] != binding {
+            return Err(invalid("Marker belongs to another request"));
+        }
+        token["offset"]
+            .as_u64()
+            .and_then(|v| usize::try_from(v).ok())
+            .filter(|n| *n <= values.len())
+            .ok_or_else(|| invalid("Invalid Marker"))?
+    } else {
+        0
+    };
+    let end = start.saturating_add(limit).min(values.len());
+    let mut result = json!({key:values[start..end]});
+    if end < values.len() {
+        result["Marker"] = json!(URL_SAFE_NO_PAD.encode(serde_json::to_vec(
+            &json!({"binding":binding,"offset":end})
+        )?));
+    }
+    Ok(result)
+}
+fn text<'a>(input: &'a Value, key: &str) -> Option<&'a str> {
+    input[key].as_str()
+}
+fn required<'a>(input: &'a Value, key: &str) -> Result<&'a str, Error> {
+    text(input, key)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| invalid(format!("Missing {key}")))
+}
+fn invalid(message: impl Into<String>) -> Error {
+    Error::new("InvalidParameterValue", message)
+}

@@ -141,7 +141,9 @@ impl Request {
             Some("sts") => "sts",
             Some("sns") => "sns",
             Some("rds") => "rds",
+            Some("elasticache") => "elasticache",
             Some("monitoring") => "cloudwatch",
+            _ if form.get("Version").is_some_and(|v| v == "2015-02-02") => "elasticache",
             _ if form.get("Version").is_some_and(|v| v == "2015-12-01") => "elbv2",
             _ if form.get("Version").is_some_and(|v| v == "2011-01-01") => "autoscaling",
             _ if form.get("Version").is_some_and(|v| v == "2010-08-01") => "cloudwatch",
@@ -191,7 +193,7 @@ impl Request {
         }
         if matches!(
             service,
-            "iam" | "sts" | "sns" | "rds" | "autoscaling" | "elbv2"
+            "iam" | "sts" | "sns" | "rds" | "elasticache" | "autoscaling" | "elbv2"
         ) {
             return Ok(Self {
                 service: service.into(),
@@ -334,6 +336,10 @@ pub fn respond(service: &str, action: &str, query: bool, result: Result<Value, E
     #[cfg(feature = "dynamodb")]
     if service == "dynamodb" {
         return aws_mock::dynamodb::respond(result);
+    }
+    #[cfg(feature = "elasticache")]
+    if service == "elasticache" {
+        return aws_mock::elasticache::respond(action, result);
     }
     #[cfg(feature = "rds")]
     if service == "rds" {

@@ -1,0 +1,670 @@
+use super::*;
+use std::{
+    collections::HashMap,
+    fs::{self, OpenOptions},
+    net::{Ipv4Addr, TcpListener},
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::TcpStream,
+    process::{Child, Command},
+    sync::Mutex,
+};
+
+/// Native Redis children and their persistent data directories.
+pub struct Caches {
+    executable: PathBuf,
+    root: PathBuf,
+    children: Mutex<HashMap<String, Child>>,
+}
+impl Caches {
+    pub fn new(executable: PathBuf, data: &Path) -> Result<Self, Box<dyn std::error::Error>> {
+        let root = data.with_extension("elasticache");
+        private_directory(&root)?;
+        let executable = if executable.components().count() > 1 {
+            fs::canonicalize(executable)?
+        } else {
+            executable
+        };
+        Ok(Self {
+            executable,
+            root: fs::canonicalize(root)?,
+            children: Mutex::new(HashMap::new()),
+        })
+    }
+    fn directory(&self, doc: &Value) -> Result<PathBuf, Error> {
+        let id = required(&doc["Local"], "Id")?;
+        uuid::Uuid::parse_str(id)
+            .map_err(|_| Error::internal("Invalid cache directory identifier"))?;
+        Ok(self.root.join(id))
+    }
+    async fn version(&self) -> Result<(), Error> {
+        let mut cmd = Command::new(&self.executable);
+        cmd.kill_on_drop(true).arg("--version");
+        let output = tokio::time::timeout(Duration::from_secs(5), cmd.output())
+            .await
+            .map_err(|_| runtime_error("Redis version check timed out"))?
+            .map_err(runtime_error)?;
+        if !output.status.success()
+            || !String::from_utf8_lossy(&output.stdout).contains("v=7.0.15 ")
+        {
+            return Err(invalid(
+                "The configured native runtime must be Redis 7.0.15",
+            ));
+        }
+        Ok(())
+    }
+    async fn start(
+        &self,
+        store: &Store,
+        live: &mut HashMap<String, Child>,
+        doc: &Value,
+    ) -> Result<(), Error> {
+        let id = required(&doc["Local"], "Id")?;
+        let directory = self.directory(doc)?;
+        if let Some(child) = live.get_mut(id) {
+            if child.try_wait().map_err(runtime_error)?.is_none() {
+                return Ok(());
+            }
+            live.remove(id);
+        }
+        let manifest = directory.join("appendonlydir/appendonly.aof.manifest");
+        if doc["Local"]["Initialized"] == true && !manifest.exists() {
+            return Err(runtime_error(
+                "Saved cache data is missing; refusing to replace it with an empty cache",
+            ));
+        }
+        wait_previous(&directory).await?;
+        private_directory(&directory).map_err(runtime_error)?;
+        let ctx = context(doc)?;
+        let group = load(
+            &*store.lock()?,
+            &ctx,
+            "parametergroup",
+            required(&doc["CacheParameterGroup"], "CacheParameterGroupName")?,
+        )?;
+        let node = &doc["CacheNodes"][0];
+        let mut config = format!(
+            "daemonize no\nsupervised no\nbind {}\nport {}\nprotected-mode yes\ndir {}\npidfile {}\nlogfile \"\"\nappendonly yes\nappendfsync always\nsave \"\"\nmaxmemory 134217728\n",
+            required(&node["Endpoint"], "Address")?,
+            node["Endpoint"]["Port"],
+            json!(directory.to_string_lossy()),
+            json!(directory.join("redis.pid").to_string_lossy())
+        );
+        for (key, value) in settings(&group) {
+            config.push_str(&format!("{key} {}\n", json!(value)));
+        }
+        fs::write(directory.join("redis.conf"), config).map_err(runtime_error)?;
+        let log = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(directory.join("redis.log"))
+            .map_err(runtime_error)?;
+        let mut cmd = Command::new(&self.executable);
+        cmd.kill_on_drop(true)
+            .arg(directory.join("redis.conf"))
+            .current_dir(&directory)
+            .stdin(Stdio::null())
+            .stdout(log.try_clone().map_err(runtime_error)?)
+            .stderr(log);
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::process::CommandExt;
+            let parent = nix::unistd::getpid();
+            unsafe {
+                cmd.as_std_mut().pre_exec(move || {
+                    nix::sys::prctl::set_pdeathsig(nix::sys::signal::Signal::SIGTERM)
+                        .map_err(std::io::Error::from)?;
+                    if nix::unistd::getppid() != parent {
+                        return Err(std::io::Error::from(nix::errno::Errno::ECHILD));
+                    }
+                    Ok(())
+                });
+            }
+        }
+        let mut child = cmd.spawn().map_err(runtime_error)?;
+        let pid = child
+            .id()
+            .ok_or_else(|| runtime_error("Redis has no process ID"))?;
+        for _ in 0..100 {
+            if child.try_wait().map_err(runtime_error)?.is_some() {
+                return Err(runtime_error(
+                    "Redis exited during startup; inspect redis.log",
+                ));
+            }
+            if let Ok(info) = command(doc, &["INFO".into(), "server".into()]).await
+                && String::from_utf8_lossy(&info)
+                    .lines()
+                    .any(|line| line == format!("process_id:{pid}"))
+                && manifest.exists()
+            {
+                live.insert(id.into(), child);
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        stop_child(&mut child).await;
+        Err(runtime_error("Redis did not become ready"))
+    }
+    pub async fn recover(&self, store: &Store) -> Result<(), Error> {
+        let mut live = self.children.lock().await;
+        let clusters = all_clusters(store)?;
+        if clusters.iter().any(|doc| {
+            doc["CacheClusterStatus"] != "deleting"
+                && (doc["CacheClusterStatus"] != "failed" || doc["Local"]["Initialized"] == true)
+        }) {
+            self.version().await?;
+        }
+        for mut doc in clusters {
+            let ctx = context(&doc)?;
+            if doc["CacheClusterStatus"] == "deleting" {
+                let dir = self.directory(&doc)?;
+                wait_previous(&dir).await?;
+                if dir.exists() {
+                    fs::remove_dir_all(dir).map_err(runtime_error)?;
+                }
+                remove(
+                    &*store.lock()?,
+                    &ctx,
+                    "cluster",
+                    required(&doc, "CacheClusterId")?,
+                )?;
+                continue;
+            }
+            if doc["CacheClusterStatus"] == "failed" && doc["Local"]["Initialized"] != true {
+                continue;
+            }
+            if let Err(error) = self.start(store, &mut live, &doc).await {
+                for (_, mut child) in live.drain() {
+                    stop_child(&mut child).await;
+                }
+                return Err(error);
+            }
+            available(&mut doc);
+            save_cluster(store, &doc)?;
+        }
+        Ok(())
+    }
+    /// Detect exited children and apply durable parameter updates.
+    pub async fn tick(&self, store: &Store) -> Result<(), Error> {
+        let mut live = self.children.lock().await;
+        self.refresh(store, &mut live).await
+    }
+    async fn refresh(&self, store: &Store, live: &mut HashMap<String, Child>) -> Result<(), Error> {
+        for mut doc in all_clusters(store)? {
+            if doc["CacheClusterStatus"] != "available" {
+                continue;
+            }
+            let id = required(&doc["Local"], "Id")?;
+            let running = if let Some(child) = live.get_mut(id) {
+                child.try_wait().map_err(runtime_error)?.is_none()
+            } else {
+                false
+            };
+            if !running {
+                live.remove(id);
+                doc["CacheClusterStatus"] = json!("failed");
+                doc["CacheNodes"][0]["CacheNodeStatus"] = json!("failed");
+                save_cluster(store, &doc)?;
+                continue;
+            }
+            if doc["CacheParameterGroup"]["ParameterApplyStatus"] == "applying" {
+                let group = load(
+                    &*store.lock()?,
+                    &context(&doc)?,
+                    "parametergroup",
+                    required(&doc["CacheParameterGroup"], "CacheParameterGroupName")?,
+                )?;
+                let mut args = vec!["CONFIG".into(), "SET".into()];
+                for (k, v) in settings(&group) {
+                    args.extend([k, v]);
+                }
+                command(&doc, &args).await?;
+                doc["CacheParameterGroup"]["ParameterApplyStatus"] = json!("in-sync");
+                save_cluster(store, &doc)?;
+            }
+        }
+        Ok(())
+    }
+    pub async fn stop_all(&self) {
+        for (_, mut child) in self.children.lock().await.drain() {
+            stop_child(&mut child).await;
+        }
+    }
+}
+async fn stop_child(child: &mut Child) {
+    if let Some(pid) = child.id() {
+        let _ = nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(pid as i32),
+            nix::sys::signal::Signal::SIGTERM,
+        );
+    }
+    if tokio::time::timeout(Duration::from_secs(10), child.wait())
+        .await
+        .is_err()
+    {
+        let _ = child.kill().await;
+    }
+}
+async fn wait_previous(directory: &Path) -> Result<(), Error> {
+    for _ in 0..200 {
+        let alive = fs::read_to_string(directory.join("redis.pid"))
+            .ok()
+            .and_then(|v| v.trim().parse::<i32>().ok())
+            .is_some_and(|pid| {
+                pid > 0 && nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_ok()
+            });
+        if !alive {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    Err(runtime_error(
+        "Previous Redis process still owns this cache directory",
+    ))
+}
+fn private_directory(path: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+fn runtime_error(error: impl std::fmt::Display) -> Error {
+    let mut result = Error::new("CacheRuntimeError", error.to_string());
+    result.status = StatusCode::SERVICE_UNAVAILABLE;
+    result
+}
+fn context(doc: &Value) -> Result<Context, Error> {
+    let parts: Vec<_> = required(doc, "ARN")?.split(':').collect();
+    Ok(Context {
+        account: parts[4].into(),
+        region: parts[3].into(),
+        endpoint: String::new(),
+        identity: None,
+        access_key: String::new(),
+    })
+}
+fn all_clusters(store: &Store) -> Result<Vec<Value>, Error> {
+    let db = store.lock()?;
+    let mut stmt=db.prepare("SELECT document FROM elasticache_resources WHERE kind='cluster' ORDER BY account,region,name")?;
+    stmt.query_map([], |r| r.get::<_, String>(0))?
+        .map(|r| Ok(serde_json::from_str(&r?)?))
+        .collect()
+}
+fn save_cluster(store: &Store, doc: &Value) -> Result<(), Error> {
+    save(
+        &*store.lock()?,
+        &context(doc)?,
+        "cluster",
+        required(doc, "CacheClusterId")?,
+        doc,
+    )
+}
+fn available(doc: &mut Value) {
+    doc["CacheClusterStatus"] = json!("available");
+    doc["Local"]["Initialized"] = json!(true);
+    doc["CacheParameterGroup"]["ParameterApplyStatus"] = json!("in-sync");
+    doc["CacheNodes"][0]["CacheNodeStatus"] = json!("available");
+}
+async fn command(doc: &Value, args: &[String]) -> Result<Vec<u8>, Error> {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        let endpoint = &doc["CacheNodes"][0]["Endpoint"];
+        let address = required(endpoint, "Address")?;
+        let port = endpoint["Port"]
+            .as_u64()
+            .ok_or_else(|| runtime_error("Invalid saved port"))? as u16;
+        let mut socket = TcpStream::connect((address, port))
+            .await
+            .map_err(runtime_error)?;
+        let mut data = format!("*{}\r\n", args.len()).into_bytes();
+        for arg in args {
+            data.extend(format!("${}\r\n", arg.len()).bytes());
+            data.extend(arg.as_bytes());
+            data.extend(b"\r\n");
+        }
+        socket.write_all(&data).await.map_err(runtime_error)?;
+        let mut reader = BufReader::new(socket);
+        let mut line = String::new();
+        reader.read_line(&mut line).await.map_err(runtime_error)?;
+        if let Some(value) = line.strip_prefix('+') {
+            return Ok(value.trim_end_matches("\r\n").as_bytes().to_vec());
+        }
+        if let Some(value) = line.strip_prefix('$') {
+            let len = value
+                .trim()
+                .parse::<usize>()
+                .ok()
+                .filter(|v| *v < 65536)
+                .ok_or_else(|| runtime_error("Invalid Redis response length"))?;
+            let mut result = vec![0; len + 2];
+            reader
+                .read_exact(&mut result)
+                .await
+                .map_err(runtime_error)?;
+            result.truncate(len);
+            return Ok(result);
+        }
+        Err(runtime_error(format!(
+            "Redis command failed: {}",
+            line.trim()
+        )))
+    })
+    .await
+    .map_err(|_| runtime_error("Redis command timed out"))?
+}
+
+/// Handle native cluster operations and configuration changes.
+pub async fn dispatch(
+    store: &Store,
+    caches: &Caches,
+    ctx: &Context,
+    action: &str,
+    input: &Value,
+) -> Result<Value, Error> {
+    let mut live = caches.children.lock().await;
+    if let Err(error) = caches.refresh(store, &mut live).await {
+        if error.code != "CacheRuntimeError" {
+            return Err(error);
+        }
+        tracing::warn!(%error, "Cache parameter application remains pending");
+    }
+    match action {
+        "CreateCacheCluster" => {
+            caches.version().await?;
+            let mut doc = {
+                let mut db = store.lock()?;
+                let tx = db.transaction()?;
+                let doc = create(&tx, ctx, input)?;
+                save(&tx, ctx, "cluster", required(&doc, "CacheClusterId")?, &doc)?;
+                tx.commit()?;
+                doc
+            };
+            if let Err(error) = caches.start(store, &mut live, &doc).await {
+                doc["CacheClusterStatus"] = json!("failed");
+                save_cluster(store, &doc)?;
+                return Err(error);
+            }
+            available(&mut doc);
+            save_cluster(store, &doc)?;
+            Ok(json!({"CacheCluster":public(doc)}))
+        }
+        "DescribeCacheClusters" => {
+            let db = store.lock()?;
+            let docs = if let Some(id) = text(input, "CacheClusterId") {
+                vec![load(&db, ctx, "cluster", &id.to_lowercase())?]
+            } else {
+                list(&db, ctx, "cluster")?
+            };
+            let nodes = boolean(input, "ShowCacheNodeInfo", false)?;
+            let docs = docs
+                .into_iter()
+                .map(|doc| {
+                    let mut doc = public(doc);
+                    if !nodes {
+                        doc.as_object_mut().expect("cluster").remove("CacheNodes");
+                    }
+                    doc
+                })
+                .collect();
+            page(ctx, action, input, "CacheClusters", docs)
+        }
+        "DeleteCacheCluster" => {
+            if input.get("FinalSnapshotIdentifier").is_some() {
+                return Err(Error::unsupported("ElastiCache snapshots"));
+            }
+            let name = required(input, "CacheClusterId")?.to_lowercase();
+            let mut doc = load(&*store.lock()?, ctx, "cluster", &name)?;
+            doc["CacheClusterStatus"] = json!("deleting");
+            save_cluster(store, &doc)?;
+            if let Some(mut child) = live.remove(required(&doc["Local"], "Id")?) {
+                stop_child(&mut child).await;
+            }
+            let dir = caches.directory(&doc)?;
+            wait_previous(&dir).await?;
+            if dir.exists() {
+                fs::remove_dir_all(dir).map_err(runtime_error)?;
+            }
+            remove(&*store.lock()?, ctx, "cluster", &name)?;
+            Ok(json!({"CacheCluster":public(doc)}))
+        }
+        "RebootCacheCluster" => {
+            let name = required(input, "CacheClusterId")?.to_lowercase();
+            let mut doc = load(&*store.lock()?, ctx, "cluster", &name)?;
+            let ids = members(input, "CacheNodeIdsToReboot")?;
+            if ids.len() != 1
+                || ids.values().next().and_then(|v| v["Value"].as_str()) != Some("0001")
+            {
+                return Err(invalid("Specify cache node 0001"));
+            }
+            doc["CacheClusterStatus"] = json!("rebooting");
+            save_cluster(store, &doc)?;
+            if let Some(mut child) = live.remove(required(&doc["Local"], "Id")?) {
+                stop_child(&mut child).await;
+            }
+            if let Err(error) = caches.start(store, &mut live, &doc).await {
+                doc["CacheClusterStatus"] = json!("failed");
+                save_cluster(store, &doc)?;
+                return Err(error);
+            }
+            available(&mut doc);
+            save_cluster(store, &doc)?;
+            Ok(json!({"CacheCluster":public(doc)}))
+        }
+        "ModifyCacheCluster" => {
+            let name = required(input, "CacheClusterId")?.to_lowercase();
+            let mut doc = load(&*store.lock()?, ctx, "cluster", &name)?;
+            if doc["CacheClusterStatus"] != "available" {
+                return Err(Error::new(
+                    "InvalidCacheClusterState",
+                    "Cache must be available",
+                ));
+            }
+            if !boolean(input, "ApplyImmediately", false)? {
+                return Err(Error::unsupported(
+                    "Deferred cache updates; set ApplyImmediately=true",
+                ));
+            }
+            for (key, value) in input.as_object().expect("query") {
+                match key.as_str() {
+                    "Action" | "Version" | "CacheClusterId" | "ApplyImmediately" => {}
+                    "CacheParameterGroupName" => {
+                        let group = required(input, key)?.to_lowercase();
+                        load(&*store.lock()?, ctx, "parametergroup", &group)?;
+                        doc["CacheParameterGroup"][key] = json!(group);
+                        doc["CacheParameterGroup"]["ParameterApplyStatus"] = json!("applying");
+                    }
+                    "PreferredMaintenanceWindow" => {
+                        window(required(input, key)?, true)?;
+                        doc[key] = value.clone();
+                    }
+                    "SnapshotWindow" => {
+                        window(required(input, key)?, false)?;
+                        doc[key] = value.clone();
+                    }
+                    "AutoMinorVersionUpgrade" => {
+                        doc[key] = json!(boolean(input, key, true)?);
+                    }
+                    "SnapshotRetentionLimit" if value == "0" => {}
+                    "NumCacheNodes" if value == "1" => {}
+                    "EngineVersion" if value == "7.0" || value == "7.0.15" => {}
+                    "Engine" if value == "redis" => {}
+                    "CacheNodeType" if value == &doc["CacheNodeType"] => {}
+                    _ => {
+                        return Err(Error::unsupported(&format!(
+                            "ElastiCache ModifyCacheCluster {key}"
+                        )));
+                    }
+                }
+            }
+            save_cluster(store, &doc)?;
+            caches.refresh(store, &mut live).await?;
+            Ok(json!({"CacheCluster":public(load(&*store.lock()?,ctx,"cluster",&name)?)}))
+        }
+        "ModifyCacheParameterGroup" | "ResetCacheParameterGroup" => {
+            let result = {
+                let mut db = store.lock()?;
+                let tx = db.transaction()?;
+                let result = parameter_change(&tx, ctx, action, input)?;
+                tx.commit()?;
+                result
+            };
+            caches.refresh(store, &mut live).await?;
+            Ok(result)
+        }
+        _ => handle(store, ctx, action, input),
+    }
+}
+fn create(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
+    let name = name(input, "CacheClusterId")?;
+    absent(db, ctx, "cluster", &name)?;
+    if required(input, "Engine")? != "redis" {
+        return Err(Error::unsupported(
+            "Only single-node Redis 7 cache clusters are implemented",
+        ));
+    }
+    let class = required(input, "CacheNodeType")?;
+    if !class.starts_with("cache.")
+        || !class
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.')
+    {
+        return Err(invalid("Invalid CacheNodeType"));
+    }
+    for (key, value) in input.as_object().expect("query") {
+        match key.as_str() {
+            "Action"
+            | "Version"
+            | "CacheClusterId"
+            | "CacheNodeType"
+            | "Engine"
+            | "CacheParameterGroupName"
+            | "CacheSubnetGroupName"
+            | "Port"
+            | "PreferredAvailabilityZone"
+            | "AutoMinorVersionUpgrade"
+            | "PreferredMaintenanceWindow"
+            | "SnapshotWindow" => {}
+            "EngineVersion" if value == "7.0" || value == "7.0.15" => {}
+            "NumCacheNodes" if value == "1" => {}
+            "AZMode" if value == "single-az" => {}
+            "NetworkType" | "IpDiscovery" if value == "ipv4" => {}
+            "TransitEncryptionEnabled" if value == "false" => {}
+            "SnapshotRetentionLimit" if value == "0" => {}
+            _ if key.starts_with("Tags.Tag.")
+                || key.starts_with("SecurityGroupIds.SecurityGroupId.") => {}
+            _ => {
+                return Err(Error::unsupported(&format!(
+                    "ElastiCache CreateCacheCluster {key}"
+                )));
+            }
+        }
+    }
+    let group = text(input, "CacheParameterGroupName")
+        .unwrap_or("default.redis7")
+        .to_lowercase();
+    load(db, ctx, "parametergroup", &group)?;
+    let port = text(input, "Port")
+        .map(|v| {
+            v.parse::<u16>()
+                .ok()
+                .filter(|p| *p > 0)
+                .ok_or_else(|| invalid("Port must be 1 to 65535"))
+        })
+        .transpose()?
+        .unwrap_or(6379);
+    let mut address = None;
+    for _ in 0..100 {
+        let random = uuid::Uuid::new_v4();
+        let bytes = random.as_bytes();
+        let ip = Ipv4Addr::new(127, 64 + (bytes[0] % 64), bytes[1], 1 + (bytes[2] % 254));
+        if TcpListener::bind((ip, port)).is_ok() {
+            address = Some(ip.to_string());
+            break;
+        }
+    }
+    let address =
+        address.ok_or_else(|| runtime_error("Could not allocate a loopback cache endpoint"))?;
+    let maintenance = text(input, "PreferredMaintenanceWindow").unwrap_or("sun:05:00-sun:06:00");
+    window(maintenance, true)?;
+    let snapshot = text(input, "SnapshotWindow").unwrap_or("00:00-01:00");
+    window(snapshot, false)?;
+    let mut doc = json!({"CacheClusterId":name,"ARN":arn(ctx,"cluster",&name),"CacheNodeType":class,"Engine":"redis","EngineVersion":"7.0.15","CacheClusterStatus":"creating","NumCacheNodes":1,"PreferredAvailabilityZone":text(input,"PreferredAvailabilityZone").map(str::to_owned).unwrap_or_else(||format!("{}a",ctx.region)),"CacheClusterCreateTime":chrono::Utc::now().to_rfc3339(),"PreferredMaintenanceWindow":maintenance,"PendingModifiedValues":{},"CacheSecurityGroups":[],"CacheParameterGroup":{"CacheParameterGroupName":group,"ParameterApplyStatus":"in-sync","CacheNodeIdsToReboot":[]},"CacheNodes":[{"CacheNodeId":"0001","CacheNodeStatus":"creating","CacheNodeCreateTime":chrono::Utc::now().to_rfc3339(),"Endpoint":{"Address":address,"Port":port},"ParameterGroupStatus":"in-sync"}],"AutoMinorVersionUpgrade":boolean(input,"AutoMinorVersionUpgrade",true)?,"SecurityGroups":[],"SnapshotRetentionLimit":0,"SnapshotWindow":snapshot,"AuthTokenEnabled":false,"TransitEncryptionEnabled":false,"AtRestEncryptionEnabled":false,"ReplicationGroupLogDeliveryEnabled":false,"LogDeliveryConfigurations":[],"NetworkType":"ipv4","IpDiscovery":"ipv4","Tags":tags(input)?,"Local":{"Id":uuid::Uuid::new_v4().to_string(),"Initialized":false,"SubnetIds":[]}});
+    let mut vpc = None;
+    if let Some(subnet_group) = text(input, "CacheSubnetGroupName") {
+        let subnet_group = subnet_group.to_lowercase();
+        let group = load(db, ctx, "subnetgroup", &subnet_group)?;
+        let subnets = group["Subnets"].as_array().expect("subnets");
+        let mut ids = vec![];
+        for subnet in subnets {
+            let id = required(subnet, "SubnetIdentifier")?;
+            network(db, ctx, "subnet", id)?;
+            ids.push(id.to_owned());
+        }
+        if let Some(zone) = text(input, "PreferredAvailabilityZone") {
+            if !subnets
+                .iter()
+                .any(|s| s["SubnetAvailabilityZone"]["Name"] == zone)
+            {
+                return Err(invalid(
+                    "Availability zone must be present in the subnet group",
+                ));
+            }
+        } else {
+            doc["PreferredAvailabilityZone"] = subnets[0]["SubnetAvailabilityZone"]["Name"].clone();
+        }
+        doc["CacheSubnetGroupName"] = json!(subnet_group);
+        doc["Local"]["SubnetIds"] = json!(ids);
+        vpc = group["VpcId"].as_str().map(str::to_owned);
+    }
+    let mut groups = vec![];
+    let mut seen = BTreeSet::new();
+    for value in members(input, "SecurityGroupIds")?.into_values() {
+        let id = required(&value, "Value")?;
+        if !seen.insert(id.to_owned()) {
+            return Err(invalid("Duplicate security group"));
+        }
+        let group = network(db, ctx, "security-group", id)?;
+        if vpc.as_deref() != group["vpcId"].as_str() {
+            return Err(invalid(
+                "Security groups require a subnet group in the same VPC",
+            ));
+        }
+        groups.push(json!({"SecurityGroupId":id,"Status":"active"}));
+    }
+    doc["SecurityGroups"] = json!(groups);
+    doc["CacheNodes"][0]["CustomerAvailabilityZone"] = doc["PreferredAvailabilityZone"].clone();
+    Ok(doc)
+}
+fn window(value: &str, weekly: bool) -> Result<(), Error> {
+    let sides: Vec<_> = value.split('-').collect();
+    if sides.len() != 2 {
+        return Err(invalid("Invalid maintenance or snapshot window"));
+    }
+    for side in sides {
+        let fields: Vec<_> = side.split(':').collect();
+        if fields.len() != if weekly { 3 } else { 2 } {
+            return Err(invalid("Invalid maintenance or snapshot window"));
+        }
+        if weekly
+            && !matches!(
+                fields[0],
+                "mon" | "tue" | "wed" | "thu" | "fri" | "sat" | "sun"
+            )
+        {
+            return Err(invalid("Invalid weekday"));
+        }
+        let offset = usize::from(weekly);
+        for (index, max) in [(offset, 23), (offset + 1, 59)] {
+            if fields[index].len() != 2 || !fields[index].parse::<u8>().is_ok_and(|v| v <= max) {
+                return Err(invalid("Invalid window time"));
+            }
+        }
+    }
+    Ok(())
+}

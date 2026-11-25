@@ -65,6 +65,9 @@ struct Args {
     #[cfg(feature = "route53")]
     #[arg(long, env = "AWS_MOCK_DNS_ACCOUNT", default_value = "000000000000")]
     dns_account: String,
+    #[cfg(feature = "elasticache")]
+    #[arg(long, env = "AWS_MOCK_REDIS_SERVER", default_value = "redis-server")]
+    redis_server: PathBuf,
     #[cfg(feature = "rds")]
     #[arg(long, env = "AWS_MOCK_POSTGRES_BIN")]
     postgres_bin: Option<PathBuf>,
@@ -112,6 +115,8 @@ struct App {
     )]
     store: Arc<Store>,
     endpoint: String,
+    #[cfg(feature = "elasticache")]
+    caches: aws_mock::elasticache::Caches,
     #[cfg(feature = "rds")]
     databases: rds::Databases,
     #[cfg(feature = "lambda")]
@@ -188,6 +193,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ),
         #[cfg(feature = "lambda")]
         functions,
+        #[cfg(feature = "elasticache")]
+        caches: aws_mock::elasticache::Caches::new(args.redis_server, &args.data)?,
         #[cfg(feature = "rds")]
         databases: rds::Databases::new(
             args.postgres_bin.unwrap_or_default(),
@@ -219,6 +226,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         #[cfg(feature = "ec2")]
         api_address: address,
     });
+    #[cfg(feature = "elasticache")]
+    app.caches.recover(&app.store).await?;
     #[cfg(feature = "rds")]
     app.databases.recover(&app.store).await?;
     #[cfg(all(feature = "lambda", feature = "logs"))]
@@ -354,6 +363,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         })
     };
+    #[cfg(feature = "elasticache")]
+    let cache_monitor = {
+        let app = Arc::downgrade(&app);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
+            loop {
+                interval.tick().await;
+                let Some(app) = app.upgrade() else { break };
+                if let Err(error) = app.caches.tick(&app.store).await {
+                    tracing::error!(%error,"Cache reconciliation failed");
+                }
+            }
+        })
+    };
     #[cfg(feature = "ec2")]
     let instance_monitor = tokio::spawn(ec2::instances::monitor(Arc::downgrade(&app)));
     #[cfg(feature = "autoscaling")]
@@ -477,6 +500,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     ("events", cfg!(feature = "eventbridge")),
                     ("states", cfg!(feature = "stepfunctions")),
                     ("rds", cfg!(feature = "rds")),
+                    ("elasticache", cfg!(feature = "elasticache")),
                     ("kms", cfg!(feature = "kms")),
                     ("acm", cfg!(feature = "acm")),
                     ("route53", cfg!(feature = "route53")),
@@ -583,6 +607,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     app.instances.stop_all().await;
     #[cfg(feature = "msk")]
     app.brokers.stop_all().await;
+    #[cfg(feature = "elasticache")]
+    {
+        cache_monitor.abort();
+        let _ = cache_monitor.await;
+        app.caches.stop_all().await;
+    }
     #[cfg(feature = "rds")]
     app.databases.stop_all().await;
     #[cfg(feature = "lambda")]
@@ -699,6 +729,17 @@ async fn dispatch(
     }
     tracing::debug!(service = %request.service, action = %request.action, region = %context.region, "AWS request");
     let result = match request.service.as_str() {
+        #[cfg(feature = "elasticache")]
+        "elasticache" => {
+            aws_mock::elasticache::dispatch(
+                &app.store,
+                &app.caches,
+                &context,
+                &request.action,
+                &request.input,
+            )
+            .await
+        }
         #[cfg(feature = "rds")]
         "rds" => {
             rds::dispatch(
