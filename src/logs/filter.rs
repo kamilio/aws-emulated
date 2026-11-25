@@ -114,6 +114,20 @@ impl Pattern {
             }
         }
     }
+    pub(super) fn declares(&self, reference: &str) -> bool {
+        match self {
+            Self::Json(pattern) => pattern.declares(reference),
+            Self::Space(pattern) => pattern.declares(reference),
+            _ => false,
+        }
+    }
+    pub(super) fn value(&self, message: &str, reference: &str) -> Option<String> {
+        match self {
+            Self::Json(pattern) => pattern.value(message, reference),
+            Self::Space(pattern) => pattern.value(message, reference),
+            _ => None,
+        }
+    }
     fn extracted(&self, message: &str) -> Option<Value> {
         match self {
             Self::Space(pattern) => pattern.extracted(message),

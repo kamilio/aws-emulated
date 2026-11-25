@@ -9,7 +9,9 @@ enum Condition {
     Check(Selector, Predicate),
     Field(Option<(Operator, Literal)>),
 }
+#[derive(PartialEq)]
 struct Selector(Vec<Segment>);
+#[derive(PartialEq)]
 enum Segment {
     Name(String),
     Index(usize),
@@ -54,10 +56,47 @@ impl JsonPattern {
         }
         Ok(Self(condition))
     }
+    pub(super) fn declares(&self, reference: &str) -> bool {
+        let Some(selector) = reference_selector(reference) else {
+            return false;
+        };
+        fn contains(condition: &Condition, selector: &Selector) -> bool {
+            match condition {
+                Condition::And(parts) | Condition::Or(parts) => {
+                    parts.iter().any(|v| contains(v, selector))
+                }
+                Condition::Check(found, _) => found == selector,
+                _ => false,
+            }
+        }
+        contains(&self.0, &selector)
+    }
+    pub(super) fn value(&self, message: &str, reference: &str) -> Option<String> {
+        let selector = reference_selector(reference)?;
+        let root: Value = serde_json::from_str(message).ok()?;
+        let (values, _) = selector.resolve(&root);
+        match values.first()? {
+            Value::String(value) => Some(value.clone()),
+            value if value.is_number() || value.is_boolean() => Some(value.to_string()),
+            _ => None,
+        }
+    }
     pub(super) fn matches(&self, message: &str) -> bool {
         serde_json::from_str::<Value>(message)
             .is_ok_and(|value| value.is_object() && self.0.matches(&value))
     }
+}
+fn reference_selector(reference: &str) -> Option<Selector> {
+    let mut parser = Parser {
+        chars: reference.chars().collect(),
+        at: 0,
+        wildcards: 0,
+        regexes: 0,
+        space: false,
+        field: None,
+    };
+    let selector = parser.selector().ok()?;
+    (parser.peek().is_none() && !selector.has_wildcard()).then_some(selector)
 }
 impl Condition {
     fn matches(&self, root: &Value) -> bool {
@@ -611,6 +650,30 @@ impl SpacePattern {
             }
         }
         Some(fields)
+    }
+    pub(super) fn declares(&self, reference: &str) -> bool {
+        let Some(name) = reference.strip_prefix('$') else {
+            return false;
+        };
+        self.before
+            .iter()
+            .chain(&self.after)
+            .any(|entry| entry.name.as_deref() == Some(name))
+            || name
+                .parse::<usize>()
+                .is_ok_and(|index| index > 0 && !self.ellipsis && index <= self.before.len())
+    }
+    pub(super) fn value(&self, message: &str, reference: &str) -> Option<String> {
+        if let Some(index) = reference
+            .strip_prefix('$')
+            .and_then(|v| v.parse::<usize>().ok())
+            .and_then(|v| v.checked_sub(1))
+        {
+            return self.matches(message)?.get(index).map(|v| (*v).to_owned());
+        }
+        self.extracted(message)?[reference]
+            .as_str()
+            .map(str::to_owned)
     }
     pub(super) fn extracted(&self, message: &str) -> Option<Value> {
         let fields = self.matches(message)?;

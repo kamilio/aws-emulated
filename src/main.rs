@@ -215,6 +215,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let Some(app) = app.upgrade() else {
                     break;
                 };
+                #[cfg(feature = "logs")]
+                if let Err(error) = aws_mock::logs::publish_metrics(&app.store) {
+                    tracing::error!(%error,"Log metric publication failed");
+                }
                 if let Err(error) = aws_mock::cloudwatch::alarms::tick(&app.store) {
                     tracing::error!(%error,"CloudWatch alarm evaluation failed");
                 }

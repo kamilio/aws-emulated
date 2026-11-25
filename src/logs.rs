@@ -5,6 +5,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 mod events;
 mod filter;
+mod metrics;
 
 /// Open CloudWatch Logs without enabling other service modules.
 pub fn router(
@@ -17,6 +18,8 @@ pub fn router(
         response::IntoResponse,
     };
     let store = std::sync::Arc::new(Store::open(data.as_ref())?);
+    #[cfg(feature = "cloudwatch")]
+    publish_metrics(&store)?;
     Ok(axum::Router::new()
         .fallback(
             |State(store): State<std::sync::Arc<Store>>,
@@ -252,6 +255,9 @@ pub(crate) fn dispatch(
         "DescribeLogStreams" => describe_streams(db, ctx, input)?,
         "PutLogEvents" => events::put(db, ctx, input)?,
         "TestMetricFilter" => filter::test(input)?,
+        "PutMetricFilter" | "DescribeMetricFilters" | "DeleteMetricFilter" => {
+            metrics::handle(db, ctx, action, input)?
+        }
         "GetLogEvents" | "FilterLogEvents" => events::read(db, ctx, action, input)?,
         _ => return Err(Error::unsupported(action)),
     };
@@ -309,8 +315,13 @@ fn describe_groups(db: &Connection, ctx: &Context, input: &Value) -> Result<Valu
         }) {
             continue;
         }
-        let size:i64=db.query_row("SELECT COALESCE(SUM(length(CAST(message AS BLOB))),0) FROM logs_events e JOIN logs_streams s ON s.id=e.stream_id WHERE s.group_id=?1",[id],|r|r.get(0))?;
+        let size:i64=db.query_row("SELECT COALESCE(SUM(length(CAST(message AS BLOB))),0) FROM logs_events e JOIN logs_streams s ON s.id=e.stream_id WHERE s.group_id=?1",[&id],|r|r.get(0))?;
         value["storedBytes"] = json!(size);
+        value["metricFilterCount"] = json!(db.query_row(
+            "SELECT count(*) FROM logs_metric_filters WHERE group_id=?1",
+            [&id],
+            |r| r.get::<_, i64>(0)
+        )?);
         if pattern.is_some() {
             value = json!({"logGroupName":value["logGroupName"],"creationTime":value["creationTime"],"arn":value["arn"]});
         }
@@ -582,4 +593,14 @@ fn not_found() -> Error {
         "ResourceNotFoundException",
         "The specified log group or stream does not exist",
     )
+}
+
+/// Publish samples accepted by Logs-only builds after enabling CloudWatch Metrics.
+#[cfg(feature = "cloudwatch")]
+pub fn publish_metrics(store: &Store) -> Result<(), Error> {
+    let mut db = store.lock()?;
+    let tx = db.transaction()?;
+    metrics::publish(&tx)?;
+    tx.commit()?;
+    Ok(())
 }

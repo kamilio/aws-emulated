@@ -249,3 +249,25 @@ def test_lambda_log_delivery_failure_retains_output_and_retries_recovery(emulato
     api.delete_function(FunctionName=replacement)
     api.delete_function(FunctionName=name)
     assert containers(database) == []
+
+
+def test_lambda_runtime_logs_publish_filtered_metrics_without_replaying(emulator, name):
+    from test_cloudwatch_metrics import client as metrics_client
+    from test_logs_metrics import definition, points
+    process, endpoint, _ = emulator()
+    api, logs, cw = client(endpoint), logs_client(endpoint), metrics_client(endpoint)
+    group = '/aws/lambda/' + name
+    logs.create_log_group(logGroupName=group)
+    logs.put_metric_filter(**definition(group=group, pattern='"ERROR measured"'))
+    create(api, name, 'def handler(event, context):\n print("ERROR measured", flush=True)\n return "ok"\n')
+    assert invoke(api, name)[1] == 'ok'
+    deadline = time.monotonic() + 10
+    while not points(cw) and time.monotonic() < deadline: time.sleep(.1)
+    assert sum(p['Sum'] for p in points(cw)) == 1
+    process.kill(); process.wait(timeout=10); emulator()
+    assert sum(p['Sum'] for p in points(cw)) == 1
+    assert invoke(api, name)[1] == 'ok'
+    deadline = time.monotonic() + 10
+    while sum(p['Sum'] for p in points(cw)) < 2 and time.monotonic() < deadline: time.sleep(.1)
+    assert sum(p['Sum'] for p in points(cw)) == 2
+    api.delete_function(FunctionName=name)

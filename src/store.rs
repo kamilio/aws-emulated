@@ -115,7 +115,30 @@ impl Store {
                 ingested INTEGER NOT NULL,
                 message TEXT NOT NULL
             );
-            CREATE INDEX IF NOT EXISTS logs_event_order ON logs_events(stream_id,timestamp,ingested,id);",
+            CREATE INDEX IF NOT EXISTS logs_event_order ON logs_events(stream_id,timestamp,ingested,id);
+            CREATE TABLE IF NOT EXISTS logs_metric_filters (
+                group_id TEXT NOT NULL REFERENCES logs_groups(id) ON DELETE CASCADE,
+                name TEXT NOT NULL,
+                document TEXT NOT NULL,
+                PRIMARY KEY(group_id,name)
+            );
+            CREATE TABLE IF NOT EXISTS logs_metric_windows (
+                group_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                minute INTEGER NOT NULL,
+                pending_id INTEGER,
+                sample_id INTEGER,
+                PRIMARY KEY(group_id,name,minute),
+                FOREIGN KEY(group_id,name) REFERENCES logs_metric_filters(group_id,name) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS logs_metric_windows_pending ON logs_metric_windows(pending_id) WHERE pending_id IS NOT NULL;
+            CREATE INDEX IF NOT EXISTS logs_metric_windows_time ON logs_metric_windows(minute);
+            CREATE TABLE IF NOT EXISTS logs_metric_pending (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                account TEXT NOT NULL,
+                region TEXT NOT NULL,
+                document TEXT NOT NULL
+            );",
         )?;
         #[cfg(all(feature = "lambda", feature = "logs"))]
         connection.execute_batch(

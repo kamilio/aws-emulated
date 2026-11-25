@@ -75,6 +75,7 @@ pub(super) fn put(db: &Connection, ctx: &Context, input: &Value) -> Result<Value
         );
         metadata["lastIngestionTime"] = json!(now);
     }
+    super::metrics::ingest(db, ctx, &group_id, &accepted)?;
     let sequence = uuid::Uuid::new_v4().simple().to_string();
     metadata["uploadSequenceToken"] = json!(sequence);
     db.execute(
