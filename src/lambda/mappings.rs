@@ -5,6 +5,8 @@ use std::{
 };
 #[cfg(feature = "sqs")]
 use std::{collections::HashSet, time::Duration};
+#[cfg(feature = "sqs")]
+mod filters;
 #[cfg(any(feature = "kinesis", feature = "dynamodb"))]
 mod stream_destinations;
 #[cfg(any(feature = "kinesis", feature = "dynamodb"))]
@@ -209,7 +211,6 @@ fn queue_configuration(
         }
     }
     for (field, child) in [
-        ("FilterCriteria", "Filters"),
         ("MetricsConfig", "Metrics"),
         ("SourceAccessConfigurations", ""),
     ] {
@@ -236,6 +237,7 @@ fn queue_configuration(
         return Err(Error::unsupported("Event-source concurrency scaling"));
     }
     let mut document=previous.cloned().unwrap_or_else(||json!({"UUID":id,"EventSourceMappingArn":format!("arn:{}:lambda:{}:{}:event-source-mapping:{id}",ctx.partition(),ctx.region,ctx.account),"BatchSize":10,"MaximumBatchingWindowInSeconds":0,"State":"Enabled","StateTransitionReason":"USER_INITIATED","LastProcessingResult":"OK","FunctionResponseTypes":[]}));
+    filters::configure(input, &mut document)?;
     for field in [
         "EventSourceArn",
         "BatchSize",
@@ -505,6 +507,7 @@ impl Mapping {
     #[cfg(feature = "sqs")]
     async fn run_queue(&mut self, store: &Store, runtimes: &Runtimes) -> Result<(), Error> {
         let timeout = aliases::timeout(&*store.lock()?, &self.ctx, &self.name, &self.version)?;
+        let patterns = filters::parse(&self.document)?;
         let previous_receipts = self
             .pending
             .iter()
@@ -559,14 +562,7 @@ impl Mapping {
             }
             self.pending.extend(messages);
         }
-        let ready = !self.pending.is_empty()
-            && (full
-                || self.pending.len() >= batch
-                || window == 0.0
-                || self
-                    .window_started
-                    .is_some_and(|started| now() - started >= window));
-        {
+        let ready = {
             let mut db = store.lock()?;
             let tx = db.transaction()?;
             let current: Option<i64> = tx
@@ -591,6 +587,38 @@ impl Mapping {
                 tx.commit()?;
                 return Ok(());
             }
+            let admitted: HashSet<_> = previous_receipts.iter().filter_map(Value::as_str).collect();
+            let discarded: Vec<Value> = if patterns.is_empty() {
+                Vec::new()
+            } else {
+                self.pending
+                    .iter()
+                    .filter(|message| {
+                        !admitted.contains(message["ReceiptHandle"].as_str().unwrap_or_default())
+                            && !filters::sqs(&patterns, record(message, &source, &self.ctx.region))
+                    })
+                    .cloned()
+                    .collect()
+            };
+            if !discarded.is_empty() {
+                // Rejected records no longer occupy the invocation payload budget.
+                full = false;
+                crate::sqs::settle_lambda_batch(&tx, &source, &discarded, &HashSet::new(), None)?;
+                let discarded = ids(&discarded);
+                self.pending.retain(|message| {
+                    !discarded.contains(message["MessageId"].as_str().expect("message ID"))
+                });
+            }
+            if self.pending.is_empty() {
+                self.window_started = None;
+            }
+            let ready = !self.pending.is_empty()
+                && (full
+                    || self.pending.len() >= batch
+                    || window == 0.0
+                    || self
+                        .window_started
+                        .is_some_and(|started| now() - started >= window));
             if self
                 .pending
                 .iter()
@@ -616,7 +644,8 @@ impl Mapping {
                 )?;
             }
             tx.commit()?;
-        }
+            ready
+        };
         if !ready {
             return Ok(());
         }

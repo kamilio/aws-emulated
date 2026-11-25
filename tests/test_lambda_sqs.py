@@ -99,8 +99,8 @@ def test_lambda_sqs_mapping_crud_tags_validation_and_isolation(emulator, name):
     assert changed.status_code == 400
     assert api.get_event_source_mapping(UUID=uuid)['EventSourceArn'] == source
     assert requests.get(endpoint + '/2015-03-31/event-source-mappings/' + uuid + '/extra', timeout=5).status_code == 501
-    with pytest.raises(ClientError, match='NotImplemented'):
-        api.update_event_source_mapping(UUID=uuid, FilterCriteria={'Filters':[{'Pattern':'{"body":{"type":["x"]}}'}]})
+    with pytest.raises(ClientError, match='InvalidParameterValueException'):
+        api.update_event_source_mapping(UUID=uuid, FilterCriteria={'Filters':[{'Pattern':'{'}]})
     updated = api.update_event_source_mapping(UUID=uuid, BatchSize=25, MaximumBatchingWindowInSeconds=1, FunctionResponseTypes=['ReportBatchItemFailures'])
     assert updated['BatchSize'] == 25
     assert updated['FunctionResponseTypes'] == ['ReportBatchItemFailures']

@@ -1,5 +1,6 @@
-use super::*;
+use crate::Error;
 use bigdecimal::BigDecimal;
+use serde_json::Value;
 use std::str::FromStr;
 
 fn invalid_pattern(message: &str) -> Error {
@@ -8,7 +9,7 @@ fn invalid_pattern(message: &str) -> Error {
         format!("Event pattern is not valid: {message}"),
     )
 }
-pub(super) fn parse(source: &str) -> Result<Value, Error> {
+pub(crate) fn parse(source: &str) -> Result<Value, Error> {
     if source.len() > 4096 {
         return Err(invalid_pattern("Pattern exceeds 4096 bytes"));
     }
@@ -193,7 +194,7 @@ fn resolve<'a>(value: &'a Value, path: &str, out: &mut Vec<&'a Value>) {
         }
     }
 }
-pub(super) fn matches(pattern: &Value, event: &Value) -> bool {
+pub(crate) fn matches(pattern: &Value, event: &Value) -> bool {
     fn object(pattern: &Value, event: &Value, prefix: &str) -> bool {
         pattern
             .as_object()

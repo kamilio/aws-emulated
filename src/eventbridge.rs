@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 mod input;
-mod pattern;
+use crate::event_pattern as pattern;
 mod schedule;
 mod targets;
 #[cfg(feature = "s3")]
