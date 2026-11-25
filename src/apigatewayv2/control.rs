@@ -165,6 +165,16 @@ pub(super) fn dispatch(
                 "deployments" => "deploymentId",
                 _ => return Err(Error::unsupported(kind)),
             };
+            if path.len() == 7
+                && kind == "stages"
+                && path[5] == "cache"
+                && path[6] == "authorizers"
+                && *method == Method::DELETE
+            {
+                resource(db, api_id, "stages", &path[4])?;
+                reset_authorizers(db, api_id, &path[4])?;
+                return Ok((StatusCode::NO_CONTENT, json!({})));
+            }
             if path.len() > 5 {
                 return Err(Error::unsupported(uri.path()));
             }
@@ -276,6 +286,9 @@ pub(super) fn dispatch(
                         {
                             return Err(conflict("Deployment is still referenced by a stage"));
                         }
+                        if kind == "stages" {
+                            db.execute("DELETE FROM apigateway_authorizer_generations WHERE api=?1 AND stage=?2", params![api_id,id])?;
+                        }
                         db.execute(
                             "DELETE FROM apigateway_resources WHERE api=?1 AND kind=?2 AND id=?3",
                             params![api_id, kind, id],
@@ -327,29 +340,40 @@ fn relations(
 ) -> Result<(), Error> {
     validation::validate(kind, value)?;
     if kind == "authorizers" {
-        required(value, "name")?;
-        required(value, "authorizerType")?;
-        authorizers::identity_sources(&value["identitySource"])?;
-        authorizers::jwt_configuration(&value["jwtConfiguration"])?;
-        required(&value["jwtConfiguration"], "issuer")?;
-        if value["jwtConfiguration"].get("audience").is_none() {
-            return Err(invalid("JWT audience is required"));
+        authorizers::configuration(value)?;
+        for (_, route) in resources(db, api, "routes")? {
+            if route["authorizerId"] == id
+                && ((route["authorizationType"] == "JWT") != (value["authorizerType"] == "JWT"))
+            {
+                return Err(invalid("Authorizer type conflicts with an existing route"));
+            }
         }
     }
     if kind == "routes" {
-        if value["authorizationType"] == "JWT" {
+        if value["authorizationType"] == "JWT" || value["authorizationType"] == "CUSTOM" {
             let authorizer = resource(db, api, "authorizers", required(value, "authorizerId")?)?;
-            if authorizer["authorizerType"] != "JWT" {
-                return Err(invalid("JWT route requires a JWT authorizer"));
+            let expected = if value["authorizationType"] == "JWT" {
+                "JWT"
+            } else {
+                "REQUEST"
+            };
+            if authorizer["authorizerType"] != expected {
+                return Err(invalid(
+                    "Route authorization type does not match authorizer",
+                ));
             }
         } else if value["authorizerId"]
             .as_str()
             .is_some_and(|v| !v.is_empty())
-            || value["authorizationScopes"]
+        {
+            return Err(invalid("Authorizer requires JWT or CUSTOM authorization"));
+        }
+        if value["authorizationType"] != "JWT"
+            && value["authorizationScopes"]
                 .as_array()
                 .is_some_and(|v| !v.is_empty())
         {
-            return Err(invalid("Authorizer and scopes require JWT authorization"));
+            return Err(invalid("Scopes require JWT authorization"));
         }
         if let Some(target) = value["target"].as_str().filter(|v| !v.is_empty()) {
             resource(
@@ -565,4 +589,13 @@ fn tags(
         },
         json!({}),
     ))
+}
+
+fn reset_authorizers(db: &Connection, api: &str, stage: &str) -> Result<(), Error> {
+    db.execute("INSERT INTO apigateway_authorizer_generations(api,stage,generation) VALUES(?1,?2,?3) ON CONFLICT(api,stage) DO UPDATE SET generation=excluded.generation", params![api,stage,uuid::Uuid::new_v4().to_string()])?;
+    db.execute(
+        "DELETE FROM apigateway_authorizer_cache WHERE api=?1 AND stage=?2",
+        params![api, stage],
+    )?;
+    Ok(())
 }

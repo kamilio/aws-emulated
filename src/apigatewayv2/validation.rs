@@ -64,6 +64,10 @@ pub(super) fn validate(kind: &str, value: &Value) -> Result<(), Error> {
             "name",
             "identitySource",
             "jwtConfiguration",
+            "authorizerUri",
+            "authorizerPayloadFormatVersion",
+            "authorizerResultTtlInSeconds",
+            "enableSimpleResponses",
         ],
         "stages" => &[
             "stageName",
@@ -111,7 +115,8 @@ pub(super) fn validate(kind: &str, value: &Value) -> Result<(), Error> {
                     return Err(invalid("Invalid authorizationScopes"));
                 }
             }
-            "disableExecuteApiEndpoint"
+            "enableSimpleResponses"
+            | "disableExecuteApiEndpoint"
             | "disableSchemaValidation"
             | "autoDeploy"
             | "apiKeyRequired"
@@ -120,6 +125,22 @@ pub(super) fn validate(kind: &str, value: &Value) -> Result<(), Error> {
                 if !v.is_boolean() {
                     return Err(invalid(format!("{key} must be a boolean")));
                 }
+            }
+            "authorizerResultTtlInSeconds" => {
+                if v.as_u64().is_none_or(|v| v > 3600) {
+                    return Err(invalid("Authorizer TTL must be between 0 and 3600"));
+                }
+            }
+            "authorizerPayloadFormatVersion" => {
+                if v != "1.0" && v != "2.0" {
+                    return Err(invalid("Invalid authorizer payload format"));
+                }
+            }
+            "authorizerUri" => {
+                lambda_arn(
+                    v.as_str()
+                        .ok_or_else(|| invalid("Invalid authorizer URI"))?,
+                )?;
             }
             "timeoutInMillis" => {
                 if v.as_u64().is_none_or(|n| !(50..=30000).contains(&n)) {
@@ -184,11 +205,14 @@ pub(super) fn validate(kind: &str, value: &Value) -> Result<(), Error> {
     if value["apiKeyRequired"] == true
         || value
             .get("authorizationType")
-            .is_some_and(|v| v != "NONE" && v != "JWT")
+            .is_some_and(|v| v != "NONE" && v != "JWT" && v != "CUSTOM")
     {
         return Err(Error::unsupported("Route authorization"));
     }
-    if value.get("authorizerType").is_some_and(|v| v != "JWT") {
+    if value
+        .get("authorizerType")
+        .is_some_and(|v| v != "JWT" && v != "REQUEST")
+    {
         return Err(Error::unsupported("Authorizer type"));
     }
     if let Some(key) = value["routeKey"].as_str() {

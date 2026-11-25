@@ -4,25 +4,88 @@ use std::{collections::BTreeSet, time::Duration};
 pub(super) fn identity_sources(value: &Value) -> Result<(), Error> {
     let values = value
         .as_array()
-        .filter(|v| v.len() == 1)
-        .ok_or_else(|| invalid("JWT authorizers require one identity source"))?;
-    let source = values[0]
-        .as_str()
-        .ok_or_else(|| invalid("Invalid identity source"))?;
-    if let Some(header) = source.strip_prefix("$request.header.") {
-        axum::http::HeaderName::from_bytes(header.as_bytes())
-            .map_err(|_| invalid("Invalid identity header"))?;
-    } else if let Some(query) = source.strip_prefix("$request.querystring.") {
-        if query.is_empty()
-            || query.len() > 256
-            || query
-                .chars()
-                .any(|v| v.is_whitespace() || "?&=#".contains(v))
+        .filter(|v| v.len() <= 10)
+        .ok_or_else(|| invalid("Invalid identity sources"))?;
+    for source in values {
+        let source = source
+            .as_str()
+            .ok_or_else(|| invalid("Invalid identity source"))?;
+        if let Some(header) = source.strip_prefix("$request.header.") {
+            axum::http::HeaderName::from_bytes(header.as_bytes())
+                .map_err(|_| invalid("Invalid identity header"))?;
+        } else if let Some(query) = source.strip_prefix("$request.querystring.") {
+            if query.is_empty()
+                || query.len() > 256
+                || query
+                    .chars()
+                    .any(|v| v.is_whitespace() || "?&=#".contains(v))
+            {
+                return Err(invalid("Invalid identity query parameter"));
+            }
+        } else if let Some(name) = source.strip_prefix("$stageVariables.") {
+            if name.is_empty() || !name.bytes().all(|v| v.is_ascii_alphanumeric() || v == b'_') {
+                return Err(invalid("Invalid identity stage variable"));
+            }
+        } else if ![
+            "$context.routeKey",
+            "$context.httpMethod",
+            "$context.path",
+            "$context.stage",
+            "$context.identity.sourceIp",
+        ]
+        .contains(&source)
         {
-            return Err(invalid("Invalid identity query parameter"));
+            return Err(invalid("Unsupported identity source"));
         }
-    } else {
-        return Err(invalid("Unsupported identity source"));
+    }
+    Ok(())
+}
+pub(super) fn configuration(value: &Value) -> Result<(), Error> {
+    required(value, "name")?;
+    match required(value, "authorizerType")? {
+        "JWT" => {
+            identity_sources(&value["identitySource"])?;
+            let sources = value["identitySource"].as_array().expect("validated array");
+            if sources.len() != 1
+                || !sources[0]
+                    .as_str()
+                    .expect("source")
+                    .starts_with("$request.")
+            {
+                return Err(invalid(
+                    "JWT authorizers require one header or query identity source",
+                ));
+            }
+            jwt_configuration(&value["jwtConfiguration"])?;
+            required(&value["jwtConfiguration"], "issuer")?;
+            if value["jwtConfiguration"].get("audience").is_none() {
+                return Err(invalid("JWT audience is required"));
+            }
+            if [
+                "authorizerUri",
+                "authorizerPayloadFormatVersion",
+                "authorizerResultTtlInSeconds",
+                "enableSimpleResponses",
+            ]
+            .iter()
+            .any(|k| value.get(k).is_some())
+            {
+                return Err(invalid("Lambda authorizer fields require REQUEST type"));
+            }
+        }
+        "REQUEST" => {
+            validation::lambda_arn(required(value, "authorizerUri")?)?;
+            let version = required(value, "authorizerPayloadFormatVersion")?;
+            if value["enableSimpleResponses"] == true && version != "2.0" {
+                return Err(invalid(
+                    "Simple authorizer responses require payload format 2.0",
+                ));
+            }
+            if value.get("jwtConfiguration").is_some() {
+                return Err(invalid("JWT configuration requires JWT type"));
+            }
+        }
+        _ => return Err(Error::unsupported("Authorizer type")),
     }
     Ok(())
 }

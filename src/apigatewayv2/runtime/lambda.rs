@@ -45,7 +45,7 @@ pub(super) async fn invoke(
         })?;
     response(&output["Payload"], version)
 }
-fn event(request: &Request<'_>, version: &str) -> Value {
+pub(super) fn event(request: &Request<'_>, version: &str) -> Value {
     let mut headers = BTreeMap::<String, Vec<String>>::new();
     for name in request.headers.keys() {
         headers.insert(
@@ -108,7 +108,17 @@ fn event(request: &Request<'_>, version: &str) -> Value {
     let time = now.format("%d/%b/%Y:%H:%M:%S %z").to_string();
     let mut context = json!({"accountId":request.ctx.account,"apiId":request.api,"domainName":endpoint.host_str().unwrap_or("localhost"),"domainPrefix":request.api,"requestId":request.id,"stage":request.stage["stageName"]});
     if let Some(authorization) = &request.authorization {
-        context["authorizer"] = if version == "2.0" {
+        context["authorizer"] = if request.route["authorizationType"] == "CUSTOM" {
+            if version == "2.0" {
+                json!({"lambda":authorization["context"]})
+            } else {
+                let mut value = authorization["context"].clone();
+                if let Some(principal) = authorization.get("principalId") {
+                    value["principalId"] = principal.clone();
+                }
+                value
+            }
+        } else if version == "2.0" {
             json!({"jwt":authorization})
         } else {
             authorization.clone()

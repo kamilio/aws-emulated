@@ -166,7 +166,12 @@ pub(super) fn import(
             };
             let mut route = json!({"routeKey":route_key});
             if let Some((name, configuration, scopes)) = security(&document, operation)? {
-                route["authorizationType"] = json!("JWT");
+                route["authorizationType"] =
+                    json!(if configuration["authorizerType"] == "REQUEST" {
+                        "CUSTOM"
+                    } else {
+                        "JWT"
+                    });
                 route["authorizerId"] = json!(name);
                 route["authorizationScopes"] = scopes;
                 authorizers.insert(name, configuration);
@@ -410,22 +415,42 @@ fn security(document: &Value, operation: &Value) -> Result<Option<(String, Value
     let extension = scheme
         .get("x-amazon-apigateway-authorizer")
         .ok_or_else(|| Error::unsupported("OpenAPI security scheme without an authorizer"))?;
-    if !extension["type"]
-        .as_str()
-        .is_some_and(|v| v.eq_ignore_ascii_case("jwt"))
-    {
+    let kind = required(extension, "type")?.to_ascii_lowercase();
+    if kind != "jwt" && kind != "request" {
         return Err(Error::unsupported("OpenAPI authorizer type"));
     }
-    for key in extension
+    let mut configuration =
+        json!({"name":name,"authorizerType":if kind == "jwt" { "JWT" } else { "REQUEST" }});
+    for (key, value) in extension
         .as_object()
         .ok_or_else(|| invalid("Invalid OpenAPI authorizer"))?
-        .keys()
     {
-        if !["type", "identitySource", "jwtConfiguration"].contains(&key.as_str()) {
+        if key == "type" {
+            continue;
+        }
+        if key == "identitySource" {
+            let source = value
+                .as_str()
+                .ok_or_else(|| invalid("Invalid identity source"))?;
+            configuration[key] = json!(if source.is_empty() {
+                Vec::new()
+            } else {
+                source.split(',').map(str::trim).collect::<Vec<_>>()
+            });
+        } else if [
+            "jwtConfiguration",
+            "authorizerUri",
+            "authorizerPayloadFormatVersion",
+            "authorizerResultTtlInSeconds",
+            "enableSimpleResponses",
+        ]
+        .contains(&key.as_str())
+        {
+            configuration[key] = value.clone();
+        } else {
             return Err(Error::unsupported(&format!("OpenAPI authorizer {key}")));
         }
     }
-    let configuration = json!({"name":name,"authorizerType":"JWT","identitySource":[required(extension,"identitySource")?],"jwtConfiguration":extension["jwtConfiguration"]});
     validation::validate("authorizers", &configuration)?;
     Ok(Some((name.clone(), configuration, scopes.clone())))
 }

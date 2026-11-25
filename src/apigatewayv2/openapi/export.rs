@@ -130,15 +130,41 @@ pub(in crate::apigatewayv2) fn export(
         };
         let mut operation =
             json!({"responses":{"default":{"description":format!("Default response for {key}")}}});
-        if route["authorizationType"] == "JWT" {
+        if route["authorizationType"] == "JWT" || route["authorizationType"] == "CUSTOM" {
             let id = required(&route, "authorizerId")?;
             let authorizer = authorizers
                 .iter()
                 .find(|v| v["authorizerId"] == id)
                 .ok_or_else(|| Error::internal("Missing deployed authorizer"))?;
-            let mut scheme = json!({"type":"oauth2","flows":{}});
+            let jwt = authorizer["authorizerType"] == "JWT";
+            let mut scheme = if jwt {
+                json!({"type":"oauth2","flows":{}})
+            } else {
+                json!({"type":"apiKey","name":"Authorization","in":"header"})
+            };
             if extensions {
-                scheme["x-amazon-apigateway-authorizer"] = json!({"type":"jwt","identitySource":authorizer["identitySource"][0],"jwtConfiguration":authorizer["jwtConfiguration"]});
+                let mut extension = json!({"type":if jwt { "jwt" } else { "request" }});
+                for key in [
+                    "jwtConfiguration",
+                    "authorizerUri",
+                    "authorizerPayloadFormatVersion",
+                    "authorizerResultTtlInSeconds",
+                    "enableSimpleResponses",
+                ] {
+                    if let Some(value) = authorizer.get(key) {
+                        extension[key] = value.clone();
+                    }
+                }
+                if let Some(sources) = authorizer["identitySource"].as_array() {
+                    extension["identitySource"] = json!(
+                        sources
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    );
+                }
+                scheme["x-amazon-apigateway-authorizer"] = extension;
             }
             document["components"]["securitySchemes"][id] = scheme;
             operation["security"] =

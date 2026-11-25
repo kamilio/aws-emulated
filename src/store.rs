@@ -33,6 +33,16 @@ impl Store {
         );
         CREATE INDEX IF NOT EXISTS apigateway_scope ON apigateway_apis(account,region,id);
         CREATE TABLE IF NOT EXISTS apigateway_jwks (issuer TEXT PRIMARY KEY,document TEXT NOT NULL,expires INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS apigateway_authorizer_generations (
+            api TEXT NOT NULL REFERENCES apigateway_apis(id) ON DELETE CASCADE,
+            stage TEXT NOT NULL, generation TEXT NOT NULL, PRIMARY KEY(api,stage)
+        );
+        CREATE TABLE IF NOT EXISTS apigateway_authorizer_cache (
+            api TEXT NOT NULL, stage TEXT NOT NULL, key TEXT NOT NULL,
+            document TEXT NOT NULL, expires INTEGER NOT NULL,
+            PRIMARY KEY(api,stage,key),
+            FOREIGN KEY(api,stage) REFERENCES apigateway_authorizer_generations(api,stage) ON DELETE CASCADE
+        );
         CREATE TABLE IF NOT EXISTS apigateway_resources (
             api TEXT NOT NULL REFERENCES apigateway_apis(id) ON DELETE CASCADE,
             kind TEXT NOT NULL, id TEXT NOT NULL, document TEXT NOT NULL, snapshot TEXT,
