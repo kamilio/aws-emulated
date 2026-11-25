@@ -5,6 +5,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 mod http;
+mod signature;
 
 /// Persistent, dedicated HTTP endpoints for buffered Lambda Function URLs.
 pub struct Urls {

@@ -116,15 +116,7 @@ async fn invoke(
     if config["AuthType"] != "NONE" {
         return Err(Error::unsupported("Signed AWS_IAM Function URLs"));
     }
-    if headers
-        .get("authorization")
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value.starts_with("AWS4-"))
-        || url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes())
-            .any(|(key, _)| key == "X-Amz-Algorithm" || key == "X-Amz-Credential")
-    {
-        return Err(Error::unsupported("Signed Function URL requests"));
-    }
+    super::signature::verify(&state.store, &ctx, method, uri, headers, &body)?;
     let (function, code, _) = {
         let db = state.store.lock()?;
         if !public(&db, &ctx, &name, &qualifier)? {
@@ -245,7 +237,7 @@ fn error_response(error: Error) -> Response {
     (error.status, axum::Json(json!({"Message": if error.status.is_server_error() {"Internal Server Error"} else {&error.message}}))).into_response()
 }
 
-fn forbidden() -> Error {
+pub(super) fn forbidden() -> Error {
     let mut error = Error::new("AccessDeniedException", "Forbidden");
     error.status = StatusCode::FORBIDDEN;
     error
