@@ -587,5 +587,6 @@ fn denied(message: &str) -> Error {
         code: "AccessDenied".into(),
         message: message.into(),
         status: StatusCode::FORBIDDEN,
+        details: serde_json::Map::new(),
     }
 }

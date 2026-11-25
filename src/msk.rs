@@ -356,6 +356,7 @@ fn runtime_error(error: impl std::fmt::Display) -> Error {
         code: "ServiceUnavailableException".into(),
         message: error.to_string(),
         status: StatusCode::SERVICE_UNAVAILABLE,
+        details: serde_json::Map::new(),
     }
 }
 fn bad(message: impl Into<String>) -> Error {
@@ -366,6 +367,7 @@ fn missing() -> Error {
         code: "NotFoundException".into(),
         message: "The specified resource does not exist".into(),
         status: StatusCode::NOT_FOUND,
+        details: serde_json::Map::new(),
     }
 }
 fn required<'a>(input: &'a Value, key: &str) -> Result<&'a str, Error> {
@@ -565,6 +567,7 @@ async fn create_cluster(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<
                 code: "ConflictException".into(),
                 message: "A cluster with this name already exists".into(),
                 status: StatusCode::CONFLICT,
+                details: serde_json::Map::new(),
             });
         }
         let mut vpc = String::new();

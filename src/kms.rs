@@ -456,6 +456,7 @@ fn customer_key(key: &Key) -> Result<(), Error> {
             code: "AccessDeniedException".into(),
             message: "AWS-managed keys cannot be modified by callers".into(),
             status: axum::http::StatusCode::FORBIDDEN,
+            details: serde_json::Map::new(),
         });
     }
     Ok(())

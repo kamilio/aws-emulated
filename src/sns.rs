@@ -936,5 +936,6 @@ fn not_found() -> Error {
         code: "NotFound".into(),
         message: "The requested SNS resource does not exist".into(),
         status: axum::http::StatusCode::NOT_FOUND,
+        details: serde_json::Map::new(),
     }
 }

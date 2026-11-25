@@ -590,6 +590,7 @@ fn iam_error(code: &str, message: impl Into<String>, status: StatusCode) -> Erro
         code: code.into(),
         message: message.into(),
         status,
+        details: serde_json::Map::new(),
     }
 }
 fn invalid(message: impl Into<String>) -> Error {

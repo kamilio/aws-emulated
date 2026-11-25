@@ -72,6 +72,7 @@ impl Context {
             code: code.into(),
             message: message.into(),
             status: StatusCode::FORBIDDEN,
+            details: serde_json::Map::new(),
         };
         let db = store.lock()?;
         let exists: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='local_credentials')", [], |row| row.get(0))?;
@@ -193,6 +194,8 @@ pub struct Error {
     pub code: String,
     pub message: String,
     pub status: StatusCode,
+    /// Additional modeled error members, such as DynamoDB cancellation reasons.
+    pub details: serde_json::Map<String, serde_json::Value>,
 }
 
 impl Error {
@@ -201,6 +204,7 @@ impl Error {
             code: code.into(),
             message: message.into(),
             status: StatusCode::BAD_REQUEST,
+            details: serde_json::Map::new(),
         }
     }
     pub fn internal(message: impl Into<String>) -> Self {
@@ -208,6 +212,7 @@ impl Error {
             code: "InternalError".into(),
             message: message.into(),
             status: StatusCode::INTERNAL_SERVER_ERROR,
+            details: serde_json::Map::new(),
         }
     }
     pub fn unsupported(action: &str) -> Self {
@@ -215,16 +220,20 @@ impl Error {
             code: "NotImplemented".into(),
             message: format!("Operation {action} is not implemented"),
             status: StatusCode::NOT_IMPLEMENTED,
+            details: serde_json::Map::new(),
         }
     }
     pub fn json_response(&self) -> Response {
+        let mut body = self.details.clone();
+        body.insert("__type".into(), json!(self.code));
+        body.insert("message".into(), json!(self.message));
         (
             self.status,
             [
                 ("content-type", "application/x-amz-json-1.0"),
                 ("x-amzn-errortype", self.code.as_str()),
             ],
-            axum::Json(json!({"__type":self.code,"message":self.message})),
+            axum::Json(body),
         )
             .into_response()
     }

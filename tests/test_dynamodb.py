@@ -263,3 +263,40 @@ def test_wire_checksums_request_ids_and_malformed_json(emulator):
     assert malformed.status_code == 400 and malformed.json()["__type"] == "SerializationException"
     # These calls exercise boto3's automatic response checksum verification too.
     assert ddb.get_item(TableName="records", Key={"pk": {"S": "key"}})["Item"]["binary"]["B"] == b"\0\xff"
+
+
+@pytest.mark.parametrize("operation", ["put_item", "update_item", "delete_item"])
+def test_condition_failure_option_returns_original_typed_item_without_writing(emulator, operation):
+    _, endpoint, _ = emulator()
+    ddb = client(endpoint)
+    table(ddb)
+    key = {"pk": {"S": "key"}}
+    original = {**key, "payload": {"B": b"\x00\xff"}, "document": {"M": {"revision": {"N": "9007199254740993"}}}}
+    ddb.put_item(TableName="records", Item=original)
+    arguments = {"Item": {**key, "replacement": {"BOOL": True}}} if operation == "put_item" else {"Key": key}
+    if operation == "update_item":
+        arguments.update(UpdateExpression="SET replacement=:yes", ExpressionAttributeValues={":yes": {"BOOL": True}})
+    for option in [None, "NONE", "ALL_OLD"]:
+        with pytest.raises(ClientError) as error:
+            getattr(ddb, operation)(TableName="records", **arguments, ConditionExpression="attribute_not_exists(pk)", **({"ReturnValuesOnConditionCheckFailure": option} if option else {}))
+        assert error.value.response["Error"]["Code"] == "ConditionalCheckFailedException"
+        if option == "ALL_OLD":
+            assert error.value.response["Item"] == original
+        else:
+            assert "Item" not in error.value.response
+        assert ddb.get_item(TableName="records", Key=key)["Item"] == original
+    with pytest.raises(ClientError) as error:
+        getattr(ddb, operation)(TableName="records", **arguments, ConditionExpression="attribute_exists(pk)", ReturnValuesOnConditionCheckFailure="INVALID")
+    assert error.value.response["Error"]["Code"] == "ValidationException"
+    assert ddb.get_item(TableName="records", Key=key)["Item"] == original
+
+
+def test_condition_failure_without_existing_item_has_no_item_member(emulator):
+    _, endpoint, _ = emulator()
+    ddb = client(endpoint)
+    table(ddb)
+    with pytest.raises(ClientError) as error:
+        ddb.put_item(TableName="records", Item={"pk": {"S": "missing"}}, ConditionExpression="attribute_exists(pk)", ReturnValuesOnConditionCheckFailure="ALL_OLD")
+    assert error.value.response["Error"]["Code"] == "ConditionalCheckFailedException"
+    assert "Item" not in error.value.response
+    assert ddb.scan(TableName="records")["Count"] == 0

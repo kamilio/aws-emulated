@@ -1636,6 +1636,7 @@ fn s3_error(status: StatusCode, code: &str, message: &str) -> Error {
         code: code.into(),
         message: message.into(),
         status,
+        details: serde_json::Map::new(),
     }
 }
 fn invalid(message: &str) -> Error {

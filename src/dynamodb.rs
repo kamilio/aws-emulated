@@ -58,11 +58,12 @@ pub fn respond(result: Result<Value, Error>) -> axum::response::Response {
     use axum::{http::StatusCode, response::IntoResponse};
     let (status, value, code) = match result {
         Ok(value) => (StatusCode::OK, value, None),
-        Err(error) => (
-            error.status,
-            json!({"__type":error.code,"message":error.message}),
-            Some(error.code),
-        ),
+        Err(error) => {
+            let mut value = error.details;
+            value.insert("__type".into(), json!(error.code));
+            value.insert("message".into(), json!(error.message));
+            (error.status, Value::Object(value), Some(error.code))
+        }
     };
     let body = serde_json::to_vec(&value).expect("JSON value serialization");
     let checksum = crc::Crc::<u32>::new(&crc::CRC_32_ISO_HDLC).checksum(&body);
@@ -504,6 +505,15 @@ fn stored(db: &Connection, table: &Table, key: &str) -> Result<Option<Value>, Er
         .transpose()
 }
 fn condition(input: &Value, existing: Option<&Value>) -> Result<(), Error> {
+    let failure_values = match input.get("ReturnValuesOnConditionCheckFailure") {
+        Some(value) => value
+            .as_str()
+            .ok_or_else(|| invalid("Invalid ReturnValuesOnConditionCheckFailure"))?,
+        None => "NONE",
+    };
+    if !matches!(failure_values, "NONE" | "ALL_OLD") {
+        return Err(invalid("Invalid ReturnValuesOnConditionCheckFailure"));
+    }
     let condition = match expressions::parse(input, "ConditionExpression")? {
         Some(condition) => Some(condition),
         None => legacy::conditions(input, "Expected")?,
@@ -511,10 +521,16 @@ fn condition(input: &Value, existing: Option<&Value>) -> Result<(), Error> {
     if let Some(condition) = condition
         && !condition.evaluate(existing.unwrap_or(&Value::Null))
     {
-        return Err(Error::new(
+        let mut error = Error::new(
             "ConditionalCheckFailedException",
             "The conditional request failed",
-        ));
+        );
+        if failure_values == "ALL_OLD"
+            && let Some(existing) = existing
+        {
+            error.details.insert("Item".into(), existing.clone());
+        }
+        return Err(error);
     }
     Ok(())
 }
