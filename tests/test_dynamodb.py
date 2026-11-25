@@ -216,7 +216,7 @@ def test_expression_and_legacy_updates_return_values_and_atomic_failures(emulato
         assert error.value.response["Error"]["Code"] == "ValidationException"
         assert ddb.get_item(TableName="records", Key=key)["Item"] == current
     with pytest.raises(ClientError) as error:
-        ddb.update_item(TableName="records", Key=key, UpdateExpression="SET counter=:new", ExpressionAttributeValues={":new": {"N": "0"}}, ConditionExpression="attribute_not_exists(pk)")
+        ddb.update_item(TableName="records", Key=key, UpdateExpression="SET #counter=:new", ExpressionAttributeNames={"#counter": "counter"}, ExpressionAttributeValues={":new": {"N": "0"}}, ConditionExpression="attribute_not_exists(pk)")
     assert error.value.response["Error"]["Code"] == "ConditionalCheckFailedException"
     assert ddb.get_item(TableName="records", Key=key)["Item"] == current
 

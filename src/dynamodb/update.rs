@@ -1,4 +1,8 @@
-use super::{Table, condition, invalid, key, stored, values};
+use super::{
+    Table, condition,
+    expressions::{self, Operand, Parser, Part, Path},
+    invalid, key, stored, values,
+};
 use crate::Error;
 use bigdecimal::BigDecimal;
 use rusqlite::{Connection, params};
@@ -49,7 +53,7 @@ pub(super) fn handle(db: &Connection, table: &Table, input: &Value) -> Result<Va
         }
         operations
     } else {
-        expression(input)?
+        expression(input, &item)?
     };
     let mut changed = BTreeSet::new();
     for (name, action, value) in operations {
@@ -161,75 +165,134 @@ pub(super) fn handle(db: &Connection, table: &Table, input: &Value) -> Result<Va
     Ok(result)
 }
 
-fn expression(input: &Value) -> Result<Vec<(String, String, Option<Value>)>, Error> {
+fn expression(
+    input: &Value,
+    original: &Value,
+) -> Result<Vec<(String, String, Option<Value>)>, Error> {
     let source = input["UpdateExpression"]
         .as_str()
-        .filter(|value| !value.trim().is_empty())
         .ok_or_else(|| invalid("UpdateExpression or AttributeUpdates is required"))?;
-    let spaced = source.replace('=', " = ").replace(',', " , ");
-    let tokens: Vec<_> = spaced.split_whitespace().collect();
-    let mut index = 0;
+    let mut parser = Parser::new(source, input)?;
     let mut seen = BTreeSet::new();
     let mut operations = Vec::new();
     let clause = |value: &str| matches!(value, "SET" | "REMOVE" | "ADD" | "DELETE");
-    while index < tokens.len() {
-        let action = tokens[index];
-        index += 1;
-        if !clause(action) || !seen.insert(action) {
+    while parser.peek().is_some() {
+        let action = parser.take()?;
+        if !clause(&action) || !seen.insert(action.clone()) {
             return Err(invalid("Invalid or repeated update clause"));
         }
         loop {
-            let name = *tokens
-                .get(index)
-                .ok_or_else(|| invalid("Missing update path"))?;
-            index += 1;
-            let name = if name.starts_with('#') {
-                input["ExpressionAttributeNames"][name]
-                    .as_str()
-                    .ok_or_else(|| invalid("Undefined expression attribute name"))?
-            } else {
-                if name.is_empty()
-                    || !name
-                        .bytes()
-                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-                {
-                    return Err(Error::unsupported("Nested update paths"));
-                }
-                name
+            let path = parser.path()?;
+            let [Part::Name(name)] = path.as_slice() else {
+                return Err(Error::unsupported("Nested update paths"));
             };
-            if action == "SET" {
-                if tokens.get(index) != Some(&"=") {
-                    return Err(invalid("SET requires an equals sign"));
+            let value = match action.as_str() {
+                "SET" => {
+                    parser.expect("=")?;
+                    let left = ValueExpression::parse(&mut parser, 0)?;
+                    let value = if matches!(parser.peek(), Some("+" | "-")) {
+                        let operator = parser.take()?;
+                        let right = ValueExpression::parse(&mut parser, 0)?;
+                        let left = left.evaluate(original)?;
+                        let right = right.evaluate(original)?;
+                        let (Some(left), Some(right)) = (left["N"].as_str(), right["N"].as_str())
+                        else {
+                            return Err(invalid("Arithmetic operands must be numbers"));
+                        };
+                        let left = BigDecimal::from_str(left).expect("validated number");
+                        let right = BigDecimal::from_str(right).expect("validated number");
+                        let result = if operator == "+" {
+                            left + right
+                        } else {
+                            left - right
+                        };
+                        json!({"N":values::number(&result.to_string())?})
+                    } else {
+                        left.evaluate(original)?
+                    };
+                    Some(value)
                 }
-                index += 1;
-            }
-            let value = if action == "REMOVE" {
-                None
-            } else {
-                let token = *tokens
-                    .get(index)
-                    .ok_or_else(|| invalid("Missing update operand"))?;
-                index += 1;
-                if !token.starts_with(':') {
-                    return Err(Error::unsupported("Update operand expressions"));
+                "ADD" | "DELETE" => {
+                    if !parser.peek().is_some_and(|token| token.starts_with(':')) {
+                        return Err(invalid("ADD and DELETE require a value placeholder"));
+                    }
+                    let Operand::Literal(value) = parser.operand()? else {
+                        unreachable!("value placeholder")
+                    };
+                    Some(value)
                 }
-                Some(
-                    input["ExpressionAttributeValues"]
-                        .get(token)
-                        .cloned()
-                        .ok_or_else(|| invalid("Undefined expression attribute value"))?,
-                )
+                "REMOVE" => None,
+                _ => unreachable!("validated clause"),
             };
-            operations.push((name.into(), action.into(), value));
-            if tokens.get(index) == Some(&",") {
-                index += 1;
+            operations.push((name.clone(), action.clone(), value));
+            if parser.accept(",") {
                 continue;
             }
-            if index == tokens.len() || clause(tokens[index]) {
+            if parser.peek().is_none_or(clause) {
                 break;
             }
-            return Err(Error::unsupported("Update operand expressions"));
+            return Err(invalid("Unexpected update expression token"));
         }
     }
+    if operations.is_empty() {
+        return Err(invalid("UpdateExpression must contain an action"));
+    }
     Ok(operations)
+}
+
+enum ValueExpression {
+    Literal(Value),
+    Path(Path),
+    IfNotExists(Path, Box<Self>),
+    ListAppend(Box<Self>, Box<Self>),
+}
+impl ValueExpression {
+    fn parse(parser: &mut Parser<'_>, depth: usize) -> Result<Self, Error> {
+        if depth >= 128 {
+            return Err(invalid("Expression nesting is too deep"));
+        }
+        if parser.accept("if_not_exists") {
+            parser.expect("(")?;
+            let path = parser.path()?;
+            parser.expect(",")?;
+            let fallback = Self::parse(parser, depth + 1)?;
+            parser.expect(")")?;
+            return Ok(Self::IfNotExists(path, Box::new(fallback)));
+        }
+        if parser.accept("list_append") {
+            parser.expect("(")?;
+            let left = Self::parse(parser, depth + 1)?;
+            parser.expect(",")?;
+            let right = Self::parse(parser, depth + 1)?;
+            parser.expect(")")?;
+            return Ok(Self::ListAppend(Box::new(left), Box::new(right)));
+        }
+        match parser.operand()? {
+            Operand::Literal(value) => Ok(Self::Literal(value)),
+            Operand::Path(path) => Ok(Self::Path(path)),
+            Operand::Size(_) => Err(invalid("size is not supported in update expressions")),
+        }
+    }
+
+    fn evaluate(&self, original: &Value) -> Result<Value, Error> {
+        match self {
+            Self::Literal(value) => Ok(value.clone()),
+            Self::Path(path) => expressions::read(original, path)
+                .cloned()
+                .ok_or_else(|| invalid("Update operand refers to a nonexistent attribute")),
+            Self::IfNotExists(path, fallback) => match expressions::read(original, path) {
+                Some(value) => Ok(value.clone()),
+                None => fallback.evaluate(original),
+            },
+            Self::ListAppend(left, right) => {
+                let left = left.evaluate(original)?;
+                let right = right.evaluate(original)?;
+                let (Some(left), Some(right)) = (left["L"].as_array(), right["L"].as_array())
+                else {
+                    return Err(invalid("list_append operands must be lists"));
+                };
+                Ok(json!({"L":left.iter().chain(right).cloned().collect::<Vec<_>>()}))
+            }
+        }
+    }
 }

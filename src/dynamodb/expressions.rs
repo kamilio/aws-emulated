@@ -93,10 +93,10 @@ impl<'a> Parser<'a> {
             input,
         })
     }
-    fn peek(&self) -> Option<&str> {
+    pub(super) fn peek(&self) -> Option<&str> {
         self.tokens.get(self.position).map(String::as_str)
     }
-    fn take(&mut self) -> Result<String, Error> {
+    pub(super) fn take(&mut self) -> Result<String, Error> {
         let token = self
             .tokens
             .get(self.position)
@@ -105,7 +105,7 @@ impl<'a> Parser<'a> {
         self.position += 1;
         Ok(token)
     }
-    fn accept(&mut self, token: &str) -> bool {
+    pub(super) fn accept(&mut self, token: &str) -> bool {
         if self.peek() == Some(token) {
             self.position += 1;
             true
@@ -113,7 +113,7 @@ impl<'a> Parser<'a> {
             false
         }
     }
-    fn expect(&mut self, token: &str) -> Result<(), Error> {
+    pub(super) fn expect(&mut self, token: &str) -> Result<(), Error> {
         if self.accept(token) {
             Ok(())
         } else {
@@ -236,7 +236,7 @@ impl<'a> Parser<'a> {
             _ => Err(invalid("Invalid comparison operator")),
         }
     }
-    fn operand(&mut self) -> Result<Operand, Error> {
+    pub(super) fn operand(&mut self) -> Result<Operand, Error> {
         if self.peek().is_some_and(|token| token.starts_with(':')) {
             let token = self.take()?;
             if token.len() == 1 {
