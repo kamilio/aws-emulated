@@ -1,5 +1,7 @@
 mod chunked;
 mod encryption;
+mod lifecycle;
+pub use lifecycle::expire;
 mod multipart;
 mod notifications;
 pub use notifications::deliver;
@@ -99,6 +101,7 @@ pub fn handle(
 ) -> Response {
     let mut ctx = ctx.clone();
     let result = ctx.resolve_credentials(store, headers, uri).and_then(|_| {
+        expire(store)?;
         if header(headers, "content-encoding")
             .split(',')
             .any(|value| value.trim().eq_ignore_ascii_case("aws-chunked"))
@@ -301,6 +304,9 @@ fn bucket_operation(
     config: &Value,
     body: &[u8],
 ) -> Result<Response, Error> {
+    if query.contains_key("lifecycle") {
+        return lifecycle::configuration(db, method, bucket, headers, config, body);
+    }
     if query.contains_key("notification") {
         return notifications::configuration(
             db, ctx, method, bucket, region, headers, config, body,
@@ -375,7 +381,7 @@ fn bucket_operation(
         for entry in entries {
             let key = child_text(entry, "Key").ok_or_else(|| invalid("Missing object key"))?;
             let version = child_text(entry, "VersionId");
-            let (id, marker) = delete_object(db, bucket, key, version, config)?;
+            let (id, marker) = delete_object(db, bucket, key, version, config, false)?;
             if !quiet {
                 result.push_str(&format!(
                     "<Deleted>{}{}{}{}</Deleted>",
@@ -812,7 +818,7 @@ fn object_operation(
     if method == Method::DELETE && !query.contains_key("tagging") {
         let existing = load_object(db, bucket, key, version, false)?;
         conditions(headers, existing.as_ref().filter(|o| !o.deleted), false)?;
-        let (id, marker) = delete_object(db, bucket, key, version, config)?;
+        let (id, marker) = delete_object(db, bucket, key, version, config, false)?;
         let mut result = vec![];
         if version.is_some() || config.get("versioning").is_some() {
             result.push(("x-amz-version-id", id));
@@ -930,6 +936,9 @@ fn object_operation(
             Some((data.len(), &etag)),
         )?;
         let mut result = vec![("etag", etag.clone())];
+        if let Some(expiration) = lifecycle::header(config, key, data.len(), &tags, modified)? {
+            result.push(("x-amz-expiration", expiration));
+        }
         result.extend(
             stored_headers
                 .iter()
@@ -1088,6 +1097,18 @@ fn object_operation(
         ("last-modified", http_date(object.modified)),
         ("accept-ranges", "bytes".into()),
     ];
+    let current: bool = version.is_none()
+        || db.query_row(
+            "SELECT version=?3 FROM s3_objects WHERE bucket=?1 AND key=?2 ORDER BY id DESC LIMIT 1",
+            params![bucket, key, object.version],
+            |r| r.get(0),
+        )?;
+    if current
+        && let Some(expiration) =
+            lifecycle::header(config, key, object.size, &object.tags, object.modified)?
+    {
+        result.push(("x-amz-expiration", expiration));
+    }
     if config.get("versioning").is_some() || version.is_some() {
         result.push(("x-amz-version-id", object.version));
     }
@@ -1254,6 +1275,7 @@ fn write_object(
     } else {
         "null".into()
     };
+    db.execute("UPDATE s3_objects SET noncurrent_at=?3 WHERE id=(SELECT max(id) FROM s3_objects WHERE bucket=?1 AND key=?2)",params![bucket,key,modified])?;
     if !enabled {
         db.execute(
             "DELETE FROM s3_objects WHERE bucket=?1 AND key=?2 AND version='null'",
@@ -1271,7 +1293,13 @@ fn delete_object(
     key: &str,
     version: Option<&str>,
     config: &Value,
+    lifecycle: bool,
 ) -> Result<(String, bool), Error> {
+    let removed_event = if lifecycle {
+        "LifecycleExpiration:Delete"
+    } else {
+        "ObjectRemoved:Delete"
+    };
     if let Some(version) = version {
         let existing = load_object(db, bucket, key, Some(version), false)?;
         let marker = existing.as_ref().is_some_and(|o| o.deleted);
@@ -1279,16 +1307,9 @@ fn delete_object(
             "DELETE FROM s3_objects WHERE bucket=?1 AND key=?2 AND version=?3",
             params![bucket, key, version],
         )?;
+        db.execute("UPDATE s3_objects SET noncurrent_at=NULL WHERE id=(SELECT max(id) FROM s3_objects WHERE bucket=?1 AND key=?2)",params![bucket,key])?;
         if existing.is_some() {
-            notifications::emit(
-                db,
-                bucket,
-                key,
-                config,
-                "ObjectRemoved:Delete",
-                version,
-                None,
-            )?;
+            notifications::emit(db, bucket, key, config, removed_event, version, None)?;
         }
         return Ok((version.into(), marker));
     }
@@ -1313,7 +1334,11 @@ fn delete_object(
             bucket,
             key,
             config,
-            "ObjectRemoved:DeleteMarkerCreated",
+            if lifecycle {
+                "LifecycleExpiration:DeleteMarkerCreated"
+            } else {
+                "ObjectRemoved:DeleteMarkerCreated"
+            },
             &id,
             None,
         )?;
@@ -1324,15 +1349,7 @@ fn delete_object(
         params![bucket, key],
     )?;
     if removed > 0 {
-        notifications::emit(
-            db,
-            bucket,
-            key,
-            config,
-            "ObjectRemoved:Delete",
-            "null",
-            None,
-        )?;
+        notifications::emit(db, bucket, key, config, removed_event, "null", None)?;
     }
     Ok(("null".into(), false))
 }

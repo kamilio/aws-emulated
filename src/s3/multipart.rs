@@ -388,6 +388,7 @@ pub(super) fn object(
     let mut stored = upload.headers;
     stored.insert(checksum_header.clone(), checksum.clone());
     stored.insert("x-amz-checksum-type".into(), upload.checksum_type.clone());
+    let modified = now();
     let version = write_object(
         db,
         bucket,
@@ -397,7 +398,7 @@ pub(super) fn object(
         &etag,
         &stored,
         &upload.tags,
-        now(),
+        modified,
     )?;
     let object_id = db.last_insert_rowid();
     for (number, size, checksum) in &parts {
@@ -431,6 +432,14 @@ pub(super) fn object(
             field("ChecksumType", &upload.checksum_type)
         ),
     );
+    if let Some(expiration) = lifecycle::header(config, key, data.len(), &upload.tags, modified)? {
+        response.headers_mut().insert(
+            "x-amz-expiration",
+            expiration
+                .parse()
+                .map_err(|_| invalid("Invalid expiration header"))?,
+        );
+    }
     response.headers_mut().insert(
         "x-amz-checksum-type",
         upload.checksum_type.parse().expect("checksum type"),

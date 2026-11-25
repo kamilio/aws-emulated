@@ -88,6 +88,9 @@ fn parse(ctx: &Context, body: &[u8]) -> Result<(Vec<Target>, bool), Error> {
                     | "s3:ObjectRemoved:*"
                     | "s3:ObjectRemoved:Delete"
                     | "s3:ObjectRemoved:DeleteMarkerCreated"
+                    | "s3:LifecycleExpiration:*"
+                    | "s3:LifecycleExpiration:Delete"
+                    | "s3:LifecycleExpiration:DeleteMarkerCreated"
             ) {
                 return Err(Error::unsupported(&format!(
                     "S3 notification event {event}"
@@ -342,6 +345,12 @@ pub(super) fn emit(
     }
     let sequence:i64 = db.query_row("INSERT INTO s3_notification_sequences(bucket,key,sequence) VALUES(?1,?2,1) ON CONFLICT(bucket,key) DO UPDATE SET sequence=sequence+1 RETURNING sequence", params![bucket,key], |r| r.get(0))?;
     let mut record = json!({"eventVersion":"2.1","eventSource":"aws:s3","awsRegion":ctx.region,"eventTime":timestamp(now()),"eventName":event,"userIdentity":{"principalId":ctx.account},"responseElements":{"x-amz-request-id":uuid::Uuid::new_v4().to_string(),"x-amz-id-2":"local"},"s3":{"s3SchemaVersion":"1.0","bucket":{"name":bucket,"ownerIdentity":{"principalId":ctx.account},"arn":format!("arn:{}:s3:::{bucket}",ctx.partition())},"object":{"key":encoded(key),"sequencer":format!("{sequence:016X}")}}});
+    let lifecycle = event.starts_with("LifecycleExpiration:");
+    if lifecycle {
+        record["eventVersion"] = json!("2.3");
+        record["userIdentity"]["principalId"] = json!("s3.amazonaws.com");
+        record["requestParameters"] = json!({"sourceIPAddress":"s3.amazonaws.com"});
+    }
     if config.get("versioning").is_some() {
         record["s3"]["object"]["versionId"] = json!(version);
     }
@@ -350,14 +359,18 @@ pub(super) fn emit(
         record["s3"]["object"]["eTag"] = json!(etag.trim_matches('"'));
     }
     if eventbridge {
-        let deleted = event.starts_with("ObjectRemoved:");
+        let deleted = event.starts_with("ObjectRemoved:") || lifecycle;
         let reason = match event {
             "ObjectCreated:Put" => "PutObject",
             "ObjectCreated:Copy" => "CopyObject",
             "ObjectCreated:CompleteMultipartUpload" => "CompleteMultipartUpload",
+            _ if lifecycle => "Lifecycle Expiration",
             _ => "DeleteObject",
         };
         let mut detail = json!({"version":"0","bucket":{"name":bucket},"object":{"key":key,"sequencer":record["s3"]["object"]["sequencer"]},"request-id":record["responseElements"]["x-amz-request-id"],"requester":ctx.account,"reason":reason});
+        if lifecycle {
+            detail["requester"] = json!("s3.amazonaws.com");
+        }
         if config.get("versioning").is_some() {
             detail["object"]["version-id"] = json!(version);
         }
@@ -366,7 +379,7 @@ pub(super) fn emit(
             detail["object"]["etag"] = json!(etag.trim_matches('"'));
         }
         if deleted {
-            detail["deletion-type"] = json!(if event == "ObjectRemoved:DeleteMarkerCreated" {
+            detail["deletion-type"] = json!(if event.ends_with(":DeleteMarkerCreated") {
                 "Delete Marker Created"
             } else {
                 "Permanently Deleted"

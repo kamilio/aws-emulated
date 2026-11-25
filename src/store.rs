@@ -149,6 +149,13 @@ impl Store {
         CREATE TABLE IF NOT EXISTS s3_notifications (id INTEGER PRIMARY KEY AUTOINCREMENT,account TEXT NOT NULL,region TEXT NOT NULL,target TEXT NOT NULL,document TEXT NOT NULL,available INTEGER NOT NULL,attempts INTEGER NOT NULL DEFAULT 0,last_error TEXT);
         CREATE INDEX IF NOT EXISTS s3_notifications_due ON s3_notifications(available);")?;
         #[cfg(feature = "s3")]
+        if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('s3_objects') WHERE name='noncurrent_at')",[],|r|r.get::<_,bool>(0))? {
+            connection.execute_batch("BEGIN IMMEDIATE;
+                ALTER TABLE s3_objects ADD COLUMN noncurrent_at INTEGER;
+                UPDATE s3_objects SET noncurrent_at=(SELECT newer.modified FROM s3_objects newer WHERE newer.bucket=s3_objects.bucket AND newer.key=s3_objects.key AND newer.id>s3_objects.id ORDER BY newer.id LIMIT 1);
+                COMMIT;")?;
+        }
+        #[cfg(feature = "s3")]
         for table in ["s3_objects", "s3_upload_parts"] {
             let mut statement = connection.prepare(&format!("PRAGMA table_info({table})"))?;
             let columns = statement
