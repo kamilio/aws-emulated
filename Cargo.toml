@@ -15,7 +15,7 @@ name = "s3"
 required-features = ["s3"]
 
 [features]
-default = ["cli", "s3", "sqs", "ec2", "msk", "sts", "kms", "secretsmanager", "iam", "ssm", "sns"]
+default = ["cli", "s3", "sqs", "ec2", "msk", "sts", "kms", "secretsmanager", "iam", "ssm", "sns", "dynamodb"]
 cli = ["dep:clap", "dep:tracing-subscriber", "dep:quick-xml"]
 s3 = ["dep:base64", "dep:md-5", "dep:chrono", "dep:percent-encoding", "dep:roxmltree", "dep:crc", "dep:sha1", "dep:sha2", "dep:quick-xml"]
 sqs = ["dep:base64", "dep:md-5", "dep:sha2", "dep:aes-gcm"]
@@ -27,10 +27,12 @@ secretsmanager = ["dep:base64"]
 iam = ["dep:chrono", "dep:percent-encoding", "dep:sha2"]
 ssm = ["dep:base64", "dep:regex"]
 sns = ["dep:base64", "dep:chrono", "dep:sha2", "dep:ipnet"]
+dynamodb = ["dep:base64", "dep:bigdecimal"]
 
 [dependencies]
 axum = "0.8"
 base64 = { version = "0.22", optional = true }
+bigdecimal = { version = "0.4", optional = true }
 clap = { version = "4", features = ["derive", "env"], optional = true }
 md-5 = { version = "0.10", optional = true }
 ipnet = { version = "2", optional = true }

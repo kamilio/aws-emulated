@@ -42,6 +42,7 @@ Credentials select local state; they are not authenticated against AWS. A twelve
 | Service | Implemented and exercised | Material gaps |
 | --- | --- | --- |
 | S3 | Persistent buckets and objects, versions/delete markers, conditional writes, byte ranges, checksums, copies, tags, listing/pagination, presigned URL routing, persistent multipart uploads and part checksums, AWS chunked payload decoding, optional SSE-KMS, multipart copies and individual-part reads; Terraform bucket configuration and objects | Lifecycle/replication/notifications and signature/policy enforcement absent; 128 MiB object/request limit |
+| DynamoDB | Persistent tables, tags, typed items, put/get/delete/update, conditional existence checks, batches, scans and projection/pagination; Terraform table/item lifecycle and S3-backend locks | No queries/indexes, general expressions, transactions, streams, TTL expiration, backups/PITR, global tables, encryption or policy enforcement; incomplete batch capacity/response-limit behavior |
 | SQS | Standard/FIFO queues, send/receive/delete, batches, visibility, long polling, delay, deduplication, dead letters, attributes, tags, managed/KMS message encryption, JSON and Query/XML, restart persistence | Partial validation and policy semantics; no IAM enforcement or KMS data-key cache; incomplete API coverage |
 | SNS | Persistent standard/FIFO topics and SQS subscriptions, raw/enveloped delivery, filters, tags/policies, batches, deduplication, durable retries and dead letters | SQS delivery only; no HTTP/email/SMS/mobile/Lambda/Firehose delivery, signed notification envelopes, topic encryption, archives/replay, feedback logs or policy enforcement |
 | EC2 | VPCs, subnets, security groups and rules, network interfaces with IPv4 allocation, secondary addresses and attributes, tags, filters, DNS attributes; route tables, subnet/main associations, IPv4 routes, internet gateways, and default ACL metadata; QEMU instance launch/stop/start/termination, console output, root volumes and crash recovery | No VPC traffic routing or firewall enforcement; most EC2 APIs absent; see VM limits below |
@@ -54,11 +55,11 @@ Credentials select local state; they are not authenticated against AWS. A twelve
 
 MSK supports `auto.create.topics.enable` and `default.replication.factor` configuration properties. Other properties fail explicitly. `kafkaVersion` is control-plane metadata, not a selection of a different broker binary. Redpanda implements Kafka's protocol and does not reproduce every Apache Kafka behavior. A small Rust proxy translates even replication counts in `CreateTopics` into explicit assignments, which Redpanda accepts.
 
-Other Floci services, including DynamoDB, Lambda, ECS, RDS, ELB, and CloudWatch, remain unimplemented.
+Other Floci services, including Lambda, ECS, RDS, ELB, and CloudWatch, remain unimplemented.
 
 ## Select services or embed a module
 
-Cargo features select the services included in the build: `s3`, `sqs`, `ec2`, `msk`, `sts`, `kms`, `secretsmanager`, `iam`, `ssm`, and `sns`. The default build includes them all. `msk` also enables `ec2` because clusters validate their VPC subnets and security groups. `cli` includes the executable and command-line parser.
+Cargo features select the services included in the build: `s3`, `sqs`, `ec2`, `msk`, `sts`, `kms`, `secretsmanager`, `iam`, `ssm`, `sns`, and `dynamodb`. The default build includes them all. `msk` also enables `ec2` because clusters validate their VPC subnets and security groups. `cli` includes the executable and command-line parser.
 
 Run only S3:
 
@@ -82,7 +83,19 @@ let router = aws_mock::s3::router("data/s3.sqlite", "http://127.0.0.1:4566")?;
 axum::serve(listener, router).await?;
 ```
 
-The caller supplies Axum and Tokio. A complete executable example is in [examples/s3.rs](examples/s3.rs); run it with `cargo run --no-default-features --features s3 --example s3`. The S3 library build excludes Kafka protocol, VM support, Redpanda's HTTP client, and CLI dependencies. KMS also has an embedded router: select `features = ["kms"]` and call `aws_mock::kms::router("data/kms.sqlite")`. Its endpoint is independent of S3. Secrets Manager similarly exposes `aws_mock::secretsmanager::router("data/secrets.sqlite")` with only `features = ["secretsmanager"]`. Parameter Store exposes `aws_mock::ssm::router("data/parameters.sqlite")` with `features = ["ssm"]`. Other services currently support selection in the standalone build; their embedded router APIs are still to come.
+The caller supplies Axum and Tokio. A complete executable example is in [examples/s3.rs](examples/s3.rs); run it with `cargo run --no-default-features --features s3 --example s3`. The S3 library build excludes Kafka protocol, VM support, Redpanda's HTTP client, and CLI dependencies. KMS also has an embedded router: select `features = ["kms"]` and call `aws_mock::kms::router("data/kms.sqlite")`. Its endpoint is independent of S3. Secrets Manager similarly exposes `aws_mock::secretsmanager::router("data/secrets.sqlite")` with only `features = ["secretsmanager"]`. Parameter Store exposes `aws_mock::ssm::router("data/parameters.sqlite")` with `features = ["ssm"]`. DynamoDB exposes `aws_mock::dynamodb::router("data/dynamodb.sqlite")` with `features = ["dynamodb"]`. Other services currently support selection in the standalone build; their embedded router APIs are still to come.
+
+## DynamoDB
+
+Select `dynamodb` for persistent tables and typed items, or `cli,dynamodb` for a standalone DynamoDB server. It creates only its own tables and requires no other service. The embedded Axum router also works without the CLI.
+
+Tables support string, number and binary hash/range keys, provisioned/on-demand billing settings, table classes, deletion protection, tags and listing. Item operations preserve nested maps/lists, binary values and sets. Numbers use exact decimal arithmetic with DynamoDB's 38-digit precision and magnitude bounds; numerically equivalent key strings identify the same item. Writes validate the 400 KiB item limit using decoded binary bytes. Single operations and batches commit atomically in SQLite, so failed validation or conditional writes do not leave partial changes.
+
+`UpdateItem` accepts legacy `AttributeUpdates` and top-level `SET`, `REMOVE`, `ADD` and `DELETE` expressions with value placeholders. Numeric increments and set operations work, including concurrent writers. `attribute_exists` and `attribute_not_exists` conditions support Terraform's conditional lock writes. Projections select top-level attributes, including names escaped through aliases. Scans paginate at the requested item limit or 1 MiB of evaluated item data, before projection. Unsupported expression forms fail explicitly. Capacity, billing and warm-throughput fields describe configuration and readiness; they do not throttle local traffic.
+
+Queries, secondary indexes, nested/arithmetic/function expressions, general conditions/filters, transactions, streams, TTL expiration, backups/PITR, replication, encryption and IAM/resource-policy enforcement remain unimplemented. Batch-get response-size limits and complete consumed-capacity reporting also remain incomplete. Items are stored unencrypted in the local database.
+
+The Terraform fixture exercises table/item creation, reads, billing/tag/item updates, crash recovery, zero-change plans and destroy. Existing S3 backend configurations using `dynamodb_table` pass real state writes, checksum records, lock-conflict detection, restart recovery and destroy, with both plaintext and KMS-encrypted state objects. SDK checks cover exact numeric keys, byte limits, concurrent lock acquisition and counters, batch rollback, scan pagination, account/region isolation and persistent data. Sixteen applicable Floci DynamoDB tests pass; queries/indexes and enabling PITR are outside this coverage.
 
 ## SQS encryption
 

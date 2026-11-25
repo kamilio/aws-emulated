@@ -28,3 +28,6 @@ pub mod sqs;
 
 #[cfg(feature = "sns")]
 pub mod sns;
+
+#[cfg(feature = "dynamodb")]
+pub mod dynamodb;

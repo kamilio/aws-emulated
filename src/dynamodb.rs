@@ -1,0 +1,742 @@
+//! Persistent DynamoDB tables and typed items, selectable independently of other services.
+mod update;
+mod values;
+use crate::{Context, Error, Store};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::{Map, Value, json};
+use std::collections::BTreeSet;
+
+/// Open the DynamoDB JSON endpoint without the standalone CLI or other services.
+pub fn router(
+    data: impl AsRef<std::path::Path>,
+) -> Result<axum::Router, Box<dyn std::error::Error>> {
+    use axum::{
+        body::Bytes,
+        extract::State,
+        http::{HeaderMap, Method, Uri},
+        response::IntoResponse,
+    };
+    let store = std::sync::Arc::new(Store::open(data.as_ref())?);
+    Ok(axum::Router::new()
+        .fallback(
+            |State(store): State<std::sync::Arc<Store>>,
+             method: Method,
+             uri: Uri,
+             headers: HeaderMap,
+             body: Bytes| async move {
+                let result = (|| {
+                    if method != Method::POST {
+                        return Err(Error::unsupported("DynamoDB HTTP method"));
+                    }
+                    let action = headers
+                        .get("x-amz-target")
+                        .and_then(|value| value.to_str().ok())
+                        .and_then(|value| value.strip_prefix("DynamoDB_20120810."))
+                        .ok_or_else(|| invalid("Missing DynamoDB action"))?;
+                    let input: Value = serde_json::from_slice(&body)?;
+                    let endpoint = headers
+                        .get("host")
+                        .and_then(|value| value.to_str().ok())
+                        .unwrap_or_default();
+                    let mut ctx = Context::from_request(&headers, &uri, endpoint);
+                    ctx.resolve_credentials(&store, &headers, &uri)?;
+                    handle(&store, &ctx, action, &input)
+                })();
+                match result {
+                    Ok(value) => (
+                        [("content-type", "application/x-amz-json-1.0")],
+                        axum::Json(value),
+                    )
+                        .into_response(),
+                    Err(error) => error.json_response(),
+                }
+            },
+        )
+        .layer(axum::extract::DefaultBodyLimit::max(20 * 1024 * 1024))
+        .with_state(store))
+}
+
+struct Table {
+    id: i64,
+    description: Value,
+    tags: Map<String, Value>,
+}
+
+pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
+    let mut db = store.lock()?;
+    let tx = db.transaction()?;
+    let result = match action {
+        "CreateTable" => create(&tx, ctx, input)?,
+        "ListTables" => {
+            let limit = limit(input, "Limit", 100, 100)?;
+            let start = input["ExclusiveStartTableName"]
+                .as_str()
+                .unwrap_or_default();
+            let mut statement = tx.prepare("SELECT name FROM dynamodb_tables WHERE account=?1 AND region=?2 AND name>?3 ORDER BY name LIMIT ?4")?;
+            let mut names = statement
+                .query_map(params![ctx.account, ctx.region, start, limit + 1], |row| {
+                    row.get::<_, String>(0)
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut result = json!({});
+            if names.len() > limit as usize {
+                names.pop();
+                result["LastEvaluatedTableName"] = json!(names.last());
+            }
+            result["TableNames"] = json!(names);
+            result
+        }
+        "DescribeEndpoints" => {
+            json!({"Endpoints":[{"Address":ctx.endpoint.trim_start_matches("http://").trim_start_matches("https://"),"CachePeriodInMinutes":1440}]})
+        }
+        "TagResource" | "UntagResource" | "ListTagsOfResource" => {
+            let mut table = load(&tx, ctx, required(input, "ResourceArn")?)?;
+            match action {
+                "TagResource" => {
+                    table.tags.extend(tags(&input["Tags"])?);
+                    validate_tags(&table.tags)?;
+                }
+                "UntagResource" => {
+                    for key in input["TagKeys"]
+                        .as_array()
+                        .ok_or_else(|| invalid("TagKeys must be an array"))?
+                    {
+                        table.tags.remove(
+                            key.as_str()
+                                .ok_or_else(|| invalid("Tag key must be a string"))?,
+                        );
+                    }
+                }
+                _ => {}
+            }
+            tx.execute(
+                "UPDATE dynamodb_tables SET tags=?1 WHERE id=?2",
+                params![Value::Object(table.tags.clone()).to_string(), table.id],
+            )?;
+            if action == "ListTagsOfResource" {
+                json!({"Tags":table.tags.iter().map(|(key,value)|json!({"Key":key,"Value":value})).collect::<Vec<_>>()})
+            } else {
+                json!({})
+            }
+        }
+        "BatchGetItem" | "BatchWriteItem" => batch(&tx, ctx, action, input)?,
+        _ => {
+            let mut table = load(&tx, ctx, required(input, "TableName")?)?;
+            match action {
+                "DescribeTable" => json!({"Table":describe(&tx,&table)?}),
+                "DeleteTable" => {
+                    if table.description["DeletionProtectionEnabled"] == true {
+                        return Err(Error::new(
+                            "ValidationException",
+                            "Deletion protection is enabled",
+                        ));
+                    }
+                    let mut description = describe(&tx, &table)?;
+                    tx.execute("DELETE FROM dynamodb_tables WHERE id=?1", [table.id])?;
+                    description["TableStatus"] = json!("DELETING");
+                    json!({"TableDescription":description})
+                }
+                "UpdateTable" => {
+                    reject_features(input)?;
+                    for field in [
+                        "KeySchema",
+                        "AttributeDefinitions",
+                        "GlobalSecondaryIndexUpdates",
+                        "ReplicaUpdates",
+                    ] {
+                        if input.get(field).is_some() {
+                            return Err(Error::unsupported(field));
+                        }
+                    }
+                    let billing = input["BillingMode"]
+                        .as_str()
+                        .or_else(|| table.description["BillingModeSummary"]["BillingMode"].as_str())
+                        .unwrap_or("PROVISIONED");
+                    let provisioned = input
+                        .get("ProvisionedThroughput")
+                        .unwrap_or(&table.description["ProvisionedThroughput"]);
+                    let throughput = throughput(billing, provisioned)?;
+                    let mut summary = table.description["BillingModeSummary"].clone();
+                    if billing == "PAY_PER_REQUEST" && summary["BillingMode"] != billing {
+                        summary["LastUpdateToPayPerRequestDateTime"] = json!(now());
+                    }
+                    summary["BillingMode"] = json!(billing);
+                    table.description["BillingModeSummary"] = summary;
+                    table.description["ProvisionedThroughput"] = throughput;
+                    for field in ["DeletionProtectionEnabled", "TableClass"] {
+                        if let Some(value) = input.get(field) {
+                            if field == "DeletionProtectionEnabled" {
+                                if !value.is_boolean() {
+                                    return Err(invalid(
+                                        "DeletionProtectionEnabled must be a boolean",
+                                    ));
+                                }
+                                table.description[field] = value.clone();
+                            } else {
+                                table.description["TableClassSummary"] = table_class(value)?;
+                            }
+                        }
+                    }
+                    save(&tx, &table)?;
+                    json!({"TableDescription":describe(&tx,&table)?})
+                }
+                "DescribeTimeToLive" => {
+                    json!({"TimeToLiveDescription":{"TimeToLiveStatus":"DISABLED"}})
+                }
+                "DescribeContinuousBackups" => {
+                    json!({"ContinuousBackupsDescription":{"ContinuousBackupsStatus":"ENABLED","PointInTimeRecoveryDescription":{"PointInTimeRecoveryStatus":"DISABLED"}}})
+                }
+                "Scan" => scan(&tx, &table, input)?,
+                "UpdateItem" => update::handle(&tx, &table, input)?,
+                "PutItem" | "GetItem" | "DeleteItem" => item_action(&tx, &table, action, input)?,
+                _ => return Err(Error::unsupported(action)),
+            }
+        }
+    };
+    tx.commit()?;
+    Ok(result)
+}
+
+fn invalid(message: impl Into<String>) -> Error {
+    Error::new("ValidationException", message)
+}
+fn required<'a>(input: &'a Value, field: &str) -> Result<&'a str, Error> {
+    input[field]
+        .as_str()
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| invalid(format!("{field} is required")))
+}
+fn now() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("system clock")
+        .as_secs_f64()
+}
+fn limit(input: &Value, field: &str, default: i64, maximum: i64) -> Result<i64, Error> {
+    match input.get(field) {
+        None => Ok(default),
+        Some(value) => value
+            .as_i64()
+            .filter(|value| (1..=maximum).contains(value))
+            .ok_or_else(|| invalid(format!("{field} must be between 1 and {maximum}"))),
+    }
+}
+fn arn(ctx: &Context, name: &str) -> String {
+    format!(
+        "arn:{}:dynamodb:{}:{}:table/{name}",
+        ctx.partition(),
+        ctx.region,
+        ctx.account
+    )
+}
+fn load(db: &Connection, ctx: &Context, name: &str) -> Result<Table, Error> {
+    let name = if name.starts_with("arn:") {
+        let short = name.rsplit('/').next().unwrap_or_default();
+        if arn(ctx, short) != name {
+            return Err(Error::new(
+                "ResourceNotFoundException",
+                "Table does not exist in this account and region",
+            ));
+        }
+        short
+    } else {
+        name
+    };
+    let row = db.query_row("SELECT id,description,tags FROM dynamodb_tables WHERE account=?1 AND region=?2 AND name=?3",params![ctx.account,ctx.region,name],|row|Ok((row.get::<_,i64>(0)?,row.get::<_,String>(1)?,row.get::<_,String>(2)?))).optional()?.ok_or_else(||Error::new("ResourceNotFoundException","Requested resource not found"))?;
+    Ok(Table {
+        id: row.0,
+        description: serde_json::from_str(&row.1)?,
+        tags: serde_json::from_str(&row.2)?,
+    })
+}
+fn save(db: &Connection, table: &Table) -> Result<(), Error> {
+    db.execute(
+        "UPDATE dynamodb_tables SET description=?1 WHERE id=?2",
+        params![table.description.to_string(), table.id],
+    )?;
+    Ok(())
+}
+fn describe(db: &Connection, table: &Table) -> Result<Value, Error> {
+    let (count, size): (i64, i64) = db.query_row(
+        "SELECT COUNT(*),COALESCE(SUM(size),0) FROM dynamodb_items WHERE table_id=?1",
+        [table.id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let mut value = table.description.clone();
+    value["ItemCount"] = json!(count);
+    value["TableSizeBytes"] = json!(size);
+    let on_demand = value["BillingModeSummary"]["BillingMode"] == "PAY_PER_REQUEST";
+    value["WarmThroughput"] = json!({
+        "ReadUnitsPerSecond": if on_demand { json!(12000) } else { value["ProvisionedThroughput"]["ReadCapacityUnits"].clone() },
+        "WriteUnitsPerSecond": if on_demand { json!(4000) } else { value["ProvisionedThroughput"]["WriteCapacityUnits"].clone() },
+        "Status": "ACTIVE"
+    });
+    Ok(value)
+}
+fn reject_features(input: &Value) -> Result<(), Error> {
+    for field in [
+        "GlobalSecondaryIndexes",
+        "LocalSecondaryIndexes",
+        "StreamSpecification",
+        "SSESpecification",
+        "OnDemandThroughput",
+        "WarmThroughput",
+    ] {
+        let Some(value) = input.get(field) else {
+            continue;
+        };
+        if value.is_null() || value.as_array().is_some_and(Vec::is_empty) {
+            continue;
+        }
+        if (field == "StreamSpecification" && value["StreamEnabled"] == false)
+            || (field == "SSESpecification" && value["Enabled"] == false)
+        {
+            continue;
+        }
+        return Err(Error::unsupported(field));
+    }
+    Ok(())
+}
+fn throughput(billing: &str, input: &Value) -> Result<Value, Error> {
+    match billing {
+        "PAY_PER_REQUEST" => {
+            Ok(json!({"ReadCapacityUnits":0,"WriteCapacityUnits":0,"NumberOfDecreasesToday":0}))
+        }
+        "PROVISIONED" => Ok(
+            json!({"ReadCapacityUnits":limit(input,"ReadCapacityUnits",0,i64::MAX).and_then(|value|if value>0 {Ok(value)}else{Err(invalid("ReadCapacityUnits is required"))})?,"WriteCapacityUnits":limit(input,"WriteCapacityUnits",0,i64::MAX).and_then(|value|if value>0 {Ok(value)}else{Err(invalid("WriteCapacityUnits is required"))})?,"NumberOfDecreasesToday":0}),
+        ),
+        _ => Err(invalid("Invalid BillingMode")),
+    }
+}
+fn table_class(value: &Value) -> Result<Value, Error> {
+    if !matches!(
+        value.as_str(),
+        Some("STANDARD" | "STANDARD_INFREQUENT_ACCESS")
+    ) {
+        return Err(invalid("Invalid TableClass"));
+    }
+    Ok(json!({"TableClass":value,"LastUpdateDateTime":now()}))
+}
+fn tags(input: &Value) -> Result<Map<String, Value>, Error> {
+    if input.is_null() {
+        return Ok(Map::new());
+    }
+    let mut tags = Map::new();
+    for tag in input
+        .as_array()
+        .ok_or_else(|| invalid("Tags must be an array"))?
+    {
+        let key = required(tag, "Key")?;
+        let value = tag["Value"]
+            .as_str()
+            .ok_or_else(|| invalid("Tag Value must be a string"))?;
+        tags.insert(key.into(), json!(value));
+    }
+    validate_tags(&tags)?;
+    Ok(tags)
+}
+fn validate_tags(tags: &Map<String, Value>) -> Result<(), Error> {
+    if tags.len() > 50
+        || tags.iter().any(|(key, value)| {
+            key.is_empty()
+                || key.chars().count() > 128
+                || key.to_ascii_lowercase().starts_with("aws:")
+                || value
+                    .as_str()
+                    .is_none_or(|value| value.chars().count() > 256)
+        })
+    {
+        return Err(invalid("Invalid table tags"));
+    }
+    Ok(())
+}
+fn create(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
+    let name = required(input, "TableName")?;
+    if !(3..=255).contains(&name.len())
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+    {
+        return Err(invalid("Invalid TableName"));
+    }
+    reject_features(input)?;
+    let keys = input["KeySchema"]
+        .as_array()
+        .filter(|keys| (1..=2).contains(&keys.len()))
+        .ok_or_else(|| invalid("KeySchema requires a HASH key and optional RANGE key"))?;
+    let mut names = BTreeSet::new();
+    let mut roles = BTreeSet::new();
+    for key in keys {
+        let name = required(key, "AttributeName")?;
+        let role = required(key, "KeyType")?;
+        if name.len() > 255
+            || !matches!(role, "HASH" | "RANGE")
+            || !names.insert(name)
+            || !roles.insert(role)
+        {
+            return Err(invalid("Invalid KeySchema"));
+        }
+    }
+    if !roles.contains("HASH") {
+        return Err(invalid("A HASH key is required"));
+    }
+    let definitions = input["AttributeDefinitions"]
+        .as_array()
+        .ok_or_else(|| invalid("AttributeDefinitions is required"))?;
+    let mut defined = BTreeSet::new();
+    for definition in definitions {
+        if !matches!(definition["AttributeType"].as_str(), Some("S" | "N" | "B"))
+            || !defined.insert(required(definition, "AttributeName")?)
+        {
+            return Err(invalid("Invalid AttributeDefinitions"));
+        }
+    }
+    if defined != names {
+        return Err(invalid("AttributeDefinitions must match the key schema"));
+    }
+    let billing = input["BillingMode"].as_str().unwrap_or("PROVISIONED");
+    let throughput = throughput(billing, &input["ProvisionedThroughput"])?;
+    let tags = tags(&input["Tags"])?;
+    let protected = input
+        .get("DeletionProtectionEnabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let description = json!({"TableName":name,"TableArn":arn(ctx,name),"TableId":uuid::Uuid::new_v4().to_string(),"TableStatus":"ACTIVE","CreationDateTime":now(),"AttributeDefinitions":definitions,"KeySchema":keys,"ProvisionedThroughput":throughput,"BillingModeSummary":{"BillingMode":billing},"DeletionProtectionEnabled":protected,"TableClassSummary":table_class(input.get("TableClass").unwrap_or(&json!("STANDARD")))?});
+    match load(db, ctx, name) {
+        Ok(_) => return Err(Error::new("ResourceInUseException", "Table already exists")),
+        Err(error) if error.code == "ResourceNotFoundException" => {}
+        Err(error) => return Err(error),
+    }
+    db.execute(
+        "INSERT INTO dynamodb_tables(account,region,name,description,tags) VALUES(?1,?2,?3,?4,?5)",
+        params![
+            ctx.account,
+            ctx.region,
+            name,
+            description.to_string(),
+            Value::Object(tags).to_string()
+        ],
+    )?;
+    Ok(json!({"TableDescription":describe(db,&load(db,ctx,name)?)?}))
+}
+
+fn key(table: &Table, item: &Value, exact: bool) -> Result<String, Error> {
+    let item = item
+        .as_object()
+        .ok_or_else(|| invalid("Key must be an attribute map"))?;
+    let schema = table.description["KeySchema"]
+        .as_array()
+        .expect("validated key schema");
+    if exact && item.len() != schema.len() {
+        return Err(invalid("The provided key does not match the schema"));
+    }
+    let mut key = Map::new();
+    for field in schema {
+        let name = field["AttributeName"].as_str().expect("key name");
+        let expected = table.description["AttributeDefinitions"]
+            .as_array()
+            .expect("definitions")
+            .iter()
+            .find(|definition| definition["AttributeName"] == name)
+            .expect("key definition")["AttributeType"]
+            .as_str()
+            .expect("key type");
+        let value = item
+            .get(name)
+            .ok_or_else(|| invalid(format!("Missing key attribute {name}")))?;
+        let scalar = value[expected]
+            .as_str()
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| invalid("Key attribute has an invalid type or is empty"))?;
+        let size = if expected == "B" {
+            use base64::Engine;
+            base64::engine::general_purpose::STANDARD
+                .decode(scalar)
+                .map_err(|_| invalid("Invalid binary key"))?
+                .len()
+        } else {
+            scalar.len()
+        };
+        let max = if field["KeyType"] == "HASH" {
+            2048
+        } else {
+            1024
+        };
+        if size == 0 || size > max {
+            return Err(invalid("Key attribute exceeds its size limit"));
+        }
+        key.insert(name.into(), value.clone());
+    }
+    Ok(Value::Object(key).to_string())
+}
+fn stored(db: &Connection, table: &Table, key: &str) -> Result<Option<Value>, Error> {
+    let value: Option<String> = db
+        .query_row(
+            "SELECT item FROM dynamodb_items WHERE table_id=?1 AND key=?2",
+            params![table.id, key],
+            |row| row.get(0),
+        )
+        .optional()?;
+    value
+        .map(|value| serde_json::from_str(&value).map_err(Error::from))
+        .transpose()
+}
+fn condition(input: &Value, existing: Option<&Value>) -> Result<(), Error> {
+    if input.get("Expected").is_some() {
+        return Err(Error::unsupported("Legacy Expected conditions"));
+    }
+    let Some(expression) = input.get("ConditionExpression") else {
+        return Ok(());
+    };
+    let expression = expression
+        .as_str()
+        .ok_or_else(|| invalid("ConditionExpression must be a string"))?
+        .trim();
+    let (function, path) = expression
+        .split_once('(')
+        .ok_or_else(|| Error::unsupported("ConditionExpression syntax"))?;
+    let path = path
+        .strip_suffix(')')
+        .ok_or_else(|| invalid("Invalid ConditionExpression"))?
+        .trim();
+    if path.is_empty() || path.contains(['.', '[', ']', '(', ')', ',']) {
+        return Err(Error::unsupported("ConditionExpression path"));
+    }
+    let path = if path.starts_with('#') {
+        input["ExpressionAttributeNames"][path]
+            .as_str()
+            .ok_or_else(|| invalid("Undefined expression attribute name"))?
+    } else {
+        path
+    };
+    let exists = existing.is_some_and(|item| item.get(path).is_some());
+    let satisfied = match function.trim() {
+        "attribute_exists" => exists,
+        "attribute_not_exists" => !exists,
+        _ => return Err(Error::unsupported("ConditionExpression function")),
+    };
+    if !satisfied {
+        return Err(Error::new(
+            "ConditionalCheckFailedException",
+            "The conditional request failed",
+        ));
+    }
+    Ok(())
+}
+fn projection(input: &Value, item: Value) -> Result<Value, Error> {
+    let Some(expression) = input.get("ProjectionExpression") else {
+        if input.get("AttributesToGet").is_some() {
+            return Err(Error::unsupported("AttributesToGet"));
+        }
+        return Ok(item);
+    };
+    let mut selected = Map::new();
+    let mut seen = BTreeSet::new();
+    for field in expression
+        .as_str()
+        .ok_or_else(|| invalid("ProjectionExpression must be a string"))?
+        .split(',')
+    {
+        let field = field.trim();
+        if field.is_empty() || field.contains(['.', '[', ']']) {
+            return Err(Error::unsupported("Nested projection paths"));
+        }
+        let field = if field.starts_with('#') {
+            input["ExpressionAttributeNames"][field]
+                .as_str()
+                .ok_or_else(|| invalid("Undefined expression attribute name"))?
+        } else {
+            field
+        };
+        if !seen.insert(field) {
+            return Err(invalid("Duplicate projection path"));
+        }
+        if let Some(value) = item.get(field) {
+            selected.insert(field.into(), value.clone());
+        }
+    }
+    Ok(Value::Object(selected))
+}
+fn item_action(
+    db: &Connection,
+    table: &Table,
+    action: &str,
+    input: &Value,
+) -> Result<Value, Error> {
+    let mut value = input[if action == "PutItem" { "Item" } else { "Key" }].clone();
+    let size = values::item(&mut value)?;
+    let key = key(table, &value, action != "PutItem")?;
+    let mut old = stored(db, table, &key)?;
+    let old_size = old.as_mut().map(values::item).transpose()?.unwrap_or(0);
+    let return_values = input["ReturnValues"].as_str().unwrap_or("NONE");
+    if !matches!(return_values, "NONE" | "ALL_OLD") {
+        return Err(invalid("Invalid ReturnValues"));
+    }
+    let capacity = input["ReturnConsumedCapacity"].as_str().unwrap_or("NONE");
+    if !matches!(capacity, "NONE" | "TOTAL" | "INDEXES") {
+        return Err(invalid("Invalid ReturnConsumedCapacity"));
+    }
+    let mut result = json!({});
+    if action == "GetItem" {
+        projection(input, json!({}))?;
+        if let Some(old) = old {
+            result["Item"] = projection(input, old)?;
+        }
+    } else {
+        condition(input, old.as_ref())?;
+        if return_values == "ALL_OLD"
+            && let Some(old) = old
+        {
+            result["Attributes"] = old;
+        }
+        if action == "PutItem" {
+            db.execute("INSERT INTO dynamodb_items(table_id,key,item,size) VALUES(?1,?2,?3,?4) ON CONFLICT(table_id,key) DO UPDATE SET item=excluded.item,size=excluded.size",params![table.id,key,value.to_string(),size as i64])?;
+        } else {
+            db.execute(
+                "DELETE FROM dynamodb_items WHERE table_id=?1 AND key=?2",
+                params![table.id, key],
+            )?;
+        }
+    }
+    if capacity != "NONE" {
+        result["ConsumedCapacity"] = json!({"TableName":table.description["TableName"],"CapacityUnits":if action=="GetItem"{(old_size as f64/4096.0).ceil().max(1.0) * if input["ConsistentRead"]==true{1.0}else{0.5}}else{(size.max(old_size) as f64/1024.0).ceil().max(1.0)}});
+    }
+    Ok(result)
+}
+fn batch(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
+    let requests = input["RequestItems"]
+        .as_object()
+        .filter(|requests| !requests.is_empty())
+        .ok_or_else(|| invalid("RequestItems must be a nonempty map"))?;
+    let mut count = 0;
+    let mut seen = BTreeSet::new();
+    let mut responses = Map::new();
+    for (name, request) in requests {
+        let table = load(db, ctx, name)?;
+        let entries = if action == "BatchGetItem" {
+            request["Keys"].as_array()
+        } else {
+            request.as_array()
+        }
+        .filter(|entries| !entries.is_empty())
+        .ok_or_else(|| invalid("Batch entries must be a nonempty array"))?;
+        let mut items = Vec::new();
+        for entry in entries {
+            count += 1;
+            if count > if action == "BatchGetItem" { 100 } else { 25 } {
+                return Err(invalid("Batch item limit exceeded"));
+            }
+            let (operation, mut arguments) = if action == "BatchGetItem" {
+                let mut arguments = request.clone();
+                arguments["Key"] = entry.clone();
+                ("GetItem", arguments)
+            } else {
+                let map = entry
+                    .as_object()
+                    .filter(|map| map.len() == 1)
+                    .ok_or_else(|| invalid("Each batch entry requires one operation"))?;
+                if let Some(value) = map.get("PutRequest") {
+                    ("PutItem", value.clone())
+                } else if let Some(value) = map.get("DeleteRequest") {
+                    ("DeleteItem", value.clone())
+                } else {
+                    return Err(invalid("Invalid batch operation"));
+                }
+            };
+            let field = if operation == "PutItem" {
+                "Item"
+            } else {
+                "Key"
+            };
+            values::item(&mut arguments[field])?;
+            let key = key(&table, &arguments[field], operation != "PutItem")?;
+            if !seen.insert((table.id, key)) {
+                return Err(invalid("Duplicate item keys in batch"));
+            }
+            let result = item_action(db, &table, operation, &arguments)?;
+            if let Some(item) = result.get("Item") {
+                items.push(item.clone());
+            }
+        }
+        if action == "BatchGetItem" {
+            responses.insert(name.into(), json!(items));
+        }
+    }
+    if action == "BatchGetItem" {
+        Ok(json!({"Responses":responses,"UnprocessedKeys":{}}))
+    } else {
+        Ok(json!({"UnprocessedItems":{}}))
+    }
+}
+
+fn scan(db: &Connection, table: &Table, input: &Value) -> Result<Value, Error> {
+    for field in [
+        "IndexName",
+        "FilterExpression",
+        "ScanFilter",
+        "Segment",
+        "TotalSegments",
+    ] {
+        if input.get(field).is_some() {
+            return Err(Error::unsupported(field));
+        }
+    }
+    let select =
+        input["Select"]
+            .as_str()
+            .unwrap_or(if input.get("ProjectionExpression").is_some() {
+                "SPECIFIC_ATTRIBUTES"
+            } else {
+                "ALL_ATTRIBUTES"
+            });
+    if !matches!(select, "ALL_ATTRIBUTES" | "SPECIFIC_ATTRIBUTES" | "COUNT")
+        || (select != "SPECIFIC_ATTRIBUTES" && input.get("ProjectionExpression").is_some())
+    {
+        return Err(invalid("Invalid Select and projection combination"));
+    }
+    projection(input, json!({}))?;
+    let limit = limit(input, "Limit", i64::MAX, i64::MAX)?;
+    let start = if let Some(start) = input.get("ExclusiveStartKey") {
+        let mut start = start.clone();
+        values::item(&mut start)?;
+        key(table, &start, true)?
+    } else {
+        String::new()
+    };
+    let mut statement = db.prepare(
+        "SELECT key,item,size FROM dynamodb_items WHERE table_id=?1 AND key>?2 ORDER BY key",
+    )?;
+    let mut rows = statement.query(params![table.id, start])?;
+    let mut items = Vec::new();
+    let mut count = 0;
+    let mut size = 0;
+    let mut last = None;
+    let mut result = json!({});
+    while let Some(row) = rows.next()? {
+        let item_size: i64 = row.get(2)?;
+        if count == limit || (count > 0 && size + item_size > 1048576) {
+            result["LastEvaluatedKey"] = last.expect("evaluated item");
+            break;
+        }
+        let item: Value = serde_json::from_str(&row.get::<_, String>(1)?)?;
+        size += item_size;
+        count += 1;
+        last = Some(serde_json::from_str::<Value>(&row.get::<_, String>(0)?)?);
+        if select != "COUNT" {
+            items.push(projection(input, item)?);
+        }
+    }
+    result["Count"] = json!(count);
+    result["ScannedCount"] = json!(count);
+    if select != "COUNT" {
+        result["Items"] = json!(items);
+    }
+    match input["ReturnConsumedCapacity"].as_str().unwrap_or("NONE") {
+        "NONE" => {}
+        "TOTAL" | "INDEXES" => {
+            result["ConsumedCapacity"] = json!({"TableName":table.description["TableName"],"CapacityUnits":(size as f64/4096.0).ceil().max(1.0)*if input["ConsistentRead"]==true{1.0}else{0.5}})
+        }
+        _ => return Err(invalid("Invalid ReturnConsumedCapacity")),
+    }
+    Ok(result)
+}

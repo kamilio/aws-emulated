@@ -1,4 +1,5 @@
 import datetime
+import hashlib
 import json
 import shutil
 import subprocess
@@ -6,14 +7,19 @@ from pathlib import Path
 
 import boto3
 import pytest
+import requests
 
 
 @pytest.mark.parametrize("encrypted", [False, True])
-def test_terraform_s3_backend_locking_and_crash_recovery(emulator, tmp_path, encrypted):
+@pytest.mark.parametrize("lock_mode", ["s3", "dynamodb"])
+def test_terraform_s3_backend_locking_and_crash_recovery(emulator, tmp_path, encrypted, lock_mode):
     terraform = shutil.which("terraform") or str(Path(".tools/terraform").resolve())
     if not Path(terraform).is_file():
         pytest.skip("Terraform is required for the S3 backend test")
     process, endpoint, _ = emulator()
+    services = requests.get(endpoint + "/health", timeout=5).json()["services"]
+    if (encrypted and "kms" not in services) or (lock_mode == "dynamodb" and "dynamodb" not in services):
+        pytest.skip("Selected backend services are required")
     s3 = boto3.client("s3", endpoint_url=endpoint, aws_access_key_id="test", aws_secret_access_key="test", region_name="us-east-1")
     bucket = "terraform-backend-test"
     key = "local/terraform.tfstate"
@@ -22,7 +28,12 @@ def test_terraform_s3_backend_locking_and_crash_recovery(emulator, tmp_path, enc
     work = tmp_path / "terraform"
     work.mkdir()
     shutil.copyfile("tests/terraform/s3-backend/main.tf", work / "main.tf")
-    backend = dict(bucket=bucket, key=key, region="us-east-1", access_key="test", secret_key="test", use_path_style=True, use_lockfile=True, skip_credentials_validation=True, skip_metadata_api_check=True, skip_requesting_account_id=True, endpoints={"s3": endpoint})
+    backend = dict(bucket=bucket, key=key, region="us-east-1", access_key="test", secret_key="test", use_path_style=True, use_lockfile=lock_mode == "s3", skip_credentials_validation=True, skip_metadata_api_check=True, skip_requesting_account_id=True, endpoints={"s3": endpoint})
+    if lock_mode == "dynamodb":
+        ddb = boto3.client("dynamodb", endpoint_url=endpoint, aws_access_key_id="test", aws_secret_access_key="test", region_name="us-east-1")
+        ddb.create_table(TableName="terraform-locks", KeySchema=[{"AttributeName": "LockID", "KeyType": "HASH"}], AttributeDefinitions=[{"AttributeName": "LockID", "AttributeType": "S"}], BillingMode="PAY_PER_REQUEST")
+        backend["dynamodb_table"] = "terraform-locks"
+        backend["endpoints"]["dynamodb"] = endpoint
     if encrypted:
         kms = boto3.client("kms", endpoint_url=endpoint, aws_access_key_id="test", aws_secret_access_key="test", region_name="us-east-1")
         key_arn = kms.create_key()["KeyMetadata"]["Arn"]
@@ -39,17 +50,27 @@ def test_terraform_s3_backend_locking_and_crash_recovery(emulator, tmp_path, enc
     obj = s3.get_object(Bucket=bucket, Key=key)
     if encrypted:
         assert obj["SSEKMSKeyId"] == key_arn
-    state = json.loads(obj["Body"].read())
+    raw_state = obj["Body"].read()
+    state = json.loads(raw_state)
+    if lock_mode == "dynamodb":
+        digest = ddb.get_item(TableName="terraform-locks", Key={"LockID": {"S": f"{bucket}/{key}-md5"}})["Item"]["Digest"]["S"]
+        assert digest == hashlib.md5(raw_state).hexdigest()
     assert state["resources"][0]["type"] == "terraform_data"
     assert state["resources"][0]["instances"][0]["attributes"]["input"]["value"] == "Terraform state persisted in local S3"
     lock = {"ID": "d62a537c-0312-47f1-89ec-e16a45e4de20", "Operation": "OperationTypeApply", "Info": "Local compatibility test", "Who": "test@local", "Version": "1.15.8", "Created": datetime.datetime.now(datetime.timezone.utc).isoformat(), "Path": f"{bucket}/{key}"}
-    s3.put_object(Bucket=bucket, Key=key + ".tflock", Body=json.dumps(lock).encode(), IfNoneMatch="*")
+    if lock_mode == "dynamodb":
+        ddb.put_item(TableName="terraform-locks", Item={"LockID": {"S": f"{bucket}/{key}"}, "Info": {"S": json.dumps(lock)}}, ConditionExpression="attribute_not_exists(LockID)")
+    else:
+        s3.put_object(Bucket=bucket, Key=key + ".tflock", Body=json.dumps(lock).encode(), IfNoneMatch="*")
     try:
         conflict = run("plan", expected=1)
         assert "Error acquiring the state lock" in conflict
         assert lock["ID"] in conflict
     finally:
-        s3.delete_object(Bucket=bucket, Key=key + ".tflock")
+        if lock_mode == "dynamodb":
+            ddb.delete_item(TableName="terraform-locks", Key={"LockID": {"S": f"{bucket}/{key}"}})
+        else:
+            s3.delete_object(Bucket=bucket, Key=key + ".tflock")
     process.kill()
     process.wait(timeout=10)
     emulator()
@@ -59,6 +80,8 @@ def test_terraform_s3_backend_locking_and_crash_recovery(emulator, tmp_path, enc
     objects = [{"Key": item["Key"], "VersionId": item["VersionId"]} for item in versions.get("Versions", []) + versions.get("DeleteMarkers", [])]
     s3.delete_objects(Bucket=bucket, Delete={"Objects": objects})
     s3.delete_bucket(Bucket=bucket)
+    if lock_mode == "dynamodb":
+        ddb.delete_table(TableName="terraform-locks")
 
 
 def test_terraform_kms_encrypted_objects_lifecycle(emulator, tmp_path):

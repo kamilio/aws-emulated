@@ -44,6 +44,7 @@ impl Request {
             let service = match prefix {
                 "AmazonSQS" => "sqs",
                 "AmazonSSM" => "ssm",
+                "DynamoDB_20120810" => "dynamodb",
                 "TrentService" => "kms",
                 _ => prefix,
             };

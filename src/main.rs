@@ -6,6 +6,8 @@ mod kafka;
 mod msk;
 mod protocol;
 use aws_mock::Store;
+#[cfg(feature = "dynamodb")]
+use aws_mock::dynamodb;
 #[cfg(feature = "iam")]
 use aws_mock::iam;
 #[cfg(feature = "kms")]
@@ -171,6 +173,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let services = [
                     ("s3", cfg!(feature = "s3")),
                     ("ssm", cfg!(feature = "ssm")),
+                    ("dynamodb", cfg!(feature = "dynamodb")),
                     ("kms", cfg!(feature = "kms")),
                     ("iam", cfg!(feature = "iam")),
                     ("secretsmanager", cfg!(feature = "secretsmanager")),
@@ -257,6 +260,8 @@ async fn dispatch(
     }
     tracing::debug!(service = %request.service, action = %request.action, region = %context.region, "AWS request");
     let result = match request.service.as_str() {
+        #[cfg(feature = "dynamodb")]
+        "dynamodb" => dynamodb::handle(&app.store, &context, &request.action, &request.input),
         #[cfg(feature = "sns")]
         "sns" => sns::handle(&app.store, &context, &request.action, &request.input),
         #[cfg(feature = "ssm")]

@@ -88,6 +88,25 @@ impl Store {
                 connection.execute(&format!("ALTER TABLE {table} ADD COLUMN size INTEGER"), [])?;
             }
         }
+        #[cfg(feature = "dynamodb")]
+        connection.execute_batch(
+            "CREATE TABLE IF NOT EXISTS dynamodb_tables (
+                id INTEGER PRIMARY KEY,
+                account TEXT NOT NULL,
+                region TEXT NOT NULL,
+                name TEXT NOT NULL,
+                description TEXT NOT NULL,
+                tags TEXT NOT NULL,
+                UNIQUE(account,region,name)
+            );
+            CREATE TABLE IF NOT EXISTS dynamodb_items (
+                table_id INTEGER NOT NULL REFERENCES dynamodb_tables(id) ON DELETE CASCADE,
+                key TEXT NOT NULL,
+                item TEXT NOT NULL,
+                size INTEGER NOT NULL,
+                PRIMARY KEY(table_id,key)
+            );",
+        )?;
         #[cfg(feature = "sqs")]
         connection.execute_batch(
             "CREATE TABLE IF NOT EXISTS queues (
