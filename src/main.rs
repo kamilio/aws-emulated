@@ -1,10 +1,15 @@
+#[cfg(feature = "ec2")]
 mod ec2;
+#[cfg(feature = "msk")]
 mod kafka;
+#[cfg(feature = "msk")]
 mod msk;
 mod protocol;
-mod s3;
+#[cfg(feature = "s3")]
+use aws_mock::s3;
+#[cfg(feature = "sqs")]
 mod sqs;
-mod store;
+use aws_mock::Store;
 
 use axum::{
     Router,
@@ -16,6 +21,7 @@ use axum::{
 };
 use clap::Parser;
 use std::{net::SocketAddr, path::PathBuf, sync::Arc};
+#[cfg(feature = "sqs")]
 use tokio::sync::Notify;
 
 #[derive(Parser)]
@@ -27,23 +33,35 @@ struct Args {
     data: PathBuf,
     #[arg(long, env = "AWS_MOCK_ENDPOINT")]
     endpoint: Option<String>,
+    #[cfg(feature = "msk")]
     #[arg(long, env = "AWS_MOCK_REDPANDA", default_value = "redpanda")]
     redpanda: PathBuf,
+    #[cfg(feature = "ec2")]
     #[arg(long, env = "AWS_MOCK_QEMU", default_value = "qemu-system-x86_64")]
     qemu: PathBuf,
+    #[cfg(feature = "ec2")]
     #[arg(long, env = "AWS_MOCK_QEMU_IMG", default_value = "qemu-img")]
     qemu_img: PathBuf,
     /// Map an AWS AMI ID to a local x86_64 cloud image: ami-0123456789abcdef0=/path/image.qcow2.
+    #[cfg(feature = "ec2")]
     #[arg(long, env = "AWS_MOCK_EC2_IMAGE", value_delimiter = ',')]
     ec2_image: Vec<String>,
 }
 
 struct App {
-    store: store::Store,
+    #[cfg_attr(
+        not(any(feature = "s3", feature = "sqs", feature = "ec2")),
+        allow(dead_code)
+    )]
+    store: Store,
     endpoint: String,
+    #[cfg(feature = "sqs")]
     messages: Notify,
+    #[cfg(feature = "msk")]
     brokers: msk::Brokers,
+    #[cfg(feature = "ec2")]
     instances: ec2::instances::Instances,
+    #[cfg(feature = "ec2")]
     api_address: SocketAddr,
 }
 
@@ -56,7 +74,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .init();
     let args = Args::parse();
-    let store = store::Store::open(&args.data)?;
+    let store = Store::open(&args.data)?;
     let listener = tokio::net::TcpListener::bind(args.bind).await?;
     let address = listener.local_addr()?;
     let endpoint = args.endpoint.unwrap_or_else(|| {
@@ -79,7 +97,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let app = Arc::new(App {
         store,
         endpoint: endpoint.as_str().trim_end_matches('/').to_owned(),
+        #[cfg(feature = "sqs")]
         messages: Notify::new(),
+        #[cfg(feature = "msk")]
         brokers: msk::Brokers::new(
             args.redpanda,
             args.data.with_extension("msk"),
@@ -89,23 +109,40 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .expect("validated endpoint host")
                 .to_string(),
         )?,
+        #[cfg(feature = "ec2")]
         instances: ec2::instances::Instances::new(
             args.qemu,
             args.qemu_img,
             args.ec2_image,
             args.data.with_extension("ec2"),
         )?,
+        #[cfg(feature = "ec2")]
         api_address: address,
     });
+    #[cfg(feature = "msk")]
     msk::restore(&app).await?;
+    #[cfg(feature = "ec2")]
     ec2::instances::restore(&app).await?;
+    #[cfg(feature = "ec2")]
     let instance_monitor = tokio::spawn(ec2::instances::monitor(Arc::downgrade(&app)));
+    #[cfg(feature = "msk")]
     let broker_monitor = tokio::spawn(msk::monitor(Arc::downgrade(&app)));
     let router = Router::new()
         .route(
             "/health",
             get(|| async {
-                axum::Json(serde_json::json!({"status":"running", "services":{"sqs":"running","ec2":"running","sts":"running","kafka":"running"}}))
+                let services = [
+                    ("s3", cfg!(feature = "s3")),
+                    ("sqs", cfg!(feature = "sqs")),
+                    ("ec2", cfg!(feature = "ec2")),
+                    ("sts", cfg!(feature = "sts")),
+                    ("kafka", cfg!(feature = "msk")),
+                ]
+                .into_iter()
+                .filter(|(_, enabled)| *enabled)
+                .map(|(name, _)| (name, "running"))
+                .collect::<std::collections::BTreeMap<_, _>>();
+                axum::Json(serde_json::json!({"status":"running", "services":services}))
             }),
         )
         .fallback(dispatch)
@@ -115,11 +152,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let result = axum::serve(listener, router)
         .with_graceful_shutdown(shutdown())
         .await;
+    #[cfg(feature = "ec2")]
     instance_monitor.abort();
+    #[cfg(feature = "ec2")]
     let _ = instance_monitor.await;
+    #[cfg(feature = "msk")]
     broker_monitor.abort();
+    #[cfg(feature = "msk")]
     let _ = broker_monitor.await;
+    #[cfg(feature = "ec2")]
     app.instances.stop_all().await;
+    #[cfg(feature = "msk")]
     app.brokers.stop_all().await;
     result?;
     Ok(())
@@ -147,12 +190,14 @@ async fn dispatch(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    #[cfg(feature = "ec2")]
     if method == Method::GET
         && let Some(response) = ec2::instances::seed(&app, &uri)
     {
         return response;
     }
     let context = protocol::Context::from_request(&headers, &uri, &app.endpoint);
+    #[cfg(feature = "s3")]
     if s3::is_request(&method, &uri, &headers) {
         return s3::handle(&app.store, &context, &method, &uri, &headers, body);
     }
@@ -162,9 +207,13 @@ async fn dispatch(
     };
     tracing::debug!(service = %request.service, action = %request.action, region = %context.region, "AWS request");
     let result = match request.service.as_str() {
+        #[cfg(feature = "sqs")]
         "sqs" => sqs::handle(&app, &context, &request.action, request.input).await,
+        #[cfg(feature = "ec2")]
         "ec2" => ec2::handle(&app, &context, &request.action, &request.input).await,
+        #[cfg(feature = "msk")]
         "kafka" => msk::handle(&app, &context, &request.action, request.input).await,
+        #[cfg(feature = "sts")]
         "sts" if request.action == "GetCallerIdentity" => Ok(serde_json::json!({
             "Account":context.account, "Arn":format!("arn:{}:iam::{}:root", context.partition(), context.account), "UserId":context.account
         })),

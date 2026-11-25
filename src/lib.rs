@@ -1,0 +1,9 @@
+//! Persistent AWS service modules. Disable default features to select services.
+mod context;
+mod store;
+
+pub use context::{Context, Error};
+pub use store::Store;
+
+#[cfg(feature = "s3")]
+pub mod s3;

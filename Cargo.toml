@@ -5,32 +5,50 @@ edition = "2024"
 license = "MIT"
 description = "Persistent local AWS services in Rust"
 
+[[bin]]
+name = "aws-mock"
+path = "src/main.rs"
+required-features = ["cli"]
+
+[[example]]
+name = "s3"
+required-features = ["s3"]
+
+[features]
+default = ["cli", "s3", "sqs", "ec2", "msk", "sts"]
+cli = ["dep:clap", "dep:tracing-subscriber", "dep:quick-xml"]
+s3 = ["dep:base64", "dep:md-5", "dep:chrono", "dep:percent-encoding", "dep:roxmltree", "dep:crc", "dep:sha1", "dep:sha2", "dep:quick-xml"]
+sqs = ["dep:base64", "dep:md-5", "dep:sha2"]
+ec2 = ["dep:base64", "dep:chrono", "dep:glob", "dep:ipnet", "dep:nix", "tokio/process"]
+msk = ["ec2", "dep:bytes", "dep:kafka-protocol", "dep:reqwest", "dep:sha2", "dep:serde", "dep:percent-encoding"]
+sts = []
+
 [dependencies]
 axum = "0.8"
-base64 = "0.22"
-clap = { version = "4", features = ["derive", "env"] }
-md-5 = "0.10"
-ipnet = "2"
-bytes = "1"
-chrono = { version = "0.4", default-features = false, features = ["clock"] }
-kafka-protocol = { version = "0.18", default-features = false, features = ["client", "broker"] }
-glob = "0.3"
-quick-xml = "0.38"
-percent-encoding = "2"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
-nix = { version = "0.30", features = ["signal", "process", "fs"] }
+base64 = { version = "0.22", optional = true }
+clap = { version = "4", features = ["derive", "env"], optional = true }
+md-5 = { version = "0.10", optional = true }
+ipnet = { version = "2", optional = true }
+bytes = { version = "1", optional = true }
+chrono = { version = "0.4", default-features = false, features = ["clock"], optional = true }
+kafka-protocol = { version = "0.18", default-features = false, features = ["client", "broker"], optional = true }
+glob = { version = "0.3", optional = true }
+quick-xml = { version = "0.38", optional = true }
+percent-encoding = { version = "2", optional = true }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"], optional = true }
+nix = { version = "0.30", features = ["signal", "process", "fs"], optional = true }
 rusqlite = { version = "0.38", features = ["bundled"] }
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive"], optional = true }
 serde_json = "1"
-sha2 = "0.10"
-tokio = { version = "1", features = ["full"] }
+sha2 = { version = "0.10", optional = true }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "net", "signal", "time", "io-util"] }
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter"], optional = true }
 url = "2"
 uuid = { version = "1", features = ["v4"] }
-roxmltree = "0.21"
-crc = "3"
-sha1 = "0.10"
+roxmltree = { version = "0.21", optional = true }
+crc = { version = "3", optional = true }
+sha1 = { version = "0.10", optional = true }
 
 [profile.dev]
 debug = 0

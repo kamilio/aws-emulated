@@ -26,6 +26,7 @@ impl Store {
         connection.pragma_update(None, "journal_mode", "WAL")?;
         connection.pragma_update(None, "foreign_keys", true)?;
         connection.busy_timeout(std::time::Duration::from_secs(5))?;
+        #[cfg(feature = "s3")]
         connection.execute_batch(
             "CREATE TABLE IF NOT EXISTS s3_buckets (
                 name TEXT PRIMARY KEY,
@@ -47,8 +48,11 @@ impl Store {
                 tags TEXT NOT NULL,
                 UNIQUE(bucket,key,version)
             );
-            CREATE INDEX IF NOT EXISTS s3_object_keys ON s3_objects(bucket,key,id);
-            CREATE TABLE IF NOT EXISTS queues (
+            CREATE INDEX IF NOT EXISTS s3_object_keys ON s3_objects(bucket,key,id);",
+        )?;
+        #[cfg(feature = "sqs")]
+        connection.execute_batch(
+            "CREATE TABLE IF NOT EXISTS queues (
                 id INTEGER PRIMARY KEY,
                 account TEXT NOT NULL,
                 region TEXT NOT NULL,
@@ -58,39 +62,6 @@ impl Store {
                 created INTEGER NOT NULL,
                 modified INTEGER NOT NULL,
                 UNIQUE(account, region, name)
-            );
-            CREATE TABLE IF NOT EXISTS msk_clusters (
-                account TEXT NOT NULL,
-                region TEXT NOT NULL,
-                arn TEXT PRIMARY KEY,
-                name TEXT NOT NULL,
-                info TEXT NOT NULL,
-                brokers TEXT NOT NULL,
-                UNIQUE(account, region, name)
-            );
-            CREATE TABLE IF NOT EXISTS msk_configurations (
-                account TEXT NOT NULL,
-                region TEXT NOT NULL,
-                arn TEXT PRIMARY KEY,
-                name TEXT NOT NULL,
-                info TEXT NOT NULL,
-                tags TEXT NOT NULL DEFAULT '{}',
-                UNIQUE(account, region, name)
-            );
-            CREATE TABLE IF NOT EXISTS msk_configuration_revisions (
-                arn TEXT NOT NULL REFERENCES msk_configurations(arn) ON DELETE CASCADE,
-                revision INTEGER NOT NULL,
-                info TEXT NOT NULL,
-                PRIMARY KEY(arn, revision)
-            );
-            CREATE TABLE IF NOT EXISTS ec2_resources (
-                account TEXT NOT NULL,
-                region TEXT NOT NULL,
-                kind TEXT NOT NULL,
-                id TEXT NOT NULL,
-                document TEXT NOT NULL,
-                attributes TEXT NOT NULL DEFAULT '{}',
-                PRIMARY KEY(account, region, kind, id)
             );
             CREATE TABLE IF NOT EXISTS messages (
                 sequence INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -117,15 +88,54 @@ impl Store {
                 PRIMARY KEY(queue, token)
             );",
         )?;
+        #[cfg(feature = "msk")]
+        connection.execute_batch(
+            "CREATE TABLE IF NOT EXISTS msk_clusters (
+                account TEXT NOT NULL,
+                region TEXT NOT NULL,
+                arn TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                info TEXT NOT NULL,
+                brokers TEXT NOT NULL,
+                UNIQUE(account, region, name)
+            );
+            CREATE TABLE IF NOT EXISTS msk_configurations (
+                account TEXT NOT NULL,
+                region TEXT NOT NULL,
+                arn TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                info TEXT NOT NULL,
+                tags TEXT NOT NULL DEFAULT '{}',
+                UNIQUE(account, region, name)
+            );
+            CREATE TABLE IF NOT EXISTS msk_configuration_revisions (
+                arn TEXT NOT NULL REFERENCES msk_configurations(arn) ON DELETE CASCADE,
+                revision INTEGER NOT NULL,
+                info TEXT NOT NULL,
+                PRIMARY KEY(arn, revision)
+            );",
+        )?;
+        #[cfg(feature = "ec2")]
+        connection.execute_batch(
+            "CREATE TABLE IF NOT EXISTS ec2_resources (
+                account TEXT NOT NULL,
+                region TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                id TEXT NOT NULL,
+                document TEXT NOT NULL,
+                attributes TEXT NOT NULL DEFAULT '{}',
+                PRIMARY KEY(account, region, kind, id)
+            );",
+        )?;
         Ok(Self {
             connection: Mutex::new(connection),
             _lock: lock,
         })
     }
 
-    pub fn lock(&self) -> Result<MutexGuard<'_, Connection>, crate::protocol::Error> {
+    pub fn lock(&self) -> Result<MutexGuard<'_, Connection>, crate::Error> {
         self.connection
             .lock()
-            .map_err(|_| crate::protocol::Error::internal("State lock is poisoned"))
+            .map_err(|_| crate::Error::internal("State lock is poisoned"))
     }
 }

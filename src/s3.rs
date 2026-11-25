@@ -1,7 +1,4 @@
-use crate::{
-    protocol::{Context, Error},
-    store::Store,
-};
+use crate::{Context, Error, Store};
 use axum::{
     body::Bytes,
     http::{HeaderMap, Method, StatusCode, Uri},
@@ -22,6 +19,46 @@ const URL_CHARS: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMER
     .remove(b'_')
     .remove(b'.')
     .remove(b'~');
+
+/// Open a persistent S3 service as an Axum router.
+///
+/// `endpoint` is the HTTP(S) origin clients use. Bind the returned router with
+/// `axum::serve`, or merge it into an application. No VM or Kafka runtime starts.
+/// The database remains exclusively locked until the router and its requests drop.
+pub fn router(
+    data: impl AsRef<std::path::Path>,
+    endpoint: &str,
+) -> Result<axum::Router, Box<dyn std::error::Error>> {
+    let endpoint = url::Url::parse(endpoint)?;
+    if !matches!(endpoint.scheme(), "http" | "https")
+        || endpoint.host_str().is_none()
+        || endpoint.path() != "/"
+        || endpoint.query().is_some()
+        || endpoint.fragment().is_some()
+    {
+        return Err("S3 endpoint must be an HTTP(S) origin".into());
+    }
+    let store = Store::open(data.as_ref())?;
+    Ok(axum::Router::new()
+        .fallback(
+            |axum::extract::State(state): axum::extract::State<std::sync::Arc<(Store, String)>>,
+             method: Method,
+             uri: Uri,
+             headers: HeaderMap,
+             body: Bytes| async move {
+                if !is_request(&method, &uri, &headers) {
+                    return Error::unsupported("Only S3 is enabled on this router").json_response();
+                }
+                let context = Context::from_request(&headers, &uri, &state.1);
+                handle(&state.0, &context, &method, &uri, &headers, body)
+            },
+        )
+        .layer(axum::extract::DefaultBodyLimit::max(128 * 1024 * 1024))
+        .with_state(std::sync::Arc::new((
+            store,
+            endpoint.as_str().trim_end_matches('/').to_owned(),
+        ))))
+}
 
 pub fn is_request(method: &Method, uri: &Uri, headers: &HeaderMap) -> bool {
     if header(headers, "authorization").contains("/s3/aws4_request") {

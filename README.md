@@ -51,6 +51,34 @@ MSK supports `auto.create.topics.enable` and `default.replication.factor` config
 
 Other Floci services, including DynamoDB, IAM, KMS, Lambda, ECS, RDS, ELB, and CloudWatch, remain unimplemented.
 
+## Select services or embed S3
+
+Cargo features select the services included in the build: `s3`, `sqs`, `ec2`, `msk`, and `sts`. The default build includes them all. `msk` also enables `ec2` because clusters validate their VPC subnets and security groups. `cli` includes the executable and command-line parser.
+
+Run only S3:
+
+```sh
+cargo run --no-default-features --features cli,s3 -- \
+  --bind 127.0.0.1:4566 --data data/s3.sqlite
+```
+
+This build creates only S3 tables, starts no VM or broker managers, and has no QEMU or Redpanda command-line settings. `/health` lists only enabled services. Selecting services never deletes another service's existing data from a shared database.
+
+Embed S3 in another Rust program:
+
+```toml
+[dependencies]
+aws-mock = { git = "https://github.com/kamilio/aws-emulated", default-features = false, features = ["s3"] }
+```
+
+```rust
+let listener = tokio::net::TcpListener::bind("127.0.0.1:4566").await?;
+let router = aws_mock::s3::router("data/s3.sqlite", "http://127.0.0.1:4566")?;
+axum::serve(listener, router).await?;
+```
+
+The caller supplies Axum and Tokio. A complete executable example is in [examples/s3.rs](examples/s3.rs); run it with `cargo run --no-default-features --features s3 --example s3`. The S3 library build excludes Kafka protocol, VM support, Redpanda's HTTP client, and CLI dependencies. Other services currently support selection in the standalone build; their embedded router APIs are still to come.
+
 ## S3 coverage
 
 S3 object data and version history persist transactionally in SQLite. Conditional writes are atomic, including `If-None-Match: *` used by Terraform S3 state locks. Path-style endpoints work with the SDK and Terraform; virtual-host requests require DNS resolving the bucket-prefixed hostname to this server. Presigned URL requests route locally, but signatures and expiry are not authenticated.
