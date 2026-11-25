@@ -94,6 +94,7 @@ impl Request {
                 "AmazonSSM" => "ssm",
                 "Logs" | "Logs_20140328" => "logs",
                 "DynamoDB_20120810" => "dynamodb",
+                "DynamoDBStreams_20120810" => "dynamodbstreams",
                 "TrentService" => "kms",
                 "CertificateManager" => "acm",
                 _ => prefix,
@@ -334,7 +335,7 @@ pub fn respond(service: &str, action: &str, query: bool, result: Result<Value, E
         result
     };
     #[cfg(feature = "dynamodb")]
-    if service == "dynamodb" {
+    if matches!(service, "dynamodb" | "dynamodbstreams") {
         return aws_mock::dynamodb::respond(result);
     }
     #[cfg(feature = "elasticache")]

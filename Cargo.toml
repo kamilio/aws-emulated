@@ -33,7 +33,7 @@ iam = ["dep:chrono", "dep:percent-encoding", "dep:sha2"]
 ssm = ["dep:base64", "dep:regex"]
 sns = ["dep:base64", "dep:chrono", "dep:sha2", "dep:ipnet"]
 kinesis = ["dep:base64", "dep:md-5", "dep:ciborium"]
-dynamodb = ["dep:base64", "dep:bigdecimal", "dep:crc", "dep:sha2"]
+dynamodb = ["dep:chrono", "dep:base64", "dep:bigdecimal", "dep:crc", "dep:sha2"]
 lambda = ["dep:hyper", "dep:hyper-util", "dep:ipnet", "dep:hmac", "dep:base64", "dep:chrono", "dep:sha2", "dep:percent-encoding", "dep:zip", "dep:tar", "tokio/process"]
 
 rds = ["dep:base64", "dep:quick-xml", "dep:chrono", "dep:nix", "tokio/process"]

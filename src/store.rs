@@ -313,6 +313,25 @@ impl Store {
                 size INTEGER NOT NULL,
                 PRIMARY KEY(table_id,key)
             );
+            CREATE TABLE IF NOT EXISTS dynamodb_streams (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, table_id INTEGER NOT NULL,
+                account TEXT NOT NULL, region TEXT NOT NULL, name TEXT NOT NULL,
+                arn TEXT NOT NULL UNIQUE, document TEXT NOT NULL, closed REAL,
+                trimmed INTEGER NOT NULL DEFAULT 0, last_seq INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS dynamodb_streams_table ON dynamodb_streams(table_id,closed);
+            CREATE TABLE IF NOT EXISTS dynamodb_stream_records (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                stream INTEGER NOT NULL REFERENCES dynamodb_streams(id) ON DELETE CASCADE,
+                document TEXT NOT NULL, created REAL NOT NULL, size INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS dynamodb_stream_records_read ON dynamodb_stream_records(stream,seq);
+            CREATE INDEX IF NOT EXISTS dynamodb_stream_records_age ON dynamodb_stream_records(created);
+            CREATE TABLE IF NOT EXISTS dynamodb_stream_tokens (
+                token TEXT PRIMARY KEY, account TEXT NOT NULL, region TEXT NOT NULL,
+                stream INTEGER NOT NULL REFERENCES dynamodb_streams(id) ON DELETE CASCADE,
+                position INTEGER NOT NULL, expires REAL NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS dynamodb_transactions (
                 account TEXT NOT NULL,
                 region TEXT NOT NULL,

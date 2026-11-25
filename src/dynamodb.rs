@@ -3,6 +3,7 @@ mod expressions;
 mod indexes;
 mod legacy;
 mod query;
+pub mod streams;
 mod transactions;
 mod update;
 mod values;
@@ -32,11 +33,13 @@ pub fn router(
                     if method != Method::POST {
                         return Err(Error::unsupported("DynamoDB HTTP method"));
                     }
-                    let action = headers
+                    let target = headers
                         .get("x-amz-target")
                         .and_then(|value| value.to_str().ok())
-                        .and_then(|value| value.strip_prefix("DynamoDB_20120810."))
                         .ok_or_else(|| invalid("Missing DynamoDB action"))?;
+                    let (prefix, action) = target
+                        .split_once('.')
+                        .ok_or_else(|| invalid("Invalid DynamoDB target"))?;
                     let input: Value = serde_json::from_slice(&body)
                         .map_err(|error| Error::new("SerializationException", error.to_string()))?;
                     let endpoint = headers
@@ -45,7 +48,11 @@ pub fn router(
                         .unwrap_or_default();
                     let mut ctx = Context::from_request(&headers, &uri, endpoint);
                     ctx.resolve_credentials(&store, &headers, &uri)?;
-                    handle(&store, &ctx, action, &input)
+                    match prefix {
+                        "DynamoDB_20120810" => handle(&store, &ctx, action, &input),
+                        "DynamoDBStreams_20120810" => streams::handle(&store, &ctx, action, &input),
+                        _ => Err(invalid("Invalid DynamoDB target")),
+                    }
                 })();
                 respond(result)
             },
@@ -171,6 +178,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                         ));
                     }
                     let mut description = describe(&tx, &table)?;
+                    streams::close(&tx, &table)?;
                     tx.execute("DELETE FROM dynamodb_tables WHERE id=?1", [table.id])?;
                     description["TableStatus"] = json!("DELETING");
                     json!({"TableDescription":description})
@@ -223,6 +231,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                         }
                     }
                     indexes::update(&mut table, input)?;
+                    streams::configure(&tx, ctx, &mut table, input)?;
                     save(&tx, &table)?;
                     json!({"TableDescription":describe(&tx,&table)?})
                 }
@@ -341,21 +350,14 @@ fn describe(db: &Connection, table: &Table) -> Result<Value, Error> {
     Ok(value)
 }
 fn reject_features(input: &Value) -> Result<(), Error> {
-    for field in [
-        "StreamSpecification",
-        "SSESpecification",
-        "OnDemandThroughput",
-        "WarmThroughput",
-    ] {
+    for field in ["SSESpecification", "OnDemandThroughput", "WarmThroughput"] {
         let Some(value) = input.get(field) else {
             continue;
         };
         if value.is_null() || value.as_array().is_some_and(Vec::is_empty) {
             continue;
         }
-        if (field == "StreamSpecification" && value["StreamEnabled"] == false)
-            || (field == "SSESpecification" && value["Enabled"] == false)
-        {
+        if field == "SSESpecification" && value["Enabled"] == false {
             continue;
         }
         return Err(Error::unsupported(field));
@@ -457,7 +459,10 @@ fn create(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error>
             Value::Object(tags).to_string()
         ],
     )?;
-    Ok(json!({"TableDescription":describe(db,&load(db,ctx,name)?)?}))
+    let mut table = load(db, ctx, name)?;
+    streams::configure(db, ctx, &mut table, input)?;
+    save(db, &table)?;
+    Ok(json!({"TableDescription":describe(db,&table)?}))
 }
 
 fn key(table: &Table, item: &Value, exact: bool) -> Result<String, Error> {
@@ -585,14 +590,16 @@ fn item_action(
     } else {
         condition(input, old.as_ref())?;
         if return_values == "ALL_OLD"
-            && let Some(old) = old
+            && let Some(old) = &old
         {
-            result["Attributes"] = old;
+            result["Attributes"] = old.clone();
         }
         if action == "PutItem" {
             indexes::validate_item(table, &value)?;
+            streams::emit(db, table, &key, old.as_ref(), Some(&value))?;
             db.execute("INSERT INTO dynamodb_items(table_id,key,item,size) VALUES(?1,?2,?3,?4) ON CONFLICT(table_id,key) DO UPDATE SET item=excluded.item,size=excluded.size",params![table.id,key,value.to_string(),size as i64])?;
         } else {
+            streams::emit(db, table, &key, old.as_ref(), None)?;
             db.execute(
                 "DELETE FROM dynamodb_items WHERE table_id=?1 AND key=?2",
                 params![table.id, key],

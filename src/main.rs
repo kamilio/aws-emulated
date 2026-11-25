@@ -720,7 +720,10 @@ async fn dispatch(
             if headers
                 .get("x-amz-target")
                 .and_then(|value| value.to_str().ok())
-                .is_some_and(|value| value.starts_with("DynamoDB_20120810."))
+                .is_some_and(|value| {
+                    value.starts_with("DynamoDB_20120810.")
+                        || value.starts_with("DynamoDBStreams_20120810.")
+                })
             {
                 return dynamodb::respond(Err(aws_mock::Error::new(
                     "SerializationException",
@@ -777,6 +780,10 @@ async fn dispatch(
         "logs" => logs::handle(&app.store, &context, &request.action, &request.input),
         #[cfg(feature = "dynamodb")]
         "dynamodb" => dynamodb::handle(&app.store, &context, &request.action, &request.input),
+        #[cfg(feature = "dynamodb")]
+        "dynamodbstreams" => {
+            dynamodb::streams::handle(&app.store, &context, &request.action, &request.input)
+        }
         #[cfg(feature = "sns")]
         "sns" => sns::handle(&app.store, &context, &request.action, &request.input),
         #[cfg(feature = "ssm")]

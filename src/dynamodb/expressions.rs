@@ -525,7 +525,7 @@ pub(super) fn compare(left: &Value, right: &Value) -> Option<Ordering> {
     }
     None
 }
-fn equal(left: &Value, right: &Value) -> bool {
+pub(super) fn equal(left: &Value, right: &Value) -> bool {
     if let Some(order) = compare(left, right) {
         return order == Ordering::Equal;
     }
