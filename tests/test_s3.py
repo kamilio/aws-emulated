@@ -128,3 +128,39 @@ def test_s3_data_and_versions_survive_crash(emulator):
     emulator()
     assert s3.get_object(Bucket=bucket, Key="data", VersionId=version)["Body"].read() == b"durable"
     assert s3.list_object_versions(Bucket=bucket)["DeleteMarkers"][0]["IsLatest"] is True
+
+
+def test_unsupported_bucket_deletion_does_not_disable_versioning(bucket):
+    s3, bucket = bucket
+    s3.put_bucket_versioning(Bucket=bucket, VersioningConfiguration={"Status": "Enabled"})
+    old = s3.put_object(Bucket=bucket, Key="retained", Body=b"old")["VersionId"]
+    base = s3.meta.endpoint_url
+    for query in ("versioning", "inventory", "prefix=retained"):
+        response = requests.delete(f"{base}/{bucket}?{query}", timeout=5)
+        assert response.status_code == 501, response.text
+    assert s3.get_bucket_versioning(Bucket=bucket)["Status"] == "Enabled"
+    s3.delete_object(Bucket=bucket, Key="retained")
+    assert s3.get_object(Bucket=bucket, Key="retained", VersionId=old)["Body"].read() == b"old"
+
+
+def test_local_account_isolation_and_legacy_presigned_url(bucket):
+    s3, bucket = bucket
+    s3.put_object(Bucket=bucket, Key="private", Body=b"account zero")
+    other = boto3.client("s3", endpoint_url=s3.meta.endpoint_url, aws_access_key_id="111222333444", aws_secret_access_key="test", region_name="us-east-1", config=Config(signature_version="s3v4", retries={"max_attempts": 0}))
+    target = "other-" + uuid.uuid4().hex
+    other.create_bucket(Bucket=target)
+    try:
+        with pytest.raises(ClientError) as error:
+            other.copy_object(Bucket=target, Key="copy", CopySource={"Bucket": bucket, "Key": "private"})
+        assert error.value.response["Error"]["Code"] == "AccessDenied"
+        other.put_object(Bucket=target, Key="own", Body=b"account one")
+        legacy = boto3.client("s3", endpoint_url=s3.meta.endpoint_url, aws_access_key_id="111222333444", aws_secret_access_key="test", region_name="us-east-1", config=Config(signature_version="s3"))
+        url = legacy.generate_presigned_url("get_object", Params={"Bucket": target, "Key": "own"})
+        response = requests.get(url, timeout=5)
+        assert response.content == b"account one", response.text
+        with pytest.raises(ClientError) as error:
+            s3.get_object(Bucket=target, Key="own")
+        assert error.value.response["Error"]["Code"] == "AccessDenied"
+    finally:
+        other.delete_object(Bucket=target, Key="own")
+        other.delete_bucket(Bucket=target)

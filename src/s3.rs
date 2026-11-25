@@ -159,7 +159,7 @@ fn dispatch(
         }
         content.push_str("</Buckets>");
         xml_response(StatusCode::OK, "ListAllMyBucketsResult", &content)
-    } else if method == Method::PUT && key.is_empty() && query.is_empty() {
+    } else if method == Method::PUT && key.is_empty() && query.keys().all(|key| auth_query(key)) {
         if !(3..=63).contains(&bucket.len())
             || bucket.parse::<std::net::Ipv4Addr>().is_ok()
             || !bucket
@@ -210,7 +210,7 @@ fn dispatch(
             if !body.is_empty() {
                 let document = xml(body)?;
                 if document.descendants().any(|n| n.has_tag_name("Tags")) {
-                    validate_tags(&document)?;
+                    validate_tags(&document, 50)?;
                     configuration["tagging"] = json!(format!(
                         "<Tagging xmlns=\"{NS}\">{}</Tagging>",
                         serialize_tags(&document)
@@ -280,6 +280,44 @@ fn bucket_operation(
     config: &Value,
     body: &[u8],
 ) -> Result<Response, Error> {
+    if query.keys().any(|key| {
+        !auth_query(key)
+            && !matches!(
+                key.as_str(),
+                "location"
+                    | "delete"
+                    | "versions"
+                    | "tagging"
+                    | "versioning"
+                    | "policy"
+                    | "encryption"
+                    | "ownershipControls"
+                    | "publicAccessBlock"
+                    | "acl"
+                    | "logging"
+                    | "lifecycle"
+                    | "replication"
+                    | "website"
+                    | "cors"
+                    | "notification"
+                    | "accelerate"
+                    | "requestPayment"
+                    | "object-lock"
+                    | "policyStatus"
+                    | "prefix"
+                    | "delimiter"
+                    | "list-type"
+                    | "max-keys"
+                    | "marker"
+                    | "start-after"
+                    | "continuation-token"
+                    | "encoding-type"
+                    | "key-marker"
+                    | "version-id-marker"
+            )
+    }) {
+        return Err(Error::unsupported("S3 bucket subresource"));
+    }
     if method == Method::HEAD {
         return response(
             StatusCode::OK,
@@ -418,6 +456,20 @@ fn bucket_operation(
         }
         let mut config = config.clone();
         if method == Method::DELETE {
+            if !matches!(
+                operation,
+                "policy"
+                    | "tagging"
+                    | "encryption"
+                    | "ownershipControls"
+                    | "publicAccessBlock"
+                    | "cors"
+                    | "lifecycle"
+                    | "replication"
+                    | "website"
+            ) {
+                return Err(Error::unsupported("S3 configuration deletion"));
+            }
             config
                 .as_object_mut()
                 .expect("bucket configuration")
@@ -444,7 +496,7 @@ fn bucket_operation(
                             return Err(Error::unsupported("S3 MFA delete"));
                         }
                     }
-                    "tagging" => validate_tags(&document)?,
+                    "tagging" => validate_tags(&document, 50)?,
                     "encryption" => {
                         if document
                             .descendants()
@@ -489,6 +541,9 @@ fn bucket_operation(
         return list_objects(db, bucket, query);
     }
     if method == Method::DELETE {
+        if query.keys().any(|key| !auth_query(key)) {
+            return Err(Error::unsupported("S3 bucket deletion with a subresource"));
+        }
         let count: i64 = db.query_row(
             "SELECT COUNT(*) FROM s3_objects WHERE bucket=?1",
             [bucket],
@@ -839,7 +894,7 @@ fn object_operation(
             "<TagSet/>".into()
         } else if method == Method::PUT {
             let document = xml(body)?;
-            validate_tags(&document)?;
+            validate_tags(&document, 10)?;
             serialize_tags(&document)
         } else {
             return Err(Error::unsupported("S3 object tagging method"));
@@ -1364,7 +1419,7 @@ fn tag_header(value: &str) -> Result<String, Error> {
     result.push_str("</TagSet>");
     Ok(result)
 }
-fn validate_tags(document: &roxmltree::Document<'_>) -> Result<(), Error> {
+fn validate_tags(document: &roxmltree::Document<'_>, limit: usize) -> Result<(), Error> {
     let mut keys = BTreeSet::new();
     for tag in document.descendants().filter(|n| n.has_tag_name("Tag")) {
         let key = child_text(tag, "Key").ok_or_else(|| invalid("Missing tag key"))?;
@@ -1373,7 +1428,7 @@ fn validate_tags(document: &roxmltree::Document<'_>) -> Result<(), Error> {
             return Err(invalid("Invalid or duplicate tag"));
         }
     }
-    if keys.len() > 50 {
+    if keys.len() > limit {
         return Err(invalid("Too many tags"));
     }
     Ok(())
@@ -1410,6 +1465,9 @@ fn child_text<'a>(node: roxmltree::Node<'a, '_>, name: &str) -> Option<&'a str> 
     node.children()
         .find(|node| node.has_tag_name(name))
         .and_then(|node| node.text())
+}
+fn auth_query(key: &str) -> bool {
+    key.starts_with("X-Amz-") || matches!(key, "AWSAccessKeyId" | "Signature" | "Expires" | "x-id")
 }
 fn header<'a>(headers: &'a HeaderMap, name: &str) -> &'a str {
     headers

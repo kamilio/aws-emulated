@@ -24,7 +24,7 @@ impl Context {
             .or_else(|| {
                 uri.query().and_then(|q| {
                     url::form_urlencoded::parse(q.as_bytes())
-                        .find(|(k, _)| k == "X-Amz-Credential")
+                        .find(|(k, _)| k == "X-Amz-Credential" || k == "AWSAccessKeyId")
                         .map(|(_, v)| v.into_owned())
                 })
             })
