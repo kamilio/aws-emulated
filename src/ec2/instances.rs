@@ -409,6 +409,33 @@ pub async fn handle(
 
 async fn run(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<Value, Error> {
     let _operation = app.instances.operations.lock().await;
+    let request = input;
+    let (resolved, template) = {
+        let db = app.store.lock()?;
+        if let Some(token) = input["ClientToken"].as_str() {
+            let mut stmt=db.prepare("SELECT document,attributes FROM ec2_resources WHERE account=?1 AND region=?2 AND kind='instance' AND json_extract(attributes,'$.clientToken')=?3")?;
+            if let Some((document, attrs)) = stmt
+                .query_row(params![ctx.account, ctx.region, token], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .optional()?
+            {
+                let attrs: Value = serde_json::from_str(&attrs)?;
+                if attrs["request"] != *input {
+                    return Err(Error::new(
+                        "IdempotentParameterMismatch",
+                        "Client token was used with different parameters",
+                    ));
+                }
+                let instance: Value = serde_json::from_str(&document)?;
+                return Ok(
+                    json!({"reservationId":instance["reservationId"],"ownerId":ctx.account,"instancesSet":[instance]}),
+                );
+            }
+        }
+        super::templates::resolve(&db, ctx, input)?
+    };
+    let input = &resolved;
     let image = required(input, "ImageId")?;
     if !app.instances.images.contains_key(image) {
         return Err(Error::new(
@@ -427,12 +454,7 @@ async fn run(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<Value, Erro
             "This VM runtime currently supports t2.micro/small and t3.micro/small/medium",
         )
     })?;
-    for field in [
-        "LaunchTemplate.",
-        "KeyName",
-        "Ipv6",
-        "InstanceMarketOptions.",
-    ] {
+    for field in ["KeyName", "Ipv6", "InstanceMarketOptions."] {
         if input
             .as_object()
             .into_iter()
@@ -469,27 +491,6 @@ async fn run(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<Value, Erro
     let (instance, attrs, size) = {
         let mut db = app.store.lock()?;
         let tx = db.transaction()?;
-        if let Some(token) = input["ClientToken"].as_str() {
-            let mut stmt=tx.prepare("SELECT document,attributes FROM ec2_resources WHERE account=?1 AND region=?2 AND kind='instance' AND json_extract(attributes,'$.clientToken')=?3")?;
-            if let Some((document, attrs)) = stmt
-                .query_row(params![ctx.account, ctx.region, token], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-                })
-                .optional()?
-            {
-                let attrs: Value = serde_json::from_str(&attrs)?;
-                if attrs["request"] != *input {
-                    return Err(Error::new(
-                        "IdempotentParameterMismatch",
-                        "Client token was used with different parameters",
-                    ));
-                }
-                let instance: Value = serde_json::from_str(&document)?;
-                return Ok(
-                    json!({"reservationId":instance["reservationId"],"ownerId":ctx.account,"instancesSet":[instance]}),
-                );
-            }
-        }
         let interfaces = indexed(input, "NetworkInterface");
         if interfaces.len() > 1 {
             return Err(Error::unsupported("Multiple instance network interfaces"));
@@ -518,6 +519,11 @@ async fn run(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<Value, Erro
             (interface, false)
         } else {
             let mut interface_input = spec.cloned().unwrap_or_else(|| input.clone());
+            for (key, value) in input.as_object().into_iter().flatten() {
+                if key.starts_with("TagSpecification.") {
+                    interface_input[key] = value.clone();
+                }
+            }
             if let Some(spec) = spec {
                 for (index, group) in values(spec, "SecurityGroupId").iter().enumerate() {
                     interface_input[format!("SecurityGroupId.{}", index + 1)] = json!(group);
@@ -657,6 +663,13 @@ async fn run(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<Value, Erro
             &interface,
         )?;
         let mut instance = json!({"instanceId":id,"reservationId":new_id("r"),"imageId":image,"instanceType":instance_type,"instanceState":state(0,"pending"),"launchTime":now,"architecture":"x86_64","virtualizationType":"hvm","hypervisor":"xen","rootDeviceType":"ebs","rootDeviceName":"/dev/vda","subnetId":interface["subnetId"],"vpcId":interface["vpcId"],"privateIpAddress":interface["privateIpAddress"],"privateDnsName":interface["privateDnsName"],"dnsName":"","sourceDestCheck":true,"ebsOptimized":false,"enaSupport":true,"placement":{"availabilityZone":subnet["availabilityZone"],"tenancy":"default"},"monitoring":{"state":"disabled"},"groupSet":interface["groupSet"],"networkInterfaceSet":[interface],"blockDeviceMapping":[{"deviceName":"/dev/vda","ebs":{"volumeId":volume,"status":"attached","attachTime":now,"deleteOnTermination":delete_on_termination}}],"maintenanceOptions":{"autoRecovery":"default"},"privateDnsNameOptions":{"hostnameType":"ip-name","enableResourceNameDnsARecord":false,"enableResourceNameDnsAAAARecord":false},"cpuOptions":{"coreCount":1,"threadsPerCore":cpus},"tagSet":tags(input,"instance")?});
+        if let Some(template) = template {
+            let tags = instance["tagSet"].as_array_mut().expect("tags");
+            tags.push(
+                json!({"key":"aws:ec2launchtemplate:id","value":template["launchTemplateId"]}),
+            );
+            tags.push(json!({"key":"aws:ec2launchtemplate:version","value":template["version"]}));
+        }
         instance["metadataOptions"] =
             super::metadata::options(&Value::Null, input, "MetadataOptions.")?;
         super::metadata::validate_tags(&instance)?;
@@ -665,7 +678,7 @@ async fn run(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<Value, Erro
             instance["ipAddress"] = json!(local_address);
             instance["dnsName"] = json!(local_address);
         }
-        let attrs = json!({"createdInterfaceId":if created {interface["networkInterfaceId"].clone()} else {Value::Null},"clientToken":input["ClientToken"],"request":input,"userData":user_data,"seedToken":uuid::Uuid::new_v4().simple().to_string(),"network":subnet["cidrBlock"],"gateway":std::net::Ipv4Addr::from(u32::from(cidr(text(&subnet,"cidrBlock"))?.network())+1).to_string(),"dns":std::net::Ipv4Addr::from(u32::from(cidr(text(&subnet,"cidrBlock"))?.network())+2).to_string(),"qmpPort":qmp_port,"localAddress":local_address,"ports":ports,"disableApiTermination":input["DisableApiTermination"].as_str().map(boolean).transpose()?.unwrap_or(false),"disableApiStop":input["DisableApiStop"].as_str().map(boolean).transpose()?.unwrap_or(false),"instanceInitiatedShutdownBehavior":"stop"});
+        let attrs = json!({"createdInterfaceId":if created {interface["networkInterfaceId"].clone()} else {Value::Null},"clientToken":input["ClientToken"],"request":request,"userData":user_data,"seedToken":uuid::Uuid::new_v4().simple().to_string(),"network":subnet["cidrBlock"],"gateway":std::net::Ipv4Addr::from(u32::from(cidr(text(&subnet,"cidrBlock"))?.network())+1).to_string(),"dns":std::net::Ipv4Addr::from(u32::from(cidr(text(&subnet,"cidrBlock"))?.network())+2).to_string(),"qmpPort":qmp_port,"localAddress":local_address,"ports":ports,"disableApiTermination":input["DisableApiTermination"].as_str().map(boolean).transpose()?.unwrap_or(false),"disableApiStop":input["DisableApiStop"].as_str().map(boolean).transpose()?.unwrap_or(false),"instanceInitiatedShutdownBehavior":"stop"});
         save(&tx, ctx, "instance", &id, &instance)?;
         save_attributes(&tx, ctx, &id, &attrs)?;
         tx.commit()?;

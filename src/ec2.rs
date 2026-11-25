@@ -1,5 +1,6 @@
 pub(crate) mod instances;
 mod metadata;
+mod templates;
 pub(crate) use metadata::request as metadata_request;
 
 use crate::{
@@ -31,6 +32,7 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
     let mut db = app.store.lock()?;
     let tx = db.transaction()?;
     let result = match action {
+        action if templates::handles(action) => templates::control(&tx, ctx, action, input),
         "CreateVpc" => {
             let network = cidr(required(input, "CidrBlock")?)?;
             let id = new_id("vpc");
@@ -925,6 +927,9 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
                 let mut tags = resource["tagSet"].as_array().cloned().unwrap_or_default();
                 for change in &changes {
                     let key = required(change, "Key")?;
+                    if key.to_ascii_lowercase().starts_with("aws:") {
+                        return Err(invalid("The aws: tag prefix is reserved"));
+                    }
                     if action == "CreateTags" {
                         tags.retain(|t| text(t, "key") != key);
                         tags.push(
@@ -1289,7 +1294,11 @@ fn tags(input: &Value, kind: &str) -> Result<Value, Error> {
     for spec in indexed(input, "TagSpecification") {
         if text(&spec, "ResourceType") == kind {
             for tag in indexed(&spec, "Tag") {
-                tags.push(json!({"key":required(&tag,"Key")?,"value":tag["Value"].as_str().unwrap_or_default()}));
+                let key = required(&tag, "Key")?;
+                if key.to_ascii_lowercase().starts_with("aws:") {
+                    return Err(invalid("The aws: tag prefix is reserved"));
+                }
+                tags.push(json!({"key":key,"value":tag["Value"].as_str().unwrap_or_default()}));
             }
         }
     }
@@ -1310,6 +1319,7 @@ fn missing(kind: &str, id: &str) -> Error {
         "network-interface" => "InvalidNetworkInterfaceID.NotFound",
         "internet-gateway" => "InvalidInternetGatewayID.NotFound",
         "instance" => "InvalidInstanceID.NotFound",
+        "launch-template" => "InvalidLaunchTemplateId.NotFound",
         "volume" => "InvalidVolume.NotFound",
         "iam-instance-profile-association" => "InvalidAssociationID.NotFound",
         _ => "InvalidID.NotFound",
@@ -1367,6 +1377,8 @@ fn selected(
             "network-interface-id" => "networkInterfaceId",
             "instance-id" => "instanceId",
             "instance-type" => "instanceType",
+            "launch-template-id" => "launchTemplateId",
+            "launch-template-name" => "launchTemplateName",
             "image-id" => "imageId",
             "volume-id" => "volumeId",
             "instance-state-name" => "instanceState.name",
@@ -1590,6 +1602,7 @@ fn kind_for_id(id: &str) -> Result<&'static str, Error> {
         ("igw-", "internet-gateway"),
         ("i-", "instance"),
         ("vol-", "volume"),
+        ("lt-", "launch-template"),
     ] {
         if id.starts_with(prefix) {
             return Ok(kind);
@@ -1639,7 +1652,14 @@ fn xml(output: &mut String, name: &str, value: &Value) {
     match value {
         Value::Array(items) => {
             for item in items {
-                xml(output, "item", item);
+                // Launch-template network groups use GroupIdStringList; other
+                // groupSet shapes contain structures under item.
+                let element = if name == "groupSet" && item.is_string() {
+                    "groupId"
+                } else {
+                    "item"
+                };
+                xml(output, element, item);
             }
         }
         Value::Object(fields) => {
