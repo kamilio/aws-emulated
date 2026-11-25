@@ -153,6 +153,28 @@ impl Store {
                 PRIMARY KEY(account, region, kind, id)
             );",
         )?;
+        #[cfg(feature = "kms")]
+        connection.execute_batch(
+            "CREATE TABLE IF NOT EXISTS kms_keys (
+                id TEXT PRIMARY KEY,
+                account TEXT NOT NULL,
+                region TEXT NOT NULL,
+                metadata TEXT NOT NULL,
+                material BLOB NOT NULL,
+                policy TEXT NOT NULL,
+                tags TEXT NOT NULL,
+                rotation TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS kms_aliases (
+                account TEXT NOT NULL,
+                region TEXT NOT NULL,
+                name TEXT NOT NULL,
+                key_id TEXT NOT NULL REFERENCES kms_keys(id) ON DELETE CASCADE,
+                created REAL NOT NULL,
+                modified REAL NOT NULL,
+                PRIMARY KEY(account,region,name)
+            );",
+        )?;
         Ok(Self {
             connection: Mutex::new(connection),
             _lock: lock,

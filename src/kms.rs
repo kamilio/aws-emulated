@@ -1,0 +1,663 @@
+//! Persistent symmetric KMS keys and local AWS-compatible cryptographic operations.
+use crate::{Context, Error, Store};
+use aes_gcm::{
+    Aes256Gcm, KeyInit,
+    aead::{Aead, AeadCore, OsRng, Payload, rand_core::RngCore},
+};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+
+/// Open a persistent KMS service as an Axum router without other AWS services.
+pub fn router(
+    data: impl AsRef<std::path::Path>,
+) -> Result<axum::Router, Box<dyn std::error::Error>> {
+    use axum::{
+        body::Bytes,
+        extract::State,
+        http::{HeaderMap, Method, Uri},
+        response::IntoResponse,
+    };
+    let store = std::sync::Arc::new(Store::open(data.as_ref())?);
+    Ok(axum::Router::new()
+        .fallback(
+            |State(store): State<std::sync::Arc<Store>>,
+             method: Method,
+             uri: Uri,
+             headers: HeaderMap,
+             body: Bytes| async move {
+                let result = (|| {
+                    if method != Method::POST {
+                        return Err(Error::unsupported("KMS HTTP method"));
+                    }
+                    let action = headers
+                        .get("x-amz-target")
+                        .and_then(|h| h.to_str().ok())
+                        .and_then(|target| target.strip_prefix("TrentService."))
+                        .ok_or_else(|| Error::new("InvalidAction", "Missing KMS action"))?;
+                    let input: Value = serde_json::from_slice(&body)?;
+                    let context = Context::from_request(&headers, &uri, "");
+                    handle(&store, &context, action, &input)
+                })();
+                let mut response = match result {
+                    Ok(value) => axum::Json(value).into_response(),
+                    Err(error) => error.json_response(),
+                };
+                response.headers_mut().insert(
+                    "content-type",
+                    "application/x-amz-json-1.1".parse().expect("content type"),
+                );
+                response
+            },
+        )
+        .with_state(store))
+}
+
+struct Key {
+    id: String,
+    metadata: Value,
+    material: Vec<u8>,
+    policy: String,
+    tags: BTreeMap<String, String>,
+    rotation: Value,
+}
+
+/// Handle a KMS JSON action using the selected local account and region.
+pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
+    if input["DryRun"] == true {
+        return Err(Error::unsupported("KMS DryRun"));
+    }
+    let mut db = store.lock()?;
+    let tx = db.transaction()?;
+    tx.execute("DELETE FROM kms_keys WHERE json_extract(metadata,'$.KeyState')='PendingDeletion' AND json_extract(metadata,'$.DeletionDate')<=?1",[now()])?;
+    let result = match action {
+        "CreateKey" => {
+            let spec = input["KeySpec"]
+                .as_str()
+                .or(input["CustomerMasterKeySpec"].as_str())
+                .unwrap_or("SYMMETRIC_DEFAULT");
+            let usage = input["KeyUsage"].as_str().unwrap_or("ENCRYPT_DECRYPT");
+            if spec.starts_with("ECC_") && usage == "ENCRYPT_DECRYPT"
+                || spec == "SYMMETRIC_DEFAULT" && usage != "ENCRYPT_DECRYPT"
+            {
+                return Err(validation(
+                    "The key usage is incompatible with the key spec",
+                ));
+            }
+            if spec != "SYMMETRIC_DEFAULT" || usage != "ENCRYPT_DECRYPT" {
+                return Err(Error::unsupported("KMS asymmetric and HMAC keys"));
+            }
+            if input["MultiRegion"] == true
+                || input.get("CustomKeyStoreId").is_some()
+                || input["Origin"]
+                    .as_str()
+                    .is_some_and(|value| value != "AWS_KMS")
+            {
+                return Err(Error::unsupported(
+                    "KMS multi-region, imported, or custom key-store keys",
+                ));
+            }
+            let description = input["Description"].as_str().unwrap_or_default();
+            if description.len() > 8192 {
+                return Err(validation("Description is too long"));
+            }
+            let id = uuid::Uuid::new_v4().to_string();
+            let metadata = json!({"AWSAccountId":ctx.account,"KeyId":id,"Arn":arn(ctx,"key",&id),"CreationDate":now(),"Enabled":true,"Description":description,"KeyUsage":"ENCRYPT_DECRYPT","KeyState":"Enabled","Origin":"AWS_KMS","KeyManager":"CUSTOMER","CustomerMasterKeySpec":"SYMMETRIC_DEFAULT","KeySpec":"SYMMETRIC_DEFAULT","EncryptionAlgorithms":["SYMMETRIC_DEFAULT"],"MultiRegion":false});
+            let policy=input["Policy"].as_str().map(str::to_owned).unwrap_or_else(||json!({"Version":"2012-10-17","Id":"key-default-1","Statement":[{"Sid":"Enable IAM User Permissions","Effect":"Allow","Principal":{"AWS":format!("arn:{}:iam::{}:root",ctx.partition(),ctx.account)},"Action":"kms:*","Resource":"*"}]}).to_string());
+            validate_policy(&policy)?;
+            let mut tags = BTreeMap::new();
+            add_tags(&mut tags, input.get("Tags"))?;
+            let material = random(32)?;
+            tx.execute("INSERT INTO kms_keys(id,account,region,metadata,material,policy,tags,rotation) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",params![id,ctx.account,ctx.region,metadata.to_string(),material,policy,serde_json::to_string(&tags)?,json!({"KeyRotationEnabled":false,"RotationPeriodInDays":365}).to_string()])?;
+            json!({"KeyMetadata":metadata})
+        }
+        "GenerateRandom" => {
+            if input.get("CustomKeyStoreId").is_some() {
+                return Err(Error::unsupported("KMS custom key stores"));
+            }
+            let size = number(input, "NumberOfBytes", 32, 1, 1024)?;
+            json!({"Plaintext":STANDARD.encode(random(size as usize)?)})
+        }
+        "ListKeys" => {
+            let mut statement = tx.prepare(
+                "SELECT id,metadata FROM kms_keys WHERE account=?1 AND region=?2 ORDER BY id",
+            )?;
+            let rows = statement
+                .query_map(params![ctx.account, ctx.region], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut keys = Vec::new();
+            for (id, metadata) in rows {
+                let metadata: Value = serde_json::from_str(&metadata)?;
+                keys.push(json!({"KeyId":id,"KeyArn":metadata["Arn"]}));
+            }
+            page("Keys", keys, input, 1000)?
+        }
+        "CreateAlias" | "UpdateAlias" | "DeleteAlias" => {
+            let name = required(input, "AliasName")?;
+            if !name.starts_with("alias/")
+                || name.len() <= 6
+                || name.len() > 256
+                || !name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"/_-".contains(&b))
+            {
+                return Err(validation("Invalid alias name"));
+            }
+            if name.starts_with("alias/aws/") {
+                return Err(validation("Aliases under alias/aws/ are reserved"));
+            }
+            let exists:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM kms_aliases WHERE account=?1 AND region=?2 AND name=?3)",params![ctx.account,ctx.region,name],|r|r.get(0))?;
+            if action == "CreateAlias" && exists {
+                return Err(Error::new(
+                    "AlreadyExistsException",
+                    "The alias already exists",
+                ));
+            }
+            if action != "CreateAlias" && !exists {
+                return Err(not_found(name));
+            }
+            if action == "DeleteAlias" {
+                tx.execute(
+                    "DELETE FROM kms_aliases WHERE account=?1 AND region=?2 AND name=?3",
+                    params![ctx.account, ctx.region, name],
+                )?;
+            } else {
+                let key = load(&tx, ctx, required(input, "TargetKeyId")?)?;
+                mutable(&key)?;
+                tx.execute("INSERT INTO kms_aliases(account,region,name,key_id,created,modified) VALUES(?1,?2,?3,?4,?5,?5) ON CONFLICT(account,region,name) DO UPDATE SET key_id=excluded.key_id,modified=excluded.modified",params![ctx.account,ctx.region,name,key.id,now()])?;
+            }
+            json!({})
+        }
+        "ListAliases" => {
+            let key = input["KeyId"]
+                .as_str()
+                .map(|id| load(&tx, ctx, id))
+                .transpose()?;
+            let key = key.as_ref().map(|key| key.id.as_str());
+            let mut statement=tx.prepare("SELECT name,key_id,created,modified FROM kms_aliases WHERE account=?1 AND region=?2 AND (?3 IS NULL OR key_id=?3) ORDER BY name")?;
+            let aliases=statement.query_map(params![ctx.account,ctx.region,key],|r|Ok(json!({"AliasName":r.get::<_,String>(0)?,"TargetKeyId":r.get::<_,String>(1)?,"CreationDate":r.get::<_,f64>(2)?,"LastUpdatedDate":r.get::<_,f64>(3)?})))?.collect::<Result<Vec<_>,_>>()?;
+            let aliases = aliases
+                .into_iter()
+                .map(|mut alias| {
+                    alias["AliasArn"] = json!(arn(
+                        ctx,
+                        "alias",
+                        alias["AliasName"]
+                            .as_str()
+                            .expect("alias name")
+                            .trim_start_matches("alias/")
+                    ));
+                    alias
+                })
+                .collect();
+            page("Aliases", aliases, input, 100)?
+        }
+        "Decrypt" | "ReEncrypt" => {
+            if input.get("Recipient").is_some() {
+                return Err(Error::unsupported("KMS enclave recipients"));
+            }
+            algorithm(
+                input,
+                if action == "Decrypt" {
+                    "EncryptionAlgorithm"
+                } else {
+                    "SourceEncryptionAlgorithm"
+                },
+            )?;
+            let blob = decode(input, "CiphertextBlob")?;
+            let (source, plaintext) = decrypt(
+                &tx,
+                ctx,
+                &blob,
+                input[if action == "Decrypt" {
+                    "KeyId"
+                } else {
+                    "SourceKeyId"
+                }]
+                .as_str(),
+                input.get(if action == "Decrypt" {
+                    "EncryptionContext"
+                } else {
+                    "SourceEncryptionContext"
+                }),
+            )?;
+            if action == "Decrypt" {
+                json!({"KeyId":source.metadata["Arn"],"Plaintext":STANDARD.encode(plaintext),"EncryptionAlgorithm":"SYMMETRIC_DEFAULT"})
+            } else {
+                algorithm(input, "DestinationEncryptionAlgorithm")?;
+                let target = load(&tx, ctx, required(input, "DestinationKeyId")?)?;
+                let ciphertext = encrypt(
+                    &target,
+                    &plaintext,
+                    input.get("DestinationEncryptionContext"),
+                )?;
+                json!({"CiphertextBlob":STANDARD.encode(ciphertext),"SourceKeyId":source.metadata["Arn"],"KeyId":target.metadata["Arn"],"SourceEncryptionAlgorithm":"SYMMETRIC_DEFAULT","DestinationEncryptionAlgorithm":"SYMMETRIC_DEFAULT"})
+            }
+        }
+        _ => {
+            let mut key = load(&tx, ctx, required(input, "KeyId")?)?;
+            match action {
+                "DescribeKey" => json!({"KeyMetadata":key.metadata}),
+                "Encrypt" => {
+                    algorithm(input, "EncryptionAlgorithm")?;
+                    let plaintext = decode(input, "Plaintext")?;
+                    if plaintext.is_empty() || plaintext.len() > 4096 {
+                        return Err(validation("Plaintext must contain 1 to 4096 bytes"));
+                    }
+                    json!({"CiphertextBlob":STANDARD.encode(encrypt(&key,&plaintext,input.get("EncryptionContext"))?),"KeyId":key.metadata["Arn"],"EncryptionAlgorithm":"SYMMETRIC_DEFAULT"})
+                }
+                "GenerateDataKey" | "GenerateDataKeyWithoutPlaintext" => {
+                    if input.get("Recipient").is_some() {
+                        return Err(Error::unsupported("KMS enclave recipients"));
+                    }
+                    let size = match (input["KeySpec"].as_str(), input.get("NumberOfBytes")) {
+                        (Some("AES_128"), None) => 16,
+                        (Some("AES_256"), None) => 32,
+                        (None, Some(_)) => number(input, "NumberOfBytes", 32, 1, 1024)?,
+                        _ => {
+                            return Err(validation(
+                                "Specify either KeySpec AES_128/AES_256 or NumberOfBytes",
+                            ));
+                        }
+                    };
+                    let plaintext = random(size as usize)?;
+                    let mut result = json!({"KeyId":key.metadata["Arn"],"CiphertextBlob":STANDARD.encode(encrypt(&key,&plaintext,input.get("EncryptionContext"))?)});
+                    if action == "GenerateDataKey" {
+                        result["Plaintext"] = json!(STANDARD.encode(plaintext));
+                    }
+                    result
+                }
+                "GetKeyPolicy" => {
+                    policy_name(input)?;
+                    json!({"Policy":key.policy,"PolicyName":"default"})
+                }
+                "ListKeyPolicies" => json!({"PolicyNames":["default"],"Truncated":false}),
+                "PutKeyPolicy" => {
+                    mutable(&key)?;
+                    policy_name(input)?;
+                    let policy = required(input, "Policy")?;
+                    validate_policy(policy)?;
+                    key.policy = policy.into();
+                    save(&tx, &key)?;
+                    json!({})
+                }
+                "UpdateKeyDescription" => {
+                    mutable(&key)?;
+                    let description = required(input, "Description")?;
+                    if description.len() > 8192 {
+                        return Err(validation("Description is too long"));
+                    }
+                    key.metadata["Description"] = json!(description);
+                    save(&tx, &key)?;
+                    json!({})
+                }
+                "EnableKey" | "DisableKey" => {
+                    mutable(&key)?;
+                    let enabled = action == "EnableKey";
+                    key.metadata["Enabled"] = json!(enabled);
+                    key.metadata["KeyState"] = json!(if enabled { "Enabled" } else { "Disabled" });
+                    save(&tx, &key)?;
+                    json!({})
+                }
+                "GetKeyRotationStatus" => {
+                    let mut rotation = key.rotation.clone();
+                    rotation["KeyId"] = key.metadata["Arn"].clone();
+                    json!(rotation)
+                }
+                "EnableKeyRotation" | "DisableKeyRotation" => {
+                    usable(&key)?;
+                    key.rotation["KeyRotationEnabled"] = json!(action == "EnableKeyRotation");
+                    if action == "EnableKeyRotation" {
+                        key.rotation["RotationPeriodInDays"] =
+                            json!(number(input, "RotationPeriodInDays", 365, 90, 2560)?);
+                    }
+                    save(&tx, &key)?;
+                    json!({})
+                }
+                "ScheduleKeyDeletion" => {
+                    mutable(&key)?;
+                    let days = number(input, "PendingWindowInDays", 30, 7, 30)?;
+                    let date = now() + days as f64 * 86400.;
+                    key.metadata["KeyState"] = json!("PendingDeletion");
+                    key.metadata["Enabled"] = json!(false);
+                    key.metadata["DeletionDate"] = json!(date);
+                    save(&tx, &key)?;
+                    json!({"KeyId":key.metadata["Arn"],"KeyState":"PendingDeletion","DeletionDate":date,"PendingWindowInDays":days})
+                }
+                "CancelKeyDeletion" => {
+                    if key.metadata["KeyState"] != "PendingDeletion" {
+                        return Err(Error::new(
+                            "KMSInvalidStateException",
+                            "The key is not pending deletion",
+                        ));
+                    }
+                    key.metadata["KeyState"] = json!("Disabled");
+                    key.metadata["Enabled"] = json!(false);
+                    key.metadata
+                        .as_object_mut()
+                        .expect("key metadata")
+                        .remove("DeletionDate");
+                    save(&tx, &key)?;
+                    json!({"KeyId":key.metadata["Arn"]})
+                }
+                "TagResource" => {
+                    mutable(&key)?;
+                    add_tags(&mut key.tags, input.get("Tags"))?;
+                    save(&tx, &key)?;
+                    json!({})
+                }
+                "UntagResource" => {
+                    mutable(&key)?;
+                    for tag in input["TagKeys"]
+                        .as_array()
+                        .ok_or_else(|| validation("TagKeys is required"))?
+                    {
+                        key.tags
+                            .remove(tag.as_str().ok_or_else(|| validation("Invalid tag key"))?);
+                    }
+                    save(&tx, &key)?;
+                    json!({})
+                }
+                "ListResourceTags" => page(
+                    "Tags",
+                    key.tags
+                        .iter()
+                        .map(|(k, v)| json!({"TagKey":k,"TagValue":v}))
+                        .collect(),
+                    input,
+                    50,
+                )?,
+                "ListGrants" => json!({"Grants":[],"Truncated":false}),
+                _ => return Err(Error::unsupported(action)),
+            }
+        }
+    };
+    tx.commit()?;
+    Ok(result)
+}
+
+fn load(db: &Connection, ctx: &Context, id: &str) -> Result<Key, Error> {
+    let id = if id.starts_with("arn:") {
+        let prefix = format!(
+            "arn:{}:kms:{}:{}:",
+            ctx.partition(),
+            ctx.region,
+            ctx.account
+        );
+        id.strip_prefix(&prefix).ok_or_else(|| not_found(id))?
+    } else {
+        id
+    };
+    let resolved = if id.starts_with("alias/") {
+        db.query_row(
+            "SELECT key_id FROM kms_aliases WHERE account=?1 AND region=?2 AND name=?3",
+            params![ctx.account, ctx.region, id],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+        .ok_or_else(|| not_found(id))?
+    } else {
+        id.strip_prefix("key/").unwrap_or(id).to_owned()
+    };
+    let row=db.query_row("SELECT metadata,material,policy,tags,rotation FROM kms_keys WHERE account=?1 AND region=?2 AND id=?3",params![ctx.account,ctx.region,resolved],|r|Ok((r.get::<_,String>(0)?,r.get::<_,Vec<u8>>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?))).optional()?.ok_or_else(||not_found(id))?;
+    Ok(Key {
+        id: resolved,
+        metadata: serde_json::from_str(&row.0)?,
+        material: row.1,
+        policy: row.2,
+        tags: serde_json::from_str(&row.3)?,
+        rotation: serde_json::from_str(&row.4)?,
+    })
+}
+
+fn save(db: &Connection, key: &Key) -> Result<(), Error> {
+    db.execute(
+        "UPDATE kms_keys SET metadata=?2,policy=?3,tags=?4,rotation=?5 WHERE id=?1",
+        params![
+            key.id,
+            key.metadata.to_string(),
+            key.policy,
+            serde_json::to_string(&key.tags)?,
+            key.rotation.to_string()
+        ],
+    )?;
+    Ok(())
+}
+fn usable(key: &Key) -> Result<(), Error> {
+    mutable(key)?;
+    if key.metadata["KeyState"] == "Disabled" {
+        return Err(Error::new("DisabledException", "The key is disabled"));
+    }
+    Ok(())
+}
+fn mutable(key: &Key) -> Result<(), Error> {
+    if key.metadata["KeyState"] == "PendingDeletion" {
+        return Err(Error::new(
+            "KMSInvalidStateException",
+            "The key is pending deletion",
+        ));
+    }
+    Ok(())
+}
+
+fn encrypt(key: &Key, plaintext: &[u8], context: Option<&Value>) -> Result<Vec<u8>, Error> {
+    usable(key)?;
+    let aad = encryption_context(context)?;
+    let cipher = Aes256Gcm::new_from_slice(&key.material)
+        .map_err(|_| Error::internal("Invalid stored key material"))?;
+    let nonce = Aes256Gcm::generate_nonce(&mut OsRng);
+    let ciphertext = cipher
+        .encrypt(
+            &nonce,
+            Payload {
+                msg: plaintext,
+                aad: &aad,
+            },
+        )
+        .map_err(|_| Error::internal("Encryption failed"))?;
+    // The blob is opaque to AWS clients. Its local version and key identifier
+    // allow decryption without requiring KeyId, just as the KMS API permits.
+    let mut result = b"AMK1".to_vec();
+    result.extend_from_slice(
+        uuid::Uuid::parse_str(&key.id)
+            .map_err(|_| Error::internal("Invalid stored key ID"))?
+            .as_bytes(),
+    );
+    result.extend_from_slice(&nonce);
+    result.extend(ciphertext);
+    Ok(result)
+}
+
+fn decrypt(
+    db: &Connection,
+    ctx: &Context,
+    blob: &[u8],
+    hint: Option<&str>,
+    context: Option<&Value>,
+) -> Result<(Key, Vec<u8>), Error> {
+    let invalid = || {
+        Error::new(
+            "InvalidCiphertextException",
+            "Ciphertext or encryption context is invalid",
+        )
+    };
+    if blob.len() < 48 || !blob.starts_with(b"AMK1") {
+        return Err(invalid());
+    }
+    let id = uuid::Uuid::from_slice(&blob[4..20])
+        .map_err(|_| invalid())?
+        .to_string();
+    let key = load(db, ctx, &id)?;
+    if let Some(hint) = hint
+        && load(db, ctx, hint)?.id != id
+    {
+        return Err(Error::new(
+            "IncorrectKeyException",
+            "The ciphertext was encrypted with another key",
+        ));
+    }
+    usable(&key)?;
+    let aad = encryption_context(context)?;
+    let cipher = Aes256Gcm::new_from_slice(&key.material)
+        .map_err(|_| Error::internal("Invalid stored key material"))?;
+    let nonce: [u8; 12] = blob[20..32].try_into().map_err(|_| invalid())?;
+    let plaintext = cipher
+        .decrypt(
+            &nonce.into(),
+            Payload {
+                msg: &blob[32..],
+                aad: &aad,
+            },
+        )
+        .map_err(|_| invalid())?;
+    Ok((key, plaintext))
+}
+
+fn encryption_context(context: Option<&Value>) -> Result<Vec<u8>, Error> {
+    let mut values = BTreeMap::new();
+    if let Some(context) = context {
+        for (key, value) in context
+            .as_object()
+            .ok_or_else(|| validation("EncryptionContext must be a string map"))?
+        {
+            values.insert(
+                key,
+                value
+                    .as_str()
+                    .ok_or_else(|| validation("EncryptionContext values must be strings"))?,
+            );
+        }
+    }
+    Ok(serde_json::to_vec(&values)?)
+}
+fn random(size: usize) -> Result<Vec<u8>, Error> {
+    let mut value = vec![0; size];
+    OsRng
+        .try_fill_bytes(&mut value)
+        .map_err(|_| Error::internal("Operating-system random generation failed"))?;
+    Ok(value)
+}
+fn algorithm(input: &Value, name: &str) -> Result<(), Error> {
+    if input[name]
+        .as_str()
+        .is_some_and(|value| value != "SYMMETRIC_DEFAULT")
+    {
+        return Err(validation("The key only supports SYMMETRIC_DEFAULT"));
+    }
+    Ok(())
+}
+fn decode(input: &Value, name: &str) -> Result<Vec<u8>, Error> {
+    STANDARD
+        .decode(required(input, name)?)
+        .map_err(|_| validation("Invalid base64 blob"))
+}
+fn number(input: &Value, name: &str, default: i64, min: i64, max: i64) -> Result<i64, Error> {
+    let number = match input.get(name) {
+        None => default,
+        Some(value) => value
+            .as_i64()
+            .ok_or_else(|| validation("Expected an integer"))?,
+    };
+    if !(min..=max).contains(&number) {
+        return Err(validation(&format!(
+            "{name} must be between {min} and {max}"
+        )));
+    }
+    Ok(number)
+}
+fn required<'a>(input: &'a Value, name: &str) -> Result<&'a str, Error> {
+    input[name]
+        .as_str()
+        .ok_or_else(|| validation(&format!("{name} is required")))
+}
+fn now() -> f64 {
+    chrono::Utc::now().timestamp_millis() as f64 / 1000.
+}
+fn arn(ctx: &Context, kind: &str, id: &str) -> String {
+    format!(
+        "arn:{}:kms:{}:{}:{kind}/{id}",
+        ctx.partition(),
+        ctx.region,
+        ctx.account
+    )
+}
+fn validation(message: &str) -> Error {
+    Error::new("ValidationException", message)
+}
+fn not_found(id: &str) -> Error {
+    Error::new(
+        "NotFoundException",
+        format!("Key or alias {id} was not found"),
+    )
+}
+fn policy_name(input: &Value) -> Result<(), Error> {
+    if input["PolicyName"]
+        .as_str()
+        .is_some_and(|name| name != "default")
+    {
+        return Err(not_found("policy"));
+    }
+    Ok(())
+}
+fn validate_policy(policy: &str) -> Result<(), Error> {
+    let value: Value = serde_json::from_str(policy).map_err(|_| {
+        Error::new(
+            "MalformedPolicyDocumentException",
+            "The policy is not valid JSON",
+        )
+    })?;
+    if !value.is_object() || value.get("Statement").is_none() {
+        return Err(Error::new(
+            "MalformedPolicyDocumentException",
+            "The policy needs a Statement",
+        ));
+    }
+    Ok(())
+}
+fn add_tags(tags: &mut BTreeMap<String, String>, input: Option<&Value>) -> Result<(), Error> {
+    if let Some(input) = input {
+        for tag in input
+            .as_array()
+            .ok_or_else(|| validation("Tags must be a list"))?
+        {
+            let key = required(tag, "TagKey")?;
+            let value = required(tag, "TagValue")?;
+            if key.is_empty()
+                || key.chars().count() > 128
+                || value.chars().count() > 256
+                || key.starts_with("aws:")
+            {
+                return Err(Error::new("TagException", "Invalid tag"));
+            }
+            tags.insert(key.into(), value.into());
+        }
+    }
+    if tags.len() > 50 {
+        return Err(Error::new("TagException", "At most 50 tags are supported"));
+    }
+    Ok(())
+}
+fn page(field: &str, values: Vec<Value>, input: &Value, max: i64) -> Result<Value, Error> {
+    let limit = number(input, "Limit", max.min(100), 1, max)? as usize;
+    let offset = match input["Marker"].as_str() {
+        None => 0,
+        Some(marker) => String::from_utf8(
+            STANDARD
+                .decode(marker)
+                .map_err(|_| Error::new("InvalidMarkerException", "Invalid marker"))?,
+        )
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|offset| *offset < values.len())
+        .ok_or_else(|| Error::new("InvalidMarkerException", "Invalid marker"))?,
+    };
+    let truncated = offset + limit < values.len();
+    let mut result = json!({field:values.into_iter().skip(offset).take(limit).collect::<Vec<_>>(),"Truncated":truncated});
+    if truncated {
+        result["NextMarker"] = json!(STANDARD.encode((offset + limit).to_string()));
+    }
+    Ok(result)
+}

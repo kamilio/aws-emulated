@@ -45,15 +45,16 @@ Credentials select local state; they are not authenticated against AWS. A twelve
 | SQS | Standard/FIFO queues, send/receive/delete, batches, visibility, long polling, delay, deduplication, dead letters, attributes, tags, JSON and Query/XML, restart persistence | Partial validation and policy semantics; no encryption or IAM enforcement; incomplete API coverage |
 | EC2 | VPCs, subnets, security groups and rules, network interfaces with IPv4 allocation, secondary addresses and attributes, tags, filters, DNS attributes; route tables, subnet/main associations, IPv4 routes, internet gateways, and default ACL metadata; QEMU instance launch/stop/start/termination, console output, root volumes and crash recovery | No VPC traffic routing or firewall enforcement; most EC2 APIs absent; see VM limits below |
 | MSK | Cluster/configuration CRUD, revisions, tags, v1/v2 reads, nodes, bootstrap brokers; real Kafka topics, replication, produce/consume, consumer groups, crash recovery | PLAINTEXT/unauthenticated only; no serverless, TLS/SASL/IAM, cluster updates or scaling; incomplete pagination and configuration coverage |
+| KMS | Persistent symmetric keys and aliases, AES-256-GCM encrypt/decrypt/re-encrypt, data keys, encryption context, tags/policies, enable/disable, scheduled deletion and rotation settings; Terraform key/alias lifecycle | No asymmetric/HMAC keys, grants, IAM/policy enforcement, imported/multi-region keys or automatic key-material rotation; local ciphertext format |
 | STS | `GetCallerIdentity` | Other STS operations |
 
 MSK supports `auto.create.topics.enable` and `default.replication.factor` configuration properties. Other properties fail explicitly. `kafkaVersion` is control-plane metadata, not a selection of a different broker binary. Redpanda implements Kafka's protocol and does not reproduce every Apache Kafka behavior. A small Rust proxy translates even replication counts in `CreateTopics` into explicit assignments, which Redpanda accepts.
 
-Other Floci services, including DynamoDB, IAM, KMS, Lambda, ECS, RDS, ELB, and CloudWatch, remain unimplemented.
+Other Floci services, including DynamoDB, IAM, Lambda, ECS, RDS, ELB, and CloudWatch, remain unimplemented.
 
-## Select services or embed S3
+## Select services or embed a module
 
-Cargo features select the services included in the build: `s3`, `sqs`, `ec2`, `msk`, and `sts`. The default build includes them all. `msk` also enables `ec2` because clusters validate their VPC subnets and security groups. `cli` includes the executable and command-line parser.
+Cargo features select the services included in the build: `s3`, `sqs`, `ec2`, `msk`, `sts`, and `kms`. The default build includes them all. `msk` also enables `ec2` because clusters validate their VPC subnets and security groups. `cli` includes the executable and command-line parser.
 
 Run only S3:
 
@@ -77,7 +78,7 @@ let router = aws_mock::s3::router("data/s3.sqlite", "http://127.0.0.1:4566")?;
 axum::serve(listener, router).await?;
 ```
 
-The caller supplies Axum and Tokio. A complete executable example is in [examples/s3.rs](examples/s3.rs); run it with `cargo run --no-default-features --features s3 --example s3`. The S3 library build excludes Kafka protocol, VM support, Redpanda's HTTP client, and CLI dependencies. Other services currently support selection in the standalone build; their embedded router APIs are still to come.
+The caller supplies Axum and Tokio. A complete executable example is in [examples/s3.rs](examples/s3.rs); run it with `cargo run --no-default-features --features s3 --example s3`. The S3 library build excludes Kafka protocol, VM support, Redpanda's HTTP client, and CLI dependencies. KMS also has an embedded router: select `features = ["kms"]` and call `aws_mock::kms::router("data/kms.sqlite")`. Its endpoint is independent of S3. Other services currently support selection in the standalone build; their embedded router APIs are still to come.
 
 ## S3 coverage
 
@@ -86,6 +87,14 @@ S3 object data and version history persist transactionally in SQLite. Conditiona
 Bucket policy, public-access-block, ownership, and AES256 encryption settings are stored as API configuration. They do not enforce access policy or encrypt the local SQLite file. KMS and customer-provided encryption fail explicitly. Object writes are currently buffered and limited to 128 MiB per request and completed object. Multipart upload creation, part writes/listing, completion, abort, and crash recovery are supported, including composite and full-object checksums. AWS chunked bodies are decoded and checksum trailers validated before storing object bytes; other content encodings are preserved. UploadPartCopy and individual-part reads remain unsupported.
 
 The S3 SDK tests cover version suspension, delete markers, simultaneous lock acquisition, checksums, ranges, unusual key names, presigned URLs, and crash recovery. Floci's 29 S3 tests pass, including a 25 MiB upload and six multipart checksum tests. Additional tests check invalid multipart completion, abort, part pagination, metadata, and completing an upload after an emulator crash. Chunked-upload tests use botocore’s actual encoder and verify that malformed lengths, framing, and checksums leave an existing object unchanged.
+
+## KMS coverage
+
+KMS symmetric operations use AES-256-GCM with operating-system randomness. Encryption contexts are authenticated, key IDs can be resolved through aliases or ARNs, and disabled or pending-deletion keys cannot encrypt or decrypt. Key material, aliases, configuration, and ciphertext recovery persist across emulator restarts. Key material is stored in the local SQLite database; this is not a hardware-backed key store. Ciphertext is a local opaque format and cannot be exchanged with real AWS KMS.
+
+Key policies and rotation settings round-trip through the API but do not enforce authorization or rotate material automatically. Scheduled deletion uses the requested 7–30 day waiting period; expired keys are removed during KMS requests. S3's KMS integration is not implemented yet, so creating a KMS key does not enable KMS-backed S3 or EBS encryption.
+
+The KMS fixture covers Terraform apply, zero-change refresh before and after switching to the KMS-only build, description updates, and destroy (which schedules deletion). The SDK tests cover tampered ciphertext, encryption-context mismatches, key states, data keys, re-encryption, account/region isolation and crash recovery. Floci's 16 non-signing KMS tests passed against both the standalone server and an external Rust application embedding the KMS router; its 23 signing tests remain outside current coverage.
 
 ## EC2 workloads
 

@@ -10,7 +10,10 @@ pub use aws_mock::{Context, Error};
 pub struct Request {
     pub service: String,
     pub action: String,
-    #[cfg_attr(not(any(feature = "sqs", feature = "ec2")), allow(dead_code))]
+    #[cfg_attr(
+        not(any(feature = "sqs", feature = "ec2", feature = "kms")),
+        allow(dead_code)
+    )]
     pub input: Value,
     pub query: bool,
 }
@@ -34,6 +37,7 @@ impl Request {
                 .ok_or_else(|| Error::new("InvalidAction", "Invalid X-Amz-Target"))?;
             let service = match prefix {
                 "AmazonSQS" => "sqs",
+                "TrentService" => "kms",
                 _ => prefix,
             };
             return Ok(Self {
@@ -242,6 +246,12 @@ pub fn respond(service: &str, action: &str, query: bool, result: Result<Value, E
             Err(error) => error.json_response(),
         }
     };
+    if service == "kms" {
+        response.headers_mut().insert(
+            "content-type",
+            "application/x-amz-json-1.1".parse().expect("content type"),
+        );
+    }
     if let Some(query_error) = query_error
         && let Ok(value) = query_error.parse()
     {

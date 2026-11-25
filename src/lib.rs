@@ -7,3 +7,6 @@ pub use store::Store;
 
 #[cfg(feature = "s3")]
 pub mod s3;
+
+#[cfg(feature = "kms")]
+pub mod kms;
