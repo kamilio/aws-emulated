@@ -5,7 +5,6 @@ use std::{
 };
 #[cfg(feature = "sqs")]
 use std::{collections::HashSet, time::Duration};
-#[cfg(feature = "sqs")]
 mod filters;
 #[cfg(any(feature = "kinesis", feature = "dynamodb"))]
 mod stream_destinations;

@@ -1,4 +1,4 @@
-//! SQS event filtering using the same pattern language as EventBridge.
+//! Event-source filtering using the same pattern language as EventBridge.
 use super::*;
 use crate::event_pattern;
 
@@ -47,6 +47,7 @@ pub(super) fn parse(document: &Value) -> Result<Vec<Value>, Error> {
         })
         .collect()
 }
+#[cfg(feature = "sqs")]
 pub(super) fn sqs(patterns: &[Value], mut event: Value) -> bool {
     if patterns.is_empty() {
         return true;
@@ -63,18 +64,22 @@ pub(super) fn sqs(patterns: &[Value], mut event: Value) -> bool {
         if valid_json {
             event_pattern::matches(pattern, &event)
         } else {
-            plain_body_matches(pattern, &event)
+            non_json_matches(pattern, &event, "body", true)
         }
     })
 }
 // An invalid JSON body cannot satisfy a nested data predicate, including exists:false.
 // Metadata-only OR branches can still match that same message.
-fn plain_body_matches(pattern: &Value, event: &Value) -> bool {
+fn non_json_matches(pattern: &Value, event: &Value, field: &str, plain_text: bool) -> bool {
     if pattern
         .as_object()
         .expect("pattern")
         .iter()
-        .any(|(key, value)| key.starts_with("body.") || (key == "body" && value.is_object()))
+        .any(|(key, value)| {
+            key.strip_prefix(field)
+                .is_some_and(|suffix| suffix.starts_with('.'))
+                || (key == field && (!plain_text || value.is_object()))
+        })
     {
         return false;
     }
@@ -84,7 +89,36 @@ fn plain_body_matches(pattern: &Value, event: &Value) -> bool {
         return event_pattern::matches(&rest, event)
             && branches
                 .iter()
-                .any(|branch| plain_body_matches(branch, event));
+                .any(|branch| non_json_matches(branch, event, field, plain_text));
     }
     event_pattern::matches(pattern, event)
+}
+
+#[cfg(any(feature = "kinesis", feature = "dynamodb"))]
+pub(super) fn stream(patterns: &[Value], event: &Value) -> bool {
+    if patterns.is_empty() {
+        return true;
+    }
+    if event["eventSource"] == "aws:dynamodb" {
+        return patterns
+            .iter()
+            .any(|pattern| event_pattern::matches(pattern, event));
+    }
+    let mut event = event["kinesis"].clone();
+    let parsed = event["data"]
+        .as_str()
+        .and_then(|data| base64::engine::general_purpose::STANDARD.decode(data).ok())
+        .and_then(|data| serde_json::from_slice::<Value>(&data).ok())
+        .filter(|data| data.is_object() || data.is_array());
+    let valid_json = parsed.is_some();
+    if let Some(data) = parsed {
+        event["data"] = data;
+    }
+    patterns.iter().any(|pattern| {
+        if valid_json {
+            event_pattern::matches(pattern, &event)
+        } else {
+            non_json_matches(pattern, &event, "data", false)
+        }
+    })
 }

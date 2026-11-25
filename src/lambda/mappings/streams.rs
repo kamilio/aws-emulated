@@ -28,7 +28,6 @@ pub(super) fn configuration(
         }
     }
     for (key, field) in [
-        ("FilterCriteria", "Filters"),
         ("MetricsConfig", "Metrics"),
         ("SourceAccessConfigurations", ""),
     ] {
@@ -64,6 +63,7 @@ pub(super) fn configuration(
             doc[key] = value.clone();
         }
     }
+    filters::configure(input, &mut doc)?;
     destinations::configuration(db, ctx, input, &mut doc)?;
     if previous.is_none() {
         let position = required(input, "StartingPosition")?;
@@ -191,7 +191,8 @@ fn expired_payload(
         shard,
         expired.first().expect("expired records").0 - 1,
         expired.last().expect("expired records").0,
-        expired.len() as i64
+        expired.len() as i64,
+        job.id
     ])?;
     let mut records = Vec::new();
     let mut size = 14;
@@ -205,6 +206,73 @@ fn expired_payload(
         records.push(value);
     }
     Ok((records.len(), json!({"Records":records}).to_string()))
+}
+// Persist filter decisions before invocation. A later filter update cannot resurrect a
+// rejected record behind a retry, or remove records already selected for that batch.
+fn screen(
+    db: &Connection,
+    job: &Mapping,
+    source: &Source,
+    shard: &str,
+    checkpoint: i64,
+    end: Option<i64>,
+) -> Result<i64, Error> {
+    let mut through:i64=db.query_row("SELECT max(filter_checkpoint,checkpoint) FROM lambda_stream_shards WHERE mapping=?1 AND shard=?2",params![job.id,shard],|r|r.get(0))?;
+    let batch = job.document["BatchSize"].as_i64().expect("batch");
+    let selected = {
+        let mut stmt = db.prepare(source.positions_sql())?;
+        stmt.query_map(
+            params![
+                source.id(),
+                shard,
+                checkpoint,
+                end.unwrap_or(through).min(through),
+                batch,
+                job.id
+            ],
+            |r| r.get::<_, i64>(0),
+        )?
+        .collect::<Result<Vec<_>, _>>()?
+        .len() as i64
+    };
+    if selected >= batch {
+        return Ok(through);
+    }
+    let patterns = filters::parse(&job.document)?;
+    let age = job.document["MaximumRecordAgeInSeconds"]
+        .as_i64()
+        .unwrap_or(-1);
+    let cutoff = now() - age as f64;
+    let mut stmt = db.prepare(source.records_sql())?;
+    let mut rows = stmt.query(params![
+        source.id(),
+        shard,
+        through,
+        end,
+        batch - selected,
+        Option::<&str>::None
+    ])?;
+    let mut bytes = 0;
+    while let Some(row) = rows.next()? {
+        let record = source.record(row, shard, job, &Value::Null)?;
+        through = row.get(0)?;
+        // Age limits apply before filtering, without consuming an invocation attempt.
+        if !(age >= 0 && row.get::<_, f64>(1)? < cutoff) && !filters::stream(&patterns, &record) {
+            db.execute(
+                "INSERT OR IGNORE INTO lambda_stream_filtered(mapping,shard,seq) VALUES(?1,?2,?3)",
+                params![job.id, shard, through],
+            )?;
+        }
+        bytes += serde_json::to_vec(&record)?.len();
+        if bytes >= 6 * 1024 * 1024 {
+            break;
+        }
+    }
+    db.execute(
+        "UPDATE lambda_stream_shards SET filter_checkpoint=?3 WHERE mapping=?1 AND shard=?2",
+        params![job.id, shard, through],
+    )?;
+    Ok(through)
 }
 fn acknowledged(
     records: &[(i64, Value)],
@@ -323,6 +391,12 @@ pub(super) async fn run(job: &Mapping, store: &Store, runtimes: &Runtimes) -> Re
             tx.commit()?;
             return Ok(());
         };
+        tx.execute(
+            "DELETE FROM lambda_stream_filtered WHERE mapping=?1 AND shard=?2 AND seq<=?3",
+            params![job.id, shard, checkpoint],
+        )?;
+        let filtered = screen(&tx, job, &source, &shard, checkpoint, batch_end)?;
+        let read_end = batch_end.unwrap_or(filtered).min(filtered);
         let (failures, pending): (i64, String) = tx.query_row(
             "SELECT failures,pending FROM lambda_stream_shards WHERE mapping=?1 AND shard=?2",
             params![job.id, shard],
@@ -332,17 +406,17 @@ pub(super) async fn run(job: &Mapping, store: &Store, runtimes: &Runtimes) -> Re
         let has_data = tx
             .query_row(
                 source.positions_sql(),
-                params![stream, shard, checkpoint, batch_end, 1],
+                params![stream, shard, checkpoint, read_end, 1, job.id],
                 |r| r.get::<_, i64>(0),
             )
             .optional()?
             .is_some();
         if !has_data {
-            let checkpoint = batch_end.unwrap_or(checkpoint).max(checkpoint);
+            let checkpoint = read_end.max(checkpoint);
             let remaining = tx
                 .query_row(
                     source.positions_sql(),
-                    params![stream, shard, checkpoint, Option::<i64>::None, 1],
+                    params![stream, shard, checkpoint, Option::<i64>::None, 1, job.id],
                     |r| r.get::<_, i64>(0),
                 )
                 .optional()?
@@ -367,9 +441,10 @@ pub(super) async fn run(job: &Mapping, store: &Store, runtimes: &Runtimes) -> Re
         if age >= 0 {
             let mut stmt = tx.prepare(source.positions_sql())?;
             let rows = stmt
-                .query_map(params![stream, shard, checkpoint, batch_end, batch], |r| {
-                    Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)?))
-                })?
+                .query_map(
+                    params![stream, shard, checkpoint, read_end, batch, job.id],
+                    |r| Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)?)),
+                )?
                 .collect::<Result<Vec<_>, _>>()?;
             drop(stmt);
             let mut expired = &rows[..rows
@@ -420,7 +495,7 @@ pub(super) async fn run(job: &Mapping, store: &Store, runtimes: &Runtimes) -> Re
             function["FunctionArn"] = json!(function_arn(&job.ctx, &job.name, &job.version));
         }
         let mut stmt = tx.prepare(source.records_sql())?;
-        let mut rows = stmt.query(params![stream, shard, checkpoint, batch_end, batch])?;
+        let mut rows = stmt.query(params![stream, shard, checkpoint, read_end, batch, job.id])?;
         let mut records = Vec::new();
         let mut size = 14;
         let mut full = false;

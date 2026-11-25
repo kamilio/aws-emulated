@@ -295,6 +295,16 @@ impl Store {
         if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('lambda_stream_shards') WHERE name='discard')", [], |r| r.get::<_, bool>(0))? {
             connection.execute("ALTER TABLE lambda_stream_shards ADD COLUMN discard TEXT", [])?;
         }
+        #[cfg(all(feature = "lambda", any(feature = "kinesis", feature = "dynamodb")))]
+        {
+            if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('lambda_stream_shards') WHERE name='filter_checkpoint')", [], |r|r.get::<_,bool>(0))? {
+                connection.execute_batch("BEGIN IMMEDIATE;
+                    ALTER TABLE lambda_stream_shards ADD COLUMN filter_checkpoint INTEGER NOT NULL DEFAULT 0;
+                    UPDATE lambda_stream_shards SET filter_checkpoint=max(checkpoint,COALESCE(batch_end,0));
+                    COMMIT;")?;
+            }
+            connection.execute_batch("CREATE TABLE IF NOT EXISTS lambda_stream_filtered(mapping TEXT NOT NULL,shard TEXT NOT NULL,seq INTEGER NOT NULL,PRIMARY KEY(mapping,shard,seq),FOREIGN KEY(mapping,shard) REFERENCES lambda_stream_shards(mapping,shard) ON DELETE CASCADE);")?;
+        }
         #[cfg(feature = "dynamodb")]
         connection.execute_batch(
             "CREATE TABLE IF NOT EXISTS dynamodb_tables (

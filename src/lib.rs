@@ -70,5 +70,11 @@ pub mod elasticache;
 #[cfg(feature = "kinesis")]
 pub mod kinesis;
 
-#[cfg(any(feature = "eventbridge", all(feature = "lambda", feature = "sqs")))]
+#[cfg(any(
+    feature = "eventbridge",
+    all(
+        feature = "lambda",
+        any(feature = "sqs", feature = "kinesis", feature = "dynamodb")
+    )
+))]
 mod event_pattern;

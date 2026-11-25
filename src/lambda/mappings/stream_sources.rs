@@ -118,20 +118,20 @@ impl Source {
     pub(super) fn positions_sql(&self) -> &'static str {
         match self {
             Self::Kinesis(_) => {
-                "SELECT seq,arrival FROM kinesis_records WHERE stream=?1 AND shard=?2 AND seq>?3 AND (?4 IS NULL OR seq<=?4) ORDER BY seq LIMIT ?5"
+                "SELECT r.seq,r.arrival FROM kinesis_records r WHERE r.stream=?1 AND r.shard=?2 AND r.seq>?3 AND (?4 IS NULL OR r.seq<=?4) AND (?6 IS NULL OR NOT EXISTS(SELECT 1 FROM lambda_stream_filtered f WHERE f.mapping=?6 AND f.shard=?2 AND f.seq=r.seq)) ORDER BY r.seq LIMIT ?5"
             }
             Self::DynamoDb(_) => {
-                "SELECT seq,created FROM dynamodb_stream_records WHERE stream=?1 AND ?2 IS NOT NULL AND seq>?3 AND (?4 IS NULL OR seq<=?4) ORDER BY seq LIMIT ?5"
+                "SELECT r.seq,r.created FROM dynamodb_stream_records r WHERE r.stream=?1 AND ?2 IS NOT NULL AND r.seq>?3 AND (?4 IS NULL OR r.seq<=?4) AND (?6 IS NULL OR NOT EXISTS(SELECT 1 FROM lambda_stream_filtered f WHERE f.mapping=?6 AND f.shard=?2 AND f.seq=r.seq)) ORDER BY r.seq LIMIT ?5"
             }
         }
     }
     pub(super) fn records_sql(&self) -> &'static str {
         match self {
             Self::Kinesis(_) => {
-                "SELECT seq,arrival,partition_key,data FROM kinesis_records WHERE stream=?1 AND shard=?2 AND seq>?3 AND (?4 IS NULL OR seq<=?4) ORDER BY seq LIMIT ?5"
+                "SELECT r.seq,r.arrival,r.partition_key,r.data FROM kinesis_records r WHERE r.stream=?1 AND r.shard=?2 AND r.seq>?3 AND (?4 IS NULL OR r.seq<=?4) AND (?6 IS NULL OR NOT EXISTS(SELECT 1 FROM lambda_stream_filtered f WHERE f.mapping=?6 AND f.shard=?2 AND f.seq=r.seq)) ORDER BY r.seq LIMIT ?5"
             }
             Self::DynamoDb(_) => {
-                "SELECT seq,created,document FROM dynamodb_stream_records WHERE stream=?1 AND ?2 IS NOT NULL AND seq>?3 AND (?4 IS NULL OR seq<=?4) ORDER BY seq LIMIT ?5"
+                "SELECT r.seq,r.created,r.document FROM dynamodb_stream_records r WHERE r.stream=?1 AND ?2 IS NOT NULL AND r.seq>?3 AND (?4 IS NULL OR r.seq<=?4) AND (?6 IS NULL OR NOT EXISTS(SELECT 1 FROM lambda_stream_filtered f WHERE f.mapping=?6 AND f.shard=?2 AND f.seq=r.seq)) ORDER BY r.seq LIMIT ?5"
             }
         }
     }
