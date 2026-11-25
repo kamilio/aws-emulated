@@ -5,17 +5,19 @@ mod kafka;
 #[cfg(feature = "msk")]
 mod msk;
 mod protocol;
-#[cfg(feature = "s3")]
-use aws_mock::s3;
-#[cfg(feature = "sqs")]
-mod sqs;
 use aws_mock::Store;
 #[cfg(feature = "iam")]
 use aws_mock::iam;
 #[cfg(feature = "kms")]
 use aws_mock::kms;
+#[cfg(feature = "s3")]
+use aws_mock::s3;
 #[cfg(feature = "secretsmanager")]
 use aws_mock::secretsmanager;
+#[cfg(feature = "sns")]
+use aws_mock::sns;
+#[cfg(feature = "sqs")]
+use aws_mock::sqs;
 #[cfg(feature = "ssm")]
 use aws_mock::ssm;
 #[cfg(feature = "sts")]
@@ -144,6 +146,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let instance_monitor = tokio::spawn(ec2::instances::monitor(Arc::downgrade(&app)));
     #[cfg(feature = "msk")]
     let broker_monitor = tokio::spawn(msk::monitor(Arc::downgrade(&app)));
+    #[cfg(all(feature = "sns", feature = "sqs"))]
+    let notification_worker = {
+        let app = Arc::downgrade(&app);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_millis(100));
+            loop {
+                interval.tick().await;
+                let Some(app) = app.upgrade() else {
+                    break;
+                };
+                match sns::deliver(&app.store) {
+                    Ok(count) if count > 0 => app.messages.notify_waiters(),
+                    Ok(_) => {}
+                    Err(error) => tracing::error!(%error, "SNS delivery failed"),
+                }
+            }
+        })
+    };
     let router = Router::new()
         .route(
             "/health",
@@ -155,6 +175,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     ("iam", cfg!(feature = "iam")),
                     ("secretsmanager", cfg!(feature = "secretsmanager")),
                     ("sqs", cfg!(feature = "sqs")),
+                    ("sns", cfg!(feature = "sns")),
                     ("ec2", cfg!(feature = "ec2")),
                     ("sts", cfg!(feature = "sts")),
                     ("kafka", cfg!(feature = "msk")),
@@ -173,6 +194,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let result = axum::serve(listener, router)
         .with_graceful_shutdown(shutdown())
         .await;
+    #[cfg(all(feature = "sns", feature = "sqs"))]
+    {
+        notification_worker.abort();
+        let _ = notification_worker.await;
+    }
     #[cfg(feature = "ec2")]
     instance_monitor.abort();
     #[cfg(feature = "ec2")]
@@ -231,6 +257,8 @@ async fn dispatch(
     }
     tracing::debug!(service = %request.service, action = %request.action, region = %context.region, "AWS request");
     let result = match request.service.as_str() {
+        #[cfg(feature = "sns")]
+        "sns" => sns::handle(&app.store, &context, &request.action, &request.input),
         #[cfg(feature = "ssm")]
         "ssm" => ssm::handle(&app.store, &context, &request.action, &request.input),
         #[cfg(feature = "secretsmanager")]
@@ -242,7 +270,16 @@ async fn dispatch(
         #[cfg(feature = "kms")]
         "kms" => kms::handle(&app.store, &context, &request.action, &request.input),
         #[cfg(feature = "sqs")]
-        "sqs" => sqs::handle(&app, &context, &request.action, request.input).await,
+        "sqs" => {
+            sqs::handle(
+                &app.store,
+                &app.messages,
+                &context,
+                &request.action,
+                request.input,
+            )
+            .await
+        }
         #[cfg(feature = "ec2")]
         "ec2" => ec2::handle(&app, &context, &request.action, &request.input).await,
         #[cfg(feature = "msk")]

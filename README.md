@@ -43,6 +43,7 @@ Credentials select local state; they are not authenticated against AWS. A twelve
 | --- | --- | --- |
 | S3 | Persistent buckets and objects, versions/delete markers, conditional writes, byte ranges, checksums, copies, tags, listing/pagination, presigned URL routing, persistent multipart uploads and part checksums, AWS chunked payload decoding, optional SSE-KMS, multipart copies and individual-part reads; Terraform bucket configuration and objects | Lifecycle/replication/notifications and signature/policy enforcement absent; 128 MiB object/request limit |
 | SQS | Standard/FIFO queues, send/receive/delete, batches, visibility, long polling, delay, deduplication, dead letters, attributes, tags, JSON and Query/XML, restart persistence | Partial validation and policy semantics; no encryption or IAM enforcement; incomplete API coverage |
+| SNS | Persistent standard/FIFO topics and SQS subscriptions, raw/enveloped delivery, filters, tags/policies, batches, deduplication, durable retries and dead letters | SQS delivery only; no HTTP/email/SMS/mobile/Lambda/Firehose delivery, signed notification envelopes, topic encryption, archives/replay, feedback logs or policy enforcement |
 | EC2 | VPCs, subnets, security groups and rules, network interfaces with IPv4 allocation, secondary addresses and attributes, tags, filters, DNS attributes; route tables, subnet/main associations, IPv4 routes, internet gateways, and default ACL metadata; QEMU instance launch/stop/start/termination, console output, root volumes and crash recovery | No VPC traffic routing or firewall enforcement; most EC2 APIs absent; see VM limits below |
 | MSK | Cluster/configuration CRUD, revisions, tags, v1/v2 reads, nodes, bootstrap brokers; real Kafka topics, replication, produce/consume, consumer groups, crash recovery | PLAINTEXT/unauthenticated only; no serverless, TLS/SASL/IAM, cluster updates or scaling; incomplete pagination and configuration coverage |
 | KMS | Persistent symmetric keys and aliases, AES-256-GCM encrypt/decrypt/re-encrypt, data keys, encryption context, tags/policies, enable/disable, scheduled deletion and rotation settings; Terraform key/alias lifecycle | No asymmetric/HMAC keys, grants, IAM/policy enforcement, imported/multi-region keys or automatic key-material rotation; local ciphertext format |
@@ -57,7 +58,7 @@ Other Floci services, including DynamoDB, Lambda, ECS, RDS, ELB, and CloudWatch,
 
 ## Select services or embed a module
 
-Cargo features select the services included in the build: `s3`, `sqs`, `ec2`, `msk`, `sts`, `kms`, `secretsmanager`, `iam`, and `ssm`. The default build includes them all. `msk` also enables `ec2` because clusters validate their VPC subnets and security groups. `cli` includes the executable and command-line parser.
+Cargo features select the services included in the build: `s3`, `sqs`, `ec2`, `msk`, `sts`, `kms`, `secretsmanager`, `iam`, `ssm`, and `sns`. The default build includes them all. `msk` also enables `ec2` because clusters validate their VPC subnets and security groups. `cli` includes the executable and command-line parser.
 
 Run only S3:
 
@@ -82,6 +83,20 @@ axum::serve(listener, router).await?;
 ```
 
 The caller supplies Axum and Tokio. A complete executable example is in [examples/s3.rs](examples/s3.rs); run it with `cargo run --no-default-features --features s3 --example s3`. The S3 library build excludes Kafka protocol, VM support, Redpanda's HTTP client, and CLI dependencies. KMS also has an embedded router: select `features = ["kms"]` and call `aws_mock::kms::router("data/kms.sqlite")`. Its endpoint is independent of S3. Secrets Manager similarly exposes `aws_mock::secretsmanager::router("data/secrets.sqlite")` with only `features = ["secretsmanager"]`. Parameter Store exposes `aws_mock::ssm::router("data/parameters.sqlite")` with `features = ["ssm"]`. Other services currently support selection in the standalone build; their embedded router APIs are still to come.
+
+## SNS messaging
+
+Enable `sns` for the topic/subscription API and `sqs` for local queue delivery. SNS is independently selectable: `--no-default-features --features cli,sns` creates no SQS tables or VM/broker managers. It retains pending queue deliveries until a build with both services opens the same database. The default build includes both.
+
+Standard and FIFO topics persist their attributes, tags, policies and subscriptions. SQS subscriptions support raw messages or JSON notification envelopes, message attributes, attribute/body filtering, and dead-letter queue settings. Filters include exact matches, prefixes/suffixes, case-insensitive strings, numeric comparisons, CIDR ranges, existence checks, exclusions, nested body fields and `$or`. Unsupported operators fail when setting the filter. Topic/queue policies and permissions round-trip as configuration; they do not enforce authorization.
+
+Publishing records queue deliveries durably before replying. A local worker inserts each message through the same SQS implementation used by direct SDK calls and acknowledges it in the same SQLite transaction. Failed deliveries retry with exponential delays from one second to one minute. After five failed attempts, a configured subscription dead-letter queue receives the message; if that queue is unavailable, the pending delivery remains. Without a dead-letter queue, retries continue until delivery succeeds or the subscription/topic is deleted. This local retry schedule differs from AWS. Topic/subscription deletion removes its pending deliveries.
+
+FIFO topics support explicit/content-based deduplication, topic/group scopes, sequence numbers, and ordering within a subscription's message group. Publisher group and deduplication IDs pass through to FIFO queues. Configure a queue's deduplication scope to match the intended topic behavior; the queue still applies its own deduplication rules. Deduplication records and pending deliveries survive restarts. Batch publishes report individual entry failures.
+
+Only SQS subscriptions currently deliver messages. HTTP/email/SMS/mobile/Lambda/Firehose endpoints, signed notification envelopes, topic encryption, archives/replay and delivery feedback logs remain unsupported. Terraform's zero-valued feedback settings are accepted as disabled configuration. SNS-only builds preserve subscriptions and pending deliveries without executing them.
+
+Floci's 10 SNS and 17 SQS SDK tests pass. Additional tests exercise raw/enveloped fan-out, binary attributes, filter rejection, FIFO ordering and identifiers, batches, cross-account queue delivery, restart recovery and subscription dead letters. The Terraform fixture passed apply, actual queue delivery, zero-change refresh after restart, topic/tag/filter updates and destroy. Independent SNS/SQS builds are checked, including restoring pending delivery after switching from SNS-only to the combined build. The SQS-only build also passes its SDK, Query/XML and receipt-persistence regressions.
 
 ## S3 coverage
 

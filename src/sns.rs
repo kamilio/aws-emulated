@@ -1,0 +1,940 @@
+//! Persistent SNS topics, subscriptions and local SQS deliveries.
+mod filter;
+use crate::{Context, Error, Store};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Handle SNS Query parameters. SQS fan-out is drained by `deliver` when SQS is enabled.
+pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
+    let mut db = store.lock()?;
+    let tx = db.transaction()?;
+    let result = match action {
+        "CreateTopic" => {
+            let name = required(input, "Name")?;
+            let fifo = name.ends_with(".fifo");
+            let base = name.strip_suffix(".fifo").unwrap_or(name);
+            if name.len() > 256
+                || base.is_empty()
+                || !base
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c))
+            {
+                return Err(invalid("Invalid topic name"));
+            }
+            let arn = format!(
+                "arn:{}:sns:{}:{}:{name}",
+                ctx.partition(),
+                ctx.region,
+                ctx.account
+            );
+            let mut topic = json!({"TopicArn":arn,"Owner":ctx.account,"Sequence":0,"Tags":{},"Attributes":{"DisplayName":"","FifoTopic":fifo.to_string(),"TracingConfig":"PassThrough","SignatureVersion":"1"}});
+            topic["Attributes"]["Policy"]=json!(json!({"Version":"2008-10-17","Id":format!("{arn}/policy"),"Statement":[{"Sid":"__default_statement_ID","Effect":"Allow","Principal":{"AWS":"*"},"Action":["SNS:GetTopicAttributes","SNS:SetTopicAttributes","SNS:AddPermission","SNS:RemovePermission","SNS:DeleteTopic","SNS:Subscribe","SNS:ListSubscriptionsByTopic","SNS:Publish"],"Resource":arn,"Condition":{"StringEquals":{"AWS:SourceOwner":ctx.account}}}]}).to_string());
+            if fifo {
+                topic["Attributes"]["ContentBasedDeduplication"] = json!("false");
+                topic["Attributes"]["FifoThroughputScope"] = json!("Topic");
+            }
+            let attributes = map(input, "Attributes.entry.", "key", "value")?;
+            if fifo && attributes.get("FifoTopic").map(String::as_str) != Some("true") {
+                return Err(invalid("FIFO topic names require FifoTopic=true"));
+            }
+            for (key, value) in attributes {
+                topic_attribute(&mut topic, &key, &value)?;
+            }
+            topic["Tags"] = json!(tags(input)?);
+            let existing: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sns_topics WHERE arn=?1)",
+                [&arn],
+                |row| row.get(0),
+            )?;
+            if !existing {
+                tx.execute("INSERT INTO sns_topics(arn,account,region,name,document) VALUES(?1,?2,?3,?4,?5)",params![arn,ctx.account,ctx.region,name,topic.to_string()])?;
+            }
+            json!({"TopicArn":arn})
+        }
+        "ListTopics" => {
+            let mut statement = tx.prepare(
+                "SELECT arn FROM sns_topics WHERE account=?1 AND region=?2 ORDER BY arn",
+            )?;
+            let values = statement
+                .query_map(params![ctx.account, ctx.region], |row| {
+                    Ok(json!({"TopicArn":row.get::<_,String>(0)?}))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            page(ctx, action, input, "Topics", values)?
+        }
+        "ListSubscriptions" | "ListSubscriptionsByTopic" => {
+            let topic = if action == "ListSubscriptionsByTopic" {
+                let arn = required(input, "TopicArn")?;
+                load_topic(&tx, ctx, arn)?;
+                Some(arn)
+            } else {
+                None
+            };
+            let mut statement=tx.prepare("SELECT s.document FROM sns_subscriptions s JOIN sns_topics t ON s.topic=t.arn WHERE t.account=?1 AND t.region=?2 AND (?3 IS NULL OR t.arn=?3) ORDER BY s.arn")?;
+            let rows = statement
+                .query_map(params![ctx.account, ctx.region, topic], |row| {
+                    row.get::<_, String>(0)
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            let values = rows
+                .into_iter()
+                .map(|row| {
+                    let mut value: Value = serde_json::from_str(&row)?;
+                    value
+                        .as_object_mut()
+                        .expect("subscription")
+                        .remove("Attributes");
+                    Ok(value)
+                })
+                .collect::<Result<Vec<_>, Error>>()?;
+            page(ctx, action, input, "Subscriptions", values)?
+        }
+        "GetSubscriptionAttributes" | "SetSubscriptionAttributes" | "Unsubscribe" => {
+            let arn = required(input, "SubscriptionArn")?;
+            let loaded = load_subscription(&tx, ctx, arn);
+            if action == "Unsubscribe" {
+                match loaded {
+                    Ok(_) => {
+                        tx.execute("DELETE FROM sns_subscriptions WHERE arn=?1", [arn])?;
+                    }
+                    Err(error) if error.code == "NotFound" => {}
+                    Err(error) => return Err(error),
+                };
+                json!({})
+            } else {
+                let mut subscription = loaded?;
+                if action == "GetSubscriptionAttributes" {
+                    let mut attributes = subscription["Attributes"].clone();
+                    for key in [
+                        "SubscriptionArn",
+                        "Owner",
+                        "TopicArn",
+                        "Endpoint",
+                        "Protocol",
+                    ] {
+                        attributes[key] = subscription[key].clone();
+                    }
+                    json!({"Attributes":attributes})
+                } else {
+                    subscription_attribute(
+                        &mut subscription,
+                        required(input, "AttributeName")?,
+                        input["AttributeValue"].as_str().unwrap_or_default(),
+                    )?;
+                    save_subscription(&tx, &subscription)?;
+                    json!({})
+                }
+            }
+        }
+        "Publish" => publish(&tx, ctx, input)?,
+        "PublishBatch" => {
+            let arn = required(input, "TopicArn")?;
+            load_topic(&tx, ctx, arn)?;
+            let entries = members(input, "PublishBatchRequestEntries.member.")?;
+            if entries.is_empty() || entries.len() > 10 {
+                return Err(Error::new(
+                    "TooManyEntriesInBatchRequest",
+                    "A batch requires one to ten entries",
+                ));
+            }
+            let mut ids = BTreeSet::new();
+            let mut size = 0usize;
+            for entry in entries.values() {
+                let id = required(entry, "Id")?;
+                if id.len() > 80
+                    || !id
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c))
+                {
+                    return Err(Error::new("InvalidBatchEntryId", "Invalid batch entry ID"));
+                }
+                if !ids.insert(id) {
+                    return Err(Error::new(
+                        "BatchEntryIdsNotDistinct",
+                        "Batch IDs must be distinct",
+                    ));
+                }
+                size += entry["Message"].as_str().map(str::len).unwrap_or(0);
+                if let Ok(attributes) = message_attributes(entry) {
+                    size += attribute_size(&attributes);
+                }
+            }
+            if size > 262144 {
+                return Err(Error::new(
+                    "BatchRequestTooLong",
+                    "Batch messages exceed 256 KiB",
+                ));
+            }
+            let mut successful = Vec::new();
+            let mut failed = Vec::new();
+            for mut entry in entries.into_values() {
+                entry["TopicArn"] = json!(arn);
+                tx.execute_batch("SAVEPOINT sns_batch")?;
+                match publish(&tx, ctx, &entry) {
+                    Ok(mut value) => {
+                        tx.execute_batch("RELEASE sns_batch")?;
+                        value["Id"] = entry["Id"].clone();
+                        successful.push(value);
+                    }
+                    Err(error) => {
+                        tx.execute_batch("ROLLBACK TO sns_batch; RELEASE sns_batch")?;
+                        failed.push(json!({"Id":entry["Id"],"Code":error.code,"Message":error.message,"SenderFault":error.status.is_client_error()}));
+                    }
+                }
+            }
+            json!({"Successful":successful,"Failed":failed})
+        }
+        _ => {
+            let arn = required(
+                input,
+                if matches!(
+                    action,
+                    "TagResource" | "UntagResource" | "ListTagsForResource"
+                ) {
+                    "ResourceArn"
+                } else {
+                    "TopicArn"
+                },
+            )?;
+            if action == "DeleteTopic" {
+                match load_topic(&tx, ctx, arn) {
+                    Ok(_) => {
+                        tx.execute("DELETE FROM sns_topics WHERE arn=?1", [arn])?;
+                    }
+                    Err(error) if error.code == "NotFound" => {}
+                    Err(error) => return Err(error),
+                };
+                json!({})
+            } else {
+                let mut topic = load_topic(&tx, ctx, arn)?;
+                match action {
+                    "GetTopicAttributes" => {
+                        let count: i64 = tx.query_row(
+                            "SELECT COUNT(*) FROM sns_subscriptions WHERE topic=?1",
+                            [arn],
+                            |row| row.get(0),
+                        )?;
+                        let mut attributes = topic["Attributes"].clone();
+                        attributes["TopicArn"] = json!(arn);
+                        attributes["Owner"] = topic["Owner"].clone();
+                        attributes["SubscriptionsConfirmed"] = json!(count.to_string());
+                        attributes["SubscriptionsPending"] = json!("0");
+                        attributes["SubscriptionsDeleted"] = json!("0");
+                        json!({"Attributes":attributes})
+                    }
+                    "SetTopicAttributes" => {
+                        topic_attribute(
+                            &mut topic,
+                            required(input, "AttributeName")?,
+                            input["AttributeValue"].as_str().unwrap_or_default(),
+                        )?;
+                        save_topic(&tx, &topic)?;
+                        json!({})
+                    }
+                    "Subscribe" => {
+                        let protocol = required(input, "Protocol")?;
+                        if protocol != "sqs" {
+                            return Err(Error::unsupported("SNS subscription protocol"));
+                        }
+                        let endpoint = required(input, "Endpoint")?;
+                        validate_queue_arn(endpoint, ctx.partition())?;
+                        if endpoint.ends_with(".fifo") && topic["Attributes"]["FifoTopic"] != "true"
+                        {
+                            return Err(invalid("FIFO queues require a FIFO topic"));
+                        }
+                        let existing:Option<String>=tx.query_row("SELECT document FROM sns_subscriptions WHERE topic=?1 AND json_extract(document,'$.Protocol')=?2 AND json_extract(document,'$.Endpoint')=?3",params![arn,protocol,endpoint],|row|row.get(0)).optional()?;
+                        let mut subscription = if let Some(value) = existing {
+                            serde_json::from_str(&value)?
+                        } else {
+                            json!({"SubscriptionArn":format!("{arn}:{}",uuid::Uuid::new_v4()),"TopicArn":arn,"Protocol":protocol,"Endpoint":endpoint,"Owner":ctx.account,"Attributes":{"PendingConfirmation":"false","ConfirmationWasAuthenticated":"true","RawMessageDelivery":"false","FilterPolicyScope":"MessageAttributes"}})
+                        };
+                        let attributes = map(input, "Attributes.entry.", "key", "value")?;
+                        if let Some(scope) = attributes.get("FilterPolicyScope") {
+                            subscription_attribute(&mut subscription, "FilterPolicyScope", scope)?;
+                        }
+                        for (key, value) in attributes {
+                            subscription_attribute(&mut subscription, &key, &value)?;
+                        }
+                        save_subscription(&tx, &subscription)?;
+                        json!({"SubscriptionArn":subscription["SubscriptionArn"]})
+                    }
+                    "TagResource" | "UntagResource" | "ListTagsForResource" => {
+                        let mut current: BTreeMap<String, String> =
+                            serde_json::from_value(topic["Tags"].clone())?;
+                        if action == "TagResource" {
+                            current.extend(tags(input)?);
+                        }
+                        if action == "UntagResource" {
+                            for key in list(input, "TagKeys.member.")? {
+                                current.remove(&key);
+                            }
+                        }
+                        if current.len() > 50 {
+                            return Err(Error::new(
+                                "TagLimitExceeded",
+                                "A topic can have at most fifty tags",
+                            ));
+                        }
+                        topic["Tags"] = json!(current);
+                        save_topic(&tx, &topic)?;
+                        if action == "ListTagsForResource" {
+                            json!({"Tags":current.into_iter().map(|(key,value)|json!({"Key":key,"Value":value})).collect::<Vec<_>>()})
+                        } else {
+                            json!({})
+                        }
+                    }
+                    "AddPermission" | "RemovePermission" => {
+                        let label = required(input, "Label")?;
+                        let mut policy: Value =
+                            parse_json(topic["Attributes"]["Policy"].as_str().expect("policy"))?;
+                        let statements = policy["Statement"]
+                            .as_array_mut()
+                            .ok_or_else(|| invalid("Policy Statement must be an array"))?;
+                        if action == "RemovePermission" {
+                            statements.retain(|statement| statement["Sid"] != label);
+                        } else {
+                            if statements.iter().any(|statement| statement["Sid"] == label) {
+                                return Err(invalid("Permission label already exists"));
+                            }
+                            let accounts = list(input, "AWSAccountId.member.")?;
+                            let actions = list(input, "ActionName.member.")?;
+                            if accounts.is_empty()
+                                || actions.is_empty()
+                                || accounts.iter().any(|id| {
+                                    id.len() != 12 || !id.bytes().all(|c| c.is_ascii_digit())
+                                })
+                            {
+                                return Err(invalid("Invalid permission principals or actions"));
+                            }
+                            statements.push(json!({"Sid":label,"Effect":"Allow","Principal":{"AWS":accounts.iter().map(|id|format!("arn:{}:iam::{id}:root",ctx.partition())).collect::<Vec<_>>()},"Action":actions.iter().map(|action|format!("SNS:{action}")).collect::<Vec<_>>(),"Resource":arn}));
+                        }
+                        topic["Attributes"]["Policy"] = json!(policy.to_string());
+                        save_topic(&tx, &topic)?;
+                        json!({})
+                    }
+                    _ => return Err(Error::unsupported(action)),
+                }
+            }
+        }
+    };
+    tx.commit()?;
+    Ok(result)
+}
+
+fn publish(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
+    if input.get("PhoneNumber").is_some() || input.get("TargetArn").is_some() {
+        return Err(Error::unsupported("SNS direct SMS and mobile push"));
+    }
+    let arn = required(input, "TopicArn")?;
+    let mut topic = load_topic(db, ctx, arn)?;
+    let message = required(input, "Message")?;
+    let selected = match input["MessageStructure"].as_str() {
+        None => message.to_owned(),
+        Some("json") => {
+            let value = parse_json(message)?;
+            let object = value
+                .as_object()
+                .ok_or_else(|| invalid("Structured message must be an object"))?;
+            if object.values().any(|value| !value.is_string()) {
+                return Err(invalid("Structured messages must contain string values"));
+            }
+            let default = required(&value, "default")?;
+            value["sqs"].as_str().unwrap_or(default).to_owned()
+        }
+        _ => return Err(invalid("Invalid MessageStructure")),
+    };
+    let subject = input["Subject"].as_str();
+    if subject
+        .is_some_and(|value| value.chars().count() > 100 || value.chars().any(char::is_control))
+    {
+        return Err(invalid("Invalid Subject"));
+    }
+    let attributes = message_attributes(input)?;
+    if message.len() + attribute_size(&attributes) > 262144 {
+        return Err(invalid("Message and attributes exceed 256 KiB"));
+    }
+    let fifo = topic["Attributes"]["FifoTopic"] == "true";
+    let group = input["MessageGroupId"].as_str();
+    let mut dedup = input["MessageDeduplicationId"].as_str().map(str::to_owned);
+    if group.is_some_and(|value| {
+        value.is_empty() || value.len() > 128 || !value.bytes().all(|c| c.is_ascii_graphic())
+    }) {
+        return Err(invalid("Invalid MessageGroupId"));
+    }
+    let token = if fifo {
+        if group.is_none() {
+            return Err(invalid("FIFO topics require MessageGroupId"));
+        }
+        if dedup.is_none() && topic["Attributes"]["ContentBasedDeduplication"] == "true" {
+            dedup = Some(format!("{:x}", Sha256::digest(message.as_bytes())));
+        }
+        let id = dedup
+            .as_deref()
+            .ok_or_else(|| invalid("FIFO topics require MessageDeduplicationId"))?;
+        if id.is_empty() || id.len() > 128 || !id.bytes().all(|c| c.is_ascii_graphic()) {
+            return Err(invalid("Invalid MessageDeduplicationId"));
+        }
+        Some(
+            if topic["Attributes"]["FifoThroughputScope"] == "MessageGroup" {
+                format!(
+                    "group:{}:{}{id}",
+                    group.expect("group").len(),
+                    group.expect("group")
+                )
+            } else {
+                format!("topic:{id}")
+            },
+        )
+    } else {
+        if dedup.is_some() {
+            return Err(invalid("MessageDeduplicationId requires a FIFO topic"));
+        }
+        None
+    };
+    db.execute(
+        "DELETE FROM sns_deduplication WHERE topic=?1 AND expires<=?2",
+        params![arn, now()],
+    )?;
+    if let Some(token) = &token
+        && let Some(value) = db
+            .query_row(
+                "SELECT document FROM sns_deduplication WHERE topic=?1 AND token=?2",
+                params![arn, token],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+    {
+        return serde_json::from_str(&value).map_err(Into::into);
+    }
+    let id = uuid::Uuid::new_v4().to_string();
+    let mut result = json!({"MessageId":id});
+    if fifo {
+        let sequence = topic["Sequence"].as_u64().unwrap_or(0) + 1;
+        topic["Sequence"] = json!(sequence);
+        result["SequenceNumber"] = json!(format!("{sequence:020}"));
+        save_topic(db, &topic)?;
+    }
+    let mut statement =
+        db.prepare("SELECT document FROM sns_subscriptions WHERE topic=?1 ORDER BY arn")?;
+    let rows = statement
+        .query_map([arn], |row| row.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    for row in rows {
+        let subscription: Value = serde_json::from_str(&row)?;
+        if let Some(policy) = subscription["Attributes"]["FilterPolicy"].as_str() {
+            let policy = parse_json(policy)?;
+            let values = if subscription["Attributes"]["FilterPolicyScope"] == "MessageBody" {
+                serde_json::from_str::<Value>(&selected).unwrap_or(Value::Null)
+            } else {
+                attribute_values(&attributes)?
+            };
+            if !filter::matches(&policy, &values) {
+                continue;
+            }
+        }
+        let raw = subscription["Attributes"]["RawMessageDelivery"] == "true";
+        let mut delivery = if raw {
+            json!({"MessageBody":selected,"MessageAttributes":attributes})
+        } else {
+            let mut envelope = json!({"Type":"Notification","MessageId":id,"TopicArn":arn,"Message":selected,"Timestamp":chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis,true)});
+            if let Some(subject) = subject {
+                envelope["Subject"] = json!(subject);
+            }
+            if !attributes.as_object().expect("attributes").is_empty() {
+                let mut values = serde_json::Map::new();
+                for (name, value) in attributes.as_object().expect("attributes") {
+                    values.insert(name.clone(),json!({"Type":value["DataType"],"Value":value.get("StringValue").or_else(||value.get("BinaryValue"))}));
+                }
+                envelope["MessageAttributes"] = json!(values);
+            }
+            json!({"MessageBody":envelope.to_string()})
+        };
+        if let Some(group) = group {
+            delivery["MessageGroupId"] = json!(group);
+        }
+        if subscription["Endpoint"]
+            .as_str()
+            .expect("endpoint")
+            .ends_with(".fifo")
+        {
+            delivery["MessageDeduplicationId"] = json!(dedup);
+        }
+        db.execute("INSERT INTO sns_deliveries(subscription,endpoint,group_id,document,available) VALUES(?1,?2,?3,?4,?5)",params![required(&subscription,"SubscriptionArn")?,required(&subscription,"Endpoint")?,group,delivery.to_string(),now()])?;
+    }
+    if let Some(token) = token {
+        db.execute(
+            "INSERT INTO sns_deduplication(topic,token,document,expires) VALUES(?1,?2,?3,?4)",
+            params![arn, token, result.to_string(), now() + 300000],
+        )?;
+    }
+    Ok(result)
+}
+
+/// Attempt pending SQS deliveries. A successful queue write and its acknowledgement commit together.
+#[cfg(feature = "sqs")]
+pub fn deliver(store: &Store) -> Result<usize, Error> {
+    let mut db = store.lock()?;
+    let tx = db.transaction()?;
+    let mut statement=tx.prepare("SELECT d.id,d.endpoint,d.document,d.attempts,s.document FROM sns_deliveries d JOIN sns_subscriptions s ON d.subscription=s.arn WHERE d.available<=?1 AND (d.group_id IS NULL OR NOT EXISTS(SELECT 1 FROM sns_deliveries older WHERE older.subscription=d.subscription AND older.group_id=d.group_id AND older.id<d.id)) ORDER BY d.id LIMIT 100")?;
+    let rows = statement
+        .query_map([now()], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, u32>(3)?,
+                row.get::<_, String>(4)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(statement);
+    let mut count = 0;
+    for (id, endpoint, document, attempts, subscription) in rows {
+        let mut input: Value = serde_json::from_str(&document)?;
+        tx.execute_batch("SAVEPOINT sns_delivery")?;
+        let result = crate::sqs::send_to_arn(&tx, &endpoint, &input);
+        match result {
+            Ok(_) => {
+                tx.execute_batch("RELEASE sns_delivery")?;
+                tx.execute("DELETE FROM sns_deliveries WHERE id=?1", [id])?;
+                count += 1;
+            }
+            Err(error) => {
+                tx.execute_batch("ROLLBACK TO sns_delivery; RELEASE sns_delivery")?;
+                let subscription: Value = serde_json::from_str(&subscription)?;
+                if attempts >= 4
+                    && let Some(policy) = subscription["Attributes"]["RedrivePolicy"].as_str()
+                {
+                    let policy = parse_json(policy)?;
+                    if let Some(target) = policy["deadLetterTargetArn"].as_str() {
+                        if target.ends_with(".fifo") {
+                            // A failed subscription is a separate delivery, even when several
+                            // subscriptions send the same publication to one FIFO dead-letter queue.
+                            input["MessageDeduplicationId"] = json!(format!("sns-delivery-{id}"));
+                            if input.get("MessageGroupId").is_none() {
+                                input["MessageGroupId"] = json!(format!("sns-delivery-{id}"));
+                            }
+                        } else {
+                            input
+                                .as_object_mut()
+                                .expect("delivery")
+                                .remove("MessageDeduplicationId");
+                        }
+                        tx.execute_batch("SAVEPOINT sns_deadletter")?;
+                        if crate::sqs::send_to_arn(&tx, target, &input).is_ok() {
+                            tx.execute_batch("RELEASE sns_deadletter")?;
+                            tx.execute("DELETE FROM sns_deliveries WHERE id=?1", [id])?;
+                            count += 1;
+                            continue;
+                        }
+                        tx.execute_batch("ROLLBACK TO sns_deadletter; RELEASE sns_deadletter")?;
+                    }
+                }
+                let delay = (1_i64 << attempts.min(6)).min(60) * 1000;
+                tx.execute(
+                    "UPDATE sns_deliveries SET attempts=?2,available=?3,last_error=?4 WHERE id=?1",
+                    params![
+                        id,
+                        attempts.saturating_add(1),
+                        now() + delay,
+                        error.to_string()
+                    ],
+                )?;
+            }
+        }
+    }
+    tx.commit()?;
+    Ok(count)
+}
+fn load_topic(db: &Connection, ctx: &Context, arn: &str) -> Result<Value, Error> {
+    let value: Option<String> = db
+        .query_row(
+            "SELECT document FROM sns_topics WHERE arn=?1 AND account=?2 AND region=?3",
+            params![arn, ctx.account, ctx.region],
+            |row| row.get(0),
+        )
+        .optional()?;
+    serde_json::from_str(&value.ok_or_else(not_found)?).map_err(Into::into)
+}
+fn load_subscription(db: &Connection, ctx: &Context, arn: &str) -> Result<Value, Error> {
+    let value:Option<String>=db.query_row("SELECT s.document FROM sns_subscriptions s JOIN sns_topics t ON s.topic=t.arn WHERE s.arn=?1 AND t.account=?2 AND t.region=?3",params![arn,ctx.account,ctx.region],|row|row.get(0)).optional()?;
+    serde_json::from_str(&value.ok_or_else(not_found)?).map_err(Into::into)
+}
+fn save_topic(db: &Connection, topic: &Value) -> Result<(), Error> {
+    db.execute(
+        "UPDATE sns_topics SET document=?2 WHERE arn=?1",
+        params![required(topic, "TopicArn")?, topic.to_string()],
+    )?;
+    Ok(())
+}
+fn save_subscription(db: &Connection, value: &Value) -> Result<(), Error> {
+    db.execute("INSERT INTO sns_subscriptions(arn,topic,document) VALUES(?1,?2,?3) ON CONFLICT(arn) DO UPDATE SET document=excluded.document",params![required(value,"SubscriptionArn")?,required(value,"TopicArn")?,value.to_string()])?;
+    Ok(())
+}
+fn topic_attribute(topic: &mut Value, key: &str, value: &str) -> Result<(), Error> {
+    match key {
+        "DisplayName" => {
+            if value.chars().count() > 100 {
+                return Err(invalid("DisplayName exceeds 100 characters"));
+            }
+        }
+        "Policy" => {
+            let policy = parse_json(value)?;
+            if !policy.is_object() || policy.get("Statement").is_none() {
+                return Err(invalid("Invalid topic policy"));
+            }
+        }
+        "FifoTopic" => {
+            if topic["Attributes"]["FifoTopic"] != value {
+                return Err(invalid(
+                    "FifoTopic is immutable and must match the topic name",
+                ));
+            }
+        }
+        "ContentBasedDeduplication" => {
+            if topic["Attributes"]["FifoTopic"] != "true" || !matches!(value, "true" | "false") {
+                return Err(invalid(
+                    "ContentBasedDeduplication requires a FIFO topic and boolean value",
+                ));
+            }
+        }
+        "FifoThroughputScope" => {
+            if topic["Attributes"]["FifoTopic"] != "true"
+                || !matches!(value, "Topic" | "MessageGroup")
+            {
+                return Err(invalid("Invalid FifoThroughputScope"));
+            }
+        }
+        "ApplicationSuccessFeedbackSampleRate"
+        | "FirehoseSuccessFeedbackSampleRate"
+        | "HTTPSuccessFeedbackSampleRate"
+        | "LambdaSuccessFeedbackSampleRate"
+        | "SQSSuccessFeedbackSampleRate" => {
+            if !value.parse::<u32>().is_ok_and(|rate| rate <= 100) {
+                return Err(invalid("Invalid feedback sample rate"));
+            }
+            if value != "0" {
+                return Err(Error::unsupported("SNS delivery feedback logging"));
+            }
+        }
+        "ApplicationSuccessFeedbackRoleArn"
+        | "ApplicationFailureFeedbackRoleArn"
+        | "FirehoseSuccessFeedbackRoleArn"
+        | "FirehoseFailureFeedbackRoleArn"
+        | "HTTPSuccessFeedbackRoleArn"
+        | "HTTPFailureFeedbackRoleArn"
+        | "LambdaSuccessFeedbackRoleArn"
+        | "LambdaFailureFeedbackRoleArn"
+        | "SQSSuccessFeedbackRoleArn"
+        | "SQSFailureFeedbackRoleArn"
+            if value.is_empty() =>
+        {
+            topic["Attributes"]
+                .as_object_mut()
+                .expect("attributes")
+                .remove(key);
+            return Ok(());
+        }
+        "TracingConfig" if value == "PassThrough" => {}
+        "SignatureVersion" if value == "1" => {}
+        "KmsMasterKeyId" if value.is_empty() => {
+            topic["Attributes"]
+                .as_object_mut()
+                .expect("attributes")
+                .remove(key);
+            return Ok(());
+        }
+        _ => return Err(Error::unsupported(&format!("SNS topic attribute {key}"))),
+    }
+    topic["Attributes"][key] = json!(value);
+    Ok(())
+}
+fn subscription_attribute(subscription: &mut Value, key: &str, value: &str) -> Result<(), Error> {
+    match key {
+        "RawMessageDelivery" => {
+            if !matches!(value, "true" | "false") {
+                return Err(invalid("RawMessageDelivery must be true or false"));
+            }
+        }
+        "FilterPolicyScope" => {
+            if !matches!(value, "MessageAttributes" | "MessageBody") {
+                return Err(invalid("Invalid FilterPolicyScope"));
+            }
+            if let Some(policy) = subscription["Attributes"]["FilterPolicy"].as_str() {
+                filter::validate(&parse_json(policy)?, value == "MessageBody")?;
+            }
+        }
+        "FilterPolicy" => {
+            filter::validate(
+                &parse_json(value)?,
+                subscription["Attributes"]["FilterPolicyScope"] == "MessageBody",
+            )?;
+        }
+        "RedrivePolicy" => {
+            let policy = if value.is_empty() {
+                json!({})
+            } else {
+                parse_json(value)?
+            };
+            if let Some(target) = policy.get("deadLetterTargetArn") {
+                let partition = required(subscription, "TopicArn")?
+                    .split(':')
+                    .nth(1)
+                    .expect("partition");
+                validate_queue_arn(
+                    target
+                        .as_str()
+                        .ok_or_else(|| invalid("Invalid dead letter target"))?,
+                    partition,
+                )?;
+            } else if policy != json!({}) {
+                return Err(invalid("Invalid RedrivePolicy"));
+            }
+            if policy == json!({}) {
+                subscription["Attributes"]
+                    .as_object_mut()
+                    .expect("attributes")
+                    .remove(key);
+                return Ok(());
+            }
+        }
+        _ => {
+            return Err(Error::unsupported(&format!(
+                "SNS subscription attribute {key}"
+            )));
+        }
+    }
+    subscription["Attributes"][key] = json!(value);
+    Ok(())
+}
+fn validate_queue_arn(arn: &str, partition: &str) -> Result<(), Error> {
+    let fields: Vec<_> = arn.split(':').collect();
+    if fields.len() != 6
+        || fields[0] != "arn"
+        || fields[1] != partition
+        || fields[2] != "sqs"
+        || fields[3].is_empty()
+        || fields[4].len() != 12
+        || !fields[4].bytes().all(|c| c.is_ascii_digit())
+        || fields[5].is_empty()
+    {
+        return Err(invalid("Invalid SQS queue ARN"));
+    }
+    Ok(())
+}
+fn message_attributes(input: &Value) -> Result<Value, Error> {
+    let members = members(input, "MessageAttributes.entry.")?;
+    let mut attributes = serde_json::Map::new();
+    for member in members.into_values() {
+        let name = required(&member, "Name")?;
+        let kind = required(&member, "Value.DataType")?;
+        if name.len() > 256
+            || name.starts_with('.')
+            || name.ends_with('.')
+            || name.contains("..")
+            || name.to_ascii_lowercase().starts_with("aws.")
+            || name.to_ascii_lowercase().starts_with("amazon.")
+            || !name
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"_.-".contains(&c))
+        {
+            return Err(invalid("Invalid message attribute name"));
+        }
+        let mut attribute = json!({"DataType":kind});
+        match kind {
+            "String" => {
+                attribute["StringValue"] = json!(required(&member, "Value.StringValue")?);
+            }
+            "String.Array" => {
+                let value = required(&member, "Value.StringValue")?;
+                if !parse_json(value)?.is_array() {
+                    return Err(invalid("String.Array requires a JSON array"));
+                }
+                attribute["StringValue"] = json!(value);
+            }
+            "Number" => {
+                let value = required(&member, "Value.StringValue")?;
+                if !value
+                    .parse::<f64>()
+                    .is_ok_and(|n| n.is_finite() && n.abs() <= 1e9)
+                {
+                    return Err(invalid("Invalid numeric message attribute"));
+                }
+                attribute["StringValue"] = json!(value);
+            }
+            "Binary" => {
+                let value = required(&member, "Value.BinaryValue")?;
+                STANDARD
+                    .decode(value)
+                    .map_err(|_| invalid("Invalid binary message attribute"))?;
+                attribute["BinaryValue"] = json!(value);
+            }
+            _ => return Err(invalid("Invalid message attribute data type")),
+        }
+        if attributes.insert(name.into(), attribute).is_some() {
+            return Err(invalid("Duplicate message attribute name"));
+        }
+    }
+    Ok(json!(attributes))
+}
+fn attribute_size(attributes: &Value) -> usize {
+    attributes
+        .as_object()
+        .expect("attributes")
+        .iter()
+        .map(|(name, value)| {
+            name.len()
+                + value["DataType"].as_str().expect("data type").len()
+                + if let Some(value) = value["BinaryValue"].as_str() {
+                    STANDARD.decode(value).expect("validated binary").len()
+                } else {
+                    value["StringValue"].as_str().expect("string value").len()
+                }
+        })
+        .sum()
+}
+
+fn attribute_values(attributes: &Value) -> Result<Value, Error> {
+    let mut values = serde_json::Map::new();
+    for (key, value) in attributes.as_object().expect("attributes") {
+        let content = value["StringValue"].as_str().unwrap_or_default();
+        match value["DataType"].as_str() {
+            Some("String") => {
+                values.insert(key.clone(), json!(content));
+            }
+            Some("Number") => {
+                values.insert(
+                    key.clone(),
+                    json!(
+                        content
+                            .parse::<f64>()
+                            .map_err(|_| invalid("Invalid number"))?
+                    ),
+                );
+            }
+            Some("String.Array") => {
+                values.insert(key.clone(), parse_json(content)?);
+            }
+            _ => {}
+        }
+    }
+    Ok(json!(values))
+}
+fn members(input: &Value, prefix: &str) -> Result<BTreeMap<usize, Value>, Error> {
+    let mut result = BTreeMap::new();
+    for (key, value) in input
+        .as_object()
+        .ok_or_else(|| invalid("Invalid Query parameters"))?
+    {
+        if let Some(tail) = key.strip_prefix(prefix) {
+            let (index, field) = tail
+                .split_once('.')
+                .ok_or_else(|| invalid("Invalid member"))?;
+            let index = index
+                .parse::<usize>()
+                .map_err(|_| invalid("Invalid member index"))?;
+            result.entry(index).or_insert_with(|| json!({}))[field] = value.clone();
+        }
+    }
+    Ok(result)
+}
+fn map(
+    input: &Value,
+    prefix: &str,
+    key: &str,
+    value: &str,
+) -> Result<BTreeMap<String, String>, Error> {
+    members(input, prefix)?
+        .into_values()
+        .map(|member| {
+            Ok((
+                required(&member, key)?.into(),
+                member[value].as_str().unwrap_or_default().into(),
+            ))
+        })
+        .collect()
+}
+fn tags(input: &Value) -> Result<BTreeMap<String, String>, Error> {
+    let tags = map(input, "Tags.member.", "Key", "Value")?;
+    if tags.len() > 50
+        || tags.iter().any(|(key, value)| {
+            key.len() > 128 || value.len() > 256 || key.to_ascii_lowercase().starts_with("aws:")
+        })
+    {
+        return Err(invalid("Invalid topic tags"));
+    }
+    Ok(tags)
+}
+fn list(input: &Value, prefix: &str) -> Result<Vec<String>, Error> {
+    input
+        .as_object()
+        .ok_or_else(|| invalid("Invalid Query parameters"))?
+        .iter()
+        .filter(|(key, _)| key.starts_with(prefix))
+        .map(|(_, value)| {
+            value
+                .as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| invalid("Invalid list value"))
+        })
+        .collect()
+}
+fn page(
+    ctx: &Context,
+    action: &str,
+    input: &Value,
+    key: &str,
+    values: Vec<Value>,
+) -> Result<Value, Error> {
+    let binding = json!({"Account":ctx.account,"Region":ctx.region,"Action":action,"TopicArn":input["TopicArn"]});
+    let offset = if let Some(token) = input["NextToken"].as_str() {
+        let bytes = STANDARD
+            .decode(token)
+            .map_err(|_| invalid("Invalid NextToken"))?;
+        let value: Value =
+            serde_json::from_slice(&bytes).map_err(|_| invalid("Invalid NextToken"))?;
+        if value["Binding"] != binding {
+            return Err(invalid("Invalid NextToken"));
+        }
+        value["Offset"]
+            .as_u64()
+            .and_then(|v| usize::try_from(v).ok())
+            .filter(|v| *v <= values.len())
+            .ok_or_else(|| invalid("Invalid NextToken"))?
+    } else {
+        0
+    };
+    let end = (offset + 100).min(values.len());
+    let mut result = json!({key:values[offset..end]});
+    if end < values.len() {
+        result["NextToken"] = json!(STANDARD.encode(serde_json::to_vec(
+            &json!({"Binding":binding,"Offset":end})
+        )?));
+    }
+    Ok(result)
+}
+fn now() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
+fn parse_json(value: &str) -> Result<Value, Error> {
+    serde_json::from_str(value).map_err(|_| invalid("Invalid JSON"))
+}
+fn required<'a>(input: &'a Value, key: &str) -> Result<&'a str, Error> {
+    input[key]
+        .as_str()
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| invalid(format!("Missing {key}")))
+}
+fn invalid(message: impl Into<String>) -> Error {
+    Error::new("InvalidParameter", message)
+}
+fn not_found() -> Error {
+    Error {
+        code: "NotFound".into(),
+        message: "The requested SNS resource does not exist".into(),
+        status: axum::http::StatusCode::NOT_FOUND,
+    }
+}

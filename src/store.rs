@@ -204,6 +204,40 @@ impl Store {
                 PRIMARY KEY(arn,id)
             );",
         )?;
+        #[cfg(feature = "sns")]
+        connection.execute_batch(
+            "CREATE TABLE IF NOT EXISTS sns_topics (
+                arn TEXT PRIMARY KEY,
+                account TEXT NOT NULL,
+                region TEXT NOT NULL,
+                name TEXT NOT NULL,
+                document TEXT NOT NULL,
+                UNIQUE(account,region,name)
+            );
+            CREATE TABLE IF NOT EXISTS sns_subscriptions (
+                arn TEXT PRIMARY KEY,
+                topic TEXT NOT NULL REFERENCES sns_topics(arn) ON DELETE CASCADE,
+                document TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS sns_deliveries (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                subscription TEXT NOT NULL REFERENCES sns_subscriptions(arn) ON DELETE CASCADE,
+                endpoint TEXT NOT NULL,
+                group_id TEXT,
+                document TEXT NOT NULL,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                available INTEGER NOT NULL,
+                last_error TEXT
+            );
+            CREATE INDEX IF NOT EXISTS sns_delivery_order ON sns_deliveries(subscription,group_id,id);
+            CREATE TABLE IF NOT EXISTS sns_deduplication (
+                topic TEXT NOT NULL REFERENCES sns_topics(arn) ON DELETE CASCADE,
+                token TEXT NOT NULL,
+                document TEXT NOT NULL,
+                expires INTEGER NOT NULL,
+                PRIMARY KEY(topic,token)
+            );",
+        )?;
         #[cfg(feature = "ssm")]
         connection.execute_batch(
             "CREATE TABLE IF NOT EXISTS ssm_parameters (

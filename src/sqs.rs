@@ -1,7 +1,4 @@
-use crate::{
-    App,
-    protocol::{Context, Error},
-};
+use crate::{Context, Error, Store};
 use base64::Engine;
 use md5::{Digest, Md5};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -23,10 +20,16 @@ struct Queue {
     modified: i64,
 }
 
-pub async fn handle(app: &App, ctx: &Context, action: &str, input: Value) -> Result<Value, Error> {
+pub async fn handle(
+    store: &Store,
+    messages: &tokio::sync::Notify,
+    ctx: &Context,
+    action: &str,
+    input: Value,
+) -> Result<Value, Error> {
     if action == "ReceiveMessage" {
         let wait = {
-            let db = app.store.lock()?;
+            let db = store.lock()?;
             let queue = find_queue(&db, ctx, required(&input, "QueueUrl")?)?;
             integer(
                 &input,
@@ -38,10 +41,10 @@ pub async fn handle(app: &App, ctx: &Context, action: &str, input: Value) -> Res
         };
         let deadline = tokio::time::Instant::now() + Duration::from_secs(wait as u64);
         loop {
-            let notified = app.messages.notified();
+            let notified = messages.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            let result = receive(app, ctx, &input)?;
+            let result = receive(store, ctx, &input)?;
             if result.get("Messages").is_some() || tokio::time::Instant::now() >= deadline {
                 return Ok(result);
             }
@@ -51,7 +54,7 @@ pub async fn handle(app: &App, ctx: &Context, action: &str, input: Value) -> Res
             }
         }
     }
-    let mut db = app.store.lock()?;
+    let mut db = store.lock()?;
     let tx = db.transaction()?;
     let result = match action {
         "CreateQueue" => create_queue(&tx, ctx, &input),
@@ -200,7 +203,7 @@ pub async fn handle(app: &App, ctx: &Context, action: &str, input: Value) -> Res
     }?;
     tx.commit()?;
     drop(db);
-    app.messages.notify_waiters();
+    messages.notify_waiters();
     Ok(result)
 }
 
@@ -806,8 +809,8 @@ fn batch(db: &Connection, queue: &Queue, action: &str, input: &Value) -> Result<
     Ok(json!({"Successful":successful,"Failed":failed}))
 }
 
-fn receive(app: &App, ctx: &Context, input: &Value) -> Result<Value, Error> {
-    let mut db = app.store.lock()?;
+fn receive(store: &Store, ctx: &Context, input: &Value) -> Result<Value, Error> {
+    let mut db = store.lock()?;
     let tx = db.transaction()?;
     let queue = find_queue(&tx, ctx, required(input, "QueueUrl")?)?;
     let max = integer(input, "MaxNumberOfMessages", 1, 1, 10)? as usize;
@@ -942,4 +945,24 @@ fn receive(app: &App, ctx: &Context, input: &Value) -> Result<Value, Error> {
     } else {
         Ok(json!({"Messages":messages}))
     }
+}
+
+/// Deliver within the caller's transaction so SNS acknowledgement and queue insertion are atomic.
+#[cfg(feature = "sns")]
+pub(crate) fn send_to_arn(db: &Connection, arn: &str, input: &Value) -> Result<Value, Error> {
+    let fields: Vec<_> = arn.split(':').collect();
+    if fields.len() != 6 || fields[0] != "arn" || fields[2] != "sqs" || fields[4].len() != 12 {
+        return Err(Error::new("InvalidParameterValue", "Invalid SQS queue ARN"));
+    }
+    let ctx = Context {
+        account: fields[4].into(),
+        region: fields[3].into(),
+        endpoint: String::new(),
+        identity: None,
+        access_key: String::new(),
+    };
+    if ctx.partition() != fields[1] {
+        return Err(Error::new("InvalidParameterValue", "Invalid SQS partition"));
+    }
+    send(db, &queue_by_name(db, &ctx, fields[5])?, input)
 }

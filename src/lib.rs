@@ -22,3 +22,9 @@ pub mod sts;
 
 #[cfg(feature = "ssm")]
 pub mod ssm;
+
+#[cfg(feature = "sqs")]
+pub mod sqs;
+
+#[cfg(feature = "sns")]
+pub mod sns;

@@ -74,6 +74,13 @@ impl Request {
             Some("ec2") => "ec2",
             Some("iam") => "iam",
             Some("sts") => "sts",
+            Some("sns") => "sns",
+            _ if form
+                .get("Version")
+                .is_some_and(|version| version == "2010-03-31") =>
+            {
+                "sns"
+            }
             _ if form
                 .get("Version")
                 .is_some_and(|version| version == "2010-05-08") =>
@@ -89,7 +96,7 @@ impl Request {
             }
             _ => "sqs",
         };
-        if matches!(service, "iam" | "sts") {
+        if matches!(service, "iam" | "sts" | "sns") {
             return Ok(Self {
                 service: service.into(),
                 action,
@@ -239,6 +246,7 @@ pub fn respond(service: &str, action: &str, query: bool, result: Result<Value, E
     let mut response = if query {
         let namespace = match service {
             "sts" => "https://sts.amazonaws.com/doc/2011-06-15/",
+            "sns" => "http://sns.amazonaws.com/doc/2010-03-31/",
             "iam" => "https://iam.amazonaws.com/doc/2010-05-08/",
             _ => "http://queue.amazonaws.com/doc/2012-11-05/",
         };
@@ -254,7 +262,11 @@ pub fn respond(service: &str, action: &str, query: bool, result: Result<Value, E
                 ([("content-type", "text/xml")], xml).into_response()
             }
             Err(error) => {
-                let code = query_error_code(&error.code);
+                let code = if service == "sqs" {
+                    query_error_code(&error.code)
+                } else {
+                    &error.code
+                };
                 let xml = format!(
                     "<ErrorResponse xmlns=\"{namespace}\"><Error><Type>Sender</Type><Code>{}</Code><Message>{}</Message></Error><RequestId>{request_id}</RequestId></ErrorResponse>",
                     escape(code),
@@ -311,7 +323,7 @@ fn write_xml(out: &mut String, key: &str, value: &Value, action: &str, wrapped_l
                 "ChangeMessageVisibilityBatch" => "ChangeMessageVisibilityBatchResultEntry",
                 _ => "member",
             },
-            "Failed" => "BatchResultErrorEntry",
+            "Failed" if !wrapped_lists => "BatchResultErrorEntry",
             _ => "member",
         };
         for value in array {
@@ -321,7 +333,17 @@ fn write_xml(out: &mut String, key: &str, value: &Value, action: &str, wrapped_l
             out.push_str(&format!("</{key}>"));
         }
     } else if let Some(map) = value.as_object() {
-        if key == "Attributes" || key == "Tags" {
+        if key == "Attributes" && wrapped_lists {
+            out.push_str("<Attributes>");
+            for (name, value) in map {
+                out.push_str(&format!(
+                    "<entry><key>{}</key><value>{}</value></entry>",
+                    escape(name),
+                    escape(value.as_str().unwrap_or_default())
+                ));
+            }
+            out.push_str("</Attributes>");
+        } else if key == "Attributes" || key == "Tags" {
             let item = if key == "Attributes" {
                 "Attribute"
             } else {
