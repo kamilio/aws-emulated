@@ -1,0 +1,943 @@
+use crate::{
+    App,
+    protocol::{Context, Error},
+};
+use base64::Engine;
+use md5::{Digest, Md5};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::{Map, Value, json};
+use sha2::Sha256;
+use std::{
+    collections::{BTreeMap, HashSet},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+type Attributes = BTreeMap<String, String>;
+
+struct Queue {
+    id: i64,
+    name: String,
+    attributes: Attributes,
+    tags: Attributes,
+    created: i64,
+    modified: i64,
+}
+
+pub async fn handle(app: &App, ctx: &Context, action: &str, input: Value) -> Result<Value, Error> {
+    if action == "ReceiveMessage" {
+        let wait = {
+            let db = app.store.lock()?;
+            let queue = find_queue(&db, ctx, required(&input, "QueueUrl")?)?;
+            integer(
+                &input,
+                "WaitTimeSeconds",
+                attr_int(&queue, "ReceiveMessageWaitTimeSeconds"),
+                0,
+                20,
+            )?
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(wait as u64);
+        loop {
+            let notified = app.messages.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let result = receive(app, ctx, &input)?;
+            if result.get("Messages").is_some() || tokio::time::Instant::now() >= deadline {
+                return Ok(result);
+            }
+            tokio::select! {
+                _ = notified => {},
+                _ = tokio::time::sleep_until(deadline.min(tokio::time::Instant::now() + Duration::from_millis(100))) => {},
+            }
+        }
+    }
+    let mut db = app.store.lock()?;
+    let tx = db.transaction()?;
+    let result = match action {
+        "CreateQueue" => create_queue(&tx, ctx, &input),
+        "GetQueueUrl" => {
+            let name = required(&input, "QueueName")?;
+            let mut owner = Context {
+                account: ctx.account.clone(),
+                region: ctx.region.clone(),
+                endpoint: ctx.endpoint.clone(),
+            };
+            if let Some(account) = input.get("QueueOwnerAWSAccountId").and_then(Value::as_str) {
+                owner.account = account.into();
+            }
+            let queue = queue_by_name(&tx, &owner, name)?;
+            Ok(json!({"QueueUrl":queue_url(&owner, &queue.name)}))
+        }
+        "ListQueues" => {
+            let mut statement =
+                tx.prepare("SELECT name FROM queues WHERE account=?1 AND region=?2 ORDER BY name")?;
+            let prefix = input
+                .get("QueueNamePrefix")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let names: Vec<String> = statement
+                .query_map(params![ctx.account, ctx.region], |r| r.get(0))?
+                .collect::<Result<_, _>>()?;
+            let names: Vec<_> = names
+                .into_iter()
+                .filter(|n| n.starts_with(prefix))
+                .collect();
+            let offset = page_offset(&input)?;
+            let max = integer(&input, "MaxResults", 1000, 1, 1000)? as usize;
+            if offset > names.len() {
+                return Err(Error::new("InvalidAddress", "Invalid pagination token"));
+            }
+            let urls: Vec<_> = names
+                .iter()
+                .skip(offset)
+                .take(max)
+                .map(|n| queue_url(ctx, n))
+                .collect();
+            let mut result = json!({"QueueUrls":urls});
+            if offset + max < names.len() {
+                result["NextToken"] = json!(page_token(offset + max));
+            }
+            Ok(result)
+        }
+        _ => {
+            let queue = find_queue(&tx, ctx, required(&input, "QueueUrl")?)?;
+            match action {
+                "DeleteQueue" => {
+                    tx.execute("DELETE FROM queues WHERE id=?1", [queue.id])?;
+                    Ok(json!({}))
+                }
+                "GetQueueAttributes" => get_attributes(&tx, ctx, &queue, &input),
+                "ListDeadLetterSourceQueues" => {
+                    let mut statement = tx.prepare("SELECT name,attributes FROM queues WHERE account=?1 AND region=?2 ORDER BY name")?;
+                    let rows = statement
+                        .query_map(params![ctx.account, ctx.region], |row| {
+                            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                        })?
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let arn = queue_arn(ctx, &queue.name);
+                    let mut sources = vec![];
+                    for (name, attributes) in rows {
+                        let attributes: Attributes = serde_json::from_str(&attributes)?;
+                        if let Some(policy) =
+                            attributes.get("RedrivePolicy").filter(|p| !p.is_empty())
+                        {
+                            let policy: Value = serde_json::from_str(policy)?;
+                            if policy["deadLetterTargetArn"].as_str() == Some(&arn) {
+                                sources.push(queue_url(ctx, &name));
+                            }
+                        }
+                    }
+                    let offset = page_offset(&input)?;
+                    let max = integer(&input, "MaxResults", 1000, 1, 1000)? as usize;
+                    if offset > sources.len() {
+                        return Err(Error::new(
+                            "InvalidParameterValue",
+                            "Invalid pagination token",
+                        ));
+                    }
+                    let mut result = json!({"queueUrls":sources.iter().skip(offset).take(max).collect::<Vec<_>>()});
+                    if offset + max < sources.len() {
+                        result["NextToken"] = json!(page_token(offset + max));
+                    }
+                    Ok(result)
+                }
+                "SetQueueAttributes" => {
+                    let changes = strings(input.get("Attributes"))?;
+                    let mut attributes = queue.attributes.clone();
+                    for (name, value) in changes {
+                        if name == "FifoQueue" && attributes.get(&name) != Some(&value) {
+                            return Err(Error::new(
+                                "InvalidAttributeName",
+                                "FifoQueue cannot be changed",
+                            ));
+                        }
+                        attributes.insert(name, value);
+                    }
+                    validate_attributes(&tx, ctx, &queue.name, &attributes)?;
+                    tx.execute(
+                        "UPDATE queues SET attributes=?1, modified=?2 WHERE id=?3",
+                        params![serde_json::to_string(&attributes)?, now() / 1000, queue.id],
+                    )?;
+                    Ok(json!({}))
+                }
+                "TagQueue" => {
+                    let mut tags = queue.tags.clone();
+                    tags.extend(strings(input.get("Tags"))?);
+                    validate_tags(&tags)?;
+                    tx.execute(
+                        "UPDATE queues SET tags=?1 WHERE id=?2",
+                        params![serde_json::to_string(&tags)?, queue.id],
+                    )?;
+                    Ok(json!({}))
+                }
+                "UntagQueue" => {
+                    let mut tags = queue.tags.clone();
+                    for key in array_strings(&input, "TagKeys")? {
+                        tags.remove(&key);
+                    }
+                    tx.execute(
+                        "UPDATE queues SET tags=?1 WHERE id=?2",
+                        params![serde_json::to_string(&tags)?, queue.id],
+                    )?;
+                    Ok(json!({}))
+                }
+                "ListQueueTags" => Ok(json!({"Tags":queue.tags})),
+                "PurgeQueue" => {
+                    tx.execute("DELETE FROM messages WHERE queue=?1", [queue.id])?;
+                    Ok(json!({}))
+                }
+                "SendMessage" => send(&tx, &queue, &input),
+                "DeleteMessage" => delete(&tx, &queue, &input),
+                "ChangeMessageVisibility" => visibility(&tx, &queue, &input),
+                "SendMessageBatch" | "DeleteMessageBatch" | "ChangeMessageVisibilityBatch" => {
+                    batch(&tx, &queue, action, &input)
+                }
+                _ => Err(Error::unsupported(action)),
+            }
+        }
+    }?;
+    tx.commit()?;
+    drop(db);
+    app.messages.notify_waiters();
+    Ok(result)
+}
+
+fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
+}
+fn required<'a>(input: &'a Value, name: &str) -> Result<&'a str, Error> {
+    input
+        .get(name)
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| Error::new("MissingParameter", format!("{name} is required")))
+}
+fn integer(input: &Value, name: &str, default: i64, min: i64, max: i64) -> Result<i64, Error> {
+    let value = match input.get(name) {
+        None => default,
+        Some(v) => v.as_i64().ok_or_else(|| {
+            Error::new(
+                "InvalidParameterValue",
+                format!("{name} must be an integer"),
+            )
+        })?,
+    };
+    if !(min..=max).contains(&value) {
+        return Err(Error::new(
+            "InvalidParameterValue",
+            format!("{name} must be between {min} and {max}"),
+        ));
+    }
+    Ok(value)
+}
+fn strings(value: Option<&Value>) -> Result<Attributes, Error> {
+    match value {
+        None => Ok(Attributes::new()),
+        Some(value) => serde_json::from_value(value.clone()).map_err(Into::into),
+    }
+}
+fn array_strings(input: &Value, name: &str) -> Result<Vec<String>, Error> {
+    input
+        .get(name)
+        .map(|v| serde_json::from_value(v.clone()).map_err(Into::into))
+        .unwrap_or_else(|| Ok(vec![]))
+}
+fn queue_url(ctx: &Context, name: &str) -> String {
+    format!("{}/{}/{}", ctx.endpoint, ctx.account, name)
+}
+fn queue_arn(ctx: &Context, name: &str) -> String {
+    format!(
+        "arn:{}:sqs:{}:{}:{}",
+        ctx.partition(),
+        ctx.region,
+        ctx.account,
+        name
+    )
+}
+fn attr_int(queue: &Queue, name: &str) -> i64 {
+    queue
+        .attributes
+        .get(name)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or_default()
+}
+fn fifo(queue: &Queue) -> bool {
+    queue.name.ends_with(".fifo")
+}
+fn page_token(offset: usize) -> String {
+    base64::engine::general_purpose::STANDARD.encode(offset.to_string())
+}
+fn page_offset(input: &Value) -> Result<usize, Error> {
+    let Some(token) = input.get("NextToken") else {
+        return Ok(0);
+    };
+    token
+        .as_str()
+        .and_then(|t| base64::engine::general_purpose::STANDARD.decode(t).ok())
+        .and_then(|v| String::from_utf8(v).ok())
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| Error::new("InvalidParameterValue", "Invalid pagination token"))
+}
+
+fn queue_by_name(db: &Connection, ctx: &Context, name: &str) -> Result<Queue, Error> {
+    let row = db.query_row("SELECT id,name,attributes,tags,created,modified FROM queues WHERE account=?1 AND region=?2 AND name=?3", params![ctx.account,ctx.region,name], |r| {
+        Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,i64>(4)?,r.get::<_,i64>(5)?))
+    }).optional()?.ok_or_else(|| Error::new("QueueDoesNotExist", "The specified queue does not exist"))?;
+    Ok(Queue {
+        id: row.0,
+        name: row.1,
+        attributes: serde_json::from_str(&row.2)?,
+        tags: serde_json::from_str(&row.3)?,
+        created: row.4,
+        modified: row.5,
+    })
+}
+
+fn find_queue(db: &Connection, ctx: &Context, url: &str) -> Result<Queue, Error> {
+    let path = if url.starts_with('/') {
+        url.to_owned()
+    } else {
+        url::Url::parse(url)
+            .map_err(|_| Error::new("InvalidAddress", "Invalid queue URL"))?
+            .path()
+            .to_owned()
+    };
+    let parts: Vec<_> = path.trim_matches('/').split('/').collect();
+    if parts.len() != 2 || parts[0] != ctx.account {
+        return Err(Error::new(
+            "QueueDoesNotExist",
+            "The specified queue does not exist",
+        ));
+    }
+    queue_by_name(db, ctx, parts[1])
+}
+
+fn create_queue(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
+    let name = required(input, "QueueName")?;
+    let changes = strings(input.get("Attributes"))?;
+    let is_fifo = changes.get("FifoQueue").is_some_and(|v| v == "true");
+    let stem = if is_fifo {
+        name.strip_suffix(".fifo").unwrap_or_default()
+    } else {
+        name
+    };
+    if stem.is_empty()
+        || name.len() > 80
+        || !stem
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(Error::new(
+            "InvalidParameterValue",
+            "Queue name must contain 1 to 80 alphanumeric, hyphen, or underscore characters; FIFO names end in .fifo",
+        ));
+    }
+    let tags = strings(input.get("tags").or_else(|| input.get("Tags")))?;
+    validate_tags(&tags)?;
+    let mut attributes: Attributes = [
+        ("DelaySeconds", "0"),
+        ("MaximumMessageSize", "1048576"),
+        ("MessageRetentionPeriod", "345600"),
+        ("ReceiveMessageWaitTimeSeconds", "0"),
+        ("VisibilityTimeout", "30"),
+        ("SqsManagedSseEnabled", "true"),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.into(), v.into()))
+    .collect();
+    if is_fifo {
+        attributes.extend([
+            ("FifoQueue".into(), "true".into()),
+            ("ContentBasedDeduplication".into(), "false".into()),
+            ("DeduplicationScope".into(), "queue".into()),
+            ("FifoThroughputLimit".into(), "perQueue".into()),
+        ]);
+    }
+    attributes.extend(changes.clone());
+    validate_attributes(db, ctx, name, &attributes)?;
+    match queue_by_name(db, ctx, name) {
+        Ok(existing) => {
+            for (key, value) in &changes {
+                if existing.attributes.get(key) != Some(value) {
+                    return Err(Error::new(
+                        "QueueNameExists",
+                        "A queue with this name exists with different attributes",
+                    ));
+                }
+            }
+            return Ok(json!({"QueueUrl":queue_url(ctx,name)}));
+        }
+        Err(error) if error.code == "QueueDoesNotExist" => {}
+        Err(error) => return Err(error),
+    }
+    db.execute("INSERT INTO queues(account,region,name,attributes,tags,created,modified) VALUES (?1,?2,?3,?4,?5,?6,?6)", params![ctx.account,ctx.region,name,serde_json::to_string(&attributes)?,serde_json::to_string(&tags)?,now()/1000])?;
+    Ok(json!({"QueueUrl":queue_url(ctx,name)}))
+}
+
+fn validate_tags(tags: &Attributes) -> Result<(), Error> {
+    if tags.len() > 50
+        || tags.iter().any(|(k, v)| {
+            k.is_empty()
+                || k.chars().count() > 128
+                || v.chars().count() > 256
+                || k.to_ascii_lowercase().starts_with("aws:")
+        })
+    {
+        return Err(Error::new("InvalidParameterValue", "Invalid queue tags"));
+    }
+    Ok(())
+}
+
+fn validate_attributes(
+    db: &Connection,
+    ctx: &Context,
+    name: &str,
+    attrs: &Attributes,
+) -> Result<(), Error> {
+    for (key, value) in attrs {
+        let range = match key.as_str() {
+            "DelaySeconds" => Some((0, 900)),
+            "MaximumMessageSize" => Some((1024, 1048576)),
+            "MessageRetentionPeriod" => Some((60, 1209600)),
+            "ReceiveMessageWaitTimeSeconds" => Some((0, 20)),
+            "VisibilityTimeout" => Some((0, 43200)),
+            "KmsDataKeyReusePeriodSeconds" => Some((60, 86400)),
+            "FifoQueue" | "ContentBasedDeduplication" | "SqsManagedSseEnabled" => {
+                if !matches!(value.as_str(), "true" | "false") {
+                    return Err(Error::new(
+                        "InvalidAttributeValue",
+                        format!("{key} must be true or false"),
+                    ));
+                }
+                None
+            }
+            "DeduplicationScope" => {
+                if !matches!(value.as_str(), "queue" | "messageGroup") {
+                    return Err(Error::new(
+                        "InvalidAttributeValue",
+                        "Invalid DeduplicationScope",
+                    ));
+                }
+                None
+            }
+            "FifoThroughputLimit" => {
+                if !matches!(value.as_str(), "perQueue" | "perMessageGroupId") {
+                    return Err(Error::new(
+                        "InvalidAttributeValue",
+                        "Invalid FifoThroughputLimit",
+                    ));
+                }
+                None
+            }
+            "Policy" | "RedriveAllowPolicy" => {
+                if !value.is_empty() {
+                    let _: Value = serde_json::from_str(value)?;
+                }
+                None
+            }
+            "RedrivePolicy" => {
+                if !value.is_empty() {
+                    let policy: Value = serde_json::from_str(value)?;
+                    let arn = required(&policy, "deadLetterTargetArn")?;
+                    let count = policy
+                        .get("maxReceiveCount")
+                        .and_then(|v| {
+                            v.as_i64()
+                                .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+                        })
+                        .unwrap_or(0);
+                    if !(1..=1000).contains(&count) {
+                        return Err(Error::new(
+                            "InvalidParameterValue",
+                            "Invalid maxReceiveCount",
+                        ));
+                    }
+                    let target_name = arn.rsplit(':').next().unwrap_or_default();
+                    let target = queue_by_name(db, ctx, target_name).map_err(|_| {
+                        Error::new("InvalidParameterValue", "Dead letter queue does not exist")
+                    })?;
+                    if queue_arn(ctx, target_name) != arn
+                        || target_name == name
+                        || fifo(&target) != name.ends_with(".fifo")
+                    {
+                        return Err(Error::new(
+                            "InvalidParameterValue",
+                            "Invalid dead letter queue",
+                        ));
+                    }
+                }
+                None
+            }
+            "KmsMasterKeyId" => None,
+            _ => {
+                return Err(Error::new(
+                    "InvalidAttributeName",
+                    format!("Unknown attribute {key}"),
+                ));
+            }
+        };
+        if let Some((min, max)) = range
+            && !value.parse::<i64>().is_ok_and(|v| (min..=max).contains(&v))
+        {
+            return Err(Error::new(
+                "InvalidAttributeValue",
+                format!("{key} must be between {min} and {max}"),
+            ));
+        }
+        if !name.ends_with(".fifo")
+            && matches!(
+                key.as_str(),
+                "ContentBasedDeduplication" | "DeduplicationScope" | "FifoThroughputLimit"
+            )
+        {
+            return Err(Error::new(
+                "InvalidAttributeName",
+                format!("{key} requires a FIFO queue"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn get_attributes(
+    db: &Connection,
+    ctx: &Context,
+    queue: &Queue,
+    input: &Value,
+) -> Result<Value, Error> {
+    let time = now();
+    let (visible,inflight,delayed): (i64,i64,i64) = db.query_row(
+        "SELECT COALESCE(SUM(available<=?2),0), COALESCE(SUM(available>?2 AND receipt IS NOT NULL),0), COALESCE(SUM(available>?2 AND receipt IS NULL),0) FROM messages WHERE queue=?1 AND expires>?2", params![queue.id,time], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+    let mut attrs = queue.attributes.clone();
+    attrs.extend([
+        ("QueueArn".into(), queue_arn(ctx, &queue.name)),
+        ("CreatedTimestamp".into(), queue.created.to_string()),
+        ("LastModifiedTimestamp".into(), queue.modified.to_string()),
+        ("ApproximateNumberOfMessages".into(), visible.to_string()),
+        (
+            "ApproximateNumberOfMessagesNotVisible".into(),
+            inflight.to_string(),
+        ),
+        (
+            "ApproximateNumberOfMessagesDelayed".into(),
+            delayed.to_string(),
+        ),
+    ]);
+    let names = array_strings(input, "AttributeNames")?;
+    if !names.iter().any(|n| n == "All") {
+        for name in &names {
+            if !attrs.contains_key(name)
+                && !matches!(
+                    name.as_str(),
+                    "Policy"
+                        | "RedrivePolicy"
+                        | "RedriveAllowPolicy"
+                        | "KmsMasterKeyId"
+                        | "KmsDataKeyReusePeriodSeconds"
+                )
+            {
+                return Err(Error::new(
+                    "InvalidAttributeName",
+                    format!("Unknown attribute {name}"),
+                ));
+            }
+        }
+        attrs.retain(|k, _| names.contains(k));
+    }
+    Ok(json!({"Attributes":attrs}))
+}
+
+fn attribute_digest(attributes: &Value) -> Result<Option<String>, Error> {
+    let map = attributes.as_object().ok_or_else(|| {
+        Error::new(
+            "InvalidParameterValue",
+            "MessageAttributes must be an object",
+        )
+    })?;
+    if map.is_empty() {
+        return Ok(None);
+    }
+    if map.len() > 10 {
+        return Err(Error::new(
+            "InvalidParameterValue",
+            "A message may have at most 10 attributes",
+        ));
+    }
+    let mut digest = Md5::new();
+    let sorted: BTreeMap<_, _> = map.iter().collect();
+    for (name, value) in sorted {
+        if name.is_empty()
+            || name.len() > 256
+            || name.starts_with('.')
+            || name.ends_with('.')
+            || name.contains("..")
+            || name.to_ascii_lowercase().starts_with("aws.")
+            || name.to_ascii_lowercase().starts_with("amazon.")
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+        {
+            return Err(Error::new(
+                "InvalidParameterValue",
+                "Invalid message attribute name",
+            ));
+        }
+        let kind = required(value, "DataType")?;
+        for part in [name.as_bytes(), kind.as_bytes()] {
+            digest.update((part.len() as u32).to_be_bytes());
+            digest.update(part);
+        }
+        let bytes = match kind.split('.').next().unwrap_or_default() {
+            "String" | "Number" => {
+                digest.update([1]);
+                required(value, "StringValue")?.as_bytes().to_vec()
+            }
+            "Binary" => {
+                digest.update([2]);
+                base64::engine::general_purpose::STANDARD
+                    .decode(required(value, "BinaryValue")?)
+                    .map_err(|_| Error::new("InvalidParameterValue", "Invalid binary attribute"))?
+            }
+            _ => {
+                return Err(Error::new(
+                    "InvalidParameterValue",
+                    "Invalid message attribute data type",
+                ));
+            }
+        };
+        digest.update((bytes.len() as u32).to_be_bytes());
+        digest.update(bytes);
+    }
+    Ok(Some(format!("{:x}", digest.finalize())))
+}
+
+fn send(db: &Connection, queue: &Queue, input: &Value) -> Result<Value, Error> {
+    let body = required(input, "MessageBody")?;
+    if body.len() > attr_int(queue, "MaximumMessageSize") as usize
+        || !body
+            .chars()
+            .all(|c| matches!(c as u32,9|10|13|0x20..=0xd7ff|0xe000..=0xfffd|0x10000..=0x10ffff))
+    {
+        return Err(Error::new("InvalidMessageContents", "Invalid message body"));
+    }
+    let attributes = input
+        .get("MessageAttributes")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let digest = attribute_digest(&attributes)?;
+    let delay = integer(
+        input,
+        "DelaySeconds",
+        attr_int(queue, "DelaySeconds"),
+        0,
+        900,
+    )?;
+    let group = input.get("MessageGroupId").and_then(Value::as_str);
+    let mut dedup = input
+        .get("MessageDeduplicationId")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    if fifo(queue) {
+        if group.is_none_or(|g| g.is_empty() || g.len() > 128) {
+            return Err(Error::new(
+                "MissingParameter",
+                "MessageGroupId is required for FIFO queues",
+            ));
+        }
+        if input.get("DelaySeconds").is_some() {
+            return Err(Error::new(
+                "InvalidParameterValue",
+                "Per-message delay is not supported on FIFO queues",
+            ));
+        }
+        if dedup.is_none()
+            && queue
+                .attributes
+                .get("ContentBasedDeduplication")
+                .is_some_and(|v| v == "true")
+        {
+            dedup = Some(format!("{:x}", Sha256::digest(body.as_bytes())));
+        }
+        if dedup.as_ref().is_none_or(|v| v.is_empty() || v.len() > 128) {
+            return Err(Error::new(
+                "InvalidParameterValue",
+                "MessageDeduplicationId is required",
+            ));
+        }
+    } else if dedup.is_some() {
+        return Err(Error::new(
+            "InvalidParameterValue",
+            "MessageDeduplicationId requires a FIFO queue",
+        ));
+    }
+    let time = now();
+    let mut result = json!({"MD5OfMessageBody":format!("{:x}",Md5::digest(body.as_bytes()))});
+    if let Some(digest) = digest {
+        result["MD5OfMessageAttributes"] = json!(digest);
+    }
+    let token = dedup.as_ref().map(|d| {
+        if queue
+            .attributes
+            .get("DeduplicationScope")
+            .is_some_and(|v| v == "messageGroup")
+        {
+            format!("{}:{d}", group.unwrap_or_default())
+        } else {
+            d.clone()
+        }
+    });
+    db.execute(
+        "DELETE FROM deduplication WHERE queue=?1 AND expires<=?2",
+        params![queue.id, time],
+    )?;
+    if let Some(token) = &token
+        && let Some((id, sequence)) = db
+            .query_row(
+                "SELECT message,sequence FROM deduplication WHERE queue=?1 AND token=?2",
+                params![queue.id, token],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
+            .optional()?
+    {
+        result["MessageId"] = json!(id);
+        result["SequenceNumber"] = json!(sequence);
+        return Ok(result);
+    }
+    let id = uuid::Uuid::new_v4().to_string();
+    db.execute("INSERT INTO messages(id,queue,body,attributes,sent,available,expires,group_id,dedup_id) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",params![id,queue.id,body,attributes.to_string(),time,time+delay*1000,time+attr_int(queue,"MessageRetentionPeriod")*1000,group,dedup])?;
+    let sequence = db.last_insert_rowid().to_string();
+    result["MessageId"] = json!(id);
+    if fifo(queue) {
+        result["SequenceNumber"] = json!(sequence);
+        db.execute("INSERT INTO deduplication(queue,token,message,sequence,expires) VALUES (?1,?2,?3,?4,?5)",params![queue.id,token,id,sequence,time+300000])?;
+    }
+    Ok(result)
+}
+
+fn delete(db: &Connection, queue: &Queue, input: &Value) -> Result<Value, Error> {
+    let receipt = required(input, "ReceiptHandle")?;
+    let count = db.execute(
+        "DELETE FROM messages WHERE queue=?1 AND receipt=?2",
+        params![queue.id, receipt],
+    )?;
+    if count == 0 {
+        return Err(Error::new(
+            "ReceiptHandleIsInvalid",
+            "The receipt handle is invalid",
+        ));
+    }
+    Ok(json!({}))
+}
+
+fn visibility(db: &Connection, queue: &Queue, input: &Value) -> Result<Value, Error> {
+    let receipt = required(input, "ReceiptHandle")?;
+    let timeout = integer(input, "VisibilityTimeout", 30, 0, 43200)?;
+    let time = now();
+    let count = db.execute(
+        "UPDATE messages SET available=?1 WHERE queue=?2 AND receipt=?3 AND available>?4",
+        params![time + timeout * 1000, queue.id, receipt, time],
+    )?;
+    if count == 0 {
+        return Err(Error::new(
+            "ReceiptHandleIsInvalid",
+            "The receipt handle is invalid or the message is not in flight",
+        ));
+    }
+    Ok(json!({}))
+}
+
+fn batch(db: &Connection, queue: &Queue, action: &str, input: &Value) -> Result<Value, Error> {
+    let entries = input
+        .get("Entries")
+        .and_then(Value::as_array)
+        .ok_or_else(|| Error::new("MissingParameter", "Entries is required"))?;
+    if entries.is_empty() {
+        return Err(Error::new("EmptyBatchRequest", "The batch is empty"));
+    }
+    if entries.len() > 10 {
+        return Err(Error::new(
+            "TooManyEntriesInBatchRequest",
+            "A batch supports at most ten entries",
+        ));
+    }
+    let mut ids = HashSet::new();
+    for entry in entries {
+        let id = required(entry, "Id")?;
+        if id.len() > 80
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+        {
+            return Err(Error::new("InvalidBatchEntryId", "Invalid batch entry Id"));
+        }
+        if !ids.insert(id) {
+            return Err(Error::new(
+                "BatchEntryIdsNotDistinct",
+                "Batch entry IDs must be unique",
+            ));
+        }
+    }
+    let mut successful = vec![];
+    let mut failed = vec![];
+    for entry in entries {
+        db.execute_batch("SAVEPOINT batch_entry")?;
+        let result = match action {
+            "SendMessageBatch" => send(db, queue, entry),
+            "DeleteMessageBatch" => delete(db, queue, entry),
+            _ => visibility(db, queue, entry),
+        };
+        match result {
+            Ok(mut value) => {
+                db.execute_batch("RELEASE batch_entry")?;
+                value["Id"] = entry["Id"].clone();
+                successful.push(value);
+            }
+            Err(error) => {
+                db.execute_batch("ROLLBACK TO batch_entry; RELEASE batch_entry")?;
+                failed.push(json!({"Id":entry["Id"],"Code":error.code,"Message":error.message,"SenderFault":error.status.is_client_error()}));
+            }
+        }
+    }
+    Ok(json!({"Successful":successful,"Failed":failed}))
+}
+
+fn receive(app: &App, ctx: &Context, input: &Value) -> Result<Value, Error> {
+    let mut db = app.store.lock()?;
+    let tx = db.transaction()?;
+    let queue = find_queue(&tx, ctx, required(input, "QueueUrl")?)?;
+    let max = integer(input, "MaxNumberOfMessages", 1, 1, 10)? as usize;
+    let visibility = integer(
+        input,
+        "VisibilityTimeout",
+        attr_int(&queue, "VisibilityTimeout"),
+        0,
+        43200,
+    )?;
+    let time = now();
+    tx.execute(
+        "DELETE FROM messages WHERE queue=?1 AND expires<=?2",
+        params![queue.id, time],
+    )?;
+    let mut statement = tx.prepare("SELECT sequence,id,body,attributes,sent,available,receives,first_received,group_id,dedup_id FROM messages WHERE queue=?1 ORDER BY sequence")?;
+    let rows = statement
+        .query_map([queue.id], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, i64>(5)?,
+                r.get::<_, i64>(6)?,
+                r.get::<_, Option<i64>>(7)?,
+                r.get::<_, Option<String>>(8)?,
+                r.get::<_, Option<String>>(9)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(statement);
+    let mut messages = vec![];
+    let mut blocked = HashSet::new();
+    let system_names = array_strings(input, "MessageSystemAttributeNames").and_then(|v| {
+        if v.is_empty() {
+            array_strings(input, "AttributeNames")
+        } else {
+            Ok(v)
+        }
+    })?;
+    let message_names = array_strings(input, "MessageAttributeNames")?;
+    for (sequence, id, body, attributes, sent, available, receives, first_received, group, dedup) in
+        rows
+    {
+        if messages.len() == max {
+            break;
+        }
+        if fifo(&queue) && blocked.contains(&group) {
+            continue;
+        }
+        if available > time {
+            if fifo(&queue) {
+                blocked.insert(group);
+            }
+            continue;
+        }
+        if let Some(policy) = queue
+            .attributes
+            .get("RedrivePolicy")
+            .filter(|v| !v.is_empty())
+        {
+            let policy: Value = serde_json::from_str(policy)?;
+            let limit = policy["maxReceiveCount"]
+                .as_i64()
+                .or_else(|| {
+                    policy["maxReceiveCount"]
+                        .as_str()
+                        .and_then(|s| s.parse().ok())
+                })
+                .unwrap_or(0);
+            if receives >= limit {
+                let target = required(&policy, "deadLetterTargetArn")?
+                    .rsplit(':')
+                    .next()
+                    .unwrap_or_default();
+                let dlq = queue_by_name(&tx, ctx, target)?;
+                tx.execute("UPDATE messages SET queue=?1,available=?2,receipt=NULL,receives=0,first_received=NULL WHERE sequence=?3",params![dlq.id,time,sequence])?;
+                continue;
+            }
+        }
+        let receipt = uuid::Uuid::new_v4().to_string();
+        tx.execute("UPDATE messages SET available=?1,receipt=?2,receives=receives+1,first_received=COALESCE(first_received,?3) WHERE sequence=?4",params![time+visibility*1000,receipt,time,sequence])?;
+        let mut message = json!({"MessageId":id,"ReceiptHandle":receipt,"Body":body,"MD5OfBody":format!("{:x}",Md5::digest(body.as_bytes()))});
+        let mut system = json!({"SenderId":ctx.account,"SentTimestamp":sent.to_string(),"ApproximateReceiveCount":(receives+1).to_string(),"ApproximateFirstReceiveTimestamp":first_received.unwrap_or(time).to_string()});
+        if let Some(group) = group {
+            system["MessageGroupId"] = json!(group);
+        }
+        if let Some(dedup) = dedup {
+            system["MessageDeduplicationId"] = json!(dedup);
+        }
+        if fifo(&queue) {
+            system["SequenceNumber"] = json!(sequence.to_string());
+        }
+        let system: Map<String, Value> = system
+            .as_object()
+            .expect("object")
+            .iter()
+            .filter(|(k, _)| system_names.iter().any(|n| n == "All" || n == *k))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        if !system.is_empty() {
+            message["Attributes"] = Value::Object(system);
+        }
+        let attributes: Value = serde_json::from_str(&attributes)?;
+        let selected: Map<String, Value> = attributes
+            .as_object()
+            .ok_or_else(|| Error::internal("Invalid stored message attributes"))?
+            .iter()
+            .filter(|(k, _)| {
+                message_names.iter().any(|n| {
+                    n == "All"
+                        || n == ".*"
+                        || n == *k
+                        || n.strip_suffix('*')
+                            .is_some_and(|prefix| k.starts_with(prefix))
+                })
+            })
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        if !selected.is_empty() {
+            let selected = Value::Object(selected);
+            message["MD5OfMessageAttributes"] = json!(attribute_digest(&selected)?);
+            message["MessageAttributes"] = selected;
+        }
+        messages.push(message);
+    }
+    tx.commit()?;
+    if messages.is_empty() {
+        Ok(json!({}))
+    } else {
+        Ok(json!({"Messages":messages}))
+    }
+}

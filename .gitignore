@@ -1,0 +1,12 @@
+/target/
+/.reference/
+/.tools/
+/.work/
+/.venv/
+/.pytest_cache/
+**/__pycache__/
+**/.terraform/
+**/terraform.tfstate*
+**/crash.log
+/data/
+/test-results/

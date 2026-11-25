@@ -1,0 +1,33 @@
+[package]
+name = "aws-mock"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Persistent local AWS services in Rust"
+
+[dependencies]
+axum = "0.8"
+base64 = "0.22"
+clap = { version = "4", features = ["derive", "env"] }
+md-5 = "0.10"
+ipnet = "2"
+bytes = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+kafka-protocol = { version = "0.18", default-features = false, features = ["client", "broker"] }
+glob = "0.3"
+quick-xml = "0.38"
+percent-encoding = "2"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+nix = { version = "0.30", features = ["signal", "process", "fs"] }
+rusqlite = { version = "0.38", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+
+[profile.dev]
+debug = 0

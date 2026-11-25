@@ -1,0 +1,4 @@
+boto3==1.44.5
+pytest==9.2.0
+requests==2.34.2
+confluent-kafka==2.16.2
