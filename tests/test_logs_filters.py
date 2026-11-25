@@ -7,10 +7,10 @@ from botocore.exceptions import ClientError
 
 from test_logs import client, messages, setup
 
-CASES = json.loads(Path('tests/fixtures/logs-patterns-text.json').read_text())['cases']
+CASES = [case for kind in ['text','json'] for case in json.loads(Path(f'tests/fixtures/logs-patterns-{kind}.json').read_text())['cases']]
 
 
-def test_logs_text_patterns_match_recorded_aws_responses(emulator):
+def test_logs_patterns_match_recorded_aws_responses(emulator):
     _, endpoint, _ = emulator()
     api = client(endpoint)
     for case in CASES:
@@ -61,4 +61,21 @@ def test_logs_filter_byte_pages_validation_and_ascii_regex_classes(emulator, nam
         assert [m['eventMessage'] for m in result['matches']]==expected
     for invalid in [[],['x']*51,[4],['']]:
         with pytest.raises(ClientError,match='InvalidParameterException'):api.test_metric_filter(filterPattern='',logEventMessages=invalid)
-    with pytest.raises(ClientError,match='NotImplemented'):api.filter_log_events(logGroupName=name,filterPattern='{ $.level = "ERROR" }')
+    with pytest.raises(ClientError,match='NotImplemented'):api.filter_log_events(logGroupName=name,filterPattern='[ip, status]')
+
+
+def test_logs_json_patterns_boolean_precedence_selectors_and_paging(emulator, name):
+    process, endpoint, _ = emulator();api=client(endpoint);setup(api,name)
+    rows = [{'level':'ERROR','latency':1},{'level':'WARN','latency':10},{'level':'WARN','latency':'10'},{'level':'INFO','latency':100},{'a.b':[{}, {'name':'worker','ok':True}]}]
+    now=int(time.time()*1000)
+    api.put_log_events(logGroupName=name,logStreamName='app',logEvents=[{'timestamp':now+i,'message':json.dumps(row)} for i,row in enumerate(rows)])
+    pattern='{ $.level = "ERROR" || ($.level = "WARN" && $.latency >= 10) }'
+    first=api.filter_log_events(logGroupName=name,filterPattern=pattern,limit=1)
+    assert [json.loads(message) for message in messages(first)]==rows[:1]
+    process.kill();process.wait(timeout=10);emulator()
+    rest=list(api.get_paginator('filter_log_events').paginate(logGroupName=name,filterPattern=pattern,nextToken=first['nextToken'],PaginationConfig={'PageSize':1}))
+    assert [json.loads(message) for page in rest for message in messages(page)]==rows[1:2]
+    assert [json.loads(message) for message in messages(api.filter_log_events(logGroupName=name,filterPattern="{ $.['a.b'][1].ok IS TRUE }"))]==rows[4:]
+    for pattern in ['{ $.a[*].b[*] = 1 }','{ $.a[*] = 1 || $.b[*] = 1 || $.c[*] = 1 || $.d[*] = 1 }','{ '+'('*40+'$.a = 1'+')'*40+' }']:
+        with pytest.raises(ClientError,match='InvalidParameterException'):api.test_metric_filter(filterPattern=pattern,logEventMessages=['{}'])
+    assert api.test_metric_filter(filterPattern='{ $.a < 1e2147483647 }',logEventMessages=['{"a":1}'])['matches'][0]['eventNumber']==1

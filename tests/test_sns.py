@@ -235,3 +235,21 @@ def test_shared_fifo_dead_letter_queue_preserves_each_failed_subscription(emulat
     assert len(received) == 2
     assert all(message["Body"] == "each subscriber failed" for message in received)
     assert len({message["Attributes"]["MessageDeduplicationId"] for message in received}) == 2
+
+
+def test_sns_rejects_nonfinite_filter_numbers_without_changing_subscription(emulator, name):
+    _, endpoint, _ = emulator()
+    sns, sqs = client(endpoint, 'sns'), client(endpoint, 'sqs')
+    topic = sns.create_topic(Name=name)['TopicArn']
+    url, arn = queue(sqs, name)
+    subscription = sns.subscribe(TopicArn=topic,Protocol='sqs',Endpoint=arn,Attributes={'FilterPolicyScope':'MessageBody','FilterPolicy':'{"amount":[2]}'})['SubscriptionArn']
+    for policy in ['{"amount":[1e309]}','{"amount":[{"anything-but":1e309}]}','{"amount":[{"anything-but":[1e309]}]}']:
+        with pytest.raises(ClientError,match='InvalidParameter'):
+            sns.set_subscription_attributes(SubscriptionArn=subscription,AttributeName='FilterPolicy',AttributeValue=policy)
+        assert json.loads(sns.get_subscription_attributes(SubscriptionArn=subscription)['Attributes']['FilterPolicy']) == {'amount':[2]}
+    sns.publish(TopicArn=topic,Message='{"amount":1e309}')
+    assert sqs.receive_message(QueueUrl=url).get('Messages',[]) == []
+    sns.publish(TopicArn=topic,Message='{"amount":2}')
+    assert len(messages(sqs,url)) == 1
+    sns.delete_topic(TopicArn=topic)
+    sqs.delete_queue(QueueUrl=url)

@@ -117,6 +117,8 @@ def handler(event, context):
     reports = [r for r in records if r.get('type') == 'platform.report']
     assert len(reports) == 1 and reports[0]['record']['status'] == 'success'
     assert reports[0]['record']['metrics']['memorySizeMB'] == 256
+    filtered = logs.filter_log_events(logGroupName=group, filterPattern='{ $.type = "platform.report" && $.record.status = "success" && $.record.metrics.memorySizeMB = 256 }')
+    assert [json.loads(e['message']) for e in filtered['events']] == reports
     assert reports[0]['record']['metrics']['billedDurationMs'] >= reports[0]['record']['metrics']['durationMs']
     invoke(api, name, {'large':True}, Qualifier='1')
     assert any(json.loads(e['message']).get('message') == '界' * 20000 for e in events(logs, group))

@@ -6,7 +6,7 @@ generated from https://github.com/iann0036/iam-dataset and the AWS managed
 policy reference. The following licenses apply to that bundled data.
 
 The CloudWatch Logs filter implementation references Floci’s pattern parser.
-The recorded AWS responses in tests/fixtures/logs-patterns-text.json are selected
+The recorded AWS responses in tests/fixtures/logs-patterns-*.json are selected
 from its CloudWatch Logs fixtures at the same revision. The Floci MIT license
 below also applies to that parser reference and fixture data.
 

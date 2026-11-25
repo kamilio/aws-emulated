@@ -1,6 +1,8 @@
 use super::*;
+mod json;
 
 pub(super) enum Pattern {
+    Json(json::JsonPattern),
     Terms {
         required: Vec<String>,
         optional: Vec<String>,
@@ -14,9 +16,12 @@ impl Pattern {
             return Err(invalid("Filter pattern exceeds 1024 characters"));
         }
         let pattern = pattern.trim();
-        if pattern.starts_with(['{', '[']) {
+        if pattern.starts_with('{') {
+            return Ok(Self::Json(json::JsonPattern::parse(pattern)?));
+        }
+        if pattern.starts_with('[') {
             return Err(Error::unsupported(
-                "Structured CloudWatch Logs filter patterns",
+                "Space-delimited CloudWatch Logs filter patterns",
             ));
         }
         if let Some(body) = pattern.strip_prefix('%') {
@@ -94,6 +99,7 @@ impl Pattern {
     pub(super) fn matches(&self, message: &str) -> bool {
         match self {
             Self::Regex(regex) => regex.is_match(message),
+            Self::Json(pattern) => pattern.matches(message),
             Self::Terms {
                 required,
                 optional,

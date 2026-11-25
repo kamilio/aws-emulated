@@ -50,7 +50,7 @@ pub(super) fn validate(policy: &Value, body: bool) -> Result<(), Error> {
 }
 fn validate_rule(rule: &Value) -> Result<(), Error> {
     if !rule.is_object() {
-        return if rule.is_array() {
+        return if rule.is_array() || (rule.is_number() && rule.as_f64().is_none()) {
             Err(invalid("Invalid filter rule"))
         } else {
             Ok(())
@@ -77,7 +77,7 @@ fn validate_rule(rule: &Value) -> Result<(), Error> {
         }),
         "anything-but" => {
             if let Some(values) = value.as_array() {
-                !values.is_empty() && values.iter().all(|v| v.is_string() || v.is_number())
+                !values.is_empty() && values.iter().all(|v| v.is_string() || v.as_f64().is_some())
             } else if let Some(object) = value.as_object() {
                 object.len() == 1
                     && object.iter().all(|(k, v)| {
@@ -85,7 +85,7 @@ fn validate_rule(rule: &Value) -> Result<(), Error> {
                             && v.is_string()
                     })
             } else {
-                value.is_string() || value.is_number()
+                value.is_string() || value.as_f64().is_some()
             }
         }
         _ => {
@@ -133,7 +133,8 @@ pub(super) fn matches(policy: &Value, values: &Value) -> bool {
 fn match_rule(rule: &Value, value: &Value) -> bool {
     let Some(object) = rule.as_object() else {
         return if rule.is_number() && value.is_number() {
-            rule.as_f64() == value.as_f64()
+            rule.as_f64()
+                .is_some_and(|number| value.as_f64() == Some(number))
         } else {
             rule == value
         };
