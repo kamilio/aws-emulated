@@ -8,6 +8,7 @@ variable "endpoint" { type = string }
 variable "environment" { default = "development" }
 variable "event_source" { default = "application" }
 variable "state" { default = "ENABLED" }
+variable "schedule" { default = "rate(5 minutes)" }
 provider "aws" {
   region                      = "us-east-1"
   access_key                  = "test"
@@ -78,3 +79,16 @@ resource "aws_cloudwatch_event_target" "topic" {
 output "bus_arn" { value = aws_cloudwatch_event_bus.app.arn }
 output "rule_arn" { value = aws_cloudwatch_event_rule.orders.arn }
 output "queue_url" { value = aws_sqs_queue.orders.url }
+
+resource "aws_cloudwatch_event_rule" "scheduled" {
+  name                = "scheduled"
+  schedule_expression = var.schedule
+  state               = var.state
+  tags                = { Environment = var.environment }
+}
+resource "aws_cloudwatch_event_target" "scheduled" {
+  target_id = "scheduled-queue"
+  rule      = aws_cloudwatch_event_rule.scheduled.name
+  arn       = aws_sqs_queue.orders.arn
+  input     = jsonencode({ scheduled = true, environment = var.environment })
+}

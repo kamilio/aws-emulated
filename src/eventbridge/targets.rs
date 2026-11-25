@@ -183,24 +183,36 @@ pub(super) fn route(
             r.get::<_, String>(0)
         })?
         .collect::<Result<Vec<_>, _>>()?;
-    let created = now();
     for document in rules {
         let rule: Value = serde_json::from_str(&document)?;
         if rule["State"] == "DISABLED"
+            || rule.get("EventPattern").is_none()
             || !pattern::matches(&pattern::parse(required(&rule, "EventPattern")?)?, event)
         {
             continue;
         }
-        let mut stmt=db.prepare("SELECT document FROM eventbridge_targets WHERE account=?1 AND region=?2 AND bus=?3 AND rule=?4 ORDER BY id")?;
-        for target in stmt.query_map(
-            params![ctx.account, ctx.region, selected, required(&rule, "Name")?],
-            |r| r.get::<_, String>(0),
-        )? {
-            db.execute("INSERT INTO eventbridge_deliveries(account,region,rule,target,event,created,available) VALUES(?1,?2,?3,?4,?5,?6,?6)",params![ctx.account,ctx.region,rule.to_string(),target?,event.to_string(),created])?;
-        }
+        enqueue(db, ctx, selected, &rule, event)?;
     }
     Ok(())
 }
+pub(super) fn enqueue(
+    db: &Connection,
+    ctx: &Context,
+    selected: &str,
+    rule: &Value,
+    event: &Value,
+) -> Result<(), Error> {
+    let created = now();
+    let mut stmt=db.prepare("SELECT document FROM eventbridge_targets WHERE account=?1 AND region=?2 AND bus=?3 AND rule=?4 ORDER BY id")?;
+    for target in stmt.query_map(
+        params![ctx.account, ctx.region, selected, required(rule, "Name")?],
+        |r| r.get::<_, String>(0),
+    )? {
+        db.execute("INSERT INTO eventbridge_deliveries(account,region,rule,target,event,created,available) VALUES(?1,?2,?3,?4,?5,?6,?6)",params![ctx.account,ctx.region,rule.to_string(),target?,event.to_string(),created])?;
+    }
+    Ok(())
+}
+
 fn send(_db: &Connection, ctx: &Context, target: &Value, _payload: &str) -> Result<(), Error> {
     match service(ctx, required(target, "Arn")?)? {
         #[cfg(feature = "sqs")]
@@ -302,6 +314,7 @@ pub fn tick(store: &Store) -> Result<usize, Error> {
     let mut db = store.lock()?;
     let tx = db.transaction()?;
     let clock = now();
+    super::schedule::tick(&tx, clock)?;
     let rows = {
         let mut stmt=tx.prepare("SELECT id,account,region,rule,target,event,created,attempts,terminal_error FROM eventbridge_deliveries WHERE available<=?1 ORDER BY id LIMIT 100")?;
         stmt.query_map([clock], |r| {

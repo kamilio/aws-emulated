@@ -35,9 +35,10 @@ logs = ["dep:base64", "dep:chrono", "dep:regex", "dep:bigdecimal", "serde_json/a
 
 cloudwatch = ["dep:base64", "dep:chrono", "dep:sha2", "dep:flate2", "dep:ciborium"]
 
-eventbridge = ["dep:base64", "dep:chrono", "dep:sha2", "dep:regex", "dep:ipnet", "dep:bigdecimal", "serde_json/arbitrary_precision"]
+eventbridge = ["dep:croner", "dep:base64", "dep:chrono", "dep:sha2", "dep:regex", "dep:ipnet", "dep:bigdecimal", "serde_json/arbitrary_precision"]
 
 [dependencies]
+croner = { version = "5", optional = true }
 ciborium = { version = "0.2", optional = true }
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"], optional = true }
 axum = "0.8"

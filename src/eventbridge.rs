@@ -7,6 +7,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 mod input;
 mod pattern;
+mod schedule;
 mod targets;
 pub use targets::tick;
 
@@ -269,15 +270,24 @@ fn dispatch(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Resu
             page(ctx, action, input, values, "EventBuses")
         }
         "PutRule" => {
-            if input.get("ScheduleExpression").is_some() {
-                return Err(Error::unsupported("EventBridge scheduled rules"));
-            }
             let selected = bus_name(ctx, input.get("EventBusName"))?;
             bus(db, ctx, &selected)?;
             let n = required(input, "Name")?;
             name(n, 64)?;
-            let pattern = required(input, "EventPattern")?;
-            pattern::parse(pattern)?;
+            if input.get("EventPattern").is_none() && input.get("ScheduleExpression").is_none() {
+                return Err(invalid(
+                    "A rule requires EventPattern or ScheduleExpression",
+                ));
+            }
+            if input.get("EventPattern").is_some() {
+                pattern::parse(required(input, "EventPattern")?)?;
+            }
+            if input.get("ScheduleExpression").is_some() {
+                if selected != "default" {
+                    return Err(invalid("Scheduled rules require the default event bus"));
+                }
+                schedule::Schedule::parse(required(input, "ScheduleExpression")?)?;
+            }
             let state = input
                 .get("State")
                 .map(|v| {
@@ -299,7 +309,23 @@ fn dispatch(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Resu
             } else {
                 format!("rule/{selected}/{n}")
             };
-            let mut document = json!({"Name":n,"Arn":arn(ctx,&path),"EventBusName":selected,"EventPattern":pattern,"State":state});
+            if input.get("ScheduleExpression").is_some()
+                && state == "ENABLED_WITH_ALL_CLOUDTRAIL_MANAGEMENT_EVENTS"
+            {
+                return Err(invalid("Scheduled rules support only ENABLED or DISABLED"));
+            }
+            let previous = match rule(db, ctx, &selected, n) {
+                Ok(v) => Some(v),
+                Err(e) if e.code == "ResourceNotFoundException" => None,
+                Err(e) => return Err(e),
+            };
+            let mut document =
+                json!({"Name":n,"Arn":arn(ctx,&path),"EventBusName":selected,"State":state});
+            for key in ["EventPattern", "ScheduleExpression"] {
+                if let Some(value) = input.get(key) {
+                    document[key] = value.clone();
+                }
+            }
             description(input, &mut document)?;
             if let Some(role) = input.get("RoleArn") {
                 targets::role(ctx, role)?;
@@ -307,6 +333,7 @@ fn dispatch(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Resu
             }
             let initial_tags = tags(input.get("Tags"))?;
             db.execute("INSERT INTO eventbridge_rules(account,region,bus,name,document,tags) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(account,region,bus,name) DO UPDATE SET document=excluded.document",params![ctx.account,ctx.region,selected,n,document.to_string(),serde_json::to_string(&initial_tags)?])?;
+            schedule::update(db, ctx, &document, previous.as_ref())?;
             Ok(json!({"RuleArn":document["Arn"]}))
         }
         "DescribeRule" | "EnableRule" | "DisableRule" | "DeleteRule" => {
@@ -330,12 +357,14 @@ fn dispatch(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Resu
                 }
                 db.execute("DELETE FROM eventbridge_rules WHERE account=?1 AND region=?2 AND bus=?3 AND name=?4",params![ctx.account,ctx.region,selected,n])?;
             } else {
+                let previous = document.clone();
                 document["State"] = json!(if action == "EnableRule" {
                     "ENABLED"
                 } else {
                     "DISABLED"
                 });
                 db.execute("UPDATE eventbridge_rules SET document=?5 WHERE account=?1 AND region=?2 AND bus=?3 AND name=?4",params![ctx.account,ctx.region,selected,n,document.to_string()])?;
+                schedule::update(db, ctx, &document, Some(&previous))?;
             }
             Ok(json!({}))
         }

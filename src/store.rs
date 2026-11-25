@@ -495,6 +495,13 @@ impl Store {
                 PRIMARY KEY(account,region,bus,rule,id),
                 FOREIGN KEY(account,region,bus,rule) REFERENCES eventbridge_rules(account,region,bus,name) ON DELETE CASCADE
             );
+            CREATE TABLE IF NOT EXISTS eventbridge_schedules (
+                account TEXT NOT NULL, region TEXT NOT NULL, bus TEXT NOT NULL, rule TEXT NOT NULL,
+                due REAL,
+                PRIMARY KEY(account,region,bus,rule),
+                FOREIGN KEY(account,region,bus,rule) REFERENCES eventbridge_rules(account,region,bus,name) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS eventbridge_schedules_due ON eventbridge_schedules(due);
             CREATE TABLE IF NOT EXISTS eventbridge_deliveries (
                 id INTEGER PRIMARY KEY AUTOINCREMENT, account TEXT NOT NULL, region TEXT NOT NULL,
                 rule TEXT NOT NULL, target TEXT NOT NULL, event TEXT NOT NULL,
