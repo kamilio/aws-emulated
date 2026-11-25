@@ -224,7 +224,7 @@ pub(super) fn handle(
     }
     Ok(json!({"FailedEntryCount":failures.len(),"FailedEntries":failures}))
 }
-pub(super) fn route(
+pub(crate) fn route(
     db: &Connection,
     ctx: &Context,
     selected: &str,

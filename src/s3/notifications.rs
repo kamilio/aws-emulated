@@ -8,16 +8,26 @@ struct Target {
     prefix: Option<String>,
     suffix: Option<String>,
 }
-fn parse(ctx: &Context, body: &[u8]) -> Result<Vec<Target>, Error> {
+fn parse(ctx: &Context, body: &[u8]) -> Result<(Vec<Target>, bool), Error> {
     let document = xml(body)?;
     let root = document.root_element();
     if !root.has_tag_name("NotificationConfiguration") {
         return Err(invalid("Expected NotificationConfiguration"));
     }
     let mut targets: Vec<Target> = Vec::new();
+    let mut eventbridge = false;
     let mut ids = BTreeSet::new();
     for node in root.children().filter(|n| n.is_element()) {
         let kind = node.tag_name().name();
+        if kind == "EventBridgeConfiguration" {
+            if eventbridge || node.children().any(|n| n.is_element()) {
+                return Err(invalid(
+                    "EventBridgeConfiguration must be a single empty element",
+                ));
+            }
+            eventbridge = true;
+            continue;
+        }
         let (member, service) = match kind {
             "QueueConfiguration" => ("Queue", "sqs"),
             "TopicConfiguration" => ("Topic", "sns"),
@@ -171,7 +181,7 @@ fn parse(ctx: &Context, body: &[u8]) -> Result<Vec<Target>, Error> {
             "At most 100 notification configurations are supported",
         ));
     }
-    Ok(targets)
+    Ok((targets, eventbridge))
 }
 fn matches_event(pattern: &str, event: &str) -> bool {
     pattern == event
@@ -182,7 +192,7 @@ fn matches_event(pattern: &str, event: &str) -> bool {
 fn encoded(value: &str) -> String {
     url::form_urlencoded::byte_serialize(value.as_bytes()).collect()
 }
-fn serialize(targets: &[Target]) -> String {
+fn serialize(targets: &[Target], eventbridge: bool) -> String {
     let mut content = String::new();
     for target in targets {
         let member = match target.kind.as_str() {
@@ -214,6 +224,9 @@ fn serialize(targets: &[Target]) -> String {
         }
         content.push_str(&format!("</{}>", target.kind));
     }
+    if eventbridge {
+        content.push_str("<EventBridgeConfiguration/>");
+    }
     format!("<NotificationConfiguration xmlns=\"{NS}\">{content}</NotificationConfiguration>")
 }
 #[allow(clippy::too_many_arguments)]
@@ -234,7 +247,7 @@ pub(super) fn configuration(
             config["notification"]
                 .as_str()
                 .map(str::to_owned)
-                .unwrap_or_else(|| serialize(&[]))
+                .unwrap_or_else(|| serialize(&[], false))
                 .into_bytes(),
         );
     }
@@ -245,7 +258,7 @@ pub(super) fn configuration(
         region: region.into(),
         ..ctx.clone()
     };
-    let targets = parse(&ctx, body)?;
+    let (targets, eventbridge) = parse(&ctx, body)?;
     let skip = match header(headers, "x-amz-skip-destination-validation") {
         "" | "false" => false,
         "true" => true,
@@ -276,7 +289,7 @@ pub(super) fn configuration(
         }
     }
     let mut config = config.clone();
-    config["notification"] = json!(serialize(&targets));
+    config["notification"] = json!(serialize(&targets, eventbridge));
     db.execute(
         "UPDATE s3_buckets SET configuration=?2 WHERE name=?1",
         params![bucket, config.to_string()],
@@ -308,7 +321,8 @@ pub(super) fn emit(
         identity: None,
         access_key: String::new(),
     };
-    let targets = parse(&ctx, configuration.as_bytes())?
+    let (targets, eventbridge) = parse(&ctx, configuration.as_bytes())?;
+    let targets = targets
         .into_iter()
         .filter(|t| {
             key.starts_with(
@@ -323,7 +337,7 @@ pub(super) fn emit(
                 .any(|pattern| matches_event(pattern, &format!("s3:{event}")))
         })
         .collect::<Vec<_>>();
-    if targets.is_empty() {
+    if targets.is_empty() && !eventbridge {
         return Ok(());
     }
     let sequence:i64 = db.query_row("INSERT INTO s3_notification_sequences(bucket,key,sequence) VALUES(?1,?2,1) ON CONFLICT(bucket,key) DO UPDATE SET sequence=sequence+1 RETURNING sequence", params![bucket,key], |r| r.get(0))?;
@@ -335,6 +349,38 @@ pub(super) fn emit(
         record["s3"]["object"]["size"] = json!(size);
         record["s3"]["object"]["eTag"] = json!(etag.trim_matches('"'));
     }
+    if eventbridge {
+        let deleted = event.starts_with("ObjectRemoved:");
+        let reason = match event {
+            "ObjectCreated:Put" => "PutObject",
+            "ObjectCreated:Copy" => "CopyObject",
+            "ObjectCreated:CompleteMultipartUpload" => "CompleteMultipartUpload",
+            _ => "DeleteObject",
+        };
+        let mut detail = json!({"version":"0","bucket":{"name":bucket},"object":{"key":key,"sequencer":record["s3"]["object"]["sequencer"]},"request-id":record["responseElements"]["x-amz-request-id"],"requester":ctx.account,"reason":reason});
+        if config.get("versioning").is_some() {
+            detail["object"]["version-id"] = json!(version);
+        }
+        if let Some((size, etag)) = object {
+            detail["object"]["size"] = json!(size);
+            detail["object"]["etag"] = json!(etag.trim_matches('"'));
+        }
+        if deleted {
+            detail["deletion-type"] = json!(if event == "ObjectRemoved:DeleteMarkerCreated" {
+                "Delete Marker Created"
+            } else {
+                "Permanently Deleted"
+            });
+        }
+        let envelope = json!({"version":"0","id":uuid::Uuid::new_v4().to_string(),"detail-type":if deleted {"Object Deleted"} else {"Object Created"},"source":"aws.s3","account":ctx.account,"time":record["eventTime"],"region":ctx.region,"resources":[record["s3"]["bucket"]["arn"]],"detail":detail});
+        let target = format!(
+            "arn:{}:events:{}:{}:event-bus/default",
+            ctx.partition(),
+            ctx.region,
+            ctx.account
+        );
+        db.execute("INSERT INTO s3_notifications(account,region,target,document,available) VALUES(?1,?2,?3,?4,?5)",params![ctx.account,ctx.region,target,envelope.to_string(),now()])?;
+    }
     for target in targets {
         record["s3"]["configurationId"] = json!(target.id);
         db.execute("INSERT INTO s3_notifications(account,region,target,document,available) VALUES(?1,?2,?3,?4,?5)", params![ctx.account,ctx.region,target.arn,json!({"Records":[record]}).to_string(),now()])?;
@@ -343,6 +389,14 @@ pub(super) fn emit(
 }
 fn send(_db: &Connection, _ctx: &Context, arn: &str, _payload: &str) -> Result<(), Error> {
     match arn.split(':').nth(2) {
+        #[cfg(feature = "eventbridge")]
+        Some("events") => crate::eventbridge::route(
+            _db,
+            _ctx,
+            "default",
+            &serde_json::from_str(_payload)?,
+            false,
+        ),
         #[cfg(feature = "sqs")]
         Some("sqs") => {
             crate::sqs::send_to_arn(_db, arn, &json!({"MessageBody":_payload}))?;

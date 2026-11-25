@@ -9,6 +9,8 @@ mod input;
 mod pattern;
 mod schedule;
 mod targets;
+#[cfg(feature = "s3")]
+pub(crate) use targets::route;
 pub use targets::tick;
 
 fn invalid(message: impl Into<String>) -> Error {
