@@ -10,3 +10,6 @@ pub mod s3;
 
 #[cfg(feature = "kms")]
 pub mod kms;
+
+#[cfg(feature = "secretsmanager")]
+pub mod secretsmanager;

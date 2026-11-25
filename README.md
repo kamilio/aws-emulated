@@ -6,7 +6,7 @@ A Rust AWS emulator under development, intended to replace Floci for local devel
 
 ## Run locally
 
-The verified environment is Linux x86_64 with Rust 1.99, Python 3.12, and Redpanda 26.2.2. SQLite is bundled. Each Kafka broker currently uses one CPU thread and a 512 MB memory budget, plus disk storage.
+The verified environment is Linux x86_64 with Rust 1.99, Python 3.15.2, and Redpanda 26.2.2. SQLite is bundled. Each Kafka broker currently uses one CPU thread and a 512 MB memory budget, plus disk storage.
 
 ```sh
 cargo build --locked
@@ -46,6 +46,7 @@ Credentials select local state; they are not authenticated against AWS. A twelve
 | EC2 | VPCs, subnets, security groups and rules, network interfaces with IPv4 allocation, secondary addresses and attributes, tags, filters, DNS attributes; route tables, subnet/main associations, IPv4 routes, internet gateways, and default ACL metadata; QEMU instance launch/stop/start/termination, console output, root volumes and crash recovery | No VPC traffic routing or firewall enforcement; most EC2 APIs absent; see VM limits below |
 | MSK | Cluster/configuration CRUD, revisions, tags, v1/v2 reads, nodes, bootstrap brokers; real Kafka topics, replication, produce/consume, consumer groups, crash recovery | PLAINTEXT/unauthenticated only; no serverless, TLS/SASL/IAM, cluster updates or scaling; incomplete pagination and configuration coverage |
 | KMS | Persistent symmetric keys and aliases, AES-256-GCM encrypt/decrypt/re-encrypt, data keys, encryption context, tags/policies, enable/disable, scheduled deletion and rotation settings; Terraform key/alias lifecycle | No asymmetric/HMAC keys, grants, IAM/policy enforcement, imported/multi-region keys or automatic key-material rotation; local ciphertext format |
+| Secrets Manager | Persistent string/binary versions, idempotent writes, staging labels, tags, policies, filtering/pagination, deletion and restore; Terraform secret/version/policy lifecycle | Plaintext local storage; no custom KMS keys, rotation execution, replication, policy enforcement or policy safety validation |
 | STS | `GetCallerIdentity` | Other STS operations |
 
 MSK supports `auto.create.topics.enable` and `default.replication.factor` configuration properties. Other properties fail explicitly. `kafkaVersion` is control-plane metadata, not a selection of a different broker binary. Redpanda implements Kafka's protocol and does not reproduce every Apache Kafka behavior. A small Rust proxy translates even replication counts in `CreateTopics` into explicit assignments, which Redpanda accepts.
@@ -54,7 +55,7 @@ Other Floci services, including DynamoDB, IAM, Lambda, ECS, RDS, ELB, and CloudW
 
 ## Select services or embed a module
 
-Cargo features select the services included in the build: `s3`, `sqs`, `ec2`, `msk`, `sts`, and `kms`. The default build includes them all. `msk` also enables `ec2` because clusters validate their VPC subnets and security groups. `cli` includes the executable and command-line parser.
+Cargo features select the services included in the build: `s3`, `sqs`, `ec2`, `msk`, `sts`, `kms`, and `secretsmanager`. The default build includes them all. `msk` also enables `ec2` because clusters validate their VPC subnets and security groups. `cli` includes the executable and command-line parser.
 
 Run only S3:
 
@@ -78,7 +79,7 @@ let router = aws_mock::s3::router("data/s3.sqlite", "http://127.0.0.1:4566")?;
 axum::serve(listener, router).await?;
 ```
 
-The caller supplies Axum and Tokio. A complete executable example is in [examples/s3.rs](examples/s3.rs); run it with `cargo run --no-default-features --features s3 --example s3`. The S3 library build excludes Kafka protocol, VM support, Redpanda's HTTP client, and CLI dependencies. KMS also has an embedded router: select `features = ["kms"]` and call `aws_mock::kms::router("data/kms.sqlite")`. Its endpoint is independent of S3. Other services currently support selection in the standalone build; their embedded router APIs are still to come.
+The caller supplies Axum and Tokio. A complete executable example is in [examples/s3.rs](examples/s3.rs); run it with `cargo run --no-default-features --features s3 --example s3`. The S3 library build excludes Kafka protocol, VM support, Redpanda's HTTP client, and CLI dependencies. KMS also has an embedded router: select `features = ["kms"]` and call `aws_mock::kms::router("data/kms.sqlite")`. Its endpoint is independent of S3. Secrets Manager similarly exposes `aws_mock::secretsmanager::router("data/secrets.sqlite")` with only `features = ["secretsmanager"]`. Other services currently support selection in the standalone build; their embedded router APIs are still to come.
 
 ## S3 coverage
 
@@ -95,6 +96,16 @@ KMS symmetric operations use AES-256-GCM with operating-system randomness. Encry
 Key policies and rotation settings round-trip through the API but do not enforce authorization or rotate material automatically. Scheduled deletion uses the requested 7–30 day waiting period; expired keys are removed during KMS requests. S3's optional integration uses these local keys for object encryption; encrypted EBS remains unsupported. S3 bucket-key settings select the authenticated bucket or object ARN but do not emulate AWS's data-key cache or billing. Object bodies are encrypted, but key material and metadata remain in the same local database; this does not protect against someone who can read the database.
 
 The KMS fixture covers Terraform apply, zero-change refresh before and after switching to the KMS-only build, description updates, and destroy (which schedules deletion). The SDK tests cover tampered ciphertext, encryption-context mismatches, key states, data keys, re-encryption, account/region isolation and crash recovery. Floci's 16 non-signing KMS tests passed against both the standalone server and an external Rust application embedding the KMS router; its 23 signing tests remain outside current coverage.
+
+## Secrets Manager coverage
+
+Use `--no-default-features --features cli,secretsmanager` to run only Secrets Manager, or select the `secretsmanager` library feature and embed its router. It requires neither the KMS module nor any VM or Kafka runtime.
+
+String and binary secret values, immutable versions, `AWSCURRENT`/`AWSPREVIOUS`/custom stages, metadata, tags, and resource policies persist in SQLite. Version tokens make retries idempotent; reusing a token with different content fails. Scheduled deletion blocks value reads and updates until restoration, and expired recovery windows are cleaned up during service requests. Account and region state are isolated.
+
+Secret values are stored as plaintext in the local database. Resource policies round-trip but do not enforce authorization. Custom KMS keys, automatic rotation, replication, public-policy blocking and policy safety validation fail explicitly. Version garbage collection and partial-ARN lookup are not implemented.
+
+The Terraform fixture exercises secret creation, policy attachment, version reads, value replacement, zero-change refresh before and after a crash, and destroy. SDK tests also check stage movement, binary values, idempotent retries, rejected-update rollback, recovery windows, filtering and isolation. Floci's 13 Secrets Manager tests pass against both the standalone service and an external Rust program embedding its router. The nine SDK/Terraform checks also pass with only `cli,secretsmanager` enabled.
 
 ## EC2 workloads
 

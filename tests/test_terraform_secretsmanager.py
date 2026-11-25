@@ -1,0 +1,40 @@
+import json
+import shutil
+import subprocess
+from pathlib import Path
+
+import boto3
+import pytest
+
+
+def test_terraform_secret_values_policy_updates_and_restart(emulator, tmp_path):
+    terraform = shutil.which("terraform") or str(Path(".tools/terraform").resolve())
+    if not Path(terraform).is_file():
+        pytest.skip("Terraform is required for this test")
+    process, endpoint, _ = emulator()
+    client = boto3.client("secretsmanager", endpoint_url=endpoint, aws_access_key_id="test", aws_secret_access_key="test", region_name="us-east-1")
+    work = tmp_path / "terraform"
+    shutil.copytree("tests/terraform/secretsmanager", work, ignore=shutil.ignore_patterns(".terraform", "terraform.tfstate*"))
+
+    def run(*arguments):
+        result = subprocess.run([terraform, *arguments, "-input=false", "-no-color"], cwd=work, capture_output=True, text=True, timeout=120)
+        assert result.returncode == 0, result.stdout + result.stderr
+        return result.stdout + result.stderr
+
+    run("init", "-lockfile=readonly")
+    variables = ["-var=endpoint=" + endpoint]
+    run("apply", "-auto-approve", *variables)
+    assert "No changes" in run("plan", "-detailed-exitcode", *variables)
+    outputs = json.loads(subprocess.check_output([terraform, "output", "-json"], cwd=work))
+    arn = outputs["secret_arn"]["value"]
+    assert json.loads(client.get_secret_value(SecretId=arn)["SecretString"])["password"] == "local-development-password"
+    process.kill()
+    process.wait(timeout=10)
+    emulator()
+    assert "No changes" in run("plan", "-detailed-exitcode", *variables)
+    variables.append("-var=password=rotated-local-password")
+    run("apply", "-auto-approve", *variables)
+    assert "No changes" in run("plan", "-detailed-exitcode", *variables)
+    assert json.loads(client.get_secret_value(SecretId=arn)["SecretString"])["password"] == "rotated-local-password"
+    run("destroy", "-auto-approve", *variables)
+    assert not client.list_secrets(IncludePlannedDeletion=True)["SecretList"]

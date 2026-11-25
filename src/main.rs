@@ -12,6 +12,8 @@ mod sqs;
 use aws_mock::Store;
 #[cfg(feature = "kms")]
 use aws_mock::kms;
+#[cfg(feature = "secretsmanager")]
+use aws_mock::secretsmanager;
 
 use axum::{
     Router,
@@ -52,7 +54,13 @@ struct Args {
 
 struct App {
     #[cfg_attr(
-        not(any(feature = "s3", feature = "sqs", feature = "ec2", feature = "kms")),
+        not(any(
+            feature = "s3",
+            feature = "sqs",
+            feature = "ec2",
+            feature = "kms",
+            feature = "secretsmanager"
+        )),
         allow(dead_code)
     )]
     store: Store,
@@ -136,6 +144,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let services = [
                     ("s3", cfg!(feature = "s3")),
                     ("kms", cfg!(feature = "kms")),
+                    ("secretsmanager", cfg!(feature = "secretsmanager")),
                     ("sqs", cfg!(feature = "sqs")),
                     ("ec2", cfg!(feature = "ec2")),
                     ("sts", cfg!(feature = "sts")),
@@ -210,6 +219,10 @@ async fn dispatch(
     };
     tracing::debug!(service = %request.service, action = %request.action, region = %context.region, "AWS request");
     let result = match request.service.as_str() {
+        #[cfg(feature = "secretsmanager")]
+        "secretsmanager" => {
+            secretsmanager::handle(&app.store, &context, &request.action, &request.input)
+        }
         #[cfg(feature = "kms")]
         "kms" => kms::handle(&app.store, &context, &request.action, &request.input),
         #[cfg(feature = "sqs")]

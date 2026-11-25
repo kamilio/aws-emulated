@@ -11,7 +11,12 @@ pub struct Request {
     pub service: String,
     pub action: String,
     #[cfg_attr(
-        not(any(feature = "sqs", feature = "ec2", feature = "kms")),
+        not(any(
+            feature = "sqs",
+            feature = "ec2",
+            feature = "kms",
+            feature = "secretsmanager"
+        )),
         allow(dead_code)
     )]
     pub input: Value,
@@ -246,7 +251,7 @@ pub fn respond(service: &str, action: &str, query: bool, result: Result<Value, E
             Err(error) => error.json_response(),
         }
     };
-    if service == "kms" {
+    if matches!(service, "kms" | "secretsmanager") {
         response.headers_mut().insert(
             "content-type",
             "application/x-amz-json-1.1".parse().expect("content type"),

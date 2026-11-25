@@ -187,6 +187,23 @@ impl Store {
                 PRIMARY KEY(account,region,name)
             );",
         )?;
+        #[cfg(feature = "secretsmanager")]
+        connection.execute_batch(
+            "CREATE TABLE IF NOT EXISTS secrets (
+                arn TEXT PRIMARY KEY,
+                account TEXT NOT NULL,
+                region TEXT NOT NULL,
+                name TEXT NOT NULL,
+                document TEXT NOT NULL,
+                UNIQUE(account,region,name)
+            );
+            CREATE TABLE IF NOT EXISTS secret_versions (
+                arn TEXT NOT NULL REFERENCES secrets(arn) ON DELETE CASCADE,
+                id TEXT NOT NULL,
+                document TEXT NOT NULL,
+                PRIMARY KEY(arn,id)
+            );",
+        )?;
         Ok(Self {
             connection: Mutex::new(connection),
             _lock: lock,

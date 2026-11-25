@@ -1,0 +1,703 @@
+//! Persistent local Secrets Manager values, versions, and staging labels.
+use crate::{Context, Error, Store};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Open a persistent Secrets Manager service as an Axum router without other AWS services.
+pub fn router(
+    data: impl AsRef<std::path::Path>,
+) -> Result<axum::Router, Box<dyn std::error::Error>> {
+    use axum::{
+        body::Bytes,
+        extract::State,
+        http::{HeaderMap, Method, Uri},
+        response::IntoResponse,
+    };
+    let store = std::sync::Arc::new(Store::open(data.as_ref())?);
+    Ok(axum::Router::new()
+        .fallback(
+            |State(store): State<std::sync::Arc<Store>>,
+             method: Method,
+             uri: Uri,
+             headers: HeaderMap,
+             body: Bytes| async move {
+                let result = (|| {
+                    if method != Method::POST {
+                        return Err(Error::unsupported("Secrets Manager HTTP method"));
+                    }
+                    let action = headers
+                        .get("x-amz-target")
+                        .and_then(|h| h.to_str().ok())
+                        .and_then(|target| target.strip_prefix("secretsmanager."))
+                        .ok_or_else(|| {
+                            Error::new("InvalidAction", "Missing Secrets Manager action")
+                        })?;
+                    let input: Value = serde_json::from_slice(&body)?;
+                    let context = Context::from_request(&headers, &uri, "");
+                    handle(&store, &context, action, &input)
+                })();
+                let mut response = match result {
+                    Ok(value) => axum::Json(value).into_response(),
+                    Err(error) => error.json_response(),
+                };
+                response.headers_mut().insert(
+                    "content-type",
+                    "application/x-amz-json-1.1".parse().expect("content type"),
+                );
+                response
+            },
+        )
+        .with_state(store))
+}
+
+/// Handle a Secrets Manager JSON action within the selected local account and region.
+pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
+    if input["BlockPublicPolicy"] == true {
+        return Err(Error::unsupported(
+            "Secrets Manager public-policy enforcement",
+        ));
+    }
+    let mut db = store.lock()?;
+    let tx = db.transaction()?;
+    tx.execute(
+        "DELETE FROM secrets WHERE json_extract(document,'$.DeletedDate')<=?1",
+        [now()],
+    )?;
+    let result = match action {
+        "CreateSecret" => {
+            if input.get("KmsKeyId").is_some() || input.get("AddReplicaRegions").is_some() {
+                return Err(Error::unsupported(
+                    "Secrets Manager custom KMS keys or replication",
+                ));
+            }
+            let name = required(input, "Name")?;
+            if name.len() > 512
+                || !name
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"/_+=.@-".contains(&c))
+            {
+                return Err(invalid("Invalid secret name"));
+            }
+            if tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM secrets WHERE account=?1 AND region=?2 AND name=?3)",
+                params![ctx.account, ctx.region, name],
+                |row| row.get::<_, bool>(0),
+            )? {
+                let mut secret = load(&tx, ctx, name)?;
+                active(&secret)?;
+                if let Some(token) = input["ClientRequestToken"].as_str()
+                    && versions(&tx, required(&secret, "ARN")?)?.contains_key(token)
+                {
+                    return put_version(&tx, &mut secret, input);
+                }
+                return Err(Error::new(
+                    "ResourceExistsException",
+                    "A secret with this name already exists",
+                ));
+            }
+            let arn = format!(
+                "arn:{}:secretsmanager:{}:{}:secret:{}-{}",
+                ctx.partition(),
+                ctx.region,
+                ctx.account,
+                name,
+                &uuid::Uuid::new_v4().simple().to_string()[..6]
+            );
+            let mut secret = json!({"ARN":arn,"Name":name,"CreatedDate":now(),"LastChangedDate":now(),"RotationEnabled":false,"Tags":[]});
+            if let Some(description) = input.get("Description") {
+                validate_description(description)?;
+                secret["Description"] = description.clone();
+            }
+            if let Some(tags) = input.get("Tags") {
+                secret["Tags"] = parse_tags(tags)?;
+            }
+            tx.execute(
+                "INSERT INTO secrets(arn,account,region,name,document) VALUES(?1,?2,?3,?4,?5)",
+                params![arn, ctx.account, ctx.region, name, secret.to_string()],
+            )?;
+            if input.get("SecretString").is_some() || input.get("SecretBinary").is_some() {
+                put_version(&tx, &mut secret, input)?
+            } else {
+                identity(&secret)
+            }
+        }
+        "ListSecrets" => {
+            let mut statement = tx.prepare(
+                "SELECT document FROM secrets WHERE account=?1 AND region=?2 ORDER BY name",
+            )?;
+            let rows = statement
+                .query_map(params![ctx.account, ctx.region], |row| {
+                    row.get::<_, String>(0)
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            let filters = input
+                .get("Filters")
+                .map(|value| {
+                    value
+                        .as_array()
+                        .ok_or_else(|| invalid("Filters must be an array"))
+                })
+                .transpose()?;
+            let mut values = Vec::new();
+            for row in rows {
+                let mut secret: Value = serde_json::from_str(&row)?;
+                if secret.get("DeletedDate").is_some() && input["IncludePlannedDeletion"] != true {
+                    continue;
+                }
+                if let Some(filters) = filters {
+                    let mut matches = true;
+                    for filter in filters {
+                        matches &= matches_filter(&secret, filter)?;
+                    }
+                    if !matches {
+                        continue;
+                    }
+                }
+                describe(&tx, &mut secret)?;
+                secret
+                    .as_object_mut()
+                    .expect("secret")
+                    .remove("ResourcePolicy");
+                let stages = secret
+                    .as_object_mut()
+                    .expect("secret")
+                    .remove("VersionIdsToStages")
+                    .expect("stages");
+                secret["SecretVersionsToStages"] = stages;
+                values.push(secret);
+            }
+            match input["SortOrder"].as_str().unwrap_or("asc") {
+                "asc" => {}
+                "desc" => values.reverse(),
+                _ => return Err(invalid("Invalid sort order")),
+            }
+            page("SecretList", values, input)?
+        }
+        "ValidateResourcePolicy" => {
+            return Err(Error::unsupported("Secrets Manager policy validation"));
+        }
+        _ => {
+            let mut secret = load(&tx, ctx, required(input, "SecretId")?)?;
+            let arn = required(&secret, "ARN")?.to_owned();
+            match action {
+                "DescribeSecret" => {
+                    describe(&tx, &mut secret)?;
+                    secret
+                        .as_object_mut()
+                        .expect("secret")
+                        .remove("ResourcePolicy");
+                    secret
+                }
+                "GetSecretValue" => {
+                    active(&secret)?;
+                    let versions = versions(&tx, &arn)?;
+                    let id = input["VersionId"].as_str();
+                    let stage = input["VersionStage"].as_str().or(if id.is_none() {
+                        Some("AWSCURRENT")
+                    } else {
+                        None
+                    });
+                    let (id, version) = versions
+                        .iter()
+                        .find(|(version_id, value)| {
+                            id.is_none_or(|id| id == *version_id)
+                                && stage
+                                    .is_none_or(|stage| stages(value).contains(&stage.to_owned()))
+                        })
+                        .ok_or_else(|| not_found("The requested secret version does not exist"))?;
+                    let mut result = identity(&secret);
+                    result["VersionId"] = json!(id);
+                    for field in [
+                        "SecretString",
+                        "SecretBinary",
+                        "VersionStages",
+                        "CreatedDate",
+                    ] {
+                        if let Some(value) = version.get(field) {
+                            result[field] = value.clone();
+                        }
+                    }
+                    secret["LastAccessedDate"] = json!(now());
+                    save(&tx, &secret)?;
+                    result
+                }
+                "PutSecretValue" => {
+                    active(&secret)?;
+                    put_version(&tx, &mut secret, input)?
+                }
+                "UpdateSecret" => {
+                    active(&secret)?;
+                    if input.get("KmsKeyId").is_some() {
+                        return Err(Error::unsupported("Secrets Manager custom KMS keys"));
+                    }
+                    if let Some(description) = input.get("Description") {
+                        validate_description(description)?;
+                        secret["Description"] = description.clone();
+                    }
+                    secret["LastChangedDate"] = json!(now());
+                    save(&tx, &secret)?;
+                    if input.get("SecretString").is_some() || input.get("SecretBinary").is_some() {
+                        put_version(&tx, &mut secret, input)?
+                    } else {
+                        identity(&secret)
+                    }
+                }
+                "DeleteSecret" => {
+                    if input["ForceDeleteWithoutRecovery"] == true
+                        && input.get("RecoveryWindowInDays").is_some()
+                    {
+                        return Err(invalid(
+                            "Force deletion and a recovery window cannot be combined",
+                        ));
+                    }
+                    let days = input["RecoveryWindowInDays"].as_i64().unwrap_or(30);
+                    if !(7..=30).contains(&days) {
+                        return Err(invalid("RecoveryWindowInDays must be 7 to 30"));
+                    }
+                    let deletion = if input["ForceDeleteWithoutRecovery"] == true {
+                        tx.execute("DELETE FROM secrets WHERE arn=?1", [&arn])?;
+                        now()
+                    } else {
+                        let deadline = secret["DeletedDate"]
+                            .as_f64()
+                            .unwrap_or_else(|| now() + days as f64 * 86400.0);
+                        secret["DeletedDate"] = json!(deadline);
+                        save(&tx, &secret)?;
+                        deadline
+                    };
+                    let mut result = identity(&secret);
+                    result["DeletionDate"] = json!(deletion);
+                    result
+                }
+                "RestoreSecret" => {
+                    secret
+                        .as_object_mut()
+                        .expect("secret")
+                        .remove("DeletedDate");
+                    save(&tx, &secret)?;
+                    identity(&secret)
+                }
+                "ListSecretVersionIds" => {
+                    active(&secret)?;
+                    let values = versions(&tx, &arn)?.into_iter()
+                        .filter(|(_, version)| input["IncludeDeprecated"] == true || !stages(version).is_empty())
+                        .map(|(id, version)| json!({"VersionId":id,"VersionStages":version["VersionStages"],"CreatedDate":version["CreatedDate"]})).collect();
+                    let mut result = page("Versions", values, input)?;
+                    result["ARN"] = secret["ARN"].clone();
+                    result["Name"] = secret["Name"].clone();
+                    result
+                }
+                "UpdateSecretVersionStage" => {
+                    active(&secret)?;
+                    let stage = required(input, "VersionStage")?;
+                    validate_stage(stage)?;
+                    let to = input["MoveToVersionId"].as_str();
+                    let from = input["RemoveFromVersionId"].as_str();
+                    if to.is_none() && from.is_none() {
+                        return Err(invalid("Supply MoveToVersionId or RemoveFromVersionId"));
+                    }
+                    let mut values = versions(&tx, &arn)?;
+                    for id in [to, from].into_iter().flatten() {
+                        if !values.contains_key(id) {
+                            return Err(not_found("The requested secret version does not exist"));
+                        }
+                    }
+                    let owner = values
+                        .iter()
+                        .find(|(_, value)| stages(value).contains(&stage.to_owned()))
+                        .map(|(id, _)| id.clone());
+                    if from.is_some_and(|id| owner.as_deref() != Some(id))
+                        || owner
+                            .as_deref()
+                            .is_some_and(|id| Some(id) != to && Some(id) != from)
+                    {
+                        return Err(Error::new(
+                            "InvalidParameterException",
+                            "RemoveFromVersionId does not identify the stage's current version",
+                        ));
+                    }
+                    move_stage(&mut values, stage, to);
+                    save_versions(&tx, &arn, &values)?;
+                    secret["LastChangedDate"] = json!(now());
+                    save(&tx, &secret)?;
+                    identity(&secret)
+                }
+                "TagResource" | "UntagResource" => {
+                    active(&secret)?;
+                    let mut tags: BTreeMap<String, String> = secret["Tags"]
+                        .as_array()
+                        .expect("tags")
+                        .iter()
+                        .map(|tag| {
+                            (
+                                tag["Key"].as_str().expect("tag key").to_owned(),
+                                tag["Value"].as_str().expect("tag value").to_owned(),
+                            )
+                        })
+                        .collect();
+                    if action == "TagResource" {
+                        for tag in parse_tags(&input["Tags"])?.as_array().expect("tags") {
+                            tags.insert(
+                                tag["Key"].as_str().expect("tag key").into(),
+                                tag["Value"].as_str().expect("tag value").into(),
+                            );
+                        }
+                    } else {
+                        for key in input["TagKeys"]
+                            .as_array()
+                            .ok_or_else(|| invalid("TagKeys must be an array"))?
+                        {
+                            tags.remove(
+                                key.as_str()
+                                    .ok_or_else(|| invalid("TagKeys must contain strings"))?,
+                            );
+                        }
+                    }
+                    if tags.len() > 50 {
+                        return Err(invalid("At most 50 tags are allowed"));
+                    }
+                    secret["Tags"] = json!(
+                        tags.into_iter()
+                            .map(|(key, value)| json!({"Key":key,"Value":value}))
+                            .collect::<Vec<_>>()
+                    );
+                    save(&tx, &secret)?;
+                    json!({})
+                }
+                "GetResourcePolicy" => {
+                    let mut result = identity(&secret);
+                    if let Some(policy) = secret.get("ResourcePolicy") {
+                        result["ResourcePolicy"] = policy.clone();
+                    }
+                    result
+                }
+                "PutResourcePolicy" => {
+                    active(&secret)?;
+                    let policy = required(input, "ResourcePolicy")?;
+                    validate_policy(policy)?;
+                    secret["ResourcePolicy"] = json!(policy);
+                    save(&tx, &secret)?;
+                    identity(&secret)
+                }
+                "DeleteResourcePolicy" => {
+                    active(&secret)?;
+                    secret
+                        .as_object_mut()
+                        .expect("secret")
+                        .remove("ResourcePolicy");
+                    save(&tx, &secret)?;
+                    identity(&secret)
+                }
+                _ => return Err(Error::unsupported(action)),
+            }
+        }
+    };
+    tx.commit()?;
+    Ok(result)
+}
+
+fn load(db: &Connection, ctx: &Context, id: &str) -> Result<Value, Error> {
+    let value: Option<String> = db
+        .query_row(
+            "SELECT document FROM secrets WHERE account=?1 AND region=?2 AND (arn=?3 OR name=?3)",
+            params![ctx.account, ctx.region, id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    serde_json::from_str(&value.ok_or_else(|| not_found("The requested secret does not exist"))?)
+        .map_err(Into::into)
+}
+fn save(db: &Connection, secret: &Value) -> Result<(), Error> {
+    db.execute(
+        "UPDATE secrets SET document=?2 WHERE arn=?1",
+        params![required(secret, "ARN")?, secret.to_string()],
+    )?;
+    Ok(())
+}
+fn identity(secret: &Value) -> Value {
+    json!({"ARN":secret["ARN"],"Name":secret["Name"]})
+}
+fn versions(db: &Connection, arn: &str) -> Result<BTreeMap<String, Value>, Error> {
+    let mut statement =
+        db.prepare("SELECT id,document FROM secret_versions WHERE arn=?1 ORDER BY id")?;
+    let rows = statement
+        .query_map([arn], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    rows.into_iter()
+        .map(|(id, value)| Ok((id, serde_json::from_str(&value)?)))
+        .collect()
+}
+fn stages(version: &Value) -> Vec<String> {
+    version["VersionStages"]
+        .as_array()
+        .expect("version stages")
+        .iter()
+        .map(|stage| stage.as_str().expect("stage").to_owned())
+        .collect()
+}
+fn save_versions(
+    db: &Connection,
+    arn: &str,
+    values: &BTreeMap<String, Value>,
+) -> Result<(), Error> {
+    for (id, value) in values {
+        db.execute("INSERT INTO secret_versions(arn,id,document) VALUES(?1,?2,?3) ON CONFLICT(arn,id) DO UPDATE SET document=excluded.document", params![arn,id,value.to_string()])?;
+    }
+    Ok(())
+}
+fn move_stage(values: &mut BTreeMap<String, Value>, stage: &str, to: Option<&str>) {
+    let previous = values
+        .iter()
+        .find(|(_, value)| stages(value).contains(&stage.to_owned()))
+        .map(|(id, _)| id.clone());
+    if previous.as_deref() == to {
+        return;
+    }
+    if stage == "AWSCURRENT"
+        && let Some(previous) = &previous
+    {
+        move_stage(values, "AWSPREVIOUS", Some(previous));
+    }
+    for (id, value) in values.iter_mut() {
+        let mut labels = stages(value);
+        labels.retain(|label| label != stage);
+        if to == Some(id.as_str()) {
+            labels.push(stage.to_owned());
+        }
+        value["VersionStages"] = json!(labels);
+    }
+}
+fn put_version(db: &Connection, secret: &mut Value, input: &Value) -> Result<Value, Error> {
+    let string = input.get("SecretString");
+    let binary = input.get("SecretBinary");
+    if string.is_some() == binary.is_some() {
+        return Err(invalid(
+            "Supply exactly one of SecretString and SecretBinary",
+        ));
+    }
+    if let Some(value) = string {
+        let value = value
+            .as_str()
+            .ok_or_else(|| invalid("SecretString must be a string"))?;
+        if value.is_empty() || value.len() > 65536 {
+            return Err(invalid("SecretString must contain 1 to 65536 bytes"));
+        }
+    }
+    if let Some(value) = binary {
+        let data = STANDARD
+            .decode(
+                value
+                    .as_str()
+                    .ok_or_else(|| invalid("SecretBinary must be base64"))?,
+            )
+            .map_err(|_| invalid("SecretBinary must be base64"))?;
+        if data.is_empty() || data.len() > 65536 {
+            return Err(invalid("SecretBinary must contain 1 to 65536 bytes"));
+        }
+    }
+    let id = input["ClientRequestToken"]
+        .as_str()
+        .map(str::to_owned)
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    if !(32..=64).contains(&id.len()) {
+        return Err(invalid(
+            "ClientRequestToken must contain 32 to 64 characters",
+        ));
+    }
+    let arn = required(secret, "ARN")?;
+    let mut values = versions(db, arn)?;
+    if let Some(existing) = values.get(&id) {
+        if existing.get("SecretString") != string || existing.get("SecretBinary") != binary {
+            return Err(Error::new(
+                "ResourceExistsException",
+                "The version already exists with different secret data",
+            ));
+        }
+    } else {
+        let labels = if let Some(labels) = input.get("VersionStages") {
+            let labels = labels
+                .as_array()
+                .ok_or_else(|| invalid("VersionStages must be an array"))?;
+            if labels.is_empty() || labels.len() > 20 {
+                return Err(invalid("VersionStages requires 1 to 20 stages"));
+            }
+            labels
+                .iter()
+                .map(|stage| {
+                    let stage = stage
+                        .as_str()
+                        .ok_or_else(|| invalid("Version stages must be strings"))?;
+                    validate_stage(stage)?;
+                    Ok(stage.to_owned())
+                })
+                .collect::<Result<BTreeSet<_>, Error>>()?
+        } else {
+            BTreeSet::from(["AWSCURRENT".into()])
+        };
+        let mut version = json!({"CreatedDate":now(),"VersionStages":[]});
+        if let Some(value) = string {
+            version["SecretString"] = value.clone();
+        }
+        if let Some(value) = binary {
+            version["SecretBinary"] = value.clone();
+        }
+        values.insert(id.clone(), version);
+        for stage in labels {
+            move_stage(&mut values, &stage, Some(&id));
+        }
+        save_versions(db, arn, &values)?;
+        secret["LastChangedDate"] = json!(now());
+        save(db, secret)?;
+    }
+    let mut result = identity(secret);
+    result["VersionId"] = json!(id);
+    result["VersionStages"] = values[&id]["VersionStages"].clone();
+    Ok(result)
+}
+fn describe(db: &Connection, secret: &mut Value) -> Result<(), Error> {
+    secret["VersionIdsToStages"] = json!(
+        versions(db, required(secret, "ARN")?)?
+            .into_iter()
+            .filter(|(_, version)| !stages(version).is_empty())
+            .map(|(id, version)| (id, version["VersionStages"].clone()))
+            .collect::<BTreeMap<_, _>>()
+    );
+    Ok(())
+}
+fn matches_filter(secret: &Value, filter: &Value) -> Result<bool, Error> {
+    let key = required(filter, "Key")?;
+    let values = filter["Values"]
+        .as_array()
+        .ok_or_else(|| invalid("Filter values must be an array"))?;
+    let candidates = match key {
+        "name" => vec![secret["Name"].as_str().unwrap_or_default()],
+        "description" => vec![secret["Description"].as_str().unwrap_or_default()],
+        "tag-key" | "tag-value" => secret["Tags"]
+            .as_array()
+            .expect("tags")
+            .iter()
+            .map(|tag| {
+                tag[if key == "tag-key" { "Key" } else { "Value" }]
+                    .as_str()
+                    .unwrap_or_default()
+            })
+            .collect(),
+        _ => return Err(Error::unsupported("Secrets Manager filter")),
+    };
+    let mut matched = false;
+    for value in values {
+        let value = value
+            .as_str()
+            .ok_or_else(|| invalid("Filter values must be strings"))?;
+        let negative = value.starts_with('!');
+        let value = value.strip_prefix('!').unwrap_or(value);
+        let found = candidates.iter().any(|candidate| {
+            if key == "description" {
+                candidate.to_lowercase().contains(&value.to_lowercase())
+            } else {
+                candidate.starts_with(value)
+            }
+        });
+        matched |= if negative { !found } else { found };
+    }
+    Ok(matched)
+}
+fn page(field: &str, values: Vec<Value>, input: &Value) -> Result<Value, Error> {
+    let limit = input["MaxResults"].as_u64().unwrap_or(100);
+    if !(1..=100).contains(&limit) {
+        return Err(invalid("MaxResults must be 1 to 100"));
+    }
+    let offset = input["NextToken"]
+        .as_str()
+        .map(|token| {
+            token
+                .parse::<usize>()
+                .map_err(|_| invalid("Invalid next token"))
+        })
+        .transpose()?
+        .unwrap_or(0);
+    if offset > values.len() {
+        return Err(invalid("Invalid next token"));
+    }
+    let next = offset.saturating_add(limit as usize);
+    let more = next < values.len();
+    let mut result =
+        json!({field:values.into_iter().skip(offset).take(limit as usize).collect::<Vec<_>>()});
+    if more {
+        result["NextToken"] = json!(next.to_string());
+    }
+    Ok(result)
+}
+fn parse_tags(value: &Value) -> Result<Value, Error> {
+    let mut tags = BTreeMap::new();
+    for tag in value
+        .as_array()
+        .ok_or_else(|| invalid("Tags must be an array"))?
+    {
+        let key = required(tag, "Key")?;
+        let value = tag["Value"].as_str().unwrap_or_default();
+        if key.len() > 128 || value.len() > 256 {
+            return Err(invalid("Invalid tag length"));
+        }
+        tags.insert(key.to_owned(), value.to_owned());
+    }
+    if tags.len() > 50 {
+        return Err(invalid("At most 50 tags are allowed"));
+    }
+    Ok(json!(
+        tags.into_iter()
+            .map(|(key, value)| json!({"Key":key,"Value":value}))
+            .collect::<Vec<_>>()
+    ))
+}
+fn validate_policy(policy: &str) -> Result<(), Error> {
+    let value: Value =
+        serde_json::from_str(policy).map_err(|_| invalid("ResourcePolicy must be valid JSON"))?;
+    if !value.is_object() || !(value["Statement"].is_array() || value["Statement"].is_object()) {
+        return Err(invalid("ResourcePolicy must contain a Statement"));
+    }
+    Ok(())
+}
+fn validate_description(value: &Value) -> Result<(), Error> {
+    if value.as_str().is_none_or(|value| value.len() > 2048) {
+        return Err(invalid("Description must be at most 2048 bytes"));
+    }
+    Ok(())
+}
+fn validate_stage(stage: &str) -> Result<(), Error> {
+    if stage.is_empty() || stage.len() > 256 {
+        return Err(invalid("Version stage must contain 1 to 256 characters"));
+    }
+    Ok(())
+}
+fn required<'a>(input: &'a Value, key: &str) -> Result<&'a str, Error> {
+    input[key]
+        .as_str()
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| invalid(format!("Missing {key}")))
+}
+fn active(secret: &Value) -> Result<(), Error> {
+    if secret.get("DeletedDate").is_some() {
+        return Err(Error::new(
+            "InvalidRequestException",
+            "The secret is scheduled for deletion",
+        ));
+    }
+    Ok(())
+}
+fn invalid(message: impl Into<String>) -> Error {
+    Error::new("InvalidParameterException", message)
+}
+fn not_found(message: &str) -> Error {
+    Error::new("ResourceNotFoundException", message)
+}
+fn now() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("system clock")
+        .as_secs_f64()
+}

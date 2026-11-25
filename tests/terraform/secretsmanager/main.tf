@@ -1,0 +1,57 @@
+terraform {
+  required_version = ">= 1.15.8"
+  required_providers {
+    aws = { source = "hashicorp/aws", version = "= 6.70.0" }
+  }
+}
+variable "endpoint" {
+  type    = string
+  default = "http://127.0.0.1:4566"
+}
+variable "password" {
+  type      = string
+  default   = "local-development-password"
+  sensitive = true
+}
+provider "aws" {
+  region                      = "us-east-1"
+  access_key                  = "test"
+  secret_key                  = "test"
+  skip_credentials_validation = true
+  skip_metadata_api_check     = true
+  skip_requesting_account_id  = true
+  endpoints {
+    secretsmanager = var.endpoint
+    sts            = var.endpoint
+  }
+  default_tags { tags = { Environment = "local" } }
+}
+resource "aws_secretsmanager_secret" "app" {
+  name                    = "rust-terraform-app-secret"
+  description             = "Local application credentials"
+  recovery_window_in_days = 0
+  tags                    = { Service = "app" }
+}
+resource "aws_secretsmanager_secret_version" "app" {
+  secret_id      = aws_secretsmanager_secret.app.id
+  secret_string  = jsonencode({ username = "local", password = var.password })
+  version_stages = ["AWSCURRENT"]
+}
+resource "aws_secretsmanager_secret_policy" "app" {
+  secret_arn = aws_secretsmanager_secret.app.arn
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect    = "Allow"
+      Principal = { AWS = "arn:aws:iam::000000000000:root" }
+      Action    = "secretsmanager:GetSecretValue"
+      Resource  = "*"
+    }]
+  })
+}
+data "aws_secretsmanager_secret_version" "app" {
+  secret_id  = aws_secretsmanager_secret.app.id
+  depends_on = [aws_secretsmanager_secret_version.app]
+}
+output "secret_arn" { value = aws_secretsmanager_secret.app.arn }
+output "version_id" { value = data.aws_secretsmanager_secret_version.app.version_id }
