@@ -424,10 +424,9 @@ fn relations(
     }
     if kind == "deployments"
         && let Some(stage) = value["stageName"].as_str()
+        && resource(db, api, "stages", stage)?["autoDeploy"] == true
     {
-        if resource(db, api, "stages", stage)?["autoDeploy"] == true {
-            return Err(invalid("Cannot manually deploy an autoDeploy stage"));
-        }
+        return Err(invalid("Cannot manually deploy an autoDeploy stage"));
     }
     Ok(())
 }

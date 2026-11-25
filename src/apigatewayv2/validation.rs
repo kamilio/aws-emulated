@@ -218,16 +218,15 @@ pub(super) fn validate(kind: &str, value: &Value) -> Result<(), Error> {
     if let Some(key) = value["routeKey"].as_str() {
         route(key)?;
     }
-    if let Some(stage) = value["stageName"].as_str() {
-        if stage != "$default"
-            && (stage.is_empty()
-                || stage.len() > 128
-                || !stage
-                    .bytes()
-                    .all(|v| v.is_ascii_alphanumeric() || b"_-".contains(&v)))
-        {
-            return Err(invalid("Invalid stage name"));
-        }
+    if let Some(stage) = value["stageName"].as_str()
+        && stage != "$default"
+        && (stage.is_empty()
+            || stage.len() > 128
+            || !stage
+                .bytes()
+                .all(|v| v.is_ascii_alphanumeric() || b"_-".contains(&v)))
+    {
+        return Err(invalid("Invalid stage name"));
     }
     if kind == "integrations" {
         if value
@@ -245,14 +244,13 @@ pub(super) fn validate(kind: &str, value: &Value) -> Result<(), Error> {
         {
             return Err(invalid("Invalid payloadFormatVersion"));
         }
-        if let Some(method) = value["integrationMethod"].as_str() {
-            if ![
+        if let Some(method) = value["integrationMethod"].as_str()
+            && ![
                 "ANY", "GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS",
             ]
             .contains(&method)
-            {
-                return Err(invalid("Invalid integrationMethod"));
-            }
+        {
+            return Err(invalid("Invalid integrationMethod"));
         }
         if value["integrationType"] == "HTTP_PROXY"
             && value

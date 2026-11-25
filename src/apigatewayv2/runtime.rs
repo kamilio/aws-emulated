@@ -58,9 +58,9 @@ pub async fn invoke(
         if current_api["disableExecuteApiEndpoint"] == true { return Err(failure(StatusCode::FORBIDDEN,"Forbidden")); }
         let route_path = if stage["stageName"] == "$default" { raw_path } else { raw_path[1..].find('/').map(|i|&raw_path[i+1..]).unwrap_or("/") };
         let cors = snapshot["api"].get("corsConfiguration");
-        if *method == Method::OPTIONS && headers.contains_key("access-control-request-method") && cors.is_some() {
+        if *method == Method::OPTIONS && headers.contains_key("access-control-request-method") && let Some(cors) = cors {
             let mut response = StatusCode::NO_CONTENT.into_response();
-            cors_headers(&mut response, cors.expect("CORS"), headers, true);
+            cors_headers(&mut response, cors, headers, true);
             return Ok(response);
         }
         let (route,parameters) = select_route(snapshot["routes"].as_array().ok_or_else(missing)?,method,route_path)?.ok_or_else(missing)?;
@@ -123,6 +123,7 @@ fn gateway() -> Error {
 }
 
 // Literal segments outrank variables, which outrank greedy variables. A verb outranks ANY.
+#[allow(clippy::type_complexity)] // The selected route and its extracted path parameters.
 fn select_route<'a>(
     routes: &'a [Value],
     method: &Method,
