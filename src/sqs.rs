@@ -895,7 +895,7 @@ pub(crate) fn receive_matching(
         "DELETE FROM messages WHERE queue=?1 AND expires<=?2",
         params![queue.id, time],
     )?;
-    let mut statement = tx.prepare("SELECT sequence,id,body,attributes,sent,available,receives,first_received,group_id,dedup_id,encryption FROM messages WHERE queue=?1 ORDER BY sequence")?;
+    let mut statement = tx.prepare("SELECT sequence,id,body,attributes,sent,available,receives,first_received,group_id,dedup_id,encryption,dead_letter_source FROM messages WHERE queue=?1 ORDER BY sequence")?;
     let rows = statement
         .query_map([queue.id], |r| {
             Ok((
@@ -910,6 +910,7 @@ pub(crate) fn receive_matching(
                 r.get::<_, Option<String>>(8)?,
                 r.get::<_, Option<String>>(9)?,
                 r.get::<_, Option<String>>(10)?,
+                r.get::<_, Option<String>>(11)?,
             ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -936,6 +937,7 @@ pub(crate) fn receive_matching(
         group,
         dedup,
         encryption,
+        dead_letter_source,
     ) in rows
     {
         if messages.len() == max {
@@ -970,7 +972,13 @@ pub(crate) fn receive_matching(
                     .next()
                     .unwrap_or_default();
                 let dlq = queue_by_name(&tx, ctx, target)?;
-                tx.execute("UPDATE messages SET queue=?1,available=?2,receipt=NULL,receives=0,first_received=NULL WHERE sequence=?3",params![dlq.id,time,sequence])?;
+                // Standard DLQs retain the original enqueue age; FIFO retention starts
+                // at the move. SentTimestamp and delivery history stay with the message.
+                let retention = if fifo(&dlq) { time } else { sent };
+                tx.execute("DELETE FROM messages WHERE sequence=?1", [sequence])?;
+                // Reinsertion gives the arrival a new FIFO ordering position while keeping
+                // its message ID and original encrypted payload/key context intact.
+                tx.execute("INSERT INTO messages(id,queue,body,encryption,attributes,sent,available,expires,receives,first_received,group_id,dedup_id,dead_letter_source) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",params![id,dlq.id,body,encryption,attributes,sent,time,retention+attr_int(&dlq,"MessageRetentionPeriod")*1000,receives,first_received,group,if fifo(&dlq){Some(&id)}else{dedup.as_ref()},queue_arn(ctx,&queue.name)])?;
                 continue;
             }
         }
@@ -988,6 +996,9 @@ pub(crate) fn receive_matching(
                 .is_some_and(|value| value.get("SqsKeyId").is_some())
                 .to_string()
         );
+        if let Some(source) = dead_letter_source {
+            system["DeadLetterQueueSourceArn"] = json!(source);
+        }
         if let Some(group) = group {
             system["MessageGroupId"] = json!(group);
         }
