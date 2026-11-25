@@ -1,0 +1,73 @@
+terraform {
+  required_version = ">= 1.15.8"
+  required_providers {
+    aws = { source = "hashicorp/aws", version = "= 6.70.0" }
+  }
+}
+variable "endpoint" { type = string }
+variable "value" { default = "development" }
+variable "enabled" { default = true }
+variable "batch_size" { default = 2 }
+variable "window" { default = 1 }
+variable "shards" { default = 1 }
+provider "aws" {
+  region                      = "us-east-1"
+  access_key                  = "test"
+  secret_key                  = "test"
+  skip_credentials_validation = true
+  skip_metadata_api_check     = true
+  skip_requesting_account_id  = true
+  endpoints {
+    kinesis = var.endpoint
+    lambda  = var.endpoint
+    sqs     = var.endpoint
+    sts     = var.endpoint
+  }
+  default_tags { tags = { Environment = "local" } }
+}
+resource "aws_kinesis_stream" "source" {
+  name        = "rust-terraform-lambda-stream"
+  shard_count = var.shards
+  tags        = { Team = var.value }
+}
+resource "aws_sqs_queue" "audit" {
+  name = "rust-terraform-stream-audit"
+}
+resource "aws_lambda_function" "app" {
+  function_name    = "rust-terraform-stream-worker"
+  role             = "arn:aws:iam::000000000000:role/lambda-role"
+  runtime          = "python3.11"
+  handler          = "app.handler"
+  filename         = "function.zip"
+  source_code_hash = filebase64sha256("function.zip")
+  publish          = true
+  description      = var.value
+  timeout          = 10
+  memory_size      = 256
+  environment { variables = { GREETING = var.value, AUDIT = aws_sqs_queue.audit.url } }
+  tags = { Team = var.value }
+}
+resource "aws_lambda_alias" "live" {
+  name             = "live"
+  function_name    = aws_lambda_function.app.function_name
+  function_version = aws_lambda_function.app.version
+}
+resource "aws_lambda_event_source_mapping" "stream" {
+  event_source_arn                   = aws_kinesis_stream.source.arn
+  function_name                      = aws_lambda_alias.live.arn
+  starting_position                  = "TRIM_HORIZON"
+  batch_size                         = var.batch_size
+  maximum_batching_window_in_seconds = var.window
+  enabled                            = var.enabled
+  function_response_types            = ["ReportBatchItemFailures"]
+  parallelization_factor             = 1
+  maximum_retry_attempts             = -1
+  maximum_record_age_in_seconds      = -1
+  bisect_batch_on_function_error     = false
+  tumbling_window_in_seconds         = 0
+  tags                               = { Team = var.value }
+}
+output "mapping_id" { value = aws_lambda_event_source_mapping.stream.uuid }
+output "stream" { value = aws_kinesis_stream.source.name }
+output "audit_url" { value = aws_sqs_queue.audit.url }
+output "version" { value = aws_lambda_function.app.version }
