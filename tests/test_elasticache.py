@@ -163,8 +163,8 @@ def test_elasticache_stalled_native_process_can_be_deleted(emulator):
     api.create_cache_parameter_group(CacheParameterGroupName='app', CacheParameterGroupFamily='redis7', Description='Application')
     node = create(api, CacheParameterGroupName='app')['CacheNodes'][0]['Endpoint']
     assert redis(node, 'CLIENT', 'PAUSE', '60000', 'ALL') == b'OK'
-    with pytest.raises(ClientError, match='CacheRuntimeError'):
-        api.modify_cache_parameter_group(CacheParameterGroupName='app', ParameterNameValues=[{'ParameterName': 'timeout', 'ParameterValue': '30'}])
+    api.modify_cache_parameter_group(CacheParameterGroupName='app', ParameterNameValues=[{'ParameterName': 'timeout', 'ParameterValue': '30'}])
+    assert describe(api)['CacheParameterGroup']['ParameterApplyStatus'] == 'applying'
     api.delete_cache_cluster(CacheClusterId='cache')
     assert api.describe_cache_clusters()['CacheClusters'] == []
     api.delete_cache_parameter_group(CacheParameterGroupName='app')

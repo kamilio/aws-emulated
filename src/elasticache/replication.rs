@@ -1,0 +1,674 @@
+//! Native Redis replication groups, stable endpoints, and recoverable role changes.
+use super::{runtime::*, *};
+use std::{collections::HashMap, fs};
+use tokio::process::Child;
+
+fn all_groups(store: &Store) -> Result<Vec<Value>, Error> {
+    let db = store.lock()?;
+    let mut stmt=db.prepare("SELECT document FROM elasticache_resources WHERE kind='replicationgroup' ORDER BY account,region,name")?;
+    stmt.query_map([], |r| r.get::<_, String>(0))?
+        .map(|r| Ok(serde_json::from_str(&r?)?))
+        .collect()
+}
+fn save_group(store: &Store, group: &Value) -> Result<(), Error> {
+    save(
+        &*store.lock()?,
+        &context(group)?,
+        "replicationgroup",
+        required(group, "ReplicationGroupId")?,
+        group,
+    )
+}
+fn cluster_names(group: &Value) -> Result<Vec<String>, Error> {
+    group["MemberClusters"]
+        .as_array()
+        .ok_or_else(|| Error::internal("Invalid replication group members"))?
+        .iter()
+        .map(|v| {
+            v.as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| Error::internal("Invalid cache cluster name"))
+        })
+        .collect()
+}
+async fn info(doc: &Value) -> Result<BTreeMap<String, String>, Error> {
+    let data = command(doc, &["INFO".into(), "replication".into()]).await?;
+    Ok(String::from_utf8_lossy(&data)
+        .lines()
+        .filter_map(|line| {
+            line.split_once(':')
+                .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        })
+        .collect())
+}
+async fn persisted(doc: &Value) -> Result<bool, Error> {
+    let bytes = command(doc, &["INFO".into(), "persistence".into()]).await?;
+    let text = String::from_utf8_lossy(&bytes);
+    let values: BTreeMap<_, _> = text
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .collect();
+    Ok(values.get("aof_enabled") == Some(&"1")
+        && values.get("aof_rewrite_in_progress") == Some(&"0")
+        && values.get("aof_rewrite_scheduled") == Some(&"0")
+        && values.get("aof_last_write_status") == Some(&"ok")
+        && values.get("aof_last_bgrewrite_status") == Some(&"ok"))
+}
+fn synced(info: &BTreeMap<String, String>) -> bool {
+    info.get("role").is_some_and(|v| v == "slave")
+        && info.get("master_link_status").is_some_and(|v| v == "up")
+        && info
+            .get("master_sync_in_progress")
+            .is_some_and(|v| v == "0")
+}
+async fn bind_endpoints(caches: &Caches, group: &Value) -> Result<(), Error> {
+    let arn = required(group, "ARN")?;
+    let mut endpoints = caches.endpoints.lock().await;
+    if !endpoints.contains_key(arn) {
+        endpoints.insert(arn.into(), super::endpoints::Endpoints::bind(group).await?);
+    }
+    Ok(())
+}
+async fn close_connections(caches: &Caches, group: &Value) -> Result<(), Error> {
+    if let Some(endpoints) = caches.endpoints.lock().await.get(required(group, "ARN")?) {
+        endpoints.close_connections();
+    }
+    Ok(())
+}
+
+/// Persist the new primary before stopping the old process. Recovery reads this intent.
+async fn select_primary(
+    store: &Store,
+    caches: &Caches,
+    group: &mut Value,
+    planned: bool,
+) -> Result<(), Error> {
+    let ctx = context(group)?;
+    let current = required(&group["Local"], "Primary")?.to_owned();
+    let primary = load(&*store.lock()?, &ctx, "cluster", &current)?;
+    let offset = if planned {
+        info(&primary)
+            .await?
+            .get("master_repl_offset")
+            .and_then(|v| v.parse::<u64>().ok())
+            .ok_or_else(|| runtime_error("Cannot read primary replication offset"))?
+    } else {
+        0
+    };
+    let mut candidates = vec![];
+    for name in cluster_names(group)? {
+        if name == current {
+            continue;
+        }
+        let doc = load(&*store.lock()?, &ctx, "cluster", &name)?;
+        if doc["CacheClusterStatus"] != "available" {
+            continue;
+        }
+        if let Ok(observed) = info(&doc).await {
+            let complete = observed.get("role").is_some_and(|v| v == "slave")
+                && observed
+                    .get("master_sync_in_progress")
+                    .is_some_and(|v| v == "0")
+                && observed
+                    .get("master_replid")
+                    .is_some_and(|v| v.bytes().any(|b| b != b'0'));
+            let progress = observed
+                .get("slave_repl_offset")
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(0);
+            if complete
+                && progress >= offset
+                && (!planned || synced(&observed))
+                && persisted(&doc).await?
+            {
+                candidates.push((progress, name));
+            }
+        }
+    }
+    candidates.sort();
+    let Some((_, selected)) = candidates.pop() else {
+        return Err(Error::new(
+            "InvalidReplicationGroupState",
+            "No synchronized replica is available for promotion",
+        ));
+    };
+    group["Local"]["Primary"] = json!(selected);
+    group["Local"]["PreviousPrimary"] = json!(current);
+    group["Status"] = json!("modifying");
+    group["NodeGroups"][0]["Status"] = json!("modifying");
+    roles(group)?;
+    save_group(store, group)?;
+    close_connections(caches, group).await
+}
+fn roles(group: &mut Value) -> Result<(), Error> {
+    let primary = required(&group["Local"], "Primary")?.to_owned();
+    for member in group["NodeGroups"][0]["NodeGroupMembers"]
+        .as_array_mut()
+        .ok_or_else(|| Error::internal("Invalid group members"))?
+    {
+        member["CurrentRole"] = json!(if member["CacheClusterId"] == primary {
+            "primary"
+        } else {
+            "replica"
+        });
+    }
+    group["SnapshottingClusterId"] = json!(primary);
+    Ok(())
+}
+
+pub(super) async fn reconcile(
+    store: &Store,
+    caches: &Caches,
+    live: &mut HashMap<String, Child>,
+) -> Result<(), Error> {
+    for group in all_groups(store)? {
+        let ctx = context(&group)?;
+        let id = required(&group, "ReplicationGroupId")?.to_owned();
+        if let Err(error) = reconcile_group(store, caches, live, group).await {
+            if error.code != "CacheRuntimeError" {
+                return Err(error);
+            }
+            let mut pending = load(&*store.lock()?, &ctx, "replicationgroup", &id)?;
+            if pending["Status"] == "available" {
+                pending["Status"] = json!("modifying");
+                pending["NodeGroups"][0]["Status"] = json!("modifying");
+                save_group(store, &pending)?;
+            }
+            tracing::warn!(%error,%id,"Redis replication reconciliation will retry");
+        }
+    }
+    Ok(())
+}
+async fn reconcile_group(
+    store: &Store,
+    caches: &Caches,
+    live: &mut HashMap<String, Child>,
+    mut group: Value,
+) -> Result<(), Error> {
+    let ctx = context(&group)?;
+    let names = cluster_names(&group)?;
+    if group["Status"] == "deleting" {
+        caches
+            .endpoints
+            .lock()
+            .await
+            .remove(required(&group, "ARN")?);
+        for name in names {
+            let doc = match load(&*store.lock()?, &ctx, "cluster", &name) {
+                Ok(v) => v,
+                Err(e) if e.status == StatusCode::NOT_FOUND => continue,
+                Err(e) => return Err(e),
+            };
+            if let Some(mut child) = live.remove(required(&doc["Local"], "Id")?) {
+                stop_child(&mut child).await;
+            }
+            let dir = caches.directory(&doc)?;
+            wait_previous(&dir).await?;
+            if dir.exists() {
+                fs::remove_dir_all(dir).map_err(runtime_error)?;
+            }
+            remove(&*store.lock()?, &ctx, "cluster", &name)?;
+        }
+        remove(
+            &*store.lock()?,
+            &ctx,
+            "replicationgroup",
+            required(&group, "ReplicationGroupId")?,
+        )?;
+        return Ok(());
+    }
+    if group["Status"] == "create-failed" {
+        return Ok(());
+    }
+    bind_endpoints(caches, &group).await?;
+    let current = required(&group["Local"], "Primary")?.to_owned();
+    let primary = load(&*store.lock()?, &ctx, "cluster", &current)?;
+    if primary["CacheClusterStatus"] == "failed"
+        && group["AutomaticFailover"] == "enabled"
+        && group["Local"].get("PreviousPrimary").is_none()
+        && let Err(error) = select_primary(store, caches, &mut group, false).await
+    {
+        group["Status"] = json!("modifying");
+        save_group(store, &group)?;
+        close_connections(caches, &group).await?;
+        tracing::warn!(%error,"Redis failover is waiting for a usable replica");
+        return Ok(());
+    }
+    if let Some(previous) = text(&group["Local"], "PreviousPrimary").map(str::to_owned) {
+        close_connections(caches, &group).await?;
+        let mut old = load(&*store.lock()?, &ctx, "cluster", &previous)?;
+        if let Some(mut child) = live.remove(required(&old["Local"], "Id")?) {
+            stop_child(&mut child).await;
+        }
+        old["CacheClusterStatus"] = json!("rebooting");
+        save_cluster(store, &old)?;
+        group["Local"]
+            .as_object_mut()
+            .expect("local state")
+            .remove("PreviousPrimary");
+        save_group(store, &group)?;
+    }
+    let selected = required(&group["Local"], "Primary")?.to_owned();
+    let mut primary = load(&*store.lock()?, &ctx, "cluster", &selected)?;
+    if caches.start(store, live, &primary).await? {
+        available(&mut primary);
+        save_cluster(store, &primary)?;
+    }
+    let observed = info(&primary).await?;
+    if observed.get("role").is_none_or(|v| v != "master") {
+        command(&primary, &["REPLICAOF".into(), "NO".into(), "ONE".into()]).await?;
+    }
+    let address = &primary["CacheNodes"][0]["Endpoint"];
+    let primary_target = super::endpoints::address(address)?;
+    let mut readers = vec![];
+    let mut ready = true;
+    for name in &names {
+        if name == &selected {
+            continue;
+        }
+        let mut replica = load(&*store.lock()?, &ctx, "cluster", name)?;
+        if caches.start(store, live, &replica).await? {
+            available(&mut replica);
+            save_cluster(store, &replica)?;
+        }
+        let mut observed = info(&replica).await?;
+        if observed.get("role").is_none_or(|v| v != "slave")
+            || observed.get("master_host").map(String::as_str) != address["Address"].as_str()
+            || observed.get("master_port").map(String::as_str)
+                != Some(address["Port"].to_string().as_str())
+        {
+            command(
+                &replica,
+                &[
+                    "REPLICAOF".into(),
+                    required(address, "Address")?.into(),
+                    address["Port"].to_string(),
+                ],
+            )
+            .await?;
+            observed = info(&replica).await?;
+        }
+        if synced(&observed) && persisted(&replica).await? {
+            readers.push(super::endpoints::address(
+                &replica["CacheNodes"][0]["Endpoint"],
+            )?);
+        } else {
+            ready = false;
+        }
+    }
+    if names.len() == 1 {
+        readers.push(primary_target);
+    }
+    if let Some(endpoints) = caches.endpoints.lock().await.get(required(&group, "ARN")?) {
+        endpoints.update(vec![primary_target], readers);
+    }
+    group["Status"] = json!(if ready {
+        "available"
+    } else if group["Status"] == "creating" {
+        "creating"
+    } else {
+        "modifying"
+    });
+    group["NodeGroups"][0]["Status"] = group["Status"].clone();
+    roles(&mut group)?;
+    save_group(store, &group)?;
+    Ok(())
+}
+
+pub(super) async fn dispatch(
+    store: &Store,
+    caches: &Caches,
+    live: &mut HashMap<String, Child>,
+    ctx: &Context,
+    action: &str,
+    input: &Value,
+) -> Result<Value, Error> {
+    match action {
+        "CreateReplicationGroup" => {
+            caches.version().await?;
+            let mut group = {
+                let mut db = store.lock()?;
+                let tx = db.transaction()?;
+                let group = create(&tx, ctx, input)?;
+                save(
+                    &tx,
+                    ctx,
+                    "replicationgroup",
+                    required(&group, "ReplicationGroupId")?,
+                    &group,
+                )?;
+                tx.commit()?;
+                group
+            };
+            let result = async {
+                bind_endpoints(caches, &group).await?;
+                for name in cluster_names(&group)? {
+                    let mut doc = load(&*store.lock()?, ctx, "cluster", &name)?;
+                    caches.start(store, live, &doc).await?;
+                    available(&mut doc);
+                    save_cluster(store, &doc)?;
+                }
+                reconcile_group(store, caches, live, group.clone()).await
+            }
+            .await;
+            if let Err(error) = result {
+                group["Status"] = json!("create-failed");
+                save_group(store, &group)?;
+                close_connections(caches, &group).await?;
+                return Err(error);
+            }
+            Ok(
+                json!({"ReplicationGroup":public(load(&*store.lock()?,ctx,"replicationgroup",required(&group,"ReplicationGroupId")?)?)}),
+            )
+        }
+        "DescribeReplicationGroups" => {
+            let db = store.lock()?;
+            let groups = if let Some(name) = text(input, "ReplicationGroupId") {
+                vec![load(&db, ctx, "replicationgroup", &name.to_lowercase())?]
+            } else {
+                list(&db, ctx, "replicationgroup")?
+            };
+            page(
+                ctx,
+                action,
+                input,
+                "ReplicationGroups",
+                groups.into_iter().map(public).collect(),
+            )
+        }
+        "DeleteReplicationGroup" => {
+            if input.get("FinalSnapshotIdentifier").is_some()
+                || boolean(input, "RetainPrimaryCluster", false)?
+            {
+                return Err(Error::unsupported(
+                    "Replication group snapshots or retained primary deletion",
+                ));
+            }
+            let mut group = {
+                let mut db = store.lock()?;
+                let tx = db.transaction()?;
+                let mut group = load(
+                    &tx,
+                    ctx,
+                    "replicationgroup",
+                    &required(input, "ReplicationGroupId")?.to_lowercase(),
+                )?;
+                group["Status"] = json!("deleting");
+                for name in cluster_names(&group)? {
+                    if let Ok(mut doc) = load(&tx, ctx, "cluster", &name) {
+                        doc["CacheClusterStatus"] = json!("deleting");
+                        save(&tx, ctx, "cluster", &name, &doc)?;
+                    }
+                }
+                save(
+                    &tx,
+                    ctx,
+                    "replicationgroup",
+                    required(&group, "ReplicationGroupId")?,
+                    &group,
+                )?;
+                tx.commit()?;
+                group
+            };
+            close_connections(caches, &group).await?;
+            reconcile_group(store, caches, live, group.clone()).await?;
+            group["NodeGroups"][0]["Status"] = json!("deleting");
+            Ok(json!({"ReplicationGroup":public(group)}))
+        }
+        "TestFailover" => {
+            if required(input, "NodeGroupId")? != "0001" {
+                return Err(Error::new(
+                    "NodeGroupNotFoundFault",
+                    "Node group 0001 is required",
+                ));
+            }
+            let mut group = load(
+                &*store.lock()?,
+                ctx,
+                "replicationgroup",
+                &required(input, "ReplicationGroupId")?.to_lowercase(),
+            )?;
+            if group["AutomaticFailover"] != "enabled" || group["Status"] != "available" {
+                return Err(Error::new(
+                    "InvalidReplicationGroupState",
+                    "Failover requires an available group with automatic failover enabled",
+                ));
+            }
+            select_primary(store, caches, &mut group, true).await?;
+            reconcile_group(store, caches, live, group.clone()).await?;
+            Ok(
+                json!({"ReplicationGroup":public(load(&*store.lock()?,ctx,"replicationgroup",required(&group,"ReplicationGroupId")?)?)}),
+            )
+        }
+        "ModifyReplicationGroup" => {
+            let group = {
+                let mut db = store.lock()?;
+                let tx = db.transaction()?;
+                let group = modify(&tx, ctx, input)?;
+                tx.commit()?;
+                group
+            };
+            caches.refresh(store, live).await?;
+            reconcile_group(store, caches, live, group.clone()).await?;
+            Ok(
+                json!({"ReplicationGroup":public(load(&*store.lock()?,ctx,"replicationgroup",required(&group,"ReplicationGroupId")?)?)}),
+            )
+        }
+        _ => Err(Error::unsupported(action)),
+    }
+}
+fn create(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
+    let id = name(input, "ReplicationGroupId")?;
+    if id.len() > 40 {
+        return Err(invalid("ReplicationGroupId must not exceed 40 characters"));
+    }
+    absent(db, ctx, "replicationgroup", &id)?;
+    let description = description(input, "ReplicationGroupDescription")?;
+    let count = text(input, "NumCacheClusters")
+        .unwrap_or("1")
+        .parse::<usize>()
+        .ok()
+        .filter(|v| (1..=6).contains(v))
+        .ok_or_else(|| invalid("NumCacheClusters must be 1 to 6"))?;
+    let failover = boolean(input, "AutomaticFailoverEnabled", false)?;
+    let multi = boolean(input, "MultiAZEnabled", false)?;
+    if (failover && count < 2) || (multi && !failover) {
+        return Err(invalid(
+            "Automatic failover requires replicas; Multi-AZ requires automatic failover",
+        ));
+    }
+    let mut base = json!({"Engine":"redis","NumCacheNodes":"1"});
+    for (key, value) in input
+        .as_object()
+        .ok_or_else(|| invalid("Expected Query fields"))?
+    {
+        match key.as_str() {
+            "Action"
+            | "Version"
+            | "ReplicationGroupId"
+            | "ReplicationGroupDescription"
+            | "NumCacheClusters"
+            | "AutomaticFailoverEnabled"
+            | "MultiAZEnabled" => {}
+            "AtRestEncryptionEnabled" | "DataTieringEnabled" if value == "false" => {}
+            "ClusterMode" if value == "disabled" => {}
+            "Engine"
+            | "EngineVersion"
+            | "CacheNodeType"
+            | "CacheParameterGroupName"
+            | "CacheSubnetGroupName"
+            | "Port"
+            | "PreferredMaintenanceWindow"
+            | "AutoMinorVersionUpgrade"
+            | "SnapshotRetentionLimit"
+            | "SnapshotWindow"
+            | "NetworkType"
+            | "IpDiscovery"
+            | "TransitEncryptionEnabled" => {
+                base[key] = value.clone();
+            }
+            _ if key.starts_with("Tags.Tag.")
+                || key.starts_with("SecurityGroupIds.SecurityGroupId.") =>
+            {
+                base[key] = value.clone();
+            }
+            _ if key.starts_with("PreferredCacheClusterAZs.AvailabilityZone.") => {}
+            _ => {
+                return Err(Error::unsupported(&format!(
+                    "ElastiCache CreateReplicationGroup {key}"
+                )));
+            }
+        }
+    }
+    let mut zones = members(input, "PreferredCacheClusterAZs")?
+        .into_values()
+        .map(|v| required(&v, "Value").map(str::to_owned))
+        .collect::<Result<Vec<_>, _>>()?;
+    if !zones.is_empty() && zones.len() != count {
+        return Err(invalid(
+            "PreferredCacheClusterAZs must specify one zone per cache cluster",
+        ));
+    }
+    if zones.is_empty() {
+        let choices = if let Some(group) = text(&base, "CacheSubnetGroupName") {
+            let group = load(db, ctx, "subnetgroup", &group.to_lowercase())?;
+            group["Subnets"]
+                .as_array()
+                .expect("subnets")
+                .iter()
+                .map(|s| required(&s["SubnetAvailabilityZone"], "Name").map(str::to_owned))
+                .collect::<Result<BTreeSet<_>, _>>()?
+                .into_iter()
+                .collect::<Vec<_>>()
+        } else {
+            vec![
+                format!("{}a", ctx.region),
+                format!("{}b", ctx.region),
+                format!("{}c", ctx.region),
+            ]
+        };
+        zones = (0..count)
+            .map(|i| choices[i % choices.len()].clone())
+            .collect();
+    }
+    if multi && zones.iter().collect::<BTreeSet<_>>().len() < 2 {
+        return Err(invalid(
+            "Multi-AZ requires cache nodes in at least two availability zones",
+        ));
+    }
+    let mut clusters = vec![];
+    let mut nodes = vec![];
+    for (index, zone) in zones.into_iter().enumerate() {
+        let cluster = format!("{id}-{:03}", index + 1);
+        base["CacheClusterId"] = json!(cluster);
+        base["PreferredAvailabilityZone"] = json!(zone);
+        let mut doc = runtime::create(db, ctx, &base)?;
+        doc["ReplicationGroupId"] = json!(id);
+        nodes.push(json!({"CacheClusterId":cluster,"CacheNodeId":"0001","ReadEndpoint":doc["CacheNodes"][0]["Endpoint"],"PreferredAvailabilityZone":zone,"CurrentRole":if index==0{"primary"}else{"replica"}}));
+        save(db, ctx, "cluster", &cluster, &doc)?;
+        clusters.push(cluster);
+    }
+    let first = load(db, ctx, "cluster", &clusters[0])?;
+    let port = first["CacheNodes"][0]["Endpoint"]["Port"]
+        .as_u64()
+        .expect("port") as u16;
+    let primary = json!({"Address":allocate_address(port)?,"Port":port});
+    let reader = json!({"Address":allocate_address(port)?,"Port":port});
+    Ok(
+        json!({"ReplicationGroupId":id,"Description":description,"ARN":arn(ctx,"replicationgroup",&id),"Status":"creating","PendingModifiedValues":{},"MemberClusters":clusters,"NodeGroups":[{"NodeGroupId":"0001","Status":"creating","PrimaryEndpoint":primary,"ReaderEndpoint":reader,"NodeGroupMembers":nodes}],"SnapshottingClusterId":clusters[0],"AutomaticFailover":if failover{"enabled"}else{"disabled"},"MultiAZ":if multi{"enabled"}else{"disabled"},"SnapshotRetentionLimit":0,"SnapshotWindow":first["SnapshotWindow"],"ClusterEnabled":false,"CacheNodeType":first["CacheNodeType"],"AuthTokenEnabled":false,"TransitEncryptionEnabled":false,"AtRestEncryptionEnabled":false,"MemberClustersOutpostArns":[],"UserGroupIds":[],"LogDeliveryConfigurations":[],"ReplicationGroupCreateTime":chrono::Utc::now().to_rfc3339(),"DataTiering":"disabled","AutoMinorVersionUpgrade":first["AutoMinorVersionUpgrade"],"NetworkType":"ipv4","IpDiscovery":"ipv4","ClusterMode":"disabled","Engine":"redis","Tags":tags(input)?,"Local":{"Primary":clusters[0]}}),
+    )
+}
+fn modify(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
+    let id = required(input, "ReplicationGroupId")?.to_lowercase();
+    let mut group = load(db, ctx, "replicationgroup", &id)?;
+    if group["Status"] != "available" {
+        return Err(Error::new(
+            "InvalidReplicationGroupState",
+            "Group must be available",
+        ));
+    }
+    if !boolean(input, "ApplyImmediately", false)? {
+        return Err(Error::unsupported(
+            "Deferred replication updates; set ApplyImmediately=true",
+        ));
+    }
+    let mut clusters = cluster_names(&group)?
+        .into_iter()
+        .map(|n| load(db, ctx, "cluster", &n))
+        .collect::<Result<Vec<_>, _>>()?;
+    for (key, value) in input.as_object().expect("query") {
+        match key.as_str() {
+            "Action" | "Version" | "ReplicationGroupId" | "ApplyImmediately" => {}
+            "ReplicationGroupDescription" => {
+                group["Description"] = json!(description(input, key)?);
+            }
+            "AutomaticFailoverEnabled" => {
+                group["AutomaticFailover"] = json!(if boolean(input, key, false)? {
+                    "enabled"
+                } else {
+                    "disabled"
+                });
+            }
+            "MultiAZEnabled" => {
+                group["MultiAZ"] = json!(if boolean(input, key, false)? {
+                    "enabled"
+                } else {
+                    "disabled"
+                });
+            }
+            "CacheParameterGroupName" => {
+                let name = required(input, key)?.to_lowercase();
+                load(db, ctx, "parametergroup", &name)?;
+                for doc in &mut clusters {
+                    doc["CacheParameterGroup"][key] = json!(name);
+                    doc["CacheParameterGroup"]["ParameterApplyStatus"] = json!("applying");
+                }
+            }
+            "PreferredMaintenanceWindow" | "SnapshotWindow" => {
+                window(required(input, key)?, key == "PreferredMaintenanceWindow")?;
+                for doc in &mut clusters {
+                    doc[key] = value.clone();
+                }
+                if key == "SnapshotWindow" {
+                    group[key] = value.clone();
+                }
+            }
+            "AutoMinorVersionUpgrade" => {
+                let value = boolean(input, key, true)?;
+                group[key] = json!(value);
+                for doc in &mut clusters {
+                    doc[key] = json!(value);
+                }
+            }
+            "Engine" if value == "redis" => {}
+            "EngineVersion" if value == "7.0" || value == "7.0.15" => {}
+            "CacheNodeType" if value == &group["CacheNodeType"] => {}
+            "SnapshotRetentionLimit" if value == "0" => {}
+            "ClusterMode" if value == "disabled" => {}
+            _ => {
+                return Err(Error::unsupported(&format!(
+                    "ElastiCache ModifyReplicationGroup {key}"
+                )));
+            }
+        }
+    }
+    if (group["AutomaticFailover"] == "enabled" && clusters.len() < 2)
+        || (group["MultiAZ"] == "enabled"
+            && (group["AutomaticFailover"] != "enabled"
+                || clusters
+                    .iter()
+                    .filter_map(|c| c["PreferredAvailabilityZone"].as_str())
+                    .collect::<BTreeSet<_>>()
+                    .len()
+                    < 2))
+    {
+        return Err(invalid(
+            "Automatic failover requires replicas; Multi-AZ requires enabled failover and multiple availability zones",
+        ));
+    }
+    for doc in clusters {
+        save(db, ctx, "cluster", required(&doc, "CacheClusterId")?, &doc)?;
+    }
+    save(db, ctx, "replicationgroup", &id, &group)?;
+    Ok(group)
+}

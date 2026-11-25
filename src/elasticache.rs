@@ -5,6 +5,8 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+mod endpoints;
+mod replication;
 mod runtime;
 pub use runtime::{Caches, dispatch};
 mod protocol;
@@ -160,6 +162,34 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
             if action != "ListTagsForResource" {
                 doc["Tags"] = json!(current);
                 save(&tx, ctx, kind, name, &doc)?;
+                if kind == "replicationgroup" {
+                    for member in doc["MemberClusters"]
+                        .as_array()
+                        .ok_or_else(|| Error::internal("Invalid replication members"))?
+                    {
+                        let member = member
+                            .as_str()
+                            .ok_or_else(|| Error::internal("Invalid replication member"))?;
+                        let mut cluster = load(&tx, ctx, "cluster", member)?;
+                        let mut member_tags: BTreeMap<String, String> =
+                            serde_json::from_value(cluster["Tags"].clone())?;
+                        if action == "AddTagsToResource" {
+                            member_tags.extend(tags(input)?);
+                        } else {
+                            for value in members(input, "TagKeys")?.into_values() {
+                                member_tags.remove(required(&value, "Value")?);
+                            }
+                        }
+                        if member_tags.len() > 50 {
+                            return Err(Error::new(
+                                "TagQuotaPerResourceExceeded",
+                                "A member cluster would exceed 50 tags",
+                            ));
+                        }
+                        cluster["Tags"] = json!(member_tags);
+                        save(&tx, ctx, "cluster", member, &cluster)?;
+                    }
+                }
             }
             json!({"TagList":current.into_iter().map(|(k,v)|json!({"Key":k,"Value":v})).collect::<Vec<_>>()})
         }
@@ -333,6 +363,7 @@ fn load(db: &Connection, ctx: &Context, kind: &str, name: &str) -> Result<Value,
         let mut error = Error::new(
             match kind {
                 "cluster" => "CacheClusterNotFound",
+                "replicationgroup" => "ReplicationGroupNotFoundFault",
                 "parametergroup" => "CacheParameterGroupNotFound",
                 _ => "CacheSubnetGroupNotFoundFault",
             },
@@ -348,6 +379,7 @@ fn absent(db: &Connection, ctx: &Context, kind: &str, name: &str) -> Result<(), 
         Ok(_) => Err(Error::new(
             match kind {
                 "cluster" => "CacheClusterAlreadyExists",
+                "replicationgroup" => "ReplicationGroupAlreadyExists",
                 "parametergroup" => "CacheParameterGroupAlreadyExists",
                 _ => "CacheSubnetGroupAlreadyExists",
             },
@@ -401,7 +433,11 @@ fn resource<'a>(ctx: &Context, value: &'a str) -> Result<(&'a str, &'a str), Err
         .strip_prefix(&prefix)
         .and_then(|v| v.split_once(':'))
         .ok_or_else(|| invalid("ARN must belong to this account and region"))?;
-    if !matches!(kind, "cluster" | "subnetgroup" | "parametergroup") || name.is_empty() {
+    if !matches!(
+        kind,
+        "cluster" | "subnetgroup" | "parametergroup" | "replicationgroup"
+    ) || name.is_empty()
+    {
         return Err(invalid("Invalid ElastiCache ARN"));
     }
     Ok((kind, name))
@@ -499,6 +535,7 @@ fn members(input: &Value, prefix: &str) -> Result<BTreeMap<usize, Value>, Error>
         "ParameterNameValues" => "ParameterNameValue",
         "SubnetIds" => "SubnetIdentifier",
         "SecurityGroupIds" => "SecurityGroupId",
+        "PreferredCacheClusterAZs" => "AvailabilityZone",
         "CacheNodeIdsToReboot" => "CacheNodeId",
         _ => "member",
     };

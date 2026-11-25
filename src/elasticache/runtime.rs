@@ -18,7 +18,8 @@ use tokio::{
 pub struct Caches {
     executable: PathBuf,
     root: PathBuf,
-    children: Mutex<HashMap<String, Child>>,
+    pub(super) children: Mutex<HashMap<String, Child>>,
+    pub(super) endpoints: Mutex<HashMap<String, super::endpoints::Endpoints>>,
 }
 impl Caches {
     pub fn new(executable: PathBuf, data: &Path) -> Result<Self, Box<dyn std::error::Error>> {
@@ -33,15 +34,16 @@ impl Caches {
             executable,
             root: fs::canonicalize(root)?,
             children: Mutex::new(HashMap::new()),
+            endpoints: Mutex::new(HashMap::new()),
         })
     }
-    fn directory(&self, doc: &Value) -> Result<PathBuf, Error> {
+    pub(super) fn directory(&self, doc: &Value) -> Result<PathBuf, Error> {
         let id = required(&doc["Local"], "Id")?;
         uuid::Uuid::parse_str(id)
             .map_err(|_| Error::internal("Invalid cache directory identifier"))?;
         Ok(self.root.join(id))
     }
-    async fn version(&self) -> Result<(), Error> {
+    pub(super) async fn version(&self) -> Result<(), Error> {
         let mut cmd = Command::new(&self.executable);
         cmd.kill_on_drop(true).arg("--version");
         let output = tokio::time::timeout(Duration::from_secs(5), cmd.output())
@@ -57,17 +59,17 @@ impl Caches {
         }
         Ok(())
     }
-    async fn start(
+    pub(super) async fn start(
         &self,
         store: &Store,
         live: &mut HashMap<String, Child>,
         doc: &Value,
-    ) -> Result<(), Error> {
+    ) -> Result<bool, Error> {
         let id = required(&doc["Local"], "Id")?;
         let directory = self.directory(doc)?;
         if let Some(child) = live.get_mut(id) {
             if child.try_wait().map_err(runtime_error)?.is_none() {
-                return Ok(());
+                return Ok(false);
             }
             live.remove(id);
         }
@@ -94,6 +96,19 @@ impl Caches {
             json!(directory.to_string_lossy()),
             json!(directory.join("redis.pid").to_string_lossy())
         );
+        config.push_str("repl-diskless-sync-delay 0\nshutdown-on-sigterm force now\n");
+        if let Some(replication) = text(doc, "ReplicationGroupId") {
+            let topology = load(&*store.lock()?, &ctx, "replicationgroup", replication)?;
+            let primary = required(&topology["Local"], "Primary")?;
+            if doc["CacheClusterId"] != primary {
+                let source = load(&*store.lock()?, &ctx, "cluster", primary)?;
+                config.push_str(&format!(
+                    "replicaof {} {}\n",
+                    required(&source["CacheNodes"][0]["Endpoint"], "Address")?,
+                    source["CacheNodes"][0]["Endpoint"]["Port"]
+                ));
+            }
+        }
         for (key, value) in settings(&group) {
             config.push_str(&format!("{key} {}\n", json!(value)));
         }
@@ -142,7 +157,7 @@ impl Caches {
                 && manifest.exists()
             {
                 live.insert(id.into(), child);
-                return Ok(());
+                return Ok(true);
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -186,14 +201,20 @@ impl Caches {
             available(&mut doc);
             save_cluster(store, &doc)?;
         }
+        super::replication::reconcile(store, self, &mut live).await?;
         Ok(())
     }
     /// Detect exited children and apply durable parameter updates.
     pub async fn tick(&self, store: &Store) -> Result<(), Error> {
         let mut live = self.children.lock().await;
-        self.refresh(store, &mut live).await
+        self.refresh(store, &mut live).await?;
+        super::replication::reconcile(store, self, &mut live).await
     }
-    async fn refresh(&self, store: &Store, live: &mut HashMap<String, Child>) -> Result<(), Error> {
+    pub(super) async fn refresh(
+        &self,
+        store: &Store,
+        live: &mut HashMap<String, Child>,
+    ) -> Result<(), Error> {
         for mut doc in all_clusters(store)? {
             if doc["CacheClusterStatus"] != "available" {
                 continue;
@@ -222,7 +243,10 @@ impl Caches {
                 for (k, v) in settings(&group) {
                     args.extend([k, v]);
                 }
-                command(&doc, &args).await?;
+                if let Err(error) = command(&doc, &args).await {
+                    tracing::warn!(%error,cluster=%doc["CacheClusterId"],"Cache parameter application remains pending");
+                    continue;
+                }
                 doc["CacheParameterGroup"]["ParameterApplyStatus"] = json!("in-sync");
                 save_cluster(store, &doc)?;
             }
@@ -230,12 +254,13 @@ impl Caches {
         Ok(())
     }
     pub async fn stop_all(&self) {
+        self.endpoints.lock().await.clear();
         for (_, mut child) in self.children.lock().await.drain() {
             stop_child(&mut child).await;
         }
     }
 }
-async fn stop_child(child: &mut Child) {
+pub(super) async fn stop_child(child: &mut Child) {
     if let Some(pid) = child.id() {
         let _ = nix::sys::signal::kill(
             nix::unistd::Pid::from_raw(pid as i32),
@@ -249,7 +274,7 @@ async fn stop_child(child: &mut Child) {
         let _ = child.kill().await;
     }
 }
-async fn wait_previous(directory: &Path) -> Result<(), Error> {
+pub(super) async fn wait_previous(directory: &Path) -> Result<(), Error> {
     for _ in 0..200 {
         let alive = fs::read_to_string(directory.join("redis.pid"))
             .ok()
@@ -275,12 +300,12 @@ fn private_directory(path: &Path) -> std::io::Result<()> {
     }
     Ok(())
 }
-fn runtime_error(error: impl std::fmt::Display) -> Error {
+pub(super) fn runtime_error(error: impl std::fmt::Display) -> Error {
     let mut result = Error::new("CacheRuntimeError", error.to_string());
     result.status = StatusCode::SERVICE_UNAVAILABLE;
     result
 }
-fn context(doc: &Value) -> Result<Context, Error> {
+pub(super) fn context(doc: &Value) -> Result<Context, Error> {
     let parts: Vec<_> = required(doc, "ARN")?.split(':').collect();
     Ok(Context {
         account: parts[4].into(),
@@ -297,7 +322,7 @@ fn all_clusters(store: &Store) -> Result<Vec<Value>, Error> {
         .map(|r| Ok(serde_json::from_str(&r?)?))
         .collect()
 }
-fn save_cluster(store: &Store, doc: &Value) -> Result<(), Error> {
+pub(super) fn save_cluster(store: &Store, doc: &Value) -> Result<(), Error> {
     save(
         &*store.lock()?,
         &context(doc)?,
@@ -306,13 +331,13 @@ fn save_cluster(store: &Store, doc: &Value) -> Result<(), Error> {
         doc,
     )
 }
-fn available(doc: &mut Value) {
+pub(super) fn available(doc: &mut Value) {
     doc["CacheClusterStatus"] = json!("available");
     doc["Local"]["Initialized"] = json!(true);
     doc["CacheParameterGroup"]["ParameterApplyStatus"] = json!("in-sync");
     doc["CacheNodes"][0]["CacheNodeStatus"] = json!("available");
 }
-async fn command(doc: &Value, args: &[String]) -> Result<Vec<u8>, Error> {
+pub(super) async fn command(doc: &Value, args: &[String]) -> Result<Vec<u8>, Error> {
     tokio::time::timeout(Duration::from_secs(2), async {
         let endpoint = &doc["CacheNodes"][0]["Endpoint"];
         let address = required(endpoint, "Address")?;
@@ -374,6 +399,16 @@ pub async fn dispatch(
         }
         tracing::warn!(%error, "Cache parameter application remains pending");
     }
+    if matches!(
+        action,
+        "CreateReplicationGroup"
+            | "DescribeReplicationGroups"
+            | "ModifyReplicationGroup"
+            | "DeleteReplicationGroup"
+            | "TestFailover"
+    ) {
+        return super::replication::dispatch(store, caches, &mut live, ctx, action, input).await;
+    }
     match action {
         "CreateCacheCluster" => {
             caches.version().await?;
@@ -402,8 +437,10 @@ pub async fn dispatch(
                 list(&db, ctx, "cluster")?
             };
             let nodes = boolean(input, "ShowCacheNodeInfo", false)?;
+            let standalone = boolean(input, "ShowCacheClustersNotInReplicationGroups", false)?;
             let docs = docs
                 .into_iter()
+                .filter(|doc| !standalone || doc.get("ReplicationGroupId").is_none())
                 .map(|doc| {
                     let mut doc = public(doc);
                     if !nodes {
@@ -420,6 +457,12 @@ pub async fn dispatch(
             }
             let name = required(input, "CacheClusterId")?.to_lowercase();
             let mut doc = load(&*store.lock()?, ctx, "cluster", &name)?;
+            if doc.get("ReplicationGroupId").is_some() {
+                return Err(Error::new(
+                    "InvalidCacheClusterState",
+                    "Delete the replication group that owns this cluster",
+                ));
+            }
             doc["CacheClusterStatus"] = json!("deleting");
             save_cluster(store, &doc)?;
             if let Some(mut child) = live.remove(required(&doc["Local"], "Id")?) {
@@ -459,6 +502,12 @@ pub async fn dispatch(
         "ModifyCacheCluster" => {
             let name = required(input, "CacheClusterId")?.to_lowercase();
             let mut doc = load(&*store.lock()?, ctx, "cluster", &name)?;
+            if doc.get("ReplicationGroupId").is_some() {
+                return Err(Error::new(
+                    "InvalidCacheClusterState",
+                    "Modify the replication group that owns this cluster",
+                ));
+            }
             if doc["CacheClusterStatus"] != "available" {
                 return Err(Error::new(
                     "InvalidCacheClusterState",
@@ -520,7 +569,7 @@ pub async fn dispatch(
         _ => handle(store, ctx, action, input),
     }
 }
-fn create(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
+pub(super) fn create(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
     let name = name(input, "CacheClusterId")?;
     absent(db, ctx, "cluster", &name)?;
     if required(input, "Engine")? != "redis" {
@@ -578,18 +627,7 @@ fn create(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error>
         })
         .transpose()?
         .unwrap_or(6379);
-    let mut address = None;
-    for _ in 0..100 {
-        let random = uuid::Uuid::new_v4();
-        let bytes = random.as_bytes();
-        let ip = Ipv4Addr::new(127, 64 + (bytes[0] % 64), bytes[1], 1 + (bytes[2] % 254));
-        if TcpListener::bind((ip, port)).is_ok() {
-            address = Some(ip.to_string());
-            break;
-        }
-    }
-    let address =
-        address.ok_or_else(|| runtime_error("Could not allocate a loopback cache endpoint"))?;
+    let address = allocate_address(port)?;
     let maintenance = text(input, "PreferredMaintenanceWindow").unwrap_or("sun:05:00-sun:06:00");
     window(maintenance, true)?;
     let snapshot = text(input, "SnapshotWindow").unwrap_or("00:00-01:00");
@@ -641,7 +679,7 @@ fn create(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error>
     doc["CacheNodes"][0]["CustomerAvailabilityZone"] = doc["PreferredAvailabilityZone"].clone();
     Ok(doc)
 }
-fn window(value: &str, weekly: bool) -> Result<(), Error> {
+pub(super) fn window(value: &str, weekly: bool) -> Result<(), Error> {
     let sides: Vec<_> = value.split('-').collect();
     if sides.len() != 2 {
         return Err(invalid("Invalid maintenance or snapshot window"));
@@ -667,4 +705,18 @@ fn window(value: &str, weekly: bool) -> Result<(), Error> {
         }
     }
     Ok(())
+}
+
+pub(super) fn allocate_address(port: u16) -> Result<String, Error> {
+    for _ in 0..100 {
+        let random = uuid::Uuid::new_v4();
+        let bytes = random.as_bytes();
+        let ip = Ipv4Addr::new(127, 64 + (bytes[0] % 64), bytes[1], 1 + (bytes[2] % 254));
+        if TcpListener::bind((ip, port)).is_ok() {
+            return Ok(ip.to_string());
+        }
+    }
+    Err(runtime_error(
+        "Could not allocate a loopback cache endpoint",
+    ))
 }
