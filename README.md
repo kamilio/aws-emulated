@@ -142,6 +142,8 @@ A failed group creation stops any members already started and remains stopped ac
 
 Replication-group creation, description, tag/parameter/maintenance updates, deletion and failover are implemented. Creating from an existing primary, global groups, sharding, scaling replica counts and retaining the primary during group deletion remain unsupported. The replication SDK suite exercises real replica reads, reader distribution, write rejection on replicas, failover, restart, interrupted promotion/deletion, validation rollback, account/region isolation, stalled groups and service-module switching.
 
+The replication Terraform fixture provisions a three-node group in two availability zones and verifies real writes/replica reads, import, automatic primary failure, restart, parameter/tag/description updates, no-change plans and destruction. As with standalone clusters, an apply after import restores the provider-local `apply_immediately` setting.
+
 ## RDS / PostgreSQL
 
 Select `cli,rds` for RDS alone, or `cli,rds,ec2` to create the VPC subnets used by subnet groups. A subnet group requires existing subnets in this account and region, in one VPC and at least two availability zones. RDS-only builds can read a network catalog created by a previous EC2-enabled build. Group state, tags and parameter overrides survive restarts. Terraform tests exercise create, update, import, parameter removal/reset, zero-change refresh and destroy with AWS provider 6.70.0.
