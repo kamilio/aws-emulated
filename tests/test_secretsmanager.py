@@ -130,11 +130,11 @@ def test_secret_values_stages_and_policy_survive_crash(emulator):
     assert client.get_resource_policy(SecretId="persistent")["ResourcePolicy"] == '{"Statement": []}'
 
 
-def test_unsupported_custom_key_does_not_create_secret(aws, name):
+def test_missing_custom_key_does_not_create_secret(aws, name):
     client = aws("secretsmanager")
     with pytest.raises(ClientError) as error:
         client.create_secret(Name=name, SecretString="value", KmsKeyId="alias/custom")
-    assert error.value.response["Error"]["Code"] == "NotImplemented"
+    assert error.value.response["Error"]["Code"] in ("NotImplemented", "EncryptionFailure")
     with pytest.raises(ClientError) as error:
         client.describe_secret(SecretId=name)
     assert error.value.response["Error"]["Code"] == "ResourceNotFoundException"

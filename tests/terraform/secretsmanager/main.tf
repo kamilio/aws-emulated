@@ -13,6 +13,10 @@ variable "password" {
   default   = "local-development-password"
   sensitive = true
 }
+variable "enable_kms" {
+  type    = bool
+  default = false
+}
 provider "aws" {
   region                      = "us-east-1"
   access_key                  = "test"
@@ -21,12 +25,19 @@ provider "aws" {
   skip_metadata_api_check     = true
   skip_requesting_account_id  = true
   endpoints {
+    kms            = var.endpoint
     secretsmanager = var.endpoint
     sts            = var.endpoint
   }
   default_tags { tags = { Environment = "local" } }
 }
+resource "aws_kms_key" "app" {
+  count                   = var.enable_kms ? 1 : 0
+  description             = "Local secret encryption"
+  deletion_window_in_days = 7
+}
 resource "aws_secretsmanager_secret" "app" {
+  kms_key_id              = var.enable_kms ? aws_kms_key.app[0].arn : null
   name                    = "rust-terraform-app-secret"
   description             = "Local application credentials"
   recovery_window_in_days = 0

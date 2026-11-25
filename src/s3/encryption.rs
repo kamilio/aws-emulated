@@ -78,7 +78,7 @@ pub(super) fn headers(
             .ok_or_else(|| {
                 Error::unsupported("S3 AWS-managed KMS keys; supply a local KMS key ID or ARN")
             })?;
-        let key = crate::kms::s3_key_arn(db, &identity(db, bucket)?, key).map_err(relay)?;
+        let key = crate::kms::key_arn(db, &identity(db, bucket)?, key).map_err(relay)?;
         result.insert("x-amz-server-side-encryption-aws-kms-key-id".into(), key);
         let bucket_key = request
             .get("x-amz-server-side-encryption-bucket-key-enabled")
@@ -135,7 +135,7 @@ pub(super) fn encode(
         let id = headers
             .get("x-amz-server-side-encryption-aws-kms-key-id")
             .ok_or_else(|| Error::internal("Missing stored KMS key ID"))?;
-        crate::kms::encrypt_s3(db, &ctx, id, body, &context(&ctx, bucket, key, headers))
+        crate::kms::encrypt_data(db, &ctx, id, body, &context(&ctx, bucket, key, headers))
             .map(Some)
             .map_err(relay)
     }
@@ -163,7 +163,7 @@ pub(super) fn decode(
         let id = headers
             .get("x-amz-server-side-encryption-aws-kms-key-id")
             .ok_or_else(|| Error::internal("Missing stored KMS key ID"))?;
-        crate::kms::decrypt_s3(db, &ctx, id, &body, &context(&ctx, bucket, key, headers))
+        crate::kms::decrypt_data(db, &ctx, id, &body, &context(&ctx, bucket, key, headers))
             .map_err(relay)
     }
     #[cfg(not(feature = "kms"))]
