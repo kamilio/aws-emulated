@@ -2,6 +2,8 @@
 mod autoscaling;
 #[cfg(feature = "ec2")]
 mod ec2;
+#[cfg(feature = "elbv2")]
+mod elbv2;
 #[cfg(feature = "msk")]
 mod kafka;
 #[cfg(feature = "msk")]
@@ -85,6 +87,8 @@ struct Args {
 }
 
 struct App {
+    #[cfg(feature = "elbv2")]
+    load_balancers: elbv2::Listeners,
     #[cfg_attr(
         not(any(
             feature = "s3",
@@ -152,6 +156,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         store.clone(),
     )?);
     let app = Arc::new(App {
+        #[cfg(feature = "elbv2")]
+        load_balancers: elbv2::Listeners::new()?,
         #[cfg(feature = "lambda")]
         function_urls: lambda::Urls::new(
             store.clone(),
@@ -206,6 +212,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     msk::scram::reconcile(&app, true).await?;
     #[cfg(feature = "ec2")]
     ec2::instances::restore(&app).await?;
+    #[cfg(feature = "elbv2")]
+    elbv2::restore(&app)?;
+    #[cfg(feature = "elbv2")]
+    let load_balancer_monitor = tokio::spawn(elbv2::monitor(Arc::downgrade(&app)));
     #[cfg(feature = "s3")]
     let s3_notifications = {
         let app = Arc::downgrade(&app);
@@ -450,6 +460,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     ("sns", cfg!(feature = "sns")),
                     ("ec2", cfg!(feature = "ec2")),
                     ("autoscaling", cfg!(feature = "autoscaling")),
+                    ("elasticloadbalancing", cfg!(feature = "elbv2")),
                     ("sts", cfg!(feature = "sts")),
                     ("kafka", cfg!(feature = "msk")),
                     ("apigatewayv2", cfg!(feature = "apigatewayv2")),
@@ -485,6 +496,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         notification_worker.abort();
         let _ = notification_worker.await;
+    }
+    #[cfg(feature = "elbv2")]
+    {
+        load_balancer_monitor.abort();
+        let _ = load_balancer_monitor.await;
+        app.load_balancers.stop_all();
     }
     #[cfg(feature = "autoscaling")]
     {
@@ -691,6 +708,8 @@ async fn dispatch(
             )
             .await
         }
+        #[cfg(feature = "elbv2")]
+        "elbv2" => elbv2::handle(&app, &context, &request.action, &request.input).await,
         #[cfg(feature = "autoscaling")]
         "autoscaling" => autoscaling::handle(&app, &context, &request.action, &request.input),
         #[cfg(feature = "ec2")]

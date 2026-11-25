@@ -1,0 +1,747 @@
+use super::*;
+use axum::{
+    Router,
+    body::Bytes,
+    extract::{ConnectInfo, DefaultBodyLimit, State},
+    http::{HeaderMap, Method, StatusCode, Uri},
+    response::{IntoResponse, Response},
+};
+use std::{
+    collections::BTreeMap,
+    net::SocketAddr,
+    sync::{
+        Mutex, Weak,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+use tokio::task::JoinHandle;
+const LIMIT: usize = 128 * 1024 * 1024;
+
+pub(crate) struct Listeners {
+    pub(super) operations: Mutex<()>,
+    tasks: Mutex<BTreeMap<String, JoinHandle<()>>>,
+    client: reqwest::Client,
+}
+impl Listeners {
+    pub(crate) fn new() -> Result<Self, Error> {
+        // ALBs encrypt HTTPS target connections without validating target certificates.
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .danger_accept_invalid_certs(true)
+            .build()
+            .map_err(|e| Error::internal(e.to_string()))?;
+        Ok(Self {
+            operations: Mutex::new(()),
+            tasks: Mutex::new(BTreeMap::new()),
+            client,
+        })
+    }
+    pub(super) fn start(
+        &self,
+        app: &Arc<App>,
+        ctx: Context,
+        listener: &Value,
+        socket: std::net::TcpListener,
+    ) -> Result<(), Error> {
+        let id = required(listener, "ListenerArn")?.to_owned();
+        let socket = tokio::net::TcpListener::from_std(socket)
+            .map_err(|e| Error::internal(e.to_string()))?;
+        let state = Arc::new(Endpoint {
+            app: Arc::downgrade(app),
+            ctx,
+            listener: id.clone(),
+            sequence: AtomicU64::new(0),
+        });
+        let router = Router::new()
+            .fallback(invoke)
+            .layer(DefaultBodyLimit::max(LIMIT))
+            .with_state(state);
+        let task = tokio::spawn(async move {
+            if let Err(error) = axum::serve(
+                socket,
+                router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            {
+                tracing::error!(%error,"Load balancer listener stopped");
+            }
+        });
+        let mut tasks = self
+            .tasks
+            .lock()
+            .map_err(|_| Error::internal("Listener state is poisoned"))?;
+        if let Some(previous) = tasks.insert(id, task) {
+            previous.abort();
+        }
+        Ok(())
+    }
+    pub(super) fn stop(&self, arn: &str) -> Result<(), Error> {
+        if let Some(task) = self
+            .tasks
+            .lock()
+            .map_err(|_| Error::internal("Listener state is poisoned"))?
+            .remove(arn)
+        {
+            task.abort();
+        }
+        Ok(())
+    }
+    pub(crate) fn stop_all(&self) {
+        for (_, task) in std::mem::take(
+            &mut *self
+                .tasks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        ) {
+            task.abort();
+        }
+    }
+}
+impl Drop for Listeners {
+    fn drop(&mut self) {
+        self.stop_all();
+    }
+}
+struct Endpoint {
+    app: Weak<App>,
+    ctx: Context,
+    listener: String,
+    sequence: AtomicU64,
+}
+pub(crate) fn restore(app: &Arc<App>) -> Result<(), Error> {
+    let entries = {
+        let db = app.store.lock()?;
+        let mut statement = db
+            .prepare("SELECT account,region,document FROM elbv2_resources WHERE kind='listener'")?;
+        statement
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    for (account, region, raw) in entries {
+        let ctx = Context {
+            account,
+            region,
+            endpoint: app.endpoint.clone(),
+            identity: None,
+            access_key: String::new(),
+        };
+        let listener: Value = serde_json::from_str(&raw)?;
+        let (lb, _) = {
+            let db = app.store.lock()?;
+            load(
+                &db,
+                &ctx,
+                "loadbalancer",
+                required(&listener, "LoadBalancerArn")?,
+            )?
+        };
+        let socket = super::control::bind(&lb, &listener)?;
+        app.load_balancers.start(app, ctx, &listener, socket)?;
+    }
+    Ok(())
+}
+pub(super) fn status_match(matcher: &str, status: u16) -> Result<bool, Error> {
+    let mut matched = false;
+    for range in matcher.split(',') {
+        let (from, to) = range.split_once('-').unwrap_or((range, range));
+        let from = from
+            .parse::<u16>()
+            .map_err(|_| invalid("Invalid health status matcher"))?;
+        let to = to
+            .parse::<u16>()
+            .map_err(|_| invalid("Invalid health status matcher"))?;
+        if from < 200 || to > 499 || from > to {
+            return Err(invalid("Invalid health status matcher"));
+        }
+        matched |= (from..=to).contains(&status);
+    }
+    Ok(matched)
+}
+async fn address(
+    app: &Arc<App>,
+    ctx: &Context,
+    group: &Value,
+    target: &Value,
+    port: u16,
+) -> Result<String, Error> {
+    let id = required(target, "Id")?;
+    if group["TargetType"] == "instance" {
+        return ec2::instances::forward_port(app, ctx, id, port).await;
+    }
+    let instance = {
+        let db = app.store.lock()?;
+        ec2::list(&db, ctx, "instance")?.into_iter().find(|i| {
+            i["vpcId"] == group["VpcId"]
+                && i["privateIpAddress"] == id
+                && i["instanceState"]["name"] != "terminated"
+        })
+    };
+    if let Some(instance) = instance {
+        return ec2::instances::forward_port(app, ctx, required(&instance, "instanceId")?, port)
+            .await;
+    }
+    Ok(id.to_owned())
+}
+fn wildcard(pattern: &str, value: &str, ignore_case: bool) -> bool {
+    let (pattern, value) = if ignore_case {
+        (pattern.to_lowercase(), value.to_lowercase())
+    } else {
+        (pattern.to_owned(), value.to_owned())
+    };
+    let regex = format!(
+        "^{}$",
+        regex::escape(&pattern)
+            .replace("\\*", ".*")
+            .replace("\\?", ".")
+    );
+    regex::Regex::new(&regex).is_ok_and(|r| r.is_match(&value))
+}
+fn matches(
+    rule: &Value,
+    method: &Method,
+    uri: &Uri,
+    headers: &HeaderMap,
+    peer: SocketAddr,
+) -> bool {
+    list(rule, "Conditions").iter().all(|condition| {
+        let field = text(condition, "Field");
+        let config = match field {
+            "host-header" => "HostHeaderConfig",
+            "path-pattern" => "PathPatternConfig",
+            "http-request-method" => "HttpRequestMethodConfig",
+            "http-header" => "HttpHeaderConfig",
+            "query-string" => "QueryStringConfig",
+            "source-ip" => "SourceIpConfig",
+            _ => return false,
+        };
+        let values = list(&condition[config], "Values");
+        match field {
+            "host-header" => {
+                let host = headers
+                    .get("host")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or_default()
+                    .split(':')
+                    .next()
+                    .unwrap_or_default();
+                values
+                    .iter()
+                    .any(|v| v.as_str().is_some_and(|p| wildcard(p, host, true)))
+            }
+            "path-pattern" => values
+                .iter()
+                .any(|v| v.as_str().is_some_and(|p| wildcard(p, uri.path(), false))),
+            "http-request-method" => values.iter().any(|v| v == method.as_str()),
+            "http-header" => headers
+                .get_all(text(&condition[config], "HttpHeaderName"))
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .any(|v| {
+                    values
+                        .iter()
+                        .any(|p| p.as_str().is_some_and(|p| wildcard(p, v, true)))
+                }),
+            "query-string" => values.iter().any(|v| {
+                url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes()).any(
+                    |(key, value)| {
+                        (v.get("Key").is_none() || wildcard(text(v, "Key"), &key, true))
+                            && wildcard(text(v, "Value"), &value, true)
+                    },
+                )
+            }),
+            "source-ip" => values.iter().any(|v| {
+                v.as_str()
+                    .and_then(|s| s.parse::<ipnet::IpNet>().ok())
+                    .is_some_and(|net| net.contains(&peer.ip()))
+            }),
+            _ => false,
+        }
+    })
+}
+fn hop(name: &str, headers: &HeaderMap) -> bool {
+    matches!(
+        name,
+        "connection"
+            | "content-length"
+            | "transfer-encoding"
+            | "keep-alive"
+            | "proxy-authenticate"
+            | "proxy-authorization"
+            | "te"
+            | "trailer"
+            | "upgrade"
+    ) || headers
+        .get_all("connection")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .any(|v| v.trim().eq_ignore_ascii_case(name))
+}
+async fn invoke(
+    State(endpoint): State<Arc<Endpoint>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let Some(app) = endpoint.app.upgrade() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let result = serve(&app, &endpoint, peer, method, &uri, &headers, body).await;
+    match result {
+        Ok(response) => response,
+        Err(error) => {
+            tracing::debug!(%error,"Load balancer request failed");
+            (error.status, error.message).into_response()
+        }
+    }
+}
+fn failure(status: StatusCode, message: &str) -> Error {
+    let mut error = Error::new("LoadBalancerError", message);
+    error.status = status;
+    error
+}
+async fn serve(
+    app: &Arc<App>,
+    endpoint: &Endpoint,
+    peer: SocketAddr,
+    method: Method,
+    uri: &Uri,
+    headers: &HeaderMap,
+    body: Bytes,
+) -> Result<Response, Error> {
+    let (listener, listener_settings, lb_settings, action) = {
+        let db = app.store.lock()?;
+        let (listener, settings) = load(&db, &endpoint.ctx, "listener", &endpoint.listener)?;
+        let (_, lb_settings) = load(
+            &db,
+            &endpoint.ctx,
+            "loadbalancer",
+            required(&listener, "LoadBalancerArn")?,
+        )?;
+        let mut rules = resources(&db, &endpoint.ctx, "rule")?
+            .into_iter()
+            .filter(|(_, p)| p["listener"] == endpoint.listener)
+            .map(|(r, _)| r)
+            .collect::<Vec<_>>();
+        rules.sort_by_key(|r| text(r, "Priority").parse::<u32>().unwrap_or(u32::MAX));
+        let rule = rules
+            .iter()
+            .find(|r| r["IsDefault"] == true || matches(r, &method, uri, headers, peer))
+            .ok_or_else(|| failure(StatusCode::SERVICE_UNAVAILABLE, "No listener action"))?;
+        let action = rule["Actions"][0].clone();
+        (listener, settings, lb_settings, action)
+    };
+    let mut response = match text(&action, "Type") {
+        "fixed-response" => {
+            let config = &action["FixedResponseConfig"];
+            let status = text(config, "StatusCode")
+                .parse::<u16>()
+                .ok()
+                .and_then(|v| StatusCode::from_u16(v).ok())
+                .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+            let content_type = config["ContentType"].as_str().unwrap_or("text/plain");
+            (
+                status,
+                [("content-type", content_type)],
+                text(config, "MessageBody").to_owned(),
+            )
+                .into_response()
+        }
+        "redirect" => {
+            let config = &action["RedirectConfig"];
+            let host = headers
+                .get("host")
+                .and_then(|h| h.to_str().ok())
+                .unwrap_or("localhost");
+            let hostname = host.split(':').next().unwrap_or(host);
+            let port = listener["Port"].to_string();
+            let path = uri.path().trim_start_matches('/');
+            let query = uri.query().unwrap_or_default();
+            let expand = |value: &str| {
+                value
+                    .replace("#{protocol}", "http")
+                    .replace("#{host}", hostname)
+                    .replace("#{port}", &port)
+                    .replace("#{path}", path)
+                    .replace("#{query}", query)
+            };
+            let protocol =
+                expand(config["Protocol"].as_str().unwrap_or("#{protocol}")).to_lowercase();
+            let host = expand(config["Host"].as_str().unwrap_or("#{host}"));
+            let port = expand(config["Port"].as_str().unwrap_or("#{port}"));
+            let path = expand(config["Path"].as_str().unwrap_or("/#{path}"));
+            let query = expand(config["Query"].as_str().unwrap_or("#{query}"));
+            let mut location = format!("{protocol}://{host}");
+            if !((protocol == "http" && port == "80") || (protocol == "https" && port == "443")) {
+                location.push(':');
+                location.push_str(&port);
+            }
+            location.push_str(&path);
+            if !query.is_empty() {
+                location.push('?');
+                location.push_str(&query);
+            }
+            let status = if config["StatusCode"] == "HTTP_301" {
+                StatusCode::MOVED_PERMANENTLY
+            } else {
+                StatusCode::FOUND
+            };
+            (status, [("location", location)]).into_response()
+        }
+        "forward" => {
+            let (group, private) = {
+                let db = app.store.lock()?;
+                load(
+                    &db,
+                    &endpoint.ctx,
+                    "targetgroup",
+                    required(&action, "TargetGroupArn")?,
+                )?
+            };
+            let active = list(&private, "targets")
+                .into_iter()
+                .filter(|t| t.get("removeAt").is_none())
+                .collect::<Vec<_>>();
+            let healthy = active
+                .iter()
+                .filter(|t| t["health"]["State"] == "healthy")
+                .collect::<Vec<_>>();
+            let candidates = if healthy.is_empty() {
+                active.iter().collect::<Vec<_>>()
+            } else {
+                healthy
+            };
+            if candidates.is_empty() {
+                return Err(failure(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "No registered targets",
+                ));
+            }
+            let index =
+                endpoint.sequence.fetch_add(1, Ordering::Relaxed) as usize % candidates.len();
+            let target = &candidates[index]["Target"];
+            let port = target["Port"].as_u64().expect("target port") as u16;
+            let address = address(app, &endpoint.ctx, &group, target, port)
+                .await
+                .map_err(|_| failure(StatusCode::BAD_GATEWAY, "Target instance is unavailable"))?;
+            let target_url = format!(
+                "{}://{address}:{port}{}",
+                text(&group, "Protocol").to_lowercase(),
+                uri.path_and_query().map(|v| v.as_str()).unwrap_or("/")
+            );
+            let settings = &lb_settings["attributes"];
+            let mut forwarded = HeaderMap::new();
+            for (name, value) in headers {
+                if !hop(name.as_str(), headers) {
+                    forwarded.append(name.clone(), value.clone());
+                }
+            }
+            let forwarded_for = match text(settings, "routing.http.xff_header_processing.mode") {
+                "remove" => None,
+                "preserve" => headers.get("x-forwarded-for").cloned(),
+                _ => {
+                    let client = if settings["routing.http.xff_client_port.enabled"] == "true" {
+                        peer.to_string()
+                    } else {
+                        peer.ip().to_string()
+                    };
+                    let value = headers
+                        .get("x-forwarded-for")
+                        .and_then(|v| v.to_str().ok())
+                        .map(|v| format!("{v}, {client}"))
+                        .unwrap_or(client);
+                    Some(value.parse().expect("forwarded address"))
+                }
+            };
+            forwarded.remove("x-forwarded-for");
+            if let Some(value) = forwarded_for {
+                forwarded.insert("x-forwarded-for", value);
+            }
+            forwarded.insert("x-forwarded-proto", "http".parse().expect("protocol"));
+            forwarded.insert(
+                "x-forwarded-port",
+                listener["Port"].to_string().parse().expect("port"),
+            );
+            if settings["routing.http.preserve_host_header.enabled"] != "true"
+                && let Some(host) = headers.get("host").and_then(|v| v.to_str().ok())
+            {
+                let host = host.split(':').next().unwrap_or(host);
+                let host = if listener["Port"] == 80 {
+                    host.to_owned()
+                } else {
+                    format!("{host}:{}", listener["Port"])
+                };
+                forwarded.insert(
+                    "host",
+                    host.parse()
+                        .map_err(|_| failure(StatusCode::BAD_REQUEST, "Invalid host"))?,
+                );
+            }
+            let timeout = text(settings, "idle_timeout.timeout_seconds")
+                .parse::<u64>()
+                .unwrap_or(60);
+            let mut upstream = app
+                .load_balancers
+                .client
+                .request(method, &target_url)
+                .headers(forwarded)
+                .body(body)
+                .timeout(Duration::from_secs(timeout))
+                .send()
+                .await
+                .map_err(|e| {
+                    failure(
+                        if e.is_timeout() {
+                            StatusCode::GATEWAY_TIMEOUT
+                        } else {
+                            StatusCode::BAD_GATEWAY
+                        },
+                        "Target request failed",
+                    )
+                })?;
+            let status = upstream.status();
+            let mut response_headers = upstream.headers().clone();
+            let remove = response_headers
+                .keys()
+                .filter(|n| hop(n.as_str(), &response_headers))
+                .cloned()
+                .collect::<Vec<_>>();
+            for name in remove {
+                response_headers.remove(name);
+            }
+            let mut body = Vec::new();
+            while let Some(chunk) = upstream
+                .chunk()
+                .await
+                .map_err(|_| failure(StatusCode::BAD_GATEWAY, "Target response failed"))?
+            {
+                if body.len().saturating_add(chunk.len()) > LIMIT {
+                    return Err(failure(
+                        StatusCode::BAD_GATEWAY,
+                        "Target response exceeds local size limit",
+                    ));
+                }
+                body.extend_from_slice(&chunk);
+            }
+            (status, response_headers, body).into_response()
+        }
+        _ => {
+            return Err(failure(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Unsupported listener action",
+            ));
+        }
+    };
+    if listener_settings["attributes"]["routing.http.response.server.enabled"] != "false" {
+        response
+            .headers_mut()
+            .insert("server", "awselb/2.0".parse().expect("server"));
+    }
+    Ok(response)
+}
+
+struct Probe {
+    ctx: Context,
+    group: Value,
+    target: Value,
+}
+fn probes(app: &App, limit: usize) -> Result<Vec<Probe>, Error> {
+    let mut db = app.store.lock()?;
+    let tx = db.transaction()?;
+    let now = chrono::Utc::now().timestamp_millis();
+    let rows = {
+        let mut stmt = tx.prepare(
+            "SELECT account,region,document,internal FROM elbv2_resources WHERE kind='targetgroup'",
+        )?;
+        stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?
+    };
+    let mut jobs = vec![];
+    for (account, region, doc, raw) in rows {
+        let ctx = Context {
+            account,
+            region,
+            endpoint: app.endpoint.clone(),
+            identity: None,
+            access_key: String::new(),
+        };
+        let group: Value = serde_json::from_str(&doc)?;
+        let mut private: Value = serde_json::from_str(&raw)?;
+        let associated =
+            !super::control::associations(&tx, &ctx, required(&group, "TargetGroupArn")?)?
+                .is_empty();
+        let targets = private["targets"]
+            .as_array_mut()
+            .ok_or_else(|| Error::internal("Missing target list"))?;
+        let previous = targets.len();
+        targets.retain(|t| t["removeAt"].as_i64().is_none_or(|time| time > now));
+        let mut changed = previous != targets.len();
+        for target in targets.iter_mut() {
+            if associated
+                && jobs.len() < limit
+                && target.get("removeAt").is_none()
+                && target["nextCheck"].as_i64().unwrap_or(0) <= now
+            {
+                changed = true;
+                target["nextCheck"] =
+                    json!(now + group["HealthCheckIntervalSeconds"].as_i64().unwrap_or(30) * 1000);
+                jobs.push(Probe {
+                    ctx: ctx.clone(),
+                    group: group.clone(),
+                    target: target.clone(),
+                });
+            }
+        }
+        if changed {
+            save(&tx, &ctx, "targetgroup", &group, &private)?;
+        }
+    }
+    tx.commit()?;
+    Ok(jobs)
+}
+async fn probe(app: &Arc<App>, job: Probe) -> Result<(), Error> {
+    let port = if job.group["HealthCheckPort"] == "traffic-port" {
+        job.target["Target"]["Port"].as_u64().expect("port") as u16
+    } else {
+        text(&job.group, "HealthCheckPort")
+            .parse::<u16>()
+            .expect("health port")
+    };
+    let status = async {
+        let address = address(app, &job.ctx, &job.group, &job.target["Target"], port).await?;
+        let endpoint = format!(
+            "{}://{address}:{port}{}",
+            text(&job.group, "HealthCheckProtocol").to_lowercase(),
+            text(&job.group, "HealthCheckPath")
+        );
+        let response = app
+            .load_balancers
+            .client
+            .get(endpoint)
+            .header("user-agent", "ELB-HealthChecker/2.0")
+            .timeout(Duration::from_secs(
+                job.group["HealthCheckTimeoutSeconds"].as_u64().unwrap_or(5),
+            ))
+            .send()
+            .await
+            .map_err(|e| {
+                Error::new(
+                    if e.is_timeout() {
+                        "Target.Timeout"
+                    } else {
+                        "Target.FailedHealthChecks"
+                    },
+                    e.to_string(),
+                )
+            })?;
+        if status_match(
+            required(&job.group["Matcher"], "HttpCode")?,
+            response.status().as_u16(),
+        )? {
+            Ok(())
+        } else {
+            Err(Error::new(
+                "Target.ResponseCodeMismatch",
+                format!(
+                    "Health checks failed with these codes: [{}]",
+                    response.status().as_u16()
+                ),
+            ))
+        }
+    }
+    .await;
+    let mut db = app.store.lock()?;
+    let tx = db.transaction()?;
+    let (group, mut private) = match load(
+        &tx,
+        &job.ctx,
+        "targetgroup",
+        required(&job.group, "TargetGroupArn")?,
+    ) {
+        Ok(v) => v,
+        Err(e) if e.code == "TargetGroupNotFound" => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    for key in [
+        "HealthCheckProtocol",
+        "HealthCheckPort",
+        "HealthCheckPath",
+        "HealthCheckTimeoutSeconds",
+        "Matcher",
+    ] {
+        if group[key] != job.group[key] {
+            return Ok(());
+        }
+    }
+    if let Some(target) = private["targets"]
+        .as_array_mut()
+        .ok_or_else(|| Error::internal("Missing targets"))?
+        .iter_mut()
+        .find(|t| t["generation"] == job.target["generation"] && t.get("removeAt").is_none())
+    {
+        match status {
+            Ok(()) => {
+                target["failures"] = json!(0);
+                target["successes"] = json!(target["successes"].as_u64().unwrap_or(0) + 1);
+                if target["health"]["State"] == "initial"
+                    || target["successes"].as_u64().unwrap_or(0)
+                        >= group["HealthyThresholdCount"].as_u64().unwrap_or(5)
+                {
+                    target["health"] = json!({"State":"healthy"});
+                }
+            }
+            Err(error) => {
+                target["successes"] = json!(0);
+                target["failures"] = json!(target["failures"].as_u64().unwrap_or(0) + 1);
+                if target["failures"].as_u64().unwrap_or(0)
+                    >= group["UnhealthyThresholdCount"].as_u64().unwrap_or(2)
+                {
+                    target["health"] = json!({"State":"unhealthy","Reason":if error.code.starts_with("Target."){error.code.as_str()}else{"Target.FailedHealthChecks"},"Description":error.message});
+                }
+            }
+        }
+        save(&tx, &job.ctx, "targetgroup", &group, &private)?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+pub(crate) async fn monitor(app: Weak<App>) {
+    let mut interval = tokio::time::interval(Duration::from_millis(200));
+    let mut tasks = tokio::task::JoinSet::new();
+    loop {
+        tokio::select! {_=interval.tick()=>{},result=tasks.join_next(),if !tasks.is_empty()=>{if let Some(Err(error))=result{tracing::error!(%error,"Load balancer health check task failed");}}}
+        let Some(app) = app.upgrade() else {
+            return;
+        };
+        match probes(&app, 32usize.saturating_sub(tasks.len())) {
+            Ok(jobs) => {
+                for job in jobs {
+                    let app = app.clone();
+                    tasks.spawn(async move {
+                        if let Err(error) = probe(&app, job).await {
+                            tracing::error!(%error,"Load balancer health check failed");
+                        }
+                    });
+                }
+            }
+            Err(error) => tracing::error!(%error,"Cannot schedule load balancer health checks"),
+        }
+    }
+}

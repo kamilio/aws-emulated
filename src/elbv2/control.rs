@@ -1,0 +1,986 @@
+use super::*;
+use std::net::TcpListener;
+
+fn name(input: &Value) -> Result<&str, Error> {
+    let name = required(input, "Name")?;
+    if name.len() > 32
+        || name.starts_with('-')
+        || name.ends_with('-')
+        || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return Err(invalid("Invalid resource name"));
+    }
+    Ok(name)
+}
+fn network(db: &Connection, ctx: &Context, input: &Value, lb: &mut Value) -> Result<(), Error> {
+    if input.get("SubnetMappings").is_some() {
+        return Err(Error::unsupported("Subnet mappings"));
+    }
+    let subnets = strings(input, "Subnets");
+    if !subnets.is_empty() {
+        let mut zones = BTreeSet::new();
+        let mut vpc = None;
+        let mut placements = vec![];
+        for id in subnets {
+            let subnet = ec2::load(db, ctx, "subnet", &id).map_err(|e| invalid(e.message))?;
+            if !zones.insert(text(&subnet, "availabilityZone").to_owned()) {
+                return Err(invalid("Only one subnet per Availability Zone is allowed"));
+            }
+            if vpc.as_ref().is_some_and(|id| id != &subnet["vpcId"]) {
+                return Err(invalid("Subnets must belong to one VPC"));
+            }
+            vpc = Some(subnet["vpcId"].clone());
+            placements.push(json!({"ZoneName":subnet["availabilityZone"],"SubnetId":id,"LoadBalancerAddresses":[]}));
+        }
+        if zones.len() < 2 {
+            return Err(invalid(
+                "An application load balancer requires at least two Availability Zones",
+            ));
+        }
+        lb["VpcId"] = vpc.expect("subnets");
+        lb["AvailabilityZones"] = json!(placements);
+    }
+    if !lb["AvailabilityZones"].is_array() {
+        return Err(invalid("Subnets are required"));
+    }
+    if input.get("SecurityGroups").is_some() {
+        lb["SecurityGroups"] = input["SecurityGroups"].clone();
+    }
+    if !lb["SecurityGroups"].is_array() {
+        let group = ec2::list(db, ctx, "security-group")?
+            .into_iter()
+            .find(|g| g["vpcId"] == lb["VpcId"] && g["groupName"] == "default")
+            .ok_or_else(|| invalid("Default security group is missing"))?;
+        lb["SecurityGroups"] = json!([group["groupId"]]);
+    }
+    for id in strings(lb, "SecurityGroups") {
+        let group = ec2::load(db, ctx, "security-group", &id).map_err(|e| invalid(e.message))?;
+        if group["vpcId"] != lb["VpcId"] {
+            return Err(invalid("Security group belongs to a different VPC"));
+        }
+    }
+    Ok(())
+}
+fn defaults(kind: &str) -> Value {
+    match kind {
+        "loadbalancer" => json!({
+            "deletion_protection.enabled":"false","load_balancing.cross_zone.enabled":"true","zonal_shift.config.enabled":"false",
+            "idle_timeout.timeout_seconds":"60","client_keep_alive.seconds":"3600",
+            "routing.http2.enabled":"true","routing.http.desync_mitigation_mode":"defensive",
+            "routing.http.drop_invalid_header_fields.enabled":"false","routing.http.preserve_host_header.enabled":"false",
+            "routing.http.x_amzn_tls_version_and_cipher_suite.enabled":"false","routing.http.xff_client_port.enabled":"false",
+            "routing.http.xff_header_processing.mode":"append","waf.fail_open.enabled":"false",
+            "access_logs.s3.enabled":"false","access_logs.s3.bucket":"","access_logs.s3.prefix":"",
+            "connection_logs.s3.enabled":"false","connection_logs.s3.bucket":"","connection_logs.s3.prefix":"",
+            "health_check_logs.s3.enabled":"false","health_check_logs.s3.bucket":"","health_check_logs.s3.prefix":""
+        }),
+        "targetgroup" => json!({
+            "deregistration_delay.timeout_seconds":"300","stickiness.enabled":"false","stickiness.type":"lb_cookie",
+            "stickiness.lb_cookie.duration_seconds":"86400","stickiness.app_cookie.duration_seconds":"86400","stickiness.app_cookie.cookie_name":"",
+            "load_balancing.cross_zone.enabled":"use_load_balancer_configuration","load_balancing.algorithm.type":"round_robin",
+            "load_balancing.algorithm.anomaly_mitigation":"off","slow_start.duration_seconds":"0",
+            "target_group_health.dns_failover.minimum_healthy_targets.count":"1","target_group_health.dns_failover.minimum_healthy_targets.percentage":"off",
+            "target_group_health.unhealthy_state_routing.minimum_healthy_targets.count":"1","target_group_health.unhealthy_state_routing.minimum_healthy_targets.percentage":"off"
+        }),
+        _ => json!({"routing.http.response.server.enabled":"true"}),
+    }
+}
+fn attributes(kind: &str, private: &mut Value, input: &Value) -> Result<Value, Error> {
+    let default = defaults(kind);
+    if !private["attributes"].is_object() {
+        private["attributes"] = default.clone();
+    }
+    for attr in list(input, "Attributes") {
+        let key = required(&attr, "Key")?;
+        let value = required(&attr, "Value").or_else(|error| {
+            if attr["Value"] == "" {
+                Ok("")
+            } else {
+                Err(error)
+            }
+        })?;
+        let valid = match (kind, key) {
+            (
+                "loadbalancer",
+                "deletion_protection.enabled"
+                | "routing.http.preserve_host_header.enabled"
+                | "routing.http.xff_client_port.enabled",
+            ) => matches!(value, "true" | "false"),
+            ("loadbalancer", "idle_timeout.timeout_seconds") => {
+                value.parse::<u64>().is_ok_and(|n| (1..=4000).contains(&n))
+            }
+            ("loadbalancer", "routing.http.xff_header_processing.mode") => {
+                matches!(value, "append" | "preserve" | "remove")
+            }
+            ("targetgroup", "deregistration_delay.timeout_seconds") => {
+                value.parse::<u64>().is_ok_and(|n| n <= 3600)
+            }
+            ("listener", "routing.http.response.server.enabled") => {
+                matches!(value, "true" | "false")
+            }
+            _ => default.get(key).is_some_and(|v| v == value),
+        };
+        if !valid {
+            return Err(Error::unsupported(&format!("Attribute {key}={value}")));
+        }
+        private["attributes"][key] = json!(value);
+    }
+    Ok(
+        json!({"Attributes":private["attributes"].as_object().expect("attributes").iter().map(|(key,value)|json!({"Key":key,"Value":value})).collect::<Vec<_>>()}),
+    )
+}
+fn health(group: &mut Value, input: &Value, create: bool) -> Result<(), Error> {
+    for (key, default) in [
+        ("HealthCheckProtocol", "HTTP"),
+        ("HealthCheckPort", "traffic-port"),
+        ("HealthCheckPath", "/"),
+    ] {
+        if create || input.get(key).is_some() {
+            group[key] = json!(input[key].as_str().unwrap_or(default));
+        }
+    }
+    if !matches!(text(group, "HealthCheckProtocol"), "HTTP" | "HTTPS") {
+        return Err(Error::unsupported("Health check protocol"));
+    }
+    let port = text(group, "HealthCheckPort");
+    if port != "traffic-port" && !port.parse::<u16>().is_ok_and(|p| p > 0) {
+        return Err(invalid("Invalid health check port"));
+    }
+    if !text(group, "HealthCheckPath").starts_with('/') {
+        return Err(invalid("Health check path must start with /"));
+    }
+    if input.get("HealthCheckEnabled").is_some() && !boolean(input, "HealthCheckEnabled", true)? {
+        return Err(invalid(
+            "Health checks cannot be disabled for instance/IP targets",
+        ));
+    }
+    group["HealthCheckEnabled"] = json!(true);
+    for (key, default, min, max) in [
+        ("HealthCheckIntervalSeconds", 30, 5, 300),
+        ("HealthCheckTimeoutSeconds", 5, 2, 120),
+        ("HealthyThresholdCount", 5, 2, 10),
+        ("UnhealthyThresholdCount", 2, 2, 10),
+    ] {
+        if create || input.get(key).is_some() {
+            group[key] = json!(integer(input, key, default, min, max)?);
+        }
+    }
+    if create || input.get("Matcher").is_some() {
+        group["Matcher"] = input
+            .get("Matcher")
+            .cloned()
+            .unwrap_or(json!({"HttpCode":"200"}));
+    }
+    if group["Matcher"].get("GrpcCode").is_some() {
+        return Err(Error::unsupported("gRPC health checks"));
+    }
+    runtime::status_match(required(&group["Matcher"], "HttpCode")?, 200)?;
+    Ok(())
+}
+fn actions(
+    db: &Connection,
+    ctx: &Context,
+    lb: &Value,
+    input: &Value,
+    field: &str,
+) -> Result<Value, Error> {
+    let mut actions = list(input, field);
+    if actions.len() != 1 {
+        return Err(Error::unsupported(
+            "Exactly one terminal action is supported",
+        ));
+    }
+    let action = &mut actions[0];
+    if action.get("Order").is_some() {
+        action["Order"] = json!(integer(action, "Order", 1, 1, 50000)?);
+    }
+    match required(action, "Type")? {
+        "forward" => {
+            if action.get("ForwardConfig").is_some() {
+                let groups = list(&action["ForwardConfig"], "TargetGroups");
+                if groups.len() != 1
+                    || action["ForwardConfig"]["TargetGroupStickinessConfig"]["Enabled"] == "true"
+                {
+                    return Err(Error::unsupported(
+                        "Weighted or sticky target-group forwarding",
+                    ));
+                }
+                let selected = required(&groups[0], "TargetGroupArn")?;
+                if action.get("TargetGroupArn").is_some() && action["TargetGroupArn"] != selected {
+                    return Err(invalid("Forward target group ARNs differ"));
+                }
+                action["TargetGroupArn"] = json!(selected);
+                if action["ForwardConfig"]["TargetGroups"][0]
+                    .get("Weight")
+                    .is_some()
+                {
+                    let weight = integer(&groups[0], "Weight", 1, 1, 999)?;
+                    action["ForwardConfig"]["TargetGroups"][0]["Weight"] = json!(weight);
+                }
+                if action["ForwardConfig"]
+                    .get("TargetGroupStickinessConfig")
+                    .is_some()
+                {
+                    action["ForwardConfig"]["TargetGroupStickinessConfig"]["Enabled"] =
+                        json!(false);
+                    let config = &action["ForwardConfig"]["TargetGroupStickinessConfig"];
+                    if config.get("DurationSeconds").is_some() {
+                        let n = integer(config, "DurationSeconds", 1, 1, 604800)?;
+                        action["ForwardConfig"]["TargetGroupStickinessConfig"]["DurationSeconds"] =
+                            json!(n);
+                    }
+                }
+            }
+            let (target, _) = load(db, ctx, "targetgroup", required(action, "TargetGroupArn")?)?;
+            if target["VpcId"] != lb["VpcId"] {
+                return Err(invalid("Target group and load balancer VPCs differ"));
+            }
+        }
+        "fixed-response" => {
+            let config = &action["FixedResponseConfig"];
+            let code = required(config, "StatusCode")?
+                .parse::<u16>()
+                .map_err(|_| invalid("Invalid fixed response status"))?;
+            if !(200..=599).contains(&code)
+                || (300..=399).contains(&code)
+                || text(config, "MessageBody").len() > 1024
+            {
+                return Err(invalid("Invalid fixed response"));
+            }
+            if !matches!(
+                text(config, "ContentType"),
+                "" | "text/plain"
+                    | "text/css"
+                    | "text/html"
+                    | "application/javascript"
+                    | "application/json"
+            ) {
+                return Err(invalid("Invalid fixed response content type"));
+            }
+        }
+        "redirect" => {
+            let config = &action["RedirectConfig"];
+            if !matches!(text(config, "StatusCode"), "HTTP_301" | "HTTP_302") {
+                return Err(invalid("Invalid redirect status"));
+            }
+            if !matches!(
+                text(config, "Protocol"),
+                "" | "HTTP" | "HTTPS" | "#{protocol}"
+            ) {
+                return Err(invalid("Invalid redirect protocol"));
+            }
+            if !text(config, "Path").is_empty() && !text(config, "Path").starts_with('/') {
+                return Err(invalid("Invalid redirect path"));
+            }
+        }
+        _ => return Err(Error::unsupported("Listener action")),
+    }
+    Ok(json!(actions))
+}
+fn conditions(input: &Value) -> Result<Value, Error> {
+    let mut rows = list(input, "Conditions");
+    if rows.is_empty() {
+        return Err(invalid("Conditions are required"));
+    }
+    let mut count = 0;
+    for row in &mut rows {
+        let config = match required(row, "Field")? {
+            "path-pattern" => "PathPatternConfig",
+            "host-header" => "HostHeaderConfig",
+            "http-request-method" => "HttpRequestMethodConfig",
+            "http-header" => "HttpHeaderConfig",
+            "query-string" => "QueryStringConfig",
+            "source-ip" => "SourceIpConfig",
+            _ => return Err(Error::unsupported("Rule condition")),
+        };
+        if row[config].get("RegexValues").is_some() {
+            return Err(Error::unsupported("Regex rule conditions"));
+        }
+        if row.get(config).is_none() {
+            row[config] = json!({"Values":list(row,"Values")});
+        }
+        let values = list(&row[config], "Values");
+        if values.is_empty() || values.len() > 3 {
+            return Err(invalid("Each condition requires one to three values"));
+        }
+        count += values.len();
+        if config == "HttpHeaderConfig" {
+            required(&row[config], "HttpHeaderName")?;
+        }
+        if matches!(config, "PathPatternConfig" | "HostHeaderConfig") {
+            row["Values"] = json!(values);
+        }
+    }
+    if count > 5 {
+        return Err(invalid("At most five condition values are allowed"));
+    }
+    Ok(json!(rows))
+}
+
+pub(super) fn associations(
+    db: &Connection,
+    ctx: &Context,
+    target: &str,
+) -> Result<Vec<String>, Error> {
+    let mut arns = BTreeSet::new();
+    for (listener, _) in resources(db, ctx, "listener")? {
+        if list(&listener, "DefaultActions")
+            .iter()
+            .any(|a| a["TargetGroupArn"] == target)
+        {
+            arns.insert(required(&listener, "LoadBalancerArn")?.to_owned());
+        }
+        for (rule, private) in resources(db, ctx, "rule")? {
+            if private["listener"] == listener["ListenerArn"]
+                && list(&rule, "Actions")
+                    .iter()
+                    .any(|a| a["TargetGroupArn"] == target)
+            {
+                arns.insert(required(&listener, "LoadBalancerArn")?.to_owned());
+            }
+        }
+    }
+    Ok(arns.into_iter().collect())
+}
+fn remove_listener(db: &Connection, ctx: &Context, arn: &str) -> Result<(), Error> {
+    for (rule, private) in resources(db, ctx, "rule")? {
+        if private["listener"] == arn {
+            delete(db, ctx, "rule", required(&rule, "RuleArn")?)?;
+        }
+    }
+    delete(db, ctx, "listener", arn)
+}
+pub(super) fn bind(lb: &Value, listener: &Value) -> Result<TcpListener, Error> {
+    let socket = TcpListener::bind((
+        required(lb, "DNSName")?,
+        listener["Port"].as_u64().expect("port") as u16,
+    ))
+    .map_err(|e| {
+        Error::new(
+            "InvalidConfigurationRequest",
+            format!("Cannot bind local listener: {e}"),
+        )
+    })?;
+    socket
+        .set_nonblocking(true)
+        .map_err(|e| Error::internal(e.to_string()))?;
+    Ok(socket)
+}
+fn target(input: &Value, group: &Value) -> Result<Value, Error> {
+    let id = required(input, "Id")?;
+    let mut value = json!({"Id":id,"Port":integer(input,"Port",group["Port"].as_i64().expect("port"),1,65535)?});
+    if let Some(zone) = input.get("AvailabilityZone") {
+        value["AvailabilityZone"] = zone.clone();
+    }
+    Ok(value)
+}
+pub(super) fn handle(
+    app: &Arc<App>,
+    ctx: &Context,
+    action: &str,
+    input: &Value,
+) -> Result<Value, Error> {
+    let _operation = app
+        .load_balancers
+        .operations
+        .lock()
+        .map_err(|_| Error::internal("Listener state is poisoned"))?;
+    let mut start = None;
+    let mut stops = vec![];
+    let result = {
+        let mut db = app.store.lock()?;
+        let tx = db.transaction()?;
+        let result = match action {
+            "CreateLoadBalancer" => {
+                let name = name(input)?;
+                if input["Type"].as_str().is_some_and(|v| v != "application")
+                    || input["IpAddressType"].as_str().is_some_and(|v| v != "ipv4")
+                {
+                    return Err(Error::unsupported(
+                        "Only IPv4 application load balancers are supported",
+                    ));
+                }
+                for k in [
+                    "CustomerOwnedIpv4Pool",
+                    "EnablePrefixForIpv6SourceNat",
+                    "IpamPools",
+                ] {
+                    if input.get(k).is_some() {
+                        return Err(Error::unsupported(k));
+                    }
+                }
+                if resources(&tx, ctx, "loadbalancer")?
+                    .iter()
+                    .any(|(v, _)| v["LoadBalancerName"] == name)
+                {
+                    return Err(Error::new(
+                        "DuplicateLoadBalancerName",
+                        "Load balancer already exists",
+                    ));
+                }
+                let scheme = input["Scheme"].as_str().unwrap_or("internet-facing");
+                if !matches!(scheme, "internet-facing" | "internal") {
+                    return Err(invalid("Invalid scheme"));
+                }
+                let id = uuid::Uuid::new_v4().simple().to_string();
+                let bytes = uuid::Uuid::new_v4().into_bytes();
+                let address = format!(
+                    "127.{}.{}.{}",
+                    128 + bytes[0] % 64,
+                    bytes[1],
+                    1 + bytes[2] % 254
+                );
+                let mut lb = json!({"LoadBalancerArn":arn(ctx,&format!("loadbalancer/app/{name}/{}",&id[..16])),"LoadBalancerName":name,"DNSName":address,"CanonicalHostedZoneId":"Z35SXDOTRQ7X7K","CreatedTime":chrono::Utc::now().to_rfc3339(),"Scheme":scheme,"Type":"application","IpAddressType":"ipv4","State":{"Code":"active"}});
+                network(&tx, ctx, input, &mut lb)?;
+                save(
+                    &tx,
+                    ctx,
+                    "loadbalancer",
+                    &lb,
+                    &json!({"tags":tags(input)?,"attributes":defaults("loadbalancer")}),
+                )?;
+                json!({"LoadBalancers":[lb]})
+            }
+            "DescribeLoadBalancers"
+            | "DescribeTargetGroups"
+            | "DescribeListeners"
+            | "DescribeRules" => {
+                let (kind, field, selector, name_field) = match action {
+                    "DescribeLoadBalancers" => (
+                        "loadbalancer",
+                        "LoadBalancers",
+                        "LoadBalancerArns",
+                        "LoadBalancerName",
+                    ),
+                    "DescribeTargetGroups" => (
+                        "targetgroup",
+                        "TargetGroups",
+                        "TargetGroupArns",
+                        "TargetGroupName",
+                    ),
+                    "DescribeListeners" => ("listener", "Listeners", "ListenerArns", ""),
+                    _ => ("rule", "Rules", "RuleArns", ""),
+                };
+                let selected = strings(input, selector);
+                let names = strings(input, "Names");
+                let mut rows = resources(&tx, ctx, kind)?;
+                for arn in &selected {
+                    load(&tx, ctx, kind, arn)?;
+                }
+                for name in &names {
+                    if !rows.iter().any(|(v, _)| v[name_field] == *name) {
+                        return Err(missing(kind));
+                    }
+                }
+                if let Some(lb) = input["LoadBalancerArn"].as_str() {
+                    load(&tx, ctx, "loadbalancer", lb)?;
+                }
+                if let Some(listener) = input["ListenerArn"].as_str() {
+                    load(&tx, ctx, "listener", listener)?;
+                }
+                rows.retain(|(v, p)| {
+                    (selected.is_empty() || selected.iter().any(|a| v[key(kind)] == *a))
+                        && (names.is_empty() || names.iter().any(|n| v[name_field] == *n))
+                        && (kind != "listener"
+                            || input.get("LoadBalancerArn").is_none()
+                            || v["LoadBalancerArn"] == input["LoadBalancerArn"])
+                        && (kind != "rule"
+                            || input.get("ListenerArn").is_none()
+                            || p["listener"] == input["ListenerArn"])
+                });
+                let mut documents = vec![];
+                for (mut doc, _) in rows {
+                    if kind == "targetgroup" {
+                        doc["LoadBalancerArns"] =
+                            json!(associations(&tx, ctx, required(&doc, "TargetGroupArn")?)?);
+                        if input.get("LoadBalancerArn").is_some()
+                            && !list(&doc, "LoadBalancerArns").contains(&input["LoadBalancerArn"])
+                        {
+                            continue;
+                        }
+                    }
+                    documents.push(doc);
+                }
+                if kind == "rule" {
+                    documents
+                        .sort_by_key(|v| text(v, "Priority").parse::<u32>().unwrap_or(u32::MAX));
+                }
+                page(ctx, action, input, field, documents)?
+            }
+            "DeleteLoadBalancer" => {
+                let arn = required(input, "LoadBalancerArn")?;
+                match load(&tx, ctx, "loadbalancer", arn) {
+                    Err(e) if e.code == "LoadBalancerNotFound" => {}
+                    Err(e) => return Err(e),
+                    Ok((_, private)) => {
+                        if private["attributes"]["deletion_protection.enabled"] == "true" {
+                            return Err(Error::new(
+                                "OperationNotPermitted",
+                                "Deletion protection is enabled",
+                            ));
+                        }
+                        for (listener, _) in resources(&tx, ctx, "listener")? {
+                            if listener["LoadBalancerArn"] == arn {
+                                let id = required(&listener, "ListenerArn")?;
+                                remove_listener(&tx, ctx, id)?;
+                                stops.push(id.to_owned());
+                            }
+                        }
+                        delete(&tx, ctx, "loadbalancer", arn)?;
+                    }
+                }
+                json!({})
+            }
+            "SetSecurityGroups" | "SetSubnets" | "SetIpAddressType" => {
+                let (mut lb, private) = load(
+                    &tx,
+                    ctx,
+                    "loadbalancer",
+                    required(input, "LoadBalancerArn")?,
+                )?;
+                if action == "SetIpAddressType" {
+                    if required(input, "IpAddressType")? != "ipv4" {
+                        return Err(Error::unsupported("IPv6 load balancing"));
+                    }
+                } else {
+                    network(&tx, ctx, input, &mut lb)?;
+                }
+                save(&tx, ctx, "loadbalancer", &lb, &private)?;
+                let key = match action {
+                    "SetSecurityGroups" => "SecurityGroupIds",
+                    "SetSubnets" => "AvailabilityZones",
+                    _ => "IpAddressType",
+                };
+                json!({key:lb[if key=="SecurityGroupIds"{"SecurityGroups"}else{key}]})
+            }
+            "DescribeCapacityReservation" => {
+                load(
+                    &tx,
+                    ctx,
+                    "loadbalancer",
+                    required(input, "LoadBalancerArn")?,
+                )?;
+                json!({"DecreaseRequestsRemaining":0,"CapacityReservationState":[]})
+            }
+            "CreateTargetGroup" => {
+                let name = name(input)?;
+                if resources(&tx, ctx, "targetgroup")?
+                    .iter()
+                    .any(|(v, _)| v["TargetGroupName"] == name)
+                {
+                    return Err(Error::new(
+                        "DuplicateTargetGroupName",
+                        "Target group already exists",
+                    ));
+                }
+                let protocol = required(input, "Protocol")?;
+                if !matches!(protocol, "HTTP" | "HTTPS") {
+                    return Err(Error::unsupported("Target protocol"));
+                }
+                let kind = input["TargetType"].as_str().unwrap_or("instance");
+                if !matches!(kind, "instance" | "ip") {
+                    return Err(Error::unsupported("Target type"));
+                }
+                if input["ProtocolVersion"]
+                    .as_str()
+                    .is_some_and(|v| !matches!(v, "" | "HTTP1"))
+                    || input["IpAddressType"].as_str().is_some_and(|v| v != "ipv4")
+                    || input.get("TargetControlPort").is_some()
+                {
+                    return Err(Error::unsupported(
+                        "Target group protocol version or address type",
+                    ));
+                }
+                let vpc = required(input, "VpcId")?;
+                ec2::load(&tx, ctx, "vpc", vpc)?;
+                let id = uuid::Uuid::new_v4().simple().to_string();
+                let mut group = json!({"TargetGroupArn":arn(ctx,&format!("targetgroup/{name}/{}",&id[..16])),"TargetGroupName":name,"Protocol":protocol,"ProtocolVersion":"HTTP1","Port":integer(input,"Port",0,1,65535)?,"VpcId":vpc,"TargetType":kind,"IpAddressType":"ipv4","LoadBalancerArns":[]});
+                health(&mut group, input, true)?;
+                save(
+                    &tx,
+                    ctx,
+                    "targetgroup",
+                    &group,
+                    &json!({"tags":tags(input)?,"attributes":defaults("targetgroup"),"targets":[]}),
+                )?;
+                json!({"TargetGroups":[group]})
+            }
+            "ModifyTargetGroup" => {
+                let (mut group, private) =
+                    load(&tx, ctx, "targetgroup", required(input, "TargetGroupArn")?)?;
+                health(&mut group, input, false)?;
+                save(&tx, ctx, "targetgroup", &group, &private)?;
+                group["LoadBalancerArns"] =
+                    json!(associations(&tx, ctx, required(&group, "TargetGroupArn")?)?);
+                json!({"TargetGroups":[group]})
+            }
+            "DeleteTargetGroup" => {
+                let id = required(input, "TargetGroupArn")?;
+                if !associations(&tx, ctx, id)?.is_empty() {
+                    return Err(Error::new(
+                        "ResourceInUse",
+                        "Target group is referenced by a listener or rule",
+                    ));
+                }
+                delete(&tx, ctx, "targetgroup", id)?;
+                json!({})
+            }
+            "CreateListener" | "ModifyListener" => {
+                let creating = action == "CreateListener";
+                let (mut listener, private) = if creating {
+                    (
+                        json!({"LoadBalancerArn":required(input,"LoadBalancerArn")?}),
+                        json!({"tags":tags(input)?,"attributes":defaults("listener")}),
+                    )
+                } else {
+                    load(&tx, ctx, "listener", required(input, "ListenerArn")?)?
+                };
+                let old_port = listener["Port"].clone();
+                let lb_id = required(&listener, "LoadBalancerArn")?;
+                let (lb, _) = load(&tx, ctx, "loadbalancer", lb_id)?;
+                for key in [
+                    "SslPolicy",
+                    "Certificates",
+                    "AlpnPolicy",
+                    "MutualAuthentication",
+                ] {
+                    if input.get(key).is_some() {
+                        return Err(Error::unsupported(key));
+                    }
+                }
+                if creating || input.get("Protocol").is_some() {
+                    let protocol = required(input, "Protocol")?;
+                    if protocol != "HTTP" {
+                        return Err(Error::unsupported("Only HTTP listeners are supported"));
+                    }
+                    listener["Protocol"] = json!(protocol);
+                }
+                if creating || input.get("Port").is_some() {
+                    listener["Port"] = json!(integer(input, "Port", 0, 1, 65535)?);
+                }
+                if creating || input.get("DefaultActions").is_some() {
+                    listener["DefaultActions"] = actions(&tx, ctx, &lb, input, "DefaultActions")?;
+                }
+                if creating {
+                    listener["ListenerArn"] = json!(arn(
+                        ctx,
+                        &format!(
+                            "listener/{}/{}",
+                            required(&lb, "LoadBalancerArn")?
+                                .split_once("loadbalancer/")
+                                .expect("ARN")
+                                .1,
+                            &uuid::Uuid::new_v4().simple().to_string()[..16]
+                        )
+                    ));
+                }
+                for (other, _) in resources(&tx, ctx, "listener")? {
+                    if other["LoadBalancerArn"] == listener["LoadBalancerArn"]
+                        && other["Port"] == listener["Port"]
+                        && other["ListenerArn"] != listener["ListenerArn"]
+                    {
+                        return Err(Error::new(
+                            "DuplicateListener",
+                            "Listener port already exists",
+                        ));
+                    }
+                }
+                if creating || old_port != listener["Port"] {
+                    start = Some((listener.clone(), bind(&lb, &listener)?));
+                }
+                save(&tx, ctx, "listener", &listener, &private)?;
+                let rule_arn = required(&listener, "ListenerArn")?.replacen(
+                    ":listener/",
+                    ":listener-rule/",
+                    1,
+                ) + "/default";
+                let rule = json!({"RuleArn":rule_arn,"Priority":"default","Conditions":[],"Actions":listener["DefaultActions"],"IsDefault":true});
+                save(
+                    &tx,
+                    ctx,
+                    "rule",
+                    &rule,
+                    &json!({"listener":listener["ListenerArn"],"tags":[]}),
+                )?;
+                json!({"Listeners":[listener]})
+            }
+            "DeleteListener" => {
+                let id = required(input, "ListenerArn")?;
+                remove_listener(&tx, ctx, id)?;
+                stops.push(id.to_owned());
+                json!({})
+            }
+            "CreateRule" | "ModifyRule" => {
+                if input.get("Transforms").is_some() {
+                    return Err(Error::unsupported("Rule transforms"));
+                }
+                let creating = action == "CreateRule";
+                let (mut rule, private) = if creating {
+                    (
+                        json!({"IsDefault":false}),
+                        json!({"listener":required(input,"ListenerArn")?,"tags":tags(input)?}),
+                    )
+                } else {
+                    load(&tx, ctx, "rule", required(input, "RuleArn")?)?
+                };
+                if rule["IsDefault"] == true {
+                    return Err(Error::new(
+                        "OperationNotPermitted",
+                        "Modify the listener to change its default rule",
+                    ));
+                }
+                let listener_id = required(&private, "listener")?;
+                let (listener, _) = load(&tx, ctx, "listener", listener_id)?;
+                let (lb, _) = load(
+                    &tx,
+                    ctx,
+                    "loadbalancer",
+                    required(&listener, "LoadBalancerArn")?,
+                )?;
+                if creating {
+                    let priority = integer(input, "Priority", 0, 1, 50000)?.to_string();
+                    if resources(&tx, ctx, "rule")?
+                        .iter()
+                        .any(|(r, p)| p["listener"] == listener_id && r["Priority"] == priority)
+                    {
+                        return Err(Error::new("PriorityInUse", "Rule priority is in use"));
+                    }
+                    rule["Priority"] = json!(priority);
+                    rule["RuleArn"] = json!(
+                        listener_id.replacen(":listener/", ":listener-rule/", 1)
+                            + "/"
+                            + &uuid::Uuid::new_v4().simple().to_string()[..16]
+                    );
+                }
+                if creating || input.get("Conditions").is_some() {
+                    rule["Conditions"] = conditions(input)?;
+                }
+                if creating || input.get("Actions").is_some() {
+                    rule["Actions"] = actions(&tx, ctx, &lb, input, "Actions")?;
+                }
+                save(&tx, ctx, "rule", &rule, &private)?;
+                json!({"Rules":[rule]})
+            }
+            "DeleteRule" => {
+                let id = required(input, "RuleArn")?;
+                match load(&tx, ctx, "rule", id) {
+                    Ok((rule, _)) if rule["IsDefault"] == true => {
+                        return Err(Error::new(
+                            "OperationNotPermitted",
+                            "Cannot delete the default rule",
+                        ));
+                    }
+                    Err(e) if e.code != "RuleNotFound" => return Err(e),
+                    _ => {}
+                }
+                delete(&tx, ctx, "rule", id)?;
+                json!({})
+            }
+            "SetRulePriorities" => {
+                let changes = list(input, "RulePriorities");
+                let mut rows = resources(&tx, ctx, "rule")?;
+                let mut changed = BTreeSet::new();
+                for change in changes {
+                    let id = required(&change, "RuleArn")?;
+                    if !changed.insert(id.to_owned()) {
+                        return Err(invalid("Duplicate rule"));
+                    }
+                    let row = rows
+                        .iter_mut()
+                        .find(|(r, _)| r["RuleArn"] == id)
+                        .ok_or_else(|| missing("rule"))?;
+                    if row.0["IsDefault"] == true {
+                        return Err(Error::new(
+                            "OperationNotPermitted",
+                            "Cannot reprioritize default rule",
+                        ));
+                    }
+                    row.0["Priority"] =
+                        json!(integer(&change, "Priority", 0, 1, 50000)?.to_string());
+                }
+                let mut priorities = BTreeSet::new();
+                let mut result = vec![];
+                for (rule, private) in rows {
+                    if !priorities.insert((
+                        text(&private, "listener").to_owned(),
+                        text(&rule, "Priority").to_owned(),
+                    )) {
+                        return Err(Error::new("PriorityInUse", "Rule priority is in use"));
+                    }
+                    if changed.contains(text(&rule, "RuleArn")) {
+                        save(&tx, ctx, "rule", &rule, &private)?;
+                        result.push(rule);
+                    }
+                }
+                json!({"Rules":result})
+            }
+            "RegisterTargets" | "DeregisterTargets" | "DescribeTargetHealth" => {
+                let (group, mut private) =
+                    load(&tx, ctx, "targetgroup", required(input, "TargetGroupArn")?)?;
+                let selected = list(input, "Targets")
+                    .iter()
+                    .map(|t| target(t, &group))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let now = chrono::Utc::now().timestamp_millis();
+                let mut rows = list(&private, "targets");
+                if action == "RegisterTargets" {
+                    for value in selected {
+                        let id = required(&value, "Id")?;
+                        if group["TargetType"] == "instance" {
+                            let instance = ec2::load(&tx, ctx, "instance", id)
+                                .map_err(|e| Error::new("InvalidTarget", e.message))?;
+                            if instance["vpcId"] != group["VpcId"]
+                                || matches!(
+                                    text(&instance["instanceState"], "name"),
+                                    "terminated" | "shutting-down"
+                                )
+                            {
+                                return Err(Error::new(
+                                    "InvalidTarget",
+                                    "Instance is unavailable or belongs to another VPC",
+                                ));
+                            }
+                        } else if id.parse::<std::net::Ipv4Addr>().is_err() {
+                            return Err(Error::new(
+                                "InvalidTarget",
+                                "Target ID must be an IPv4 address",
+                            ));
+                        }
+                        if rows.iter().any(|t| {
+                            t["Target"]["Id"] == value["Id"]
+                                && t["Target"]["Port"] == value["Port"]
+                                && t.get("removeAt").is_none()
+                        }) {
+                            continue;
+                        }
+                        rows.retain(|t| {
+                            t["Target"]["Id"] != value["Id"] || t["Target"]["Port"] != value["Port"]
+                        });
+                        rows.push(json!({"Target":value,"generation":uuid::Uuid::new_v4().to_string(),"nextCheck":0,"successes":0,"failures":0,"health":{"State":"initial","Reason":"Elb.RegistrationInProgress","Description":"Target registration is in progress"}}));
+                    }
+                    private["targets"] = json!(rows);
+                    save(&tx, ctx, "targetgroup", &group, &private)?;
+                    json!({})
+                } else if action == "DeregisterTargets" {
+                    let delay = text(
+                        &private["attributes"],
+                        "deregistration_delay.timeout_seconds",
+                    )
+                    .parse::<i64>()
+                    .unwrap_or(300)
+                        * 1000;
+                    for row in &mut rows {
+                        if selected.iter().any(|v| {
+                            v["Id"] == row["Target"]["Id"] && v["Port"] == row["Target"]["Port"]
+                        }) && row.get("removeAt").is_none()
+                        {
+                            row["removeAt"] = json!(now + delay);
+                            row["health"] = json!({"State":"draining","Reason":"Target.DeregistrationInProgress","Description":"Target deregistration is in progress"});
+                        }
+                    }
+                    rows.retain(|r| r["removeAt"].as_i64().is_none_or(|time| time > now));
+                    private["targets"] = json!(rows);
+                    save(&tx, ctx, "targetgroup", &group, &private)?;
+                    json!({})
+                } else {
+                    let attached =
+                        !associations(&tx, ctx, required(&group, "TargetGroupArn")?)?.is_empty();
+                    let selected = if selected.is_empty() {
+                        rows.iter()
+                            .filter(|r| r["removeAt"].as_i64().is_none_or(|time| time > now))
+                            .map(|r| r["Target"].clone())
+                            .collect()
+                    } else {
+                        selected
+                    };
+                    let result=selected.into_iter().map(|target|{
+                        let row=rows.iter().find(|r|r["Target"]["Id"]==target["Id"]&&r["Target"]["Port"]==target["Port"]&&r["removeAt"].as_i64().is_none_or(|time|time>now));
+                        let health=match row{None=>json!({"State":"unused","Reason":"Target.NotRegistered","Description":"Target is not registered"}),Some(r) if r.get("removeAt").is_some()=>r["health"].clone(),Some(_) if !attached=>json!({"State":"unused","Reason":"Target.NotInUse","Description":"Target group is not attached to a load balancer"}),Some(r)=>r["health"].clone()};
+                        let port=if group["HealthCheckPort"]=="traffic-port"{target["Port"].to_string()}else{text(&group,"HealthCheckPort").to_owned()};
+                        json!({"Target":target,"HealthCheckPort":port,"TargetHealth":health})
+                    }).collect::<Vec<_>>();
+                    json!({"TargetHealthDescriptions":result})
+                }
+            }
+            "DescribeLoadBalancerAttributes"
+            | "ModifyLoadBalancerAttributes"
+            | "DescribeTargetGroupAttributes"
+            | "ModifyTargetGroupAttributes"
+            | "DescribeListenerAttributes"
+            | "ModifyListenerAttributes" => {
+                let kind = if action.contains("LoadBalancer") {
+                    "loadbalancer"
+                } else if action.contains("TargetGroup") {
+                    "targetgroup"
+                } else {
+                    "listener"
+                };
+                let (doc, mut private) = load(&tx, ctx, kind, required(input, key(kind))?)?;
+                let result = attributes(
+                    kind,
+                    &mut private,
+                    if action.starts_with("Modify") {
+                        input
+                    } else {
+                        &Value::Null
+                    },
+                )?;
+                if action.starts_with("Modify") {
+                    save(&tx, ctx, kind, &doc, &private)?;
+                }
+                result
+            }
+            "AddTags" | "RemoveTags" | "DescribeTags" => {
+                let mut result = vec![];
+                for id in strings(input, "ResourceArns") {
+                    let kind = if id.contains(":loadbalancer/") {
+                        "loadbalancer"
+                    } else if id.contains(":targetgroup/") {
+                        "targetgroup"
+                    } else if id.contains(":listener/") {
+                        "listener"
+                    } else {
+                        "rule"
+                    };
+                    let (doc, mut private) = load(&tx, ctx, kind, &id)?;
+                    let mut rows = list(&private, "tags");
+                    if action == "AddTags" {
+                        for tag in list(&json!({"Tags":tags(input)?}), "Tags") {
+                            rows.retain(|t| t["Key"] != tag["Key"]);
+                            rows.push(tag);
+                        }
+                        tags(&json!({"Tags":rows}))?;
+                    } else if action == "RemoveTags" {
+                        let keys = strings(input, "TagKeys");
+                        rows.retain(|t| !keys.iter().any(|key| t["Key"] == *key));
+                    }
+                    if action != "DescribeTags" {
+                        private["tags"] = json!(rows);
+                        save(&tx, ctx, kind, &doc, &private)?;
+                    } else {
+                        result.push(json!({"ResourceArn":id,"Tags":rows}));
+                    }
+                }
+                if action == "DescribeTags" {
+                    json!({"TagDescriptions":result})
+                } else {
+                    json!({})
+                }
+            }
+            "DescribeAccountLimits" => {
+                json!({"Limits":[{"Name":"application-load-balancers","Max":"50"},{"Name":"target-groups","Max":"3000"},{"Name":"listeners-per-application-load-balancer","Max":"50"},{"Name":"rules-per-application-load-balancer","Max":"100"}]})
+            }
+            _ => return Err(Error::unsupported(action)),
+        };
+        tx.commit()?;
+        result
+    };
+    for arn in stops {
+        app.load_balancers.stop(&arn)?;
+    }
+    if let Some((listener, socket)) = start {
+        app.load_balancers
+            .start(app, ctx.clone(), &listener, socket)?;
+    }
+    Ok(result)
+}

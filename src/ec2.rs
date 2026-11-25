@@ -239,6 +239,7 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
             let id = required(input, "SubnetId")?;
             load(&tx, ctx, "subnet", id)?;
             check_msk_dependency(&tx, ctx, "clientSubnets", id)?;
+            check_elbv2_dependency(&tx, ctx, "$.AvailabilityZones", "$.SubnetId", id)?;
             check_rds_dependency(&tx, ctx, "$.DBSubnetGroup.Subnets", "SubnetIdentifier", id)?;
             if list(&tx, ctx, "network-interface")?
                 .iter()
@@ -321,6 +322,7 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
                 ));
             }
             check_msk_dependency(&tx, ctx, "securityGroups", id)?;
+            check_elbv2_dependency(&tx, ctx, "$.SecurityGroups", "$", id)?;
             check_rds_dependency(&tx, ctx, "$.VpcSecurityGroups", "VpcSecurityGroupId", id)?;
             if list(&tx, ctx, "network-interface")?.iter().any(|eni| {
                 eni["groupSet"]
@@ -1157,6 +1159,31 @@ fn update_subnet_capacity(db: &Connection, ctx: &Context, id: &str) -> Result<()
     subnet["availableIpAddressCount"] =
         json!((1u64 << (32 - range.prefix_len())) - 5 - used as u64);
     save(db, ctx, "subnet", id, &subnet)
+}
+
+fn check_elbv2_dependency(
+    db: &Connection,
+    ctx: &Context,
+    path: &str,
+    field: &str,
+    id: &str,
+) -> Result<(), Error> {
+    let table: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='elbv2_resources')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !table {
+        return Ok(());
+    }
+    let used: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM elbv2_resources, json_each(json_extract(document,?3)) WHERE account=?1 AND region=?2 AND kind='loadbalancer' AND CASE WHEN ?4='$' THEN json_each.value ELSE json_extract(json_each.value,?4) END = ?5)",params![ctx.account,ctx.region,path,field,id],|r|r.get(0))?;
+    if used {
+        return Err(Error::new(
+            "DependencyViolation",
+            "Resource is in use by a load balancer",
+        ));
+    }
+    Ok(())
 }
 
 fn check_rds_dependency(
