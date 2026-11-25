@@ -55,6 +55,17 @@ resource "aws_ssm_parameter" "password" {
   key_id = aws_kms_key.app[0].arn
   value  = "${var.value}-local-password"
 }
+resource "aws_ssm_parameter" "default_password" {
+  count = var.enable_kms ? 1 : 0
+  name  = "/rust-terraform/secret/default-password"
+  type  = "SecureString"
+  value = "${var.value}-default-key-password"
+}
+data "aws_kms_alias" "ssm" {
+  count      = var.enable_kms ? 1 : 0
+  name       = "alias/aws/ssm"
+  depends_on = [aws_ssm_parameter.default_password]
+}
 data "aws_ssm_parameter" "app" {
   name       = aws_ssm_parameter.app.name
   depends_on = [aws_ssm_parameter.app]

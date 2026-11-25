@@ -455,12 +455,10 @@ fn put(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
     if let Some(tags) = input.get("Tags") {
         parameter["Tags"] = tag_values(parse_tags(tags)?);
     }
+    let value = encrypt(db, ctx, &mut parameter, &value)?;
     let mut version = parameter.clone();
     version["Labels"] = json!([]);
-    version["Value"] = json!(encrypt(db, ctx, &mut parameter, &value)?);
-    if let Some(key) = parameter.get("ResolvedKeyId") {
-        version["ResolvedKeyId"] = key.clone();
-    }
+    version["Value"] = json!(value);
     let history = versions(db, ctx, name)?;
     if history.len() >= 100 {
         let oldest = &history[0];
@@ -652,11 +650,23 @@ fn encrypt(
     }
     #[cfg(feature = "kms")]
     {
-        let key = parameter["KeyId"]
+        let requested = parameter["KeyId"]
             .as_str()
-            .ok_or_else(|| Error::unsupported("SecureString requires an explicit local KMS key"))?;
-        let key = crate::kms::key_arn(db, ctx, key)
-            .map_err(|error| Error::new("InvalidKeyId", error.message))?;
+            .unwrap_or("alias/aws/ssm")
+            .to_owned();
+        let alias_arn = format!(
+            "arn:{}:kms:{}:{}:alias/aws/ssm",
+            ctx.partition(),
+            ctx.region,
+            ctx.account
+        );
+        let key = if requested == "alias/aws/ssm" || requested == alias_arn {
+            crate::kms::default_ssm_key(db, ctx)
+        } else {
+            crate::kms::key_arn(db, ctx, &requested)
+        }
+        .map_err(|error| Error::new("InvalidKeyId", error.message))?;
+        parameter["KeyId"] = json!(requested);
         let context = json!({"PARAMETER_ARN":parameter["ARN"]});
         let ciphertext = crate::kms::encrypt_data(db, ctx, &key, value.as_bytes(), &context)
             .map_err(|error| Error::new("InvalidKeyId", error.message))?;

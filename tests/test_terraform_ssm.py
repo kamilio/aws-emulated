@@ -44,5 +44,6 @@ def test_terraform_parameter_values_tags_updates_and_restart(emulator, tmp_path,
     assert {t["Key"]: t["Value"] for t in ssm.list_tags_for_resource(ResourceType="Parameter", ResourceId=name)["TagList"]} == {"Environment": "local", "Team": "staging"}
     if kms_encryption:
         assert ssm.get_parameter(Name="/rust-terraform/secret/password", WithDecryption=True)["Parameter"]["Value"] == "staging-local-password"
+        assert ssm.get_parameter(Name="/rust-terraform/secret/default-password", WithDecryption=True)["Parameter"]["Value"] == "staging-default-key-password"
     run("destroy", "-auto-approve", *variables)
     assert not ssm.describe_parameters()["Parameters"]

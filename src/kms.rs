@@ -167,6 +167,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                 )?;
             } else {
                 let key = load(&tx, ctx, required(input, "TargetKeyId")?)?;
+                customer_key(&key)?;
                 mutable(&key)?;
                 tx.execute("INSERT INTO kms_aliases(account,region,name,key_id,created,modified) VALUES(?1,?2,?3,?4,?5,?5) ON CONFLICT(account,region,name) DO UPDATE SET key_id=excluded.key_id,modified=excluded.modified",params![ctx.account,ctx.region,name,key.id,now()])?;
             }
@@ -240,6 +241,21 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
         }
         _ => {
             let mut key = load(&tx, ctx, required(input, "KeyId")?)?;
+            if matches!(
+                action,
+                "PutKeyPolicy"
+                    | "UpdateKeyDescription"
+                    | "EnableKey"
+                    | "DisableKey"
+                    | "EnableKeyRotation"
+                    | "DisableKeyRotation"
+                    | "ScheduleKeyDeletion"
+                    | "CancelKeyDeletion"
+                    | "TagResource"
+                    | "UntagResource"
+            ) {
+                customer_key(&key)?;
+            }
             match action {
                 "DescribeKey" => json!({"KeyMetadata":key.metadata}),
                 "Encrypt" => {
@@ -434,6 +450,17 @@ fn usable(key: &Key) -> Result<(), Error> {
     }
     Ok(())
 }
+fn customer_key(key: &Key) -> Result<(), Error> {
+    if key.metadata["KeyManager"] == "AWS" {
+        return Err(Error {
+            code: "AccessDeniedException".into(),
+            message: "AWS-managed keys cannot be modified by callers".into(),
+            status: axum::http::StatusCode::FORBIDDEN,
+        });
+    }
+    Ok(())
+}
+
 fn mutable(key: &Key) -> Result<(), Error> {
     if key.metadata["KeyState"] == "PendingDeletion" {
         return Err(Error::new(
@@ -690,4 +717,29 @@ pub(crate) fn decrypt_data(
     context: &Value,
 ) -> Result<Vec<u8>, Error> {
     decrypt(db, ctx, body, Some(id), Some(context)).map(|(_, body)| body)
+}
+
+/// Resolve or create the persistent service key used by standard SecureString parameters.
+#[cfg(feature = "ssm")]
+pub(crate) fn default_ssm_key(db: &Connection, ctx: &Context) -> Result<String, Error> {
+    match load(db, ctx, "alias/aws/ssm") {
+        Ok(key) => {
+            usable(&key)?;
+            return Ok(key.metadata["Arn"].as_str().expect("key ARN").into());
+        }
+        Err(error) if error.code == "NotFoundException" => {}
+        Err(error) => return Err(error),
+    }
+    let id = uuid::Uuid::new_v4().to_string();
+    let key_arn = arn(ctx, "key", &id);
+    let metadata = json!({"AWSAccountId":ctx.account,"KeyId":id,"Arn":key_arn,"CreationDate":now(),"Enabled":true,"Description":"Default key that protects my SSM parameters when no other key is defined","KeyUsage":"ENCRYPT_DECRYPT","KeyState":"Enabled","Origin":"AWS_KMS","KeyManager":"AWS","CustomerMasterKeySpec":"SYMMETRIC_DEFAULT","KeySpec":"SYMMETRIC_DEFAULT","EncryptionAlgorithms":["SYMMETRIC_DEFAULT"],"MultiRegion":false});
+    let suffix = if ctx.partition() == "aws-cn" {
+        "amazonaws.com.cn"
+    } else {
+        "amazonaws.com"
+    };
+    let policy = json!({"Version":"2012-10-17","Id":"auto-ssm-1","Statement":[{"Sid":"Allow access through SSM","Effect":"Allow","Principal":{"AWS":"*"},"Action":["kms:Encrypt","kms:Decrypt","kms:ReEncrypt*","kms:GenerateDataKey*","kms:DescribeKey"],"Resource":"*","Condition":{"StringEquals":{"kms:CallerAccount":ctx.account,"kms:ViaService":format!("ssm.{}.{suffix}",ctx.region)}}},{"Sid":"Allow account metadata access","Effect":"Allow","Principal":{"AWS":format!("arn:{}:iam::{}:root",ctx.partition(),ctx.account)},"Action":["kms:Describe*","kms:Get*","kms:List*"],"Resource":"*"}]}).to_string();
+    db.execute("INSERT INTO kms_keys(id,account,region,metadata,material,policy,tags,rotation) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)", params![id,ctx.account,ctx.region,metadata.to_string(),random(32)?,policy,"{}",json!({"KeyRotationEnabled":true,"RotationPeriodInDays":365}).to_string()])?;
+    db.execute("INSERT INTO kms_aliases(account,region,name,key_id,created,modified) VALUES(?1,?2,'alias/aws/ssm',?3,?4,?4)",params![ctx.account,ctx.region,id,now()])?;
+    Ok(key_arn)
 }

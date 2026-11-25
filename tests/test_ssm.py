@@ -199,3 +199,67 @@ def test_pagination_decrypts_only_the_requested_page(emulator):
         with pytest.raises(ClientError) as error:
             operation(**arguments, MaxResults=1, WithDecryption=True, NextToken=page["NextToken"])
         assert error.value.response["Error"]["Code"] == "InvalidKeyId"
+
+
+def test_default_secure_string_key_is_persistent_shared_and_protected(emulator):
+    process, endpoint, database = emulator()
+    if "kms" not in requests.get(endpoint + "/health", timeout=5).json()["services"]:
+        pytest.skip("KMS feature is required")
+    kms, ssm = client(endpoint, "kms"), client(endpoint)
+    assert kms.list_keys()["Keys"] == []
+    ssm.put_parameter(Name="/default-secret", Type="SecureString", Value="managed-key-secret")
+    key = kms.describe_key(KeyId="alias/aws/ssm")["KeyMetadata"]
+    assert key["KeyManager"] == "AWS"
+    assert key["Enabled"] is True and key["KeyState"] == "Enabled"
+    assert kms.get_key_rotation_status(KeyId=key["KeyId"])["KeyRotationEnabled"] is True
+    alias = kms.list_aliases(KeyId=key["KeyId"])["Aliases"][0]
+    for index, identifier in enumerate((alias["AliasName"], alias["AliasArn"])):
+        ssm.put_parameter(Name=f"/explicit-default-{index}", Type="SecureString", KeyId=identifier, Value="same-key")
+    assert len(kms.list_keys()["Keys"]) == 1
+    assert ssm.get_parameter_history(Name="/default-secret")["Parameters"][0]["KeyId"] == "alias/aws/ssm"
+    with sqlite3.connect(database) as db:
+        assert all("managed-key-secret" not in row[0] for row in db.execute("SELECT document FROM ssm_versions"))
+    mutations = [
+        (kms.disable_key, {}), (kms.enable_key, {}),
+        (kms.schedule_key_deletion, {"PendingWindowInDays": 7}), (kms.cancel_key_deletion, {}),
+        (kms.disable_key_rotation, {}), (kms.enable_key_rotation, {}),
+        (kms.update_key_description, {"Description": "changed"}),
+        (kms.put_key_policy, {"PolicyName": "default", "Policy": json.dumps({"Version": "2012-10-17", "Statement": []})}),
+        (kms.tag_resource, {"Tags": [{"TagKey": "owner", "TagValue": "test"}]}),
+        (kms.untag_resource, {"TagKeys": ["owner"]}),
+    ]
+    for operation, arguments in mutations:
+        with pytest.raises(ClientError) as error:
+            operation(KeyId=key["KeyId"], **arguments)
+        assert error.value.response["Error"]["Code"] == "AccessDeniedException"
+    with pytest.raises(ClientError) as error:
+        kms.create_alias(AliasName="alias/customer-managed", TargetKeyId=key["KeyId"])
+    assert error.value.response["Error"]["Code"] == "AccessDeniedException"
+    assert kms.describe_key(KeyId="alias/aws/ssm")["KeyMetadata"] == key
+    custom = kms.create_key()["KeyMetadata"]["Arn"]
+    ssm.put_parameter(Name="/default-secret", Type="SecureString", KeyId=custom, Value="custom-key-secret", Overwrite=True)
+    ssm.put_parameter(Name="/default-secret", Type="SecureString", KeyId="alias/aws/ssm", Value="back-to-managed", Overwrite=True)
+    process.kill()
+    process.wait(timeout=10)
+    emulator()
+    assert kms.describe_key(KeyId="alias/aws/ssm")["KeyMetadata"]["KeyId"] == key["KeyId"]
+    assert [p["Value"] for p in ssm.get_parameter_history(Name="/default-secret", WithDecryption=True)["Parameters"]] == ["managed-key-secret", "custom-key-secret", "back-to-managed"]
+
+
+def test_default_parameter_keys_are_isolated_and_concurrent_creation_is_atomic(emulator):
+    _, endpoint, _ = emulator()
+    if "kms" not in requests.get(endpoint + "/health", timeout=5).json()["services"]:
+        pytest.skip("KMS feature is required")
+    ssm = client(endpoint)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=5) as pool:
+        list(pool.map(lambda index: ssm.put_parameter(Name=f"/concurrent/{index}", Type="SecureString", Value=str(index)), range(10)))
+    keys = client(endpoint, "kms").list_keys()["Keys"]
+    assert len(keys) == 1
+    arns = [keys[0]["KeyArn"]]
+    for account, region in [("111222333444", "us-east-1"), ("test", "us-west-2")]:
+        other = client(endpoint, account=account, region=region)
+        other.put_parameter(Name="/isolated", Type="SecureString", Value="local")
+        metadata = client(endpoint, "kms", account=account, region=region).describe_key(KeyId="alias/aws/ssm")["KeyMetadata"]
+        arns.append(metadata["Arn"])
+        assert other.get_parameter(Name="/isolated", WithDecryption=True)["Parameter"]["Value"] == "local"
+    assert len(set(arns)) == 3
