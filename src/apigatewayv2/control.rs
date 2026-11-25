@@ -22,6 +22,23 @@ pub(super) fn dispatch(
     if path.get(1).is_some_and(|v| v == "tags") {
         return tags(db, ctx, method, uri, &path[2..].join("/"), input);
     }
+    if *method == Method::POST || *method == Method::PATCH {
+        for key in [
+            "apiId",
+            "apiEndpoint",
+            "apiGatewayManaged",
+            "createdDate",
+            "lastUpdatedDate",
+            "integrationId",
+            "routeId",
+            "autoDeployed",
+            "deploymentStatus",
+        ] {
+            if input.get(key).is_some() {
+                return Err(invalid(format!("{key} is read-only")));
+            }
+        }
+    }
     let mut status = StatusCode::OK;
     let output = if path.len() == 2 {
         if *method == Method::GET {
@@ -41,7 +58,7 @@ pub(super) fn dispatch(
             required(input, "name")?;
             required(input, "protocolType")?;
             let id = id();
-            let mut value = json!({"apiId":id,"name":input["name"],"protocolType":"HTTP","routeSelectionExpression":"$request.method $request.path","apiGatewayManaged":false,"disableExecuteApiEndpoint":false,"createdDate":now(),"tags":{}});
+            let mut value = json!({"apiId":id,"name":input["name"],"protocolType":"HTTP","routeSelectionExpression":"$request.method $request.path","apiKeySelectionExpression":"$request.header.x-api-key","ipAddressType":"ipv4","apiGatewayManaged":false,"disableExecuteApiEndpoint":false,"createdDate":now(),"tags":{}});
             merge(&mut value, input);
             value.as_object_mut().expect("object").remove("target");
             value.as_object_mut().expect("object").remove("routeKey");

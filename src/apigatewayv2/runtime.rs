@@ -1,0 +1,241 @@
+use super::*;
+#[cfg(feature = "lambda")]
+mod lambda;
+mod proxy;
+use std::{collections::BTreeMap, net::SocketAddr, time::Duration};
+
+const LIMIT: usize = 10 * 1024 * 1024;
+struct Request<'a> {
+    #[cfg_attr(not(feature = "lambda"), allow(dead_code))]
+    ctx: Context,
+    #[cfg_attr(not(feature = "lambda"), allow(dead_code))]
+    api: String,
+    stage: Value,
+    #[cfg_attr(not(feature = "lambda"), allow(dead_code))]
+    route: Value,
+    parameters: BTreeMap<String, String>,
+    #[cfg_attr(not(feature = "lambda"), allow(dead_code))]
+    raw_path: &'a str,
+    peer: SocketAddr,
+    method: &'a Method,
+    uri: &'a Uri,
+    headers: &'a HeaderMap,
+    body: Bytes,
+    #[cfg_attr(not(feature = "lambda"), allow(dead_code))]
+    id: String,
+}
+#[allow(clippy::too_many_arguments)]
+pub async fn invoke(
+    store: &Store,
+    #[cfg(feature = "lambda")] runtimes: &std::sync::Arc<crate::lambda::Runtimes>,
+    endpoint: &str,
+    peer: SocketAddr,
+    method: &Method,
+    uri: &Uri,
+    headers: &HeaderMap,
+    body: Bytes,
+) -> Response {
+    let id = uuid::Uuid::new_v4().to_string();
+    let result = async {
+        if body.len()>LIMIT { return Err(failure(StatusCode::PAYLOAD_TOO_LARGE,"Request exceeds 10 MiB")); }
+        let path = uri.path().strip_prefix("/_aws/apigateway/").ok_or_else(missing)?;
+        let (api_id,raw_path) = path.split_once('/').map(|(id,_)|(id,&path[id.len()..])).unwrap_or((path,"/"));
+        let (ctx,stage,snapshot,current_api) = {
+            let db = store.lock()?;
+            let row: (String,String,String) = db.query_row("SELECT account,region,document FROM apigateway_apis WHERE id=?1",[api_id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?.ok_or_else(missing)?;
+            let first = percent_encoding::percent_decode_str(raw_path[1..].split('/').next().unwrap_or_default()).decode_utf8().map_err(|_|invalid("Invalid path"))?;
+            let stage = match resource(&db,api_id,"stages",&first) { Ok(v)=>v, Err(e) if e.status == StatusCode::NOT_FOUND => resource(&db,api_id,"stages","$default")?, Err(e)=>return Err(e) };
+            let deployment = stage["deploymentId"].as_str().ok_or_else(missing)?;
+            let snapshot: String = db.query_row("SELECT snapshot FROM apigateway_resources WHERE api=?1 AND kind='deployments' AND id=?2",params![api_id,deployment],|r|r.get(0)).optional()?.ok_or_else(missing)?;
+            (Context{account:row.0,region:row.1,endpoint:endpoint.into(),identity:None,access_key:String::new()},stage,serde_json::from_str::<Value>(&snapshot)?,serde_json::from_str::<Value>(&row.2)?)
+        };
+        if current_api["disableExecuteApiEndpoint"] == true { return Err(failure(StatusCode::FORBIDDEN,"Forbidden")); }
+        let route_path = if stage["stageName"] == "$default" { raw_path } else { raw_path[1..].find('/').map(|i|&raw_path[i+1..]).unwrap_or("/") };
+        let cors = snapshot["api"].get("corsConfiguration");
+        if *method == Method::OPTIONS && headers.contains_key("access-control-request-method") && cors.is_some() {
+            let mut response = StatusCode::NO_CONTENT.into_response();
+            cors_headers(&mut response, cors.expect("CORS"), headers, true);
+            return Ok(response);
+        }
+        let (route,parameters) = select_route(snapshot["routes"].as_array().ok_or_else(missing)?,method,route_path)?.ok_or_else(missing)?;
+        let target = route["target"].as_str().and_then(|v|v.strip_prefix("integrations/")).ok_or_else(||failure(StatusCode::INTERNAL_SERVER_ERROR,"Internal Server Error"))?;
+        let integration = snapshot["integrations"].as_array().and_then(|v|v.iter().find(|v|v["integrationId"]==target)).ok_or_else(||failure(StatusCode::INTERNAL_SERVER_ERROR,"Internal Server Error"))?;
+        let request = Request{ctx,api:api_id.into(),stage,route:route.clone(),parameters,raw_path,peer,method,uri,headers,body,id:id.clone()};
+        let mut integration = integration.clone();
+        let mut target = required(&integration,"integrationUri")?.to_owned();
+        if let Some(vars) = request.stage["stageVariables"].as_object() { for (key,value) in vars { target = target.replace(&format!("${{stageVariables.{key}}}"),value.as_str().expect("stage variable")); } }
+        if target.contains("${stageVariables.") { return Err(failure(StatusCode::INTERNAL_SERVER_ERROR,"Unresolved stage variable")); }
+        integration["integrationUri"] = json!(target);
+        let timeout = Duration::from_millis(integration["timeoutInMillis"].as_u64().unwrap_or(30000));
+        let result = tokio::time::timeout(timeout, async {
+            match integration["integrationType"].as_str() {
+                Some("HTTP_PROXY") => proxy::invoke(&request,&integration).await,
+                Some("AWS_PROXY") => {
+                    #[cfg(feature = "lambda")]
+                    { lambda::invoke(store,runtimes,&request,&integration).await }
+                    #[cfg(not(feature = "lambda"))]
+                    { Err(failure(StatusCode::NOT_IMPLEMENTED,"Lambda module is disabled")) }
+                }
+                _ => Err(failure(StatusCode::NOT_IMPLEMENTED,"Unsupported integration")),
+            }
+        }).await.unwrap_or_else(|_|Err(failure(StatusCode::GATEWAY_TIMEOUT,"Endpoint request timed out")));
+        let mut response = result.unwrap_or_else(error_response);
+        if let Some(cors) = cors { cors_headers(&mut response,cors,headers,false); }
+        Ok(response)
+    }.await;
+    let mut response = result.unwrap_or_else(error_response);
+    response
+        .headers_mut()
+        .insert("apigw-requestid", id.parse().expect("UUID"));
+    if *method == Method::HEAD {
+        *response.body_mut() = axum::body::Body::empty();
+    }
+    response
+}
+fn failure(status: StatusCode, message: &str) -> Error {
+    let mut e = Error::new("GatewayException", message);
+    e.status = status;
+    e
+}
+fn gateway() -> Error {
+    failure(StatusCode::BAD_GATEWAY, "Internal Server Error")
+}
+
+// Literal segments outrank variables, which outrank greedy variables. A verb outranks ANY.
+fn select_route<'a>(
+    routes: &'a [Value],
+    method: &Method,
+    path: &str,
+) -> Result<Option<(&'a Value, BTreeMap<String, String>)>, Error> {
+    let segments = path
+        .split('/')
+        .map(|v| {
+            percent_encoding::percent_decode_str(v)
+                .decode_utf8()
+                .map(|v| v.into_owned())
+                .map_err(|_| invalid("Invalid path"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut selected = None;
+    let mut best = Vec::new();
+    for route in routes {
+        let key = required(route, "routeKey")?;
+        if key == "$default" {
+            if selected.is_none() {
+                selected = Some((route, BTreeMap::new()));
+            }
+            continue;
+        }
+        let (verb, pattern) = key
+            .split_once(' ')
+            .ok_or_else(|| invalid("Invalid route"))?;
+        if verb != "ANY" && verb != method.as_str() {
+            continue;
+        }
+        let parts = pattern.split('/').collect::<Vec<_>>();
+        let mut score = Vec::new();
+        let mut params = BTreeMap::new();
+        let mut matched = true;
+        let mut greedy = false;
+        for (i, part) in parts.iter().enumerate() {
+            let Some(segment) = segments.get(i) else {
+                matched = false;
+                break;
+            };
+            if let Some(name) = part.strip_prefix('{').and_then(|v| v.strip_suffix('}')) {
+                if let Some(name) = name.strip_suffix('+') {
+                    if segment.is_empty() && i + 1 == segments.len() {
+                        matched = false;
+                        break;
+                    }
+                    params.insert(name.into(), segments[i..].join("/"));
+                    score.push(1);
+                    greedy = true;
+                    break;
+                }
+                if segment.is_empty() {
+                    matched = false;
+                    break;
+                }
+                params.insert(name.into(), segment.clone());
+                score.push(2);
+            } else if *part == segment {
+                score.push(3);
+            } else {
+                matched = false;
+                break;
+            }
+        }
+        if !matched || (!greedy && parts.len() != segments.len()) {
+            continue;
+        }
+        score.push(if verb == "ANY" { 0 } else { 1 });
+        if score > best {
+            best = score;
+            selected = Some((route, params));
+        }
+    }
+    Ok(selected)
+}
+fn cors_headers(response: &mut Response, cors: &Value, headers: &HeaderMap, preflight: bool) {
+    for key in [
+        "access-control-allow-origin",
+        "access-control-allow-credentials",
+        "access-control-allow-methods",
+        "access-control-allow-headers",
+        "access-control-max-age",
+        "access-control-expose-headers",
+    ] {
+        response.headers_mut().remove(key);
+    }
+    let Some(origin) = headers.get("origin").and_then(|v| v.to_str().ok()) else {
+        return;
+    };
+    let Some(allowed) = cors["allowOrigins"].as_array().and_then(|values| {
+        values.iter().filter_map(Value::as_str).find(|v| {
+            *v == "*"
+                || *v == origin
+                || (*v == "http://*" && origin.starts_with("http://"))
+                || (*v == "https://*" && origin.starts_with("https://"))
+        })
+    }) else {
+        return;
+    };
+    response.headers_mut().insert(
+        "access-control-allow-origin",
+        if allowed == "*" { "*" } else { origin }
+            .parse()
+            .expect("origin header"),
+    );
+    if cors["allowCredentials"] == true {
+        response.headers_mut().insert(
+            "access-control-allow-credentials",
+            "true".parse().expect("header"),
+        );
+    }
+    for (key, header) in if preflight {
+        vec![
+            ("allowMethods", "access-control-allow-methods"),
+            ("allowHeaders", "access-control-allow-headers"),
+        ]
+    } else {
+        vec![("exposeHeaders", "access-control-expose-headers")]
+    } {
+        if let Some(values) = cors[key].as_array() {
+            let value = values
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(",");
+            if let Ok(value) = value.parse() {
+                response.headers_mut().insert(header, value);
+            }
+        }
+    }
+    if preflight && let Some(age) = cors["maxAge"].as_u64() {
+        response.headers_mut().insert(
+            "access-control-max-age",
+            age.to_string().parse().expect("age"),
+        );
+    }
+}

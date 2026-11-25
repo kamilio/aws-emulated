@@ -1,15 +1,18 @@
 use super::*;
 
-/// A validated invocation whose selected Lambda version is pinned by the workflow outbox.
+/// A validated service invocation prepared before releasing the database lock.
 pub(crate) struct Invocation {
     ctx: Context,
+    #[cfg(feature = "stepfunctions")]
     name: String,
+    #[cfg(feature = "stepfunctions")]
     qualifier: String,
     config: Value,
     code: Vec<u8>,
     payload: Bytes,
     context: Option<String>,
     logs: bool,
+    #[cfg(feature = "stepfunctions")]
     pub asynchronous: bool,
 }
 impl Invocation {
@@ -55,7 +58,7 @@ impl Invocation {
             .unwrap_or("RequestResponse");
         if !matches!(invocation_type, "RequestResponse" | "Event") {
             return Err(invalid(
-                "Workflow Lambda tasks support RequestResponse or Event",
+                "Service Lambda invocations support RequestResponse or Event",
             ));
         }
         let logs = match input
@@ -88,19 +91,24 @@ impl Invocation {
             .transpose()?;
         Ok(Self {
             ctx: ctx.clone(),
+            #[cfg(feature = "stepfunctions")]
             name,
+            #[cfg(feature = "stepfunctions")]
             qualifier,
             config,
             code,
             payload: payload.into(),
             context,
             logs,
+            #[cfg(feature = "stepfunctions")]
             asynchronous: invocation_type == "Event",
         })
     }
+    #[cfg(feature = "stepfunctions")]
     pub fn version(&self) -> &str {
         self.config["Version"].as_str().expect("version")
     }
+    #[cfg(feature = "stepfunctions")]
     pub fn enqueue(&self, db: &Connection, request_id: &str) -> Result<Value, Error> {
         events::enqueue(
             db,

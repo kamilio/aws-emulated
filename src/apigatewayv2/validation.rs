@@ -20,6 +20,7 @@ pub(super) fn validate(kind: &str, value: &Value) -> Result<(), Error> {
         "apis" => &[
             "apiId",
             "apiEndpoint",
+            "apiKeySelectionExpression",
             "createdDate",
             "apiGatewayManaged",
             "name",
@@ -146,6 +147,12 @@ pub(super) fn validate(kind: &str, value: &Value) -> Result<(), Error> {
         .is_some_and(|v| v != "$request.method $request.path")
     {
         return Err(invalid("HTTP APIs require $request.method $request.path"));
+    }
+    if value
+        .get("apiKeySelectionExpression")
+        .is_some_and(|v| v != "$request.header.x-api-key")
+    {
+        return Err(Error::unsupported("apiKeySelectionExpression"));
     }
     if value["disableSchemaValidation"] == true {
         return Err(Error::unsupported("disableSchemaValidation"));

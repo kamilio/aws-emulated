@@ -1,5 +1,6 @@
 //! Optional HTTP API Gateway control plane and local HTTP proxy integrations.
 mod control;
+mod runtime;
 mod validation;
 use crate::{Context, Error, Store};
 use axum::{
@@ -8,6 +9,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+pub use runtime::invoke;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 

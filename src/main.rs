@@ -34,7 +34,7 @@ use aws_mock::sts;
 use axum::{
     Router,
     body::Bytes,
-    extract::{DefaultBodyLimit, State},
+    extract::{ConnectInfo, DefaultBodyLimit, State},
     http::{HeaderMap, Method, Uri},
     response::Response,
     routing::get,
@@ -461,9 +461,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .layer(DefaultBodyLimit::max(128 * 1024 * 1024))
         .with_state(app.clone());
     tracing::info!(%address, "AWS endpoint listening");
-    let result = axum::serve(listener, router)
-        .with_graceful_shutdown(shutdown())
-        .await;
+    let result = axum::serve(
+        listener,
+        router.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown())
+    .await;
     #[cfg(all(feature = "lambda", feature = "sqs"))]
     {
         mapping_worker.abort();
@@ -545,6 +548,7 @@ async fn shutdown() {
 
 async fn dispatch(
     State(app): State<Arc<App>>,
+    ConnectInfo(_peer): ConnectInfo<SocketAddr>,
     method: Method,
     uri: Uri,
     headers: HeaderMap,
@@ -555,6 +559,21 @@ async fn dispatch(
         && let Some(response) = ec2::instances::seed(&app, &uri)
     {
         return response;
+    }
+    #[cfg(feature = "apigatewayv2")]
+    if uri.path().starts_with("/_aws/apigateway/") {
+        return aws_mock::apigatewayv2::invoke(
+            &app.store,
+            #[cfg(feature = "lambda")]
+            &app.functions,
+            &app.endpoint,
+            _peer,
+            &method,
+            &uri,
+            &headers,
+            body,
+        )
+        .await;
     }
     let mut context = protocol::Context::from_request(&headers, &uri, &app.endpoint);
     #[cfg(feature = "lambda")]

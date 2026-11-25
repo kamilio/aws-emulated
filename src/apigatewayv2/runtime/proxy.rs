@@ -1,0 +1,113 @@
+use super::*;
+use axum::http::HeaderName;
+
+pub(super) fn hop_header(name: &str, headers: &HeaderMap) -> bool {
+    matches!(
+        name,
+        "connection"
+            | "content-length"
+            | "transfer-encoding"
+            | "keep-alive"
+            | "proxy-authenticate"
+            | "proxy-authorization"
+            | "te"
+            | "trailer"
+            | "upgrade"
+    ) || headers
+        .get_all("connection")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .any(|v| v.trim().eq_ignore_ascii_case(name))
+}
+pub(super) async fn invoke(request: &Request<'_>, integration: &Value) -> Result<Response, Error> {
+    let mut target = required(integration, "integrationUri")?.to_owned();
+    for (key, value) in &request.parameters {
+        // Encode each segment; a greedy parameter preserves its separators.
+        let greedy = request.route["routeKey"]
+            .as_str()
+            .is_some_and(|route| route.ends_with(&format!("{{{key}+}}")));
+        let encoded = if greedy {
+            value
+                .split('/')
+                .map(|v| {
+                    percent_encoding::utf8_percent_encode(v, percent_encoding::NON_ALPHANUMERIC)
+                        .to_string()
+                })
+                .collect::<Vec<_>>()
+                .join("/")
+        } else {
+            percent_encoding::utf8_percent_encode(value, percent_encoding::NON_ALPHANUMERIC)
+                .to_string()
+        };
+        target = target.replace(&format!("{{{key}}}"), &encoded);
+    }
+    let mut target = url::Url::parse(&target).map_err(|_| gateway())?;
+    if !matches!(target.scheme(), "http" | "https")
+        || target.host_str().is_none()
+        || !target.username().is_empty()
+        || target.password().is_some()
+    {
+        return Err(gateway());
+    }
+    if let Some(query) = request.uri.query() {
+        let query = target
+            .query()
+            .map(|base| format!("{base}&{query}"))
+            .unwrap_or_else(|| query.into());
+        target.set_query(Some(&query));
+    }
+    let method = integration["integrationMethod"]
+        .as_str()
+        .filter(|v| *v != "ANY")
+        .map(|v| Method::from_bytes(v.as_bytes()))
+        .transpose()
+        .map_err(|_| gateway())?
+        .unwrap_or_else(|| request.method.clone());
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .build()
+        .map_err(|_| gateway())?;
+    let mut headers = HeaderMap::new();
+    for (name, value) in request.headers {
+        if name == "host" || hop_header(name.as_str(), request.headers) {
+            continue;
+        }
+        headers.append(name.clone(), value.clone());
+    }
+    headers.insert(
+        "x-forwarded-for",
+        request.peer.ip().to_string().parse().expect("IP"),
+    );
+    headers.insert("x-forwarded-proto", "http".parse().expect("protocol"));
+    headers.insert("via", "1.1 AmazonAPIGateway".parse().expect("via"));
+    let mut upstream = client
+        .request(method, target)
+        .headers(headers)
+        .body(request.body.clone())
+        .send()
+        .await
+        .map_err(|error| {
+            tracing::warn!(%error,"API Gateway HTTP integration failed");
+            gateway()
+        })?;
+    let status = upstream.status();
+    let mut headers = upstream.headers().clone();
+    let remove = headers
+        .keys()
+        .filter(|name| hop_header(name.as_str(), &headers))
+        .cloned()
+        .collect::<Vec<HeaderName>>();
+    for name in remove {
+        headers.remove(name);
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = upstream.chunk().await.map_err(|_| gateway())? {
+        if body.len() + chunk.len() > LIMIT {
+            return Err(gateway());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok((status, headers, body).into_response())
+}

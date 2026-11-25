@@ -2,10 +2,10 @@
 mod aliases;
 mod code;
 mod events;
-#[cfg(feature = "stepfunctions")]
-mod workflow;
-#[cfg(feature = "stepfunctions")]
-pub(crate) use workflow::Invocation as WorkflowInvocation;
+#[cfg(any(feature = "stepfunctions", feature = "apigatewayv2"))]
+mod invocation;
+#[cfg(any(feature = "stepfunctions", feature = "apigatewayv2"))]
+pub(crate) use invocation::Invocation as ServiceInvocation;
 mod policy;
 mod urls;
 pub use events::{claim_event, recover_events};

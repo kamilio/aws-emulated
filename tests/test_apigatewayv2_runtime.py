@@ -1,0 +1,185 @@
+import base64
+import http.client
+import json
+import os
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlsplit
+
+import pytest
+import requests
+from test_sns import client
+from test_apigatewayv2 import setup
+from test_lambda_runtime import create
+
+
+@pytest.fixture
+def backend():
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args): pass
+        def do_GET(self):
+            if self.path.startswith('/slow'): time.sleep(0.25)
+            payload = json.dumps({'path': self.path, 'method': self.command, 'headers': {key.lower(): self.headers.get_all(key) for key in self.headers}, 'body': base64.b64encode(self.rfile.read(int(self.headers.get('content-length', '0')))).decode()}).encode()
+            if self.path.startswith('/redirect'):
+                self.send_response(307); self.send_header('Location', '/redirected')
+            else: self.send_response(201)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Set-Cookie', 'one=1'); self.send_header('Set-Cookie', 'two=2')
+            self.send_header('Connection', 'x-hop'); self.send_header('X-Hop', 'must disappear')
+            self.send_header('Content-Length', str(len(payload)))
+            self.end_headers()
+            try: self.wfile.write(payload)
+            except BrokenPipeError: pass
+        do_POST = do_GET
+    server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True); thread.start()
+    yield f'http://127.0.0.1:{server.server_port}'
+    server.shutdown(); server.server_close(); thread.join(timeout=5)
+
+
+def send(url, method='GET', headers=(), body=b''):
+    target = urlsplit(url)
+    conn = http.client.HTTPConnection(target.hostname, target.port, timeout=10)
+    conn.putrequest(method, target.path + ('?' + target.query if target.query else ''))
+    for key, value in headers: conn.putheader(key, value)
+    conn.putheader('Content-Length', str(len(body))); conn.endheaders(body)
+    response = conn.getresponse(); payload = response.read(); fields = response.getheaders()
+    conn.close()
+    return response.status, fields, payload
+
+
+def test_http_proxy_stage_snapshots_routing_cors_and_restart(emulator, backend):
+    process, endpoint, _ = emulator(); api = client(endpoint, 'apigatewayv2')
+    created, integration, route = setup(api, backend + '/original')
+    aid, url, iid = created['ApiId'], created['ApiEndpoint'], integration['IntegrationId']
+    deployment = api.create_deployment(ApiId=aid)['DeploymentId']
+    api.create_stage(ApiId=aid, StageName='prod', DeploymentId=deployment)
+    api.create_stage(ApiId=aid, StageName='$default', AutoDeploy=True)
+    assert requests.get(url + '/anything', timeout=5).json()['path'] == '/original'
+    api.update_integration(ApiId=aid, IntegrationId=iid, IntegrationUri=backend + '/updated')
+    assert requests.get(url + '/anything', timeout=5).json()['path'] == '/updated'
+    assert requests.get(url + '/prod/anything', timeout=5).json()['path'] == '/original'
+    fixed = api.create_integration(ApiId=aid, IntegrationType='HTTP_PROXY', IntegrationMethod='POST', IntegrationUri=backend + '/exact/{id}')['IntegrationId']
+    api.create_route(ApiId=aid, RouteKey='GET /orders/{id}', Target='integrations/' + fixed)
+    status, headers, payload = send(url + '/orders/a%20b?dup=one&dup=two&space=a+b', headers=[('X-Duplicate', 'one'), ('X-Duplicate', 'two'), ('Connection', 'x-private'), ('X-Private', 'must disappear'), ('X-Forwarded-For', 'spoofed')], body=b'\x00\xff')
+    value = json.loads(payload)
+    assert status == 201 and value['method'] == 'POST'
+    assert value['path'] == '/exact/a%20b?dup=one&dup=two&space=a+b'
+    assert value['headers']['x-duplicate'] == ['one', 'two']
+    assert value['headers']['x-forwarded-for'] == ['127.0.0.1']
+    assert 'x-private' not in value['headers']
+    assert base64.b64decode(value['body']) == b'\x00\xff'
+    assert [v for k, v in headers if k.lower() == 'set-cookie'] == ['one=1', 'two=2']
+    assert not any(k.lower() == 'x-hop' for k, _ in headers)
+    assert requests.get(url + '/orders/a%2Fb', timeout=5).json()['path'] == '/exact/a%2Fb'
+    literal = api.create_integration(ApiId=aid, IntegrationType='HTTP_PROXY', IntegrationMethod='ANY', IntegrationUri=backend + '/literal')['IntegrationId']
+    api.create_route(ApiId=aid, RouteKey='ANY /orders/latest', Target='integrations/' + literal)
+    assert requests.get(url + '/orders/latest', timeout=5).json()['path'] == '/literal'
+    api.update_api(ApiId=aid, CorsConfiguration={'AllowOrigins': ['https://app.example'], 'AllowMethods': ['GET', 'POST'], 'AllowHeaders': ['x-test'], 'AllowCredentials': True, 'ExposeHeaders': ['x-reply'], 'MaxAge': 60})
+    preflight = requests.options(url + '/not-a-route', headers={'Origin': 'https://app.example', 'Access-Control-Request-Method': 'GET'}, timeout=5)
+    assert preflight.status_code == 204 and preflight.headers['Access-Control-Allow-Origin'] == 'https://app.example'
+    assert preflight.headers['Access-Control-Max-Age'] == '60'
+    assert requests.get(url + '/orders/latest', headers={'Origin': 'https://app.example'}, timeout=5).headers['Access-Control-Expose-Headers'] == 'x-reply'
+    process.kill(); process.wait(timeout=10); emulator()
+    assert requests.get(url + '/orders/latest', timeout=5).json()['path'] == '/literal'
+    assert requests.get(url + '/prod/orders/latest', timeout=5).json()['path'] == '/original'
+    deployment = api.create_deployment(ApiId=aid, StageName='prod')['DeploymentId']
+    assert api.get_stage(ApiId=aid, StageName='prod')['DeploymentId'] == deployment
+    assert requests.get(url + '/prod/orders/latest', timeout=5).json()['path'] == '/literal'
+    api.update_api(ApiId=aid, DisableExecuteApiEndpoint=True)
+    assert requests.get(url + '/orders/latest', timeout=5).status_code == 403
+
+
+def test_proxy_redirect_timeout_and_undeployed_route(emulator, backend):
+    _, endpoint, _ = emulator(); api = client(endpoint, 'apigatewayv2')
+    created, integration, route = setup(api, backend + '/redirect')
+    aid, url = created['ApiId'], created['ApiEndpoint']
+    api.create_stage(ApiId=aid, StageName='$default')
+    assert requests.get(url + '/anything', timeout=5).status_code == 404
+    api.create_deployment(ApiId=aid, StageName='$default')
+    response = requests.get(url + '/anything', allow_redirects=False, timeout=5)
+    assert response.status_code == 307 and response.headers['Location'] == '/redirected'
+    api.update_stage(ApiId=aid, StageName='$default', AutoDeploy=True)
+    api.update_integration(ApiId=aid, IntegrationId=integration['IntegrationId'], IntegrationUri=backend + '/slow', TimeoutInMillis=50)
+    assert requests.get(url + '/anything', timeout=5).status_code == 504
+    assert requests.get(url, timeout=5).status_code == 404
+    fallback = api.create_integration(ApiId=aid, IntegrationType='HTTP_PROXY', IntegrationUri=backend + '/fallback')['IntegrationId']
+    api.create_route(ApiId=aid, RouteKey='$default', Target='integrations/' + fallback)
+    assert requests.get(url, timeout=5).json()['path'] == '/fallback'
+
+
+@pytest.mark.skipif(os.environ.get('AWS_MOCK_TEST_LAMBDA') != '1', reason='Requires official Lambda runtime and Docker')
+def test_real_lambda_payload_formats_binary_responses_errors_and_aliases(emulator):
+    process, endpoint, _ = emulator(); api, functions = client(endpoint, 'apigatewayv2'), client(endpoint, 'lambda')
+    source = '''import json, time
+ def handler(event,context):
+  mode=(event.get('queryStringParameters') or {}).get('mode','echo')
+  if mode=='sleep': time.sleep(4)
+  if mode=='error': raise ValueError('requested failure')
+  if mode=='invalid': return {'statusCode':200, 'body': {'invalid':'object'}}
+  if mode=='binary': return {'statusCode':206,'body':'AP8=','isBase64Encoded':True,'headers':{'X-Reply':'yes'},'cookies':['a=1','b=2']}
+  if mode=='multi': return {'statusCode':202,'body':'accepted','headers':{'X-Multi':'ignored'},'multiValueHeaders':{'X-Multi':['one','two'],'Set-Cookie':['c=3','d=4']}}
+  if event['version']=='1.0': return {'statusCode':200,'body':json.dumps(event)}
+  return {'event':event,'version':context.function_version,'arn':context.invoked_function_arn}
+'''.replace('\n ', '\n')
+    function = create(functions, 'gateway', source, Publish=True)
+    alias = functions.create_alias(FunctionName='gateway', Name='live', FunctionVersion='1')['AliasArn']
+    created = api.create_api(Name='lambda-api', ProtocolType='HTTP')
+    aid, url = created['ApiId'], created['ApiEndpoint']
+    integration = api.create_integration(ApiId=aid, IntegrationType='AWS_PROXY', IntegrationMethod='POST', IntegrationUri=alias, PayloadFormatVersion='2.0')['IntegrationId']
+    api.create_route(ApiId=aid, RouteKey='ANY /orders/{id}', Target='integrations/' + integration)
+    api.create_stage(ApiId=aid, StageName='prod', AutoDeploy=True, StageVariables={'Environment':'production'})
+    status, _, body = send(url + '/prod/orders/a%2Fb?dup=one&dup=two&space=a+b', method='POST', headers=[('Content-Type', 'application/octet-stream'), ('X-Duplicate','one'), ('X-Duplicate','two'), ('Cookie','one=1; two=2'), ('X-Forwarded-For','spoofed')], body=b'\x00\xff')
+    result = json.loads(body); event = result['event']
+    assert status == 200 and result['version'] == '1' and result['arn'] == alias
+    assert event['version'] == '2.0' and event['rawPath'] == '/prod/orders/a%2Fb'
+    assert event['pathParameters'] == {'id':'a/b'}
+    assert event['headers']['x-duplicate'] == 'one,two' and 'cookie' not in event['headers']
+    assert event['cookies'] == ['one=1','two=2']
+    assert event['queryStringParameters'] == {'dup':'one,two','space':'a b'}
+    assert event['rawQueryString'] == 'dup=one&dup=two&space=a+b'
+    assert event['requestContext']['http']['sourceIp'] == '127.0.0.1'
+    assert event['stageVariables'] == {'Environment':'production'}
+    assert event['isBase64Encoded'] and base64.b64decode(event['body']) == b'\x00\xff'
+    response = requests.get(url + '/prod/orders/1?mode=binary', timeout=10)
+    assert response.status_code == 206 and response.content == b'\x00\xff'
+    assert response.raw.headers.getlist('Set-Cookie') == ['a=1','b=2']
+    for mode in ['error','invalid']:
+        assert requests.get(url + '/prod/orders/1?mode=' + mode, timeout=10).status_code == 502
+    api.update_integration(ApiId=aid, IntegrationId=integration, TimeoutInMillis=500)
+    assert requests.get(url + '/prod/orders/slow?mode=sleep', timeout=10).status_code == 504
+    api.update_integration(ApiId=aid, IntegrationId=integration, TimeoutInMillis=30000)
+    recovered = requests.get(url + '/prod/orders/after-timeout', timeout=15)
+    assert recovered.status_code == 200 and recovered.json()['event']['pathParameters']['id'] == 'after-timeout'
+    api.update_integration(ApiId=aid, IntegrationId=integration, PayloadFormatVersion='1.0')
+    status, _, body = send(url + '/prod/orders/3?dup=one&dup=two', headers=[('X-Duplicate','one'),('X-Duplicate','two'),('Content-Type','text/plain')], body=b'hello')
+    event = json.loads(body)
+    assert event['version'] == '1.0' and event['body'] == 'hello' and event['isBase64Encoded'] is False
+    assert event['multiValueQueryStringParameters'] == {'dup':['one','two']}
+    assert event['queryStringParameters'] == {'dup':'two'}
+    assert event['multiValueHeaders']['x-duplicate'] == ['one','two']
+    assert event['path'] == '/prod/orders/3'
+    response = requests.get(url + '/prod/orders/1?mode=multi', timeout=10)
+    assert response.status_code == 202 and response.text == 'accepted'
+    assert response.raw.headers.getlist('X-Multi') == ['one','two']
+    process.kill(); process.wait(timeout=10); emulator()
+    assert requests.get(url + '/prod/orders/3', timeout=10).json()['version'] == '1.0'
+
+
+@pytest.mark.skipif(not os.environ.get('AWS_MOCK_TEST_APIGATEWAY_ONLY_BINARY'), reason='Requires an API Gateway-only build')
+def test_standalone_http_proxy_and_disabled_lambda_persistence(emulator, backend):
+    import sqlite3
+    binary = os.environ['AWS_MOCK_TEST_APIGATEWAY_ONLY_BINARY']
+    process, endpoint, database = emulator(executable=binary)
+    api = client(endpoint, 'apigatewayv2')
+    created = api.create_api(Name='standalone', ProtocolType='HTTP', Target=backend + '/standalone')
+    assert requests.get(created['ApiEndpoint'] + '/request', timeout=5).json()['path'] == '/standalone'
+    functions = api.create_api(Name='disabled-lambda', ProtocolType='HTTP', Target='arn:aws:lambda:us-east-1:000000000000:function:example')
+    assert requests.get(functions['ApiEndpoint'], timeout=5).status_code == 501
+    process.kill(); process.wait(timeout=10); emulator(executable=binary)
+    assert requests.get(functions['ApiEndpoint'], timeout=5).status_code == 501
+    assert requests.get(created['ApiEndpoint'], timeout=5).json()['path'] == '/standalone'
+    with sqlite3.connect(database) as db:
+        tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    assert tables == {'apigateway_apis', 'apigateway_resources'}

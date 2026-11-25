@@ -128,7 +128,7 @@ impl Task {
                 } else {
                     self.input.clone()
                 };
-                let invocation = crate::lambda::WorkflowInvocation::prepare(
+                let invocation = crate::lambda::ServiceInvocation::prepare(
                     &tx,
                     &self.ctx,
                     &parameters,
