@@ -625,12 +625,28 @@ fn attribute_digest(attributes: &Value) -> Result<Option<String>, Error> {
     Ok(Some(format!("{:x}", digest.finalize())))
 }
 
+// Size valid payload fields without changing per-entry validation in batch requests.
+fn message_size(input: &Value) -> usize {
+    let mut size = input["MessageBody"].as_str().map_or(0, str::len);
+    if let Some(attributes) = input["MessageAttributes"].as_object() {
+        for (name, value) in attributes {
+            size += name.len() + value["DataType"].as_str().map_or(0, str::len);
+            size += value["StringValue"].as_str().map_or(0, str::len);
+            if let Some(binary) = value["BinaryValue"].as_str() {
+                size += base64::engine::general_purpose::STANDARD
+                    .decode(binary)
+                    .map_or(0, |bytes| bytes.len());
+            }
+        }
+    }
+    size
+}
+
 fn send(db: &Connection, ctx: &Context, queue: &Queue, input: &Value) -> Result<Value, Error> {
     let body = required(input, "MessageBody")?;
-    if body.len() > attr_int(queue, "MaximumMessageSize") as usize
-        || !body
-            .chars()
-            .all(|c| matches!(c as u32,9|10|13|0x20..=0xd7ff|0xe000..=0xfffd|0x10000..=0x10ffff))
+    if !body
+        .chars()
+        .all(|c| matches!(c as u32,9|10|13|0x20..=0xd7ff|0xe000..=0xfffd|0x10000..=0x10ffff))
     {
         return Err(Error::new("InvalidMessageContents", "Invalid message body"));
     }
@@ -639,6 +655,12 @@ fn send(db: &Connection, ctx: &Context, queue: &Queue, input: &Value) -> Result<
         .cloned()
         .unwrap_or_else(|| json!({}));
     let digest = attribute_digest(&attributes)?;
+    if message_size(input) > attr_int(queue, "MaximumMessageSize") as usize {
+        return Err(Error::new(
+            "InvalidParameterValue",
+            "Message exceeds MaximumMessageSize",
+        ));
+    }
     let delay = integer(
         input,
         "DelaySeconds",
@@ -814,6 +836,12 @@ fn batch(
                 "Batch entry IDs must be unique",
             ));
         }
+    }
+    if action == "SendMessageBatch" && entries.iter().map(message_size).sum::<usize>() > 1048576 {
+        return Err(Error::new(
+            "BatchRequestTooLong",
+            "Total batch payload exceeds 1048576 bytes",
+        ));
     }
     let mut successful = vec![];
     let mut failed = vec![];

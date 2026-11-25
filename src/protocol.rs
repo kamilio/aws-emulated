@@ -404,6 +404,12 @@ fn query_error_code(code: &str) -> &str {
         "EmptyBatchRequest" => "AWS.SimpleQueueService.EmptyBatchRequest",
         "BatchEntryIdsNotDistinct" => "AWS.SimpleQueueService.BatchEntryIdsNotDistinct",
         "InvalidBatchEntryId" => "AWS.SimpleQueueService.InvalidBatchEntryId",
+        "BatchRequestTooLong" => "AWS.SimpleQueueService.BatchRequestTooLong",
+        "KmsDisabled" => "KMS.DisabledException",
+        "KmsNotFound" => "KMS.NotFoundException",
+        "KmsInvalidState" => "KMS.InvalidStateException",
+        "KmsInvalidKeyUsage" => "KMS.InvalidKeyUsageException",
+        "KmsAccessDenied" => "KMS.AccessDeniedException",
         _ => code,
     }
 }

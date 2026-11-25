@@ -141,7 +141,7 @@ def test_kms_keys_alias_changes_failures_and_restart(emulator):
     kms.disable_key(KeyId=first)
     with pytest.raises(ClientError) as error:
         receive(sqs, queue)
-    assert error.value.response["Error"]["Code"] == "KmsDisabled"
+    assert error.value.response["Error"]["Code"] in {"KmsDisabled", "KMS.DisabledException"}
     with sqlite3.connect(database) as db:
         assert db.execute("SELECT receives FROM messages").fetchall() == [(0,), (0,)]
     kms.enable_key(KeyId=first)
@@ -227,3 +227,20 @@ def test_sns_retries_until_kms_key_is_available(emulator):
         assert body != "deliver when enabled"
         assert json.loads(metadata)["KmsKeyId"].endswith(key)
         assert db.execute("SELECT COUNT(*) FROM sns_deliveries").fetchone()[0] == 0
+
+
+def test_kms_errors_use_json_and_legacy_query_names(emulator):
+    import xml.etree.ElementTree as ET
+
+    _, endpoint, _ = emulator()
+    if "kms" not in requests.get(endpoint + "/health", timeout=5).json()["services"]:
+        pytest.skip("KMS feature is required")
+    sqs = client(endpoint)
+    queue = sqs.create_queue(QueueName="missing-key", Attributes={"KmsMasterKeyId": "alias/missing"})["QueueUrl"]
+    response = requests.post(endpoint, headers={"X-Amz-Target": "AmazonSQS.SendMessage"}, json={"QueueUrl": queue, "MessageBody": "payload"}, timeout=5)
+    assert response.status_code == 400
+    assert response.json()["__type"] == "KmsNotFound"
+    assert response.headers["x-amzn-query-error"] == "KMS.NotFoundException;Sender"
+    response = requests.post(endpoint, data={"Action": "SendMessage", "Version": "2012-11-05", "QueueUrl": queue, "MessageBody": "payload"}, timeout=5)
+    assert response.status_code == 400
+    assert ET.fromstring(response.content).findtext(".//{http://queue.amazonaws.com/doc/2012-11-05/}Code") == "KMS.NotFoundException"

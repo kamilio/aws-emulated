@@ -163,3 +163,37 @@ def test_fifo_inflight_group_does_not_block_other_groups(sqs, name):
         assert sqs.receive_message(QueueUrl=url)["Messages"][0]["Body"] == "two"
     finally:
         sqs.delete_queue(QueueUrl=url)
+
+
+@pytest.mark.parametrize("kind,value", [("String", "é" * 508), ("Binary", b"\xff" * 1016)])
+def test_message_size_counts_attribute_bytes(sqs, queue, kind, value):
+    sqs.set_queue_attributes(QueueUrl=queue, Attributes={"MaximumMessageSize": "1024"})
+    field = "StringValue" if kind == "String" else "BinaryValue"
+    attributes = {"x": {"DataType": kind, field: value}}
+    # One body byte, one name byte, six type bytes, and 1,016 value bytes.
+    sqs.send_message(QueueUrl=queue, MessageBody="a", MessageAttributes=attributes)
+    with pytest.raises(ClientError) as error:
+        sqs.send_message(QueueUrl=queue, MessageBody="ab", MessageAttributes=attributes)
+    assert error.value.response["Error"]["Code"] == "InvalidParameterValue"
+    messages = sqs.receive_message(QueueUrl=queue, MaxNumberOfMessages=10, MessageAttributeNames=["All"])["Messages"]
+    assert len(messages) == 1 and messages[0]["MessageAttributes"] == attributes
+
+
+def test_batch_total_size_is_atomic_and_counts_attributes(sqs, queue):
+    attributes = {"x": {"DataType": "String", "StringValue": "v"}}
+    entries = [{"Id": str(index), "MessageBody": "a" * (524288 - 8), "MessageAttributes": attributes} for index in range(2)]
+    result = sqs.send_message_batch(QueueUrl=queue, Entries=entries)
+    assert len(result["Successful"]) == 2
+    sqs.purge_queue(QueueUrl=queue)
+    entries[1]["MessageBody"] += "a"
+    with pytest.raises(ClientError) as error:
+        sqs.send_message_batch(QueueUrl=queue, Entries=entries)
+    assert error.value.response["Error"]["Code"] in {"BatchRequestTooLong", "AWS.SimpleQueueService.BatchRequestTooLong"}
+    assert not sqs.receive_message(QueueUrl=queue).get("Messages")
+
+
+def test_batch_queue_size_failure_does_not_reject_valid_entry(sqs, queue):
+    sqs.set_queue_attributes(QueueUrl=queue, Attributes={"MaximumMessageSize": "1024"})
+    result = sqs.send_message_batch(QueueUrl=queue, Entries=[{"Id": "good", "MessageBody": "ok"}, {"Id": "large", "MessageBody": "x" * 1025}])
+    assert [m["Id"] for m in result["Successful"]] == ["good"]
+    assert result["Failed"][0]["Code"] == "InvalidParameterValue"

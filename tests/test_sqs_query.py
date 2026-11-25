@@ -61,3 +61,16 @@ def test_json_errors_include_legacy_code_for_terraform(name):
     assert response.status_code == 400
     assert response.json()["__type"] == "QueueDoesNotExist"
     assert response.headers["x-amzn-query-error"] == "AWS.SimpleQueueService.NonExistentQueue;Sender"
+
+
+def test_oversized_batch_has_legacy_query_error(queue):
+    response = requests.post(
+        os.environ.get("AWS_ENDPOINT_URL", "http://127.0.0.1:4566"),
+        data={"Action": "SendMessageBatch", "Version": "2012-11-05", "QueueUrl": queue,
+              "SendMessageBatchRequestEntry.1.Id": "a", "SendMessageBatchRequestEntry.1.MessageBody": "x" * 524288,
+              "SendMessageBatchRequestEntry.2.Id": "b", "SendMessageBatchRequestEntry.2.MessageBody": "x" * 524289},
+        timeout=10,
+    )
+    assert response.status_code == 400
+    assert ET.fromstring(response.content).findtext(".//s:Code", namespaces=NS) == "AWS.SimpleQueueService.BatchRequestTooLong"
+    assert not query("ReceiveMessage", QueueUrl=queue).findall(".//s:Message", NS)
