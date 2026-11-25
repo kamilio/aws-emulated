@@ -20,6 +20,8 @@ use std::{
 
 use tokio::process::{Child, Command};
 
+mod operations;
+
 #[derive(Clone, Serialize, Deserialize)]
 struct Broker {
     kafka: Option<u16>,
@@ -277,20 +279,9 @@ impl Brokers {
             stop_children(&mut children).await;
             return Err(error);
         }
-        let configured = self
-            .http
-            .put(format!(
-                "http://127.0.0.1:{}/v1/cluster_config",
-                brokers[0].admin
-            ))
-            .json(&json!({"upsert":properties,"remove":[]}))
-            .send()
-            .await;
-        if let Err(error) = configured.and_then(reqwest::Response::error_for_status) {
+        if let Err(error) = self.configure(brokers, properties).await {
             stop_children(&mut children).await;
-            return Err(runtime_error(format!(
-                "Cannot configure Kafka brokers: {error}"
-            )));
+            return Err(error);
         }
         self.proxies
             .lock()
@@ -301,6 +292,60 @@ impl Brokers {
             .map_err(|_| runtime_error("Broker state lock poisoned"))?
             .insert(arn.into(), children);
         Ok(())
+    }
+
+    async fn configure(&self, brokers: &[Broker], properties: &Value) -> Result<(), Error> {
+        let remove = ["auto_create_topics_enabled", "default_topic_replications"]
+            .into_iter()
+            .filter(|name| properties.get(*name).is_none())
+            .collect::<Vec<_>>();
+        let response = self
+            .http
+            .put(format!(
+                "http://127.0.0.1:{}/v1/cluster_config",
+                brokers[0].admin
+            ))
+            .json(&json!({"upsert":properties,"remove":remove}))
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(runtime_error)?;
+        let response: Value = response.json().await.map_err(runtime_error)?;
+        let version = response["config_version"]
+            .as_i64()
+            .ok_or_else(|| runtime_error("Missing Kafka configuration version"))?;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let status = self
+                .http
+                .get(format!(
+                    "http://127.0.0.1:{}/v1/cluster_config/status",
+                    brokers[0].admin
+                ))
+                .send()
+                .await
+                .and_then(reqwest::Response::error_for_status)
+                .map_err(runtime_error)?;
+            let nodes: Vec<Value> = status.json().await.map_err(runtime_error)?;
+            if nodes.len() == brokers.len()
+                && nodes.iter().all(|node| {
+                    node["config_version"]
+                        .as_i64()
+                        .is_some_and(|value| value >= version)
+                        && node["restart"] == false
+                        && node["invalid"].as_array().is_some_and(Vec::is_empty)
+                        && node["unknown"].as_array().is_some_and(Vec::is_empty)
+                })
+            {
+                return Ok(());
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(runtime_error(
+                    "Timed out waiting for all Kafka brokers to apply configuration",
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
     }
 
     async fn stop(&self, arn: &str) {
@@ -507,6 +552,26 @@ pub fn request(method: &Method, uri: &Uri, body: &[u8]) -> Result<Option<Request
             input["clusterArn"] = json!(arn);
             "ListNodes"
         }
+        ("PUT", ["v1", "clusters", arn, "configuration"]) => {
+            input["clusterArn"] = json!(arn);
+            "UpdateClusterConfiguration"
+        }
+        ("GET", ["v1", "operations", arn]) => {
+            input["clusterOperationArn"] = json!(arn);
+            "DescribeClusterOperation"
+        }
+        ("GET", ["api", "v2", "operations", arn]) => {
+            input["clusterOperationArn"] = json!(arn);
+            "DescribeClusterOperationV2"
+        }
+        ("GET", ["v1", "clusters", arn, "operations"]) => {
+            input["clusterArn"] = json!(arn);
+            "ListClusterOperations"
+        }
+        ("GET", ["api", "v2", "clusters", arn, "operations"]) => {
+            input["clusterArn"] = json!(arn);
+            "ListClusterOperationsV2"
+        }
         ("POST", ["v1", "configurations"]) => "CreateConfiguration",
         ("GET", ["v1", "configurations"]) => "ListConfigurations",
         ("GET", ["v1", "configurations", arn]) => {
@@ -561,6 +626,7 @@ pub async fn handle(
 ) -> Result<Value, Error> {
     match action {
         "CreateCluster" => create_cluster(app, ctx, &input).await,
+        "UpdateClusterConfiguration" => operations::update(app, ctx, &input),
         "DeleteCluster" => {
             let arn = required(&input, "clusterArn")?;
             {
@@ -615,6 +681,11 @@ async fn create_cluster(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<
         name,
         uuid::Uuid::new_v4()
     );
+    let mut tasks = app
+        .brokers
+        .tasks
+        .lock()
+        .map_err(|_| runtime_error("Broker task lock poisoned"))?;
     let (brokers, properties, info) = {
         let mut db = app.store.lock()?;
         let tx = db.transaction()?;
@@ -753,11 +824,7 @@ async fn create_cluster(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<
             tracing::error!(%error,arn=%task_arn,"Cannot record MSK startup result");
         }
     });
-    app.brokers
-        .tasks
-        .lock()
-        .map_err(|_| runtime_error("Broker state lock poisoned"))?
-        .insert(arn.clone(), task);
+    tasks.insert(arn.clone(), task);
     Ok(json!({"clusterArn":arn,"clusterName":name,"state":"CREATING"}))
 }
 
@@ -896,7 +963,7 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
         "GetBootstrapBrokers" => {
             let arn = required(input, "clusterArn")?;
             let info = cluster(&tx, ctx, arn)?;
-            if info["state"] != "ACTIVE" {
+            if !matches!(info["state"].as_str(), Some("ACTIVE" | "UPDATING")) {
                 return Err(bad("The cluster has no active brokers"));
             }
             let value: String = tx.query_row(
@@ -969,6 +1036,10 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
                 json!({"nodeInfoList":brokers.iter().enumerate().map(|(i,b)| json!({"nodeType":"BROKER","brokerNodeInfo":{"brokerId":i,"endpoints":([b.kafka,b.kafka_tls].into_iter().flatten().map(|port|format!("{}:{port}",app.brokers.host)).collect::<Vec<_>>()),"clientSubnet":info["brokerNodeGroupInfo"]["clientSubnets"][i%info["brokerNodeGroupInfo"]["clientSubnets"].as_array().map(Vec::len).unwrap_or(1)]}})).collect::<Vec<_>>()}),
             )
         }
+        "DescribeClusterOperation"
+        | "DescribeClusterOperationV2"
+        | "ListClusterOperations"
+        | "ListClusterOperationsV2" => operations::control(&tx, ctx, action, input),
         "CreateConfiguration" => {
             let name = required(input, "name")?;
             let properties = required(input, "serverProperties")?;
@@ -1046,6 +1117,12 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
                 let info: Value = serde_json::from_str(&row)?;
                 if info["currentBrokerSoftwareInfo"]["configurationArn"] == arn {
                     return Err(bad("Configuration is in use by a cluster"));
+                }
+                if let Some(active) = info["activeOperationArn"].as_str() {
+                    let operation = operations::load(&tx, ctx, active)?;
+                    if operation["targetClusterInfo"]["configurationInfo"]["arn"] == arn {
+                        return Err(bad("Configuration is in use by a pending cluster update"));
+                    }
                 }
             }
             tx.execute("DELETE FROM msk_configurations WHERE arn=?1", [arn])?;
@@ -1184,21 +1261,52 @@ pub async fn restore(app: &App) -> Result<(), Error> {
             region,
             endpoint: app.endpoint.clone(),
         };
-        let properties = {
+        let (properties, pending) = {
             let db = app.store.lock()?;
-            configuration_properties(&db, &context, info.get("configurationInfo"))?
+            let pending = if info["state"] == "UPDATING" {
+                Some(operations::load(
+                    &db,
+                    &context,
+                    required(&info, "activeOperationArn")?,
+                )?)
+            } else {
+                None
+            };
+            let configuration = pending
+                .as_ref()
+                .map(|operation| &operation["targetClusterInfo"]["configurationInfo"])
+                .or_else(|| info.get("configurationInfo"));
+            (
+                configuration_properties(&db, &context, configuration)?,
+                pending,
+            )
         };
         let brokers: Vec<Broker> = serde_json::from_str(&brokers)?;
-        match app.brokers.start(&arn, &brokers, &properties, &info).await {
-            Ok(()) => info["state"] = json!("ACTIVE"),
-            Err(error) => {
-                tracing::error!(%arn,message=%error.message,"Could not restore MSK cluster");
-                info["state"] = json!("FAILED");
-                info["stateInfo"] = json!({"code":"BROKER_START_FAILED","message":error.message});
+        let result = app.brokers.start(&arn, &brokers, &properties, &info).await;
+        let mut db = app.store.lock()?;
+        let tx = db.transaction()?;
+        if let Some(pending) = pending {
+            operations::finish(
+                &tx,
+                &context,
+                &arn,
+                required(&pending, "operationArn")?,
+                result.as_ref().map(|_| ()),
+                false,
+            )?;
+        } else {
+            match result {
+                Ok(()) => info["state"] = json!("ACTIVE"),
+                Err(error) => {
+                    tracing::error!(%arn,message=%error.message,"Could not restore MSK cluster");
+                    info["state"] = json!("FAILED");
+                    info["stateInfo"] =
+                        json!({"code":"BROKER_START_FAILED","message":error.message});
+                }
             }
+            save_cluster(&tx, &arn, &info)?;
         }
-        let db = app.store.lock()?;
-        save_cluster(&db, &arn, &info)?;
+        tx.commit()?;
     }
     Ok(())
 }
@@ -1219,34 +1327,64 @@ pub async fn monitor(app: std::sync::Weak<App>) {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             children
                 .iter_mut()
-                .filter_map(|(arn, children)| {
-                    children
-                        .iter_mut()
-                        .any(|child| child.try_wait().ok().flatten().is_some())
-                        .then(|| arn.clone())
+                .map(|(arn, children)| {
+                    (
+                        arn.clone(),
+                        children
+                            .iter_mut()
+                            .any(|child| child.try_wait().ok().flatten().is_some()),
+                    )
                 })
                 .collect::<Vec<_>>()
         };
-        for arn in failed {
+        for (arn, exited) in failed {
             let recorded = (|| -> Result<bool, Error> {
-                let db = app.store.lock()?;
-                let value: Option<String> = db
+                let mut db = app.store.lock()?;
+                let tx = db.transaction()?;
+                let value: Option<(String, String, String)> = tx
                     .query_row(
-                        "SELECT info FROM msk_clusters WHERE arn=?1",
+                        "SELECT account,region,info FROM msk_clusters WHERE arn=?1",
                         [&arn],
-                        |row| row.get(0),
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                     )
                     .optional()?;
-                let Some(value) = value else {
+                let Some((account, region, value)) = value else {
                     return Ok(false);
                 };
                 let mut info: Value = serde_json::from_str(&value)?;
-                if info["state"] != "ACTIVE" {
+                if info["state"] == "FAILED" {
+                    return Ok(true);
+                }
+                if !exited {
                     return Ok(false);
                 }
-                info["state"] = json!("FAILED");
-                info["stateInfo"] = json!({"code":"BROKER_EXITED", "message":"A local Kafka broker exited; inspect its broker.log in the data directory"});
-                save_cluster(&db, &arn, &info)?;
+                let error = runtime_error(
+                    "A local Kafka broker exited; inspect its broker.log in the data directory",
+                );
+                if info["state"] == "UPDATING" {
+                    let context = Context {
+                        identity: None,
+                        access_key: String::new(),
+                        account,
+                        region,
+                        endpoint: app.endpoint.clone(),
+                    };
+                    operations::finish(
+                        &tx,
+                        &context,
+                        &arn,
+                        required(&info, "activeOperationArn")?,
+                        Err(&error),
+                        false,
+                    )?;
+                } else if info["state"] == "ACTIVE" {
+                    info["state"] = json!("FAILED");
+                    info["stateInfo"] = json!({"code":"BROKER_EXITED", "message":error.message});
+                    save_cluster(&tx, &arn, &info)?;
+                } else {
+                    return Ok(false);
+                }
+                tx.commit()?;
                 Ok(true)
             })();
             match recorded {

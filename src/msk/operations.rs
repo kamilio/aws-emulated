@@ -1,0 +1,253 @@
+use super::{
+    App, Broker, Context, Error, bad, cluster, configuration_properties, missing, required,
+    runtime_error, save_cluster, timestamp,
+};
+use base64::Engine;
+use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::{Value, json};
+use std::sync::Arc;
+
+pub(super) fn update(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<Value, Error> {
+    let arn = required(input, "clusterArn")?;
+    // Register work under the same lock used by deletion before releasing it.
+    let mut tasks = app
+        .brokers
+        .tasks
+        .lock()
+        .map_err(|_| runtime_error("Broker task lock poisoned"))?;
+    let (operation_arn, brokers, properties, previous) = {
+        let mut db = app.store.lock()?;
+        let tx = db.transaction()?;
+        let mut info = cluster(&tx, ctx, arn)?;
+        if info["state"] != "ACTIVE" {
+            return Err(bad(
+                "The cluster must be ACTIVE before updating its configuration",
+            ));
+        }
+        if info["currentVersion"] != required(input, "currentVersion")? {
+            return Err(bad(
+                "The supplied currentVersion does not match the cluster",
+            ));
+        }
+        let target = input
+            .get("configurationInfo")
+            .filter(|v| v.is_object())
+            .ok_or_else(|| bad("configurationInfo is required"))?;
+        let properties = configuration_properties(&tx, ctx, Some(target))?;
+        let previous = configuration_properties(&tx, ctx, info.get("configurationInfo"))?;
+        let saved: String = tx.query_row(
+            "SELECT brokers FROM msk_clusters WHERE arn=?1",
+            [arn],
+            |r| r.get(0),
+        )?;
+        let brokers: Vec<Broker> = serde_json::from_str(&saved)?;
+        let operation_arn = format!(
+            "{}/{}",
+            arn.replacen(":cluster/", ":cluster-operation/", 1),
+            uuid::Uuid::new_v4()
+        );
+        let mut source = json!({});
+        if let Some(configuration) = info.get("configurationInfo") {
+            source["configurationInfo"] = configuration.clone();
+        }
+        let operation = json!({"operationArn":operation_arn,"clusterArn":arn,
+            "creationTime":timestamp(),"operationState":"UPDATE_IN_PROGRESS",
+            "operationType":"UPDATE_CLUSTER_CONFIGURATION","sourceClusterInfo":source,
+            "targetClusterInfo":{"configurationInfo":target}});
+        tx.execute("INSERT INTO msk_operations(account,region,arn,cluster_arn,info) VALUES (?1,?2,?3,?4,?5)",
+            params![ctx.account,ctx.region,operation_arn,arn,operation.to_string()])?;
+        info["state"] = json!("UPDATING");
+        info["activeOperationArn"] = json!(operation_arn);
+        save_cluster(&tx, arn, &info)?;
+        tx.commit()?;
+        (operation_arn, brokers, properties, previous)
+    };
+    let context = Context {
+        identity: None,
+        access_key: String::new(),
+        account: ctx.account.clone(),
+        region: ctx.region.clone(),
+        endpoint: ctx.endpoint.clone(),
+    };
+    let task_app = Arc::clone(app);
+    let task_arn = arn.to_owned();
+    let task_operation = operation_arn.clone();
+    let task = tokio::spawn(async move {
+        let result = task_app.brokers.configure(&brokers, &properties).await;
+        let usable = if result.is_err() {
+            task_app
+                .brokers
+                .configure(&brokers, &previous)
+                .await
+                .is_ok()
+        } else {
+            true
+        };
+        let recorded = (|| -> Result<(), Error> {
+            let mut db = task_app.store.lock()?;
+            let tx = db.transaction()?;
+            finish(
+                &tx,
+                &context,
+                &task_arn,
+                &task_operation,
+                result.as_ref().map(|_| ()),
+                usable,
+            )?;
+            tx.commit()?;
+            Ok(())
+        })();
+        if let Err(error) = recorded {
+            tracing::error!(%error, arn=%task_arn, "Cannot record MSK configuration update");
+        }
+        // The monitor stops failed brokers after this task has returned. Calling
+        // stop here would abort and await this task itself.
+    });
+    tasks.insert(arn.to_owned(), task);
+    Ok(json!({"clusterArn":arn,"clusterOperationArn":operation_arn}))
+}
+
+pub(super) fn load(db: &Connection, ctx: &Context, arn: &str) -> Result<Value, Error> {
+    let saved: String = db
+        .query_row(
+            "SELECT info FROM msk_operations WHERE account=?1 AND region=?2 AND arn=?3",
+            params![ctx.account, ctx.region, arn],
+            |r| r.get(0),
+        )
+        .optional()?
+        .ok_or_else(missing)?;
+    Ok(serde_json::from_str(&saved)?)
+}
+
+pub(super) fn finish(
+    db: &Connection,
+    ctx: &Context,
+    arn: &str,
+    operation_arn: &str,
+    result: Result<(), &Error>,
+    usable: bool,
+) -> Result<(), Error> {
+    let mut info = cluster(db, ctx, arn)?;
+    if info["state"] != "UPDATING" || info["activeOperationArn"] != operation_arn {
+        return Ok(());
+    }
+    let mut operation = load(db, ctx, operation_arn)?;
+    operation["endTime"] = json!(timestamp());
+    match result {
+        Ok(()) => {
+            let target = &operation["targetClusterInfo"]["configurationInfo"];
+            info["configurationInfo"] = target.clone();
+            info["currentBrokerSoftwareInfo"]["configurationArn"] = target["arn"].clone();
+            info["currentBrokerSoftwareInfo"]["configurationRevision"] = target["revision"].clone();
+            info["currentVersion"] = json!(uuid::Uuid::new_v4().simple().to_string());
+            info["state"] = json!("ACTIVE");
+            info.as_object_mut().expect("cluster").remove("stateInfo");
+            operation["operationState"] = json!("UPDATE_COMPLETE");
+        }
+        Err(error) => {
+            operation["operationState"] = json!("UPDATE_FAILED");
+            operation["errorInfo"] = json!({"errorCode":error.code,"errorString":error.message});
+            info["state"] = json!(if usable { "ACTIVE" } else { "FAILED" });
+            if !usable {
+                info["stateInfo"] =
+                    json!({"code":"CONFIGURATION_UPDATE_FAILED","message":error.message});
+            }
+        }
+    }
+    info.as_object_mut()
+        .expect("cluster")
+        .remove("activeOperationArn");
+    save_cluster(db, arn, &info)?;
+    db.execute(
+        "UPDATE msk_operations SET info=?1 WHERE arn=?2",
+        params![operation.to_string(), operation_arn],
+    )?;
+    Ok(())
+}
+
+pub(super) fn control(
+    db: &Connection,
+    ctx: &Context,
+    action: &str,
+    input: &Value,
+) -> Result<Value, Error> {
+    if action.starts_with("Describe") {
+        let info = load(db, ctx, required(input, "clusterOperationArn")?)?;
+        return Ok(
+            json!({"clusterOperationInfo":if action.ends_with("V2") { v2(info,true) } else { info }}),
+        );
+    }
+    let arn = required(input, "clusterArn")?;
+    cluster(db, ctx, arn)?;
+    let limit = match input.get("maxResults") {
+        None => 100,
+        Some(value) => value
+            .as_i64()
+            .or_else(|| value.as_str()?.parse().ok())
+            .filter(|n| (1..=100).contains(n))
+            .ok_or_else(|| bad("maxResults must be between 1 and 100"))?,
+    };
+    let mut before = i64::MAX;
+    if let Some(token) = input.get("nextToken") {
+        let invalid = || bad("Invalid nextToken for this operation list");
+        let token = token
+            .as_str()
+            .filter(|s| s.len() <= 4096)
+            .ok_or_else(invalid)?;
+        let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(token)
+            .map_err(|_| invalid())?;
+        let decoded: Value = serde_json::from_slice(&decoded).map_err(|_| invalid())?;
+        if decoded["scope"] != json!([ctx.account, ctx.region, arn, action]) {
+            return Err(invalid());
+        }
+        before = decoded["before"]
+            .as_i64()
+            .filter(|n| *n > 0)
+            .ok_or_else(invalid)?;
+    }
+    let mut statement=db.prepare("SELECT rowid,info FROM msk_operations WHERE account=?1 AND region=?2 AND cluster_arn=?3 AND rowid<?4 ORDER BY rowid DESC LIMIT ?5")?;
+    let mut rows = statement
+        .query_map(
+            params![ctx.account, ctx.region, arn, before, limit + 1],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+        )?
+        .collect::<Result<Vec<_>, _>>()?;
+    let more = rows.len() > limit as usize;
+    rows.truncate(limit as usize);
+    let mut output = json!({"clusterOperationInfoList":rows.iter().map(|(_,value)|{
+        let info:Value=serde_json::from_str(value)?;
+        Ok(if action.ends_with("V2") {v2(info,false)} else {info})
+    }).collect::<Result<Vec<_>,serde_json::Error>>()?});
+    if more {
+        let token = json!({"scope":[ctx.account,ctx.region,arn,action],"before":rows.last().expect("nonempty page").0});
+        output["nextToken"] =
+            json!(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(token.to_string()));
+    }
+    Ok(output)
+}
+
+fn v2(info: Value, detailed: bool) -> Value {
+    let mut result = json!({"clusterType":"PROVISIONED","startTime":info["creationTime"]});
+    for name in [
+        "clusterArn",
+        "endTime",
+        "operationArn",
+        "operationState",
+        "operationType",
+        "errorInfo",
+    ] {
+        if let Some(value) = info.get(name) {
+            result[name] = value.clone();
+        }
+    }
+    if detailed {
+        result["provisioned"] = json!({"sourceClusterInfo":info["sourceClusterInfo"],"targetClusterInfo":info["targetClusterInfo"]});
+    } else {
+        result
+            .as_object_mut()
+            .expect("operation")
+            .remove("errorInfo");
+    }
+    result
+}

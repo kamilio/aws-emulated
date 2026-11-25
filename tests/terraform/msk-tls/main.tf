@@ -6,6 +6,7 @@ terraform {
 }
 variable "endpoint" { type = string }
 variable "environment" { default = "development" }
+variable "auto_create_topics" { default = true }
 provider "aws" {
   region                      = "us-east-1"
   access_key                  = "test"
@@ -34,7 +35,7 @@ resource "aws_security_group" "kafka" {
 resource "aws_msk_configuration" "app" {
   name              = "kafka-tls"
   kafka_versions    = ["3.9.x"]
-  server_properties = "auto.create.topics.enable=true\ndefault.replication.factor=1\n"
+  server_properties = "auto.create.topics.enable=${var.auto_create_topics}\ndefault.replication.factor=1\n"
 }
 resource "aws_msk_cluster" "app" {
   cluster_name           = "kafka-tls"

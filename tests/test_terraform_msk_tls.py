@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 from test_msk_tls import settings, kafka_roundtrip, active
 from test_msk_lifecycle import client
+from test_msk_configuration_updates import send
 
 
 def test_terraform_default_tls_cluster_tags_restart_and_destroy(emulator, tmp_path):
@@ -36,6 +37,18 @@ def test_terraform_default_tls_cluster_tags_restart_and_destroy(emulator, tmp_pa
     run('apply', '-auto-approve', *variables)
     assert 'No changes' in run('plan', '-detailed-exitcode', *variables)
     assert api.list_tags_for_resource(ResourceArn=outputs['cluster_arn'])['Tags'] == {'ManagedBy': 'Terraform', 'Environment': 'staging'}
+    version = api.describe_cluster(ClusterArn=outputs['cluster_arn'])['ClusterInfo']['CurrentVersion']
+    variables += ['-var=auto_create_topics=false']
+    run('apply', '-auto-approve', *variables)
+    assert 'No changes' in run('plan', '-detailed-exitcode', *variables)
+    info = api.describe_cluster(ClusterArn=outputs['cluster_arn'])['ClusterInfo']
+    assert info['CurrentVersion'] != version
+    assert info['CurrentBrokerSoftwareInfo']['ConfigurationRevision'] == 2
+    operations = api.list_cluster_operations(ClusterArn=outputs['cluster_arn'])['ClusterOperationInfoList']
+    assert len(operations) == 1
+    assert operations[0]['OperationState'] == 'UPDATE_COMPLETE'
+    send(config, 'terraform-tls', b'after-configuration-update')
+    send(config, 'terraform-auto-create-disabled', success=False)
     run('destroy', '-auto-approve', *variables)
     assert api.list_clusters()['ClusterInfoList'] == []
     assert client('ec2', endpoint).describe_subnets()['Subnets'] == []
