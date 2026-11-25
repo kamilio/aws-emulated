@@ -663,14 +663,14 @@ fn page(field: &str, values: Vec<Value>, input: &Value, max: i64) -> Result<Valu
     Ok(result)
 }
 
-#[cfg(any(feature = "s3", feature = "secretsmanager"))]
+#[cfg(any(feature = "s3", feature = "secretsmanager", feature = "ssm"))]
 pub(crate) fn key_arn(db: &Connection, ctx: &Context, id: &str) -> Result<String, Error> {
     let key = load(db, ctx, id)?;
     usable(&key)?;
     Ok(key.metadata["Arn"].as_str().expect("key ARN").to_owned())
 }
 
-#[cfg(any(feature = "s3", feature = "secretsmanager"))]
+#[cfg(any(feature = "s3", feature = "secretsmanager", feature = "ssm"))]
 pub(crate) fn encrypt_data(
     db: &Connection,
     ctx: &Context,
@@ -681,7 +681,7 @@ pub(crate) fn encrypt_data(
     encrypt(&load(db, ctx, id)?, body, Some(context))
 }
 
-#[cfg(any(feature = "s3", feature = "secretsmanager"))]
+#[cfg(any(feature = "s3", feature = "secretsmanager", feature = "ssm"))]
 pub(crate) fn decrypt_data(
     db: &Connection,
     ctx: &Context,

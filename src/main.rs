@@ -16,6 +16,8 @@ use aws_mock::iam;
 use aws_mock::kms;
 #[cfg(feature = "secretsmanager")]
 use aws_mock::secretsmanager;
+#[cfg(feature = "ssm")]
+use aws_mock::ssm;
 #[cfg(feature = "sts")]
 use aws_mock::sts;
 
@@ -148,6 +150,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             get(|| async {
                 let services = [
                     ("s3", cfg!(feature = "s3")),
+                    ("ssm", cfg!(feature = "ssm")),
                     ("kms", cfg!(feature = "kms")),
                     ("iam", cfg!(feature = "iam")),
                     ("secretsmanager", cfg!(feature = "secretsmanager")),
@@ -228,6 +231,8 @@ async fn dispatch(
     }
     tracing::debug!(service = %request.service, action = %request.action, region = %context.region, "AWS request");
     let result = match request.service.as_str() {
+        #[cfg(feature = "ssm")]
+        "ssm" => ssm::handle(&app.store, &context, &request.action, &request.input),
         #[cfg(feature = "secretsmanager")]
         "secretsmanager" => {
             secretsmanager::handle(&app.store, &context, &request.action, &request.input)

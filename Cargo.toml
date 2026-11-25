@@ -15,7 +15,7 @@ name = "s3"
 required-features = ["s3"]
 
 [features]
-default = ["cli", "s3", "sqs", "ec2", "msk", "sts", "kms", "secretsmanager", "iam"]
+default = ["cli", "s3", "sqs", "ec2", "msk", "sts", "kms", "secretsmanager", "iam", "ssm"]
 cli = ["dep:clap", "dep:tracing-subscriber", "dep:quick-xml"]
 s3 = ["dep:base64", "dep:md-5", "dep:chrono", "dep:percent-encoding", "dep:roxmltree", "dep:crc", "dep:sha1", "dep:sha2", "dep:quick-xml"]
 sqs = ["dep:base64", "dep:md-5", "dep:sha2"]
@@ -25,6 +25,7 @@ sts = ["dep:chrono", "dep:base64"]
 kms = ["dep:aes-gcm", "dep:base64", "dep:chrono"]
 secretsmanager = ["dep:base64"]
 iam = ["dep:chrono", "dep:percent-encoding", "dep:sha2"]
+ssm = ["dep:base64", "dep:regex"]
 
 [dependencies]
 axum = "0.8"
@@ -40,6 +41,7 @@ quick-xml = { version = "0.38", optional = true }
 percent-encoding = { version = "2", optional = true }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"], optional = true }
 nix = { version = "0.30", features = ["signal", "process", "fs"], optional = true }
+regex = { version = "1", optional = true }
 rusqlite = { version = "0.38", features = ["bundled"] }
 serde = { version = "1", features = ["derive"], optional = true }
 serde_json = "1"

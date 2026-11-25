@@ -43,6 +43,7 @@ impl Request {
                 .ok_or_else(|| Error::new("InvalidAction", "Invalid X-Amz-Target"))?;
             let service = match prefix {
                 "AmazonSQS" => "sqs",
+                "AmazonSSM" => "ssm",
                 "TrentService" => "kms",
                 _ => prefix,
             };
@@ -272,7 +273,7 @@ pub fn respond(service: &str, action: &str, query: bool, result: Result<Value, E
             Err(error) => error.json_response(),
         }
     };
-    if matches!(service, "kms" | "secretsmanager") {
+    if matches!(service, "kms" | "secretsmanager" | "ssm") {
         response.headers_mut().insert(
             "content-type",
             "application/x-amz-json-1.1".parse().expect("content type"),

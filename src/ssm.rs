@@ -1,0 +1,902 @@
+//! Persistent SSM Parameter Store values, versions, labels and tags.
+use crate::{Context, Error, Store};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Open Parameter Store as an Axum router without other AWS services.
+pub fn router(
+    data: impl AsRef<std::path::Path>,
+) -> Result<axum::Router, Box<dyn std::error::Error>> {
+    use axum::{
+        body::Bytes,
+        extract::State,
+        http::{HeaderMap, Method, Uri},
+        response::IntoResponse,
+    };
+    let store = std::sync::Arc::new(Store::open(data.as_ref())?);
+    Ok(axum::Router::new()
+        .fallback(
+            |State(store): State<std::sync::Arc<Store>>,
+             method: Method,
+             uri: Uri,
+             headers: HeaderMap,
+             body: Bytes| async move {
+                let result = (|| {
+                    if method != Method::POST {
+                        return Err(Error::unsupported("SSM HTTP method"));
+                    }
+                    let action = headers
+                        .get("x-amz-target")
+                        .and_then(|h| h.to_str().ok())
+                        .and_then(|target| target.strip_prefix("AmazonSSM."))
+                        .ok_or_else(|| invalid("Missing SSM action"))?;
+                    let input: Value = serde_json::from_slice(&body)?;
+                    let mut context = Context::from_request(&headers, &uri, "");
+                    context.resolve_credentials(&store, &headers, &uri)?;
+                    handle(&store, &context, action, &input)
+                })();
+                let mut response = match result {
+                    Ok(value) => axum::Json(value).into_response(),
+                    Err(error) => error.json_response(),
+                };
+                response.headers_mut().insert(
+                    "content-type",
+                    "application/x-amz-json-1.1".parse().expect("content type"),
+                );
+                response
+            },
+        )
+        .with_state(store))
+}
+
+/// Handle a Parameter Store JSON action within the selected account and region.
+pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
+    let mut db = store.lock()?;
+    let tx = db.transaction()?;
+    let result = match action {
+        "PutParameter" => put(&tx, ctx, input)?,
+        "GetParameter" => {
+            let (parameter, selector) = selected(&tx, ctx, required(input, "Name")?)?;
+            json!({"Parameter":read(&tx,ctx,&parameter,selector.as_deref(),input["WithDecryption"]==true,false)?})
+        }
+        "GetParameters" => {
+            let names = names(input, "Names", 10)?;
+            let mut parameters = Vec::new();
+            let mut invalid_names = Vec::new();
+            for name in names {
+                match selected(&tx, ctx, &name) {
+                    Ok((parameter, selector)) => parameters.push(read(
+                        &tx,
+                        ctx,
+                        &parameter,
+                        selector.as_deref(),
+                        input["WithDecryption"] == true,
+                        false,
+                    )?),
+                    Err(error)
+                        if matches!(
+                            error.code.as_str(),
+                            "ParameterNotFound" | "ParameterVersionNotFound"
+                        ) =>
+                    {
+                        invalid_names.push(name)
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            json!({"Parameters":parameters,"InvalidParameters":invalid_names})
+        }
+        "DeleteParameter" => {
+            let name = required(input, "Name")?;
+            load(&tx, ctx, name)?;
+            tx.execute(
+                "DELETE FROM ssm_parameters WHERE account=?1 AND region=?2 AND name=?3",
+                params![ctx.account, ctx.region, name],
+            )?;
+            json!({})
+        }
+        "DeleteParameters" => {
+            let mut deleted = Vec::new();
+            let mut invalid_names = Vec::new();
+            for name in names(input, "Names", 10)? {
+                let count = tx.execute(
+                    "DELETE FROM ssm_parameters WHERE account=?1 AND region=?2 AND name=?3",
+                    params![ctx.account, ctx.region, name],
+                )?;
+                if count == 0 {
+                    invalid_names.push(name);
+                } else {
+                    deleted.push(name);
+                }
+            }
+            json!({"DeletedParameters":deleted,"InvalidParameters":invalid_names})
+        }
+        "GetParameterHistory" => {
+            let name = required(input, "Name")?;
+            load(&tx, ctx, name)?;
+            let mut result = page(ctx, action, input, versions(&tx, ctx, name)?, 50)?;
+            for value in result["Parameters"].as_array_mut().expect("page") {
+                *value = read(&tx, ctx, value, None, input["WithDecryption"] == true, true)?;
+            }
+            result
+        }
+        "DescribeParameters" | "GetParametersByPath" => {
+            if input["Shared"] == true {
+                return Err(Error::unsupported("Shared SSM parameters"));
+            }
+            let path = if action == "GetParametersByPath" {
+                let path = required(input, "Path")?;
+                if !path.starts_with('/') {
+                    return Err(invalid("Path must start with /"));
+                }
+                Some(path.trim_end_matches('/'))
+            } else {
+                None
+            };
+            let mut statement = tx.prepare(
+                "SELECT document FROM ssm_parameters WHERE account=?1 AND region=?2 ORDER BY name",
+            )?;
+            let rows = statement
+                .query_map(params![ctx.account, ctx.region], |row| {
+                    row.get::<_, String>(0)
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            let filters = input
+                .get("ParameterFilters")
+                .or_else(|| input.get("Filters"))
+                .map(|value| {
+                    value
+                        .as_array()
+                        .ok_or_else(|| invalid("Filters must be an array"))
+                })
+                .transpose()?
+                .cloned()
+                .unwrap_or_default();
+            // Validate before iterating so invalid filters fail even in an empty store.
+            for filter in &filters {
+                matches_filter(&json!({}), filter, path.is_some())?;
+            }
+            let mut result = Vec::new();
+            for row in rows {
+                let parameter: Value = serde_json::from_str(&row)?;
+                let name = required(&parameter, "Name")?;
+                if let Some(path) = path {
+                    let prefix = format!("{path}/");
+                    let Some(tail) = name.strip_prefix(&prefix) else {
+                        continue;
+                    };
+                    if tail.is_empty() || (input["Recursive"] != true && tail.contains('/')) {
+                        continue;
+                    }
+                }
+                let label_filter = filters.iter().any(|filter| filter["Key"] == "Label");
+                let candidates = if label_filter {
+                    versions(&tx, ctx, name)?
+                } else {
+                    vec![parameter.clone()]
+                };
+                for candidate in candidates {
+                    let mut matches = true;
+                    for filter in &filters {
+                        matches &= matches_filter(&candidate, filter, path.is_some())?;
+                    }
+                    if !matches {
+                        continue;
+                    }
+                    result.push(if path.is_some() {
+                        candidate
+                    } else {
+                        metadata(&candidate)
+                    });
+                }
+            }
+            let mut result = page(
+                ctx,
+                action,
+                input,
+                result,
+                if path.is_some() { 10 } else { 50 },
+            )?;
+            if path.is_some() {
+                for value in result["Parameters"].as_array_mut().expect("page") {
+                    *value = read(
+                        &tx,
+                        ctx,
+                        value,
+                        None,
+                        input["WithDecryption"] == true,
+                        false,
+                    )?;
+                }
+            }
+            result
+        }
+        "LabelParameterVersion" | "UnlabelParameterVersion" => {
+            let name = required(input, "Name")?;
+            let parameter = load(&tx, ctx, name)?;
+            let number = input
+                .get("ParameterVersion")
+                .and_then(Value::as_i64)
+                .unwrap_or(parameter["Version"].as_i64().expect("version"));
+            let mut history = versions(&tx, ctx, name)?;
+            let index = history
+                .iter()
+                .position(|value| value["Version"] == number)
+                .ok_or_else(|| {
+                    Error::new(
+                        "ParameterVersionNotFound",
+                        "Parameter version does not exist",
+                    )
+                })?;
+            let mut labels: BTreeSet<String> = history[index]["Labels"]
+                .as_array()
+                .expect("labels")
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect();
+            let mut invalid_labels = Vec::new();
+            let mut removed = Vec::new();
+            for label in names(input, "Labels", 10)? {
+                if action == "UnlabelParameterVersion" {
+                    if labels.remove(&label) {
+                        removed.push(label);
+                    } else {
+                        invalid_labels.push(label);
+                    }
+                } else if !valid_label(&label) {
+                    invalid_labels.push(label);
+                } else {
+                    labels.insert(label.clone());
+                    for (other_index, version) in history.iter_mut().enumerate() {
+                        if other_index != index {
+                            version["Labels"]
+                                .as_array_mut()
+                                .expect("labels")
+                                .retain(|value| value != &label);
+                        }
+                    }
+                }
+            }
+            if labels.len() > 10 {
+                return Err(Error::new(
+                    "ParameterVersionLabelLimitExceeded",
+                    "A version can have at most ten labels",
+                ));
+            }
+            history[index]["Labels"] = json!(labels);
+            for version in history {
+                save_version(&tx, ctx, &version)?;
+            }
+            if action == "LabelParameterVersion" {
+                json!({"InvalidLabels":invalid_labels,"ParameterVersion":number})
+            } else {
+                json!({"InvalidLabels":invalid_labels,"RemovedLabels":removed})
+            }
+        }
+        "AddTagsToResource" | "RemoveTagsFromResource" | "ListTagsForResource" => {
+            if required(input, "ResourceType")? != "Parameter" {
+                return Err(Error::unsupported("SSM resource type"));
+            }
+            let name = required(input, "ResourceId")?;
+            let mut parameter = load(&tx, ctx, name)?;
+            let mut tags = parse_tags(&parameter["Tags"])?;
+            if action == "AddTagsToResource" {
+                tags.extend(parse_tags(
+                    input.get("Tags").ok_or_else(|| invalid("Missing Tags"))?,
+                )?);
+            }
+            if action == "RemoveTagsFromResource" {
+                for key in names(input, "TagKeys", 50)? {
+                    tags.remove(&key);
+                }
+            }
+            if tags.len() > 50 {
+                return Err(Error::new(
+                    "TooManyTagsError",
+                    "A parameter can have at most fifty tags",
+                ));
+            }
+            parameter["Tags"] = tag_values(tags);
+            save(&tx, ctx, &parameter)?;
+            if action == "ListTagsForResource" {
+                json!({"TagList":parameter["Tags"]})
+            } else {
+                json!({})
+            }
+        }
+        _ => return Err(Error::unsupported(action)),
+    };
+    tx.commit()?;
+    Ok(result)
+}
+
+fn put(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
+    let name = required(input, "Name")?;
+    let bare = name.trim_start_matches('/');
+    if bare.is_empty()
+        || name.len() > 1011
+        || name.ends_with('/')
+        || name.contains("//")
+        || bare.split('/').count() > 15
+        || !name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"/_.-".contains(&c))
+        || matches!(
+            bare.split('/')
+                .next()
+                .unwrap_or_default()
+                .to_ascii_lowercase()
+                .as_str(),
+            "aws" | "ssm"
+        )
+    {
+        return Err(invalid("Invalid parameter name"));
+    }
+    if let Some(policies) = input.get("Policies")
+        && policies != "[]"
+    {
+        return Err(Error::unsupported("SSM parameter policies"));
+    }
+    let old = match load(db, ctx, name) {
+        Ok(value) => Some(value),
+        Err(error) if error.code == "ParameterNotFound" => None,
+        Err(error) => return Err(error),
+    };
+    if old.is_some() && input["Overwrite"] != true {
+        return Err(Error::new(
+            "ParameterAlreadyExists",
+            "The parameter already exists",
+        ));
+    }
+    if old.is_some() && input.get("Tags").is_some() {
+        return Err(invalid(
+            "Use AddTagsToResource to tag an existing parameter",
+        ));
+    }
+    let mut parameter=old.clone().unwrap_or_else(||json!({"Name":name,"ARN":format!("arn:{}:ssm:{}:{}:parameter/{}",ctx.partition(),ctx.region,ctx.account,bare),"Tags":[],"Tier":"Standard","DataType":"text","Policies":[]}));
+    for field in [
+        "Type",
+        "Description",
+        "AllowedPattern",
+        "Tier",
+        "DataType",
+        "KeyId",
+    ] {
+        if let Some(value) = input.get(field) {
+            if !value.is_string() {
+                return Err(invalid(format!("{field} must be a string")));
+            }
+            parameter[field] = value.clone();
+        }
+    }
+    let kind = required(&parameter, "Type")?;
+    if !matches!(kind, "String" | "StringList" | "SecureString") {
+        return Err(invalid("Invalid parameter type"));
+    }
+    if old.as_ref().is_some_and(|old| old["Type"] != kind) {
+        return Err(Error::unsupported("Changing a parameter type"));
+    }
+    if parameter["Tier"] != "Standard" {
+        return Err(Error::unsupported(
+            "Advanced SSM parameters and Intelligent-Tiering",
+        ));
+    }
+    if parameter["DataType"] != "text" {
+        return Err(Error::unsupported("SSM parameter data type"));
+    }
+    if parameter["Description"]
+        .as_str()
+        .is_some_and(|value| value.len() > 1024)
+    {
+        return Err(invalid("Description exceeds 1024 bytes"));
+    }
+    if kind != "SecureString" && parameter.get("KeyId").is_some() {
+        return Err(invalid("KeyId is only valid for SecureString"));
+    }
+    let value = required(input, "Value")?;
+    if value.len() > 4096 {
+        return Err(Error::new(
+            "ParameterLimitExceeded",
+            "Standard parameter values cannot exceed 4096 bytes",
+        ));
+    }
+    if value.contains("{{") || value.contains("}}") {
+        return Err(invalid("Parameter references are not supported in values"));
+    }
+    if let Some(pattern) = parameter["AllowedPattern"]
+        .as_str()
+        .filter(|value| !value.is_empty())
+    {
+        if pattern.len() > 1024 {
+            return Err(invalid("AllowedPattern exceeds 1024 bytes"));
+        }
+        let regex = regex::Regex::new(&format!("\\A(?:{pattern})\\z")).map_err(|_| {
+            Error::new(
+                "InvalidAllowedPatternException",
+                "Invalid or unsupported regular expression",
+            )
+        })?;
+        if !regex.is_match(value) {
+            return Err(Error::new(
+                "ParameterPatternMismatchException",
+                "Value does not match AllowedPattern",
+            ));
+        }
+    }
+    let value = if kind == "StringList" {
+        let values = value.split(',').map(str::trim).collect::<Vec<_>>();
+        if values.iter().any(|value| value.is_empty()) {
+            return Err(invalid("StringList cannot contain empty items"));
+        }
+        values.join(",")
+    } else {
+        value.into()
+    };
+    let number = old
+        .as_ref()
+        .and_then(|value| value["Version"].as_i64())
+        .unwrap_or(0)
+        + 1;
+    parameter["Version"] = json!(number);
+    parameter["LastModifiedDate"] = json!(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock")
+            .as_secs_f64()
+    );
+    parameter["LastModifiedUser"] = ctx
+        .identity
+        .as_ref()
+        .map(|identity| identity["Arn"].clone())
+        .unwrap_or_else(|| json!(format!("arn:{}:iam::{}:root", ctx.partition(), ctx.account)));
+    if let Some(tags) = input.get("Tags") {
+        parameter["Tags"] = tag_values(parse_tags(tags)?);
+    }
+    let mut version = parameter.clone();
+    version["Labels"] = json!([]);
+    version["Value"] = json!(encrypt(db, ctx, &mut parameter, &value)?);
+    if let Some(key) = parameter.get("ResolvedKeyId") {
+        version["ResolvedKeyId"] = key.clone();
+    }
+    let history = versions(db, ctx, name)?;
+    if history.len() >= 100 {
+        let oldest = &history[0];
+        if !oldest["Labels"].as_array().expect("labels").is_empty() {
+            return Err(Error::new(
+                "ParameterMaxVersionLimitExceeded",
+                "Move labels from the oldest version before overwriting",
+            ));
+        }
+        db.execute(
+            "DELETE FROM ssm_versions WHERE account=?1 AND region=?2 AND name=?3 AND version=?4",
+            params![ctx.account, ctx.region, name, oldest["Version"].as_i64()],
+        )?;
+    }
+    save(db, ctx, &parameter)?;
+    save_version(db, ctx, &version)?;
+    Ok(json!({"Version":number,"Tier":"Standard"}))
+}
+
+fn load(db: &Connection, ctx: &Context, name: &str) -> Result<Value, Error> {
+    let value: Option<String> = db
+        .query_row(
+            "SELECT document FROM ssm_parameters WHERE account=?1 AND region=?2 AND name=?3",
+            params![ctx.account, ctx.region, name],
+            |row| row.get(0),
+        )
+        .optional()?;
+    serde_json::from_str(
+        &value.ok_or_else(|| Error::new("ParameterNotFound", "The parameter does not exist"))?,
+    )
+    .map_err(Into::into)
+}
+fn save(db: &Connection, ctx: &Context, value: &Value) -> Result<(), Error> {
+    db.execute("INSERT INTO ssm_parameters(account,region,name,document) VALUES(?1,?2,?3,?4) ON CONFLICT(account,region,name) DO UPDATE SET document=excluded.document",params![ctx.account,ctx.region,required(value,"Name")?,value.to_string()])?;
+    Ok(())
+}
+fn save_version(db: &Connection, ctx: &Context, value: &Value) -> Result<(), Error> {
+    db.execute("INSERT INTO ssm_versions(account,region,name,version,document) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(account,region,name,version) DO UPDATE SET document=excluded.document",params![ctx.account,ctx.region,required(value,"Name")?,value["Version"].as_i64(),value.to_string()])?;
+    Ok(())
+}
+fn versions(db: &Connection, ctx: &Context, name: &str) -> Result<Vec<Value>, Error> {
+    let mut statement=db.prepare("SELECT document FROM ssm_versions WHERE account=?1 AND region=?2 AND name=?3 ORDER BY version")?;
+    let rows = statement
+        .query_map(params![ctx.account, ctx.region, name], |row| {
+            row.get::<_, String>(0)
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    rows.into_iter()
+        .map(|row| serde_json::from_str(&row).map_err(Into::into))
+        .collect()
+}
+fn selected(
+    db: &Connection,
+    ctx: &Context,
+    requested: &str,
+) -> Result<(Value, Option<String>), Error> {
+    let prefix = format!(
+        "arn:{}:ssm:{}:{}:parameter/",
+        ctx.partition(),
+        ctx.region,
+        ctx.account
+    );
+    let name = if requested.starts_with("arn:") {
+        let bare = requested.strip_prefix(&prefix).ok_or_else(|| {
+            Error::new(
+                "ParameterNotFound",
+                "The parameter does not exist in this account and region",
+            )
+        })?;
+        // The ARN omits a leading slash. Both API forms can name the same ARN.
+        let (base, _) = bare.split_once(':').unwrap_or((bare, ""));
+        if load(db, ctx, &format!("/{base}")).is_ok() {
+            format!("/{bare}")
+        } else {
+            bare.into()
+        }
+    } else {
+        requested.to_owned()
+    };
+    let (name, selector) = name
+        .rsplit_once(':')
+        .map(|(name, selector)| (name, Some(selector)))
+        .unwrap_or((&name, None));
+    let parameter = load(db, ctx, name)?;
+    let history = versions(db, ctx, name)?;
+    let version = history
+        .into_iter()
+        .find(|value| {
+            if let Some(selector) = selector {
+                value["Version"]
+                    .as_i64()
+                    .is_some_and(|version| version.to_string() == selector)
+                    || value["Labels"]
+                        .as_array()
+                        .is_some_and(|labels| labels.iter().any(|label| label == selector))
+            } else {
+                value["Version"] == parameter["Version"]
+            }
+        })
+        .ok_or_else(|| {
+            Error::new(
+                "ParameterVersionNotFound",
+                "Parameter version or label does not exist",
+            )
+        })?;
+    Ok((version, selector.map(str::to_owned)))
+}
+fn read(
+    db: &Connection,
+    ctx: &Context,
+    version: &Value,
+    selector: Option<&str>,
+    decrypt: bool,
+    history: bool,
+) -> Result<Value, Error> {
+    let mut version = if version.get("Value").is_none() {
+        selected(db, ctx, required(version, "Name")?)?.0
+    } else {
+        version.clone()
+    };
+    if version["Type"] == "SecureString" && decrypt {
+        version["Value"] = json!(decrypt_value(db, ctx, &version)?);
+    }
+    let fields = if history {
+        &[
+            "Name",
+            "Type",
+            "Value",
+            "Version",
+            "LastModifiedDate",
+            "LastModifiedUser",
+            "Description",
+            "AllowedPattern",
+            "KeyId",
+            "Labels",
+            "Tier",
+            "Policies",
+            "DataType",
+        ][..]
+    } else {
+        &[
+            "Name",
+            "Type",
+            "Value",
+            "Version",
+            "LastModifiedDate",
+            "ARN",
+            "DataType",
+        ][..]
+    };
+    version
+        .as_object_mut()
+        .expect("parameter")
+        .retain(|key, _| fields.contains(&key.as_str()));
+    if let Some(selector) = selector {
+        version["Selector"] = json!(format!(":{selector}"));
+    }
+    Ok(version)
+}
+fn metadata(value: &Value) -> Value {
+    let mut value = value.clone();
+    value.as_object_mut().expect("parameter").retain(|key, _| {
+        matches!(
+            key.as_str(),
+            "Name"
+                | "Type"
+                | "KeyId"
+                | "LastModifiedDate"
+                | "LastModifiedUser"
+                | "Description"
+                | "AllowedPattern"
+                | "Version"
+                | "Tier"
+                | "Policies"
+                | "DataType"
+        )
+    });
+    value
+}
+#[cfg_attr(not(feature = "kms"), allow(unused_variables))]
+fn encrypt(
+    db: &Connection,
+    ctx: &Context,
+    parameter: &mut Value,
+    value: &str,
+) -> Result<String, Error> {
+    if parameter["Type"] != "SecureString" {
+        return Ok(value.into());
+    }
+    #[cfg(feature = "kms")]
+    {
+        let key = parameter["KeyId"]
+            .as_str()
+            .ok_or_else(|| Error::unsupported("SecureString requires an explicit local KMS key"))?;
+        let key = crate::kms::key_arn(db, ctx, key)
+            .map_err(|error| Error::new("InvalidKeyId", error.message))?;
+        let context = json!({"PARAMETER_ARN":parameter["ARN"]});
+        let ciphertext = crate::kms::encrypt_data(db, ctx, &key, value.as_bytes(), &context)
+            .map_err(|error| Error::new("InvalidKeyId", error.message))?;
+        parameter["ResolvedKeyId"] = json!(key);
+        Ok(STANDARD.encode(ciphertext))
+    }
+    #[cfg(not(feature = "kms"))]
+    Err(Error::unsupported("SecureString requires the kms feature"))
+}
+#[cfg_attr(not(feature = "kms"), allow(unused_variables))]
+fn decrypt_value(db: &Connection, ctx: &Context, version: &Value) -> Result<String, Error> {
+    #[cfg(feature = "kms")]
+    {
+        let ciphertext = STANDARD
+            .decode(required(version, "Value")?)
+            .map_err(|_| Error::internal("Invalid stored parameter ciphertext"))?;
+        let context = json!({"PARAMETER_ARN":version["ARN"]});
+        let plaintext = crate::kms::decrypt_data(
+            db,
+            ctx,
+            required(version, "ResolvedKeyId")?,
+            &ciphertext,
+            &context,
+        )
+        .map_err(|error| Error::new("InvalidKeyId", error.message))?;
+        String::from_utf8(plaintext).map_err(|_| Error::internal("Invalid parameter plaintext"))
+    }
+    #[cfg(not(feature = "kms"))]
+    Err(Error::unsupported(
+        "Decrypting this SecureString requires the kms feature",
+    ))
+}
+fn matches_filter(parameter: &Value, filter: &Value, by_path: bool) -> Result<bool, Error> {
+    let key = required(filter, "Key")?;
+    let option =
+        filter["Option"]
+            .as_str()
+            .unwrap_or(if key == "Path" { "OneLevel" } else { "Equals" });
+    if by_path && !matches!(key, "Type" | "KeyId" | "Label") {
+        return Err(Error::new(
+            "InvalidFilterKey",
+            "Unsupported path filter key",
+        ));
+    }
+    let allowed = match key {
+        "Name" => &["Equals", "BeginsWith", "Contains"][..],
+        "Path" => &["OneLevel", "Recursive"][..],
+        "Label" if by_path => &["Equals"][..],
+        "Type" | "KeyId" | "Tier" | "DataType" => &["Equals", "BeginsWith"][..],
+        _ if key.starts_with("tag:") && key.len() > 4 => &["Equals", "BeginsWith"][..],
+        _ => {
+            return Err(Error::new(
+                "InvalidFilterKey",
+                "Unsupported parameter filter key",
+            ));
+        }
+    };
+    if !allowed.contains(&option) {
+        return Err(Error::new(
+            "InvalidFilterOption",
+            "Unsupported parameter filter option",
+        ));
+    }
+    let values = filter
+        .get("Values")
+        .map(|value| {
+            value
+                .as_array()
+                .ok_or_else(|| Error::new("InvalidFilterValue", "Filter values must be an array"))
+        })
+        .transpose()?;
+    let values = values.map(Vec::as_slice).unwrap_or_default();
+    if values.len() > 50 || (values.is_empty() && !key.starts_with("tag:")) {
+        return Err(Error::new(
+            "InvalidFilterValue",
+            "Missing or too many filter values",
+        ));
+    }
+    let expected = values
+        .iter()
+        .map(|value| {
+            value
+                .as_str()
+                .ok_or_else(|| Error::new("InvalidFilterValue", "Filter values must be strings"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if key == "Path" && expected.iter().any(|value| !value.starts_with('/')) {
+        return Err(Error::new(
+            "InvalidFilterValue",
+            "Path filters require absolute paths",
+        ));
+    }
+    let actual = if key == "Label" {
+        parameter["Labels"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+    } else if let Some(tag) = key.strip_prefix("tag:") {
+        parameter["Tags"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|value| value["Key"] == tag)
+            .filter_map(|value| value["Value"].as_str())
+            .collect()
+    } else {
+        parameter[if key == "Path" { "Name" } else { key }]
+            .as_str()
+            .into_iter()
+            .collect()
+    };
+    if expected.is_empty() {
+        return Ok(!actual.is_empty());
+    }
+    Ok(actual.iter().any(|actual| {
+        expected.iter().any(|expected| match option {
+            "Equals" => actual == expected,
+            "BeginsWith" => actual.starts_with(*expected),
+            "Contains" => actual.contains(*expected),
+            "OneLevel" | "Recursive" => actual
+                .strip_prefix(&format!("{}/", expected.trim_end_matches('/')))
+                .is_some_and(|tail| {
+                    !tail.is_empty() && (option == "Recursive" || !tail.contains('/'))
+                }),
+            _ => false,
+        })
+    }))
+}
+fn page(
+    ctx: &Context,
+    action: &str,
+    input: &Value,
+    values: Vec<Value>,
+    maximum: u64,
+) -> Result<Value, Error> {
+    let limit = input
+        .get("MaxResults")
+        .map(|value| {
+            value
+                .as_u64()
+                .filter(|value| *value > 0 && *value <= maximum)
+                .ok_or_else(|| invalid("Invalid MaxResults"))
+        })
+        .transpose()?
+        .unwrap_or(maximum) as usize;
+    let mut query = input.clone();
+    let query = query
+        .as_object_mut()
+        .ok_or_else(|| invalid("Expected an object"))?;
+    query.remove("NextToken");
+    query.remove("MaxResults");
+    let binding = json!({"Account":ctx.account,"Region":ctx.region,"Action":action,"Query":query});
+    let offset = if let Some(token) = input.get("NextToken") {
+        let invalid_token = || Error::new("InvalidNextToken", "Invalid pagination token");
+        let bytes = STANDARD
+            .decode(token.as_str().ok_or_else(invalid_token)?)
+            .map_err(|_| invalid_token())?;
+        let token: Value = serde_json::from_slice(&bytes).map_err(|_| invalid_token())?;
+        if token["Binding"] != binding {
+            return Err(invalid_token());
+        }
+        token["Offset"]
+            .as_u64()
+            .and_then(|value| usize::try_from(value).ok())
+            .filter(|value| *value <= values.len())
+            .ok_or_else(invalid_token)?
+    } else {
+        0
+    };
+    let end = offset.saturating_add(limit).min(values.len());
+    let mut result = json!({"Parameters":values[offset..end]});
+    if end < values.len() {
+        result["NextToken"] = json!(STANDARD.encode(serde_json::to_vec(
+            &json!({"Binding":binding,"Offset":end})
+        )?));
+    }
+    Ok(result)
+}
+fn names(input: &Value, key: &str, max: usize) -> Result<BTreeSet<String>, Error> {
+    let values = input[key]
+        .as_array()
+        .filter(|values| !values.is_empty() && values.len() <= max)
+        .ok_or_else(|| invalid(format!("{key} must contain 1 to {max} entries")))?;
+    values
+        .iter()
+        .map(|value| {
+            value
+                .as_str()
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+                .ok_or_else(|| invalid(format!("Invalid {key} entry")))
+        })
+        .collect()
+}
+fn parse_tags(value: &Value) -> Result<BTreeMap<String, String>, Error> {
+    let values = value
+        .as_array()
+        .filter(|values| values.len() <= 50)
+        .ok_or_else(|| invalid("Tags must be an array of at most fifty tags"))?;
+    let mut tags = BTreeMap::new();
+    for value in values {
+        let key = required(value, "Key")?;
+        let value = value["Value"]
+            .as_str()
+            .ok_or_else(|| invalid("Tag Value must be a string"))?;
+        if key.len() > 128
+            || value.len() > 256
+            || key.to_ascii_lowercase().starts_with("aws:")
+            || tags.insert(key.into(), value.into()).is_some()
+        {
+            return Err(invalid("Invalid or duplicate tag"));
+        }
+    }
+    Ok(tags)
+}
+fn tag_values(tags: BTreeMap<String, String>) -> Value {
+    json!(
+        tags.into_iter()
+            .map(|(key, value)| json!({"Key":key,"Value":value}))
+            .collect::<Vec<_>>()
+    )
+}
+fn valid_label(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 100
+        && !value.as_bytes()[0].is_ascii_digit()
+        && !value.to_ascii_lowercase().starts_with("aws")
+        && !value.to_ascii_lowercase().starts_with("ssm")
+        && value
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"_.-".contains(&c))
+}
+fn required<'a>(input: &'a Value, key: &str) -> Result<&'a str, Error> {
+    input[key]
+        .as_str()
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| invalid(format!("Missing {key}")))
+}
+fn invalid(message: impl Into<String>) -> Error {
+    Error::new("ValidationException", message)
+}

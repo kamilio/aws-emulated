@@ -47,6 +47,7 @@ Credentials select local state; they are not authenticated against AWS. A twelve
 | MSK | Cluster/configuration CRUD, revisions, tags, v1/v2 reads, nodes, bootstrap brokers; real Kafka topics, replication, produce/consume, consumer groups, crash recovery | PLAINTEXT/unauthenticated only; no serverless, TLS/SASL/IAM, cluster updates or scaling; incomplete pagination and configuration coverage |
 | KMS | Persistent symmetric keys and aliases, AES-256-GCM encrypt/decrypt/re-encrypt, data keys, encryption context, tags/policies, enable/disable, scheduled deletion and rotation settings; Terraform key/alias lifecycle | No asymmetric/HMAC keys, grants, IAM/policy enforcement, imported/multi-region keys or automatic key-material rotation; local ciphertext format |
 | Secrets Manager | Persistent string/binary versions, optional KMS encryption, idempotent writes, staging labels, tags, policies, filtering/pagination, deletion and restore; Terraform secret/version/policy lifecycle | Plaintext storage without an explicit KMS key; no rotation execution, replication, policy enforcement or policy safety validation |
+| SSM Parameter Store | Persistent standard String/StringList and optional KMS SecureString values, versions, labels, tags, path/filter queries and pagination; Terraform parameter lifecycle | No default AWS-managed key, advanced tiers, parameter policies, sharing, public AMI parameters, secret references, commands, sessions or IAM enforcement |
 | IAM | Persistent users, roles, groups, instance profiles, managed/inline policies, versions, attachments, permissions-boundary metadata, tags, access keys and usage; bundled AWS-managed policy catalog; Terraform lifecycle | No policy/trust enforcement, service-linked roles, OIDC/SAML providers, MFA, login profiles or complete API coverage; EC2 profile attachment remains unsupported |
 | STS | Persistent `AssumeRole`, `GetSessionToken`, `GetFederationToken`, caller identity, token/expiration checks, role chaining, external IDs, source identity, session tags; Terraform assumed-role providers | No web identity/SAML, MFA, session policies, identity-policy enforcement or complete trust-condition coverage |
 
@@ -56,7 +57,7 @@ Other Floci services, including DynamoDB, Lambda, ECS, RDS, ELB, and CloudWatch,
 
 ## Select services or embed a module
 
-Cargo features select the services included in the build: `s3`, `sqs`, `ec2`, `msk`, `sts`, `kms`, `secretsmanager`, and `iam`. The default build includes them all. `msk` also enables `ec2` because clusters validate their VPC subnets and security groups. `cli` includes the executable and command-line parser.
+Cargo features select the services included in the build: `s3`, `sqs`, `ec2`, `msk`, `sts`, `kms`, `secretsmanager`, `iam`, and `ssm`. The default build includes them all. `msk` also enables `ec2` because clusters validate their VPC subnets and security groups. `cli` includes the executable and command-line parser.
 
 Run only S3:
 
@@ -80,7 +81,7 @@ let router = aws_mock::s3::router("data/s3.sqlite", "http://127.0.0.1:4566")?;
 axum::serve(listener, router).await?;
 ```
 
-The caller supplies Axum and Tokio. A complete executable example is in [examples/s3.rs](examples/s3.rs); run it with `cargo run --no-default-features --features s3 --example s3`. The S3 library build excludes Kafka protocol, VM support, Redpanda's HTTP client, and CLI dependencies. KMS also has an embedded router: select `features = ["kms"]` and call `aws_mock::kms::router("data/kms.sqlite")`. Its endpoint is independent of S3. Secrets Manager similarly exposes `aws_mock::secretsmanager::router("data/secrets.sqlite")` with only `features = ["secretsmanager"]`. Other services currently support selection in the standalone build; their embedded router APIs are still to come.
+The caller supplies Axum and Tokio. A complete executable example is in [examples/s3.rs](examples/s3.rs); run it with `cargo run --no-default-features --features s3 --example s3`. The S3 library build excludes Kafka protocol, VM support, Redpanda's HTTP client, and CLI dependencies. KMS also has an embedded router: select `features = ["kms"]` and call `aws_mock::kms::router("data/kms.sqlite")`. Its endpoint is independent of S3. Secrets Manager similarly exposes `aws_mock::secretsmanager::router("data/secrets.sqlite")` with only `features = ["secretsmanager"]`. Parameter Store exposes `aws_mock::ssm::router("data/parameters.sqlite")` with `features = ["ssm"]`. Other services currently support selection in the standalone build; their embedded router APIs are still to come.
 
 ## S3 coverage
 
@@ -107,6 +108,18 @@ String and binary secret values, immutable versions, `AWSCURRENT`/`AWSPREVIOUS`/
 Secret values without an explicit key are stored as plaintext in the local database. With `kms` enabled, `KmsKeyId` selects a local key that encrypts values and authenticates their secret ARN and version ID. Changing the key re-encrypts `AWSCURRENT`, `AWSPREVIOUS` and `AWSPENDING` versions atomically; deprecated versions keep their original keys. Removing the KMS feature preserves encrypted versions but makes their payloads unavailable until it is enabled again. As with S3, key material lives in the same local database. Resource policies round-trip but do not enforce authorization. AWS-managed keys, automatic rotation, replication, public-policy blocking and policy safety validation fail explicitly. Version garbage collection and partial-ARN lookup are not implemented.
 
 The Terraform fixture exercises secret creation, policy attachment, version reads, value replacement, zero-change refresh before and after a crash, and destroy. SDK tests also check stage movement, binary values, idempotent retries, rejected-update rollback, recovery windows, filtering and isolation. Floci's 13 Secrets Manager tests pass against both the standalone service and an external Rust program embedding its router. The plain-secret SDK/Terraform checks also pass with only `cli,secretsmanager` enabled. Additional checks cover encrypted versions, key state and key changes, ciphertext-context mismatches, and KMS-backed Terraform secrets.
+
+## SSM Parameter Store coverage
+
+Use `--no-default-features --features cli,ssm` for an SSM-only server, or embed `aws_mock::ssm::router("data/parameters.sqlite")` with the `ssm` library feature. Plain parameters require no KMS, VM or broker runtime.
+
+Standard `String` and `StringList` parameters persist within each account and region. Updates create numbered versions; labels select and move between versions, and reads accept version/label selectors and full parameter ARNs. History retains the latest 100 versions, refusing an update that would prune a labeled oldest version until its labels are moved or removed. Tags, descriptions, allowed patterns, recursive path reads, filters, and paginated results are supported. Failed writes leave the existing version intact. Allowed patterns use Rust regular expressions; unsupported syntax such as backreferences fails explicitly.
+
+With both `ssm` and `kms`, `SecureString` accepts an explicit local KMS key. Values are encrypted with the parameter ARN as authenticated context. Each version retains its resolved key so changing a parameter's key preserves older versions. Reads without `WithDecryption` return ciphertext; decrypting or writing requires a usable key. Switching to an SSM-only build preserves encrypted versions and permits ciphertext and metadata reads, but rejects their decryption and new encrypted writes. Key material remains in the same database, as with the other local KMS integrations.
+
+The default AWS-managed `alias/aws/ssm` key, advanced tiers, parameter policies, sharing, public AMI parameters, Secrets Manager references, Run Command, Session Manager and IAM enforcement are not implemented. The supported tier has a 4 KiB value limit and the `text` data type.
+
+The Terraform fixture covers string/list parameters, tags, data sources, optional KMS-encrypted values, updates, zero-change refresh before and after a crash, and destroy. SDK tests cover historical selectors, label movement, version retention, concurrent writes, filtering, pagination binding, account/region isolation and encryption failures. Floci's 13 Parameter Store SDK tests pass against both the standalone service and an external Rust application embedding its router. The SSM-only build passes the plain SDK/Terraform checks, and a full → SSM-only → full check preserves encrypted versions without allowing encrypted writes while KMS is absent. Paginated reads decrypt only the requested page, so an inaccessible key on a later page does not block earlier results.
 
 ## IAM coverage
 

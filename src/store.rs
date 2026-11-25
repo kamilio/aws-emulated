@@ -204,6 +204,25 @@ impl Store {
                 PRIMARY KEY(arn,id)
             );",
         )?;
+        #[cfg(feature = "ssm")]
+        connection.execute_batch(
+            "CREATE TABLE IF NOT EXISTS ssm_parameters (
+                account TEXT NOT NULL,
+                region TEXT NOT NULL,
+                name TEXT NOT NULL,
+                document TEXT NOT NULL,
+                PRIMARY KEY(account,region,name)
+            );
+            CREATE TABLE IF NOT EXISTS ssm_versions (
+                account TEXT NOT NULL,
+                region TEXT NOT NULL,
+                name TEXT NOT NULL,
+                version INTEGER NOT NULL,
+                document TEXT NOT NULL,
+                PRIMARY KEY(account,region,name,version),
+                FOREIGN KEY(account,region,name) REFERENCES ssm_parameters(account,region,name) ON DELETE CASCADE
+            );",
+        )?;
         #[cfg(any(feature = "iam", feature = "sts"))]
         connection.execute_batch(
             "CREATE TABLE IF NOT EXISTS local_credentials (

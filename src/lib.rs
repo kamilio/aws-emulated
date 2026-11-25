@@ -19,3 +19,6 @@ pub mod iam;
 
 #[cfg(feature = "sts")]
 pub mod sts;
+
+#[cfg(feature = "ssm")]
+pub mod ssm;
