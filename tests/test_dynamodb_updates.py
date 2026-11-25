@@ -118,3 +118,100 @@ def test_operand_conditions_and_item_size_failures_preserve_existing_data(emulat
     assert ddb.get_item(TableName="records", Key=key)["Item"] == original
     ddb.update_item(TableName="records", Key=key, UpdateExpression="SET tally=tally+:one", ConditionExpression="tally=:old", ExpressionAttributeValues={":one": {"N": "1"}, ":old": {"N": "1"}})
     assert ddb.get_item(TableName="records", Key=key)["Item"]["tally"] == {"N": "2"}
+
+
+def test_nested_map_and_list_updates_return_only_selected_paths(emulator):
+    process, endpoint, _ = emulator()
+    ddb = client(endpoint)
+    table(ddb)
+    key = {"pk": {"S": "key"}}
+    original = {**key, "document": {"M": {"nested": {"M": {"score": {"N": "1"}, "keep": {"S": "preserved"}}}, "field.with.dots": {"S": "literal"}, "obsolete": {"BOOL": True}}}, "events": {"L": [{"M": {"score": {"N": "2"}, "keep": {"S": "preserved"}}}, {"S": "tail"}]}}
+    ddb.put_item(TableName="records", Item=original)
+    update = dict(TableName="records", Key=key,
+        UpdateExpression="SET #doc.nested.score=#doc.nested.score+:one, events[0].score=:score, #doc.#literal=:literal REMOVE #doc.obsolete",
+        ExpressionAttributeNames={"#doc": "document", "#literal": "field.with.dots"},
+        ExpressionAttributeValues={":one": {"N": "1"}, ":score": {"N": "3"}, ":literal": {"S": "replacement"}})
+    old = ddb.update_item(**update, ReturnValues="UPDATED_OLD")["Attributes"]
+    assert old == {"document": {"M": {"nested": {"M": {"score": {"N": "1"}}}, "field.with.dots": {"S": "literal"}, "obsolete": {"BOOL": True}}}, "events": {"L": [{"M": {"score": {"N": "2"}}}]}}
+    new = ddb.update_item(**update, ReturnValues="UPDATED_NEW")["Attributes"]
+    assert new == {"document": {"M": {"nested": {"M": {"score": {"N": "3"}}}, "field.with.dots": {"S": "replacement"}}}, "events": {"L": [{"M": {"score": {"N": "3"}}}]}}
+    process.kill()
+    process.wait(timeout=10)
+    emulator()
+    current = ddb.get_item(TableName="records", Key=key)["Item"]
+    assert current["document"]["M"]["nested"]["M"]["keep"] == {"S": "preserved"}
+    assert current["events"]["L"][0]["M"]["keep"] == {"S": "preserved"}
+    assert current["events"]["L"][1] == {"S": "tail"}
+
+
+@pytest.mark.parametrize("expression, expected, returned", [
+    ("REMOVE events[0] SET events[2]=:x", ["b", "X", "d", "e"], ["b", "d"]),
+    ("REMOVE events[3], events[1]", ["a", "c", "e"], ["c"]),
+    ("REMOVE events[0], events[2], events[4]", ["b", "d"], ["b"]),
+    ("SET events[9]=:x, events[7]=:y REMOVE events[0]", ["b", "c", "d", "e", "Y", "X"], ["b"]),
+    ("SET events[5]=:x", ["a", "b", "c", "d", "e", "X"], ["X"]),
+    ("SET events[99]=:x", ["a", "b", "c", "d", "e", "X"], None),
+    ("SET events[99]=:x REMOVE events[5]", ["a", "b", "c", "d", "e", "X"], ["X"]),
+])
+def test_list_updates_use_original_indices_and_sorted_appends(emulator, expression, expected, returned):
+    _, endpoint, _ = emulator()
+    ddb = client(endpoint)
+    table(ddb)
+    key = {"pk": {"S": "key"}}
+    ddb.put_item(TableName="records", Item={**key, "events": {"L": [{"S": letter} for letter in "abcde"]}})
+    values = {name: {"S": value} for name, value in [(":x", "X"), (":y", "Y")] if name in expression}
+    request = dict(TableName="records", Key=key, UpdateExpression=expression, ReturnValues="UPDATED_NEW")
+    if values:
+        request["ExpressionAttributeValues"] = values
+    response = ddb.update_item(**request)
+    assert ddb.get_item(TableName="records", Key=key)["Item"]["events"] == {"L": [{"S": letter} for letter in expected]}
+    if returned is None:
+        assert "Attributes" not in response
+    else:
+        assert response["Attributes"] == {"events": {"L": [{"S": letter} for letter in returned]}}
+
+
+def test_invalid_nested_paths_overlap_and_primary_key_changes_are_atomic(emulator):
+    _, endpoint, _ = emulator()
+    ddb = client(endpoint)
+    table(ddb)
+    key = {"pk": {"S": "key"}}
+    original = {**key, "document": {"M": {"score": {"N": "1"}}}, "events": {"L": [{"S": "a"}]}, "scalar": {"S": "text"}}
+    ddb.put_item(TableName="records", Item=original)
+    for expression in [
+        "SET newField=:one, absentField.nested=:one",
+        "SET newField=:one, #doc.absentField.nested=:one",
+        "SET newField=:one, scalar.nested=:one",
+        "SET newField=:one, events[2].nested=:one",
+        "SET newField=:one, #doc[0]=:one",
+        "SET newField=:one, pk.nested=:one",
+        "SET #doc=:one, #doc.score=:one",
+        "SET #doc.score=:one REMOVE #doc",
+        "SET events[0]=:one REMOVE events[0]",
+        "SET #doc.score=:one, #alias.score=:one",
+        "SET newField=:one REMOVE absentField.nested",
+        "SET newField=:one REMOVE events[10].nested",
+        "ADD #doc.score :one",
+        "DELETE #doc.score :one",
+    ]:
+        names = {name: "document" for name in ["#doc", "#alias"] if name in expression}
+        with pytest.raises(ClientError) as error:
+            ddb.update_item(TableName="records", Key=key, UpdateExpression=expression, ExpressionAttributeValues={":one": {"N": "1"}}, **({"ExpressionAttributeNames": names} if names else {}))
+        assert error.value.response["Error"]["Code"] == "ValidationException", expression
+        assert ddb.get_item(TableName="records", Key=key)["Item"] == original
+    ddb.update_item(TableName="records", Key=key, UpdateExpression="REMOVE absentField, #doc.absentField, events[10]", ExpressionAttributeNames={"#doc": "document"})
+    assert ddb.get_item(TableName="records", Key=key)["Item"] == original
+    with pytest.raises(ClientError):
+        ddb.update_item(TableName="records", Key={"pk": {"S": "new"}}, UpdateExpression="SET events[0]=:one", ExpressionAttributeValues={":one": {"N": "1"}})
+    assert "Item" not in ddb.get_item(TableName="records", Key={"pk": {"S": "new"}})
+
+
+def test_nested_list_removals_preserve_sibling_original_indices(emulator):
+    _, endpoint, _ = emulator()
+    ddb = client(endpoint)
+    table(ddb)
+    key = {"pk": {"S": "key"}}
+    original = {**key, "events": {"L": [{"L": [{"S": "a"}, {"S": "b"}]}, {"L": [{"S": "c"}, {"S": "d"}]}]}}
+    ddb.put_item(TableName="records", Item=original)
+    result = ddb.update_item(TableName="records", Key=key, UpdateExpression="REMOVE events[0], events[1][0] SET events[1][1]=:v", ExpressionAttributeValues={":v": {"S": "X"}}, ReturnValues="ALL_NEW")
+    assert result["Attributes"] == {**key, "events": {"L": [{"L": [{"S": "X"}]}]}}

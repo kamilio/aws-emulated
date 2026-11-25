@@ -516,45 +516,24 @@ fn condition(input: &Value, existing: Option<&Value>) -> Result<(), Error> {
     Ok(())
 }
 fn projection_attributes(input: &Value) -> Result<Option<BTreeSet<String>>, Error> {
-    let Some(expression) = input.get("ProjectionExpression") else {
-        if input.get("AttributesToGet").is_some() {
-            return Err(Error::unsupported("AttributesToGet"));
-        }
-        return Ok(None);
-    };
-    let mut names = BTreeSet::new();
-    for field in expression
-        .as_str()
-        .ok_or_else(|| invalid("ProjectionExpression must be a string"))?
-        .split(',')
-    {
-        let field = field.trim();
-        if field.is_empty() || field.contains(['.', '[', ']']) {
-            return Err(Error::unsupported("Nested projection paths"));
-        }
-        let field = if field.starts_with('#') {
-            input["ExpressionAttributeNames"][field]
-                .as_str()
-                .ok_or_else(|| invalid("Undefined expression attribute name"))?
-        } else {
-            field
-        };
-        if !names.insert(field.to_owned()) {
-            return Err(invalid("Duplicate projection path"));
-        }
-    }
-    Ok(Some(names))
+    Ok(expressions::projection_paths(input)?.map(|paths| {
+        paths
+            .into_iter()
+            .map(|path| {
+                let expressions::Part::Name(name) = path.into_iter().next().expect("nonempty path")
+                else {
+                    unreachable!("root attribute name")
+                };
+                name
+            })
+            .collect()
+    }))
 }
 fn projection(input: &Value, item: Value) -> Result<Value, Error> {
-    let Some(names) = projection_attributes(input)? else {
-        return Ok(item);
-    };
-    Ok(Value::Object(
-        names
-            .into_iter()
-            .filter_map(|name| item.get(&name).map(|value| (name.clone(), value.clone())))
-            .collect(),
-    ))
+    Ok(match expressions::projection_paths(input)? {
+        Some(paths) => expressions::project(&item, &paths),
+        None => item,
+    })
 }
 
 fn item_action(

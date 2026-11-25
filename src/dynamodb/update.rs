@@ -6,7 +6,7 @@ use super::{
 use crate::Error;
 use bigdecimal::BigDecimal;
 use rusqlite::{Connection, params};
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use std::{collections::BTreeSet, str::FromStr};
 
 pub(super) fn handle(db: &Connection, table: &Table, input: &Value) -> Result<Value, Error> {
@@ -27,7 +27,7 @@ pub(super) fn handle(db: &Connection, table: &Table, input: &Value) -> Result<Va
     if !matches!(capacity, "NONE" | "TOTAL" | "INDEXES") {
         return Err(invalid("Invalid ReturnConsumedCapacity"));
     }
-    let operations = if let Some(updates) = input.get("AttributeUpdates") {
+    let mut operations = if let Some(updates) = input.get("AttributeUpdates") {
         if input.get("UpdateExpression").is_some() {
             return Err(invalid(
                 "AttributeUpdates and UpdateExpression cannot be combined",
@@ -46,7 +46,7 @@ pub(super) fn handle(db: &Connection, table: &Table, input: &Value) -> Result<Va
                 _ => return Err(invalid("Invalid attribute update action")),
             };
             operations.push((
-                name.clone(),
+                vec![Part::Name(name.clone())],
                 action.to_owned(),
                 change.get("Value").cloned(),
             ));
@@ -55,30 +55,71 @@ pub(super) fn handle(db: &Connection, table: &Table, input: &Value) -> Result<Va
     } else {
         expression(input, &item)?
     };
-    let mut changed = BTreeSet::new();
-    for (name, action, value) in operations {
-        if primary.get(&name).is_some() {
+    let changed: Vec<_> = operations.iter().map(|(path, _, _)| path.clone()).collect();
+    expressions::validate_paths(&changed)?;
+    for (path, action, _) in &operations {
+        let Part::Name(root) = &path[0] else {
+            unreachable!("root name")
+        };
+        if primary.get(root).is_some() {
             return Err(invalid("Primary key attributes cannot be updated"));
         }
-        if !changed.insert(name.clone()) {
-            return Err(invalid("Update paths overlap"));
+        if path.len() > 1 {
+            if matches!(action.as_str(), "ADD" | "DELETE") {
+                return Err(invalid("ADD and DELETE support only top-level attributes"));
+            }
+            let parent =
+                expressions::read(&item, &path[..path.len() - 1]).ok_or_else(invalid_path)?;
+            if !match path.last().expect("nonempty path") {
+                Part::Name(_) => parent["M"].is_object(),
+                Part::Index(_) => parent["L"].is_array(),
+            } {
+                return Err(invalid_path());
+            }
         }
+    }
+    // Resolve all destinations against the original list indices: write first in
+    // ascending index order (including appends), then remove from the end back.
+    operations.sort_by(|(left, a, _), (right, b, _)| {
+        (a == "REMOVE").cmp(&(b == "REMOVE")).then_with(|| {
+            if a == "REMOVE" {
+                right.cmp(left)
+            } else {
+                left.cmp(right)
+            }
+        })
+    });
+    for (path, action, value) in operations {
+        let Part::Name(name) = &path[0] else {
+            unreachable!("root name")
+        };
         let value = if let Some(value) = value {
-            let mut normalized = json!({&name:value});
+            let mut normalized = json!({name:value});
             values::item(&mut normalized)?;
-            Some(normalized[&name].clone())
+            Some(normalized[name].clone())
         } else {
             None
         };
-        let attributes = item.as_object_mut().expect("stored attribute map");
         match action.as_str() {
             "SET" => {
-                attributes.insert(name, value.ok_or_else(|| invalid("PUT requires a value"))?);
+                write(
+                    &mut item,
+                    &path,
+                    Some(value.ok_or_else(|| invalid("PUT requires a value"))?),
+                )?;
             }
             "REMOVE" => {
-                attributes.remove(&name);
+                // An out-of-range removal must not erase an element appended by SET.
+                if old
+                    .as_ref()
+                    .and_then(|item| expressions::read(item, &path))
+                    .is_some()
+                {
+                    write(&mut item, &path, None)?;
+                }
             }
             "ADD" | "DELETE" => {
+                let attributes = item.as_object_mut().expect("stored attribute map");
                 let value = value.ok_or_else(|| invalid("ADD and DELETE require a value"))?;
                 let (kind, operand) = value
                     .as_object()
@@ -86,7 +127,7 @@ pub(super) fn handle(db: &Connection, table: &Table, input: &Value) -> Result<Va
                     .iter()
                     .next()
                     .expect("one type");
-                let previous = attributes.get(&name);
+                let previous = attributes.get(name);
                 if previous.is_some_and(|value| value.get(kind).is_none()) {
                     return Err(invalid("Update operand types do not match"));
                 }
@@ -97,7 +138,7 @@ pub(super) fn handle(db: &Connection, table: &Table, input: &Value) -> Result<Va
                     let sum = BigDecimal::from_str(left).expect("stored number")
                         + BigDecimal::from_str(operand.as_str().expect("number"))
                             .expect("validated number");
-                    attributes.insert(name, json!({"N":values::number(&sum.to_string())?}));
+                    attributes.insert(name.clone(), json!({"N":values::number(&sum.to_string())?}));
                 } else if matches!(kind.as_str(), "SS" | "NS" | "BS") {
                     let mut set = previous
                         .map(|value| value[kind].as_array().expect("stored set").clone())
@@ -113,9 +154,9 @@ pub(super) fn handle(db: &Connection, table: &Table, input: &Value) -> Result<Va
                         set.retain(|value| !operand.contains(value));
                     }
                     if set.is_empty() {
-                        attributes.remove(&name);
+                        attributes.remove(name);
                     } else {
-                        attributes.insert(name, json!({kind:set}));
+                        attributes.insert(name.clone(), json!({kind:set}));
                     }
                 } else {
                     return Err(invalid(
@@ -140,19 +181,9 @@ pub(super) fn handle(db: &Connection, table: &Table, input: &Value) -> Result<Va
             } else {
                 Some(&item)
             };
-            let selected: Map<String, Value> = changed
-                .iter()
-                .filter_map(|name| {
-                    source
-                        .and_then(|value| value.get(name))
-                        .map(|value| (name.clone(), value.clone()))
-                })
-                .collect();
-            if selected.is_empty() {
-                None
-            } else {
-                Some(Value::Object(selected))
-            }
+            source
+                .map(|source| expressions::project(source, &changed))
+                .filter(|value| value.as_object().is_some_and(|value| !value.is_empty()))
         }
         _ => None,
     };
@@ -165,10 +196,69 @@ pub(super) fn handle(db: &Connection, table: &Table, input: &Value) -> Result<Va
     Ok(result)
 }
 
+fn invalid_path() -> Error {
+    invalid("The document path provided in the update expression is invalid for update")
+}
+
+fn write(item: &mut Value, path: &[Part], value: Option<Value>) -> Result<(), Error> {
+    let (Part::Name(root), rest) = path.split_first().expect("nonempty path") else {
+        unreachable!("root name")
+    };
+    if rest.is_empty() {
+        let attributes = item.as_object_mut().expect("attribute map");
+        if let Some(value) = value {
+            attributes.insert(root.clone(), value);
+        } else {
+            attributes.remove(root);
+        }
+        return Ok(());
+    }
+    let mut parent = item.get_mut(root).ok_or_else(invalid_path)?;
+    for part in &rest[..rest.len() - 1] {
+        parent = match part {
+            Part::Name(name) => parent.get_mut("M").and_then(|map| map.get_mut(name)),
+            Part::Index(index) => parent
+                .get_mut("L")
+                .and_then(Value::as_array_mut)
+                .and_then(|list| list.get_mut(*index)),
+        }
+        .ok_or_else(invalid_path)?;
+    }
+    match rest.last().expect("nested path") {
+        Part::Name(name) => {
+            let map = parent
+                .get_mut("M")
+                .and_then(Value::as_object_mut)
+                .ok_or_else(invalid_path)?;
+            if let Some(value) = value {
+                map.insert(name.clone(), value);
+            } else {
+                map.remove(name);
+            }
+        }
+        Part::Index(index) => {
+            let list = parent
+                .get_mut("L")
+                .and_then(Value::as_array_mut)
+                .ok_or_else(invalid_path)?;
+            if let Some(value) = value {
+                if *index < list.len() {
+                    list[*index] = value;
+                } else {
+                    list.push(value);
+                }
+            } else if *index < list.len() {
+                list.remove(*index);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn expression(
     input: &Value,
     original: &Value,
-) -> Result<Vec<(String, String, Option<Value>)>, Error> {
+) -> Result<Vec<(Path, String, Option<Value>)>, Error> {
     let source = input["UpdateExpression"]
         .as_str()
         .ok_or_else(|| invalid("UpdateExpression or AttributeUpdates is required"))?;
@@ -183,9 +273,6 @@ fn expression(
         }
         loop {
             let path = parser.path()?;
-            let [Part::Name(name)] = path.as_slice() else {
-                return Err(Error::unsupported("Nested update paths"));
-            };
             let value = match action.as_str() {
                 "SET" => {
                     parser.expect("=")?;
@@ -224,7 +311,7 @@ fn expression(
                 "REMOVE" => None,
                 _ => unreachable!("validated clause"),
             };
-            operations.push((name.clone(), action.clone(), value));
+            operations.push((path, action.clone(), value));
             if parser.accept(",") {
                 continue;
             }

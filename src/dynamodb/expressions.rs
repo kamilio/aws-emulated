@@ -5,7 +5,7 @@ use bigdecimal::BigDecimal;
 use serde_json::{Value, json};
 use std::{borrow::Cow, cmp::Ordering, str::FromStr};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Part {
     Name(String),
     Index(usize),
@@ -310,7 +310,7 @@ impl<'a> Parser<'a> {
     }
 }
 
-pub(super) fn read<'a>(item: &'a Value, path: &Path) -> Option<&'a Value> {
+pub(super) fn read<'a>(item: &'a Value, path: &[Part]) -> Option<&'a Value> {
     let (Part::Name(root), rest) = path.split_first()? else {
         return None;
     };
@@ -323,6 +323,103 @@ pub(super) fn read<'a>(item: &'a Value, path: &Path) -> Option<&'a Value> {
     }
     Some(value)
 }
+pub(super) fn projection_paths(input: &Value) -> Result<Option<Vec<Path>>, Error> {
+    let Some(source) = input.get("ProjectionExpression") else {
+        if input.get("AttributesToGet").is_some() {
+            return Err(Error::unsupported("AttributesToGet"));
+        }
+        return Ok(None);
+    };
+    let mut parser = Parser::new(
+        source
+            .as_str()
+            .ok_or_else(|| invalid("ProjectionExpression must be a string"))?,
+        input,
+    )?;
+    let mut paths = vec![parser.path()?];
+    while parser.accept(",") {
+        paths.push(parser.path()?);
+    }
+    if parser.peek().is_some() {
+        return Err(invalid("Unexpected projection expression token"));
+    }
+    validate_paths(&paths)?;
+    Ok(Some(paths))
+}
+
+pub(super) fn validate_paths(paths: &[Path]) -> Result<(), Error> {
+    for (index, path) in paths.iter().enumerate() {
+        if paths[..index]
+            .iter()
+            .any(|other| path.starts_with(other) || other.starts_with(path))
+        {
+            return Err(invalid("Document paths overlap"));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn project(item: &Value, paths: &[Path]) -> Value {
+    fn selected(value: &Value, paths: &[&[Part]]) -> Option<Value> {
+        if paths.is_empty() {
+            return None;
+        }
+        if paths.iter().any(|path| path.is_empty()) {
+            return Some(value.clone());
+        }
+        if let Some(map) = value["M"].as_object() {
+            let selected: serde_json::Map<String, Value> = map
+                .iter()
+                .filter_map(|(name, value)| {
+                    let tails: Vec<_> = paths
+                        .iter()
+                        .filter_map(|path| match path.split_first() {
+                            Some((Part::Name(part), tail)) if part == name => Some(tail),
+                            _ => None,
+                        })
+                        .collect();
+                    selected(value, &tails).map(|value| (name.clone(), value))
+                })
+                .collect();
+            return (!selected.is_empty()).then(|| json!({"M": selected}));
+        }
+        if let Some(list) = value["L"].as_array() {
+            let selected: Vec<_> = list
+                .iter()
+                .enumerate()
+                .filter_map(|(index, value)| {
+                    let tails: Vec<_> = paths
+                        .iter()
+                        .filter_map(|path| match path.split_first() {
+                            Some((Part::Index(part), tail)) if *part == index => Some(tail),
+                            _ => None,
+                        })
+                        .collect();
+                    selected(value, &tails)
+                })
+                .collect();
+            return (!selected.is_empty()).then(|| json!({"L": selected}));
+        }
+        None
+    }
+    let mut result = serde_json::Map::new();
+    if let Some(attributes) = item.as_object() {
+        for (name, value) in attributes {
+            let tails: Vec<_> = paths
+                .iter()
+                .filter_map(|path| match path.split_first() {
+                    Some((Part::Name(part), tail)) if part == name => Some(tail),
+                    _ => None,
+                })
+                .collect();
+            if let Some(value) = selected(value, &tails) {
+                result.insert(name.clone(), value);
+            }
+        }
+    }
+    Value::Object(result)
+}
+
 impl Operand {
     fn value<'a>(&'a self, item: &'a Value) -> Option<Cow<'a, Value>> {
         match self {
