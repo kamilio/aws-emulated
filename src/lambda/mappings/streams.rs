@@ -1,4 +1,5 @@
 //! Kinesis shard checkpoints and real Lambda batch execution.
+use super::stream_destinations as destinations;
 use super::*;
 
 fn source(db: &Connection, ctx: &Context, arn: &str) -> Result<(i64, Value), Error> {
@@ -66,15 +67,6 @@ pub(super) fn configuration(
     if input.get("KMSKeyArn").is_some_and(|v| v != "") {
         return Err(Error::unsupported("Event-source filter encryption"));
     }
-    if let Some(destination) = input.get("DestinationConfig")
-        && (!destination.is_object()
-            || destination.as_object().is_some_and(|v| {
-                v.values()
-                    .any(|v| v.as_object().is_none_or(|v| !v.is_empty()))
-            }))
-    {
-        return Err(Error::unsupported("Kinesis event-source destinations"));
-    }
     let mut doc=previous.cloned().unwrap_or_else(||json!({"UUID":id,"EventSourceMappingArn":format!("arn:{}:lambda:{}:{}:event-source-mapping:{id}",ctx.partition(),ctx.region,ctx.account),"BatchSize":100,"MaximumBatchingWindowInSeconds":0,"State":"Enabled","StateTransitionReason":"USER_INITIATED","LastProcessingResult":"OK","FunctionResponseTypes":[],"ParallelizationFactor":1,"MaximumRetryAttempts":-1,"MaximumRecordAgeInSeconds":-1,"BisectBatchOnFunctionError":false,"TumblingWindowInSeconds":0}));
     for key in [
         "EventSourceArn",
@@ -91,6 +83,7 @@ pub(super) fn configuration(
             doc[key] = value.clone();
         }
     }
+    destinations::configuration(db, ctx, input, &mut doc)?;
     if previous.is_none() {
         let position = required(input, "StartingPosition")?;
         if !matches!(position, "TRIM_HORIZON" | "LATEST" | "AT_TIMESTAMP") {
@@ -289,6 +282,10 @@ pub(super) async fn run(job: &Mapping, store: &Store, runtimes: &Runtimes) -> Re
             tx.commit()?;
             return Ok(());
         }
+        if destinations::finish(&tx, job)? {
+            tx.commit()?;
+            return Ok(());
+        }
         let stream: i64 = tx.query_row(
             "SELECT stream FROM lambda_stream_sources WHERE mapping=?1",
             [&job.id],
@@ -381,13 +378,31 @@ pub(super) async fn run(job: &Mapping, store: &Store, runtimes: &Runtimes) -> Re
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
             drop(stmt);
-            if let Some((last, _)) = rows
+            let expired = &rows[..rows
                 .iter()
                 .take_while(|(_, arrival)| *arrival < cutoff)
-                .last()
-            {
+                .count()];
+            if let Some((last, _)) = expired.last() {
                 let finished = batch_end.is_none_or(|end| end <= *last);
                 let end = if finished { pending.pop() } else { batch_end };
+                if destinations::configured(job) {
+                    let record = destinations::record(
+                        job,
+                        &shard,
+                        expired,
+                        "MaximumRecordAgeExceeded",
+                        failures,
+                    );
+                    destinations::save(
+                        &tx,
+                        job,
+                        &shard,
+                        json!({"checkpoint":last,"end":end,"pending":pending,"failures":if finished{0}else{failures},"result":"Discarded records exceeding MaximumRecordAgeInSeconds"}),
+                        record,
+                    )?;
+                    tx.commit()?;
+                    return Ok(());
+                }
                 tx.execute("UPDATE lambda_stream_shards SET checkpoint=?3,window_started=NULL,batch_end=?4,failures=?5,next_poll=?6,pending=?7 WHERE mapping=?1 AND shard=?2",params![job.id,shard,last,end,if finished{0}else{failures},now()+0.1,serde_json::to_string(&pending)?])?;
                 tx.execute("UPDATE lambda_mappings SET claimed=0,next_poll=?2,document=json_set(document,'$.LastProcessingResult','Discarded records exceeding MaximumRecordAgeInSeconds') WHERE id=?1",params![job.id,now()+0.1])?;
                 tx.commit()?;
@@ -469,6 +484,7 @@ pub(super) async fn run(job: &Mapping, store: &Store, runtimes: &Runtimes) -> Re
     };
     let payload =
         serde_json::to_vec(&json!({"Records":records.iter().map(|(_,v)|v).collect::<Vec<_>>()}))?;
+    let request_id = uuid::Uuid::new_v4().to_string();
     let result = runtimes
         .invoke(
             &job.ctx,
@@ -477,7 +493,7 @@ pub(super) async fn run(job: &Mapping, store: &Store, runtimes: &Runtimes) -> Re
             payload.into(),
             None,
             false,
-            &uuid::Uuid::new_v4().to_string(),
+            &request_id,
         )
         .await?;
     let mut acknowledged = acknowledged(
@@ -499,6 +515,7 @@ pub(super) async fn run(job: &Mapping, store: &Store, runtimes: &Runtimes) -> Re
     };
     let retries = job.document["MaximumRetryAttempts"].as_i64().unwrap_or(-1);
     let exhausted = !success && !bisect && retries >= 0 && failures > retries;
+    let processed = acknowledged;
     if exhausted {
         acknowledged = records.last().expect("records").0;
     }
@@ -513,6 +530,36 @@ pub(super) async fn run(job: &Mapping, store: &Store, runtimes: &Runtimes) -> Re
     };
     let mut db = store.lock()?;
     let tx = db.transaction()?;
+    if exhausted && destinations::configured(job) {
+        let failed: Vec<_> = records
+            .iter()
+            .filter(|(seq, _)| *seq > processed)
+            .map(|(seq, record)| {
+                (
+                    *seq,
+                    record["kinesis"]["approximateArrivalTimestamp"]
+                        .as_f64()
+                        .expect("arrival"),
+                )
+            })
+            .collect();
+        let mut record =
+            destinations::record(job, &shard, &failed, "RetryAttemptsExhausted", failures);
+        record["requestContext"]["requestId"] = json!(request_id);
+        record["responseContext"] = json!({"statusCode":200,"executedVersion":function["Version"]});
+        if result.failed {
+            record["responseContext"]["functionError"] = json!("Unhandled");
+        }
+        destinations::save(
+            &tx,
+            job,
+            &shard,
+            json!({"checkpoint":acknowledged,"end":end,"pending":pending,"failures":0,"result":"Discarded records exceeding MaximumRetryAttempts"}),
+            record,
+        )?;
+        tx.commit()?;
+        return Ok(());
+    }
     tx.execute("UPDATE lambda_stream_shards SET checkpoint=max(checkpoint,?3),window_started=NULL,batch_end=?4,next_poll=?5,failures=?6,pending=?7 WHERE mapping=?1 AND shard=?2",params![job.id,shard,acknowledged,end,now()+if finished{0.1}else{1.0},if finished{0}else{failures},serde_json::to_string(&pending)?])?;
     tx.execute("UPDATE lambda_mappings SET claimed=0,next_poll=?2,document=json_set(document,'$.LastProcessingResult',?3) WHERE id=?1",params![job.id,now()+0.1,if success{"OK"}else if exhausted{"Discarded records exceeding MaximumRetryAttempts"}else{"PROBLEM: Function call failed"}])?;
     tx.commit()?;

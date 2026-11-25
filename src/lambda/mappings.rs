@@ -6,6 +6,8 @@ use std::{
 #[cfg(feature = "sqs")]
 use std::{collections::HashSet, time::Duration};
 #[cfg(feature = "kinesis")]
+mod stream_destinations;
+#[cfg(feature = "kinesis")]
 mod streams;
 
 fn now() -> f64 {

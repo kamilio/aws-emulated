@@ -127,6 +127,7 @@ def test_lambda_kinesis_retry_schema_migrates_existing_checkpoints(emulator,name
     with sqlite3.connect(database) as db:
         db.execute('ALTER TABLE lambda_stream_shards DROP COLUMN failures')
         db.execute('ALTER TABLE lambda_stream_shards DROP COLUMN pending')
+        db.execute('ALTER TABLE lambda_stream_shards DROP COLUMN discard')
     emulator()
     assert state(database,mapping['UUID'])==(0,None,0)
     with sqlite3.connect(database) as db:assert db.execute('SELECT seq FROM kinesis_records').fetchone()[0]==int(seq)

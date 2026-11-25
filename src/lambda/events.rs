@@ -128,7 +128,11 @@ pub(super) fn configuration(
 fn defaults() -> Value {
     json!({"MaximumRetryAttempts":2,"MaximumEventAgeInSeconds":21600,"DestinationConfig":{"OnSuccess":{},"OnFailure":{}}})
 }
-fn validate_destination(_db: &Connection, ctx: &Context, arn: &str) -> Result<(), Error> {
+pub(super) fn validate_destination(
+    _db: &Connection,
+    ctx: &Context,
+    arn: &str,
+) -> Result<(), Error> {
     let prefix = format!(
         "arn:{}:sqs:{}:{}:",
         ctx.partition(),
