@@ -110,27 +110,28 @@ impl Runtimes {
         }
         Ok(result)
     }
+    async fn remove_owned(&self) -> Result<(), Error> {
+        let output = self
+            .command(
+                &[
+                    "ps".into(),
+                    "-aq".into(),
+                    "--filter".into(),
+                    format!("label=aws-emulated.lambda.owner={}", self.owner),
+                ],
+                None,
+                30,
+            )
+            .await?;
+        for id in String::from_utf8_lossy(&output.stdout).split_whitespace() {
+            self.command(&["rm".into(), "-f".into(), id.into()], None, 30)
+                .await?;
+        }
+        Ok(())
+    }
     async fn recover(&self) -> Result<(), Error> {
         self.recovered
-            .get_or_try_init(|| async {
-                let output = self
-                    .command(
-                        &[
-                            "ps".into(),
-                            "-aq".into(),
-                            "--filter".into(),
-                            format!("label=aws-emulated.lambda.owner={}", self.owner),
-                        ],
-                        None,
-                        30,
-                    )
-                    .await?;
-                for id in String::from_utf8_lossy(&output.stdout).split_whitespace() {
-                    self.command(&["rm".into(), "-f".into(), id.into()], None, 30)
-                        .await?;
-                }
-                Ok::<_, Error>(())
-            })
+            .get_or_try_init(|| self.remove_owned())
             .await?;
         Ok(())
     }
@@ -371,11 +372,11 @@ impl Runtimes {
             }
         }
     }
-    async fn stop(&self, running: Running) {
+    async fn stop(&self, mut running: Running) {
         running.server.abort();
-        let _ = running.server.await;
+        let _ = (&mut running.server).await;
         if let Err(error) = self
-            .command(&["rm".into(), "-f".into(), running.name], None, 30)
+            .command(&["rm".into(), "-f".into(), running.name.clone()], None, 30)
             .await
         {
             tracing::warn!(%error,"Unable to remove Lambda container");
@@ -412,6 +413,18 @@ impl Runtimes {
                 self.stop(running).await;
             }
         }
+        // Also catch containers whose startup task was cancelled before registration.
+        if self.recovered.get().is_some()
+            && let Err(error) = self.remove_owned().await
+        {
+            tracing::warn!(%error,"Unable to remove interrupted Lambda runtimes");
+        }
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.server.abort();
     }
 }
 

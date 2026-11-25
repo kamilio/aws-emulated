@@ -100,7 +100,33 @@ impl Store {
                 code BLOB NOT NULL,
                 tags TEXT NOT NULL,
                 PRIMARY KEY(account,region,name,version)
-            );",
+            );
+            CREATE TABLE IF NOT EXISTS lambda_event_configs (
+                account TEXT NOT NULL,
+                region TEXT NOT NULL,
+                name TEXT NOT NULL,
+                version TEXT NOT NULL,
+                document TEXT NOT NULL,
+                PRIMARY KEY(account,region,name,version),
+                FOREIGN KEY(account,region,name,version) REFERENCES lambda_functions(account,region,name,version) ON DELETE CASCADE
+            );
+            CREATE TABLE IF NOT EXISTS lambda_events (
+                id TEXT PRIMARY KEY,
+                account TEXT NOT NULL,
+                region TEXT NOT NULL,
+                name TEXT NOT NULL,
+                version TEXT NOT NULL,
+                payload BLOB NOT NULL,
+                created REAL NOT NULL,
+                available REAL NOT NULL,
+                claimed INTEGER NOT NULL DEFAULT 0,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                failures INTEGER NOT NULL DEFAULT 0,
+                terminal TEXT,
+                response BLOB,
+                FOREIGN KEY(account,region,name,version) REFERENCES lambda_functions(account,region,name,version) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS lambda_events_ready ON lambda_events(claimed,available);",
         )?;
         #[cfg(feature = "dynamodb")]
         connection.execute_batch(

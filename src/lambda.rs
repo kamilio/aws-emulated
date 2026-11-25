@@ -1,5 +1,7 @@
 //! Optional persistent Lambda deployment and version management.
 mod code;
+mod events;
+pub use events::{claim_event, recover_events};
 mod runtime;
 use crate::{Context, Error, Store};
 use axum::{
@@ -42,6 +44,7 @@ pub fn is_request(uri: &Uri, headers: &HeaderMap) -> bool {
         "/2017-03-31/",
         "/2017-10-31/",
         "/2019-09-30/",
+        "/2019-09-25/",
         "/2020-06-30/",
         "/2021-07-20/",
     ]
@@ -79,8 +82,7 @@ pub async fn handle(
             let invocation_type = header("x-amz-invocation-type").unwrap_or("RequestResponse");
             match invocation_type {
                 "DryRun" => return Ok(StatusCode::NO_CONTENT.into_response()),
-                "Event" => return Err(Error::unsupported("Lambda asynchronous invocation")),
-                "RequestResponse" => {}
+                "Event" | "RequestResponse" => {}
                 _ => return Err(invalid("Invalid invocation type")),
             }
             let logs = match header("x-amz-log-type").unwrap_or("None") {
@@ -88,10 +90,15 @@ pub async fn handle(
                 "Tail" => true,
                 _ => return Err(invalid("Invalid log type")),
             };
-            if body.len() > 6 * 1024 * 1024 {
+            let limit = if invocation_type == "Event" {
+                1024 * 1024
+            } else {
+                6 * 1024 * 1024
+            };
+            if body.len() > limit {
                 let mut error = Error::new(
                     "RequestTooLargeException",
-                    "Synchronous invocation exceeds 6 MiB",
+                    format!("Invocation exceeds {} MiB", limit / 1024 / 1024),
                 );
                 error.status = StatusCode::PAYLOAD_TOO_LARGE;
                 return Err(error);
@@ -107,6 +114,10 @@ pub async fn handle(
                     "Invocation payload must be JSON",
                 )
             })?;
+            if invocation_type == "Event" {
+                events::enqueue(store, &ctx, &name, &version, &payload)?;
+                return Ok(StatusCode::ACCEPTED.into_response());
+            }
             let client_context = if let Some(encoded) = header("x-amz-client-context") {
                 if encoded.len() > 3583 {
                     return Err(invalid("ClientContext exceeds 3583 encoded bytes"));
@@ -303,6 +314,17 @@ fn dispatch(
     let (name, version) = resolve(ctx, &parts[2], query.get("Qualifier").map(String::as_str))?;
     let action = parts.get(3).map(String::as_str).unwrap_or("");
     let (mut config, mut code, tags) = load(&db, ctx, &name, &version)?;
+    if parts[0] == "2019-09-25" && action == "event-invoke-config" {
+        return events::configuration(
+            &db,
+            ctx,
+            &config,
+            method,
+            parts.get(4).map(String::as_str),
+            &query,
+            &input,
+        );
+    }
     if parts[0] == "2021-07-20" && action == "runtime-management-config" && *method == Method::GET {
         return Ok(axum::Json(
             json!({"UpdateRuntimeOn":"Auto", "FunctionArn":config["FunctionArn"]}),

@@ -188,6 +188,47 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         })
     };
+    #[cfg(feature = "lambda")]
+    lambda::recover_events(&app.store)?;
+    #[cfg(feature = "lambda")]
+    let lambda_worker = {
+        let app = Arc::downgrade(&app);
+        tokio::spawn(async move {
+            let mut deliveries = tokio::task::JoinSet::new();
+            let mut interval = tokio::time::interval(std::time::Duration::from_millis(100));
+            loop {
+                tokio::select! {
+                    _=interval.tick()=>{},
+                    result=deliveries.join_next(), if !deliveries.is_empty()=>{
+                        if let Some(Err(error))=result { tracing::error!(%error,"Lambda async worker failed"); }
+                    }
+                }
+                let Some(app) = app.upgrade() else {
+                    break;
+                };
+                while deliveries.len() < 8 {
+                    match lambda::claim_event(&app.store, &app.endpoint) {
+                        Ok(Some(event)) => {
+                            let app = app.clone();
+                            deliveries.spawn(async move {
+                                if let Err(error) = event.deliver(&app.store, &app.functions).await
+                                {
+                                    tracing::error!(%error,"Lambda asynchronous delivery failed");
+                                }
+                                #[cfg(feature = "sqs")]
+                                app.messages.notify_waiters();
+                            });
+                        }
+                        Ok(None) => break,
+                        Err(error) => {
+                            tracing::error!(%error,"Unable to claim Lambda event");
+                            break;
+                        }
+                    }
+                }
+            }
+        })
+    };
     let router = Router::new()
         .route(
             "/health",
@@ -220,6 +261,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let result = axum::serve(listener, router)
         .with_graceful_shutdown(shutdown())
         .await;
+    #[cfg(feature = "lambda")]
+    {
+        lambda_worker.abort();
+        let _ = lambda_worker.await;
+    }
     #[cfg(all(feature = "sns", feature = "sqs"))]
     {
         notification_worker.abort();

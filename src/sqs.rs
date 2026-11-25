@@ -1028,8 +1028,8 @@ fn receive(store: &Store, ctx: &Context, input: &Value) -> Result<Value, Error> 
     }
 }
 
-/// Deliver within the caller's transaction so SNS acknowledgement and queue insertion are atomic.
-#[cfg(feature = "sns")]
+/// Deliver within the caller's transaction so acknowledgement and queue insertion are atomic.
+#[cfg(any(feature = "sns", feature = "lambda"))]
 pub(crate) fn send_to_arn(db: &Connection, arn: &str, input: &Value) -> Result<Value, Error> {
     let fields: Vec<_> = arn.split(':').collect();
     if fields.len() != 6 || fields[0] != "arn" || fields[2] != "sqs" || fields[4].len() != 12 {
