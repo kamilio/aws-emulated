@@ -213,6 +213,7 @@ def test_message_size_boundaries_and_fifo_group_token_collisions(emulator):
         sns.publish(TopicArn=topic, Message="x" * 262140, MessageAttributes={"x": {"DataType": "String", "StringValue": "value"}})
     fifo = sns.create_topic(Name="group-collision.fifo", Attributes={"FifoTopic": "true", "FifoThroughputScope": "MessageGroup"})["TopicArn"]
     url, arn = queue(sqs, "group-collision.fifo")
+    sqs.set_queue_attributes(QueueUrl=url, Attributes={"DeduplicationScope": "messageGroup", "FifoThroughputLimit": "perMessageGroupId"})
     sns.subscribe(TopicArn=fifo, Protocol="sqs", Endpoint=arn, Attributes={"RawMessageDelivery": "true"})
     first = sns.publish(TopicArn=fifo, Message="first", MessageGroupId="a:b", MessageDeduplicationId="c")
     second = sns.publish(TopicArn=fifo, Message="second", MessageGroupId="a", MessageDeduplicationId="b:c")

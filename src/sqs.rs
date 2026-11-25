@@ -683,33 +683,50 @@ fn send(db: &Connection, queue: &Queue, input: &Value) -> Result<Value, Error> {
     if let Some(digest) = digest {
         result["MD5OfMessageAttributes"] = json!(digest);
     }
-    let token = dedup.as_ref().map(|d| {
-        if queue
-            .attributes
-            .get("DeduplicationScope")
-            .is_some_and(|v| v == "messageGroup")
-        {
-            format!("{}:{d}", group.unwrap_or_default())
-        } else {
-            d.clone()
-        }
-    });
+    let scope = queue
+        .attributes
+        .get("DeduplicationScope")
+        .map(String::as_str)
+        .unwrap_or("queue");
+    let cache_group = if scope == "messageGroup" {
+        group.unwrap_or_default()
+    } else {
+        ""
+    };
     db.execute(
         "DELETE FROM deduplication WHERE queue=?1 AND expires<=?2",
         params![queue.id, time],
     )?;
-    if let Some(token) = &token
-        && let Some((id, sequence)) = db
-            .query_row(
-                "SELECT message,sequence FROM deduplication WHERE queue=?1 AND token=?2",
-                params![queue.id, token],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-            )
-            .optional()?
-    {
-        result["MessageId"] = json!(id);
-        result["SequenceNumber"] = json!(sequence);
-        return Ok(result);
+    if let Some(token) = dedup.as_deref() {
+        let mut cached = db.query_row(
+            "SELECT message,sequence,expires FROM deduplication WHERE queue=?1 AND scope=?2 AND group_id=?3 AND token=?4",
+            params![queue.id,scope,cache_group,token],
+            |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,i64>(2)?)),
+        ).optional()?;
+        if cached.is_none() {
+            let legacy = if scope == "messageGroup" {
+                format!("{cache_group}:{token}")
+            } else {
+                token.into()
+            };
+            cached = db.query_row(
+                "SELECT message,sequence,expires FROM deduplication WHERE queue=?1 AND scope='legacy' AND token=?2",
+                params![queue.id,legacy],
+                |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,i64>(2)?)),
+            ).optional()?;
+            if let Some((id, sequence, expires)) = &cached {
+                db.execute("INSERT INTO deduplication(queue,scope,group_id,token,message,sequence,expires) VALUES(?1,?2,?3,?4,?5,?6,?7)",params![queue.id,scope,cache_group,token,id,sequence,expires])?;
+                db.execute(
+                    "DELETE FROM deduplication WHERE queue=?1 AND scope='legacy' AND token=?2",
+                    params![queue.id, legacy],
+                )?;
+            }
+        }
+        if let Some((id, sequence, _)) = cached {
+            result["MessageId"] = json!(id);
+            result["SequenceNumber"] = json!(sequence);
+            return Ok(result);
+        }
     }
     let id = uuid::Uuid::new_v4().to_string();
     db.execute("INSERT INTO messages(id,queue,body,attributes,sent,available,expires,group_id,dedup_id) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",params![id,queue.id,body,attributes.to_string(),time,time+delay*1000,time+attr_int(queue,"MessageRetentionPeriod")*1000,group,dedup])?;
@@ -717,7 +734,7 @@ fn send(db: &Connection, queue: &Queue, input: &Value) -> Result<Value, Error> {
     result["MessageId"] = json!(id);
     if fifo(queue) {
         result["SequenceNumber"] = json!(sequence);
-        db.execute("INSERT INTO deduplication(queue,token,message,sequence,expires) VALUES (?1,?2,?3,?4,?5)",params![queue.id,token,id,sequence,time+300000])?;
+        db.execute("INSERT INTO deduplication(queue,scope,group_id,token,message,sequence,expires) VALUES (?1,?2,?3,?4,?5,?6,?7)",params![queue.id,scope,cache_group,dedup,id,sequence,time+300000])?;
     }
     Ok(result)
 }

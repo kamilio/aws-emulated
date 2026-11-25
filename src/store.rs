@@ -119,13 +119,51 @@ impl Store {
             CREATE INDEX IF NOT EXISTS messages_queue ON messages(queue, sequence);
             CREATE TABLE IF NOT EXISTS deduplication (
                 queue INTEGER NOT NULL REFERENCES queues(id) ON DELETE CASCADE,
+                scope TEXT NOT NULL,
+                group_id TEXT NOT NULL,
                 token TEXT NOT NULL,
                 message TEXT NOT NULL,
                 sequence TEXT NOT NULL,
                 expires INTEGER NOT NULL,
-                PRIMARY KEY(queue, token)
+                PRIMARY KEY(queue, scope, group_id, token)
             );",
         )?;
+        #[cfg(feature = "sqs")]
+        {
+            let has_scope: bool = connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('deduplication') WHERE name='scope')",
+                [], |row| row.get(0),
+            )?;
+            if !has_scope {
+                // Recover separate IDs from retained messages. Entries whose messages were
+                // already deleted keep their old key until a retry resolves it or it expires.
+                connection.execute_batch(
+                    "BEGIN IMMEDIATE;
+                    CREATE TABLE deduplication_new (
+                        queue INTEGER NOT NULL REFERENCES queues(id) ON DELETE CASCADE,
+                        scope TEXT NOT NULL,
+                        group_id TEXT NOT NULL,
+                        token TEXT NOT NULL,
+                        message TEXT NOT NULL,
+                        sequence TEXT NOT NULL,
+                        expires INTEGER NOT NULL,
+                        PRIMARY KEY(queue,scope,group_id,token)
+                    );
+                    INSERT INTO deduplication_new(queue,scope,group_id,token,message,sequence,expires)
+                    SELECT d.queue,
+                        CASE WHEN d.token=m.dedup_id THEN 'queue'
+                             WHEN d.token=m.group_id||':'||m.dedup_id THEN 'messageGroup'
+                             ELSE 'legacy' END,
+                        CASE WHEN d.token=m.group_id||':'||m.dedup_id THEN m.group_id ELSE '' END,
+                        CASE WHEN d.token=m.dedup_id OR d.token=m.group_id||':'||m.dedup_id THEN m.dedup_id ELSE d.token END,
+                        d.message,d.sequence,d.expires
+                    FROM deduplication d LEFT JOIN messages m ON m.id=d.message;
+                    DROP TABLE deduplication;
+                    ALTER TABLE deduplication_new RENAME TO deduplication;
+                    COMMIT;",
+                )?;
+            }
+        }
         #[cfg(feature = "msk")]
         connection.execute_batch(
             "CREATE TABLE IF NOT EXISTS msk_clusters (
