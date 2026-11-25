@@ -16,12 +16,35 @@ fn service<'a>(ctx: &Context, resource: &'a str) -> Result<&'a str, Error> {
         || parts.len() < 6
         || parts[0] != "arn"
         || parts[1] != ctx.partition()
-        || parts[3] != ctx.region
-        || parts[4] != ctx.account
         || parts[5].is_empty()
     {
+        return Err(invalid("Targets must have a valid ARN in this partition"));
+    }
+    if parts[2] == "events" && parts.len() == 6 {
+        let selected = parts[5]
+            .strip_prefix("event-bus/")
+            .ok_or_else(|| invalid("Invalid event bus target ARN"))?;
+        name(selected, 256)?;
+        let destination = Context {
+            account: parts[4].into(),
+            region: parts[3].into(),
+            ..ctx.clone()
+        };
+        if destination.partition() != ctx.partition()
+            || parts[3].is_empty()
+            || !parts[3]
+                .bytes()
+                .all(|v| v.is_ascii_lowercase() || v.is_ascii_digit() || v == b'-')
+            || parts[4].len() != 12
+            || !parts[4].bytes().all(|v| v.is_ascii_digit())
+        {
+            return Err(invalid("Invalid event bus target account or region"));
+        }
+        return Ok("events");
+    }
+    if parts[3] != ctx.region || parts[4] != ctx.account {
         return Err(invalid(
-            "Targets must belong to this account, region and partition",
+            "SQS, SNS and Lambda targets must belong to this account and region",
         ));
     }
     match parts[2] {
@@ -35,13 +58,31 @@ fn service<'a>(ctx: &Context, resource: &'a str) -> Result<&'a str, Error> {
             Ok("lambda")
         }
         _ => Err(Error::unsupported(
-            "EventBridge target type; supported targets are SQS, standard SNS and Lambda",
+            "EventBridge target type; supported targets are event buses, SQS, standard SNS and Lambda",
         )),
     }
 }
+fn cross_account_bus(ctx: &Context, target: &Value) -> bool {
+    let parts: Vec<_> = target["Arn"]
+        .as_str()
+        .unwrap_or_default()
+        .split(':')
+        .collect();
+    parts.len() == 6 && parts[2] == "events" && parts[4] != ctx.account
+}
+
 fn validate(ctx: &Context, target: &Value) -> Result<(), Error> {
     name(required(target, "Id")?, 64)?;
     let kind = service(ctx, required(target, "Arn")?)?;
+    if cross_account_bus(ctx, target)
+        && ["Input", "InputPath", "InputTransformer"]
+            .iter()
+            .any(|key| target.get(key).is_some())
+    {
+        return Err(invalid(
+            "Cross-account bus targets do not support input transformations",
+        ));
+    }
     if let Some(v) = target.get("RoleArn") {
         role(ctx, v)?;
     }
@@ -74,7 +115,8 @@ fn validate(ctx: &Context, target: &Value) -> Result<(), Error> {
             return Err(invalid("Invalid MessageGroupId"));
         }
     }
-    if required(target, "Arn")?.ends_with(".fifo")
+    if kind == "sqs"
+        && required(target, "Arn")?.ends_with(".fifo")
         && target["SqsParameters"]["MessageGroupId"].as_str().is_none()
     {
         return Err(invalid("FIFO SQS targets require MessageGroupId"));
@@ -157,6 +199,18 @@ pub(super) fn handle(
                         "At most five targets per rule",
                     ));
                 }
+                let mut value = value.clone();
+                if cross_account_bus(ctx, &value) && value.get("RoleArn").is_none() {
+                    let previous: Option<String> = db.query_row("SELECT document FROM eventbridge_targets WHERE account=?1 AND region=?2 AND bus=?3 AND rule=?4 AND id=?5", params![ctx.account,ctx.region,selected,n,id], |r| r.get(0)).optional()?;
+                    if let Some(previous) = previous {
+                        let previous: Value = serde_json::from_str(&previous)?;
+                        if previous["Arn"] == value["Arn"]
+                            && let Some(role) = previous.get("RoleArn")
+                        {
+                            value["RoleArn"] = role.clone();
+                        }
+                    }
+                }
                 db.execute("INSERT INTO eventbridge_targets(account,region,bus,rule,id,document) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(account,region,bus,rule,id) DO UPDATE SET document=excluded.document",params![ctx.account,ctx.region,selected,n,id,value.to_string()])?;
             }
             Ok::<_, Error>(())
@@ -175,6 +229,7 @@ pub(super) fn route(
     ctx: &Context,
     selected: &str,
     event: &Value,
+    forwarded: bool,
 ) -> Result<(), Error> {
     // Publishing to a nonexistent bus succeeds but has no recipients, as on AWS.
     let mut stmt=db.prepare("SELECT document FROM eventbridge_rules WHERE account=?1 AND region=?2 AND bus=?3 ORDER BY name")?;
@@ -191,7 +246,7 @@ pub(super) fn route(
         {
             continue;
         }
-        enqueue(db, ctx, selected, &rule, event)?;
+        enqueue(db, ctx, selected, &rule, event, forwarded)?;
     }
     Ok(())
 }
@@ -201,6 +256,7 @@ pub(super) fn enqueue(
     selected: &str,
     rule: &Value,
     event: &Value,
+    forwarded: bool,
 ) -> Result<(), Error> {
     let created = now();
     let mut stmt=db.prepare("SELECT document FROM eventbridge_targets WHERE account=?1 AND region=?2 AND bus=?3 AND rule=?4 ORDER BY id")?;
@@ -208,13 +264,42 @@ pub(super) fn enqueue(
         params![ctx.account, ctx.region, selected, required(rule, "Name")?],
         |r| r.get::<_, String>(0),
     )? {
-        db.execute("INSERT INTO eventbridge_deliveries(account,region,rule,target,event,created,available) VALUES(?1,?2,?3,?4,?5,?6,?6)",params![ctx.account,ctx.region,rule.to_string(),target?,event.to_string(),created])?;
+        let target = target?;
+        // A forwarded event cannot be forwarded again. Filter before persisting immutable
+        // target snapshots, so retries, rule edits and restarts cannot bypass this limit.
+        if forwarded && service(ctx, required(&serde_json::from_str(&target)?, "Arn")?)? == "events"
+        {
+            continue;
+        }
+        db.execute("INSERT INTO eventbridge_deliveries(account,region,rule,target,event,created,available) VALUES(?1,?2,?3,?4,?5,?6,?6)",params![ctx.account,ctx.region,rule.to_string(),target,event.to_string(),created])?;
     }
     Ok(())
 }
 
 fn send(_db: &Connection, ctx: &Context, target: &Value, _payload: &str) -> Result<(), Error> {
     match service(ctx, required(target, "Arn")?)? {
+        "events" => {
+            let parts: Vec<_> = required(target, "Arn")?.split(':').collect();
+            let destination = Context {
+                account: parts[4].into(),
+                region: parts[3].into(),
+                ..ctx.clone()
+            };
+            let event: Value = serde_json::from_str(_payload)
+                .map_err(|_| invalid("Forwarded events must be JSON objects"))?;
+            if !event.is_object() {
+                return Err(invalid("Forwarded events must be JSON objects"));
+            }
+            route(
+                _db,
+                &destination,
+                parts[5]
+                    .strip_prefix("event-bus/")
+                    .expect("validated bus ARN"),
+                &event,
+                true,
+            )
+        }
         #[cfg(feature = "sqs")]
         "sqs" => {
             let mut input = json!({"MessageBody":_payload});

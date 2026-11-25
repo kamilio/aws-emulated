@@ -92,3 +92,25 @@ resource "aws_cloudwatch_event_target" "scheduled" {
   arn       = aws_sqs_queue.orders.arn
   input     = jsonencode({ scheduled = true, environment = var.environment })
 }
+
+resource "aws_cloudwatch_event_bus" "forwarded" { name = "forwarded" }
+resource "aws_cloudwatch_event_rule" "forwarded" {
+  name           = "forwarded"
+  event_bus_name = aws_cloudwatch_event_bus.forwarded.name
+  event_pattern  = jsonencode({ source = [var.event_source] })
+}
+resource "aws_sqs_queue" "forwarded" { name = "event-forwarded" }
+resource "aws_cloudwatch_event_target" "forward" {
+  target_id      = "forward"
+  rule           = aws_cloudwatch_event_rule.orders.name
+  event_bus_name = aws_cloudwatch_event_bus.app.name
+  arn            = aws_cloudwatch_event_bus.forwarded.arn
+}
+resource "aws_cloudwatch_event_target" "forwarded" {
+  target_id      = "forwarded-queue"
+  rule           = aws_cloudwatch_event_rule.forwarded.name
+  event_bus_name = aws_cloudwatch_event_bus.forwarded.name
+  arn            = aws_sqs_queue.forwarded.arn
+  input_path     = "$.detail"
+}
+output "forwarded_queue_url" { value = aws_sqs_queue.forwarded.url }

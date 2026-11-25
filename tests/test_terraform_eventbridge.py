@@ -28,7 +28,8 @@ def test_terraform_eventbridge_import_updates_delivery_restart_and_destroy(emula
     assert json.loads(messages(sqs,outputs['queue_url'],wait=5)[0]['Body'])=={'scheduled':True,'environment':'development'}
     event(api,bus='application',detail={'order':42,'amount':7})
     assert json.loads(messages(sqs,outputs['queue_url'],wait=5)[0]['Body'])=={'order':42,'amount':7,'environment':'development'}
-    for resource,identity in [('aws_cloudwatch_event_bus.app','application'),('aws_cloudwatch_event_rule.orders','application/orders'),('aws_cloudwatch_event_target.queue','application/orders/orders-queue'),('aws_cloudwatch_event_rule.scheduled','scheduled'),('aws_cloudwatch_event_target.scheduled','scheduled/scheduled-queue')]:
+    assert json.loads(messages(sqs,outputs['forwarded_queue_url'],wait=5)[0]['Body'])=={'order':42,'amount':7}
+    for resource,identity in [('aws_cloudwatch_event_bus.app','application'),('aws_cloudwatch_event_rule.orders','application/orders'),('aws_cloudwatch_event_target.queue','application/orders/orders-queue'),('aws_cloudwatch_event_rule.scheduled','scheduled'),('aws_cloudwatch_event_target.scheduled','scheduled/scheduled-queue'),('aws_cloudwatch_event_target.forward','application/orders/forward')]:
         subprocess.run([terraform,'state','rm',resource],cwd=work,check=True,capture_output=True,timeout=30)
         result=subprocess.run([terraform,'import','-input=false','-no-color',*variables,resource,identity],cwd=work,text=True,capture_output=True,timeout=120)
         assert result.returncode==0,result.stdout+result.stderr
@@ -41,6 +42,8 @@ def test_terraform_eventbridge_import_updates_delivery_restart_and_destroy(emula
     assert messages(sqs,outputs['queue_url'],wait=1)==[]
     event(api,bus='application',Source='application.new',detail={'order':44,'amount':9})
     assert json.loads(messages(sqs,outputs['queue_url'],wait=5)[0]['Body'])=={'order':44,'amount':9,'environment':'staging'}
+    assert json.loads(messages(sqs,outputs['forwarded_queue_url'],wait=5)[0]['Body'])=={'order':44,'amount':9}
+    assert messages(sqs,outputs['forwarded_queue_url'],wait=1)==[]
     for arn in [outputs['bus_arn'],outputs['rule_arn']]:
         assert {t['Key']:t['Value'] for t in api.list_tags_for_resource(ResourceARN=arn)['Tags']}=={'ManagedBy':'Terraform','Environment':'staging'}
     process.kill();process.wait(timeout=10);emulator()

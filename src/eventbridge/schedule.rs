@@ -196,7 +196,7 @@ pub(super) fn tick(db: &Connection, clock: f64) -> Result<(), Error> {
         let stamp = DateTime::<Utc>::from_timestamp_millis((due * 1000.0) as i64)
             .ok_or_else(|| invalid("Invalid schedule checkpoint"))?;
         let event = json!({"version":"0","id":uuid::Uuid::new_v4().to_string(),"detail-type":"Scheduled Event","source":"aws.events","account":ctx.account,"region":ctx.region,"time":stamp.to_rfc3339_opts(SecondsFormat::Secs,true),"resources":[rule["Arn"]],"detail":{}});
-        targets::enqueue(db, &ctx, &bus, &rule, &event)?;
+        targets::enqueue(db, &ctx, &bus, &rule, &event, false)?;
         // Coalesce downtime into one overdue firing, retaining rate alignment.
         let next = match schedule {
             Schedule::Rate(interval) => Some(

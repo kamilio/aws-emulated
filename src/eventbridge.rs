@@ -640,7 +640,7 @@ fn put_events(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Er
         })();
         match prepared {
             Ok((selected, id, event)) => {
-                targets::route(db, ctx, &selected, &event)?;
+                targets::route(db, ctx, &selected, &event, false)?;
                 results.push(json!({"EventId":id}));
             }
             Err(error) => {
