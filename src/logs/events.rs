@@ -99,10 +99,13 @@ pub(super) fn read(
     if boolean(input, "unmask", false)? {
         return Err(Error::unsupported("Unmasked log events"));
     }
-    if filter && optional(input, "filterPattern")?.is_some_and(|pattern| !pattern.trim().is_empty())
-    {
-        return Err(Error::unsupported("CloudWatch Logs filter patterns"));
-    }
+    let pattern = if filter {
+        Some(super::filter::Pattern::parse(
+            optional(input, "filterPattern")?.unwrap_or(""),
+        )?)
+    } else {
+        None
+    };
     let limit = limit(input, 10000)?;
     let start = timestamp(input, "startTime", 0)?;
     let end = timestamp(input, "endTime", i64::MAX)?;
@@ -194,7 +197,7 @@ pub(super) fn read(
     } else {
         " ORDER BY e.timestamp DESC,e.ingested DESC,e.id DESC LIMIT ?"
     });
-    args.push(((limit + 1) as i64).into());
+    args.push((if filter { 10001 } else { (limit + 1) as i64 }).into());
     let mut statement = db.prepare(&sql)?;
     let rows = statement.query_map(rusqlite::params_from_iter(args), |r| {
         Ok((
@@ -208,14 +211,26 @@ pub(super) fn read(
     let mut accepted = Vec::new();
     let mut size = 0;
     let mut more = false;
-    for row in rows {
+    let mut scanned_bytes = 0;
+    let mut last_scanned = None;
+    for (scanned, row) in rows.enumerate() {
         let row = row?;
-        if accepted.len() == limit || size + row.3.len() + 26 > MAX_BYTES {
+        if accepted.len() == limit
+            || size + row.3.len() + 26 > MAX_BYTES
+            || (filter && (scanned == 10000 || scanned_bytes + row.3.len() + 26 > MAX_BYTES))
+        {
             more = true;
             break;
         }
-        size += row.3.len() + 26;
-        accepted.push(row);
+        scanned_bytes += row.3.len() + 26;
+        last_scanned = Some([row.1, row.2, row.0]);
+        if pattern
+            .as_ref()
+            .is_none_or(|pattern| pattern.matches(&row.3))
+        {
+            size += row.3.len() + 26;
+            accepted.push(row);
+        }
     }
     if !filter && !forward {
         accepted.reverse();
@@ -236,7 +251,7 @@ pub(super) fn read(
         if more {
             result["nextToken"] = json!(make(
                 if forward { "f" } else { "b" },
-                key(accepted.last().expect("nonempty page")),
+                last_scanned.expect("nonempty scan"),
                 false
             ));
         }

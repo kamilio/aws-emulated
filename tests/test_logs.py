@@ -153,4 +153,4 @@ def test_logs_parallel_writes_and_filter_pagination_order(emulator,name):
     assert messages(descending)==['23','22','21']
     assert messages(api.filter_log_events(logGroupName=name,startTime=now,startFromHead=True,nextToken=descending['nextToken'],limit=3))==['20','19','18']
     with pytest.raises(ClientError):api.filter_log_events(logGroupName=name,startFromHead=False)
-    with pytest.raises(ClientError,match='NotImplemented'):api.filter_log_events(logGroupName=name,filterPattern='ERROR')
+    assert messages(api.filter_log_events(logGroupName=name,filterPattern='ERROR')) == []

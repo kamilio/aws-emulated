@@ -1,0 +1,1982 @@
+{
+  "source": "floci-io/floci revision 0b232e7f0605ca8702c7cf1130efc7916d370e38",
+  "captures": [
+    {
+      "file": "filter-pattern-aws-boundaries.json",
+      "source": "AWS CloudWatch Logs TestMetricFilter",
+      "capturedAt": "2026-09-16T08:35:06.272542+00:00",
+      "region": "eu-west-1",
+      "endpoint": "https://logs.eu-west-1.amazonaws.com",
+      "inputs": "Synthetic only. No resource writes or user logs.",
+      "eventNumberBase": 1,
+      "reference": "https://docs.aws.amazon.com/AmazonCloudWatchLogs/latest/APIReference/API_TestMetricFilter.html"
+    },
+    {
+      "file": "filter-pattern-aws-edges.json",
+      "source": "AWS CloudWatch Logs TestMetricFilter",
+      "capturedAt": "2026-09-16T08:29:15.333461+00:00",
+      "region": "eu-west-1",
+      "endpoint": "https://logs.eu-west-1.amazonaws.com",
+      "inputs": "Synthetic only. No resource writes or user logs.",
+      "eventNumberBase": 1,
+      "reference": "https://docs.aws.amazon.com/AmazonCloudWatchLogs/latest/APIReference/API_TestMetricFilter.html"
+    },
+    {
+      "file": "filter-pattern-aws.json",
+      "source": "AWS CloudWatch Logs TestMetricFilter",
+      "capturedAt": "2026-09-16T08:26:23.333750+00:00",
+      "region": "eu-west-1",
+      "endpoint": "https://logs.eu-west-1.amazonaws.com",
+      "inputs": "Synthetic only. No resource writes or user logs.",
+      "eventNumberBase": 1,
+      "reference": "https://docs.aws.amazon.com/AmazonCloudWatchLogs/latest/APIReference/API_TestMetricFilter.html"
+    }
+  ],
+  "cases": [
+    {
+      "id": "boundary-term-slash",
+      "request": {
+        "filterPattern": "a/b",
+        "logEventMessages": [
+          "a/b",
+          "a b"
+        ]
+      },
+      "error": {
+        "code": "InvalidParameterException",
+        "message": "Invalid character(s) in term '/'"
+      }
+    },
+    {
+      "id": "boundary-term-at",
+      "request": {
+        "filterPattern": "a@b",
+        "logEventMessages": [
+          "a@b",
+          "a b"
+        ]
+      },
+      "error": {
+        "code": "InvalidParameterException",
+        "message": "Invalid character(s) in term '@'"
+      }
+    },
+    {
+      "id": "boundary-term-unicode",
+      "request": {
+        "filterPattern": "café",
+        "logEventMessages": [
+          "café",
+          "cafe"
+        ]
+      },
+      "response": {
+        "matches": [
+          {
+            "eventNumber": 1,
+            "eventMessage": "café",
+            "extractedValues": {}
+          }
+        ]
+      }
+    },
+    {
+      "id": "boundary-quoted-space",
+      "request": {
+        "filterPattern": "\" \"",
+        "logEventMessages": [
+          "x",
+          "two words",
+          " "
+        ]
+      },
+      "response": {
+        "matches": [
+          {
+            "eventNumber": 2,
+            "eventMessage": "two words",
+            "extractedValues": {}
+          },
+          {
+            "eventNumber": 3,
+            "eventMessage": " ",
+            "extractedValues": {}
+          }
+        ]
+      }
+    },
+    {
+      "id": "boundary-bare-negative",
+      "request": {
+        "filterPattern": "a-b",
+        "logEventMessages": [
+          "a",
+          "b",
+          "a-b",
+          "ab",
+          "a b"
+        ]
+      },
+      "response": {
+        "matches": [
+          {
+            "eventNumber": 1,
+            "eventMessage": "a",
+            "extractedValues": {}
+          }
+        ]
+      }
+    },
+    {
+      "id": "edge-regex-text",
+      "request": {
+        "filterPattern": "ERROR %WARN%",
+        "logEventMessages": [
+          "ERROR WARN",
+          "ERROR",
+          "WARN"
+        ]
+      },
+      "error": {
+        "code": "InvalidParameterException",
+        "message": "Invalid character(s) in term '%'"
+      }
+    },
+    {
+      "id": "edge-regex-optional",
+      "request": {
+        "filterPattern": "?%WARN%",
+        "logEventMessages": [
+          "WARN",
+          "WARN INFO"
+        ]
+      },
+      "error": {
+        "code": "InvalidParameterException",
+        "message": "Invalid character(s) in term '%'"
+      }
+    },
+    {
+      "id": "edge-term-punctuation",
+      "request": {
+        "filterPattern": "a-b",
+        "logEventMessages": [
+          "a-b",
+          "a b"
+        ]
+      },
+      "response": {
+        "matches": []
+      }
+    },
+    {
+      "id": "edge-term-underscore",
+      "request": {
+        "filterPattern": "a_b",
+        "logEventMessages": [
+          "a_b",
+          "a b"
+        ]
+      },
+      "response": {
+        "matches": [
+          {
+            "eventNumber": 1,
+            "eventMessage": "a_b",
+            "extractedValues": {}
+          }
+        ]
+      }
+    },
+    {
+      "id": "edge-term-dot",
+      "request": {
+        "filterPattern": "a.b",
+        "logEventMessages": [
+          "a.b",
+          "a b"
+        ]
+      },
+      "response": {
+        "matches": [
+          {
+            "eventNumber": 1,
+            "eventMessage": "a.b",
+            "extractedValues": {}
+          }
+        ]
+      }
+    },
+    {
+      "id": "edge-term-question",
+      "request": {
+        "filterPattern": "a?b",
+        "logEventMessages": [
+          "a?b",
+          "a b"
+        ]
+      },
+      "response": {
+        "matches": [
+          {
+            "eventNumber": 1,
+            "eventMessage": "a?b",
+            "extractedValues": {}
+          },
+          {
+            "eventNumber": 2,
+            "eventMessage": "a b",
+            "extractedValues": {}
+          }
+        ]
+      }
+    },
+    {
+      "id": "terms-substring",
+      "request": {
+        "filterPattern": "ERROR",
+        "logEventMessages": [
+          "ERROR",
+          "ERRORS",
+          "xERROR",
+          "error",
+          "[ERROR]",
+          "ERROR_code",
+          "ERROR timeout",
+          "INFO timeout",
+          "WARN",
+          "two words",
+          "two  words"
+        ]
+      },
+      "response": {
+        "matches": [
+          {
+            "eventNumber": 1,
+            "eventMessage": "ERROR",
+            "extractedValues": {}
+          },
+          {
+            "eventNumber": 2,
+            "eventMessage": "ERRORS",
+            "extractedValues": {}
+          },
+          {
+            "eventNumber": 3,
+            "eventMessage": "xERROR",
+            "extractedValues": {}
+          },
+          {
+            "eventNumber": 5,
+            "eventMessage": "[ERROR]",
+            "extractedValues": {}
+          },
+          {
+            "eventNumber": 6,
+            "eventMessage": "ERROR_code",
+            "extractedValues": {}
+          },
+          {
+            "eventNumber": 7,
+            "eventMessage": "ERROR timeout",
+            "extractedValues": {}
+          }
+        ]
+      }
+    },
+    {
+      "id": "terms-case",
+      "request": {
+        "filterPattern": "error",
+        "logEventMessages": [
+          "ERROR",
+          "ERRORS",
+          "xERROR",
+          "error",
+          "[ERROR]",
+          "ERROR_code",
+          "ERROR timeout",
+          "INFO timeout",
+          "WARN",
+          "two words",
+          "two  words"
+        ]
+      },
+      "response": {
+        "matches": [
+          {
+            "eventNumber": 4,
+            "eventMessage": "error",
+            "extractedValues": {}
+          }
+        ]
+      }
+    },
+    {
+      "id": "terms-and",
+      "request": {
+        "filterPattern": "ERROR timeout",
+        "logEventMessages": [
+          "ERROR",
+          "ERRORS",
+          "xERROR",
+          "error",
+          "[ERROR]",
+          "ERROR_code",
+          "ERROR timeout",
+          "INFO timeout",
+          "WARN",
+          "two words",
+          "two  words"
+        ]
+      },
+      "response": {
+        "matches": [
+          {
+            "eventNumber": 7,
+            "eventMessage": "ERROR timeout",
+            "extractedValues": {}
+          }
+        ]
+      }
+    },
+    {
+      "id": "terms-negative",
+      "request": {
+        "filterPattern": "ERROR -timeout",
+        "logEventMessages": [
+          "ERROR",
+          "ERRORS",
+          "xERROR",
+          "error",
+          "[ERROR]",
+          "ERROR_code",
+          "ERROR timeout",
+          "INFO timeout",
+          "WARN",
+          "two words",
+          "two  words"
+        ]
+      },
+      "response": {
+        "matches": [
+          {
+            "eventNumber": 1,
+            "eventMessage": "ERROR",
+            "extractedValues": {}
+          },
+          {
+            "eventNumber": 2,
+            "eventMessage": "ERRORS",
+            "extractedValues": {}
+          },
+          {
+            "eventNumber": 3,
+            "eventMessage": "xERROR",
+            "extractedValues": {}
+          },
+          {
+            "eventNumber": 5,
+            "eventMessage": "[ERROR]",
+            "extractedValues": {}
+          },
+          {
+            "eventNumber": 6,
+            "eventMessage": "ERROR_code",
+            "extractedValues": {}
+          }
+        ]
+      }
+    },
+    {
+      "id": "terms-negative-only",
+      "request": {
+        "filterPattern": "-ERROR",
+        "logEventMessages": [
+          "ERROR",
+          "ERRORS",
+          "xERROR",
+          "error",
+          "[ERROR]",
+          "ERROR_code",
+          "ERROR timeout",
+          "INFO timeout",
+          "WARN",
+          "two words",
+          "two  words"
+        ]
+      },
+      "response": {
+        "matches": [
+          {
+            "eventNumber": 4,
+            "eventMessage": "error",
+            "extractedValues": {}
+          },
+          {
+            "eventNumber": 8,
+            "eventMessage": "INFO timeout",
+            "extractedValues": {}
+          },
+          {
+            "eventNumber": 9,
+            "eventMessage": "WARN",
+            "extractedValues": {}
+          },
+          {
+            "eventNumber": 10,
+            "eventMessage": "two words",
+            "extractedValues": {}
+          },
+          {
+            "eventNumber": 11,
+            "eventMessage": "two  words",
+            "extractedValues": {}
+          }
+        ]
+      }
+    },
+    {
+      "id": "terms-optional",
+      "request": {
+        "filterPattern": "?ERROR ?WARN",
+        "logEventMessages": [
+          "ERROR",
+          "ERRORS",
+          "xERROR",
+          "error",
+          "[ERROR]",
+          "ERROR_code",
+          "ERROR timeout",
+          "INFO timeout",
+          "WARN",
+          "two words",
+          "two  words"
+        ]
+      },
+      "response": {
+        "matches": [
+          {
+            "eventNumber": 1,
+            "eventMessage": "ERROR",
+            "extractedValues": {}
+          },
+          {
+            "eventNumber": 2,
+            "eventMessage": "ERRORS",
+            "extractedValues": {}
+          },
+          {
+            "eventNumber": 3,
+            "eventMessage": "xERROR",
+            "extractedValues": {}
+          },
+          {
+            "eventNumber": 5,
+            "eventMessage": "[ERROR]",
+            "extractedValues": {}
+          },
+          {
+            "eventNumber": 6,
+            "eventMessage": "ERROR_code",
+            "extractedValues": {}
+          },
+          {
+            "eventNumber": 7,
+            "eventMessage": "ERROR timeout",
+            "extractedValues": {}
+          },
+          {
+            "eventNumber": 9,
+            "eventMessage": "WARN",
+            "extractedValues": {}
+          }
+        ]
+      }
+    },
+    {
+      "id": "terms-optional-ignored",
+      "request": {
+        "filterPattern": "?ERROR timeout",
+        "logEventMessages": [
+          "ERROR",
+          "ERRORS",
+          "xERROR",
+          "error",
+          "[ERROR]",
+          "ERROR_code",
+          "ERROR timeout",
+          "INFO timeout",
+          "WARN",
+          "two words",
+          "two  words"
+        ]
+      },
+      "response": {
+        "matches": [
+          {
+            "eventNumber": 7,
+            "eventMessage": "ERROR timeout",
+            "extractedValues": {}
+          },
+          {
+            "eventNumber": 8,
+            "eventMessage": "INFO timeout",
+            "extractedValues": {}
+          }
+        ]
+      }
+    },
+    {
+      "id": "terms-optional-negative",
+      "request": {
+        "filterPattern": "?ERROR -timeout",
+        "logEventMessages": [
+          "ERROR",
+          "ERRORS",
+          "xERROR",
+          "error",
+          "[ERROR]",
+          "ERROR_code",
+          "ERROR timeout",
+          "INFO timeout",
+          "WARN",
+          "two words",
+          "two  words"
+        ]
+      },
+      "response": {
+        "matches": [
+          {
+            "eventNumber": 1,
+            "eventMessage": "ERROR",
+            "extractedValues": {}
+          },
+          {
+            "eventNumber": 2,
+            "eventMessage": "ERRORS",
+            "extractedValues": {}
+          },
+          {
+            "eventNumber": 3,
+            "eventMessage": "xERROR",
+            "extractedValues": {}
+          },
+          {
+            "eventNumber": 4,
+            "eventMessage": "error",
+            "extractedValues": {}
+          },
+          {
+            "eventNumber": 5,
+            "eventMessage": "[ERROR]",
+            "extractedValues": {}
+          },
+          {
+            "eventNumber": 6,
+            "eventMessage": "ERROR_code",
+            "extractedValues": {}
+          },
+          {
+            "eventNumber": 9,
+            "eventMessage": "WARN",
+            "extractedValues": {}
+          },
+          {
+            "eventNumber": 10,
+            "eventMessage": "two words",
+            "extractedValues": {}
+          },
+          {
+            "eventNumber": 11,
+            "eventMessage": "two  words",
+            "extractedValues": {}
+          }
+        ]
+      }
+    },
+    {
+      "id": "terms-phrase",
+      "request": {
+        "filterPattern": "\"two words\"",
+        "logEventMessages": [
+          "ERROR",
+          "ERRORS",
+          "xERROR",
+          "error",
+          "[ERROR]",
+          "ERROR_code",
+          "ERROR timeout",
+          "INFO timeout",
+          "WARN",
+          "two words",
+          "two  words"
+        ]
+      },
+      "response": {
+        "matches": [
+          {
+            "eventNumber": 10,
+            "eventMessage": "two words",
+            "extractedValues": {}
+          }
+        ]
+      }
+    },
+    {
+      "id": "terms-negative-phrase",
+      "request": {
+        "filterPattern": "-\"two words\"",
+        "logEventMessages": [
+          "ERROR",
+          "ERRORS",
+          "xERROR",
+          "error",
+          "[ERROR]",
+          "ERROR_code",
+          "ERROR timeout",
+          "INFO timeout",
+          "WARN",
+          "two words",
+          "two  words"
+        ]
+      },
+      "response": {
+        "matches": [
+          {
+            "eventNumber": 1,
+            "eventMessage": "ERROR",
+            "extractedValues": {}
+          },
+          {
+            "eventNumber": 2,
+            "eventMessage": "ERRORS",
+            "extractedValues": {}
+          },
+          {
+            "eventNumber": 3,
+            "eventMessage": "xERROR",
+            "extractedValues": {}
+          },
+          {
+            "eventNumber": 4,
+            "eventMessage": "error",
+            "extractedValues": {}
+          },
+          {
+            "eventNumber": 5,
+            "eventMessage": "[ERROR]",
+            "extractedValues": {}
+          },
+          {
+            "eventNumber": 6,
+            "eventMessage": "ERROR_code",
+            "extractedValues": {}
+          },
+          {
+            "eventNumber": 7,
+            "eventMessage": "ERROR timeout",
+            "extractedValues": {}
+          },
+          {
+            "eventNumber": 8,
+            "eventMessage": "INFO timeout",
+            "extractedValues": {}
+          },
+          {
+            "eventNumber": 9,
+            "eventMessage": "WARN",
+            "extractedValues": {}
+          },
+          {
+            "eventNumber": 11,
+            "eventMessage": "two  words",
+            "extractedValues": {}
+          }
+        ]
+      }
+    },
+    {
+      "id": "terms-optional-phrase",
+      "request": {
+        "filterPattern": "?\"two words\" ?WARN",
+        "logEventMessages": [
+          "ERROR",
+          "ERRORS",
+          "xERROR",
+          "error",
+          "[ERROR]",
+          "ERROR_code",
+          "ERROR timeout",
+          "INFO timeout",
+          "WARN",
+          "two words",
+          "two  words"
+        ]
+      },
+      "response": {
+        "matches": [
+          {
+            "eventNumber": 9,
+            "eventMessage": "WARN",
+            "extractedValues": {}
+          },
+          {
+            "eventNumber": 10,
+            "eventMessage": "two words",
+            "extractedValues": {}
+          }
+        ]
+      }
+    },
+    {
+      "id": "terms-wildcard",
+      "request": {
+        "filterPattern": "ERR*",
+        "logEventMessages": [
+          "ERROR",
+          "ERRORS",
+          "xERROR",
+          "error",
+          "[ERROR]",
+          "ERROR_code",
+          "ERROR timeout",
+          "INFO timeout",
+          "WARN",
+          "two words",
+          "two  words"
+        ]
+      },
+      "error": {
+        "code": "InvalidParameterException",
+        "message": "Invalid character(s) in term '*'"
+      }
+    },
+    {
+      "id": "terms-quoted-wildcard",
+      "request": {
+        "filterPattern": "\"ERR*\"",
+        "logEventMessages": [
+          "ERROR",
+          "ERRORS",
+          "xERROR",
+          "error",
+          "[ERROR]",
+          "ERROR_code",
+          "ERROR timeout",
+          "INFO timeout",
+          "WARN",
+          "two words",
+          "two  words"
+        ]
+      },
+      "response": {
+        "matches": []
+      }
+    },
+    {
+      "id": "terms-bare-symbol",
+      "request": {
+        "filterPattern": "ERROR!",
+        "logEventMessages": [
+          "ERROR",
+          "ERRORS",
+          "xERROR",
+          "error",
+          "[ERROR]",
+          "ERROR_code",
+          "ERROR timeout",
+          "INFO timeout",
+          "WARN",
+          "two words",
+          "two  words"
+        ]
+      },
+      "error": {
+        "code": "InvalidParameterException",
+        "message": "Invalid character(s) in term '!'"
+      }
+    },
+    {
+      "id": "terms-bare-colon",
+      "request": {
+        "filterPattern": "ERROR:",
+        "logEventMessages": [
+          "ERROR",
+          "ERRORS",
+          "xERROR",
+          "error",
+          "[ERROR]",
+          "ERROR_code",
+          "ERROR timeout",
+          "INFO timeout",
+          "WARN",
+          "two words",
+          "two  words"
+        ]
+      },
+      "error": {
+        "code": "InvalidParameterException",
+        "message": "Invalid character(s) in term ':'"
+      }
+    },
+    {
+      "id": "terms-empty",
+      "request": {
+        "filterPattern": "",
+        "logEventMessages": [
+          "ERROR",
+          "ERRORS",
+          "xERROR",
+          "error",
+          "[ERROR]",
+          "ERROR_code",
+          "ERROR timeout",
+          "INFO timeout",
+          "WARN",
+          "two words",
+          "two  words"
+        ]
+      },
+      "response": {
+        "matches": [
+          {
+            "eventNumber": 1,
+            "eventMessage": "ERROR",
+            "extractedValues": {}
+          },
+          {
+            "eventNumber": 2,
+            "eventMessage": "ERRORS",
+            "extractedValues": {}
+          },
+          {
+            "eventNumber": 3,
+            "eventMessage": "xERROR",
+            "extractedValues": {}
+          },
+          {
+            "eventNumber": 4,
+            "eventMessage": "error",
+            "extractedValues": {}
+          },
+          {
+            "eventNumber": 5,
+            "eventMessage": "[ERROR]",
+            "extractedValues": {}
+          },
+          {
+            "eventNumber": 6,
+            "eventMessage": "ERROR_code",
+            "extractedValues": {}
+          },
+          {
+            "eventNumber": 7,
+            "eventMessage": "ERROR timeout",
+            "extractedValues": {}
+          },
+          {
+            "eventNumber": 8,
+            "eventMessage": "INFO timeout",
+            "extractedValues": {}
+          },
+          {
+            "eventNumber": 9,
+            "eventMessage": "WARN",
+            "extractedValues": {}
+          },
+          {
+            "eventNumber": 10,
+            "eventMessage": "two words",
+            "extractedValues": {}
+          },
+          {
+            "eventNumber": 11,
+            "eventMessage": "two  words",
+            "extractedValues": {}
+          }
+        ]
+      }
+    },
+    {
+      "id": "terms-blank",
+      "request": {
+        "filterPattern": " ",
+        "logEventMessages": [
+          "ERROR",
+          "ERRORS",
+          "xERROR",
+          "error",
+          "[ERROR]",
+          "ERROR_code",
+          "ERROR timeout",
+          "INFO timeout",
+          "WARN",
+          "two words",
+          "two  words"
+        ]
+      },
+      "response": {
+        "matches": [
+          {
+            "eventNumber": 1,
+            "eventMessage": "ERROR",
+            "extractedValues": {}
+          },
+          {
+            "eventNumber": 2,
+            "eventMessage": "ERRORS",
+            "extractedValues": {}
+          },
+          {
+            "eventNumber": 3,
+            "eventMessage": "xERROR",
+            "extractedValues": {}
+          },
+          {
+            "eventNumber": 4,
+            "eventMessage": "error",
+            "extractedValues": {}
+          },
+          {
+            "eventNumber": 5,
+            "eventMessage": "[ERROR]",
+            "extractedValues": {}
+          },
+          {
+            "eventNumber": 6,
+            "eventMessage": "ERROR_code",
+            "extractedValues": {}
+          },
+          {
+            "eventNumber": 7,
+            "eventMessage": "ERROR timeout",
+            "extractedValues": {}
+          },
+          {
+            "eventNumber": 8,
+            "eventMessage": "INFO timeout",
+            "extractedValues": {}
+          },
+          {
+            "eventNumber": 9,
+            "eventMessage": "WARN",
+            "extractedValues": {}
+          },
+          {
+            "eventNumber": 10,
+            "eventMessage": "two words",
+            "extractedValues": {}
+          },
+          {
+            "eventNumber": 11,
+            "eventMessage": "two  words",
+            "extractedValues": {}
+          }
+        ]
+      }
+    },
+    {
+      "id": "terms-quoted-empty",
+      "request": {
+        "filterPattern": "\"\"",
+        "logEventMessages": [
+          "ERROR",
+          "ERRORS",
+          "xERROR",
+          "error",
+          "[ERROR]",
+          "ERROR_code",
+          "ERROR timeout",
+          "INFO timeout",
+          "WARN",
+          "two words",
+          "two  words"
+        ]
+      },
+      "error": {
+        "code": "InvalidParameterException",
+        "message": "Invalid character(s) in term '\"\"'"
+      }
+    },
+    {
+      "id": "terms-missing-quote",
+      "request": {
+        "filterPattern": "\"ERROR",
+        "logEventMessages": [
+          "ERROR",
+          "ERRORS",
+          "xERROR",
+          "error",
+          "[ERROR]",
+          "ERROR_code",
+          "ERROR timeout",
+          "INFO timeout",
+          "WARN",
+          "two words",
+          "two  words"
+        ]
+      },
+      "error": {
+        "code": "InvalidParameterException",
+        "message": "Invalid character(s) in term '\"ERROR'"
+      }
+    },
+    {
+      "id": "terms-adjacent-quote",
+      "request": {
+        "filterPattern": "\"ERROR\"WARN",
+        "logEventMessages": [
+          "ERROR",
+          "ERRORS",
+          "xERROR",
+          "error",
+          "[ERROR]",
+          "ERROR_code",
+          "ERROR timeout",
+          "INFO timeout",
+          "WARN",
+          "two words",
+          "two  words"
+        ]
+      },
+      "error": {
+        "code": "InvalidParameterException",
+        "message": "Invalid metric filter pattern"
+      }
+    },
+    {
+      "id": "regex-alternation",
+      "request": {
+        "filterPattern": "%ERROR|WARN%",
+        "logEventMessages": [
+          "ERROR",
+          "WARN",
+          "aaaa",
+          "aa",
+          "cat",
+          "a cat",
+          "hat",
+          "color",
+          "colour",
+          "a-b",
+          "a b",
+          "a\nb",
+          "123",
+          "_",
+          "café",
+          "key:value",
+          "ab",
+          "back\\slash",
+          "!"
+        ]
+      },
+      "response": {
+        "matches": [
+          {
+            "eventNumber": 1,
+            "eventMessage": "ERROR",
+            "extractedValues": {}
+          },
+          {
+            "eventNumber": 2,
+            "eventMessage": "WARN",
+            "extractedValues": {}
+          }
+        ]
+      }
+    },
+    {
+      "id": "regex-anchors",
+      "request": {
+        "filterPattern": "%^[hc]at$%",
+        "logEventMessages": [
+          "ERROR",
+          "WARN",
+          "aaaa",
+          "aa",
+          "cat",
+          "a cat",
+          "hat",
+          "color",
+          "colour",
+          "a-b",
+          "a b",
+          "a\nb",
+          "123",
+          "_",
+          "café",
+          "key:value",
+          "ab",
+          "back\\slash",
+          "!"
+        ]
+      },
+      "response": {
+        "matches": [
+          {
+            "eventNumber": 5,
+            "eventMessage": "cat",
+            "extractedValues": {}
+          },
+          {
+            "eventNumber": 7,
+            "eventMessage": "hat",
+            "extractedValues": {}
+          }
+        ]
+      }
+    },
+    {
+      "id": "regex-quantifier",
+      "request": {
+        "filterPattern": "%^a{3,5}$%",
+        "logEventMessages": [
+          "ERROR",
+          "WARN",
+          "aaaa",
+          "aa",
+          "cat",
+          "a cat",
+          "hat",
+          "color",
+          "colour",
+          "a-b",
+          "a b",
+          "a\nb",
+          "123",
+          "_",
+          "café",
+          "key:value",
+          "ab",
+          "back\\slash",
+          "!"
+        ]
+      },
+      "response": {
+        "matches": [
+          {
+            "eventNumber": 3,
+            "eventMessage": "aaaa",
+            "extractedValues": {}
+          }
+        ]
+      }
+    },
+    {
+      "id": "regex-optional",
+      "request": {
+        "filterPattern": "%colou?r%",
+        "logEventMessages": [
+          "ERROR",
+          "WARN",
+          "aaaa",
+          "aa",
+          "cat",
+          "a cat",
+          "hat",
+          "color",
+          "colour",
+          "a-b",
+          "a b",
+          "a\nb",
+          "123",
+          "_",
+          "café",
+          "key:value",
+          "ab",
+          "back\\slash",
+          "!"
+        ]
+      },
+      "response": {
+        "matches": [
+          {
+            "eventNumber": 8,
+            "eventMessage": "color",
+            "extractedValues": {}
+          },
+          {
+            "eventNumber": 9,
+            "eventMessage": "colour",
+            "extractedValues": {}
+          }
+        ]
+      }
+    },
+    {
+      "id": "regex-digits",
+      "request": {
+        "filterPattern": "%\\d+%",
+        "logEventMessages": [
+          "ERROR",
+          "WARN",
+          "aaaa",
+          "aa",
+          "cat",
+          "a cat",
+          "hat",
+          "color",
+          "colour",
+          "a-b",
+          "a b",
+          "a\nb",
+          "123",
+          "_",
+          "café",
+          "key:value",
+          "ab",
+          "back\\slash",
+          "!"
+        ]
+      },
+      "response": {
+        "matches": [
+          {
+            "eventNumber": 13,
+            "eventMessage": "123",
+            "extractedValues": {}
+          }
+        ]
+      }
+    },
+    {
+      "id": "regex-word",
+      "request": {
+        "filterPattern": "%\\w+%",
+        "logEventMessages": [
+          "ERROR",
+          "WARN",
+          "aaaa",
+          "aa",
+          "cat",
+          "a cat",
+          "hat",
+          "color",
+          "colour",
+          "a-b",
+          "a b",
+          "a\nb",
+          "123",
+          "_",
+          "café",
+          "key:value",
+          "ab",
+          "back\\slash",
+          "!"
+        ]
+      },
+      "response": {
+        "matches": [
+          {
+            "eventNumber": 1,
+            "eventMessage": "ERROR",
+            "extractedValues": {}
+          },
+          {
+            "eventNumber": 2,
+            "eventMessage": "WARN",
+            "extractedValues": {}
+          },
+          {
+            "eventNumber": 3,
+            "eventMessage": "aaaa",
+            "extractedValues": {}
+          },
+          {
+            "eventNumber": 4,
+            "eventMessage": "aa",
+            "extractedValues": {}
+          },
+          {
+            "eventNumber": 5,
+            "eventMessage": "cat",
+            "extractedValues": {}
+          },
+          {
+            "eventNumber": 6,
+            "eventMessage": "a cat",
+            "extractedValues": {}
+          },
+          {
+            "eventNumber": 7,
+            "eventMessage": "hat",
+            "extractedValues": {}
+          },
+          {
+            "eventNumber": 8,
+            "eventMessage": "color",
+            "extractedValues": {}
+          },
+          {
+            "eventNumber": 9,
+            "eventMessage": "colour",
+            "extractedValues": {}
+          },
+          {
+            "eventNumber": 10,
+            "eventMessage": "a-b",
+            "extractedValues": {}
+          },
+          {
+            "eventNumber": 11,
+            "eventMessage": "a b",
+            "extractedValues": {}
+          },
+          {
+            "eventNumber": 12,
+            "eventMessage": "a\nb",
+            "extractedValues": {}
+          },
+          {
+            "eventNumber": 13,
+            "eventMessage": "123",
+            "extractedValues": {}
+          },
+          {
+            "eventNumber": 14,
+            "eventMessage": "_",
+            "extractedValues": {}
+          },
+          {
+            "eventNumber": 15,
+            "eventMessage": "café",
+            "extractedValues": {}
+          },
+          {
+            "eventNumber": 16,
+            "eventMessage": "key:value",
+            "extractedValues": {}
+          },
+          {
+            "eventNumber": 17,
+            "eventMessage": "ab",
+            "extractedValues": {}
+          },
+          {
+            "eventNumber": 18,
+            "eventMessage": "back\\slash",
+            "extractedValues": {}
+          }
+        ]
+      }
+    },
+    {
+      "id": "regex-space",
+      "request": {
+        "filterPattern": "%a\\sb%",
+        "logEventMessages": [
+          "ERROR",
+          "WARN",
+          "aaaa",
+          "aa",
+          "cat",
+          "a cat",
+          "hat",
+          "color",
+          "colour",
+          "a-b",
+          "a b",
+          "a\nb",
+          "123",
+          "_",
+          "café",
+          "key:value",
+          "ab",
+          "back\\slash",
+          "!"
+        ]
+      },
+      "response": {
+        "matches": [
+          {
+            "eventNumber": 11,
+            "eventMessage": "a b",
+            "extractedValues": {}
+          },
+          {
+            "eventNumber": 12,
+            "eventMessage": "a\nb",
+            "extractedValues": {}
+          }
+        ]
+      }
+    },
+    {
+      "id": "regex-hex",
+      "request": {
+        "filterPattern": "%\\x3A%",
+        "logEventMessages": [
+          "ERROR",
+          "WARN",
+          "aaaa",
+          "aa",
+          "cat",
+          "a cat",
+          "hat",
+          "color",
+          "colour",
+          "a-b",
+          "a b",
+          "a\nb",
+          "123",
+          "_",
+          "café",
+          "key:value",
+          "ab",
+          "back\\slash",
+          "!"
+        ]
+      },
+      "response": {
+        "matches": [
+          {
+            "eventNumber": 16,
+            "eventMessage": "key:value",
+            "extractedValues": {}
+          }
+        ]
+      }
+    },
+    {
+      "id": "regex-dot-newline",
+      "request": {
+        "filterPattern": "%a.b%",
+        "logEventMessages": [
+          "ERROR",
+          "WARN",
+          "aaaa",
+          "aa",
+          "cat",
+          "a cat",
+          "hat",
+          "color",
+          "colour",
+          "a-b",
+          "a b",
+          "a\nb",
+          "123",
+          "_",
+          "café",
+          "key:value",
+          "ab",
+          "back\\slash",
+          "!"
+        ]
+      },
+      "response": {
+        "matches": [
+          {
+            "eventNumber": 10,
+            "eventMessage": "a-b",
+            "extractedValues": {}
+          },
+          {
+            "eventNumber": 11,
+            "eventMessage": "a b",
+            "extractedValues": {}
+          }
+        ]
+      }
+    },
+    {
+      "id": "regex-escaped-symbol",
+      "request": {
+        "filterPattern": "%a\\-b%",
+        "logEventMessages": [
+          "ERROR",
+          "WARN",
+          "aaaa",
+          "aa",
+          "cat",
+          "a cat",
+          "hat",
+          "color",
+          "colour",
+          "a-b",
+          "a b",
+          "a\nb",
+          "123",
+          "_",
+          "café",
+          "key:value",
+          "ab",
+          "back\\slash",
+          "!"
+        ]
+      },
+      "response": {
+        "matches": [
+          {
+            "eventNumber": 10,
+            "eventMessage": "a-b",
+            "extractedValues": {}
+          }
+        ]
+      }
+    },
+    {
+      "id": "regex-group-rejected",
+      "request": {
+        "filterPattern": "%(ab)+%",
+        "logEventMessages": [
+          "ERROR",
+          "WARN",
+          "aaaa",
+          "aa",
+          "cat",
+          "a cat",
+          "hat",
+          "color",
+          "colour",
+          "a-b",
+          "a b",
+          "a\nb",
+          "123",
+          "_",
+          "café",
+          "key:value",
+          "ab",
+          "back\\slash",
+          "!"
+        ]
+      },
+      "error": {
+        "code": "InvalidParameterException",
+        "message": "Invalid character(s) in term '%('"
+      }
+    },
+    {
+      "id": "regex-unicode-rejected",
+      "request": {
+        "filterPattern": "%café%",
+        "logEventMessages": [
+          "ERROR",
+          "WARN",
+          "aaaa",
+          "aa",
+          "cat",
+          "a cat",
+          "hat",
+          "color",
+          "colour",
+          "a-b",
+          "a b",
+          "a\nb",
+          "123",
+          "_",
+          "café",
+          "key:value",
+          "ab",
+          "back\\slash",
+          "!"
+        ]
+      },
+      "error": {
+        "code": "InvalidParameterException",
+        "message": "Invalid character(s) in term '%café'"
+      }
+    },
+    {
+      "id": "regex-symbol-rejected",
+      "request": {
+        "filterPattern": "%!%",
+        "logEventMessages": [
+          "ERROR",
+          "WARN",
+          "aaaa",
+          "aa",
+          "cat",
+          "a cat",
+          "hat",
+          "color",
+          "colour",
+          "a-b",
+          "a b",
+          "a\nb",
+          "123",
+          "_",
+          "café",
+          "key:value",
+          "ab",
+          "back\\slash",
+          "!"
+        ]
+      },
+      "error": {
+        "code": "InvalidParameterException",
+        "message": "Invalid character(s) in term '%!'"
+      }
+    },
+    {
+      "id": "regex-escape-rejected",
+      "request": {
+        "filterPattern": "%\\p%",
+        "logEventMessages": [
+          "ERROR",
+          "WARN",
+          "aaaa",
+          "aa",
+          "cat",
+          "a cat",
+          "hat",
+          "color",
+          "colour",
+          "a-b",
+          "a b",
+          "a\nb",
+          "123",
+          "_",
+          "café",
+          "key:value",
+          "ab",
+          "back\\slash",
+          "!"
+        ]
+      },
+      "error": {
+        "code": "InvalidParameterException",
+        "message": "Failed to compile regular expression."
+      }
+    },
+    {
+      "id": "regex-escaped-group",
+      "request": {
+        "filterPattern": "%\\(ab\\)%",
+        "logEventMessages": [
+          "ERROR",
+          "WARN",
+          "aaaa",
+          "aa",
+          "cat",
+          "a cat",
+          "hat",
+          "color",
+          "colour",
+          "a-b",
+          "a b",
+          "a\nb",
+          "123",
+          "_",
+          "café",
+          "key:value",
+          "ab",
+          "back\\slash",
+          "!"
+        ]
+      },
+      "error": {
+        "code": "InvalidParameterException",
+        "message": "Invalid character(s) in term '%\\('"
+      }
+    },
+    {
+      "id": "regex-empty",
+      "request": {
+        "filterPattern": "%%",
+        "logEventMessages": [
+          "ERROR",
+          "WARN",
+          "aaaa",
+          "aa",
+          "cat",
+          "a cat",
+          "hat",
+          "color",
+          "colour",
+          "a-b",
+          "a b",
+          "a\nb",
+          "123",
+          "_",
+          "café",
+          "key:value",
+          "ab",
+          "back\\slash",
+          "!"
+        ]
+      },
+      "error": {
+        "code": "InvalidParameterException",
+        "message": "Invalid character(s) in term '%%'"
+      }
+    },
+    {
+      "id": "regex-unclosed",
+      "request": {
+        "filterPattern": "%abc",
+        "logEventMessages": [
+          "ERROR",
+          "WARN",
+          "aaaa",
+          "aa",
+          "cat",
+          "a cat",
+          "hat",
+          "color",
+          "colour",
+          "a-b",
+          "a b",
+          "a\nb",
+          "123",
+          "_",
+          "café",
+          "key:value",
+          "ab",
+          "back\\slash",
+          "!"
+        ]
+      },
+      "error": {
+        "code": "InvalidParameterException",
+        "message": "If a filter pattern starts with '%' it must end with '%'"
+      }
+    },
+    {
+      "id": "regex-bad-range",
+      "request": {
+        "filterPattern": "%[z-a]%",
+        "logEventMessages": [
+          "ERROR",
+          "WARN",
+          "aaaa",
+          "aa",
+          "cat",
+          "a cat",
+          "hat",
+          "color",
+          "colour",
+          "a-b",
+          "a b",
+          "a\nb",
+          "123",
+          "_",
+          "café",
+          "key:value",
+          "ab",
+          "back\\slash",
+          "!"
+        ]
+      },
+      "error": {
+        "code": "InvalidParameterException",
+        "message": "Failed to compile regular expression."
+      }
+    },
+    {
+      "id": "regex-lazy",
+      "request": {
+        "filterPattern": "%a+?%",
+        "logEventMessages": [
+          "ERROR",
+          "WARN",
+          "aaaa",
+          "aa",
+          "cat",
+          "a cat",
+          "hat",
+          "color",
+          "colour",
+          "a-b",
+          "a b",
+          "a\nb",
+          "123",
+          "_",
+          "café",
+          "key:value",
+          "ab",
+          "back\\slash",
+          "!"
+        ]
+      },
+      "response": {
+        "matches": [
+          {
+            "eventNumber": 3,
+            "eventMessage": "aaaa",
+            "extractedValues": {}
+          },
+          {
+            "eventNumber": 4,
+            "eventMessage": "aa",
+            "extractedValues": {}
+          },
+          {
+            "eventNumber": 5,
+            "eventMessage": "cat",
+            "extractedValues": {}
+          },
+          {
+            "eventNumber": 6,
+            "eventMessage": "a cat",
+            "extractedValues": {}
+          },
+          {
+            "eventNumber": 7,
+            "eventMessage": "hat",
+            "extractedValues": {}
+          },
+          {
+            "eventNumber": 10,
+            "eventMessage": "a-b",
+            "extractedValues": {}
+          },
+          {
+            "eventNumber": 11,
+            "eventMessage": "a b",
+            "extractedValues": {}
+          },
+          {
+            "eventNumber": 12,
+            "eventMessage": "a\nb",
+            "extractedValues": {}
+          },
+          {
+            "eventNumber": 15,
+            "eventMessage": "café",
+            "extractedValues": {}
+          },
+          {
+            "eventNumber": 16,
+            "eventMessage": "key:value",
+            "extractedValues": {}
+          },
+          {
+            "eventNumber": 17,
+            "eventMessage": "ab",
+            "extractedValues": {}
+          },
+          {
+            "eventNumber": 18,
+            "eventMessage": "back\\slash",
+            "extractedValues": {}
+          }
+        ]
+      }
+    },
+    {
+      "id": "regex-possessive",
+      "request": {
+        "filterPattern": "%a++%",
+        "logEventMessages": [
+          "ERROR",
+          "WARN",
+          "aaaa",
+          "aa",
+          "cat",
+          "a cat",
+          "hat",
+          "color",
+          "colour",
+          "a-b",
+          "a b",
+          "a\nb",
+          "123",
+          "_",
+          "café",
+          "key:value",
+          "ab",
+          "back\\slash",
+          "!"
+        ]
+      },
+      "error": {
+        "code": "InvalidParameterException",
+        "message": "Failed to compile regular expression."
+      }
+    },
+    {
+      "id": "regex-class-intersection",
+      "request": {
+        "filterPattern": "%[a&&b]%",
+        "logEventMessages": [
+          "ERROR",
+          "WARN",
+          "aaaa",
+          "aa",
+          "cat",
+          "a cat",
+          "hat",
+          "color",
+          "colour",
+          "a-b",
+          "a b",
+          "a\nb",
+          "123",
+          "_",
+          "café",
+          "key:value",
+          "ab",
+          "back\\slash",
+          "!"
+        ]
+      },
+      "error": {
+        "code": "InvalidParameterException",
+        "message": "Invalid character(s) in term '%[a&'"
+      }
+    },
+    {
+      "id": "regex-two",
+      "request": {
+        "filterPattern": "%ERROR% %WARN%",
+        "logEventMessages": [
+          "ERROR",
+          "WARN",
+          "aaaa",
+          "aa",
+          "cat",
+          "a cat",
+          "hat",
+          "color",
+          "colour",
+          "a-b",
+          "a b",
+          "a\nb",
+          "123",
+          "_",
+          "café",
+          "key:value",
+          "ab",
+          "back\\slash",
+          "!"
+        ]
+      },
+      "error": {
+        "code": "InvalidParameterException",
+        "message": "Invalid character(s) in term ' '"
+      }
+    },
+    {
+      "id": "regex-three",
+      "request": {
+        "filterPattern": "%ERROR% %WARN% %INFO%",
+        "logEventMessages": [
+          "ERROR",
+          "WARN",
+          "aaaa",
+          "aa",
+          "cat",
+          "a cat",
+          "hat",
+          "color",
+          "colour",
+          "a-b",
+          "a b",
+          "a\nb",
+          "123",
+          "_",
+          "café",
+          "key:value",
+          "ab",
+          "back\\slash",
+          "!"
+        ]
+      },
+      "error": {
+        "code": "InvalidParameterException",
+        "message": "Invalid character(s) in term ' '"
+      }
+    }
+  ]
+}

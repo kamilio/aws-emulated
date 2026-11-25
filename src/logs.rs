@@ -4,6 +4,7 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 mod events;
+mod filter;
 
 /// Open CloudWatch Logs without enabling other service modules.
 pub fn router(
@@ -250,6 +251,7 @@ pub(crate) fn dispatch(
         }
         "DescribeLogStreams" => describe_streams(db, ctx, input)?,
         "PutLogEvents" => events::put(db, ctx, input)?,
+        "TestMetricFilter" => filter::test(input)?,
         "GetLogEvents" | "FilterLogEvents" => events::read(db, ctx, action, input)?,
         _ => return Err(Error::unsupported(action)),
     };
