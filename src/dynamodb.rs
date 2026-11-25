@@ -1,4 +1,6 @@
 //! Persistent DynamoDB tables and typed items, selectable independently of other services.
+mod expressions;
+mod query;
 mod update;
 mod values;
 use crate::{Context, Error, Store};
@@ -187,6 +189,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                     json!({"ContinuousBackupsDescription":{"ContinuousBackupsStatus":"ENABLED","PointInTimeRecoveryDescription":{"PointInTimeRecoveryStatus":"DISABLED"}}})
                 }
                 "Scan" => scan(&tx, &table, input)?,
+                "Query" => query::handle(&tx, &table, input)?,
                 "UpdateItem" => update::handle(&tx, &table, input)?,
                 "PutItem" | "GetItem" | "DeleteItem" => item_action(&tx, &table, action, input)?,
                 _ => return Err(Error::unsupported(action)),
@@ -444,27 +447,12 @@ fn key(table: &Table, item: &Value, exact: bool) -> Result<String, Error> {
         let value = item
             .get(name)
             .ok_or_else(|| invalid(format!("Missing key attribute {name}")))?;
-        let scalar = value[expected]
-            .as_str()
-            .filter(|value| !value.is_empty())
-            .ok_or_else(|| invalid("Key attribute has an invalid type or is empty"))?;
-        let size = if expected == "B" {
-            use base64::Engine;
-            base64::engine::general_purpose::STANDARD
-                .decode(scalar)
-                .map_err(|_| invalid("Invalid binary key"))?
-                .len()
-        } else {
-            scalar.len()
-        };
-        let max = if field["KeyType"] == "HASH" {
+        let maximum = if field["KeyType"] == "HASH" {
             2048
         } else {
             1024
         };
-        if size == 0 || size > max {
-            return Err(invalid("Key attribute exceeds its size limit"));
-        }
+        values::key_attribute(value, expected, maximum)?;
         key.insert(name.into(), value.clone());
     }
     Ok(Value::Object(key).to_string())
@@ -485,37 +473,9 @@ fn condition(input: &Value, existing: Option<&Value>) -> Result<(), Error> {
     if input.get("Expected").is_some() {
         return Err(Error::unsupported("Legacy Expected conditions"));
     }
-    let Some(expression) = input.get("ConditionExpression") else {
-        return Ok(());
-    };
-    let expression = expression
-        .as_str()
-        .ok_or_else(|| invalid("ConditionExpression must be a string"))?
-        .trim();
-    let (function, path) = expression
-        .split_once('(')
-        .ok_or_else(|| Error::unsupported("ConditionExpression syntax"))?;
-    let path = path
-        .strip_suffix(')')
-        .ok_or_else(|| invalid("Invalid ConditionExpression"))?
-        .trim();
-    if path.is_empty() || path.contains(['.', '[', ']', '(', ')', ',']) {
-        return Err(Error::unsupported("ConditionExpression path"));
-    }
-    let path = if path.starts_with('#') {
-        input["ExpressionAttributeNames"][path]
-            .as_str()
-            .ok_or_else(|| invalid("Undefined expression attribute name"))?
-    } else {
-        path
-    };
-    let exists = existing.is_some_and(|item| item.get(path).is_some());
-    let satisfied = match function.trim() {
-        "attribute_exists" => exists,
-        "attribute_not_exists" => !exists,
-        _ => return Err(Error::unsupported("ConditionExpression function")),
-    };
-    if !satisfied {
+    if let Some(condition) = expressions::parse(input, "ConditionExpression")?
+        && !condition.evaluate(existing.unwrap_or(&Value::Null))
+    {
         return Err(Error::new(
             "ConditionalCheckFailedException",
             "The conditional request failed",
@@ -670,13 +630,7 @@ fn batch(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Result<
 }
 
 fn scan(db: &Connection, table: &Table, input: &Value) -> Result<Value, Error> {
-    for field in [
-        "IndexName",
-        "FilterExpression",
-        "ScanFilter",
-        "Segment",
-        "TotalSegments",
-    ] {
+    for field in ["IndexName", "ScanFilter", "Segment", "TotalSegments"] {
         if input.get(field).is_some() {
             return Err(Error::unsupported(field));
         }
@@ -695,6 +649,7 @@ fn scan(db: &Connection, table: &Table, input: &Value) -> Result<Value, Error> {
         return Err(invalid("Invalid Select and projection combination"));
     }
     projection(input, json!({}))?;
+    let filter = expressions::parse(input, "FilterExpression")?;
     let limit = limit(input, "Limit", i64::MAX, i64::MAX)?;
     let start = if let Some(start) = input.get("ExclusiveStartKey") {
         let mut start = start.clone();
@@ -709,6 +664,7 @@ fn scan(db: &Connection, table: &Table, input: &Value) -> Result<Value, Error> {
     let mut rows = statement.query(params![table.id, start])?;
     let mut items = Vec::new();
     let mut count = 0;
+    let mut matched = 0;
     let mut size = 0;
     let mut last = None;
     let mut result = json!({});
@@ -722,11 +678,14 @@ fn scan(db: &Connection, table: &Table, input: &Value) -> Result<Value, Error> {
         size += item_size;
         count += 1;
         last = Some(serde_json::from_str::<Value>(&row.get::<_, String>(0)?)?);
-        if select != "COUNT" {
-            items.push(projection(input, item)?);
+        if filter.as_ref().is_none_or(|filter| filter.evaluate(&item)) {
+            matched += 1;
+            if select != "COUNT" {
+                items.push(projection(input, item)?);
+            }
         }
     }
-    result["Count"] = json!(count);
+    result["Count"] = json!(matched);
     result["ScannedCount"] = json!(count);
     if select != "COUNT" {
         result["Items"] = json!(items);

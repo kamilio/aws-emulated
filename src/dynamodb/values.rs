@@ -136,3 +136,22 @@ fn attribute(value: &mut Value, depth: usize) -> Result<usize, Error> {
         _ => Err(invalid("Invalid AttributeValue type or value")),
     }
 }
+
+pub(super) fn key_attribute(value: &Value, kind: &str, maximum: usize) -> Result<(), Error> {
+    let scalar = value[kind]
+        .as_str()
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| invalid("Key attribute has an invalid type or is empty"))?;
+    let size = if kind == "B" {
+        STANDARD
+            .decode(scalar)
+            .map_err(|_| invalid("Invalid binary key"))?
+            .len()
+    } else {
+        scalar.len()
+    };
+    if size == 0 || size > maximum {
+        return Err(invalid("Key attribute exceeds its size limit"));
+    }
+    Ok(())
+}
