@@ -63,13 +63,24 @@ pub fn router(
 }
 
 pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
+    let mut db = store.lock()?;
+    let tx = db.transaction()?;
+    let result = dispatch(&tx, ctx, action, input)?;
+    tx.commit()?;
+    Ok(result)
+}
+
+pub(crate) fn dispatch(
+    db: &Connection,
+    ctx: &Context,
+    action: &str,
+    input: &Value,
+) -> Result<Value, Error> {
     if !input.is_object() {
         return Err(invalid("Input must be an object"));
     }
-    let mut db = store.lock()?;
-    let tx = db.transaction()?;
     // Expiration is immediate locally; AWS can retain expired storage for up to 72 hours.
-    tx.execute("DELETE FROM logs_events WHERE id IN (SELECT e.id FROM logs_events e JOIN logs_streams s ON s.id=e.stream_id JOIN logs_groups g ON g.id=s.group_id WHERE g.account=?1 AND g.region=?2 AND json_extract(g.document,'$.retentionInDays') IS NOT NULL AND e.timestamp < ?3-json_extract(g.document,'$.retentionInDays')*86400000)",params![ctx.account,ctx.region,now()])?;
+    db.execute("DELETE FROM logs_events WHERE id IN (SELECT e.id FROM logs_events e JOIN logs_streams s ON s.id=e.stream_id JOIN logs_groups g ON g.id=s.group_id WHERE g.account=?1 AND g.region=?2 AND json_extract(g.document,'$.retentionInDays') IS NOT NULL AND e.timestamp < ?3-json_extract(g.document,'$.retentionInDays')*86400000)",params![ctx.account,ctx.region,now()])?;
     let result = match action {
         "CreateLogGroup" => {
             let name = required(input, "logGroupName")?;
@@ -93,19 +104,19 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
             valid_tags(&tags)?;
             let arn = arn(ctx, name);
             let document = json!({"logGroupName":name,"creationTime":now(),"arn":format!("{arn}:*"),"logGroupArn":arn,"metricFilterCount":0,"storedBytes":0,"logGroupClass":class,"deletionProtectionEnabled":protected});
-            if tx.execute("INSERT OR IGNORE INTO logs_groups(id,account,region,name,document,tags) VALUES(?1,?2,?3,?4,?5,?6)",params![uuid::Uuid::new_v4().to_string(),ctx.account,ctx.region,name,document.to_string(),tags.to_string()])?==0 {return Err(Error::new("ResourceAlreadyExistsException","Log group already exists"));}
+            if db.execute("INSERT OR IGNORE INTO logs_groups(id,account,region,name,document,tags) VALUES(?1,?2,?3,?4,?5,?6)",params![uuid::Uuid::new_v4().to_string(),ctx.account,ctx.region,name,document.to_string(),tags.to_string()])?==0 {return Err(Error::new("ResourceAlreadyExistsException","Log group already exists"));}
             json!({})
         }
-        "DescribeLogGroups" => describe_groups(&tx, ctx, input)?,
+        "DescribeLogGroups" => describe_groups(db, ctx, input)?,
         "DeleteLogGroup" => {
-            let (id, group) = group(&tx, ctx, required(input, "logGroupName")?)?;
+            let (id, group) = group(db, ctx, required(input, "logGroupName")?)?;
             if group["deletionProtectionEnabled"] == true {
                 return Err(Error::new(
                     "ValidationException",
                     "Log group has deletion protection enabled",
                 ));
             }
-            tx.execute("DELETE FROM logs_groups WHERE id=?1", [id])?;
+            db.execute("DELETE FROM logs_groups WHERE id=?1", [id])?;
             json!({})
         }
         "PutRetentionPolicy" | "DeleteRetentionPolicy" | "PutLogGroupDeletionProtection" => {
@@ -117,7 +128,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                     "logGroupName"
                 },
             )?;
-            let (id, mut value) = group(&tx, ctx, name)?;
+            let (id, mut value) = group(db, ctx, name)?;
             match action {
                 "PutRetentionPolicy" => {
                     let days = input["retentionInDays"]
@@ -146,7 +157,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                     value["deletionProtectionEnabled"] = input["deletionProtectionEnabled"].clone();
                 }
             }
-            tx.execute(
+            db.execute(
                 "UPDATE logs_groups SET document=?2 WHERE id=?1",
                 params![id, value.to_string()],
             )?;
@@ -173,9 +184,9 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
             if modern && !name.starts_with("arn:") {
                 return Err(invalid("resourceArn must be a log group ARN"));
             }
-            let (id, _) = group(&tx, ctx, name)?;
+            let (id, _) = group(db, ctx, name)?;
             let tags: String =
-                tx.query_row("SELECT tags FROM logs_groups WHERE id=?1", [&id], |r| {
+                db.query_row("SELECT tags FROM logs_groups WHERE id=?1", [&id], |r| {
                     r.get(0)
                 })?;
             let mut tags: Value = serde_json::from_str(&tags)?;
@@ -202,7 +213,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                     }
                     valid_tags(&tags)?;
                 }
-                tx.execute(
+                db.execute(
                     "UPDATE logs_groups SET tags=?2 WHERE id=?1",
                     params![id, tags.to_string()],
                 )?;
@@ -210,11 +221,11 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
             }
         }
         "CreateLogStream" => {
-            let (group_id, group) = group(&tx, ctx, required(input, "logGroupName")?)?;
+            let (group_id, group) = group(db, ctx, required(input, "logGroupName")?)?;
             let name = required(input, "logStreamName")?;
             valid_stream(name)?;
             let document = json!({"logStreamName":name,"creationTime":now(),"arn":format!("{}:log-stream:{name}",required(&group,"logGroupArn")?),"storedBytes":0});
-            if tx.execute(
+            if db.execute(
                 "INSERT OR IGNORE INTO logs_streams(id,group_id,name,document) VALUES(?1,?2,?3,?4)",
                 params![
                     uuid::Uuid::new_v4().to_string(),
@@ -232,17 +243,16 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
             json!({})
         }
         "DeleteLogStream" => {
-            let (group_id, _) = group(&tx, ctx, required(input, "logGroupName")?)?;
-            let (id, _) = stream(&tx, &group_id, required(input, "logStreamName")?)?;
-            tx.execute("DELETE FROM logs_streams WHERE id=?1", [id])?;
+            let (group_id, _) = group(db, ctx, required(input, "logGroupName")?)?;
+            let (id, _) = stream(db, &group_id, required(input, "logStreamName")?)?;
+            db.execute("DELETE FROM logs_streams WHERE id=?1", [id])?;
             json!({})
         }
-        "DescribeLogStreams" => describe_streams(&tx, ctx, input)?,
-        "PutLogEvents" => events::put(&tx, ctx, input)?,
-        "GetLogEvents" | "FilterLogEvents" => events::read(&tx, ctx, action, input)?,
+        "DescribeLogStreams" => describe_streams(db, ctx, input)?,
+        "PutLogEvents" => events::put(db, ctx, input)?,
+        "GetLogEvents" | "FilterLogEvents" => events::read(db, ctx, action, input)?,
         _ => return Err(Error::unsupported(action)),
     };
-    tx.commit()?;
     Ok(result)
 }
 

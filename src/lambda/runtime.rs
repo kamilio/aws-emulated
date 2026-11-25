@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(feature = "logs")]
+mod logs;
 use std::{
     collections::BTreeMap,
     net::{IpAddr, SocketAddr},
@@ -14,10 +16,12 @@ use tokio::{
     task::JoinHandle,
 };
 
-/// Official Lambda runtime containers. Docker is contacted only for invocation.
+/// Official Lambda runtime containers. Docker is contacted for invocation and pending log recovery.
 /// Containers use the Linux daemon's host network and call a per-runtime Rust API.
 pub struct Runtimes {
     docker: PathBuf,
+    #[cfg(feature = "logs")]
+    store: Arc<Store>,
     host: String,
     bind: IpAddr,
     owner: String,
@@ -31,6 +35,11 @@ struct Running {
     state: Arc<RuntimeState>,
     sender: mpsc::Sender<Invocation>,
     server: JoinHandle<()>,
+    init_duration_ms: f64,
+    #[cfg(feature = "logs")]
+    source: Option<Arc<logs::Source>>,
+    #[cfg(feature = "logs")]
+    collector: Option<JoinHandle<()>>,
 }
 struct RuntimeState {
     queue: Mutex<mpsc::Receiver<Invocation>>,
@@ -59,6 +68,7 @@ impl Runtimes {
         database: &Path,
         bind: IpAddr,
         host: String,
+        #[cfg(feature = "logs")] store: Arc<Store>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         if host.is_empty() || host.contains(['/', '\n', '\r']) {
             return Err("Invalid Lambda runtime host".into());
@@ -66,6 +76,8 @@ impl Runtimes {
         let path = std::fs::canonicalize(database)?;
         Ok(Self {
             docker,
+            #[cfg(feature = "logs")]
+            store,
             host,
             bind,
             owner: format!("{:x}", Sha256::digest(path.as_os_str().as_encoded_bytes())),
@@ -115,7 +127,9 @@ impl Runtimes {
             .command(
                 &[
                     "ps".into(),
-                    "-aq".into(),
+                    "--all".into(),
+                    "--format".into(),
+                    "{{.Names}}".into(),
                     "--filter".into(),
                     format!("label=aws-emulated.lambda.owner={}", self.owner),
                 ],
@@ -123,11 +137,81 @@ impl Runtimes {
                 30,
             )
             .await?;
-        for id in String::from_utf8_lossy(&output.stdout).split_whitespace() {
-            self.command(&["rm".into(), "-f".into(), id.into()], None, 30)
+        let names = String::from_utf8_lossy(&output.stdout)
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        #[cfg(feature = "logs")]
+        let mut pending_logs = false;
+        for name in &names {
+            #[cfg(feature = "logs")]
+            let source = logs::Source::restore(self.docker.clone(), self.store.clone(), name)?;
+            #[cfg(feature = "logs")]
+            if let Some(source) = &source
+                && !self.flush_logs(name, source).await
+            {
+                pending_logs = true;
+                continue;
+            }
+            self.command(&["rm".into(), "-f".into(), name.clone()], None, 30)
                 .await?;
+            #[cfg(feature = "logs")]
+            if let Some(source) = source {
+                source.forget()?;
+            }
+        }
+        #[cfg(feature = "logs")]
+        {
+            let db = self.store.lock()?;
+            let mut statement = db.prepare("SELECT container FROM lambda_log_sources")?;
+            let rows = statement
+                .query_map([], |r| r.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            for name in rows {
+                if !names.contains(&name) {
+                    db.execute("DELETE FROM lambda_log_sources WHERE container=?1", [name])?;
+                }
+            }
+        }
+        #[cfg(feature = "logs")]
+        if pending_logs {
+            return Err(Error::internal(
+                "Lambda log recovery is incomplete; retained containers will be retried",
+            ));
         }
         Ok(())
+    }
+    #[cfg(feature = "logs")]
+    pub async fn recover_logs(&self) -> Result<(), Error> {
+        let pending: bool = self.store.lock()?.query_row(
+            "SELECT EXISTS(SELECT 1 FROM lambda_log_sources)",
+            [],
+            |r| r.get(0),
+        )?;
+        if pending {
+            self.recover().await?;
+        }
+        Ok(())
+    }
+    #[cfg(feature = "logs")]
+    async fn flush_logs(&self, name: &str, source: &logs::Source) -> bool {
+        // Stop the writer before the final snapshot so deletion cannot lose its last records.
+        if let Err(error) = self
+            .command(
+                &["stop".into(), "--time".into(), "0".into(), name.into()],
+                None,
+                30,
+            )
+            .await
+        {
+            tracing::warn!(%error,"Unable to stop Lambda before log recovery");
+            return false;
+        }
+        if let Err(error) = source.sync(true).await {
+            tracing::warn!(%error,container=name,"Keeping stopped Lambda container for log recovery");
+            return false;
+        }
+        true
     }
     async fn recover(&self) -> Result<(), Error> {
         self.recovered
@@ -190,7 +274,8 @@ impl Runtimes {
                 _ => self.stop(slot.take().expect("runtime")).await,
             }
         }
-        if slot.is_none() {
+        let cold = slot.is_none();
+        if cold {
             *slot = Some(self.start(ctx, config, code).await?);
         }
         let runtime = slot.as_ref().expect("runtime");
@@ -201,8 +286,22 @@ impl Runtimes {
             .expect("runtime failure")
             .clone();
         if let Some(mut output) = failure {
+            let report = platform_log(
+                runtime,
+                config,
+                chrono::Utc::now().timestamp_millis(),
+                "platform.initReport",
+                json!({"status":"error","phase":"init","metrics":{"durationMs":runtime.init_duration_ms}}),
+                format!(
+                    "INIT_REPORT Init Duration: {:.2} ms\tPhase: init\tStatus: error\n",
+                    runtime.init_duration_ms
+                ),
+                true,
+            );
             if logs {
                 output.logs = self.logs(&runtime.name, None).await;
+                output.logs.extend(report.as_bytes());
+                trim_tail(&mut output.logs);
             }
             self.stop(slot.take().expect("runtime")).await;
             return Ok(output);
@@ -230,6 +329,19 @@ impl Runtimes {
             .to_rfc3339();
         let timeout = config["Timeout"].as_u64().expect("timeout");
         let id = request_id.to_owned();
+        let began = std::time::Instant::now();
+        let start_log = platform_log(
+            runtime,
+            config,
+            now,
+            "platform.start",
+            json!({"requestId":id,"version":config["Version"]}),
+            format!(
+                "START RequestId: {id} Version: {}\n",
+                config["Version"].as_str().expect("version")
+            ),
+            false,
+        );
         let (result, receiver) = oneshot::channel();
         runtime
             .sender
@@ -264,8 +376,87 @@ impl Runtimes {
                 }
             }
         };
+        let duration_ms = began.elapsed().as_secs_f64() * 1000.0;
+        let finished = now + duration_ms as i64;
+        let error: Value = serde_json::from_slice(&output.body).unwrap_or(Value::Null);
+        let status = if output.failed && error["errorType"] == "Sandbox.Timedout" {
+            "timeout"
+        } else if output.failed {
+            "error"
+        } else {
+            "success"
+        };
+        let mut finish_log = String::new();
+        if terminated {
+            let message = error["errorMessage"]
+                .as_str()
+                .unwrap_or("Runtime exited without a response");
+            finish_log.push_str(&platform_log(
+                runtime,
+                config,
+                finished,
+                "platform.fault",
+                json!({"requestId":id,"errorType":error["errorType"],"errorMessage":message}),
+                format!("{id} {message}\n"),
+                true,
+            ));
+        }
+        finish_log.push_str(&platform_log(
+            runtime,
+            config,
+            finished,
+            "platform.runtimeDone",
+            json!({"requestId":id,"status":status,"metrics":{"durationMs":duration_ms}}),
+            format!("END RequestId: {id}\n"),
+            false,
+        ));
+        let billed =
+            (duration_ms + if cold { runtime.init_duration_ms } else { 0.0 }).ceil() as u64;
+        let mut metrics = json!({"durationMs":duration_ms,"billedDurationMs":billed,"memorySizeMB":config["MemorySize"]});
+        let mut report = format!(
+            "REPORT RequestId: {id}\tDuration: {duration_ms:.2} ms\tBilled Duration: {billed} ms\tMemory Size: {} MB",
+            config["MemorySize"]
+        );
+        if (logs || cfg!(feature = "logs"))
+            && let Some(memory) = self.memory_used(&runtime.name).await
+        {
+            metrics["maxMemoryUsedMB"] = json!(memory);
+            report.push_str(&format!("\tMax Memory Used: {memory} MB"));
+        }
+        if cold {
+            metrics["initDurationMs"] = json!(runtime.init_duration_ms);
+            report.push_str(&format!(
+                "\tInit Duration: {:.2} ms",
+                runtime.init_duration_ms
+            ));
+        }
+        if output.failed {
+            report.push_str(&format!("\tStatus: {status}"));
+        }
+        report.push('\n');
+        finish_log.push_str(&platform_log(
+            runtime,
+            config,
+            finished,
+            "platform.report",
+            json!({"requestId":id,"status":status,"metrics":metrics}),
+            report,
+            false,
+        ));
         if logs {
-            output.logs = self.logs(&runtime.name, Some(&started)).await;
+            let application = self
+                .logs(&runtime.name, if cold { None } else { Some(&started) })
+                .await;
+            output.logs = start_log.into_bytes();
+            output.logs.extend(application);
+            output.logs.extend(finish_log.as_bytes());
+            trim_tail(&mut output.logs);
+        }
+        #[cfg(feature = "logs")]
+        if let Some(source) = &runtime.source
+            && let Err(error) = source.sync(false).await
+        {
+            tracing::warn!(%error,"Lambda log delivery will retry");
         }
         // A timeout leaves the runtime busy; never send the next event to it.
         if terminated {
@@ -296,13 +487,35 @@ impl Runtimes {
                 tracing::error!(%error,"Lambda Runtime API failed");
             }
         });
-        let name = format!("aws-emulated-lambda-{}", uuid::Uuid::new_v4().simple());
-        let running = Running {
+        let execution_id = uuid::Uuid::new_v4().simple().to_string();
+        let name = format!("aws-emulated-lambda-{execution_id}");
+        let function = config["FunctionName"].as_str().expect("name");
+        let default_group = format!("/aws/lambda/{function}");
+        let log_group = config["LoggingConfig"]["LogGroup"]
+            .as_str()
+            .unwrap_or(&default_group)
+            .to_owned();
+        let log_stream = format!(
+            "{}/{}[{}]{execution_id}",
+            chrono::Utc::now().format("%Y/%m/%d"),
+            if log_group == default_group {
+                ""
+            } else {
+                function
+            },
+            config["Version"].as_str().expect("version")
+        );
+        let mut running = Running {
             name: name.clone(),
             revision: config["RevisionId"].as_str().expect("revision").into(),
             state,
             sender,
             server,
+            init_duration_ms: 0.0,
+            #[cfg(feature = "logs")]
+            source: None,
+            #[cfg(feature = "logs")]
+            collector: None,
         };
         let result = async {
             let runtime = config["Runtime"].as_str().expect("runtime");
@@ -314,21 +527,28 @@ impl Runtimes {
                 ("AWS_LAMBDA_FUNCTION_NAME".into(),config["FunctionName"].as_str().expect("name").into()),
                 ("AWS_LAMBDA_FUNCTION_VERSION".into(),config["Version"].as_str().expect("version").into()),
                 ("AWS_LAMBDA_FUNCTION_MEMORY_SIZE".into(),config["MemorySize"].to_string()),
-                ("AWS_LAMBDA_LOG_GROUP_NAME".into(),format!("/aws/lambda/{}",config["FunctionName"].as_str().expect("name"))),
-                ("AWS_LAMBDA_LOG_STREAM_NAME".into(),format!("{}-{}",chrono::Utc::now().format("%Y/%m/%d"),name)),
+                ("AWS_LAMBDA_LOG_GROUP_NAME".into(),log_group.clone()),
+                ("AWS_LAMBDA_LOG_STREAM_NAME".into(),log_stream.clone()),
+                ("AWS_LAMBDA_LOG_FORMAT".into(),config["LoggingConfig"]["LogFormat"].as_str().unwrap_or("Text").into()),
                 ("AWS_EXECUTION_ENV".into(),format!("AWS_Lambda_{runtime}")),
                 ("AWS_REGION".into(),ctx.region.clone()),("AWS_DEFAULT_REGION".into(),ctx.region.clone()),
-                ("AWS_ACCESS_KEY_ID".into(),ctx.account.clone()),("AWS_SECRET_ACCESS_KEY".into(),"local".into()),
+                ("AWS_ACCESS_KEY_ID".into(),ctx.account.clone()),("AWS_SECRET_ACCESS_KEY".into(),"test".into()),
                 ("AWS_ENDPOINT_URL".into(),endpoint.as_str().trim_end_matches('/').into()),
             ]);
+            if let Some(level)=config["LoggingConfig"]["ApplicationLogLevel"].as_str() {env.insert("AWS_LAMBDA_LOG_LEVEL".into(),level.into());}
             if let Some(vars) = config["Environment"]["Variables"].as_object() { for (key,value) in vars { env.insert(key.clone(),value.as_str().expect("environment string").into()); } }
             let mut args = vec!["create".into(),"--name".into(),name.clone(),"--label".into(),format!("aws-emulated.lambda.owner={}",self.owner),"--network".into(),"host".into(),"--user".into(),
                 "1000:1000".into(),"--tmpfs".into(),"/tmp:rw,nosuid,size=512m".into(),"--memory".into(),format!("{}m",config["MemorySize"]),"--memory-swap".into(),format!("{}m",config["MemorySize"]),"--log-driver".into(),"local".into(),"--log-opt".into(),"max-size=1m".into(),"--log-opt".into(),"max-file=2".into()];
             for (key,value) in env { args.extend(["--env".into(),format!("{key}={value}")]); }
             args.extend([image,config["Handler"].as_str().expect("handler").into()]);
             self.command(&args,None,300).await?;
+            #[cfg(feature="logs")]
+            {running.source=Some(logs::Source::register(self.docker.clone(),self.store.clone(),name.clone(),ctx.clone(),log_group.clone(),log_stream.clone())?);}
             self.command(&["cp".into(),"-".into(),format!("{name}:/var/task")],Some(code::archive(code)?),60).await?;
+            let initializing=std::time::Instant::now();
             self.command(&["start".into(),name.clone()],None,30).await?;
+            #[cfg(feature="logs")]
+            {running.collector=Some(running.source.as_ref().expect("source").follow());}
             let ready=running.state.ready.notified();
             tokio::pin!(ready);
             let deadline=tokio::time::sleep(Duration::from_secs(60));
@@ -346,6 +566,7 @@ impl Runtimes {
                     }
                 }
             }
+            running.init_duration_ms=initializing.elapsed().as_secs_f64()*1000.0;
             Ok::<_,Error>(())
         }.await;
         match result {
@@ -355,6 +576,14 @@ impl Runtimes {
                 Err(error)
             }
         }
+    }
+    async fn memory_used(&self, name: &str) -> Option<u64> {
+        let result=self.command(&["exec".into(),name.into(),"sh".into(),"-c".into(),"cat /sys/fs/cgroup/memory.peak 2>/dev/null || cat /sys/fs/cgroup/memory/memory.max_usage_in_bytes".into()],None,10).await.ok()?;
+        let bytes = String::from_utf8_lossy(&result.stdout)
+            .trim()
+            .parse::<u64>()
+            .ok()?;
+        Some(bytes.div_ceil(1024 * 1024))
     }
     async fn logs(&self, name: &str, since: Option<&str>) -> Vec<u8> {
         let mut args = vec!["logs".into(), "--tail".into(), "1000".into()];
@@ -375,13 +604,34 @@ impl Runtimes {
         }
     }
     async fn stop(&self, mut running: Running) {
+        #[cfg(feature = "logs")]
+        {
+            if let Some(task) = running.collector.take() {
+                task.abort();
+                let _ = task.await;
+            }
+            if let Some(source) = &running.source
+                && !self.flush_logs(&running.name, source).await
+            {
+                running.server.abort();
+                let _ = (&mut running.server).await;
+                return;
+            }
+        }
         running.server.abort();
         let _ = (&mut running.server).await;
-        if let Err(error) = self
+        let removed = self
             .command(&["rm".into(), "-f".into(), running.name.clone()], None, 30)
-            .await
-        {
+            .await;
+        if let Err(error) = &removed {
             tracing::warn!(%error,"Unable to remove Lambda container");
+        }
+        #[cfg(feature = "logs")]
+        if removed.is_ok()
+            && let Some(source) = &running.source
+            && let Err(error) = source.forget()
+        {
+            tracing::warn!(%error,"Unable to remove Lambda log checkpoint");
         }
     }
     pub(super) async fn invalidate(&self, ctx: &Context, name: &str, version: Option<&str>) {
@@ -427,7 +677,47 @@ impl Runtimes {
 impl Drop for Running {
     fn drop(&mut self) {
         self.server.abort();
+        #[cfg(feature = "logs")]
+        if let Some(task) = &self.collector {
+            task.abort();
+        }
     }
+}
+
+fn trim_tail(logs: &mut Vec<u8>) {
+    let count = logs.len().saturating_sub(4096);
+    logs.drain(..count);
+}
+#[allow(clippy::too_many_arguments)]
+fn platform_log(
+    running: &Running,
+    config: &Value,
+    timestamp: i64,
+    kind: &str,
+    record: Value,
+    text: String,
+    error: bool,
+) -> String {
+    if config["LoggingConfig"]["SystemLogLevel"] == "WARN" && !error {
+        return String::new();
+    }
+    let message = if config["LoggingConfig"]["LogFormat"] == "JSON" {
+        format!(
+            "{}\n",
+            json!({"time":chrono::DateTime::from_timestamp_millis(timestamp).expect("timestamp").to_rfc3339_opts(chrono::SecondsFormat::Millis,true),"type":kind,"record":record})
+        )
+    } else {
+        text
+    };
+    #[cfg(feature = "logs")]
+    if let Some(source) = &running.source
+        && let Err(error) = source.event(timestamp, &message)
+    {
+        tracing::warn!(%error,"Unable to publish Lambda platform log");
+    }
+    #[cfg(not(feature = "logs"))]
+    let _ = running;
+    message
 }
 
 fn failure_output(kind: &str, message: &str, id: &str) -> Output {

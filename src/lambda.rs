@@ -595,11 +595,6 @@ fn configuration(
     {
         return Err(Error::unsupported("Lambda SnapStart"));
     }
-    if input.get("LoggingConfig").is_some() {
-        return Err(Error::unsupported(
-            "Lambda CloudWatch logging configuration",
-        ));
-    }
     let mut config = previous.cloned().unwrap_or_else(|| json!({"FunctionName":name,"FunctionArn":format!("arn:{}:lambda:{}:{}:function:{name}",ctx.partition(),ctx.region,ctx.account),"Version":"$LATEST","Description":"","Timeout":3,"MemorySize":128,"Architectures":["x86_64"],"EphemeralStorage":{"Size":512},"TracingConfig":{"Mode":"PassThrough"},"PackageType":"Zip","State":"Active","LastUpdateStatus":"Successful","Layers":[]}));
     for field in [
         "Runtime",
@@ -615,6 +610,11 @@ fn configuration(
         if let Some(value) = input.get(field) {
             config[field] = value.clone();
         }
+    }
+    if let Some(logging) = input.get("LoggingConfig") {
+        config["LoggingConfig"] = logging_config(name, logging)?;
+    } else if config.get("LoggingConfig").is_none() {
+        config["LoggingConfig"] = logging_config(name, &json!({}))?;
     }
     let runtime = required(&config, "Runtime")?;
     if !matches!(
@@ -859,6 +859,69 @@ fn page(
     }
     Ok(result)
 }
+fn logging_config(name: &str, input: &Value) -> Result<Value, Error> {
+    let fields = input
+        .as_object()
+        .ok_or_else(|| invalid("LoggingConfig must be an object"))?;
+    if fields.keys().any(|key| {
+        !matches!(
+            key.as_str(),
+            "LogFormat" | "LogGroup" | "ApplicationLogLevel" | "SystemLogLevel"
+        )
+    }) {
+        return Err(invalid("Unknown logging configuration field"));
+    }
+    let format = input
+        .get("LogFormat")
+        .map(|value| value.as_str().ok_or_else(|| invalid("Invalid LogFormat")))
+        .transpose()?
+        .unwrap_or("Text");
+    if !matches!(format, "Text" | "JSON") {
+        return Err(invalid("Invalid LogFormat"));
+    }
+    if format == "Text"
+        && (input.get("ApplicationLogLevel").is_some() || input.get("SystemLogLevel").is_some())
+    {
+        return Err(invalid("Log levels require LogFormat=JSON"));
+    }
+    let default_group = format!("/aws/lambda/{name}");
+    let group = input
+        .get("LogGroup")
+        .map(|value| value.as_str().ok_or_else(|| invalid("Invalid LogGroup")))
+        .transpose()?
+        .unwrap_or(&default_group);
+    if group.is_empty()
+        || group.len() > 512
+        || group.starts_with("aws/")
+        || !group
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b".-_/#".contains(&byte))
+    {
+        return Err(invalid("Invalid log group name"));
+    }
+    let mut result = json!({"LogFormat":format,"LogGroup":group});
+    if format == "JSON" {
+        for (key, allowed) in [
+            (
+                "ApplicationLogLevel",
+                &["TRACE", "DEBUG", "INFO", "WARN", "ERROR", "FATAL"][..],
+            ),
+            ("SystemLogLevel", &["DEBUG", "INFO", "WARN"][..]),
+        ] {
+            let level = input
+                .get(key)
+                .map(|value| value.as_str().ok_or_else(|| invalid("Invalid log level")))
+                .transpose()?
+                .unwrap_or("INFO");
+            if !allowed.contains(&level) {
+                return Err(invalid("Invalid log level"));
+            }
+            result[key] = json!(level);
+        }
+    }
+    Ok(result)
+}
+
 fn validate_name(name: &str) -> Result<(), Error> {
     if name.is_empty()
         || name.len() > 64

@@ -115,6 +115,17 @@ impl Store {
             );
             CREATE INDEX IF NOT EXISTS logs_event_order ON logs_events(stream_id,timestamp,ingested,id);",
         )?;
+        #[cfg(all(feature = "lambda", feature = "logs"))]
+        connection.execute_batch(
+            "CREATE TABLE IF NOT EXISTS lambda_log_sources (
+                container TEXT PRIMARY KEY,
+                account TEXT NOT NULL,
+                region TEXT NOT NULL,
+                log_group TEXT NOT NULL,
+                log_stream TEXT NOT NULL,
+                cursors TEXT NOT NULL
+            );",
+        )?;
         #[cfg(feature = "lambda")]
         connection.execute_batch(
             "CREATE TABLE IF NOT EXISTS lambda_functions (
@@ -156,6 +167,8 @@ impl Store {
                 PRIMARY KEY(account,region,name,alias)
             );",
         )?;
+        #[cfg(feature = "lambda")]
+        connection.execute("UPDATE lambda_functions SET configuration=json_set(configuration,'$.LoggingConfig',json_object('LogFormat','Text','LogGroup','/aws/lambda/'||name)) WHERE json_type(configuration,'$.LoggingConfig') IS NULL", [])?;
         #[cfg(feature = "lambda")]
         lambda_targets(&connection)?;
         #[cfg(feature = "dynamodb")]

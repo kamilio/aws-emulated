@@ -137,6 +137,8 @@ dependencies = [
  "crc",
  "glob",
  "hmac",
+ "hyper",
+ "hyper-util",
  "ipnet",
  "kafka-protocol",
  "md-5",

@@ -140,6 +140,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         &args.data,
         address.ip(),
         args.lambda_runtime_host,
+        #[cfg(feature = "logs")]
+        store.clone(),
     )?);
     let app = Arc::new(App {
         #[cfg(feature = "lambda")]
@@ -175,6 +177,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         #[cfg(feature = "ec2")]
         api_address: address,
     });
+    #[cfg(all(feature = "lambda", feature = "logs"))]
+    if let Err(error) = app.functions.recover_logs().await {
+        tracing::warn!(%error,"Pending Lambda logs will be recovered when Docker is available");
+    }
     #[cfg(feature = "lambda")]
     app.function_urls.restore()?;
     #[cfg(feature = "msk")]

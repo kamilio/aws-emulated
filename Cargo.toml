@@ -28,12 +28,14 @@ iam = ["dep:chrono", "dep:percent-encoding", "dep:sha2"]
 ssm = ["dep:base64", "dep:regex"]
 sns = ["dep:base64", "dep:chrono", "dep:sha2", "dep:ipnet"]
 dynamodb = ["dep:base64", "dep:bigdecimal", "dep:crc", "dep:sha2"]
-lambda = ["dep:ipnet", "dep:hmac", "dep:base64", "dep:chrono", "dep:sha2", "dep:percent-encoding", "dep:zip", "dep:tar", "tokio/process"]
+lambda = ["dep:hyper", "dep:hyper-util", "dep:ipnet", "dep:hmac", "dep:base64", "dep:chrono", "dep:sha2", "dep:percent-encoding", "dep:zip", "dep:tar", "tokio/process"]
 
 logs = ["dep:base64", "dep:chrono"]
 
 [dependencies]
 axum = "0.8"
+hyper = { version = "1", features = ["client", "http1"], optional = true }
+hyper-util = { version = "0.1", features = ["tokio"], optional = true }
 hmac = { version = "0.12", optional = true }
 base64 = { version = "0.22", optional = true }
 bigdecimal = { version = "0.4", optional = true }
