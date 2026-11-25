@@ -240,3 +240,42 @@ def test_elasticache_replication_survives_service_module_switching(emulator):
     assert redis(group['NodeGroups'][0]['ReaderEndpoint'], 'GET', 'durable') == b'module-switch'
     assert s3.get_object(Bucket='replication-module-switch', Key='state')['Body'].read() == b'object'
     api.delete_replication_group(ReplicationGroupId='replicated')
+
+
+def test_elasticache_replication_failed_creation_stops_partial_native_group(emulator, tmp_path):
+    import socket
+    wrapper = tmp_path / 'fail-replicas.py'
+    wrapper.write_text('#!/usr/bin/env python3\nimport os, sys\nfrom pathlib import Path\n' + f'executable={str(runtime())!r}\n' + 'if len(sys.argv)>1 and sys.argv[1]!="--version" and "replicaof " in Path(sys.argv[1]).read_text():\n sys.exit(1)\nos.execv(executable,[executable,*sys.argv[1:]])\n')
+    wrapper.chmod(0o755)
+    process, endpoint, database = emulator('--redis-server', str(wrapper))
+    api = client(endpoint, 'elasticache')
+    create(api, 'healthy', NumCacheClusters=1, AutomaticFailoverEnabled=False, MultiAZEnabled=False)
+    healthy = ready(api, 'healthy')['NodeGroups'][0]['PrimaryEndpoint']
+    assert redis(healthy, 'SET', 'kept', 'alive') == b'OK'
+    with pytest.raises(ClientError, match='CacheRuntimeError'):
+        create(api, NumCacheClusters=2)
+    assert describe(api)['Status'] == 'create-failed'
+    try:
+        assert redis(healthy, 'GET', 'kept') == b'alive'
+        for node in api.describe_cache_clusters(ShowCacheNodeInfo=True)['CacheClusters']:
+            if node.get('ReplicationGroupId') != 'replicated':
+                continue
+            address = node['CacheNodes'][0]['Endpoint']
+            with socket.socket() as connection:
+                connection.settimeout(1)
+                assert connection.connect_ex((address['Address'], address['Port'])) != 0
+            assert node['CacheClusterStatus'] == 'failed'
+        process.terminate(); process.wait(timeout=20); emulator()
+        assert describe(api)['Status'] == 'create-failed'
+        assert redis(healthy, 'GET', 'kept') == b'alive'
+        for node in api.describe_cache_clusters(ShowCacheNodeInfo=True)['CacheClusters']:
+            if node.get('ReplicationGroupId') != 'replicated':
+                continue
+            address = node['CacheNodes'][0]['Endpoint']
+            with socket.socket() as connection:
+                connection.settimeout(1)
+                assert connection.connect_ex((address['Address'], address['Port'])) != 0
+    finally:
+        api.delete_replication_group(ReplicationGroupId='replicated')
+        api.delete_replication_group(ReplicationGroupId='healthy')
+    assert list(database.with_suffix('.elasticache').iterdir()) == []

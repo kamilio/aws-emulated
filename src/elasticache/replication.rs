@@ -218,6 +218,21 @@ async fn reconcile_group(
         return Ok(());
     }
     if group["Status"] == "create-failed" {
+        caches
+            .endpoints
+            .lock()
+            .await
+            .remove(required(&group, "ARN")?);
+        for name in names {
+            let mut doc = load(&*store.lock()?, &ctx, "cluster", &name)?;
+            if let Some(mut child) = live.remove(required(&doc["Local"], "Id")?) {
+                stop_child(&mut child).await;
+            }
+            wait_previous(&caches.directory(&doc)?).await?;
+            doc["CacheClusterStatus"] = json!("failed");
+            doc["CacheNodes"][0]["CacheNodeStatus"] = json!("failed");
+            save_cluster(store, &doc)?;
+        }
         return Ok(());
     }
     bind_endpoints(caches, &group).await?;
@@ -353,8 +368,9 @@ pub(super) async fn dispatch(
             .await;
             if let Err(error) = result {
                 group["Status"] = json!("create-failed");
+                group["NodeGroups"][0]["Status"] = json!("create-failed");
                 save_group(store, &group)?;
-                close_connections(caches, &group).await?;
+                reconcile_group(store, caches, live, group).await?;
                 return Err(error);
             }
             Ok(

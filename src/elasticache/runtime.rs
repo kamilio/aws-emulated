@@ -189,6 +189,12 @@ impl Caches {
                 )?;
                 continue;
             }
+            if let Some(name) = text(&doc, "ReplicationGroupId")
+                && load(&*store.lock()?, &ctx, "replicationgroup", name)?["Status"]
+                    == "create-failed"
+            {
+                continue;
+            }
             if doc["CacheClusterStatus"] == "failed" && doc["Local"]["Initialized"] != true {
                 continue;
             }
