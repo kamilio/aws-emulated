@@ -158,3 +158,46 @@ def test_elbv2_listener_failures_pagination_and_module_switch(emulator):
     for lb in lbs:api.delete_load_balancer(LoadBalancerArn=lb['LoadBalancerArn'])
     for subnet in subnets:ec2.delete_subnet(SubnetId=subnet)
     ec2.delete_vpc(VpcId=vpc)
+
+
+def test_create_retries_preserve_resources_targets_and_listener_sockets(emulator):
+    from concurrent.futures import ThreadPoolExecutor
+    process,endpoint,_=emulator();ec2=ec2_client(endpoint);api=client(endpoint);vpc,subnets=network(ec2)
+    tags=[{'Key':'Environment','Value':'local'},{'Key':'Owner','Value':'test'}]
+    lb_args={'Name':'replayed-lb','Subnets':subnets,'Tags':tags}
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        lbs=list(pool.map(lambda _:api.create_load_balancer(**lb_args)['LoadBalancers'][0],range(8)))
+    assert all(lb==lbs[0] for lb in lbs);lb=lbs[0];lb_arn=lb['LoadBalancerArn']
+    assert api.create_load_balancer(**{**lb_args,'Subnets':list(reversed(subnets)),'Tags':list(reversed(tags)),'SecurityGroups':lb['SecurityGroups'],'Scheme':'internet-facing','Type':'application','IpAddressType':'ipv4'})['LoadBalancers']==[lb]
+    error('DuplicateLoadBalancerName',api.create_load_balancer,**{**lb_args,'Scheme':'internal'})
+    error('DuplicateLoadBalancerName',api.create_load_balancer,**{**lb_args,'Tags':[{'Key':'Owner','Value':'changed'}]})
+    tg_args={'Name':'replayed-target','Protocol':'HTTP','Port':free_port(),'VpcId':vpc,'Tags':tags,'TargetType':'ip'}
+    tg=api.create_target_group(**tg_args)['TargetGroups'][0]['TargetGroupArn']
+    api.register_targets(TargetGroupArn=tg,Targets=[{'Id':'127.0.0.1'}])
+    api.modify_target_group_attributes(TargetGroupArn=tg,Attributes=[{'Key':'deregistration_delay.timeout_seconds','Value':'0'}])
+    listener_args={'LoadBalancerArn':lb_arn,'Port':free_port(),'Protocol':'HTTP','DefaultActions':[{'Type':'forward','TargetGroupArn':tg}]}
+    listener=api.create_listener(**listener_args)['Listeners'][0]
+    assert api.create_listener(**{**listener_args,'DefaultActions':[{'Type':'forward','Order':1,'ForwardConfig':{'TargetGroups':[{'TargetGroupArn':tg,'Weight':1}]}}]})['Listeners']==[listener]
+    error('DuplicateListener',api.create_listener,**{**listener_args,'DefaultActions':[{'Type':'fixed-response','FixedResponseConfig':{'StatusCode':'200','MessageBody':'different'}}]})
+    repeated=api.create_target_group(**{**tg_args,'Tags':list(reversed(tags)),'ProtocolVersion':'HTTP1','IpAddressType':'ipv4'})
+    assert repeated['TargetGroups'][0]['TargetGroupArn']==tg and repeated['TargetGroups'][0]['LoadBalancerArns']==[lb_arn]
+    error('DuplicateTargetGroupName',api.create_target_group,**{**tg_args,'Port':tg_args['Port']-1})
+    # Keep an active fixed response while replaying a different listener after restart.
+    fixed_args={'LoadBalancerArn':lb_arn,'Port':free_port(),'Protocol':'HTTP','DefaultActions':[{'Type':'fixed-response','FixedResponseConfig':{'StatusCode':'200','ContentType':'text/plain','MessageBody':'retry-safe'}}]}
+    fixed=api.create_listener(**fixed_args)['Listeners'][0]
+    assert api.create_listener(**{**fixed_args,'DefaultActions':[{'Type':'fixed-response','FixedResponseConfig':{'StatusCode':'200','MessageBody':'retry-safe'}}]})['Listeners']==[fixed]
+    session=requests.Session();session.trust_env=False;url=f'http://{lb["DNSName"]}:{fixed_args["Port"]}'
+    assert session.get(url,timeout=5).text=='retry-safe'
+    process.kill();process.wait(timeout=10);emulator()
+    assert api.create_load_balancer(**lb_args)['LoadBalancers']==[lb]
+    assert api.create_listener(**fixed_args)['Listeners']==[fixed]
+    assert api.create_listener(**listener_args)['Listeners']==[listener]
+    assert api.create_target_group(**tg_args)['TargetGroups'][0]['TargetGroupArn']==tg
+    assert len(api.describe_load_balancers()['LoadBalancers'])==1 and len(api.describe_target_groups()['TargetGroups'])==1
+    assert len(api.describe_listeners(LoadBalancerArn=lb_arn)['Listeners'])==2
+    assert session.get(url,timeout=5).text=='retry-safe'
+    assert len(api.describe_target_health(TargetGroupArn=tg)['TargetHealthDescriptions'])==1
+    assert {a['Key']:a['Value'] for a in api.describe_target_group_attributes(TargetGroupArn=tg)['Attributes']}['deregistration_delay.timeout_seconds']=='0'
+    api.delete_load_balancer(LoadBalancerArn=lb_arn);api.delete_target_group(TargetGroupArn=tg)
+    for subnet in subnets:ec2.delete_subnet(SubnetId=subnet)
+    ec2.delete_vpc(VpcId=vpc)

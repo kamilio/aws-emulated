@@ -1,6 +1,48 @@
 use super::*;
 use std::net::TcpListener;
 
+fn tag_set(value: &Value) -> BTreeSet<(&str, &str)> {
+    value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|tag| (text(tag, "Key"), text(tag, "Value")))
+        .collect()
+}
+fn action_settings(actions: &Value) -> Value {
+    let mut actions = actions.clone();
+    for action in actions.as_array_mut().into_iter().flatten() {
+        if action.get("Order").is_none() {
+            action["Order"] = json!(1);
+        }
+        if action["Type"] == "forward" {
+            action
+                .as_object_mut()
+                .expect("action")
+                .remove("ForwardConfig");
+        }
+        if action["Type"] == "fixed-response" {
+            let config = action["FixedResponseConfig"]
+                .as_object_mut()
+                .expect("fixed response");
+            config.entry("ContentType").or_insert(json!("text/plain"));
+            config.entry("MessageBody").or_insert(json!(""));
+        }
+        if action["Type"] == "redirect" {
+            let config = action["RedirectConfig"].as_object_mut().expect("redirect");
+            for (key, value) in [
+                ("Host", "#{host}"),
+                ("Path", "/#{path}"),
+                ("Port", "#{port}"),
+                ("Protocol", "#{protocol}"),
+                ("Query", "#{query}"),
+            ] {
+                config.entry(key).or_insert(json!(value));
+            }
+        }
+    }
+    actions
+}
 fn name(input: &Value) -> Result<&str, Error> {
     let name = required(input, "Name")?;
     if name.len() > 32
@@ -409,15 +451,6 @@ pub(super) fn handle(
                         return Err(Error::unsupported(k));
                     }
                 }
-                if resources(&tx, ctx, "loadbalancer")?
-                    .iter()
-                    .any(|(v, _)| v["LoadBalancerName"] == name)
-                {
-                    return Err(Error::new(
-                        "DuplicateLoadBalancerName",
-                        "Load balancer already exists",
-                    ));
-                }
                 let scheme = input["Scheme"].as_str().unwrap_or("internet-facing");
                 if !matches!(scheme, "internet-facing" | "internal") {
                     return Err(invalid("Invalid scheme"));
@@ -432,12 +465,48 @@ pub(super) fn handle(
                 );
                 let mut lb = json!({"LoadBalancerArn":arn(ctx,&format!("loadbalancer/app/{name}/{}",&id[..16])),"LoadBalancerName":name,"DNSName":address,"CanonicalHostedZoneId":"Z35SXDOTRQ7X7K","CreatedTime":chrono::Utc::now().to_rfc3339(),"Scheme":scheme,"Type":"application","IpAddressType":"ipv4","State":{"Code":"active"}});
                 network(&tx, ctx, input, &mut lb)?;
+                let requested_tags = tags(input)?;
+                if let Some((existing, private)) = resources(&tx, ctx, "loadbalancer")?
+                    .into_iter()
+                    .find(|(lb, _)| lb["LoadBalancerName"] == name)
+                {
+                    let expected_subnets = lb["AvailabilityZones"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|zone| text(zone, "SubnetId"))
+                        .collect::<BTreeSet<_>>();
+                    let actual_subnets = existing["AvailabilityZones"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|zone| text(zone, "SubnetId"))
+                        .collect::<BTreeSet<_>>();
+                    if ["Scheme", "Type", "IpAddressType", "VpcId"]
+                        .iter()
+                        .all(|field| existing[field] == lb[field])
+                        && expected_subnets == actual_subnets
+                        && strings(&existing, "SecurityGroups")
+                            .into_iter()
+                            .collect::<BTreeSet<_>>()
+                            == strings(&lb, "SecurityGroups")
+                                .into_iter()
+                                .collect::<BTreeSet<_>>()
+                        && tag_set(&private["tags"]) == tag_set(&requested_tags)
+                    {
+                        return Ok(json!({"LoadBalancers":[existing]}));
+                    }
+                    return Err(Error::new(
+                        "DuplicateLoadBalancerName",
+                        "A load balancer with this name has different settings",
+                    ));
+                }
                 save(
                     &tx,
                     ctx,
                     "loadbalancer",
                     &lb,
-                    &json!({"tags":tags(input)?,"attributes":defaults("loadbalancer")}),
+                    &json!({"tags":requested_tags,"attributes":defaults("loadbalancer")}),
                 )?;
                 json!({"LoadBalancers":[lb]})
             }
@@ -564,15 +633,6 @@ pub(super) fn handle(
             }
             "CreateTargetGroup" => {
                 let name = name(input)?;
-                if resources(&tx, ctx, "targetgroup")?
-                    .iter()
-                    .any(|(v, _)| v["TargetGroupName"] == name)
-                {
-                    return Err(Error::new(
-                        "DuplicateTargetGroupName",
-                        "Target group already exists",
-                    ));
-                }
                 let protocol = required(input, "Protocol")?;
                 if !matches!(protocol, "HTTP" | "HTTPS") {
                     return Err(Error::unsupported("Target protocol"));
@@ -596,12 +656,39 @@ pub(super) fn handle(
                 let id = uuid::Uuid::new_v4().simple().to_string();
                 let mut group = json!({"TargetGroupArn":arn(ctx,&format!("targetgroup/{name}/{}",&id[..16])),"TargetGroupName":name,"Protocol":protocol,"ProtocolVersion":"HTTP1","Port":integer(input,"Port",0,1,65535)?,"VpcId":vpc,"TargetType":kind,"IpAddressType":"ipv4","LoadBalancerArns":[]});
                 health(&mut group, input, true)?;
+                let requested_tags = tags(input)?;
+                if let Some((mut existing, private)) = resources(&tx, ctx, "targetgroup")?
+                    .into_iter()
+                    .find(|(g, _)| g["TargetGroupName"] == name)
+                {
+                    if group
+                        .as_object()
+                        .expect("group")
+                        .iter()
+                        .all(|(key, value)| {
+                            matches!(key.as_str(), "TargetGroupArn" | "LoadBalancerArns")
+                                || existing[key] == *value
+                        })
+                        && tag_set(&private["tags"]) == tag_set(&requested_tags)
+                    {
+                        existing["LoadBalancerArns"] = json!(associations(
+                            &tx,
+                            ctx,
+                            required(&existing, "TargetGroupArn")?
+                        )?);
+                        return Ok(json!({"TargetGroups":[existing]}));
+                    }
+                    return Err(Error::new(
+                        "DuplicateTargetGroupName",
+                        "A target group with this name has different settings",
+                    ));
+                }
                 save(
                     &tx,
                     ctx,
                     "targetgroup",
                     &group,
-                    &json!({"tags":tags(input)?,"attributes":defaults("targetgroup"),"targets":[]}),
+                    &json!({"tags":requested_tags,"attributes":defaults("targetgroup"),"targets":[]}),
                 )?;
                 json!({"TargetGroups":[group]})
             }
@@ -681,9 +768,16 @@ pub(super) fn handle(
                         && other["Port"] == listener["Port"]
                         && other["ListenerArn"] != listener["ListenerArn"]
                     {
+                        if creating
+                            && other["Protocol"] == listener["Protocol"]
+                            && action_settings(&other["DefaultActions"])
+                                == action_settings(&listener["DefaultActions"])
+                        {
+                            return Ok(json!({"Listeners":[other]}));
+                        }
                         return Err(Error::new(
                             "DuplicateListener",
-                            "Listener port already exists",
+                            "Listener port already exists with different settings",
                         ));
                     }
                 }
