@@ -28,6 +28,9 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = "2"
 uuid = { version = "1", features = ["v4"] }
+roxmltree = "0.21"
+crc = "3"
+sha1 = "0.10"
 
 [profile.dev]
 debug = 0

@@ -2,6 +2,7 @@ mod ec2;
 mod kafka;
 mod msk;
 mod protocol;
+mod s3;
 mod sqs;
 mod store;
 
@@ -108,7 +109,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }),
         )
         .fallback(dispatch)
-        .layer(DefaultBodyLimit::max(16 * 1024 * 1024))
+        .layer(DefaultBodyLimit::max(128 * 1024 * 1024))
         .with_state(app.clone());
     tracing::info!(%address, "AWS endpoint listening");
     let result = axum::serve(listener, router)
@@ -152,6 +153,9 @@ async fn dispatch(
         return response;
     }
     let context = protocol::Context::from_request(&headers, &uri, &app.endpoint);
+    if s3::is_request(&method, &uri, &headers) {
+        return s3::handle(&app.store, &context, &method, &uri, &headers, body);
+    }
     let request = match protocol::Request::parse(&method, &uri, &headers, &body) {
         Ok(request) => request,
         Err(error) => return error.json_response(),

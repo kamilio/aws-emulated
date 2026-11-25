@@ -41,6 +41,7 @@ Credentials select local state; they are not authenticated against AWS. A twelve
 
 | Service | Implemented and exercised | Material gaps |
 | --- | --- | --- |
+| S3 | Persistent buckets and objects, versions/delete markers, conditional writes, byte ranges, checksums, copies, tags, listing/pagination, presigned URL routing; Terraform bucket configuration and objects | Multipart uploads, streaming aws-chunked bodies, lifecycle/replication/notifications, KMS and signature/policy enforcement absent; 128 MiB request limit |
 | SQS | Standard/FIFO queues, send/receive/delete, batches, visibility, long polling, delay, deduplication, dead letters, attributes, tags, JSON and Query/XML, restart persistence | Partial validation and policy semantics; no encryption or IAM enforcement; incomplete API coverage |
 | EC2 | VPCs, subnets, security groups and rules, network interfaces with IPv4 allocation, secondary addresses and attributes, tags, filters, DNS attributes; route tables, subnet/main associations, IPv4 routes, internet gateways, and default ACL metadata; QEMU instance launch/stop/start/termination, console output, root volumes and crash recovery | No VPC traffic routing or firewall enforcement; most EC2 APIs absent; see VM limits below |
 | MSK | Cluster/configuration CRUD, revisions, tags, v1/v2 reads, nodes, bootstrap brokers; real Kafka topics, replication, produce/consume, consumer groups, crash recovery | PLAINTEXT/unauthenticated only; no serverless, TLS/SASL/IAM, cluster updates or scaling; incomplete pagination and configuration coverage |
@@ -48,7 +49,15 @@ Credentials select local state; they are not authenticated against AWS. A twelve
 
 MSK supports `auto.create.topics.enable` and `default.replication.factor` configuration properties. Other properties fail explicitly. `kafkaVersion` is control-plane metadata, not a selection of a different broker binary. Redpanda implements Kafka's protocol and does not reproduce every Apache Kafka behavior. A small Rust proxy translates even replication counts in `CreateTopics` into explicit assignments, which Redpanda accepts.
 
-Other Floci services, including S3, DynamoDB, IAM, KMS, Lambda, ECS, RDS, ELB, and CloudWatch, remain unimplemented.
+Other Floci services, including DynamoDB, IAM, KMS, Lambda, ECS, RDS, ELB, and CloudWatch, remain unimplemented.
+
+## S3 coverage
+
+S3 object data and version history persist transactionally in SQLite. Conditional writes are atomic, including `If-None-Match: *` used by Terraform S3 state locks. Path-style endpoints work with the SDK and Terraform; virtual-host requests require DNS resolving the bucket-prefixed hostname to this server. Presigned URL requests route locally, but signatures and expiry are not authenticated.
+
+Bucket policy, public-access-block, ownership, and AES256 encryption settings are stored as API configuration. They do not enforce access policy or encrypt the local SQLite file. KMS and customer-provided encryption fail explicitly. Object writes are currently buffered and limited to 128 MiB per request; multipart uploads and AWS chunked payload encoding remain unsupported.
+
+The S3 SDK tests cover version suspension, delete markers, simultaneous lock acquisition, checksums, ranges, unusual key names, presigned URLs, and crash recovery. Floci's 23 basic S3 tests pass, including a 25 MiB upload; its six multipart checksum tests are outside current coverage.
 
 ## EC2 workloads
 

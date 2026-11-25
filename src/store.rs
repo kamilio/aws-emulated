@@ -27,7 +27,28 @@ impl Store {
         connection.pragma_update(None, "foreign_keys", true)?;
         connection.busy_timeout(std::time::Duration::from_secs(5))?;
         connection.execute_batch(
-            "CREATE TABLE IF NOT EXISTS queues (
+            "CREATE TABLE IF NOT EXISTS s3_buckets (
+                name TEXT PRIMARY KEY,
+                account TEXT NOT NULL,
+                region TEXT NOT NULL,
+                created INTEGER NOT NULL,
+                configuration TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS s3_objects (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                bucket TEXT NOT NULL REFERENCES s3_buckets(name) ON DELETE CASCADE,
+                key TEXT NOT NULL,
+                version TEXT NOT NULL,
+                deleted INTEGER NOT NULL,
+                body BLOB NOT NULL,
+                modified INTEGER NOT NULL,
+                etag TEXT NOT NULL,
+                headers TEXT NOT NULL,
+                tags TEXT NOT NULL,
+                UNIQUE(bucket,key,version)
+            );
+            CREATE INDEX IF NOT EXISTS s3_object_keys ON s3_objects(bucket,key,id);
+            CREATE TABLE IF NOT EXISTS queues (
                 id INTEGER PRIMARY KEY,
                 account TEXT NOT NULL,
                 region TEXT NOT NULL,

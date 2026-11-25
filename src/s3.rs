@@ -1,0 +1,1448 @@
+use crate::{
+    protocol::{Context, Error},
+    store::Store,
+};
+use axum::{
+    body::Bytes,
+    http::{HeaderMap, Method, StatusCode, Uri},
+    response::{IntoResponse, Response},
+};
+use base64::{
+    Engine,
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+};
+use md5::{Digest, Md5};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+
+const NS: &str = "http://s3.amazonaws.com/doc/2006-03-01/";
+const URL_CHARS: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'_')
+    .remove(b'.')
+    .remove(b'~');
+
+pub fn is_request(method: &Method, uri: &Uri, headers: &HeaderMap) -> bool {
+    if header(headers, "authorization").contains("/s3/aws4_request") {
+        return true;
+    }
+    if uri.path().starts_with("/v1/")
+        || uri.path().starts_with("/api/v2/")
+        || headers.contains_key("x-amz-target")
+    {
+        return false;
+    }
+    if uri.query().is_some_and(|query| {
+        url::form_urlencoded::parse(query.as_bytes()).any(|(key, _)| key == "Action")
+    }) {
+        return false;
+    }
+    matches!(
+        *method,
+        Method::GET | Method::HEAD | Method::PUT | Method::DELETE
+    ) || (method == Method::POST
+        && !header(headers, "content-type").starts_with("application/x-www-form-urlencoded"))
+}
+
+pub fn handle(
+    store: &Store,
+    ctx: &Context,
+    method: &Method,
+    uri: &Uri,
+    headers: &HeaderMap,
+    body: Bytes,
+) -> Response {
+    let result = dispatch(store, ctx, method, uri, headers, &body);
+    let mut response = result.unwrap_or_else(|error| {
+        xml_response(
+            error.status,
+            "Error",
+            &format!(
+                "{}{}{}",
+                field("Code", &error.code),
+                field("Message", &error.message),
+                field("RequestId", &uuid::Uuid::new_v4().to_string())
+            ),
+        )
+    });
+    if method == Method::HEAD {
+        *response.body_mut() = axum::body::Body::empty();
+    }
+    response
+}
+
+fn dispatch(
+    store: &Store,
+    ctx: &Context,
+    method: &Method,
+    uri: &Uri,
+    headers: &HeaderMap,
+    body: &[u8],
+) -> Result<Response, Error> {
+    let query: BTreeMap<String, String> =
+        url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes())
+            .into_owned()
+            .collect();
+    let path = decode(uri.path().strip_prefix('/').unwrap_or_default())?;
+    let host = header(headers, "host")
+        .split(':')
+        .next()
+        .unwrap_or_default();
+    let endpoint = url::Url::parse(&ctx.endpoint).map_err(|e| Error::internal(e.to_string()))?;
+    let virtual_bucket = endpoint
+        .host_str()
+        .and_then(|base| host.strip_suffix(&format!(".{base}")))
+        .or_else(|| host.split_once(".s3.").map(|(bucket, _)| bucket));
+    let (bucket, key) = if let Some(bucket) = virtual_bucket {
+        (bucket, path.as_str())
+    } else {
+        path.split_once('/').unwrap_or((&path, ""))
+    };
+    let mut db = store.lock()?;
+    let tx = db.transaction()?;
+    let result = if bucket.is_empty() {
+        if method != Method::GET {
+            return Err(Error::unsupported("S3 root operation"));
+        }
+        let mut statement =
+            tx.prepare("SELECT name,created FROM s3_buckets WHERE account=?1 ORDER BY name")?;
+        let buckets = statement
+            .query_map([&ctx.account], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut content = format!("<Owner>{}</Owner><Buckets>", field("ID", &ctx.account));
+        for (name, created) in buckets {
+            content.push_str(&format!(
+                "<Bucket>{}{}</Bucket>",
+                field("Name", &name),
+                field("CreationDate", &timestamp(created))
+            ));
+        }
+        content.push_str("</Buckets>");
+        xml_response(StatusCode::OK, "ListAllMyBucketsResult", &content)
+    } else if method == Method::PUT && key.is_empty() && query.is_empty() {
+        if !(3..=63).contains(&bucket.len())
+            || bucket.parse::<std::net::Ipv4Addr>().is_ok()
+            || !bucket
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.')
+            || !bucket.as_bytes()[0].is_ascii_alphanumeric()
+            || !bucket.as_bytes()[bucket.len() - 1].is_ascii_alphanumeric()
+            || bucket.contains("..")
+        {
+            return Err(s3_error(
+                StatusCode::BAD_REQUEST,
+                "InvalidBucketName",
+                "The specified bucket is not valid",
+            ));
+        }
+        let existing: Option<String> = tx
+            .query_row(
+                "SELECT account FROM s3_buckets WHERE name=?1",
+                [bucket],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(owner) = existing {
+            if owner != ctx.account {
+                return Err(s3_error(
+                    StatusCode::CONFLICT,
+                    "BucketAlreadyExists",
+                    "The bucket name is already in use",
+                ));
+            }
+            if ctx.region != "us-east-1" {
+                return Err(s3_error(
+                    StatusCode::CONFLICT,
+                    "BucketAlreadyOwnedByYou",
+                    "You already own this bucket",
+                ));
+            }
+        } else {
+            let location = if body.is_empty() {
+                ctx.region.clone()
+            } else {
+                let document = xml(body)?;
+                text(&document, "LocationConstraint")
+                    .unwrap_or(&ctx.region)
+                    .to_owned()
+            };
+            let mut configuration = json!({});
+            if !body.is_empty() {
+                let document = xml(body)?;
+                if document.descendants().any(|n| n.has_tag_name("Tags")) {
+                    validate_tags(&document)?;
+                    configuration["tagging"] = json!(format!(
+                        "<Tagging xmlns=\"{NS}\">{}</Tagging>",
+                        serialize_tags(&document)
+                    ));
+                }
+            }
+            if header(headers, "x-amz-bucket-object-lock-enabled") == "true" {
+                return Err(Error::unsupported("S3 object locking"));
+            }
+            tx.execute("INSERT INTO s3_buckets(name,account,region,created,configuration) VALUES(?1,?2,?3,?4,?5)",params![bucket,ctx.account,location,now(),configuration.to_string()])?;
+        }
+        response(
+            StatusCode::OK,
+            &[("location", format!("/{bucket}"))],
+            Vec::new(),
+        )?
+    } else {
+        let (owner, region, configuration): (String, String, String) = tx
+            .query_row(
+                "SELECT account,region,configuration FROM s3_buckets WHERE name=?1",
+                [bucket],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?
+            .ok_or_else(|| {
+                s3_error(
+                    StatusCode::NOT_FOUND,
+                    "NoSuchBucket",
+                    "The specified bucket does not exist",
+                )
+            })?;
+        if owner != ctx.account {
+            return Err(s3_error(
+                StatusCode::FORBIDDEN,
+                "AccessDenied",
+                "The bucket belongs to a different local account",
+            ));
+        }
+        if headers.contains_key("x-amz-expected-bucket-owner")
+            && header(headers, "x-amz-expected-bucket-owner") != owner
+        {
+            return Err(s3_error(
+                StatusCode::FORBIDDEN,
+                "AccessDenied",
+                "Unexpected bucket owner",
+            ));
+        }
+        let config: Value = serde_json::from_str(&configuration)?;
+        if key.is_empty() {
+            bucket_operation(&tx, ctx, method, bucket, &region, &query, &config, body)?
+        } else {
+            object_operation(&tx, method, bucket, key, &query, headers, &config, body)?
+        }
+    };
+    tx.commit()?;
+    Ok(result)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bucket_operation(
+    db: &Connection,
+    ctx: &Context,
+    method: &Method,
+    bucket: &str,
+    region: &str,
+    query: &BTreeMap<String, String>,
+    config: &Value,
+    body: &[u8],
+) -> Result<Response, Error> {
+    if method == Method::HEAD {
+        return response(
+            StatusCode::OK,
+            &[("x-amz-bucket-region", region.to_owned())],
+            Vec::new(),
+        );
+    }
+    if query.contains_key("location") && method == Method::GET {
+        return Ok(xml_response(
+            StatusCode::OK,
+            "LocationConstraint",
+            &escape(if region == "us-east-1" { "" } else { region }),
+        ));
+    }
+    if query.contains_key("delete") && method == Method::POST {
+        let document = xml(body)?;
+        let quiet = text(&document, "Quiet") == Some("true");
+        let mut result = String::new();
+        let entries = document
+            .descendants()
+            .filter(|n| n.has_tag_name("Object"))
+            .collect::<Vec<_>>();
+        if entries.is_empty() || entries.len() > 1000 {
+            return Err(invalid("DeleteObjects requires 1 to 1000 objects"));
+        }
+        for entry in entries {
+            let key = child_text(entry, "Key").ok_or_else(|| invalid("Missing object key"))?;
+            let version = child_text(entry, "VersionId");
+            let (id, marker) = delete_object(db, bucket, key, version, config)?;
+            if !quiet {
+                result.push_str(&format!(
+                    "<Deleted>{}{}{}{}</Deleted>",
+                    field("Key", key),
+                    version.map(|v| field("VersionId", v)).unwrap_or_default(),
+                    if marker {
+                        field("DeleteMarker", "true")
+                    } else {
+                        String::new()
+                    },
+                    if marker {
+                        field("DeleteMarkerVersionId", &id)
+                    } else {
+                        String::new()
+                    }
+                ));
+            }
+        }
+        return Ok(xml_response(StatusCode::OK, "DeleteResult", &result));
+    }
+    if query.contains_key("versions") && method == Method::GET {
+        return list_versions(db, bucket, query);
+    }
+    let operation = [
+        "tagging",
+        "versioning",
+        "policy",
+        "encryption",
+        "ownershipControls",
+        "publicAccessBlock",
+        "acl",
+        "logging",
+        "lifecycle",
+        "replication",
+        "website",
+        "cors",
+        "notification",
+        "accelerate",
+        "requestPayment",
+        "object-lock",
+        "policyStatus",
+    ]
+    .into_iter()
+    .find(|name| query.contains_key(*name));
+    if let Some(operation) = operation {
+        if operation == "acl" && method == Method::GET {
+            return Ok(xml_response(
+                StatusCode::OK,
+                "AccessControlPolicy",
+                &format!(
+                    "<Owner>{}</Owner><AccessControlList><Grant><Grantee xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xsi:type=\"CanonicalUser\">{}</Grantee><Permission>FULL_CONTROL</Permission></Grant></AccessControlList>",
+                    field("ID", &ctx.account),
+                    field("ID", &ctx.account)
+                ),
+            ));
+        }
+        if method == Method::GET {
+            if let Some(saved) = config[operation].as_str() {
+                return response(
+                    StatusCode::OK,
+                    &[(
+                        "content-type",
+                        if operation == "policy" {
+                            "application/json"
+                        } else {
+                            "application/xml"
+                        }
+                        .into(),
+                    )],
+                    saved.as_bytes().to_vec(),
+                );
+            }
+            let default = match operation {
+                "versioning" => Some(("VersioningConfiguration", "")),
+                "logging" => Some(("BucketLoggingStatus", "")),
+                "notification" => Some(("NotificationConfiguration", "")),
+                "accelerate" => Some(("AccelerateConfiguration", "")),
+                "requestPayment" => {
+                    Some(("RequestPaymentConfiguration", "<Payer>BucketOwner</Payer>"))
+                }
+                "encryption" => Some((
+                    "ServerSideEncryptionConfiguration",
+                    "<Rule><ApplyServerSideEncryptionByDefault><SSEAlgorithm>AES256</SSEAlgorithm></ApplyServerSideEncryptionByDefault></Rule>",
+                )),
+                _ => None,
+            };
+            if let Some((root, content)) = default {
+                return Ok(xml_response(StatusCode::OK, root, content));
+            }
+            let code = match operation {
+                "tagging" => "NoSuchTagSet",
+                "policy" | "policyStatus" => "NoSuchBucketPolicy",
+                "ownershipControls" => "OwnershipControlsNotFoundError",
+                "publicAccessBlock" => "NoSuchPublicAccessBlockConfiguration",
+                "lifecycle" => "NoSuchLifecycleConfiguration",
+                "replication" => "ReplicationConfigurationNotFoundError",
+                "website" => "NoSuchWebsiteConfiguration",
+                "cors" => "NoSuchCORSConfiguration",
+                "object-lock" => "ObjectLockConfigurationNotFoundError",
+                _ => "NoSuchConfiguration",
+            };
+            return Err(s3_error(
+                StatusCode::NOT_FOUND,
+                code,
+                "The requested bucket configuration does not exist",
+            ));
+        }
+        let mut config = config.clone();
+        if method == Method::DELETE {
+            config
+                .as_object_mut()
+                .expect("bucket configuration")
+                .remove(operation);
+        } else if method == Method::PUT {
+            if operation == "policy" {
+                let _: Value = serde_json::from_slice(body).map_err(|_| {
+                    s3_error(
+                        StatusCode::BAD_REQUEST,
+                        "MalformedPolicy",
+                        "Invalid policy JSON",
+                    )
+                })?;
+            } else {
+                let document = xml(body)?;
+                match operation {
+                    "versioning" => {
+                        if !matches!(text(&document, "Status"), Some("Enabled" | "Suspended")) {
+                            return Err(invalid("Versioning status must be Enabled or Suspended"));
+                        }
+                        if text(&document, "MfaDelete").is_some()
+                            || text(&document, "MFADelete").is_some()
+                        {
+                            return Err(Error::unsupported("S3 MFA delete"));
+                        }
+                    }
+                    "tagging" => validate_tags(&document)?,
+                    "encryption" => {
+                        if document
+                            .descendants()
+                            .any(|n| n.has_tag_name("SSEAlgorithm") && n.text() != Some("AES256"))
+                        {
+                            return Err(Error::unsupported("S3 KMS encryption"));
+                        }
+                    }
+                    "ownershipControls" => {
+                        if !matches!(
+                            text(&document, "ObjectOwnership"),
+                            Some("BucketOwnerEnforced" | "BucketOwnerPreferred" | "ObjectWriter")
+                        ) {
+                            return Err(invalid("Invalid object ownership"));
+                        }
+                    }
+                    "publicAccessBlock" => {}
+                    _ => return Err(Error::unsupported(&format!("S3 {operation} configuration"))),
+                }
+            }
+            config[operation] = json!(
+                std::str::from_utf8(body).map_err(|_| invalid("Invalid UTF-8 configuration"))?
+            );
+        } else {
+            return Err(Error::unsupported("S3 bucket configuration method"));
+        }
+        db.execute(
+            "UPDATE s3_buckets SET configuration=?2 WHERE name=?1",
+            params![bucket, config.to_string()],
+        )?;
+        return response(
+            if method == Method::DELETE {
+                StatusCode::NO_CONTENT
+            } else {
+                StatusCode::OK
+            },
+            &[],
+            Vec::new(),
+        );
+    }
+    if method == Method::GET {
+        return list_objects(db, bucket, query);
+    }
+    if method == Method::DELETE {
+        let count: i64 = db.query_row(
+            "SELECT COUNT(*) FROM s3_objects WHERE bucket=?1",
+            [bucket],
+            |r| r.get(0),
+        )?;
+        if count != 0 {
+            return Err(s3_error(
+                StatusCode::CONFLICT,
+                "BucketNotEmpty",
+                "The bucket is not empty",
+            ));
+        }
+        db.execute("DELETE FROM s3_buckets WHERE name=?1", [bucket])?;
+        return response(StatusCode::NO_CONTENT, &[], Vec::new());
+    }
+    Err(Error::unsupported("S3 bucket operation"))
+}
+
+struct Object {
+    version: String,
+    deleted: bool,
+    body: Vec<u8>,
+    size: usize,
+    modified: i64,
+    etag: String,
+    headers: BTreeMap<String, String>,
+    tags: String,
+}
+
+fn load_object(
+    db: &Connection,
+    bucket: &str,
+    key: &str,
+    version: Option<&str>,
+    data: bool,
+) -> Result<Option<Object>, Error> {
+    let row = db.query_row("SELECT version,deleted,CASE WHEN ?4 THEN body ELSE x'' END,length(body),modified,etag,headers,tags FROM s3_objects WHERE bucket=?1 AND key=?2 AND (?3 IS NULL OR version=?3) ORDER BY id DESC LIMIT 1",params![bucket,key,version,data],|r|Ok((r.get::<_,String>(0)?,r.get::<_,bool>(1)?,r.get::<_,Vec<u8>>(2)?,r.get::<_,i64>(3)? as usize,r.get::<_,i64>(4)?,r.get::<_,String>(5)?,r.get::<_,String>(6)?,r.get::<_,String>(7)?))).optional()?;
+    row.map(
+        |(version, deleted, body, size, modified, etag, headers, tags)| {
+            Ok(Object {
+                version,
+                deleted,
+                body,
+                size,
+                modified,
+                etag,
+                headers: serde_json::from_str(&headers)?,
+                tags,
+            })
+        },
+    )
+    .transpose()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn object_operation(
+    db: &Connection,
+    method: &Method,
+    bucket: &str,
+    key: &str,
+    query: &BTreeMap<String, String>,
+    headers: &HeaderMap,
+    config: &Value,
+    body: &[u8],
+) -> Result<Response, Error> {
+    if key.len() > 1024 {
+        return Err(s3_error(
+            StatusCode::BAD_REQUEST,
+            "KeyTooLongError",
+            "The object key is too long",
+        ));
+    }
+    if query.keys().any(|key| {
+        !matches!(
+            key.as_str(),
+            "versionId"
+                | "tagging"
+                | "attributes"
+                | "uploads"
+                | "uploadId"
+                | "x-id"
+                | "AWSAccessKeyId"
+                | "Signature"
+                | "Expires"
+        ) && !key.starts_with("X-Amz-")
+            && !key.starts_with("response-")
+    }) {
+        return Err(Error::unsupported("S3 object subresource"));
+    }
+    let version = query.get("versionId").map(String::as_str);
+    if query.contains_key("uploads") || query.contains_key("uploadId") {
+        return Err(Error::unsupported("S3 multipart upload"));
+    }
+    if method == Method::DELETE && !query.contains_key("tagging") {
+        let existing = load_object(db, bucket, key, version, false)?;
+        conditions(headers, existing.as_ref().filter(|o| !o.deleted), false)?;
+        let (id, marker) = delete_object(db, bucket, key, version, config)?;
+        let mut result = vec![];
+        if version.is_some() || config.get("versioning").is_some() {
+            result.push(("x-amz-version-id", id));
+        }
+        if marker {
+            result.push(("x-amz-delete-marker", "true".into()));
+        }
+        return response(StatusCode::NO_CONTENT, &result, Vec::new());
+    }
+    if method == Method::PUT && !query.contains_key("tagging") {
+        if version.is_some() {
+            return Err(invalid("A new object cannot specify versionId"));
+        }
+        let existing = load_object(db, bucket, key, None, false)?;
+        conditions(headers, existing.as_ref().filter(|o| !o.deleted), false)?;
+        let mut stored_headers: BTreeMap<String, String> = headers
+            .iter()
+            .filter(|(name, _)| {
+                name.as_str().starts_with("x-amz-meta-")
+                    || matches!(
+                        name.as_str(),
+                        "content-type"
+                            | "content-encoding"
+                            | "content-disposition"
+                            | "content-language"
+                            | "cache-control"
+                            | "expires"
+                    )
+            })
+            .map(|(name, value)| {
+                Ok((
+                    name.to_string(),
+                    value
+                        .to_str()
+                        .map_err(|_| invalid("Invalid metadata header"))?
+                        .to_owned(),
+                ))
+            })
+            .collect::<Result<_, Error>>()?;
+        let mut tags = tag_header(header(headers, "x-amz-tagging"))?;
+        if !header(headers, "x-amz-server-side-encryption").is_empty()
+            && header(headers, "x-amz-server-side-encryption") != "AES256"
+            || headers.contains_key("x-amz-server-side-encryption-customer-algorithm")
+        {
+            return Err(Error::unsupported("S3 KMS or customer encryption"));
+        }
+        if headers.contains_key("x-amz-object-lock-mode") {
+            return Err(Error::unsupported("S3 object locking"));
+        }
+        let copy = !header(headers, "x-amz-copy-source").is_empty();
+        let source;
+        let data = if copy {
+            let encoded = header(headers, "x-amz-copy-source");
+            let (path, query) = encoded.split_once('?').unwrap_or((encoded, ""));
+            let path = decode(path)?;
+            let (source_bucket, source_key) = path
+                .trim_start_matches('/')
+                .split_once('/')
+                .ok_or_else(|| invalid("Invalid copy source"))?;
+            let same_account: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM s3_buckets WHERE name=?1 AND account=(SELECT account FROM s3_buckets WHERE name=?2))",params![source_bucket,bucket],|r|r.get(0))?;
+            if !same_account {
+                return Err(s3_error(
+                    StatusCode::FORBIDDEN,
+                    "AccessDenied",
+                    "The copy source is not owned by this local account",
+                ));
+            }
+            let source_version = url::form_urlencoded::parse(query.as_bytes())
+                .find(|(k, _)| k == "versionId")
+                .map(|(_, v)| v.into_owned());
+            source = load_object(
+                db,
+                source_bucket,
+                source_key,
+                source_version.as_deref(),
+                true,
+            )?
+            .filter(|o| !o.deleted)
+            .ok_or_else(|| {
+                s3_error(
+                    StatusCode::NOT_FOUND,
+                    "NoSuchKey",
+                    "The copy source does not exist",
+                )
+            })?;
+            if header(headers, "x-amz-metadata-directive") != "REPLACE" {
+                stored_headers = source.headers.clone();
+            }
+            if header(headers, "x-amz-tagging-directive") != "REPLACE" {
+                tags = source.tags.clone();
+            }
+            source.body.as_slice()
+        } else {
+            body
+        };
+        if header(headers, "content-encoding")
+            .split(',')
+            .any(|s| s.trim() == "aws-chunked")
+        {
+            return Err(Error::unsupported("S3 aws-chunked payload encoding"));
+        }
+        let algorithm = if !header(headers, "x-amz-checksum-algorithm").is_empty() {
+            header(headers, "x-amz-checksum-algorithm")
+        } else {
+            header(headers, "x-amz-sdk-checksum-algorithm")
+        };
+        for name in ["sha256", "sha1", "crc32", "crc32c", "crc64nvme"] {
+            let key = format!("x-amz-checksum-{name}");
+            if let Some(checksum) = headers.get(&key) {
+                let actual = digest(name, data)?;
+                if checksum.to_str().unwrap_or_default() != actual {
+                    return Err(s3_error(
+                        StatusCode::BAD_REQUEST,
+                        "BadDigest",
+                        "The supplied checksum does not match the object",
+                    ));
+                }
+                stored_headers.insert(key, actual);
+                stored_headers.insert("x-amz-checksum-type".into(), "FULL_OBJECT".into());
+            }
+        }
+        if !algorithm.is_empty() {
+            stored_headers.insert(
+                format!("x-amz-checksum-{}", algorithm.to_ascii_lowercase()),
+                digest(&algorithm.to_ascii_lowercase(), data)?,
+            );
+            stored_headers.insert("x-amz-checksum-type".into(), "FULL_OBJECT".into());
+        }
+        if copy {
+            let algorithms = stored_headers
+                .keys()
+                .filter_map(|key| key.strip_prefix("x-amz-checksum-"))
+                .filter(|name| *name != "type")
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            for algorithm in algorithms {
+                stored_headers.insert(
+                    format!("x-amz-checksum-{algorithm}"),
+                    digest(&algorithm, data)?,
+                );
+            }
+            if stored_headers.contains_key("x-amz-checksum-type") {
+                stored_headers.insert("x-amz-checksum-type".into(), "FULL_OBJECT".into());
+            }
+        }
+        if !header(headers, "content-md5").is_empty()
+            && header(headers, "content-md5") != STANDARD.encode(Md5::digest(data))
+        {
+            return Err(s3_error(
+                StatusCode::BAD_REQUEST,
+                "BadDigest",
+                "Content-MD5 does not match the object",
+            ));
+        }
+        stored_headers
+            .entry("content-type".into())
+            .or_insert_with(|| "binary/octet-stream".into());
+        stored_headers.insert("x-amz-server-side-encryption".into(), "AES256".into());
+        let etag = format!("\"{:x}\"", Md5::digest(data));
+        let modified = now();
+        let version = write_object(
+            db,
+            bucket,
+            key,
+            config,
+            data,
+            &etag,
+            &stored_headers,
+            &tags,
+            modified,
+        )?;
+        let mut result = vec![
+            ("etag", etag.clone()),
+            ("x-amz-server-side-encryption", "AES256".into()),
+        ];
+        if config.get("versioning").is_some() {
+            result.push(("x-amz-version-id", version));
+        }
+        if copy {
+            let mut content = format!(
+                "{}{}",
+                field("ETag", &etag),
+                field("LastModified", &timestamp(modified))
+            );
+            for (key, value) in &stored_headers {
+                if let Some(name) = checksum_field(key) {
+                    content.push_str(&field(name, value));
+                }
+            }
+            let mut response = xml_response(StatusCode::OK, "CopyObjectResult", &content);
+            for (key, value) in result {
+                response.headers_mut().insert(
+                    axum::http::HeaderName::from_bytes(key.as_bytes())
+                        .map_err(|_| invalid("Invalid header"))?,
+                    value.parse().map_err(|_| invalid("Invalid header"))?,
+                );
+            }
+            return Ok(response);
+        }
+        for (key, value) in &stored_headers {
+            if key.starts_with("x-amz-checksum-") {
+                result.push((key.as_str(), value.clone()));
+            }
+        }
+        return response(StatusCode::OK, &result, Vec::new());
+    }
+    let object = load_object(
+        db,
+        bucket,
+        key,
+        version,
+        method == Method::GET
+            && !query.contains_key("tagging")
+            && !query.contains_key("attributes"),
+    )?
+    .ok_or_else(|| {
+        s3_error(
+            StatusCode::NOT_FOUND,
+            if version.is_some() {
+                "NoSuchVersion"
+            } else {
+                "NoSuchKey"
+            },
+            "The specified object does not exist",
+        )
+    })?;
+    if object.deleted {
+        let status = if version.is_some() {
+            StatusCode::METHOD_NOT_ALLOWED
+        } else {
+            StatusCode::NOT_FOUND
+        };
+        let mut response = xml_response(status, "Error", &field("Code", "NoSuchKey"));
+        response
+            .headers_mut()
+            .insert("x-amz-delete-marker", "true".parse().expect("header"));
+        response.headers_mut().insert(
+            "x-amz-version-id",
+            object
+                .version
+                .parse()
+                .map_err(|_| invalid("Invalid version"))?,
+        );
+        return Ok(response);
+    }
+    if query.contains_key("tagging") {
+        if method == Method::GET {
+            return Ok(xml_response(StatusCode::OK, "Tagging", &object.tags));
+        }
+        let tags = if method == Method::DELETE {
+            "<TagSet/>".into()
+        } else if method == Method::PUT {
+            let document = xml(body)?;
+            validate_tags(&document)?;
+            serialize_tags(&document)
+        } else {
+            return Err(Error::unsupported("S3 object tagging method"));
+        };
+        db.execute(
+            "UPDATE s3_objects SET tags=?4 WHERE bucket=?1 AND key=?2 AND version=?3",
+            params![bucket, key, object.version, tags],
+        )?;
+        return response(
+            if method == Method::DELETE {
+                StatusCode::NO_CONTENT
+            } else {
+                StatusCode::OK
+            },
+            &[],
+            Vec::new(),
+        );
+    }
+    if method != Method::GET && method != Method::HEAD {
+        return Err(Error::unsupported("S3 object operation"));
+    }
+    conditions(headers, Some(&object), true)?;
+    if query.contains_key("attributes") {
+        let mut content = format!(
+            "{}{}",
+            field("ETag", object.etag.trim_matches('"')),
+            field("ObjectSize", &object.size.to_string())
+        );
+        let mut checksums = String::new();
+        for (key, value) in &object.headers {
+            if let Some(name) = checksum_field(key) {
+                checksums.push_str(&field(name, value));
+            }
+        }
+        if !checksums.is_empty() {
+            content.push_str(&format!("<Checksum>{checksums}</Checksum>"));
+        }
+        return Ok(xml_response(
+            StatusCode::OK,
+            "GetObjectAttributesOutput",
+            &content,
+        ));
+    }
+    let mut result = vec![
+        ("etag", object.etag.clone()),
+        ("last-modified", http_date(object.modified)),
+        ("accept-ranges", "bytes".into()),
+    ];
+    if config.get("versioning").is_some() || version.is_some() {
+        result.push(("x-amz-version-id", object.version));
+    }
+    for (key, value) in &object.headers {
+        if !key.starts_with("x-amz-checksum-")
+            || (header(headers, "x-amz-checksum-mode") == "ENABLED"
+                && !headers.contains_key("range"))
+        {
+            result.push((key.as_str(), value.clone()));
+        }
+    }
+    let mut status = StatusCode::OK;
+    let range = header(headers, "range");
+    let data = if !range.is_empty() {
+        let (start, end) = byte_range(range, object.size)?;
+        status = StatusCode::PARTIAL_CONTENT;
+        result.push((
+            "content-range",
+            format!("bytes {start}-{end}/{}", object.size),
+        ));
+        result.push(("content-length", (end - start + 1).to_string()));
+        if method == Method::HEAD {
+            Vec::new()
+        } else {
+            object.body[start..=end].to_vec()
+        }
+    } else {
+        result.push(("content-length", object.size.to_string()));
+        object.body
+    };
+    response(status, &result, data)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_object(
+    db: &Connection,
+    bucket: &str,
+    key: &str,
+    config: &Value,
+    body: &[u8],
+    etag: &str,
+    headers: &BTreeMap<String, String>,
+    tags: &str,
+    modified: i64,
+) -> Result<String, Error> {
+    let enabled = config["versioning"].as_str().is_some_and(|value| {
+        roxmltree::Document::parse(value)
+            .ok()
+            .is_some_and(|doc| text(&doc, "Status") == Some("Enabled"))
+    });
+    let version = if enabled {
+        uuid::Uuid::new_v4().to_string()
+    } else {
+        "null".into()
+    };
+    if !enabled {
+        db.execute(
+            "DELETE FROM s3_objects WHERE bucket=?1 AND key=?2 AND version='null'",
+            params![bucket, key],
+        )?;
+    }
+    db.execute("INSERT INTO s3_objects(bucket,key,version,deleted,body,modified,etag,headers,tags) VALUES(?1,?2,?3,0,?4,?5,?6,?7,?8)",params![bucket,key,version,body,modified,etag,serde_json::to_string(headers)?,tags])?;
+    Ok(version)
+}
+
+fn delete_object(
+    db: &Connection,
+    bucket: &str,
+    key: &str,
+    version: Option<&str>,
+    config: &Value,
+) -> Result<(String, bool), Error> {
+    if let Some(version) = version {
+        let marker = load_object(db, bucket, key, Some(version), false)?.is_some_and(|o| o.deleted);
+        db.execute(
+            "DELETE FROM s3_objects WHERE bucket=?1 AND key=?2 AND version=?3",
+            params![bucket, key, version],
+        )?;
+        return Ok((version.into(), marker));
+    }
+    if config.get("versioning").is_some() {
+        let id = write_object(
+            db,
+            bucket,
+            key,
+            config,
+            &[],
+            "",
+            &BTreeMap::new(),
+            "<TagSet/>",
+            now(),
+        )?;
+        db.execute(
+            "UPDATE s3_objects SET deleted=1 WHERE bucket=?1 AND key=?2 AND version=?3",
+            params![bucket, key, id],
+        )?;
+        return Ok((id, true));
+    }
+    db.execute(
+        "DELETE FROM s3_objects WHERE bucket=?1 AND key=?2",
+        params![bucket, key],
+    )?;
+    Ok(("null".into(), false))
+}
+
+fn list_objects(
+    db: &Connection,
+    bucket: &str,
+    query: &BTreeMap<String, String>,
+) -> Result<Response, Error> {
+    let prefix = query.get("prefix").map(String::as_str).unwrap_or_default();
+    let delimiter = query
+        .get("delimiter")
+        .map(String::as_str)
+        .unwrap_or_default();
+    let v2 = query.get("list-type").is_some_and(|value| value == "2");
+    let limit = query
+        .get("max-keys")
+        .map(|value| value.parse::<usize>())
+        .transpose()
+        .map_err(|_| invalid("Invalid max-keys"))?
+        .unwrap_or(1000)
+        .min(1000);
+    let marker = if let Some(token) = query.get("continuation-token") {
+        String::from_utf8(
+            URL_SAFE_NO_PAD
+                .decode(token)
+                .map_err(|_| invalid("Invalid continuation token"))?,
+        )
+        .map_err(|_| invalid("Invalid continuation token"))?
+    } else {
+        query
+            .get(if v2 { "start-after" } else { "marker" })
+            .cloned()
+            .unwrap_or_default()
+    };
+    let mut statement=db.prepare("SELECT key,modified,etag,length(body) FROM s3_objects WHERE bucket=?1 AND deleted=0 AND id IN (SELECT MAX(id) FROM s3_objects WHERE bucket=?1 GROUP BY key) ORDER BY key")?;
+    let rows = statement
+        .query_map([bucket], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    let encode = |value: &str| {
+        if query.get("encoding-type").is_some_and(|v| v == "url") {
+            percent_encoding::utf8_percent_encode(value, URL_CHARS).to_string()
+        } else {
+            value.to_owned()
+        }
+    };
+    let mut entries = BTreeMap::new();
+    for (key, modified, etag, size) in rows {
+        let Some(suffix) = key.strip_prefix(prefix) else {
+            continue;
+        };
+        if !delimiter.is_empty()
+            && let Some(position) = suffix.find(delimiter)
+        {
+            let common = &key[..prefix.len() + position + delimiter.len()];
+            if common > marker.as_str() {
+                entries.entry(common.to_owned()).or_insert(None);
+            }
+            continue;
+        }
+        if key > marker {
+            entries.insert(key, Some((modified, etag, size)));
+        }
+    }
+    let truncated = limit > 0 && entries.len() > limit;
+    let mut content = format!(
+        "{}{}{}{}",
+        field("Name", bucket),
+        field("Prefix", &encode(prefix)),
+        field("MaxKeys", &limit.to_string()),
+        field("IsTruncated", if truncated { "true" } else { "false" })
+    );
+    if v2 {
+        content.push_str(&field("KeyCount", &entries.len().min(limit).to_string()));
+    } else {
+        content.push_str(&field("Marker", &encode(&marker)));
+    }
+    if !delimiter.is_empty() {
+        content.push_str(&field("Delimiter", &encode(delimiter)));
+    }
+    if query.contains_key("encoding-type") {
+        content.push_str(&field("EncodingType", "url"));
+    }
+    if let Some(token) = query.get("continuation-token") {
+        content.push_str(&field("ContinuationToken", token));
+    }
+    if let Some(start) = query.get("start-after") {
+        content.push_str(&field("StartAfter", &encode(start)));
+    }
+    let mut last = String::new();
+    for (key, object) in entries.into_iter().take(limit) {
+        last = key.clone();
+        if let Some((modified, etag, size)) = object {
+            content.push_str(&format!(
+                "<Contents>{}{}{}{}{}</Contents>",
+                field("Key", &encode(&key)),
+                field("LastModified", &timestamp(modified)),
+                field("ETag", &etag),
+                field("Size", &size.to_string()),
+                field("StorageClass", "STANDARD")
+            ));
+        } else {
+            content.push_str(&format!(
+                "<CommonPrefixes>{}</CommonPrefixes>",
+                field("Prefix", &encode(&key))
+            ));
+        }
+    }
+    if truncated {
+        content.push_str(&field(
+            if v2 {
+                "NextContinuationToken"
+            } else {
+                "NextMarker"
+            },
+            &if v2 {
+                URL_SAFE_NO_PAD.encode(last)
+            } else {
+                encode(&last)
+            },
+        ));
+    }
+    Ok(xml_response(StatusCode::OK, "ListBucketResult", &content))
+}
+
+fn list_versions(
+    db: &Connection,
+    bucket: &str,
+    query: &BTreeMap<String, String>,
+) -> Result<Response, Error> {
+    let prefix = query.get("prefix").map(String::as_str).unwrap_or_default();
+    let marker = query
+        .get("key-marker")
+        .map(String::as_str)
+        .unwrap_or_default();
+    let version_marker = query.get("version-id-marker").map(String::as_str);
+    let max = query
+        .get("max-keys")
+        .map(|s| s.parse::<usize>())
+        .transpose()
+        .map_err(|_| invalid("Invalid max-keys"))?
+        .unwrap_or(1000)
+        .min(1000);
+    if query.get("delimiter").is_some_and(|s| !s.is_empty()) {
+        return Err(Error::unsupported("S3 version listing delimiter"));
+    }
+    let mut statement=db.prepare("SELECT key,version,deleted,modified,etag,length(body) FROM s3_objects WHERE bucket=?1 ORDER BY key,id DESC")?;
+    let rows = statement
+        .query_map([bucket], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, bool>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, i64>(5)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut seen = BTreeSet::new();
+    let mut entries = vec![];
+    let mut passed = version_marker.is_none();
+    for (key, version, deleted, modified, etag, size) in rows {
+        let latest = seen.insert(key.clone());
+        if !key.starts_with(prefix) || key.as_str() < marker {
+            continue;
+        }
+        if key == marker {
+            if let Some(target) = version_marker {
+                if !passed {
+                    if version == target {
+                        passed = true;
+                    }
+                    continue;
+                }
+            } else {
+                continue;
+            }
+        }
+        entries.push((key, version, deleted, modified, etag, size, latest));
+    }
+    let truncated = max > 0 && entries.len() > max;
+    let mut content = format!(
+        "{}{}{}{}",
+        field("Name", bucket),
+        field("Prefix", prefix),
+        field("MaxKeys", &max.to_string()),
+        field("IsTruncated", if truncated { "true" } else { "false" })
+    );
+    for (index, (key, version, deleted, modified, etag, size, latest)) in
+        entries.into_iter().take(max).enumerate()
+    {
+        let kind = if deleted { "DeleteMarker" } else { "Version" };
+        content.push_str(&format!(
+            "<{kind}>{}{}{}{}",
+            field("Key", &key),
+            field("VersionId", &version),
+            field("IsLatest", if latest { "true" } else { "false" }),
+            field("LastModified", &timestamp(modified))
+        ));
+        if !deleted {
+            content.push_str(&format!(
+                "{}{}{}",
+                field("ETag", &etag),
+                field("Size", &size.to_string()),
+                field("StorageClass", "STANDARD")
+            ));
+        }
+        content.push_str(&format!("</{kind}>"));
+        if truncated && index + 1 == max {
+            content.push_str(&format!(
+                "{}{}",
+                field("NextKeyMarker", &key),
+                field("NextVersionIdMarker", &version)
+            ));
+        }
+    }
+    Ok(xml_response(StatusCode::OK, "ListVersionsResult", &content))
+}
+
+fn conditions(headers: &HeaderMap, object: Option<&Object>, read: bool) -> Result<(), Error> {
+    let present = object.is_some();
+    let matches = |value: &str| {
+        value
+            .split(',')
+            .any(|tag| tag.trim() == "*" && present || object.is_some_and(|o| tag.trim() == o.etag))
+    };
+    if headers.contains_key("if-match") && !matches(header(headers, "if-match")) {
+        return Err(s3_error(
+            StatusCode::PRECONDITION_FAILED,
+            "PreconditionFailed",
+            "If-Match condition failed",
+        ));
+    }
+    if headers.contains_key("if-none-match") && matches(header(headers, "if-none-match")) {
+        return Err(s3_error(
+            if read {
+                StatusCode::NOT_MODIFIED
+            } else {
+                StatusCode::PRECONDITION_FAILED
+            },
+            if read {
+                "NotModified"
+            } else {
+                "PreconditionFailed"
+            },
+            "If-None-Match condition failed",
+        ));
+    }
+    if let Some(object) = object {
+        if let Ok(date) =
+            chrono::DateTime::parse_from_rfc2822(header(headers, "if-unmodified-since"))
+            && !headers.contains_key("if-match")
+            && object.modified > date.timestamp()
+        {
+            return Err(s3_error(
+                StatusCode::PRECONDITION_FAILED,
+                "PreconditionFailed",
+                "Object has been modified",
+            ));
+        }
+        if read
+            && !headers.contains_key("if-none-match")
+            && let Ok(date) =
+                chrono::DateTime::parse_from_rfc2822(header(headers, "if-modified-since"))
+            && object.modified <= date.timestamp()
+        {
+            return Err(s3_error(
+                StatusCode::NOT_MODIFIED,
+                "NotModified",
+                "Object has not been modified",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn byte_range(value: &str, size: usize) -> Result<(usize, usize), Error> {
+    let parse = || -> Option<(usize, usize)> {
+        let (start, end) = value.strip_prefix("bytes=")?.split_once('-')?;
+        if size == 0 {
+            return None;
+        }
+        let (start, end) = if start.is_empty() {
+            let length = end.parse::<usize>().ok()?;
+            if length == 0 {
+                return None;
+            }
+            (size.saturating_sub(length), size - 1)
+        } else {
+            (
+                start.parse::<usize>().ok()?,
+                if end.is_empty() {
+                    size - 1
+                } else {
+                    end.parse::<usize>().ok()?.min(size - 1)
+                },
+            )
+        };
+        if start > end || start >= size {
+            None
+        } else {
+            Some((start, end))
+        }
+    };
+    parse().ok_or_else(|| {
+        s3_error(
+            StatusCode::RANGE_NOT_SATISFIABLE,
+            "InvalidRange",
+            "The requested range is not satisfiable",
+        )
+    })
+}
+
+fn digest(algorithm: &str, body: &[u8]) -> Result<String, Error> {
+    Ok(match algorithm {
+        "sha256" => STANDARD.encode(sha2::Sha256::digest(body)),
+        "sha1" => STANDARD.encode(sha1::Sha1::digest(body)),
+        "crc32" => STANDARD.encode(
+            crc::Crc::<u32>::new(&crc::CRC_32_ISO_HDLC)
+                .checksum(body)
+                .to_be_bytes(),
+        ),
+        "crc32c" => STANDARD.encode(
+            crc::Crc::<u32>::new(&crc::CRC_32_ISCSI)
+                .checksum(body)
+                .to_be_bytes(),
+        ),
+        "crc64nvme" => STANDARD.encode(
+            crc::Crc::<u64>::new(&crc::CRC_64_NVME)
+                .checksum(body)
+                .to_be_bytes(),
+        ),
+        _ => return Err(invalid("Unsupported checksum algorithm")),
+    })
+}
+
+fn checksum_field(header: &str) -> Option<&'static str> {
+    match header {
+        "x-amz-checksum-sha256" => Some("ChecksumSHA256"),
+        "x-amz-checksum-sha1" => Some("ChecksumSHA1"),
+        "x-amz-checksum-crc32" => Some("ChecksumCRC32"),
+        "x-amz-checksum-crc32c" => Some("ChecksumCRC32C"),
+        "x-amz-checksum-crc64nvme" => Some("ChecksumCRC64NVME"),
+        "x-amz-checksum-type" => Some("ChecksumType"),
+        _ => None,
+    }
+}
+fn tag_header(value: &str) -> Result<String, Error> {
+    let tags = url::form_urlencoded::parse(value.as_bytes()).collect::<Vec<_>>();
+    if tags.len() > 10 {
+        return Err(invalid("An object can have at most 10 tags"));
+    }
+    let mut result = "<TagSet>".to_owned();
+    let mut keys = BTreeSet::new();
+    for (key, value) in tags {
+        if !keys.insert(key.clone()) || key.chars().count() > 128 || value.chars().count() > 256 {
+            return Err(invalid("Invalid or duplicate tag"));
+        }
+        result.push_str(&format!(
+            "<Tag>{}{}</Tag>",
+            field("Key", &key),
+            field("Value", &value)
+        ));
+    }
+    result.push_str("</TagSet>");
+    Ok(result)
+}
+fn validate_tags(document: &roxmltree::Document<'_>) -> Result<(), Error> {
+    let mut keys = BTreeSet::new();
+    for tag in document.descendants().filter(|n| n.has_tag_name("Tag")) {
+        let key = child_text(tag, "Key").ok_or_else(|| invalid("Missing tag key"))?;
+        let value = child_text(tag, "Value").unwrap_or_default();
+        if !keys.insert(key) || key.chars().count() > 128 || value.chars().count() > 256 {
+            return Err(invalid("Invalid or duplicate tag"));
+        }
+    }
+    if keys.len() > 50 {
+        return Err(invalid("Too many tags"));
+    }
+    Ok(())
+}
+fn serialize_tags(document: &roxmltree::Document<'_>) -> String {
+    let mut result = "<TagSet>".to_owned();
+    for tag in document.descendants().filter(|n| n.has_tag_name("Tag")) {
+        result.push_str(&format!(
+            "<Tag>{}{}</Tag>",
+            field("Key", child_text(tag, "Key").unwrap_or_default()),
+            field("Value", child_text(tag, "Value").unwrap_or_default())
+        ));
+    }
+    result.push_str("</TagSet>");
+    result
+}
+fn xml(body: &[u8]) -> Result<roxmltree::Document<'_>, Error> {
+    roxmltree::Document::parse(std::str::from_utf8(body).map_err(|_| invalid("Invalid UTF-8 XML"))?)
+        .map_err(|_| {
+            s3_error(
+                StatusCode::BAD_REQUEST,
+                "MalformedXML",
+                "The XML document is not well formed",
+            )
+        })
+}
+fn text<'a>(document: &'a roxmltree::Document<'_>, name: &str) -> Option<&'a str> {
+    document
+        .descendants()
+        .find(|node| node.has_tag_name(name))
+        .and_then(|node| node.text())
+}
+fn child_text<'a>(node: roxmltree::Node<'a, '_>, name: &str) -> Option<&'a str> {
+    node.children()
+        .find(|node| node.has_tag_name(name))
+        .and_then(|node| node.text())
+}
+fn header<'a>(headers: &'a HeaderMap, name: &str) -> &'a str {
+    headers
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+}
+fn decode(value: &str) -> Result<String, Error> {
+    percent_encoding::percent_decode_str(value)
+        .decode_utf8()
+        .map(|v| v.into_owned())
+        .map_err(|_| invalid("Invalid UTF-8 path"))
+}
+fn escape(value: &str) -> String {
+    quick_xml::escape::escape(value).into_owned()
+}
+fn field(name: &str, value: &str) -> String {
+    format!("<{name}>{}</{name}>", escape(value))
+}
+fn now() -> i64 {
+    chrono::Utc::now().timestamp()
+}
+fn timestamp(value: i64) -> String {
+    chrono::DateTime::from_timestamp(value, 0)
+        .expect("stored timestamp")
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+fn http_date(value: i64) -> String {
+    chrono::DateTime::from_timestamp(value, 0)
+        .expect("stored timestamp")
+        .format("%a, %d %b %Y %H:%M:%S GMT")
+        .to_string()
+}
+fn s3_error(status: StatusCode, code: &str, message: &str) -> Error {
+    Error {
+        code: code.into(),
+        message: message.into(),
+        status,
+    }
+}
+fn invalid(message: &str) -> Error {
+    s3_error(StatusCode::BAD_REQUEST, "InvalidArgument", message)
+}
+fn xml_response(status: StatusCode, root: &str, content: &str) -> Response {
+    (
+        status,
+        [("content-type", "application/xml")],
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><{root}{}>{content}</{root}>",
+            if root == "Error" {
+                String::new()
+            } else {
+                format!(" xmlns=\"{NS}\"")
+            }
+        ),
+    )
+        .into_response()
+}
+fn response(
+    status: StatusCode,
+    headers: &[(&str, String)],
+    body: Vec<u8>,
+) -> Result<Response, Error> {
+    let mut response = (status, body).into_response();
+    for (key, value) in headers {
+        response.headers_mut().insert(
+            axum::http::HeaderName::from_bytes(key.as_bytes())
+                .map_err(|_| invalid("Invalid header name"))?,
+            value.parse().map_err(|_| invalid("Invalid header value"))?,
+        );
+    }
+    Ok(response)
+}
