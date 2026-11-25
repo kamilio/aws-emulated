@@ -1,5 +1,6 @@
 //! Optional HTTP API Gateway control plane and local HTTP proxy integrations.
 mod control;
+mod openapi;
 mod runtime;
 mod validation;
 use crate::{Context, Error, Store};

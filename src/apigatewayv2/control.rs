@@ -19,6 +19,9 @@ pub(super) fn dispatch(
                 .map_err(|_| invalid("Invalid path"))
         })
         .collect::<Result<Vec<_>, _>>()?;
+    if *method == Method::PUT && matches!(path.len(), 2 | 3) {
+        return super::openapi::import(db, ctx, uri, path.get(2).map(String::as_str), input);
+    }
     if path.get(1).is_some_and(|v| v == "tags") {
         return tags(db, ctx, method, uri, &path[2..].join("/"), input);
     }
@@ -369,7 +372,7 @@ fn snapshot(db: &Connection, api_id: &str) -> Result<Value, Error> {
         json!({"api":serde_json::from_str::<Value>(&doc)?,"routes":resources(db,api_id,"routes")?.into_iter().map(|(_,v)|v).collect::<Vec<_>>(),"integrations":resources(db,api_id,"integrations")?.into_iter().map(|(_,v)|v).collect::<Vec<_>>()}),
     )
 }
-fn auto_deploy(db: &Connection, api: &str) -> Result<(), Error> {
+pub(super) fn auto_deploy(db: &Connection, api: &str) -> Result<(), Error> {
     let stages = resources(db, api, "stages")?
         .into_iter()
         .filter(|(_, v)| v["autoDeploy"] == true)

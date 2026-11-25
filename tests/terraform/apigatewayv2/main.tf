@@ -77,3 +77,38 @@ resource "aws_apigatewayv2_api" "quick" {
   route_key     = "GET /${var.environment}"
 }
 output "quick_endpoint" { value = aws_apigatewayv2_api.quick.api_endpoint }
+
+resource "aws_apigatewayv2_api" "definition" {
+  name             = "definition-application"
+  version          = "1.0"
+  protocol_type    = "HTTP"
+  fail_on_warnings = true
+  body = jsonencode({
+    openapi = "3.0.1"
+    info    = { title = "definition-application", version = "1.0" }
+    paths = {
+      "/spec/{id}" = {
+        get = {
+          responses = { "200" = { description = "OK" } }
+          "x-amazon-apigateway-integration" = {
+            type                 = "http_proxy"
+            httpMethod           = "ANY"
+            uri                  = "${var.backend}/definition/${var.environment}/{id}"
+            payloadFormatVersion = "1.0"
+          }
+        }
+      }
+    }
+  })
+  cors_configuration {
+    allow_origins = ["https://definition.example"]
+    allow_methods = ["GET"]
+  }
+  tags = { Environment = var.environment }
+}
+resource "aws_apigatewayv2_stage" "definition" {
+  api_id      = aws_apigatewayv2_api.definition.id
+  name        = "$default"
+  auto_deploy = true
+}
+output "definition_endpoint" { value = aws_apigatewayv2_api.definition.api_endpoint }

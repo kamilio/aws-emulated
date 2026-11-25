@@ -39,9 +39,10 @@ eventbridge = ["dep:croner", "dep:base64", "dep:chrono", "dep:sha2", "dep:regex"
 
 stepfunctions = ["dep:base64", "dep:chrono", "dep:sha2", "dep:regex", "dep:serde_json_path"]
 
-apigatewayv2 = ["dep:base64", "dep:chrono", "dep:percent-encoding", "dep:reqwest"]
+apigatewayv2 = ["dep:base64", "dep:chrono", "dep:percent-encoding", "dep:reqwest", "dep:serde_yaml_ng"]
 
 [dependencies]
+serde_yaml_ng = { version = "0.10", optional = true }
 serde_json_path = { version = "0.7", optional = true }
 croner = { version = "5", optional = true }
 ciborium = { version = "0.2", optional = true }
