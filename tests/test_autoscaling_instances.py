@@ -1,4 +1,6 @@
 import base64
+
+import pytest
 from pathlib import Path
 
 from test_autoscaling import client,wait_for
@@ -100,3 +102,33 @@ def test_autoscaling_tries_another_subnet_after_address_exhaustion(emulator,vm_t
         ec2.delete_vpc(VpcId=vpc)
     assert ec2.describe_network_interfaces()['NetworkInterfaces']==[]
     assert ec2.describe_volumes()['Volumes']==[]
+
+
+@pytest.mark.parametrize('policies,health_roundtrip', [(['Default'],True), (['OldestInstance','NewestInstance'],False)])
+def test_health_grace_and_termination_policy_order(emulator,vm_tools,policies,health_roundtrip):
+    from test_autoscaling import network
+    qemu,qemu_img,image=vm_tools
+    _,endpoint,_=emulator('--qemu',qemu,'--qemu-img',qemu_img,'--ec2-image',f'{AMI}={image}')
+    ec2=ec2_client(endpoint);api=client(endpoint)
+    vpc,subnet,template=network(ec2);name='health-age-order'
+    def stable(count):
+        return wait_for(lambda:api.describe_auto_scaling_groups(AutoScalingGroupNames=[name])['AutoScalingGroups'][0]['Instances'],lambda rows:len(rows)==count and all(i['LifecycleState']=='InService' for i in rows),timeout=120)
+    try:
+        api.create_auto_scaling_group(AutoScalingGroupName=name,MinSize=0,MaxSize=2,DesiredCapacity=1,HealthCheckGracePeriod=3600,VPCZoneIdentifier=subnet,LaunchTemplate={'LaunchTemplateId':template},TerminationPolicies=policies)
+        oldest=stable(1)[0]['InstanceId']
+        api.set_desired_capacity(AutoScalingGroupName=name,DesiredCapacity=2)
+        newest=next(i['InstanceId'] for i in stable(2) if i['InstanceId']!=oldest)
+        if health_roundtrip:
+            api.suspend_processes(AutoScalingGroupName=name,ScalingProcesses=['ReplaceUnhealthy'])
+            api.set_instance_health(InstanceId=newest,HealthStatus='Unhealthy',ShouldRespectGracePeriod=False)
+            api.set_instance_health(InstanceId=newest,HealthStatus='Healthy')
+            api.resume_processes(AutoScalingGroupName=name,ScalingProcesses=['ReplaceUnhealthy'])
+        api.set_desired_capacity(AutoScalingGroupName=name,DesiredCapacity=1)
+        assert stable(1)[0]['InstanceId']==newest
+        # Bypassing grace still replaces unhealthy capacity immediately.
+        api.set_instance_health(InstanceId=newest,HealthStatus='Unhealthy',ShouldRespectGracePeriod=False)
+        wait_for(lambda:stable(1),lambda rows:rows[0]['InstanceId']!=newest,timeout=120)
+    finally:
+        api.delete_auto_scaling_group(AutoScalingGroupName=name,ForceDelete=True)
+        wait_for(lambda:api.describe_auto_scaling_groups(AutoScalingGroupNames=[name])['AutoScalingGroups'],lambda rows:not rows,timeout=120)
+        ec2.delete_launch_template(LaunchTemplateId=template);ec2.delete_subnet(SubnetId=subnet);ec2.delete_vpc(VpcId=vpc)

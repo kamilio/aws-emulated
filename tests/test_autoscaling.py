@@ -127,3 +127,27 @@ def test_autoscaling_state_survives_disabled_module_and_standalone_build(emulato
     api.delete_auto_scaling_group(AutoScalingGroupName='modular-group',ForceDelete=True)
     wait_for(lambda:api.describe_auto_scaling_groups()['AutoScalingGroups'],lambda rows:not rows)
     ec2.delete_launch_template(LaunchTemplateId=template);ec2.delete_subnet(SubnetId=subnet);ec2.delete_vpc(VpcId=vpc)
+
+
+def test_deleted_subnet_does_not_stall_other_groups_and_can_be_repaired(emulator):
+    process,endpoint,_=emulator();ec2=ec2_client(endpoint);api=client(endpoint)
+    vpc,subnet,template=network(ec2)
+    other=ec2.create_subnet(VpcId=vpc,CidrBlock='10.89.2.0/24')['Subnet']['SubnetId']
+    for name,placement in [('a-deleted-subnet',subnet),('b-working-subnet',other)]:
+        api.create_auto_scaling_group(AutoScalingGroupName=name,MinSize=0,MaxSize=1,DesiredCapacity=0,VPCZoneIdentifier=placement,LaunchTemplate={'LaunchTemplateId':template})
+    ec2.delete_subnet(SubnetId=subnet)
+    try:
+        for name in ['a-deleted-subnet','b-working-subnet']:
+            api.set_desired_capacity(AutoScalingGroupName=name,DesiredCapacity=1)
+        for name,reason in [('a-deleted-subnet','subnet'),('b-working-subnet','AMI')]:
+            failed=wait_for(lambda:api.describe_scaling_activities(AutoScalingGroupName=name)['Activities'],lambda rows:rows and rows[0]['StatusCode']=='Failed',timeout=5)
+            assert reason.lower() in failed[0]['StatusMessage'].lower()
+        api.update_auto_scaling_group(AutoScalingGroupName='a-deleted-subnet',VPCZoneIdentifier=other)
+        wait_for(lambda:api.describe_scaling_activities(AutoScalingGroupName='a-deleted-subnet')['Activities'],lambda rows:rows and 'AMI' in rows[0].get('StatusMessage',''),timeout=15)
+        process.kill();process.wait(timeout=10);emulator()
+        assert len(api.describe_auto_scaling_groups()['AutoScalingGroups'])==2
+    finally:
+        for name in ['a-deleted-subnet','b-working-subnet']:
+            api.delete_auto_scaling_group(AutoScalingGroupName=name,ForceDelete=True)
+        wait_for(lambda:api.describe_auto_scaling_groups()['AutoScalingGroups'],lambda rows:not rows)
+        ec2.delete_launch_template(LaunchTemplateId=template);ec2.delete_subnet(SubnetId=other);ec2.delete_vpc(VpcId=vpc)

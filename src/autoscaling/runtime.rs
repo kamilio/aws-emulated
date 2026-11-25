@@ -26,6 +26,92 @@ fn activity(
     db.execute("INSERT INTO autoscaling_activities(id,account,region,group_name,document) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(id) DO UPDATE SET document=excluded.document",params![id,ctx.account,ctx.region,name,document.to_string()])?;
     Ok(())
 }
+fn prepare_launch(
+    db: &Connection,
+    ctx: &Context,
+    group: &Value,
+    internal: &Value,
+    id: &str,
+    now: i64,
+) -> Result<Value, Error> {
+    let (mut request, template) = template_parameters(db, ctx, group)?;
+    let subnets = required(group, "VPCZoneIdentifier")?
+        .split(',')
+        .map(str::trim)
+        .collect::<BTreeSet<_>>();
+    let mut placements = Vec::new();
+    for subnet in subnets {
+        let zone = match ec2::load(db, ctx, "subnet", subnet) {
+            Ok(zone) => zone,
+            Err(error) if error.code == "InvalidSubnetID.NotFound" => continue,
+            Err(error) => return Err(error),
+        };
+        let zone_count = group["Instances"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|member| member["AvailabilityZone"] == zone["availabilityZone"])
+            .count();
+        let subnet_count = internal["subnets"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(_, value)| value.as_str() == Some(subnet))
+            .count();
+        // Temporarily deprioritize a failed subnet, allowing another zone
+        // to supply capacity. Reconsider it after a minute.
+        let failed = internal["failedSubnets"][subnet].as_i64().unwrap_or(0);
+        let failure = if now - failed < 60 { failed } else { 0 };
+        placements.push(((failure, zone_count, subnet_count), subnet));
+    }
+    let subnet = placements
+        .into_iter()
+        .min_by_key(|(rank, _)| *rank)
+        .map(|(_, subnet)| subnet)
+        .ok_or_else(|| invalid("No subnet available"))?;
+    request["MinCount"] = json!("1");
+    request["MaxCount"] = json!("1");
+    request["ClientToken"] = json!(format!("asg-{id}"));
+    request["LaunchTemplate.LaunchTemplateId"] = template["launchTemplateId"].clone();
+    request["LaunchTemplate.Version"] = template["version"].clone();
+    if request
+        .as_object()
+        .expect("request")
+        .keys()
+        .any(|k| k.starts_with("NetworkInterface."))
+    {
+        request["NetworkInterface.1.SubnetId"] = json!(subnet);
+    } else {
+        request["SubnetId"] = json!(subnet);
+    }
+    let tag_index = request
+        .as_object()
+        .expect("request")
+        .keys()
+        .filter_map(|k| {
+            k.strip_prefix("TagSpecification.")
+                .and_then(|s| s.split('.').next())
+                .and_then(|s| s.parse::<usize>().ok())
+        })
+        .max()
+        .unwrap_or(0)
+        + 1;
+    request[format!("TagSpecification.{tag_index}.ResourceType")] = json!("instance");
+    for (index, tag) in group["Tags"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|t| t["PropagateAtLaunch"] == true)
+        .enumerate()
+    {
+        request[format!("TagSpecification.{tag_index}.Tag.{}.Key", index + 1)] = tag["Key"].clone();
+        request[format!("TagSpecification.{tag_index}.Tag.{}.Value", index + 1)] =
+            tag["Value"].clone();
+    }
+    Ok(
+        json!({"kind":"launch","id":id,"request":request,"template":{"LaunchTemplateId":template["launchTemplateId"],"LaunchTemplateName":template["launchTemplateName"],"Version":template["version"]},"subnet":subnet,"protected":group["NewInstancesProtectedFromScaleIn"]}),
+    )
+}
 fn claim(app: &App) -> Result<Option<Job>, Error> {
     let mut db = app.store.lock()?;
     let tx = db.transaction()?;
@@ -99,6 +185,9 @@ fn claim(app: &App) -> Result<Option<Job>, Error> {
                 .as_object_mut()
                 .expect("member times")
                 .remove(id);
+            if let Some(bypass) = internal["bypassGrace"].as_object_mut() {
+                bypass.remove(id);
+            }
             if let Some(subnets) = internal["subnets"].as_object_mut() {
                 subnets.remove(id);
             }
@@ -115,11 +204,12 @@ fn claim(app: &App) -> Result<Option<Job>, Error> {
         let grace = group["HealthCheckGracePeriod"].as_i64().unwrap_or(0);
         let unhealthy = members.iter().find(|m| {
             m["HealthStatus"] == "Unhealthy"
-                && now
-                    - internal["memberTimes"][text(m, "InstanceId")]
-                        .as_i64()
-                        .unwrap_or(0)
-                    >= grace
+                && (internal["bypassGrace"][text(m, "InstanceId")] == true
+                    || now
+                        - internal["memberTimes"][text(m, "InstanceId")]
+                            .as_i64()
+                            .unwrap_or(0)
+                        >= grace)
         });
         let terminate = if deleting {
             members.first()
@@ -129,9 +219,8 @@ fn claim(app: &App) -> Result<Option<Job>, Error> {
             } else if members.len() > desired {
                 let newest = group["TerminationPolicies"]
                     .as_array()
-                    .into_iter()
-                    .flatten()
-                    .any(|v| v == "NewestInstance");
+                    .and_then(|policies| policies.first())
+                    .is_some_and(|policy| policy == "NewestInstance");
                 members
                     .iter()
                     .filter(|m| m["ProtectedFromScaleIn"] != true)
@@ -157,8 +246,8 @@ fn claim(app: &App) -> Result<Option<Job>, Error> {
             }
             Some(json!({"kind":"terminate","id":id,"instance":iid,"request":{"InstanceId.1":iid}}))
         } else if members.len() < desired && !suspended(&group, "Launch") {
-            let (mut request, template) = match template_parameters(&tx, &ctx, &group) {
-                Ok(v) => v,
+            match prepare_launch(&tx, &ctx, &group, &internal, &id, now) {
+                Ok(task) => Some(task),
                 Err(error) => {
                     let doc = json!({"ActivityId":id,"AutoScalingGroupName":name,"Description":"Launching an EC2 instance","Cause":"Desired capacity exceeds current capacity","StartTime":chrono::Utc::now().to_rfc3339(),"EndTime":chrono::Utc::now().to_rfc3339(),"StatusCode":"Failed","StatusMessage":error.message,"Progress":0,"Details":"{}"});
                     activity(&tx, &ctx, &name, &id, &doc)?;
@@ -166,78 +255,7 @@ fn claim(app: &App) -> Result<Option<Job>, Error> {
                     save(&tx, &ctx, &group, &internal)?;
                     continue;
                 }
-            };
-            let subnets = required(&group, "VPCZoneIdentifier")?
-                .split(',')
-                .map(str::trim)
-                .collect::<BTreeSet<_>>();
-            let mut placements = Vec::new();
-            for subnet in subnets {
-                let zone = ec2::load(&tx, &ctx, "subnet", subnet)?;
-                let zone_count = members
-                    .iter()
-                    .filter(|member| member["AvailabilityZone"] == zone["availabilityZone"])
-                    .count();
-                let subnet_count = internal["subnets"]
-                    .as_object()
-                    .into_iter()
-                    .flatten()
-                    .filter(|(_, value)| value.as_str() == Some(subnet))
-                    .count();
-                // Temporarily deprioritize a failed subnet, allowing another zone
-                // to supply capacity. Reconsider it after a minute.
-                let failed = internal["failedSubnets"][subnet].as_i64().unwrap_or(0);
-                let failure = if now - failed < 60 { failed } else { 0 };
-                placements.push(((failure, zone_count, subnet_count), subnet));
             }
-            let subnet = placements
-                .into_iter()
-                .min_by_key(|(rank, _)| *rank)
-                .map(|(_, subnet)| subnet)
-                .ok_or_else(|| invalid("No subnet available"))?;
-            request["MinCount"] = json!("1");
-            request["MaxCount"] = json!("1");
-            request["ClientToken"] = json!(format!("asg-{id}"));
-            request["LaunchTemplate.LaunchTemplateId"] = template["launchTemplateId"].clone();
-            request["LaunchTemplate.Version"] = template["version"].clone();
-            if request
-                .as_object()
-                .expect("request")
-                .keys()
-                .any(|k| k.starts_with("NetworkInterface."))
-            {
-                request["NetworkInterface.1.SubnetId"] = json!(subnet);
-            } else {
-                request["SubnetId"] = json!(subnet);
-            }
-            let tag_index = request
-                .as_object()
-                .expect("request")
-                .keys()
-                .filter_map(|k| {
-                    k.strip_prefix("TagSpecification.")
-                        .and_then(|s| s.split('.').next())
-                        .and_then(|s| s.parse::<usize>().ok())
-                })
-                .max()
-                .unwrap_or(0)
-                + 1;
-            request[format!("TagSpecification.{tag_index}.ResourceType")] = json!("instance");
-            for (index, tag) in group["Tags"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter(|t| t["PropagateAtLaunch"] == true)
-                .enumerate()
-            {
-                request[format!("TagSpecification.{tag_index}.Tag.{}.Key", index + 1)] =
-                    tag["Key"].clone();
-                request[format!("TagSpecification.{tag_index}.Tag.{}.Value", index + 1)] =
-                    tag["Value"].clone();
-            }
-            Some(
-                json!({"kind":"launch","id":id,"request":request,"template":{"LaunchTemplateId":template["launchTemplateId"],"LaunchTemplateName":template["launchTemplateName"],"Version":template["version"]},"subnet":subnet,"protected":group["NewInstancesProtectedFromScaleIn"]}),
-            )
         } else {
             None
         };
@@ -318,6 +336,9 @@ async fn deliver(app: &Arc<App>, job: Job) -> Result<(), Error> {
                     .as_object_mut()
                     .expect("member times")
                     .remove(id);
+                if let Some(bypass) = internal["bypassGrace"].as_object_mut() {
+                    bypass.remove(id);
+                }
                 if let Some(subnets) = internal["subnets"].as_object_mut() {
                     subnets.remove(id);
                 }

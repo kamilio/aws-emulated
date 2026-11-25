@@ -582,9 +582,11 @@ pub(crate) fn handle(
                 {
                     instance["HealthStatus"] = json!(health);
                     let (_, mut internal) = load(&tx, ctx, text(&group, "AutoScalingGroupName"))?;
-                    if !boolean(input, "ShouldRespectGracePeriod", true)? {
-                        internal["memberTimes"][id] = json!(0);
+                    let respect_grace = boolean(input, "ShouldRespectGracePeriod", true)?;
+                    if !internal["bypassGrace"].is_object() {
+                        internal["bypassGrace"] = json!({});
                     }
+                    internal["bypassGrace"][id] = json!(health == "Unhealthy" && !respect_grace);
                     save(&tx, ctx, &group, &internal)?;
                     found = true;
                     break;
