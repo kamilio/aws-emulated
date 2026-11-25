@@ -1,0 +1,70 @@
+terraform {
+  required_providers {
+    aws = { source = "hashicorp/aws", version = "= 6.70.0" }
+  }
+}
+variable "endpoint" { type = string }
+variable "environment" { default = "development" }
+variable "idle_timeout" { default = 0 }
+provider "aws" {
+  region                      = "us-east-1"
+  access_key                  = "test"
+  secret_key                  = "test"
+  skip_credentials_validation = true
+  skip_metadata_api_check     = true
+  skip_requesting_account_id  = true
+  endpoints {
+    ec2         = var.endpoint
+    elasticache = var.endpoint
+    sts         = var.endpoint
+  }
+  default_tags { tags = { ManagedBy = "Terraform" } }
+}
+resource "aws_vpc" "cache" { cidr_block = "10.81.0.0/16" }
+resource "aws_subnet" "cache" {
+  vpc_id            = aws_vpc.cache.id
+  cidr_block        = "10.81.0.0/24"
+  availability_zone = "us-east-1a"
+}
+resource "aws_security_group" "cache" {
+  name   = "terraform-cache"
+  vpc_id = aws_vpc.cache.id
+}
+resource "aws_elasticache_subnet_group" "cache" {
+  name        = "terraform-cache"
+  description = "Local Redis network"
+  subnet_ids  = [aws_subnet.cache.id]
+  tags        = { Environment = var.environment }
+}
+resource "aws_elasticache_parameter_group" "cache" {
+  name        = "terraform-cache"
+  family      = "redis7"
+  description = "Local Redis settings"
+  parameter {
+    name  = "timeout"
+    value = tostring(var.idle_timeout)
+  }
+  parameter {
+    name  = "maxmemory-policy"
+    value = "allkeys-lru"
+  }
+  tags = { Environment = var.environment }
+}
+resource "aws_elasticache_cluster" "cache" {
+  cluster_id                 = "terraform-cache"
+  engine                     = "redis"
+  engine_version             = "7.0"
+  node_type                  = "cache.t3.micro"
+  num_cache_nodes            = 1
+  port                       = 6379
+  parameter_group_name       = aws_elasticache_parameter_group.cache.name
+  subnet_group_name          = aws_elasticache_subnet_group.cache.name
+  security_group_ids         = [aws_security_group.cache.id]
+  apply_immediately          = true
+  auto_minor_version_upgrade = false
+  snapshot_retention_limit   = 0
+  maintenance_window         = "sun:05:00-sun:06:00"
+  tags                       = { Environment = var.environment }
+}
+output "cluster" { value = aws_elasticache_cluster.cache.cluster_id }
+output "nodes" { value = aws_elasticache_cluster.cache.cache_nodes }

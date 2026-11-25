@@ -130,6 +130,8 @@ The `redis7` parameter family supports `maxmemory-policy`, `maxmemory-samples`, 
 
 Replication groups, Valkey/Memcached, serverless caches, TLS/authentication, snapshots, log delivery, engine upgrades, resizing, deferred modifications and IAM enforcement remain unsupported. Unsupported execution settings fail explicitly. Direct local Redis connections expose the native command set, rather than AWS's managed-service command restrictions. API group and parameter tests plus real Redis tests cover state recovery, process failures, failed-update rollback, resource dependencies and missing-data protection. Reduced-build tests preserve cache data across ElastiCache-only → S3-only → full builds, and verify that a stalled Redis process remains deletable.
 
+The Terraform fixture uses `endpoints { elasticache = var.endpoint }` and provisions a VPC, subnet, security group, cache subnet/parameter groups and a real Redis cluster. It passes apply, Redis reads/writes, resource imports, parameter/tag updates, crash recovery, zero-change plans and destruction. One apply after import restores the provider-local `apply_immediately` setting.
+
 ## RDS / PostgreSQL
 
 Select `cli,rds` for RDS alone, or `cli,rds,ec2` to create the VPC subnets used by subnet groups. A subnet group requires existing subnets in this account and region, in one VPC and at least two availability zones. RDS-only builds can read a network catalog created by a previous EC2-enabled build. Group state, tags and parameter overrides survive restarts. Terraform tests exercise create, update, import, parameter removal/reset, zero-change refresh and destroy with AWS provider 6.70.0.
