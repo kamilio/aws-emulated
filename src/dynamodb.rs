@@ -17,7 +17,6 @@ pub fn router(
         body::Bytes,
         extract::State,
         http::{HeaderMap, Method, Uri},
-        response::IntoResponse,
     };
     let store = std::sync::Arc::new(Store::open(data.as_ref())?);
     Ok(axum::Router::new()
@@ -36,7 +35,8 @@ pub fn router(
                         .and_then(|value| value.to_str().ok())
                         .and_then(|value| value.strip_prefix("DynamoDB_20120810."))
                         .ok_or_else(|| invalid("Missing DynamoDB action"))?;
-                    let input: Value = serde_json::from_slice(&body)?;
+                    let input: Value = serde_json::from_slice(&body)
+                        .map_err(|error| Error::new("SerializationException", error.to_string()))?;
                     let endpoint = headers
                         .get("host")
                         .and_then(|value| value.to_str().ok())
@@ -45,18 +45,49 @@ pub fn router(
                     ctx.resolve_credentials(&store, &headers, &uri)?;
                     handle(&store, &ctx, action, &input)
                 })();
-                match result {
-                    Ok(value) => (
-                        [("content-type", "application/x-amz-json-1.0")],
-                        axum::Json(value),
-                    )
-                        .into_response(),
-                    Err(error) => error.json_response(),
-                }
+                respond(result)
             },
         )
         .layer(axum::extract::DefaultBodyLimit::max(20 * 1024 * 1024))
         .with_state(store))
+}
+
+/// Serialize a DynamoDB response with the checksum verified by AWS SDKs.
+pub fn respond(result: Result<Value, Error>) -> axum::response::Response {
+    use axum::{http::StatusCode, response::IntoResponse};
+    let (status, value, code) = match result {
+        Ok(value) => (StatusCode::OK, value, None),
+        Err(error) => (
+            error.status,
+            json!({"__type":error.code,"message":error.message}),
+            Some(error.code),
+        ),
+    };
+    let body = serde_json::to_vec(&value).expect("JSON value serialization");
+    let checksum = crc::Crc::<u32>::new(&crc::CRC_32_ISO_HDLC).checksum(&body);
+    let mut response = (
+        status,
+        [("content-type", "application/x-amz-json-1.0")],
+        body,
+    )
+        .into_response();
+    response.headers_mut().insert(
+        "x-amz-crc32",
+        checksum.to_string().parse().expect("checksum header"),
+    );
+    response.headers_mut().insert(
+        "x-amzn-requestid",
+        uuid::Uuid::new_v4()
+            .to_string()
+            .parse()
+            .expect("request ID header"),
+    );
+    if let Some(code) = code {
+        response
+            .headers_mut()
+            .insert("x-amzn-errortype", code.parse().expect("error code header"));
+    }
+    response
 }
 
 struct Table {

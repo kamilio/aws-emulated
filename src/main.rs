@@ -253,7 +253,20 @@ async fn dispatch(
     }
     let request = match protocol::Request::parse(&method, &uri, &headers, &body) {
         Ok(request) => request,
-        Err(error) => return error.json_response(),
+        Err(error) => {
+            #[cfg(feature = "dynamodb")]
+            if headers
+                .get("x-amz-target")
+                .and_then(|value| value.to_str().ok())
+                .is_some_and(|value| value.starts_with("DynamoDB_20120810."))
+            {
+                return dynamodb::respond(Err(aws_mock::Error::new(
+                    "SerializationException",
+                    error.message,
+                )));
+            }
+            return error.json_response();
+        }
     };
     if let Err(error) = context.resolve_credentials(&app.store, &headers, &uri) {
         return protocol::respond(&request.service, &request.action, request.query, Err(error));

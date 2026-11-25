@@ -27,7 +27,7 @@ secretsmanager = ["dep:base64"]
 iam = ["dep:chrono", "dep:percent-encoding", "dep:sha2"]
 ssm = ["dep:base64", "dep:regex"]
 sns = ["dep:base64", "dep:chrono", "dep:sha2", "dep:ipnet"]
-dynamodb = ["dep:base64", "dep:bigdecimal"]
+dynamodb = ["dep:base64", "dep:bigdecimal", "dep:crc"]
 
 [dependencies]
 axum = "0.8"

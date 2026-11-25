@@ -224,6 +224,10 @@ fn query_fields(form: &BTreeMap<String, String>) -> Result<serde_json::Map<Strin
 }
 
 pub fn respond(service: &str, action: &str, query: bool, result: Result<Value, Error>) -> Response {
+    #[cfg(feature = "dynamodb")]
+    if service == "dynamodb" {
+        return aws_mock::dynamodb::respond(result);
+    }
     let request_id = uuid::Uuid::new_v4().to_string();
     #[cfg(feature = "ec2")]
     if service == "ec2" {

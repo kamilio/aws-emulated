@@ -239,3 +239,27 @@ def test_update_creates_item_and_concurrent_adds_do_not_lose_writes(emulator):
     result = ddb.update_item(TableName="records", Key=key, AttributeUpdates={"numbers": {"Action": "ADD", "Value": {"NS": ["1e0", "3"]}}}, ReturnValues="UPDATED_OLD")
     assert result["Attributes"]["numbers"] == {"NS": ["1", "2"]}
     assert set(ddb.get_item(TableName="records", Key=key)["Item"]["numbers"]["NS"]) == {"1", "2", "3"}
+
+
+def test_wire_checksums_request_ids_and_malformed_json(emulator):
+    import requests
+    import uuid
+    import zlib
+
+    _, endpoint, _ = emulator()
+    ddb = client(endpoint)
+    table(ddb)
+    ddb.put_item(TableName="records", Item={"pk": {"S": "key"}, "unicode": {"S": "日本語🙂"}, "binary": {"B": b"\0\xff"}})
+    headers = {"X-Amz-Target": "DynamoDB_20120810.GetItem", "Content-Type": "application/x-amz-json-1.0"}
+    success = requests.post(endpoint, headers=headers, json={"TableName": "records", "Key": {"pk": {"S": "key"}}}, timeout=5)
+    missing = requests.post(endpoint, headers=headers, json={"TableName": "missing", "Key": {"pk": {"S": "key"}}}, timeout=5)
+    malformed = requests.post(endpoint, headers=headers, data="{", timeout=5)
+    for response in [success, missing, malformed]:
+        assert int(response.headers["x-amz-crc32"]) == zlib.crc32(response.content)
+        uuid.UUID(response.headers["x-amzn-requestid"])
+        assert response.headers["content-type"] == "application/x-amz-json-1.0"
+    assert success.status_code == 200 and success.json()["Item"]["unicode"]["S"] == "日本語🙂"
+    assert missing.status_code == 400 and missing.json()["__type"] == "ResourceNotFoundException"
+    assert malformed.status_code == 400 and malformed.json()["__type"] == "SerializationException"
+    # These calls exercise boto3's automatic response checksum verification too.
+    assert ddb.get_item(TableName="records", Key={"pk": {"S": "key"}})["Item"]["binary"]["B"] == b"\0\xff"
