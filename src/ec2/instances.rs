@@ -739,7 +739,9 @@ async fn transition(
     input: &Value,
 ) -> Result<Value, Error> {
     let _operation = app.instances.operations.lock().await;
-    let ids = values(input, "InstanceId");
+    let mut ids = values(input, "InstanceId");
+    let mut seen = std::collections::BTreeSet::new();
+    ids.retain(|id| seen.insert(id.clone()));
     if ids.is_empty() {
         return Err(invalid("InstanceId is required"));
     }
@@ -779,6 +781,59 @@ async fn transition(
             ));
         }
     }
+    if matches!(action, "StopInstances" | "TerminateInstances") {
+        let terminating = action == "TerminateInstances";
+        // Persist the whole batch before waiting on any guest. A restart can
+        // then complete every requested stop or termination.
+        {
+            let mut db = app.store.lock()?;
+            let tx = db.transaction()?;
+            for (instance, _) in &instances {
+                if instance["instanceState"]["name"] != "terminated" {
+                    let mut pending = instance.clone();
+                    pending["instanceState"] = if terminating {
+                        state(32, "shutting-down")
+                    } else {
+                        state(64, "stopping")
+                    };
+                    save(&tx, ctx, "instance", text(instance, "instanceId"), &pending)?;
+                }
+            }
+            tx.commit()?;
+        }
+        let mut shutdowns = tokio::task::JoinSet::new();
+        for (instance, attrs) in &instances {
+            if instance["instanceState"]["name"] != "terminated" {
+                let app = Arc::clone(app);
+                let id = text(instance, "instanceId").to_owned();
+                let attrs = attrs.clone();
+                let graceful = input["Force"] != "true";
+                shutdowns.spawn(async move { app.instances.stop(&id, &attrs, graceful).await });
+            }
+        }
+        while let Some(result) = shutdowns.join_next().await {
+            result.map_err(runtime_error)?;
+        }
+        let mut db = app.store.lock()?;
+        let tx = db.transaction()?;
+        let mut results = vec![];
+        for (previous, _) in &instances {
+            let id = text(previous, "instanceId");
+            // Tags and other control-plane fields may change during shutdown.
+            let mut instance = load(&tx, ctx, "instance", id)?;
+            if instance["instanceState"]["name"] != "terminated" {
+                if terminating {
+                    finish_termination(app, &tx, ctx, id, &mut instance)?;
+                } else {
+                    instance["instanceState"] = state(80, "stopped");
+                    save(&tx, ctx, "instance", id, &instance)?;
+                }
+            }
+            results.push(json!({"instanceId":id,"previousState":previous["instanceState"],"currentState":instance["instanceState"]}));
+        }
+        tx.commit()?;
+        return Ok(json!({"instancesSet":results}));
+    }
     let mut results = vec![];
     for (mut instance, attrs) in instances {
         let id = text(&instance, "instanceId").to_owned();
@@ -802,31 +857,6 @@ async fn transition(
                     "system_reset",
                 )
                 .await?;
-            }
-            "StopInstances" | "TerminateInstances" => {
-                let terminating = action == "TerminateInstances";
-                if previous["name"] != "terminated" {
-                    instance["instanceState"] = if terminating {
-                        state(32, "shutting-down")
-                    } else {
-                        state(64, "stopping")
-                    };
-                    {
-                        let db = app.store.lock()?;
-                        save(&db, ctx, "instance", &id, &instance)?;
-                    }
-                    app.instances
-                        .stop(&id, &attrs, input["Force"] != "true")
-                        .await;
-                    if terminating {
-                        let mut db = app.store.lock()?;
-                        let tx = db.transaction()?;
-                        finish_termination(app, &tx, ctx, &id, &mut instance)?;
-                        tx.commit()?;
-                    } else {
-                        instance["instanceState"] = state(80, "stopped");
-                    }
-                }
             }
             _ => unreachable!(),
         }
