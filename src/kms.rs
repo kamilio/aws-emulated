@@ -690,14 +690,24 @@ fn page(field: &str, values: Vec<Value>, input: &Value, max: i64) -> Result<Valu
     Ok(result)
 }
 
-#[cfg(any(feature = "s3", feature = "secretsmanager", feature = "ssm"))]
+#[cfg(any(
+    feature = "s3",
+    feature = "secretsmanager",
+    feature = "ssm",
+    feature = "sqs"
+))]
 pub(crate) fn key_arn(db: &Connection, ctx: &Context, id: &str) -> Result<String, Error> {
     let key = load(db, ctx, id)?;
     usable(&key)?;
     Ok(key.metadata["Arn"].as_str().expect("key ARN").to_owned())
 }
 
-#[cfg(any(feature = "s3", feature = "secretsmanager", feature = "ssm"))]
+#[cfg(any(
+    feature = "s3",
+    feature = "secretsmanager",
+    feature = "ssm",
+    feature = "sqs"
+))]
 pub(crate) fn encrypt_data(
     db: &Connection,
     ctx: &Context,
@@ -708,7 +718,12 @@ pub(crate) fn encrypt_data(
     encrypt(&load(db, ctx, id)?, body, Some(context))
 }
 
-#[cfg(any(feature = "s3", feature = "secretsmanager", feature = "ssm"))]
+#[cfg(any(
+    feature = "s3",
+    feature = "secretsmanager",
+    feature = "ssm",
+    feature = "sqs"
+))]
 pub(crate) fn decrypt_data(
     db: &Connection,
     ctx: &Context,
@@ -719,10 +734,20 @@ pub(crate) fn decrypt_data(
     decrypt(db, ctx, body, Some(id), Some(context)).map(|(_, body)| body)
 }
 
-/// Resolve or create the persistent service key used by standard SecureString parameters.
-#[cfg(feature = "ssm")]
-pub(crate) fn default_ssm_key(db: &Connection, ctx: &Context) -> Result<String, Error> {
-    match load(db, ctx, "alias/aws/ssm") {
+/// Resolve or create a persistent AWS-managed local service key.
+#[cfg(any(feature = "ssm", feature = "sqs"))]
+pub(crate) fn default_service_key(
+    db: &Connection,
+    ctx: &Context,
+    service: &str,
+) -> Result<String, Error> {
+    let description = match service {
+        "ssm" => "SSM parameters",
+        "sqs" => "SQS messages",
+        _ => return Err(Error::internal("Unknown managed key service")),
+    };
+    let alias = format!("alias/aws/{service}");
+    match load(db, ctx, &alias) {
         Ok(key) => {
             usable(&key)?;
             return Ok(key.metadata["Arn"].as_str().expect("key ARN").into());
@@ -732,14 +757,14 @@ pub(crate) fn default_ssm_key(db: &Connection, ctx: &Context) -> Result<String, 
     }
     let id = uuid::Uuid::new_v4().to_string();
     let key_arn = arn(ctx, "key", &id);
-    let metadata = json!({"AWSAccountId":ctx.account,"KeyId":id,"Arn":key_arn,"CreationDate":now(),"Enabled":true,"Description":"Default key that protects my SSM parameters when no other key is defined","KeyUsage":"ENCRYPT_DECRYPT","KeyState":"Enabled","Origin":"AWS_KMS","KeyManager":"AWS","CustomerMasterKeySpec":"SYMMETRIC_DEFAULT","KeySpec":"SYMMETRIC_DEFAULT","EncryptionAlgorithms":["SYMMETRIC_DEFAULT"],"MultiRegion":false});
+    let metadata = json!({"AWSAccountId":ctx.account,"KeyId":id,"Arn":key_arn,"CreationDate":now(),"Enabled":true,"Description":format!("Default key that protects my {description} when no other key is defined"),"KeyUsage":"ENCRYPT_DECRYPT","KeyState":"Enabled","Origin":"AWS_KMS","KeyManager":"AWS","CustomerMasterKeySpec":"SYMMETRIC_DEFAULT","KeySpec":"SYMMETRIC_DEFAULT","EncryptionAlgorithms":["SYMMETRIC_DEFAULT"],"MultiRegion":false});
     let suffix = if ctx.partition() == "aws-cn" {
         "amazonaws.com.cn"
     } else {
         "amazonaws.com"
     };
-    let policy = json!({"Version":"2012-10-17","Id":"auto-ssm-1","Statement":[{"Sid":"Allow access through SSM","Effect":"Allow","Principal":{"AWS":"*"},"Action":["kms:Encrypt","kms:Decrypt","kms:ReEncrypt*","kms:GenerateDataKey*","kms:DescribeKey"],"Resource":"*","Condition":{"StringEquals":{"kms:CallerAccount":ctx.account,"kms:ViaService":format!("ssm.{}.{suffix}",ctx.region)}}},{"Sid":"Allow account metadata access","Effect":"Allow","Principal":{"AWS":format!("arn:{}:iam::{}:root",ctx.partition(),ctx.account)},"Action":["kms:Describe*","kms:Get*","kms:List*"],"Resource":"*"}]}).to_string();
+    let policy = json!({"Version":"2012-10-17","Id":format!("auto-{service}-1"),"Statement":[{"Sid":format!("Allow access through {}", service.to_uppercase()),"Effect":"Allow","Principal":{"AWS":"*"},"Action":["kms:Encrypt","kms:Decrypt","kms:ReEncrypt*","kms:GenerateDataKey*","kms:DescribeKey"],"Resource":"*","Condition":{"StringEquals":{"kms:CallerAccount":ctx.account,"kms:ViaService":format!("{service}.{}.{suffix}",ctx.region)}}},{"Sid":"Allow account metadata access","Effect":"Allow","Principal":{"AWS":format!("arn:{}:iam::{}:root",ctx.partition(),ctx.account)},"Action":["kms:Describe*","kms:Get*","kms:List*"],"Resource":"*"}]}).to_string();
     db.execute("INSERT INTO kms_keys(id,account,region,metadata,material,policy,tags,rotation) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)", params![id,ctx.account,ctx.region,metadata.to_string(),random(32)?,policy,"{}",json!({"KeyRotationEnabled":true,"RotationPeriodInDays":365}).to_string()])?;
-    db.execute("INSERT INTO kms_aliases(account,region,name,key_id,created,modified) VALUES(?1,?2,'alias/aws/ssm',?3,?4,?4)",params![ctx.account,ctx.region,id,now()])?;
+    db.execute("INSERT INTO kms_aliases(account,region,name,key_id,created,modified) VALUES(?1,?2,?3,?4,?5,?5)",params![ctx.account,ctx.region,alias,id,now()])?;
     Ok(key_arn)
 }

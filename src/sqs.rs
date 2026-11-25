@@ -1,3 +1,4 @@
+mod encryption;
 use crate::{Context, Error, Store};
 use base64::Engine;
 use md5::{Digest, Md5};
@@ -149,16 +150,17 @@ pub async fn handle(
                 "SetQueueAttributes" => {
                     let changes = strings(input.get("Attributes"))?;
                     let mut attributes = queue.attributes.clone();
-                    for (name, value) in changes {
-                        if name == "FifoQueue" && attributes.get(&name) != Some(&value) {
+                    for (name, value) in &changes {
+                        if name == "FifoQueue" && attributes.get(name) != Some(value) {
                             return Err(Error::new(
                                 "InvalidAttributeName",
                                 "FifoQueue cannot be changed",
                             ));
                         }
-                        attributes.insert(name, value);
+                        attributes.insert(name.clone(), value.clone());
                     }
                     validate_attributes(&tx, ctx, &queue.name, &attributes)?;
+                    encryption::configure(&mut attributes, &changes)?;
                     tx.execute(
                         "UPDATE queues SET attributes=?1, modified=?2 WHERE id=?3",
                         params![serde_json::to_string(&attributes)?, now() / 1000, queue.id],
@@ -191,16 +193,17 @@ pub async fn handle(
                     tx.execute("DELETE FROM messages WHERE queue=?1", [queue.id])?;
                     Ok(json!({}))
                 }
-                "SendMessage" => send(&tx, &queue, &input),
+                "SendMessage" => send(&tx, ctx, &queue, &input),
                 "DeleteMessage" => delete(&tx, &queue, &input),
                 "ChangeMessageVisibility" => visibility(&tx, &queue, &input),
                 "SendMessageBatch" | "DeleteMessageBatch" | "ChangeMessageVisibilityBatch" => {
-                    batch(&tx, &queue, action, &input)
+                    batch(&tx, ctx, &queue, action, &input)
                 }
                 _ => Err(Error::unsupported(action)),
             }
         }
     }?;
+    encryption::cleanup(&tx)?;
     tx.commit()?;
     drop(db);
     messages.notify_waiters();
@@ -291,10 +294,12 @@ fn queue_by_name(db: &Connection, ctx: &Context, name: &str) -> Result<Queue, Er
     let row = db.query_row("SELECT id,name,attributes,tags,created,modified FROM queues WHERE account=?1 AND region=?2 AND name=?3", params![ctx.account,ctx.region,name], |r| {
         Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,i64>(4)?,r.get::<_,i64>(5)?))
     }).optional()?.ok_or_else(|| Error::new("QueueDoesNotExist", "The specified queue does not exist"))?;
+    let mut attributes = serde_json::from_str(&row.2)?;
+    encryption::configure(&mut attributes, &Attributes::new())?;
     Ok(Queue {
         id: row.0,
         name: row.1,
-        attributes: serde_json::from_str(&row.2)?,
+        attributes,
         tags: serde_json::from_str(&row.3)?,
         created: row.4,
         modified: row.5,
@@ -363,10 +368,11 @@ fn create_queue(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, 
     }
     attributes.extend(changes.clone());
     validate_attributes(db, ctx, name, &attributes)?;
+    encryption::configure(&mut attributes, &changes)?;
     match queue_by_name(db, ctx, name) {
         Ok(existing) => {
-            for (key, value) in &changes {
-                if existing.attributes.get(key) != Some(value) {
+            for key in changes.keys() {
+                if existing.attributes.get(key) != attributes.get(key) {
                     return Err(Error::new(
                         "QueueNameExists",
                         "A queue with this name exists with different attributes",
@@ -619,7 +625,7 @@ fn attribute_digest(attributes: &Value) -> Result<Option<String>, Error> {
     Ok(Some(format!("{:x}", digest.finalize())))
 }
 
-fn send(db: &Connection, queue: &Queue, input: &Value) -> Result<Value, Error> {
+fn send(db: &Connection, ctx: &Context, queue: &Queue, input: &Value) -> Result<Value, Error> {
     let body = required(input, "MessageBody")?;
     if body.len() > attr_int(queue, "MaximumMessageSize") as usize
         || !body
@@ -729,7 +735,8 @@ fn send(db: &Connection, queue: &Queue, input: &Value) -> Result<Value, Error> {
         }
     }
     let id = uuid::Uuid::new_v4().to_string();
-    db.execute("INSERT INTO messages(id,queue,body,attributes,sent,available,expires,group_id,dedup_id) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",params![id,queue.id,body,attributes.to_string(),time,time+delay*1000,time+attr_int(queue,"MessageRetentionPeriod")*1000,group,dedup])?;
+    let (stored_body, encryption) = encryption::encrypt(db, ctx, queue, &id, body)?;
+    db.execute("INSERT INTO messages(id,queue,body,encryption,attributes,sent,available,expires,group_id,dedup_id) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",params![id,queue.id,stored_body,encryption.map(|value|value.to_string()),attributes.to_string(),time,time+delay*1000,time+attr_int(queue,"MessageRetentionPeriod")*1000,group,dedup])?;
     let sequence = db.last_insert_rowid().to_string();
     result["MessageId"] = json!(id);
     if fifo(queue) {
@@ -771,7 +778,13 @@ fn visibility(db: &Connection, queue: &Queue, input: &Value) -> Result<Value, Er
     Ok(json!({}))
 }
 
-fn batch(db: &Connection, queue: &Queue, action: &str, input: &Value) -> Result<Value, Error> {
+fn batch(
+    db: &Connection,
+    ctx: &Context,
+    queue: &Queue,
+    action: &str,
+    input: &Value,
+) -> Result<Value, Error> {
     let entries = input
         .get("Entries")
         .and_then(Value::as_array)
@@ -807,7 +820,7 @@ fn batch(db: &Connection, queue: &Queue, action: &str, input: &Value) -> Result<
     for entry in entries {
         db.execute_batch("SAVEPOINT batch_entry")?;
         let result = match action {
-            "SendMessageBatch" => send(db, queue, entry),
+            "SendMessageBatch" => send(db, ctx, queue, entry),
             "DeleteMessageBatch" => delete(db, queue, entry),
             _ => visibility(db, queue, entry),
         };
@@ -843,7 +856,7 @@ fn receive(store: &Store, ctx: &Context, input: &Value) -> Result<Value, Error> 
         "DELETE FROM messages WHERE queue=?1 AND expires<=?2",
         params![queue.id, time],
     )?;
-    let mut statement = tx.prepare("SELECT sequence,id,body,attributes,sent,available,receives,first_received,group_id,dedup_id FROM messages WHERE queue=?1 ORDER BY sequence")?;
+    let mut statement = tx.prepare("SELECT sequence,id,body,attributes,sent,available,receives,first_received,group_id,dedup_id,encryption FROM messages WHERE queue=?1 ORDER BY sequence")?;
     let rows = statement
         .query_map([queue.id], |r| {
             Ok((
@@ -857,6 +870,7 @@ fn receive(store: &Store, ctx: &Context, input: &Value) -> Result<Value, Error> 
                 r.get::<_, Option<i64>>(7)?,
                 r.get::<_, Option<String>>(8)?,
                 r.get::<_, Option<String>>(9)?,
+                r.get::<_, Option<String>>(10)?,
             ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -871,8 +885,19 @@ fn receive(store: &Store, ctx: &Context, input: &Value) -> Result<Value, Error> 
         }
     })?;
     let message_names = array_strings(input, "MessageAttributeNames")?;
-    for (sequence, id, body, attributes, sent, available, receives, first_received, group, dedup) in
-        rows
+    for (
+        sequence,
+        id,
+        body,
+        attributes,
+        sent,
+        available,
+        receives,
+        first_received,
+        group,
+        dedup,
+        encryption,
+    ) in rows
     {
         if messages.len() == max {
             break;
@@ -910,10 +935,20 @@ fn receive(store: &Store, ctx: &Context, input: &Value) -> Result<Value, Error> 
                 continue;
             }
         }
+        let encryption: Option<Value> = encryption
+            .map(|value| serde_json::from_str(&value))
+            .transpose()?;
+        let body = encryption::decrypt(&tx, ctx, &id, &body, encryption.as_ref())?;
         let receipt = uuid::Uuid::new_v4().to_string();
         tx.execute("UPDATE messages SET available=?1,receipt=?2,receives=receives+1,first_received=COALESCE(first_received,?3) WHERE sequence=?4",params![time+visibility*1000,receipt,time,sequence])?;
         let mut message = json!({"MessageId":id,"ReceiptHandle":receipt,"Body":body,"MD5OfBody":format!("{:x}",Md5::digest(body.as_bytes()))});
         let mut system = json!({"SenderId":ctx.account,"SentTimestamp":sent.to_string(),"ApproximateReceiveCount":(receives+1).to_string(),"ApproximateFirstReceiveTimestamp":first_received.unwrap_or(time).to_string()});
+        system["SqsManagedSseEnabled"] = json!(
+            encryption
+                .as_ref()
+                .is_some_and(|value| value.get("SqsKeyId").is_some())
+                .to_string()
+        );
         if let Some(group) = group {
             system["MessageGroupId"] = json!(group);
         }
@@ -956,6 +991,7 @@ fn receive(store: &Store, ctx: &Context, input: &Value) -> Result<Value, Error> 
         }
         messages.push(message);
     }
+    encryption::cleanup(&tx)?;
     tx.commit()?;
     if messages.is_empty() {
         Ok(json!({}))
@@ -981,5 +1017,5 @@ pub(crate) fn send_to_arn(db: &Connection, arn: &str, input: &Value) -> Result<V
     if ctx.partition() != fields[1] {
         return Err(Error::new("InvalidParameterValue", "Invalid SQS partition"));
     }
-    send(db, &queue_by_name(db, &ctx, fields[5])?, input)
+    send(db, &ctx, &queue_by_name(db, &ctx, fields[5])?, input)
 }

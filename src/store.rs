@@ -106,6 +106,7 @@ impl Store {
                 id TEXT NOT NULL UNIQUE,
                 queue INTEGER NOT NULL REFERENCES queues(id) ON DELETE CASCADE,
                 body TEXT NOT NULL,
+                encryption TEXT,
                 attributes TEXT NOT NULL,
                 sent INTEGER NOT NULL,
                 available INTEGER NOT NULL,
@@ -117,6 +118,11 @@ impl Store {
                 dedup_id TEXT
             );
             CREATE INDEX IF NOT EXISTS messages_queue ON messages(queue, sequence);
+            CREATE TABLE IF NOT EXISTS sqs_keys (
+                id TEXT PRIMARY KEY,
+                queue INTEGER UNIQUE REFERENCES queues(id) ON DELETE SET NULL,
+                material BLOB NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS deduplication (
                 queue INTEGER NOT NULL REFERENCES queues(id) ON DELETE CASCADE,
                 scope TEXT NOT NULL,
@@ -130,6 +136,13 @@ impl Store {
         )?;
         #[cfg(feature = "sqs")]
         {
+            let has_encryption: bool = connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name='encryption')",
+                [], |row| row.get(0),
+            )?;
+            if !has_encryption {
+                connection.execute("ALTER TABLE messages ADD COLUMN encryption TEXT", [])?;
+            }
             let has_scope: bool = connection.query_row(
                 "SELECT EXISTS(SELECT 1 FROM pragma_table_info('deduplication') WHERE name='scope')",
                 [], |row| row.get(0),

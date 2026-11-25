@@ -661,7 +661,7 @@ fn encrypt(
             ctx.account
         );
         let key = if requested == "alias/aws/ssm" || requested == alias_arn {
-            crate::kms::default_ssm_key(db, ctx)
+            crate::kms::default_service_key(db, ctx, "ssm")
         } else {
             crate::kms::key_arn(db, ctx, &requested)
         }
