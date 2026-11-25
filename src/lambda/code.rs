@@ -88,7 +88,7 @@ fn s3_code(
 }
 
 // Convert validated ZIP entries into a Docker-copy archive. No deployment path is
-// extracted on the host, and neither links nor paths outside /var/task are accepted.
+// extracted on the host, and neither links nor paths outside the archive root are accepted.
 pub(super) fn archive(code: &[u8]) -> Result<Vec<u8>, Error> {
     let mut zip =
         zip::ZipArchive::new(Cursor::new(code)).map_err(|_| invalid("Invalid deployment ZIP"))?;
@@ -161,4 +161,16 @@ pub(super) fn archive(code: &[u8]) -> Result<Vec<u8>, Error> {
     }
     tar.into_inner()
         .map_err(|_| Error::internal("Unable to prepare deployment archive"))
+}
+
+// Archives are validated on upload. Read their declared size again when combining
+// previously accepted function and layer artifacts, without expanding their bytes.
+pub(super) fn uncompressed_size(code: &[u8]) -> Result<i64, Error> {
+    let zip =
+        zip::ZipArchive::new(Cursor::new(code)).map_err(|_| invalid("Invalid deployment ZIP"))?;
+    let size = zip
+        .decompressed_size()
+        .filter(|v| *v <= 250 * 1024 * 1024)
+        .ok_or_else(|| invalid("Uncompressed deployment exceeds 250 MiB"))?;
+    Ok(size as i64)
 }

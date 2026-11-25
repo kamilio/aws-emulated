@@ -197,6 +197,13 @@ impl Store {
                 tags TEXT NOT NULL,
                 PRIMARY KEY(account,region,name,version)
             );
+            CREATE TABLE IF NOT EXISTS lambda_layers (
+                account TEXT NOT NULL, region TEXT NOT NULL, name TEXT NOT NULL,
+                version INTEGER NOT NULL, document TEXT NOT NULL, code BLOB NOT NULL,
+                uncompressed INTEGER NOT NULL, deleted INTEGER NOT NULL DEFAULT 0,
+                policy TEXT, revision TEXT,
+                PRIMARY KEY(account,region,name,version)
+            );
             CREATE TABLE IF NOT EXISTS lambda_urls (
                 id TEXT PRIMARY KEY,
                 account TEXT NOT NULL,

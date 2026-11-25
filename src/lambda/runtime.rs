@@ -20,7 +20,6 @@ use tokio::{
 /// Containers use the Linux daemon's host network and call a per-runtime Rust API.
 pub struct Runtimes {
     docker: PathBuf,
-    #[cfg(feature = "logs")]
     store: Arc<Store>,
     host: String,
     bind: IpAddr,
@@ -68,7 +67,7 @@ impl Runtimes {
         database: &Path,
         bind: IpAddr,
         host: String,
-        #[cfg(feature = "logs")] store: Arc<Store>,
+        store: Arc<Store>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         if host.is_empty() || host.contains(['/', '\n', '\r']) {
             return Err("Invalid Lambda runtime host".into());
@@ -76,7 +75,6 @@ impl Runtimes {
         let path = std::fs::canonicalize(database)?;
         Ok(Self {
             docker,
-            #[cfg(feature = "logs")]
             store,
             host,
             bind,
@@ -545,6 +543,10 @@ impl Runtimes {
             #[cfg(feature="logs")]
             {running.source=Some(logs::Source::register(self.docker.clone(),self.store.clone(),name.clone(),ctx.clone(),log_group.clone(),log_stream.clone())?);}
             self.command(&["cp".into(),"-".into(),format!("{name}:/var/task")],Some(code::archive(code)?),60).await?;
+            let layer_codes = { let db = self.store.lock()?; layers::archives(&db,ctx,config)? };
+            for layer in layer_codes {
+                self.command(&["cp".into(),"-".into(),format!("{name}:/opt")],Some(code::archive(&layer)?),60).await?;
+            }
             let initializing=std::time::Instant::now();
             self.command(&["start".into(),name.clone()],None,30).await?;
             #[cfg(feature="logs")]

@@ -147,7 +147,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         &args.data,
         address.ip(),
         args.lambda_runtime_host,
-        #[cfg(feature = "logs")]
         store.clone(),
     )?);
     let app = Arc::new(App {

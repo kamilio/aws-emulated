@@ -4,6 +4,7 @@ mod code;
 mod events;
 #[cfg(any(feature = "stepfunctions", feature = "apigatewayv2"))]
 mod invocation;
+mod layers;
 #[cfg(any(feature = "stepfunctions", feature = "apigatewayv2"))]
 pub(crate) use invocation::Invocation as ServiceInvocation;
 mod policy;
@@ -55,6 +56,7 @@ pub fn is_request(uri: &Uri, headers: &HeaderMap) -> bool {
         "/2015-03-31/",
         "/2017-03-31/",
         "/2017-10-31/",
+        "/2018-10-31/",
         "/2019-09-30/",
         "/2019-09-25/",
         "/2020-06-30/",
@@ -271,6 +273,11 @@ fn dispatch(
         serde_json::from_slice(body).map_err(|_| invalid("Invalid JSON request"))?
     };
     let mut db = store.lock()?;
+    if parts.first().is_some_and(|p| p == "2018-10-31")
+        && parts.get(1).is_some_and(|p| p == "layers")
+    {
+        return layers::handle(&mut db, ctx, method, &parts, &query, &input);
+    }
     #[cfg(feature = "sqs")]
     if parts.first().is_some_and(|part| part == "2015-03-31")
         && parts
@@ -298,7 +305,7 @@ fn dispatch(
                     return Err(conflict("Function already exists"));
                 }
                 let code = code::decode(&db, ctx, &input["Code"])?;
-                let config = configuration(ctx, name, &input, None, &code)?;
+                let config = configuration(&db, ctx, name, &input, None, &code)?;
                 let tags = input.get("Tags").cloned().unwrap_or(json!({}));
                 validate_tags(&tags)?;
                 let tx = db.transaction()?;
@@ -496,9 +503,9 @@ fn dispatch(
                     return Err(Error::unsupported("Lambda UpdateFunctionCode DryRun"));
                 }
                 code = code::decode(&db, ctx, &input)?;
-                config = configuration(ctx, &name, &input, Some(&config), &code)?;
+                config = configuration(&db, ctx, &name, &input, Some(&config), &code)?;
             } else {
-                config = configuration(ctx, &name, &input, Some(&config), &code)?;
+                config = configuration(&db, ctx, &name, &input, Some(&config), &code)?;
             }
             let tx = db.transaction()?;
             save(&tx, ctx, &config, &code, &tags)?;
@@ -534,6 +541,7 @@ fn dispatch(
 }
 
 fn configuration(
+    db: &Connection,
     ctx: &Context,
     name: &str,
     input: &Value,
@@ -554,13 +562,11 @@ fn configuration(
             return Err(Error::unsupported(&format!("Lambda {field}")));
         }
     }
-    for field in ["Layers", "FileSystemConfigs"] {
-        if input
-            .get(field)
-            .is_some_and(|v| v.as_array().is_none_or(|a| !a.is_empty()))
-        {
-            return Err(Error::unsupported(&format!("Lambda {field}")));
-        }
+    if input
+        .get("FileSystemConfigs")
+        .is_some_and(|v| v.as_array().is_none_or(|a| !a.is_empty()))
+    {
+        return Err(Error::unsupported("Lambda FileSystemConfigs"));
     }
     for (field, subfield) in [
         ("VpcConfig", "SubnetIds"),
@@ -711,6 +717,7 @@ fn configuration(
                 .remove("Environment");
         }
     }
+    layers::configure(db, ctx, input, &mut config, code)?;
     config["CodeSize"] = json!(code.len());
     config["CodeSha256"] =
         json!(base64::engine::general_purpose::STANDARD.encode(Sha256::digest(code)));
