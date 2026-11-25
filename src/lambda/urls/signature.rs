@@ -23,10 +23,17 @@ pub(super) fn verify(
         .collect();
     let mut fields = BTreeMap::new();
     for (key, value) in &query {
-        let key = percent_encoding::percent_decode_str(key)
-            .decode_utf8()
-            .map_err(|_| denied())?;
-        if key.starts_with("X-Amz-") {
+        let key = percent_encoding::percent_decode_str(key).decode_utf8_lossy();
+        if matches!(
+            key.as_ref(),
+            "X-Amz-Algorithm"
+                | "X-Amz-Credential"
+                | "X-Amz-Date"
+                | "X-Amz-Expires"
+                | "X-Amz-SignedHeaders"
+                | "X-Amz-Signature"
+                | "X-Amz-Security-Token"
+        ) {
             let value = percent_encoding::percent_decode_str(value)
                 .decode_utf8()
                 .map_err(|_| denied())?;
@@ -245,8 +252,13 @@ pub(super) fn verify(
     mac.update(to_sign.as_bytes());
     mac.verify_slice(&signature).map_err(|_| denied())?;
     // Only verified requests update access-key usage metadata.
-    let mut caller = Context::from_request(headers, uri, &target.endpoint);
-    caller.resolve_credentials(store, headers, uri)?;
+    let mut credential_headers = headers.clone();
+    if query_signed {
+        // Application Authorization headers must not override the verified query credential.
+        credential_headers.remove("authorization");
+    }
+    let mut caller = Context::from_request(&credential_headers, uri, &target.endpoint);
+    caller.resolve_credentials(store, &credential_headers, uri)?;
     Ok(())
 }
 

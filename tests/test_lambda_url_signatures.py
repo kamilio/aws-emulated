@@ -74,6 +74,8 @@ def test_url_signatures_reject_tampering_without_starting_runtime(emulator,name)
         assert send(changed).status_code == 403
     request.headers['Authorization']=signed(url).headers['Authorization']
     assert send(request).status_code == 403
+    for query in ['X-Amz-App=one&X-Amz-App=two','%FF=value']:
+        assert requests.get(url+'?'+query,timeout=5).status_code == 500
     # Arbitrary application Bearer authorization is not an AWS credential.
     assert requests.get(url,headers={'Authorization':'Bearer application-token'},timeout=5).status_code == 500
 
@@ -121,10 +123,13 @@ def test_url_local_iam_credentials_status_and_usage(emulator,name,runtime):
     assert result.status_code == 403
     used=iam.get_access_key_last_used(AccessKeyId=options['key'])['AccessKeyLastUsed']
     assert used['ServiceName'] == 'N/A'
-    assert send(signed(url,**options)).status_code == 202
-    assert send(signed(url,query=True,**options)).status_code == 202
+    # This application header is part of the query signature, not an AWS caller override.
+    bearer='Bearer Credential=AKIAAPPLICATION/20260101/us-west-2/s3/aws4_request'
+    assert send(signed(url,query=True,headers={'Authorization':bearer},**options)).status_code == 202
     used=iam.get_access_key_last_used(AccessKeyId=options['key'])['AccessKeyLastUsed']
     assert used['ServiceName'] == 'lambda' and used['Region'] == 'us-east-1'
+    assert send(signed(url,**options)).status_code == 202
+    assert send(signed(url,query=True,**options)).status_code == 202
     iam.update_access_key(UserName=name,AccessKeyId=options['key'],Status='Inactive')
     assert send(signed(url,**options)).status_code == 403
     iam.update_access_key(UserName=name,AccessKeyId=options['key'],Status='Active')
