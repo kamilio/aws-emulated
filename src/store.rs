@@ -26,6 +26,15 @@ impl Store {
         connection.pragma_update(None, "journal_mode", "WAL")?;
         connection.pragma_update(None, "foreign_keys", true)?;
         connection.busy_timeout(std::time::Duration::from_secs(5))?;
+        #[cfg(feature = "autoscaling")]
+        connection.execute_batch("CREATE TABLE IF NOT EXISTS autoscaling_groups (
+            account TEXT NOT NULL,region TEXT NOT NULL,name TEXT NOT NULL,document TEXT NOT NULL,internal TEXT NOT NULL,
+            PRIMARY KEY(account,region,name)
+        );
+        CREATE TABLE IF NOT EXISTS autoscaling_activities (
+            id TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,group_name TEXT NOT NULL,document TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS autoscaling_activity_scope ON autoscaling_activities(account,region,group_name);")?;
         #[cfg(feature = "apigatewayv2")]
         connection.execute_batch(
             "CREATE TABLE IF NOT EXISTS apigateway_apis (

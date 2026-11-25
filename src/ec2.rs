@@ -1,6 +1,6 @@
 pub(crate) mod instances;
 mod metadata;
-mod templates;
+pub(crate) mod templates;
 pub(crate) use metadata::request as metadata_request;
 
 use crate::{
@@ -1304,7 +1304,13 @@ fn tags(input: &Value, kind: &str) -> Result<Value, Error> {
     }
     Ok(json!(tags))
 }
-fn save(db: &Connection, ctx: &Context, kind: &str, id: &str, value: &Value) -> Result<(), Error> {
+pub(crate) fn save(
+    db: &Connection,
+    ctx: &Context,
+    kind: &str,
+    id: &str,
+    value: &Value,
+) -> Result<(), Error> {
     db.execute("INSERT INTO ec2_resources(account,region,kind,id,document) VALUES (?1,?2,?3,?4,?5) ON CONFLICT(account,region,kind,id) DO UPDATE SET document=excluded.document",params![ctx.account,ctx.region,kind,id,value.to_string()])?;
     Ok(())
 }

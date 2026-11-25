@@ -130,11 +130,13 @@ impl Request {
             .and_then(|credential| credential.split('/').nth(3));
         let service = match signing_service {
             Some("ec2") => "ec2",
+            Some("autoscaling") => "autoscaling",
             Some("iam") => "iam",
             Some("sts") => "sts",
             Some("sns") => "sns",
             Some("rds") => "rds",
             Some("monitoring") => "cloudwatch",
+            _ if form.get("Version").is_some_and(|v| v == "2011-01-01") => "autoscaling",
             _ if form.get("Version").is_some_and(|v| v == "2010-08-01") => "cloudwatch",
             _ if form
                 .get("Version")
@@ -180,7 +182,7 @@ impl Request {
                 cbor: false,
             });
         }
-        if matches!(service, "iam" | "sts" | "sns" | "rds") {
+        if matches!(service, "iam" | "sts" | "sns" | "rds" | "autoscaling") {
             return Ok(Self {
                 service: service.into(),
                 action,
@@ -352,6 +354,7 @@ pub fn respond(service: &str, action: &str, query: bool, result: Result<Value, E
             "cloudwatch" => "http://monitoring.amazonaws.com/doc/2010-08-01/",
             "sts" => "https://sts.amazonaws.com/doc/2011-06-15/",
             "sns" => "http://sns.amazonaws.com/doc/2010-03-31/",
+            "autoscaling" => "http://autoscaling.amazonaws.com/doc/2011-01-01/",
             "iam" => "https://iam.amazonaws.com/doc/2010-05-08/",
             _ => "http://queue.amazonaws.com/doc/2012-11-05/",
         };

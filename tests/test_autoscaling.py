@@ -1,0 +1,129 @@
+import time
+
+import boto3
+from botocore.config import Config
+from test_launch_templates import error
+from test_instances import AMI,ec2_client
+
+
+def client(endpoint,region='us-east-1',key='test'):
+    return boto3.client('autoscaling',endpoint_url=endpoint,region_name=region,aws_access_key_id=key,aws_secret_access_key='test',config=Config(retries={'max_attempts':0}))
+
+
+def wait_for(method,check,timeout=30):
+    deadline=time.monotonic()+timeout
+    while True:
+        value=method()
+        if check(value):return value
+        assert time.monotonic()<deadline,value
+        time.sleep(.1)
+
+
+def network(ec2):
+    vpc=ec2.create_vpc(CidrBlock='10.89.0.0/16')['Vpc']['VpcId']
+    subnet=ec2.create_subnet(VpcId=vpc,CidrBlock='10.89.0.0/24')['Subnet']['SubnetId']
+    template=ec2.create_launch_template(LaunchTemplateName='autoscaling-template',LaunchTemplateData={'ImageId':AMI,'InstanceType':'t3.micro'})['LaunchTemplate']['LaunchTemplateId']
+    return vpc,subnet,template
+
+
+def test_autoscaling_configuration_tags_pagination_validation_and_restart(emulator):
+    process,endpoint,_=emulator();ec2=ec2_client(endpoint);api=client(endpoint)
+    vpc,subnet,template=network(ec2)
+    try:
+        for name in ['first-group','second-group','third-group']:
+            api.create_auto_scaling_group(AutoScalingGroupName=name,MinSize=0,MaxSize=3,DesiredCapacity=0,VPCZoneIdentifier=subnet,LaunchTemplate={'LaunchTemplateId':template,'Version':'1'},Tags=[{'Key':'Environment','Value':'local','PropagateAtLaunch':True}])
+        first=api.describe_auto_scaling_groups(AutoScalingGroupNames=['first-group'])['AutoScalingGroups'][0]
+        assert first['LaunchTemplate']=={'LaunchTemplateId':template,'LaunchTemplateName':'autoscaling-template','Version':'1'}
+        assert first['AvailabilityZones']==['us-east-1a']
+        assert first['Instances']==[] and first['HealthCheckType']=='EC2'
+        assert first['AvailabilityZoneDistribution']=={'CapacityDistributionStrategy':'balanced-best-effort'}
+        api.update_auto_scaling_group(AutoScalingGroupName='first-group',AvailabilityZoneDistribution={'CapacityDistributionStrategy':'balanced-best-effort'})
+        error('NotImplemented',api.update_auto_scaling_group,AutoScalingGroupName='first-group',AvailabilityZoneDistribution={'CapacityDistributionStrategy':'balanced-only'})
+        assert 'DefaultInstanceWarmup' not in first and 'DesiredCapacityType' not in first
+        api.update_auto_scaling_group(AutoScalingGroupName='first-group',DefaultInstanceWarmup=25)
+        assert api.describe_auto_scaling_groups(AutoScalingGroupNames=['first-group'])['AutoScalingGroups'][0]['DefaultInstanceWarmup']==25
+        api.update_auto_scaling_group(AutoScalingGroupName='first-group',DefaultInstanceWarmup=-1)
+        assert 'DefaultInstanceWarmup' not in api.describe_auto_scaling_groups(AutoScalingGroupNames=['first-group'])['AutoScalingGroups'][0]
+        assert first['Tags'][0]['PropagateAtLaunch']
+        missing='subnet-00000000000000000'
+        before=api.describe_auto_scaling_groups(AutoScalingGroupNames=['first-group'])['AutoScalingGroups'][0]
+        error('ValidationError',api.update_auto_scaling_group,AutoScalingGroupName='first-group',VPCZoneIdentifier=missing,MaxSize=8)
+        assert api.describe_auto_scaling_groups(AutoScalingGroupNames=['first-group'])['AutoScalingGroups'][0]==before
+        other=ec2.create_subnet(VpcId=vpc,CidrBlock='10.89.1.0/24',AvailabilityZone='us-east-1b')['Subnet']['SubnetId']
+        try:
+            api.update_auto_scaling_group(AutoScalingGroupName='first-group',VPCZoneIdentifier=f'{subnet}, {other}')
+            placed=api.describe_auto_scaling_groups(AutoScalingGroupNames=['first-group'])['AutoScalingGroups'][0]
+            assert placed['VPCZoneIdentifier']==f'{subnet},{other}' and placed['AvailabilityZones']==['us-east-1a','us-east-1b']
+            api.update_auto_scaling_group(AutoScalingGroupName='first-group',VPCZoneIdentifier=subnet)
+            assert api.describe_auto_scaling_groups(AutoScalingGroupNames=['first-group'])['AutoScalingGroups'][0]['AvailabilityZones']==['us-east-1a']
+        finally:ec2.delete_subnet(SubnetId=other)
+        error('AlreadyExists',api.create_auto_scaling_group,AutoScalingGroupName='first-group',MinSize=0,MaxSize=0,LaunchTemplate={'LaunchTemplateId':template},VPCZoneIdentifier=subnet)
+        error('ValidationError',api.update_auto_scaling_group,AutoScalingGroupName='first-group',MinSize=5,MaxSize=2)
+        assert api.describe_auto_scaling_groups(AutoScalingGroupNames=['first-group'])['AutoScalingGroups'][0]['MinSize']==0
+        api.update_auto_scaling_group(AutoScalingGroupName='first-group',DefaultCooldown=10,NewInstancesProtectedFromScaleIn=True)
+        page=api.describe_auto_scaling_groups(MaxRecords=1)
+        assert len(page['AutoScalingGroups'])==1
+        next_page=api.describe_auto_scaling_groups(MaxRecords=1,NextToken=page['NextToken'])
+        assert page['AutoScalingGroups'][0]['AutoScalingGroupName']!=next_page['AutoScalingGroups'][0]['AutoScalingGroupName']
+        error('ValidationError',client(endpoint,key='111122223333').describe_auto_scaling_groups,MaxRecords=1,NextToken=page['NextToken'])
+        assert client(endpoint,region='eu-west-1').describe_auto_scaling_groups()['AutoScalingGroups']==[]
+        api.create_or_update_tags(Tags=[{'ResourceId':'first-group','ResourceType':'auto-scaling-group','Key':'Environment','Value':'updated','PropagateAtLaunch':False}])
+        selected=api.describe_auto_scaling_groups(Filters=[{'Name':'tag:Environment','Values':['updated']}])['AutoScalingGroups']
+        assert [g['AutoScalingGroupName'] for g in selected]==['first-group']
+        api.suspend_processes(AutoScalingGroupName='first-group',ScalingProcesses=['Launch'])
+        assert api.describe_auto_scaling_groups(AutoScalingGroupNames=['first-group'])['AutoScalingGroups'][0]['SuspendedProcesses'][0]['ProcessName']=='Launch'
+        process.kill();process.wait(timeout=10);emulator()
+        group=api.describe_auto_scaling_groups(AutoScalingGroupNames=['first-group'])['AutoScalingGroups'][0]
+        assert group['DefaultCooldown']==10 and group['NewInstancesProtectedFromScaleIn']
+        api.resume_processes(AutoScalingGroupName='first-group')
+        api.delete_tags(Tags=[{'ResourceId':'first-group','ResourceType':'auto-scaling-group','Key':'Environment'}])
+        assert api.describe_auto_scaling_groups(AutoScalingGroupNames=['first-group'])['AutoScalingGroups'][0]['Tags']==[]
+    finally:
+        for group in api.describe_auto_scaling_groups()['AutoScalingGroups']:
+            api.delete_auto_scaling_group(AutoScalingGroupName=group['AutoScalingGroupName'],ForceDelete=True)
+        wait_for(lambda:api.describe_auto_scaling_groups()['AutoScalingGroups'],lambda rows:not rows)
+        ec2.delete_launch_template(LaunchTemplateId=template);ec2.delete_subnet(SubnetId=subnet);ec2.delete_vpc(VpcId=vpc)
+
+
+def test_autoscaling_failed_launch_is_reported_and_does_not_leak_resources(emulator):
+    _,endpoint,_=emulator();ec2=ec2_client(endpoint);api=client(endpoint)
+    vpc,subnet,template=network(ec2)
+    api.create_auto_scaling_group(AutoScalingGroupName='unmapped-ami',MinSize=0,MaxSize=1,DesiredCapacity=0,VPCZoneIdentifier=subnet,LaunchTemplate={'LaunchTemplateId':template})
+    api.suspend_processes(AutoScalingGroupName='unmapped-ami',ScalingProcesses=['Launch'])
+    api.set_desired_capacity(AutoScalingGroupName='unmapped-ami',DesiredCapacity=1)
+    time.sleep(.4)
+    assert api.describe_scaling_activities(AutoScalingGroupName='unmapped-ami')['Activities']==[]
+    api.resume_processes(AutoScalingGroupName='unmapped-ami',ScalingProcesses=['Launch'])
+    activities=wait_for(lambda:api.describe_scaling_activities(AutoScalingGroupName='unmapped-ami')['Activities'],lambda rows:rows and rows[0]['StatusCode']=='Failed')
+    assert 'AMI' in activities[0]['StatusMessage']
+    assert ec2.describe_instances()['Reservations']==[]
+    assert ec2.describe_network_interfaces()['NetworkInterfaces']==[]
+    api.delete_auto_scaling_group(AutoScalingGroupName='unmapped-ami',ForceDelete=True)
+    wait_for(lambda:api.describe_auto_scaling_groups()['AutoScalingGroups'],lambda rows:not rows)
+    assert api.describe_scaling_activities(AutoScalingGroupName='unmapped-ami')['Activities']==[]
+    assert api.describe_scaling_activities(AutoScalingGroupName='unmapped-ami',IncludeDeletedGroups=True)['Activities'][0]['StatusCode']=='Failed'
+    ec2.delete_launch_template(LaunchTemplateId=template);ec2.delete_subnet(SubnetId=subnet);ec2.delete_vpc(VpcId=vpc)
+
+
+def test_autoscaling_state_survives_disabled_module_and_standalone_build(emulator):
+    import os
+    import pytest
+    ec2_binary=os.environ.get('AWS_MOCK_EC2_ONLY_BINARY')
+    asg_binary=os.environ.get('AWS_MOCK_AUTOSCALING_ONLY_BINARY')
+    if not ec2_binary or not asg_binary:pytest.skip('Set standalone EC2 and Auto Scaling binary paths')
+    process,endpoint,_=emulator();ec2=ec2_client(endpoint);api=client(endpoint)
+    vpc,subnet,template=network(ec2)
+    api.create_auto_scaling_group(AutoScalingGroupName='modular-group',MinSize=0,MaxSize=1,DesiredCapacity=0,VPCZoneIdentifier=subnet,LaunchTemplate={'LaunchTemplateId':template})
+    api.suspend_processes(AutoScalingGroupName='modular-group',ScalingProcesses=['Launch'])
+    api.set_desired_capacity(AutoScalingGroupName='modular-group',DesiredCapacity=1)
+    process.kill();process.wait(timeout=10);process,_,_=emulator(executable=ec2_binary)
+    error('NotImplemented',api.describe_auto_scaling_groups)
+    assert ec2.describe_launch_templates()['LaunchTemplates'][0]['LaunchTemplateId']==template
+    process.kill();process.wait(timeout=10);emulator(executable=asg_binary)
+    group=api.describe_auto_scaling_groups()['AutoScalingGroups'][0]
+    assert group['DesiredCapacity']==1 and group['SuspendedProcesses'][0]['ProcessName']=='Launch'
+    api.resume_processes(AutoScalingGroupName='modular-group')
+    wait_for(lambda:api.describe_scaling_activities(AutoScalingGroupName='modular-group')['Activities'],lambda rows:rows and rows[0]['StatusCode']=='Failed')
+    api.delete_auto_scaling_group(AutoScalingGroupName='modular-group',ForceDelete=True)
+    wait_for(lambda:api.describe_auto_scaling_groups()['AutoScalingGroups'],lambda rows:not rows)
+    ec2.delete_launch_template(LaunchTemplateId=template);ec2.delete_subnet(SubnetId=subnet);ec2.delete_vpc(VpcId=vpc)

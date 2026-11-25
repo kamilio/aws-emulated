@@ -1,0 +1,608 @@
+mod runtime;
+pub(crate) use runtime::monitor;
+
+use crate::{App, ec2};
+use aws_mock::{Context, Error};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+
+fn invalid(message: impl Into<String>) -> Error {
+    Error::new("ValidationError", message)
+}
+fn text<'a>(value: &'a Value, key: &str) -> &'a str {
+    value[key].as_str().unwrap_or_default()
+}
+fn required<'a>(value: &'a Value, key: &str) -> Result<&'a str, Error> {
+    value[key]
+        .as_str()
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| invalid(format!("{key} is required")))
+}
+fn boolean(input: &Value, key: &str, default: bool) -> Result<bool, Error> {
+    match input[key].as_str() {
+        None => Ok(default),
+        Some("true") => Ok(true),
+        Some("false") => Ok(false),
+        _ => Err(invalid(format!("Invalid {key}"))),
+    }
+}
+fn integer(input: &Value, key: &str, default: i64, min: i64) -> Result<i64, Error> {
+    let value = input[key]
+        .as_str()
+        .map(str::parse::<i64>)
+        .transpose()
+        .map_err(|_| invalid(format!("Invalid {key}")))?
+        .unwrap_or(default);
+    if value < min {
+        return Err(invalid(format!("Invalid {key}")));
+    }
+    Ok(value)
+}
+fn members(input: &Value, prefix: &str) -> Vec<Value> {
+    let mut rows = BTreeMap::<usize, Value>::new();
+    for (key, value) in input.as_object().into_iter().flatten() {
+        if let Some(tail) = key.strip_prefix(&format!("{prefix}.member.")) {
+            let (index, field) = tail.split_once('.').unwrap_or((tail, ""));
+            if let Ok(index) = index.parse::<usize>() {
+                if field.is_empty() {
+                    rows.insert(index, value.clone());
+                } else {
+                    rows.entry(index).or_insert_with(|| json!({}))[field] = value.clone();
+                }
+            }
+        }
+    }
+    rows.into_values().collect()
+}
+fn strings(input: &Value, prefix: &str) -> Vec<String> {
+    members(input, prefix)
+        .into_iter()
+        .filter_map(|v| v.as_str().map(str::to_owned))
+        .collect()
+}
+fn load(db: &Connection, ctx: &Context, name: &str) -> Result<(Value, Value), Error> {
+    let row:Option<(String,String)>=db.query_row("SELECT document,internal FROM autoscaling_groups WHERE account=?1 AND region=?2 AND name=?3",params![ctx.account,ctx.region,name],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+    let (doc, internal) = row.ok_or_else(|| invalid("Auto Scaling group does not exist"))?;
+    Ok((
+        serde_json::from_str(&doc)?,
+        serde_json::from_str(&internal)?,
+    ))
+}
+fn save(db: &Connection, ctx: &Context, group: &Value, internal: &Value) -> Result<(), Error> {
+    db.execute("INSERT INTO autoscaling_groups(account,region,name,document,internal) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(account,region,name) DO UPDATE SET document=excluded.document,internal=excluded.internal",params![ctx.account,ctx.region,required(group,"AutoScalingGroupName")?,group.to_string(),internal.to_string()])?;
+    Ok(())
+}
+fn groups(db: &Connection, ctx: &Context) -> Result<Vec<Value>, Error> {
+    let mut statement = db.prepare(
+        "SELECT document FROM autoscaling_groups WHERE account=?1 AND region=?2 ORDER BY name",
+    )?;
+    let rows = statement
+        .query_map(params![ctx.account, ctx.region], |r| r.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    rows.iter()
+        .map(|r| serde_json::from_str(r).map_err(Into::into))
+        .collect()
+}
+fn paginate(
+    ctx: &Context,
+    action: &str,
+    input: &Value,
+    key: &str,
+    rows: Vec<Value>,
+) -> Result<Value, Error> {
+    let limit = integer(input, "MaxRecords", 50, 1)? as usize;
+    if limit > 100 {
+        return Err(invalid("MaxRecords cannot exceed 100"));
+    }
+    let mut selection = input.clone();
+    selection
+        .as_object_mut()
+        .expect("request")
+        .remove("NextToken");
+    selection
+        .as_object_mut()
+        .expect("request")
+        .remove("MaxRecords");
+    let scope = json!([ctx.account, ctx.region, action, selection]);
+    let offset = if let Some(token) = input["NextToken"].as_str() {
+        let bytes = URL_SAFE_NO_PAD
+            .decode(token)
+            .map_err(|_| invalid("Invalid NextToken"))?;
+        let cursor: Value =
+            serde_json::from_slice(&bytes).map_err(|_| invalid("Invalid NextToken"))?;
+        if cursor["scope"] != scope {
+            return Err(invalid("Invalid NextToken"));
+        }
+        cursor["offset"]
+            .as_u64()
+            .and_then(|v| usize::try_from(v).ok())
+            .ok_or_else(|| invalid("Invalid NextToken"))?
+    } else {
+        0
+    };
+    if offset > rows.len() {
+        return Err(invalid("Invalid NextToken"));
+    }
+    let end = offset.saturating_add(limit).min(rows.len());
+    let mut result = json!({key:rows[offset..end]});
+    if end < rows.len() {
+        result["NextToken"] =
+            json!(URL_SAFE_NO_PAD.encode(json!({"scope":scope,"offset":end}).to_string()));
+    }
+    Ok(result)
+}
+fn tag(input: &Value, name: &str) -> Result<Value, Error> {
+    let key = required(input, "Key")?;
+    if key.len() > 128
+        || key.to_ascii_lowercase().starts_with("aws:")
+        || text(input, "Value").len() > 256
+    {
+        return Err(invalid("Invalid tag"));
+    }
+    Ok(
+        json!({"ResourceId":name,"ResourceType":"auto-scaling-group","Key":key,"Value":text(input,"Value"),"PropagateAtLaunch":boolean(input,"PropagateAtLaunch",false)?}),
+    )
+}
+fn template_parameters(
+    db: &Connection,
+    ctx: &Context,
+    group: &Value,
+) -> Result<(Value, Value), Error> {
+    let mut input = json!({});
+    for (key, value) in group["LaunchTemplate"].as_object().into_iter().flatten() {
+        if key != "LaunchTemplateName" || group["LaunchTemplate"].get("LaunchTemplateId").is_none()
+        {
+            input[format!("LaunchTemplate.{key}")] = value.clone();
+        }
+    }
+    let (data, selected) = ec2::templates::resolve(db, ctx, &input)?;
+    Ok((
+        data,
+        selected.ok_or_else(|| invalid("LaunchTemplate is required"))?,
+    ))
+}
+fn configure(
+    db: &Connection,
+    ctx: &Context,
+    group: &mut Value,
+    input: &Value,
+    create: bool,
+) -> Result<(), Error> {
+    for (key, value) in input.as_object().expect("request") {
+        if [
+            "MixedInstancesPolicy.",
+            "LaunchConfigurationName",
+            "InstanceId",
+            "LoadBalancerNames.",
+            "TargetGroupARNs.",
+            "LifecycleHookSpecificationList.",
+            "TrafficSources.",
+            "InstanceMaintenancePolicy.",
+            "AvailabilityZoneImpairmentPolicy.",
+            "CapacityReservationSpecification.",
+            "InstanceLifecyclePolicy.",
+            "Operator.",
+        ]
+        .iter()
+        .any(|prefix| key.starts_with(prefix))
+            && value != ""
+        {
+            return Err(Error::unsupported(key));
+        }
+    }
+    let strategy = "AvailabilityZoneDistribution.CapacityDistributionStrategy";
+    if input[strategy]
+        .as_str()
+        .is_some_and(|value| value != "balanced-best-effort")
+    {
+        return Err(Error::unsupported(strategy));
+    }
+    group["AvailabilityZoneDistribution"] =
+        json!({"CapacityDistributionStrategy":"balanced-best-effort"});
+    for (key, expected) in [
+        ("HealthCheckType", "EC2"),
+        ("DesiredCapacityType", "units"),
+        ("DeletionProtection", "none"),
+    ] {
+        if input[key].as_str().is_some_and(|v| v != expected) {
+            return Err(Error::unsupported(key));
+        }
+        if input.get(key).is_some() || (create && key == "HealthCheckType") {
+            group[key] = json!(expected);
+        }
+    }
+    if boolean(input, "CapacityRebalance", false)?
+        || input["MaxInstanceLifetime"]
+            .as_str()
+            .is_some_and(|v| v != "0")
+        || input["PlacementGroup"]
+            .as_str()
+            .is_some_and(|v| !v.is_empty())
+    {
+        return Err(Error::unsupported(
+            "Capacity rebalance, maximum lifetime and placement groups",
+        ));
+    }
+    for (key, default, min) in [
+        ("MinSize", 0, 0),
+        ("MaxSize", 0, 0),
+        ("DefaultCooldown", 300, 0),
+        ("HealthCheckGracePeriod", 0, 0),
+    ] {
+        if create && matches!(key, "MinSize" | "MaxSize") {
+            required(input, key)?;
+        }
+        if create || input.get(key).is_some() {
+            group[key] = json!(integer(input, key, default, min)?);
+        }
+    }
+    if input.get("DefaultInstanceWarmup").is_some() {
+        let warmup = integer(input, "DefaultInstanceWarmup", -1, -1)?;
+        if warmup == -1 {
+            group
+                .as_object_mut()
+                .expect("group")
+                .remove("DefaultInstanceWarmup");
+        } else {
+            group["DefaultInstanceWarmup"] = json!(warmup);
+        }
+    }
+    let min = group["MinSize"].as_i64().expect("minimum");
+    let max = group["MaxSize"].as_i64().expect("maximum");
+    if min > max {
+        return Err(invalid("MinSize exceeds MaxSize"));
+    }
+    let previous = group["DesiredCapacity"].as_i64().unwrap_or(min);
+    let desired = if input.get("DesiredCapacity").is_some() {
+        integer(input, "DesiredCapacity", min, 0)?
+    } else {
+        previous.clamp(min, max)
+    };
+    if !(min..=max).contains(&desired) {
+        return Err(invalid(
+            "DesiredCapacity must be between MinSize and MaxSize",
+        ));
+    }
+    group["DesiredCapacity"] = json!(desired);
+    if create || input.get("NewInstancesProtectedFromScaleIn").is_some() {
+        group["NewInstancesProtectedFromScaleIn"] =
+            json!(boolean(input, "NewInstancesProtectedFromScaleIn", false)?);
+    }
+    let mut template = json!({});
+    for field in ["LaunchTemplateId", "LaunchTemplateName", "Version"] {
+        if let Some(value) = input.get(format!("LaunchTemplate.{field}")) {
+            template[field] = value.clone();
+        }
+    }
+    if !template.as_object().expect("template").is_empty() {
+        if template.get("LaunchTemplateId").is_some()
+            && template.get("LaunchTemplateName").is_some()
+        {
+            return Err(invalid("Specify one launch template ID or name"));
+        }
+        if template.get("Version").is_none() {
+            template["Version"] = json!("$Default");
+        }
+        group["LaunchTemplate"] = template;
+    }
+    let (data, selected) = template_parameters(db, ctx, group)?;
+    group["LaunchTemplate"]["LaunchTemplateId"] = selected["launchTemplateId"].clone();
+    group["LaunchTemplate"]["LaunchTemplateName"] = selected["launchTemplateName"].clone();
+    if let Some(subnets) = input["VPCZoneIdentifier"].as_str() {
+        group["VPCZoneIdentifier"] = json!(
+            subnets
+                .split(',')
+                .map(str::trim)
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+    }
+    if group.get("VPCZoneIdentifier").is_none() {
+        group["VPCZoneIdentifier"] = data["NetworkInterface.1.SubnetId"].clone();
+    }
+    let subnets = required(group, "VPCZoneIdentifier")?
+        .split(',')
+        .map(str::trim)
+        .collect::<BTreeSet<_>>();
+    let mut zones = BTreeSet::new();
+    let mut vpc = None;
+    for id in subnets {
+        let subnet = ec2::load(db, ctx, "subnet", id).map_err(|error| {
+            if error.code == "InvalidSubnetID.NotFound" {
+                invalid(format!("Subnet {id} does not exist"))
+            } else {
+                error
+            }
+        })?;
+        if vpc.as_ref().is_some_and(|v| v != &subnet["vpcId"]) {
+            return Err(invalid("Subnets must belong to one VPC"));
+        }
+        vpc = Some(subnet["vpcId"].clone());
+        zones.insert(text(&subnet, "availabilityZone").to_owned());
+    }
+    let requested_zones = strings(input, "AvailabilityZones");
+    if !requested_zones.is_empty()
+        && requested_zones.iter().collect::<BTreeSet<_>>() != zones.iter().collect::<BTreeSet<_>>()
+    {
+        return Err(invalid(
+            "AvailabilityZones differ from the selected subnets",
+        ));
+    }
+    group["AvailabilityZones"] = json!(zones);
+    let policies = strings(input, "TerminationPolicies");
+    if !policies.is_empty() {
+        if policies
+            .iter()
+            .any(|p| !matches!(p.as_str(), "Default" | "OldestInstance" | "NewestInstance"))
+        {
+            return Err(Error::unsupported("Termination policy"));
+        }
+        group["TerminationPolicies"] = json!(policies);
+    }
+    if let Some(role) = input.get("ServiceLinkedRoleARN") {
+        group["ServiceLinkedRoleARN"] = role.clone();
+    }
+    if let Some(context) = input.get("Context") {
+        group["Context"] = context.clone();
+    }
+    Ok(())
+}
+
+pub(crate) fn handle(
+    app: &App,
+    ctx: &Context,
+    action: &str,
+    input: &Value,
+) -> Result<Value, Error> {
+    let mut db = app.store.lock()?;
+    let tx = db.transaction()?;
+    let result = match action {
+        "CreateAutoScalingGroup" => {
+            let name = required(input, "AutoScalingGroupName")?;
+            if name.len() > 255 || name.chars().any(char::is_control) || name.starts_with("arn:") {
+                return Err(invalid("Invalid AutoScalingGroupName"));
+            }
+            if tx.query_row("SELECT EXISTS(SELECT 1 FROM autoscaling_groups WHERE account=?1 AND region=?2 AND name=?3)",params![ctx.account,ctx.region,name],|r|r.get::<_,bool>(0))? {
+                return Err(Error::new(
+                    "AlreadyExists",
+                    "Auto Scaling group already exists",
+                ));
+            }
+            let mut group = json!({"AutoScalingGroupName":name,"AutoScalingGroupARN":format!("arn:{}:autoscaling:{}:{}:autoScalingGroup:{}:autoScalingGroupName/{name}",ctx.partition(),ctx.region,ctx.account,uuid::Uuid::new_v4()),"CreatedTime":chrono::Utc::now().to_rfc3339(),"Instances":[],"SuspendedProcesses":[],"EnabledMetrics":[],"LoadBalancerNames":[],"TargetGroupARNs":[],"TerminationPolicies":["Default"],"Tags":[],"CapacityRebalance":false,"ServiceLinkedRoleARN":format!("arn:{}:iam::{}:role/aws-service-role/autoscaling.amazonaws.com/AWSServiceRoleForAutoScaling",ctx.partition(),ctx.account)});
+            configure(&tx, ctx, &mut group, input, true)?;
+            group["Tags"] = json!(
+                members(input, "Tags")
+                    .iter()
+                    .map(|v| tag(v, name))
+                    .collect::<Result<Vec<_>, _>>()?
+            );
+            save(&tx, ctx, &group, &json!({"memberTimes":{},"nextAttempt":0}))?;
+            json!({})
+        }
+        "DescribeAutoScalingGroups" => {
+            let names = strings(input, "AutoScalingGroupNames");
+            let mut rows = groups(&tx, ctx)?;
+            if !names.is_empty() {
+                rows.retain(|g| names.iter().any(|n| g["AutoScalingGroupName"] == *n));
+            }
+            for filter in members(input, "Filters") {
+                let name = required(&filter, "Name")?;
+                let values = strings(&filter, "Values");
+                if !matches!(name, "tag-key" | "tag-value") && !name.starts_with("tag:") {
+                    return Err(Error::unsupported("Auto Scaling group filter"));
+                }
+                rows.retain(|g| {
+                    g["Tags"].as_array().into_iter().flatten().any(|t| {
+                        if name == "tag-key" {
+                            values.iter().any(|v| t["Key"] == *v)
+                        } else if name == "tag-value" {
+                            values.iter().any(|v| t["Value"] == *v)
+                        } else {
+                            t["Key"] == name[4..] && values.iter().any(|v| t["Value"] == *v)
+                        }
+                    })
+                });
+            }
+            if !boolean(input, "IncludeInstances", true)? {
+                for row in &mut rows {
+                    row.as_object_mut().expect("group").remove("Instances");
+                }
+            }
+            paginate(ctx, action, input, "AutoScalingGroups", rows)?
+        }
+        "UpdateAutoScalingGroup"
+        | "SetDesiredCapacity"
+        | "DeleteAutoScalingGroup"
+        | "SuspendProcesses"
+        | "ResumeProcesses"
+        | "SetInstanceProtection" => {
+            let name = required(input, "AutoScalingGroupName")?;
+            let (mut group, mut internal) = load(&tx, ctx, name)?;
+            if internal["deleting"] == true {
+                return Err(Error::new(
+                    "ResourceContention",
+                    "Group deletion is in progress",
+                ));
+            }
+            match action {
+                "UpdateAutoScalingGroup" => configure(&tx, ctx, &mut group, input, false)?,
+                "SetDesiredCapacity" => {
+                    required(input, "DesiredCapacity")?;
+                    let desired = integer(input, "DesiredCapacity", 0, 0)?;
+                    if desired < group["MinSize"].as_i64().expect("minimum")
+                        || desired > group["MaxSize"].as_i64().expect("maximum")
+                    {
+                        return Err(invalid("DesiredCapacity is outside group limits"));
+                    }
+                    group["DesiredCapacity"] = json!(desired);
+                    if boolean(input, "HonorCooldown", false)? {
+                        internal["nextAttempt"] = json!(
+                            internal["lastScale"].as_i64().unwrap_or(0)
+                                + group["DefaultCooldown"].as_i64().unwrap_or(300)
+                        );
+                    }
+                }
+                "DeleteAutoScalingGroup" => {
+                    if !boolean(input, "ForceDelete", false)?
+                        && (group["Instances"].as_array().is_some_and(|v| !v.is_empty())
+                            || internal.get("task").is_some())
+                    {
+                        return Err(Error::new(
+                            "ResourceInUse",
+                            "Group still has instances or a scaling activity",
+                        ));
+                    }
+                    internal["deleting"] = json!(true);
+                    group["Status"] = json!("Delete in progress");
+                    group["DesiredCapacity"] = json!(0);
+                    internal["nextAttempt"] = json!(0);
+                }
+                "SuspendProcesses" | "ResumeProcesses" => {
+                    let mut processes = strings(input, "ScalingProcesses");
+                    if processes.is_empty() {
+                        processes = vec![
+                            "Launch".into(),
+                            "Terminate".into(),
+                            "ReplaceUnhealthy".into(),
+                        ];
+                    }
+                    if processes
+                        .iter()
+                        .any(|p| !matches!(p.as_str(), "Launch" | "Terminate" | "ReplaceUnhealthy"))
+                    {
+                        return Err(Error::unsupported("Scaling process"));
+                    }
+                    let suspended = group["SuspendedProcesses"]
+                        .as_array_mut()
+                        .expect("processes");
+                    suspended.retain(|p| !processes.iter().any(|name| p["ProcessName"] == *name));
+                    if action == "SuspendProcesses" {
+                        suspended.extend(
+                            processes.into_iter().map(
+                                |p| json!({"ProcessName":p,"SuspensionReason":"User suspended"}),
+                            ),
+                        );
+                    }
+                }
+                "SetInstanceProtection" => {
+                    let ids = strings(input, "InstanceIds");
+                    if ids.is_empty() {
+                        return Err(invalid("InstanceIds is required"));
+                    }
+                    for id in &ids {
+                        if !group["Instances"]
+                            .as_array()
+                            .expect("instances")
+                            .iter()
+                            .any(|i| i["InstanceId"] == *id)
+                        {
+                            return Err(invalid("Instance does not belong to this group"));
+                        }
+                    }
+                    let protected = boolean(input, "ProtectedFromScaleIn", false)?;
+                    for instance in group["Instances"].as_array_mut().expect("instances") {
+                        if ids.iter().any(|id| instance["InstanceId"] == *id) {
+                            instance["ProtectedFromScaleIn"] = json!(protected);
+                        }
+                    }
+                }
+                _ => unreachable!(),
+            }
+            save(&tx, ctx, &group, &internal)?;
+            json!({})
+        }
+        "CreateOrUpdateTags" | "DeleteTags" => {
+            for change in members(input, "Tags") {
+                if change["ResourceType"] != "auto-scaling-group" {
+                    return Err(invalid("ResourceType must be auto-scaling-group"));
+                }
+                let name = required(&change, "ResourceId")?;
+                let (mut group, internal) = load(&tx, ctx, name)?;
+                let value = tag(&change, name)?;
+                let tags = group["Tags"].as_array_mut().expect("tags");
+                tags.retain(|v| v["Key"] != value["Key"]);
+                if action == "CreateOrUpdateTags" {
+                    tags.push(value);
+                }
+                save(&tx, ctx, &group, &internal)?;
+            }
+            json!({})
+        }
+        "DescribeAutoScalingInstances" => {
+            let ids = strings(input, "InstanceIds");
+            let mut instances = vec![];
+            for group in groups(&tx, ctx)? {
+                for mut instance in group["Instances"].as_array().into_iter().flatten().cloned() {
+                    if ids.is_empty() || ids.iter().any(|id| instance["InstanceId"] == *id) {
+                        instance["AutoScalingGroupName"] = group["AutoScalingGroupName"].clone();
+                        instances.push(instance);
+                    }
+                }
+            }
+            paginate(ctx, action, input, "AutoScalingInstances", instances)?
+        }
+        "DescribeScalingActivities" => {
+            let mut statement=tx.prepare("SELECT group_name,document FROM autoscaling_activities WHERE account=?1 AND region=?2 ORDER BY rowid DESC")?;
+            let rows = statement
+                .query_map(params![ctx.account, ctx.region], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            let ids = strings(input, "ActivityIds");
+            let include_deleted = boolean(input, "IncludeDeletedGroups", false)?;
+            let mut activities = vec![];
+            for (name, raw) in rows {
+                let activity: Value = serde_json::from_str(&raw)?;
+                if input["AutoScalingGroupName"]
+                    .as_str()
+                    .is_none_or(|n| n == name)
+                    && (include_deleted || load(&tx, ctx, &name).is_ok())
+                    && (ids.is_empty() || ids.iter().any(|id| activity["ActivityId"] == *id))
+                {
+                    activities.push(activity);
+                }
+            }
+            paginate(ctx, action, input, "Activities", activities)?
+        }
+        "SetInstanceHealth" => {
+            let id = required(input, "InstanceId")?;
+            let health = required(input, "HealthStatus")?;
+            if !matches!(health, "Healthy" | "Unhealthy") {
+                return Err(invalid("Invalid HealthStatus"));
+            }
+            let mut found = false;
+            for mut group in groups(&tx, ctx)? {
+                if let Some(instance) = group["Instances"]
+                    .as_array_mut()
+                    .expect("instances")
+                    .iter_mut()
+                    .find(|i| i["InstanceId"] == id)
+                {
+                    instance["HealthStatus"] = json!(health);
+                    let (_, mut internal) = load(&tx, ctx, text(&group, "AutoScalingGroupName"))?;
+                    if !boolean(input, "ShouldRespectGracePeriod", true)? {
+                        internal["memberTimes"][id] = json!(0);
+                    }
+                    save(&tx, ctx, &group, &internal)?;
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                return Err(invalid("Instance is not part of an Auto Scaling group"));
+            }
+            json!({})
+        }
+        "DescribeScalingProcessTypes" => {
+            json!({"Processes":[{"ProcessName":"Launch"},{"ProcessName":"Terminate"},{"ProcessName":"ReplaceUnhealthy"}]})
+        }
+        "DescribeTerminationPolicyTypes" => {
+            json!({"TerminationPolicyTypes":["Default","OldestInstance","NewestInstance"]})
+        }
+        _ => return Err(Error::unsupported(action)),
+    };
+    tx.commit()?;
+    Ok(result)
+}

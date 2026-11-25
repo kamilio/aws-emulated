@@ -473,7 +473,7 @@ pub(super) fn control(
     Ok(result)
 }
 
-pub(super) fn resolve(
+pub(crate) fn resolve(
     db: &Connection,
     ctx: &Context,
     input: &Value,

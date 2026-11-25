@@ -1,3 +1,5 @@
+#[cfg(feature = "autoscaling")]
+mod autoscaling;
 #[cfg(feature = "ec2")]
 mod ec2;
 #[cfg(feature = "msk")]
@@ -321,6 +323,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     #[cfg(feature = "ec2")]
     let instance_monitor = tokio::spawn(ec2::instances::monitor(Arc::downgrade(&app)));
+    #[cfg(feature = "autoscaling")]
+    let autoscaling_monitor = tokio::spawn(autoscaling::monitor(Arc::downgrade(&app)));
     #[cfg(feature = "msk")]
     let broker_monitor = tokio::spawn(msk::monitor(Arc::downgrade(&app)));
     #[cfg(feature = "msk")]
@@ -445,6 +449,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     ("sqs", cfg!(feature = "sqs")),
                     ("sns", cfg!(feature = "sns")),
                     ("ec2", cfg!(feature = "ec2")),
+                    ("autoscaling", cfg!(feature = "autoscaling")),
                     ("sts", cfg!(feature = "sts")),
                     ("kafka", cfg!(feature = "msk")),
                     ("apigatewayv2", cfg!(feature = "apigatewayv2")),
@@ -480,6 +485,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         notification_worker.abort();
         let _ = notification_worker.await;
+    }
+    #[cfg(feature = "autoscaling")]
+    {
+        autoscaling_monitor.abort();
+        let _ = autoscaling_monitor.await;
     }
     #[cfg(feature = "ec2")]
     instance_monitor.abort();
@@ -681,6 +691,8 @@ async fn dispatch(
             )
             .await
         }
+        #[cfg(feature = "autoscaling")]
+        "autoscaling" => autoscaling::handle(&app, &context, &request.action, &request.input),
         #[cfg(feature = "ec2")]
         "ec2" => ec2::handle(&app, &context, &request.action, &request.input).await,
         #[cfg(feature = "msk")]
