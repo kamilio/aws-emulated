@@ -42,6 +42,7 @@ impl Store {
                 version TEXT NOT NULL,
                 deleted INTEGER NOT NULL,
                 body BLOB NOT NULL,
+                size INTEGER,
                 modified INTEGER NOT NULL,
                 etag TEXT NOT NULL,
                 headers TEXT NOT NULL,
@@ -63,6 +64,7 @@ impl Store {
                 upload_id TEXT NOT NULL REFERENCES s3_uploads(id) ON DELETE CASCADE,
                 number INTEGER NOT NULL,
                 body BLOB NOT NULL,
+                size INTEGER,
                 etag TEXT NOT NULL,
                 checksum TEXT NOT NULL,
                 modified INTEGER NOT NULL,
@@ -76,6 +78,16 @@ impl Store {
                 PRIMARY KEY(object_id,number)
             );",
         )?;
+        #[cfg(feature = "s3")]
+        for table in ["s3_objects", "s3_upload_parts"] {
+            let mut statement = connection.prepare(&format!("PRAGMA table_info({table})"))?;
+            let columns = statement
+                .query_map([], |row| row.get::<_, String>(1))?
+                .collect::<Result<Vec<_>, _>>()?;
+            if !columns.iter().any(|name| name == "size") {
+                connection.execute(&format!("ALTER TABLE {table} ADD COLUMN size INTEGER"), [])?;
+            }
+        }
         #[cfg(feature = "sqs")]
         connection.execute_batch(
             "CREATE TABLE IF NOT EXISTS queues (

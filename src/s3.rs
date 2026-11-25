@@ -1,4 +1,5 @@
 mod chunked;
+mod encryption;
 mod multipart;
 
 use crate::{Context, Error, Store};
@@ -512,11 +513,11 @@ fn bucket_operation(
                     }
                     "tagging" => validate_tags(&document, 50)?,
                     "encryption" => {
-                        if document
-                            .descendants()
-                            .any(|n| n.has_tag_name("SSEAlgorithm") && n.text() != Some("AES256"))
-                        {
-                            return Err(Error::unsupported("S3 KMS encryption"));
+                        if document.descendants().any(|n| {
+                            n.has_tag_name("SSEAlgorithm")
+                                && !matches!(n.text(), Some("AES256" | "aws:kms"))
+                        }) {
+                            return Err(Error::unsupported("S3 encryption algorithm"));
                         }
                     }
                     "ownershipControls" => {
@@ -594,9 +595,15 @@ fn load_object(
     version: Option<&str>,
     data: bool,
 ) -> Result<Option<Object>, Error> {
-    let row = db.query_row("SELECT version,deleted,CASE WHEN ?4 THEN body ELSE x'' END,length(body),modified,etag,headers,tags FROM s3_objects WHERE bucket=?1 AND key=?2 AND (?3 IS NULL OR version=?3) ORDER BY id DESC LIMIT 1",params![bucket,key,version,data],|r|Ok((r.get::<_,String>(0)?,r.get::<_,bool>(1)?,r.get::<_,Vec<u8>>(2)?,r.get::<_,i64>(3)? as usize,r.get::<_,i64>(4)?,r.get::<_,String>(5)?,r.get::<_,String>(6)?,r.get::<_,String>(7)?))).optional()?;
+    let row = db.query_row("SELECT version,deleted,CASE WHEN ?4 THEN body ELSE x'' END,COALESCE(size,length(body)),modified,etag,headers,tags FROM s3_objects WHERE bucket=?1 AND key=?2 AND (?3 IS NULL OR version=?3) ORDER BY id DESC LIMIT 1",params![bucket,key,version,data],|r|Ok((r.get::<_,String>(0)?,r.get::<_,bool>(1)?,r.get::<_,Vec<u8>>(2)?,r.get::<_,i64>(3)? as usize,r.get::<_,i64>(4)?,r.get::<_,String>(5)?,r.get::<_,String>(6)?,r.get::<_,String>(7)?))).optional()?;
     row.map(
         |(version, deleted, body, size, modified, etag, headers, tags)| {
+            let headers = serde_json::from_str(&headers)?;
+            let body = if data && !deleted {
+                encryption::decode(db, bucket, key, &headers, body)?
+            } else {
+                body
+            };
             Ok(Object {
                 version,
                 deleted,
@@ -604,7 +611,7 @@ fn load_object(
                 size,
                 modified,
                 etag,
-                headers: serde_json::from_str(&headers)?,
+                headers,
                 tags,
             })
         },
@@ -679,7 +686,7 @@ fn object_operation(
         }
         let existing = load_object(db, bucket, key, None, false)?;
         conditions(headers, existing.as_ref().filter(|o| !o.deleted), false)?;
-        let mut stored_headers = metadata(headers)?;
+        let mut stored_headers = metadata(db, bucket, headers, config)?;
         let mut tags = tag_header(header(headers, "x-amz-tagging"))?;
         let copy = !header(headers, "x-amz-copy-source").is_empty();
         let source;
@@ -718,7 +725,14 @@ fn object_operation(
                 )
             })?;
             if header(headers, "x-amz-metadata-directive") != "REPLACE" {
-                stored_headers = source.headers.clone();
+                stored_headers.retain(|name, _| name.starts_with("x-amz-server-side-encryption"));
+                stored_headers.extend(
+                    source
+                        .headers
+                        .iter()
+                        .filter(|(name, _)| !name.starts_with("x-amz-server-side-encryption"))
+                        .map(|(name, value)| (name.clone(), value.clone())),
+                );
             }
             if header(headers, "x-amz-tagging-directive") != "REPLACE" {
                 tags = source.tags.clone();
@@ -793,10 +807,13 @@ fn object_operation(
             &tags,
             modified,
         )?;
-        let mut result = vec![
-            ("etag", etag.clone()),
-            ("x-amz-server-side-encryption", "AES256".into()),
-        ];
+        let mut result = vec![("etag", etag.clone())];
+        result.extend(
+            stored_headers
+                .iter()
+                .filter(|(name, _)| name.starts_with("x-amz-server-side-encryption"))
+                .map(|(name, value)| (name.as_str(), value.clone())),
+        );
         if config.get("versioning").is_some() {
             result.push(("x-amz-version-id", version));
         }
@@ -967,7 +984,12 @@ fn object_operation(
     response(status, &result, data)
 }
 
-fn metadata(headers: &HeaderMap) -> Result<BTreeMap<String, String>, Error> {
+fn metadata(
+    db: &Connection,
+    bucket: &str,
+    headers: &HeaderMap,
+    config: &Value,
+) -> Result<BTreeMap<String, String>, Error> {
     let mut stored: BTreeMap<String, String> = headers
         .iter()
         .filter(|(name, _)| {
@@ -993,19 +1015,13 @@ fn metadata(headers: &HeaderMap) -> Result<BTreeMap<String, String>, Error> {
         })
         .collect::<Result<_, Error>>()?;
 
-    if !header(headers, "x-amz-server-side-encryption").is_empty()
-        && header(headers, "x-amz-server-side-encryption") != "AES256"
-        || headers.contains_key("x-amz-server-side-encryption-customer-algorithm")
-    {
-        return Err(Error::unsupported("S3 KMS or customer encryption"));
-    }
     if headers.contains_key("x-amz-object-lock-mode") {
         return Err(Error::unsupported("S3 object locking"));
     }
     stored
         .entry("content-type".into())
         .or_insert_with(|| "binary/octet-stream".into());
-    stored.insert("x-amz-server-side-encryption".into(), "AES256".into());
+    stored.extend(encryption::headers(db, bucket, headers, config)?);
     Ok(stored)
 }
 
@@ -1037,7 +1053,8 @@ fn write_object(
             params![bucket, key],
         )?;
     }
-    db.execute("INSERT INTO s3_objects(bucket,key,version,deleted,body,modified,etag,headers,tags) VALUES(?1,?2,?3,0,?4,?5,?6,?7,?8)",params![bucket,key,version,body,modified,etag,serde_json::to_string(headers)?,tags])?;
+    let encrypted = encryption::encode(db, bucket, key, headers, body)?;
+    db.execute("INSERT INTO s3_objects(bucket,key,version,deleted,body,modified,etag,headers,tags,size) VALUES(?1,?2,?3,0,?4,?5,?6,?7,?8,?9)",params![bucket,key,version,encrypted.as_deref().unwrap_or(body),modified,etag,serde_json::to_string(headers)?,tags,body.len() as i64])?;
     Ok(version)
 }
 
@@ -1112,7 +1129,7 @@ fn list_objects(
             .cloned()
             .unwrap_or_default()
     };
-    let mut statement=db.prepare("SELECT key,modified,etag,length(body) FROM s3_objects WHERE bucket=?1 AND deleted=0 AND id IN (SELECT MAX(id) FROM s3_objects WHERE bucket=?1 GROUP BY key) ORDER BY key")?;
+    let mut statement=db.prepare("SELECT key,modified,etag,COALESCE(size,length(body)) FROM s3_objects WHERE bucket=?1 AND deleted=0 AND id IN (SELECT MAX(id) FROM s3_objects WHERE bucket=?1 GROUP BY key) ORDER BY key")?;
     let rows = statement
         .query_map([bucket], |r| {
             Ok((
@@ -1230,7 +1247,7 @@ fn list_versions(
     if query.get("delimiter").is_some_and(|s| !s.is_empty()) {
         return Err(Error::unsupported("S3 version listing delimiter"));
     }
-    let mut statement=db.prepare("SELECT key,version,deleted,modified,etag,length(body) FROM s3_objects WHERE bucket=?1 ORDER BY key,id DESC")?;
+    let mut statement=db.prepare("SELECT key,version,deleted,modified,etag,COALESCE(size,length(body)) FROM s3_objects WHERE bucket=?1 ORDER BY key,id DESC")?;
     let rows = statement
         .query_map([bucket], |r| {
             Ok((

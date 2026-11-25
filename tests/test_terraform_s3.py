@@ -8,7 +8,8 @@ import boto3
 import pytest
 
 
-def test_terraform_s3_backend_locking_and_crash_recovery(emulator, tmp_path):
+@pytest.mark.parametrize("encrypted", [False, True])
+def test_terraform_s3_backend_locking_and_crash_recovery(emulator, tmp_path, encrypted):
     terraform = shutil.which("terraform") or str(Path(".tools/terraform").resolve())
     if not Path(terraform).is_file():
         pytest.skip("Terraform is required for the S3 backend test")
@@ -22,6 +23,10 @@ def test_terraform_s3_backend_locking_and_crash_recovery(emulator, tmp_path):
     work.mkdir()
     shutil.copyfile("tests/terraform/s3-backend/main.tf", work / "main.tf")
     backend = dict(bucket=bucket, key=key, region="us-east-1", access_key="test", secret_key="test", use_path_style=True, use_lockfile=True, skip_credentials_validation=True, skip_metadata_api_check=True, skip_requesting_account_id=True, endpoints={"s3": endpoint})
+    if encrypted:
+        kms = boto3.client("kms", endpoint_url=endpoint, aws_access_key_id="test", aws_secret_access_key="test", region_name="us-east-1")
+        key_arn = kms.create_key()["KeyMetadata"]["Arn"]
+        backend.update(encrypt=True, kms_key_id=key_arn)
     (work / "local.tfbackend.json").write_text(json.dumps(backend))
 
     def run(*arguments, expected=0):
@@ -31,7 +36,10 @@ def test_terraform_s3_backend_locking_and_crash_recovery(emulator, tmp_path):
 
     run("init", "-backend-config=local.tfbackend.json")
     run("apply", "-auto-approve")
-    state = json.loads(s3.get_object(Bucket=bucket, Key=key)["Body"].read())
+    obj = s3.get_object(Bucket=bucket, Key=key)
+    if encrypted:
+        assert obj["SSEKMSKeyId"] == key_arn
+    state = json.loads(obj["Body"].read())
     assert state["resources"][0]["type"] == "terraform_data"
     assert state["resources"][0]["instances"][0]["attributes"]["input"]["value"] == "Terraform state persisted in local S3"
     lock = {"ID": "d62a537c-0312-47f1-89ec-e16a45e4de20", "Operation": "OperationTypeApply", "Info": "Local compatibility test", "Who": "test@local", "Version": "1.15.8", "Created": datetime.datetime.now(datetime.timezone.utc).isoformat(), "Path": f"{bucket}/{key}"}
@@ -51,3 +59,39 @@ def test_terraform_s3_backend_locking_and_crash_recovery(emulator, tmp_path):
     objects = [{"Key": item["Key"], "VersionId": item["VersionId"]} for item in versions.get("Versions", []) + versions.get("DeleteMarkers", [])]
     s3.delete_objects(Bucket=bucket, Delete={"Objects": objects})
     s3.delete_bucket(Bucket=bucket)
+
+
+def test_terraform_kms_encrypted_objects_lifecycle(emulator, tmp_path):
+    terraform = shutil.which("terraform") or str(Path(".tools/terraform").resolve())
+    if not Path(terraform).is_file():
+        pytest.skip("Terraform is required for the S3/KMS test")
+    process, endpoint, _ = emulator()
+    s3 = boto3.client("s3", endpoint_url=endpoint, aws_access_key_id="test", aws_secret_access_key="test", region_name="us-east-1")
+    work = tmp_path / "terraform"
+    shutil.copytree("tests/terraform/s3-kms", work, ignore=shutil.ignore_patterns(".terraform", "terraform.tfstate*"))
+
+    def run(*arguments):
+        result = subprocess.run([terraform, *arguments, "-input=false", "-no-color"], cwd=work, capture_output=True, text=True, timeout=120)
+        assert result.returncode == 0, result.stdout + result.stderr
+        return result.stdout + result.stderr
+
+    run("init", "-lockfile=readonly")
+    variables = ["-var=endpoint=" + endpoint]
+    run("apply", "-auto-approve", *variables)
+    assert "No changes" in run("plan", "-detailed-exitcode", *variables)
+    outputs = json.loads(subprocess.check_output([terraform, "output", "-json"], cwd=work))
+    bucket = outputs["bucket"]["value"]
+    for name in ("default.txt", "explicit.txt"):
+        obj = s3.get_object(Bucket=bucket, Key=name)
+        assert obj["SSEKMSKeyId"] == outputs["key_arn"]["value"]
+        assert obj["Body"].read() == b"Local encrypted application data"
+    process.kill()
+    process.wait(timeout=10)
+    emulator()
+    assert "No changes" in run("plan", "-detailed-exitcode", *variables)
+    variables.append("-var=content=Updated encrypted configuration")
+    run("apply", "-auto-approve", *variables)
+    assert "No changes" in run("plan", "-detailed-exitcode", *variables)
+    assert s3.get_object(Bucket=bucket, Key="default.txt")["Body"].read() == b"Updated encrypted configuration"
+    run("destroy", "-auto-approve", *variables)
+    assert not s3.list_buckets()["Buckets"]

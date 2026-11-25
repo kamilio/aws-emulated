@@ -31,7 +31,7 @@ pub(super) fn object(
     body: &[u8],
 ) -> Result<Response, Error> {
     if query.contains_key("uploads") && method == Method::POST {
-        let metadata = metadata(headers)?;
+        let metadata = metadata(db, bucket, headers, config)?;
         let tags = tag_header(header(headers, "x-amz-tagging"))?;
         let algorithm = match header(headers, "x-amz-checksum-algorithm") {
             "" => "crc64nvme",
@@ -69,6 +69,18 @@ pub(super) fn object(
                 field("UploadId", &id)
             ),
         );
+        for (name, value) in metadata
+            .iter()
+            .filter(|(name, _)| name.starts_with("x-amz-server-side-encryption"))
+        {
+            response.headers_mut().insert(
+                axum::http::HeaderName::from_bytes(name.as_bytes())
+                    .map_err(|_| invalid("Invalid encryption header"))?,
+                value
+                    .parse()
+                    .map_err(|_| invalid("Invalid encryption header"))?,
+            );
+        }
         response.headers_mut().insert(
             "x-amz-checksum-algorithm",
             algorithm
@@ -122,12 +134,17 @@ pub(super) fn object(
             ));
         }
         let etag = format!("\"{:x}\"", Md5::digest(body));
-        db.execute("INSERT INTO s3_upload_parts(upload_id,number,body,etag,checksum,modified) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(upload_id,number) DO UPDATE SET body=excluded.body,etag=excluded.etag,checksum=excluded.checksum,modified=excluded.modified",params![id,part,body,etag,checksum,now()])?;
-        return response(
-            StatusCode::OK,
-            &[("etag", etag), (&checksum_header, checksum)],
-            Vec::new(),
+        let encrypted = encryption::encode(db, bucket, key, &upload.headers, body)?;
+        db.execute("INSERT INTO s3_upload_parts(upload_id,number,body,etag,checksum,modified,size) VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(upload_id,number) DO UPDATE SET body=excluded.body,etag=excluded.etag,checksum=excluded.checksum,modified=excluded.modified,size=excluded.size",params![id,part,encrypted.as_deref().unwrap_or(body),etag,checksum,now(),body.len() as i64])?;
+        let mut result = vec![("etag", etag), (checksum_header.as_str(), checksum)];
+        result.extend(
+            upload
+                .headers
+                .iter()
+                .filter(|(name, _)| name.starts_with("x-amz-server-side-encryption"))
+                .map(|(name, value)| (name.as_str(), value.clone())),
         );
+        return response(StatusCode::OK, &result, Vec::new());
     }
     if method == Method::GET {
         return list_parts(db, bucket, id, &upload, query);
@@ -177,6 +194,7 @@ pub(super) fn object(
                     "The specified part does not exist",
                 )
             })?;
+        let body = encryption::decode(db, bucket, key, &upload.headers, body)?;
         if child_text(*entry, "ETag")
             .is_none_or(|value| value.trim_matches('"') != etag.trim_matches('"'))
         {
@@ -277,6 +295,18 @@ pub(super) fn object(
         "x-amz-checksum-type",
         upload.checksum_type.parse().expect("checksum type"),
     );
+    for (name, value) in stored
+        .iter()
+        .filter(|(name, _)| name.starts_with("x-amz-server-side-encryption"))
+    {
+        response.headers_mut().insert(
+            axum::http::HeaderName::from_bytes(name.as_bytes())
+                .map_err(|_| invalid("Invalid encryption header"))?,
+            value
+                .parse()
+                .map_err(|_| invalid("Invalid encryption header"))?,
+        );
+    }
     if config.get("versioning").is_some() {
         response
             .headers_mut()
@@ -305,7 +335,7 @@ fn list_parts(
         .map_err(|_| invalid("Invalid max-parts"))?
         .unwrap_or(1000)
         .min(1000);
-    let mut statement=db.prepare("SELECT number,etag,length(body),checksum,modified FROM s3_upload_parts WHERE upload_id=?1 AND number>?2 ORDER BY number")?;
+    let mut statement=db.prepare("SELECT number,etag,COALESCE(size,length(body)),checksum,modified FROM s3_upload_parts WHERE upload_id=?1 AND number>?2 ORDER BY number")?;
     let rows = statement
         .query_map(params![id, marker], |r| {
             Ok((
