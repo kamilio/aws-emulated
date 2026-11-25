@@ -36,6 +36,7 @@ def test_terraform_dynamodb_lambda_execution_import_update_restart_destroy(emula
         return stream_records(streams,values['stream_arn'],shard)[-1]['dynamodb']['SequenceNumber']
     def consume(values,label):
         if os.environ.get('AWS_MOCK_TEST_LAMBDA')!='1':return
+        write(ddb,values['stream'],values['filter_excluded'])
         seq=put(values,label)
         result=receive(sqs,values['audit_url'])
         assert [r['dynamodb']['SequenceNumber'] for r in result['records']]==[seq]
@@ -46,12 +47,13 @@ def test_terraform_dynamodb_lambda_execution_import_update_restart_destroy(emula
     values=output();consume(values,'created')
     mapping=api.get_event_source_mapping(UUID=values['mapping_id'])
     assert mapping['FunctionArn'].endswith(':live')
+    assert len(mapping['FilterCriteria']['Filters'])==1
     assert mapping['BatchSize']==2 and mapping['MaximumBatchingWindowInSeconds']==1
     subprocess.run([terraform,'state','rm','aws_lambda_event_source_mapping.stream'],cwd=work,capture_output=True,check=True)
     imported=subprocess.run([terraform,'import','-input=false','-no-color',*variables,'aws_lambda_event_source_mapping.stream',values['mapping_id']],cwd=work,text=True,capture_output=True,timeout=120)
     assert imported.returncode==0,imported.stdout+imported.stderr
     assert 'No changes' in run('plan','-detailed-exitcode')
-    variables+=['-var=enabled=false','-var=batch_size=3','-var=window=2','-var=value=staging','-var=retries=2','-var=record_age=120','-var=bisect=true','-var=destination=sns']
+    variables+=['-var=enabled=false','-var=batch_size=3','-var=window=2','-var=value=staging','-var=retries=2','-var=record_age=120','-var=bisect=true','-var=destination=sns','-var=filter_excluded=skip']
     run('apply','-auto-approve');assert 'No changes' in run('plan','-detailed-exitcode')
     updated=output();assert updated['version']!=values['version']
     mapping=api.get_event_source_mapping(UUID=updated['mapping_id'])
@@ -95,6 +97,15 @@ def test_terraform_dynamodb_lambda_execution_import_update_restart_destroy(emula
         assert record['DDBStreamBatchInfo']['startSequenceNumber']==bad
         assert response['VersionId']!='null'
         settled(database,current['mapping_id'],bad)
+
+    variables+=['-var=filter_enabled=false']
+    run('apply','-auto-approve');assert 'No changes' in run('plan','-detailed-exitcode')
+    assert 'FilterCriteria' not in api.get_event_source_mapping(UUID=updated['mapping_id'])
+    if os.environ.get('AWS_MOCK_TEST_LAMBDA')=='1':
+        ddb.delete_item(TableName=updated['stream'],Key={'pk':{'S':updated['filter_excluded']}})
+        seq=stream_records(streams,updated['stream_arn'],streams.describe_stream(StreamArn=updated['stream_arn'])['StreamDescription']['Shards'][0]['ShardId'])[-1]['dynamodb']['SequenceNumber']
+        assert [r['dynamodb']['SequenceNumber'] for r in receive(sqs,updated['audit_url'])['records']]==[seq]
+        settled(database,updated['mapping_id'],seq)
 
     run('destroy','-auto-approve')
     assert api.list_event_source_mappings()['EventSourceMappings']==[]

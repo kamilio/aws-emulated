@@ -15,6 +15,8 @@ variable "bisect" { default = false }
 variable "mode" { default = "success" }
 variable "destination" { default = "sqs" }
 variable "record_age" { default = -1 }
+variable "filter_excluded" { default = "dropped" }
+variable "filter_enabled" { default = true }
 provider "aws" {
   region                      = "us-east-1"
   access_key                  = "test"
@@ -88,11 +90,17 @@ resource "aws_lambda_event_source_mapping" "stream" {
   maximum_batching_window_in_seconds = var.window
   enabled                            = var.enabled
   function_response_types            = ["ReportBatchItemFailures"]
-  parallelization_factor             = 1
-  maximum_retry_attempts             = var.retries
-  maximum_record_age_in_seconds      = var.record_age
-  bisect_batch_on_function_error     = var.bisect
-  tumbling_window_in_seconds         = 0
+  dynamic "filter_criteria" {
+    for_each = var.filter_enabled ? [1] : []
+    content {
+      filter { pattern = jsonencode({ partitionKey = [{ "anything-but" = var.filter_excluded }] }) }
+    }
+  }
+  parallelization_factor         = 1
+  maximum_retry_attempts         = var.retries
+  maximum_record_age_in_seconds  = var.record_age
+  bisect_batch_on_function_error = var.bisect
+  tumbling_window_in_seconds     = 0
   destination_config {
     on_failure { destination_arn = var.destination == "s3" ? aws_s3_bucket.dead.arn : var.destination == "sns" ? aws_sns_topic.dead.arn : aws_sqs_queue.dead.arn }
   }
@@ -106,3 +114,5 @@ output "version" { value = aws_lambda_function.app.version }
 output "dead_url" { value = aws_sqs_queue.dead.url }
 
 output "dead_bucket" { value = aws_s3_bucket.dead.id }
+
+output "filter_excluded" { value = var.filter_excluded }
