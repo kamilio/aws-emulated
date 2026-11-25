@@ -115,50 +115,53 @@ impl Task {
     ) -> Result<(), Error> {
         // Preparing and async acknowledgement happen under the same transaction as the
         // pinned version. The runtime itself must never run with the database lock held.
-        let prepared = (|| {
-            let mut db = store.lock()?;
-            let tx = db.transaction()?;
-            let live:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM stepfunctions_tasks t JOIN stepfunctions_executions e ON e.arn=t.execution WHERE t.id=?1 AND t.deadline>?2 AND e.status='RUNNING')",params![self.id,now()],|r|r.get(0))?;
-            if !live {
-                return Ok(None);
-            }
-            let parameters = if self.resource.split(':').nth(2) == Some("lambda") {
-                json!({"FunctionName":self.resource,"Payload":self.input})
-            } else {
-                self.input.clone()
-            };
-            let invocation = crate::lambda::WorkflowInvocation::prepare(
-                &tx,
-                &self.ctx,
-                &parameters,
-                self.version.as_deref(),
-            )
-            .map_err(|e| {
-                Error::new(
-                    &format!(
-                        "Lambda.{}",
-                        if e.code == "InternalError" {
-                            "ServiceException"
-                        } else {
-                            &e.code
-                        }
-                    ),
-                    e.message,
+        let prepared = loop {
+            let prepared: Result<_, Error> = (|| {
+                let mut db = store.lock()?;
+                let tx = db.transaction()?;
+                let live:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM stepfunctions_tasks t JOIN stepfunctions_executions e ON e.arn=t.execution WHERE t.id=?1 AND t.deadline>?2 AND e.status='RUNNING')",params![self.id,now()],|r|r.get(0))?;
+                if !live {
+                    return Ok(None);
+                }
+                let parameters = if self.resource.split(':').nth(2) == Some("lambda") {
+                    json!({"FunctionName":self.resource,"Payload":self.input})
+                } else {
+                    self.input.clone()
+                };
+                let invocation = crate::lambda::WorkflowInvocation::prepare(
+                    &tx,
+                    &self.ctx,
+                    &parameters,
+                    self.version.as_deref(),
                 )
-            })?;
-            tx.execute(
-                "UPDATE stepfunctions_tasks SET version=?2 WHERE id=?1",
-                params![self.id, invocation.version()],
-            )?;
-            if invocation.asynchronous {
-                let result = invocation.enqueue(&tx, &self.id)?;
-                self.save(&tx, &json!({"result":result}), now())?;
+                .map_err(|error| {
+                    if error.status.is_server_error() {
+                        error
+                    } else {
+                        Error::new(&format!("Lambda.{}", error.code), error.message)
+                    }
+                })?;
+                tx.execute(
+                    "UPDATE stepfunctions_tasks SET version=?2 WHERE id=?1",
+                    params![self.id, invocation.version()],
+                )?;
+                if invocation.asynchronous {
+                    let result = invocation.enqueue(&tx, &self.id)?;
+                    self.save(&tx, &json!({"result":result}), now())?;
+                    tx.commit()?;
+                    return Ok(None);
+                }
                 tx.commit()?;
-                return Ok(None);
+                Ok(Some(invocation))
+            })();
+            match prepared {
+                Err(error) if error.status.is_server_error() => {
+                    tracing::warn!(%error,task=%self.id,"Workflow task preparation will retry");
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                }
+                prepared => break prepared,
             }
-            tx.commit()?;
-            Ok(Some(invocation))
-        })();
+        };
         let result = match prepared {
             Ok(None) => return Ok(()),
             Ok(Some(invocation)) => invocation.invoke(runtimes, &self.id).await,

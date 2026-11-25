@@ -206,3 +206,60 @@ def test_inflight_task_keeps_published_version_after_alias_update_and_crash(emul
     result = json.loads(finished(api, execution, timeout=30)['output'])
     assert result['ExecutedVersion'] == '1' and result['Payload'] == {'version': '1', 'arn': alias}
     fn.delete_function(FunctionName=name)
+
+
+@pytest.mark.parametrize('asynchronous', [False, True])
+def test_database_failure_before_invocation_preserves_pending_task(emulator, name, asynchronous):
+    _, endpoint, database = emulator(); api, fn, sqs = client(endpoint), functions(endpoint), service(endpoint, 'sqs')
+    function = create(fn, name, 'calls=0\ndef handler(event,context):\n global calls\n calls+=1\n return {"calls":calls}\n')['FunctionArn']
+    url, destination = queue(sqs, 'prepared-result')
+    fn.put_function_event_invoke_config(FunctionName=name, MaximumRetryAttempts=0, DestinationConfig={'OnSuccess': {'Destination': destination}})
+    arn = workflow(api, function, Parameters={'FunctionName': function, 'InvocationType': 'Event' if asynchronous else 'RequestResponse'})
+    operation = 'INSERT ON lambda_events' if asynchronous else 'UPDATE OF version ON stepfunctions_tasks'
+    with sqlite3.connect(database) as db:
+        db.execute(f"CREATE TRIGGER fail_prepare BEFORE {operation} BEGIN SELECT RAISE(ABORT,'injected task preparation failure'); END")
+    execution = start(api, arn)
+    log = database.parent / 'server.log'
+    deadline = time.monotonic() + 10
+    while 'injected task preparation failure' not in log.read_text():
+        assert time.monotonic() < deadline, log.read_text()
+        time.sleep(.05)
+    time.sleep(.3)  # Allow the workflow worker to observe a failed preparation.
+    assert api.describe_execution(executionArn=execution)['status'] == 'RUNNING'
+    with sqlite3.connect(database) as db:
+        assert db.execute('SELECT version,outcome FROM stepfunctions_tasks WHERE execution=?', (execution,)).fetchone() == (None, None)
+        assert db.execute('SELECT count(*) FROM lambda_events').fetchone()[0] == 0
+        db.execute('DROP TRIGGER fail_prepare')
+    result = json.loads(finished(api, execution, timeout=30)['output'])
+    if asynchronous:
+        assert result['StatusCode'] == 202
+        assert json.loads(messages(sqs, url, wait=15)[0]['Body'])['responsePayload'] == {'calls': 1}
+    else:
+        assert result['Payload'] == {'calls': 1}
+    assert invoke(fn, name)[1] == {'calls': 2}
+    fn.delete_function(FunctionName=name)
+
+
+@pytest.mark.parametrize('termination', ['timeout', 'stop'])
+def test_preparation_retry_respects_timeout_and_stop(emulator, name, termination):
+    _, endpoint, database = emulator(); api, fn = client(endpoint), functions(endpoint)
+    function = create(fn, name, 'calls=0\ndef handler(event,context):\n global calls\n calls+=1\n return {"calls":calls}\n')['FunctionArn']
+    arn = workflow(api, function, TimeoutSeconds=1 if termination == 'timeout' else 30)
+    with sqlite3.connect(database) as db:
+        db.execute("CREATE TRIGGER fail_prepare BEFORE UPDATE OF version ON stepfunctions_tasks BEGIN SELECT RAISE(ABORT,'injected task preparation failure'); END")
+    execution = start(api, arn)
+    deadline = time.monotonic() + 10
+    while 'Workflow task preparation will retry' not in (database.parent / 'server.log').read_text():
+        assert time.monotonic() < deadline
+        time.sleep(.05)
+    if termination == 'timeout':
+        assert finished(api, execution, 'FAILED')['error'] == 'States.Timeout'
+    else:
+        api.stop_execution(executionArn=execution)
+        finished(api, execution, 'ABORTED')
+    with sqlite3.connect(database) as db:
+        db.execute('DROP TRIGGER fail_prepare')
+        assert db.execute('SELECT count(*) FROM stepfunctions_tasks').fetchone()[0] == 0
+    time.sleep(1.2)
+    assert invoke(fn, name)[1] == {'calls': 1}
+    fn.delete_function(FunctionName=name)
