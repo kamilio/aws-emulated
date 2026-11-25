@@ -1,4 +1,4 @@
-//! Durable failure records for Kinesis event-source mappings.
+//! Durable failure records for stream event-source mappings.
 use super::*;
 
 pub(super) fn configuration(
@@ -22,7 +22,7 @@ pub(super) fn configuration(
             .ok_or_else(|| invalid("Destination must be an object"))?;
         if kind == "OnSuccess" {
             if !value.is_empty() {
-                return Err(Error::unsupported("Kinesis OnSuccess destinations"));
+                return Err(Error::unsupported("Stream OnSuccess destinations"));
             }
             continue;
         }
@@ -122,7 +122,16 @@ pub(super) fn record(
             .expect("record timestamp")
             .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
     };
-    json!({"version":"1.0","timestamp":chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis,true),"requestContext":{"requestId":uuid::Uuid::new_v4().to_string(),"functionArn":job.document["FunctionArn"],"condition":condition,"approximateInvokeCount":attempts},"KinesisBatchInfo":{"streamArn":job.document["EventSourceArn"],"shardId":shard,"startSequenceNumber":format!("{:056}",first.0),"endSequenceNumber":format!("{:056}",last.0),"approximateArrivalOfFirstRecord":timestamp(first.1),"approximateArrivalOfLastRecord":timestamp(last.1),"batchSize":records.len()}})
+    let dynamodb = job.document["EventSourceArn"]
+        .as_str()
+        .is_some_and(|v| v.contains(":dynamodb:"));
+    let batch_info = if dynamodb {
+        "DDBStreamBatchInfo"
+    } else {
+        "KinesisBatchInfo"
+    };
+    let width = if dynamodb { 21 } else { 56 };
+    json!({"version":"1.0","timestamp":chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis,true),"requestContext":{"requestId":uuid::Uuid::new_v4().to_string(),"functionArn":job.document["FunctionArn"],"condition":condition,"approximateInvokeCount":attempts},(batch_info):{"streamArn":job.document["EventSourceArn"],"shardId":shard,"startSequenceNumber":format!("{:0width$}",first.0),"endSequenceNumber":format!("{:0width$}",last.0),"approximateArrivalOfFirstRecord":timestamp(first.1),"approximateArrivalOfLastRecord":timestamp(last.1),"batchSize":records.len()}})
 }
 pub(super) fn save(
     db: &Connection,

@@ -445,9 +445,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         })
     };
-    #[cfg(all(feature = "lambda", any(feature = "sqs", feature = "kinesis")))]
+    #[cfg(all(
+        feature = "lambda",
+        any(feature = "sqs", feature = "kinesis", feature = "dynamodb")
+    ))]
     lambda::recover_mappings(&app.store)?;
-    #[cfg(all(feature = "lambda", any(feature = "sqs", feature = "kinesis")))]
+    #[cfg(all(
+        feature = "lambda",
+        any(feature = "sqs", feature = "kinesis", feature = "dynamodb")
+    ))]
     let mapping_worker = {
         let app = Arc::downgrade(&app);
         tokio::spawn(async move {
@@ -545,7 +551,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     .await;
     #[cfg(feature = "route53")]
     drop(dns_server);
-    #[cfg(all(feature = "lambda", any(feature = "sqs", feature = "kinesis")))]
+    #[cfg(all(
+        feature = "lambda",
+        any(feature = "sqs", feature = "kinesis", feature = "dynamodb")
+    ))]
     {
         mapping_worker.abort();
         let _ = mapping_worker.await;

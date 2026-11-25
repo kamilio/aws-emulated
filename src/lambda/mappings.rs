@@ -5,9 +5,11 @@ use std::{
 };
 #[cfg(feature = "sqs")]
 use std::{collections::HashSet, time::Duration};
-#[cfg(feature = "kinesis")]
+#[cfg(any(feature = "kinesis", feature = "dynamodb"))]
 mod stream_destinations;
-#[cfg(feature = "kinesis")]
+#[cfg(any(feature = "kinesis", feature = "dynamodb"))]
+mod stream_sources;
+#[cfg(any(feature = "kinesis", feature = "dynamodb"))]
 mod streams;
 
 fn now() -> f64 {
@@ -41,10 +43,10 @@ pub(super) fn handle(
                 &version,
             )?;
             tx.execute("INSERT INTO lambda_mappings(id,account,region,source,name,version,document,tags) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",params![id,ctx.account,ctx.region,document["EventSourceArn"].as_str(),name,version,document.to_string(),tags.to_string()])?;
-            #[cfg(feature = "kinesis")]
+            #[cfg(any(feature = "kinesis", feature = "dynamodb"))]
             if document["EventSourceArn"]
                 .as_str()
-                .is_some_and(|v| v.contains(":kinesis:"))
+                .is_some_and(|v| v.contains(":kinesis:") || v.contains(":dynamodb:"))
             {
                 streams::initialize(&tx, ctx, &id, &document)?;
             }
@@ -159,19 +161,19 @@ fn configuration(
         .or_else(|| previous.and_then(|v| v.get("EventSourceArn")))
         .and_then(Value::as_str)
         .unwrap_or_default();
-    if source.contains(":kinesis:") {
-        #[cfg(feature = "kinesis")]
+    if source.contains(":kinesis:") || source.contains(":dynamodb:") {
+        #[cfg(any(feature = "kinesis", feature = "dynamodb"))]
         return streams::configuration(db, ctx, id, input, previous);
-        #[cfg(not(feature = "kinesis"))]
+        #[cfg(not(any(feature = "kinesis", feature = "dynamodb")))]
         return Err(Error::unsupported(
-            "Kinesis event sources require the kinesis feature",
+            "Stream event sources require the corresponding service feature",
         ));
     }
     #[cfg(feature = "sqs")]
     return queue_configuration(db, ctx, id, input, previous);
     #[cfg(not(feature = "sqs"))]
     Err(Error::unsupported(
-        "This build supports only Kinesis event sources",
+        "SQS event sources require the sqs feature",
     ))
 }
 #[cfg(feature = "sqs")]
@@ -372,7 +374,7 @@ fn ids(messages: &[Value]) -> HashSet<String> {
 fn release_pending(_db: &Connection, _id: &str, document: &Value) -> Result<(), Error> {
     if document["EventSourceArn"]
         .as_str()
-        .is_some_and(|v| v.contains(":kinesis:"))
+        .is_some_and(|v| v.contains(":kinesis:") || v.contains(":dynamodb:"))
     {
         return Ok(());
     }
@@ -434,7 +436,7 @@ pub struct Mapping {
 pub fn claim_mapping(store: &Store, endpoint: &str) -> Result<Option<Mapping>, Error> {
     let mut db = store.lock()?;
     let tx = db.transaction()?;
-    let row=tx.query_row("SELECT id,account,region,name,version,document,pending,window_started,revision FROM lambda_mappings WHERE claimed=0 AND next_poll<=?1 AND json_extract(document,'$.State')='Enabled' AND ((?2 AND source LIKE 'arn:%:sqs:%') OR (?3 AND source LIKE 'arn:%:kinesis:%')) ORDER BY next_poll,id LIMIT 1",params![now(),cfg!(feature="sqs"),cfg!(feature="kinesis")],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?,r.get::<_,String>(6)?,r.get::<_,Option<f64>>(7)?,r.get::<_,i64>(8)?))).optional()?;
+    let row=tx.query_row("SELECT id,account,region,name,version,document,pending,window_started,revision FROM lambda_mappings WHERE claimed=0 AND next_poll<=?1 AND json_extract(document,'$.State')='Enabled' AND ((?2 AND source LIKE 'arn:%:sqs:%') OR (?3 AND source LIKE 'arn:%:kinesis:%') OR (?4 AND source LIKE 'arn:%:dynamodb:%')) ORDER BY next_poll,id LIMIT 1",params![now(),cfg!(feature="sqs"),cfg!(feature="kinesis"),cfg!(feature="dynamodb")],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?,r.get::<_,String>(6)?,r.get::<_,Option<f64>>(7)?,r.get::<_,i64>(8)?))).optional()?;
     let Some((id, account, region, name, version, document, _pending, _window_started, revision)) =
         row
     else {
@@ -488,10 +490,10 @@ impl Mapping {
         result
     }
     async fn run(&mut self, store: &Store, runtimes: &Runtimes) -> Result<(), Error> {
-        #[cfg(feature = "kinesis")]
+        #[cfg(any(feature = "kinesis", feature = "dynamodb"))]
         if self.document["EventSourceArn"]
             .as_str()
-            .is_some_and(|v| v.contains(":kinesis:"))
+            .is_some_and(|v| v.contains(":kinesis:") || v.contains(":dynamodb:"))
         {
             return streams::run(self, store, runtimes).await;
         }

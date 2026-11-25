@@ -1,27 +1,8 @@
-//! Kinesis shard checkpoints and real Lambda batch execution.
+//! Stream shard checkpoints and real Lambda batch execution.
 use super::stream_destinations as destinations;
+use super::stream_sources::Source;
 use super::*;
 
-fn source(db: &Connection, ctx: &Context, arn: &str) -> Result<(i64, Value), Error> {
-    let prefix = format!(
-        "arn:{}:kinesis:{}:{}:stream/",
-        ctx.partition(),
-        ctx.region,
-        ctx.account
-    );
-    let name = arn
-        .strip_prefix(&prefix)
-        .ok_or_else(|| invalid("Kinesis source must belong to the function account and region"))?;
-    let row: Option<(i64, String)> = db
-        .query_row(
-            "SELECT id,document FROM kinesis_streams WHERE account=?1 AND region=?2 AND name=?3",
-            params![ctx.account, ctx.region, name],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
-    let (id, doc) = row.ok_or_else(|| invalid("Source stream does not exist"))?;
-    Ok((id, serde_json::from_str(&doc)?))
-}
 pub(super) fn configuration(
     db: &Connection,
     ctx: &Context,
@@ -42,7 +23,7 @@ pub(super) fn configuration(
     ] {
         if input.get(key).is_some() {
             return Err(Error::unsupported(&format!(
-                "Kinesis event-source mapping {key}"
+                "Stream event-source mapping {key}"
             )));
         }
     }
@@ -59,7 +40,7 @@ pub(super) fn configuration(
             };
             if !value.is_null() && value.as_array().is_none_or(|v| !v.is_empty()) {
                 return Err(Error::unsupported(&format!(
-                    "Kinesis event-source mapping {key}"
+                    "Stream event-source mapping {key}"
                 )));
             }
         }
@@ -86,7 +67,12 @@ pub(super) fn configuration(
     destinations::configuration(db, ctx, input, &mut doc)?;
     if previous.is_none() {
         let position = required(input, "StartingPosition")?;
-        if !matches!(position, "TRIM_HORIZON" | "LATEST" | "AT_TIMESTAMP") {
+        if !matches!(position, "TRIM_HORIZON" | "LATEST" | "AT_TIMESTAMP")
+            || (doc["EventSourceArn"]
+                .as_str()
+                .is_some_and(|v| v.contains(":dynamodb:"))
+                && position == "AT_TIMESTAMP")
+        {
             return Err(invalid("Invalid StartingPosition"));
         }
         doc["StartingPosition"] = json!(position);
@@ -110,7 +96,7 @@ pub(super) fn configuration(
     ] {
         if doc[key] != expected {
             return Err(Error::unsupported(&format!(
-                "Kinesis event-source mapping {key}"
+                "Stream event-source mapping {key}"
             )));
         }
     }
@@ -135,7 +121,7 @@ pub(super) fn configuration(
         .as_u64()
         .is_some_and(|v| (1..=10000).contains(&v))
     {
-        return Err(invalid("Kinesis BatchSize must be between 1 and 10000"));
+        return Err(invalid("Stream BatchSize must be between 1 and 10000"));
     }
     if !doc["MaximumBatchingWindowInSeconds"]
         .as_u64()
@@ -161,7 +147,10 @@ pub(super) fn configuration(
             "Disabled"
         });
     }
-    source(db, ctx, required(&doc, "EventSourceArn")?)?;
+    let (_, description) = Source::load(db, ctx, required(&doc, "EventSourceArn")?)?;
+    if previous.is_none() && description["StreamStatus"] == "DISABLED" {
+        return Err(invalid("Source stream is disabled"));
+    }
     let target = input["FunctionName"]
         .as_str()
         .or_else(|| previous.and_then(|v| v["FunctionArn"].as_str()))
@@ -179,54 +168,13 @@ pub(super) fn initialize(
     id: &str,
     doc: &Value,
 ) -> Result<(), Error> {
-    let (stream, _) = source(db, ctx, required(doc, "EventSourceArn")?)?;
-    db.execute(
-        "INSERT INTO lambda_stream_sources(mapping,stream) VALUES(?1,?2)",
-        params![id, stream],
-    )?;
-    let mut stmt =
-        db.prepare("SELECT shard,closed IS NOT NULL FROM kinesis_shards WHERE stream=?1")?;
-    let shards = stmt
-        .query_map([stream], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    for (shard, closed) in shards {
-        let checkpoint=match required(doc,"StartingPosition")? {
-            "LATEST"=>db.query_row("SELECT COALESCE(max(seq),0) FROM kinesis_records WHERE stream=?1 AND shard=?2",params![stream,shard],|r|r.get::<_,i64>(0))?,
-            "AT_TIMESTAMP"=>db.query_row("SELECT COALESCE(max(seq),0) FROM kinesis_records WHERE stream=?1 AND shard=?2 AND arrival<?3",params![stream,shard,doc["StartingPositionTimestamp"].as_f64()],|r|r.get::<_,i64>(0))?,
-            _=>0,
-        };
-        db.execute(
-            "INSERT INTO lambda_stream_shards(mapping,shard,checkpoint,done) VALUES(?1,?2,?3,?4)",
-            params![
-                id,
-                shard,
-                checkpoint,
-                closed && doc["StartingPosition"] == "LATEST"
-            ],
-        )?;
-    }
-    Ok(())
-}
-fn sequence(value: i64) -> String {
-    format!("{value:056}")
-}
-fn record(
-    seq: i64,
-    key: String,
-    data: Vec<u8>,
-    arrival: f64,
-    shard: &str,
-    job: &Mapping,
-    role: &Value,
-) -> Value {
-    json!({"kinesis":{"kinesisSchemaVersion":"1.0","partitionKey":key,"sequenceNumber":sequence(seq),"data":base64::engine::general_purpose::STANDARD.encode(data),"approximateArrivalTimestamp":arrival},"eventSource":"aws:kinesis","eventVersion":"1.0","eventID":format!("{shard}:{}",sequence(seq)),"eventName":"aws:kinesis:record","invokeIdentityArn":role,"awsRegion":job.ctx.region,"eventSourceARN":job.document["EventSourceArn"]})
+    let (source, description) = Source::load(db, ctx, required(doc, "EventSourceArn")?)?;
+    source.initialize(db, id, doc, &description)
 }
 fn expired_payload(
     db: &Connection,
     job: &Mapping,
-    stream: i64,
+    source: &Source,
     shard: &str,
     expired: &[(i64, f64)],
 ) -> Result<(usize, String), Error> {
@@ -237,25 +185,18 @@ fn expired_payload(
     };
     let role:Option<String>=db.query_row("SELECT json_extract(configuration,'$.Role') FROM lambda_functions WHERE account=?1 AND region=?2 AND name=?3 AND version=?4",params![job.ctx.account,job.ctx.region,job.name,version],|r|r.get(0)).optional()?;
     let role = json!(role);
-    let mut stmt=db.prepare("SELECT seq,partition_key,data,arrival FROM kinesis_records WHERE stream=?1 AND shard=?2 AND seq>=?3 AND seq<=?4 ORDER BY seq")?;
+    let mut stmt = db.prepare(source.records_sql())?;
     let mut rows = stmt.query(params![
-        stream,
+        source.id(),
         shard,
-        expired.first().expect("expired records").0,
-        expired.last().expect("expired records").0
+        expired.first().expect("expired records").0 - 1,
+        expired.last().expect("expired records").0,
+        expired.len() as i64
     ])?;
     let mut records = Vec::new();
     let mut size = 14;
     while let Some(row) = rows.next()? {
-        let value = record(
-            row.get(0)?,
-            row.get(1)?,
-            row.get(2)?,
-            row.get(3)?,
-            shard,
-            job,
-            &role,
-        );
+        let value = source.record(row, shard, job, &role)?;
         size += serde_json::to_vec(&value)?.len() + 1;
         // Even a single record too large for invocation can be retained in S3.
         if size > 6 * 1024 * 1024 && !records.is_empty() {
@@ -293,7 +234,9 @@ fn acknowledged(
         let Some(id) = item["itemIdentifier"].as_str() else {
             return previous;
         };
-        let Some(index) = records.iter().position(|(seq, _)| sequence(*seq) == id) else {
+        let Some(index) = records.iter().position(|(_, event)| {
+            event["kinesis"]["sequenceNumber"] == id || event["dynamodb"]["SequenceNumber"] == id
+        }) else {
             return previous;
         };
         first = first.min(index);
@@ -333,19 +276,14 @@ pub(super) async fn run(job: &Mapping, store: &Store, runtimes: &Runtimes) -> Re
             [&job.id],
             |r| r.get(0),
         )?;
-        let (current, description) = self::source(&tx, &job.ctx, source)?;
-        if current != stream {
+        let (source, description) = Source::load(&tx, &job.ctx, source)?;
+        if source.id() != stream {
             return Err(invalid(
                 "Source stream was replaced; recreate the event-source mapping",
             ));
         }
-        let cutoff = now() - description["RetentionPeriodHours"].as_f64().unwrap_or(24.0) * 3600.0;
-        tx.execute(
-            "DELETE FROM kinesis_records WHERE stream=?1 AND arrival<?2",
-            params![stream, cutoff],
-        )?;
-        tx.execute("INSERT OR IGNORE INTO lambda_stream_shards(mapping,shard) SELECT ?1,shard FROM kinesis_shards WHERE stream=?2",params![job.id,stream])?;
-        let mut stmt=tx.prepare("SELECT p.shard,p.checkpoint,p.window_started,p.batch_end,s.document,s.closed IS NOT NULL FROM lambda_stream_shards p JOIN kinesis_shards s ON s.stream=?2 AND s.shard=p.shard WHERE p.mapping=?1 AND p.done=0 AND p.next_poll<=?3 ORDER BY p.next_poll,p.shard")?;
+        source.refresh(&tx, &job.id, &description)?;
+        let mut stmt = tx.prepare(source.shards_sql())?;
         let candidates = stmt
             .query_map(params![job.id, stream, now()], |r| {
                 Ok((
@@ -391,10 +329,24 @@ pub(super) async fn run(job: &Mapping, store: &Store, runtimes: &Runtimes) -> Re
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         let mut pending: Vec<i64> = serde_json::from_str(&pending)?;
-        let has_data:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM kinesis_records WHERE stream=?1 AND shard=?2 AND seq>?3 AND (?4 IS NULL OR seq<=?4))",params![stream,shard,checkpoint,batch_end],|r|r.get(0))?;
+        let has_data = tx
+            .query_row(
+                source.positions_sql(),
+                params![stream, shard, checkpoint, batch_end, 1],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+            .is_some();
         if !has_data {
             let checkpoint = batch_end.unwrap_or(checkpoint).max(checkpoint);
-            let remaining:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM kinesis_records WHERE stream=?1 AND shard=?2 AND seq>?3)",params![stream,shard,checkpoint],|r|r.get(0))?;
+            let remaining = tx
+                .query_row(
+                    source.positions_sql(),
+                    params![stream, shard, checkpoint, Option::<i64>::None, 1],
+                    |r| r.get::<_, i64>(0),
+                )
+                .optional()?
+                .is_some();
             if !remaining {
                 pending.clear();
             }
@@ -413,7 +365,7 @@ pub(super) async fn run(job: &Mapping, store: &Store, runtimes: &Runtimes) -> Re
             .unwrap_or(-1);
         let cutoff = now() - age as f64;
         if age >= 0 {
-            let mut stmt = tx.prepare("SELECT seq,arrival FROM kinesis_records WHERE stream=?1 AND shard=?2 AND seq>?3 AND (?4 IS NULL OR seq<=?4) ORDER BY seq LIMIT ?5")?;
+            let mut stmt = tx.prepare(source.positions_sql())?;
             let rows = stmt
                 .query_map(params![stream, shard, checkpoint, batch_end, batch], |r| {
                     Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)?))
@@ -425,7 +377,7 @@ pub(super) async fn run(job: &Mapping, store: &Store, runtimes: &Runtimes) -> Re
                 .take_while(|(_, arrival)| *arrival < cutoff)
                 .count()];
             let payload = if !expired.is_empty() && destinations::is_s3(job) {
-                let (count, payload) = expired_payload(&tx, job, stream, &shard, expired)?;
+                let (count, payload) = expired_payload(&tx, job, &source, &shard, expired)?;
                 expired = &expired[..count];
                 Some(payload)
             } else {
@@ -467,27 +419,19 @@ pub(super) async fn run(job: &Mapping, store: &Store, runtimes: &Runtimes) -> Re
         if version != job.version {
             function["FunctionArn"] = json!(function_arn(&job.ctx, &job.name, &job.version));
         }
-        let mut stmt=tx.prepare("SELECT seq,partition_key,data,arrival FROM kinesis_records WHERE stream=?1 AND shard=?2 AND seq>?3 AND (?4 IS NULL OR seq<=?4) ORDER BY seq LIMIT ?5")?;
+        let mut stmt = tx.prepare(source.records_sql())?;
         let mut rows = stmt.query(params![stream, shard, checkpoint, batch_end, batch])?;
         let mut records = Vec::new();
         let mut size = 14;
         let mut full = false;
         while let Some(row) = rows.next()? {
             // Preserve order even if the wall clock moved backwards between writes.
-            if age >= 0 && row.get::<_, f64>(3)? < cutoff {
+            if age >= 0 && row.get::<_, f64>(1)? < cutoff {
                 full = true;
                 break;
             }
             let seq: i64 = row.get(0)?;
-            let record = record(
-                seq,
-                row.get(1)?,
-                row.get(2)?,
-                row.get(3)?,
-                &shard,
-                job,
-                &function["Role"],
-            );
+            let record = source.record(row, &shard, job, &function["Role"])?;
             size += serde_json::to_vec(&record)?.len() + 1;
             if size > 6 * 1024 * 1024 {
                 full = true;
@@ -591,6 +535,7 @@ pub(super) async fn run(job: &Mapping, store: &Store, runtimes: &Runtimes) -> Re
                     *seq,
                     record["kinesis"]["approximateArrivalTimestamp"]
                         .as_f64()
+                        .or_else(|| record["dynamodb"]["ApproximateCreationDateTime"].as_f64())
                         .expect("arrival"),
                 )
             })

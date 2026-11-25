@@ -1,0 +1,116 @@
+terraform {
+  required_version = ">= 1.15.8"
+  required_providers {
+    aws = { source = "hashicorp/aws", version = "= 6.70.0" }
+  }
+}
+variable "endpoint" { type = string }
+variable "value" { default = "development" }
+variable "enabled" { default = true }
+variable "batch_size" { default = 2 }
+variable "window" { default = 1 }
+variable "retries" { default = -1 }
+variable "bisect" { default = false }
+variable "mode" { default = "success" }
+variable "destination" { default = "sqs" }
+variable "record_age" { default = -1 }
+provider "aws" {
+  region                      = "us-east-1"
+  access_key                  = "test"
+  secret_key                  = "test"
+  skip_credentials_validation = true
+  skip_metadata_api_check     = true
+  skip_requesting_account_id  = true
+  s3_use_path_style           = true
+  endpoints {
+    dynamodb = var.endpoint
+    lambda   = var.endpoint
+    sqs      = var.endpoint
+    s3       = var.endpoint
+    sns      = var.endpoint
+    sts      = var.endpoint
+  }
+  default_tags { tags = { Environment = "local" } }
+}
+resource "aws_dynamodb_table" "source" {
+  name             = "rust-terraform-lambda-ddb-stream"
+  billing_mode     = "PAY_PER_REQUEST"
+  hash_key         = "pk"
+  stream_enabled   = true
+  stream_view_type = "NEW_AND_OLD_IMAGES"
+  attribute {
+    name = "pk"
+    type = "S"
+  }
+  tags = { Team = var.value }
+}
+resource "aws_sqs_queue" "audit" {
+  name = "rust-terraform-ddb-stream-audit"
+}
+resource "aws_sqs_queue" "dead" {
+  name = "rust-terraform-ddb-stream-dead"
+}
+resource "aws_sns_topic" "dead" {
+  name = "rust-terraform-ddb-stream-dead"
+}
+resource "aws_sns_topic_subscription" "dead" {
+  topic_arn            = aws_sns_topic.dead.arn
+  protocol             = "sqs"
+  endpoint             = aws_sqs_queue.dead.arn
+  raw_message_delivery = true
+}
+resource "aws_s3_bucket" "dead" {
+  bucket        = "rust-terraform-ddb-stream-dead"
+  force_destroy = true
+}
+resource "aws_s3_bucket_versioning" "dead" {
+  bucket = aws_s3_bucket.dead.id
+  versioning_configuration { status = "Enabled" }
+}
+resource "aws_lambda_function" "app" {
+  function_name    = "rust-terraform-ddb-stream-worker"
+  role             = "arn:aws:iam::000000000000:role/lambda-role"
+  runtime          = "python3.11"
+  handler          = "app.handler"
+  filename         = "function.zip"
+  source_code_hash = filebase64sha256("function.zip")
+  publish          = true
+  description      = var.value
+  timeout          = 10
+  memory_size      = 256
+  environment { variables = { GREETING = var.value, AUDIT = aws_sqs_queue.audit.url, MODE = var.mode } }
+  tags = { Team = var.value }
+}
+resource "aws_lambda_alias" "live" {
+  name             = "live"
+  function_name    = aws_lambda_function.app.function_name
+  function_version = aws_lambda_function.app.version
+}
+resource "aws_lambda_event_source_mapping" "stream" {
+  event_source_arn                   = aws_dynamodb_table.source.stream_arn
+  function_name                      = aws_lambda_alias.live.arn
+  starting_position                  = "TRIM_HORIZON"
+  batch_size                         = var.batch_size
+  maximum_batching_window_in_seconds = var.window
+  enabled                            = var.enabled
+  function_response_types            = ["ReportBatchItemFailures"]
+  parallelization_factor             = 1
+  maximum_retry_attempts             = var.retries
+  maximum_record_age_in_seconds      = var.record_age
+  bisect_batch_on_function_error     = var.bisect
+  tumbling_window_in_seconds         = 0
+  destination_config {
+    on_failure { destination_arn = var.destination == "s3" ? aws_s3_bucket.dead.arn : var.destination == "sns" ? aws_sns_topic.dead.arn : aws_sqs_queue.dead.arn }
+  }
+  tags = { Team = var.value }
+}
+output "mapping_id" { value = aws_lambda_event_source_mapping.stream.uuid }
+output "stream" { value = aws_dynamodb_table.source.name }
+output "audit_url" { value = aws_sqs_queue.audit.url }
+output "version" { value = aws_lambda_function.app.version }
+
+output "dead_url" { value = aws_sqs_queue.dead.url }
+
+output "dead_bucket" { value = aws_s3_bucket.dead.id }
+
+output "stream_arn" { value = aws_dynamodb_table.source.stream_arn }

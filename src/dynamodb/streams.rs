@@ -10,7 +10,7 @@ fn missing() -> Error {
 fn sequence(seq: i64) -> String {
     format!("{seq:021}")
 }
-fn prune(db: &Connection) -> Result<(), Error> {
+pub(crate) fn prune(db: &Connection) -> Result<(), Error> {
     let cutoff = now() - 86400.0;
     db.execute("UPDATE dynamodb_streams SET trimmed=max(trimmed,COALESCE((SELECT max(seq) FROM dynamodb_stream_records WHERE stream=dynamodb_streams.id AND created<?1 AND seq<COALESCE((SELECT min(seq) FROM dynamodb_stream_records WHERE stream=dynamodb_streams.id AND created>=?1),9223372036854775807)),0))",[cutoff])?;
     db.execute(
