@@ -11,7 +11,7 @@ mod policy;
 mod urls;
 pub use events::{claim_event, recover_events};
 pub use urls::Urls;
-#[cfg(feature = "sqs")]
+#[cfg(any(feature = "sqs", feature = "kinesis"))]
 mod mappings;
 mod runtime;
 use crate::{Context, Error, Store};
@@ -21,7 +21,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use base64::Engine;
-#[cfg(feature = "sqs")]
+#[cfg(any(feature = "sqs", feature = "kinesis"))]
 pub use mappings::{claim_mapping, recover_mappings};
 pub use runtime::Runtimes;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -278,7 +278,7 @@ fn dispatch(
     {
         return layers::handle(&mut db, ctx, method, &parts, &query, &input);
     }
-    #[cfg(feature = "sqs")]
+    #[cfg(any(feature = "sqs", feature = "kinesis"))]
     if parts.first().is_some_and(|part| part == "2015-03-31")
         && parts
             .get(1)
@@ -339,7 +339,7 @@ fn dispatch(
         return Err(Error::unsupported("Lambda path"));
     }
     if parts[0] == "2017-03-31" && parts[1] == "tags" && parts.len() == 3 {
-        #[cfg(feature = "sqs")]
+        #[cfg(any(feature = "sqs", feature = "kinesis"))]
         if parts[2].contains(":event-source-mapping:") {
             return mappings::tags(&db, ctx, &parts[2], method, uri, &input);
         }

@@ -445,9 +445,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         })
     };
-    #[cfg(all(feature = "lambda", feature = "sqs"))]
+    #[cfg(all(feature = "lambda", any(feature = "sqs", feature = "kinesis")))]
     lambda::recover_mappings(&app.store)?;
-    #[cfg(all(feature = "lambda", feature = "sqs"))]
+    #[cfg(all(feature = "lambda", any(feature = "sqs", feature = "kinesis")))]
     let mapping_worker = {
         let app = Arc::downgrade(&app);
         tokio::spawn(async move {
@@ -471,8 +471,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 if let Err(error) =
                                     mapping.deliver(&app.store, &app.functions).await
                                 {
-                                    tracing::error!(%error,"Lambda SQS delivery failed");
+                                    tracing::error!(%error,"Lambda source delivery failed");
                                 }
+                                #[cfg(feature = "sqs")]
                                 app.messages.notify_waiters();
                             });
                         }
@@ -544,7 +545,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     .await;
     #[cfg(feature = "route53")]
     drop(dns_server);
-    #[cfg(all(feature = "lambda", feature = "sqs"))]
+    #[cfg(all(feature = "lambda", any(feature = "sqs", feature = "kinesis")))]
     {
         mapping_worker.abort();
         let _ = mapping_worker.await;

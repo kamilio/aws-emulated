@@ -1,8 +1,12 @@
 use super::*;
 use std::{
-    collections::{BTreeMap, HashSet},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    collections::BTreeMap,
+    time::{SystemTime, UNIX_EPOCH},
 };
+#[cfg(feature = "sqs")]
+use std::{collections::HashSet, time::Duration};
+#[cfg(feature = "kinesis")]
+mod streams;
 
 fn now() -> f64 {
     SystemTime::now()
@@ -35,6 +39,13 @@ pub(super) fn handle(
                 &version,
             )?;
             tx.execute("INSERT INTO lambda_mappings(id,account,region,source,name,version,document,tags) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",params![id,ctx.account,ctx.region,document["EventSourceArn"].as_str(),name,version,document.to_string(),tags.to_string()])?;
+            #[cfg(feature = "kinesis")]
+            if document["EventSourceArn"]
+                .as_str()
+                .is_some_and(|v| v.contains(":kinesis:"))
+            {
+                streams::initialize(&tx, ctx, &id, &document)?;
+            }
             (StatusCode::ACCEPTED, axum::Json(document)).into_response()
         }
         ("GET", None) => {
@@ -124,7 +135,7 @@ fn duplicate(
     let exists:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM lambda_mappings WHERE account=?1 AND region=?2 AND source=?3 AND name=?4 AND version=?5 AND id<>?6)",params![ctx.account,ctx.region,source,name,version,id],|r|r.get(0))?;
     if exists {
         return Err(conflict(
-            "An event source mapping already exists for this queue and function",
+            "An event source mapping already exists for this source and function",
         ));
     }
     Ok(())
@@ -141,6 +152,34 @@ fn configuration(
             "EventSourceArn cannot be changed on an existing mapping",
         ));
     }
+    let source = input
+        .get("EventSourceArn")
+        .or_else(|| previous.and_then(|v| v.get("EventSourceArn")))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if source.contains(":kinesis:") {
+        #[cfg(feature = "kinesis")]
+        return streams::configuration(db, ctx, id, input, previous);
+        #[cfg(not(feature = "kinesis"))]
+        return Err(Error::unsupported(
+            "Kinesis event sources require the kinesis feature",
+        ));
+    }
+    #[cfg(feature = "sqs")]
+    return queue_configuration(db, ctx, id, input, previous);
+    #[cfg(not(feature = "sqs"))]
+    Err(Error::unsupported(
+        "This build supports only Kinesis event sources",
+    ))
+}
+#[cfg(feature = "sqs")]
+fn queue_configuration(
+    db: &Connection,
+    ctx: &Context,
+    id: &str,
+    input: &Value,
+    previous: Option<&Value>,
+) -> Result<(Value, String, String), Error> {
     for field in [
         "StartingPosition",
         "StartingPositionTimestamp",
@@ -321,13 +360,29 @@ pub(super) fn tags(
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
+#[cfg(feature = "sqs")]
 fn ids(messages: &[Value]) -> HashSet<String> {
     messages
         .iter()
         .filter_map(|m| m["MessageId"].as_str().map(str::to_owned))
         .collect()
 }
-fn release_pending(db: &Connection, id: &str, document: &Value) -> Result<(), Error> {
+fn release_pending(_db: &Connection, _id: &str, document: &Value) -> Result<(), Error> {
+    if document["EventSourceArn"]
+        .as_str()
+        .is_some_and(|v| v.contains(":kinesis:"))
+    {
+        return Ok(());
+    }
+    #[cfg(feature = "sqs")]
+    return release_queue_pending(_db, _id, document);
+    #[cfg(not(feature = "sqs"))]
+    Err(Error::unsupported(
+        "SQS receipt release requires the sqs feature",
+    ))
+}
+#[cfg(feature = "sqs")]
+fn release_queue_pending(db: &Connection, id: &str, document: &Value) -> Result<(), Error> {
     // Claimed work owns its current batch and settles it after execution.
     let (pending, claimed): (String, bool) = db.query_row(
         "SELECT pending,claimed FROM lambda_mappings WHERE id=?1",
@@ -367,7 +422,9 @@ pub struct Mapping {
     name: String,
     version: String,
     document: Value,
+    #[cfg(feature = "sqs")]
     pending: Vec<Value>,
+    #[cfg(feature = "sqs")]
     window_started: Option<f64>,
     revision: i64,
 }
@@ -375,8 +432,8 @@ pub struct Mapping {
 pub fn claim_mapping(store: &Store, endpoint: &str) -> Result<Option<Mapping>, Error> {
     let mut db = store.lock()?;
     let tx = db.transaction()?;
-    let row=tx.query_row("SELECT id,account,region,name,version,document,pending,window_started,revision FROM lambda_mappings WHERE claimed=0 AND next_poll<=?1 AND json_extract(document,'$.State')='Enabled' ORDER BY next_poll,id LIMIT 1",[now()],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?,r.get::<_,String>(6)?,r.get::<_,Option<f64>>(7)?,r.get::<_,i64>(8)?))).optional()?;
-    let Some((id, account, region, name, version, document, pending, window_started, revision)) =
+    let row=tx.query_row("SELECT id,account,region,name,version,document,pending,window_started,revision FROM lambda_mappings WHERE claimed=0 AND next_poll<=?1 AND json_extract(document,'$.State')='Enabled' AND ((?2 AND source LIKE 'arn:%:sqs:%') OR (?3 AND source LIKE 'arn:%:kinesis:%')) ORDER BY next_poll,id LIMIT 1",params![now(),cfg!(feature="sqs"),cfg!(feature="kinesis")],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?,r.get::<_,String>(6)?,r.get::<_,Option<f64>>(7)?,r.get::<_,i64>(8)?))).optional()?;
+    let Some((id, account, region, name, version, document, _pending, _window_started, revision)) =
         row
     else {
         return Ok(None);
@@ -393,8 +450,10 @@ pub fn claim_mapping(store: &Store, endpoint: &str) -> Result<Option<Mapping>, E
         name,
         version,
         document: serde_json::from_str(&document)?,
-        pending: serde_json::from_str(&pending)?,
-        window_started,
+        #[cfg(feature = "sqs")]
+        pending: serde_json::from_str(&_pending)?,
+        #[cfg(feature = "sqs")]
+        window_started: _window_started,
         revision,
     };
     tx.execute(
@@ -411,6 +470,7 @@ impl Mapping {
         if let Err(error) = &result {
             let mut db = store.lock()?;
             let tx = db.transaction()?;
+            #[cfg(feature = "sqs")]
             if !self.pending.is_empty() {
                 let _ = crate::sqs::settle_lambda_batch(
                     &tx,
@@ -426,6 +486,20 @@ impl Mapping {
         result
     }
     async fn run(&mut self, store: &Store, runtimes: &Runtimes) -> Result<(), Error> {
+        #[cfg(feature = "kinesis")]
+        if self.document["EventSourceArn"]
+            .as_str()
+            .is_some_and(|v| v.contains(":kinesis:"))
+        {
+            return streams::run(self, store, runtimes).await;
+        }
+        #[cfg(feature = "sqs")]
+        return self.run_queue(store, runtimes).await;
+        #[cfg(not(feature = "sqs"))]
+        Err(Error::unsupported("Source service is disabled"))
+    }
+    #[cfg(feature = "sqs")]
+    async fn run_queue(&mut self, store: &Store, runtimes: &Runtimes) -> Result<(), Error> {
         let timeout = aliases::timeout(&*store.lock()?, &self.ctx, &self.name, &self.version)?;
         let previous_receipts = self
             .pending
@@ -590,6 +664,7 @@ impl Mapping {
     }
 }
 
+#[cfg(feature = "sqs")]
 fn record(message: &Value, source: &str, region: &str) -> Value {
     let mut attributes = serde_json::Map::new();
     if let Some(values) = message["MessageAttributes"].as_object() {
@@ -607,6 +682,7 @@ fn record(message: &Value, source: &str, region: &str) -> Value {
     }
     json!({"messageId":message["MessageId"],"receiptHandle":message["ReceiptHandle"],"body":message["Body"],"attributes":message.get("Attributes").cloned().unwrap_or(json!({})),"messageAttributes":attributes,"md5OfBody":message["MD5OfBody"],"eventSource":"aws:sqs","eventSourceARN":source,"awsRegion":region})
 }
+#[cfg(feature = "sqs")]
 fn partial_failures(messages: &[Value], body: &[u8]) -> HashSet<String> {
     let all = ids(messages);
     if body.is_empty() {
