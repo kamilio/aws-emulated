@@ -329,3 +329,38 @@ def test_boto3_managed_multipart_copy(bucket):
     s3.put_object(Bucket=bucket, Key="source", Body=data)
     s3.copy({"Bucket": bucket, "Key": "source"}, bucket, "managed-copy", Config=TransferConfig(multipart_threshold=5 * 1024 * 1024, multipart_chunksize=5 * 1024 * 1024))
     assert s3.get_object(Bucket=bucket, Key="managed-copy")["Body"].read() == data
+
+
+def test_part_reads_preserve_versioned_multipart_boundaries(bucket):
+    s3, bucket = bucket
+    s3.put_bucket_versioning(Bucket=bucket, VersioningConfiguration={"Status": "Enabled"})
+    upload = s3.create_multipart_upload(Bucket=bucket, Key="parts", ChecksumAlgorithm="SHA256")["UploadId"]
+    bodies = [b"first" * (1024 * 1024), b"tail"]
+    parts = []
+    for number, data in enumerate(bodies, 1):
+        part = s3.upload_part(Bucket=bucket, Key="parts", UploadId=upload, PartNumber=number, Body=data, ChecksumAlgorithm="SHA256")
+        parts.append({"PartNumber": number, "ETag": part["ETag"], "ChecksumSHA256": part["ChecksumSHA256"]})
+    version = s3.complete_multipart_upload(Bucket=bucket, Key="parts", UploadId=upload, MultipartUpload={"Parts": parts})["VersionId"]
+    s3.put_object(Bucket=bucket, Key="parts", Body=b"new single-part version")
+    offset = 0
+    for number, data in enumerate(bodies, 1):
+        obj = s3.get_object(Bucket=bucket, Key="parts", VersionId=version, PartNumber=number, ChecksumMode="ENABLED")
+        assert obj["ResponseMetadata"]["HTTPStatusCode"] == 206
+        assert obj["Body"].read() == data
+        assert obj["ContentLength"] == len(data)
+        assert obj["ContentRange"] == f"bytes {offset}-{offset + len(data) - 1}/{sum(map(len, bodies))}"
+        assert obj["PartsCount"] == 2
+        head = s3.head_object(Bucket=bucket, Key="parts", VersionId=version, PartNumber=number)
+        assert head["ContentLength"] == len(data)
+        assert head["PartsCount"] == 2
+        offset += len(data)
+    for arguments, status in [({"PartNumber": 3}, 416), ({"PartNumber": 10001}, 400), ({"PartNumber": 0}, 400), ({"PartNumber": 1, "Range": "bytes=0-1"}, 400)]:
+        with pytest.raises(ClientError) as error:
+            s3.get_object(Bucket=bucket, Key="parts", VersionId=version, **arguments)
+        assert error.value.response["ResponseMetadata"]["HTTPStatusCode"] == status
+    single = s3.get_object(Bucket=bucket, Key="parts", PartNumber=1, ChecksumMode="ENABLED")
+    assert single["Body"].read() == b"new single-part version"
+    assert "PartsCount" not in single
+    with pytest.raises(ClientError) as error:
+        s3.get_object(Bucket=bucket, Key="parts", PartNumber=2)
+    assert error.value.response["Error"]["Code"] == "InvalidPartNumber"

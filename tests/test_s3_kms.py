@@ -93,7 +93,7 @@ def test_encrypted_multipart_and_keys_survive_crash(encrypted, emulator):
     assert all(payload not in row[0] for payload, row in zip(payloads, stored))
     process.kill()
     process.wait(timeout=10)
-    emulator()
+    restarted, _, _ = emulator()
     kms.disable_key(KeyId=key["KeyId"])
     with pytest.raises(ClientError):
         s3.complete_multipart_upload(Bucket=bucket, Key="multipart", UploadId=upload["UploadId"], MultipartUpload={"Parts": parts})
@@ -105,6 +105,16 @@ def test_encrypted_multipart_and_keys_survive_crash(encrypted, emulator):
     obj = s3.get_object(Bucket=bucket, Key="multipart", ChecksumMode="ENABLED")
     assert obj["Body"].read() == b"".join(payloads)
     assert obj["ContentLength"] == sum(map(len, payloads))
+
+    restarted.kill()
+    restarted.wait(timeout=10)
+    emulator()
+    for number, payload in enumerate(payloads, 1):
+        obj = s3.get_object(Bucket=bucket, Key="multipart", PartNumber=number, ChecksumMode="ENABLED")
+        assert obj["Body"].read() == payload
+        assert obj["PartsCount"] == 2
+        assert obj["SSEKMSKeyId"] == key["Arn"]
+        assert s3.head_object(Bucket=bucket, Key="multipart", PartNumber=number)["ContentLength"] == len(payload)
 
 
 def test_legacy_s3_schema_migrates_without_changing_objects(encrypted, emulator):

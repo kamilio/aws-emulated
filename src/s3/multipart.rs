@@ -585,3 +585,35 @@ pub(super) fn attributes(
     content.push_str("</ObjectParts>");
     Ok(content)
 }
+
+pub(super) fn part_range(
+    db: &Connection,
+    bucket: &str,
+    key: &str,
+    version: &str,
+    number: i32,
+    object_size: usize,
+) -> Result<(usize, usize, Option<usize>), Error> {
+    let mut statement = db.prepare("SELECT p.number,p.size FROM s3_object_parts p JOIN s3_objects o ON o.id=p.object_id WHERE o.bucket=?1 AND o.key=?2 AND o.version=?3 ORDER BY p.number")?;
+    let parts = statement
+        .query_map(params![bucket, key, version], |row| {
+            Ok((row.get::<_, i32>(0)?, row.get::<_, i64>(1)? as usize))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    if parts.is_empty() && number == 1 && object_size > 0 {
+        return Ok((0, object_size - 1, None));
+    }
+    let count = parts.len();
+    let mut offset = 0;
+    for (part, size) in parts {
+        if part == number && size > 0 {
+            return Ok((offset, offset + size - 1, Some(count)));
+        }
+        offset += size;
+    }
+    Err(s3_error(
+        StatusCode::RANGE_NOT_SATISFIABLE,
+        "InvalidPartNumber",
+        "The requested part does not exist",
+    ))
+}

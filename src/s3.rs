@@ -661,12 +661,28 @@ fn object_operation(
     if query.contains_key("uploads") || query.contains_key("uploadId") {
         return multipart::object(db, method, bucket, key, query, headers, config, body);
     }
-    if query.contains_key("partNumber")
-        || query.contains_key("part-number-marker")
-        || query.contains_key("max-parts")
-    {
-        return Err(Error::unsupported("S3 object part reads"));
+    if query.contains_key("part-number-marker") || query.contains_key("max-parts") {
+        return Err(Error::unsupported("S3 object part query"));
     }
+    let requested_part = query
+        .get("partNumber")
+        .map(|value| {
+            if !matches!(*method, Method::GET | Method::HEAD)
+                || query.contains_key("tagging")
+                || query.contains_key("attributes")
+            {
+                return Err(invalid("partNumber requires an object GET or HEAD"));
+            }
+            if headers.contains_key("range") {
+                return Err(invalid("Range and partNumber cannot be requested together"));
+            }
+            value
+                .parse::<i32>()
+                .ok()
+                .filter(|number| (1..=10000).contains(number))
+                .ok_or_else(|| invalid("partNumber must be between 1 and 10000"))
+        })
+        .transpose()?;
     if method == Method::DELETE && !query.contains_key("tagging") {
         let existing = load_object(db, bucket, key, version, false)?;
         conditions(headers, existing.as_ref().filter(|o| !o.deleted), false)?;
@@ -917,6 +933,17 @@ fn object_operation(
             &content,
         ));
     }
+    let mut part_count = None;
+    let selected = if let Some(part) = requested_part {
+        let (start, end, count) =
+            multipart::part_range(db, bucket, key, &object.version, part, object.size)?;
+        part_count = count;
+        Some((start, end))
+    } else if !header(headers, "range").is_empty() {
+        Some(byte_range(header(headers, "range"), object.size)?)
+    } else {
+        None
+    };
     let mut result = vec![
         ("etag", object.etag.clone()),
         ("last-modified", http_date(object.modified)),
@@ -925,18 +952,18 @@ fn object_operation(
     if config.get("versioning").is_some() || version.is_some() {
         result.push(("x-amz-version-id", object.version));
     }
+    if let Some(count) = part_count {
+        result.push(("x-amz-mp-parts-count", count.to_string()));
+    }
     for (key, value) in &object.headers {
         if !key.starts_with("x-amz-checksum-")
-            || (header(headers, "x-amz-checksum-mode") == "ENABLED"
-                && !headers.contains_key("range"))
+            || (header(headers, "x-amz-checksum-mode") == "ENABLED" && selected.is_none())
         {
             result.push((key.as_str(), value.clone()));
         }
     }
     let mut status = StatusCode::OK;
-    let range = header(headers, "range");
-    let data = if !range.is_empty() {
-        let (start, end) = byte_range(range, object.size)?;
+    let data = if let Some((start, end)) = selected {
         status = StatusCode::PARTIAL_CONTENT;
         result.push((
             "content-range",
