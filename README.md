@@ -311,6 +311,8 @@ HTTP/email/SMS/mobile/Firehose endpoints, cross-account/region Lambda subscripti
 
 SDK tests cover SNS/Lambda payloads, filters, function-error destinations, missing-function dead letters, module switching and real SNS/Lambda operation without SQS.
 
+The SNS/Lambda Terraform fixture covers an actual published function and alias, invoke permissions, body filters, asynchronous destinations, subscription import, configuration updates, restart, no-change plans and destruction. After importing a subscription, one apply restores the provider's local `confirmation_timeout_in_minutes` and `endpoint_auto_confirms` defaults; these are absent from SNS API responses and also excluded by the AWS provider's own import checks.
+
 Floci's 10 SNS and 17 SQS SDK tests pass. Additional tests exercise raw/enveloped fan-out, binary attributes, filter rejection, FIFO ordering and identifiers, batches, cross-account queue delivery, restart recovery and subscription dead letters. The Terraform fixture passed apply, actual queue delivery, zero-change refresh after restart, topic/tag/filter updates and destroy. Independent SNS/SQS builds are checked, including restoring pending delivery after switching from SNS-only to the combined build. The SQS-only build also passes its SDK, Query/XML and receipt-persistence regressions.
 
 ## S3 coverage
