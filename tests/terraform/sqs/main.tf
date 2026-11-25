@@ -24,6 +24,7 @@ provider "aws" {
     ec2   = var.endpoint
     kafka = var.endpoint
     sqs   = var.endpoint
+    kms   = var.endpoint
     sts   = var.endpoint
   }
   default_tags {
@@ -36,9 +37,12 @@ resource "aws_sqs_queue" "dead_letter" {
 }
 
 resource "aws_sqs_queue" "jobs" {
-  name                       = "rust-terraform-jobs"
-  visibility_timeout_seconds = var.visibility
-  message_retention_seconds  = 86400
+  name                              = "rust-terraform-jobs"
+  visibility_timeout_seconds        = var.visibility
+  message_retention_seconds         = 86400
+  sqs_managed_sse_enabled           = var.enable_kms ? null : true
+  kms_master_key_id                 = var.enable_kms ? aws_kms_key.queue[0].arn : null
+  kms_data_key_reuse_period_seconds = var.enable_kms ? var.key_reuse_seconds : null
   redrive_policy = jsonencode({
     deadLetterTargetArn = aws_sqs_queue.dead_letter.arn
     maxReceiveCount     = 3
@@ -53,4 +57,26 @@ variable "visibility" {
 
 output "queue_url" {
   value = aws_sqs_queue.jobs.url
+}
+
+variable "enable_kms" {
+  type    = bool
+  default = false
+}
+variable "key_reuse_seconds" {
+  type    = number
+  default = 300
+}
+resource "aws_kms_key" "queue" {
+  count                   = var.enable_kms ? 1 : 0
+  description             = "Queue encryption"
+  deletion_window_in_days = 7
+}
+resource "aws_sqs_queue" "default_kms" {
+  count             = var.enable_kms ? 1 : 0
+  name              = "rust-terraform-default-kms"
+  kms_master_key_id = "alias/aws/sqs"
+}
+output "default_kms_url" {
+  value = var.enable_kms ? aws_sqs_queue.default_kms[0].url : null
 }

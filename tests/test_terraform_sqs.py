@@ -1,0 +1,66 @@
+import json
+import shutil
+import sqlite3
+import subprocess
+from pathlib import Path
+
+import boto3
+import pytest
+import requests
+
+
+@pytest.mark.parametrize("kms_encryption", [False, True], ids=["managed", "kms"])
+def test_terraform_queue_encryption_updates_traffic_and_restart(emulator, tmp_path, kms_encryption):
+    terraform = shutil.which("terraform") or str(Path(".tools/terraform").resolve())
+    if not Path(terraform).is_file():
+        pytest.skip("Terraform is required")
+    process, endpoint, database = emulator()
+    if kms_encryption and "kms" not in requests.get(endpoint + "/health", timeout=5).json()["services"]:
+        pytest.skip("KMS feature is required")
+    sqs = boto3.client("sqs", endpoint_url=endpoint, aws_access_key_id="test", aws_secret_access_key="test", region_name="us-east-1")
+    work = tmp_path / "terraform"
+    shutil.copytree("tests/terraform/sqs", work, ignore=shutil.ignore_patterns(".terraform", "terraform.tfstate*"))
+
+    def run(*arguments):
+        result = subprocess.run([terraform, *arguments, "-input=false", "-no-color"], cwd=work, capture_output=True, text=True, timeout=120)
+        assert result.returncode == 0, result.stdout + result.stderr
+        return result.stdout + result.stderr
+
+    run("init", "-lockfile=readonly")
+    variables = ["-var=endpoint=" + endpoint, "-var=enable_kms=" + str(kms_encryption).lower()]
+    run("apply", "-auto-approve", *variables)
+    assert "No changes" in run("plan", "-detailed-exitcode", *variables)
+    outputs = json.loads(subprocess.check_output([terraform, "output", "-json"], cwd=work))
+    queues = [outputs["queue_url"]["value"]]
+    if kms_encryption:
+        queues.append(outputs["default_kms_url"]["value"])
+    for queue in queues:
+        sqs.send_message(QueueUrl=queue, MessageBody="terraform encrypted traffic")
+    with sqlite3.connect(database) as db:
+        rows = db.execute("SELECT body,encryption FROM messages").fetchall()
+        assert len(rows) == len(queues)
+        assert all(body != "terraform encrypted traffic" and encryption for body, encryption in rows)
+    process.kill()
+    process.wait(timeout=10)
+    emulator()
+    assert "No changes" in run("plan", "-detailed-exitcode", *variables)
+    variables += ["-var=visibility=45", "-var=key_reuse_seconds=600"]
+    run("apply", "-auto-approve", *variables)
+    assert "No changes" in run("plan", "-detailed-exitcode", *variables)
+    attrs = sqs.get_queue_attributes(QueueUrl=queues[0], AttributeNames=["All"])["Attributes"]
+    assert attrs["VisibilityTimeout"] == "45"
+    if kms_encryption:
+        assert attrs["KmsDataKeyReusePeriodSeconds"] == "600"
+    for queue in queues:
+        message = sqs.receive_message(QueueUrl=queue)["Messages"][0]
+        assert message["Body"] == "terraform encrypted traffic"
+        sqs.delete_message(QueueUrl=queue, ReceiptHandle=message["ReceiptHandle"])
+    if kms_encryption:
+        # Terraform removes KMS settings while enabling SQS-managed encryption.
+        variables[1] = "-var=enable_kms=false"
+        run("apply", "-auto-approve", *variables)
+        assert "No changes" in run("plan", "-detailed-exitcode", *variables)
+        sqs.send_message(QueueUrl=queues[0], MessageBody="managed after kms")
+        assert sqs.receive_message(QueueUrl=queues[0])["Messages"][0]["Body"] == "managed after kms"
+    run("destroy", "-auto-approve", *variables)
+    assert not sqs.list_queues().get("QueueUrls")

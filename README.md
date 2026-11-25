@@ -92,6 +92,8 @@ With both `sqs` and `kms`, `KmsMasterKeyId` selects a local KMS key or alias. `a
 
 A build without `kms` preserves KMS-encrypted messages but rejects their payload reads and new KMS-encrypted writes. It can still process SQS-managed and plaintext messages. `KmsDataKeyReusePeriodSeconds` is validated and retained as configuration; the local implementation checks KMS key state on every operation and does not emulate AWS data-key caching. Message attributes, queue metadata and local key material remain in the same database. This supports application encryption behavior; it does not protect data from someone who can read the database.
 
+The SQS Terraform fixture covers managed encryption and custom/default KMS keys, actual message traffic, a crash followed by a zero-change plan, visibility/reuse-period updates, switching from KMS to managed encryption, and destroy. SDK regressions cover plaintext database migration, alias changes, ciphertext tampering, failed-receive rollback, source-queue deletion after dead-letter delivery, SNS retries, and exact message/batch byte limits including attributes. A full → SQS-only → full check preserves encrypted payloads while KMS is unavailable. The SQS-only build passes the queue SDK, Query/XML, and managed-encryption regressions.
+
 ## SNS messaging
 
 Enable `sns` for the topic/subscription API and `sqs` for local queue delivery. SNS is independently selectable: `--no-default-features --features cli,sns` creates no SQS tables or VM/broker managers. It retains pending queue deliveries until a build with both services opens the same database. The default build includes both.
