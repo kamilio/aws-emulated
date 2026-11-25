@@ -868,6 +868,17 @@ fn batch(
 }
 
 fn receive(store: &Store, ctx: &Context, input: &Value) -> Result<Value, Error> {
+    receive_matching(store, ctx, input, |_| true)
+}
+
+// Admit a message before changing its receipt/count, so a full Lambda payload
+// does not consume receive attempts for records left in the queue.
+pub(crate) fn receive_matching(
+    store: &Store,
+    ctx: &Context,
+    input: &Value,
+    mut accept: impl FnMut(&Value) -> bool,
+) -> Result<Value, Error> {
     let mut db = store.lock()?;
     let tx = db.transaction()?;
     let queue = find_queue(&tx, ctx, required(input, "QueueUrl")?)?;
@@ -968,7 +979,7 @@ fn receive(store: &Store, ctx: &Context, input: &Value) -> Result<Value, Error> 
             .transpose()?;
         let body = encryption::decrypt(&tx, ctx, &id, &body, encryption.as_ref())?;
         let receipt = uuid::Uuid::new_v4().to_string();
-        tx.execute("UPDATE messages SET available=?1,receipt=?2,receives=receives+1,first_received=COALESCE(first_received,?3) WHERE sequence=?4",params![time+visibility*1000,receipt,time,sequence])?;
+
         let mut message = json!({"MessageId":id,"ReceiptHandle":receipt,"Body":body,"MD5OfBody":format!("{:x}",Md5::digest(body.as_bytes()))});
         let mut system = json!({"SenderId":ctx.account,"SentTimestamp":sent.to_string(),"ApproximateReceiveCount":(receives+1).to_string(),"ApproximateFirstReceiveTimestamp":first_received.unwrap_or(time).to_string()});
         system["SqsManagedSseEnabled"] = json!(
@@ -1017,6 +1028,10 @@ fn receive(store: &Store, ctx: &Context, input: &Value) -> Result<Value, Error> 
             message["MD5OfMessageAttributes"] = json!(attribute_digest(&selected)?);
             message["MessageAttributes"] = selected;
         }
+        if !accept(&message) {
+            break;
+        }
+        tx.execute("UPDATE messages SET available=?1,receipt=?2,receives=receives+1,first_received=COALESCE(first_received,?3) WHERE sequence=?4",params![time+visibility*1000,receipt,time,sequence])?;
         messages.push(message);
     }
     encryption::cleanup(&tx)?;
@@ -1031,6 +1046,12 @@ fn receive(store: &Store, ctx: &Context, input: &Value) -> Result<Value, Error> 
 /// Deliver within the caller's transaction so acknowledgement and queue insertion are atomic.
 #[cfg(any(feature = "sns", feature = "lambda"))]
 pub(crate) fn send_to_arn(db: &Connection, arn: &str, input: &Value) -> Result<Value, Error> {
+    let (ctx, queue) = queue_from_arn(db, arn)?;
+    send(db, &ctx, &queue, input)
+}
+
+#[cfg(any(feature = "sns", feature = "lambda"))]
+fn queue_from_arn(db: &Connection, arn: &str) -> Result<(Context, Queue), Error> {
     let fields: Vec<_> = arn.split(':').collect();
     if fields.len() != 6 || fields[0] != "arn" || fields[2] != "sqs" || fields[4].len() != 12 {
         return Err(Error::new("InvalidParameterValue", "Invalid SQS queue ARN"));
@@ -1045,5 +1066,67 @@ pub(crate) fn send_to_arn(db: &Connection, arn: &str, input: &Value) -> Result<V
     if ctx.partition() != fields[1] {
         return Err(Error::new("InvalidParameterValue", "Invalid SQS partition"));
     }
-    send(db, &ctx, &queue_by_name(db, &ctx, fields[5])?, input)
+    let queue = queue_by_name(db, &ctx, fields[5])?;
+    Ok((ctx, queue))
+}
+
+#[cfg(feature = "lambda")]
+pub(crate) fn live_lambda_receipts(
+    db: &Connection,
+    arn: &str,
+    messages: &[Value],
+) -> Result<Vec<Value>, Error> {
+    let (ctx, queue) = queue_from_arn(db, arn)?;
+    let mut statement=db.prepare("SELECT body,encryption FROM messages WHERE queue=?1 AND id=?2 AND receipt=?3 AND available>?4 AND expires>?4")?;
+    let time = now();
+    let mut live = Vec::new();
+    for message in messages {
+        let id = required(message, "MessageId")?;
+        let stored: Option<(String, Option<String>)> = statement
+            .query_row(
+                params![queue.id, id, required(message, "ReceiptHandle")?, time],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        if let Some((body, encryption)) = stored {
+            let encryption: Option<Value> = encryption
+                .map(|value| serde_json::from_str(&value))
+                .transpose()?;
+            let body = encryption::decrypt(db, &ctx, id, &body, encryption.as_ref())?;
+            let mut message = message.clone();
+            message["Body"] = json!(body);
+            live.push(message);
+        }
+    }
+    Ok(live)
+}
+
+/// Delete successes and release/extend retained receipts in the caller's transaction.
+#[cfg(feature = "lambda")]
+pub(crate) fn settle_lambda_batch(
+    db: &Connection,
+    arn: &str,
+    messages: &[Value],
+    retained: &HashSet<String>,
+    visibility_seconds: Option<i64>,
+) -> Result<(), Error> {
+    let (_, queue) = queue_from_arn(db, arn)?;
+    for message in messages {
+        let receipt = required(message, "ReceiptHandle")?;
+        let result = if retained.contains(required(message, "MessageId")?) {
+            visibility(
+                db,
+                &queue,
+                &json!({"ReceiptHandle":receipt,"VisibilityTimeout":visibility_seconds.unwrap_or_else(||attr_int(&queue,"VisibilityTimeout"))}),
+            )
+        } else {
+            delete(db, &queue, &json!({"ReceiptHandle":receipt}))
+        };
+        match result {
+            Ok(_) => {}
+            Err(error) if error.code == "ReceiptHandleIsInvalid" => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
 }

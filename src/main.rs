@@ -229,6 +229,47 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         })
     };
+    #[cfg(all(feature = "lambda", feature = "sqs"))]
+    lambda::recover_mappings(&app.store)?;
+    #[cfg(all(feature = "lambda", feature = "sqs"))]
+    let mapping_worker = {
+        let app = Arc::downgrade(&app);
+        tokio::spawn(async move {
+            let mut deliveries = tokio::task::JoinSet::new();
+            let mut interval = tokio::time::interval(std::time::Duration::from_millis(100));
+            loop {
+                tokio::select! {
+                    _=interval.tick()=>{},
+                    result=deliveries.join_next(), if !deliveries.is_empty()=>{
+                        if let Some(Err(error))=result { tracing::error!(%error,"Lambda source worker failed"); }
+                    }
+                }
+                let Some(app) = app.upgrade() else {
+                    break;
+                };
+                while deliveries.len() < 8 {
+                    match lambda::claim_mapping(&app.store, &app.endpoint) {
+                        Ok(Some(mapping)) => {
+                            let app = app.clone();
+                            deliveries.spawn(async move {
+                                if let Err(error) =
+                                    mapping.deliver(&app.store, &app.functions).await
+                                {
+                                    tracing::error!(%error,"Lambda SQS delivery failed");
+                                }
+                                app.messages.notify_waiters();
+                            });
+                        }
+                        Ok(None) => break,
+                        Err(error) => {
+                            tracing::error!(%error,"Unable to claim Lambda source mapping");
+                            break;
+                        }
+                    }
+                }
+            }
+        })
+    };
     let router = Router::new()
         .route(
             "/health",
@@ -261,6 +302,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let result = axum::serve(listener, router)
         .with_graceful_shutdown(shutdown())
         .await;
+    #[cfg(all(feature = "lambda", feature = "sqs"))]
+    {
+        mapping_worker.abort();
+        let _ = mapping_worker.await;
+    }
     #[cfg(feature = "lambda")]
     {
         lambda_worker.abort();

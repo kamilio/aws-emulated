@@ -128,6 +128,26 @@ impl Store {
             );
             CREATE INDEX IF NOT EXISTS lambda_events_ready ON lambda_events(claimed,available);",
         )?;
+        #[cfg(all(feature = "lambda", feature = "sqs"))]
+        connection.execute_batch(
+            "CREATE TABLE IF NOT EXISTS lambda_mappings (
+                id TEXT PRIMARY KEY,
+                account TEXT NOT NULL,
+                region TEXT NOT NULL,
+                source TEXT NOT NULL,
+                name TEXT NOT NULL,
+                version TEXT NOT NULL,
+                document TEXT NOT NULL,
+                tags TEXT NOT NULL,
+                pending TEXT NOT NULL DEFAULT '[]',
+                window_started REAL,
+                claimed INTEGER NOT NULL DEFAULT 0,
+                next_poll REAL NOT NULL DEFAULT 0,
+                revision INTEGER NOT NULL DEFAULT 0,
+                UNIQUE(account,region,source,name,version),
+                FOREIGN KEY(account,region,name,version) REFERENCES lambda_functions(account,region,name,version) ON DELETE CASCADE
+            );",
+        )?;
         #[cfg(feature = "dynamodb")]
         connection.execute_batch(
             "CREATE TABLE IF NOT EXISTS dynamodb_tables (

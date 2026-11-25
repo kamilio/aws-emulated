@@ -2,6 +2,8 @@
 mod code;
 mod events;
 pub use events::{claim_event, recover_events};
+#[cfg(feature = "sqs")]
+mod mappings;
 mod runtime;
 use crate::{Context, Error, Store};
 use axum::{
@@ -10,6 +12,8 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use base64::Engine;
+#[cfg(feature = "sqs")]
+pub use mappings::{claim_mapping, recover_mappings};
 pub use runtime::Runtimes;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
@@ -236,6 +240,24 @@ fn dispatch(
         serde_json::from_slice(body).map_err(|_| invalid("Invalid JSON request"))?
     };
     let mut db = store.lock()?;
+    #[cfg(feature = "sqs")]
+    if parts.first().is_some_and(|part| part == "2015-03-31")
+        && parts
+            .get(1)
+            .is_some_and(|part| part == "event-source-mappings")
+    {
+        if parts.len() > 3 {
+            return Err(Error::unsupported("Lambda event-source mapping path"));
+        }
+        return mappings::handle(
+            &mut db,
+            ctx,
+            method,
+            parts.get(2).map(String::as_str),
+            &query,
+            &input,
+        );
+    }
     if parts.len() == 2 && parts[0] == "2015-03-31" && parts[1] == "functions" {
         return match *method {
             Method::POST => {
@@ -279,6 +301,10 @@ fn dispatch(
         return Err(Error::unsupported("Lambda path"));
     }
     if parts[0] == "2017-03-31" && parts[1] == "tags" && parts.len() == 3 {
+        #[cfg(feature = "sqs")]
+        if parts[2].contains(":event-source-mapping:") {
+            return mappings::tags(&db, ctx, &parts[2], method, uri, &input);
+        }
         let (name, qualifier) = resolve(ctx, &parts[2], None)?;
         if qualifier != "$LATEST" {
             return Err(invalid("Tags apply to unqualified functions"));
