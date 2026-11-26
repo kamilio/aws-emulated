@@ -1075,7 +1075,12 @@ fn check_msk_dependency(
     if !catalog {
         return Ok(());
     }
-    let exists: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM msk_clusters, json_each(json_extract(info, ?3)) WHERE account=?1 AND region=?2 AND json_each.value=?4)", params![ctx.account,ctx.region,format!("$.brokerNodeGroupInfo.{field}"),id], |row| row.get(0))?;
+    let serverless_field = if field == "clientSubnets" {
+        "subnetIds"
+    } else {
+        "securityGroupIds"
+    };
+    let exists: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM msk_clusters, json_each(json_extract(info, ?3)) WHERE account=?1 AND region=?2 AND json_each.value=?4) OR EXISTS(SELECT 1 FROM msk_clusters, json_each(json_extract(info,'$.serverless.vpcConfigs')) AS configs, json_each(json_extract(configs.value,?5)) AS ids WHERE account=?1 AND region=?2 AND ids.value=?4)", params![ctx.account,ctx.region,format!("$.brokerNodeGroupInfo.{field}"),id,format!("$.{serverless_field}")], |row| row.get(0))?;
     if exists {
         return Err(Error::new(
             "DependencyViolation",

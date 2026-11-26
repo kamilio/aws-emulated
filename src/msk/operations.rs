@@ -19,6 +19,7 @@ pub(super) fn update(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<Val
         let mut db = app.store.lock()?;
         let tx = db.transaction()?;
         let mut info = cluster(&tx, ctx, arn)?;
+        super::serverless::provisioned(&info)?;
         if info["state"] != "ACTIVE" {
             return Err(bad(
                 "The cluster must be ACTIVE before updating its configuration",
@@ -118,6 +119,7 @@ pub(super) fn scale(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<Valu
         let mut db = app.store.lock()?;
         let tx = db.transaction()?;
         let mut info = cluster(&tx, ctx, arn)?;
+        super::serverless::provisioned(&info)?;
         if info["state"] != "ACTIVE" {
             return Err(bad("The cluster must be ACTIVE before scaling"));
         }

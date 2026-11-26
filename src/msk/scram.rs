@@ -31,6 +31,7 @@ fn save(app: &App, cluster: &str, secret: &str, info: &Value) -> Result<(), Erro
 fn brokers(app: &App, ctx: &Context, arn: &str) -> Result<Vec<Broker>, Error> {
     let db = app.store.lock()?;
     let info = cluster(&db, ctx, arn)?;
+    super::serverless::provisioned(&info)?;
     if !matches!(info["state"].as_str(), Some("ACTIVE" | "UPDATING")) {
         return Err(bad(
             "The cluster must have active brokers to synchronize SCRAM secrets",
@@ -387,7 +388,7 @@ pub async fn batch(
 pub fn list(app: &App, ctx: &Context, input: &Value) -> Result<Value, Error> {
     let arn = required(input, "clusterArn")?;
     let db = app.store.lock()?;
-    cluster(&db, ctx, arn)?;
+    super::serverless::provisioned(&cluster(&db, ctx, arn)?)?;
     let limit = match input.get("maxResults") {
         None => 100,
         Some(v) => v

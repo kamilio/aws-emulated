@@ -25,6 +25,7 @@ use tokio::process::{Child, Command};
 
 mod operations;
 pub mod scram;
+mod serverless;
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Broker {
@@ -97,6 +98,11 @@ impl Brokers {
         info: &Value,
         existing: usize,
     ) -> Result<(), Error> {
+        let properties = if info["clusterType"] == "SERVERLESS" {
+            serverless::properties()
+        } else {
+            properties.clone()
+        };
         let count = if existing == 0 {
             Arc::new(AtomicUsize::new(brokers.len()))
         } else {
@@ -321,7 +327,7 @@ impl Brokers {
             stop_children(&mut children).await;
             return Err(error);
         }
-        if let Err(error) = self.configure(brokers, properties).await {
+        if let Err(error) = self.configure(brokers, &properties).await {
             stop_children(&mut children).await;
             return Err(error);
         }
@@ -597,6 +603,7 @@ pub fn request(method: &Method, uri: &Uri, body: &[u8]) -> Result<Option<Request
         }
     }
     let action = match (method.as_str(), p.as_slice()) {
+        ("POST", ["api", "v2", "clusters"]) => "CreateClusterV2",
         ("GET", ["api", "v2", "clusters"]) => "ListClustersV2",
         ("GET", ["api", "v2", "clusters", arn]) => {
             input["clusterArn"] = json!(arn);
@@ -711,7 +718,22 @@ pub async fn handle(
     input: Value,
 ) -> Result<Value, Error> {
     match action {
-        "CreateCluster" => create_cluster(app, ctx, &input).await,
+        "CreateCluster" => {
+            if input.get("serverless").is_some() {
+                return Err(bad("Use CreateClusterV2 for serverless clusters"));
+            }
+            create_cluster(app, ctx, &input).await
+        }
+        "CreateClusterV2" => {
+            let input = serverless::create_input(&input)?;
+            let mut result = create_cluster(app, ctx, &input).await?;
+            result["clusterType"] = json!(if input.get("serverless").is_some() {
+                "SERVERLESS"
+            } else {
+                "PROVISIONED"
+            });
+            Ok(result)
+        }
         "BatchAssociateScramSecret" | "BatchDisassociateScramSecret" => {
             scram::batch(app, ctx, action, &input).await
         }
@@ -723,6 +745,14 @@ pub async fn handle(
             {
                 let db = app.store.lock()?;
                 let mut info = cluster(&db, ctx, arn)?;
+                if input
+                    .get("currentVersion")
+                    .is_some_and(|version| version != &info["currentVersion"])
+                {
+                    return Err(bad(
+                        "The supplied currentVersion does not match the cluster",
+                    ));
+                }
                 info["state"] = json!("DELETING");
                 save_cluster(&db, arn, &info)?;
             }
@@ -751,27 +781,28 @@ async fn create_cluster(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<
     {
         return Err(bad("Invalid clusterName"));
     }
-    let version = required(input, "kafkaVersion")?;
-    let count = input["numberOfBrokerNodes"]
-        .as_u64()
-        .filter(|n| *n > 0 && *n <= 30)
-        .ok_or_else(|| bad("numberOfBrokerNodes must be between 1 and 30"))?
-        as usize;
-    let subnets = input["brokerNodeGroupInfo"]["clientSubnets"]
-        .as_array()
-        .filter(|v| !v.is_empty())
-        .ok_or_else(|| bad("clientSubnets is required"))?;
-    if !count.is_multiple_of(subnets.len()) {
-        return Err(bad("Broker count must be a multiple of the subnet count"));
-    }
-    let encryption = transport(input)?;
+    let serverless = input.get("serverless").is_some();
+    let count = if serverless {
+        3
+    } else {
+        input["numberOfBrokerNodes"]
+            .as_u64()
+            .filter(|n| *n > 0 && *n <= 30)
+            .ok_or_else(|| bad("numberOfBrokerNodes must be between 1 and 30"))? as usize
+    };
+    let encryption = if serverless {
+        json!({"clientBroker":"TLS","inCluster":true})
+    } else {
+        transport(input)?
+    };
     let arn = format!(
-        "arn:{}:kafka:{}:{}:cluster/{}/{}-1",
+        "arn:{}:kafka:{}:{}:cluster/{}/{}-{}",
         ctx.partition(),
         ctx.region,
         ctx.account,
         name,
-        uuid::Uuid::new_v4()
+        uuid::Uuid::new_v4(),
+        if serverless { "s2" } else { "1" }
     );
     let mut tasks = app
         .brokers
@@ -794,46 +825,22 @@ async fn create_cluster(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<
                 details: serde_json::Map::new(),
             });
         }
-        let mut vpc = String::new();
-        let mut zones = std::collections::HashSet::new();
-        for subnet in subnets {
-            let subnet = ec2::load(
-                &tx,
-                ctx,
-                "subnet",
-                subnet.as_str().ok_or_else(|| bad("Invalid subnet ID"))?,
-            )
-            .map_err(|e| bad(e.message))?;
-            if !vpc.is_empty() && subnet["vpcId"] != vpc {
-                return Err(bad("Client subnets must belong to the same VPC"));
+        let mut info = input.clone();
+        if serverless {
+            serverless::validate(&tx, ctx, &mut info["serverless"])?;
+        } else {
+            let subnets = input["brokerNodeGroupInfo"]["clientSubnets"]
+                .as_array()
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| bad("clientSubnets is required"))?;
+            if !count.is_multiple_of(subnets.len()) {
+                return Err(bad("Broker count must be a multiple of the subnet count"));
             }
-            vpc = subnet["vpcId"].as_str().unwrap_or_default().into();
-            if !zones.insert(
-                subnet["availabilityZone"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_owned(),
-            ) {
-                return Err(bad(
-                    "Client subnets must be in different availability zones",
-                ));
-            }
-        }
-        if let Some(groups) = input["brokerNodeGroupInfo"]["securityGroups"].as_array() {
-            for group in groups {
-                let group = ec2::load(
-                    &tx,
-                    ctx,
-                    "security-group",
-                    group
-                        .as_str()
-                        .ok_or_else(|| bad("Invalid security group ID"))?,
-                )
-                .map_err(|e| bad(e.message))?;
-                if group["vpcId"] != vpc {
-                    return Err(bad("Security groups must belong to the cluster VPC"));
-                }
-            }
+            let groups = input["brokerNodeGroupInfo"]["securityGroups"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            validate_network(&tx, ctx, subnets, groups)?;
         }
         let properties = configuration_properties(&tx, ctx, input.get("configurationInfo"))?;
         let mut listeners = Vec::new();
@@ -845,7 +852,7 @@ async fn create_cluster(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<
         };
         let loopback = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
         let scram = input["clientAuthentication"]["sasl"]["scram"]["enabled"] == true;
-        let iam = input["clientAuthentication"]["sasl"]["iam"]["enabled"] == true;
+        let iam = serverless || input["clientAuthentication"]["sasl"]["iam"]["enabled"] == true;
         let unauthenticated = input["clientAuthentication"]["unauthenticated"]["enabled"]
             .as_bool()
             .unwrap_or(!scram && !iam);
@@ -866,27 +873,34 @@ async fn create_cluster(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<
                 admin: allocate(loopback)?,
             });
         }
-        let mut info = input.clone();
-        if !info["encryptionInfo"].is_object() {
-            info["encryptionInfo"] = json!({});
-        }
-        info["encryptionInfo"]["encryptionInTransit"] = encryption;
         info["clusterArn"] = json!(arn);
-        info["clusterType"] = json!("PROVISIONED");
+        info["clusterType"] = json!(if serverless {
+            "SERVERLESS"
+        } else {
+            "PROVISIONED"
+        });
         info["state"] = json!("CREATING");
         info["currentVersion"] = json!("1");
         info["creationTime"] = json!(timestamp());
-        info["currentBrokerSoftwareInfo"] = json!({"kafkaVersion":version});
-        if let Some(configuration) = input.get("configurationInfo") {
-            info["currentBrokerSoftwareInfo"]["configurationArn"] = configuration["arn"].clone();
-            info["currentBrokerSoftwareInfo"]["configurationRevision"] =
-                configuration["revision"].clone();
-        }
-        if info.get("enhancedMonitoring").is_none() {
-            info["enhancedMonitoring"] = json!("DEFAULT");
-        }
-        if info.get("storageMode").is_none() {
-            info["storageMode"] = json!("LOCAL");
+        if !serverless {
+            if !info["encryptionInfo"].is_object() {
+                info["encryptionInfo"] = json!({});
+            }
+            info["encryptionInfo"]["encryptionInTransit"] = encryption;
+            info["currentBrokerSoftwareInfo"] =
+                json!({"kafkaVersion":required(input,"kafkaVersion")?});
+            if let Some(configuration) = input.get("configurationInfo") {
+                info["currentBrokerSoftwareInfo"]["configurationArn"] =
+                    configuration["arn"].clone();
+                info["currentBrokerSoftwareInfo"]["configurationRevision"] =
+                    configuration["revision"].clone();
+            }
+            if info.get("enhancedMonitoring").is_none() {
+                info["enhancedMonitoring"] = json!("DEFAULT");
+            }
+            if info.get("storageMode").is_none() {
+                info["storageMode"] = json!("LOCAL");
+            }
         }
         if info.get("tags").is_none() {
             info["tags"] = json!({});
@@ -1024,7 +1038,58 @@ fn configuration_properties(
     Ok(properties)
 }
 
+fn validate_network(
+    db: &Connection,
+    ctx: &Context,
+    subnets: &[Value],
+    groups: &[Value],
+) -> Result<String, Error> {
+    let mut vpc = String::new();
+    let mut zones = std::collections::HashSet::new();
+    for subnet in subnets {
+        let subnet = ec2::load(
+            db,
+            ctx,
+            "subnet",
+            subnet.as_str().ok_or_else(|| bad("Invalid subnet ID"))?,
+        )
+        .map_err(|e| bad(e.message))?;
+        if !vpc.is_empty() && subnet["vpcId"] != vpc {
+            return Err(bad("Client subnets must belong to the same VPC"));
+        }
+        vpc = subnet["vpcId"].as_str().unwrap_or_default().into();
+        if !zones.insert(
+            subnet["availabilityZone"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+        ) {
+            return Err(bad(
+                "Client subnets must be in different availability zones",
+            ));
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    for group in groups {
+        let id = group
+            .as_str()
+            .ok_or_else(|| bad("Invalid security group ID"))?;
+        if !seen.insert(id) {
+            return Err(bad("Duplicate security group ID"));
+        }
+        let group = ec2::load(db, ctx, "security-group", id).map_err(|e| bad(e.message))?;
+        if group["vpcId"] != vpc {
+            return Err(bad("Security groups must belong to the cluster VPC"));
+        }
+    }
+    Ok(vpc)
+}
+
 fn cluster_v2(mut info: Value) -> Value {
+    if info["clusterType"] == "SERVERLESS" {
+        info["serverless"]["connectivityInfo"] = json!({"networkType":"IPV4"});
+        return info;
+    }
     let mut result = json!({});
     for key in [
         "activeOperationArn",
@@ -1057,6 +1122,9 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
     let result = match action {
         "DescribeCluster" | "DescribeClusterV2" => {
             let info = cluster(&tx, ctx, required(input, "clusterArn")?)?;
+            if action == "DescribeCluster" {
+                serverless::provisioned(&info)?;
+            }
             Ok(
                 json!({"clusterInfo": if action == "DescribeClusterV2" { cluster_v2(info) } else { info }}),
             )
@@ -1085,11 +1153,13 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
                     // A bootstrap list need not contain every broker. Keep one
                     // seed per subnet stable as membership grows; Kafka metadata
                     // and ListNodes expose the complete broker set.
-                    .take(
+                    .take(if info["clusterType"] == "SERVERLESS" {
+                        1
+                    } else {
                         info["brokerNodeGroupInfo"]["clientSubnets"]
                             .as_array()
-                            .map_or(brokers.len(), Vec::len),
-                    )
+                            .map_or(brokers.len(), Vec::len)
+                    })
                     .filter_map(|broker| match field {
                         "bootstrapBrokerStringTls" => broker.kafka_tls,
                         "bootstrapBrokerStringSaslScram" => broker.kafka_scram,
@@ -1123,19 +1193,62 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
                 });
             }
             if action == "ListClustersV2" {
-                if input["clusterTypeFilter"]
-                    .as_str()
-                    .is_some_and(|kind| kind != "PROVISIONED")
-                {
-                    clusters.clear();
+                if let Some(kind) = input.get("clusterTypeFilter") {
+                    let kind = kind
+                        .as_str()
+                        .filter(|kind| matches!(*kind, "PROVISIONED" | "SERVERLESS"))
+                        .ok_or_else(|| bad("Invalid clusterTypeFilter"))?;
+                    clusters.retain(|cluster| cluster["clusterType"] == kind);
                 }
                 clusters = clusters.into_iter().map(cluster_v2).collect();
+            } else {
+                clusters.retain(|cluster| cluster["clusterType"] != "SERVERLESS");
             }
-            Ok(json!({"clusterInfoList":clusters}))
+            let limit = match input.get("maxResults") {
+                None => 100,
+                Some(value) => value
+                    .as_u64()
+                    .or_else(|| value.as_str()?.parse().ok())
+                    .filter(|n| (1..=100).contains(n))
+                    .ok_or_else(|| bad("maxResults must be between 1 and 100"))?
+                    as usize,
+            };
+            let scope = json!([
+                ctx.account,
+                ctx.region,
+                action,
+                input["clusterNameFilter"],
+                input["clusterTypeFilter"]
+            ]);
+            if let Some(token) = input.get("nextToken") {
+                let invalid = || bad("Invalid nextToken for this cluster list");
+                let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                    .decode(token.as_str().ok_or_else(invalid)?)
+                    .map_err(|_| invalid())?;
+                let cursor: Value = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+                if cursor["scope"] != scope {
+                    return Err(invalid());
+                }
+                let after = cursor["after"].as_str().ok_or_else(invalid)?;
+                clusters.retain(|info| {
+                    info["clusterName"]
+                        .as_str()
+                        .is_some_and(|name| name > after)
+                });
+            }
+            let mut result = json!({});
+            if clusters.len() > limit {
+                clusters.truncate(limit);
+                result["nextToken"] = json!(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+                    serde_json::to_vec(&json!({"scope":scope,"after":clusters.last().expect("nonempty page")["clusterName"]}))?));
+            }
+            result["clusterInfoList"] = json!(clusters);
+            Ok(result)
         }
         "ListNodes" => {
             let arn = required(input, "clusterArn")?;
             let info = cluster(&tx, ctx, arn)?;
+            serverless::provisioned(&info)?;
             let value: String = tx.query_row(
                 "SELECT brokers FROM msk_clusters WHERE arn=?1",
                 [arn],
