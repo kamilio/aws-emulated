@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 import pytest
 import requests
 from test_ecs import client, start, definition
-from test_ecs_runtime import runtime, docker, wait
+from test_ecs_runtime import runtime, docker, wait, empty
 from test_ecs_logs import events, until
 from test_logs import client as logs_client
 
@@ -55,7 +55,7 @@ def runtime_elapsed(iid, seconds):
 
 @pytest.mark.skipif(os.environ.get('AWS_MOCK_TEST_ECS') != '1', reason='Requires a reachable Docker daemon')
 def test_restart_preserves_container_disk_logs_task_and_crash_recovery(runtime, emulator):
-    process, endpoint, _, _ = runtime
+    process, endpoint, _, owner = runtime
     api = client(endpoint); api.create_cluster(clusterName='app')
     logs = logs_client(endpoint); logs.create_log_group(logGroupName='/restart')
     log = {'logDriver': 'awslogs', 'options': {'awslogs-group': '/restart', 'awslogs-region': 'us-east-1', 'awslogs-stream-prefix': 'restart'}}
@@ -85,11 +85,12 @@ def test_restart_preserves_container_disk_logs_task_and_crash_recovery(runtime, 
     assert stopped['containers'][0]['exitCode'] == 42
     assert stopped['stopCode'] == 'EssentialContainerExited'
     assert [v['message'] for v in events(logs, '/restart')] == ['boot-1', 'boot-2']
+    empty(owner)
 
 
 @pytest.mark.skipif(os.environ.get('AWS_MOCK_TEST_ECS') != '1', reason='Requires a reachable Docker daemon')
 def test_nonessential_restarts_ignored_exits_and_user_stop(runtime):
-    _, endpoint, _, _ = runtime
+    _, endpoint, _, owner = runtime
     api = client(endpoint); api.create_cluster(clusterName='app')
     task_definition = definition(api, containerDefinitions=[container(), container('sidecar', essential=False)])
     arn = api.run_task(cluster='app', taskDefinition=task_definition['taskDefinitionArn'])['tasks'][0]['taskArn']
@@ -110,15 +111,17 @@ def test_nonessential_restarts_ignored_exits_and_user_stop(runtime):
     runtime_elapsed(ids['web'], 61)
     api.stop_task(cluster='app', task=arn)
     assert wait(api, arn, 'STOPPED')['stopCode'] == 'UserInitiated'
+    empty(owner)
 
 
 @pytest.mark.skipif(os.environ.get('AWS_MOCK_TEST_ECS') != '1', reason='Requires a reachable Docker daemon')
 @pytest.mark.parametrize('policy', [{'enabled': True}, {'enabled': False, 'restartAttemptPeriod': 60}])
 def test_early_exit_does_not_restart_with_default_or_disabled_policy(runtime, policy):
-    _, endpoint, _, _ = runtime
+    _, endpoint, _, owner = runtime
     api = client(endpoint); api.create_cluster(clusterName='app')
     task_definition = definition(api, containerDefinitions=[container(restartPolicy=policy, command=['raise SystemExit(42)'])])
     arn = api.run_task(cluster='app', taskDefinition=task_definition['taskDefinitionArn'])['tasks'][0]['taskArn']
     stopped = wait(api, arn, 'STOPPED')
     assert stopped['stopCode'] == 'EssentialContainerExited'
     assert stopped['containers'][0]['exitCode'] == 42
+    empty(owner)
