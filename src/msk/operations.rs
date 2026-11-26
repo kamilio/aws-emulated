@@ -191,6 +191,14 @@ pub(super) fn scale(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<Valu
                     .backend_scram
                     .map(|_| allocate(loopback))
                     .transpose()?,
+                kafka_iam: template
+                    .kafka_iam
+                    .map(|_| allocate(app.brokers.bind))
+                    .transpose()?,
+                backend_iam: template
+                    .backend_iam
+                    .map(|_| allocate(loopback))
+                    .transpose()?,
                 rpc: allocate(loopback)?,
                 admin: allocate(loopback)?,
             });
@@ -225,7 +233,14 @@ pub(super) fn scale(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<Valu
             } else {
                 task_app
                     .brokers
-                    .start(&task_arn, &brokers, &properties, &info, existing)
+                    .start(
+                        &task_app.store,
+                        &task_arn,
+                        &brokers,
+                        &properties,
+                        &info,
+                        existing,
+                    )
                     .await
             };
             ready = result.is_ok();

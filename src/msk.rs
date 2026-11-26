@@ -34,6 +34,8 @@ struct Broker {
     backend_tls: Option<u16>,
     kafka_scram: Option<u16>,
     backend_scram: Option<u16>,
+    kafka_iam: Option<u16>,
+    backend_iam: Option<u16>,
     rpc: u16,
     admin: u16,
 }
@@ -88,6 +90,7 @@ impl Brokers {
 
     async fn start(
         &self,
+        store: &Arc<aws_mock::Store>,
         arn: &str,
         brokers: &[Broker],
         properties: &Value,
@@ -112,7 +115,7 @@ impl Brokers {
         let tls = if cluster_tls
             || brokers
                 .iter()
-                .any(|b| b.kafka_tls.is_some() || b.kafka_scram.is_some())
+                .any(|b| b.kafka_tls.is_some() || b.kafka_scram.is_some() || b.kafka_iam.is_some())
         {
             aws_mock::tls::ensure_certificate(&self.root, &root, &self.host).await?;
             Some(tls_acceptor(&root)?)
@@ -122,10 +125,11 @@ impl Brokers {
         let mut children = vec![];
         let mut proxies = tokio::task::JoinSet::new();
         for broker in brokers.iter().skip(existing) {
-            for (port, backend, encrypted) in [
-                (broker.kafka, broker.backend, false),
-                (broker.kafka_tls, broker.backend_tls, true),
-                (broker.kafka_scram, broker.backend_scram, true),
+            for (port, backend, encrypted, iam) in [
+                (broker.kafka, broker.backend, false, false),
+                (broker.kafka_tls, broker.backend_tls, true, false),
+                (broker.kafka_scram, broker.backend_scram, true, false),
+                (broker.kafka_iam, broker.backend_iam, true, true),
             ] {
                 let (port, backend) = match (port, backend) {
                     (Some(port), Some(backend)) => (port, backend),
@@ -137,8 +141,10 @@ impl Brokers {
                     .map_err(runtime_error)?;
                 let count = Arc::clone(&count);
                 let acceptor = if encrypted { tls.clone() } else { None };
+                let iam =
+                    iam.then(|| crate::kafka::iam::Iam::new(Arc::clone(store), arn, &self.host));
                 proxies.spawn(async move {
-                    crate::kafka::serve(listener, backend, count, acceptor).await;
+                    crate::kafka::serve(listener, backend, count, acceptor, iam).await;
                 });
             }
         }
@@ -164,6 +170,7 @@ impl Brokers {
                 ("plaintext", broker.backend, broker.kafka),
                 ("tls", broker.backend_tls, broker.kafka_tls),
                 ("scram", broker.backend_scram, broker.kafka_scram),
+                ("iam", broker.backend_iam, broker.kafka_iam),
             ] {
                 if let (Some(backend), Some(port)) = (backend, port) {
                     config["redpanda"]["kafka_api"]
@@ -838,9 +845,10 @@ async fn create_cluster(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<
         };
         let loopback = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
         let scram = input["clientAuthentication"]["sasl"]["scram"]["enabled"] == true;
+        let iam = input["clientAuthentication"]["sasl"]["iam"]["enabled"] == true;
         let unauthenticated = input["clientAuthentication"]["unauthenticated"]["enabled"]
             .as_bool()
-            .unwrap_or(!scram);
+            .unwrap_or(!scram && !iam);
         let plaintext = unauthenticated && encryption["clientBroker"] != "TLS";
         let tls = unauthenticated && encryption["clientBroker"] != "PLAINTEXT";
         let mut brokers = Vec::new();
@@ -852,6 +860,8 @@ async fn create_cluster(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<
                 backend_tls: tls.then(|| allocate(loopback)).transpose()?,
                 kafka_scram: scram.then(|| allocate(app.brokers.bind)).transpose()?,
                 backend_scram: scram.then(|| allocate(loopback)).transpose()?,
+                kafka_iam: iam.then(|| allocate(app.brokers.bind)).transpose()?,
+                backend_iam: iam.then(|| allocate(loopback)).transpose()?,
                 rpc: allocate(loopback)?,
                 admin: allocate(loopback)?,
             });
@@ -897,7 +907,7 @@ async fn create_cluster(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<
     let task = tokio::spawn(async move {
         let result = task_app
             .brokers
-            .start(&task_arn, &brokers, &properties, &info, 0)
+            .start(&task_app.store, &task_arn, &brokers, &properties, &info, 0)
             .await;
         let update = (|| -> Result<(), Error> {
             let db = task_app.store.lock()?;
@@ -1068,6 +1078,7 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
                 "bootstrapBrokerString",
                 "bootstrapBrokerStringTls",
                 "bootstrapBrokerStringSaslScram",
+                "bootstrapBrokerStringSaslIam",
             ] {
                 let endpoints = brokers
                     .iter()
@@ -1082,6 +1093,7 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
                     .filter_map(|broker| match field {
                         "bootstrapBrokerStringTls" => broker.kafka_tls,
                         "bootstrapBrokerStringSaslScram" => broker.kafka_scram,
+                        "bootstrapBrokerStringSaslIam" => broker.kafka_iam,
                         _ => broker.kafka,
                     })
                     .map(|port| format!("{}:{port}", app.brokers.host))
@@ -1131,7 +1143,7 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
             )?;
             let brokers: Vec<Broker> = serde_json::from_str(&value)?;
             Ok(
-                json!({"nodeInfoList":brokers.iter().take(info["numberOfBrokerNodes"].as_u64().unwrap_or(brokers.len() as u64) as usize).enumerate().map(|(i,b)| json!({"nodeType":"BROKER","brokerNodeInfo":{"brokerId":i,"endpoints":([b.kafka,b.kafka_tls,b.kafka_scram].into_iter().flatten().map(|port|format!("{}:{port}",app.brokers.host)).collect::<Vec<_>>()),"clientSubnet":info["brokerNodeGroupInfo"]["clientSubnets"][i%info["brokerNodeGroupInfo"]["clientSubnets"].as_array().map(Vec::len).unwrap_or(1)]}})).collect::<Vec<_>>()}),
+                json!({"nodeInfoList":brokers.iter().take(info["numberOfBrokerNodes"].as_u64().unwrap_or(brokers.len() as u64) as usize).enumerate().map(|(i,b)| json!({"nodeType":"BROKER","brokerNodeInfo":{"brokerId":i,"endpoints":([b.kafka,b.kafka_tls,b.kafka_scram,b.kafka_iam].into_iter().flatten().map(|port|format!("{}:{port}",app.brokers.host)).collect::<Vec<_>>()),"clientSubnet":info["brokerNodeGroupInfo"]["clientSubnets"][i%info["brokerNodeGroupInfo"]["clientSubnets"].as_array().map(Vec::len).unwrap_or(1)]}})).collect::<Vec<_>>()}),
             )
         }
         "DescribeClusterOperation"
@@ -1382,7 +1394,7 @@ pub async fn restore(app: &App) -> Result<(), Error> {
         let brokers: Vec<Broker> = serde_json::from_str(&brokers)?;
         let result = app
             .brokers
-            .start(&arn, &brokers, &properties, &info, 0)
+            .start(&app.store, &arn, &brokers, &properties, &info, 0)
             .await;
         // A partial scale-out can already have joined the Raft group. Keep its
         // durable intent if recovery fails; never discard added broker data.
@@ -1522,12 +1534,10 @@ fn transport(input: &Value) -> Result<Value, Error> {
             .ok_or_else(|| bad("inCluster must be a boolean"))?,
     };
     let auth = &input["clientAuthentication"];
-    if auth["sasl"]["iam"]["enabled"] == true {
-        return Err(Error::unsupported("MSK SASL/IAM authentication"));
-    }
+    let iam = auth["sasl"]["iam"]["enabled"] == true;
     let scram = auth["sasl"]["scram"]["enabled"] == true;
-    if scram && mode == "PLAINTEXT" {
-        return Err(bad("SASL/SCRAM requires TLS client encryption"));
+    if (scram || iam) && mode == "PLAINTEXT" {
+        return Err(bad("SASL requires TLS client encryption"));
     }
     for setting in [
         auth,
@@ -1560,7 +1570,7 @@ fn transport(input: &Value) -> Result<Value, Error> {
     {
         return Err(Error::unsupported("MSK client certificate authentication"));
     }
-    if !scram && auth["unauthenticated"]["enabled"] == false {
+    if !scram && !iam && auth["unauthenticated"]["enabled"] == false {
         return Err(bad("An authentication method must be enabled"));
     }
     Ok(json!({"clientBroker":mode,"inCluster":encrypted}))

@@ -215,7 +215,6 @@ def test_unsupported_authentication_is_rejected_without_creating_clusters(emulat
     request = dict(ClusterName='authentication', KafkaVersion='3.9.x', NumberOfBrokerNodes=1,
         BrokerNodeGroupInfo={'ClientSubnets': [subnet], 'InstanceType': 'kafka.t3.small'})
     for authentication, code in [
-        ({'Sasl': {'Iam': {'Enabled': True}}}, 'NotImplemented'),
         ({'Tls': {'Enabled': True}}, 'NotImplemented'),
         ({'Tls': {'CertificateAuthorityArnList': ['arn:aws:acm-pca:us-east-1:000000000000:certificate-authority/test']}}, 'NotImplemented'),
         ({'Unauthenticated': {'Enabled': False}}, 'BadRequestException'),

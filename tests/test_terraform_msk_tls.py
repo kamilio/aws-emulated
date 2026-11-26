@@ -12,14 +12,17 @@ from test_msk_scaling import create_topic
 from confluent_kafka.admin import AdminClient
 
 
-def test_terraform_default_tls_cluster_tags_restart_and_destroy(emulator, tmp_path):
+@pytest.mark.parametrize('authentication', ['tls', 'iam'])
+def test_terraform_default_tls_cluster_tags_restart_and_destroy(emulator, tmp_path, authentication):
     terraform = shutil.which('terraform') or str(Path('.tools/terraform').resolve())
     if not Path(terraform).is_file(): pytest.skip('Terraform is required')
     binary = os.environ.get('AWS_MOCK_MSK_BINARY')
     process, endpoint, state = emulator(executable=binary)
     api = client('kafka', endpoint)
     work = tmp_path / 'terraform'
-    shutil.copytree('tests/terraform/msk-tls', work)
+    shutil.copytree('tests/terraform/msk-' + authentication, work)
+    output = 'bootstrap_brokers_sasl_iam' if authentication == 'iam' else 'bootstrap_brokers_tls'
+    field = 'BootstrapBrokerStringSaslIam' if authentication == 'iam' else 'BootstrapBrokerStringTls'
     def run(*args):
         result = subprocess.run([terraform, *args, '-input=false', '-no-color'], cwd=work, text=True, capture_output=True, timeout=180)
         assert result.returncode == 0, result.stdout + result.stderr
@@ -29,13 +32,17 @@ def test_terraform_default_tls_cluster_tags_restart_and_destroy(emulator, tmp_pa
     run('apply', '-auto-approve', *variables)
     assert 'No changes' in run('plan', '-detailed-exitcode', *variables)
     outputs = {k: v['value'] for k, v in json.loads(subprocess.check_output([terraform, 'output', '-json'], cwd=work)).items()}
-    bootstrap = api.get_bootstrap_brokers(ClusterArn=outputs['cluster_arn'])['BootstrapBrokerStringTls']
+    bootstrap = api.get_bootstrap_brokers(ClusterArn=outputs['cluster_arn'])[field]
     # The provider sorts the comma-separated endpoints when writing state.
-    assert set(bootstrap.split(',')) == set(outputs['bootstrap_brokers_tls'].split(','))
-    config = settings(outputs['bootstrap_brokers_tls'], state.with_suffix('.msk') / 'ca.crt')
+    assert set(bootstrap.split(',')) == set(outputs[output].split(','))
+    if authentication == 'iam':
+        from test_msk_iam import oauth_config
+        config = oauth_config({field: outputs[output]}, state)
+    else:
+        config = settings(outputs[output], state.with_suffix('.msk') / 'ca.crt')
     kafka_roundtrip(config, 'terraform-tls', b'Terraform-managed encrypted Kafka')
     process.kill(); process.wait(timeout=15); process, _, _ = emulator(executable=binary)
-    assert active(api, outputs['cluster_arn'])[0]['BootstrapBrokerStringTls'] == bootstrap
+    assert active(api, outputs['cluster_arn'])[0][field] == bootstrap
     assert 'No changes' in run('plan', '-detailed-exitcode', *variables)
     variables += ['-var=environment=staging']
     run('apply', '-auto-approve', *variables)
@@ -56,12 +63,12 @@ def test_terraform_default_tls_cluster_tags_restart_and_destroy(emulator, tmp_pa
     assert info['NumberOfBrokerNodes'] == 4
     assert broker_state(state)[0][:2] == before_brokers
     assert set(before_pids) <= set(broker_state(state)[1])
-    scaled = api.get_bootstrap_brokers(ClusterArn=outputs['cluster_arn'])['BootstrapBrokerStringTls']
+    scaled = api.get_bootstrap_brokers(ClusterArn=outputs['cluster_arn'])[field]
     assert scaled == bootstrap
     assert len(api.list_nodes(ClusterArn=outputs['cluster_arn'])['NodeInfoList']) == 4
     current_outputs = json.loads(subprocess.check_output([terraform, 'output', '-json'], cwd=work))
     assert current_outputs['cluster_arn']['value'] == outputs['cluster_arn']
-    assert set(current_outputs['bootstrap_brokers_tls']['value'].split(',')) == set(scaled.split(','))
+    assert set(current_outputs[output]['value'].split(',')) == set(scaled.split(','))
     admin = AdminClient(config)
     create_topic(admin, 'terraform-four-replicas', 4)
     metadata = admin.list_topics('terraform-four-replicas',timeout=15)
@@ -75,7 +82,7 @@ def test_terraform_default_tls_cluster_tags_restart_and_destroy(emulator, tmp_pa
     assert 'No changes' in run('plan','-detailed-exitcode',*variables)
     process.kill();process.wait(timeout=15);emulator(executable=binary)
     restored = active(api,outputs['cluster_arn'])
-    assert restored[0]['BootstrapBrokerStringTls'] == scaled
+    assert restored[0][field] == scaled
     assert restored[1]['NumberOfBrokerNodes'] == 4
     assert 'No changes' in run('plan','-detailed-exitcode',*variables)
     run('destroy', '-auto-approve', *variables)

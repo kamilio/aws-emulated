@@ -19,6 +19,9 @@ use tokio::{
     task::JoinSet,
 };
 
+pub mod iam;
+mod sasl;
+
 const MAX_FRAME: usize = 100 * 1024 * 1024;
 
 pub async fn serve(
@@ -26,6 +29,7 @@ pub async fn serve(
     backend: u16,
     broker_count: Arc<AtomicUsize>,
     tls: Option<tokio_rustls::TlsAcceptor>,
+    iam: Option<iam::Iam>,
 ) {
     let mut connections = JoinSet::new();
     loop {
@@ -34,15 +38,16 @@ pub async fn serve(
                 match accepted {
                     Ok((client,_))=>{
                         let tls=tls.clone();
+                        let iam=iam.clone();
                         let broker_count=Arc::clone(&broker_count);
                         connections.spawn(async move {
                             let result=if let Some(tls)=tls {
                                 match tokio::time::timeout(std::time::Duration::from_secs(5),tls.accept(client)).await {
-                                    Ok(Ok(client))=>connect(client,backend,broker_count).await,
+                                    Ok(Ok(client))=>connect(client,backend,broker_count,iam).await,
                                     Ok(Err(error))=>Err(error),
                                     Err(_)=>Err(io::Error::new(io::ErrorKind::TimedOut,"Kafka TLS handshake timed out")),
                                 }
-                            } else {connect(client,backend,broker_count).await};
+                            } else {connect(client,backend,broker_count,iam).await};
                             if let Err(error)=result {tracing::debug!(%error,"Kafka connection closed");}
                         });
                     },
@@ -58,40 +63,90 @@ async fn connect(
     client: impl AsyncRead + AsyncWrite + Unpin,
     backend: u16,
     broker_count: Arc<AtomicUsize>,
+    iam: Option<iam::Iam>,
 ) -> io::Result<()> {
     let server = TcpStream::connect(("127.0.0.1", backend)).await?;
-    let (client_read, mut client_write) = tokio::io::split(client);
+    let authenticated = iam.is_some();
+    let (client_read, client_write) = tokio::io::split(client);
+    let client_write = tokio::sync::Mutex::new(client_write);
     let (mut server_read, server_write) = server.into_split();
-    tokio::try_join!(forward(client_read, server_write, broker_count), async {
-        tokio::io::copy(&mut server_read, &mut client_write).await?;
-        client_write.shutdown().await
-    })?;
+    tokio::try_join!(
+        forward(client_read, server_write, &client_write, broker_count, iam),
+        async {
+            if !authenticated {
+                let mut client_write = client_write.lock().await;
+                tokio::io::copy(&mut server_read, &mut *client_write).await?;
+                return client_write.shutdown().await;
+            }
+            loop {
+                let frame = read_frame(&mut server_read).await?;
+                write_frame(&mut *client_write.lock().await, &frame).await?;
+            }
+        }
+    )?;
     Ok(())
 }
 
 async fn forward(
     mut source: impl AsyncRead + Unpin,
     mut target: OwnedWriteHalf,
+    client: &tokio::sync::Mutex<impl AsyncWrite + Unpin>,
     broker_count: Arc<AtomicUsize>,
+    iam: Option<iam::Iam>,
 ) -> io::Result<()> {
+    let mut authentication = iam.map(sasl::Authentication::new);
     loop {
-        let size = match source.read_i32().await {
-            Ok(size) if size >= 4 && size as usize <= MAX_FRAME => size as usize,
-            Ok(_) => return Err(invalid("Invalid Kafka frame size")),
+        let frame = if let Some(auth) = &authentication {
+            tokio::time::timeout_at(auth.deadline(), read_frame(&mut source))
+                .await
+                .map_err(|_| iam::denied())?
+        } else {
+            read_frame(&mut source).await
+        };
+        let frame = match frame {
+            Ok(frame) => frame,
             Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
                 return target.shutdown().await;
             }
             Err(error) => return Err(error),
         };
-        let mut frame = vec![0; size];
-        source.read_exact(&mut frame).await?;
-        let frame = replica_assignments(Bytes::from(frame), broker_count.load(Ordering::Relaxed))?;
-        if frame.len() > MAX_FRAME {
-            return Err(invalid("Kafka frame exceeds the broker limit"));
+        if let Some(auth) = &mut authentication {
+            match auth.handle(&frame)? {
+                sasl::Frame::Forward => {}
+                sasl::Frame::Reply(bytes) => {
+                    write_frame(&mut *client.lock().await, &bytes).await?;
+                    continue;
+                }
+                sasl::Frame::Reject(bytes) => {
+                    write_frame(&mut *client.lock().await, &bytes).await?;
+                    return Err(iam::denied());
+                }
+            }
         }
-        target.write_i32(frame.len() as i32).await?;
-        target.write_all(&frame).await?;
+        if frame.len() < 4 {
+            return Err(invalid("Invalid Kafka frame"));
+        }
+        let frame = replica_assignments(frame, broker_count.load(Ordering::Relaxed))?;
+        write_frame(&mut target, &frame).await?;
     }
+}
+
+async fn read_frame(source: &mut (impl AsyncRead + Unpin)) -> io::Result<Bytes> {
+    let size = source.read_i32().await?;
+    if size < 0 || size as usize > MAX_FRAME {
+        return Err(invalid("Invalid Kafka frame size"));
+    }
+    let mut frame = vec![0; size as usize];
+    source.read_exact(&mut frame).await?;
+    Ok(Bytes::from(frame))
+}
+
+async fn write_frame(target: &mut (impl AsyncWrite + Unpin), frame: &[u8]) -> io::Result<()> {
+    if frame.len() > MAX_FRAME {
+        return Err(invalid("Kafka frame exceeds the broker limit"));
+    }
+    target.write_i32(frame.len() as i32).await?;
+    target.write_all(frame).await
 }
 
 fn replica_assignments(frame: Bytes, broker_count: usize) -> io::Result<Bytes> {
