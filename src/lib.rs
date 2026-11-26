@@ -14,7 +14,7 @@ pub use store::Store;
 #[cfg(feature = "cognito")]
 pub mod cognito;
 
-#[cfg(any(feature = "cognito", feature = "apigatewayv2"))]
+#[cfg(any(feature = "cognito", feature = "apigatewayv2", feature = "sts"))]
 mod cognito_catalog;
 
 #[cfg(feature = "s3")]

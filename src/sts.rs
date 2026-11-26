@@ -1,10 +1,14 @@
 //! Persistent local STS role, session, and federation credentials.
+#[cfg(feature = "sts")]
+mod web_identity;
 use crate::{Context, Error, Store};
 use axum::http::StatusCode;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(feature = "sts")]
+pub use web_identity::assume_role_with_web_identity;
 
 /// Handle an STS Query action using locally resolved caller credentials.
 pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
@@ -55,7 +59,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                 return Err(denied("Federation credentials cannot assume roles"));
             }
             let role_arn = required(input, "RoleArn")?;
-            let role = role(&tx, ctx, role_arn)?;
+            let role = role(&tx, ctx.partition(), role_arn)?;
             let name = required(input, "RoleSessionName")?;
             valid_name(name, 64)?;
             let duration = duration(input, 3600, 43200)?;
@@ -305,7 +309,7 @@ pub(crate) fn service_credentials(
     source_arn: &str,
     session_name: &str,
 ) -> Result<Value, Error> {
-    let role = role(db, ctx, role_arn)?;
+    let role = role(db, ctx.partition(), role_arn)?;
     let source = json!({"Service":service,"SourceArn":source_arn,"SourceAccount":ctx.account});
     let identity = json!({"Account":ctx.account});
     trust(
@@ -333,11 +337,11 @@ pub(crate) fn service_credentials(
     issue(db, &mut session, 21600)
 }
 
-pub(crate) fn role(db: &Connection, ctx: &Context, arn: &str) -> Result<Value, Error> {
+pub(crate) fn role(db: &Connection, partition: &str, arn: &str) -> Result<Value, Error> {
     let fields: Vec<_> = arn.splitn(6, ':').collect();
     if fields.len() != 6
         || fields[0] != "arn"
-        || fields[1] != ctx.partition()
+        || fields[1] != partition
         || fields[2] != "iam"
         || !fields[3].is_empty()
         || fields[4].len() != 12
@@ -352,7 +356,7 @@ pub(crate) fn role(db: &Connection, ctx: &Context, arn: &str) -> Result<Value, E
         |row| row.get(0),
     )?;
     let document: Option<String> = if exists {
-        db.query_row("SELECT document FROM iam_resources WHERE account=?1 AND partition=?2 AND kind='Role' AND name=?3",params![fields[4],ctx.partition(),fields[5].rsplit('/').next().expect("role name")],|row|row.get(0)).optional()?
+        db.query_row("SELECT document FROM iam_resources WHERE account=?1 AND partition=?2 AND kind='Role' AND name=?3",params![fields[4],partition,fields[5].rsplit('/').next().expect("role name")],|row|row.get(0)).optional()?
     } else {
         None
     };
@@ -406,6 +410,14 @@ fn trust(
         let matched = if let Some(definition) = definition {
             if definition == "*" {
                 true
+            } else if let Some(provider) = string(source, "Federated") {
+                definition
+                    .get("Federated")
+                    .map(strings)
+                    .transpose()?
+                    .unwrap_or_default()
+                    .iter()
+                    .any(|value| value == provider)
             } else if let Some(service) = string(source, "Service") {
                 definition
                     .get("Service")
@@ -480,43 +492,74 @@ fn conditions_match(
             .as_object()
             .ok_or_else(|| invalid("Invalid trust condition values"))?
         {
-            let actual = match key.to_ascii_lowercase().as_str() {
-                "aws:principalarn" => {
-                    if source.get("Service").is_some() {
-                        None
-                    } else {
-                        Some(principal.to_owned())
-                    }
-                }
-                "aws:sourcearn" => string(source, "SourceArn").map(str::to_owned),
-                "aws:sourceaccount" => string(source, "SourceAccount").map(str::to_owned),
-                "aws:principalservicename" => string(source, "Service").map(str::to_owned),
-                "aws:principalisawsservice" => Some(source.get("Service").is_some().to_string()),
-                "aws:principalaccount" => Some(ctx.account.clone()),
-                "aws:userid" => string(identity, "UserId").map(str::to_owned),
-                "aws:multifactorauthpresent" => source.get("SessionToken").map(|_| "false".into()),
-                "sts:externalid" => string(input, "ExternalId").map(str::to_owned),
-                "sts:rolesessionname" => string(input, "RoleSessionName").map(str::to_owned),
-                "sts:sourceidentity" => source_identity.map(str::to_owned),
-                _ if key.to_ascii_lowercase().starts_with("aws:requesttag/") => request_tags
-                    .iter()
-                    .find(|(tag, _)| tag.eq_ignore_ascii_case(&key[15..]))
-                    .map(|(_, value)| value.clone()),
-                _ if key.to_ascii_lowercase().starts_with("aws:principaltag/") => {
-                    source["PrincipalTags"]
-                        .as_object()
-                        .and_then(|tags| {
-                            tags.iter()
-                                .find(|(tag, _)| tag.eq_ignore_ascii_case(&key[17..]))
-                        })
-                        .and_then(|(_, value)| value.as_str())
-                        .map(str::to_owned)
-                }
-                _ => {
+            let actual = if let Some(prefix) = string(source, "WebIdentityIssuer")
+                && let Some(claim) = key.strip_prefix(&format!("{prefix}:"))
+            {
+                if !matches!(claim, "aud" | "oaud" | "sub" | "email" | "amr") {
                     return Err(Error::unsupported(&format!(
-                        "STS trust condition key {key}"
+                        "STS web identity claim {claim}"
                     )));
                 }
+                source["WebIdentityClaims"]
+                    .get(claim)
+                    .map(strings)
+                    .transpose()?
+            } else {
+                match key.to_ascii_lowercase().as_str() {
+                    "aws:principalarn" => {
+                        if source.get("Service").is_some() || source.get("Federated").is_some() {
+                            None
+                        } else {
+                            Some(principal.to_owned())
+                        }
+                    }
+                    "aws:sourcearn" => string(source, "SourceArn").map(str::to_owned),
+                    "aws:sourceaccount" => string(source, "SourceAccount").map(str::to_owned),
+                    "aws:principalservicename" => string(source, "Service").map(str::to_owned),
+                    "aws:principalisawsservice" => {
+                        Some(source.get("Service").is_some().to_string())
+                    }
+                    "aws:principalaccount" => Some(
+                        string(source, "Federated")
+                            .and_then(|arn| arn.split(':').nth(4))
+                            .unwrap_or(&ctx.account)
+                            .to_owned(),
+                    ),
+                    "aws:userid" => string(identity, "UserId").map(str::to_owned),
+                    "aws:multifactorauthpresent" => {
+                        source.get("SessionToken").map(|_| "false".into())
+                    }
+                    "sts:externalid" => string(input, "ExternalId").map(str::to_owned),
+                    "sts:rolesessionname" => string(input, "RoleSessionName").map(str::to_owned),
+                    "sts:sourceidentity" => source_identity.map(str::to_owned),
+                    _ if key.to_ascii_lowercase().starts_with("aws:requesttag/") => request_tags
+                        .iter()
+                        .find(|(tag, _)| tag.eq_ignore_ascii_case(&key[15..]))
+                        .map(|(_, value)| value.clone()),
+                    _ if key.to_ascii_lowercase().starts_with("aws:principaltag/") => {
+                        source["PrincipalTags"]
+                            .as_object()
+                            .and_then(|tags| {
+                                tags.iter()
+                                    .find(|(tag, _)| tag.eq_ignore_ascii_case(&key[17..]))
+                            })
+                            .and_then(|(_, value)| value.as_str())
+                            .map(str::to_owned)
+                    }
+                    _ => {
+                        return Err(Error::unsupported(&format!(
+                            "STS trust condition key {key}"
+                        )));
+                    }
+                }
+                .map(|value| vec![value])
+            };
+            let (quantifier, operator) = if let Some(op) = operator.strip_prefix("ForAnyValue:") {
+                ("any", op)
+            } else if let Some(op) = operator.strip_prefix("ForAllValues:") {
+                ("all", op)
+            } else {
+                ("default", operator.as_str())
             };
             let if_exists = operator.ends_with("IfExists");
             let op = operator.strip_suffix("IfExists").unwrap_or(operator);
@@ -528,25 +571,52 @@ fn conditions_match(
                 op,
                 "StringNotEquals" | "StringNotLike" | "ArnNotEquals" | "ArnNotLike"
             );
-            let matched = match op {
-                "Null" => expected
+            if !matches!(
+                op,
+                "Null"
+                    | "Bool"
+                    | "StringEquals"
+                    | "StringNotEquals"
+                    | "ArnEquals"
+                    | "ArnNotEquals"
+                    | "StringLike"
+                    | "StringNotLike"
+                    | "ArnLike"
+                    | "ArnNotLike"
+            ) {
+                return Err(Error::unsupported(&format!(
+                    "STS trust condition operator {operator}"
+                )));
+            }
+            let matched = if op == "Null" {
+                expected
                     .iter()
-                    .any(|value| value == if actual.is_none() { "true" } else { "false" }),
-                "Bool" | "StringEquals" | "StringNotEquals" | "ArnEquals" | "ArnNotEquals" => {
-                    actual
-                        .as_ref()
-                        .is_some_and(|actual| expected.iter().any(|value| value == actual))
-                }
-                "StringLike" | "StringNotLike" | "ArnLike" | "ArnNotLike" => actual
-                    .as_ref()
-                    .is_some_and(|actual| expected.iter().any(|value| wildcard(value, actual))),
-                _ => {
-                    return Err(Error::unsupported(&format!(
-                        "STS trust condition operator {operator}"
-                    )));
+                    .any(|value| value == if actual.is_none() { "true" } else { "false" })
+            } else {
+                let matches = |actual: &String| {
+                    let found = expected.iter().any(|value| {
+                        if matches!(
+                            op,
+                            "StringLike" | "StringNotLike" | "ArnLike" | "ArnNotLike"
+                        ) {
+                            wildcard(value, actual)
+                        } else {
+                            value == actual
+                        }
+                    });
+                    found != negative
+                };
+                match actual.as_ref() {
+                    Some(values)
+                        if quantifier == "all" || (quantifier == "default" && negative) =>
+                    {
+                        values.iter().all(matches)
+                    }
+                    Some(values) => values.iter().any(matches),
+                    None => quantifier == "all" || (quantifier == "default" && negative),
                 }
             };
-            if matched == negative {
+            if !matched {
                 return Ok(false);
             }
         }

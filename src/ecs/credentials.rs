@@ -89,7 +89,7 @@ fn task_role(db: &Connection, ctx: &Context, arn: &str) -> Result<Value, Error> 
     if arn.split(':').nth(4) != Some(&ctx.account) {
         return Err(invalid("The task role must belong to the task account"));
     }
-    crate::sts::role(db, ctx, arn)
+    crate::sts::role(db, ctx.partition(), arn)
 }
 
 #[cfg(feature = "sts")]

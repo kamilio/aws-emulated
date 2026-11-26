@@ -1100,6 +1100,10 @@ async fn dispatch(
         #[cfg(feature = "msk")]
         "kafka" => msk::handle(&app, &context, &request.action, request.input).await,
         #[cfg(feature = "sts")]
+        "sts" if request.action == "AssumeRoleWithWebIdentity" => {
+            sts::assume_role_with_web_identity(&app.store, &context, &request.input).await
+        }
+        #[cfg(feature = "sts")]
         "sts" => sts::handle(&app.store, &context, &request.action, &request.input),
         _ => Err(protocol::Error::unsupported(&request.action)),
     };
