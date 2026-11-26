@@ -1,5 +1,6 @@
 use super::*;
 mod auth;
+mod codec;
 mod records;
 mod wire;
 mod worker;

@@ -193,6 +193,7 @@ dependencies = [
  "hyper-util",
  "ipnet",
  "kafka-protocol",
+ "lz4",
  "md-5",
  "nix",
  "percent-encoding",
@@ -211,6 +212,7 @@ dependencies = [
  "serde_yaml_ng",
  "sha1",
  "sha2",
+ "snap",
  "ssh-key",
  "tar",
  "tokio",
@@ -221,6 +223,7 @@ dependencies = [
  "uuid",
  "x509-parser",
  "zip",
+ "zstd",
 ]
 
 [[package]]

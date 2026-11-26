@@ -2,10 +2,9 @@ use super::super::super::*;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use bytes::{Buf, Bytes};
 use kafka_protocol::{
-    compression::{self, Decompressor},
     messages::fetch_response::PartitionData,
     protocol::buf::ByteBuf,
-    records::{Compression, RecordBatchDecoder, TimestampType},
+    records::{RecordBatchDecoder, TimestampType},
 };
 
 fn failure(error: impl std::fmt::Display) -> Error {
@@ -66,28 +65,9 @@ pub(super) fn decode(
             .pop()
             .filter(|_| infos.is_empty())
             .ok_or_else(|| failure("Unsupported record batch format"))?;
-        let mut compressed = batch.slice(61..);
-        let mut decoded = match info.compression {
-            Compression::None => compression::None::decompress(&mut compressed, |buf| {
-                Ok(buf.try_get_bytes(buf.remaining())?)
-            }),
-            Compression::Gzip => compression::Gzip::decompress(&mut compressed, |buf| {
-                Ok(buf.try_get_bytes(buf.remaining())?)
-            }),
-            Compression::Snappy => compression::Snappy::decompress(&mut compressed, |buf| {
-                Ok(buf.try_get_bytes(buf.remaining())?)
-            }),
-            Compression::Lz4 => compression::Lz4::decompress(&mut compressed, |buf| {
-                Ok(buf.try_get_bytes(buf.remaining())?)
-            }),
-            Compression::Zstd => compression::Zstd::decompress(&mut compressed, |buf| {
-                Ok(buf.try_get_bytes(buf.remaining())?)
-            }),
-        }
-        .map_err(failure)?;
-        if decoded.len() > 128 * 1024 * 1024 {
-            return Err(failure("Expanded record batch exceeds 128 MiB"));
-        }
+        let mut decoded =
+            super::codec::expand(batch.slice(61..), info.compression, 128 * 1024 * 1024)
+                .map_err(failure)?;
         for _ in 0..info.record_count {
             let length = variable(&mut decoded, 32)?;
             if length < 0 {
