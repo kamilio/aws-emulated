@@ -1,0 +1,349 @@
+use super::*;
+use runtime::Tasks;
+
+const PAUSE: &str =
+    "registry.k8s.io/pause@sha256:ee6521f290b2168b6e0935a181d4cff9be1ac3f505666ef0e3c98fae8199917a";
+
+pub(super) fn validate(input: &Value) -> Result<(), Error> {
+    let config = &input["networkConfiguration"]["awsvpcConfiguration"];
+    if !config.is_object() {
+        return Err(invalid("awsvpcConfiguration is required"));
+    }
+    let subnets = strings(&config["subnets"], 16)?;
+    if subnets.is_empty() || subnets.iter().collect::<BTreeSet<_>>().len() != subnets.len() {
+        return Err(invalid("Specify 1 to 16 distinct subnets"));
+    }
+    if let Some(groups) = config.get("securityGroups") {
+        let groups = strings(groups, 5)?;
+        if groups.iter().collect::<BTreeSet<_>>().len() != groups.len() {
+            return Err(invalid("Duplicate security groups"));
+        }
+    }
+    if config
+        .get("assignPublicIp")
+        .is_some_and(|v| !matches!(v.as_str(), Some("ENABLED" | "DISABLED")))
+    {
+        return Err(invalid("Invalid assignPublicIp"));
+    }
+    Ok(())
+}
+
+pub(super) fn resources(
+    db: &Connection,
+    ctx: &Context,
+    input: &Value,
+) -> Result<Vec<Value>, Error> {
+    validate(input)?;
+    #[cfg(not(feature = "ec2"))]
+    {
+        let _ = (db, ctx);
+        Err(Error::unsupported(
+            "awsvpc allocation requires the EC2 module",
+        ))
+    }
+    #[cfg(feature = "ec2")]
+    {
+        let config = &input["networkConfiguration"]["awsvpcConfiguration"];
+        let subnets = strings(&config["subnets"], 16)?
+            .iter()
+            .map(|id| crate::ec2_catalog::load(db, ctx, "subnet", id))
+            .collect::<Result<Vec<_>, _>>()?;
+        let vpc = &subnets[0]["vpcId"];
+        if subnets
+            .iter()
+            .any(|s| s["vpcId"] != *vpc || s["state"] != "available")
+        {
+            return Err(invalid("Subnets must be available and in the same VPC"));
+        }
+        for id in config["securityGroups"].as_array().into_iter().flatten() {
+            let group = crate::ec2_catalog::load(
+                db,
+                ctx,
+                "security-group",
+                id.as_str()
+                    .ok_or_else(|| invalid("Invalid security group"))?,
+            )?;
+            if group["vpcId"] != *vpc {
+                return Err(invalid("Security groups and subnets must share a VPC"));
+            }
+        }
+        Ok(subnets)
+    }
+}
+
+pub(super) fn allocate(
+    db: &Connection,
+    ctx: &Context,
+    input: &Value,
+    task: &mut Value,
+    owner: &str,
+) -> Result<Value, Error> {
+    let subnets = resources(db, ctx, input)?;
+    #[cfg(not(feature = "ec2"))]
+    {
+        let _ = (subnets, task, owner);
+        Err(Error::unsupported(
+            "awsvpc allocation requires the EC2 module",
+        ))
+    }
+    #[cfg(feature = "ec2")]
+    {
+        let mut selected = None;
+        for subnet in subnets {
+            if subnet["availableIpAddressCount"].as_u64().unwrap_or(0) == 0 {
+                continue;
+            }
+            let count: i64 = db.query_row("SELECT count(*) FROM ecs_tasks WHERE account=?1 AND region=?2 AND json_extract(internal,'$.network.subnet')=?3 AND json_extract(internal,'$.cleaned')=0", params![ctx.account, ctx.region, required(&subnet, "subnetId")?], |r| r.get(0))?;
+            if selected.as_ref().is_none_or(|(best, _)| count < *best) {
+                selected = Some((count, subnet));
+            }
+        }
+        let (_, subnet) = selected.ok_or_else(|| invalid("Subnets have no free addresses"))?;
+        let mut request = json!({"SubnetId":subnet["subnetId"],"Description":format!("ECS task {}",required(task,"taskArn")?)});
+        let config = &input["networkConfiguration"]["awsvpcConfiguration"];
+        for (index, group) in config["securityGroups"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            request[format!("SecurityGroupId.{}", index + 1)] = group.clone();
+        }
+        let mut interface = crate::ec2_catalog::create_interface(db, ctx, &request)?;
+        interface["status"] = json!("in-use");
+        interface["requesterManaged"] = json!(true);
+        interface["requesterId"] = json!("amazon-ecs");
+        interface["attachment"] = json!({"attachmentId":format!("eni-attach-{}",&uuid::Uuid::new_v4().simple().to_string()[..17]),"status":"attached","deviceIndex":0,"deleteOnTermination":true,"instanceOwnerId":ctx.account});
+        let bytes = uuid::Uuid::new_v4().into_bytes();
+        let public = if config["assignPublicIp"] == "ENABLED" {
+            json!(format!(
+                "127.{}.{}.{}",
+                128 + bytes[0] % 64,
+                bytes[1],
+                1 + bytes[2] % 254
+            ))
+        } else {
+            Value::Null
+        };
+        if public.is_string() {
+            interface["association"] =
+                json!({"publicIp":public,"publicDnsName":public,"ipOwnerId":ctx.account});
+        }
+        let id = required(&interface, "networkInterfaceId")?;
+        crate::ec2_catalog::save(db, ctx, "network-interface", id, &interface)?;
+        db.execute("UPDATE ec2_resources SET attributes=?1 WHERE account=?2 AND region=?3 AND kind='network-interface' AND id=?4",params![json!({"ecsTask":task["taskArn"]}).to_string(),ctx.account,ctx.region,id])?;
+        let mut details = vec![];
+        for (name, value) in [
+            ("networkInterfaceId", &interface["networkInterfaceId"]),
+            ("subnetId", &subnet["subnetId"]),
+            ("privateIPv4Address", &interface["privateIpAddress"]),
+            ("macAddress", &interface["macAddress"]),
+        ] {
+            details.push(json!({"name":name,"value":value}));
+        }
+        task["attachments"] = json!([{"id":uuid::Uuid::new_v4().to_string(),"type":"ElasticNetworkInterface","status":"PRECREATED","details":details}]);
+        task["availabilityZone"] = subnet["availabilityZone"].clone();
+        let attachment = task["attachments"][0]["id"].clone();
+        for container in task["containers"].as_array_mut().expect("containers") {
+            container["networkInterfaces"] = json!([{"attachmentId":attachment,"privateIpv4Address":interface["privateIpAddress"]}]);
+        }
+        let task_id = required(task, "taskArn")?
+            .rsplit('/')
+            .next()
+            .expect("task ID");
+        Ok(
+            json!({"account":ctx.account,"region":ctx.region,"interface":id,"subnet":subnet["subnetId"],"cidr":subnet["cidrBlock"],"privateIp":interface["privateIpAddress"],"mac":interface["macAddress"],"publicIp":public,"name":format!("aws-emulated-ecs-{}-{}",&owner[..12],required(&subnet,"subnetId")?),"anchor":format!("aws-emulated-ecs-{}-{task_id}-net",&owner[..12])}),
+        )
+    }
+}
+
+async fn native_network(tasks: &Tasks, network: &Value) -> Result<Option<Value>, Error> {
+    let name = required(network, "name")?;
+    let found = tasks
+        .command(&[
+            "network".into(),
+            "ls".into(),
+            "-q".into(),
+            "--filter".into(),
+            format!("name=^{name}$"),
+        ])
+        .await?;
+    if found.is_empty() {
+        return Ok(None);
+    }
+    let bytes = tasks
+        .command(&["network".into(), "inspect".into(), name.into()])
+        .await?;
+    let values: Vec<Value> = serde_json::from_slice(&bytes)?;
+    let saved = values
+        .into_iter()
+        .next()
+        .ok_or_else(|| Error::internal("Missing Docker network inspection"))?;
+    if saved["Labels"]["aws-emulated.ecs.owner"] != tasks.owner
+        || saved["Labels"]["aws-emulated.ecs.subnet"] != network["subnet"]
+        || !saved["IPAM"]["Config"]
+            .as_array()
+            .is_some_and(|v| v.iter().any(|v| v["Subnet"] == network["cidr"]))
+    {
+        return Err(Error::new(
+            "ContainerOwnershipConflict",
+            "Docker network does not match the task subnet owner",
+        ));
+    }
+    Ok(Some(saved))
+}
+
+pub(super) async fn prepare(tasks: &Tasks, task: &Value, internal: &Value) -> Result<(), Error> {
+    let network = &internal["network"];
+    let arn = required(task, "taskArn")?;
+    let anchor = required(network, "anchor")?;
+    let pending = task["lastStatus"] == "PENDING";
+    if native_network(tasks, network).await?.is_none() {
+        if !pending {
+            return Err(Error::new(
+                "TaskNetworkLost",
+                "Task bridge network was removed",
+            ));
+        }
+        let args = vec![
+            "network".into(),
+            "create".into(),
+            "--label".into(),
+            format!("aws-emulated.ecs.owner={}", tasks.owner),
+            "--label".into(),
+            format!("aws-emulated.ecs.subnet={}", required(network, "subnet")?),
+            "--subnet".into(),
+            required(network, "cidr")?.into(),
+            required(network, "name")?.into(),
+        ];
+        if let Err(error) = tasks.command(&args).await
+            && native_network(tasks, network).await?.is_none()
+        {
+            if error.code == "DockerOperationTimedOut" {
+                return Err(error);
+            }
+            return Err(Error::new("TaskNetworkSetupFailed", error.message));
+        }
+    }
+    let mut state = tasks.inspect(anchor, arn).await?;
+    if state.is_none() {
+        if !pending {
+            return Err(Error::new(
+                "TaskNetworkLost",
+                "Task network namespace container was removed",
+            ));
+        }
+        let mut args = vec![
+            "create".into(),
+            "--name".into(),
+            anchor.into(),
+            "--label".into(),
+            format!("aws-emulated.ecs.owner={}", tasks.owner),
+            "--label".into(),
+            format!("aws-emulated.ecs.task={arn}"),
+            "--network".into(),
+            required(network, "name")?.into(),
+            "--ip".into(),
+            required(network, "privateIp")?.into(),
+            "--mac-address".into(),
+            required(network, "mac")?.into(),
+            "--memory".into(),
+            "32m".into(),
+        ];
+        if let Some(public) = network["publicIp"].as_str() {
+            let mut published = BTreeSet::new();
+            for container in internal["definition"]["containerDefinitions"]
+                .as_array()
+                .expect("containers")
+            {
+                for port in container["portMappings"].as_array().expect("ports") {
+                    let port_number = port["containerPort"]
+                        .as_u64()
+                        .ok_or_else(|| invalid("Invalid container port"))?;
+                    let protocol = required(port, "protocol")?;
+                    if published.insert((port_number, protocol)) {
+                        args.extend([
+                            "--publish".into(),
+                            format!("{public}:{port_number}:{port_number}/{protocol}"),
+                        ]);
+                    }
+                }
+            }
+        }
+        args.push(PAUSE.into());
+        if let Err(error) = tasks.command(&args).await
+            && tasks.inspect(anchor, arn).await?.is_none()
+        {
+            if error.code == "DockerOperationTimedOut" {
+                return Err(error);
+            }
+            return Err(Error::new("TaskNetworkSetupFailed", error.message));
+        }
+        state = tasks.inspect(anchor, arn).await?;
+    }
+    let state = state
+        .ok_or_else(|| Error::new("TaskNetworkSetupFailed", "Missing task network namespace"))?;
+    if state["State"]["Status"] == "created" && pending {
+        let stopping: bool = tasks.store.lock()?.query_row(
+            "SELECT json_extract(document,'$.desiredStatus')='STOPPED' FROM ecs_tasks WHERE arn=?1",
+            [arn],
+            |r| r.get(0),
+        )?;
+        if stopping {
+            return Ok(());
+        }
+        tasks
+            .command(&["start".into(), anchor.into()])
+            .await
+            .map_err(|e| Error::new("TaskNetworkSetupFailed", e.message))?;
+    } else if state["State"]["Running"] != true {
+        return Err(Error::new(
+            "TaskNetworkLost",
+            "Task network namespace container stopped",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) async fn cleanup(tasks: &Tasks, task: &Value, network: &Value) -> Result<(), Error> {
+    let arn = required(task, "taskArn")?;
+    let anchor = required(network, "anchor")?;
+    let anchor_exists = match tasks.inspect(anchor, arn).await {
+        Ok(value) => value.is_some(),
+        Err(error) if error.code == "ContainerOwnershipConflict" => false,
+        Err(error) => return Err(error),
+    };
+    if anchor_exists {
+        tasks
+            .command(&["rm".into(), "-fv".into(), anchor.into()])
+            .await?;
+    }
+    let others: bool = tasks.store.lock()?.query_row("SELECT EXISTS(SELECT 1 FROM ecs_tasks WHERE arn!=?1 AND json_extract(internal,'$.network.name')=?2 AND json_extract(internal,'$.cleaned')=0)",params![arn,required(network,"name")?],|r|r.get(0))?;
+    let network_exists = if others {
+        false
+    } else {
+        match native_network(tasks, network).await {
+            Ok(value) => value.is_some(),
+            Err(error) if error.code == "ContainerOwnershipConflict" => false,
+            Err(error) => return Err(error),
+        }
+    };
+    if network_exists {
+        tasks
+            .command(&[
+                "network".into(),
+                "rm".into(),
+                required(network, "name")?.into(),
+            ])
+            .await?;
+    }
+    Ok(())
+}
+
+pub(super) fn release(db: &Connection, task: &Value, network: &Value) -> Result<(), Error> {
+    let removed = db.execute("DELETE FROM ec2_resources WHERE account=?1 AND region=?2 AND kind='network-interface' AND id=?3 AND json_extract(attributes,'$.ecsTask')=?4",params![required(network,"account")?,required(network,"region")?,required(network,"interface")?,required(task,"taskArn")?])?;
+    if removed > 0 {
+        db.execute("UPDATE ec2_resources SET document=json_set(document,'$.availableIpAddressCount',json_extract(document,'$.availableIpAddressCount')+1) WHERE account=?1 AND region=?2 AND kind='subnet' AND id=?3",params![required(network,"account")?,required(network,"region")?,required(network,"subnet")?])?;
+    }
+    Ok(())
+}

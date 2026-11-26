@@ -1,0 +1,340 @@
+//! Shared persistent EC2 resource and network address operations.
+use crate::{Context, Error};
+use ipnet::Ipv4Net;
+use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+
+pub fn create_interface(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
+    reject_unsupported_interface_fields(input)?;
+    let subnet_id = required(input, "SubnetId")?;
+    let subnet = load(db, ctx, "subnet", subnet_id)?;
+    let groups = interface_groups(
+        db,
+        ctx,
+        text(&subnet, "vpcId"),
+        values(input, "SecurityGroupId"),
+    )?;
+    let mut addresses = indexed(input, "PrivateIpAddresses");
+    if let Some(primary) = input.get("PrivateIpAddress") {
+        if !addresses.is_empty() {
+            return Err(invalid(
+                "Specify PrivateIpAddress or PrivateIpAddresses, not both",
+            ));
+        }
+        addresses.push(json!({"PrivateIpAddress":primary,"Primary":"true"}));
+    }
+    let primary_count = addresses
+        .iter()
+        .filter(|a| text(a, "Primary") == "true")
+        .count();
+    if primary_count > 1 || (!addresses.is_empty() && primary_count != 1) {
+        return Err(invalid("Exactly one address must be primary"));
+    }
+    let requested = addresses
+        .iter()
+        .map(|a| required(a, "PrivateIpAddress").map(str::to_owned))
+        .collect::<Result<Vec<_>, _>>()?;
+    let secondary = input["SecondaryPrivateIpAddressCount"]
+        .as_str()
+        .unwrap_or("0")
+        .parse::<usize>()
+        .map_err(|_| invalid("Invalid secondary address count"))?;
+    let ips = allocate_ips(
+        db,
+        ctx,
+        &subnet,
+        &requested,
+        secondary
+            .checked_add(usize::from(addresses.is_empty()))
+            .ok_or_else(|| invalid("Invalid secondary address count"))?,
+    )?;
+    let primary = addresses
+        .iter()
+        .find(|a| text(a, "Primary") == "true")
+        .map(|a| text(a, "PrivateIpAddress"))
+        .unwrap_or(&ips[0]);
+    let id = new_id("eni");
+    let interface = json!({"networkInterfaceId":id,"subnetId":subnet_id,"vpcId":subnet["vpcId"],"availabilityZone":subnet["availabilityZone"],"ownerId":ctx.account,"requesterManaged":false,"status":"available","description":input["Description"].as_str().unwrap_or_default(),"interfaceType":"interface","macAddress":format!("02:00:{}:{}:{}:{}",&id[4..6],&id[6..8],&id[8..10],&id[10..12]),"privateIpAddress":primary,"privateDnsName":private_dns(primary,&ctx.region),"sourceDestCheck":true,"groupSet":groups,"privateIpAddressesSet":ips.iter().map(|ip| json!({"privateIpAddress":ip,"privateDnsName":private_dns(ip,&ctx.region),"primary":ip==primary})).collect::<Vec<_>>(),"ipv6AddressesSet":[],"tagSet":tags(input,"network-interface")?});
+    save(db, ctx, "network-interface", &id, &interface)?;
+    update_subnet_capacity(db, ctx, subnet_id)?;
+    Ok(interface)
+}
+
+pub fn reject_unsupported_interface_fields(input: &Value) -> Result<(), Error> {
+    for key in input.as_object().into_iter().flatten().map(|(key, _)| key) {
+        if [
+            "Ipv6",
+            "Ipv4Prefix",
+            "Attachment.",
+            "AssociatePublicIpAddress",
+            "AssociatedSubnetId",
+            "EnaSrd",
+            "ConnectionTracking",
+            "Operator.",
+            "EnablePrimaryIpv6",
+        ]
+        .iter()
+        .any(|prefix| key.starts_with(prefix))
+        {
+            return Err(Error::unsupported(key));
+        }
+    }
+    if input["InterfaceType"]
+        .as_str()
+        .is_some_and(|kind| kind != "interface")
+    {
+        return Err(Error::unsupported("Network interface type"));
+    }
+    Ok(())
+}
+
+pub fn private_dns(ip: &str, region: &str) -> String {
+    format!(
+        "ip-{}.{}",
+        ip.replace('.', "-"),
+        if region == "us-east-1" {
+            "ec2.internal".into()
+        } else {
+            format!("{region}.compute.internal")
+        }
+    )
+}
+
+pub fn interface_groups(
+    db: &Connection,
+    ctx: &Context,
+    vpc: &str,
+    mut ids: Vec<String>,
+) -> Result<Value, Error> {
+    if ids.is_empty() {
+        let default = list(db, ctx, "security-group")?
+            .into_iter()
+            .find(|g| g["vpcId"] == vpc && g["groupName"] == "default")
+            .ok_or_else(|| Error::internal("VPC has no default security group"))?;
+        ids.push(text(&default, "groupId").to_owned());
+    }
+    ids.sort();
+    ids.dedup();
+    let mut groups = vec![];
+    for id in ids {
+        let group = load(db, ctx, "security-group", &id)?;
+        if group["vpcId"] != vpc {
+            return Err(invalid(
+                "Security group and interface must belong to the same VPC",
+            ));
+        }
+        groups.push(json!({"groupId":id,"groupName":group["groupName"]}));
+    }
+    Ok(json!(groups))
+}
+
+pub fn allocate_ips(
+    db: &Connection,
+    ctx: &Context,
+    subnet: &Value,
+    requested: &[String],
+    count: usize,
+) -> Result<Vec<String>, Error> {
+    let range = cidr(text(subnet, "cidrBlock"))?;
+    let first = u32::from(range.network()) + 4;
+    let last = u32::from(range.broadcast()) - 1;
+    let mut used = std::collections::HashSet::new();
+    for interface in list(db, ctx, "network-interface")? {
+        if interface["subnetId"] == subnet["subnetId"] {
+            for address in interface["privateIpAddressesSet"]
+                .as_array()
+                .into_iter()
+                .flatten()
+            {
+                used.insert(
+                    text(address, "privateIpAddress")
+                        .parse::<std::net::Ipv4Addr>()
+                        .map_err(|_| Error::internal("Invalid stored IP address"))?,
+                );
+            }
+        }
+    }
+    let mut assigned = vec![];
+    for ip in requested {
+        let address = ip
+            .parse::<std::net::Ipv4Addr>()
+            .map_err(|_| invalid("Invalid IPv4 address"))?;
+        if !(first..=last).contains(&u32::from(address)) {
+            return Err(invalid("Address is reserved or outside the subnet"));
+        }
+        if !used.insert(address) {
+            return Err(Error::new(
+                "InvalidIPAddress.InUse",
+                "Private IP address is already in use",
+            ));
+        }
+        assigned.push(address.to_string());
+    }
+    if count > (last - first + 1) as usize - used.len() {
+        return Err(Error::new(
+            "InsufficientFreeAddressesInSubnet",
+            "Subnet has too few available addresses",
+        ));
+    }
+    let mut remaining = count;
+    for number in first..=last {
+        if remaining == 0 {
+            break;
+        }
+        let address = std::net::Ipv4Addr::from(number);
+        if used.insert(address) {
+            assigned.push(address.to_string());
+            remaining -= 1;
+        }
+    }
+    Ok(assigned)
+}
+
+pub fn update_subnet_capacity(db: &Connection, ctx: &Context, id: &str) -> Result<(), Error> {
+    let mut subnet = load(db, ctx, "subnet", id)?;
+    let range = cidr(text(&subnet, "cidrBlock"))?;
+    let used: usize = list(db, ctx, "network-interface")?
+        .iter()
+        .filter(|eni| eni["subnetId"] == id)
+        .map(|eni| eni["privateIpAddressesSet"].as_array().map_or(0, Vec::len))
+        .sum();
+    subnet["availableIpAddressCount"] =
+        json!((1u64 << (32 - range.prefix_len())) - 5 - used as u64);
+    save(db, ctx, "subnet", id, &subnet)
+}
+
+pub fn text<'a>(value: &'a Value, key: &str) -> &'a str {
+    value.get(key).and_then(Value::as_str).unwrap_or_default()
+}
+pub fn required<'a>(input: &'a Value, name: &str) -> Result<&'a str, Error> {
+    let value = text(input, name);
+    if value.is_empty() {
+        Err(Error::new(
+            "MissingParameter",
+            format!("{name} is required"),
+        ))
+    } else {
+        Ok(value)
+    }
+}
+pub fn invalid(message: &str) -> Error {
+    Error::new("InvalidParameterValue", message)
+}
+pub fn boolean(value: &str) -> Result<bool, Error> {
+    match value {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        _ => Err(invalid("Expected true or false")),
+    }
+}
+pub fn new_id(prefix: &str) -> String {
+    format!(
+        "{}-{}",
+        prefix,
+        &uuid::Uuid::new_v4().simple().to_string()[..17]
+    )
+}
+pub fn cidr(value: &str) -> Result<Ipv4Net, Error> {
+    let range = value
+        .parse::<Ipv4Net>()
+        .map_err(|_| invalid("Invalid IPv4 CIDR block"))?
+        .trunc();
+    if !(16..=28).contains(&range.prefix_len()) {
+        return Err(invalid("CIDR prefix length must be between 16 and 28"));
+    }
+    Ok(range)
+}
+pub fn values(input: &Value, prefix: &str) -> Vec<String> {
+    input
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(k, _)| k.starts_with(&format!("{prefix}.")))
+        .filter_map(|(_, v)| v.as_str().map(str::to_owned))
+        .collect()
+}
+pub fn indexed(input: &Value, prefix: &str) -> Vec<Value> {
+    let mut records: BTreeMap<usize, serde_json::Map<String, Value>> = BTreeMap::new();
+    for (key, value) in input.as_object().into_iter().flatten() {
+        if let Some((index, field)) = key
+            .strip_prefix(&format!("{prefix}."))
+            .and_then(|k| k.split_once('.'))
+            && let Ok(index) = index.parse()
+        {
+            records
+                .entry(index)
+                .or_default()
+                .insert(field.into(), value.clone());
+        }
+    }
+    records.into_values().map(Value::Object).collect()
+}
+pub fn tags(input: &Value, kind: &str) -> Result<Value, Error> {
+    let mut tags = vec![];
+    for spec in indexed(input, "TagSpecification") {
+        if text(&spec, "ResourceType") == kind {
+            for tag in indexed(&spec, "Tag") {
+                let key = required(&tag, "Key")?;
+                if key.to_ascii_lowercase().starts_with("aws:") {
+                    return Err(invalid("The aws: tag prefix is reserved"));
+                }
+                tags.push(json!({"key":key,"value":tag["Value"].as_str().unwrap_or_default()}));
+            }
+        }
+    }
+    Ok(json!(tags))
+}
+pub fn save(
+    db: &Connection,
+    ctx: &Context,
+    kind: &str,
+    id: &str,
+    value: &Value,
+) -> Result<(), Error> {
+    db.execute("INSERT INTO ec2_resources(account,region,kind,id,document) VALUES (?1,?2,?3,?4,?5) ON CONFLICT(account,region,kind,id) DO UPDATE SET document=excluded.document",params![ctx.account,ctx.region,kind,id,value.to_string()])?;
+    Ok(())
+}
+pub fn missing(kind: &str, id: &str) -> Error {
+    let code = match kind {
+        "vpc" => "InvalidVpcID.NotFound",
+        "subnet" => "InvalidSubnetID.NotFound",
+        "security-group" => "InvalidGroup.NotFound",
+        "security-group-rule" => "InvalidSecurityGroupRuleId.NotFound",
+        "route-table" => "InvalidRouteTableID.NotFound",
+        "network-acl" => "InvalidNetworkAclID.NotFound",
+        "network-interface" => "InvalidNetworkInterfaceID.NotFound",
+        "internet-gateway" => "InvalidInternetGatewayID.NotFound",
+        "instance" => "InvalidInstanceID.NotFound",
+        "launch-template" => "InvalidLaunchTemplateId.NotFound",
+        "volume" => "InvalidVolume.NotFound",
+        "key-pair" => "InvalidKeyPair.NotFound",
+        "iam-instance-profile-association" => "InvalidAssociationID.NotFound",
+        _ => "InvalidID.NotFound",
+    };
+    Error::new(code, format!("The {kind} '{id}' does not exist"))
+}
+pub fn load(db: &Connection, ctx: &Context, kind: &str, id: &str) -> Result<Value, Error> {
+    let value: String=db.query_row("SELECT document FROM ec2_resources WHERE account=?1 AND region=?2 AND kind=?3 AND id=?4",params![ctx.account,ctx.region,kind,id],|r| r.get(0)).optional()?.ok_or_else(|| missing(kind,id))?;
+    Ok(serde_json::from_str(&value)?)
+}
+pub fn list(db: &Connection, ctx: &Context, kind: &str) -> Result<Vec<Value>, Error> {
+    let mut statement = db.prepare(
+        "SELECT document FROM ec2_resources WHERE account=?1 AND region=?2 AND kind=?3 ORDER BY id",
+    )?;
+    let rows = statement
+        .query_map(params![ctx.account, ctx.region, kind], |r| {
+            r.get::<_, String>(0)
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    rows.into_iter()
+        .map(|v| serde_json::from_str(&v).map_err(Into::into))
+        .collect()
+}
+pub fn remove(db: &Connection, ctx: &Context, kind: &str, id: &str) -> Result<(), Error> {
+    db.execute(
+        "DELETE FROM ec2_resources WHERE account=?1 AND region=?2 AND kind=?3 AND id=?4",
+        params![ctx.account, ctx.region, kind, id],
+    )?;
+    Ok(())
+}

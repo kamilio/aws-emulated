@@ -81,3 +81,6 @@ mod event_pattern;
 
 #[cfg(feature = "ecs")]
 pub mod ecs;
+
+#[cfg(feature = "ec2")]
+pub mod ec2_catalog;

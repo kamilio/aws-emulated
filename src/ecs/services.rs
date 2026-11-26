@@ -61,6 +61,13 @@ pub(super) fn handle(
                 }
                 return Err(invalid("Creation of service was not idempotent"));
             }
+            if input.get("launchType").is_none()
+                && cluster["defaultCapacityProviderStrategy"]
+                    .as_array()
+                    .is_some_and(|v| !v.is_empty())
+            {
+                return Err(Error::unsupported("ECS capacity-provider scheduling"));
+            }
             let definition = definitions::load(db, ctx, selected_definition)?;
             if definition["status"] != "ACTIVE" {
                 return Err(invalid("A new service requires an ACTIVE task definition"));
@@ -71,6 +78,9 @@ pub(super) fn handle(
                 return Err(invalid("desiredCount is required for REPLICA services"));
             }
             update(&mut doc, input, &definition)?;
+            if definition["networkMode"] == "awsvpc" {
+                network::resources(db, ctx, &request(&doc))?;
+            }
             if let Some(value) = input.get("tags") {
                 doc["tags"] = tags(value)?;
             }
@@ -147,6 +157,9 @@ pub(super) fn handle(
             }
             let before = doc.clone();
             update(&mut doc, input, &definition)?;
+            if definition["networkMode"] == "awsvpc" {
+                network::resources(db, ctx, &request(&doc))?;
+            }
             if input["forceNewDeployment"] == true
                 || ["taskDefinition", "networkConfiguration", "platformVersion"]
                     .iter()

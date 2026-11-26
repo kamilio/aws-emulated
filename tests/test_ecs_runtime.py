@@ -32,6 +32,8 @@ def runtime(emulator):
     finally:
         ids = docker('ps', '-aq', '--filter', 'label=aws-emulated.ecs.owner=' + owner).split()
         if ids: docker('rm', '-fv', *ids)
+        networks = docker('network', 'ls', '-q', '--filter', 'label=aws-emulated.ecs.owner=' + owner).split()
+        if networks: docker('network', 'rm', *networks)
 
 
 def wait(api, arn, status, cluster='app'):

@@ -12,12 +12,13 @@ from test_ecs_services import settled
 pytestmark = pytest.mark.skipif(os.environ.get('AWS_MOCK_TEST_ECS') != '1', reason='Set AWS_MOCK_TEST_ECS=1 with a reachable Docker daemon')
 
 
-def test_terraform_ecs_service_steady_state_update_import_restart_and_destroy(runtime, emulator, tmp_path):
+@pytest.mark.parametrize("fixture", ["ecs-service", "ecs-fargate"])
+def test_terraform_ecs_service_steady_state_update_import_restart_and_destroy(runtime, emulator, tmp_path, fixture):
     process, endpoint, _, owner = runtime
     api = client(endpoint)
     terraform = str(Path('.tools/terraform').resolve())
     work = tmp_path / 'terraform'
-    shutil.copytree('tests/terraform/ecs-service', work)
+    shutil.copytree('tests/terraform/' + fixture, work)
     def run(*args):
         result = subprocess.run([terraform, args[0], '-input=false', '-no-color', *args[1:]], cwd=work, capture_output=True, text=True, timeout=180)
         assert result.returncode == 0, result.stdout + result.stderr
@@ -44,6 +45,11 @@ def test_terraform_ecs_service_steady_state_update_import_restart_and_destroy(ru
     assert before['service_arn'] == after['service_arn']
     assert after['definition_arn'].endswith(':2')
     deployed = tasks(); assert len(deployed) == 2
+    if fixture == 'ecs-fargate':
+        from test_ecs_network import ec2_client
+        ec2 = ec2_client(endpoint)
+        assert len(ec2.describe_network_interfaces()['NetworkInterfaces']) == 2
+        assert all(v['launchType'] == 'FARGATE' and v['attachments'][0]['status'] == 'ATTACHED' for v in deployed)
     for task in deployed:
         assert task['taskDefinitionArn'] == after['definition_arn']
         assert {t['key']: t['value'] for t in task['tags']} == {'ManagedBy': 'Terraform', 'Environment': 'staging'}
@@ -62,3 +68,7 @@ def test_terraform_ecs_service_steady_state_update_import_restart_and_destroy(ru
     run('destroy', '-auto-approve', *variables)
     assert api.list_clusters()['clusterArns'] == []
     empty(owner)
+    if fixture == 'ecs-fargate':
+        assert ec2.describe_network_interfaces()['NetworkInterfaces'] == []
+        assert ec2.describe_vpcs()['Vpcs'] == []
+        assert docker('network', 'ls', '-q', '--filter', 'label=aws-emulated.ecs.owner=' + owner).strip() == ''

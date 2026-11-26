@@ -10,7 +10,7 @@ use tokio::process::Command;
 pub struct Tasks {
     pub(super) store: Arc<Store>,
     docker: PathBuf,
-    owner: String,
+    pub(super) owner: String,
 }
 impl Tasks {
     pub fn new(
@@ -110,6 +110,13 @@ impl Tasks {
                         return Ok(json!({"tasks":tasks,"failures":[]}));
                     }
                 }
+                if input.get("launchType").is_none()
+                    && cluster["defaultCapacityProviderStrategy"]
+                        .as_array()
+                        .is_some_and(|v| !v.is_empty())
+                {
+                    return Err(Error::unsupported("ECS capacity-provider scheduling"));
+                }
                 let definition = definitions::load(&tx, ctx, required(input, "taskDefinition")?)?;
                 if definition["status"] != "ACTIVE"
                     && !(service
@@ -192,7 +199,7 @@ impl Tasks {
                             }
                         }
                     }
-                    let mut task = json!({"taskArn":task_arn,"clusterArn":cluster_arn,"taskDefinitionArn":definition["taskDefinitionArn"],"version":1,"createdAt":now(),"desiredStatus":"RUNNING","lastStatus":"PENDING","launchType":"EC2","healthStatus":"UNKNOWN","enableExecuteCommand":false,"group":input.get("group").cloned().unwrap_or(json!(format!("family:{}",required(&definition,"family")?))),"overrides":input.get("overrides").cloned().unwrap_or(json!({"containerOverrides":[]})),"containers":containers,"tags":input.get("tags").map(tags).transpose()?.unwrap_or(json!([]))});
+                    let mut task = json!({"taskArn":task_arn,"clusterArn":cluster_arn,"taskDefinitionArn":definition["taskDefinitionArn"],"version":1,"createdAt":now(),"desiredStatus":"RUNNING","lastStatus":"PENDING","launchType":input.get("launchType").cloned().unwrap_or(json!("EC2")),"healthStatus":"UNKNOWN","enableExecuteCommand":false,"group":input.get("group").cloned().unwrap_or(json!(format!("family:{}",required(&definition,"family")?))),"overrides":input.get("overrides").cloned().unwrap_or(json!({"containerOverrides":[]})),"containers":containers,"tags":input.get("tags").map(tags).transpose()?.unwrap_or(json!([]))});
                     for field in ["cpu", "memory"] {
                         if let Some(v) = definition.get(field) {
                             task[field] = v.clone();
@@ -210,7 +217,16 @@ impl Tasks {
                         }
                         task["tags"] = tags(&json!(inherited))?;
                     }
-                    let internal = json!({"definition":definition,"names":names,"cleaned":false});
+                    let mut internal =
+                        json!({"definition":definition,"names":names,"cleaned":false});
+                    if definition["networkMode"] == "awsvpc" {
+                        internal["network"] =
+                            network::allocate(&tx, ctx, input, &mut task, &self.owner)?;
+                    }
+                    if task["launchType"] == "FARGATE" {
+                        task["platformVersion"] = json!("1.4.0");
+                        task["platformFamily"] = json!("Linux");
+                    }
                     tx.execute("INSERT INTO ecs_tasks(account,region,cluster,arn,document,internal) VALUES (?1,?2,?3,?4,?5,?6)",params![ctx.account,ctx.region,cluster_arn,task_arn,task.to_string(),internal.to_string()])?;
                     tasks.push(task);
                 }
@@ -322,7 +338,7 @@ impl Tasks {
         tx.commit()?;
         Ok(result)
     }
-    async fn command(&self, args: &[String]) -> Result<Vec<u8>, Error> {
+    pub(super) async fn command(&self, args: &[String]) -> Result<Vec<u8>, Error> {
         let output = tokio::time::timeout(
             Duration::from_secs(120),
             Command::new(&self.docker)
@@ -345,7 +361,7 @@ impl Tasks {
         }
         Ok(output.stdout)
     }
-    async fn inspect(&self, name: &str, task: &str) -> Result<Option<Value>, Error> {
+    pub(super) async fn inspect(&self, name: &str, task: &str) -> Result<Option<Value>, Error> {
         let found = self
             .command(&[
                 "ps".into(),
@@ -403,6 +419,26 @@ impl Tasks {
             .as_array()
             .expect("containers");
         let pending = task["lastStatus"] == "PENDING";
+        if internal["network"].is_object() && task["desiredStatus"] == "RUNNING" {
+            match network::prepare(self, &task, &internal).await {
+                Ok(()) => task["attachments"][0]["status"] = json!("ATTACHED"),
+                Err(error)
+                    if matches!(
+                        error.code.as_str(),
+                        "TaskNetworkSetupFailed" | "TaskNetworkLost" | "ContainerOwnershipConflict"
+                    ) =>
+                {
+                    task["desiredStatus"] = json!("STOPPED");
+                    task["stopCode"] = json!(if pending {
+                        "TaskFailedToStart"
+                    } else {
+                        "EssentialContainerExited"
+                    });
+                    task["stoppedReason"] = json!(error.message);
+                }
+                Err(error) => return Err(error),
+            }
+        }
         let mut states = vec![];
         for (index, name) in names.iter().enumerate() {
             // Observe cancellation between slow Docker calls.
@@ -434,6 +470,7 @@ impl Tasks {
                     &internal["definition"],
                     &definitions[index],
                     &task["overrides"],
+                    &internal["network"],
                 )?;
                 match self.command(&args).await {
                     Ok(_) => state = self.inspect(name, &arn).await?,
@@ -592,12 +629,22 @@ impl Tasks {
                         .await?;
                 }
             }
+            if internal["network"].is_object() {
+                network::cleanup(self, &task, &internal["network"]).await?;
+            }
             internal["cleaned"] = json!(true);
-            self.store.lock()?.execute(
+            let mut db = self.store.lock()?;
+            let tx = db.transaction()?;
+            if internal["network"].is_object() {
+                network::release(&tx, &task, &internal["network"])?;
+                tx.execute("UPDATE ecs_tasks SET document=json_set(document,'$.attachments[0].status','DELETED') WHERE arn=?1", [&arn])?;
+            }
+            tx.execute(
                 "UPDATE ecs_tasks SET internal=?1 WHERE arn=?2",
                 params![internal.to_string(), arn],
             )?;
-            definitions::purge(&*self.store.lock()?)?;
+            definitions::purge(&tx)?;
+            tx.commit()?;
         }
         Ok(())
     }
@@ -608,6 +655,7 @@ impl Tasks {
         definition: &Value,
         container: &Value,
         overrides: &Value,
+        network: &Value,
     ) -> Result<Vec<String>, Error> {
         let mut args = vec![
             "create".into(),
@@ -618,7 +666,11 @@ impl Tasks {
             "--label".into(),
             format!("aws-emulated.ecs.task={arn}"),
             "--network".into(),
-            required(definition, "networkMode")?.into(),
+            if network.is_object() {
+                format!("container:{}", required(network, "anchor")?)
+            } else {
+                required(definition, "networkMode")?.into()
+            },
         ];
         let container_override = overrides["containerOverrides"]
             .as_array()
@@ -746,20 +798,41 @@ fn save_task(db: &Connection, task: &Value) -> Result<(), Error> {
     Ok(())
 }
 pub(super) fn validate_run(input: &Value, definition: &Value) -> Result<(), Error> {
-    if input.get("launchType").is_some_and(|v| v != "EC2")
-        || !matches!(
-            definition["networkMode"].as_str(),
-            Some("bridge" | "host" | "none")
-        )
+    let launch = input
+        .get("launchType")
+        .map_or(Ok("EC2"), |_| required(input, "launchType"))?;
+    if !matches!(launch, "EC2" | "FARGATE") {
+        return Err(Error::unsupported("ECS launch type"));
+    }
+    if launch == "FARGATE"
+        && !definition["compatibilities"]
+            .as_array()
+            .is_some_and(|v| v.iter().any(|v| v == "FARGATE"))
     {
-        return Err(Error::unsupported("ECS Fargate and awsvpc execution"));
+        return Err(invalid("Task definition is not compatible with FARGATE"));
+    }
+    if definition["networkMode"] == "awsvpc" {
+        network::validate(input)?;
+        if launch == "EC2"
+            && input["networkConfiguration"]["awsvpcConfiguration"]["assignPublicIp"] == "ENABLED"
+        {
+            return Err(invalid("Automatic public IP assignment requires FARGATE"));
+        }
+    } else if input.get("networkConfiguration").is_some() {
+        return Err(invalid("networkConfiguration requires awsvpc networking"));
+    }
+    if let Some(version) = input.get("platformVersion") {
+        if launch != "FARGATE" {
+            return Err(invalid("platformVersion requires FARGATE"));
+        }
+        if !matches!(version.as_str(), Some("LATEST" | "1.4.0")) {
+            return Err(Error::unsupported("Fargate platform version"));
+        }
     }
     for field in [
         "capacityProviderStrategy",
         "placementConstraints",
         "placementStrategy",
-        "networkConfiguration",
-        "platformVersion",
         "volumeConfigurations",
     ] {
         if input.get(field).is_some() {

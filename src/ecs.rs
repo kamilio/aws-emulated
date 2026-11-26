@@ -7,6 +7,7 @@ use std::collections::BTreeSet;
 
 mod definitions;
 mod deployments;
+mod network;
 mod runtime;
 mod services;
 pub use runtime::Tasks;
@@ -60,20 +61,69 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                 match load_cluster(&tx, ctx, &name)? {
                     Some(mut cluster) => {
                         if include.contains(&"STATISTICS") {
-                            let draining: i64 = tx.query_row("SELECT count(*) FROM ecs_services WHERE cluster=?1 AND json_extract(document,'$.status')='DRAINING'", [required(&cluster, "clusterArn")?], |r| r.get(0))?;
-                            cluster["statistics"] = json!(
-                                [
+                            let mut statistics = vec![];
+                            for (name, launch, table, field, status) in [
+                                (
                                     "runningEC2TasksCount",
+                                    "EC2",
+                                    "ecs_tasks",
+                                    "lastStatus",
+                                    "RUNNING",
+                                ),
+                                (
                                     "runningFargateTasksCount",
+                                    "FARGATE",
+                                    "ecs_tasks",
+                                    "lastStatus",
+                                    "RUNNING",
+                                ),
+                                (
                                     "pendingEC2TasksCount",
+                                    "EC2",
+                                    "ecs_tasks",
+                                    "lastStatus",
+                                    "PENDING",
+                                ),
+                                (
                                     "pendingFargateTasksCount",
+                                    "FARGATE",
+                                    "ecs_tasks",
+                                    "lastStatus",
+                                    "PENDING",
+                                ),
+                                (
                                     "activeEC2ServiceCount",
+                                    "EC2",
+                                    "ecs_services",
+                                    "status",
+                                    "ACTIVE",
+                                ),
+                                (
                                     "activeFargateServiceCount",
+                                    "FARGATE",
+                                    "ecs_services",
+                                    "status",
+                                    "ACTIVE",
+                                ),
+                                (
                                     "drainingEC2ServiceCount",
-                                    "drainingFargateServiceCount"
-                                ]
-                                .map(|name| json!({"name":name,"value":match name {"runningEC2TasksCount"=>cluster["runningTasksCount"].as_i64().unwrap_or(0),"pendingEC2TasksCount"=>cluster["pendingTasksCount"].as_i64().unwrap_or(0),"activeEC2ServiceCount"=>cluster["activeServicesCount"].as_i64().unwrap_or(0),"drainingEC2ServiceCount"=>draining,_=>0}.to_string()}))
-                            );
+                                    "EC2",
+                                    "ecs_services",
+                                    "status",
+                                    "DRAINING",
+                                ),
+                                (
+                                    "drainingFargateServiceCount",
+                                    "FARGATE",
+                                    "ecs_services",
+                                    "status",
+                                    "DRAINING",
+                                ),
+                            ] {
+                                let count: i64 = tx.query_row(&format!("SELECT count(*) FROM {table} WHERE cluster=?1 AND json_extract(document,'$.{field}')=?2 AND json_extract(document,'$.launchType')=?3"),params![required(&cluster,"clusterArn")?,status,launch],|r|r.get(0))?;
+                                statistics.push(json!({"name":name,"value":count.to_string()}));
+                            }
+                            cluster["statistics"] = json!(statistics);
                         }
                         if include.contains(&"ATTACHMENTS") {
                             cluster["attachments"] = json!([]);
