@@ -1,0 +1,59 @@
+import json
+import os
+import shutil
+import subprocess
+from pathlib import Path
+
+from test_ec2_acls import client
+
+
+def test_standard_vpc_module_apply_import_update_restart_and_destroy(emulator, tmp_path):
+    process, endpoint, _ = emulator(executable=os.environ.get("AWS_MOCK_EC2_BINARY"))
+    ec2 = client(endpoint, account="test")
+    terraform = str(Path(".tools/terraform").resolve())
+    work = tmp_path / "terraform"
+    shutil.copytree("tests/terraform/vpc-module", work,
+                    ignore=shutil.ignore_patterns(".terraform", "terraform.tfstate*"))
+    variables = ["-var=endpoint=" + endpoint]
+
+    def run(*args, variables=variables):
+        result = subprocess.run(
+            [terraform, args[0], "-input=false", "-no-color", *variables, *args[1:]],
+            cwd=work, text=True, capture_output=True, timeout=240,
+            env=dict(os.environ, AWS_ENDPOINT_URL=endpoint),
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        return result.stdout
+
+    def outputs():
+        return {k: v["value"] for k, v in json.loads(
+            subprocess.check_output([terraform, "output", "-json"], cwd=work)).items()}
+
+    run("init", "-lockfile=readonly", variables=[])
+    run("apply", "-auto-approve")
+    first = outputs()
+    assert len(first["nat_gateways"]) == len(first["nat_addresses"]) == 1
+    assert "No changes" in run("plan", "-detailed-exitcode")
+    for resource, identifier in [
+        ("module.vpc.aws_nat_gateway.this[0]", first["nat_gateways"][0]),
+        ("module.vpc.aws_eip.nat[0]", first["nat_allocations"][0]),
+        ("module.vpc.aws_default_network_acl.this[0]", first["default_acl"]),
+    ]:
+        subprocess.run([terraform, "state", "rm", resource], cwd=work, check=True, capture_output=True)
+        run("import", resource, identifier)
+    assert "No changes" in run("plan", "-detailed-exitcode")
+    variables += ["-var=environment=staging", "-var=single_nat=false"]
+    run("apply", "-auto-approve")
+    after = outputs()
+    assert len(after["nat_gateways"]) == 2
+    assert after["nat_gateways"][0] == first["nat_gateways"][0]
+    process.kill()
+    process.wait(timeout=15)
+    emulator(executable=os.environ.get("AWS_MOCK_EC2_BINARY"))
+    assert "No changes" in run("plan", "-detailed-exitcode")
+    run("destroy", "-auto-approve")
+    assert not ec2.describe_vpcs()["Vpcs"]
+    assert not ec2.describe_addresses()["Addresses"]
+    assert not ec2.describe_network_interfaces()["NetworkInterfaces"]
+    assert not ec2.describe_network_acls()["NetworkAcls"]
+    assert all(g["State"] == "deleted" for g in ec2.describe_nat_gateways()["NatGateways"])

@@ -1,3 +1,4 @@
+import os
 import boto3
 import pytest
 from botocore.config import Config
@@ -17,7 +18,7 @@ def failure(code, operation, **kwargs):
 
 
 def test_acl_rules_associations_restart_and_scope(emulator):
-    process, endpoint, _ = emulator()
+    process, endpoint, _ = emulator(executable=os.environ.get("AWS_MOCK_EC2_BINARY"))
     ec2 = client(endpoint)
     vpc = ec2.create_vpc(CidrBlock="10.230.0.0/16")["Vpc"]["VpcId"]
     subnet = ec2.create_subnet(VpcId=vpc, CidrBlock="10.230.1.0/24")["Subnet"]["SubnetId"]
@@ -49,7 +50,7 @@ def test_acl_rules_associations_restart_and_scope(emulator):
     failure("InvalidParameterValue", ec2.replace_network_acl_association, AssociationId=new, NetworkAclId=foreign_acl)
     for other in [client(endpoint, region="us-west-2"), client(endpoint, account="999999999999")]:
         failure("InvalidNetworkAclID.NotFound", other.describe_network_acls, NetworkAclIds=[acl_id])
-    process.kill(); process.wait(timeout=15); emulator()
+    process.kill(); process.wait(timeout=15); emulator(executable=os.environ.get("AWS_MOCK_EC2_BINARY"))
     found = ec2.describe_network_acls(Filters=[{"Name": "association.network-acl-association-id", "Values": [new]}])["NetworkAcls"]
     assert [a["NetworkAclId"] for a in found] == [acl_id]
     same = ec2.replace_network_acl_association(AssociationId=new, NetworkAclId=acl_id)["NewAssociationId"]

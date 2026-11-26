@@ -9,6 +9,7 @@ mod addresses;
 pub(crate) mod instances;
 mod keypairs;
 mod metadata;
+mod nat;
 pub(crate) mod templates;
 pub(crate) use metadata::request as metadata_request;
 
@@ -44,6 +45,7 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
     let mut db = app.store.lock()?;
     let tx = db.transaction()?;
     let result = match action {
+        action if nat::handles(action) => nat::control(&tx, ctx, action, input),
         action if addresses::handles(action) => addresses::control(&tx, ctx, action, input),
         action if acls::handles(action) => acls::control(&tx, ctx, action, input),
         action if templates::handles(action) => templates::control(&tx, ctx, action, input),
@@ -667,6 +669,16 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
                         "Internet gateway is not attached to this VPC",
                     ));
                 }
+                if list(&tx, ctx, "natgateway")?.iter().any(|nat| {
+                    nat["vpcId"] == vpc
+                        && nat["connectivityType"] == "public"
+                        && nat["state"] != "deleted"
+                }) {
+                    return Err(Error::new(
+                        "DependencyViolation",
+                        "VPC has a public NAT gateway",
+                    ));
+                }
                 gateway["attachmentSet"] = json!([]);
             }
             save(&tx, ctx, "internet-gateway", id, &gateway)?;
@@ -865,6 +877,15 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
                         }
                         "gatewayId"
                     }
+                    "NatGatewayId" => {
+                        let gateway = load(&tx, ctx, "natgateway", target)?;
+                        if gateway["vpcId"] != table["vpcId"] || gateway["state"] != "available" {
+                            return Err(invalid(
+                                "NAT gateway must be available in the route table's VPC",
+                            ));
+                        }
+                        "natGatewayId"
+                    }
                     "NetworkInterfaceId" => {
                         let interface = load(&tx, ctx, "network-interface", target)?;
                         if interface["vpcId"] != table["vpcId"] {
@@ -893,7 +914,9 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
             for table in &mut tables {
                 let vpc = table["vpcId"].clone();
                 for route in table["routeSet"].as_array_mut().expect("table routes") {
-                    let active = if let Some(id) = route["networkInterfaceId"].as_str() {
+                    let active = if let Some(id) = route["natGatewayId"].as_str() {
+                        load(&tx, ctx, "natgateway", id).is_ok_and(|g| g["state"] == "available")
+                    } else if let Some(id) = route["networkInterfaceId"].as_str() {
                         load(&tx, ctx, "network-interface", id).is_ok()
                     } else if let Some(id) = route["gatewayId"].as_str().filter(|id| *id != "local")
                     {
@@ -1145,6 +1168,8 @@ fn selected(
             "domain" if kind == "elastic-ip" => "domain",
             "network-border-group" if kind == "elastic-ip" => "networkBorderGroup",
             "public-ipv4-pool" if kind == "elastic-ip" => "publicIpv4Pool",
+            "nat-gateway-id" if kind == "natgateway" => "natGatewayId",
+            "connectivity-type" if kind == "natgateway" => "connectivityType",
             "vpc-id" => "vpcId",
             "subnet-id" => "subnetId",
             "network-interface-id" => "networkInterfaceId",
@@ -1386,6 +1411,7 @@ fn matches_permission(rule: &Value, permission: &Value) -> bool {
 }
 fn kind_for_id(id: &str) -> Result<&'static str, Error> {
     for (prefix, kind) in [
+        ("nat-", "natgateway"),
         ("eipalloc-", "elastic-ip"),
         ("vpc-", "vpc"),
         ("subnet-", "subnet"),

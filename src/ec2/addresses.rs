@@ -3,7 +3,11 @@ use super::*;
 pub(super) fn handles(action: &str) -> bool {
     matches!(
         action,
-        "AllocateAddress" | "DescribeAddresses" | "DescribeAddressesAttribute" | "ReleaseAddress"
+        "AllocateAddress"
+            | "DescribeAddresses"
+            | "DescribeAddressesAttribute"
+            | "DisassociateAddress"
+            | "ReleaseAddress"
     )
 }
 
@@ -54,6 +58,33 @@ pub(super) fn control(
                 .expect("address")
                 .remove("tagSet");
             Ok(allocation)
+        }
+        "DisassociateAddress" => {
+            let association = required(input, "AssociationId")?;
+            let address = list(db, ctx, "elastic-ip")?
+                .into_iter()
+                .find(|a| a["associationId"] == association)
+                .ok_or_else(|| {
+                    Error::new(
+                        "InvalidAssociationID.NotFound",
+                        "Elastic IP association does not exist",
+                    )
+                })?;
+            let interface = load(
+                db,
+                ctx,
+                "network-interface",
+                text(&address, "networkInterfaceId"),
+            )?;
+            if interface["requesterManaged"] == true {
+                return Err(Error::new(
+                    "OperationNotPermitted",
+                    "The address is managed by its requesting service",
+                ));
+            }
+            Err(Error::unsupported(
+                "Disassociating unmanaged Elastic IP addresses",
+            ))
         }
         "DescribeAddressesAttribute" => {
             if input["Attribute"]

@@ -1,10 +1,11 @@
+import os
 import ipaddress
 
 from test_ec2_acls import client, failure
 
 
 def test_elastic_ip_allocation_tags_restart_and_scope(emulator):
-    process, endpoint, _ = emulator()
+    process, endpoint, _ = emulator(executable=os.environ.get("AWS_MOCK_EC2_BINARY"))
     ec2 = client(endpoint)
     first = ec2.allocate_address(Domain="vpc", TagSpecifications=[{"ResourceType": "elastic-ip", "Tags": [{"Key": "Name", "Value": "nat"}]}])
     second = ec2.allocate_address()
@@ -25,7 +26,7 @@ def test_elastic_ip_allocation_tags_restart_and_scope(emulator):
     failure("InvalidParameterValue", ec2.release_address, AllocationId=allocation, NetworkBorderGroup="us-west-2")
     for kwargs in [dict(Address="8.8.8.8"), dict(PublicIpv4Pool="custom"), dict(NetworkBorderGroup="us-west-2")]:
         failure("NotImplemented", ec2.allocate_address, **kwargs)
-    process.kill(); process.wait(timeout=15); emulator()
+    process.kill(); process.wait(timeout=15); emulator(executable=os.environ.get("AWS_MOCK_EC2_BINARY"))
     persisted = ec2.describe_addresses(AllocationIds=[allocation])["Addresses"][0]
     assert persisted["Tags"] == [{"Key": "Name", "Value": "updated"}]
     assert persisted["PublicIp"] == first["PublicIp"]
