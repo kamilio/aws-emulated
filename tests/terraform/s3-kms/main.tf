@@ -12,6 +12,10 @@ variable "content" {
   type    = string
   default = "Local encrypted application data"
 }
+variable "managed_key" {
+  type    = bool
+  default = false
+}
 provider "aws" {
   region                      = "us-east-1"
   access_key                  = "test"
@@ -43,7 +47,7 @@ resource "aws_s3_bucket_server_side_encryption_configuration" "app" {
   rule {
     apply_server_side_encryption_by_default {
       sse_algorithm     = "aws:kms"
-      kms_master_key_id = aws_kms_key.app.arn
+      kms_master_key_id = var.managed_key ? null : aws_kms_key.app.arn
     }
     bucket_key_enabled = true
   }
@@ -59,7 +63,7 @@ resource "aws_s3_object" "explicit" {
   key                    = "explicit.txt"
   content                = var.content
   server_side_encryption = "aws:kms"
-  kms_key_id             = aws_kms_key.app.arn
+  kms_key_id             = var.managed_key ? null : aws_kms_key.app.arn
   bucket_key_enabled     = true
   depends_on             = [aws_s3_bucket_versioning.app]
 }

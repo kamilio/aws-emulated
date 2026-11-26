@@ -212,7 +212,10 @@ pub(super) fn object(
             upload
                 .headers
                 .iter()
-                .filter(|(name, _)| name.starts_with("x-amz-server-side-encryption"))
+                .filter(|(name, _)| {
+                    name.starts_with("x-amz-server-side-encryption")
+                        && name.as_str() != encryption::CONTEXT
+                })
                 .map(|(name, value)| (name.as_str(), value.clone())),
         );
         for (name, value) in result {
@@ -445,10 +448,9 @@ pub(super) fn object(
         "x-amz-checksum-type",
         upload.checksum_type.parse().expect("checksum type"),
     );
-    for (name, value) in stored
-        .iter()
-        .filter(|(name, _)| name.starts_with("x-amz-server-side-encryption"))
-    {
+    for (name, value) in stored.iter().filter(|(name, _)| {
+        name.starts_with("x-amz-server-side-encryption") && name.as_str() != encryption::CONTEXT
+    }) {
         response.headers_mut().insert(
             axum::http::HeaderName::from_bytes(name.as_bytes())
                 .map_err(|_| invalid("Invalid encryption header"))?,

@@ -84,7 +84,8 @@ def test_terraform_s3_backend_locking_and_crash_recovery(emulator, tmp_path, enc
         ddb.delete_table(TableName="terraform-locks")
 
 
-def test_terraform_kms_encrypted_objects_lifecycle(emulator, tmp_path):
+@pytest.mark.parametrize("managed_key", [False, True])
+def test_terraform_kms_encrypted_objects_lifecycle(emulator, tmp_path, managed_key):
     terraform = shutil.which("terraform") or str(Path(".tools/terraform").resolve())
     if not Path(terraform).is_file():
         pytest.skip("Terraform is required for the S3/KMS test")
@@ -99,14 +100,16 @@ def test_terraform_kms_encrypted_objects_lifecycle(emulator, tmp_path):
         return result.stdout + result.stderr
 
     run("init", "-lockfile=readonly")
-    variables = ["-var=endpoint=" + endpoint]
+    variables = ["-var=endpoint=" + endpoint, "-var=managed_key=" + str(managed_key).lower()]
     run("apply", "-auto-approve", *variables)
     assert "No changes" in run("plan", "-detailed-exitcode", *variables)
     outputs = json.loads(subprocess.check_output([terraform, "output", "-json"], cwd=work))
     bucket = outputs["bucket"]["value"]
+    kms = boto3.client("kms", endpoint_url=endpoint, aws_access_key_id="test", aws_secret_access_key="test", region_name="us-east-1")
+    expected_key = kms.describe_key(KeyId="alias/aws/s3")["KeyMetadata"]["Arn"] if managed_key else outputs["key_arn"]["value"]
     for name in ("default.txt", "explicit.txt"):
         obj = s3.get_object(Bucket=bucket, Key=name)
-        assert obj["SSEKMSKeyId"] == outputs["key_arn"]["value"]
+        assert obj["SSEKMSKeyId"] == expected_key
         assert obj["Body"].read() == b"Local encrypted application data"
     process.kill()
     process.wait(timeout=10)

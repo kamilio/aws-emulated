@@ -1199,6 +1199,9 @@ fn object_operation(
         result.push(("x-amz-mp-parts-count", count.to_string()));
     }
     for (key, value) in &object.headers {
+        if key == encryption::CONTEXT {
+            continue;
+        }
         if !key.starts_with("x-amz-checksum-")
             || (header(headers, "x-amz-checksum-mode") == "ENABLED" && selected.is_none())
         {

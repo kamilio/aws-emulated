@@ -1,5 +1,7 @@
 import base64
 import hashlib
+import json
+import os
 import sqlite3
 
 import boto3
@@ -143,7 +145,6 @@ def test_invalid_encryption_requests_preserve_existing_data(encrypted):
         {"ServerSideEncryption": "AES256", "SSEKMSKeyId": key["Arn"]},
         {"ServerSideEncryption": "aws:kms", "SSEKMSKeyId": "alias/missing"},
         {"ServerSideEncryption": "aws:kms", "SSEKMSKeyId": key["Arn"].replace("us-east-1", "eu-west-1")},
-        {"ServerSideEncryption": "aws:kms"},
     ]
     for options in requests:
         with pytest.raises(ClientError):
@@ -165,3 +166,83 @@ def test_multipart_copy_reencrypts_with_destination_key(encrypted):
     assert error.value.response["Error"]["Code"] == "KMS.DisabledException"
     s3.complete_multipart_upload(Bucket=bucket, Key="destination", UploadId=upload, MultipartUpload={"Parts": [{"PartNumber": 1, "ETag": part["ETag"], "ChecksumSHA256": part["ChecksumSHA256"]}]})
     assert s3.get_object(Bucket=bucket, Key="destination")["Body"].read() == b"encrypted source"
+
+
+@pytest.mark.parametrize("bucket_key", [False, True])
+def test_managed_key_and_extra_context_persist_and_authenticate(encrypted, emulator, bucket_key):
+    s3, kms, _, bucket, process, database = encrypted
+    extra = {"application": "local development", "tenant": "123"}
+    encoded = base64.b64encode(json.dumps(extra).encode()).decode()
+    written = s3.put_object(Bucket=bucket, Key="managed", Body=b"managed secret", ServerSideEncryption="aws:kms", SSEKMSEncryptionContext=encoded, BucketKeyEnabled=bucket_key)
+    key = kms.describe_key(KeyId="alias/aws/s3")["KeyMetadata"]
+    assert key["KeyManager"] == "AWS"
+    assert written["SSEKMSKeyId"] == key["Arn"]
+    assert written["SSEKMSEncryptionContext"] == encoded
+    with sqlite3.connect(database) as db:
+        cipher = db.execute("SELECT body FROM s3_objects WHERE key='managed'").fetchone()[0]
+    assert b"managed secret" not in cipher
+    context = dict(extra, **{"aws:s3:arn": "arn:aws:s3:::" + bucket + ("" if bucket_key else "/managed")})
+    assert kms.decrypt(CiphertextBlob=cipher, EncryptionContext=context)["Plaintext"] == b"managed secret"
+    with pytest.raises(ClientError):
+        kms.decrypt(CiphertextBlob=cipher, EncryptionContext={"aws:s3:arn": context["aws:s3:arn"]})
+    # Copies use destination context, even when copying the source metadata.
+    copied = s3.copy_object(Bucket=bucket, Key="copy", CopySource={"Bucket": bucket, "Key": "managed"}, ServerSideEncryption="aws:kms")
+    assert copied["SSEKMSKeyId"] == key["Arn"]
+    assert "SSEKMSEncryptionContext" not in copied
+    process.kill(); process.wait(timeout=10); emulator()
+    assert kms.describe_key(KeyId="alias/aws/s3")["KeyMetadata"]["Arn"] == key["Arn"]
+    for name in ["managed", "copy"]:
+        obj = s3.get_object(Bucket=bucket, Key=name)
+        assert obj["Body"].read() == b"managed secret"
+        assert "x-amz-server-side-encryption-context" not in obj["ResponseMetadata"]["HTTPHeaders"]
+    for operation in [kms.disable_key, kms.schedule_key_deletion]:
+        with pytest.raises(ClientError):
+            operation(KeyId=key["Arn"])
+
+
+def test_managed_bucket_default_and_multipart_context_survive_restart(encrypted, emulator):
+    s3, kms, _, bucket, process, _ = encrypted
+    s3.put_bucket_encryption(Bucket=bucket, ServerSideEncryptionConfiguration={"Rules": [{"ApplyServerSideEncryptionByDefault": {"SSEAlgorithm": "aws:kms"}}]})
+    first = s3.put_object(Bucket=bucket, Key="default", Body=b"default key")
+    key = kms.describe_key(KeyId="alias/aws/s3")["KeyMetadata"]
+    assert first["SSEKMSKeyId"] == key["Arn"]
+    extra = base64.b64encode(b'{"application":"multipart"}').decode()
+    upload = s3.create_multipart_upload(Bucket=bucket, Key="multipart-context", SSEKMSEncryptionContext=extra)
+    assert upload["SSEKMSEncryptionContext"] == extra
+    part = s3.upload_part(Bucket=bucket, Key="multipart-context", UploadId=upload["UploadId"], PartNumber=1, Body=b"multipart secret")
+    process.kill(); process.wait(timeout=10); emulator()
+    completed = s3.complete_multipart_upload(Bucket=bucket, Key="multipart-context", UploadId=upload["UploadId"], MultipartUpload={"Parts": [{"PartNumber": 1, "ETag": part["ETag"]}]})
+    assert completed["SSEKMSKeyId"] == key["Arn"]
+    assert "x-amz-server-side-encryption-context" not in completed["ResponseMetadata"]["HTTPHeaders"]
+    assert s3.get_object(Bucket=bucket, Key="multipart-context")["Body"].read() == b"multipart secret"
+    arn = key["Arn"].split(":key/")[0] + ":alias/aws/s3"
+    assert s3.put_object(Bucket=bucket, Key="alias", Body=b"alias", ServerSideEncryption="aws:kms", SSEKMSKeyId=arn)["SSEKMSKeyId"] == key["Arn"]
+
+
+@pytest.mark.parametrize("extra", ["!", base64.b64encode(b'[]').decode(), base64.b64encode(b'{"a":1}').decode(), base64.b64encode(b'{"aws:s3:arn":"override"}').decode(), base64.b64encode(json.dumps({"a": "x" * 8192}).encode()).decode()])
+def test_invalid_context_keeps_existing_object(encrypted, extra):
+    s3, _, _, bucket, _, _ = encrypted
+    s3.put_object(Bucket=bucket, Key="preserved", Body=b"original")
+    with pytest.raises(ClientError):
+        s3.put_object(Bucket=bucket, Key="preserved", Body=b"replacement", ServerSideEncryption="aws:kms", SSEKMSEncryptionContext=extra)
+    assert s3.get_object(Bucket=bucket, Key="preserved")["Body"].read() == b"original"
+
+
+@pytest.mark.skipif(not os.environ.get("AWS_MOCK_S3_BINARY"), reason="Requires an S3-only binary")
+def test_managed_encryption_survives_removing_and_restoring_kms(encrypted, emulator):
+    s3, kms, _, bucket, process, database = encrypted
+    context = base64.b64encode(b'{"application":"modular"}').decode()
+    saved = s3.put_object(Bucket=bucket, Key="managed", Body=b"preserved encrypted data", ServerSideEncryption="aws:kms", SSEKMSEncryptionContext=context)
+    key = saved["SSEKMSKeyId"]
+    process.kill(); process.wait(timeout=10)
+    reduced, _, _ = emulator(executable=os.environ["AWS_MOCK_S3_BINARY"])
+    assert s3.head_object(Bucket=bucket, Key="managed")["SSEKMSKeyId"] == key
+    for operation in [lambda: s3.get_object(Bucket=bucket, Key="managed"), lambda: s3.put_object(Bucket=bucket, Key="managed", Body=b"replacement", ServerSideEncryption="aws:kms")]:
+        with pytest.raises(ClientError) as error:
+            operation()
+        assert error.value.response["Error"]["Code"] == "NotImplemented"
+    s3.put_object(Bucket=bucket, Key="plain", Body=b"S3 only", ServerSideEncryption="AES256")
+    assert s3.get_object(Bucket=bucket, Key="plain")["Body"].read() == b"S3 only"
+    reduced.kill(); reduced.wait(timeout=10); emulator()
+    assert s3.get_object(Bucket=bucket, Key="managed")["Body"].read() == b"preserved encrypted data"
+    assert kms.describe_key(KeyId="alias/aws/s3")["KeyMetadata"]["Arn"] == key
