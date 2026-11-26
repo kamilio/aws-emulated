@@ -6,6 +6,7 @@ use aws_mock::ec2_catalog::{
 pub(crate) use aws_mock::ec2_catalog::{list, load, save};
 mod acls;
 mod addresses;
+mod endpoints;
 pub(crate) mod instances;
 mod keypairs;
 mod metadata;
@@ -45,6 +46,7 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
     let mut db = app.store.lock()?;
     let tx = db.transaction()?;
     let result = match action {
+        action if endpoints::handles(action) => endpoints::control(&tx, ctx, action, input),
         action if nat::handles(action) => nat::control(&tx, ctx, action, input),
         action if addresses::handles(action) => addresses::control(&tx, ctx, action, input),
         action if acls::handles(action) => acls::control(&tx, ctx, action, input),
@@ -165,6 +167,15 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
                 return Err(Error::new(
                     "DependencyViolation",
                     "VPC has a custom network ACL",
+                ));
+            }
+            if list(&tx, ctx, "vpc-endpoint")?
+                .iter()
+                .any(|endpoint| endpoint["vpcId"] == vpc)
+            {
+                return Err(Error::new(
+                    "DependencyViolation",
+                    "VPC has a gateway endpoint",
                 ));
             }
             for kind in ["security-group", "route-table", "network-acl"] {
@@ -719,6 +730,19 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
                     "Route table has associations",
                 ));
             }
+            for mut endpoint in list(&tx, ctx, "vpc-endpoint")? {
+                endpoint["routeTableIdSet"]
+                    .as_array_mut()
+                    .expect("endpoint routes")
+                    .retain(|table| table != id);
+                save(
+                    &tx,
+                    ctx,
+                    "vpc-endpoint",
+                    text(&endpoint, "vpcEndpointId"),
+                    &endpoint,
+                )?;
+            }
             remove(&tx, ctx, "route-table", id)?;
             Ok(json!({"return":true}))
         }
@@ -920,13 +944,18 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
                         load(&tx, ctx, "network-interface", id).is_ok()
                     } else if let Some(id) = route["gatewayId"].as_str().filter(|id| *id != "local")
                     {
-                        load(&tx, ctx, "internet-gateway", id).is_ok_and(|g| {
-                            g["attachmentSet"]
-                                .as_array()
-                                .into_iter()
-                                .flatten()
-                                .any(|a| a["vpcId"] == vpc)
-                        })
+                        if id.starts_with("vpce-") {
+                            load(&tx, ctx, "vpc-endpoint", id)
+                                .is_ok_and(|e| e["state"] == "available")
+                        } else {
+                            load(&tx, ctx, "internet-gateway", id).is_ok_and(|g| {
+                                g["attachmentSet"]
+                                    .as_array()
+                                    .into_iter()
+                                    .flatten()
+                                    .any(|a| a["vpcId"] == vpc)
+                            })
+                        }
                     } else {
                         true
                     };
@@ -1170,6 +1199,12 @@ fn selected(
             "public-ipv4-pool" if kind == "elastic-ip" => "publicIpv4Pool",
             "nat-gateway-id" if kind == "natgateway" => "natGatewayId",
             "connectivity-type" if kind == "natgateway" => "connectivityType",
+            "vpc-endpoint-id" if kind == "vpc-endpoint" => "vpcEndpointId",
+            "vpc-endpoint-type" if kind == "vpc-endpoint" => "vpcEndpointType",
+            "vpc-endpoint-state" if kind == "vpc-endpoint" => "state",
+            "service-region" if kind == "vpc-endpoint" => "serviceRegion",
+            "ip-address-type" if kind == "vpc-endpoint" => "ipAddressType",
+            "service-name" if kind == "vpc-endpoint" => "serviceName",
             "vpc-id" => "vpcId",
             "subnet-id" => "subnetId",
             "network-interface-id" => "networkInterfaceId",
@@ -1411,6 +1446,7 @@ fn matches_permission(rule: &Value, permission: &Value) -> bool {
 }
 fn kind_for_id(id: &str) -> Result<&'static str, Error> {
     for (prefix, kind) in [
+        ("vpce-", "vpc-endpoint"),
         ("nat-", "natgateway"),
         ("eipalloc-", "elastic-ip"),
         ("vpc-", "vpc"),
