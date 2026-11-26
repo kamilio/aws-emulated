@@ -834,6 +834,9 @@ impl Store {
                 status TEXT NOT NULL, available REAL NOT NULL, created REAL NOT NULL
             );
             CREATE INDEX IF NOT EXISTS stepfunctions_executions_due ON stepfunctions_executions(status,available);
+            CREATE TABLE IF NOT EXISTS stepfunctions_events (
+                id INTEGER PRIMARY KEY, account TEXT NOT NULL, region TEXT NOT NULL, document TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS stepfunctions_activities (
                 account TEXT NOT NULL, region TEXT NOT NULL, name TEXT NOT NULL, document TEXT NOT NULL,
                 tags TEXT NOT NULL, PRIMARY KEY(account,region,name)

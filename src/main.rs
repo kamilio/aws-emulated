@@ -309,6 +309,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     Ok(_) => {}
                     Err(error) => tracing::error!(%error,"Step Functions execution failed"),
                 }
+                if let Err(error) = aws_mock::stepfunctions::deliver(&app.store) {
+                    tracing::error!(%error,"Step Functions event delivery failed");
+                }
             }
         })
     };

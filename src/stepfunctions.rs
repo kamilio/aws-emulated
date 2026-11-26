@@ -10,11 +10,13 @@ mod branches;
 mod callbacks;
 mod data;
 mod definition;
+mod events;
 mod executions;
 mod express;
 mod nested;
 mod tasks;
 mod versions;
+pub use events::deliver;
 pub use executions::tick;
 #[cfg(feature = "lambda")]
 pub use tasks::{claim_task, recover_tasks};
@@ -259,7 +261,12 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
     tx.commit()?;
     Ok(result)
 }
-fn request(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
+pub(crate) fn request(
+    db: &Connection,
+    ctx: &Context,
+    action: &str,
+    input: &Value,
+) -> Result<Value, Error> {
     match action {
         "CreateActivity" | "DescribeActivity" | "DeleteActivity" | "ListActivities"
         | "GetActivityTask" => activities::handle(db, ctx, action, input),

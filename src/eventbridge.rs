@@ -9,7 +9,7 @@ mod input;
 use crate::event_pattern as pattern;
 mod schedule;
 mod targets;
-#[cfg(feature = "s3")]
+#[cfg(any(feature = "s3", feature = "stepfunctions"))]
 pub(crate) use targets::route;
 pub use targets::tick;
 

@@ -44,10 +44,18 @@ fn service<'a>(ctx: &Context, resource: &'a str) -> Result<&'a str, Error> {
     }
     if parts[3] != ctx.region || parts[4] != ctx.account {
         return Err(invalid(
-            "SQS, SNS, Lambda and Kinesis targets must belong to this account and region",
+            "SQS, SNS, Lambda, Kinesis and Step Functions targets must belong to this account and region",
         ));
     }
     match parts[2] {
+        "states"
+            if matches!(parts.len(), 7 | 8)
+                && parts[5] == "stateMachine"
+                && !parts[6].is_empty()
+                && parts.get(7).is_none_or(|value| !value.is_empty()) =>
+        {
+            Ok("states")
+        }
         "kinesis" if parts.len() == 6 => {
             name(
                 parts[5]
@@ -67,7 +75,7 @@ fn service<'a>(ctx: &Context, resource: &'a str) -> Result<&'a str, Error> {
             Ok("lambda")
         }
         _ => Err(Error::unsupported(
-            "EventBridge target type; supported targets are event buses, SQS, standard SNS, Lambda and Kinesis",
+            "EventBridge target type; supported targets are event buses, SQS, standard SNS, Lambda, Kinesis and Step Functions",
         )),
     }
 }
@@ -91,6 +99,9 @@ fn validate(ctx: &Context, target: &Value) -> Result<(), Error> {
         return Err(invalid(
             "Cross-account bus targets do not support input transformations",
         ));
+    }
+    if kind == "states" && target.get("RoleArn").is_none() {
+        return Err(invalid("Step Functions targets require RoleArn"));
     }
     if let Some(v) = target.get("RoleArn") {
         role(ctx, v)?;
@@ -329,6 +340,16 @@ fn send(
                 true,
             )
         }
+        #[cfg(feature = "stepfunctions")]
+        "states" => {
+            crate::stepfunctions::request(
+                _db,
+                ctx,
+                "StartExecution",
+                &json!({"stateMachineArn":target["Arn"],"input":_payload}),
+            )?;
+            Ok(())
+        }
         #[cfg(feature = "kinesis")]
         "kinesis" => {
             let partition =
@@ -400,7 +421,10 @@ fn dead_letter(
                 "ERROR_CODE",
                 if _error.code.contains("NotFound")
                     || _error.code.contains("NonExistent")
-                    || _error.code == "QueueDoesNotExist"
+                    || matches!(
+                        _error.code.as_str(),
+                        "QueueDoesNotExist" | "StateMachineDoesNotExist"
+                    )
                 {
                     "NO_RESOURCE"
                 } else if _error.code.contains("AccessDenied") {

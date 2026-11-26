@@ -168,7 +168,8 @@ fn complete(
         "DELETE FROM stepfunctions_tasks WHERE execution=?1",
         [required(doc, "executionArn")?],
     )?;
-    history(db, required(doc, "executionArn")?, kind, details)
+    history(db, required(doc, "executionArn")?, kind, details)?;
+    events::emit(db, doc)
 }
 pub(super) fn handle(
     db: &Connection,
@@ -257,6 +258,7 @@ pub(super) fn handle(
             "ExecutionStarted",
             json!({"input":raw,"inputDetails":{"truncated":false},"roleArn":snapshot["roleArn"]}),
         )?;
+        events::emit(db, &doc)?;
         return Ok(json!({"executionArn":execution_arn,"startDate":clock}));
     }
     if action == "ListExecutions" {
