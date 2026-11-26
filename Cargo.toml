@@ -33,7 +33,7 @@ route53 = ["dep:percent-encoding", "dep:roxmltree", "dep:hickory-proto", "dep:ch
 acm = ["dep:base64", "dep:x509-parser", "dep:tokio-rustls", "dep:rcgen", "dep:rsa", "dep:rand", "dep:sha2"]
 msk = ["dep:flate2", "dep:lz4", "dep:snap", "dep:zstd", "dep:ring", "dep:hmac", "dep:tokio-rustls", "ec2", "dep:bytes", "dep:kafka-protocol", "dep:reqwest", "dep:sha2", "dep:serde", "dep:percent-encoding"]
 sts = ["dep:chrono", "dep:base64"]
-kms = ["dep:aes-gcm", "dep:base64", "dep:chrono"]
+kms = ["dep:aes-gcm", "dep:base64", "dep:chrono", "dep:rsa", "dep:rand", "dep:sha2", "sha2/oid", "dep:p256", "dep:p384", "dep:p521", "dep:k256", "dep:ed25519-dalek"]
 secretsmanager = ["dep:base64"]
 iam = ["dep:chrono", "dep:percent-encoding", "dep:sha2"]
 ssm = ["dep:base64", "dep:regex"]
@@ -54,6 +54,11 @@ stepfunctions = ["dep:base64", "dep:chrono", "dep:sha2", "dep:regex", "dep:serde
 apigatewayv2 = ["dep:base64", "dep:chrono", "dep:percent-encoding", "dep:reqwest", "dep:serde_yaml_ng", "dep:ring"]
 
 [dependencies]
+p256 = { version = "0.13", features = ["ecdsa", "pkcs8"], optional = true }
+p384 = { version = "0.13", features = ["ecdsa", "pkcs8"], optional = true }
+p521 = { version = "0.13", features = ["ecdsa", "pkcs8"], optional = true }
+k256 = { version = "0.13", features = ["ecdsa", "pkcs8"], optional = true }
+ed25519-dalek = { version = "2.2", features = ["rand_core", "digest", "pkcs8"], optional = true }
 lz4 = { version = "1", optional = true }
 snap = { version = "1", optional = true }
 zstd = { version = "0.13", optional = true }

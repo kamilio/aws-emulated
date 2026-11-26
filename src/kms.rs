@@ -1,4 +1,5 @@
-//! Persistent symmetric KMS keys and local AWS-compatible cryptographic operations.
+//! Persistent KMS keys and local AWS-compatible cryptographic operations.
+mod signing;
 use crate::{Context, Error, Store};
 use aes_gcm::{
     Aes256Gcm, KeyInit,
@@ -86,8 +87,11 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                     "The key usage is incompatible with the key spec",
                 ));
             }
-            if spec != "SYMMETRIC_DEFAULT" || usage != "ENCRYPT_DECRYPT" {
-                return Err(Error::unsupported("KMS asymmetric and HMAC keys"));
+            let signing = usage == "SIGN_VERIFY" && signing::algorithms(spec).is_some();
+            if !(spec == "SYMMETRIC_DEFAULT" && usage == "ENCRYPT_DECRYPT") && !signing {
+                return Err(Error::unsupported(
+                    "KMS asymmetric encryption, HMAC, and key-agreement keys",
+                ));
             }
             if input["MultiRegion"] == true
                 || input.get("CustomKeyStoreId").is_some()
@@ -104,12 +108,25 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                 return Err(validation("Description is too long"));
             }
             let id = uuid::Uuid::new_v4().to_string();
-            let metadata = json!({"AWSAccountId":ctx.account,"KeyId":id,"Arn":arn(ctx,"key",&id),"CreationDate":now(),"Enabled":true,"Description":description,"KeyUsage":"ENCRYPT_DECRYPT","KeyState":"Enabled","Origin":"AWS_KMS","KeyManager":"CUSTOMER","CustomerMasterKeySpec":"SYMMETRIC_DEFAULT","KeySpec":"SYMMETRIC_DEFAULT","EncryptionAlgorithms":["SYMMETRIC_DEFAULT"],"MultiRegion":false});
+            let mut metadata = json!({"AWSAccountId":ctx.account,"KeyId":id,"Arn":arn(ctx,"key",&id),"CreationDate":now(),"Enabled":true,"Description":description,"KeyUsage":"ENCRYPT_DECRYPT","KeyState":"Enabled","Origin":"AWS_KMS","KeyManager":"CUSTOMER","CustomerMasterKeySpec":"SYMMETRIC_DEFAULT","KeySpec":"SYMMETRIC_DEFAULT","EncryptionAlgorithms":["SYMMETRIC_DEFAULT"],"MultiRegion":false});
             let policy=input["Policy"].as_str().map(str::to_owned).unwrap_or_else(||json!({"Version":"2012-10-17","Id":"key-default-1","Statement":[{"Sid":"Enable IAM User Permissions","Effect":"Allow","Principal":{"AWS":format!("arn:{}:iam::{}:root",ctx.partition(),ctx.account)},"Action":"kms:*","Resource":"*"}]}).to_string());
             validate_policy(&policy)?;
             let mut tags = BTreeMap::new();
             add_tags(&mut tags, input.get("Tags"))?;
-            let material = random(32)?;
+            let material = if signing {
+                metadata["KeyUsage"] = json!(usage);
+                metadata["KeySpec"] = json!(spec);
+                metadata["CustomerMasterKeySpec"] = json!(spec);
+                metadata
+                    .as_object_mut()
+                    .expect("metadata")
+                    .remove("EncryptionAlgorithms");
+                metadata["SigningAlgorithms"] =
+                    json!(signing::algorithms(spec).expect("signing spec"));
+                signing::generate(spec)?
+            } else {
+                random(32)?
+            };
             tx.execute("INSERT INTO kms_keys(id,account,region,metadata,material,policy,tags,rotation) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",params![id,ctx.account,ctx.region,metadata.to_string(),material,policy,serde_json::to_string(&tags)?,json!({"KeyRotationEnabled":false,"RotationPeriodInDays":365}).to_string()])?;
             json!({"KeyMetadata":metadata})
         }
@@ -258,6 +275,9 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
             }
             match action {
                 "DescribeKey" => json!({"KeyMetadata":key.metadata}),
+                "GetPublicKey" => signing::public_key(&key)?,
+                "Sign" => signing::sign(&key, input)?,
+                "Verify" => signing::verify(&key, input)?,
                 "Encrypt" => {
                     algorithm(input, "EncryptionAlgorithm")?;
                     let plaintext = decode(input, "Plaintext")?;
@@ -321,10 +341,20 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                 }
                 "GetKeyRotationStatus" => {
                     let mut rotation = key.rotation.clone();
+                    if key.metadata["KeyState"] == "PendingDeletion" {
+                        rotation["KeyRotationEnabled"] = json!(false);
+                    }
+                    if key.metadata["KeySpec"] != "SYMMETRIC_DEFAULT" {
+                        rotation
+                            .as_object_mut()
+                            .expect("rotation")
+                            .remove("RotationPeriodInDays");
+                    }
                     rotation["KeyId"] = key.metadata["Arn"].clone();
                     json!(rotation)
                 }
                 "EnableKeyRotation" | "DisableKeyRotation" => {
+                    rotation_supported(&key)?;
                     usable(&key)?;
                     key.rotation["KeyRotationEnabled"] = json!(action == "EnableKeyRotation");
                     if action == "EnableKeyRotation" {
@@ -472,8 +502,27 @@ fn mutable(key: &Key) -> Result<(), Error> {
     Ok(())
 }
 
+fn symmetric(key: &Key) -> Result<(), Error> {
+    if key.metadata["KeySpec"] != "SYMMETRIC_DEFAULT" {
+        return Err(Error::new(
+            "InvalidKeyUsageException",
+            "This operation requires a symmetric encryption key",
+        ));
+    }
+    Ok(())
+}
+fn rotation_supported(key: &Key) -> Result<(), Error> {
+    if key.metadata["KeySpec"] != "SYMMETRIC_DEFAULT" {
+        return Err(Error::new(
+            "UnsupportedOperationException",
+            "Automatic rotation is only supported for symmetric encryption keys",
+        ));
+    }
+    Ok(())
+}
 fn encrypt(key: &Key, plaintext: &[u8], context: Option<&Value>) -> Result<Vec<u8>, Error> {
     usable(key)?;
+    symmetric(key)?;
     let aad = encryption_context(context)?;
     let cipher = Aes256Gcm::new_from_slice(&key.material)
         .map_err(|_| Error::internal("Invalid stored key material"))?;
@@ -529,6 +578,7 @@ fn decrypt(
         ));
     }
     usable(&key)?;
+    symmetric(&key)?;
     let aad = encryption_context(context)?;
     let cipher = Aes256Gcm::new_from_slice(&key.material)
         .map_err(|_| Error::internal("Invalid stored key material"))?;
@@ -700,6 +750,7 @@ fn page(field: &str, values: Vec<Value>, input: &Value, max: i64) -> Result<Valu
 pub(crate) fn key_arn(db: &Connection, ctx: &Context, id: &str) -> Result<String, Error> {
     let key = load(db, ctx, id)?;
     usable(&key)?;
+    symmetric(&key)?;
     Ok(key.metadata["Arn"].as_str().expect("key ARN").to_owned())
 }
 
