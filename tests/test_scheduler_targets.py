@@ -1,4 +1,5 @@
 import json
+import os
 import time
 
 import pytest
@@ -108,3 +109,25 @@ def test_scheduler_paths_do_not_shadow_s3_bucket_objects(emulator):
         assert s3.get_object(Bucket=bucket, Key=key)['Body'].read() == b's3 data'
         response = requests.get(endpoint+'/'+bucket+'/'+key, timeout=5)
         assert response.status_code == 200 and response.content == b's3 data'
+
+
+@pytest.mark.skipif(os.environ.get('AWS_MOCK_TEST_LAMBDA') != '1', reason='Requires Docker and the official Lambda Python image')
+def test_scheduler_executes_real_lambda_alias_and_delivers_application_result(emulator):
+    from test_lambda_runtime import create, deployment
+    _, endpoint, _ = boot(emulator)
+    api, functions, sqs = [client(endpoint, name) for name in ['scheduler', 'lambda', 'sqs']]
+    create(functions, 'scheduled-runtime', 'def handler(event, context):\n return {"received":event,"version":context.function_version}\n', Publish=True)
+    alias = functions.create_alias(FunctionName='scheduled-runtime', Name='live', FunctionVersion='1')['AliasArn']
+    url, arn = queue(sqs, 'scheduled-runtime-results')
+    functions.put_function_event_invoke_config(FunctionName='scheduled-runtime', Qualifier='live', MaximumRetryAttempts=0, DestinationConfig={'OnSuccess': {'Destination': arn}})
+    request = config('runtime', target=alias)
+    api.create_schedule(**request)
+    record = json.loads(messages(sqs, url, wait=15)[0]['Body'])
+    assert record['responsePayload'] == {'received': {'hello': 'scheduled'}, 'version': '1'}
+    assert record['requestContext']['functionArn'] == alias
+    functions.update_function_code(FunctionName='scheduled-runtime', ZipFile=deployment('def handler(event, context):\n return {"updated":True,"version":context.function_version}\n'), Publish=True)
+    functions.update_alias(FunctionName='scheduled-runtime', Name='live', FunctionVersion='2')
+    api.create_schedule(**dict(request, Name='runtime-updated'))
+    record = json.loads(messages(sqs, url, wait=15)[0]['Body'])
+    assert record['responsePayload'] == {'updated': True, 'version': '2'}
+    functions.delete_function(FunctionName='scheduled-runtime')
