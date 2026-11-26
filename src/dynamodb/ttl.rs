@@ -101,6 +101,7 @@ pub fn expire(store: &Store) -> Result<usize, Error> {
             params![id, key],
         )?;
     }
+    pitr::finish(&tx)?;
     tx.commit()?;
     Ok(items.len())
 }

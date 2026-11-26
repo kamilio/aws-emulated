@@ -386,6 +386,40 @@ impl Store {
                 size INTEGER NOT NULL,
                 PRIMARY KEY(table_id,key)
             );
+            CREATE TABLE IF NOT EXISTS dynamodb_pitr (
+                table_id INTEGER PRIMARY KEY REFERENCES dynamodb_tables(id) ON DELETE CASCADE,
+                earliest REAL NOT NULL, days INTEGER NOT NULL, pruned REAL NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS dynamodb_pitr_items (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                table_id INTEGER NOT NULL REFERENCES dynamodb_pitr(table_id) ON DELETE CASCADE,
+                key TEXT NOT NULL, item TEXT, size INTEGER NOT NULL, created REAL
+            );
+            CREATE INDEX IF NOT EXISTS dynamodb_pitr_items_lookup ON dynamodb_pitr_items(table_id,key,created,seq);
+            CREATE INDEX IF NOT EXISTS dynamodb_pitr_items_pending ON dynamodb_pitr_items(created) WHERE created IS NULL;
+            CREATE TABLE IF NOT EXISTS dynamodb_pitr_descriptions (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                table_id INTEGER NOT NULL REFERENCES dynamodb_pitr(table_id) ON DELETE CASCADE,
+                description TEXT NOT NULL, created REAL
+            );
+            CREATE INDEX IF NOT EXISTS dynamodb_pitr_descriptions_lookup ON dynamodb_pitr_descriptions(table_id,created,seq);
+            CREATE INDEX IF NOT EXISTS dynamodb_pitr_descriptions_pending ON dynamodb_pitr_descriptions(created) WHERE created IS NULL;
+            CREATE TRIGGER IF NOT EXISTS dynamodb_pitr_insert AFTER INSERT ON dynamodb_items BEGIN
+                INSERT INTO dynamodb_pitr_items(table_id,key,item,size)
+                SELECT NEW.table_id,NEW.key,NEW.item,NEW.size FROM dynamodb_pitr WHERE table_id=NEW.table_id;
+            END;
+            CREATE TRIGGER IF NOT EXISTS dynamodb_pitr_update AFTER UPDATE ON dynamodb_items WHEN NEW.item!=OLD.item BEGIN
+                INSERT INTO dynamodb_pitr_items(table_id,key,item,size)
+                SELECT NEW.table_id,NEW.key,NEW.item,NEW.size FROM dynamodb_pitr WHERE table_id=NEW.table_id;
+            END;
+            CREATE TRIGGER IF NOT EXISTS dynamodb_pitr_delete AFTER DELETE ON dynamodb_items BEGIN
+                INSERT INTO dynamodb_pitr_items(table_id,key,item,size)
+                SELECT OLD.table_id,OLD.key,NULL,0 FROM dynamodb_pitr WHERE table_id=OLD.table_id;
+            END;
+            CREATE TRIGGER IF NOT EXISTS dynamodb_pitr_description AFTER UPDATE OF description ON dynamodb_tables WHEN NEW.description!=OLD.description BEGIN
+                INSERT INTO dynamodb_pitr_descriptions(table_id,description)
+                SELECT NEW.id,NEW.description FROM dynamodb_pitr WHERE table_id=NEW.id;
+            END;
             CREATE TABLE IF NOT EXISTS dynamodb_ttl (
                 table_id INTEGER PRIMARY KEY REFERENCES dynamodb_tables(id) ON DELETE CASCADE,
                 attribute TEXT NOT NULL

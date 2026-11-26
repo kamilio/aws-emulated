@@ -215,6 +215,7 @@ def test_workflow_item_stream_and_checkpoint_commit_together(emulator,name):
     from test_stepfunctions import client as workflows, machine, start, finished, history
     process,endpoint,database=emulator();ddb,streams,arn,shard=setup(endpoint,name)
     api=workflows(endpoint)
+    ddb.update_continuous_backups(TableName=name,PointInTimeRecoverySpecification={'PointInTimeRecoveryEnabled':True})
     state_machine=machine(api,{'Write':{'Type':'Task','Resource':'arn:aws:states:::dynamodb:putItem','Parameters':{'TableName':name,'Item':{'pk':{'S':'once'}}},'End':True}})['stateMachineArn']
     with sqlite3.connect(database) as db:
         db.execute("CREATE TRIGGER fail_workflow_checkpoint BEFORE UPDATE ON stepfunctions_executions BEGIN SELECT RAISE(ABORT,'injected workflow checkpoint failure'); END")
@@ -224,10 +225,16 @@ def test_workflow_item_stream_and_checkpoint_commit_together(emulator,name):
     assert 'injected workflow checkpoint failure' in log.read_text()
     assert ddb.scan(TableName=name)['Items']==[]
     assert records(streams,arn,shard)==[]
+    with sqlite3.connect(database) as db:
+        assert db.execute('SELECT count(*) FROM dynamodb_pitr_items').fetchone()[0]==0
     assert [e['type'] for e in history(api,execution)]==['ExecutionStarted']
     process.kill();process.wait(timeout=10)
     with sqlite3.connect(database) as db:db.execute('DROP TRIGGER fail_workflow_checkpoint')
     emulator();finished(api,execution)
+    with sqlite3.connect(database) as db:
+        assert db.execute('SELECT count(*) FROM dynamodb_pitr_items WHERE created IS NOT NULL').fetchone()[0]==1
+    ddb.restore_table_to_point_in_time(SourceTableName=name,TargetTableName=name+'-restored',UseLatestRestorableTime=True)
+    assert ddb.scan(TableName=name+'-restored')['Items']==[{'pk':{'S':'once'}}]
     assert ddb.scan(TableName=name)['Items']==[{'pk':{'S':'once'}}]
     events=records(streams,arn,shard)
     assert len(events)==1 and events[0]['eventName']=='INSERT'

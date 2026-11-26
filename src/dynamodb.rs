@@ -2,6 +2,7 @@
 mod expressions;
 mod indexes;
 mod legacy;
+mod pitr;
 mod query;
 pub mod streams;
 mod transactions;
@@ -115,6 +116,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
     let tx = db.transaction()?;
     let result = match action {
         "CreateTable" => create(&tx, ctx, input)?,
+        "RestoreTableToPointInTime" => pitr::restore(&tx, ctx, input)?,
         "TransactGetItems" | "TransactWriteItems" => transactions::handle(&tx, ctx, action, input)?,
         "ListTables" => {
             let limit = limit(input, "Limit", 100, 100)?;
@@ -241,8 +243,8 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                 "DescribeTimeToLive" | "UpdateTimeToLive" => {
                     ttl::handle(&tx, &table, action, input)?
                 }
-                "DescribeContinuousBackups" => {
-                    json!({"ContinuousBackupsDescription":{"ContinuousBackupsStatus":"ENABLED","PointInTimeRecoveryDescription":{"PointInTimeRecoveryStatus":"DISABLED"}}})
+                "DescribeContinuousBackups" | "UpdateContinuousBackups" => {
+                    pitr::handle(&tx, &table, action, input)?
                 }
                 "Scan" => scan(&tx, &table, input)?,
                 "Query" => query::handle(&tx, &table, input)?,
@@ -252,6 +254,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
             }
         }
     };
+    pitr::finish(&tx)?;
     tx.commit()?;
     Ok(result)
 }
@@ -778,9 +781,11 @@ pub(crate) fn workflow_task(
 ) -> Result<Value, Error> {
     legacy::validate_generation(input)?;
     let table = load(db, ctx, required(input, "TableName")?)?;
-    match action {
+    let result = match action {
         "PutItem" | "GetItem" | "DeleteItem" => item_action(db, &table, action, input),
         "UpdateItem" => update::handle(db, &table, input),
         _ => Err(Error::unsupported(action)),
-    }
+    }?;
+    pitr::finish(db)?;
+    Ok(result)
 }
