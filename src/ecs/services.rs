@@ -24,25 +24,48 @@ pub(super) fn handle(
                 "service",
                 &format!("{}/{name}", required(&cluster, "clusterName")?),
             );
-            let definition = definitions::load(db, ctx, required(input, "taskDefinition")?)?;
-            if definition["status"] != "ACTIVE" {
-                return Err(invalid("A new service requires an ACTIVE task definition"));
+            if let Some(token) = input.get("clientToken")
+                && !token.as_str().is_some_and(|v| {
+                    !v.is_empty() && v.len() <= 36 && v.bytes().all(|b| (33..=126).contains(&b))
+                })
+            {
+                return Err(invalid(
+                    "clientToken must contain 1 to 36 printable ASCII characters",
+                ));
             }
+            let selected_definition = required(input, "taskDefinition")?;
             let mut parameters = input.clone();
             parameters
                 .as_object_mut()
                 .expect("object")
                 .remove("clientToken");
             parameters["cluster"] = json!(cluster_arn);
-            parameters["taskDefinition"] = definition["taskDefinitionArn"].clone();
             if let Some((doc, internal)) = load_optional(db, ctx, cluster_arn, &service_arn)?
                 && doc["status"] != "INACTIVE"
             {
+                if doc["status"] == "DRAINING" {
+                    return Err(invalid("Unable to Start a service that is still Draining."));
+                }
+                // Retry against the original selector resolution, even when a
+                // family advanced or the original revision is pending deletion.
+                let original = required(&internal["createParameters"], "taskDefinition")?;
+                let family_revision = original.rsplit('/').next().unwrap_or(original);
+                let family = family_revision
+                    .rsplit_once(':')
+                    .map_or(family_revision, |(name, _)| name);
+                if [original, family_revision, family].contains(&selected_definition) {
+                    parameters["taskDefinition"] = json!(original);
+                }
                 if internal["createParameters"] == parameters {
                     return Ok(json!({"service":doc}));
                 }
                 return Err(invalid("Creation of service was not idempotent"));
             }
+            let definition = definitions::load(db, ctx, selected_definition)?;
+            if definition["status"] != "ACTIVE" {
+                return Err(invalid("A new service requires an ACTIVE task definition"));
+            }
+            parameters["taskDefinition"] = definition["taskDefinitionArn"].clone();
             let mut doc = json!({"serviceArn":service_arn,"serviceName":name,"clusterArn":cluster_arn,"status":"ACTIVE","desiredCount":0,"runningCount":0,"pendingCount":0,"taskDefinition":definition["taskDefinitionArn"],"launchType":"EC2","schedulingStrategy":"REPLICA","deploymentController":{"type":"ECS"},"deploymentConfiguration":{"maximumPercent":200,"minimumHealthyPercent":100},"enableExecuteCommand":false,"enableECSManagedTags":false,"propagateTags":"NONE","healthCheckGracePeriodSeconds":0,"availabilityZoneRebalancing":"DISABLED","loadBalancers":[],"serviceRegistries":[],"placementConstraints":[],"placementStrategy":[],"capacityProviderStrategy":[],"events":[],"deployments":[],"createdAt":now(),"tags":[]});
             if input.get("desiredCount").is_none() {
                 return Err(invalid("desiredCount is required for REPLICA services"));
@@ -521,7 +544,7 @@ fn reconcile_one(tasks: &Tasks, ctx: &Context, cluster: &str, arn: &str) -> Resu
                 None
             };
             if let Some(task) = stop {
-                internal["pending"] = json!({"action":"StopTask","request":{"cluster":cluster,"task":task["taskArn"],"reason":"Stopped by ECS service deployment"}});
+                internal["pending"] = json!({"action":"StopTask","request":{"cluster":cluster,"task":task["taskArn"],"reason":format!("Scaling activity initiated by (deployment {})",required(task,"startedBy")?)}});
             } else if doc["status"] == "ACTIVE" && current.len() < desired && live.len() < maximum {
                 let recent_failure = all.iter().any(|t| {
                     t["startedBy"] == primary

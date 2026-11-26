@@ -39,6 +39,7 @@ def test_service_scales_rolls_replaces_failed_tasks_and_recovers_real_containers
     for arn in old:
         stopped = wait(api, arn, 'STOPPED')
         assert stopped['stopCode'] == 'ServiceSchedulerInitiated'
+        assert stopped['stoppedReason'] == f"Scaling activity initiated by (deployment {created['deployments'][0]['id']})"
     # Deregistration/deletion must not break desired-count changes or replacement.
     api.deregister_task_definition(taskDefinition=second['taskDefinitionArn'])
     api.delete_task_definitions(taskDefinitions=[second['taskDefinitionArn']])
@@ -130,3 +131,17 @@ def test_s3_only_build_preserves_service_history_and_running_containers(runtime,
     assert restored['containers'][0]['runtimeId'] == before['containers'][0]['runtimeId']
     assert api.list_service_deployments(cluster='app', service='web')['serviceDeployments'] == history
     api.delete_service(cluster='app', service='web', force=True); settled(api, inactive=True); empty(owner)
+
+
+def test_create_retry_cannot_reuse_a_service_name_while_it_is_draining(runtime):
+    _, endpoint, _, owner = runtime
+    api = client(endpoint); api.create_cluster(clusterName='app'); app(api)
+    request = dict(desiredCount=1, clientToken='draining')
+    service(api, **request); settled(api)
+    api.delete_service(cluster='app', service='web', force=True)
+    with pytest.raises(ClientError) as error: service(api, **request)
+    assert error.value.response['Error']['Code'] == 'InvalidParameterException'
+    assert error.value.response['Error']['Message'] == 'Unable to Start a service that is still Draining.'
+    settled(api, inactive=True); empty(owner)
+    service(api, desiredCount=0); settled(api)
+    api.delete_service(cluster='app', service='web'); settled(api, inactive=True)
