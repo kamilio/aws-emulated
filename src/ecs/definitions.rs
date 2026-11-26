@@ -274,6 +274,7 @@ fn validate(value: &mut Value) -> Result<(), Error> {
         required(container, "image")?;
         secrets::validate(container)?;
         health::validate(container)?;
+        dependencies::validate_timeout(container)?;
         if container.get("essential").is_none() {
             container["essential"] = json!(true);
         }
@@ -359,56 +360,7 @@ fn validate(value: &mut Value) -> Result<(), Error> {
     if !essential {
         return Err(invalid("At least one container must be essential"));
     }
-    let mut completed = BTreeSet::new();
-    loop {
-        let before = completed.len();
-        for container in containers.iter() {
-            let dependencies = container.get("dependsOn").map_or(Ok(&[][..]), |v| {
-                v.as_array()
-                    .map(Vec::as_slice)
-                    .ok_or_else(|| invalid("Invalid container dependencies"))
-            })?;
-            for dep in dependencies {
-                let name = required(dep, "containerName")?;
-                if !names.contains(name)
-                    || !matches!(
-                        required(dep, "condition")?,
-                        "START" | "COMPLETE" | "SUCCESS" | "HEALTHY"
-                    )
-                {
-                    return Err(invalid("Invalid container dependency"));
-                }
-                let target = containers
-                    .iter()
-                    .find(|c| c["name"] == name)
-                    .expect("validated dependency");
-                if matches!(dep["condition"].as_str(), Some("COMPLETE" | "SUCCESS"))
-                    && target["essential"] == true
-                {
-                    return Err(invalid(
-                        "Completion dependencies must reference nonessential containers",
-                    ));
-                }
-                if dep["condition"] == "HEALTHY" && target.get("healthCheck").is_none() {
-                    return Err(invalid(
-                        "HEALTHY dependencies require a container health check",
-                    ));
-                }
-            }
-            if dependencies
-                .iter()
-                .all(|v| completed.contains(v["containerName"].as_str().unwrap_or_default()))
-            {
-                completed.insert(required(container, "name")?.to_owned());
-            }
-        }
-        if completed.len() == containers.len() {
-            break;
-        }
-        if completed.len() == before {
-            return Err(invalid("Container dependencies contain a cycle"));
-        }
-    }
+    dependencies::order(containers)?;
     let fargate = network == "awsvpc"
         && fargate_size(value)
         && value["ipcMode"].is_null()
@@ -419,6 +371,8 @@ fn validate(value: &mut Value) -> Result<(), Error> {
             .iter()
             .all(|c| {
                 c["privileged"] != true
+                    && c.get("startTimeout")
+                        .is_none_or(|v| v.as_u64().is_some_and(|v| (2..=120).contains(&v)))
                     && ["links", "dockerSecurityOptions", "extraHosts"]
                         .iter()
                         .all(|field| {

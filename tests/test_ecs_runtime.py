@@ -178,6 +178,9 @@ def test_completion_write_failure_crash_recovers_same_native_container(runtime, 
     start(emulator)
     restored = wait(api, arn, 'RUNNING')
     assert restored['containers'][0]['runtimeId'].startswith(before[0])
+    from datetime import datetime
+    native_start = json.loads(docker('inspect', before[0]))[0]['State']['StartedAt']
+    assert abs(restored['startedAt'].timestamp() - datetime.fromisoformat(native_start.replace('Z', '+00:00')).timestamp()) < .001
     assert api.run_task(cluster='app', taskDefinition='app', clientToken='recover')['tasks'][0]['taskArn'] == arn
     api.stop_task(cluster='app', task=arn); wait(api, arn, 'STOPPED'); empty(owner)
 

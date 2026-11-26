@@ -526,8 +526,10 @@ impl Tasks {
         let definitions = internal["definition"]["containerDefinitions"]
             .as_array()
             .expect("containers");
-        let mut states = vec![];
-        for (index, name) in names.iter().enumerate() {
+        let order = dependencies::order(definitions)?;
+        let mut states = vec![None; names.len()];
+        for &index in &order {
+            let name = &names[index];
             // Observe cancellation between slow Docker calls.
             {
                 let db = self.store.lock()?;
@@ -550,6 +552,31 @@ impl Tasks {
                 }
                 Err(error) => return Err(error),
             };
+            if state.is_none()
+                && (!pending || task["containers"][index].get("runtimeId").is_some())
+                && task["desiredStatus"] == "RUNNING"
+            {
+                task["desiredStatus"] = json!("STOPPED");
+                task["stopCode"] = json!("EssentialContainerExited");
+                task["stoppedReason"] = json!("A local task container was removed");
+            }
+            states[index] = state.clone();
+            if pending
+                && task["desiredStatus"] == "RUNNING"
+                && state
+                    .as_ref()
+                    .is_none_or(|v| v["State"]["Status"] == "created")
+            {
+                match dependencies::ready(index, definitions, &states) {
+                    Ok(true) => {}
+                    Ok(false) => continue,
+                    Err(error) => {
+                        task["desiredStatus"] = json!("STOPPED");
+                        task["stopCode"] = json!("TaskFailedToStart");
+                        task["stoppedReason"] = json!(error.message);
+                    }
+                }
+            }
             if state.is_none() && pending && task["desiredStatus"] == "RUNNING" {
                 if definitions[index]["secrets"]
                     .as_array()
@@ -616,21 +643,18 @@ impl Tasks {
                 task["stoppedReason"] =
                     json!(format!("Cannot initialize awslogs: {}", error.message));
             }
-            if let Some(value) = &state {
-                if value["State"]["Status"] == "created" && task["desiredStatus"] == "RUNNING" {
-                    match self.command(&["start".into(), name.clone()]).await {
-                        Ok(_) => state = self.inspect(name, &arn).await?,
-                        Err(error) => {
-                            task["desiredStatus"] = json!("STOPPED");
-                            task["stopCode"] = json!("TaskFailedToStart");
-                            task["stoppedReason"] = json!(error.message);
-                        }
+            if let Some(value) = &state
+                && value["State"]["Status"] == "created"
+                && task["desiredStatus"] == "RUNNING"
+            {
+                match self.command(&["start".into(), name.clone()]).await {
+                    Ok(_) => state = self.inspect(name, &arn).await?,
+                    Err(error) => {
+                        task["desiredStatus"] = json!("STOPPED");
+                        task["stopCode"] = json!("TaskFailedToStart");
+                        task["stoppedReason"] = json!(error.message);
                     }
                 }
-            } else if !pending && task["desiredStatus"] == "RUNNING" {
-                task["desiredStatus"] = json!("STOPPED");
-                task["stopCode"] = json!("EssentialContainerExited");
-                task["stoppedReason"] = json!("A local task container was removed");
             }
             if let Some(value) = &state
                 && value["State"]["Status"] == "exited"
@@ -644,10 +668,11 @@ impl Tasks {
                     required(&definitions[index], "name")?
                 ));
             }
-            states.push(state);
+            states[index] = state;
         }
         let stopping = task["desiredStatus"] == "STOPPED";
-        for (index, name) in names.iter().enumerate() {
+        for &index in order.iter().rev() {
+            let name = &names[index];
             if stopping
                 && states[index]
                     .as_ref()
@@ -668,6 +693,8 @@ impl Tasks {
                 container["runtimeId"] = state["Id"].clone();
                 container["lastStatus"] = json!(if state["State"]["Running"] == true {
                     "RUNNING"
+                } else if state["State"]["Status"] == "created" && !stopping {
+                    "PENDING"
                 } else {
                     "STOPPED"
                 });
@@ -702,16 +729,26 @@ impl Tasks {
             definitions,
             task["containers"].as_array().expect("containers")
         ));
+        let waiting = states
+            .iter()
+            .any(|v| v.as_ref().is_none_or(|v| v["State"]["Status"] == "created"));
         if task.get("startedAt").is_none()
-            && states.iter().flatten().any(|state| {
-                state["State"]["StartedAt"]
-                    .as_str()
-                    .is_some_and(|v| !v.starts_with("0001-"))
-            })
+            && (!waiting || stopping)
+            && let Some(started) = states
+                .iter()
+                .flatten()
+                .filter_map(dependencies::started_at)
+                .max_by(f64::total_cmp)
         {
-            task["startedAt"] = json!(now());
+            task["startedAt"] = json!(started);
         }
-        task["lastStatus"] = json!(if stopping { "STOPPED" } else { "RUNNING" });
+        task["lastStatus"] = json!(if stopping {
+            "STOPPED"
+        } else if waiting {
+            "PENDING"
+        } else {
+            "RUNNING"
+        });
         if stopping {
             if task.get("stoppedAt").is_none() {
                 task["stoppedAt"] = json!(now());
@@ -1172,8 +1209,8 @@ pub(super) fn validate_run(input: &Value, definition: &Value) -> Result<(), Erro
         logs::validate(container, launch)?;
         secrets::validate_run(container)?;
         health::validate(container)?;
+        dependencies::validate_timeout(container)?;
         for field in [
-            "dependsOn",
             "environmentFiles",
             "repositoryCredentials",
             "linuxParameters",

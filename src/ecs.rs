@@ -8,6 +8,7 @@ use std::collections::BTreeSet;
 mod capacity;
 mod credentials;
 mod definitions;
+mod dependencies;
 mod deployments;
 mod health;
 mod logs;
