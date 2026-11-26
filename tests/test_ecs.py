@@ -70,6 +70,9 @@ def test_cluster_pagination_tokens_and_invalid_requests_are_atomic(emulator):
     for kwargs in [dict(settings=[{'name': 'wrong', 'value': 'enabled'}]), dict(settings=[{'name': 'containerInsights', 'value': 'typo'}]), dict(tags=[{'key': 'same'}, {'key': 'same'}]), dict(capacityProviders=['missing']), dict(capacityProviders=['FARGATE'], defaultCapacityProviderStrategy=[{'capacityProvider': 'FARGATE', 'weight': 0}])]:
         with pytest.raises(ClientError): api.create_cluster(clusterName='invalid', **kwargs)
     assert len(api.list_clusters()['clusterArns']) == 3
+    raw = requests.post(endpoint, headers={'x-amz-target': 'AmazonEC2ContainerServiceV20141113.CreateCluster'}, json=['bad'], timeout=5)
+    assert raw.status_code == 400
+    assert len(api.list_clusters()['clusterArns']) == 3
     with pytest.raises(ClientError): api.describe_clusters(clusters=['a'], include=['WRONG'])
     raw = requests.post(endpoint, headers={'x-amz-target': 'AmazonEC2ContainerServiceV20141113.ListClusters'}, json={'maxResults': 0}, timeout=5)
     assert raw.status_code == 400 and raw.headers['content-type'] == 'application/x-amz-json-1.1'

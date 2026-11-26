@@ -6,8 +6,13 @@ use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
 mod definitions;
+mod runtime;
+pub use runtime::Tasks;
 
 pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
+    if !input.is_object() {
+        return Err(invalid("Expected a JSON object"));
+    }
     let mut db = store.lock()?;
     let tx = db.transaction()?;
     let result = match action {
@@ -64,7 +69,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                                     "drainingEC2ServiceCount",
                                     "drainingFargateServiceCount"
                                 ]
-                                .map(|name| json!({"name":name,"value":"0"}))
+                                .map(|name| json!({"name":name,"value":match name {"runningEC2TasksCount"=>cluster["runningTasksCount"].as_u64().unwrap_or(0),"pendingEC2TasksCount"=>cluster["pendingTasksCount"].as_u64().unwrap_or(0),_=>0}.to_string()}))
                             );
                         }
                         if include.contains(&"ATTACHMENTS") {
@@ -118,6 +123,17 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
         }
         "DeleteCluster" => {
             let mut cluster = cluster(&tx, ctx, required(input, "cluster")?)?;
+            let running: bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM ecs_tasks WHERE cluster=?1 AND json_extract(document,'$.lastStatus')!='STOPPED')",[required(&cluster,"clusterArn")?],|r|r.get(0))?;
+            if running {
+                return Err(Error::new(
+                    "ClusterContainsTasksException",
+                    "Stop the cluster tasks before deleting it",
+                ));
+            }
+            tx.execute(
+                "DELETE FROM ecs_requests WHERE cluster=?1",
+                [required(&cluster, "clusterArn")?],
+            )?;
             cluster["status"] = json!("INACTIVE");
             save_cluster(&tx, ctx, &cluster)?;
             json!({"cluster":cluster})
@@ -134,8 +150,18 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                 return Err(invalid("resourceArn must be an ARN"));
             }
             let is_cluster = resource.starts_with(&arn(ctx, "cluster", ""));
+            let is_task = resource.starts_with(&arn(ctx, "task", ""));
             let mut value = if is_cluster {
                 cluster(&tx, ctx, resource)?
+            } else if is_task {
+                let saved: Option<String> = tx
+                    .query_row(
+                        "SELECT document FROM ecs_tasks WHERE account=?1 AND region=?2 AND arn=?3",
+                        params![ctx.account, ctx.region, resource],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                serde_json::from_str(&saved.ok_or_else(|| invalid("Task not found"))?)?
             } else {
                 definitions::load(&tx, ctx, resource)?
             };
@@ -162,6 +188,11 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
             } else {
                 if is_cluster {
                     save_cluster(&tx, ctx, &value)?;
+                } else if is_task {
+                    tx.execute(
+                        "UPDATE ecs_tasks SET document=?1 WHERE arn=?2",
+                        params![value.to_string(), resource],
+                    )?;
                 } else {
                     definitions::save(&tx, ctx, &value)?;
                 }
@@ -269,9 +300,12 @@ fn load_cluster(db: &Connection, ctx: &Context, name: &str) -> Result<Option<Val
             |r| r.get(0),
         )
         .optional()?;
-    saved
-        .map(|s| serde_json::from_str(&s).map_err(Into::into))
-        .transpose()
+    let Some(saved) = saved else { return Ok(None) };
+    let mut value: Value = serde_json::from_str(&saved)?;
+    let (running,pending):(i64,i64)=db.query_row("SELECT coalesce(sum(json_extract(document,'$.lastStatus')='RUNNING'),0),coalesce(sum(json_extract(document,'$.lastStatus')='PENDING'),0) FROM ecs_tasks WHERE cluster=?1",[required(&value,"clusterArn")?],|r|Ok((r.get(0)?,r.get(1)?)))?;
+    value["runningTasksCount"] = json!(running);
+    value["pendingTasksCount"] = json!(pending);
+    Ok(Some(value))
 }
 fn cluster(db: &Connection, ctx: &Context, name: &str) -> Result<Value, Error> {
     load_cluster(db, ctx, name)?.ok_or_else(missing_cluster)

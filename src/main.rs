@@ -80,7 +80,7 @@ struct Args {
     #[cfg(feature = "ec2")]
     #[arg(long, env = "AWS_MOCK_QEMU_IMG", default_value = "qemu-img")]
     qemu_img: PathBuf,
-    #[cfg(feature = "lambda")]
+    #[cfg(any(feature = "lambda", feature = "ecs"))]
     #[arg(long, env = "AWS_MOCK_DOCKER", default_value = "docker")]
     docker: PathBuf,
     /// Address of this process as seen from Lambda containers on the Docker host network.
@@ -121,6 +121,8 @@ struct App {
     databases: rds::Databases,
     #[cfg(feature = "lambda")]
     functions: Arc<lambda::Runtimes>,
+    #[cfg(feature = "ecs")]
+    tasks: Arc<aws_mock::ecs::Tasks>,
     #[cfg(feature = "lambda")]
     function_urls: lambda::Urls,
     #[cfg(feature = "sqs")]
@@ -164,7 +166,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     #[cfg(feature = "lambda")]
     let functions = Arc::new(lambda::Runtimes::new(
-        args.docker,
+        args.docker.clone(),
         &args.data,
         address.ip(),
         args.lambda_runtime_host,
@@ -179,7 +181,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         None
     };
+    #[cfg(feature = "ecs")]
+    let tasks = Arc::new(aws_mock::ecs::Tasks::new(
+        store.clone(),
+        args.docker,
+        &args.data,
+    )?);
+    #[cfg(feature = "ecs")]
+    let ecs_worker = {
+        let tasks = tasks.clone();
+        tokio::spawn(async move {
+            loop {
+                if let Err(error) = tasks.tick().await {
+                    tracing::warn!(%error,"ECS task worker will retry");
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
+        })
+    };
     let app = Arc::new(App {
+        #[cfg(feature = "ecs")]
+        tasks,
         #[cfg(feature = "route53")]
         dns_address: dns_server.as_ref().map(|server| server.address),
         #[cfg(feature = "elbv2")]
@@ -604,6 +626,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         mapping_worker.abort();
         let _ = mapping_worker.await;
     }
+    #[cfg(feature = "ecs")]
+    {
+        ecs_worker.abort();
+        let _ = ecs_worker.await;
+    }
     #[cfg(feature = "lambda")]
     {
         lambda_worker.abort();
@@ -845,7 +872,7 @@ async fn dispatch(
         #[cfg(feature = "logs")]
         "logs" => logs::handle(&app.store, &context, &request.action, &request.input),
         #[cfg(feature = "ecs")]
-        "ecs" => aws_mock::ecs::handle(&app.store, &context, &request.action, &request.input),
+        "ecs" => app.tasks.handle(&context, &request.action, &request.input),
         #[cfg(feature = "dynamodb")]
         "dynamodb" => dynamodb::handle(&app.store, &context, &request.action, &request.input),
         #[cfg(feature = "dynamodb")]

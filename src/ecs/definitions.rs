@@ -136,7 +136,7 @@ pub(super) fn handle(
                     Ok(mut value) if value["status"]=="INACTIVE"=>{
                         value["status"]=json!("DELETE_IN_PROGRESS");value["deleteRequestedAt"]=json!(now());
                         save(db,ctx,&value)?;
-                        db.execute("UPDATE ecs_task_definitions SET deleted=1 WHERE arn=?1",[required(&value,"taskDefinitionArn")?])?;
+                        db.execute("UPDATE ecs_task_definitions SET deleted=NOT EXISTS(SELECT 1 FROM ecs_tasks WHERE json_extract(document,'$.taskDefinitionArn')=?1 AND json_extract(document,'$.lastStatus')!='STOPPED') WHERE arn=?1",[required(&value,"taskDefinitionArn")?])?;
                         value.as_object_mut().expect("definition").remove("tags");deleted.push(value);
                     }
                     Ok(_)=>failures.push(json!({"arn":name,"reason":"CLIENT_ERROR","detail":"The task definition must be INACTIVE before deletion"})),
@@ -297,6 +297,14 @@ fn validate(value: &mut Value) -> Result<(), Error> {
             if env["value"].as_str().is_none() {
                 return Err(invalid("Environment values must be strings"));
             }
+        }
+        if network == "none"
+            && !container["portMappings"]
+                .as_array()
+                .expect("ports")
+                .is_empty()
+        {
+            return Err(invalid("Port mappings require a network interface"));
         }
         for mapping in container["portMappings"].as_array_mut().expect("ports") {
             let port = mapping["containerPort"]

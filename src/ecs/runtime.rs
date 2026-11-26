@@ -1,0 +1,858 @@
+use super::*;
+use sha2::{Digest, Sha256};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+use tokio::process::Command;
+
+pub struct Tasks {
+    store: Arc<Store>,
+    docker: PathBuf,
+    owner: String,
+}
+impl Tasks {
+    pub fn new(
+        store: Arc<Store>,
+        docker: PathBuf,
+        database: &Path,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let path = std::fs::canonicalize(database)?;
+        Ok(Self {
+            store,
+            docker,
+            owner: format!("{:x}", Sha256::digest(path.as_os_str().as_encoded_bytes())),
+        })
+    }
+    pub fn handle(&self, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
+        if !matches!(
+            action,
+            "RunTask" | "DescribeTasks" | "ListTasks" | "StopTask"
+        ) {
+            return super::handle(&self.store, ctx, action, input);
+        }
+        if !input.is_object() {
+            return Err(invalid("Expected a JSON object"));
+        }
+        let mut db = self.store.lock()?;
+        let tx = db.transaction()?;
+        let selector = input
+            .get("cluster")
+            .map_or(Ok("default"), |_| required(input, "cluster"))?;
+        let cluster = cluster(&tx, ctx, selector)?;
+        let cluster_arn = required(&cluster, "clusterArn")?;
+        let result = match action {
+            "RunTask" => {
+                if cluster["status"] != "ACTIVE" {
+                    return Err(missing_cluster());
+                }
+                let count = input
+                    .get("count")
+                    .map_or(Some(1), Value::as_u64)
+                    .filter(|n| *n > 0 && *n <= 10)
+                    .ok_or_else(|| invalid("count must be between 1 and 10"))?;
+                let token = input
+                    .get("clientToken")
+                    .map(|v| {
+                        v.as_str()
+                            .filter(|v| !v.is_empty() && v.len() <= 64)
+                            .ok_or_else(|| invalid("Invalid clientToken"))
+                    })
+                    .transpose()?;
+                let mut parameters = input.clone();
+                parameters
+                    .as_object_mut()
+                    .expect("input")
+                    .remove("clientToken");
+                // Replays return the original tasks even if a family alias has
+                // advanced or the original definition was deregistered.
+                let fingerprint =
+                    format!("{:x}", Sha256::digest(parameters.to_string().as_bytes()));
+                if let Some(token) = token {
+                    let previous:Option<(String,String)>=tx.query_row("SELECT fingerprint,tasks FROM ecs_requests WHERE account=?1 AND region=?2 AND cluster=?3 AND token=?4 AND expires>?5",params![ctx.account,ctx.region,cluster_arn,token,now()],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+                    if let Some((previous, ids)) = previous {
+                        if previous != fingerprint {
+                            return Err(Error::new(
+                                "ConflictException",
+                                "The clientToken was used with different parameters",
+                            ));
+                        }
+                        let ids: Vec<String> = serde_json::from_str(&ids)?;
+                        let tasks = ids
+                            .iter()
+                            .map(|id| load_task(&tx, ctx, cluster_arn, id))
+                            .collect::<Result<Vec<_>, _>>()?;
+                        return Ok(json!({"tasks":tasks,"failures":[]}));
+                    }
+                }
+                let definition = definitions::load(&tx, ctx, required(input, "taskDefinition")?)?;
+                if definition["status"] != "ACTIVE" {
+                    return Err(invalid("The task definition must be ACTIVE"));
+                }
+                validate_run(input, &definition)?;
+                let mut tasks = vec![];
+                for _ in 0..count {
+                    let id = uuid::Uuid::new_v4().simple().to_string();
+                    let task_arn = arn(
+                        ctx,
+                        "task",
+                        &format!("{}/{id}", required(&cluster, "clusterName")?),
+                    );
+                    let mut containers = vec![];
+                    let mut names = vec![];
+                    for (index, container) in definition["containerDefinitions"]
+                        .as_array()
+                        .expect("containers")
+                        .iter()
+                        .enumerate()
+                    {
+                        names.push(format!(
+                            "aws-emulated-ecs-{}-{id}-{index}",
+                            &self.owner[..12]
+                        ));
+                        containers.push(json!({"containerArn":arn(ctx,"container",&format!("{}/{}/{}",required(&cluster,"clusterName")?,id,uuid::Uuid::new_v4().simple())),"taskArn":task_arn,"name":container["name"],"image":container["image"],"cpu":container["cpu"].as_u64().unwrap_or(0).to_string(),"lastStatus":"PENDING","healthStatus":"UNKNOWN","networkBindings":[],"networkInterfaces":[]}));
+                    }
+                    for (index, container) in definition["containerDefinitions"]
+                        .as_array()
+                        .expect("containers")
+                        .iter()
+                        .enumerate()
+                    {
+                        let overrides = input["overrides"]["containerOverrides"]
+                            .as_array()
+                            .and_then(|v| v.iter().find(|v| v["name"] == container["name"]));
+                        for field in ["cpu", "memory", "memoryReservation"] {
+                            if let Some(value) = overrides
+                                .and_then(|v| v.get(field))
+                                .or_else(|| container.get(field))
+                                .and_then(Value::as_u64)
+                            {
+                                containers[index][field] = json!(value.to_string());
+                            }
+                        }
+                    }
+                    let mut task = json!({"taskArn":task_arn,"clusterArn":cluster_arn,"taskDefinitionArn":definition["taskDefinitionArn"],"version":1,"createdAt":now(),"desiredStatus":"RUNNING","lastStatus":"PENDING","launchType":"EC2","healthStatus":"UNKNOWN","enableExecuteCommand":false,"group":input.get("group").cloned().unwrap_or(json!(format!("family:{}",required(&definition,"family")?))),"overrides":input.get("overrides").cloned().unwrap_or(json!({"containerOverrides":[]})),"containers":containers,"tags":input.get("tags").map(tags).transpose()?.unwrap_or(json!([]))});
+                    for field in ["cpu", "memory"] {
+                        if let Some(v) = definition.get(field) {
+                            task[field] = v.clone();
+                        }
+                    }
+                    if let Some(value) = input.get("startedBy") {
+                        task["startedBy"] = value.clone();
+                    }
+                    if input["propagateTags"] == "TASK_DEFINITION" {
+                        let mut inherited =
+                            definition["tags"].as_array().cloned().unwrap_or_default();
+                        for tag in task["tags"].as_array().expect("tags") {
+                            inherited.retain(|v| v["key"] != tag["key"]);
+                            inherited.push(tag.clone());
+                        }
+                        task["tags"] = tags(&json!(inherited))?;
+                    }
+                    let internal = json!({"definition":definition,"names":names,"cleaned":false});
+                    tx.execute("INSERT INTO ecs_tasks(account,region,cluster,arn,document,internal) VALUES (?1,?2,?3,?4,?5,?6)",params![ctx.account,ctx.region,cluster_arn,task_arn,task.to_string(),internal.to_string()])?;
+                    tasks.push(task);
+                }
+                if let Some(token) = token {
+                    let ids = tasks
+                        .iter()
+                        .map(|v| v["taskArn"].clone())
+                        .collect::<Vec<_>>();
+                    tx.execute("INSERT INTO ecs_requests(account,region,cluster,token,fingerprint,tasks,expires) VALUES (?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(account,region,cluster,token) DO UPDATE SET fingerprint=excluded.fingerprint,tasks=excluded.tasks,expires=excluded.expires",params![ctx.account,ctx.region,cluster_arn,token,fingerprint,json!(ids).to_string(),now()+86400.0])?;
+                }
+                json!({"tasks":tasks,"failures":[]})
+            }
+            "DescribeTasks" => {
+                let include = includes(input, &["TAGS"])?;
+                let mut tasks = vec![];
+                let mut failures = vec![];
+                for id in strings(&input["tasks"], 100)? {
+                    match load_task(&tx, ctx, cluster_arn, &id) {
+                        Ok(mut task) => {
+                            if !include.contains(&"TAGS") {
+                                task.as_object_mut().expect("task").remove("tags");
+                            }
+                            tasks.push(task);
+                        }
+                        Err(error) if error.code == "InvalidParameterException" => {
+                            failures.push(json!({"arn":id,"reason":"MISSING"}))
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+                json!({"tasks":tasks,"failures":failures})
+            }
+            "ListTasks" => {
+                let desired = input.get("desiredStatus").map_or(Ok("RUNNING"), |v| {
+                    v.as_str().ok_or_else(|| invalid("Invalid desiredStatus"))
+                })?;
+                if !matches!(desired, "RUNNING" | "PENDING" | "STOPPED") {
+                    return Err(invalid("Invalid desiredStatus"));
+                }
+                if input.get("containerInstance").is_some() || input.get("serviceName").is_some() {
+                    return Err(Error::unsupported(
+                        "ECS service and container-instance task filters",
+                    ));
+                }
+                let mut stmt=tx.prepare("SELECT document FROM ecs_tasks WHERE account=?1 AND region=?2 AND cluster=?3 ORDER BY arn")?;
+                let docs = stmt
+                    .query_map(params![ctx.account, ctx.region, cluster_arn], |r| {
+                        r.get::<_, String>(0)
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+                let mut values = vec![];
+                for doc in docs {
+                    let task: Value = serde_json::from_str(&doc)?;
+                    if task["desiredStatus"] != desired {
+                        continue;
+                    }
+                    if input
+                        .get("startedBy")
+                        .is_some_and(|v| task["startedBy"] != *v)
+                        || input
+                            .get("launchType")
+                            .is_some_and(|v| task["launchType"] != *v)
+                    {
+                        continue;
+                    }
+                    if let Some(family) = input.get("family") {
+                        let wanted = format!(
+                            "{}/{}:",
+                            arn(ctx, "task-definition", "").trim_end_matches('/'),
+                            family.as_str().ok_or_else(|| invalid("Invalid family"))?
+                        );
+                        if !required(&task, "taskDefinitionArn")?.starts_with(&wanted) {
+                            continue;
+                        }
+                    }
+                    values.push(task["taskArn"].clone());
+                }
+                page(ctx, action, input, "taskArns", values)?
+            }
+            "StopTask" => {
+                let mut task = load_task(&tx, ctx, cluster_arn, required(input, "task")?)?;
+                if task["desiredStatus"] != "STOPPED" {
+                    task["desiredStatus"] = json!("STOPPED");
+                    task["lastStatus"] = json!("STOPPING");
+                    task["stoppingAt"] = json!(now());
+                    task["stopCode"] = json!("UserInitiated");
+                    task["stoppedReason"] = input
+                        .get("reason")
+                        .cloned()
+                        .unwrap_or(json!("Task stopped by user"));
+                    save_task(&tx, &task)?;
+                }
+                json!({"task":task})
+            }
+            _ => unreachable!(),
+        };
+        tx.commit()?;
+        Ok(result)
+    }
+    async fn command(&self, args: &[String]) -> Result<Vec<u8>, Error> {
+        let output = tokio::time::timeout(
+            Duration::from_secs(120),
+            Command::new(&self.docker)
+                .args(args)
+                .kill_on_drop(true)
+                .stdin(std::process::Stdio::null())
+                .output(),
+        )
+        .await
+        .map_err(|_| Error::new("DockerOperationTimedOut", "Docker operation timed out"))?
+        .map_err(|e| Error::internal(format!("Cannot run Docker: {e}")))?;
+        if !output.status.success() {
+            return Err(Error::internal(format!(
+                "Docker failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+                    .chars()
+                    .take(2048)
+                    .collect::<String>()
+            )));
+        }
+        Ok(output.stdout)
+    }
+    async fn inspect(&self, name: &str, task: &str) -> Result<Option<Value>, Error> {
+        let found = self
+            .command(&[
+                "ps".into(),
+                "-aq".into(),
+                "--filter".into(),
+                format!("name=^/{name}$"),
+            ])
+            .await?;
+        if found.is_empty() {
+            return Ok(None);
+        }
+        let data = self.command(&["inspect".into(), name.into()]).await?;
+        let mut values: Vec<Value> = serde_json::from_slice(&data)?;
+        let value = values
+            .pop()
+            .ok_or_else(|| Error::internal("Missing Docker inspection"))?;
+        if value["Config"]["Labels"]["aws-emulated.ecs.owner"] != self.owner
+            || value["Config"]["Labels"]["aws-emulated.ecs.task"] != task
+        {
+            return Err(Error::new(
+                "ContainerOwnershipConflict",
+                "Docker container name belongs to another owner",
+            ));
+        }
+        Ok(Some(value))
+    }
+    pub async fn tick(&self) -> Result<(), Error> {
+        let rows = {
+            let db = self.store.lock()?;
+            let mut stmt=db.prepare("SELECT arn,document,internal FROM ecs_tasks WHERE json_extract(internal,'$.cleaned')=0 ORDER BY arn")?;
+            stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?
+        };
+        for (arn, doc, internal) in rows {
+            let task: Value = serde_json::from_str(&doc)?;
+            let internal: Value = serde_json::from_str(&internal)?;
+            if let Err(error) = self.reconcile(task, internal).await {
+                tracing::warn!(%arn,%error,"ECS task reconciliation will retry");
+            }
+        }
+        Ok(())
+    }
+    async fn reconcile(&self, mut task: Value, mut internal: Value) -> Result<(), Error> {
+        let arn = required(&task, "taskArn")?.to_owned();
+        let names: Vec<String> = serde_json::from_value(internal["names"].clone())?;
+        let definitions = internal["definition"]["containerDefinitions"]
+            .as_array()
+            .expect("containers");
+        let pending = task["lastStatus"] == "PENDING";
+        let mut states = vec![];
+        for (index, name) in names.iter().enumerate() {
+            // Observe cancellation between slow Docker calls.
+            {
+                let db = self.store.lock()?;
+                let latest: String =
+                    db.query_row("SELECT document FROM ecs_tasks WHERE arn=?1", [&arn], |r| {
+                        r.get(0)
+                    })?;
+                let latest: Value = serde_json::from_str(&latest)?;
+                if latest["desiredStatus"] == "STOPPED" {
+                    task = latest;
+                }
+            }
+            let mut state = match self.inspect(name, &arn).await {
+                Ok(value) => value,
+                Err(error) if error.code == "ContainerOwnershipConflict" => {
+                    task["desiredStatus"] = json!("STOPPED");
+                    task["stopCode"] = json!("TaskFailedToStart");
+                    task["stoppedReason"] = json!(error.message);
+                    None
+                }
+                Err(error) => return Err(error),
+            };
+            if state.is_none() && pending && task["desiredStatus"] == "RUNNING" {
+                let args = self.create_arguments(
+                    name,
+                    &arn,
+                    &internal["definition"],
+                    &definitions[index],
+                    &task["overrides"],
+                )?;
+                match self.command(&args).await {
+                    Ok(_) => state = self.inspect(name, &arn).await?,
+                    Err(error) => {
+                        // A recovered create may have raced a Docker request
+                        // issued before the previous emulator process exited.
+                        state = self.inspect(name, &arn).await?;
+                        if state.is_none() {
+                            if error.code == "DockerOperationTimedOut" {
+                                return Err(error);
+                            }
+                            task["desiredStatus"] = json!("STOPPED");
+                            task["stopCode"] = json!("TaskFailedToStart");
+                            task["stoppedReason"] = json!(error.message);
+                        }
+                    }
+                }
+            }
+            if self.store.lock()?.query_row("SELECT json_extract(document,'$.desiredStatus')='STOPPED' FROM ecs_tasks WHERE arn=?1",[&arn],|r|r.get::<_,bool>(0))? {
+                task["desiredStatus"]=json!("STOPPED");
+            }
+            if let Some(value) = &state {
+                if value["State"]["Status"] == "created" && task["desiredStatus"] == "RUNNING" {
+                    match self.command(&["start".into(), name.clone()]).await {
+                        Ok(_) => state = self.inspect(name, &arn).await?,
+                        Err(error) => {
+                            task["desiredStatus"] = json!("STOPPED");
+                            task["stopCode"] = json!("TaskFailedToStart");
+                            task["stoppedReason"] = json!(error.message);
+                        }
+                    }
+                }
+            } else if !pending && task["desiredStatus"] == "RUNNING" {
+                task["desiredStatus"] = json!("STOPPED");
+                task["stopCode"] = json!("EssentialContainerExited");
+                task["stoppedReason"] = json!("A local task container was removed");
+            }
+            if let Some(value) = &state
+                && value["State"]["Status"] == "exited"
+                && definitions[index]["essential"] == true
+                && task["desiredStatus"] == "RUNNING"
+            {
+                task["desiredStatus"] = json!("STOPPED");
+                task["stopCode"] = json!("EssentialContainerExited");
+                task["stoppedReason"] = json!(format!(
+                    "Essential container {} exited",
+                    required(&definitions[index], "name")?
+                ));
+            }
+            states.push(state);
+        }
+        let stopping = task["desiredStatus"] == "STOPPED";
+        for (index, name) in names.iter().enumerate() {
+            if stopping
+                && states[index]
+                    .as_ref()
+                    .is_some_and(|v| v["State"]["Running"] == true)
+            {
+                let timeout = definitions[index]["stopTimeout"]
+                    .as_u64()
+                    .unwrap_or(5)
+                    .to_string();
+                self.command(&["stop".into(), "-t".into(), timeout, name.clone()])
+                    .await?;
+                states[index] = self.inspect(name, &arn).await?;
+            }
+            let container = &mut task["containers"][index];
+            if let Some(state) = &states[index] {
+                container["runtimeId"] = state["Id"].clone();
+                container["lastStatus"] = json!(if state["State"]["Running"] == true {
+                    "RUNNING"
+                } else {
+                    "STOPPED"
+                });
+                if state["State"]["Status"] == "exited" {
+                    container["exitCode"] = state["State"]["ExitCode"].clone();
+                }
+                let mut bindings = vec![];
+                if let Some(ports) = state["NetworkSettings"]["Ports"].as_object() {
+                    for (key, values) in ports {
+                        let Some((port, protocol)) = key.split_once('/') else {
+                            continue;
+                        };
+                        for binding in values.as_array().into_iter().flatten() {
+                            bindings.push(json!({"bindIP":binding["HostIp"],"hostPort":binding["HostPort"].as_str().and_then(|v|v.parse::<u16>().ok()),"containerPort":port.parse::<u16>().ok(),"protocol":protocol}));
+                        }
+                    }
+                }
+                if internal["definition"]["networkMode"] == "host" {
+                    for port in definitions[index]["portMappings"]
+                        .as_array()
+                        .expect("ports")
+                    {
+                        bindings.push(json!({"bindIP":"0.0.0.0","containerPort":port["containerPort"],"hostPort":port["hostPort"],"protocol":port["protocol"]}));
+                    }
+                }
+                container["networkBindings"] = json!(bindings);
+            } else if stopping {
+                container["lastStatus"] = json!("STOPPED");
+            }
+        }
+        if task.get("startedAt").is_none()
+            && states.iter().flatten().any(|state| {
+                state["State"]["StartedAt"]
+                    .as_str()
+                    .is_some_and(|v| !v.starts_with("0001-"))
+            })
+        {
+            task["startedAt"] = json!(now());
+        }
+        task["lastStatus"] = json!(if stopping { "STOPPED" } else { "RUNNING" });
+        if stopping {
+            if task.get("stoppedAt").is_none() {
+                task["stoppedAt"] = json!(now());
+                task["executionStoppedAt"] = json!(now());
+            }
+        } else if task.get("connectivityAt").is_none() {
+            task["connectivity"] = json!("CONNECTED");
+            task["connectivityAt"] = json!(now());
+        }
+        // StopTask wins over a concurrent observation of RUNNING.
+        {
+            let mut db = self.store.lock()?;
+            let tx = db.transaction()?;
+            let latest: String =
+                tx.query_row("SELECT document FROM ecs_tasks WHERE arn=?1", [&arn], |r| {
+                    r.get(0)
+                })?;
+            let latest: Value = serde_json::from_str(&latest)?;
+            if latest["desiredStatus"] == "STOPPED" && !stopping {
+                return Ok(());
+            }
+            task["tags"] = latest["tags"].clone();
+            if latest["desiredStatus"] == "STOPPED" && latest["stopCode"] == "UserInitiated" {
+                for field in ["stopCode", "stoppedReason", "stoppingAt"] {
+                    if let Some(value) = latest.get(field) {
+                        task[field] = value.clone();
+                    }
+                }
+            }
+            if task != latest {
+                task["version"] = json!(latest["version"].as_u64().unwrap_or(0) + 1);
+                save_task(&tx, &task)?;
+            }
+            tx.commit()?;
+        }
+        if stopping {
+            for (name, state) in names.iter().zip(&states) {
+                if state.is_some() {
+                    self.command(&["rm".into(), "-v".into(), name.clone()])
+                        .await?;
+                }
+            }
+            internal["cleaned"] = json!(true);
+            self.store.lock()?.execute(
+                "UPDATE ecs_tasks SET internal=?1 WHERE arn=?2",
+                params![internal.to_string(), arn],
+            )?;
+            self.store.lock()?.execute("UPDATE ecs_task_definitions SET deleted=1 WHERE json_extract(document,'$.status')='DELETE_IN_PROGRESS' AND NOT EXISTS(SELECT 1 FROM ecs_tasks WHERE json_extract(ecs_tasks.document,'$.taskDefinitionArn')=ecs_task_definitions.arn AND json_extract(ecs_tasks.document,'$.lastStatus')!='STOPPED')",[])?;
+        }
+        Ok(())
+    }
+    fn create_arguments(
+        &self,
+        name: &str,
+        arn: &str,
+        definition: &Value,
+        container: &Value,
+        overrides: &Value,
+    ) -> Result<Vec<String>, Error> {
+        let mut args = vec![
+            "create".into(),
+            "--name".into(),
+            name.into(),
+            "--label".into(),
+            format!("aws-emulated.ecs.owner={}", self.owner),
+            "--label".into(),
+            format!("aws-emulated.ecs.task={arn}"),
+            "--network".into(),
+            required(definition, "networkMode")?.into(),
+        ];
+        let container_override = overrides["containerOverrides"]
+            .as_array()
+            .and_then(|v| v.iter().find(|v| v["name"] == container["name"]));
+        let memory = container_override
+            .and_then(|v| v["memory"].as_u64())
+            .or_else(|| container["memory"].as_u64())
+            .or_else(|| definition["memory"].as_str().and_then(|v| v.parse().ok()));
+        if let Some(memory) = memory {
+            args.extend(["--memory".into(), format!("{memory}m")]);
+        }
+        let cpu = container_override
+            .and_then(|v| v["cpu"].as_u64())
+            .or_else(|| container["cpu"].as_u64())
+            .unwrap_or(0);
+        args.extend(["--cpu-shares".into(), cpu.max(2).to_string()]);
+        if let Some(cpu) = definition["cpu"]
+            .as_str()
+            .and_then(|v| v.parse::<u64>().ok())
+        {
+            args.extend(["--cpus".into(), (cpu as f64 / 1024.0).to_string()]);
+        }
+        if let Some(memory) = container["memoryReservation"].as_u64() {
+            args.extend(["--memory-reservation".into(), format!("{memory}m")]);
+        }
+        if let Some(arch) = definition["runtimePlatform"]["cpuArchitecture"].as_str() {
+            args.extend([
+                "--platform".into(),
+                format!("linux/{}", if arch == "ARM64" { "arm64" } else { "amd64" }),
+            ]);
+        }
+        for (field, flag) in [
+            ("user", "--user"),
+            ("workingDirectory", "--workdir"),
+            ("hostname", "--hostname"),
+        ] {
+            if let Some(v) = container[field].as_str() {
+                args.extend([flag.into(), v.into()]);
+            }
+        }
+        if container["readonlyRootFilesystem"] == true {
+            args.push("--read-only".into());
+        }
+        let mut environment = container["environment"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        if let Some(extra) = container_override.and_then(|v| v["environment"].as_array()) {
+            for env in extra {
+                environment.retain(|v| v["name"] != env["name"]);
+                environment.push(env.clone());
+            }
+        }
+        for env in environment {
+            args.extend([
+                "--env".into(),
+                format!(
+                    "{}={}",
+                    required(&env, "name")?,
+                    env["value"]
+                        .as_str()
+                        .ok_or_else(|| invalid("Invalid environment override"))?
+                ),
+            ]);
+        }
+        if let Some(labels) = container["dockerLabels"].as_object() {
+            for (key, value) in labels {
+                args.extend([
+                    "--label".into(),
+                    format!(
+                        "{key}={}",
+                        value
+                            .as_str()
+                            .ok_or_else(|| invalid("Invalid Docker label"))?
+                    ),
+                ]);
+            }
+        }
+        for port in container["portMappings"].as_array().expect("ports") {
+            if definition["networkMode"] == "bridge" {
+                args.extend([
+                    "--publish".into(),
+                    format!(
+                        "127.0.0.1:{}:{}/{}",
+                        port["hostPort"].as_u64().unwrap_or(0),
+                        port["containerPort"].as_u64().unwrap_or(0),
+                        required(port, "protocol")?
+                    ),
+                ]);
+            }
+        }
+        let entry = container
+            .get("entryPoint")
+            .map(|v| arguments(v, 100))
+            .transpose()?
+            .unwrap_or_default();
+        if let Some(first) = entry.first() {
+            args.extend(["--entrypoint".into(), first.clone()]);
+        }
+        args.push(required(container, "image")?.into());
+        args.extend(entry.into_iter().skip(1));
+        if let Some(command) = container_override
+            .and_then(|v| v.get("command"))
+            .or_else(|| container.get("command"))
+        {
+            args.extend(arguments(command, 1000)?);
+        }
+        Ok(args)
+    }
+}
+fn load_task(db: &Connection, ctx: &Context, cluster: &str, id: &str) -> Result<Value, Error> {
+    let arn = if id.starts_with("arn:") {
+        id.to_owned()
+    } else {
+        format!("{}/{}", cluster.replacen(":cluster/", ":task/", 1), id)
+    };
+    let saved:Option<String>=db.query_row("SELECT document FROM ecs_tasks WHERE account=?1 AND region=?2 AND cluster=?3 AND arn=?4",params![ctx.account,ctx.region,cluster,arn],|r|r.get(0)).optional()?;
+    serde_json::from_str(&saved.ok_or_else(|| invalid("Task not found"))?).map_err(Into::into)
+}
+fn save_task(db: &Connection, task: &Value) -> Result<(), Error> {
+    db.execute(
+        "UPDATE ecs_tasks SET document=?1 WHERE arn=?2",
+        params![task.to_string(), required(task, "taskArn")?],
+    )?;
+    Ok(())
+}
+fn validate_run(input: &Value, definition: &Value) -> Result<(), Error> {
+    if input.get("launchType").is_some_and(|v| v != "EC2")
+        || !matches!(
+            definition["networkMode"].as_str(),
+            Some("bridge" | "host" | "none")
+        )
+    {
+        return Err(Error::unsupported("ECS Fargate and awsvpc execution"));
+    }
+    for field in [
+        "capacityProviderStrategy",
+        "placementConstraints",
+        "placementStrategy",
+        "networkConfiguration",
+        "volumeConfigurations",
+    ] {
+        if input.get(field).is_some() {
+            return Err(Error::unsupported(&format!("ECS RunTask {field}")));
+        }
+    }
+    if input["enableExecuteCommand"] == true || input["enableECSManagedTags"] == true {
+        return Err(Error::unsupported("ECS Exec and managed task tags"));
+    }
+    if input
+        .get("propagateTags")
+        .is_some_and(|v| !matches!(v.as_str(), Some("NONE" | "TASK_DEFINITION")))
+    {
+        return Err(invalid("Invalid propagateTags"));
+    }
+    for field in [
+        "taskRoleArn",
+        "pidMode",
+        "ipcMode",
+        "proxyConfiguration",
+        "ephemeralStorage",
+    ] {
+        if definition.get(field).is_some() {
+            return Err(Error::unsupported(&format!(
+                "ECS task execution with {field}"
+            )));
+        }
+    }
+    if definition["volumes"]
+        .as_array()
+        .is_some_and(|v| !v.is_empty())
+    {
+        return Err(Error::unsupported("ECS task volumes"));
+    }
+    if definition["containerDefinitions"]
+        .as_array()
+        .expect("containers")
+        .len()
+        > 1
+        && (definition.get("cpu").is_some() || definition.get("memory").is_some())
+    {
+        return Err(Error::unsupported(
+            "Shared task resource limits across multiple ECS containers",
+        ));
+    }
+    for container in definition["containerDefinitions"]
+        .as_array()
+        .expect("containers")
+    {
+        for field in [
+            "dependsOn",
+            "healthCheck",
+            "logConfiguration",
+            "secrets",
+            "environmentFiles",
+            "repositoryCredentials",
+            "linuxParameters",
+            "links",
+            "volumesFrom",
+            "mountPoints",
+            "restartPolicy",
+            "firelensConfiguration",
+            "systemControls",
+            "ulimits",
+            "resourceRequirements",
+            "credentialSpecs",
+            "extraHosts",
+            "dockerSecurityOptions",
+            "dnsServers",
+            "dnsSearchDomains",
+        ] {
+            if container
+                .get(field)
+                .is_some_and(|v| !v.as_array().is_some_and(Vec::is_empty))
+            {
+                return Err(Error::unsupported(&format!(
+                    "ECS container execution with {field}"
+                )));
+            }
+        }
+        for field in [
+            "privileged",
+            "interactive",
+            "pseudoTerminal",
+            "disableNetworking",
+        ] {
+            if container[field] == true {
+                return Err(Error::unsupported(&format!("ECS container {field}")));
+            }
+        }
+        if container["dockerLabels"]
+            .as_object()
+            .is_some_and(|v| v.keys().any(|k| k.starts_with("aws-emulated.ecs.")))
+        {
+            return Err(invalid("Docker ownership labels are reserved"));
+        }
+    }
+    if let Some(overrides) = input.get("overrides") {
+        if !overrides.is_object() {
+            return Err(invalid("Invalid overrides"));
+        }
+        if overrides
+            .as_object()
+            .expect("object")
+            .keys()
+            .any(|k| k != "containerOverrides")
+        {
+            return Err(Error::unsupported("ECS task-level overrides"));
+        }
+        if let Some(containers) = overrides.get("containerOverrides") {
+            for container in containers
+                .as_array()
+                .ok_or_else(|| invalid("Invalid container overrides"))?
+            {
+                for field in ["cpu", "memory"] {
+                    if let Some(v) = container.get(field)
+                        && !v.as_u64().is_some_and(|v| field == "cpu" || v > 0)
+                    {
+                        return Err(invalid("Invalid container resource override"));
+                    }
+                }
+                if let Some(command) = container.get("command") {
+                    arguments(command, 1000)?;
+                }
+                if let Some(environment) = container.get("environment") {
+                    for variable in environment
+                        .as_array()
+                        .ok_or_else(|| invalid("Invalid environment override"))?
+                    {
+                        required(variable, "name")?;
+                        if variable["value"].as_str().is_none() {
+                            return Err(invalid("Environment overrides must be strings"));
+                        }
+                    }
+                }
+                let name = required(container, "name")?;
+                if !definition["containerDefinitions"]
+                    .as_array()
+                    .expect("containers")
+                    .iter()
+                    .any(|v| v["name"] == name)
+                {
+                    return Err(invalid("Override container does not exist"));
+                }
+                if container
+                    .as_object()
+                    .ok_or_else(|| invalid("Invalid container override"))?
+                    .keys()
+                    .any(|k| {
+                        !matches!(
+                            k.as_str(),
+                            "name" | "command" | "environment" | "cpu" | "memory"
+                        )
+                    })
+                {
+                    return Err(Error::unsupported("ECS container override field"));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn arguments(value: &Value, max: usize) -> Result<Vec<String>, Error> {
+    value
+        .as_array()
+        .filter(|v| v.len() <= max)
+        .ok_or_else(|| invalid("Invalid command arguments"))?
+        .iter()
+        .map(|v| {
+            v.as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| invalid("Command arguments must be strings"))
+        })
+        .collect()
+}
