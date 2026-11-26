@@ -30,6 +30,7 @@ def runtime(emulator):
     try:
         yield process, endpoint, database, owner
     finally:
+        emulator.stop()
         ids = docker('ps', '-aq', '--filter', 'label=aws-emulated.ecs.owner=' + owner).split()
         if ids: docker('rm', '-fv', *ids)
         networks = docker('network', 'ls', '-q', '--filter', 'label=aws-emulated.ecs.owner=' + owner).split()
