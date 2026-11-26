@@ -266,6 +266,12 @@ fn validate(value: &mut Value) -> Result<(), Error> {
     let mut essential = false;
     let mut ports = BTreeSet::new();
     for container in containers.iter_mut() {
+        if container
+            .get("versionConsistency")
+            .is_some_and(|v| !matches!(v.as_str(), Some("enabled" | "disabled")))
+        {
+            return Err(invalid("versionConsistency must be enabled or disabled"));
+        }
         let name = required(container, "name")?.to_owned();
         valid_name(&name, 255)?;
         if !names.insert(name) {

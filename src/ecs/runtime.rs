@@ -55,21 +55,25 @@ impl Tasks {
             .map_or(Ok("default"), |_| required(input, "cluster"))?;
         let cluster = cluster(&tx, ctx, selector)?;
         let cluster_arn = required(&cluster, "clusterArn")?;
-        if service {
-            let current: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM ecs_services WHERE cluster=?1
+        let service_arn = if service {
+            let current: Option<String> = tx
+                .query_row(
+                    "SELECT arn FROM ecs_services WHERE cluster=?1
                     AND json_extract(internal,'$.pending.action')=?2
-                    AND json_extract(internal,'$.pending.request')=?3)",
-                params![cluster_arn, action, input.to_string()],
-                |r| r.get(0),
-            )?;
-            if !current {
-                return Err(Error::new(
+                    AND json_extract(internal,'$.pending.request')=?3",
+                    params![cluster_arn, action, input.to_string()],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            Some(current.ok_or_else(|| {
+                Error::new(
                     "ServiceNotActiveException",
                     "The service scheduler request changed",
-                ));
-            }
-        }
+                )
+            })?)
+        } else {
+            None
+        };
         let result = match action {
             "RunTask" => {
                 if cluster["status"] != "ACTIVE" {
@@ -233,6 +237,9 @@ impl Tasks {
                         task["tags"] = tags(&json!(inherited))?;
                     }
                     let mut internal = json!({"definition":definition,"names":names,"cleaned":false,"loadBalancers":service_balancers});
+                    if let Some(service) = &service_arn {
+                        internal["serviceArn"] = json!(service);
+                    }
                     if definition["networkMode"] == "awsvpc" {
                         internal["network"] =
                             network::allocate(&tx, ctx, input, &mut task, &self.owner)?;

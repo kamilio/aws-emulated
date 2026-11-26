@@ -130,6 +130,7 @@ def test_fargate_definition_defaults_unit_conversion_and_roundtrip(emulator):
 
 
 @pytest.mark.parametrize('change', [
+    {'containerDefinitions': [{'name': 'app', 'image': 'x', 'versionConsistency': 'wrong'}]},
     {'networkMode': 'awsvpc', 'cpu': '256', 'memory': '512', 'requiresCompatibilities': ['FARGATE'], 'containerDefinitions': [{'name': 'app', 'image': 'x', 'privileged': True}]},
     {'containerDefinitions': [{'name': 'a', 'image': 'x'}, {'name': 'b', 'image': 'x', 'dependsOn': [{'containerName': 'a', 'condition': 'SUCCESS'}]}]},
     {'containerDefinitions': [{'name': 'a', 'image': 'x'}, {'name': 'b', 'image': 'x', 'dependsOn': [{'containerName': 'a', 'condition': 'HEALTHY'}]}]},

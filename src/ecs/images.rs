@@ -54,11 +54,13 @@ pub(super) fn pin(
     {
         let mut db = tasks.store.lock()?;
         let tx = db.transaction()?;
-        let saved: String =
-            tx.query_row("SELECT internal FROM ecs_tasks WHERE arn=?1", [arn], |r| {
-                r.get(0)
-            })?;
+        let (saved, task): (String, String) = tx.query_row(
+            "SELECT internal,document FROM ecs_tasks WHERE arn=?1",
+            [arn],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
         let mut saved: Value = serde_json::from_str(&saved)?;
+        let task: Value = serde_json::from_str(&task)?;
         let name = required(container, "name")?;
         if let Some(image) = saved["images"].get(name) {
             return Ok(Some(image.clone()));
@@ -68,9 +70,67 @@ pub(super) fn pin(
         } else {
             "amd64"
         };
-        let mut image = crate::ecr::deployment(&tx, &ctx, uri, Some(platform))?;
+        let service = if container["versionConsistency"] != "disabled"
+            && let Some(service) = saved["serviceArn"].as_str()
+        {
+            let document: String = tx.query_row(
+                "SELECT internal FROM ecs_services WHERE arn=?1",
+                [service],
+                |r| r.get(0),
+            )?;
+            Some((service, serde_json::from_str::<Value>(&document)?))
+        } else {
+            None
+        };
+        let deployment = task["startedBy"].as_str().unwrap_or_default();
+        let mut image = match service
+            .as_ref()
+            .and_then(|(_, s)| s["images"][deployment].get(name))
+        {
+            Some(image) => image.clone(),
+            None => crate::ecr::deployment(&tx, &ctx, uri, Some(platform))?,
+        };
         for field in ["ImageConfiguration", "ImageUri", "ResolvedImageUri", "Size"] {
             image.as_object_mut().expect("image").remove(field);
+        }
+        if let Some((service, mut document)) = service {
+            if !document["images"].is_object() {
+                document["images"] = json!({});
+            }
+            if !document["images"][deployment].is_object() {
+                document["images"][deployment] = json!({});
+            }
+            document["images"][deployment][name] = image.clone();
+            tx.execute("UPDATE ecs_services SET internal=json_set(internal,'$.images',json(?2)) WHERE arn=?1", params![service, document["images"].to_string()])?;
+            let deployment_arn = format!(
+                "{}/{}",
+                service.replacen(":service/", ":service-deployment/", 1),
+                deployment.trim_start_matches("ecs-svc/")
+            );
+            let revision: String = tx.query_row(
+                "SELECT revision FROM ecs_service_deployments WHERE arn=?1",
+                [&deployment_arn],
+                |r| r.get(0),
+            )?;
+            let mut revision: Value = serde_json::from_str(&revision)?;
+            if !revision["containerImages"].is_array() {
+                revision["containerImages"] = json!([]);
+            }
+            let images = revision["containerImages"].as_array_mut().expect("images");
+            if !images.iter().any(|i| i["containerName"] == name) {
+                images.push(
+                    json!({"containerName":name,"image":uri,"imageDigest":image["SourceDigest"]}),
+                );
+                images.sort_by(|a, b| {
+                    a["containerName"]
+                        .as_str()
+                        .cmp(&b["containerName"].as_str())
+                });
+                tx.execute(
+                    "UPDATE ecs_service_deployments SET revision=?2 WHERE arn=?1",
+                    params![deployment_arn, revision.to_string()],
+                )?;
+            }
         }
         if !saved["images"].is_object() {
             saved["images"] = json!({});
