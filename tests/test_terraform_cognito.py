@@ -4,6 +4,9 @@ import shutil
 import subprocess
 from pathlib import Path
 
+from test_cognito import client
+from test_cognito_auth import login, refresh
+
 
 def test_cognito_pool_client_import_update_restart_destroy(emulator, tmp_path):
     binary = os.environ.get("AWS_MOCK_COGNITO_BINARY")
@@ -34,6 +37,7 @@ def test_cognito_pool_client_import_update_restart_destroy(emulator, tmp_path):
     assert "No changes" in run("plan", "-detailed-exitcode")
     for resource, identifier in [
         ("aws_cognito_user_pool.app", first["pool"]),
+        ("aws_cognito_user.developer", first["pool"] + "/developer"),
         ("aws_cognito_user_pool_client.app", first["pool"] + "/" + first["client"]),
     ]:
         subprocess.run([terraform, "state", "rm", resource], cwd=work, check=True, capture_output=True)
@@ -42,14 +46,23 @@ def test_cognito_pool_client_import_update_restart_destroy(emulator, tmp_path):
     run("plan", "-out=import.tfplan")
     plan = json.loads(subprocess.check_output([terraform, "show", "-json", "import.tfplan"], cwd=work))
     changed = [r for r in plan["resource_changes"] if r["change"]["actions"] != ["no-op"]]
-    assert len(changed) == 1 and changed[0]["address"] == "aws_cognito_user_pool_client.app"
-    assert changed[0]["change"]["actions"] == ["delete", "create"]
-    assert changed[0]["change"]["replace_paths"] == [["generate_secret"]]
+    changed = {r["address"]: r["change"] for r in changed}
+    assert set(changed) == {"aws_cognito_user_pool_client.app", "aws_cognito_user.developer"}
+    assert changed["aws_cognito_user_pool_client.app"]["actions"] == ["delete", "create"]
+    assert changed["aws_cognito_user_pool_client.app"]["replace_paths"] == [["generate_secret"]]
+    # User import cannot read back the password or invitation action; reapply them in place.
+    user_change = changed["aws_cognito_user.developer"]
+    assert user_change["actions"] == ["update"]
+    assert {k for k in user_change["after"] if user_change["before"].get(k) != user_change["after"][k]} == {"password", "message_action"}
     run("apply", "-auto-approve")
     imported = outputs()
     assert imported["pool"] == first["pool"] and imported["client"] != first["client"]
     assert imported["client_secret"] != first["client_secret"]
     first = imported
+    api = client(endpoint)
+    app = {"ClientId": first["client"], "ClientSecret": first["client_secret"]}
+    tokens = login(api, app)["AuthenticationResult"]
+    assert api.get_user(AccessToken=tokens["AccessToken"])["Username"] == "developer"
     assert "No changes" in run("plan", "-detailed-exitcode")
     variables += ["-var=environment=staging", "-var=token_minutes=30", "-var=extra_schema=true"]
     run("apply", "-auto-approve")
@@ -57,5 +70,9 @@ def test_cognito_pool_client_import_update_restart_destroy(emulator, tmp_path):
     process.kill()
     process.wait(timeout=15)
     emulator(executable=binary)
+    renewed = refresh(api, app, tokens["RefreshToken"])
+    attributes = api.get_user(AccessToken=renewed["AccessToken"])["UserAttributes"]
+    assert {"Name": "custom:tenant", "Value": "staging"} in attributes
+    assert {"Name": "email_verified", "Value": "true"} in attributes
     assert "No changes" in run("plan", "-detailed-exitcode")
     run("destroy", "-auto-approve")

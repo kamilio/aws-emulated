@@ -34,6 +34,14 @@ pub(super) fn control(
             pool["UserPoolTags"] = input.get("UserPoolTags").cloned().unwrap_or(json!({}));
             tags(&pool["UserPoolTags"])?;
             save(db, ctx, "pool", &id, &id, &pool)?;
+            db.execute(
+                "INSERT INTO cognito_issuers(issuer,pool_id,jwks) VALUES (?1,?2,?3)",
+                params![
+                    crate::cognito_catalog::issuer(&ctx.region, &id),
+                    id,
+                    json!({"keys":[]}).to_string()
+                ],
+            )?;
             Ok(json!({"UserPool":pool}))
         }
         "DescribeUserPool" => {
@@ -76,6 +84,11 @@ pub(super) fn control(
                     "Disable deletion protection before deleting the user pool",
                 ));
             }
+            db.execute("DELETE FROM cognito_sessions WHERE pool_id=?1", [id])?;
+            db.execute(
+                "UPDATE cognito_issuers SET jwks=?1 WHERE pool_id=?2",
+                params![json!({"keys":[]}).to_string(), id],
+            )?;
             db.execute(
                 "DELETE FROM cognito_resources WHERE account=?1 AND region=?2 AND pool_id=?3",
                 params![ctx.account, ctx.region, id],

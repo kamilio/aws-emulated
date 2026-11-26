@@ -93,3 +93,14 @@ output "client_secret" {
   value     = aws_cognito_user_pool_client.app.client_secret
   sensitive = true
 }
+resource "aws_cognito_user" "developer" {
+  user_pool_id   = aws_cognito_user_pool.app.id
+  username       = "developer"
+  message_action = "SUPPRESS"
+  password       = "Local-Password-123!"
+  attributes = {
+    email          = "developer@example.com"
+    email_verified = "true"
+    tenant         = var.environment
+  }
+}

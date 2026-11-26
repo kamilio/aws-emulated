@@ -2,8 +2,13 @@
 use crate::{Context, Error, Store};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
+mod auth;
 mod clients;
+mod crypto;
+mod http;
+pub use http::request as http_request;
 mod pools;
+mod users;
 
 /// Open an independently selectable Cognito JSON endpoint.
 pub fn router(
@@ -23,6 +28,9 @@ pub fn router(
              uri: Uri,
              headers: HeaderMap,
              body: Bytes| async move {
+                if let Some(response) = http_request(store.clone(), &method, &uri, &headers).await {
+                    return response;
+                }
                 let result = (|| {
                     if method != Method::POST {
                         return Err(Error::unsupported("Cognito HTTP method"));
@@ -37,8 +45,12 @@ pub fn router(
                     let input: Value = serde_json::from_slice(&body)?;
                     let mut ctx = Context::from_request(&headers, &uri, "");
                     ctx.resolve_credentials(&store, &headers, &uri)?;
-                    handle(&store, &ctx, action, &input)
+                    Ok((ctx, action.to_owned(), input))
                 })();
+                let result = match result {
+                    Ok((ctx, action, input)) => dispatch(store, ctx, action, input).await,
+                    Err(error) => Err(error),
+                };
                 let mut response = match result {
                     Ok(value) => axum::Json(value).into_response(),
                     Err(error) => error.json_response(),
@@ -56,7 +68,11 @@ pub fn router(
 pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
     let mut db = store.lock()?;
     let tx = db.transaction()?;
-    let result = if clients::handles(action) {
+    let result = if auth::handles(action) {
+        auth::control(&tx, ctx, action, input)
+    } else if users::handles(action) {
+        users::control(&tx, ctx, action, input)
+    } else if clients::handles(action) {
         clients::control(&tx, ctx, action, input)
     } else {
         pools::control(&tx, ctx, action, input)
@@ -148,4 +164,62 @@ fn tags(value: &Value) -> Result<(), Error> {
         }
     }
     Ok(())
+}
+
+fn denied(message: impl Into<String>) -> Error {
+    Error::new("NotAuthorizedException", message)
+}
+fn private(db: &Connection, ctx: &Context, kind: &str, id: &str) -> Result<Value, Error> {
+    let document: String = db.query_row("SELECT internal FROM cognito_resources WHERE account=?1 AND region=?2 AND kind=?3 AND id=?4",params![ctx.account,ctx.region,kind,id],|r|r.get(0))?;
+    Ok(serde_json::from_str(&document)?)
+}
+fn save_private(
+    db: &Connection,
+    ctx: &Context,
+    kind: &str,
+    id: &str,
+    internal: &Value,
+) -> Result<(), Error> {
+    db.execute("UPDATE cognito_resources SET internal=?1 WHERE account=?2 AND region=?3 AND kind=?4 AND id=?5",params![internal.to_string(),ctx.account,ctx.region,kind,id])?;
+    Ok(())
+}
+fn public_resource(
+    db: &Connection,
+    caller: &Context,
+    kind: &str,
+    id: &str,
+) -> Result<(Context, Value), Error> {
+    let row: Option<(String, String, String)> = db
+        .query_row(
+            "SELECT account,region,document FROM cognito_resources WHERE kind=?1 AND id=?2",
+            params![kind, id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let (account, region, document) = row.ok_or_else(|| {
+        Error::new(
+            "ResourceNotFoundException",
+            "Cognito resource does not exist",
+        )
+    })?;
+    let ctx = Context {
+        account,
+        region,
+        endpoint: caller.endpoint.clone(),
+        identity: None,
+        access_key: String::new(),
+    };
+    Ok((ctx, serde_json::from_str(&document)?))
+}
+
+/// Run CPU-bound password hashing and token signing outside the async runtime workers.
+pub async fn dispatch(
+    store: std::sync::Arc<Store>,
+    ctx: Context,
+    action: String,
+    input: Value,
+) -> Result<Value, Error> {
+    tokio::task::spawn_blocking(move || handle(&store, &ctx, &action, &input))
+        .await
+        .map_err(|_| Error::internal("Cognito request worker failed"))?
 }

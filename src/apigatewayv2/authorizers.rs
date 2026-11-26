@@ -327,6 +327,9 @@ pub(super) async fn authorize(
     Ok(json!({"claims":claims,"scopes":scopes}))
 }
 async fn keys(store: &Store, issuer: &str) -> Result<Value, Error> {
+    if let Some(keys) = crate::cognito_catalog::keys(store, issuer)? {
+        return Ok(keys);
+    }
     let now = chrono::Utc::now().timestamp();
     let cached: Option<String> = store
         .lock()?

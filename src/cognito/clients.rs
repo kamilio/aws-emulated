@@ -54,6 +54,7 @@ pub(super) fn control(
             match action {
                 "DescribeUserPoolClient" => Ok(json!({"UserPoolClient":old})),
                 "DeleteUserPoolClient" => {
+                    db.execute("DELETE FROM cognito_sessions WHERE client_id=?1", [id])?;
                     db.execute("DELETE FROM cognito_resources WHERE account=?1 AND region=?2 AND kind='client' AND id=?3",params![ctx.account,ctx.region,id])?;
                     Ok(json!({}))
                 }

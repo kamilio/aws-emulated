@@ -603,6 +603,17 @@ impl Store {
             account TEXT NOT NULL,region TEXT NOT NULL,kind TEXT NOT NULL,id TEXT NOT NULL,
             pool_id TEXT NOT NULL,document TEXT NOT NULL,PRIMARY KEY(account,region,kind,id)
         ); CREATE INDEX IF NOT EXISTS cognito_pool_resources ON cognito_resources(account,region,pool_id);")?;
+        #[cfg(feature = "cognito")]
+        {
+            if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('cognito_resources') WHERE name='internal')",[],|r|r.get::<_,bool>(0))? {
+                connection.execute_batch("ALTER TABLE cognito_resources ADD COLUMN internal TEXT NOT NULL DEFAULT '{}';")?;
+            }
+            connection.execute_batch("CREATE UNIQUE INDEX IF NOT EXISTS cognito_public_ids ON cognito_resources(kind,id) WHERE kind IN ('pool','client');
+                CREATE TABLE IF NOT EXISTS cognito_sessions(token TEXT PRIMARY KEY,kind TEXT NOT NULL,pool_id TEXT NOT NULL,client_id TEXT NOT NULL,user_id TEXT NOT NULL,expires REAL NOT NULL,document TEXT NOT NULL);
+                CREATE INDEX IF NOT EXISTS cognito_sessions_user ON cognito_sessions(user_id);
+                CREATE INDEX IF NOT EXISTS cognito_sessions_expiry ON cognito_sessions(expires);
+                CREATE TABLE IF NOT EXISTS cognito_issuers(issuer TEXT PRIMARY KEY,pool_id TEXT NOT NULL,jwks TEXT NOT NULL);")?;
+        }
         #[cfg(feature = "secretsmanager")]
         connection.execute_batch(
             "CREATE TABLE IF NOT EXISTS secrets (

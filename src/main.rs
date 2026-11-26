@@ -842,6 +842,12 @@ async fn dispatch(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    #[cfg(feature = "cognito")]
+    if let Some(response) =
+        aws_mock::cognito::http_request(app.store.clone(), &method, &uri, &headers).await
+    {
+        return response;
+    }
     #[cfg(feature = "ecs")]
     if let Some(response) = app.tasks.credentials_request(&method, &uri, &headers) {
         return response;
@@ -1002,7 +1008,13 @@ async fn dispatch(
         "ssm" => ssm::handle(&app.store, &context, &request.action, &request.input),
         #[cfg(feature = "cognito")]
         "cognito-idp" => {
-            aws_mock::cognito::handle(&app.store, &context, &request.action, &request.input)
+            aws_mock::cognito::dispatch(
+                app.store.clone(),
+                context.clone(),
+                request.action.clone(),
+                request.input.clone(),
+            )
+            .await
         }
         #[cfg(feature = "secretsmanager")]
         "secretsmanager" => {
