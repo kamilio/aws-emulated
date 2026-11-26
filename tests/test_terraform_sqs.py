@@ -1,4 +1,5 @@
 import json
+import os
 import shutil
 import sqlite3
 import subprocess
@@ -7,14 +8,16 @@ from pathlib import Path
 import boto3
 import pytest
 import requests
+from test_sqs_redrive import wait_task
 
 
 @pytest.mark.parametrize("kms_encryption", [False, True], ids=["managed", "kms"])
-def test_terraform_queue_encryption_updates_traffic_and_restart(emulator, tmp_path, kms_encryption):
+def test_terraform_queue_encryption_import_redrive_updates_and_restart(emulator, tmp_path, kms_encryption):
     terraform = shutil.which("terraform") or str(Path(".tools/terraform").resolve())
     if not Path(terraform).is_file():
         pytest.skip("Terraform is required")
-    process, endpoint, database = emulator()
+    binary = None if kms_encryption else os.environ.get("AWS_MOCK_SQS_BINARY")
+    process, endpoint, database = emulator(executable=binary)
     if kms_encryption and "kms" not in requests.get(endpoint + "/health", timeout=5).json()["services"]:
         pytest.skip("KMS feature is required")
     sqs = boto3.client("sqs", endpoint_url=endpoint, aws_access_key_id="test", aws_secret_access_key="test", region_name="us-east-1")
@@ -34,6 +37,14 @@ def test_terraform_queue_encryption_updates_traffic_and_restart(emulator, tmp_pa
     queues = [outputs["queue_url"]["value"]]
     if kms_encryption:
         queues.append(outputs["default_kms_url"]["value"])
+    subprocess.run([terraform, "state", "rm", "aws_sqs_queue.jobs"], cwd=work, capture_output=True, check=True)
+    # Provider 6.70 validates the import ID locally as an HTTPS regional SQS URL.
+    # Its configured SQS endpoint still sends the API requests to this emulator.
+    import_url = "https://sqs.us-east-1.amazonaws.com/" + queues[0].split("/", 3)[3]
+    imported = subprocess.run([terraform, "import", "-input=false", "-no-color", *variables, "aws_sqs_queue.jobs", import_url], cwd=work, capture_output=True, text=True, timeout=120)
+    assert imported.returncode == 0, imported.stdout + imported.stderr
+    run("apply", "-refresh-only", "-auto-approve", *variables)
+    assert "No changes" in run("plan", "-detailed-exitcode", *variables)
     for queue in queues:
         sqs.send_message(QueueUrl=queue, MessageBody="terraform encrypted traffic")
     with sqlite3.connect(database) as db:
@@ -42,7 +53,7 @@ def test_terraform_queue_encryption_updates_traffic_and_restart(emulator, tmp_pa
         assert all(body != "terraform encrypted traffic" and encryption for body, encryption in rows)
     process.kill()
     process.wait(timeout=10)
-    emulator()
+    emulator(executable=binary)
     assert "No changes" in run("plan", "-detailed-exitcode", *variables)
     variables += ["-var=visibility=45", "-var=key_reuse_seconds=600"]
     run("apply", "-auto-approve", *variables)
@@ -55,6 +66,21 @@ def test_terraform_queue_encryption_updates_traffic_and_restart(emulator, tmp_pa
         message = sqs.receive_message(QueueUrl=queue)["Messages"][0]
         assert message["Body"] == "terraform encrypted traffic"
         sqs.delete_message(QueueUrl=queue, ReceiptHandle=message["ReceiptHandle"])
+    # The Terraform-managed redrive policy must drive real failed deliveries and recovery.
+    original = sqs.send_message(QueueUrl=queues[0], MessageBody="terraform recovery")["MessageId"]
+    for count in range(1, 4):
+        message = sqs.receive_message(QueueUrl=queues[0], VisibilityTimeout=0, MessageSystemAttributeNames=["All"])["Messages"][0]
+        assert message["Attributes"]["ApproximateReceiveCount"] == str(count)
+    assert not sqs.receive_message(QueueUrl=queues[0]).get("Messages")
+    dead_arn = json.loads(attrs["RedrivePolicy"])["deadLetterTargetArn"]
+    sqs.start_message_move_task(SourceArn=dead_arn)
+    assert wait_task(sqs, dead_arn)["ApproximateNumberOfMessagesMoved"] == 1
+    recovered = sqs.receive_message(QueueUrl=queues[0], MessageSystemAttributeNames=["All"])["Messages"][0]
+    assert recovered["Body"] == "terraform recovery" and recovered["MessageId"] != original
+    assert recovered["Attributes"]["ApproximateReceiveCount"] == "1"
+    assert recovered["Attributes"]["DeadLetterQueueSourceArn"] == attrs["QueueArn"]
+    sqs.delete_message(QueueUrl=queues[0], ReceiptHandle=recovered["ReceiptHandle"])
+    assert "No changes" in run("plan", "-detailed-exitcode", *variables)
     if kms_encryption:
         # Terraform removes KMS settings while enabling SQS-managed encryption.
         variables[1] = "-var=enable_kms=false"
