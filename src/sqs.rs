@@ -162,15 +162,17 @@ pub async fn handle(
                 "SetQueueAttributes" => {
                     let changes = strings(input.get("Attributes"))?;
                     let mut attributes = queue.attributes.clone();
-                    for (name, value) in &changes {
-                        if name == "FifoQueue" && attributes.get(name) != Some(value) {
-                            return Err(Error::new(
-                                "InvalidAttributeName",
-                                "FifoQueue cannot be changed",
-                            ));
-                        }
-                        attributes.insert(name.clone(), value.clone());
+                    if changes.contains_key("FifoQueue") {
+                        return Err(if fifo(&queue) {
+                            Error::new(
+                                "InvalidAttributeValue",
+                                "Invalid value for the parameter FifoQueue. Reason: Modifying queue type is not supported.",
+                            )
+                        } else {
+                            Error::new("InvalidAttributeName", "Unknown Attribute FifoQueue.")
+                        });
                     }
+                    attributes.extend(changes.clone());
                     validate_attributes(
                         &tx,
                         ctx,

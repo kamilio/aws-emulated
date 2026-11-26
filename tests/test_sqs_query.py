@@ -2,6 +2,7 @@ import os
 import xml.etree.ElementTree as ET
 
 import requests
+import pytest
 
 
 NS = {"s": "http://queue.amazonaws.com/doc/2012-11-05/"}
@@ -74,3 +75,35 @@ def test_oversized_batch_has_legacy_query_error(queue):
     assert response.status_code == 400
     assert ET.fromstring(response.content).findtext(".//s:Code", namespaces=NS) == "AWS.SimpleQueueService.BatchRequestTooLong"
     assert not query("ReceiveMessage", QueueUrl=queue).findall(".//s:Message", NS)
+
+
+@pytest.mark.parametrize("fifo", [False, True])
+@pytest.mark.parametrize("wire", ["json", "query"])
+def test_queue_type_is_creation_only_and_rejected_changes_are_atomic(sqs, name, fifo, wire):
+    attributes = {"FifoQueue": "true"} if fifo else {}
+    url = sqs.create_queue(QueueName=name + (".fifo" if fifo else ""), Attributes=attributes)["QueueUrl"]
+    endpoint = os.environ.get("AWS_ENDPOINT_URL", "http://127.0.0.1:4566")
+    expected = "InvalidAttributeValue" if fifo else "InvalidAttributeName"
+    message = ("Invalid value for the parameter FifoQueue. Reason: Modifying queue type is not supported."
+               if fifo else "Unknown Attribute FifoQueue.")
+    try:
+        sqs.send_message(QueueUrl=url, MessageBody="preserved", **({"MessageGroupId": "group", "MessageDeduplicationId": "original"} if fifo else {}))
+        for value in ["true", "false", "invalid", ""]:
+            if wire == "json":
+                response = requests.post(endpoint, headers={"X-Amz-Target": "AmazonSQS.SetQueueAttributes", "Content-Type": "application/x-amz-json-1.0"}, json={"QueueUrl": url, "Attributes": {"FifoQueue": value, "VisibilityTimeout": "99"}}, timeout=10)
+                assert response.status_code == 400
+                assert response.json()["__type"] == expected
+                assert response.json()["message"] == message
+                assert response.headers["x-amzn-query-error"] == expected + ";Sender"
+            else:
+                response = requests.post(endpoint, data={"Action": "SetQueueAttributes", "Version": "2012-11-05", "QueueUrl": url, "Attribute.1.Name": "FifoQueue", "Attribute.1.Value": value, "Attribute.2.Name": "VisibilityTimeout", "Attribute.2.Value": "99"}, timeout=10)
+                assert response.status_code == 400
+                document = ET.fromstring(response.content)
+                assert document.findtext(".//s:Code", namespaces=NS) == expected
+                assert document.findtext(".//s:Message", namespaces=NS) == message
+            current = sqs.get_queue_attributes(QueueUrl=url, AttributeNames=["All"])["Attributes"]
+            assert current["VisibilityTimeout"] == "30"
+            assert current.get("FifoQueue") == ("true" if fifo else None)
+        assert sqs.receive_message(QueueUrl=url)["Messages"][0]["Body"] == "preserved"
+    finally:
+        sqs.delete_queue(QueueUrl=url)
