@@ -12,7 +12,7 @@ from test_ecs_services import settled
 pytestmark = pytest.mark.skipif(os.environ.get('AWS_MOCK_TEST_ECS') != '1', reason='Set AWS_MOCK_TEST_ECS=1 with a reachable Docker daemon')
 
 
-@pytest.mark.parametrize("fixture", ["ecs-service", "ecs-fargate", "ecs-capacity", "ecs-role", "ecs-role-bridge"])
+@pytest.mark.parametrize("fixture", ["ecs-service", "ecs-fargate", "ecs-capacity", "ecs-role", "ecs-role-bridge", "ecs-secrets"])
 def test_terraform_ecs_service_steady_state_update_import_restart_and_destroy(runtime, emulator, tmp_path, fixture):
     process, endpoint, database, owner = runtime
     if fixture in ('ecs-role', 'ecs-role-bridge'):
@@ -77,7 +77,7 @@ def test_terraform_ecs_service_steady_state_update_import_restart_and_destroy(ru
         from test_ecs_credentials import sdk
         for task in deployed:
             assert sdk(task['containers'][0]['runtimeId'])['Arn'] == 'arn:aws:sts::000000000000:assumed-role/local-ecs-task/' + task['taskArn'].rsplit('/', 1)[1]
-    if fixture in ('ecs-service', 'ecs-fargate'):
+    if fixture in ('ecs-service', 'ecs-fargate', 'ecs-secrets'):
         from test_ecs_logs import events, until
         from test_logs import client as logs_client
         logs = logs_client(endpoint)
@@ -89,6 +89,10 @@ def test_terraform_ecs_service_steady_state_update_import_restart_and_destroy(ru
             assert any(v['message'].strip() == 'staging' and v['logStreamName'] == 'service/app/' + task['taskArn'].rsplit('/', 1)[1] for v in records)
         assert logs.describe_log_groups(logGroupNamePrefix=group)['logGroups'][0]['retentionInDays'] == 7
         assert logs.list_tags_log_group(logGroupName=group)['tags'] == {'ManagedBy': 'Terraform', 'Environment': 'staging'}
+    if fixture == 'ecs-secrets':
+        from test_ecs_secrets import environment
+        for task in deployed:
+            assert environment(task, ['DB_PASSWORD', 'CONFIG_VALUE']) == {'DB_PASSWORD': 'staging-secret', 'CONFIG_VALUE': 'staging-parameter'}
     before_restart = {v['taskArn']: v['containers'][0]['runtimeId'] for v in deployed}
     process.kill(); process.wait(timeout=15); start(emulator)
     settled(api, 'app', cluster='local-service')
@@ -100,10 +104,13 @@ def test_terraform_ecs_service_steady_state_update_import_restart_and_destroy(ru
     run('apply', '-auto-approve', *variables)
     assert {v['taskArn']: v['containers'][0]['runtimeId'] for v in tasks()} == before_restart
     assert 'No changes' in run('plan', '-detailed-exitcode', *variables)
-    if fixture in ('ecs-service', 'ecs-fargate'):
+    if fixture in ('ecs-service', 'ecs-fargate', 'ecs-secrets'):
         assert {v['eventId'] for v in events(logs, group)} == {v['eventId'] for v in records}
+    if fixture == 'ecs-secrets':
+        for task in tasks():
+            assert environment(task, ['DB_PASSWORD', 'CONFIG_VALUE']) == {'DB_PASSWORD': 'staging-secret', 'CONFIG_VALUE': 'staging-parameter'}
     run('destroy', '-auto-approve', *variables)
-    if fixture in ('ecs-service', 'ecs-fargate'):
+    if fixture in ('ecs-service', 'ecs-fargate', 'ecs-secrets'):
         assert logs.describe_log_groups(logGroupNamePrefix=group)['logGroups'] == []
     assert api.list_clusters()['clusterArns'] == []
     empty(owner)

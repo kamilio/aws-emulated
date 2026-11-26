@@ -433,6 +433,52 @@ impl Tasks {
         let arn = required(&task, "taskArn")?.to_owned();
         let names: Vec<String> = serde_json::from_value(internal["names"].clone())?;
         let pending = task["lastStatus"] == "PENDING";
+        let definitions = internal["definition"]["containerDefinitions"]
+            .as_array()
+            .expect("containers");
+        let mut secret_values = std::collections::BTreeMap::new();
+        let mut secret_cache = std::collections::BTreeMap::new();
+        if pending && task["desiredStatus"] == "RUNNING" {
+            // Resolve every missing container's secrets before starting any application.
+            // Existing native containers retain their startup values after recovery.
+            for (name, container) in names.iter().zip(definitions) {
+                if container["secrets"]
+                    .as_array()
+                    .is_some_and(|v| !v.is_empty())
+                {
+                    match self.inspect(name, &arn).await {
+                        Ok(Some(_)) => continue,
+                        Ok(None) => {}
+                        Err(error) if error.code == "ContainerOwnershipConflict" => {
+                            task["desiredStatus"] = json!("STOPPED");
+                            task["stopCode"] = json!("TaskFailedToStart");
+                            task["stoppedReason"] = json!(error.message);
+                            break;
+                        }
+                        Err(error) => return Err(error),
+                    }
+                    match secrets::resolve(&self.store, &task, container, &mut secret_cache) {
+                        Ok(values) => {
+                            secret_values.insert(name.clone(), values);
+                        }
+                        Err(error)
+                            if matches!(
+                                error.code.as_str(),
+                                "InternalError" | "TaskSecretModuleUnavailable"
+                            ) =>
+                        {
+                            return Err(error);
+                        }
+                        Err(error) => {
+                            task["desiredStatus"] = json!("STOPPED");
+                            task["stopCode"] = json!("TaskFailedToStart");
+                            task["stoppedReason"] = json!(error.message);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
         if internal["network"].is_object() && task["desiredStatus"] == "RUNNING" {
             match network::prepare(self, &task, &internal).await {
                 Ok(()) => task["attachments"][0]["status"] = json!("ATTACHED"),
@@ -505,17 +551,36 @@ impl Tasks {
                 Err(error) => return Err(error),
             };
             if state.is_none() && pending && task["desiredStatus"] == "RUNNING" {
+                if definitions[index]["secrets"]
+                    .as_array()
+                    .is_some_and(|v| !v.is_empty())
+                    && !secret_values.contains_key(name)
+                {
+                    return Err(Error::internal(
+                        "Container changed during ECS secret preparation",
+                    ));
+                }
                 let args = self.create_arguments(
                     name,
                     &arn,
-                    &internal["definition"],
                     &definitions[index],
                     &task["overrides"],
                     &internal,
+                    secret_values
+                        .get(name)
+                        .map(Vec::as_slice)
+                        .unwrap_or_default(),
                 )?;
                 match self.command(&args).await {
                     Ok(_) => state = self.inspect(name, &arn).await?,
-                    Err(error) => {
+                    Err(mut error) => {
+                        if secret_values.get(name).is_some_and(|v| !v.is_empty())
+                            && error.code != "DockerOperationTimedOut"
+                        {
+                            error.message =
+                                "Docker failed to create a container configured with secrets"
+                                    .into();
+                        }
                         // A recovered create may have raced a Docker request
                         // issued before the previous emulator process exited.
                         state = self.inspect(name, &arn).await?;
@@ -725,11 +790,12 @@ impl Tasks {
         &self,
         name: &str,
         arn: &str,
-        definition: &Value,
         container: &Value,
         overrides: &Value,
         internal: &Value,
+        secrets: &[(String, String)],
     ) -> Result<Vec<String>, Error> {
+        let definition = &internal["definition"];
         let network = &internal["network"];
         let mut args = vec![
             "create".into(),
@@ -822,6 +888,10 @@ impl Tasks {
                 environment.retain(|v| v["name"] != env["name"]);
                 environment.push(env.clone());
             }
+        }
+        for (name, value) in secrets {
+            environment.retain(|v| v["name"] != *name);
+            environment.push(json!({"name":name,"value":value}));
         }
         let mut defaults = vec![
             (
@@ -1059,10 +1129,10 @@ pub(super) fn validate_run(input: &Value, definition: &Value) -> Result<(), Erro
         .expect("containers")
     {
         logs::validate(container, launch)?;
+        secrets::validate_run(container)?;
         for field in [
             "dependsOn",
             "healthCheck",
-            "secrets",
             "environmentFiles",
             "repositoryCredentials",
             "linuxParameters",

@@ -272,6 +272,7 @@ fn validate(value: &mut Value) -> Result<(), Error> {
             return Err(invalid("Container names must be unique"));
         }
         required(container, "image")?;
+        secrets::validate(container)?;
         if container.get("essential").is_none() {
             container["essential"] = json!(true);
         }

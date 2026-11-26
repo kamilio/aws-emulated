@@ -12,6 +12,7 @@ mod deployments;
 mod logs;
 mod network;
 mod runtime;
+mod secrets;
 mod services;
 pub use runtime::Tasks;
 
