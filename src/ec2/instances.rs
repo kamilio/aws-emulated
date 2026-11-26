@@ -446,7 +446,8 @@ async fn run(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<Value, Erro
                         "Client token was used with different parameters",
                     ));
                 }
-                let instance: Value = serde_json::from_str(&document)?;
+                let mut instance: Value = serde_json::from_str(&document)?;
+                instance["enclaveOptions"] = json!({"enabled":false});
                 return Ok(
                     json!({"reservationId":instance["reservationId"],"ownerId":ctx.account,"instancesSet":[instance]}),
                 );
@@ -634,6 +635,7 @@ async fn run(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<Value, Erro
             &interface,
         )?;
         let mut instance = json!({"instanceId":id,"reservationId":new_id("r"),"imageId":image,"instanceType":instance_type,"instanceState":state(0,"pending"),"launchTime":now,"architecture":"x86_64","virtualizationType":"hvm","hypervisor":"xen","rootDeviceType":"ebs","rootDeviceName":mappings[0]["deviceName"],"subnetId":interface["subnetId"],"vpcId":interface["vpcId"],"privateIpAddress":interface["privateIpAddress"],"privateDnsName":interface["privateDnsName"],"dnsName":"","sourceDestCheck":true,"ebsOptimized":false,"enaSupport":true,"placement":{"availabilityZone":subnet["availabilityZone"],"tenancy":"default"},"monitoring":{"state":"disabled"},"groupSet":interface["groupSet"],"networkInterfaceSet":[interface],"blockDeviceMapping":mappings,"maintenanceOptions":{"autoRecovery":"default"},"privateDnsNameOptions":{"hostnameType":"ip-name","enableResourceNameDnsARecord":false,"enableResourceNameDnsAAAARecord":false},"cpuOptions":{"coreCount":1,"threadsPerCore":cpus},"tagSet":tags(input,"instance")?});
+        instance["enclaveOptions"] = json!({"enabled":false});
         if let Some(key) = &key_pair {
             instance["keyName"] = key["keyName"].clone();
         }
@@ -930,6 +932,7 @@ fn read_or_modify(app: &App, ctx: &Context, action: &str, input: &Value) -> Resu
             let instances = selected(&tx, ctx, "instance", "InstanceId", input)?;
             let mut reservations: BTreeMap<String, Vec<Value>> = BTreeMap::new();
             for mut instance in instances {
+                instance["enclaveOptions"] = json!({"enabled":false});
                 for interface in instance["networkInterfaceSet"]
                     .as_array_mut()
                     .into_iter()

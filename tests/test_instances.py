@@ -60,6 +60,7 @@ def test_real_guest_lifecycle_and_crash_recovery(emulator, vm_tools):
     script = script.replace("mkdir -p /srv/app", "python3 - <<'METADATA'\nimport urllib.request, urllib.error\ntry: urllib.request.urlopen('http://169.254.169.254/latest/meta-data/instance-id',timeout=5)\nexcept urllib.error.HTTPError as error: assert error.code == 403\nelse: raise AssertionError('Disabled metadata endpoint served data')\nMETADATA\nmkdir -p /srv/app")
     arguments = dict(ImageId=AMI, MinCount=1, MaxCount=1, InstanceType="t3.micro", SubnetId=subnet, SecurityGroupIds=[group], UserData=script, ClientToken="persistent-launch", MetadataOptions={"HttpEndpoint":"disabled"})
     instance = ec2.run_instances(**arguments)["Instances"][0]
+    assert instance["EnclaveOptions"] == {"Enabled": False}
     id = instance["InstanceId"]
     ip = instance["PublicIpAddress"]
     volume = instance["BlockDeviceMappings"][0]["Ebs"]["VolumeId"]

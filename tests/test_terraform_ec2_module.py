@@ -1,0 +1,93 @@
+import json
+import os
+import shutil
+import sqlite3
+import subprocess
+from pathlib import Path
+
+import requests
+from test_instances import AMI, vm_tools, ec2_client, wait_application
+from test_sns import client
+
+
+def test_published_ec2_module_real_guest_import_update_restart_destroy(emulator, vm_tools, tmp_path):
+    qemu, qemu_img, image = vm_tools
+    binary = os.environ.get('AWS_MOCK_EC2_MODULE_BINARY')
+    process, endpoint, database = emulator('--qemu', qemu, '--qemu-img', qemu_img, '--ec2-image', f'{AMI}={image}', executable=binary)
+    if binary:
+        assert set(requests.get(endpoint + '/health', timeout=5).json()['services']) == {'ec2', 'iam', 'ssm', 'sts'}
+    ec2 = ec2_client(endpoint)
+    iam = client(endpoint, 'iam')
+    terraform = str(Path('.tools/terraform').resolve())
+    work = tmp_path / 'terraform'
+    shutil.copytree('tests/terraform/ec2-module', work, ignore=shutil.ignore_patterns('.terraform', 'terraform.tfstate*'))
+    script = Path('tests/terraform/instance-profile/user-data.sh').read_text().replace('cat > /etc/systemd', 'cat /proc/sys/kernel/random/uuid >> /srv/app/index.html\ncat > /etc/systemd')
+    (work / 'user-data.sh').write_text(script)
+    variables = ['-var=endpoint=' + endpoint]
+    def run(*args):
+        result = subprocess.run([terraform, args[0], '-input=false', '-no-color', *args[1:]], cwd=work, text=True, capture_output=True, timeout=240)
+        assert result.returncode == 0, result.stdout + result.stderr
+        return result.stdout
+    def output():
+        return {k: v['value'] for k, v in json.loads(subprocess.check_output([terraform, 'output', '-json'], cwd=work)).items()}
+    def instance(iid):
+        return ec2.describe_instances(InstanceIds=[iid])['Reservations'][0]['Instances'][0]
+    run('init', '-lockfile=readonly')
+    run('apply', '-auto-approve', *variables)
+    first = output(); iid = first['instance_id']; volume = first['volume_id']
+    response = wait_application(first['public_ip'], ec2, iid)
+    assert response.startswith('Terraform launched a real Linux application\n')
+    assert len(response.splitlines()[1]) == 36
+    http = requests.Session(); http.trust_env = False
+    identity = http.get('http://' + first['public_ip'] + ':8080/identity.json', timeout=5).json()
+    assert identity['instanceId'] == iid
+    assert instance(iid)['EnclaveOptions'] == {'Enabled': False}
+    assert instance(iid)['IamInstanceProfile']['Arn'] == first['profile_arn']
+    assert iam.list_attached_role_policies(RoleName=first['role_name'])['AttachedPolicies'][0]['PolicyArn'] == 'arn:aws:iam::aws:policy/AmazonS3ReadOnlyAccess'
+    assert 'No changes' in run('plan', '-detailed-exitcode', *variables)
+    variables += ['-var=environment=staging', '-var=root_size=9', '-var=tokens=optional']
+    run('apply', '-auto-approve', *variables)
+    updated = output()
+    assert updated['instance_id'] == iid and updated['volume_id'] == volume
+    assert instance(iid)['MetadataOptions']['HttpTokens'] == 'optional'
+    assert {t['Key']: t['Value'] for t in instance(iid)['Tags']}['Environment'] == 'staging'
+    disk = ec2.describe_volumes(VolumeIds=[volume])['Volumes'][0]
+    assert disk['Size'] == 9
+    assert {t['Key']: t['Value'] for t in disk['Tags']}['Environment'] == 'staging'
+    assert wait_application(first['public_ip'], ec2, iid) == response
+    assert 'No changes' in run('plan', '-detailed-exitcode', *variables)
+    process.kill(); process.wait(timeout=15)
+    # Existing databases predate this default response field.
+    with sqlite3.connect(database) as db:
+        db.execute("UPDATE ec2_resources SET document=json_remove(document,'$.enclaveOptions') WHERE kind='instance' AND id=?", (iid,))
+    emulator(executable=binary)
+    assert instance(iid)['EnclaveOptions'] == {'Enabled': False}
+    assert wait_application(first['public_ip'], ec2, iid) == response
+    assert 'No changes' in run('plan', '-detailed-exitcode', *variables)
+    address = 'module.instance.aws_instance.this[0]'
+    subprocess.run([terraform, 'state', 'rm', address], cwd=work, check=True, capture_output=True)
+    run('import', *variables, address, iid)
+    # Provider-only volume tagging defaults need reconciliation after import.
+    run('apply', '-auto-approve', *variables)
+    assert output()['instance_id'] == iid
+    assert wait_application(first['public_ip'], ec2, iid) == response
+    # Provider 6.70 applies volume_tags before clearing imported root-device
+    # tags, deleting those same tags. Verify the one remaining change, then
+    # apply that saved plan and require steady state.
+    run('plan', '-out=import-tags.plan', *variables)
+    plan = json.loads(subprocess.check_output([terraform, 'show', '-json', 'import-tags.plan'], cwd=work))
+    changes = [r for r in plan['resource_changes'] if r['change']['actions'] != ['no-op']]
+    assert len(changes) == 1 and changes[0]['address'] == address
+    change = changes[0]['change']
+    assert change['actions'] == ['update']
+    assert {k for k in change['before'] if change['before'][k] != change['after'].get(k)} == {'volume_tags'}
+    assert change['before']['volume_tags'] == {}
+    assert change['after']['volume_tags'] == {'Environment': 'staging', 'Name': 'local-module-instance'}
+    run('apply', 'import-tags.plan')
+    assert 'No changes' in run('plan', '-detailed-exitcode', *variables)
+    run('destroy', '-auto-approve', *variables)
+    assert instance(iid)['State']['Name'] == 'terminated'
+    assert not ec2.describe_volumes()['Volumes']
+    assert not ec2.describe_network_interfaces()['NetworkInterfaces']
+    assert not iam.list_instance_profiles()['InstanceProfiles']
+    assert not list(database.with_suffix('.ec2').iterdir())
