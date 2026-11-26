@@ -425,8 +425,13 @@ pub async fn dispatch(
             }
             let version = databases.version().await?;
             let (mut document, sql) = {
-                let db = store.lock()?;
-                create(&db, databases, ctx, input, &version)?
+                let mut db = store.lock()?;
+                let tx = db.transaction()?;
+                let result = create(&tx, databases, ctx, input, &version)?;
+                #[cfg(feature = "iam")]
+                crate::iam::ensure_service_linked_role(&tx, ctx, "rds.amazonaws.com", None)?;
+                tx.commit()?;
+                result
             };
             let directory = databases.directory(&document)?;
             private_directory(&directory).map_err(runtime_error)?;

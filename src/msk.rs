@@ -905,6 +905,8 @@ async fn create_cluster(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<
         if info.get("tags").is_none() {
             info["tags"] = json!({});
         }
+        #[cfg(feature = "iam")]
+        aws_mock::iam::ensure_service_linked_role(&tx, ctx, "kafka.amazonaws.com", None)?;
         tx.execute("INSERT INTO msk_clusters(account,region,arn,name,info,brokers) VALUES (?1,?2,?3,?4,?5,?6)",params![ctx.account,ctx.region,arn,name,info.to_string(),serde_json::to_string(&brokers)?])?;
         tx.commit()?;
         (brokers, properties, info)

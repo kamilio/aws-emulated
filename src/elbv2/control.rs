@@ -471,6 +471,13 @@ pub(super) fn handle(
                         "A load balancer with this name has different settings",
                     ));
                 }
+                #[cfg(feature = "iam")]
+                aws_mock::iam::ensure_service_linked_role(
+                    &tx,
+                    ctx,
+                    "elasticloadbalancing.amazonaws.com",
+                    None,
+                )?;
                 save(
                     &tx,
                     ctx,

@@ -43,6 +43,8 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
             })?;
             valid_name(name, 255)?;
             let arn = arn(ctx, "cluster", name);
+            #[cfg(feature = "iam")]
+            crate::iam::ensure_service_linked_role(&tx, ctx, "ecs.amazonaws.com", None)?;
             if let Some(existing) = load_cluster(&tx, ctx, &arn)?
                 && existing["status"] == "ACTIVE"
             {

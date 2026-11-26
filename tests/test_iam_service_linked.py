@@ -135,7 +135,7 @@ def test_dependencies_across_regions_survive_ecs_module_removal(emulator):
     _,result=delete(api,role['RoleName']);assert result['Status']=='SUCCEEDED'
     other.delete_cluster(cluster='other')
     china_iam=client(endpoint,region='cn-north-1')
-    china_role=china_iam.create_service_linked_role(AWSServiceName='ecs.amazonaws.com')['Role']
+    china_role=china_iam.get_role(RoleName='AWSServiceRoleForECS')['Role']
     assert china_role['Arn'].startswith('arn:aws-cn:iam::')
     _,result=delete(china_iam,china_role['RoleName'])
     assert result['Status']=='FAILED' and result['Reason']['RoleUsageList']==[{'Region':'cn-north-1','Resources':[china_arn]}]
@@ -166,17 +166,20 @@ def test_autoscaling_custom_role_dependencies_are_specific(emulator):
 
 
 @pytest.mark.skipif(os.environ.get('AWS_MOCK_TEST_RDS')!='1',reason='Requires native PostgreSQL, Redis and Redpanda runtimes')
-def test_native_database_cache_broker_and_load_balancer_dependencies(emulator):
+@pytest.mark.parametrize('automatic',[False,True])
+def test_native_database_cache_broker_and_load_balancer_dependencies(emulator,automatic):
     from pathlib import Path
     import time
     from test_elbv2 import network
     from test_rds_instances import create as create_db
     from test_elasticache import create as create_cache
     postgres=Path('.tools/postgres/bin').resolve();redis=Path('.tools/redis/bin/redis-server').resolve()
-    _,endpoint,_=emulator('--postgres-bin',str(postgres),'--redis-server',str(redis))
+    _,endpoint,state=emulator('--postgres-bin',str(postgres),'--redis-server',str(redis))
     iam=client(endpoint);ec2=client(endpoint,'ec2');elb=client(endpoint,'elbv2');kafka=client(endpoint,'kafka')
     rds=client(endpoint,'rds');cache=client(endpoint,'elasticache')
-    roles={service:iam.create_service_linked_role(AWSServiceName=service+'.amazonaws.com')['Role']['RoleName'] for service in ['rds','elasticache','kafka','elasticloadbalancing']}
+    roles={service:name for service,name,_ in SERVICES if service in ['rds','elasticache','kafka','elasticloadbalancing']}
+    if not automatic:
+        for service,name in roles.items():assert iam.create_service_linked_role(AWSServiceName=service+'.amazonaws.com')['Role']['RoleName']==name
     vpc,subnets=network(ec2)
     broker=None;balancer=None;db=False;cached=False
     def broker_deleted():
@@ -189,6 +192,14 @@ def test_native_database_cache_broker_and_load_balancer_dependencies(emulator):
             time.sleep(.1)
         raise AssertionError('Broker deletion did not finish')
     try:
+        if automatic:
+            from test_iam import TRUST
+            iam.create_role(RoleName=roles['rds'],Path='/aws-service-role/rds.amazonaws.com/',AssumeRolePolicyDocument=json.dumps(TRUST))
+            error('InvalidInput',create_db,api=rds)
+            assert rds.describe_db_instances()['DBInstances']==[]
+            assert not list(state.with_suffix('.rds').glob('*/bootstrap.sql'))
+            assert not list(state.with_suffix('.rds').glob('*/pgdata'))
+            iam.delete_role(RoleName=roles['rds'])
         database=create_db(rds);db=True
         cluster=create_cache(cache);cached=True
         balancer=elb.create_load_balancer(Name='app',Subnets=subnets,Scheme='internal')['LoadBalancers'][0]['LoadBalancerArn']
@@ -196,6 +207,7 @@ def test_native_database_cache_broker_and_load_balancer_dependencies(emulator):
             BrokerNodeGroupInfo={'ClientSubnets':subnets,'InstanceType':'kafka.t3.small','StorageInfo':{'EbsStorageInfo':{'VolumeSize':10}}},
             ClientAuthentication={'Unauthenticated':{'Enabled':True}},
             EncryptionInfo={'EncryptionInTransit':{'ClientBroker':'PLAINTEXT','InCluster':True}})['ClusterArn']
+        assert {v['RoleName'] for v in iam.list_roles()['Roles']}==set(roles.values())
         for service,arn in [('rds',database['DBInstanceArn']),('elasticache',cluster['ARN']),('kafka',broker),('elasticloadbalancing',balancer)]:
             _,result=delete(iam,roles[service])
             assert result['Status']=='FAILED'

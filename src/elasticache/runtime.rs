@@ -683,6 +683,8 @@ pub(super) fn create(db: &Connection, ctx: &Context, input: &Value) -> Result<Va
     }
     doc["SecurityGroups"] = json!(groups);
     doc["CacheNodes"][0]["CustomerAvailabilityZone"] = doc["PreferredAvailabilityZone"].clone();
+    #[cfg(feature = "iam")]
+    crate::iam::ensure_service_linked_role(db, ctx, "elasticache.amazonaws.com", None)?;
     Ok(doc)
 }
 pub(super) fn window(value: &str, weekly: bool) -> Result<(), Error> {

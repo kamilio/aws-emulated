@@ -364,6 +364,13 @@ fn configure(
     if let Some(role) = input.get("ServiceLinkedRoleARN") {
         group["ServiceLinkedRoleARN"] = role.clone();
     }
+    #[cfg(feature = "iam")]
+    aws_mock::iam::ensure_service_linked_role(
+        db,
+        ctx,
+        "autoscaling.amazonaws.com",
+        Some(required(group, "ServiceLinkedRoleARN")?),
+    )?;
     if let Some(context) = input.get("Context") {
         group["Context"] = context.clone();
     }

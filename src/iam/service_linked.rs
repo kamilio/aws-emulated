@@ -27,6 +27,50 @@ fn service(name: &str) -> Result<(&'static str, &'static str), Error> {
     }
 }
 
+/// Ensure a service's default role exists, or validate an explicitly selected role.
+/// Call within the service's creation/update transaction when IAM is enabled.
+pub fn ensure_service_linked_role(
+    db: &Connection,
+    ctx: &Context,
+    principal: &str,
+    selected: Option<&str>,
+) -> Result<(), Error> {
+    let (base, _) = service(principal)?;
+    let prefix = format!(
+        "arn:{}:iam::{}:role/aws-service-role/{principal}/",
+        ctx.partition(),
+        ctx.account
+    );
+    let default = format!("{prefix}{base}");
+    let selected = selected.unwrap_or(&default);
+    let name = selected
+        .strip_prefix(&prefix)
+        .filter(|name| {
+            *name == base
+                || (principal == "autoscaling.amazonaws.com"
+                    && name.starts_with(&format!("{base}_"))
+                    && !name.contains('/'))
+        })
+        .ok_or_else(|| {
+            invalid("Expected a service-linked role for this service, account and partition")
+        })?;
+    if let Some(role) = find(db, ctx, "Role", name)? {
+        if role["ServiceLinkedRole"] != principal || role["Arn"] != selected {
+            return Err(invalid("The role name is occupied by a different IAM role"));
+        }
+    } else if selected == default {
+        handle(
+            db,
+            ctx,
+            "CreateServiceLinkedRole",
+            &json!({"AWSServiceName":principal}),
+        )?;
+    } else {
+        return Err(invalid("The selected service-linked role does not exist"));
+    }
+    Ok(())
+}
+
 pub(super) fn guard(
     db: &Connection,
     ctx: &Context,

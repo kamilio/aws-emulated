@@ -9,6 +9,7 @@ use entities::{access_keys, entity_action, key_action};
 use policies::policy_action;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
+pub use service_linked::ensure_service_linked_role;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
