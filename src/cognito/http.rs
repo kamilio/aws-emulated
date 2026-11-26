@@ -23,6 +23,101 @@ pub async fn request(
     {
         return None;
     }
+    if matches!(uri.path(), "/" | "/cognito-idp") {
+        let requested_headers = headers
+            .get("access-control-request-headers")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("");
+        if method == Method::OPTIONS
+            && requested_headers
+                .split(',')
+                .any(|h| h.trim().eq_ignore_ascii_case("x-amz-target"))
+        {
+            let allowed = "content-type,x-amz-target,x-amz-user-agent,x-amz-date,x-amzn-trace-id,amz-sdk-invocation-id,amz-sdk-request";
+            if headers
+                .get("access-control-request-method")
+                .is_none_or(|v| v != "POST")
+                || requested_headers.split(',').any(|name| {
+                    !allowed
+                        .split(',')
+                        .any(|allowed| name.trim().eq_ignore_ascii_case(allowed))
+                })
+            {
+                return Some(StatusCode::FORBIDDEN.into_response());
+            }
+            return Some(
+                (
+                    StatusCode::NO_CONTENT,
+                    [
+                        ("access-control-allow-origin", "*"),
+                        ("access-control-allow-methods", "POST, OPTIONS"),
+                        ("access-control-allow-headers", allowed),
+                    ],
+                )
+                    .into_response(),
+            );
+        }
+        if let Some(action) = headers
+            .get("x-amz-target")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("AWSCognitoIdentityProviderService."))
+            && headers.contains_key("origin")
+        {
+            let public = matches!(
+                action,
+                "SignUp"
+                    | "ConfirmSignUp"
+                    | "ResendConfirmationCode"
+                    | "ForgotPassword"
+                    | "ConfirmForgotPassword"
+                    | "InitiateAuth"
+                    | "RespondToAuthChallenge"
+                    | "GetUser"
+                    | "GlobalSignOut"
+                    | "ChangePassword"
+                    | "DeleteUser"
+                    | "RevokeToken"
+            );
+            if !public {
+                return Some(
+                    Error::new(
+                        "MissingAuthenticationTokenException",
+                        "Missing Authentication Token",
+                    )
+                    .json_response(),
+                );
+            }
+            let result = if method != Method::POST {
+                Err(invalid("Cognito JSON APIs require POST"))
+            } else {
+                match serde_json::from_slice::<Value>(body) {
+                    Ok(input) => {
+                        let ctx = Context::from_request(headers, uri, endpoint);
+                        super::dispatch(store, ctx, action.to_owned(), input).await
+                    }
+                    Err(_) => Err(invalid("Invalid JSON request")),
+                }
+            };
+            let mut response = match result {
+                Ok(output) => axum::Json(output).into_response(),
+                Err(error) => error.json_response(),
+            };
+            response.headers_mut().insert(
+                "content-type",
+                "application/x-amz-json-1.1".parse().expect("content type"),
+            );
+            response
+                .headers_mut()
+                .insert("access-control-allow-origin", "*".parse().expect("origin"));
+            response.headers_mut().insert(
+                "access-control-expose-headers",
+                "x-amzn-RequestId,x-amzn-ErrorType,x-amzn-ErrorMessage,Date"
+                    .parse()
+                    .expect("headers"),
+            );
+            return Some(response);
+        }
+    }
     let pool_path = uri.path().strip_prefix("/_aws/cognito/");
     if let Some(pool) = pool_path.and_then(|path| path.strip_suffix("/confirmUser")) {
         if method != Method::GET {

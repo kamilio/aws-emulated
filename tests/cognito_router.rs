@@ -89,3 +89,74 @@ async fn embedded_cognito_api_persists_without_other_services() {
     }
     std::fs::remove_dir_all(directory).unwrap();
 }
+
+#[cfg(feature = "ses")]
+#[tokio::test]
+async fn embedded_signup_links_and_browser_requests_use_the_local_endpoint() {
+    let directory = std::env::current_dir()
+        .unwrap()
+        .join(".work")
+        .join(format!("cognito-link-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let database = directory.join("state.sqlite");
+    let router = aws_mock::cognito::router(&database).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let (status, pool) = request(address, "CreateUserPool", json!({"PoolName":"embedded-link","AutoVerifiedAttributes":["email"],"VerificationMessageTemplate":{"DefaultEmailOption":"CONFIRM_WITH_LINK"}}), "123456789012").await;
+    assert_eq!(status, 200);
+    let (status, client) = request(
+        address,
+        "CreateUserPoolClient",
+        json!({"UserPoolId":pool["UserPool"]["Id"],"ClientName":"browser"}),
+        "123456789012",
+    )
+    .await;
+    assert_eq!(status, 200);
+    let input = json!({"ClientId":client["UserPoolClient"]["ClientId"],"Username":"developer","Password":"Local-Password-123!","UserAttributes":[{"Name":"email","Value":"developer@example.test"}]}).to_string();
+    let mut socket = tokio::net::TcpStream::connect(address).await.unwrap();
+    socket.write_all(format!("POST / HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\nOrigin: http://localhost:3000\r\nX-Amz-Target: AWSCognitoIdentityProviderService.SignUp\r\nContent-Type: application/x-amz-json-1.1\r\nContent-Length: {}\r\n\r\n{input}",input.len()).as_bytes()).await.unwrap();
+    let mut response = String::new();
+    socket.read_to_string(&mut response).await.unwrap();
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert!(response.contains("access-control-allow-origin: *"));
+    let db = rusqlite::Connection::open(&database).unwrap();
+    let document: String = db
+        .query_row("SELECT document FROM ses_messages", [], |r| r.get(0))
+        .unwrap();
+    let mail: Value = serde_json::from_str(&document).unwrap();
+    let link = mail["Body"]["text_part"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("Confirm your email address: ")
+        .unwrap();
+    assert!(
+        link.starts_with(&format!("http://{address}/_aws/cognito/")),
+        "{link}"
+    );
+    let path = link.strip_prefix(&format!("http://{address}")).unwrap();
+    let mut socket = tokio::net::TcpStream::connect(address).await.unwrap();
+    socket
+        .write_all(
+            format!("GET {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let mut response = String::new();
+    socket.read_to_string(&mut response).await.unwrap();
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    let (status, user) = request(
+        address,
+        "AdminGetUser",
+        json!({"UserPoolId":pool["UserPool"]["Id"],"Username":"developer"}),
+        "123456789012",
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(user["UserStatus"], "CONFIRMED");
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    drop(db);
+    std::fs::remove_dir_all(directory).unwrap();
+}
