@@ -11,6 +11,7 @@ pub struct Tasks {
     pub(super) store: Arc<Store>,
     pub(super) docker: PathBuf,
     pub(super) owner: String,
+    pub(super) forwarders: forward::Forwarders,
 }
 impl Tasks {
     pub fn new(
@@ -22,6 +23,7 @@ impl Tasks {
         Ok(Self {
             store,
             docker,
+            forwarders: forward::Forwarders::default(),
             owner: format!("{:x}", Sha256::digest(path.as_os_str().as_encoded_bytes())),
         })
     }
@@ -125,6 +127,7 @@ impl Tasks {
                     return Err(invalid("The task definition must be ACTIVE"));
                 }
                 validate_run(&launch_request, &definition)?;
+                let mut service_balancers = json!([]);
                 if service {
                     let service_name = required(input, "group")?
                         .strip_prefix("service:")
@@ -144,6 +147,7 @@ impl Tasks {
                     let doc: Value = serde_json::from_str(
                         &doc.ok_or_else(|| invalid("Service no longer exists"))?,
                     )?;
+                    service_balancers = doc["loadBalancers"].clone();
                     if doc["status"] != "ACTIVE"
                         || doc["desiredCount"] == 0
                         || doc["deployments"][0]["id"] != input["startedBy"]
@@ -226,8 +230,7 @@ impl Tasks {
                         }
                         task["tags"] = tags(&json!(inherited))?;
                     }
-                    let mut internal =
-                        json!({"definition":definition,"names":names,"cleaned":false});
+                    let mut internal = json!({"definition":definition,"names":names,"cleaned":false,"loadBalancers":service_balancers});
                     if definition["networkMode"] == "awsvpc" {
                         internal["network"] =
                             network::allocate(&tx, ctx, input, &mut task, &self.owner)?;
@@ -442,6 +445,14 @@ impl Tasks {
         let arn = required(&task, "taskArn")?.to_owned();
         let names: Vec<String> = serde_json::from_value(internal["names"].clone())?;
         let pending = task["lastStatus"] == "PENDING";
+        if balancers::configured(&internal)
+            && !cfg!(feature = "elbv2")
+            && task["desiredStatus"] == "RUNNING"
+        {
+            return Err(Error::unsupported(
+                "ECS load balancers require the ELBv2 module",
+            ));
+        }
         let definitions = internal["definition"]["containerDefinitions"]
             .as_array()
             .expect("containers");
@@ -539,6 +550,20 @@ impl Tasks {
             match volumes::prepare(self, &task, &internal).await {
                 Ok(()) => {}
                 Err(error) if error.code == "TaskVolumeSetupFailed" => {
+                    task["desiredStatus"] = json!("STOPPED");
+                    task["stopCode"] = json!("TaskFailedToStart");
+                    task["stoppedReason"] = json!(error.message);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        if balancers::configured(&internal) && task["desiredStatus"] == "RUNNING" {
+            match forward::prepare(self, &task, &internal).await {
+                Ok(()) => {}
+                Err(error)
+                    if (pending && error.code != "DockerOperationTimedOut")
+                        || error.code == "ContainerOwnershipConflict" =>
+                {
                     task["desiredStatus"] = json!("STOPPED");
                     task["stopCode"] = json!("TaskFailedToStart");
                     task["stoppedReason"] = json!(error.message);
@@ -690,7 +715,8 @@ impl Tasks {
             }
             states[index] = state;
         }
-        let stopping = task["desiredStatus"] == "STOPPED";
+        let draining = balancers::drain(self, &task, &internal)?;
+        let stopping = task["desiredStatus"] == "STOPPED" && !draining;
         for &index in order.iter().rev() {
             let name = &names[index];
             if stopping
@@ -763,7 +789,9 @@ impl Tasks {
         {
             task["startedAt"] = json!(started);
         }
-        task["lastStatus"] = json!(if stopping {
+        task["lastStatus"] = json!(if draining {
+            "DEACTIVATING"
+        } else if stopping {
             "STOPPED"
         } else if waiting {
             "PENDING"
@@ -788,7 +816,7 @@ impl Tasks {
                     r.get(0)
                 })?;
             let latest: Value = serde_json::from_str(&latest)?;
-            if latest["desiredStatus"] == "STOPPED" && !stopping {
+            if latest["desiredStatus"] == "STOPPED" && task["desiredStatus"] != "STOPPED" {
                 return Ok(());
             }
             task["tags"] = latest["tags"].clone();
@@ -804,6 +832,7 @@ impl Tasks {
                     }
                 }
             }
+            balancers::register(&tx, &task, &internal)?;
             if task != latest {
                 task["version"] = json!(latest["version"].as_u64().unwrap_or(0) + 1);
                 save_task(&tx, &task)?;
@@ -832,6 +861,9 @@ impl Tasks {
                         .await?;
                 }
                 logs::forget(self, name)?;
+            }
+            if balancers::configured(&internal) {
+                forward::cleanup(self, &task, &internal).await?;
             }
             volumes::cleanup(self, &task, &internal).await?;
             if internal["network"].is_object() {

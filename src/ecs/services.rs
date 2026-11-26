@@ -73,6 +73,7 @@ pub(super) fn handle(
             let mut settings = input.clone();
             settings["capacityProviderStrategy"] = capacity::resolve(&cluster, input)?;
             update(&mut doc, &settings, &definition)?;
+            balancers::validate(db, ctx, &doc, &definition)?;
             if definition["networkMode"] == "awsvpc" {
                 network::resources(db, ctx, &request(&doc))?;
             }
@@ -155,13 +156,19 @@ pub(super) fn handle(
                 capacity::validate(&cluster, strategy)?;
             }
             update(&mut doc, input, &definition)?;
+            balancers::validate(db, ctx, &doc, &definition)?;
             if definition["networkMode"] == "awsvpc" {
                 network::resources(db, ctx, &request(&doc))?;
             }
             if input["forceNewDeployment"] == true
-                || ["taskDefinition", "networkConfiguration", "platformVersion"]
-                    .iter()
-                    .any(|field| before[*field] != doc[*field])
+                || [
+                    "taskDefinition",
+                    "networkConfiguration",
+                    "platformVersion",
+                    "loadBalancers",
+                ]
+                .iter()
+                .any(|field| before[*field] != doc[*field])
             {
                 deploy(&mut doc);
             }
@@ -205,7 +212,6 @@ fn doc_count(input: &Value, doc: &Value) -> Result<Value, Error> {
 }
 fn update(doc: &mut Value, input: &Value, definition: &Value) -> Result<(), Error> {
     for field in [
-        "loadBalancers",
         "serviceRegistries",
         "placementConstraints",
         "placementStrategy",
@@ -252,6 +258,9 @@ fn update(doc: &mut Value, input: &Value, definition: &Value) -> Result<(), Erro
             return Err(invalid("Invalid healthCheckGracePeriodSeconds"));
         }
         doc["healthCheckGracePeriodSeconds"] = value.clone();
+    }
+    if let Some(value) = input.get("loadBalancers") {
+        doc["loadBalancers"] = value.clone();
     }
     doc["desiredCount"] = doc_count(input, doc)?;
     doc["taskDefinition"] = definition["taskDefinitionArn"].clone();
@@ -442,6 +451,15 @@ fn reconcile_one(tasks: &Tasks, ctx: &Context, cluster: &str, arn: &str) -> Resu
         let mut db = tasks.store.lock()?;
         let tx = db.transaction()?;
         let (mut doc, mut internal) = load(&tx, ctx, cluster, arn)?;
+        if !cfg!(feature = "elbv2")
+            && balancers::configured(&doc)
+            && doc["status"] == "ACTIVE"
+            && doc["desiredCount"].as_u64().unwrap_or(0) > 0
+        {
+            return Err(Error::unsupported(
+                "ECS load balancers require the ELBv2 module",
+            ));
+        }
         if internal["retryAt"].as_f64().unwrap_or(0.0) > now() {
             return Ok(());
         }
@@ -449,7 +467,7 @@ fn reconcile_one(tasks: &Tasks, ctx: &Context, cluster: &str, arn: &str) -> Resu
             internal["pending"].clone()
         } else {
             let before = doc.clone();
-            let mut stmt=tx.prepare("SELECT document,json_extract(internal,'$.definition.containerDefinitions') FROM ecs_tasks WHERE account=?1 AND region=?2 AND cluster=?3 AND json_extract(document,'$.group')=?4 ORDER BY json_extract(document,'$.createdAt'),arn")?;
+            let mut stmt=tx.prepare("SELECT document,internal FROM ecs_tasks WHERE account=?1 AND region=?2 AND cluster=?3 AND json_extract(document,'$.group')=?4 ORDER BY json_extract(document,'$.createdAt'),arn")?;
             let rows = stmt
                 .query_map(
                     params![
@@ -469,9 +487,16 @@ fn reconcile_one(tasks: &Tasks, ctx: &Context, cluster: &str, arn: &str) -> Resu
                 .collect::<Vec<_>>();
             let mut checked = BTreeSet::new();
             let mut all = Vec::new();
-            for (task, definitions) in rows {
+            let mut target_health = std::collections::BTreeMap::new();
+            for (task, internal) in rows {
                 let task: Value = serde_json::from_str(&task)?;
-                let definitions: Vec<Value> = serde_json::from_str(&definitions)?;
+                let internal: Value = serde_json::from_str(&internal)?;
+                let definitions = internal["definition"]["containerDefinitions"]
+                    .as_array()
+                    .expect("containers");
+                if let Some(status) = balancers::status(&tx, ctx, &internal)? {
+                    target_health.insert(required(&task, "taskArn")?.to_owned(), status);
+                }
                 if definitions.iter().any(health::monitored) {
                     checked.insert(required(&task, "taskArn")?.to_owned());
                 }
@@ -483,8 +508,15 @@ fn reconcile_one(tasks: &Tasks, ctx: &Context, cluster: &str, arn: &str) -> Resu
             let ready = |task: &Value| {
                 task["lastStatus"] == "RUNNING"
                     && task["desiredStatus"] == "RUNNING"
+                    && target_health
+                        .get(task["taskArn"].as_str().unwrap_or_default())
+                        .is_none_or(|s| *s == "HEALTHY")
                     && if checked.contains(task["taskArn"].as_str().unwrap_or_default()) {
                         task["healthStatus"] == "HEALTHY"
+                    } else if target_health
+                        .contains_key(task["taskArn"].as_str().unwrap_or_default())
+                    {
+                        true
                     } else {
                         task["startedAt"]
                             .as_f64()
@@ -495,7 +527,9 @@ fn reconcile_one(tasks: &Tasks, ctx: &Context, cluster: &str, arn: &str) -> Resu
             let unhealthy = |task: &Value| {
                 task["lastStatus"] == "RUNNING"
                     && task["desiredStatus"] == "RUNNING"
-                    && task["healthStatus"] == "UNHEALTHY"
+                    && (task["healthStatus"] == "UNHEALTHY"
+                        || target_health.get(task["taskArn"].as_str().unwrap_or_default())
+                            == Some(&"UNHEALTHY"))
                     && task["startedAt"]
                         .as_f64()
                         .is_some_and(|time| observed_at >= time + grace)
@@ -546,7 +580,8 @@ fn reconcile_one(tasks: &Tasks, ctx: &Context, cluster: &str, arn: &str) -> Resu
                         .iter()
                         .filter(|t| t["stopCode"] == "TaskFailedToStart"
                             || t["stopCode"] == "EssentialContainerExited"
-                            || t["stoppedReason"] == health::FAILED)
+                            || t["stoppedReason"] == health::FAILED
+                            || t["stoppedReason"] == balancers::FAILED)
                         .count()
                 );
                 if deployment["status"] == "PRIMARY" {
@@ -643,7 +678,12 @@ fn reconcile_one(tasks: &Tasks, ctx: &Context, cluster: &str, arn: &str) -> Resu
             };
             if let Some(task) = stop {
                 let reason = if unhealthy(task) && doc["status"] == "ACTIVE" && desired > 0 {
-                    health::FAILED.to_owned()
+                    if task["healthStatus"] == "UNHEALTHY" {
+                        health::FAILED
+                    } else {
+                        balancers::FAILED
+                    }
+                    .to_owned()
                 } else {
                     format!(
                         "Scaling activity initiated by (deployment {})",
@@ -659,7 +699,8 @@ fn reconcile_one(tasks: &Tasks, ctx: &Context, cluster: &str, arn: &str) -> Resu
                         && (matches!(
                             t["stopCode"].as_str(),
                             Some("TaskFailedToStart" | "EssentialContainerExited")
-                        ) || t["stoppedReason"] == health::FAILED)
+                        ) || t["stoppedReason"] == health::FAILED
+                            || t["stoppedReason"] == balancers::FAILED)
                         && t["stoppedAt"].as_f64().unwrap_or(0.0) > now() - 5.0
                 });
                 if !recent_failure {

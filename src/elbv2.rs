@@ -1,14 +1,16 @@
 mod control;
 #[cfg(feature = "autoscaling")]
-pub(crate) use control::targets as update_targets;
+pub(crate) use aws_mock::elbv2_catalog::targets as update_targets;
 mod runtime;
 mod tls;
 pub(crate) use runtime::{Listeners, monitor, restore};
 
 use crate::{App, ec2};
+pub(crate) use aws_mock::elbv2_catalog::load;
+use aws_mock::elbv2_catalog::{key, missing, resources, save};
 use aws_mock::{Context, Error};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, sync::Arc};
 
@@ -93,59 +95,6 @@ fn decode(input: &Value) -> Result<Value, Error> {
         insert(&mut out, &key.split('.').collect::<Vec<_>>(), value)?;
     }
     Ok(out)
-}
-fn key(kind: &str) -> &'static str {
-    match kind {
-        "loadbalancer" => "LoadBalancerArn",
-        "targetgroup" => "TargetGroupArn",
-        "listener" => "ListenerArn",
-        _ => "RuleArn",
-    }
-}
-fn missing(kind: &str) -> Error {
-    Error::new(
-        match kind {
-            "loadbalancer" => "LoadBalancerNotFound",
-            "targetgroup" => "TargetGroupNotFound",
-            "listener" => "ListenerNotFound",
-            _ => "RuleNotFound",
-        },
-        format!("{kind} does not exist"),
-    )
-}
-pub(crate) fn load(
-    db: &Connection,
-    ctx: &Context,
-    kind: &str,
-    arn: &str,
-) -> Result<(Value, Value), Error> {
-    let row:Option<(String,String)>=db.query_row("SELECT document,internal FROM elbv2_resources WHERE account=?1 AND region=?2 AND kind=?3 AND arn=?4",params![ctx.account,ctx.region,kind,arn],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
-    let (doc, internal) = row.ok_or_else(|| missing(kind))?;
-    Ok((
-        serde_json::from_str(&doc)?,
-        serde_json::from_str(&internal)?,
-    ))
-}
-fn resources(db: &Connection, ctx: &Context, kind: &str) -> Result<Vec<(Value, Value)>, Error> {
-    let mut stmt=db.prepare("SELECT document,internal FROM elbv2_resources WHERE account=?1 AND region=?2 AND kind=?3 ORDER BY arn")?;
-    let rows = stmt
-        .query_map(params![ctx.account, ctx.region, kind], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    rows.into_iter()
-        .map(|(a, b)| Ok((serde_json::from_str(&a)?, serde_json::from_str(&b)?)))
-        .collect()
-}
-fn save(
-    db: &Connection,
-    ctx: &Context,
-    kind: &str,
-    doc: &Value,
-    internal: &Value,
-) -> Result<(), Error> {
-    db.execute("INSERT INTO elbv2_resources(account,region,kind,arn,document,internal) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(account,region,kind,arn) DO UPDATE SET document=excluded.document,internal=excluded.internal",params![ctx.account,ctx.region,kind,required(doc,key(kind))?,doc.to_string(),internal.to_string()])?;
-    Ok(())
 }
 fn delete(db: &Connection, ctx: &Context, kind: &str, arn: &str) -> Result<(), Error> {
     db.execute(

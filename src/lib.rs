@@ -88,3 +88,6 @@ pub mod ecs;
 
 #[cfg(feature = "ec2")]
 pub mod ec2_catalog;
+
+#[cfg(any(feature = "elbv2", feature = "ecs"))]
+pub mod elbv2_catalog;

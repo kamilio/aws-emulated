@@ -1,0 +1,215 @@
+//! Persistent load-balancer targets shared by service schedulers and the ELB API.
+use crate::{Context, Error};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::{Value, json};
+use std::collections::BTreeSet;
+
+fn invalid(message: impl Into<String>) -> Error {
+    Error::new("ValidationError", message)
+}
+fn text<'a>(value: &'a Value, key: &str) -> &'a str {
+    value[key].as_str().unwrap_or_default()
+}
+fn required<'a>(value: &'a Value, key: &str) -> Result<&'a str, Error> {
+    value[key]
+        .as_str()
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| invalid(format!("{key} is required")))
+}
+fn integer(value: &Value, key: &str, default: i64, min: i64, max: i64) -> Result<i64, Error> {
+    let n = value[key]
+        .as_str()
+        .map(str::parse::<i64>)
+        .transpose()
+        .map_err(|_| invalid(format!("Invalid {key}")))?
+        .unwrap_or(default);
+    if !(min..=max).contains(&n) {
+        return Err(invalid(format!("Invalid {key}")));
+    }
+    Ok(n)
+}
+fn list(value: &Value, key: &str) -> Vec<Value> {
+    value[key].as_array().cloned().unwrap_or_default()
+}
+pub fn key(kind: &str) -> &'static str {
+    match kind {
+        "loadbalancer" => "LoadBalancerArn",
+        "targetgroup" => "TargetGroupArn",
+        "listener" => "ListenerArn",
+        _ => "RuleArn",
+    }
+}
+pub fn missing(kind: &str) -> Error {
+    Error::new(
+        match kind {
+            "loadbalancer" => "LoadBalancerNotFound",
+            "targetgroup" => "TargetGroupNotFound",
+            "listener" => "ListenerNotFound",
+            _ => "RuleNotFound",
+        },
+        format!("{kind} does not exist"),
+    )
+}
+pub fn load(
+    db: &Connection,
+    ctx: &Context,
+    kind: &str,
+    arn: &str,
+) -> Result<(Value, Value), Error> {
+    let row:Option<(String,String)>=db.query_row("SELECT document,internal FROM elbv2_resources WHERE account=?1 AND region=?2 AND kind=?3 AND arn=?4",params![ctx.account,ctx.region,kind,arn],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+    let (doc, internal) = row.ok_or_else(|| missing(kind))?;
+    Ok((
+        serde_json::from_str(&doc)?,
+        serde_json::from_str(&internal)?,
+    ))
+}
+pub fn resources(db: &Connection, ctx: &Context, kind: &str) -> Result<Vec<(Value, Value)>, Error> {
+    let mut stmt=db.prepare("SELECT document,internal FROM elbv2_resources WHERE account=?1 AND region=?2 AND kind=?3 ORDER BY arn")?;
+    let rows = stmt
+        .query_map(params![ctx.account, ctx.region, kind], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    rows.into_iter()
+        .map(|(a, b)| Ok((serde_json::from_str(&a)?, serde_json::from_str(&b)?)))
+        .collect()
+}
+pub fn save(
+    db: &Connection,
+    ctx: &Context,
+    kind: &str,
+    doc: &Value,
+    internal: &Value,
+) -> Result<(), Error> {
+    db.execute("INSERT INTO elbv2_resources(account,region,kind,arn,document,internal) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(account,region,kind,arn) DO UPDATE SET document=excluded.document,internal=excluded.internal",params![ctx.account,ctx.region,kind,required(doc,key(kind))?,doc.to_string(),internal.to_string()])?;
+    Ok(())
+}
+pub fn associations(db: &Connection, ctx: &Context, target: &str) -> Result<Vec<String>, Error> {
+    let mut arns = BTreeSet::new();
+    for (listener, _) in resources(db, ctx, "listener")? {
+        if list(&listener, "DefaultActions")
+            .iter()
+            .any(|a| a["TargetGroupArn"] == target)
+        {
+            arns.insert(required(&listener, "LoadBalancerArn")?.to_owned());
+        }
+        for (rule, private) in resources(db, ctx, "rule")? {
+            if private["listener"] == listener["ListenerArn"]
+                && list(&rule, "Actions")
+                    .iter()
+                    .any(|a| a["TargetGroupArn"] == target)
+            {
+                arns.insert(required(&listener, "LoadBalancerArn")?.to_owned());
+            }
+        }
+    }
+    Ok(arns.into_iter().collect())
+}
+fn target(input: &Value, group: &Value) -> Result<Value, Error> {
+    let id = required(input, "Id")?;
+    let mut value = json!({"Id":id,"Port":integer(input,"Port",group["Port"].as_i64().expect("port"),1,65535)?});
+    if let Some(zone) = input.get("AvailabilityZone") {
+        value["AvailabilityZone"] = zone.clone();
+    }
+    Ok(value)
+}
+pub fn targets(
+    db: &Connection,
+    ctx: &Context,
+    action: &str,
+    input: &Value,
+) -> Result<Value, Error> {
+    let (group, mut private) = load(db, ctx, "targetgroup", required(input, "TargetGroupArn")?)?;
+    let selected = list(input, "Targets")
+        .iter()
+        .map(|t| target(t, &group))
+        .collect::<Result<Vec<_>, _>>()?;
+    let now = chrono::Utc::now().timestamp_millis();
+    let mut rows = list(&private, "targets");
+    let result = if action == "RegisterTargets" {
+        for value in selected {
+            let id = required(&value, "Id")?;
+            if group["TargetType"] == "instance" {
+                #[cfg(not(feature = "ec2"))]
+                return Err(Error::unsupported(
+                    "Instance targets require the EC2 module",
+                ));
+                #[cfg(feature = "ec2")]
+                {
+                    let instance = crate::ec2_catalog::load(db, ctx, "instance", id)
+                        .map_err(|e| Error::new("InvalidTarget", e.message))?;
+                    if instance["vpcId"] != group["VpcId"]
+                        || matches!(
+                            text(&instance["instanceState"], "name"),
+                            "terminated" | "shutting-down"
+                        )
+                    {
+                        return Err(Error::new(
+                            "InvalidTarget",
+                            "Instance is unavailable or belongs to another VPC",
+                        ));
+                    }
+                }
+            } else if id.parse::<std::net::Ipv4Addr>().is_err() {
+                return Err(Error::new(
+                    "InvalidTarget",
+                    "Target ID must be an IPv4 address",
+                ));
+            }
+            if rows.iter().any(|t| {
+                t["Target"]["Id"] == value["Id"]
+                    && t["Target"]["Port"] == value["Port"]
+                    && t.get("removeAt").is_none()
+            }) {
+                continue;
+            }
+            rows.retain(|t| {
+                t["Target"]["Id"] != value["Id"] || t["Target"]["Port"] != value["Port"]
+            });
+            rows.push(json!({"Target":value,"generation":uuid::Uuid::new_v4().to_string(),"nextCheck":0,"successes":0,"failures":0,"health":{"State":"initial","Reason":"Elb.RegistrationInProgress","Description":"Target registration is in progress"}}));
+        }
+        private["targets"] = json!(rows);
+        save(db, ctx, "targetgroup", &group, &private)?;
+        json!({})
+    } else if action == "DeregisterTargets" {
+        let delay = text(
+            &private["attributes"],
+            "deregistration_delay.timeout_seconds",
+        )
+        .parse::<i64>()
+        .unwrap_or(300)
+            * 1000;
+        for row in &mut rows {
+            if selected
+                .iter()
+                .any(|v| v["Id"] == row["Target"]["Id"] && v["Port"] == row["Target"]["Port"])
+                && row.get("removeAt").is_none()
+            {
+                row["removeAt"] = json!(now + delay);
+                row["health"] = json!({"State":"draining","Reason":"Target.DeregistrationInProgress","Description":"Target deregistration is in progress"});
+            }
+        }
+        rows.retain(|r| r["removeAt"].as_i64().is_none_or(|time| time > now));
+        private["targets"] = json!(rows);
+        save(db, ctx, "targetgroup", &group, &private)?;
+        json!({})
+    } else {
+        let attached = !associations(db, ctx, required(&group, "TargetGroupArn")?)?.is_empty();
+        let selected = if selected.is_empty() {
+            rows.iter()
+                .filter(|r| r["removeAt"].as_i64().is_none_or(|time| time > now))
+                .map(|r| r["Target"].clone())
+                .collect()
+        } else {
+            selected
+        };
+        let result=selected.into_iter().map(|target|{
+            let row=rows.iter().find(|r|r["Target"]["Id"]==target["Id"]&&r["Target"]["Port"]==target["Port"]&&r["removeAt"].as_i64().is_none_or(|time|time>now));
+            let health=match row{None=>json!({"State":"unused","Reason":"Target.NotRegistered","Description":"Target is not registered"}),Some(r) if r.get("removeAt").is_some()=>r["health"].clone(),Some(_) if !attached=>json!({"State":"unused","Reason":"Target.NotInUse","Description":"Target group is not attached to a load balancer"}),Some(r)=>r["health"].clone()};
+            let port=if group["HealthCheckPort"]=="traffic-port"{target["Port"].to_string()}else{text(&group,"HealthCheckPort").to_owned()};
+            json!({"Target":target,"HealthCheckPort":port,"TargetHealth":health})
+        }).collect::<Vec<_>>();
+        json!({"TargetHealthDescriptions":result})
+    };
+    Ok(result)
+}

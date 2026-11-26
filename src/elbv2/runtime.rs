@@ -233,6 +233,23 @@ async fn address(
         return ec2::instances::forward_port(app, ctx, required(&instance, "instanceId")?, port)
             .await;
     }
+    #[cfg(feature = "ecs")]
+    if let Some(address) = app
+        .tasks
+        .forward_port(ctx, required(group, "VpcId")?, id, port)?
+    {
+        return Ok(address);
+    }
+    #[cfg(not(feature = "ecs"))]
+    {
+        let managed: bool = app.store.lock()?.query_row("SELECT EXISTS(SELECT 1 FROM ec2_resources WHERE account=?1 AND region=?2 AND kind='network-interface' AND json_extract(document,'$.vpcId')=?3 AND json_extract(document,'$.privateIpAddress')=?4 AND json_extract(attributes,'$.ecsTask') IS NOT NULL)",params![ctx.account,ctx.region,required(group,"VpcId")?,id],|r|r.get(0))?;
+        if managed {
+            return Err(Error::new(
+                "EcsTargetModuleUnavailable",
+                "ECS module is required to reach this target",
+            ));
+        }
+    }
     Ok(id.to_owned())
 }
 fn wildcard(pattern: &str, value: &str, ignore_case: bool) -> bool {
@@ -496,7 +513,16 @@ async fn serve(
             let port = target["Port"].as_u64().expect("target port") as u16;
             let address = address(app, &endpoint.ctx, &group, target, port)
                 .await
-                .map_err(|_| failure(StatusCode::BAD_GATEWAY, "Target instance is unavailable"))?;
+                .map_err(|error| {
+                    if error.code == "EcsTargetModuleUnavailable" {
+                        failure(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "ECS module is required to reach this target",
+                        )
+                    } else {
+                        failure(StatusCode::BAD_GATEWAY, "Target instance is unavailable")
+                    }
+                })?;
             let target_url = format!(
                 "{}://{address}:{port}{}",
                 text(&group, "Protocol").to_lowercase(),
@@ -733,6 +759,12 @@ async fn probe(app: &Arc<App>, job: Probe) -> Result<(), Error> {
         }
     }
     .await;
+    if status
+        .as_ref()
+        .is_err_and(|error| error.code == "EcsTargetModuleUnavailable")
+    {
+        return Ok(());
+    }
     let mut db = app.store.lock()?;
     let tx = db.transaction()?;
     let (group, mut private) = match load(

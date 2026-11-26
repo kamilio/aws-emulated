@@ -5,11 +5,13 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
+mod balancers;
 mod capacity;
 mod credentials;
 mod definitions;
 mod dependencies;
 mod deployments;
+mod forward;
 mod health;
 mod logs;
 mod network;

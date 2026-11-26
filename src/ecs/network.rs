@@ -152,7 +152,7 @@ pub(super) fn allocate(
             .next()
             .expect("task ID");
         Ok(
-            json!({"account":ctx.account,"region":ctx.region,"interface":id,"subnet":subnet["subnetId"],"cidr":subnet["cidrBlock"],"privateIp":interface["privateIpAddress"],"mac":interface["macAddress"],"publicIp":public,"name":format!("aws-emulated-ecs-{}-{}",&owner[..12],required(&subnet,"subnetId")?),"anchor":format!("aws-emulated-ecs-{}-{task_id}-net",&owner[..12])}),
+            json!({"account":ctx.account,"region":ctx.region,"vpc":subnet["vpcId"],"interface":id,"subnet":subnet["subnetId"],"cidr":subnet["cidrBlock"],"privateIp":interface["privateIpAddress"],"mac":interface["macAddress"],"publicIp":public,"name":format!("aws-emulated-ecs-{}-{}",&owner[..12],required(&subnet,"subnetId")?),"anchor":format!("aws-emulated-ecs-{}-{task_id}-net",&owner[..12])}),
         )
     }
 }

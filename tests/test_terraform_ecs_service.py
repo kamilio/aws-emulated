@@ -12,7 +12,7 @@ from test_ecs_services import settled
 pytestmark = pytest.mark.skipif(os.environ.get('AWS_MOCK_TEST_ECS') != '1', reason='Set AWS_MOCK_TEST_ECS=1 with a reachable Docker daemon')
 
 
-@pytest.mark.parametrize("fixture", ["ecs-service", "ecs-dependencies", "ecs-fargate", "ecs-capacity", "ecs-role", "ecs-role-bridge", "ecs-secrets"])
+@pytest.mark.parametrize("fixture", ["ecs-service", "ecs-dependencies", "ecs-fargate", "ecs-balancer", "ecs-capacity", "ecs-role", "ecs-role-bridge", "ecs-secrets"])
 def test_terraform_ecs_service_steady_state_update_import_restart_and_destroy(runtime, emulator, tmp_path, fixture):
     process, endpoint, database, owner = runtime
     if fixture in ('ecs-role', 'ecs-role-bridge'):
@@ -38,9 +38,15 @@ def test_terraform_ecs_service_steady_state_update_import_restart_and_destroy(ru
     run('apply', '-auto-approve', *variables)
     assert 'No changes' in run('plan', '-detailed-exitcode', *variables)
     before = outputs()
+    if fixture == 'ecs-balancer':
+        import requests
+        from test_elbv2 import client as elb_client
+        http = requests.Session(); http.trust_env = False
+        elb = elb_client(endpoint)
+        assert http.get(before['url'], timeout=15).text == 'development'
     original = tasks()
     assert len(original) == 1
-    if fixture in ('ecs-service', 'ecs-dependencies', 'ecs-fargate'):
+    if fixture in ('ecs-service', 'ecs-dependencies', 'ecs-fargate', 'ecs-balancer'):
         assert original[0]['healthStatus'] == 'HEALTHY'
         assert api.describe_services(cluster='local-service', services=['app'])['services'][0]['healthCheckGracePeriodSeconds'] == 15
     response = docker('exec', original[0]['containers'][0]['runtimeId'], 'python3', '-c', "import urllib.request;print(urllib.request.urlopen('http://127.0.0.1:8080').status)")
@@ -53,10 +59,15 @@ def test_terraform_ecs_service_steady_state_update_import_restart_and_destroy(ru
     assert before['service_arn'] == after['service_arn']
     assert after['definition_arn'].endswith(':2')
     deployed = tasks(); assert len(deployed) == 2
-    if fixture in ('ecs-service', 'ecs-dependencies', 'ecs-fargate'):
+    if fixture == 'ecs-balancer':
+        assert http.get(after['url'], timeout=15).text == 'staging'
+        targets = elb.describe_target_health(TargetGroupArn=after['target_group_arn'])['TargetHealthDescriptions']
+        assert len(targets) == 2 and all(t['TargetHealth']['State'] == 'healthy' and t['Target']['Port'] == 8080 for t in targets)
+        assert {t['Target']['Id'] for t in targets} == {t['containers'][0]['networkInterfaces'][0]['privateIpv4Address'] for t in deployed}
+    if fixture in ('ecs-service', 'ecs-dependencies', 'ecs-fargate', 'ecs-balancer'):
         assert all(v['healthStatus'] == 'HEALTHY' for v in deployed)
         assert api.describe_services(cluster='local-service', services=['app'])['services'][0]['healthCheckGracePeriodSeconds'] == 5
-    if fixture in ('ecs-fargate', 'ecs-capacity', 'ecs-role'):
+    if fixture in ('ecs-fargate', 'ecs-balancer', 'ecs-capacity', 'ecs-role'):
         from test_ecs_network import ec2_client
         ec2 = ec2_client(endpoint)
         assert len(ec2.describe_network_interfaces()['NetworkInterfaces']) == 2
@@ -65,7 +76,7 @@ def test_terraform_ecs_service_steady_state_update_import_restart_and_destroy(ru
         assert task['taskDefinitionArn'] == after['definition_arn']
         assert {t['key']: t['value'] for t in task['tags']} == {'ManagedBy': 'Terraform', 'Environment': 'staging'}
         assert docker('exec', task['containers'][0]['runtimeId'], 'printenv', 'ENVIRONMENT').strip() == 'staging'
-    if fixture in ('ecs-dependencies', 'ecs-fargate'):
+    if fixture in ('ecs-dependencies', 'ecs-fargate', 'ecs-balancer'):
         from test_ecs_volumes import volumes
         assert len(volumes(owner)) == 2
     if fixture == 'ecs-dependencies':
@@ -94,7 +105,7 @@ def test_terraform_ecs_service_steady_state_update_import_restart_and_destroy(ru
         from test_ecs_credentials import sdk
         for task in deployed:
             assert sdk(task['containers'][0]['runtimeId'])['Arn'] == 'arn:aws:sts::000000000000:assumed-role/local-ecs-task/' + task['taskArn'].rsplit('/', 1)[1]
-    if fixture in ('ecs-service', 'ecs-dependencies', 'ecs-fargate', 'ecs-secrets'):
+    if fixture in ('ecs-service', 'ecs-dependencies', 'ecs-fargate', 'ecs-balancer', 'ecs-secrets'):
         from test_ecs_logs import events, until
         from test_logs import client as logs_client
         logs = logs_client(endpoint)
@@ -110,7 +121,7 @@ def test_terraform_ecs_service_steady_state_update_import_restart_and_destroy(ru
         from test_ecs_secrets import environment
         for task in deployed:
             assert environment(task, ['DB_PASSWORD', 'CONFIG_VALUE']) == {'DB_PASSWORD': 'staging-secret', 'CONFIG_VALUE': 'staging-parameter'}
-    if fixture == 'ecs-fargate':
+    if fixture in ('ecs-fargate', 'ecs-balancer'):
         for task in deployed:
             docker('exec', task['containers'][0]['runtimeId'], 'sh', '-c', 'echo persisted > /scratch/value')
     before_restart = {v['taskArn']: v['containers'][0]['runtimeId'] for v in deployed}
@@ -124,7 +135,7 @@ def test_terraform_ecs_service_steady_state_update_import_restart_and_destroy(ru
     run('apply', '-auto-approve', *variables)
     assert {v['taskArn']: v['containers'][0]['runtimeId'] for v in tasks()} == before_restart
     assert 'No changes' in run('plan', '-detailed-exitcode', *variables)
-    if fixture in ('ecs-service', 'ecs-dependencies', 'ecs-fargate', 'ecs-secrets'):
+    if fixture in ('ecs-service', 'ecs-dependencies', 'ecs-fargate', 'ecs-balancer', 'ecs-secrets'):
         restored = events(logs, group)
         assert {v['eventId'] for v in records} <= {v['eventId'] for v in restored}
         for label in ['development', 'staging']:
@@ -132,21 +143,26 @@ def test_terraform_ecs_service_steady_state_update_import_restart_and_destroy(ru
     if fixture == 'ecs-secrets':
         for task in tasks():
             assert environment(task, ['DB_PASSWORD', 'CONFIG_VALUE']) == {'DB_PASSWORD': 'staging-secret', 'CONFIG_VALUE': 'staging-parameter'}
-    if fixture in ('ecs-dependencies', 'ecs-fargate'):
+    if fixture in ('ecs-dependencies', 'ecs-fargate', 'ecs-balancer'):
         for task in tasks():
             path, value = ('/data/index.html', 'staging') if fixture == 'ecs-dependencies' else ('/scratch/value', 'persisted')
             assert docker('exec', task['containers'][0]['runtimeId'], 'cat', path).strip() == value
+    if fixture == 'ecs-balancer':
+        assert http.get(after['url'], timeout=15).text == 'staging'
     run('destroy', '-auto-approve', *variables)
-    if fixture in ('ecs-service', 'ecs-dependencies', 'ecs-fargate', 'ecs-secrets'):
+    if fixture in ('ecs-service', 'ecs-dependencies', 'ecs-fargate', 'ecs-balancer', 'ecs-secrets'):
         assert logs.describe_log_groups(logGroupNamePrefix=group)['logGroups'] == []
+    if fixture == 'ecs-balancer':
+        assert elb.describe_target_groups()['TargetGroups'] == [] and elb.describe_load_balancers()['LoadBalancers'] == []
+        http.close()
     assert api.list_clusters()['clusterArns'] == []
     empty(owner)
-    if fixture in ('ecs-dependencies', 'ecs-fargate'):
+    if fixture in ('ecs-dependencies', 'ecs-fargate', 'ecs-balancer'):
         until(lambda: not volumes(owner))
     if fixture == 'ecs-role-bridge':
         from test_ecs_credentials import released_bridge
         released_bridge(database,owner)
-    if fixture in ('ecs-fargate', 'ecs-capacity', 'ecs-role'):
+    if fixture in ('ecs-fargate', 'ecs-balancer', 'ecs-capacity', 'ecs-role'):
         assert ec2.describe_network_interfaces()['NetworkInterfaces'] == []
         assert ec2.describe_vpcs()['Vpcs'] == []
         assert docker('network', 'ls', '-q', '--filter', 'label=aws-emulated.ecs.owner=' + owner).strip() == ''
