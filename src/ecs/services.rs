@@ -181,7 +181,9 @@ pub(crate) fn handle(
             // task launch remains discoverable from its deployment identity.
             internal["pending"] = Value::Null;
             internal["retryAt"] = json!(0);
-            internal["endpoint"] = json!(ctx.endpoint);
+            if !ctx.endpoint.is_empty() {
+                internal["endpoint"] = json!(ctx.endpoint);
+            }
             save(db, ctx, &doc, &internal)?;
             Ok(json!({"service":doc}))
         }
