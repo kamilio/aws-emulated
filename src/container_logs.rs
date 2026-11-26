@@ -150,15 +150,26 @@ impl Source {
                 .transpose()
                 .map_err(|_| Error::internal("Invalid Container log checkpoint"))?
                 .unwrap_or_default();
-            pending.insert(
-                source,
-                (
-                    previous["pending"][source]["timestamp"]
-                        .as_i64()
-                        .unwrap_or(0),
-                    bytes,
-                ),
-            );
+            let timestamp = previous["pending"][source]["timestamp"]
+                .as_i64()
+                .unwrap_or(0);
+            let record_time = previous["pending"][source]["record_time"]
+                .as_str()
+                .map(str::to_owned)
+                .or_else(|| {
+                    // Older checkpoints retained milliseconds only. Recover the exact
+                    // Docker record time from a previously delivered frame when available.
+                    records
+                        .iter()
+                        .rev()
+                        .find(|(time, stream, key, count, _)| {
+                            *stream == source
+                                && time.timestamp_millis() == timestamp
+                                && *count <= previous[key].as_u64().unwrap_or(0)
+                        })
+                        .map(|record| record.0.to_rfc3339())
+                });
+            pending.insert(source, (timestamp, bytes, record_time));
         }
         // Incomplete lines must survive snapshots: a Docker frame can end in the middle
         // of a JSON record or UTF-8 character. Bound each pending line to one log event.
@@ -166,15 +177,33 @@ impl Source {
             if count <= previous[&key].as_u64().unwrap_or(0) {
                 continue;
             }
-            let (timestamp, bytes) = pending.get_mut(source).expect("log source");
+            let (timestamp, bytes, record_time) = pending.get_mut(source).expect("log source");
+            let current_time = time.to_rfc3339();
+            // Docker's local driver can omit the final newline of a split line.
+            // All its fragments share one nanosecond timestamp; a different record
+            // on the same stream starts a new line, even without that delimiter.
+            if !bytes.is_empty()
+                && record_time
+                    .as_ref()
+                    .map_or(*timestamp != time.timestamp_millis(), |previous| {
+                        previous != &current_time
+                    })
+            {
+                drain_events(&mut events, *timestamp, bytes, true);
+            }
             if bytes.is_empty() {
                 *timestamp = time.timestamp_millis();
             }
+            *record_time = Some(current_time);
             bytes.extend_from_slice(message);
-            drain_events(&mut events, *timestamp, bytes, false);
+            // The local driver emits full 16 KiB fragments while a line is
+            // incomplete. A shorter fragment terminates it (including an empty
+            // fragment for a line whose length is exactly a multiple of 16 KiB).
+            // Docker 20 omits the newline on that final partial record.
+            drain_events(&mut events, *timestamp, bytes, message.len() < 16 * 1024);
         }
         if finalize {
-            for (timestamp, bytes) in pending.values_mut() {
+            for (timestamp, bytes, _) in pending.values_mut() {
                 drain_events(&mut events, *timestamp, bytes, true);
             }
         }
@@ -184,9 +213,9 @@ impl Source {
             json!(
                 pending
                     .into_iter()
-                    .map(|(source, (timestamp, bytes))| (
+                    .map(|(source, (timestamp, bytes, record_time))| (
                         source,
-                        json!({"timestamp":timestamp,"bytes":BASE64.encode(bytes)})
+                        json!({"timestamp":timestamp,"bytes":BASE64.encode(bytes),"record_time":record_time})
                     ))
                     .collect::<BTreeMap<_, _>>()
             ),

@@ -41,7 +41,8 @@ def failure(database, message):
     until(lambda: message in database.with_name('server.log').read_text())
 
 
-def test_output_split_unicode_cross_region_crash_and_final_flush(runtime, emulator):
+@pytest.mark.parametrize("legacy_checkpoint", [False, True])
+def test_output_split_unicode_cross_region_crash_and_final_flush(runtime, emulator, legacy_checkpoint):
     process, endpoint, database, owner = runtime
     api = client(endpoint); api.create_cluster(clusterName='app')
     logs = logs_client(endpoint, region='eu-west-1')
@@ -68,6 +69,11 @@ os.write(2,b'final-unterminated')
     until(pending)
     initial_ids = {v['eventId'] for v in events(logs)}
     process.kill(); process.wait(timeout=15)
+    if legacy_checkpoint:
+        with sqlite3.connect(database) as db:
+            cursor = json.loads(db.execute('SELECT cursors FROM ecs_log_sources').fetchone()[0])
+            for pending in cursor['pending'].values(): pending.pop('record_time', None)
+            db.execute('UPDATE ecs_log_sources SET cursors=?', [json.dumps(cursor)])
     docker('exec', native, 'touch', '/continue')
     until(lambda: json.loads(docker('inspect', native))[0]['State']['Status'] == 'exited')
     start(emulator); wait(api, arn, 'STOPPED'); empty(owner)
@@ -83,6 +89,21 @@ os.write(2,b'final-unterminated')
     assert logs_client(endpoint, account='111111111111', region='eu-west-1').describe_log_groups()['logGroups'] == []
     with sqlite3.connect(database) as db:
         assert db.execute('SELECT count(*) FROM ecs_log_sources').fetchone()[0] == 0
+
+
+@pytest.mark.parametrize('text', ['界' * 10000, 'a' * 16384, 'b' * 32768], ids=['unicode', 'one-fragment', 'two-fragments'])
+def test_long_final_line_delivered_while_container_remains_running(runtime, text):
+    _, endpoint, _, owner = runtime
+    api = client(endpoint); api.create_cluster(clusterName='app')
+    logs = logs_client(endpoint)
+    logs.create_log_group(logGroupName=GROUP)
+    app(api, 'import time;print(' + repr(text) + ',flush=True);time.sleep(120)')
+    arn = api.run_task(cluster='app', taskDefinition='app')['tasks'][0]['taskArn']
+    wait(api, arn, 'RUNNING')
+    until(lambda: any(event['message'] == text for event in events(logs)))
+    assert api.describe_tasks(cluster='app', tasks=[arn])['tasks'][0]['lastStatus'] == 'RUNNING'
+    api.stop_task(cluster='app', task=arn); wait(api, arn, 'STOPPED'); empty(owner)
+    assert [event['message'] for event in events(logs)] == [text]
 
 
 def test_creation_options_native_id_and_initialization_errors(runtime):
@@ -249,8 +270,14 @@ def test_nonessential_exit_flushes_before_task_stops(runtime):
     sidecar = dict(value, name='sidecar', essential=False, command=['print("sidecar-final",end="")'])
     definition(api, containerDefinitions=[value, sidecar])
     arn = api.run_task(cluster='app', taskDefinition='app')['tasks'][0]['taskArn']
-    wait(api, arn, 'RUNNING')
-    marker(logs, 'sidecar-final')
+    task = wait(api, arn, 'RUNNING')
+    try:
+        marker(logs, 'sidecar-final')
+    except AssertionError:
+        native = next(container['runtimeId'] for container in task['containers'] if container['name'] == 'sidecar')
+        print('Sidecar native state:', json.loads(docker('inspect', native))[0]['State'])
+        print('Sidecar native output:', repr(docker('logs', native)))
+        raise
     assert api.describe_tasks(cluster='app', tasks=[arn])['tasks'][0]['lastStatus'] == 'RUNNING'
     api.stop_task(cluster='app', task=arn); wait(api, arn, 'STOPPED'); empty(owner)
     assert sorted(v['message'] for v in events(logs)) == ['ready', 'sidecar-final']

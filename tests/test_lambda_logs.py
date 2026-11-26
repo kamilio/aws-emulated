@@ -121,7 +121,11 @@ def handler(event, context):
     assert [json.loads(e['message']) for e in filtered['events']] == reports
     assert reports[0]['record']['metrics']['billedDurationMs'] >= reports[0]['record']['metrics']['durationMs']
     invoke(api, name, {'large':True}, Qualifier='1')
-    assert any(json.loads(e['message']).get('message') == '界' * 20000 for e in events(logs, group))
+    # Native stdout delivery is asynchronous, including after Invoke returns.
+    deadline = time.monotonic() + 15
+    while not any(json.loads(e['message']).get('message') == '界' * 20000 for e in events(logs, group)):
+        assert time.monotonic() < deadline, events(logs, group)
+        time.sleep(.1)
     stream = logs.describe_log_streams(logGroupName=group)['logStreams'][0]['logStreamName']
     assert '/' + name + '[1]' in stream
     api.update_function_configuration(FunctionName=name, LoggingConfig={'LogFormat':'JSON','ApplicationLogLevel':'ERROR','SystemLogLevel':'WARN','LogGroup':group})
