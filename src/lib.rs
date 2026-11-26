@@ -1,4 +1,6 @@
 //! Persistent AWS service modules. Disable default features to select services.
+#[cfg(all(feature = "logs", any(feature = "lambda", feature = "ecs")))]
+mod container_logs;
 mod context;
 #[cfg(any(feature = "iam", feature = "lambda"))]
 mod iam_catalog;

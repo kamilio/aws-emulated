@@ -1,10 +1,20 @@
-use super::*;
+use crate::{Context, Error, Store};
+use axum::body::Bytes;
+use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
+use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{collections::BTreeMap, path::PathBuf, process::Stdio, sync::Arc, time::Duration};
+use tokio::process::Command;
 use tokio::sync::Mutex;
+#[cfg(feature = "lambda")]
+use tokio::task::JoinHandle;
 
 /// A Docker snapshot and its delivery checkpoint commit together with the log events.
 /// Checkpoints only retain the currently buffered Docker records, keeping their size bounded.
-pub(super) struct Source {
+pub(crate) struct Source {
+    table: &'static str,
     docker: PathBuf,
     store: Arc<Store>,
     container: String,
@@ -14,7 +24,8 @@ pub(super) struct Source {
     reading: Mutex<()>,
 }
 impl Source {
-    pub(super) fn register(
+    #[cfg(feature = "lambda")]
+    pub(crate) fn register(
         docker: PathBuf,
         store: Arc<Store>,
         container: String,
@@ -24,6 +35,7 @@ impl Source {
     ) -> Result<Arc<Self>, Error> {
         store.lock()?.execute("INSERT INTO lambda_log_sources(container,account,region,log_group,log_stream,cursors) VALUES(?1,?2,?3,?4,?5,'{}')",params![container,ctx.account,ctx.region,group,stream])?;
         Ok(Arc::new(Self {
+            table: "lambda_log_sources",
             docker,
             store,
             container,
@@ -33,14 +45,25 @@ impl Source {
             reading: Mutex::new(()),
         }))
     }
-    pub(super) fn restore(
+    pub(crate) fn restore(
         docker: PathBuf,
         store: Arc<Store>,
         container: &str,
+        table: &'static str,
     ) -> Result<Option<Arc<Self>>, Error> {
-        let row:Option<(String,String,String,String)>=store.lock()?.query_row("SELECT account,region,log_group,log_stream FROM lambda_log_sources WHERE container=?1",[container],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
+        let row: Option<(String, String, String, String)> = store
+            .lock()?
+            .query_row(
+                &format!(
+                    "SELECT account,region,log_group,log_stream FROM {table} WHERE container=?1"
+                ),
+                [container],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
         Ok(row.map(|(account, region, group, stream)| {
             Arc::new(Self {
+                table,
                 docker,
                 store,
                 container: container.into(),
@@ -57,7 +80,8 @@ impl Source {
             })
         }))
     }
-    pub(super) fn follow(self: &Arc<Self>) -> JoinHandle<()> {
+    #[cfg(feature = "lambda")]
+    pub(crate) fn follow(self: &Arc<Self>) -> JoinHandle<()> {
         let source = self.clone();
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_millis(500));
@@ -65,16 +89,16 @@ impl Source {
             loop {
                 interval.tick().await;
                 if let Err(error) = source.sync(false).await {
-                    tracing::warn!(%error, container=%source.container, "Lambda log delivery will retry");
+                    tracing::warn!(%error, container=%source.container, "Container log delivery will retry");
                 }
             }
         })
     }
-    pub(super) async fn sync(&self, finalize: bool) -> Result<(), Error> {
+    pub(crate) async fn sync(&self, finalize: bool) -> Result<(), Error> {
         let _reading = self.reading.lock().await;
         let snapshot = tokio::time::timeout(Duration::from_secs(10), self.snapshot())
             .await
-            .map_err(|_| Error::internal("Reading Lambda Docker logs timed out"))??;
+            .map_err(|_| Error::internal("Reading container Docker logs timed out"))??;
         let mut records = Vec::new();
         let mut cursors = serde_json::Map::new();
         let mut remaining = snapshot.as_ref();
@@ -113,7 +137,7 @@ impl Source {
         let mut db = self.store.lock()?;
         let tx = db.transaction()?;
         let previous: String = tx.query_row(
-            "SELECT cursors FROM lambda_log_sources WHERE container=?1",
+            &format!("SELECT cursors FROM {} WHERE container=?1", self.table),
             [&self.container],
             |r| r.get(0),
         )?;
@@ -125,7 +149,7 @@ impl Source {
                 .as_str()
                 .map(|encoded| BASE64.decode(encoded))
                 .transpose()
-                .map_err(|_| Error::internal("Invalid Lambda log checkpoint"))?
+                .map_err(|_| Error::internal("Invalid Container log checkpoint"))?
                 .unwrap_or_default();
             pending.insert(
                 source,
@@ -168,9 +192,18 @@ impl Source {
                     .collect::<BTreeMap<_, _>>()
             ),
         );
+        if self.table == "ecs_log_sources" {
+            // Docker's awslogs driver receives lines without their newline delimiter.
+            for event in &mut events {
+                if let Some(line) = event["message"].as_str().and_then(|v| v.strip_suffix('\n')) {
+                    event["message"] = json!(line);
+                }
+            }
+            events.retain(|event| event["message"] != "");
+        }
         self.write(&tx, &events)?;
         tx.execute(
-            "UPDATE lambda_log_sources SET cursors=?2 WHERE container=?1",
+            &format!("UPDATE {} SET cursors=?2 WHERE container=?1", self.table),
             params![self.container, Value::Object(cursors).to_string()],
         )?;
         tx.commit()?;
@@ -232,7 +265,8 @@ impl Source {
         )?;
         Ok(bytes)
     }
-    pub(super) fn event(&self, timestamp: i64, message: &str) -> Result<(), Error> {
+    #[cfg(feature = "lambda")]
+    pub(crate) fn event(&self, timestamp: i64, message: &str) -> Result<(), Error> {
         let mut db = self.store.lock()?;
         let tx = db.transaction()?;
         self.write(&tx, &[json!({"timestamp":timestamp,"message":message})])?;
@@ -243,17 +277,21 @@ impl Source {
         if events.is_empty() {
             return Ok(());
         }
-        for (action, input) in [
-            ("CreateLogGroup", json!({"logGroupName":self.group})),
-            (
-                "CreateLogStream",
-                json!({"logGroupName":self.group,"logStreamName":self.stream}),
-            ),
-        ] {
-            if let Err(error) = crate::logs::dispatch(db, &self.ctx, action, &input)
-                && error.code != "ResourceAlreadyExistsException"
-            {
-                return Err(error);
+        // ECS provisions its configured destination before starting the writer.
+        // Lambda recreates its managed destination on demand.
+        if self.table == "lambda_log_sources" {
+            for (action, input) in [
+                ("CreateLogGroup", json!({"logGroupName":self.group})),
+                (
+                    "CreateLogStream",
+                    json!({"logGroupName":self.group,"logStreamName":self.stream}),
+                ),
+            ] {
+                if let Err(error) = crate::logs::dispatch(db, &self.ctx, action, &input)
+                    && error.code != "ResourceAlreadyExistsException"
+                {
+                    return Err(error);
+                }
             }
         }
         let mut start = 0;
@@ -280,7 +318,7 @@ impl Source {
                     &json!({"logGroupName":self.group,"logStreamName":self.stream,"logEvents":&events[start..index]}),
                 )?;
                 if result.get("rejectedLogEventsInfo").is_some() {
-                    tracing::warn!(group=%self.group, "Lambda logs outside the ingestion/retention window were discarded");
+                    tracing::warn!(group=%self.group, "Container logs outside the ingestion/retention window were discarded");
                 }
                 start = index;
                 size = 0;
@@ -289,9 +327,10 @@ impl Source {
         }
         Ok(())
     }
-    pub(super) fn forget(&self) -> Result<(), Error> {
+    #[cfg(feature = "lambda")]
+    pub(crate) fn forget(&self) -> Result<(), Error> {
         self.store.lock()?.execute(
-            "DELETE FROM lambda_log_sources WHERE container=?1",
+            &format!("DELETE FROM {} WHERE container=?1", self.table),
             [&self.container],
         )?;
         Ok(())

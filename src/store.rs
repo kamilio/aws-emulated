@@ -232,6 +232,17 @@ impl Store {
                 document TEXT NOT NULL
             );",
         )?;
+        #[cfg(all(feature = "ecs", feature = "logs"))]
+        connection.execute_batch(
+            "CREATE TABLE IF NOT EXISTS ecs_log_sources (
+                container TEXT PRIMARY KEY,
+                account TEXT NOT NULL,
+                region TEXT NOT NULL,
+                log_group TEXT NOT NULL,
+                log_stream TEXT NOT NULL,
+                cursors TEXT NOT NULL
+            );",
+        )?;
         #[cfg(all(feature = "lambda", feature = "logs"))]
         connection.execute_batch(
             "CREATE TABLE IF NOT EXISTS lambda_log_sources (

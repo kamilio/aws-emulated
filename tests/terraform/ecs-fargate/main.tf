@@ -14,15 +14,21 @@ provider "aws" {
   skip_credentials_validation = true
   skip_metadata_api_check     = true
   endpoints {
-    ec2 = var.endpoint
-    ecs = var.endpoint
-    sts = var.endpoint
+    ec2            = var.endpoint
+    ecs            = var.endpoint
+    sts            = var.endpoint
+    cloudwatchlogs = var.endpoint
   }
   default_tags { tags = { ManagedBy = "Terraform" } }
 }
 resource "aws_ecs_cluster" "app" {
   name = "local-service"
   tags = { Environment = var.environment }
+}
+resource "aws_cloudwatch_log_group" "app" {
+  name              = "/ecs/local-service"
+  retention_in_days = 7
+  tags              = { Environment = var.environment }
 }
 resource "aws_ecs_task_definition" "app" {
   family                   = "local-service"
@@ -31,12 +37,20 @@ resource "aws_ecs_task_definition" "app" {
   cpu                      = "256"
   memory                   = "512"
   container_definitions = jsonencode([{
-    name         = "app"
-    image        = "public.ecr.aws/lambda/python:3.11"
-    essential    = true
-    memory       = 64
-    entryPoint   = ["python3", "-u", "-c"]
-    command      = ["import http.server;http.server.HTTPServer(('0.0.0.0',8080),http.server.SimpleHTTPRequestHandler).serve_forever()"]
+    name       = "app"
+    image      = "public.ecr.aws/lambda/python:3.11"
+    essential  = true
+    memory     = 64
+    entryPoint = ["python3", "-u", "-c"]
+    command    = ["import http.server,os;print(os.environ['ENVIRONMENT'],flush=True);http.server.HTTPServer(('0.0.0.0',8080),http.server.SimpleHTTPRequestHandler).serve_forever()"]
+    logConfiguration = {
+      logDriver = "awslogs"
+      options = {
+        awslogs-group         = aws_cloudwatch_log_group.app.name
+        awslogs-region        = "us-east-1"
+        awslogs-stream-prefix = "service"
+      }
+    }
     environment  = [{ name = "ENVIRONMENT", value = var.environment }]
     portMappings = [{ containerPort = 8080, protocol = "tcp" }]
   }])

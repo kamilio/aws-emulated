@@ -1,6 +1,6 @@
 use super::*;
 #[cfg(feature = "logs")]
-mod logs;
+use crate::container_logs as logs;
 use std::{
     collections::BTreeMap,
     net::{IpAddr, SocketAddr},
@@ -143,7 +143,12 @@ impl Runtimes {
         let mut pending_logs = false;
         for name in &names {
             #[cfg(feature = "logs")]
-            let source = logs::Source::restore(self.docker.clone(), self.store.clone(), name)?;
+            let source = logs::Source::restore(
+                self.docker.clone(),
+                self.store.clone(),
+                name,
+                "lambda_log_sources",
+            )?;
             #[cfg(feature = "logs")]
             if let Some(source) = &source
                 && !self.flush_logs(name, source).await

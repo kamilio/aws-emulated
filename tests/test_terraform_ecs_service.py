@@ -77,6 +77,18 @@ def test_terraform_ecs_service_steady_state_update_import_restart_and_destroy(ru
         from test_ecs_credentials import sdk
         for task in deployed:
             assert sdk(task['containers'][0]['runtimeId'])['Arn'] == 'arn:aws:sts::000000000000:assumed-role/local-ecs-task/' + task['taskArn'].rsplit('/', 1)[1]
+    if fixture in ('ecs-service', 'ecs-fargate'):
+        from test_ecs_logs import events, until
+        from test_logs import client as logs_client
+        logs = logs_client(endpoint)
+        group = '/ecs/local-service'
+        until(lambda: sum(v['message'].strip() == 'staging' for v in events(logs, group)) == 2)
+        records = events(logs, group)
+        assert sum(v['message'].strip() == 'development' for v in records) == 1
+        for task in deployed:
+            assert any(v['message'].strip() == 'staging' and v['logStreamName'] == 'service/app/' + task['taskArn'].rsplit('/', 1)[1] for v in records)
+        assert logs.describe_log_groups(logGroupNamePrefix=group)['logGroups'][0]['retentionInDays'] == 7
+        assert logs.list_tags_log_group(logGroupName=group)['tags'] == {'ManagedBy': 'Terraform', 'Environment': 'staging'}
     before_restart = {v['taskArn']: v['containers'][0]['runtimeId'] for v in deployed}
     process.kill(); process.wait(timeout=15); start(emulator)
     settled(api, 'app', cluster='local-service')
@@ -88,7 +100,11 @@ def test_terraform_ecs_service_steady_state_update_import_restart_and_destroy(ru
     run('apply', '-auto-approve', *variables)
     assert {v['taskArn']: v['containers'][0]['runtimeId'] for v in tasks()} == before_restart
     assert 'No changes' in run('plan', '-detailed-exitcode', *variables)
+    if fixture in ('ecs-service', 'ecs-fargate'):
+        assert {v['eventId'] for v in events(logs, group)} == {v['eventId'] for v in records}
     run('destroy', '-auto-approve', *variables)
+    if fixture in ('ecs-service', 'ecs-fargate'):
+        assert logs.describe_log_groups(logGroupNamePrefix=group)['logGroups'] == []
     assert api.list_clusters()['clusterArns'] == []
     empty(owner)
     if fixture == 'ecs-role-bridge':

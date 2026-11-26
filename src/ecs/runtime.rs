@@ -9,7 +9,7 @@ use tokio::process::Command;
 
 pub struct Tasks {
     pub(super) store: Arc<Store>,
-    docker: PathBuf,
+    pub(super) docker: PathBuf,
     pub(super) owner: String,
 }
 impl Tasks {
@@ -533,6 +533,22 @@ impl Tasks {
             if self.store.lock()?.query_row("SELECT json_extract(document,'$.desiredStatus')='STOPPED' FROM ecs_tasks WHERE arn=?1",[&arn],|r|r.get::<_,bool>(0))? {
                 task["desiredStatus"]=json!("STOPPED");
             }
+            if let Some(value) = &state
+                && value["State"]["Status"] == "created"
+                && task["desiredStatus"] == "RUNNING"
+                && let Err(error) = logs::prepare(self, &task, &definitions[index], name, value)
+            {
+                if matches!(
+                    error.code.as_str(),
+                    "InternalError" | "TaskLogDeliveryUnavailable"
+                ) {
+                    return Err(error);
+                }
+                task["desiredStatus"] = json!("STOPPED");
+                task["stopCode"] = json!("TaskFailedToStart");
+                task["stoppedReason"] =
+                    json!(format!("Cannot initialize awslogs: {}", error.message));
+            }
             if let Some(value) = &state {
                 if value["State"]["Status"] == "created" && task["desiredStatus"] == "RUNNING" {
                     match self.command(&["start".into(), name.clone()]).await {
@@ -663,12 +679,28 @@ impl Tasks {
             }
             tx.commit()?;
         }
+        for ((name, state), container) in names.iter().zip(&states).zip(definitions) {
+            if let Some(value) = state
+                && value["State"]["StartedAt"]
+                    .as_str()
+                    .is_some_and(|v| !v.starts_with("0001-"))
+            {
+                logs::sync(
+                    self,
+                    container,
+                    name,
+                    stopping || value["State"]["Status"] == "exited",
+                )
+                .await?;
+            }
+        }
         if stopping {
             for (name, state) in names.iter().zip(&states) {
                 if state.is_some() {
                     self.command(&["rm".into(), "-v".into(), name.clone()])
                         .await?;
                 }
+                logs::forget(self, name)?;
             }
             if internal["network"].is_object() {
                 network::cleanup(self, &task, &internal["network"]).await?;
@@ -722,6 +754,22 @@ impl Tasks {
             internal["credentials"]["containerAddresses"][required(container, "name")?].as_str()
         {
             args.extend(["--link-local-ip".into(), address.into()]);
+        }
+        if container.get("logConfiguration").is_some() {
+            args.extend([
+                "--log-driver".into(),
+                "local".into(),
+                "--log-opt".into(),
+                "max-size=1m".into(),
+                "--log-opt".into(),
+                "max-file=2".into(),
+                "--log-opt".into(),
+                "mode=non-blocking".into(),
+            ]);
+            let size = container["logConfiguration"]["options"]["max-buffer-size"]
+                .as_str()
+                .unwrap_or("10m");
+            args.extend(["--log-opt".into(), format!("max-buffer-size={size}")]);
         }
         let container_override = overrides["containerOverrides"]
             .as_array()
@@ -1010,10 +1058,10 @@ pub(super) fn validate_run(input: &Value, definition: &Value) -> Result<(), Erro
         .as_array()
         .expect("containers")
     {
+        logs::validate(container, launch)?;
         for field in [
             "dependsOn",
             "healthCheck",
-            "logConfiguration",
             "secrets",
             "environmentFiles",
             "repositoryCredentials",

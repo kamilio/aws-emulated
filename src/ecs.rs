@@ -9,6 +9,7 @@ mod capacity;
 mod credentials;
 mod definitions;
 mod deployments;
+mod logs;
 mod network;
 mod runtime;
 mod services;
