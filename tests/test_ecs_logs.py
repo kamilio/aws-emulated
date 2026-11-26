@@ -1,3 +1,4 @@
+import base64
 import json
 import os
 import sqlite3
@@ -91,9 +92,14 @@ os.write(2,b'final-unterminated')
         assert db.execute('SELECT count(*) FROM ecs_log_sources').fetchone()[0] == 0
 
 
-@pytest.mark.parametrize('text', ['界' * 10000, 'a' * 16384, 'b' * 32768], ids=['unicode', 'one-fragment', 'two-fragments'])
-def test_long_final_line_delivered_while_container_remains_running(runtime, text):
-    _, endpoint, _, owner = runtime
+@pytest.mark.parametrize(('text', 'legacy_checkpoint'), [
+    pytest.param('界' * 10000, False, id='unicode'),
+    pytest.param('a' * 16384, False, id='one-fragment'),
+    pytest.param('b' * 32768, False, id='two-fragments'),
+    pytest.param('界' * 10000, True, id='legacy-checkpoint'),
+])
+def test_long_final_line_delivered_while_container_remains_running(runtime, emulator, text, legacy_checkpoint):
+    process, endpoint, database, owner = runtime
     api = client(endpoint); api.create_cluster(clusterName='app')
     logs = logs_client(endpoint)
     logs.create_log_group(logGroupName=GROUP)
@@ -101,6 +107,17 @@ def test_long_final_line_delivered_while_container_remains_running(runtime, text
     arn = api.run_task(cluster='app', taskDefinition='app')['tasks'][0]['taskArn']
     wait(api, arn, 'RUNNING')
     until(lambda: any(event['message'] == text for event in events(logs)))
+    if legacy_checkpoint:
+        process.kill(); process.wait(timeout=15)
+        # Older builds saved the frames but left a final split line buffered.
+        with sqlite3.connect(database) as db:
+            cursor = json.loads(db.execute('SELECT cursors FROM ecs_log_sources').fetchone()[0])
+            cursor['pending']['stdout']['bytes'] = base64.b64encode(text.encode()).decode()
+            for pending in cursor['pending'].values(): pending.pop('record_time', None)
+            db.execute('UPDATE ecs_log_sources SET cursors=?', [json.dumps(cursor)])
+            db.execute('DELETE FROM logs_events')
+        start(emulator)
+        until(lambda: any(event['message'] == text for event in events(logs)))
     assert api.describe_tasks(cluster='app', tasks=[arn])['tasks'][0]['lastStatus'] == 'RUNNING'
     api.stop_task(cluster='app', task=arn); wait(api, arn, 'STOPPED'); empty(owner)
     assert [event['message'] for event in events(logs)] == [text]

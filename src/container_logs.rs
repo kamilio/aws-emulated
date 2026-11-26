@@ -144,7 +144,7 @@ impl Source {
         let mut events = Vec::new();
         let mut pending = BTreeMap::new();
         for source in ["stdout", "stderr"] {
-            let bytes = previous["pending"][source]["bytes"]
+            let mut bytes = previous["pending"][source]["bytes"]
                 .as_str()
                 .map(|encoded| BASE64.decode(encoded))
                 .transpose()
@@ -167,7 +167,15 @@ impl Source {
                                 && time.timestamp_millis() == timestamp
                                 && *count <= previous[key].as_u64().unwrap_or(0)
                         })
-                        .map(|record| record.0.to_rfc3339())
+                        .map(|record| {
+                            // The older collector could checkpoint a completed final
+                            // fragment without emitting its line. Release that pending
+                            // output even if the container has written nothing since.
+                            if record.4.len() < 16 * 1024 {
+                                drain_events(&mut events, timestamp, &mut bytes, true);
+                            }
+                            record.0.to_rfc3339()
+                        })
                 });
             pending.insert(source, (timestamp, bytes, record_time));
         }
