@@ -17,7 +17,8 @@ def service(ecs):
     definition(ecs,networkMode='bridge',containerDefinitions=[{'name':'web','image':'public.ecr.aws/lambda/python:3.11','memory':64,'stopTimeout':1,
         'entryPoint':['python3','-u','-c'],'command':[SERVER],
         'environment':[{'name':'ENVIRONMENT','value':'scaled'}],
-        'healthCheck':{'command':['CMD','python3','-c',"import urllib.request;urllib.request.urlopen('http://127.0.0.1:8080')"],'interval':5,'timeout':2,'retries':2}}])
+        # Keep the HTTP probe cheap enough for several tasks under QEMU TCG.
+        'healthCheck':{'command':['CMD','bash','-c', 'exec 3<>/dev/tcp/127.0.0.1/8080; printf "GET / HTTP/1.0\\r\\n\\r\\n" >&3; read -r status <&3; [[ "$status" == *" 200 "* ]]'],'interval':5,'timeout':2,'retries':2}}])
     ecs.create_service(cluster='app',serviceName='web',taskDefinition='app',desiredCount=0)
 
 
