@@ -14,6 +14,7 @@ mod oauth;
 mod pools;
 mod resource_servers;
 mod users;
+mod verification;
 
 /// Open an independently selectable Cognito JSON endpoint.
 pub fn router(
@@ -58,7 +59,7 @@ pub fn router(
                         })
                         .ok_or_else(|| invalid("Missing Cognito action"))?;
                     let input: Value = serde_json::from_slice(&body)?;
-                    let mut ctx = Context::from_request(&headers, &uri, "");
+                    let mut ctx = Context::from_request(&headers, &uri, &endpoint);
                     ctx.resolve_credentials(&store, &headers, &uri)?;
                     Ok((ctx, action.to_owned(), input))
                 })();
@@ -83,7 +84,20 @@ pub fn router(
 pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
     let mut db = store.lock()?;
     let tx = db.transaction()?;
-    let result = if auth::handles(action) {
+    let result = if verification::handles(action) {
+        let result = verification::control(&tx, ctx, action, input);
+        if result.as_ref().is_err_and(|e| {
+            matches!(
+                e.code.as_str(),
+                "CodeMismatchException" | "ExpiredCodeException"
+            )
+        }) {
+            // Wrong attempts and expired-code removal must persist despite the API error.
+            tx.commit()?;
+            return result;
+        }
+        result
+    } else if auth::handles(action) {
         auth::control(&tx, ctx, action, input)
     } else if users::handles(action) {
         users::control(&tx, ctx, action, input)

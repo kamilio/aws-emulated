@@ -24,6 +24,37 @@ pub async fn request(
         return None;
     }
     let pool_path = uri.path().strip_prefix("/_aws/cognito/");
+    if let Some(pool) = pool_path.and_then(|path| path.strip_suffix("/confirmUser")) {
+        if method != Method::GET {
+            return Some(StatusCode::METHOD_NOT_ALLOWED.into_response());
+        }
+        let result = match verification::link_request(&store, pool, uri, endpoint) {
+            Ok((ctx, input)) => super::dispatch(store, ctx, "ConfirmSignUp".into(), input).await,
+            Err(error) => Err(error),
+        };
+        let (status, body) = match result {
+            Ok(_) => (
+                StatusCode::OK,
+                "<p>Email address confirmed. You can sign in.</p>",
+            ),
+            Err(error) => (
+                error.status,
+                "<p>This confirmation link is invalid or has expired. Request a new link from the application.</p>",
+            ),
+        };
+        return Some(
+            (
+                status,
+                [
+                    ("content-type", "text/html; charset=utf-8"),
+                    ("cache-control", "no-store"),
+                ],
+                body,
+            )
+                .into_response(),
+        );
+    }
+
     if let Some((pool, path)) = pool_path.and_then(|path| path.split_once('/'))
         && !pool.is_empty()
         && hosted::handles(path)

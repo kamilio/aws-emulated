@@ -30,61 +30,6 @@ pub(super) fn control(
                     "Cognito invitation delivery; use MessageAction SUPPRESS for local administrative creation",
                 ));
             }
-            if input["ForceAliasCreation"] == true {
-                return Err(Error::unsupported("Forcing Cognito alias migration"));
-            }
-            let username = required(input, "Username")?;
-            if username.chars().count() > 128
-                || username
-                    .chars()
-                    .any(|c| c.is_whitespace() || c.is_control())
-            {
-                return Err(invalid("Invalid username"));
-            }
-            match find(db, ctx, &pool, username) {
-                Ok(_) => return Err(Error::new("UsernameExistsException", "User already exists")),
-                Err(error) if error.code == "UserNotFoundException" => {}
-                Err(error) => return Err(error),
-            }
-            let sub = uuid::Uuid::new_v4().to_string();
-            let mut attributes = input.get("UserAttributes").cloned().unwrap_or(json!([]));
-            if let Some(username_attributes) = pool["UsernameAttributes"].as_array() {
-                let field =
-                    if username.contains('@') && username_attributes.contains(&json!("email")) {
-                        "email"
-                    } else if username.starts_with('+')
-                        && username_attributes.contains(&json!("phone_number"))
-                    {
-                        "phone_number"
-                    } else {
-                        return Err(invalid(
-                            "Username must be an enabled email address or phone number",
-                        ));
-                    };
-                let attrs = attributes
-                    .as_array_mut()
-                    .ok_or_else(|| invalid("UserAttributes must be an array"))?;
-                if let Some(value) = attrs.iter_mut().find(|a| a["Name"] == field) {
-                    value["Value"] = json!(username);
-                } else {
-                    attrs.push(json!({"Name":field,"Value":username}));
-                }
-            }
-            let mut attributes = validate_attributes(&pool, &attributes, None)?;
-            attributes
-                .as_array_mut()
-                .expect("attributes")
-                .push(json!({"Name":"sub","Value":sub}));
-            let username = if pool["UsernameAttributes"]
-                .as_array()
-                .is_some_and(|v| !v.is_empty())
-            {
-                sub.as_str()
-            } else {
-                username
-            };
-            let user = json!({"Username":username,"Attributes":attributes,"Enabled":true,"UserStatus":"FORCE_CHANGE_PASSWORD","UserCreateDate":now(),"UserLastModifiedDate":now()});
-            check_aliases(db, ctx, &pool, &user, None)?;
             let generated = format!(
                 "Aa1!{}{}{}{}",
                 uuid::Uuid::new_v4().simple(),
@@ -95,11 +40,7 @@ pub(super) fn control(
             let password = input["TemporaryPassword"]
                 .as_str()
                 .unwrap_or(&generated[..100]);
-            validate_password(&pool, password)?;
-            let id = id(&pool, username)?;
-            save(db, ctx, "user", &id, pool_id, &user)?;
-            set_password(db, ctx, &pool, &id, password, false)?;
-            count(db, ctx, &mut pool)?;
+            let user = create(db, ctx, &mut pool, input, password, "FORCE_CHANGE_PASSWORD")?;
             Ok(json!({"User":user}))
         }
         "ListUsers" => {
@@ -202,6 +143,75 @@ pub(super) fn control(
             Ok(json!({}))
         }
     }
+}
+pub(super) fn create(
+    db: &Connection,
+    ctx: &Context,
+    pool: &mut Value,
+    input: &Value,
+    password: &str,
+    status: &str,
+) -> Result<Value, Error> {
+    let pool_id = required(pool, "Id")?.to_owned();
+    if input["ForceAliasCreation"] == true {
+        return Err(Error::unsupported("Forcing Cognito alias migration"));
+    }
+    let username = required(input, "Username")?;
+    if username.chars().count() > 128
+        || username
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(invalid("Invalid username"));
+    }
+    match find(db, ctx, pool, username) {
+        Ok(_) => return Err(Error::new("UsernameExistsException", "User already exists")),
+        Err(error) if error.code == "UserNotFoundException" => {}
+        Err(error) => return Err(error),
+    }
+    let sub = uuid::Uuid::new_v4().to_string();
+    let mut attributes = input.get("UserAttributes").cloned().unwrap_or(json!([]));
+    if let Some(username_attributes) = pool["UsernameAttributes"].as_array() {
+        let field = if username.contains('@') && username_attributes.contains(&json!("email")) {
+            "email"
+        } else if username.starts_with('+') && username_attributes.contains(&json!("phone_number"))
+        {
+            "phone_number"
+        } else {
+            return Err(invalid(
+                "Username must be an enabled email address or phone number",
+            ));
+        };
+        let attrs = attributes
+            .as_array_mut()
+            .ok_or_else(|| invalid("UserAttributes must be an array"))?;
+        if let Some(value) = attrs.iter_mut().find(|a| a["Name"] == field) {
+            value["Value"] = json!(username);
+        } else {
+            attrs.push(json!({"Name":field,"Value":username}));
+        }
+    }
+    let mut attributes = validate_attributes(pool, &attributes, None)?;
+    attributes
+        .as_array_mut()
+        .expect("attributes")
+        .push(json!({"Name":"sub","Value":sub}));
+    let username = if pool["UsernameAttributes"]
+        .as_array()
+        .is_some_and(|v| !v.is_empty())
+    {
+        sub.as_str()
+    } else {
+        username
+    };
+    let user = json!({"Username":username,"Attributes":attributes,"Enabled":true,"UserStatus":status,"UserCreateDate":now(),"UserLastModifiedDate":now()});
+    check_aliases(db, ctx, pool, &user, None)?;
+    validate_password(pool, password)?;
+    let id = id(pool, username)?;
+    save(db, ctx, "user", &id, &pool_id, &user)?;
+    set_password(db, ctx, pool, &id, password, status == "UNCONFIRMED")?;
+    count(db, ctx, pool)?;
+    Ok(user)
 }
 pub(super) fn id(pool: &Value, username: &str) -> Result<String, Error> {
     Ok(format!(
