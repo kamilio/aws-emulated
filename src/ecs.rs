@@ -1,0 +1,417 @@
+//! Persistent ECS clusters and immutable task-definition revisions.
+use crate::{Context, Error, Store};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::{Value, json};
+use std::collections::BTreeSet;
+
+mod definitions;
+
+pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
+    let mut db = store.lock()?;
+    let tx = db.transaction()?;
+    let result = match action {
+        "CreateCluster" => {
+            let name = input.get("clusterName").map_or(Ok("default"), |v| {
+                v.as_str()
+                    .ok_or_else(|| invalid("clusterName must be a string"))
+            })?;
+            valid_name(name, 255)?;
+            let arn = arn(ctx, "cluster", name);
+            if let Some(existing) = load_cluster(&tx, ctx, &arn)?
+                && existing["status"] == "ACTIVE"
+            {
+                json!({"cluster":existing})
+            } else {
+                let mut cluster = json!({"clusterArn":arn,"clusterName":name,"status":"ACTIVE",
+                    "registeredContainerInstancesCount":0,"runningTasksCount":0,"pendingTasksCount":0,"activeServicesCount":0,
+                    "settings":[],"capacityProviders":[],"defaultCapacityProviderStrategy":[],"tags":[]});
+                update_cluster(&mut cluster, input)?;
+                if let Some(value) = input.get("tags") {
+                    cluster["tags"] = tags(value)?;
+                }
+                save_cluster(&tx, ctx, &cluster)?;
+                json!({"cluster":cluster})
+            }
+        }
+        "DescribeClusters" => {
+            let requested = input.get("clusters").cloned().unwrap_or(json!(["default"]));
+            let requested = strings(&requested, 100)?;
+            let include = includes(
+                input,
+                &[
+                    "ATTACHMENTS",
+                    "CONFIGURATIONS",
+                    "SETTINGS",
+                    "STATISTICS",
+                    "TAGS",
+                ],
+            )?;
+            let mut found = Vec::new();
+            let mut failures = Vec::new();
+            for name in requested {
+                match load_cluster(&tx, ctx, &name)? {
+                    Some(mut cluster) => {
+                        if include.contains(&"STATISTICS") {
+                            cluster["statistics"] = json!(
+                                [
+                                    "runningEC2TasksCount",
+                                    "runningFargateTasksCount",
+                                    "pendingEC2TasksCount",
+                                    "pendingFargateTasksCount",
+                                    "activeEC2ServiceCount",
+                                    "activeFargateServiceCount",
+                                    "drainingEC2ServiceCount",
+                                    "drainingFargateServiceCount"
+                                ]
+                                .map(|name| json!({"name":name,"value":"0"}))
+                            );
+                        }
+                        if include.contains(&"ATTACHMENTS") {
+                            cluster["attachments"] = json!([]);
+                        }
+                        for (field, flag) in [
+                            ("configuration", "CONFIGURATIONS"),
+                            ("settings", "SETTINGS"),
+                            ("tags", "TAGS"),
+                        ] {
+                            if !include.contains(&flag) {
+                                cluster.as_object_mut().expect("cluster").remove(field);
+                            }
+                        }
+                        found.push(cluster);
+                    }
+                    None => failures.push(json!({"arn":name,"reason":"MISSING"})),
+                }
+            }
+            json!({"clusters":found,"failures":failures})
+        }
+        "ListClusters" => {
+            let mut stmt=tx.prepare("SELECT arn FROM ecs_clusters WHERE account=?1 AND region=?2 AND json_extract(document,'$.status')='ACTIVE' ORDER BY arn")?;
+            let values = stmt
+                .query_map(params![ctx.account, ctx.region], |row| {
+                    row.get::<_, String>(0)
+                })?
+                .map(|v| v.map(Value::String))
+                .collect::<Result<Vec<_>, _>>()?;
+            page(ctx, action, input, "clusterArns", values)?
+        }
+        "UpdateCluster" | "UpdateClusterSettings" | "PutClusterCapacityProviders" => {
+            let mut cluster = cluster(&tx, ctx, required(input, "cluster")?)?;
+            if cluster["status"] != "ACTIVE" {
+                return Err(missing_cluster());
+            }
+            if action == "UpdateClusterSettings" && input.get("settings").is_none() {
+                return Err(invalid("settings is required"));
+            }
+            if action == "PutClusterCapacityProviders"
+                && (input.get("capacityProviders").is_none()
+                    || input.get("defaultCapacityProviderStrategy").is_none())
+            {
+                return Err(invalid(
+                    "capacityProviders and defaultCapacityProviderStrategy are required",
+                ));
+            }
+            update_cluster(&mut cluster, input)?;
+            save_cluster(&tx, ctx, &cluster)?;
+            json!({"cluster":cluster})
+        }
+        "DeleteCluster" => {
+            let mut cluster = cluster(&tx, ctx, required(input, "cluster")?)?;
+            cluster["status"] = json!("INACTIVE");
+            save_cluster(&tx, ctx, &cluster)?;
+            json!({"cluster":cluster})
+        }
+        "RegisterTaskDefinition"
+        | "DescribeTaskDefinition"
+        | "ListTaskDefinitions"
+        | "ListTaskDefinitionFamilies"
+        | "DeregisterTaskDefinition"
+        | "DeleteTaskDefinitions" => definitions::handle(&tx, ctx, action, input)?,
+        "TagResource" | "UntagResource" | "ListTagsForResource" => {
+            let resource = required(input, "resourceArn")?;
+            if !resource.starts_with("arn:") {
+                return Err(invalid("resourceArn must be an ARN"));
+            }
+            let is_cluster = resource.starts_with(&arn(ctx, "cluster", ""));
+            let mut value = if is_cluster {
+                cluster(&tx, ctx, resource)?
+            } else {
+                definitions::load(&tx, ctx, resource)?
+            };
+            let mut current = value
+                .get("tags")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            if action == "TagResource" {
+                for tag in tags(&input["tags"])?.as_array().expect("tags") {
+                    current.retain(|old| old["key"] != tag["key"]);
+                    current.push(tag.clone());
+                }
+                if current.len() > 50 {
+                    return Err(invalid("A resource can have at most 50 tags"));
+                }
+            } else if action == "UntagResource" {
+                let keys = strings(&input["tagKeys"], 50)?;
+                current.retain(|tag| !keys.iter().any(|key| tag["key"] == *key));
+            }
+            value["tags"] = json!(current);
+            if action == "ListTagsForResource" {
+                json!({"tags":current})
+            } else {
+                if is_cluster {
+                    save_cluster(&tx, ctx, &value)?;
+                } else {
+                    definitions::save(&tx, ctx, &value)?;
+                }
+                json!({})
+            }
+        }
+        _ => return Err(Error::unsupported(action)),
+    };
+    tx.commit()?;
+    Ok(result)
+}
+
+fn update_cluster(cluster: &mut Value, input: &Value) -> Result<(), Error> {
+    if let Some(settings) = input.get("settings") {
+        let settings = settings
+            .as_array()
+            .ok_or_else(|| invalid("settings must be a list"))?;
+        let mut names = BTreeSet::new();
+        for setting in settings {
+            if required(setting, "name")? != "containerInsights"
+                || !matches!(
+                    required(setting, "value")?,
+                    "enabled" | "disabled" | "enhanced"
+                )
+                || !names.insert(required(setting, "name")?)
+            {
+                return Err(invalid("Invalid or duplicate cluster setting"));
+            }
+        }
+    }
+    if let Some(providers) = input.get("capacityProviders") {
+        for provider in strings(providers, 20)? {
+            if !matches!(provider.as_str(), "FARGATE" | "FARGATE_SPOT") {
+                return Err(Error::unsupported("Custom ECS capacity providers"));
+            }
+        }
+    }
+    if let Some(strategy) = input.get("defaultCapacityProviderStrategy") {
+        let strategy = strategy
+            .as_array()
+            .ok_or_else(|| invalid("Invalid capacity provider strategy"))?;
+        let providers = input
+            .get("capacityProviders")
+            .unwrap_or(&cluster["capacityProviders"]);
+        let mut seen = BTreeSet::new();
+        let mut bases = 0;
+        let mut weight = false;
+        for member in strategy {
+            let provider = required(member, "capacityProvider")?;
+            if !providers
+                .as_array()
+                .is_some_and(|v| v.iter().any(|p| p == provider))
+                || !seen.insert(provider)
+            {
+                return Err(invalid(
+                    "Strategy providers must be unique and associated with the cluster",
+                ));
+            }
+            for (field, max) in [("weight", 1000), ("base", 100000)] {
+                if let Some(value) = member.get(field)
+                    && !value.as_u64().is_some_and(|v| v <= max)
+                {
+                    return Err(invalid("Invalid capacity provider weight or base"));
+                }
+            }
+            bases += usize::from(member["base"].as_u64().unwrap_or(0) > 0);
+            weight |= member["weight"].as_u64().unwrap_or(0) > 0;
+        }
+        if bases > 1 || (!strategy.is_empty() && !weight) {
+            return Err(invalid(
+                "A strategy needs a positive weight and at most one base",
+            ));
+        }
+    }
+    for field in ["configuration", "serviceConnectDefaults"] {
+        if let Some(value) = input.get(field)
+            && !value.is_object()
+        {
+            return Err(invalid(format!("{field} must be an object")));
+        }
+    }
+    for field in [
+        "configuration",
+        "serviceConnectDefaults",
+        "settings",
+        "capacityProviders",
+        "defaultCapacityProviderStrategy",
+    ] {
+        if let Some(value) = input.get(field) {
+            cluster[field] = value.clone();
+        }
+    }
+    Ok(())
+}
+fn load_cluster(db: &Connection, ctx: &Context, name: &str) -> Result<Option<Value>, Error> {
+    let id = if name.starts_with("arn:") {
+        name.to_owned()
+    } else {
+        arn(ctx, "cluster", name)
+    };
+    let saved: Option<String> = db
+        .query_row(
+            "SELECT document FROM ecs_clusters WHERE account=?1 AND region=?2 AND arn=?3",
+            params![ctx.account, ctx.region, id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    saved
+        .map(|s| serde_json::from_str(&s).map_err(Into::into))
+        .transpose()
+}
+fn cluster(db: &Connection, ctx: &Context, name: &str) -> Result<Value, Error> {
+    load_cluster(db, ctx, name)?.ok_or_else(missing_cluster)
+}
+fn save_cluster(db: &Connection, ctx: &Context, value: &Value) -> Result<(), Error> {
+    db.execute("INSERT INTO ecs_clusters(account,region,arn,document) VALUES (?1,?2,?3,?4) ON CONFLICT(account,region,arn) DO UPDATE SET document=excluded.document",params![ctx.account,ctx.region,required(value,"clusterArn")?,value.to_string()])?;
+    Ok(())
+}
+fn arn(ctx: &Context, kind: &str, name: &str) -> String {
+    format!("arn:aws:ecs:{}:{}:{kind}/{name}", ctx.region, ctx.account)
+}
+fn invalid(message: impl Into<String>) -> Error {
+    Error::new("InvalidParameterException", message)
+}
+fn missing_cluster() -> Error {
+    Error::new("ClusterNotFoundException", "Cluster not found")
+}
+fn required<'a>(input: &'a Value, field: &str) -> Result<&'a str, Error> {
+    input[field]
+        .as_str()
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| invalid(format!("{field} is required")))
+}
+fn valid_name(name: &str, max: usize) -> Result<(), Error> {
+    if name.is_empty()
+        || name.len() > max
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        Err(invalid(
+            "Names must contain letters, digits, hyphens or underscores",
+        ))
+    } else {
+        Ok(())
+    }
+}
+fn strings(value: &Value, max: usize) -> Result<Vec<String>, Error> {
+    let values = value
+        .as_array()
+        .filter(|v| v.len() <= max)
+        .ok_or_else(|| invalid("Invalid list length"))?;
+    values
+        .iter()
+        .map(|v| {
+            v.as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .ok_or_else(|| invalid("Expected nonempty strings"))
+        })
+        .collect()
+}
+fn includes<'a>(input: &'a Value, allowed: &[&str]) -> Result<Vec<&'a str>, Error> {
+    let Some(value) = input.get("include") else {
+        return Ok(vec![]);
+    };
+    value
+        .as_array()
+        .ok_or_else(|| invalid("Invalid include list"))?
+        .iter()
+        .map(|v| {
+            v.as_str()
+                .filter(|v| allowed.contains(v))
+                .ok_or_else(|| invalid("Invalid include value"))
+        })
+        .collect()
+}
+fn tags(value: &Value) -> Result<Value, Error> {
+    let tags = value
+        .as_array()
+        .filter(|v| v.len() <= 50)
+        .ok_or_else(|| invalid("Expected at most 50 tags"))?;
+    let mut keys = BTreeSet::new();
+    let mut result = vec![];
+    for tag in tags {
+        let key = required(tag, "key")?;
+        let value = tag.get("value").map_or(Ok(""), |v| {
+            v.as_str()
+                .ok_or_else(|| invalid("Tag values must be strings"))
+        })?;
+        if key.chars().count() > 128
+            || key.starts_with("aws:")
+            || value.chars().count() > 256
+            || !keys.insert(key)
+        {
+            return Err(invalid("Invalid or duplicate tag"));
+        }
+        result.push(json!({"key":key,"value":value}));
+    }
+    Ok(json!(result))
+}
+fn now() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs_f64()
+}
+fn page(
+    ctx: &Context,
+    action: &str,
+    input: &Value,
+    field: &str,
+    values: Vec<Value>,
+) -> Result<Value, Error> {
+    let limit = input.get("maxResults").map_or(Ok(100), |v| {
+        v.as_u64()
+            .filter(|n| *n > 0 && *n <= 100)
+            .ok_or_else(|| invalid("maxResults must be between 1 and 100"))
+    })? as usize;
+    let mut filters = input.clone();
+    filters
+        .as_object_mut()
+        .ok_or_else(|| invalid("Expected an object"))?
+        .remove("nextToken");
+    filters
+        .as_object_mut()
+        .expect("object")
+        .remove("maxResults");
+    let scope = json!([ctx.account, ctx.region, action, filters]);
+    let offset = if let Some(token) = input.get("nextToken") {
+        let bad = || invalid("Invalid nextToken");
+        let raw = URL_SAFE_NO_PAD
+            .decode(token.as_str().filter(|s| s.len() <= 8192).ok_or_else(bad)?)
+            .map_err(|_| bad())?;
+        let decoded: Value = serde_json::from_slice(&raw).map_err(|_| bad())?;
+        if decoded["scope"] != scope {
+            return Err(bad());
+        }
+        decoded["offset"]
+            .as_u64()
+            .filter(|n| *n <= values.len() as u64)
+            .ok_or_else(bad)? as usize
+    } else {
+        0
+    };
+    let end = offset.saturating_add(limit).min(values.len());
+    let mut result = json!({field:values[offset..end]});
+    if end < values.len() {
+        result["nextToken"] =
+            json!(URL_SAFE_NO_PAD.encode(json!({"scope":scope,"offset":end}).to_string()));
+    }
+    Ok(result)
+}

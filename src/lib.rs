@@ -78,3 +78,6 @@ pub mod kinesis;
     )
 ))]
 mod event_pattern;
+
+#[cfg(feature = "ecs")]
+pub mod ecs;
