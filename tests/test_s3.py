@@ -101,6 +101,28 @@ def test_checksums_ranges_metadata_copy_and_presigned_urls(bucket):
     assert error.value.response["ResponseMetadata"]["HTTPStatusCode"] == 304
 
 
+
+@pytest.mark.parametrize("replacement", [{}, {"ContentType": "text/plain", "CacheControl": "no-store", "Metadata": {"new": "value"}}])
+def test_copy_replacing_metadata_drops_omitted_source_headers(bucket, replacement):
+    s3, bucket = bucket
+    source_headers = {"ContentType": "application/json", "CacheControl": "max-age=3600", "ContentDisposition": "attachment", "ContentLanguage": "en", "ContentEncoding": "identity"}
+    s3.put_object(Bucket=bucket, Key="source", Body=b"copy data", Metadata={"original": "value"}, Tagging="env=local", **source_headers)
+    source = {"Bucket": bucket, "Key": "source"}
+    s3.copy_object(Bucket=bucket, Key="copy", CopySource=source)
+    copied = s3.head_object(Bucket=bucket, Key="copy")
+    assert {key: copied[key] for key in source_headers} == source_headers
+    assert copied["Metadata"] == {"original": "value"}
+    s3.copy_object(Bucket=bucket, Key="replacement", CopySource=source, MetadataDirective="REPLACE", **replacement)
+    result = s3.get_object(Bucket=bucket, Key="replacement")
+    assert result["Body"].read() == b"copy data"
+    assert result["ContentType"] == replacement.get("ContentType", "binary/octet-stream")
+    assert result["Metadata"] == replacement.get("Metadata", {})
+    for key in source_headers.keys() - {"ContentType"}:
+        assert result.get(key) == replacement.get(key)
+    assert s3.get_object_tagging(Bucket=bucket, Key="replacement")["TagSet"] == [{"Key": "env", "Value": "local"}]
+    assert s3.head_object(Bucket=bucket, Key="source")["Metadata"] == {"original": "value"}
+
+
 def test_listing_prefixes_pagination_and_unknown_subresources(bucket):
     s3, bucket = bucket
     for key in ["a/file", "a/other", "b/λ", "last"]:
