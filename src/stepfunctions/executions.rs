@@ -32,10 +32,17 @@ fn history(db: &Connection, execution: &str, kind: &str, details: Value) -> Resu
     let mut event =
         json!({"timestamp":now(),"type":kind,"id":previous+1,"previousEventId":previous});
     if !details.is_null() {
+        let detail_kind = if kind.ends_with("StateEntered") {
+            "StateEntered"
+        } else if kind.ends_with("StateExited") {
+            "StateExited"
+        } else {
+            kind
+        };
         let key = format!(
             "{}{}EventDetails",
-            kind[..1].to_ascii_lowercase(),
-            &kind[1..]
+            detail_kind[..1].to_ascii_lowercase(),
+            &detail_kind[1..]
         );
         event[key] = details;
     }
@@ -270,6 +277,26 @@ pub(super) fn handle(
             let mut values = Vec::new();
             for row in stmt.query_map([resource_arn], |r| r.get::<_, String>(0))? {
                 let mut event: Value = serde_json::from_str(&row?)?;
+                // Earlier databases used the state type in these shared detail fields.
+                if let Some(kind) = event["type"].as_str() {
+                    let target = if kind.ends_with("StateEntered") {
+                        Some("stateEnteredEventDetails")
+                    } else if kind.ends_with("StateExited") {
+                        Some("stateExitedEventDetails")
+                    } else {
+                        None
+                    };
+                    if let Some(target) = target {
+                        let old = format!(
+                            "{}{}EventDetails",
+                            kind[..1].to_ascii_lowercase(),
+                            &kind[1..]
+                        );
+                        if let Some(details) = event.as_object_mut().expect("event").remove(&old) {
+                            event[target] = details;
+                        }
+                    }
+                }
                 if input["includeExecutionData"] == false {
                     for details in event
                         .as_object_mut()

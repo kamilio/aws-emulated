@@ -121,6 +121,11 @@ def test_real_sqs_sns_and_dynamodb_tasks(emulator):
     assert json.loads(messages(sqs, direct, wait=5)[0]['Body']) == {'id': '42'}
     assert messages(sqs, notified, wait=5)[0]['Body'] == 'created 42'
     events = history(api, execution)
+    entered = next(event['stateEnteredEventDetails'] for event in events if event['type'] == 'TaskStateEntered')
+    exited = next(event['stateExitedEventDetails'] for event in events if event['type'] == 'TaskStateExited')
+    assert entered['name'] == exited['name'] == 'Write'
+    assert json.loads(entered['input']) == json.loads(exited['output']) == {'id': '42'}
+    assert entered['inputDetails'] == exited['outputDetails'] == {'truncated': False}
     assert [e['id'] for e in events] == list(range(1, len(events) + 1))
     assert [e['previousEventId'] for e in events] == list(range(len(events)))
     assert len([e for e in events if e['type'] == 'TaskSucceeded']) == 4
@@ -285,3 +290,28 @@ def test_alias_pins_running_version_and_machine_deletion_keeps_execution(emulato
     original = finished(api, first); updated = finished(api, second)
     assert json.loads(original['output']) == 1 and json.loads(updated['output']) == 2
     assert original['stateMachineVersionArn'] == v1 and original['stateMachineAliasArn'] == alias
+
+
+def test_history_reads_state_details_from_earlier_databases(emulator):
+    process, endpoint, database = emulator()
+    api = client(endpoint)
+    arn = machine(api)['stateMachineArn']
+    execution = start(api, arn, {'preserved': True})
+    finished(api, execution)
+    with sqlite3.connect(database) as db:
+        rows = db.execute('SELECT id,document FROM stepfunctions_history WHERE execution=?', (execution,)).fetchall()
+        for event_id, raw in rows:
+            event = json.loads(raw)
+            for old, new in [('passStateEnteredEventDetails', 'stateEnteredEventDetails'), ('passStateExitedEventDetails', 'stateExitedEventDetails')]:
+                if new in event: event[old] = event.pop(new)
+            db.execute('UPDATE stepfunctions_history SET document=? WHERE execution=? AND id=?', (json.dumps(event), execution, event_id))
+    process.kill(); process.wait(timeout=10); emulator()
+    events = history(api, execution)
+    assert json.loads(next(e['stateEnteredEventDetails']['input'] for e in events if e['type'] == 'PassStateEntered')) == {'preserved': True}
+    assert json.loads(next(e['stateExitedEventDetails']['output'] for e in events if e['type'] == 'PassStateExited')) == {'preserved': True}
+    hidden = api.get_execution_history(executionArn=execution, includeExecutionData=False)['events']
+    for event in hidden:
+        for key in ['stateEnteredEventDetails', 'stateExitedEventDetails']:
+            if key in event:
+                assert 'input' not in event[key] and 'output' not in event[key]
+                assert event[key]['name'] == 'Done'
