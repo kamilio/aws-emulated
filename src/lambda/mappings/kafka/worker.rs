@@ -53,7 +53,11 @@ pub(in crate::lambda::mappings) async fn run(
         }
         cluster(&db, &job.ctx, source)?
     };
-    let metadata = wire::metadata(&brokers, topic).await?;
+    let client = wire::Client {
+        brokers: &brokers,
+        credentials: auth::credentials(store, &job.ctx, &job.document)?,
+    };
+    let metadata = client.metadata(topic).await?;
     let (partition, mut checkpoint, mut pending, window) = {
         let mut db = store.lock()?;
         let tx = db.transaction()?;
@@ -107,7 +111,9 @@ pub(in crate::lambda::mappings) async fn run(
         .find(|v| v.partition_index == partition)
         .ok_or_else(|| invalid("Kafka partition no longer exists"))?;
     if checkpoint.is_none() {
-        let committed = wire::committed(&brokers, group, topic, partition.partition_index).await?;
+        let committed = client
+            .committed(group, topic, partition.partition_index)
+            .await?;
         let offset = if committed >= 0 {
             committed
         } else {
@@ -121,9 +127,9 @@ pub(in crate::lambda::mappings) async fn run(
                 }
                 _ => -1,
             };
-            let offset = wire::offset(&brokers, topic, partition, stamp).await?;
+            let offset = client.offset(topic, partition, stamp).await?;
             if offset < 0 {
-                wire::offset(&brokers, topic, partition, -1).await?
+                client.offset(topic, partition, -1).await?
             } else {
                 offset
             }
@@ -139,7 +145,7 @@ pub(in crate::lambda::mappings) async fn run(
         checkpoint = Some(offset);
     }
     let checkpoint = checkpoint.expect("checkpoint");
-    let earliest = wire::offset(&brokers, topic, partition, -2).await?;
+    let earliest = client.offset(topic, partition, -2).await?;
     let url = url::Url::parse(&job.ctx.endpoint).map_err(|e| Error::internal(e.to_string()))?;
     let host = url.host_str().unwrap_or("127.0.0.1");
     let host = if host.contains(':') && !host.starts_with('[') {
@@ -158,9 +164,12 @@ pub(in crate::lambda::mappings) async fn run(
         .iter()
         .take(count)
         .filter_map(|broker| {
-            ["kafka", "kafka_tls", "kafka_iam"]
-                .iter()
-                .find_map(|k| broker[*k].as_u64())
+            let fields: &[&str] = if client.credentials.is_some() {
+                &["kafka_scram"]
+            } else {
+                &["kafka", "kafka_tls", "kafka_iam"]
+            };
+            fields.iter().find_map(|k| broker[*k].as_u64())
         })
         .map(|port| format!("{host}:{port}"))
         .collect::<Vec<_>>()
@@ -179,7 +188,7 @@ pub(in crate::lambda::mappings) async fn run(
         .retain(|v| v["offset"].as_i64().is_some_and(|v| v >= earliest));
     let batch = job.document["BatchSize"].as_u64().expect("batch") as usize;
     if pending["completed"] != true && pending["ready"] != true {
-        let response = wire::fetch(&brokers, topic, partition, next).await?;
+        let response = client.fetch(topic, partition, next).await?;
         let (records, end) = records::decode(
             &response,
             topic,
@@ -304,9 +313,13 @@ pub(in crate::lambda::mappings) async fn run(
     }
     let next = pending["next"].as_i64().expect("offset");
     // A durable completed batch retries only the native offset commit after a crash.
-    let committed = wire::committed(&brokers, group, topic, partition.partition_index).await?;
+    let committed = client
+        .committed(group, topic, partition.partition_index)
+        .await?;
     if committed < next {
-        wire::commit(&brokers, group, topic, partition.partition_index, next).await?;
+        client
+            .commit(group, topic, partition.partition_index, next)
+            .await?;
     }
     let mut db = store.lock()?;
     let tx = db.transaction()?;

@@ -107,6 +107,11 @@ fn credentials(
     {
         return Err(invalid());
     }
+    if !username.is_ascii() || username.contains([',', '=']) {
+        return Err(Error::unsupported(
+            "Native MSK SCRAM usernames containing non-ASCII characters, commas or equals signs",
+        ));
+    }
     Ok((
         username,
         password,

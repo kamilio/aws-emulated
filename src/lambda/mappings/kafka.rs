@@ -1,4 +1,5 @@
 use super::*;
+mod auth;
 mod records;
 mod wire;
 mod worker;
@@ -20,16 +21,8 @@ fn cluster(db: &Connection, ctx: &Context, arn: &str) -> Result<(Value, Vec<Valu
         return Err(invalid("MSK source cluster is not active"));
     }
     let brokers: Vec<Value> = serde_json::from_str(&brokers)?;
-    if brokers.is_empty()
-        || brokers.iter().any(|v| {
-            ["backend", "backend_tls", "backend_iam"]
-                .iter()
-                .all(|k| v[*k].is_null())
-        })
-    {
-        return Err(Error::unsupported(
-            "Lambda MSK polling of SCRAM-only clusters",
-        ));
+    if brokers.is_empty() {
+        return Err(invalid("MSK cluster has no brokers"));
     }
     Ok((info, brokers))
 }
@@ -65,7 +58,6 @@ pub(super) fn configuration(
         ("MaximumRecordAgeInSeconds", json!(-1)),
         ("BisectBatchOnFunctionError", json!(false)),
         ("FunctionResponseTypes", json!([])),
-        ("SourceAccessConfigurations", json!([])),
         ("KMSKeyArn", json!("")),
         ("MetricsConfig", json!({})),
     ] {
@@ -89,6 +81,7 @@ pub(super) fn configuration(
         "BatchSize",
         "MaximumBatchingWindowInSeconds",
         "AmazonManagedKafkaEventSourceConfig",
+        "SourceAccessConfigurations",
     ] {
         if let Some(value) = input.get(key) {
             doc[key] = value.clone();
@@ -190,7 +183,8 @@ pub(super) fn configuration(
             "Disabled"
         });
     }
-    cluster(db, ctx, required(&doc, "EventSourceArn")?)?;
+    let (_, brokers) = cluster(db, ctx, required(&doc, "EventSourceArn")?)?;
+    auth::validate(ctx, &doc, &brokers)?;
     let target = input
         .get("FunctionName")
         .and_then(Value::as_str)

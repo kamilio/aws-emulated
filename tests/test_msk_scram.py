@@ -314,3 +314,26 @@ def test_secret_association_requires_authenticated_listener(emulator):
         assert error.value.response['Error']['Code'] == 'BadRequestException'
     assert api.list_scram_secrets(ClusterArn=arn)['SecretArnList'] == []
     api.delete_cluster(ClusterArn=arn)
+
+
+def test_native_username_rejection_preserves_working_rotation_credentials(emulator):
+    import sqlite3
+    _, endpoint, database = emulator()
+    api, arn = create(endpoint)
+    endpoints, _ = active(api, arn)
+    secret = create_secret(endpoint)
+    assert api.batch_associate_scram_secret(ClusterArn=arn, SecretArnList=[secret])['UnprocessedScramSecrets'] == []
+    secrets = client('secretsmanager', endpoint)
+    with sqlite3.connect(database) as db:
+        original = db.execute('SELECT info FROM msk_scram WHERE secret_arn=?', [secret]).fetchone()[0]
+    for username in ['name,comma', 'name=equals', 'name λ']:
+        secrets.put_secret_value(SecretId=secret, SecretString=json.dumps({'username':username, 'password':'replacement-password'}))
+        result = api.batch_associate_scram_secret(ClusterArn=arn, SecretArnList=[secret])
+        assert result['UnprocessedScramSecrets'][0]['SecretArn'] == secret
+        assert 'usernames' in result['UnprocessedScramSecrets'][0]['ErrorMessage']
+        wait_access(authenticated(endpoints, database))
+        with sqlite3.connect(database) as db:
+            assert db.execute('SELECT info FROM msk_scram WHERE secret_arn=?', [secret]).fetchone()[0] == original
+    secrets.put_secret_value(SecretId=secret, SecretString=json.dumps({'username':'restored / name', 'password':'restored-password'}))
+    wait_access(authenticated(endpoints, database, username='restored / name', password='restored-password'))
+    api.delete_cluster(ClusterArn=arn)

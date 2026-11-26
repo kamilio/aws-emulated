@@ -10,6 +10,11 @@ variable "batch_size" { default = 2 }
 variable "window" { default = 1 }
 variable "value" { default = "development" }
 variable "filter_enabled" { default = true }
+variable "scram" { default = false }
+variable "password" {
+  default   = "terraform-scram-password"
+  sensitive = true
+}
 provider "aws" {
   region                      = "us-east-1"
   access_key                  = "test"
@@ -18,11 +23,13 @@ provider "aws" {
   skip_metadata_api_check     = true
   skip_requesting_account_id  = true
   endpoints {
-    ec2    = var.endpoint
-    kafka  = var.endpoint
-    lambda = var.endpoint
-    sqs    = var.endpoint
-    sts    = var.endpoint
+    kms            = var.endpoint
+    secretsmanager = var.endpoint
+    ec2            = var.endpoint
+    kafka          = var.endpoint
+    lambda         = var.endpoint
+    sqs            = var.endpoint
+    sts            = var.endpoint
   }
   default_tags { tags = { Environment = "local" } }
 }
@@ -44,13 +51,37 @@ resource "aws_msk_cluster" "app" {
     client_subnets  = [aws_subnet.app.id]
     security_groups = [aws_security_group.kafka.id]
   }
-  client_authentication { unauthenticated = true }
+  client_authentication {
+    unauthenticated = !var.scram
+    dynamic "sasl" {
+      for_each = var.scram ? [1] : []
+      content { scram = true }
+    }
+  }
   encryption_info {
     encryption_in_transit {
-      client_broker = "PLAINTEXT"
+      client_broker = var.scram ? "TLS" : "PLAINTEXT"
       in_cluster    = true
     }
   }
+}
+resource "aws_kms_key" "auth" { count = var.scram ? 1 : 0 }
+resource "aws_secretsmanager_secret" "auth" {
+  count                   = var.scram ? 1 : 0
+  name                    = "AmazonMSK_lambda"
+  kms_key_id              = aws_kms_key.auth[0].arn
+  recovery_window_in_days = 0
+}
+resource "aws_secretsmanager_secret_version" "auth" {
+  count         = var.scram ? 1 : 0
+  secret_id     = aws_secretsmanager_secret.auth[0].id
+  secret_string = jsonencode({ username = "terraform", password = var.password })
+}
+resource "aws_msk_scram_secret_association" "auth" {
+  count           = var.scram ? 1 : 0
+  cluster_arn     = aws_msk_cluster.app.arn
+  secret_arn_list = [aws_secretsmanager_secret.auth[0].arn]
+  depends_on      = [aws_secretsmanager_secret_version.auth]
 }
 resource "aws_sqs_queue" "audit" { name = "lambda-kafka-audit" }
 resource "aws_lambda_function" "app" {
@@ -79,6 +110,14 @@ resource "aws_lambda_event_source_mapping" "kafka" {
   batch_size                         = var.batch_size
   maximum_batching_window_in_seconds = var.window
   enabled                            = var.enabled
+  depends_on                         = [aws_msk_scram_secret_association.auth]
+  dynamic "source_access_configuration" {
+    for_each = var.scram ? [1] : []
+    content {
+      type = "SASL_SCRAM_512_AUTH"
+      uri  = aws_secretsmanager_secret.auth[0].arn
+    }
+  }
   amazon_managed_kafka_event_source_config { consumer_group_id = "lambda-source" }
   dynamic "filter_criteria" {
     for_each = var.filter_enabled ? [1] : []
@@ -89,6 +128,6 @@ resource "aws_lambda_event_source_mapping" "kafka" {
   tags = { Team = var.value }
 }
 output "mapping_id" { value = aws_lambda_event_source_mapping.kafka.uuid }
-output "bootstrap" { value = aws_msk_cluster.app.bootstrap_brokers }
+output "bootstrap" { value = var.scram ? aws_msk_cluster.app.bootstrap_brokers_sasl_scram : aws_msk_cluster.app.bootstrap_brokers }
 output "cluster_arn" { value = aws_msk_cluster.app.arn }
 output "audit_url" { value = aws_sqs_queue.audit.url }

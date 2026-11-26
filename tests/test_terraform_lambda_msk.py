@@ -2,6 +2,8 @@ import json
 import os
 import shutil
 import subprocess
+
+import pytest
 from pathlib import Path
 
 from confluent_kafka import Producer
@@ -10,10 +12,12 @@ from test_lambda_runtime import client, deployment
 from test_lambda_async import sqs_client
 from test_lambda_msk import SOURCE, settled, values
 from test_lambda_sqs import receive
-from test_msk_lifecycle import client as service, wait_active
+from test_msk_lifecycle import client as service
+from test_msk_tls import active
 
 
-def test_terraform_msk_mapping_delivery_import_update_restart_destroy(emulator, tmp_path):
+@pytest.mark.parametrize("scram", [False, True])
+def test_terraform_msk_mapping_delivery_import_update_restart_destroy(emulator, tmp_path, scram):
     terraform = shutil.which('terraform') or str(Path('.tools/terraform').resolve())
     process, endpoint, database = emulator()
     api, sqs, kafka = client(endpoint), sqs_client(endpoint), service('kafka', endpoint)
@@ -21,19 +25,25 @@ def test_terraform_msk_mapping_delivery_import_update_restart_destroy(emulator, 
     shutil.copytree('tests/terraform/lambda-msk', work, ignore=shutil.ignore_patterns('.terraform', 'terraform.tfstate*'))
     (work/'function.zip').write_bytes(deployment(SOURCE))
     variables = ['-var=endpoint='+endpoint]
+    password = 'terraform-scram-password'
+    def config(data):
+        if not scram: return {'bootstrap.servers':data['bootstrap']}
+        from test_msk_scram import authenticated
+        return authenticated({'BootstrapBrokerStringSaslScram':data['bootstrap']}, database, username='terraform', password=password)
     def run(*args, variable=True):
         result = subprocess.run([terraform, *args, '-input=false', '-no-color', *(variables if variable else [])], cwd=work, text=True, capture_output=True, timeout=150)
         assert result.returncode == 0, result.stdout+result.stderr
         return result.stdout+result.stderr
     def output(): return {k:v['value'] for k,v in json.loads(subprocess.check_output([terraform, 'output', '-json'], cwd=work)).items()}
     def produce(data, bodies):
-        producer = Producer({'bootstrap.servers': data['bootstrap']})
+        producer = Producer(config(data))
         for body in bodies: producer.produce('lambda-source', partition=0, value=body)
         assert producer.flush(10) == 0
+    if scram: variables += ['-var=scram=true']
     run('init', '-lockfile=readonly', variable=False); run('apply', '-auto-approve')
     assert 'No changes' in run('plan', '-detailed-exitcode')
     data = output()
-    admin = AdminClient({'bootstrap.servers': data['bootstrap']})
+    admin = AdminClient(config(data))
     admin.create_topics([NewTopic('lambda-source', num_partitions=1, replication_factor=1)])['lambda-source'].result(15)
     native = os.environ.get('AWS_MOCK_TEST_LAMBDA') == '1'
     if native:
@@ -49,10 +59,16 @@ def test_terraform_msk_mapping_delivery_import_update_restart_destroy(emulator, 
     item = api.get_event_source_mapping(UUID=data['mapping_id'])
     assert item['State'] == 'Disabled' and item['BatchSize'] == 3 and item['MaximumBatchingWindowInSeconds'] == 2
     assert api.list_tags(Resource=item['EventSourceMappingArn'])['Tags'] == {'Environment':'local', 'Team':'staging'}
+    if scram:
+        password = 'terraform-rotated-password'
+        variables += ['-var=password='+password]
+        run('apply', '-auto-approve'); assert 'No changes' in run('plan', '-detailed-exitcode')
+        from test_msk_scram import wait_access
+        wait_access(config(data))
     if native: produce(data, [b'{"action":"development"}', b'{"action":"staging"}'])
-    process.kill(); process.wait(timeout=15); emulator(); wait_active(kafka, data['cluster_arn'])
+    process.kill(); process.wait(timeout=15); emulator(); active(kafka, data['cluster_arn'])
     assert 'No changes' in run('plan', '-detailed-exitcode')
-    variables[1] = '-var=enabled=true'
+    variables[variables.index('-var=enabled=false')] = '-var=enabled=true'
     run('apply', '-auto-approve'); assert 'No changes' in run('plan', '-detailed-exitcode')
     if native:
         assert values(receive(sqs, data['audit_url'])) == [b'{"action":"staging"}']
