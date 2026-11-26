@@ -1,4 +1,5 @@
 mod encryption;
+mod permissions;
 mod redrive;
 use crate::{Context, Error, Store};
 use base64::Engine;
@@ -212,6 +213,9 @@ pub async fn handle(
                     Ok(json!({}))
                 }
                 "GetQueueAttributes" => get_attributes(&tx, ctx, &queue, &input),
+                "AddPermission" | "RemovePermission" => {
+                    permissions::update(&tx, ctx, &queue, action, &input)
+                }
                 "ListDeadLetterSourceQueues" => {
                     let mut statement = tx.prepare("SELECT name,attributes FROM queues WHERE account=?1 AND region=?2 ORDER BY name")?;
                     let rows = statement

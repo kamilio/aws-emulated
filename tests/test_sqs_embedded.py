@@ -109,3 +109,13 @@ def test_embedded_redrive_runs_without_http_traffic_and_resumes_after_crash(embe
 
 def test_embedded_sqs_supports_terraform_encryption_import_update_restart_destroy(embedded_sqs, tmp_path):
     test_terraform_sqs.test_terraform_queue_encryption_import_redrive_updates_and_restart(embedded_sqs, tmp_path, False)
+
+
+@pytest.mark.parametrize('check', [
+    'test_permissions_preserve_custom_policy_messages_and_restart',
+    'test_query_json_interoperability_and_injected_write_rollback',
+    'test_invalid_grants_policy_limits_and_scope_do_not_change_state',
+])
+def test_embedded_permissions(embedded_sqs, check):
+    import test_sqs_permissions
+    getattr(test_sqs_permissions, check)(embedded_sqs)

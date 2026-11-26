@@ -322,14 +322,20 @@ fn query_fields(form: &BTreeMap<String, String>) -> Result<serde_json::Map<Strin
     if !attributes.is_empty() {
         input.insert("MessageAttributes".into(), Value::Object(attributes));
     }
-    for field in ["AttributeName", "MessageAttributeName", "TagKey"] {
+    for (field, target) in [
+        ("AttributeName", "AttributeNames"),
+        ("MessageAttributeName", "MessageAttributeNames"),
+        ("TagKey", "TagKeys"),
+        ("AWSAccountId", "AWSAccountIds"),
+        ("ActionName", "Actions"),
+    ] {
         let values: Vec<_> = form
             .iter()
             .filter(|(k, _)| k.starts_with(&format!("{field}.")))
             .map(|(_, v)| json!(v))
             .collect();
         if !values.is_empty() {
-            input.insert(format!("{field}s"), Value::Array(values));
+            input.insert(target.into(), Value::Array(values));
         }
     }
     Ok(input)
