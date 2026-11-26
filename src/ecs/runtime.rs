@@ -110,13 +110,10 @@ impl Tasks {
                         return Ok(json!({"tasks":tasks,"failures":[]}));
                     }
                 }
-                if input.get("launchType").is_none()
-                    && cluster["defaultCapacityProviderStrategy"]
-                        .as_array()
-                        .is_some_and(|v| !v.is_empty())
-                {
-                    return Err(Error::unsupported("ECS capacity-provider scheduling"));
-                }
+                let strategy = capacity::resolve(&cluster, input)?;
+                let strategy = strategy.as_array().expect("validated strategy");
+                let mut launch_request = input.clone();
+                launch_request["capacityProviderStrategy"] = json!(strategy);
                 let definition = definitions::load(&tx, ctx, required(input, "taskDefinition")?)?;
                 if definition["status"] != "ACTIVE"
                     && !(service
@@ -127,7 +124,7 @@ impl Tasks {
                 {
                     return Err(invalid("The task definition must be ACTIVE"));
                 }
-                validate_run(input, &definition)?;
+                validate_run(&launch_request, &definition)?;
                 if service {
                     let service_name = required(input, "group")?
                         .strip_prefix("service:")
@@ -158,6 +155,12 @@ impl Tasks {
                     }
                 }
 
+                let mut counts = vec![0; strategy.len()];
+                if service {
+                    for (index, provider) in strategy.iter().enumerate() {
+                        counts[index] = tx.query_row("SELECT count(*) FROM ecs_tasks WHERE cluster=?1 AND json_extract(document,'$.startedBy')=?2 AND json_extract(document,'$.desiredStatus')='RUNNING' AND json_extract(document,'$.lastStatus')!='STOPPED' AND json_extract(document,'$.capacityProviderName')=?3",params![cluster_arn,required(input,"startedBy")?,required(provider,"capacityProvider")?],|r|r.get::<_,i64>(0))? as u64;
+                    }
+                }
                 let mut tasks = vec![];
                 for _ in 0..count {
                     let id = uuid::Uuid::new_v4().simple().to_string();
@@ -199,7 +202,13 @@ impl Tasks {
                             }
                         }
                     }
-                    let mut task = json!({"taskArn":task_arn,"clusterArn":cluster_arn,"taskDefinitionArn":definition["taskDefinitionArn"],"version":1,"createdAt":now(),"desiredStatus":"RUNNING","lastStatus":"PENDING","launchType":input.get("launchType").cloned().unwrap_or(json!("EC2")),"healthStatus":"UNKNOWN","enableExecuteCommand":false,"group":input.get("group").cloned().unwrap_or(json!(format!("family:{}",required(&definition,"family")?))),"overrides":input.get("overrides").cloned().unwrap_or(json!({"containerOverrides":[]})),"containers":containers,"tags":input.get("tags").map(tags).transpose()?.unwrap_or(json!([]))});
+                    let mut task = json!({"taskArn":task_arn,"clusterArn":cluster_arn,"taskDefinitionArn":definition["taskDefinitionArn"],"version":1,"createdAt":now(),"desiredStatus":"RUNNING","lastStatus":"PENDING","launchType":capacity::launch(&launch_request),"healthStatus":"UNKNOWN","enableExecuteCommand":false,"group":input.get("group").cloned().unwrap_or(json!(format!("family:{}",required(&definition,"family")?))),"overrides":input.get("overrides").cloned().unwrap_or(json!({"containerOverrides":[]})),"containers":containers,"tags":input.get("tags").map(tags).transpose()?.unwrap_or(json!([]))});
+                    if !strategy.is_empty() {
+                        let selected = capacity::choose(strategy, &counts);
+                        counts[selected] += 1;
+                        task["capacityProviderName"] =
+                            strategy[selected]["capacityProvider"].clone();
+                    }
                     for field in ["cpu", "memory"] {
                         if let Some(v) = definition.get(field) {
                             task[field] = v.clone();
@@ -798,9 +807,13 @@ fn save_task(db: &Connection, task: &Value) -> Result<(), Error> {
     Ok(())
 }
 pub(super) fn validate_run(input: &Value, definition: &Value) -> Result<(), Error> {
-    let launch = input
+    let launch = capacity::launch(input);
+    if input
         .get("launchType")
-        .map_or(Ok("EC2"), |_| required(input, "launchType"))?;
+        .is_some_and(|v| v.as_str().is_none())
+    {
+        return Err(invalid("Invalid launchType"));
+    }
     if !matches!(launch, "EC2" | "FARGATE") {
         return Err(Error::unsupported("ECS launch type"));
     }
@@ -830,7 +843,6 @@ pub(super) fn validate_run(input: &Value, definition: &Value) -> Result<(), Erro
         }
     }
     for field in [
-        "capacityProviderStrategy",
         "placementConstraints",
         "placementStrategy",
         "volumeConfigurations",

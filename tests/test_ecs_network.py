@@ -165,8 +165,8 @@ def test_awsvpc_request_validation_and_partial_batch_allocation_are_atomic(runti
         other_api.create_cluster(clusterName='app'); app(other_api)
         with pytest.raises(ClientError): other_api.run_task(cluster='app', taskDefinition='app', launchType='FARGATE', networkConfiguration=configuration(subnet, group))
     api.put_cluster_capacity_providers(cluster='app', capacityProviders=['FARGATE'], defaultCapacityProviderStrategy=[{'capacityProvider': 'FARGATE', 'weight': 1}])
-    with pytest.raises(ClientError): api.run_task(cluster='app', taskDefinition='app', networkConfiguration=configuration(subnet, group))
-    with pytest.raises(ClientError): api.create_service(cluster='app', serviceName='implicit', taskDefinition='app', desiredCount=1, networkConfiguration=configuration(subnet, group))
+    with pytest.raises(ClientError): api.run_task(cluster='app', taskDefinition='app', capacityProviderStrategy=[{'capacityProvider':'FARGATE_SPOT','weight':1}], networkConfiguration=configuration(subnet, group))
+    with pytest.raises(ClientError): api.create_service(cluster='app', serviceName='implicit', taskDefinition='app', desiredCount=1, capacityProviderStrategy=[{'capacityProvider':'FARGATE_SPOT','weight':1}], networkConfiguration=configuration(subnet, group))
     tiny = ec2.create_subnet(VpcId=vpc, CidrBlock='10.243.2.0/28')['Subnet']['SubnetId']
     reserved = ec2.create_network_interface(SubnetId=tiny, SecondaryPrivateIpAddressCount=9)['NetworkInterface']['NetworkInterfaceId']
     with pytest.raises(ClientError): api.run_task(cluster='app', taskDefinition='app', launchType='FARGATE', networkConfiguration=configuration(tiny, group), count=2)

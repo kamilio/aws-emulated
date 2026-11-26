@@ -12,7 +12,7 @@ from test_ecs_services import settled
 pytestmark = pytest.mark.skipif(os.environ.get('AWS_MOCK_TEST_ECS') != '1', reason='Set AWS_MOCK_TEST_ECS=1 with a reachable Docker daemon')
 
 
-@pytest.mark.parametrize("fixture", ["ecs-service", "ecs-fargate"])
+@pytest.mark.parametrize("fixture", ["ecs-service", "ecs-fargate", "ecs-capacity"])
 def test_terraform_ecs_service_steady_state_update_import_restart_and_destroy(runtime, emulator, tmp_path, fixture):
     process, endpoint, _, owner = runtime
     api = client(endpoint)
@@ -45,7 +45,7 @@ def test_terraform_ecs_service_steady_state_update_import_restart_and_destroy(ru
     assert before['service_arn'] == after['service_arn']
     assert after['definition_arn'].endswith(':2')
     deployed = tasks(); assert len(deployed) == 2
-    if fixture == 'ecs-fargate':
+    if fixture in ('ecs-fargate', 'ecs-capacity'):
         from test_ecs_network import ec2_client
         ec2 = ec2_client(endpoint)
         assert len(ec2.describe_network_interfaces()['NetworkInterfaces']) == 2
@@ -54,6 +54,20 @@ def test_terraform_ecs_service_steady_state_update_import_restart_and_destroy(ru
         assert task['taskDefinitionArn'] == after['definition_arn']
         assert {t['key']: t['value'] for t in task['tags']} == {'ManagedBy': 'Terraform', 'Environment': 'staging'}
         assert docker('exec', task['containers'][0]['runtimeId'], 'printenv', 'ENVIRONMENT').strip() == 'staging'
+    if fixture == 'ecs-capacity':
+        assert {v['capacityProviderName'] for v in deployed} == {'FARGATE', 'FARGATE_SPOT'}
+        original_tasks = {v['taskArn'] for v in deployed}
+        # Provider 6.70 requires force_new_deployment for strategy updates.
+        # Direct API updates without a forced rollout are tested separately.
+        variables += ['-var=spot_only=true', '-var=force_deployment=true']
+        run('apply', '-auto-approve', *variables)
+        deployed = tasks()
+        assert {v['taskArn'] for v in deployed}.isdisjoint(original_tasks)
+        assert all(v['capacityProviderName'] == 'FARGATE_SPOT' for v in deployed)
+        assert 'No changes' in run('plan', '-detailed-exitcode', *variables)
+        variables[-1] = '-var=force_deployment=false'
+        run('apply', '-auto-approve', *variables)
+        assert {v['taskArn'] for v in tasks()} == {v['taskArn'] for v in deployed}
     before_restart = {v['taskArn']: v['containers'][0]['runtimeId'] for v in deployed}
     process.kill(); process.wait(timeout=15); start(emulator)
     settled(api, 'app', cluster='local-service')
@@ -68,7 +82,7 @@ def test_terraform_ecs_service_steady_state_update_import_restart_and_destroy(ru
     run('destroy', '-auto-approve', *variables)
     assert api.list_clusters()['clusterArns'] == []
     empty(owner)
-    if fixture == 'ecs-fargate':
+    if fixture in ('ecs-fargate', 'ecs-capacity'):
         assert ec2.describe_network_interfaces()['NetworkInterfaces'] == []
         assert ec2.describe_vpcs()['Vpcs'] == []
         assert docker('network', 'ls', '-q', '--filter', 'label=aws-emulated.ecs.owner=' + owner).strip() == ''

@@ -61,13 +61,6 @@ pub(super) fn handle(
                 }
                 return Err(invalid("Creation of service was not idempotent"));
             }
-            if input.get("launchType").is_none()
-                && cluster["defaultCapacityProviderStrategy"]
-                    .as_array()
-                    .is_some_and(|v| !v.is_empty())
-            {
-                return Err(Error::unsupported("ECS capacity-provider scheduling"));
-            }
             let definition = definitions::load(db, ctx, selected_definition)?;
             if definition["status"] != "ACTIVE" {
                 return Err(invalid("A new service requires an ACTIVE task definition"));
@@ -77,7 +70,9 @@ pub(super) fn handle(
             if input.get("desiredCount").is_none() {
                 return Err(invalid("desiredCount is required for REPLICA services"));
             }
-            update(&mut doc, input, &definition)?;
+            let mut settings = input.clone();
+            settings["capacityProviderStrategy"] = capacity::resolve(&cluster, input)?;
+            update(&mut doc, &settings, &definition)?;
             if definition["networkMode"] == "awsvpc" {
                 network::resources(db, ctx, &request(&doc))?;
             }
@@ -122,7 +117,7 @@ pub(super) fn handle(
                 let doc: Value = serde_json::from_str(&row)?;
                 if input
                     .get("launchType")
-                    .is_some_and(|v| *v != doc["launchType"])
+                    .is_some_and(|v| v.as_str() != Some(capacity::launch(&doc)))
                     || input
                         .get("schedulingStrategy")
                         .is_some_and(|v| *v != doc["schedulingStrategy"])
@@ -156,6 +151,9 @@ pub(super) fn handle(
                 return Err(invalid("The new task definition must be ACTIVE"));
             }
             let before = doc.clone();
+            if let Some(strategy) = input.get("capacityProviderStrategy") {
+                capacity::validate(&cluster, strategy)?;
+            }
             update(&mut doc, input, &definition)?;
             if definition["networkMode"] == "awsvpc" {
                 network::resources(db, ctx, &request(&doc))?;
@@ -210,7 +208,6 @@ fn update(doc: &mut Value, input: &Value, definition: &Value) -> Result<(), Erro
         "serviceRegistries",
         "placementConstraints",
         "placementStrategy",
-        "capacityProviderStrategy",
         "volumeConfigurations",
         "vpcLatticeConfigurations",
         "gatewayConnectors",
@@ -269,6 +266,17 @@ fn update(doc: &mut Value, input: &Value, definition: &Value) -> Result<(), Erro
             doc[field] = value.clone();
         }
     }
+    if let Some(strategy) = input.get("capacityProviderStrategy") {
+        if !strategy.as_array().is_some_and(Vec::is_empty) {
+            doc.as_object_mut().expect("service").remove("launchType");
+        } else if doc["capacityProviderStrategy"]
+            .as_array()
+            .is_some_and(|v| !v.is_empty())
+        {
+            doc["launchType"] = json!("FARGATE");
+        }
+        doc["capacityProviderStrategy"] = strategy.clone();
+    }
     if let Some(config) = input.get("deploymentConfiguration") {
         for (field, min, max) in [
             ("minimumHealthyPercent", 0, 100),
@@ -317,6 +325,7 @@ fn request(doc: &Value) -> Value {
     let mut input = json!({"cluster":doc["clusterArn"],"taskDefinition":doc["taskDefinition"],"group":format!("service:{}",doc["serviceName"].as_str().unwrap_or_default())});
     for field in [
         "launchType",
+        "capacityProviderStrategy",
         "networkConfiguration",
         "platformVersion",
         "propagateTags",
@@ -339,7 +348,12 @@ fn deploy(doc: &mut Value) {
         old["desiredCount"] = json!(0);
     }
     let mut deployment = json!({"id":format!("ecs-svc/{}",uuid::Uuid::new_v4().simple()),"status":"PRIMARY","taskDefinition":doc["taskDefinition"],"desiredCount":doc["desiredCount"],"pendingCount":0,"runningCount":0,"failedTasks":0,"createdAt":now(),"updatedAt":now(),"rolloutState":"IN_PROGRESS","rolloutStateReason":"Starting service tasks"});
-    for field in ["launchType", "networkConfiguration", "platformVersion"] {
+    for field in [
+        "launchType",
+        "capacityProviderStrategy",
+        "networkConfiguration",
+        "platformVersion",
+    ] {
         if let Some(v) = doc.get(field) {
             deployment[field] = v.clone();
         }
@@ -550,7 +564,37 @@ fn reconcile_one(tasks: &Tasks, ctx: &Context, cluster: &str, arn: &str) -> Resu
                     .copied()
                     .find(|t| t["desiredStatus"] == "RUNNING")
             } else if current.len() > desired {
-                current.iter().rev().copied().find(may_stop)
+                let strategy = doc["capacityProviderStrategy"]
+                    .as_array()
+                    .expect("strategy");
+                let mut target = vec![0; strategy.len()];
+                if !strategy.is_empty() {
+                    for _ in 0..desired {
+                        let selected = capacity::choose(strategy, &target);
+                        target[selected] += 1;
+                    }
+                }
+                let counts = strategy
+                    .iter()
+                    .map(|p| {
+                        current
+                            .iter()
+                            .filter(|t| t["capacityProviderName"] == p["capacityProvider"])
+                            .count() as u64
+                    })
+                    .collect::<Vec<_>>();
+                current
+                    .iter()
+                    .rev()
+                    .copied()
+                    .filter(may_stop)
+                    .find(|task| {
+                        strategy
+                            .iter()
+                            .position(|p| p["capacityProvider"] == task["capacityProviderName"])
+                            .is_none_or(|i| counts[i] > target[i])
+                    })
+                    .or_else(|| current.iter().rev().copied().find(may_stop))
             } else if current.len() >= desired || live.len() >= maximum {
                 older.iter().copied().find(may_stop)
             } else {

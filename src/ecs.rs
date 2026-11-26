@@ -5,6 +5,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
+mod capacity;
 mod definitions;
 mod deployments;
 mod network;
@@ -120,7 +121,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                                     "DRAINING",
                                 ),
                             ] {
-                                let count: i64 = tx.query_row(&format!("SELECT count(*) FROM {table} WHERE cluster=?1 AND json_extract(document,'$.{field}')=?2 AND json_extract(document,'$.launchType')=?3"),params![required(&cluster,"clusterArn")?,status,launch],|r|r.get(0))?;
+                                let count: i64 = tx.query_row(&format!("SELECT count(*) FROM {table} WHERE cluster=?1 AND json_extract(document,'$.{field}')=?2 AND coalesce(json_extract(document,'$.launchType'), CASE WHEN json_array_length(document,'$.capacityProviderStrategy')>0 THEN 'FARGATE' ELSE 'EC2' END)=?3"),params![required(&cluster,"clusterArn")?,status,launch],|r|r.get(0))?;
                                 statistics.push(json!({"name":name,"value":count.to_string()}));
                             }
                             cluster["statistics"] = json!(statistics);
@@ -171,6 +172,13 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                 ));
             }
             update_cluster(&mut cluster, input)?;
+            let in_use: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM ecs_services, json_each(ecs_services.document,'$.capacityProviderStrategy') AS strategy WHERE cluster=?1 AND json_extract(ecs_services.document,'$.status')!='INACTIVE' AND NOT EXISTS(SELECT 1 FROM json_each(?2) WHERE value=json_extract(strategy.value,'$.capacityProvider'))) OR EXISTS(SELECT 1 FROM ecs_tasks WHERE cluster=?1 AND json_extract(document,'$.lastStatus')!='STOPPED' AND json_extract(document,'$.capacityProviderName') IS NOT NULL AND NOT EXISTS(SELECT 1 FROM json_each(?2) WHERE value=json_extract(ecs_tasks.document,'$.capacityProviderName')))",params![required(&cluster,"clusterArn")?,cluster["capacityProviders"].to_string()],|r|r.get(0))?;
+            if in_use {
+                return Err(Error::new(
+                    "ClientException",
+                    "A removed capacity provider is still used by a service or task",
+                ));
+            }
             save_cluster(&tx, ctx, &cluster)?;
             json!({"cluster":cluster})
         }
@@ -308,43 +316,6 @@ fn update_cluster(cluster: &mut Value, input: &Value) -> Result<(), Error> {
             }
         }
     }
-    if let Some(strategy) = input.get("defaultCapacityProviderStrategy") {
-        let strategy = strategy
-            .as_array()
-            .ok_or_else(|| invalid("Invalid capacity provider strategy"))?;
-        let providers = input
-            .get("capacityProviders")
-            .unwrap_or(&cluster["capacityProviders"]);
-        let mut seen = BTreeSet::new();
-        let mut bases = 0;
-        let mut weight = false;
-        for member in strategy {
-            let provider = required(member, "capacityProvider")?;
-            if !providers
-                .as_array()
-                .is_some_and(|v| v.iter().any(|p| p == provider))
-                || !seen.insert(provider)
-            {
-                return Err(invalid(
-                    "Strategy providers must be unique and associated with the cluster",
-                ));
-            }
-            for (field, max) in [("weight", 1000), ("base", 100000)] {
-                if let Some(value) = member.get(field)
-                    && !value.as_u64().is_some_and(|v| v <= max)
-                {
-                    return Err(invalid("Invalid capacity provider weight or base"));
-                }
-            }
-            bases += usize::from(member["base"].as_u64().unwrap_or(0) > 0);
-            weight |= member["weight"].as_u64().unwrap_or(0) > 0;
-        }
-        if bases > 1 || (!strategy.is_empty() && !weight) {
-            return Err(invalid(
-                "A strategy needs a positive weight and at most one base",
-            ));
-        }
-    }
     for field in ["configuration", "serviceConnectDefaults"] {
         if let Some(value) = input.get(field)
             && !value.is_object()
@@ -363,6 +334,7 @@ fn update_cluster(cluster: &mut Value, input: &Value) -> Result<(), Error> {
             cluster[field] = value.clone();
         }
     }
+    capacity::validate(cluster, &cluster["defaultCapacityProviderStrategy"])?;
     Ok(())
 }
 fn load_cluster(db: &Connection, ctx: &Context, name: &str) -> Result<Option<Value>, Error> {
