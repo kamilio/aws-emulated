@@ -644,6 +644,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     ("servicediscovery", cfg!(feature = "servicediscovery")),
                     ("iam", cfg!(feature = "iam")),
                     ("secretsmanager", cfg!(feature = "secretsmanager")),
+                    ("cognito-idp", cfg!(feature = "cognito")),
                     ("sqs", cfg!(feature = "sqs")),
                     ("sns", cfg!(feature = "sns")),
                     ("ec2", cfg!(feature = "ec2")),
@@ -999,6 +1000,10 @@ async fn dispatch(
         "sns" => sns::handle(&app.store, &context, &request.action, &request.input),
         #[cfg(feature = "ssm")]
         "ssm" => ssm::handle(&app.store, &context, &request.action, &request.input),
+        #[cfg(feature = "cognito")]
+        "cognito-idp" => {
+            aws_mock::cognito::handle(&app.store, &context, &request.action, &request.input)
+        }
         #[cfg(feature = "secretsmanager")]
         "secretsmanager" => {
             secretsmanager::handle(&app.store, &context, &request.action, &request.input)

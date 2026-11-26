@@ -11,6 +11,9 @@ mod store;
 pub use context::{Context, Error};
 pub use store::Store;
 
+#[cfg(feature = "cognito")]
+pub mod cognito;
+
 #[cfg(feature = "s3")]
 pub mod s3;
 

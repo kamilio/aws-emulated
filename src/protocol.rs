@@ -88,6 +88,7 @@ impl Request {
                 .ok_or_else(|| Error::new("InvalidAction", "Invalid X-Amz-Target"))?;
             let service = match prefix {
                 "AmazonSQS" => "sqs",
+                "AWSCognitoIdentityProviderService" => "cognito-idp",
                 "AmazonEC2ContainerRegistry_V20150921" => "ecr",
                 "AmazonEC2ContainerServiceV20141113" => "ecs",
                 "AnyScaleFrontendService" => "application-autoscaling",
@@ -423,7 +424,14 @@ pub fn respond(service: &str, action: &str, query: bool, result: Result<Value, E
     };
     if matches!(
         service,
-        "kms" | "secretsmanager" | "ssm" | "logs" | "ecs" | "ecr" | "application-autoscaling"
+        "kms"
+            | "secretsmanager"
+            | "ssm"
+            | "logs"
+            | "ecs"
+            | "ecr"
+            | "application-autoscaling"
+            | "cognito-idp"
     ) {
         response.headers_mut().insert(
             "content-type",

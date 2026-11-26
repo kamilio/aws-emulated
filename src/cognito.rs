@@ -1,0 +1,151 @@
+//! Persistent Cognito user pools and application clients.
+use crate::{Context, Error, Store};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::{Value, json};
+mod clients;
+mod pools;
+
+/// Open an independently selectable Cognito JSON endpoint.
+pub fn router(
+    data: impl AsRef<std::path::Path>,
+) -> Result<axum::Router, Box<dyn std::error::Error>> {
+    use axum::{
+        body::Bytes,
+        extract::State,
+        http::{HeaderMap, Method, Uri},
+        response::IntoResponse,
+    };
+    let store = std::sync::Arc::new(Store::open(data.as_ref())?);
+    Ok(axum::Router::new()
+        .fallback(
+            |State(store): State<std::sync::Arc<Store>>,
+             method: Method,
+             uri: Uri,
+             headers: HeaderMap,
+             body: Bytes| async move {
+                let result = (|| {
+                    if method != Method::POST {
+                        return Err(Error::unsupported("Cognito HTTP method"));
+                    }
+                    let action = headers
+                        .get("x-amz-target")
+                        .and_then(|h| h.to_str().ok())
+                        .and_then(|target| {
+                            target.strip_prefix("AWSCognitoIdentityProviderService.")
+                        })
+                        .ok_or_else(|| invalid("Missing Cognito action"))?;
+                    let input: Value = serde_json::from_slice(&body)?;
+                    let mut ctx = Context::from_request(&headers, &uri, "");
+                    ctx.resolve_credentials(&store, &headers, &uri)?;
+                    handle(&store, &ctx, action, &input)
+                })();
+                let mut response = match result {
+                    Ok(value) => axum::Json(value).into_response(),
+                    Err(error) => error.json_response(),
+                };
+                response.headers_mut().insert(
+                    "content-type",
+                    "application/x-amz-json-1.1".parse().expect("content type"),
+                );
+                response
+            },
+        )
+        .with_state(store))
+}
+
+pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
+    let mut db = store.lock()?;
+    let tx = db.transaction()?;
+    let result = if clients::handles(action) {
+        clients::control(&tx, ctx, action, input)
+    } else {
+        pools::control(&tx, ctx, action, input)
+    }?;
+    tx.commit()?;
+    Ok(result)
+}
+fn now() -> f64 {
+    chrono::Utc::now().timestamp_millis() as f64 / 1000.0
+}
+fn invalid(message: impl Into<String>) -> Error {
+    Error::new("InvalidParameterException", message)
+}
+fn required<'a>(input: &'a Value, name: &str) -> Result<&'a str, Error> {
+    input[name]
+        .as_str()
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| invalid(format!("{name} is required")))
+}
+fn save(
+    db: &Connection,
+    ctx: &Context,
+    kind: &str,
+    id: &str,
+    pool: &str,
+    document: &Value,
+) -> Result<(), Error> {
+    db.execute("INSERT INTO cognito_resources(account,region,kind,id,pool_id,document) VALUES (?1,?2,?3,?4,?5,?6) ON CONFLICT(account,region,kind,id) DO UPDATE SET document=excluded.document",params![ctx.account,ctx.region,kind,id,pool,document.to_string()])?;
+    Ok(())
+}
+fn load(db: &Connection, ctx: &Context, kind: &str, id: &str) -> Result<Value, Error> {
+    let document: String = db.query_row("SELECT document FROM cognito_resources WHERE account=?1 AND region=?2 AND kind=?3 AND id=?4",params![ctx.account,ctx.region,kind,id],|r|r.get(0)).optional()?.ok_or_else(|| Error::new("ResourceNotFoundException",format!("Cognito {kind} does not exist")))?;
+    Ok(serde_json::from_str(&document)?)
+}
+fn list(
+    db: &Connection,
+    ctx: &Context,
+    kind: &str,
+    pool: Option<&str>,
+) -> Result<Vec<Value>, Error> {
+    let mut stmt = db.prepare("SELECT document FROM cognito_resources WHERE account=?1 AND region=?2 AND kind=?3 AND (?4 IS NULL OR pool_id=?4) ORDER BY id")?;
+    let rows = stmt
+        .query_map(params![ctx.account, ctx.region, kind, pool], |r| {
+            r.get::<_, String>(0)
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    rows.into_iter()
+        .map(|v| serde_json::from_str(&v).map_err(Error::from))
+        .collect()
+}
+fn page(rows: Vec<Value>, input: &Value, key: &str) -> Result<Value, Error> {
+    let offset = input["NextToken"]
+        .as_str()
+        .unwrap_or("0")
+        .parse::<usize>()
+        .map_err(|_| invalid("Invalid NextToken"))?;
+    let limit = input["MaxResults"].as_u64().unwrap_or(60) as usize;
+    if !(1..=60).contains(&limit) || offset > rows.len() {
+        return Err(invalid("Invalid pagination"));
+    }
+    let end = (offset + limit).min(rows.len());
+    let mut result = json!({key:rows[offset..end]});
+    if end < rows.len() {
+        result["NextToken"] = json!(end.to_string());
+    }
+    Ok(result)
+}
+fn copy(input: &Value, output: &mut Value, fields: &[&str]) {
+    for key in fields {
+        if let Some(value) = input.get(*key) {
+            output[*key] = value.clone();
+        }
+    }
+}
+fn tags(value: &Value) -> Result<(), Error> {
+    let tags = value
+        .as_object()
+        .ok_or_else(|| invalid("Tags must be an object"))?;
+    if tags.len() > 50 {
+        return Err(invalid("At most 50 tags are allowed"));
+    }
+    for (key, value) in tags {
+        if key.is_empty()
+            || key.chars().count() > 128
+            || key.to_ascii_lowercase().starts_with("aws:")
+            || value.as_str().is_none_or(|v| v.chars().count() > 256)
+        {
+            return Err(invalid("Invalid tag"));
+        }
+    }
+    Ok(())
+}

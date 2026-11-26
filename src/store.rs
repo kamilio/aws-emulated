@@ -598,6 +598,11 @@ impl Store {
                 PRIMARY KEY(account,region,name)
             );",
         )?;
+        #[cfg(feature = "cognito")]
+        connection.execute_batch("CREATE TABLE IF NOT EXISTS cognito_resources (
+            account TEXT NOT NULL,region TEXT NOT NULL,kind TEXT NOT NULL,id TEXT NOT NULL,
+            pool_id TEXT NOT NULL,document TEXT NOT NULL,PRIMARY KEY(account,region,kind,id)
+        ); CREATE INDEX IF NOT EXISTS cognito_pool_resources ON cognito_resources(account,region,pool_id);")?;
         #[cfg(feature = "secretsmanager")]
         connection.execute_batch(
             "CREATE TABLE IF NOT EXISTS secrets (
