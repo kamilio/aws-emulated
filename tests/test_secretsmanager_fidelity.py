@@ -76,7 +76,9 @@ def test_access_dates_belong_to_the_version_read_and_survive_restart(emulator):
     assert 'LastAccessedDate' not in versions()[first_id]
     with sqlite3.connect(state) as db:
         db.execute("UPDATE secret_versions SET document=json_set(document,'$.LastAccessedDate',?) WHERE arn=? AND id=?", (accessed-86400, arn, second_id))
+    before = int(time.time() // 86400) * 86400
     assert api.get_secret_value(SecretId=arn, VersionStage='AWSPREVIOUS')['SecretString'] == 'first'
+    after = int(time.time() // 86400) * 86400
     error('ResourceNotFoundException', api.get_secret_value, SecretId=arn, VersionId=first_id, VersionStage='AWSCURRENT')
     values = versions()
     assert values[first_id]['LastAccessedDate'].timestamp() in {before, after}

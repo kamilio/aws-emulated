@@ -131,11 +131,18 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
             }
         }
         "ListSecrets" => {
+            let sort = match input["SortBy"].as_str().unwrap_or("created-date") {
+                "created-date" => "$.CreatedDate",
+                "last-changed-date" => "$.LastChangedDate",
+                "last-accessed-date" => "$.LastAccessedDate",
+                "name" => "$.Name",
+                _ => return Err(invalid("Invalid sort field")),
+            };
             let mut statement = tx.prepare(
-                "SELECT document FROM secrets WHERE account=?1 AND region=?2 ORDER BY name",
+                "SELECT document FROM secrets WHERE account=?1 AND region=?2 ORDER BY json_extract(document,?3),name",
             )?;
             let rows = statement
-                .query_map(params![ctx.account, ctx.region], |row| {
+                .query_map(params![ctx.account, ctx.region, sort], |row| {
                     row.get::<_, String>(0)
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
@@ -854,7 +861,7 @@ fn matches_filter(secret: &Value, filter: &Value) -> Result<bool, Error> {
         let value = value.strip_prefix('!').unwrap_or(value);
         let found = candidates.iter().any(|candidate| {
             if key == "description" {
-                candidate.to_lowercase().contains(&value.to_lowercase())
+                candidate.to_lowercase().starts_with(&value.to_lowercase())
             } else {
                 candidate.starts_with(value)
             }

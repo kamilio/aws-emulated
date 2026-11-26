@@ -29,12 +29,17 @@ def test_encrypted_versions_key_states_and_crash_recovery(clients, emulator):
     assert all("SecretString" not in value and "SecretBinary" not in value for (value,) in stored)
     assert all("private value" not in value for (value,) in stored)
     assert secrets.get_secret_value(SecretId=arn)["SecretBinary"] == b"binary private value"
+    with sqlite3.connect(database) as db:
+        db.execute("UPDATE secret_versions SET document=json_set(document,'$.LastAccessedDate',json_extract(document,'$.LastAccessedDate')-86400) WHERE arn=? AND id=?", (arn, token))
     kms.disable_key(KeyId=key["KeyId"])
     access_dates = {v['VersionId']: v.get('LastAccessedDate') for v in secrets.list_secret_version_ids(SecretId=arn)['Versions']}
     for operation, code in [(lambda: secrets.get_secret_value(SecretId=arn), "DecryptionFailure"), (lambda: secrets.put_secret_value(SecretId=arn, SecretString="must fail"), "EncryptionFailure")]:
         with pytest.raises(ClientError) as error:
             operation()
         assert error.value.response["Error"]["Code"] == code
+    with pytest.raises(ClientError) as unread_error:
+        secrets.get_secret_value(SecretId=arn, VersionStage="AWSPREVIOUS")
+    assert unread_error.value.response['Error']['Code'] == 'DecryptionFailure'
     assert {v['VersionId']: v.get('LastAccessedDate') for v in secrets.list_secret_version_ids(SecretId=arn)['Versions']} == access_dates
     assert access_dates[token] is not None
     assert sum(value is not None for value in access_dates.values()) == 1
