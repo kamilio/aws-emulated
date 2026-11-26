@@ -13,6 +13,7 @@ mod dependencies;
 mod deployments;
 mod forward;
 mod health;
+mod images;
 mod logs;
 mod network;
 mod runtime;

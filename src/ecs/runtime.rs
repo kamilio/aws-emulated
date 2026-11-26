@@ -12,6 +12,7 @@ pub struct Tasks {
     pub(super) docker: PathBuf,
     pub(super) owner: String,
     pub(super) forwarders: forward::Forwarders,
+    pub(super) images: tokio::sync::Mutex<std::collections::BTreeMap<String, String>>,
 }
 impl Tasks {
     pub fn new(
@@ -24,6 +25,7 @@ impl Tasks {
             store,
             docker,
             forwarders: forward::Forwarders::default(),
+            images: tokio::sync::Mutex::new(std::collections::BTreeMap::new()),
             owner: format!("{:x}", Sha256::digest(path.as_os_str().as_encoded_bytes())),
         })
     }
@@ -659,7 +661,10 @@ impl Tasks {
                         // issued before the previous emulator process exited.
                         state = self.inspect(name, &arn).await?;
                         if state.is_none() {
-                            if error.code == "DockerOperationTimedOut" {
+                            if matches!(
+                                error.code.as_str(),
+                                "DockerOperationTimedOut" | "TaskImageModuleUnavailable"
+                            ) {
                                 return Err(error);
                             }
                             task["desiredStatus"] = json!("STOPPED");
@@ -738,6 +743,11 @@ impl Tasks {
                 container["healthStatus"] =
                     json!(health::container_status(&definitions[index], state));
                 container["runtimeId"] = state["Id"].clone();
+                if let Some(digest) =
+                    state["Config"]["Labels"]["aws-emulated.ecs.image-digest"].as_str()
+                {
+                    container["imageDigest"] = json!(digest);
+                }
                 container["lastStatus"] = json!(if state["State"]["Running"] == true {
                     "RUNNING"
                 } else if state["State"]["Status"] == "created" && !stopping {
@@ -870,6 +880,7 @@ impl Tasks {
                 network::cleanup(self, &task, &internal["network"]).await?;
             }
             credentials::cleanup_bridge(self, &task, &internal).await?;
+            images::cleanup(self, &task).await?;
             let mut db = self.store.lock()?;
             let tx = db.transaction()?;
             if internal["network"].is_object() {
@@ -1103,6 +1114,14 @@ impl Tasks {
                     "linux/amd64"
                 }
             });
+        let local_image = images::pin(self, arn, container, internal)?;
+        if let Some(image) = &local_image {
+            config["Image"] = json!(images::load(self, image).await?);
+            config["Labels"]["aws-emulated.ecs.image-digest"] = image
+                .get("SourceDigest")
+                .unwrap_or(&image["Digest"])
+                .clone();
+        }
         let mut path = format!("/containers/create?name={name}");
         if let Some(platform) = platform {
             path.push_str(&format!("&platform={platform}"));
@@ -1128,6 +1147,7 @@ impl Tasks {
                 .as_str()
                 .unwrap_or("Container creation failed");
             if !pulled
+                && local_image.is_none()
                 && status == axum::http::StatusCode::NOT_FOUND
                 && message.starts_with("No such image:")
             {
