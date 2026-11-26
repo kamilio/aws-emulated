@@ -126,3 +126,56 @@ def test_sqs_dead_letter_existing_database_and_sqs_only_build(emulator,name):
     with sqlite3.connect(database) as db:
         tables={r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         assert not {'s3_objects','lambda_functions','dynamodb_tables','msk_clusters'} & tables
+
+
+@pytest.mark.parametrize('fifo',[False,True])
+def test_sqs_chained_dead_letters_count_deliveries_in_each_queue(emulator,name,fifo):
+    process,endpoint,_=emulator();api=client(endpoint,'sqs');source,dlq,source_arn=queues(api,name,fifo)
+    suffix='.fifo' if fifo else ''
+    archive=api.create_queue(QueueName=name+'-archive'+suffix,Attributes={'VisibilityTimeout':'0',**({'FifoQueue':'true'} if fifo else {})})['QueueUrl']
+    archive_arn=api.get_queue_attributes(QueueUrl=archive,AttributeNames=['QueueArn'])['Attributes']['QueueArn']
+    dlq_arn=api.get_queue_attributes(QueueUrl=dlq,AttributeNames=['QueueArn'])['Attributes']['QueueArn']
+    api.set_queue_attributes(QueueUrl=dlq,Attributes={'RedrivePolicy':json.dumps({'deadLetterTargetArn':archive_arn,'maxReceiveCount':2})})
+    api.set_queue_attributes(QueueUrl=archive,Attributes={'RedrivePolicy':json.dumps({'deadLetterTargetArn':source_arn,'maxReceiveCount':1})})
+    options={'MessageGroupId':'group','MessageDeduplicationId':'dedup'} if fifo else {}
+    original=api.send_message(QueueUrl=source,MessageBody='chained retries',**options)['MessageId']
+    assert receive(api,source)[0]['Attributes']['ApproximateReceiveCount']=='1'
+    assert not receive(api,source)
+    assert receive(api,dlq)[0]['Attributes']['ApproximateReceiveCount']=='2'
+    process.kill();process.wait(timeout=10);emulator()
+    assert receive(api,dlq)[0]['Attributes']['ApproximateReceiveCount']=='3'
+    assert not receive(api,dlq)
+    message=receive(api,archive)[0]
+    assert message['MessageId']==original and message['Attributes']['ApproximateReceiveCount']=='4'
+    assert message['Attributes']['DeadLetterQueueSourceArn']==dlq_arn
+    assert not receive(api,archive)
+    returned=receive(api,source)[0]
+    assert returned['MessageId']==original and returned['Attributes']['ApproximateReceiveCount']=='5'
+    assert returned['Attributes']['DeadLetterQueueSourceArn']==archive_arn
+
+
+@pytest.mark.parametrize('fail_migration',[False,True])
+def test_sqs_per_queue_count_migration_preserves_receipts_and_rolls_back(emulator,name,fail_migration):
+    process,endpoint,database=emulator();api=client(endpoint,'sqs');source,dlq,_=queues(api,name)
+    target=api.get_queue_attributes(QueueUrl=dlq,AttributeNames=['QueueArn'])['Attributes']['QueueArn']
+    api.set_queue_attributes(QueueUrl=source,Attributes={'RedrivePolicy':json.dumps({'deadLetterTargetArn':target,'maxReceiveCount':2})})
+    sent=api.send_message(QueueUrl=source,MessageBody='migrated history')['MessageId']
+    first=receive(api,source)[0]
+    process.kill();process.wait(timeout=10)
+    with sqlite3.connect(database) as db:
+        db.execute('ALTER TABLE messages DROP COLUMN queue_receives')
+        if fail_migration:db.execute("CREATE TRIGGER fail_migration BEFORE UPDATE ON messages BEGIN SELECT RAISE(ABORT,'injected migration failure'); END")
+    if fail_migration:
+        with pytest.raises(AssertionError):emulator()
+        with sqlite3.connect(database) as db:
+            assert 'queue_receives' not in {row[1] for row in db.execute('PRAGMA table_info(messages)')}
+            assert db.execute('SELECT receipt,receives FROM messages').fetchone()==(first['ReceiptHandle'],1)
+            db.execute('DROP TRIGGER fail_migration')
+    emulator()
+    with sqlite3.connect(database) as db:
+        assert db.execute('SELECT receipt,receives,queue_receives FROM messages').fetchone()==(first['ReceiptHandle'],1,1)
+    assert receive(api,source)[0]['Attributes']['ApproximateReceiveCount']=='2'
+    assert not receive(api,source)
+    message=receive(api,dlq)[0]
+    assert message['MessageId']==sent and message['Attributes']['ApproximateReceiveCount']=='3'
+    with sqlite3.connect(database) as db:assert db.execute('SELECT queue_receives FROM messages').fetchone()[0]==1

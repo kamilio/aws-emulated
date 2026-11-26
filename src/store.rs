@@ -418,6 +418,12 @@ impl Store {
         )?;
         #[cfg(feature = "sqs")]
         {
+            if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name='queue_receives')",[],|r|r.get::<_,bool>(0))? {
+                connection.execute_batch("BEGIN;
+                    ALTER TABLE messages ADD COLUMN queue_receives INTEGER NOT NULL DEFAULT 0;
+                    UPDATE messages SET queue_receives=receives;
+                    COMMIT;")?;
+            }
             if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name='dead_letter_source')",[],|r|r.get::<_,bool>(0))? {
                 connection.execute("ALTER TABLE messages ADD COLUMN dead_letter_source TEXT",[])?;
             }

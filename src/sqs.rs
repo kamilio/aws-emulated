@@ -1022,7 +1022,7 @@ pub(crate) fn receive_matching(
         "DELETE FROM messages WHERE queue=?1 AND expires<=?2",
         params![queue.id, time],
     )?;
-    let mut statement = tx.prepare("SELECT sequence,id,body,attributes,sent,available,receives,first_received,group_id,dedup_id,encryption,dead_letter_source FROM messages WHERE queue=?1 ORDER BY sequence")?;
+    let mut statement = tx.prepare("SELECT sequence,id,body,attributes,sent,available,receives,first_received,group_id,dedup_id,encryption,dead_letter_source,queue_receives FROM messages WHERE queue=?1 ORDER BY sequence")?;
     let rows = statement
         .query_map([queue.id], |r| {
             Ok((
@@ -1038,6 +1038,7 @@ pub(crate) fn receive_matching(
                 r.get::<_, Option<String>>(9)?,
                 r.get::<_, Option<String>>(10)?,
                 r.get::<_, Option<String>>(11)?,
+                r.get::<_, i64>(12)?,
             ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -1065,6 +1066,7 @@ pub(crate) fn receive_matching(
         dedup,
         encryption,
         dead_letter_source,
+        queue_receives,
     ) in rows
     {
         if messages.len() == max {
@@ -1093,7 +1095,7 @@ pub(crate) fn receive_matching(
                         .and_then(|s| s.parse().ok())
                 })
                 .unwrap_or(0);
-            if receives >= limit {
+            if queue_receives >= limit {
                 let target = required(&policy, "deadLetterTargetArn")?
                     .rsplit(':')
                     .next()
@@ -1177,7 +1179,7 @@ pub(crate) fn receive_matching(
         if !accept(&message) {
             break;
         }
-        tx.execute("UPDATE messages SET available=?1,receipt=?2,receives=receives+1,first_received=COALESCE(first_received,?3) WHERE sequence=?4",params![time+visibility*1000,receipt,time,sequence])?;
+        tx.execute("UPDATE messages SET available=?1,receipt=?2,receives=receives+1,queue_receives=queue_receives+1,first_received=COALESCE(first_received,?3) WHERE sequence=?4",params![time+visibility*1000,receipt,time,sequence])?;
         messages.push(message);
     }
     encryption::cleanup(&tx)?;
