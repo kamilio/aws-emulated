@@ -265,6 +265,7 @@ fn query_fields(form: &BTreeMap<String, String>) -> Result<serde_json::Map<Strin
                 key.as_str(),
                 "DelaySeconds"
                     | "MaxNumberOfMessages"
+                    | "MaxNumberOfMessagesPerSecond"
                     | "VisibilityTimeout"
                     | "WaitTimeSeconds"
                     | "MaxResults"

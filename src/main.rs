@@ -343,6 +343,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         })
     };
+    #[cfg(feature = "sqs")]
+    let redrive_worker = {
+        let app = Arc::downgrade(&app);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_millis(100));
+            loop {
+                interval.tick().await;
+                let Some(app) = app.upgrade() else { break };
+                match sqs::tick(&app.store) {
+                    Ok(count) if count > 0 => app.messages.notify_waiters(),
+                    Ok(_) => {}
+                    Err(error) => tracing::error!(%error,"SQS message move failed"),
+                }
+            }
+        })
+    };
     #[cfg(feature = "s3")]
     let lifecycle_monitor = {
         let app = Arc::downgrade(&app);
@@ -626,6 +642,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     workflow_worker.abort();
     #[cfg(feature = "stepfunctions")]
     let _ = workflow_worker.await;
+    #[cfg(feature = "sqs")]
+    redrive_worker.abort();
+    #[cfg(feature = "sqs")]
+    let _ = redrive_worker.await;
     #[cfg(feature = "eventbridge")]
     event_worker.abort();
     #[cfg(feature = "eventbridge")]

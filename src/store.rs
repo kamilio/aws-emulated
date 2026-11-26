@@ -393,6 +393,13 @@ impl Store {
                 dedup_id TEXT
             );
             CREATE INDEX IF NOT EXISTS messages_queue ON messages(queue, sequence);
+            CREATE TABLE IF NOT EXISTS sqs_move_tasks (
+                handle TEXT PRIMARY KEY, account TEXT NOT NULL, region TEXT NOT NULL,
+                source INTEGER REFERENCES queues(id) ON DELETE SET NULL,
+                destination INTEGER REFERENCES queues(id) ON DELETE SET NULL,
+                document TEXT NOT NULL, next INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS sqs_move_tasks_source ON sqs_move_tasks(source);
             CREATE TABLE IF NOT EXISTS sqs_keys (
                 id TEXT PRIMARY KEY,
                 queue INTEGER UNIQUE REFERENCES queues(id) ON DELETE SET NULL,

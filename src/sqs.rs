@@ -1,7 +1,9 @@
 mod encryption;
+mod redrive;
 use crate::{Context, Error, Store};
 use base64::Engine;
 use md5::{Digest, Md5};
+pub use redrive::tick;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Map, Value, json};
 use sha2::Sha256;
@@ -28,6 +30,9 @@ pub async fn handle(
     action: &str,
     input: Value,
 ) -> Result<Value, Error> {
+    if let Err(error) = tick(store) {
+        tracing::error!(%error,"SQS message move failed");
+    }
     if action == "ReceiveMessage" {
         let wait = {
             let db = store.lock()?;
@@ -45,6 +50,9 @@ pub async fn handle(
             let notified = messages.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
+            if let Err(error) = tick(store) {
+                tracing::error!(%error,"SQS message move failed");
+            }
             let result = receive(store, ctx, &input)?;
             if result.get("Messages").is_some() || tokio::time::Instant::now() >= deadline {
                 return Ok(result);
@@ -59,6 +67,9 @@ pub async fn handle(
     let tx = db.transaction()?;
     let result = match action {
         "CreateQueue" => create_queue(&tx, ctx, &input),
+        "StartMessageMoveTask" => redrive::start(&tx, ctx, &input),
+        "ListMessageMoveTasks" => redrive::list(&tx, ctx, &input),
+        "CancelMessageMoveTask" => redrive::cancel(&tx, ctx, &input),
         "GetQueueUrl" => {
             let name = required(&input, "QueueName")?;
             let mut owner = Context {
@@ -109,6 +120,7 @@ pub async fn handle(
             let queue = find_queue(&tx, ctx, required(&input, "QueueUrl")?)?;
             match action {
                 "DeleteQueue" => {
+                    redrive::deleting(&tx, queue.id)?;
                     tx.execute("DELETE FROM queues WHERE id=?1", [queue.id])?;
                     Ok(json!({}))
                 }
@@ -1066,12 +1078,6 @@ pub(crate) fn send_to_arn(db: &Connection, arn: &str, input: &Value) -> Result<V
     send(db, &ctx, &queue, input)
 }
 
-#[cfg(any(
-    feature = "sns",
-    feature = "lambda",
-    feature = "eventbridge",
-    feature = "s3"
-))]
 fn queue_from_arn(db: &Connection, arn: &str) -> Result<(Context, Queue), Error> {
     let fields: Vec<_> = arn.split(':').collect();
     if fields.len() != 6 || fields[0] != "arn" || fields[2] != "sqs" || fields[4].len() != 12 {
