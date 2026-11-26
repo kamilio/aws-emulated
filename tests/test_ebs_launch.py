@@ -45,6 +45,8 @@ def test_launch_data_disks_root_aliases_order_tags_and_retention(emulator, vm_to
     assert sizes['root'] == 9*1024**3
     assert sizes[mapping['/dev/sdf']] == 10*1024**3
     assert sizes[mapping['/dev/sdg']] == 2*1024**3
+    api.create_tags(Resources=list(mapping.values()), Tags=[{'Key': 'Application', 'Value': 'updated'}])
+    assert all(v['Tags'] == [{'Key': 'Application', 'Value': 'updated'}] for v in api.describe_volumes()['Volumes'])
     api.terminate_instances(InstanceIds=[iid], Force=True)
     kept = api.describe_volumes()['Volumes']
     assert [v['VolumeId'] for v in kept] == [mapping['/dev/sdg']]
