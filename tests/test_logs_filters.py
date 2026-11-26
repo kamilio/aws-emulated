@@ -101,3 +101,27 @@ def test_logs_access_log_fields_and_extracted_values(emulator, name):
     assert result[0]['extractedValues']=={'$first':'α','$2':'middle','$3':'words','$last':'done'}
     for pattern in ['[a=%1%,b=%2%,c=%3%]','[a=(1)]','[a IS NULL]']:
         with pytest.raises(ClientError,match='InvalidParameterException'):api.test_metric_filter(filterPattern=pattern,logEventMessages=['1 2 3'])
+
+
+@pytest.mark.parametrize('pattern,expected', [
+    ('"ERROR" - "Unauthorized"', [1]),
+    ('ERROR - Unauthorized', [1]),
+    ('ERROR - \t "Unauthorized"', [1]),
+    ('- "Unauthorized"', [1, 3]),
+])
+def test_whitespace_after_exclusion_applies_to_testing_events_and_metric_filters(emulator, name, pattern, expected):
+    process, endpoint, _ = emulator(); api = client(endpoint); setup(api, name)
+    lines = ['ERROR permitted', 'ERROR Unauthorized', 'INFO permitted', 'Unauthorized']
+    tested = api.test_metric_filter(filterPattern=pattern, logEventMessages=lines)['matches']
+    assert [row['eventNumber'] for row in tested] == expected
+    api.put_metric_filter(logGroupName=name, filterName='errors', filterPattern=pattern,
+        metricTransformations=[{'metricName':'Errors','metricNamespace':'Local/Spacing','metricValue':'1'}])
+    now = int(time.time() * 1000)
+    api.put_log_events(logGroupName=name, logStreamName='app', logEvents=[{'timestamp':now+i,'message':line} for i,line in enumerate(lines)])
+    process.kill(); process.wait(timeout=10); emulator()
+    assert api.describe_metric_filters(logGroupName=name)['metricFilters'][0]['filterPattern'] == pattern
+    pages = api.get_paginator('filter_log_events').paginate(logGroupName=name, filterPattern=pattern, PaginationConfig={'PageSize':1})
+    assert [row['message'] for page in pages for row in page['events']] == [lines[i-1] for i in expected]
+    for invalid in ['- ', 'ERROR - ', 'ERROR - - "Unauthorized"']:
+        with pytest.raises(ClientError, match='InvalidParameterException'):
+            api.test_metric_filter(filterPattern=invalid, logEventMessages=lines)

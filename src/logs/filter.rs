@@ -51,6 +51,11 @@ impl Pattern {
             } else {
                 '+'
             };
+            if mode == '-' {
+                while chars.peek().is_some_and(|c| c.is_whitespace()) {
+                    chars.next();
+                }
+            }
             let mut text = String::new();
             if chars.peek() == Some(&'"') {
                 chars.next();
