@@ -192,6 +192,10 @@ impl Brokers {
                         .to_str()
                         .ok_or_else(|| runtime_error("Invalid data directory"))?,
                     "--overprovisioned",
+                    // Avoid reserving 10,000 Linux AIO slots per local broker
+                    // for networking. Disk I/O remains asynchronous and durable.
+                    "--reactor-backend",
+                    "epoll",
                     "--smp",
                     "1",
                     "--memory",
