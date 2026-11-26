@@ -136,7 +136,7 @@ pub(super) fn handle(
                     Ok(mut value) if value["status"]=="INACTIVE"=>{
                         value["status"]=json!("DELETE_IN_PROGRESS");value["deleteRequestedAt"]=json!(now());
                         save(db,ctx,&value)?;
-                        db.execute("UPDATE ecs_task_definitions SET deleted=NOT EXISTS(SELECT 1 FROM ecs_tasks WHERE json_extract(document,'$.taskDefinitionArn')=?1 AND json_extract(document,'$.lastStatus')!='STOPPED') WHERE arn=?1",[required(&value,"taskDefinitionArn")?])?;
+                        purge(db)?;
                         value.as_object_mut().expect("definition").remove("tags");deleted.push(value);
                     }
                     Ok(_)=>failures.push(json!({"arn":name,"reason":"CLIENT_ERROR","detail":"The task definition must be INACTIVE before deletion"})),
@@ -148,6 +148,20 @@ pub(super) fn handle(
         }
         _ => Err(Error::unsupported(action)),
     }
+}
+
+// A service can scale even while its definition is pending deletion. Retain
+// every referenced deployment until its service and tasks release it.
+pub(super) fn purge(db: &Connection) -> Result<(), Error> {
+    db.execute("UPDATE ecs_task_definitions SET deleted=1
+        WHERE deleted=0 AND json_extract(document,'$.status')='DELETE_IN_PROGRESS'
+        AND NOT EXISTS(SELECT 1 FROM ecs_tasks
+            WHERE json_extract(ecs_tasks.document,'$.taskDefinitionArn')=ecs_task_definitions.arn
+            AND json_extract(ecs_tasks.document,'$.lastStatus')!='STOPPED')
+        AND NOT EXISTS(SELECT 1 FROM ecs_services, json_each(ecs_services.document,'$.deployments') AS deployment
+            WHERE json_extract(ecs_services.document,'$.status')!='INACTIVE'
+            AND json_extract(deployment.value,'$.taskDefinition')=ecs_task_definitions.arn)", [])?;
+    Ok(())
 }
 
 pub(super) fn load(db: &Connection, ctx: &Context, name: &str) -> Result<Value, Error> {

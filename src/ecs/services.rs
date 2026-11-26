@@ -1,0 +1,589 @@
+use super::*;
+use runtime::Tasks;
+
+pub(super) fn handle(
+    db: &Connection,
+    ctx: &Context,
+    action: &str,
+    input: &Value,
+) -> Result<Value, Error> {
+    let selected = input
+        .get("cluster")
+        .map_or(Ok("default"), |_| required(input, "cluster"))?;
+    let cluster = cluster(db, ctx, selected)?;
+    let cluster_arn = required(&cluster, "clusterArn")?;
+    match action {
+        "CreateService" => {
+            if cluster["status"] != "ACTIVE" {
+                return Err(missing_cluster());
+            }
+            let name = required(input, "serviceName")?;
+            valid_name(name, 255)?;
+            let service_arn = arn(
+                ctx,
+                "service",
+                &format!("{}/{name}", required(&cluster, "clusterName")?),
+            );
+            let definition = definitions::load(db, ctx, required(input, "taskDefinition")?)?;
+            if definition["status"] != "ACTIVE" {
+                return Err(invalid("A new service requires an ACTIVE task definition"));
+            }
+            let mut parameters = input.clone();
+            parameters
+                .as_object_mut()
+                .expect("object")
+                .remove("clientToken");
+            parameters["cluster"] = json!(cluster_arn);
+            parameters["taskDefinition"] = definition["taskDefinitionArn"].clone();
+            if let Some((doc, internal)) = load_optional(db, ctx, cluster_arn, &service_arn)?
+                && doc["status"] != "INACTIVE"
+            {
+                if internal["createParameters"] == parameters {
+                    return Ok(json!({"service":doc}));
+                }
+                return Err(invalid("Creation of service was not idempotent"));
+            }
+            let mut doc = json!({"serviceArn":service_arn,"serviceName":name,"clusterArn":cluster_arn,"status":"ACTIVE","desiredCount":0,"runningCount":0,"pendingCount":0,"taskDefinition":definition["taskDefinitionArn"],"launchType":"EC2","schedulingStrategy":"REPLICA","deploymentController":{"type":"ECS"},"deploymentConfiguration":{"maximumPercent":200,"minimumHealthyPercent":100},"enableExecuteCommand":false,"enableECSManagedTags":false,"propagateTags":"NONE","healthCheckGracePeriodSeconds":0,"availabilityZoneRebalancing":"DISABLED","loadBalancers":[],"serviceRegistries":[],"placementConstraints":[],"placementStrategy":[],"capacityProviderStrategy":[],"events":[],"deployments":[],"createdAt":now(),"tags":[]});
+            if input.get("desiredCount").is_none() {
+                return Err(invalid("desiredCount is required for REPLICA services"));
+            }
+            update(&mut doc, input, &definition)?;
+            if let Some(value) = input.get("tags") {
+                doc["tags"] = tags(value)?;
+            }
+            deploy(&mut doc);
+            let internal = json!({"createParameters":parameters,"pending":null,"retryAt":0});
+            save(db, ctx, &doc, &internal)?;
+            Ok(json!({"service":doc}))
+        }
+        "DescribeServices" => {
+            let include = includes(input, &["TAGS"])?;
+            let mut docs = vec![];
+            let mut failures = vec![];
+            let names = strings(&input["services"], 10)?;
+            if names.is_empty() {
+                return Err(invalid("services cannot be empty"));
+            }
+            for name in names {
+                match load_optional(db, ctx, cluster_arn, &name)? {
+                    Some((mut doc, _)) => {
+                        if !include.contains(&"TAGS") {
+                            doc.as_object_mut().expect("service").remove("tags");
+                        }
+                        docs.push(doc);
+                    }
+                    None => failures.push(json!({"arn":name,"reason":"MISSING"})),
+                }
+            }
+            Ok(json!({"services":docs,"failures":failures}))
+        }
+        "ListServices" => {
+            let mut stmt=db.prepare("SELECT document FROM ecs_services WHERE account=?1 AND region=?2 AND cluster=?3 AND json_extract(document,'$.status')!='INACTIVE' ORDER BY arn")?;
+            let rows = stmt
+                .query_map(params![ctx.account, ctx.region, cluster_arn], |r| {
+                    r.get::<_, String>(0)
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut values = vec![];
+            for row in rows {
+                let doc: Value = serde_json::from_str(&row)?;
+                if input
+                    .get("launchType")
+                    .is_some_and(|v| *v != doc["launchType"])
+                    || input
+                        .get("schedulingStrategy")
+                        .is_some_and(|v| *v != doc["schedulingStrategy"])
+                {
+                    continue;
+                }
+                values.push(doc["serviceArn"].clone());
+            }
+            page(ctx, action, input, "serviceArns", values)
+        }
+        "UpdateService" => {
+            let (mut doc, mut internal) = load(db, ctx, cluster_arn, required(input, "service")?)?;
+            if doc["status"] != "ACTIVE" {
+                return Err(Error::new(
+                    "ServiceNotActiveException",
+                    "Service is not active",
+                ));
+            }
+            let definition = definitions::load(
+                db,
+                ctx,
+                input
+                    .get("taskDefinition")
+                    .map_or(required(&doc, "taskDefinition"), |_| {
+                        required(input, "taskDefinition")
+                    })?,
+            )?;
+            if definition["taskDefinitionArn"] != doc["taskDefinition"]
+                && definition["status"] != "ACTIVE"
+            {
+                return Err(invalid("The new task definition must be ACTIVE"));
+            }
+            let before = doc.clone();
+            update(&mut doc, input, &definition)?;
+            if input["forceNewDeployment"] == true
+                || ["taskDefinition", "networkConfiguration", "platformVersion"]
+                    .iter()
+                    .any(|field| before[*field] != doc[*field])
+            {
+                deploy(&mut doc);
+            }
+            for deployment in doc["deployments"].as_array_mut().expect("deployments") {
+                if deployment["status"] == "PRIMARY" {
+                    deployment["desiredCount"] = doc_count(input, &before)?;
+                }
+            }
+            // Recompute scheduler intent after any update; an already committed
+            // task launch remains discoverable from its deployment identity.
+            internal["pending"] = Value::Null;
+            internal["retryAt"] = json!(0);
+            save(db, ctx, &doc, &internal)?;
+            Ok(json!({"service":doc}))
+        }
+        "DeleteService" => {
+            let (mut doc, mut internal) = load(db, ctx, cluster_arn, required(input, "service")?)?;
+            if doc["desiredCount"].as_u64().unwrap_or(0) > 0 && input["force"] != true {
+                return Err(invalid("Scale the service to zero or set force=true"));
+            }
+            if doc["status"] != "INACTIVE" {
+                doc["desiredCount"] = json!(0);
+                doc["status"] = json!("DRAINING");
+                internal["pending"] = Value::Null;
+                internal["retryAt"] = json!(0);
+                event(&mut doc, "Service is draining its tasks");
+                save(db, ctx, &doc, &internal)?;
+            }
+            Ok(json!({"service":doc}))
+        }
+        _ => Err(Error::unsupported(action)),
+    }
+}
+fn doc_count(input: &Value, doc: &Value) -> Result<Value, Error> {
+    let value = input.get("desiredCount").unwrap_or(&doc["desiredCount"]);
+    if !value.as_u64().is_some_and(|n| n <= 10000) {
+        return Err(invalid("desiredCount must be between 0 and 10000"));
+    }
+    Ok(value.clone())
+}
+fn update(doc: &mut Value, input: &Value, definition: &Value) -> Result<(), Error> {
+    for field in [
+        "loadBalancers",
+        "serviceRegistries",
+        "placementConstraints",
+        "placementStrategy",
+        "capacityProviderStrategy",
+        "volumeConfigurations",
+        "vpcLatticeConfigurations",
+        "gatewayConnectors",
+    ] {
+        if input
+            .get(field)
+            .is_some_and(|v| !v.as_array().is_some_and(Vec::is_empty))
+        {
+            return Err(Error::unsupported(&format!("ECS service {field}")));
+        }
+    }
+    if input
+        .get("schedulingStrategy")
+        .is_some_and(|v| v != "REPLICA")
+        || input
+            .get("deploymentController")
+            .is_some_and(|v| v["type"] != "ECS")
+    {
+        return Err(Error::unsupported(
+            "Non-REPLICA or external ECS deployments",
+        ));
+    }
+    if input
+        .get("serviceConnectConfiguration")
+        .is_some_and(|v| v["enabled"] != false)
+        || input.get("monitoring").is_some()
+    {
+        return Err(Error::unsupported("ECS service connect and monitoring"));
+    }
+    if input
+        .get("availabilityZoneRebalancing")
+        .is_some_and(|v| v != "DISABLED")
+    {
+        return Err(Error::unsupported("ECS availability-zone rebalancing"));
+    }
+    if input.get("role").is_some() {
+        return Err(Error::unsupported("ECS service roles"));
+    }
+    if input
+        .get("healthCheckGracePeriodSeconds")
+        .is_some_and(|v| v != 0)
+    {
+        return Err(Error::unsupported("ECS load-balancer health grace periods"));
+    }
+    doc["desiredCount"] = doc_count(input, doc)?;
+    doc["taskDefinition"] = definition["taskDefinitionArn"].clone();
+    for field in [
+        "launchType",
+        "networkConfiguration",
+        "platformVersion",
+        "propagateTags",
+        "enableExecuteCommand",
+        "enableECSManagedTags",
+    ] {
+        if let Some(value) = input.get(field) {
+            doc[field] = value.clone();
+        }
+    }
+    if let Some(config) = input.get("deploymentConfiguration") {
+        for (field, min, max) in [
+            ("minimumHealthyPercent", 0, 100),
+            ("maximumPercent", 100, 200),
+        ] {
+            if let Some(value) = config.get(field) {
+                if !value.as_u64().is_some_and(|n| (min..=max).contains(&n)) {
+                    return Err(invalid("Invalid deployment percentages"));
+                }
+                doc["deploymentConfiguration"][field] = value.clone();
+            }
+        }
+        if config.get("strategy").is_some_and(|v| v != "ROLLING")
+            || config.get("alarms").is_some_and(|v| v["enable"] != false)
+            || config
+                .get("deploymentCircuitBreaker")
+                .is_some_and(|v| v["enable"] != false)
+            || [
+                "lifecycleHooks",
+                "linearConfiguration",
+                "canaryConfiguration",
+                "bakeTimeInMinutes",
+            ]
+            .iter()
+            .any(|field| config.get(*field).is_some())
+        {
+            return Err(Error::unsupported(
+                "ECS deployment strategies, hooks, alarms or circuit breakers",
+            ));
+        }
+        for field in ["strategy", "alarms", "deploymentCircuitBreaker"] {
+            if let Some(value) = config.get(field) {
+                doc["deploymentConfiguration"][field] = value.clone();
+            }
+        }
+    }
+    if !matches!(
+        doc["propagateTags"].as_str(),
+        Some("NONE" | "TASK_DEFINITION" | "SERVICE")
+    ) {
+        return Err(invalid("Invalid propagateTags"));
+    }
+    runtime::validate_run(&request(doc), definition)
+}
+fn request(doc: &Value) -> Value {
+    let mut input = json!({"cluster":doc["clusterArn"],"taskDefinition":doc["taskDefinition"],"group":format!("service:{}",doc["serviceName"].as_str().unwrap_or_default())});
+    for field in [
+        "launchType",
+        "networkConfiguration",
+        "platformVersion",
+        "propagateTags",
+        "enableExecuteCommand",
+        "enableECSManagedTags",
+    ] {
+        if let Some(value) = doc.get(field) {
+            input[field] = value.clone();
+        }
+    }
+    if doc["propagateTags"] == "SERVICE" {
+        input["propagateTags"] = json!("NONE");
+        input["tags"] = doc["tags"].clone();
+    }
+    input
+}
+fn deploy(doc: &mut Value) {
+    for old in doc["deployments"].as_array_mut().expect("deployments") {
+        old["status"] = json!("ACTIVE");
+        old["desiredCount"] = json!(0);
+    }
+    let mut deployment = json!({"id":format!("ecs-svc/{}",uuid::Uuid::new_v4().simple()),"status":"PRIMARY","taskDefinition":doc["taskDefinition"],"desiredCount":doc["desiredCount"],"pendingCount":0,"runningCount":0,"failedTasks":0,"createdAt":now(),"updatedAt":now(),"rolloutState":"IN_PROGRESS","rolloutStateReason":"Starting service tasks"});
+    for field in ["launchType", "networkConfiguration", "platformVersion"] {
+        if let Some(v) = doc.get(field) {
+            deployment[field] = v.clone();
+        }
+    }
+    doc["deployments"]
+        .as_array_mut()
+        .expect("deployments")
+        .insert(0, deployment);
+    event(doc, "Started a new deployment");
+}
+fn event(doc: &mut Value, message: &str) {
+    let events = doc["events"].as_array_mut().expect("events");
+    events.insert(
+        0,
+        json!({"id":uuid::Uuid::new_v4().to_string(),"createdAt":now(),"message":message}),
+    );
+    events.truncate(100);
+}
+fn load_optional(
+    db: &Connection,
+    ctx: &Context,
+    cluster: &str,
+    name: &str,
+) -> Result<Option<(Value, Value)>, Error> {
+    let id = if name.starts_with("arn:") {
+        name.to_owned()
+    } else {
+        format!("{}/{}", cluster.replacen(":cluster/", ":service/", 1), name)
+    };
+    let row:Option<(String,String)>=db.query_row("SELECT document,internal FROM ecs_services WHERE account=?1 AND region=?2 AND cluster=?3 AND arn=?4",params![ctx.account,ctx.region,cluster,id],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+    row.map(|(doc, internal)| {
+        Ok((
+            serde_json::from_str(&doc)?,
+            serde_json::from_str(&internal)?,
+        ))
+    })
+    .transpose()
+}
+pub(super) fn load(
+    db: &Connection,
+    ctx: &Context,
+    cluster: &str,
+    name: &str,
+) -> Result<(Value, Value), Error> {
+    load_optional(db, ctx, cluster, name)?
+        .ok_or_else(|| Error::new("ServiceNotFoundException", "Service not found"))
+}
+fn save(db: &Connection, ctx: &Context, doc: &Value, internal: &Value) -> Result<(), Error> {
+    deployments::record(db, ctx, doc)?;
+    db.execute("INSERT INTO ecs_services(account,region,cluster,arn,document,internal) VALUES (?1,?2,?3,?4,?5,?6) ON CONFLICT(account,region,cluster,arn) DO UPDATE SET document=excluded.document,internal=excluded.internal",params![ctx.account,ctx.region,required(doc,"clusterArn")?,required(doc,"serviceArn")?,doc.to_string(),internal.to_string()])?;
+    Ok(())
+}
+
+pub(super) fn reconcile(tasks: &Tasks) -> Result<(), Error> {
+    let rows = {
+        let db = tasks.store.lock()?;
+        let mut stmt=db.prepare("SELECT account,region,cluster,arn FROM ecs_services WHERE json_extract(document,'$.status')!='INACTIVE' ORDER BY arn")?;
+        stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?
+    };
+    for (account, region, cluster, arn) in rows {
+        let ctx = Context {
+            account,
+            region,
+            access_key: String::new(),
+            identity: None,
+            endpoint: String::new(),
+        };
+        if let Err(error) = reconcile_one(tasks, &ctx, &cluster, &arn) {
+            tracing::warn!(%arn,%error,"ECS service reconciliation will retry");
+        }
+    }
+    Ok(())
+}
+fn reconcile_one(tasks: &Tasks, ctx: &Context, cluster: &str, arn: &str) -> Result<(), Error> {
+    let pending = {
+        let mut db = tasks.store.lock()?;
+        let tx = db.transaction()?;
+        let (mut doc, mut internal) = load(&tx, ctx, cluster, arn)?;
+        if internal["retryAt"].as_f64().unwrap_or(0.0) > now() {
+            return Ok(());
+        }
+        if internal["pending"].is_object() {
+            internal["pending"].clone()
+        } else {
+            let before = doc.clone();
+            let mut stmt=tx.prepare("SELECT document FROM ecs_tasks WHERE account=?1 AND region=?2 AND cluster=?3 AND json_extract(document,'$.group')=?4 ORDER BY json_extract(document,'$.createdAt'),arn")?;
+            let rows = stmt
+                .query_map(
+                    params![
+                        ctx.account,
+                        ctx.region,
+                        cluster,
+                        format!("service:{}", required(&doc, "serviceName")?)
+                    ],
+                    |r| r.get::<_, String>(0),
+                )?
+                .collect::<Result<Vec<_>, _>>()?;
+            let ids = doc["deployments"]
+                .as_array()
+                .expect("deployments")
+                .iter()
+                .map(|d| d["id"].clone())
+                .collect::<Vec<_>>();
+            let all = rows
+                .iter()
+                .map(|v| serde_json::from_str::<Value>(v))
+                .collect::<Result<Vec<_>, _>>()?
+                .into_iter()
+                .filter(|t| ids.contains(&t["startedBy"]))
+                .collect::<Vec<_>>();
+            let live = all
+                .iter()
+                .filter(|t| t["lastStatus"] != "STOPPED")
+                .collect::<Vec<_>>();
+            let primary = doc["deployments"][0]["id"].clone();
+            let desired = doc["desiredCount"].as_u64().unwrap_or(0) as usize;
+            let current = live
+                .iter()
+                .filter(|t| t["startedBy"] == primary && t["desiredStatus"] == "RUNNING")
+                .copied()
+                .collect::<Vec<_>>();
+            let healthy = live
+                .iter()
+                .filter(|t| t["lastStatus"] == "RUNNING" && t["desiredStatus"] == "RUNNING")
+                .count();
+            let running = live.iter().filter(|t| t["lastStatus"] == "RUNNING").count();
+            let waiting = live.iter().filter(|t| t["lastStatus"] == "PENDING").count();
+            doc["runningCount"] = json!(running);
+            doc["pendingCount"] = json!(waiting);
+            for deployment in doc["deployments"].as_array_mut().expect("deployments") {
+                let previous = deployment.clone();
+                let assigned = all
+                    .iter()
+                    .filter(|t| t["startedBy"] == deployment["id"])
+                    .collect::<Vec<_>>();
+                deployment["runningCount"] = json!(
+                    assigned
+                        .iter()
+                        .filter(|t| t["lastStatus"] == "RUNNING")
+                        .count()
+                );
+                deployment["pendingCount"] = json!(
+                    assigned
+                        .iter()
+                        .filter(|t| t["lastStatus"] == "PENDING")
+                        .count()
+                );
+                deployment["failedTasks"] = json!(
+                    assigned
+                        .iter()
+                        .filter(|t| t["stopCode"] == "TaskFailedToStart"
+                            || t["stopCode"] == "EssentialContainerExited")
+                        .count()
+                );
+                if deployment["status"] == "PRIMARY" {
+                    deployment["desiredCount"] = json!(desired);
+                    let complete =
+                        live.len() == desired && current.len() == desired && healthy == desired;
+                    deployment["rolloutState"] =
+                        json!(if complete { "COMPLETED" } else { "IN_PROGRESS" });
+                    deployment["rolloutStateReason"] = json!(if complete {
+                        "Service has reached a steady state"
+                    } else {
+                        "Reconciling the desired tasks"
+                    });
+                }
+                if *deployment != previous {
+                    deployment["updatedAt"] = json!(now());
+                }
+            }
+            doc["deployments"]
+                .as_array_mut()
+                .expect("deployments")
+                .retain(|d| {
+                    d["status"] == "PRIMARY" || live.iter().any(|t| t["startedBy"] == d["id"])
+                });
+            if doc["status"] == "DRAINING" && live.is_empty() {
+                doc["status"] = json!("INACTIVE");
+                doc["deployments"] = json!([]);
+                event(&mut doc, "Service has been deleted");
+            }
+            let maximum = desired
+                * doc["deploymentConfiguration"]["maximumPercent"]
+                    .as_u64()
+                    .unwrap_or(200) as usize
+                / 100;
+            let minimum = (desired
+                * doc["deploymentConfiguration"]["minimumHealthyPercent"]
+                    .as_u64()
+                    .unwrap_or(100) as usize)
+                .div_ceil(100);
+            let older = live
+                .iter()
+                .copied()
+                .filter(|t| t["startedBy"] != primary && t["desiredStatus"] == "RUNNING")
+                .collect::<Vec<_>>();
+            let may_stop = |t: &&Value| t["lastStatus"] != "RUNNING" || healthy > minimum;
+            let stop = if doc["status"] == "DRAINING" || desired == 0 {
+                live.iter()
+                    .copied()
+                    .find(|t| t["desiredStatus"] == "RUNNING")
+            } else if current.len() > desired {
+                current.iter().rev().copied().find(may_stop)
+            } else if current.len() >= desired || live.len() >= maximum {
+                older.iter().copied().find(may_stop)
+            } else {
+                None
+            };
+            if let Some(task) = stop {
+                internal["pending"] = json!({"action":"StopTask","request":{"cluster":cluster,"task":task["taskArn"],"reason":"Stopped by ECS service deployment"}});
+            } else if doc["status"] == "ACTIVE" && current.len() < desired && live.len() < maximum {
+                let recent_failure = all.iter().any(|t| {
+                    t["startedBy"] == primary
+                        && t["lastStatus"] == "STOPPED"
+                        && matches!(
+                            t["stopCode"].as_str(),
+                            Some("TaskFailedToStart" | "EssentialContainerExited")
+                        )
+                        && t["stoppedAt"].as_f64().unwrap_or(0.0) > now() - 5.0
+                });
+                if !recent_failure {
+                    let mut input = request(&doc);
+                    input["count"] =
+                        json!((desired - current.len()).min(maximum - live.len()).min(10));
+                    input["clientToken"] = json!(uuid::Uuid::new_v4().simple().to_string());
+                    input["startedBy"] = primary;
+                    internal["pending"] = json!({"action":"RunTask","request":input});
+                }
+            }
+            if doc != before || internal["pending"].is_object() {
+                save(&tx, ctx, &doc, &internal)?;
+            }
+            let pending = internal["pending"].clone();
+            drop(stmt);
+            tx.commit()?;
+            pending
+        }
+    };
+    if !pending.is_object() {
+        return Ok(());
+    }
+    let action = required(&pending, "action")?;
+    let result = tasks.dispatch(ctx, action, &pending["request"], true);
+    let mut db = tasks.store.lock()?;
+    let tx = db.transaction()?;
+    let (mut doc, mut internal) = load(&tx, ctx, cluster, arn)?;
+    if internal["pending"] != pending {
+        return Ok(());
+    }
+    internal["pending"] = Value::Null;
+    match result {
+        Ok(output) => {
+            internal["retryAt"] = json!(0);
+            if action == "RunTask" {
+                event(
+                    &mut doc,
+                    &format!(
+                        "Started {} service task(s)",
+                        output["tasks"].as_array().map_or(0, Vec::len)
+                    ),
+                );
+            }
+        }
+        Err(error) => {
+            internal["retryAt"] = json!(now() + 5.0);
+            event(
+                &mut doc,
+                &format!("Unable to reconcile service: {}", error.message),
+            );
+        }
+    }
+    save(&tx, ctx, &doc, &internal)?;
+    tx.commit()?;
+    Ok(())
+}

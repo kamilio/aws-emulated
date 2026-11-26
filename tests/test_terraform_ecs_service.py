@@ -1,0 +1,64 @@
+import json
+import os
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+from test_ecs import client, start
+from test_ecs_runtime import runtime, docker, empty
+from test_ecs_services import settled
+
+pytestmark = pytest.mark.skipif(os.environ.get('AWS_MOCK_TEST_ECS') != '1', reason='Set AWS_MOCK_TEST_ECS=1 with a reachable Docker daemon')
+
+
+def test_terraform_ecs_service_steady_state_update_import_restart_and_destroy(runtime, emulator, tmp_path):
+    process, endpoint, _, owner = runtime
+    api = client(endpoint)
+    terraform = str(Path('.tools/terraform').resolve())
+    work = tmp_path / 'terraform'
+    shutil.copytree('tests/terraform/ecs-service', work)
+    def run(*args):
+        result = subprocess.run([terraform, args[0], '-input=false', '-no-color', *args[1:]], cwd=work, capture_output=True, text=True, timeout=180)
+        assert result.returncode == 0, result.stdout + result.stderr
+        return result.stdout
+    def outputs():
+        return {k: v['value'] for k, v in json.loads(subprocess.check_output([terraform, 'output', '-json'], cwd=work)).items()}
+    def tasks():
+        arns = api.list_tasks(cluster='local-service', serviceName='app')['taskArns']
+        return api.describe_tasks(cluster='local-service', tasks=arns, include=['TAGS'])['tasks']
+    variables = ['-var=endpoint=' + endpoint]
+    run('init', '-lockfile=readonly')
+    run('apply', '-auto-approve', *variables)
+    assert 'No changes' in run('plan', '-detailed-exitcode', *variables)
+    before = outputs()
+    original = tasks()
+    assert len(original) == 1
+    response = docker('exec', original[0]['containers'][0]['runtimeId'], 'python3', '-c', "import urllib.request;print(urllib.request.urlopen('http://127.0.0.1:8080').status)")
+    assert response.strip() == '200'
+    # This count change lets the 50/100 rolling limits retain one healthy task.
+    variables += ['-var=environment=staging', '-var=desired_count=2']
+    run('apply', '-auto-approve', *variables)
+    assert 'No changes' in run('plan', '-detailed-exitcode', *variables)
+    after = outputs()
+    assert before['service_arn'] == after['service_arn']
+    assert after['definition_arn'].endswith(':2')
+    deployed = tasks(); assert len(deployed) == 2
+    for task in deployed:
+        assert task['taskDefinitionArn'] == after['definition_arn']
+        assert {t['key']: t['value'] for t in task['tags']} == {'ManagedBy': 'Terraform', 'Environment': 'staging'}
+        assert docker('exec', task['containers'][0]['runtimeId'], 'printenv', 'ENVIRONMENT').strip() == 'staging'
+    before_restart = {v['taskArn']: v['containers'][0]['runtimeId'] for v in deployed}
+    process.kill(); process.wait(timeout=15); start(emulator)
+    settled(api, 'app', cluster='local-service')
+    assert {v['taskArn']: v['containers'][0]['runtimeId'] for v in tasks()} == before_restart
+    assert 'No changes' in run('plan', '-detailed-exitcode', *variables)
+    subprocess.run([terraform, 'state', 'rm', 'aws_ecs_service.app'], cwd=work, check=True, capture_output=True)
+    run('import', *variables, 'aws_ecs_service.app', 'local-service/app')
+    # Provider-only wait/timeouts and ARN spelling are not restored by AWS import.
+    run('apply', '-auto-approve', *variables)
+    assert {v['taskArn']: v['containers'][0]['runtimeId'] for v in tasks()} == before_restart
+    assert 'No changes' in run('plan', '-detailed-exitcode', *variables)
+    run('destroy', '-auto-approve', *variables)
+    assert api.list_clusters()['clusterArns'] == []
+    empty(owner)

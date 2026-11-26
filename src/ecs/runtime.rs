@@ -8,7 +8,7 @@ use std::{
 use tokio::process::Command;
 
 pub struct Tasks {
-    store: Arc<Store>,
+    pub(super) store: Arc<Store>,
     docker: PathBuf,
     owner: String,
 }
@@ -26,6 +26,15 @@ impl Tasks {
         })
     }
     pub fn handle(&self, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
+        self.dispatch(ctx, action, input, false)
+    }
+    pub(super) fn dispatch(
+        &self,
+        ctx: &Context,
+        action: &str,
+        input: &Value,
+        service: bool,
+    ) -> Result<Value, Error> {
         if !matches!(
             action,
             "RunTask" | "DescribeTasks" | "ListTasks" | "StopTask"
@@ -42,6 +51,21 @@ impl Tasks {
             .map_or(Ok("default"), |_| required(input, "cluster"))?;
         let cluster = cluster(&tx, ctx, selector)?;
         let cluster_arn = required(&cluster, "clusterArn")?;
+        if service {
+            let current: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM ecs_services WHERE cluster=?1
+                    AND json_extract(internal,'$.pending.action')=?2
+                    AND json_extract(internal,'$.pending.request')=?3)",
+                params![cluster_arn, action, input.to_string()],
+                |r| r.get(0),
+            )?;
+            if !current {
+                return Err(Error::new(
+                    "ServiceNotActiveException",
+                    "The service scheduler request changed",
+                ));
+            }
+        }
         let result = match action {
             "RunTask" => {
                 if cluster["status"] != "ACTIVE" {
@@ -87,10 +111,46 @@ impl Tasks {
                     }
                 }
                 let definition = definitions::load(&tx, ctx, required(input, "taskDefinition")?)?;
-                if definition["status"] != "ACTIVE" {
+                if definition["status"] != "ACTIVE"
+                    && !(service
+                        && matches!(
+                            definition["status"].as_str(),
+                            Some("INACTIVE" | "DELETE_IN_PROGRESS")
+                        ))
+                {
                     return Err(invalid("The task definition must be ACTIVE"));
                 }
                 validate_run(input, &definition)?;
+                if service {
+                    let service_name = required(input, "group")?
+                        .strip_prefix("service:")
+                        .ok_or_else(|| invalid("Invalid service task group"))?;
+                    let service_arn = format!(
+                        "{}/{}",
+                        cluster_arn.replacen(":cluster/", ":service/", 1),
+                        service_name
+                    );
+                    let doc: Option<String> = tx
+                        .query_row(
+                            "SELECT document FROM ecs_services WHERE arn=?1",
+                            [&service_arn],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    let doc: Value = serde_json::from_str(
+                        &doc.ok_or_else(|| invalid("Service no longer exists"))?,
+                    )?;
+                    if doc["status"] != "ACTIVE"
+                        || doc["desiredCount"] == 0
+                        || doc["deployments"][0]["id"] != input["startedBy"]
+                    {
+                        return Err(Error::new(
+                            "ServiceNotActiveException",
+                            "The service deployment changed",
+                        ));
+                    }
+                }
+
                 let mut tasks = vec![];
                 for _ in 0..count {
                     let id = uuid::Uuid::new_v4().simple().to_string();
@@ -190,10 +250,8 @@ impl Tasks {
                 if !matches!(desired, "RUNNING" | "PENDING" | "STOPPED") {
                     return Err(invalid("Invalid desiredStatus"));
                 }
-                if input.get("containerInstance").is_some() || input.get("serviceName").is_some() {
-                    return Err(Error::unsupported(
-                        "ECS service and container-instance task filters",
-                    ));
+                if input.get("containerInstance").is_some() {
+                    return Err(Error::unsupported("ECS container-instance task filters"));
                 }
                 let mut stmt=tx.prepare("SELECT document FROM ecs_tasks WHERE account=?1 AND region=?2 AND cluster=?3 ORDER BY arn")?;
                 let docs = stmt
@@ -204,6 +262,16 @@ impl Tasks {
                 let mut values = vec![];
                 for doc in docs {
                     let task: Value = serde_json::from_str(&doc)?;
+                    if let Some(name) = input.get("serviceName")
+                        && task["group"]
+                            != json!(format!(
+                                "service:{}",
+                                name.as_str()
+                                    .ok_or_else(|| invalid("Invalid serviceName"))?
+                            ))
+                    {
+                        continue;
+                    }
                     if task["desiredStatus"] != desired {
                         continue;
                     }
@@ -236,7 +304,11 @@ impl Tasks {
                     task["desiredStatus"] = json!("STOPPED");
                     task["lastStatus"] = json!("STOPPING");
                     task["stoppingAt"] = json!(now());
-                    task["stopCode"] = json!("UserInitiated");
+                    task["stopCode"] = json!(if service {
+                        "ServiceSchedulerInitiated"
+                    } else {
+                        "UserInitiated"
+                    });
                     task["stoppedReason"] = input
                         .get("reason")
                         .cloned()
@@ -301,6 +373,8 @@ impl Tasks {
         Ok(Some(value))
     }
     pub async fn tick(&self) -> Result<(), Error> {
+        services::reconcile(self)?;
+        definitions::purge(&*self.store.lock()?)?;
         let rows = {
             let db = self.store.lock()?;
             let mut stmt=db.prepare("SELECT arn,document,internal FROM ecs_tasks WHERE json_extract(internal,'$.cleaned')=0 ORDER BY arn")?;
@@ -493,7 +567,12 @@ impl Tasks {
                 return Ok(());
             }
             task["tags"] = latest["tags"].clone();
-            if latest["desiredStatus"] == "STOPPED" && latest["stopCode"] == "UserInitiated" {
+            if latest["desiredStatus"] == "STOPPED"
+                && matches!(
+                    latest["stopCode"].as_str(),
+                    Some("UserInitiated" | "ServiceSchedulerInitiated")
+                )
+            {
                 for field in ["stopCode", "stoppedReason", "stoppingAt"] {
                     if let Some(value) = latest.get(field) {
                         task[field] = value.clone();
@@ -518,7 +597,7 @@ impl Tasks {
                 "UPDATE ecs_tasks SET internal=?1 WHERE arn=?2",
                 params![internal.to_string(), arn],
             )?;
-            self.store.lock()?.execute("UPDATE ecs_task_definitions SET deleted=1 WHERE json_extract(document,'$.status')='DELETE_IN_PROGRESS' AND NOT EXISTS(SELECT 1 FROM ecs_tasks WHERE json_extract(ecs_tasks.document,'$.taskDefinitionArn')=ecs_task_definitions.arn AND json_extract(ecs_tasks.document,'$.lastStatus')!='STOPPED')",[])?;
+            definitions::purge(&*self.store.lock()?)?;
         }
         Ok(())
     }
@@ -666,7 +745,7 @@ fn save_task(db: &Connection, task: &Value) -> Result<(), Error> {
     )?;
     Ok(())
 }
-fn validate_run(input: &Value, definition: &Value) -> Result<(), Error> {
+pub(super) fn validate_run(input: &Value, definition: &Value) -> Result<(), Error> {
     if input.get("launchType").is_some_and(|v| v != "EC2")
         || !matches!(
             definition["networkMode"].as_str(),
@@ -680,6 +759,7 @@ fn validate_run(input: &Value, definition: &Value) -> Result<(), Error> {
         "placementConstraints",
         "placementStrategy",
         "networkConfiguration",
+        "platformVersion",
         "volumeConfigurations",
     ] {
         if input.get(field).is_some() {

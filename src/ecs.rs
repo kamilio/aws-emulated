@@ -6,7 +6,9 @@ use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
 mod definitions;
+mod deployments;
 mod runtime;
+mod services;
 pub use runtime::Tasks;
 
 pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
@@ -58,6 +60,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                 match load_cluster(&tx, ctx, &name)? {
                     Some(mut cluster) => {
                         if include.contains(&"STATISTICS") {
+                            let draining: i64 = tx.query_row("SELECT count(*) FROM ecs_services WHERE cluster=?1 AND json_extract(document,'$.status')='DRAINING'", [required(&cluster, "clusterArn")?], |r| r.get(0))?;
                             cluster["statistics"] = json!(
                                 [
                                     "runningEC2TasksCount",
@@ -69,7 +72,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                                     "drainingEC2ServiceCount",
                                     "drainingFargateServiceCount"
                                 ]
-                                .map(|name| json!({"name":name,"value":match name {"runningEC2TasksCount"=>cluster["runningTasksCount"].as_u64().unwrap_or(0),"pendingEC2TasksCount"=>cluster["pendingTasksCount"].as_u64().unwrap_or(0),_=>0}.to_string()}))
+                                .map(|name| json!({"name":name,"value":match name {"runningEC2TasksCount"=>cluster["runningTasksCount"].as_i64().unwrap_or(0),"pendingEC2TasksCount"=>cluster["pendingTasksCount"].as_i64().unwrap_or(0),"activeEC2ServiceCount"=>cluster["activeServicesCount"].as_i64().unwrap_or(0),"drainingEC2ServiceCount"=>draining,_=>0}.to_string()}))
                             );
                         }
                         if include.contains(&"ATTACHMENTS") {
@@ -123,6 +126,13 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
         }
         "DeleteCluster" => {
             let mut cluster = cluster(&tx, ctx, required(input, "cluster")?)?;
+            let active: bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM ecs_services WHERE cluster=?1 AND json_extract(document,'$.status')!='INACTIVE')",[required(&cluster,"clusterArn")?],|r|r.get(0))?;
+            if active {
+                return Err(Error::new(
+                    "ClusterContainsServicesException",
+                    "Delete the cluster services first",
+                ));
+            }
             let running: bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM ecs_tasks WHERE cluster=?1 AND json_extract(document,'$.lastStatus')!='STOPPED')",[required(&cluster,"clusterArn")?],|r|r.get(0))?;
             if running {
                 return Err(Error::new(
@@ -138,6 +148,11 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
             save_cluster(&tx, ctx, &cluster)?;
             json!({"cluster":cluster})
         }
+        "CreateService" | "DescribeServices" | "ListServices" | "UpdateService"
+        | "DeleteService" => services::handle(&tx, ctx, action, input)?,
+        "ListServiceDeployments" | "DescribeServiceDeployments" | "DescribeServiceRevisions" => {
+            deployments::handle(&tx, ctx, action, input)?
+        }
         "RegisterTaskDefinition"
         | "DescribeTaskDefinition"
         | "ListTaskDefinitions"
@@ -151,8 +166,16 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
             }
             let is_cluster = resource.starts_with(&arn(ctx, "cluster", ""));
             let is_task = resource.starts_with(&arn(ctx, "task", ""));
+            let is_service = resource.starts_with(&arn(ctx, "service", ""));
             let mut value = if is_cluster {
                 cluster(&tx, ctx, resource)?
+            } else if is_service {
+                let saved:Option<String>=tx.query_row("SELECT document FROM ecs_services WHERE account=?1 AND region=?2 AND arn=?3",params![ctx.account,ctx.region,resource],|r|r.get(0)).optional()?;
+                serde_json::from_str(
+                    &saved.ok_or_else(|| {
+                        Error::new("ServiceNotFoundException", "Service not found")
+                    })?,
+                )?
             } else if is_task {
                 let saved: Option<String> = tx
                     .query_row(
@@ -188,6 +211,11 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
             } else {
                 if is_cluster {
                     save_cluster(&tx, ctx, &value)?;
+                } else if is_service {
+                    tx.execute(
+                        "UPDATE ecs_services SET document=?1 WHERE arn=?2",
+                        params![value.to_string(), resource],
+                    )?;
                 } else if is_task {
                     tx.execute(
                         "UPDATE ecs_tasks SET document=?1 WHERE arn=?2",
@@ -303,6 +331,8 @@ fn load_cluster(db: &Connection, ctx: &Context, name: &str) -> Result<Option<Val
     let Some(saved) = saved else { return Ok(None) };
     let mut value: Value = serde_json::from_str(&saved)?;
     let (running,pending):(i64,i64)=db.query_row("SELECT coalesce(sum(json_extract(document,'$.lastStatus')='RUNNING'),0),coalesce(sum(json_extract(document,'$.lastStatus')='PENDING'),0) FROM ecs_tasks WHERE cluster=?1",[required(&value,"clusterArn")?],|r|Ok((r.get(0)?,r.get(1)?)))?;
+    let services:i64=db.query_row("SELECT count(*) FROM ecs_services WHERE cluster=?1 AND json_extract(document,'$.status')='ACTIVE'",[required(&value,"clusterArn")?],|r|r.get(0))?;
+    value["activeServicesCount"] = json!(services);
     value["runningTasksCount"] = json!(running);
     value["pendingTasksCount"] = json!(pending);
     Ok(Some(value))

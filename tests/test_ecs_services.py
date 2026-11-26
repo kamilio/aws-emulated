@@ -1,0 +1,130 @@
+import time
+
+import pytest
+from botocore.exceptions import ClientError
+from test_ecs import client, start, definition
+
+
+def service(api, name='web', **kwargs):
+    return api.create_service(**dict(dict(cluster='app', serviceName=name, taskDefinition='app', desiredCount=0), **kwargs))['service']
+
+
+def describe(api, name='web', cluster='app'):
+    return api.describe_services(cluster=cluster, services=[name], include=['TAGS'])['services'][0]
+
+
+def settled(api, name='web', cluster='app', inactive=False, timeout=90):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        doc = describe(api, name, cluster)
+        if inactive:
+            if doc['status'] == 'INACTIVE': return doc
+        elif len(doc['deployments']) == 1 and doc['deployments'][0]['rolloutState'] == 'COMPLETED' and doc['runningCount'] == doc['desiredCount'] and doc['pendingCount'] == 0:
+            arns = api.list_tasks(cluster=cluster, serviceName=name)['taskArns']
+            tasks = api.describe_tasks(cluster=cluster, tasks=arns)['tasks'] if arns else []
+            if len(tasks) == doc['desiredCount'] and all(t['lastStatus'] == 'RUNNING' and t.get('startedBy') == doc['deployments'][0]['id'] for t in tasks):
+                return doc
+        time.sleep(.1)
+    raise AssertionError(doc)
+
+
+def test_service_control_pagination_tags_isolation_restart_and_definition_retention(emulator):
+    process, endpoint, _ = start(emulator)
+    api = client(endpoint); api.create_cluster(clusterName='app'); original = definition(api)
+    created = service(api, tags=[{'key': 'env', 'value': 'dev'}], clientToken='create')
+    assert service(api, tags=[{'key': 'env', 'value': 'dev'}], clientToken='create')['serviceArn'] == created['serviceArn']
+    with pytest.raises(ClientError): service(api, desiredCount=1)
+    service(api, name='worker')
+    page = api.list_services(cluster='app', maxResults=1)
+    assert len(page['serviceArns']) == 1
+    assert len(api.list_services(cluster='app', nextToken=page['nextToken'])['serviceArns']) == 1
+    assert api.list_services(cluster='app', launchType='FARGATE')['serviceArns'] == []
+    assert len(api.list_services(cluster='app', schedulingStrategy='REPLICA')['serviceArns']) == 2
+    assert 'tags' not in api.describe_services(cluster='app', services=['web'])['services'][0]
+    assert api.describe_services(cluster='app', services=['missing'])['failures'][0]['reason'] == 'MISSING'
+    api.tag_resource(resourceArn=created['serviceArn'], tags=[{'key': 'env', 'value': 'staging'}, {'key': 'remove', 'value': 'x'}])
+    api.untag_resource(resourceArn=created['serviceArn'], tagKeys=['remove'])
+    assert api.list_tags_for_resource(resourceArn=created['serviceArn'])['tags'] == [{'key': 'env', 'value': 'staging'}]
+    for other in [client(endpoint, account='111111111111'), client(endpoint, region='eu-west-1')]:
+        other.create_cluster(clusterName='app')
+        assert other.describe_services(cluster='app', services=[created['serviceArn']])['services'] == []
+        with pytest.raises(ClientError): other.update_service(cluster='app', service=created['serviceArn'], desiredCount=0)
+        with pytest.raises(ClientError): other.list_tags_for_resource(resourceArn=created['serviceArn'])
+        with pytest.raises(ClientError): other.list_services(cluster='app', nextToken=page['nextToken'])
+    with pytest.raises(ClientError) as error: api.delete_cluster(cluster='app')
+    assert error.value.response['Error']['Code'] == 'ClusterContainsServicesException'
+    api.deregister_task_definition(taskDefinition=original['taskDefinitionArn'])
+    api.delete_task_definitions(taskDefinitions=[original['taskDefinitionArn']])
+    assert api.describe_task_definition(taskDefinition=original['taskDefinitionArn'])['taskDefinition']['status'] == 'DELETE_IN_PROGRESS'
+    process.kill(); process.wait(timeout=15); start(emulator)
+    assert settled(api)['tags'] == [{'key': 'env', 'value': 'staging'}]
+    assert api.describe_clusters(clusters=['app'])['clusters'][0]['activeServicesCount'] == 2
+    # Existing services can retain and scale a definition awaiting deletion.
+    api.update_service(cluster='app', service='web', desiredCount=0)
+    for name in ['web', 'worker']:
+        api.delete_service(cluster='app', service=name); settled(api, name, inactive=True)
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        try: api.describe_task_definition(taskDefinition=original['taskDefinitionArn'])
+        except ClientError: break
+        time.sleep(.1)
+    else: raise AssertionError('Unreferenced definition was retained')
+    assert api.list_services(cluster='app')['serviceArns'] == []
+    definition(api)
+    assert service(api)['serviceArn'] == created['serviceArn']
+    api.delete_service(cluster='app', service='web'); settled(api, inactive=True)
+    api.delete_cluster(cluster='app')
+
+
+@pytest.mark.parametrize('changes', [
+    {'desiredCount': -1}, {'desiredCount': 10001}, {'schedulingStrategy': 'DAEMON'},
+    {'deploymentController': {'type': 'CODE_DEPLOY'}},
+    {'deploymentConfiguration': {'minimumHealthyPercent': 101}},
+    {'deploymentConfiguration': {'maximumPercent': 99}},
+    {'deploymentConfiguration': {'deploymentCircuitBreaker': {'enable': True, 'rollback': True}}},
+    {'loadBalancers': [{'targetGroupArn': 'arn:aws:elasticloadbalancing:us-east-1:000000000000:targetgroup/x/1', 'containerName': 'web', 'containerPort': 80}]},
+    {'propagateTags': 'BAD'}, {'enableExecuteCommand': True}, {'launchType': 'FARGATE'},
+])
+def test_unsupported_service_settings_fail_atomically(emulator, changes):
+    _, endpoint, _ = start(emulator)
+    api = client(endpoint); api.create_cluster(clusterName='app'); definition(api)
+    with pytest.raises(ClientError): service(api, **changes)
+    assert api.list_services(cluster='app')['serviceArns'] == []
+    service(api); before = settled(api)
+    if not {'schedulingStrategy', 'launchType'}.intersection(changes):
+        with pytest.raises(ClientError): api.update_service(cluster='app', service='web', **changes)
+        assert describe(api) == before
+    api.delete_service(cluster='app', service='web'); settled(api, inactive=True)
+
+
+def test_deployment_history_filters_revisions_scope_and_restart(emulator):
+    from datetime import timedelta
+    process, endpoint, _ = start(emulator)
+    api = client(endpoint); api.create_cluster(clusterName='app'); first = definition(api)
+    service(api); settled(api)
+    initial = api.list_service_deployments(cluster='app', service='web')['serviceDeployments'][0]
+    assert initial['status'] == 'SUCCESSFUL'
+    historic = api.describe_service_deployments(serviceDeploymentArns=[initial['serviceDeploymentArn']])['serviceDeployments'][0]
+    assert historic['targetServiceRevision']['requestedTaskCount'] == 0
+    second = definition(api)
+    api.update_service(cluster='app', service='web', taskDefinition=second['taskDefinitionArn'])
+    settled(api)
+    page = api.list_service_deployments(cluster='app', service='web', maxResults=1)
+    latest = page['serviceDeployments'][0]
+    assert latest['serviceDeploymentArn'] != initial['serviceDeploymentArn']
+    assert api.list_service_deployments(cluster='app', service='web', nextToken=page['nextToken'])['serviceDeployments'][0] == initial
+    assert api.list_service_deployments(cluster='app', service='web', status=['IN_PROGRESS'])['serviceDeployments'] == []
+    assert len(api.list_service_deployments(cluster='app', service='web', status=['SUCCESSFUL'])['serviceDeployments']) == 2
+    assert api.list_service_deployments(cluster='app', service='web', createdAt={'after': latest['createdAt'] + timedelta(seconds=1)})['serviceDeployments'] == []
+    assert api.list_service_deployments(cluster='app', service='web', createdAt={'before': initial['createdAt'] - timedelta(seconds=1)})['serviceDeployments'] == []
+    with pytest.raises(ClientError): api.list_service_deployments(cluster='app', service='web', nextToken=page['nextToken'], status=['SUCCESSFUL'])
+    revision = api.describe_service_revisions(serviceRevisionArns=[initial['targetServiceRevisionArn']])['serviceRevisions'][0]
+    assert revision['taskDefinition'] == first['taskDefinitionArn']
+    assert api.describe_service_revisions(serviceRevisionArns=[latest['targetServiceRevisionArn']])['serviceRevisions'][0]['taskDefinition'] == second['taskDefinitionArn']
+    for other in [client(endpoint, account='111111111111'), client(endpoint, region='eu-west-1')]:
+        assert other.describe_service_deployments(serviceDeploymentArns=[initial['serviceDeploymentArn']])['failures'][0]['reason'] == 'MISSING'
+        assert other.describe_service_revisions(serviceRevisionArns=[initial['targetServiceRevisionArn']])['serviceRevisions'] == []
+    process.kill(); process.wait(timeout=15); start(emulator)
+    assert api.describe_service_deployments(serviceDeploymentArns=[initial['serviceDeploymentArn']])['serviceDeployments'][0] == historic
+    api.delete_service(cluster='app', service='web'); settled(api, inactive=True)
+    assert len(api.list_service_deployments(cluster='app', service='web')['serviceDeployments']) == 2
