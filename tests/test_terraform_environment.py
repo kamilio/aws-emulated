@@ -13,7 +13,7 @@ import requests
 from botocore.config import Config
 
 
-@pytest.mark.parametrize('version', ['5.100.0', '6.70.0'])
+@pytest.mark.parametrize('version', ['5.100.0', '6.70.0', '6.74.0'])
 def test_environment_endpoint_without_provider_overrides(emulator, tmp_path, name, version):
     terraform = shutil.which('terraform') or str(Path('.tools/terraform').resolve())
     if not Path(terraform).is_file(): pytest.skip('Terraform is required')
@@ -82,7 +82,7 @@ def test_environment_endpoint_without_provider_overrides(emulator, tmp_path, nam
         assert s3.get_object(Bucket=name, Key='config.txt')['Body'].read() == b'updated'
         run('destroy', '-auto-approve')
         assert not s3.list_buckets()['Buckets']
-        if version == '6.70.0':
+        if version != '5.100.0':
             assert {'GET', 'POST', 'DELETE'} <= {method for host, method, path in seen if host == '123456789012.aws.test' and path.startswith('/v20180820/tags/')}
     finally:
         proxy.shutdown(); proxy.server_close(); thread.join(timeout=5)

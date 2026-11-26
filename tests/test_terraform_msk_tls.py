@@ -12,7 +12,7 @@ from test_msk_scaling import create_topic
 from confluent_kafka.admin import AdminClient
 
 
-@pytest.mark.parametrize(('authentication', 'provider_version'), [('tls', '5.100.0'), ('tls', '6.70.0'), ('iam', '5.100.0'), ('iam', '6.70.0'), ('module', '6.70.0')])
+@pytest.mark.parametrize(('authentication', 'provider_version'), [('tls', '5.100.0'), ('tls', '6.70.0'), ('iam', '5.100.0'), ('iam', '6.70.0'), ('module', '6.70.0'), ('tls', '6.74.0'), ('iam', '6.74.0')])
 def test_terraform_default_tls_cluster_tags_restart_and_destroy(emulator, tmp_path, authentication, provider_version):
     terraform = shutil.which('terraform') or str(Path('.tools/terraform').resolve())
     if not Path(terraform).is_file(): pytest.skip('Terraform is required')

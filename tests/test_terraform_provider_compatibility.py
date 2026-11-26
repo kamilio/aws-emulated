@@ -10,7 +10,7 @@ import pytest
 from test_sns import client, messages
 
 
-@pytest.mark.parametrize('version', ['5.100.0', '6.70.0'])
+@pytest.mark.parametrize('version', ['5.100.0', '6.70.0', '6.74.0'])
 def test_terraform_provider_major_versions_provision_application_resources(emulator, tmp_path, version):
     process, endpoint, _ = emulator(executable=os.environ.get('AWS_MOCK_COMPATIBILITY_BINARY'))
     terraform = str(Path('.tools/terraform').resolve())
