@@ -68,6 +68,19 @@ impl Tasks {
         }
         let mut db = self.store.lock()?;
         let tx = db.transaction()?;
+        let result = self.request(&tx, ctx, action, input, service)?;
+        tx.commit()?;
+        Ok(result)
+    }
+    /// Admit a task operation inside another service's delivery transaction.
+    pub(crate) fn request(
+        &self,
+        tx: &Connection,
+        ctx: &Context,
+        action: &str,
+        input: &Value,
+        service: bool,
+    ) -> Result<Value, Error> {
         let selector = input
             .get("cluster")
             .map_or(Ok("default"), |_| required(input, "cluster"))?;
@@ -390,7 +403,6 @@ impl Tasks {
             }
             _ => unreachable!(),
         };
-        tx.commit()?;
         Ok(result)
     }
     pub(super) async fn command(&self, args: &[String]) -> Result<Vec<u8>, Error> {

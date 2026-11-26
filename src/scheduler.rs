@@ -1,6 +1,7 @@
 //! Optional EventBridge Scheduler API with persistent schedules and local delivery.
 mod control;
 mod delivery;
+mod ecs;
 mod timing;
 
 use crate::{Context, Error, Store};

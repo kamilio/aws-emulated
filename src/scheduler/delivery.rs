@@ -27,6 +27,7 @@ fn service<'a>(ctx: &Context, arn: &'a str) -> Result<&'a str, Error> {
         }
         "kinesis" => parts.len() == 6 && parts[5].starts_with("stream/") && parts[5].len() > 7,
         "events" => parts.len() == 6 && parts[5].starts_with("event-bus/") && parts[5].len() > 10,
+        "ecs" => parts.len() == 6 && parts[5].starts_with("cluster/") && parts[5].len() > 8,
         _ => return Err(Error::unsupported("Scheduler target service")),
     };
     if !valid {
@@ -54,7 +55,6 @@ pub(super) fn validate_target(ctx: &Context, target: &Value) -> Result<(), Error
         return Err(invalid("Target RoleArn must identify a local account role"));
     }
     for field in [
-        "EcsParameters",
         "SageMakerPipelineParameters",
         "EventBridgePutEventsV2Parameters",
         "EventBridgePutRawEventsParameters",
@@ -63,6 +63,11 @@ pub(super) fn validate_target(ctx: &Context, target: &Value) -> Result<(), Error
             return Err(Error::unsupported(&format!("Scheduler {field}")));
         }
     }
+    if service == "ecs" {
+        super::ecs::validate(ctx, &target["EcsParameters"])?;
+    } else if target.get("EcsParameters").is_some() {
+        return Err(invalid("EcsParameters requires an ECS cluster target"));
+    }
     if let Some(input) = target.get("Input") {
         let input = input
             .as_str()
@@ -70,6 +75,9 @@ pub(super) fn validate_target(ctx: &Context, target: &Value) -> Result<(), Error
             .ok_or_else(|| invalid("Target Input must contain 1–262144 bytes"))?;
         if !matches!(service, "sqs" | "sns") && serde_json::from_str::<Value>(input).is_err() {
             return Err(invalid("Target Input must be valid JSON"));
+        }
+        if service == "ecs" && !serde_json::from_str::<Value>(input)?.is_object() {
+            return Err(invalid("ECS target input must be an overrides object"));
         }
     }
     for (field, minimum, maximum) in [
@@ -225,6 +233,7 @@ fn substitute(input: &str, context: &[(&str, &str)]) -> String {
 fn request(ctx: &Context, target: &Value, payload: &str) -> Result<Value, Error> {
     let arn = required(target, "Arn")?;
     Ok(match service(ctx, arn)? {
+        "ecs" => super::ecs::request(target, payload)?,
         "sqs" => {
             let name = arn.rsplit(':').next().expect("ARN");
             let suffix = if ctx.partition() == "aws-cn" {
@@ -250,8 +259,25 @@ fn request(ctx: &Context, target: &Value, payload: &str) -> Result<Value, Error>
         _ => unreachable!("validated service"),
     })
 }
-fn send(_db: &Connection, ctx: &Context, target: &Value, _request: &Value) -> Result<(), Error> {
+fn send(
+    _db: &Connection,
+    ctx: &Context,
+    target: &Value,
+    _request: &Value,
+    #[cfg(feature = "ecs")] tasks: &crate::ecs::Tasks,
+) -> Result<(), Error> {
     match service(ctx, required(target, "Arn")?)? {
+        #[cfg(feature = "ecs")]
+        "ecs" => {
+            let result = tasks.request(_db, ctx, "RunTask", _request, false)?;
+            if result["failures"].as_array().is_some_and(|v| !v.is_empty()) {
+                return Err(Error::new(
+                    "TaskAdmissionFailed",
+                    result["failures"].to_string(),
+                ));
+            }
+            Ok(())
+        }
         #[cfg(feature = "sqs")]
         "sqs" => {
             crate::sqs::send_to_arn(_db, required(target, "Arn")?, _request)?;
@@ -324,7 +350,11 @@ fn dead_letter(_db: &Connection, target: &Value, terminal: &Value) -> Result<(),
 }
 
 /// Commit each occurrence and its next checkpoint together, then deliver accepted work.
-pub fn tick(store: &Store) -> Result<usize, Error> {
+pub fn tick(
+    store: &Store,
+    endpoint: &str,
+    #[cfg(feature = "ecs")] tasks: &crate::ecs::Tasks,
+) -> Result<usize, Error> {
     let mut db = store.lock()?;
     let tx = db.transaction()?;
     let clock = now();
@@ -379,7 +409,8 @@ pub fn tick(store: &Store) -> Result<usize, Error> {
     };
     let mut count = 0;
     for (id, account, region, raw, scheduled, created, attempts, terminal) in rows {
-        let ctx = context(account, region);
+        let mut ctx = context(account, region);
+        ctx.endpoint = endpoint.to_owned();
         let document: Value = serde_json::from_str(&raw)?;
         let target = &document["Target"];
         let mut terminal: Option<Value> = terminal.map(|v| serde_json::from_str(&v)).transpose()?;
@@ -398,7 +429,14 @@ pub fn tick(store: &Store) -> Result<usize, Error> {
                     "Event exceeded MaximumEventAgeInSeconds",
                 ))
             } else {
-                send(&tx, &ctx, target, &request)
+                send(
+                    &tx,
+                    &ctx,
+                    target,
+                    &request,
+                    #[cfg(feature = "ecs")]
+                    tasks,
+                )
             };
             match result {
                 Ok(()) => {
