@@ -1,5 +1,7 @@
 #[cfg(feature = "cloudwatch")]
 mod execution;
+#[cfg(feature = "cloudwatch")]
+mod tracking;
 use super::*;
 #[cfg(feature = "cloudwatch")]
 pub(crate) use execution::execute_policy;
@@ -207,15 +209,8 @@ pub(super) fn handle(
         db.execute("DELETE FROM application_scaling_policies WHERE account=?1 AND region=?2 AND resource=?3 AND name=?4",params![ctx.account,ctx.region,resource,policy_name])?;
         return Ok(json!({}));
     }
-    if input.get("PolicyType").is_some_and(|v| v != "StepScaling")
-        || input
-            .get("TargetTrackingScalingPolicyConfiguration")
-            .is_some()
-        || input.get("PredictiveScalingPolicyConfiguration").is_some()
-    {
-        return Err(Error::unsupported(
-            "Only StepScaling policies are implemented",
-        ));
+    if input.get("PredictiveScalingPolicyConfiguration").is_some() {
+        return Err(Error::unsupported("Predictive scaling"));
     }
     let mut document: Value = match previous {
         Some(previous) => serde_json::from_str(&previous)?,
@@ -223,18 +218,76 @@ pub(super) fn handle(
             json!({"PolicyName":policy_name,"PolicyARN":format!("arn:{}:autoscaling:{}:{}:scalingPolicy:{}:resource/ecs/service/{}/policyName/{policy_name}",ctx.partition(),ctx.region,ctx.account,uuid::Uuid::new_v4(),resource.strip_prefix("service/").expect("resource")),"ServiceNamespace":"ecs","ScalableDimension":DIMENSION,"ResourceId":resource,"PolicyType":"StepScaling","CreationTime":now()})
         }
     };
-    document["StepScalingPolicyConfiguration"] = configuration(
-        document.get("StepScalingPolicyConfiguration"),
-        input.get("StepScalingPolicyConfiguration"),
-    )?;
+    let policy_type = input
+        .get("PolicyType")
+        .unwrap_or(&document["PolicyType"])
+        .as_str()
+        .ok_or_else(|| invalid("Invalid PolicyType"))?
+        .to_owned();
+    if !["StepScaling", "TargetTrackingScaling"].contains(&policy_type.as_str()) {
+        return Err(Error::unsupported(
+            "Only StepScaling and TargetTrackingScaling are implemented",
+        ));
+    }
+    if (document.get("StepScalingPolicyConfiguration").is_some()
+        || document
+            .get("TargetTrackingScalingPolicyConfiguration")
+            .is_some())
+        && document["PolicyType"] != policy_type
+    {
+        return Err(invalid(
+            "An existing scaling policy cannot change its PolicyType",
+        ));
+    }
+    document["PolicyType"] = json!(policy_type);
+    if policy_type == "StepScaling" {
+        if input
+            .get("TargetTrackingScalingPolicyConfiguration")
+            .is_some()
+        {
+            return Err(invalid(
+                "Target tracking configuration requires TargetTrackingScaling",
+            ));
+        }
+        document["StepScalingPolicyConfiguration"] = configuration(
+            document.get("StepScalingPolicyConfiguration"),
+            input.get("StepScalingPolicyConfiguration"),
+        )?;
+    } else {
+        if input.get("StepScalingPolicyConfiguration").is_some() {
+            return Err(invalid("Step configuration requires StepScaling"));
+        }
+        #[cfg(not(feature = "cloudwatch"))]
+        return Err(Error::unsupported(
+            "Target tracking requires the CloudWatch module",
+        ));
+        #[cfg(feature = "cloudwatch")]
+        {
+            document["TargetTrackingScalingPolicyConfiguration"] = tracking::configuration(
+                document.get("TargetTrackingScalingPolicyConfiguration"),
+                input.get("TargetTrackingScalingPolicyConfiguration"),
+            )?;
+        }
+    }
     let arn = required(&document, "PolicyARN")?;
     db.execute("INSERT INTO application_scaling_policies(account,region,resource,name,arn,document) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(account,region,resource,name) DO UPDATE SET document=excluded.document",params![ctx.account,ctx.region,resource,policy_name,arn,document.to_string()])?;
+    #[cfg(feature = "cloudwatch")]
+    if policy_type == "TargetTrackingScaling" {
+        tracking::put_alarms(db, ctx, &document)?;
+    }
     Ok(json!({"PolicyARN":arn,"Alarms":alarms(db,ctx,arn)?}))
 }
 
 fn remove_actions(db: &Connection, ctx: &Context, arns: &[String]) -> Result<(), Error> {
     if arns.is_empty() || !db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='cloudwatch_alarms')",[],|r|r.get::<_,bool>(0))? {
         return Ok(());
+    }
+    if db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='application_scaling_alarms')",[],|r|r.get::<_,bool>(0))? {
+        for arn in arns {
+            db.execute("INSERT INTO cloudwatch_alarm_history(account,region,name,timestamp,kind,summary,data) SELECT account,region,name,?4,'ConfigurationUpdate','Alarm deleted','{\"version\":\"1.0\",\"type\":\"Delete\"}' FROM application_scaling_alarms WHERE account=?1 AND region=?2 AND policy=?3",params![ctx.account,ctx.region,arn,now()])?;
+            db.execute("DELETE FROM cloudwatch_alarm_actions WHERE account=?1 AND region=?2 AND name IN (SELECT name FROM application_scaling_alarms WHERE account=?1 AND region=?2 AND policy=?3)",params![ctx.account,ctx.region,arn])?;
+            db.execute("DELETE FROM cloudwatch_alarms WHERE account=?1 AND region=?2 AND name IN (SELECT name FROM application_scaling_alarms WHERE account=?1 AND region=?2 AND policy=?3)",params![ctx.account,ctx.region,arn])?;
+        }
     }
     let rows = {
         let mut stmt = db.prepare(

@@ -242,7 +242,7 @@ fn put(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
     Ok(json!({}))
 }
 
-pub(super) fn handle(
+pub(crate) fn handle(
     db: &Connection,
     ctx: &Context,
     action: &str,

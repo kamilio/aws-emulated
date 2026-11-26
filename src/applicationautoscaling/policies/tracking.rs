@@ -1,0 +1,317 @@
+use super::*;
+
+pub(super) fn configuration(
+    previous: Option<&Value>,
+    value: Option<&Value>,
+) -> Result<Value, Error> {
+    let mut result = previous
+        .cloned()
+        .unwrap_or(json!({"ScaleOutCooldown":300,"ScaleInCooldown":300,"DisableScaleIn":false}));
+    if let Some(value) = value {
+        let value = value
+            .as_object()
+            .ok_or_else(|| invalid("Invalid TargetTrackingScalingPolicyConfiguration"))?;
+        if value.keys().any(|key| {
+            ![
+                "TargetValue",
+                "PredefinedMetricSpecification",
+                "CustomizedMetricSpecification",
+                "ScaleOutCooldown",
+                "ScaleInCooldown",
+                "DisableScaleIn",
+            ]
+            .contains(&key.as_str())
+        }) {
+            return Err(invalid(
+                "Invalid TargetTrackingScalingPolicyConfiguration field",
+            ));
+        }
+        if value.contains_key("PredefinedMetricSpecification") {
+            result
+                .as_object_mut()
+                .expect("configuration")
+                .remove("CustomizedMetricSpecification");
+        }
+        if value.contains_key("CustomizedMetricSpecification") {
+            result
+                .as_object_mut()
+                .expect("configuration")
+                .remove("PredefinedMetricSpecification");
+        }
+        result
+            .as_object_mut()
+            .expect("configuration")
+            .extend(value.clone());
+    }
+    if result["TargetValue"]
+        .as_f64()
+        .is_none_or(|v| !v.is_finite() || v <= 0.0 || v > 2_f64.powi(360))
+    {
+        return Err(invalid("TargetValue must be positive and at most 2^360"));
+    }
+    for key in ["ScaleOutCooldown", "ScaleInCooldown"] {
+        if result[key].as_u64().is_none_or(|v| v > i32::MAX as u64) {
+            return Err(invalid(format!("{key} must be a nonnegative integer")));
+        }
+    }
+    if result["DisableScaleIn"].as_bool().is_none() {
+        return Err(invalid("DisableScaleIn must be a boolean"));
+    }
+    if result.get("PredefinedMetricSpecification").is_some()
+        == result.get("CustomizedMetricSpecification").is_some()
+    {
+        return Err(invalid(
+            "Specify exactly one predefined or customized metric",
+        ));
+    }
+    Ok(result)
+}
+
+pub(super) fn metric(resource: &str, configuration: &Value) -> Result<Value, Error> {
+    if let Some(specification) = configuration.get("PredefinedMetricSpecification") {
+        if specification
+            .as_object()
+            .is_none_or(|v| v.keys().any(|k| k != "PredefinedMetricType"))
+        {
+            return Err(invalid(
+                "ResourceLabel is not valid for ECS CPU or memory metrics",
+            ));
+        }
+        let metric = match required(specification, "PredefinedMetricType")? {
+            "ECSServiceAverageCPUUtilization" => "CPUUtilization",
+            "ECSServiceAverageMemoryUtilization" => "MemoryUtilization",
+            _ => {
+                return Err(Error::unsupported(
+                    "Target tracking supports standard ECS CPU/memory and simple custom metrics",
+                ));
+            }
+        };
+        let (cluster, service) = parts(resource)?;
+        return Ok(
+            json!({"Namespace":"AWS/ECS","MetricName":metric,"Statistic":"Average","Dimensions":[{"Name":"ClusterName","Value":cluster},{"Name":"ServiceName","Value":service}]}),
+        );
+    }
+    let mut metric = configuration["CustomizedMetricSpecification"].clone();
+    let fields = metric
+        .as_object_mut()
+        .ok_or_else(|| invalid("Invalid CustomizedMetricSpecification"))?;
+    if fields.contains_key("Metrics") {
+        return Err(Error::unsupported("Target tracking metric math"));
+    }
+    if fields.keys().any(|k| {
+        !["Namespace", "MetricName", "Dimensions", "Statistic", "Unit"].contains(&k.as_str())
+    }) {
+        return Err(invalid("Invalid CustomizedMetricSpecification field"));
+    }
+    fields.entry("Dimensions").or_insert(json!([]));
+    for field in ["Namespace", "MetricName"] {
+        if required(&metric, field)?.is_empty() || required(&metric, field)?.chars().count() > 255 {
+            return Err(invalid(format!("Invalid {field}")));
+        }
+    }
+    if !["Average", "Minimum", "Maximum", "SampleCount", "Sum"]
+        .contains(&required(&metric, "Statistic")?)
+    {
+        return Err(invalid("Invalid Statistic"));
+    }
+    let dimensions = metric["Dimensions"]
+        .as_array_mut()
+        .filter(|v| v.len() <= 30)
+        .ok_or_else(|| invalid("Invalid Dimensions"))?;
+    for dimension in dimensions.iter() {
+        for field in ["Name", "Value"] {
+            let value = required(dimension, field)?;
+            if value.is_empty() || value.chars().count() > if field == "Name" { 255 } else { 1024 }
+            {
+                return Err(invalid(format!("Invalid dimension {field}")));
+            }
+        }
+    }
+    dimensions.sort_by(|a, b| a["Name"].as_str().cmp(&b["Name"].as_str()));
+    if dimensions.windows(2).any(|v| v[0]["Name"] == v[1]["Name"]) {
+        return Err(invalid("Duplicate dimension name"));
+    }
+    Ok(metric)
+}
+
+pub(super) fn put_alarms(db: &Connection, ctx: &Context, policy: &Value) -> Result<(), Error> {
+    let configuration = &policy["TargetTrackingScalingPolicyConfiguration"];
+    let arn = required(policy, "PolicyARN")?;
+    let resource = required(policy, "ResourceId")?;
+    let metric = metric(resource, configuration)?;
+    let mut stmt = db.prepare("SELECT document FROM application_scaling_policies WHERE account=?1 AND region=?2 AND resource=?3 AND arn<>?4 AND json_extract(document,'$.PolicyType')='TargetTrackingScaling'")?;
+    for row in stmt.query_map(params![ctx.account, ctx.region, resource, arn], |r| {
+        r.get::<_, String>(0)
+    })? {
+        let other: Value = serde_json::from_str(&row?)?;
+        if metric == self::metric(resource, &other["TargetTrackingScalingPolicyConfiguration"])? {
+            return Err(invalid(
+                "Only one target tracking policy per metric is allowed for a scalable target",
+            ));
+        }
+    }
+    let id = arn
+        .split(":scalingPolicy:")
+        .nth(1)
+        .expect("policy ARN")
+        .split(':')
+        .next()
+        .expect("policy ID");
+    for (direction, periods, buffer) in [("High", 3, 1.0), ("Low", 15, 0.9)] {
+        let suffix = format!("-Alarm{direction}-{id}");
+        let prefix: String = format!("TargetTracking-{resource}")
+            .chars()
+            .take(255 - suffix.len())
+            .collect();
+        let name = format!("{prefix}{suffix}");
+        if direction == "Low" && configuration["DisableScaleIn"] == true {
+            let owned:bool = db.query_row("SELECT EXISTS(SELECT 1 FROM application_scaling_alarms WHERE account=?1 AND region=?2 AND name=?3 AND policy=?4)",params![ctx.account,ctx.region,name,arn],|r|r.get(0))?;
+            if owned {
+                crate::cloudwatch::alarms::handle(
+                    db,
+                    ctx,
+                    "DeleteAlarms",
+                    &json!({"AlarmNames":[name]}),
+                )?;
+            }
+            continue;
+        }
+        let collision:bool = db.query_row("SELECT EXISTS(SELECT 1 FROM cloudwatch_alarms a WHERE a.account=?1 AND a.region=?2 AND a.name=?3 AND NOT EXISTS(SELECT 1 FROM application_scaling_alarms m WHERE m.account=a.account AND m.region=a.region AND m.name=a.name AND m.policy=?4))",params![ctx.account,ctx.region,name,arn],|r|r.get(0))?;
+        if collision {
+            return Err(invalid(
+                "A user alarm already uses the target tracking alarm name",
+            ));
+        }
+        let mut alarm = metric.clone();
+        alarm.as_object_mut().expect("metric").extend(json!({"AlarmName":name,"AlarmDescription":format!("DO NOT EDIT OR DELETE. For TargetTrackingScaling policy {} of scalable target {resource}.",required(policy,"PolicyName")?),"Period":60,"EvaluationPeriods":periods,"Threshold":configuration["TargetValue"].as_f64().expect("target")*buffer,"ComparisonOperator":if direction=="High" {"GreaterThanThreshold"} else {"LessThanThreshold"},"TreatMissingData":"missing","AlarmActions":[arn]}).as_object().expect("alarm").clone());
+        crate::cloudwatch::alarms::handle(db, ctx, "PutMetricAlarm", &alarm)?;
+        db.execute("INSERT INTO application_scaling_alarms(account,region,name,policy,direction) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(account,region,name) DO UPDATE SET policy=excluded.policy,direction=excluded.direction",params![ctx.account,ctx.region,name,arn,direction])?;
+    }
+    db.execute(
+        "DELETE FROM cloudwatch_alarm_actions WHERE account=?1 AND region=?2 AND target=?3",
+        params![ctx.account, ctx.region, arn],
+    )?;
+    Ok(())
+}
+
+fn measurement(alarm: &Value) -> Option<f64> {
+    let data: Value = serde_json::from_str(alarm["StateReasonData"].as_str()?).ok()?;
+    let points = data["recentDatapoints"]
+        .as_array()
+        .filter(|v| !v.is_empty())?;
+    points
+        .iter()
+        .map(|point| {
+            point
+                .as_f64()
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .map(|v| v / points.len() as f64)
+        })
+        .sum()
+}
+fn proposed(base: u64, measured: f64, target: f64) -> u64 {
+    if base == 0 {
+        return u64::from(measured > target);
+    }
+    (base as f64 * (measured / target)).ceil() as u64
+}
+fn alarm(
+    db: &Connection,
+    ctx: &Context,
+    policy: &Value,
+    direction: &str,
+) -> Result<Option<Value>, Error> {
+    let saved:Option<String> = db.query_row("SELECT a.document FROM cloudwatch_alarms a JOIN application_scaling_alarms m ON a.account=m.account AND a.region=m.region AND a.name=m.name WHERE m.account=?1 AND m.region=?2 AND m.policy=?3 AND m.direction=?4",params![ctx.account,ctx.region,required(policy,"PolicyARN")?,direction],|r|r.get(0)).optional()?;
+    let Some(saved) = saved else {
+        return Ok(None);
+    };
+    let alarm: Value = serde_json::from_str(&saved)?;
+    let configuration = &policy["TargetTrackingScalingPolicyConfiguration"];
+    let expected = metric(required(policy, "ResourceId")?, configuration)?;
+    if alarm["StateValue"] != "ALARM"
+        || alarm["ActionsEnabled"] != true
+        || !alarm["AlarmActions"]
+            .as_array()
+            .is_some_and(|actions| actions.contains(&policy["PolicyARN"]))
+        || alarm["Period"] != 60
+        || alarm["EvaluationPeriods"] != if direction == "High" { 3 } else { 15 }
+        || alarm["Threshold"].as_f64()
+            != configuration["TargetValue"]
+                .as_f64()
+                .map(|v| v * if direction == "High" { 1.0 } else { 0.9 })
+        || alarm["ComparisonOperator"]
+            != if direction == "High" {
+                "GreaterThanThreshold"
+            } else {
+                "LessThanThreshold"
+            }
+        || ["Namespace", "MetricName", "Dimensions", "Statistic", "Unit"]
+            .iter()
+            .any(|key| alarm[*key] != expected[*key])
+    {
+        return Ok(None);
+    }
+    Ok(Some(alarm))
+}
+
+pub(super) fn requested(
+    db: &Connection,
+    ctx: &Context,
+    policy: &Value,
+    event: &Value,
+    base: u64,
+) -> Result<Option<u64>, Error> {
+    let direction:Option<String>=db.query_row("SELECT direction FROM application_scaling_alarms WHERE account=?1 AND region=?2 AND name=?3 AND policy=?4",params![ctx.account,ctx.region,required(event,"AlarmName")?,required(policy,"PolicyARN")?],|r|r.get(0)).optional()?;
+    let Some(direction) = direction else {
+        return Ok(None);
+    };
+    let Some(current) = alarm(db, ctx, policy, &direction)? else {
+        return Ok(None);
+    };
+    let Some(measured) = measurement(&current) else {
+        return Ok(None);
+    };
+    let configuration = &policy["TargetTrackingScalingPolicyConfiguration"];
+    let target = configuration["TargetValue"].as_f64().expect("target");
+    if direction == "High" {
+        return Ok((measured > target).then(|| proposed(base, measured, target)));
+    }
+    if configuration["DisableScaleIn"] == true || measured >= target * 0.9 {
+        return Ok(None);
+    }
+    let mut requested = proposed(base, measured, target);
+    let mut stmt=db.prepare("SELECT document FROM application_scaling_policies WHERE account=?1 AND region=?2 AND resource=?3 AND json_extract(document,'$.PolicyType')='TargetTrackingScaling' AND COALESCE(json_extract(document,'$.TargetTrackingScalingPolicyConfiguration.DisableScaleIn'),0)=0")?;
+    for row in stmt.query_map(
+        params![ctx.account, ctx.region, required(policy, "ResourceId")?],
+        |r| r.get::<_, String>(0),
+    )? {
+        let other: Value = serde_json::from_str(&row?)?;
+        let Some(low) = alarm(db, ctx, &other, "Low")? else {
+            return Ok(None);
+        };
+        let Some(measured) = measurement(&low) else {
+            return Ok(None);
+        };
+        let target = other["TargetTrackingScalingPolicyConfiguration"]["TargetValue"]
+            .as_f64()
+            .expect("target");
+        if measured >= target * 0.9 {
+            return Ok(None);
+        }
+        requested = requested.max(proposed(base, measured, target));
+    }
+    Ok(Some(requested))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn proportional_capacity_rounds_up_and_bootstraps_zero() {
+        assert_eq!(proposed(3, 70.0, 50.0), 5);
+        assert_eq!(proposed(3, 30.0, 50.0), 2);
+        assert_eq!(proposed(3, 0.0, 50.0), 0);
+        assert_eq!(proposed(0, 1000.0, 50.0), 1);
+        assert_eq!(proposed(0, 0.0, 50.0), 0);
+    }
+}

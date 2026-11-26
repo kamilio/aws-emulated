@@ -40,54 +40,65 @@ pub(crate) fn execute_policy(
     let resource = required(&policy, "ResourceId")?;
     let target = load(db, ctx, resource)?;
     let current = service(db, ctx, resource)?;
-    let configuration = &policy["StepScalingPolicyConfiguration"];
-    let data: Value = alarm["StateReasonData"]
-        .as_str()
-        .and_then(|v| serde_json::from_str(v).ok())
-        .ok_or_else(|| invalid("Step scaling requires evaluated datapoints in StateReasonData"))?;
-    let points: Vec<f64> = data["recentDatapoints"]
-        .as_array()
-        .filter(|v| !v.is_empty())
-        .ok_or_else(|| invalid("Step scaling requires recentDatapoints"))?
-        .iter()
-        .map(|v| {
-            v.as_f64()
-                .filter(|v| v.is_finite())
-                .ok_or_else(|| invalid("Invalid recentDatapoints"))
-        })
-        .collect::<Result<_, _>>()?;
-    let metric = match configuration["MetricAggregationType"]
-        .as_str()
-        .expect("aggregation")
-    {
-        "Minimum" => points.iter().copied().fold(f64::INFINITY, f64::min),
-        "Maximum" => points.iter().copied().fold(f64::NEG_INFINITY, f64::max),
-        _ => points.iter().map(|v| v / points.len() as f64).sum(),
+    let tracking = policy["PolicyType"] == "TargetTrackingScaling";
+    let configuration = &policy[if tracking {
+        "TargetTrackingScalingPolicyConfiguration"
+    } else {
+        "StepScalingPolicyConfiguration"
+    }];
+    let step = if tracking {
+        None
+    } else {
+        let data: Value = alarm["StateReasonData"]
+            .as_str()
+            .and_then(|v| serde_json::from_str(v).ok())
+            .ok_or_else(|| {
+                invalid("Step scaling requires evaluated datapoints in StateReasonData")
+            })?;
+        let points: Vec<f64> = data["recentDatapoints"]
+            .as_array()
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| invalid("Step scaling requires recentDatapoints"))?
+            .iter()
+            .map(|v| {
+                v.as_f64()
+                    .filter(|v| v.is_finite())
+                    .ok_or_else(|| invalid("Invalid recentDatapoints"))
+            })
+            .collect::<Result<_, _>>()?;
+        let metric = match configuration["MetricAggregationType"]
+            .as_str()
+            .expect("aggregation")
+        {
+            "Minimum" => points.iter().copied().fold(f64::INFINITY, f64::min),
+            "Maximum" => points.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+            _ => points.iter().map(|v| v / points.len() as f64).sum(),
+        };
+        let threshold = alarm["Threshold"]
+            .as_f64()
+            .filter(|v| v.is_finite())
+            .ok_or_else(|| invalid("Invalid alarm threshold"))?;
+        let difference = metric - threshold;
+        let above = difference > 0.0
+            || (difference == 0.0 && !required(alarm, "ComparisonOperator")?.starts_with("Less"));
+        configuration["StepAdjustments"]
+            .as_array()
+            .expect("steps")
+            .iter()
+            .find(|step| {
+                let lower = step["MetricIntervalLowerBound"]
+                    .as_f64()
+                    .unwrap_or(f64::NEG_INFINITY);
+                let upper = step["MetricIntervalUpperBound"]
+                    .as_f64()
+                    .unwrap_or(f64::INFINITY);
+                if above {
+                    difference >= lower && difference < upper
+                } else {
+                    difference > lower && difference <= upper
+                }
+            })
     };
-    let threshold = alarm["Threshold"]
-        .as_f64()
-        .filter(|v| v.is_finite())
-        .ok_or_else(|| invalid("Invalid alarm threshold"))?;
-    let difference = metric - threshold;
-    let above = difference > 0.0
-        || (difference == 0.0 && !required(alarm, "ComparisonOperator")?.starts_with("Less"));
-    let step = configuration["StepAdjustments"]
-        .as_array()
-        .expect("steps")
-        .iter()
-        .find(|step| {
-            let lower = step["MetricIntervalLowerBound"]
-                .as_f64()
-                .unwrap_or(f64::NEG_INFINITY);
-            let upper = step["MetricIntervalUpperBound"]
-                .as_f64()
-                .unwrap_or(f64::INFINITY);
-            if above {
-                difference >= lower && difference < upper
-            } else {
-                difference > lower && difference <= upper
-            }
-        });
     let desired_count = current["desiredCount"].as_u64().expect("capacity");
     let running = current["runningCount"].as_u64().expect("running capacity");
     let min = capacity(&target, "MinCapacity")?;
@@ -105,13 +116,24 @@ pub(crate) fn execute_policy(
             json!({"Description":cause,"Cause":cause,"StatusCode":"Unfulfilled","StatusMessage":message,"NotScaledReasons":[{"Code":code,"CurrentCapacity":desired_count,"MinCapacity":min,"MaxCapacity":max}]}),
         )
     };
-    let Some(step) = step else {
-        return skip(
-            "No step interval matched the alarm breach",
-            "AlreadyAtDesiredCapacity",
-        );
+    let adjustment = if tracking {
+        0
+    } else {
+        let Some(step) = step else {
+            return skip(
+                "No step interval matched the alarm breach",
+                "AlreadyAtDesiredCapacity",
+            );
+        };
+        step["ScalingAdjustment"].as_i64().expect("adjustment")
     };
-    let adjustment = step["ScalingAdjustment"].as_i64().expect("adjustment");
+    let requested_capacity = |base| {
+        if tracking {
+            tracking::requested(db, ctx, &policy, alarm, base)
+        } else {
+            Ok(Some(desired(configuration, base, adjustment)))
+        }
+    };
     let saved: Option<String> = db.query_row("SELECT document FROM application_scaling_decisions WHERE account=?1 AND region=?2 AND resource=?3",params![ctx.account,ctx.region,resource],|r|r.get(0)).optional()?;
     let decision: Value = saved
         .map(|v| serde_json::from_str(&v))
@@ -125,7 +147,13 @@ pub(crate) fn execute_policy(
     let own_wait = movement["until"].as_f64().is_some_and(|v| v > now())
         && decision["to"].as_u64() == Some(desired_count);
     let own_out = movement["to"].as_u64() > movement["from"].as_u64();
-    let natural = desired(configuration, running, adjustment).clamp(min, max);
+    let Some(natural) = requested_capacity(running)? else {
+        return skip(
+            "Target tracking requires a current managed alarm breach and agreement from all enabled scale-in policies",
+            "AlreadyAtDesiredCapacity",
+        );
+    };
+    let natural = natural.clamp(min, max);
     let scale_out = natural > running;
     let base = if own_wait && own_out {
         movement["from"].as_u64().expect("base capacity")
@@ -134,7 +162,9 @@ pub(crate) fn execute_policy(
     } else {
         running
     };
-    let requested = desired(configuration, base, adjustment).clamp(min, max);
+    let requested = requested_capacity(base)?
+        .expect("same policy evaluation")
+        .clamp(min, max);
     if target["SuspendedState"][if scale_out {
         "DynamicScalingOutSuspended"
     } else {
@@ -173,7 +203,7 @@ pub(crate) fn execute_policy(
         );
     }
     scale(db, ctx, resource, requested, &cause)?;
-    let decision = json!({"policy":arn,"from":base,"to":requested,"until":now()+configuration["Cooldown"].as_f64().expect("cooldown"),"event":event["EventId"],"batch":batch});
+    let decision = json!({"policy":arn,"from":base,"to":requested,"until":now()+configuration[if tracking { if scale_out {"ScaleOutCooldown"} else {"ScaleInCooldown"} } else {"Cooldown"}].as_f64().expect("cooldown"),"event":event["EventId"],"batch":batch});
     if scale_out {
         db.execute("UPDATE application_scaling_policies SET movement='{}' WHERE account=?1 AND region=?2 AND resource=?3 AND json_extract(movement,'$.from')>json_extract(movement,'$.to')",params![ctx.account,ctx.region,resource])?;
     }
