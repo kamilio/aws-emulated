@@ -1,4 +1,5 @@
 //! Persistent imported certificates, independently selectable from other services.
+mod export;
 mod issuance;
 use crate::{Context, Error, Store};
 use base64::{
@@ -268,6 +269,7 @@ fn in_use(db: &Connection, ctx: &Context, arn: &str) -> Result<Vec<String>, Erro
     Ok(result)
 }
 fn describe(db: &Connection, ctx: &Context, mut doc: Value) -> Result<Value, Error> {
+    doc.as_object_mut().expect("certificate").remove("Exported");
     doc["InUseBy"] = json!(in_use(db, ctx, required(&doc, "CertificateArn")?)?);
     if doc["NotAfter"].as_i64().is_some_and(|t| t <= now()) {
         doc["Status"] = json!("EXPIRED")
@@ -307,10 +309,13 @@ fn tag_values(tags: BTreeMap<String, String>) -> Result<Value, Error> {
             .collect::<Vec<_>>()
     ))
 }
-/// Handle the ACM JSON 1.1 protocol. Private keys are never returned by read APIs.
+/// Handle ACM JSON 1.1; private keys leave the service only through encrypted export.
 pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
     if action == "RequestCertificate" {
         return issuance::request(store, ctx, input);
+    }
+    if action == "ExportCertificate" {
+        return export::certificate(store, ctx, input);
     }
     let mut db = store.lock()?;
     let tx = db.transaction()?;
@@ -425,7 +430,13 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                     ("CertificateTransparencyLoggingPreference", Some("ENABLED" | "DISABLED")) => {
                         doc["Options"][key] = value.clone();
                     }
-                    ("Export", Some("DISABLED")) => {}
+                    ("Export", Some(value @ ("ENABLED" | "DISABLED"))) => {
+                        if doc["Options"]["Export"].as_str().unwrap_or("DISABLED") != value {
+                            return Err(invalid(
+                                "Export cannot be changed after certificate creation",
+                            ));
+                        }
+                    }
                     _ => return Err(Error::unsupported("Imported certificate option")),
                 }
             }
@@ -507,6 +518,12 @@ fn list(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
             return Err(invalid("Invalid Includes filter"));
         }
     }
+    if includes
+        .get("exportOption")
+        .is_some_and(|value| !matches!(value.as_str(), Some("ENABLED" | "DISABLED")))
+    {
+        return Err(invalid("Invalid exportOption filter"));
+    }
     let keys = includes
         .get("keyTypes")
         .cloned()
@@ -514,7 +531,9 @@ fn list(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
     let mut stmt=db.prepare("SELECT document FROM acm_certificates WHERE account=?1 AND region=?2 ORDER BY json_extract(document,'$.CreatedAt'),arn")?;
     let mut rows = vec![];
     for row in stmt.query_map(params![ctx.account, ctx.region], |r| r.get::<_, String>(0))? {
-        let doc = describe(db, ctx, serde_json::from_str(&row?)?)?;
+        let stored: Value = serde_json::from_str(&row?)?;
+        let exported = stored["Exported"].as_bool().unwrap_or(false);
+        let doc = describe(db, ctx, stored)?;
         if !keys
             .as_array()
             .expect("validated keys")
@@ -531,9 +550,9 @@ fn list(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
             }
         }
         if includes.get("managedBy").is_some()
-            || includes
-                .get("exportOption")
-                .is_some_and(|v| v != "DISABLED")
+            || includes.get("exportOption").is_some_and(|v| {
+                v.as_str() != Some(doc["Options"]["Export"].as_str().unwrap_or("DISABLED"))
+            })
         {
             continue;
         }
@@ -576,8 +595,8 @@ fn list(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
             json!(sans.iter().take(100).collect::<Vec<_>>());
         summary["HasAdditionalSubjectAlternativeNames"] = json!(sans.len() > 100);
         summary["InUse"] = json!(!doc["InUseBy"].as_array().expect("users").is_empty());
-        summary["Exported"] = json!(false);
-        summary["ExportOption"] = json!("DISABLED");
+        summary["Exported"] = json!(exported);
+        summary["ExportOption"] = json!(doc["Options"]["Export"].as_str().unwrap_or("DISABLED"));
         for field in ["KeyUsages", "ExtendedKeyUsages"] {
             summary[field] = json!(
                 doc[field]
@@ -617,14 +636,14 @@ fn list(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
     Ok(result)
 }
 
-/// Dispatch requests without running RSA key generation on an async runtime worker.
+/// Keep key generation and export key derivation off async runtime workers.
 pub async fn dispatch(
     store: std::sync::Arc<Store>,
     ctx: Context,
     action: String,
     input: Value,
 ) -> Result<Value, Error> {
-    if action == "RequestCertificate" {
+    if matches!(action.as_str(), "RequestCertificate" | "ExportCertificate") {
         tokio::task::spawn_blocking(move || handle(&store, &ctx, &action, &input))
             .await
             .map_err(|e| Error::internal(e.to_string()))?

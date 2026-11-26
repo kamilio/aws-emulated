@@ -39,7 +39,7 @@ fn options(input: &Value) -> Result<Value, Error> {
                 ("CertificateTransparencyLoggingPreference", Some("ENABLED" | "DISABLED")) => {
                     options[name] = value.clone()
                 }
-                ("Export", Some("DISABLED")) => {}
+                ("Export", Some("ENABLED" | "DISABLED")) => options[name] = value.clone(),
                 _ => return Err(Error::unsupported("Requested ACM certificate option")),
             }
         }

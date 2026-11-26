@@ -6,6 +6,7 @@ terraform {
 }
 variable "endpoint" { default = "http://127.0.0.1:4566" }
 variable "revision" { default = "one" }
+variable "export" { default = "DISABLED" }
 variable "domain" { default = "app.example.com" }
 provider "aws" {
   region                      = "us-east-1"
@@ -22,7 +23,10 @@ resource "aws_acm_certificate" "app" {
   subject_alternative_names = ["*.example.com", "example.com"]
   validation_method         = "DNS"
   key_algorithm             = "EC_prime256v1"
-  options { certificate_transparency_logging_preference = "DISABLED" }
+  options {
+    certificate_transparency_logging_preference = "DISABLED"
+    export                                      = var.export
+  }
   tags = { Revision = var.revision }
   lifecycle { create_before_destroy = true }
 }
