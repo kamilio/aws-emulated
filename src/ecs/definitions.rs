@@ -274,7 +274,7 @@ fn validate(value: &mut Value) -> Result<(), Error> {
         required(container, "image")?;
         secrets::validate(container)?;
         health::validate(container)?;
-        dependencies::validate_timeout(container)?;
+        dependencies::validate_timeouts(container)?;
         if container.get("essential").is_none() {
             container["essential"] = json!(true);
         }
@@ -371,8 +371,10 @@ fn validate(value: &mut Value) -> Result<(), Error> {
             .iter()
             .all(|c| {
                 c["privileged"] != true
-                    && c.get("startTimeout")
-                        .is_none_or(|v| v.as_u64().is_some_and(|v| (2..=120).contains(&v)))
+                    && ["startTimeout", "stopTimeout"].iter().all(|field| {
+                        c.get(*field)
+                            .is_none_or(|v| v.as_u64().is_some_and(|v| (2..=120).contains(&v)))
+                    })
                     && ["links", "dockerSecurityOptions", "extraHosts"]
                         .iter()
                         .all(|field| {

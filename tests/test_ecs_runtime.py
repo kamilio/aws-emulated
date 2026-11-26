@@ -56,7 +56,7 @@ def empty(owner):
 
 
 def app(api, **kwargs):
-    return definition(api, cpu='256', memory='128', tags=[{'key': 'component', 'value': 'web'}], containerDefinitions=[{'name': 'web', 'image': IMAGE, 'entryPoint': ['python3', '-u', '-c'], 'command': [SERVER], 'memory': 64, 'cpu': 128, 'environment': [{'name': 'ENVIRONMENT', 'value': 'original'}], 'portMappings': [{'containerPort': 8080}]}], **kwargs)
+    return definition(api, cpu='256', memory='128', tags=[{'key': 'component', 'value': 'web'}], containerDefinitions=[{'name': 'web', 'image': IMAGE, 'entryPoint': ['python3', '-u', '-c'], 'command': [SERVER], 'memory': 64, 'cpu': 128, 'stopTimeout': 2, 'environment': [{'name': 'ENVIRONMENT', 'value': 'original'}], 'portMappings': [{'containerPort': 8080}]}], **kwargs)
 
 
 def test_real_container_http_overrides_replay_crash_adoption_and_cleanup(runtime, emulator):

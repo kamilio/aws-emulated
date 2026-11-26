@@ -356,8 +356,17 @@ impl Tasks {
         Ok(result)
     }
     pub(super) async fn command(&self, args: &[String]) -> Result<Vec<u8>, Error> {
+        // A configured stop grace can exceed the ordinary Docker request limit.
+        // Leave time for the native grace period and force-kill cleanup to finish.
+        let timeout = if args.first().is_some_and(|v| v == "stop") {
+            args.get(2)
+                .and_then(|v| v.parse::<u64>().ok())
+                .map_or(120, |v| v.saturating_add(30).max(120))
+        } else {
+            120
+        };
         let output = tokio::time::timeout(
-            Duration::from_secs(120),
+            Duration::from_secs(timeout),
             Command::new(&self.docker)
                 .args(args)
                 .kill_on_drop(true)
@@ -680,7 +689,8 @@ impl Tasks {
             {
                 let timeout = definitions[index]["stopTimeout"]
                     .as_u64()
-                    .unwrap_or(5)
+                    .filter(|v| *v > 0)
+                    .unwrap_or(30)
                     .to_string();
                 self.command(&["stop".into(), "-t".into(), timeout, name.clone()])
                     .await?;
@@ -1209,7 +1219,7 @@ pub(super) fn validate_run(input: &Value, definition: &Value) -> Result<(), Erro
         logs::validate(container, launch)?;
         secrets::validate_run(container)?;
         health::validate(container)?;
-        dependencies::validate_timeout(container)?;
+        dependencies::validate_timeouts(container)?;
         for field in [
             "environmentFiles",
             "repositoryCredentials",

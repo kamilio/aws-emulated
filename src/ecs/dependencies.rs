@@ -1,11 +1,13 @@
 use super::*;
 
-pub(super) fn validate_timeout(container: &Value) -> Result<(), Error> {
-    if container
-        .get("startTimeout")
-        .is_some_and(|v| !v.as_u64().is_some_and(|v| v <= i32::MAX as u64))
-    {
-        return Err(invalid("Invalid container startTimeout"));
+pub(super) fn validate_timeouts(container: &Value) -> Result<(), Error> {
+    for field in ["startTimeout", "stopTimeout"] {
+        if container
+            .get(field)
+            .is_some_and(|v| !v.as_u64().is_some_and(|v| v <= i32::MAX as u64))
+        {
+            return Err(invalid(format!("Invalid container {field}")));
+        }
     }
     Ok(())
 }
