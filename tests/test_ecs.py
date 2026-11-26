@@ -151,3 +151,18 @@ def test_invalid_definitions_do_not_consume_revisions(emulator, change):
     assert definition(api)['revision'] == 1
     with sqlite3.connect(database) as db:
         assert db.execute('SELECT count(*) FROM ecs_task_definitions').fetchone()[0] == 1
+
+
+def test_persisted_timestamp_keeps_precision_in_reduced_builds(emulator):
+    import json
+    from datetime import datetime, timezone
+    _, endpoint, database = start(emulator)
+    api = client(endpoint)
+    definition(api)
+    # This stored timestamp previously shifted by one microsecond in ECS-only builds.
+    stamp = 1795714961.8501477
+    with sqlite3.connect(database) as db:
+        document = json.loads(db.execute('SELECT document FROM ecs_task_definitions').fetchone()[0])
+        document['registeredAt'] = stamp
+        db.execute('UPDATE ecs_task_definitions SET document=?', (json.dumps(document),))
+    assert api.describe_task_definition(taskDefinition='app')['taskDefinition']['registeredAt'] == datetime.fromtimestamp(stamp, timezone.utc)
