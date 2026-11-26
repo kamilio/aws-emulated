@@ -72,16 +72,16 @@ pub(super) fn task(resource: &str) -> Result<(&str, &str, bool), Error> {
     }
     Ok((service, action, sdk))
 }
-pub(super) fn validate(raw: &str) -> Result<Value, Error> {
+pub(super) fn validate(raw: &str, express: bool) -> Result<Value, Error> {
     if raw.is_empty() || raw.len() > 1024 * 1024 {
         return Err(bad("Definition must contain 1 to 1048576 bytes"));
     }
     let definition: Value =
         serde_json::from_str(raw).map_err(|e| bad(format!("Invalid definition JSON: {e}")))?;
-    graph(&definition, 0)?;
+    graph(&definition, 0, express)?;
     Ok(definition)
 }
-fn graph(definition: &Value, depth: usize) -> Result<(), Error> {
+fn graph(definition: &Value, depth: usize, express: bool) -> Result<(), Error> {
     if depth > 32 {
         return Err(bad("Nested workflows exceed the local depth limit of 32"));
     }
@@ -308,6 +308,16 @@ fn graph(definition: &Value, depth: usize) -> Result<(), Error> {
         }
         match kind {
             "Task" => {
+                if express
+                    && state
+                        .get("Resource")
+                        .and_then(Value::as_str)
+                        .is_some_and(callbacks::is_callback)
+                {
+                    return Err(bad(format!(
+                        "Express state machine does not support '.waitForTaskToken' service integration in state {n}"
+                    )));
+                }
                 task(
                     state
                         .get("Resource")
@@ -369,7 +379,7 @@ fn graph(definition: &Value, depth: usize) -> Result<(), Error> {
                     .filter(|branches| !branches.is_empty())
                     .ok_or_else(|| bad("Parallel requires nonempty Branches"))?;
                 for branch in branches {
-                    graph(branch, depth + 1)?;
+                    graph(branch, depth + 1, express)?;
                 }
             }
             "Map" => {
@@ -417,7 +427,7 @@ fn graph(definition: &Value, depth: usize) -> Result<(), Error> {
                         return Err(Error::unsupported("Distributed Map processing"));
                     }
                 }
-                graph(&Value::Object(processor), depth + 1)?;
+                graph(&Value::Object(processor), depth + 1, express)?;
             }
             "Choice" => {
                 let choices = state

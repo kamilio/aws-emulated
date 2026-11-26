@@ -29,6 +29,9 @@ pub(super) fn history(
     kind: &str,
     details: Value,
 ) -> Result<(), Error> {
+    if express::is_execution(execution) {
+        return Ok(());
+    }
     let previous: i64 = db.query_row(
         "SELECT COALESCE(max(id),0) FROM stepfunctions_history WHERE execution=?1",
         [execution],
@@ -151,7 +154,7 @@ fn complete(
             details["cause"] = json!(error.message);
         }
     }
-    if status == "SUCCEEDED" {
+    if status == "SUCCEEDED" && !express::is_execution(required(doc, "executionArn")?) {
         doc["redriveStatusReason"] = json!("Execution is SUCCEEDED and cannot be redriven");
     }
     db.execute("UPDATE stepfunctions_executions SET available=?2 WHERE arn IN (SELECT execution FROM stepfunctions_tasks WHERE child=?1) AND status='RUNNING'",params![required(doc,"executionArn")?,now()])?;
@@ -173,9 +176,16 @@ pub(super) fn handle(
     action: &str,
     input: &Value,
 ) -> Result<Value, Error> {
-    if action == "StartExecution" {
+    if matches!(action, "StartExecution" | "StartSyncExecution") {
         let resource_arn = required(input, "stateMachineArn")?;
         let (snapshot, version, alias) = versions::resolve(db, ctx, resource_arn, true)?;
+        let express = snapshot["type"] == "EXPRESS";
+        if action == "StartSyncExecution" && !express {
+            return Err(Error::new(
+                "StateMachineTypeNotSupported",
+                "StartSyncExecution requires an Express state machine",
+            ));
+        }
         let machine_name = required(&snapshot, "name")?;
         let generated = uuid::Uuid::new_v4().to_string();
         let n = input
@@ -194,7 +204,15 @@ pub(super) fn handle(
             .unwrap_or("{}");
         let data = payload(raw)?;
         let base = arn(ctx, "stateMachine", machine_name);
-        let execution_arn = arn(ctx, "execution", &format!("{machine_name}:{n}"));
+        let execution_arn = if express {
+            arn(
+                ctx,
+                "express",
+                &format!("{machine_name}:{n}:{}", uuid::Uuid::new_v4()),
+            )
+        } else {
+            arn(ctx, "execution", &format!("{machine_name}:{n}"))
+        };
         let previous: Option<String> = db
             .query_row(
                 "SELECT document FROM stepfunctions_executions WHERE arn=?1",
@@ -217,6 +235,11 @@ pub(super) fn handle(
         let clock = now();
         let definition: Value = serde_json::from_str(required(&snapshot, "definition")?)?;
         let mut doc = json!({"executionArn":execution_arn,"stateMachineArn":base,"name":n,"status":"RUNNING","startDate":clock,"input":raw,"inputDetails":{"included":true},"redriveCount":0,"redriveStatus":"NOT_REDRIVABLE","redriveStatusReason":"Execution redrive is not supported locally"});
+        if express {
+            for field in ["redriveCount", "redriveStatus", "redriveStatusReason"] {
+                doc.as_object_mut().expect("execution").remove(field);
+            }
+        }
         if let Some(version) = version {
             doc["stateMachineVersionArn"] = json!(version);
         }
@@ -240,8 +263,13 @@ pub(super) fn handle(
         let resource_arn = required(input, "stateMachineArn")?;
         let selected = resource(ctx, resource_arn, "stateMachine")?;
         let n = selected.split(':').next().expect("name");
-        machine(db, ctx, n)?;
-        let mut stmt=db.prepare("SELECT document FROM stepfunctions_executions WHERE account=?1 AND region=?2 AND machine=?3 ORDER BY created DESC,arn")?;
+        if machine(db, ctx, n)?["type"] == "EXPRESS" {
+            return Err(Error::new(
+                "StateMachineTypeNotSupported",
+                "ListExecutions does not support Express workflows",
+            ));
+        }
+        let mut stmt=db.prepare("SELECT document FROM stepfunctions_executions WHERE account=?1 AND region=?2 AND machine=?3 AND json_extract(snapshot,'$.type')='STANDARD' ORDER BY created DESC,arn")?;
         let mut values = Vec::new();
         for row in stmt.query_map(
             params![ctx.account, ctx.region, arn(ctx, "stateMachine", n)],
@@ -279,6 +307,25 @@ pub(super) fn handle(
         return page(ctx, action, input, values, "executions");
     }
     let resource_arn = required(input, "executionArn")?;
+    if express::is_execution(resource_arn) {
+        resource(ctx, resource_arn, "express")?;
+        return Err(
+            if matches!(
+                action,
+                "DescribeExecution" | "DescribeStateMachineForExecution"
+            ) {
+                Error::new(
+                    "ExecutionDoesNotExist",
+                    "Express execution details are not available",
+                )
+            } else {
+                Error::new(
+                    "InvalidArn",
+                    "This action does not support Express execution ARNs",
+                )
+            },
+        );
+    }
     let mut doc = execution(db, ctx, resource_arn)?;
     match action {
         "DescribeExecution" => Ok(doc),
@@ -591,6 +638,19 @@ pub(super) fn step(
         )?;
         runtime["entered"] = json!(true);
         runtime["enteredAt"] = json!(clock);
+    }
+    if kind == "Task" && snapshot["type"] == "EXPRESS" {
+        let resource = required(state, "Resource")?;
+        if activities::is_activity(resource)
+            || callbacks::is_callback(resource)
+            || resource.ends_with(".sync")
+            || resource.ends_with(".sync:2")
+        {
+            return Err(Error::new(
+                "States.Runtime",
+                "Express workflows do not support activities, .sync or .waitForTaskToken tasks",
+            ));
+        }
     }
     let mut context = context(doc, snapshot, runtime)?;
     if kind == "Task"
@@ -1017,6 +1077,7 @@ pub fn tick(store: &Store) -> Result<usize, Error> {
         let mut doc: Value = serde_json::from_str(&document)?;
         let snapshot: Value = serde_json::from_str(&snapshot)?;
         let mut runtime: Value = serde_json::from_str(&runtime)?;
+        let express = snapshot["type"] == "EXPRESS";
         let history_count: i64 = tx.query_row(
             "SELECT count(*) FROM stepfunctions_history WHERE execution=?1",
             [&arn],
@@ -1024,7 +1085,10 @@ pub fn tick(store: &Store) -> Result<usize, Error> {
         )?;
         let definition: Value = serde_json::from_str(required(&snapshot, "definition")?)?;
         let deadline = doc["startDate"].as_f64().expect("start")
-            + definition["TimeoutSeconds"].as_f64().unwrap_or(31536000.0);
+            + definition["TimeoutSeconds"]
+                .as_f64()
+                .unwrap_or(31536000.0)
+                .min(if express { 300.0 } else { 31536000.0 });
         let outcome = if clock >= deadline {
             branches::cancel(&tx, &arn, &runtime)?;
             complete(
@@ -1038,7 +1102,7 @@ pub fn tick(store: &Store) -> Result<usize, Error> {
                 )),
             )?;
             Ok(clock)
-        } else if history_count >= 24999 {
+        } else if !express && history_count >= 24999 {
             Err(Error::new(
                 "States.HistoryLimitExceeded",
                 "Execution history exceeded its local limit",
@@ -1065,7 +1129,8 @@ pub fn tick(store: &Store) -> Result<usize, Error> {
                 clock
             }
         };
-        if doc["status"] == "RUNNING"
+        if !express
+            && doc["status"] == "RUNNING"
             && runtime.get("outcome").is_none()
             && available > clock
             && tx.query_row(

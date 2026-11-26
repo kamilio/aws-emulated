@@ -13,7 +13,7 @@ ROLE = 'arn:aws:iam::000000000000:role/workflows'
 
 
 def client(endpoint, account='test', region='us-east-1'):
-    return boto3.client('stepfunctions', endpoint_url=endpoint, region_name=region, aws_access_key_id=account, aws_secret_access_key='test', config=Config(retries={'max_attempts': 0}, parameter_validation=False))
+    return boto3.client('stepfunctions', endpoint_url=endpoint, region_name=region, aws_access_key_id=account, aws_secret_access_key='test', config=Config(retries={'max_attempts': 0}, parameter_validation=False, inject_host_prefix=False))
 
 
 def machine(api, states=None, name='workflow', **kwargs):
@@ -210,7 +210,7 @@ def test_definition_validation_and_explicit_unsupported_features(emulator):
         with pytest.raises(ClientError, match='InvalidDefinition'): api.create_state_machine(name='invalid', definition=definition, roleArn=ROLE)
     for state in [{'Type': 'Map', 'ItemProcessor': {'ProcessorConfig': {'Mode': 'DISTRIBUTED'}, 'StartAt': 'Done', 'States': {'Done': {'Type': 'Succeed'}}}, 'End': True}, {'Type': 'Task', 'Resource': 'arn:aws:states:::ecs:runTask', 'End': True}]:
         with pytest.raises(ClientError, match='NotImplemented'): machine(api, {'Unsupported': state})
-    with pytest.raises(ClientError, match='NotImplemented'): machine(api, type='EXPRESS')
+    with pytest.raises(ClientError, match='ValidationException'): machine(api, type='INVALID')
     assert api.list_state_machines()['stateMachines'] == []
 
 

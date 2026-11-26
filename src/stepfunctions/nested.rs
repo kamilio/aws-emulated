@@ -68,6 +68,20 @@ pub(super) fn invoke(
         .as_str()
         .filter(|value| !value.is_empty())
         .ok_or_else(|| task_error(Error::new("InvalidArn", "StateMachineArn is required"), sdk))?;
+    if matches!(action, "startExecution.sync" | "startExecution.sync:2")
+        && versions::resolve(db, ctx, machine, true)
+            .map_err(|error| task_error(error, sdk))?
+            .0["type"]
+            == "EXPRESS"
+    {
+        return Err(task_error(
+            Error::new(
+                "NotImplemented",
+                "Synchronous nested Express integration is not supported",
+            ),
+            sdk,
+        ));
+    }
     let payload = match input.get("Input") {
         None => "{}".to_owned(),
         Some(Value::Null) if sdk => "{}".to_owned(),

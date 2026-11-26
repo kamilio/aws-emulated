@@ -11,6 +11,7 @@ mod callbacks;
 mod data;
 mod definition;
 mod executions;
+mod express;
 mod nested;
 mod tasks;
 mod versions;
@@ -173,7 +174,7 @@ fn configuration(ctx: &Context, input: &Value, document: &mut Value) -> Result<(
         let raw = raw
             .as_str()
             .ok_or_else(|| invalid("definition must be a string"))?;
-        definition::validate(raw)?;
+        definition::validate(raw, document["type"] == "EXPRESS")?;
         document["definition"] = json!(raw);
     }
     if let Some(log) = input.get("loggingConfiguration") {
@@ -231,6 +232,9 @@ pub async fn dispatch(
     action: &str,
     input: &Value,
 ) -> Result<Value, Error> {
+    if action == "StartSyncExecution" {
+        return express::start_sync(store, ctx, input).await;
+    }
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
     loop {
         let result = handle(store, ctx, action, input)?;
@@ -268,8 +272,11 @@ fn request(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Resul
                 .get("type")
                 .and_then(Value::as_str)
                 .unwrap_or("STANDARD");
-            if kind != "STANDARD" {
-                return Err(Error::unsupported("Step Functions Express workflows"));
+            if input
+                .get("type")
+                .is_some_and(|value| value != "STANDARD" && value != "EXPRESS")
+            {
+                return Err(invalid("type must be STANDARD or EXPRESS"));
             }
             let mut doc = json!({"stateMachineArn":arn(ctx,"stateMachine",n),"name":n,"type":kind,"status":"ACTIVE","creationDate":now(),"revisionId":uuid::Uuid::new_v4().to_string(),"versionCount":0,"loggingConfiguration":{"level":"OFF","includeExecutionData":false},"tracingConfiguration":{"enabled":false},"encryptionConfiguration":{"type":"AWS_OWNED_KEY"}});
             configuration(ctx, input, &mut doc)?;
@@ -357,7 +364,13 @@ fn request(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Resul
             page(ctx, action, input, values, "stateMachines")
         }
         "ValidateStateMachineDefinition" => {
-            match definition::validate(required(input, "definition")?) {
+            if input
+                .get("type")
+                .is_some_and(|value| value != "STANDARD" && value != "EXPRESS")
+            {
+                return Err(invalid("type must be STANDARD or EXPRESS"));
+            }
+            match definition::validate(required(input, "definition")?, input["type"] == "EXPRESS") {
                 Ok(_) => Ok(json!({"result":"OK","diagnostics":[],"truncated":false})),
                 Err(error) if error.code == "InvalidDefinition" => Ok(
                     json!({"result":"FAIL","diagnostics":[{"severity":"ERROR","code":"INVALID_DEFINITION","message":error.message}],"truncated":false}),

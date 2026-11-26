@@ -831,8 +831,7 @@ impl Store {
             CREATE TABLE IF NOT EXISTS stepfunctions_executions (
                 arn TEXT PRIMARY KEY, account TEXT NOT NULL, region TEXT NOT NULL, machine TEXT NOT NULL, name TEXT NOT NULL,
                 document TEXT NOT NULL, snapshot TEXT NOT NULL, runtime TEXT NOT NULL,
-                status TEXT NOT NULL, available REAL NOT NULL, created REAL NOT NULL,
-                UNIQUE(account,region,machine,name)
+                status TEXT NOT NULL, available REAL NOT NULL, created REAL NOT NULL
             );
             CREATE INDEX IF NOT EXISTS stepfunctions_executions_due ON stepfunctions_executions(status,available);
             CREATE TABLE IF NOT EXISTS stepfunctions_activities (
@@ -857,6 +856,7 @@ impl Store {
         )?;
         #[cfg(feature = "stepfunctions")]
         {
+            stepfunctions_execution_names(&connection)?;
             if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('stepfunctions_tasks') WHERE name='child')", [], |row|row.get::<_,bool>(0))? {
                 connection.execute("ALTER TABLE stepfunctions_tasks ADD COLUMN child TEXT", [])?;
             }
@@ -986,4 +986,40 @@ fn lambda_mapping_topics(connection: &Connection) -> rusqlite::Result<()> {
         result?;
     }
     connection.execute_batch("CREATE UNIQUE INDEX IF NOT EXISTS lambda_mapping_target ON lambda_mappings(account,region,source,name,version,CASE WHEN source LIKE 'arn:%:kafka:%' THEN COALESCE(json_extract(document,'$.Topics[0]'),'') ELSE '' END);")
+}
+
+// Express names are reusable; Standard names remain unique through their execution ARN.
+// Rebuild without cascading into pending tasks, callback tokens or history.
+#[cfg(feature = "stepfunctions")]
+fn stepfunctions_execution_names(connection: &Connection) -> rusqlite::Result<()> {
+    let old: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_index_list('stepfunctions_executions') WHERE origin='u')",
+        [], |row| row.get(0),
+    )?;
+    if !old {
+        return Ok(());
+    }
+    connection.pragma_update(None, "foreign_keys", false)?;
+    let result = (|| -> rusqlite::Result<()> {
+        let tx = connection.unchecked_transaction()?;
+        tx.execute_batch("CREATE TABLE stepfunctions_executions_new (
+            arn TEXT PRIMARY KEY, account TEXT NOT NULL, region TEXT NOT NULL, machine TEXT NOT NULL, name TEXT NOT NULL,
+            document TEXT NOT NULL, snapshot TEXT NOT NULL, runtime TEXT NOT NULL,
+            status TEXT NOT NULL, available REAL NOT NULL, created REAL NOT NULL);
+            INSERT INTO stepfunctions_executions_new SELECT * FROM stepfunctions_executions;
+            DROP TABLE stepfunctions_executions;
+            ALTER TABLE stepfunctions_executions_new RENAME TO stepfunctions_executions;
+            CREATE INDEX stepfunctions_executions_due ON stepfunctions_executions(status,available);")?;
+        let broken: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_foreign_key_check)",
+            [],
+            |row| row.get(0),
+        )?;
+        if broken {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        tx.commit()
+    })();
+    connection.pragma_update(None, "foreign_keys", true)?;
+    result
 }
