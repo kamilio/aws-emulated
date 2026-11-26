@@ -14,6 +14,10 @@ required-features = ["cli"]
 name = "s3"
 required-features = ["s3"]
 
+[[example]]
+name = "sqs"
+required-features = ["sqs"]
+
 [features]
 default = ["scheduler", "cognito", "servicediscovery", "applicationautoscaling", "ecr", "ecs", "cli", "s3", "sqs", "ec2", "autoscaling", "elbv2", "acm", "route53", "elasticache", "msk", "sts", "kms", "secretsmanager", "iam", "ssm", "sns", "dynamodb", "kinesis", "lambda", "logs", "rds", "cloudwatch", "eventbridge", "stepfunctions", "apigatewayv2"]
 scheduler = ["dep:chrono", "dep:chrono-tz", "dep:croner", "dep:regex", "dep:base64", "dep:sha2", "dep:percent-encoding"]

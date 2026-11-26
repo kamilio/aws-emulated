@@ -12,6 +12,93 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+struct HttpState {
+    store: Store,
+    endpoint: String,
+    messages: tokio::sync::Notify,
+}
+
+/// Open a persistent SQS endpoint with JSON and Query protocol support.
+///
+/// Call within a Tokio runtime. Background message redrive stops when the router
+/// and outstanding requests are dropped. No other AWS service or runtime starts.
+pub fn router(
+    data: impl AsRef<std::path::Path>,
+    endpoint: &str,
+) -> Result<axum::Router, Box<dyn std::error::Error>> {
+    use axum::{
+        body::Bytes,
+        extract::State,
+        http::{HeaderMap, Method, Uri},
+    };
+    use std::sync::Arc;
+    let endpoint = url::Url::parse(endpoint)?;
+    if !matches!(endpoint.scheme(), "http" | "https")
+        || endpoint.host_str().is_none()
+        || endpoint.path() != "/"
+        || endpoint.query().is_some()
+        || endpoint.fragment().is_some()
+        || !endpoint.username().is_empty()
+        || endpoint.password().is_some()
+    {
+        return Err("SQS endpoint must be an HTTP(S) origin".into());
+    }
+    let runtime = tokio::runtime::Handle::try_current()?;
+    let state = Arc::new(HttpState {
+        store: Store::open(data.as_ref())?,
+        endpoint: endpoint.as_str().trim_end_matches('/').to_owned(),
+        messages: tokio::sync::Notify::new(),
+    });
+    let worker = Arc::downgrade(&state);
+    runtime.spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_millis(100));
+        loop {
+            interval.tick().await;
+            let Some(state) = worker.upgrade() else { break };
+            match tick(&state.store) {
+                Ok(count) if count > 0 => state.messages.notify_waiters(),
+                Ok(_) => {}
+                Err(error) => tracing::error!(%error, "SQS message move failed"),
+            }
+        }
+    });
+    Ok(axum::Router::new()
+        .fallback(
+            |State(state): State<Arc<HttpState>>,
+             method: Method,
+             uri: Uri,
+             headers: HeaderMap,
+             body: Bytes| async move {
+                if !matches!(method, Method::GET | Method::POST) {
+                    return Error::unsupported("SQS HTTP method").json_response();
+                }
+                let request = match crate::protocol::Request::parse(&method, &uri, &headers, &body)
+                {
+                    Ok(request) => request,
+                    Err(error) => return error.json_response(),
+                };
+                let mut ctx = Context::from_request(&headers, &uri, &state.endpoint);
+                let result = if request.service != "sqs" {
+                    Err(Error::unsupported("Only SQS is enabled on this router"))
+                } else if let Err(error) = ctx.resolve_credentials(&state.store, &headers, &uri) {
+                    Err(error)
+                } else {
+                    handle(
+                        &state.store,
+                        &state.messages,
+                        &ctx,
+                        &request.action,
+                        request.input,
+                    )
+                    .await
+                };
+                crate::protocol::respond("sqs", &request.action, request.query, result)
+            },
+        )
+        .layer(axum::extract::DefaultBodyLimit::max(128 * 1024 * 1024))
+        .with_state(state))
+}
+
 type Attributes = BTreeMap<String, String>;
 
 struct Queue {
