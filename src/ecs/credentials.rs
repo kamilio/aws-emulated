@@ -171,10 +171,7 @@ impl Tasks {
             let task: Value = serde_json::from_str(&doc)?;
             let internal: Value = serde_json::from_str(&internal)?;
             let credentials = &internal["credentials"];
-            if task["desiredStatus"] != "RUNNING"
-                || task["lastStatus"] == "STOPPED"
-                || token.is_empty()
-                || credentials["token"] != token
+            if task["lastStatus"] == "STOPPED" || token.is_empty() || credentials["token"] != token
             {
                 return Err(denied());
             }

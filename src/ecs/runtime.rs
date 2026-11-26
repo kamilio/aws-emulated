@@ -1112,7 +1112,7 @@ fn load_task(db: &Connection, ctx: &Context, cluster: &str, id: &str) -> Result<
     serde_json::from_str(&saved.ok_or_else(|| invalid("Task not found"))?).map_err(Into::into)
 }
 fn save_task(db: &Connection, task: &Value) -> Result<(), Error> {
-    if task["desiredStatus"] == "STOPPED" {
+    if task["lastStatus"] == "STOPPED" {
         credentials::revoke(db, required(task, "taskArn")?)?;
     }
     db.execute(

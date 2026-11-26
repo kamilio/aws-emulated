@@ -93,10 +93,13 @@ def test_real_sdk_role_discovery_sqs_refresh_restart_and_revocation(runtime, emu
     assert newest['AccessKeyId']!=refreshed['AccessKeyId']
     assert sdk(native)['Arn']==first['Arn']
     ecs.stop_task(cluster='app',task=arn)
+    assert endpoint_credentials(endpoint,credential).status_code==200
+    for value in [original,newest]:
+        assert api(endpoint,'sts',credentials=value).get_caller_identity()['Arn']==first['Arn']
+    wait(ecs,arn,'STOPPED'); released(ec2,owner,subnet)
     assert endpoint_credentials(endpoint,credential).status_code==403
     for value in [original,newest]:
         with pytest.raises(ClientError): api(endpoint,'sts',credentials=value).get_caller_identity()
-    wait(ecs,arn,'STOPPED'); released(ec2,owner,subnet)
     with sqlite3.connect(database) as db:
         assert db.execute("SELECT count(*) FROM local_credentials WHERE json_extract(document,'$.SessionSourceArn')=? AND json_extract(document,'$.Status')!='Inactive'",[arn]).fetchone()[0]==0
     ec2.delete_security_group(GroupId=group); ec2.delete_subnet(SubnetId=subnet); ec2.delete_vpc(VpcId=vpc)
@@ -178,6 +181,11 @@ def test_role_task_cleanup_and_session_revocation_with_iam_sts_ec2_disabled(runt
     from test_ecs_runtime import empty
     empty(owner)
     assert docker('network','ls','-q','--filter','label=aws-emulated.ecs.owner='+owner).strip()==''
+    from test_ecs_logs import until
+    def interfaces_released():
+        with sqlite3.connect(database) as db:
+            return db.execute("SELECT count(*) FROM ec2_resources WHERE kind='network-interface'").fetchone()[0] == 0
+    until(interfaces_released)
     process.kill(); process.wait(timeout=15); emulator()
     with pytest.raises(ClientError): api(endpoint,'sts',credentials=session).get_caller_identity()
     assert not ec2.describe_network_interfaces()['NetworkInterfaces']
@@ -206,7 +214,7 @@ def test_bridge_and_host_roles_share_recoverable_proxy_with_distinct_container_a
     ecs=client(endpoint); ecs.create_cluster(clusterName='app'); role_arn=role(api(endpoint,'iam'))
     arns=[]
     for index,mode in enumerate(modes):
-        value=definition(ecs,family='app-'+str(index),networkMode=mode,taskRoleArn=role_arn,containerDefinitions=[{'name':name,'image':IMAGE,'memory':64,'entryPoint':['python3','-u','-c'],'command':['import time;time.sleep(600)']} for name in ['app','worker']])
+        value=definition(ecs,family='app-'+str(index),networkMode=mode,taskRoleArn=role_arn,containerDefinitions=[{'name':name,'image':IMAGE,'memory':64,'stopTimeout':2,'entryPoint':['python3','-u','-c'],'command':['import time;time.sleep(600)']} for name in ['app','worker']])
         arns.append(ecs.run_task(cluster='app',taskDefinition=value['taskDefinitionArn'])['tasks'][0]['taskArn'])
     tasks=[wait(ecs,arn,'RUNNING') for arn in arns]
     natives={c['runtimeId'] for t in tasks for c in t['containers']}
