@@ -203,7 +203,7 @@ fn missing() -> Error {
     Error::new("ClientException", "Unable to describe task definition")
 }
 
-fn validate(value: &mut Value) -> Result<(), Error> {
+pub(super) fn validate(value: &mut Value) -> Result<(), Error> {
     let network = value
         .get("networkMode")
         .map_or(Ok("bridge"), |v| {

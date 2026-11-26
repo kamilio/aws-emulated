@@ -153,7 +153,8 @@ impl Tasks {
                 let strategy = strategy.as_array().expect("validated strategy");
                 let mut launch_request = input.clone();
                 launch_request["capacityProviderStrategy"] = json!(strategy);
-                let definition = definitions::load(&tx, ctx, required(input, "taskDefinition")?)?;
+                let mut definition =
+                    definitions::load(&tx, ctx, required(input, "taskDefinition")?)?;
                 if definition["status"] != "ACTIVE"
                     && !(service
                         && matches!(
@@ -162,6 +163,15 @@ impl Tasks {
                         ))
                 {
                     return Err(invalid("The task definition must be ACTIVE"));
+                }
+                if let Some(overrides) = input.get("overrides") {
+                    for field in ["cpu", "memory"] {
+                        if let Some(value) = overrides.get(field) {
+                            definition[field] = value.clone();
+                        }
+                    }
+                    // Validate the effective size without changing the stored revision.
+                    definitions::validate(&mut definition)?;
                 }
                 validate_run(&launch_request, &definition)?;
                 let mut service_balancers = json!([]);
@@ -1076,7 +1086,12 @@ impl Tasks {
             .or_else(|| definition["memory"].as_str().and_then(|v| v.parse().ok()));
         for (field, size) in [
             ("Memory", memory),
-            ("MemoryReservation", container["memoryReservation"].as_u64()),
+            (
+                "MemoryReservation",
+                container_override
+                    .and_then(|v| v["memoryReservation"].as_u64())
+                    .or_else(|| container["memoryReservation"].as_u64()),
+            ),
         ] {
             if let Some(size) = size {
                 config["HostConfig"][field] = json!(
@@ -1459,8 +1474,14 @@ pub(super) fn validate_run(input: &Value, definition: &Value) -> Result<(), Erro
         if overrides
             .as_object()
             .expect("object")
-            .keys()
-            .any(|k| k != "containerOverrides")
+            .iter()
+            .any(|(key, value)| match key.as_str() {
+                "containerOverrides" | "cpu" | "memory" => false,
+                "executionRoleArn" | "taskRoleArn" => {
+                    !value.as_str().is_some_and(|v| v.trim().is_empty())
+                }
+                _ => true,
+            })
         {
             return Err(Error::unsupported("ECS task-level overrides"));
         }
@@ -1469,7 +1490,7 @@ pub(super) fn validate_run(input: &Value, definition: &Value) -> Result<(), Erro
                 .as_array()
                 .ok_or_else(|| invalid("Invalid container overrides"))?
             {
-                for field in ["cpu", "memory"] {
+                for field in ["cpu", "memory", "memoryReservation"] {
                     if let Some(v) = container.get(field)
                         && !v.as_u64().is_some_and(|v| field == "cpu" || v > 0)
                     {
@@ -1506,12 +1527,66 @@ pub(super) fn validate_run(input: &Value, definition: &Value) -> Result<(), Erro
                     .any(|k| {
                         !matches!(
                             k.as_str(),
-                            "name" | "command" | "environment" | "cpu" | "memory"
+                            "name"
+                                | "command"
+                                | "environment"
+                                | "cpu"
+                                | "memory"
+                                | "memoryReservation"
                         )
                     })
                 {
                     return Err(Error::unsupported("ECS container override field"));
                 }
+            }
+        }
+        let mut reserved_cpu = 0u64;
+        let mut reserved_memory = 0u64;
+        for container in definition["containerDefinitions"]
+            .as_array()
+            .expect("containers")
+        {
+            let custom = overrides["containerOverrides"]
+                .as_array()
+                .and_then(|items| items.iter().find(|v| v["name"] == container["name"]));
+            let resource = |field: &str| {
+                custom
+                    .and_then(|v| v[field].as_u64())
+                    .or_else(|| container[field].as_u64())
+            };
+            let hard = resource("memory");
+            let soft = resource("memoryReservation");
+            if let (Some(hard), Some(soft)) = (hard, soft) {
+                if soft > hard {
+                    return Err(invalid("memoryReservation cannot exceed memory"));
+                }
+            }
+            if let (Some(hard), Some(limit)) = (
+                hard,
+                definition["memory"]
+                    .as_str()
+                    .and_then(|v| v.parse::<u64>().ok()),
+            ) {
+                if hard > limit {
+                    return Err(invalid("Container memory cannot exceed task memory"));
+                }
+            }
+            reserved_cpu = reserved_cpu
+                .checked_add(resource("cpu").unwrap_or(0))
+                .ok_or_else(|| invalid("Container CPU is too large"))?;
+            reserved_memory = reserved_memory
+                .checked_add(soft.or(hard).unwrap_or(0))
+                .ok_or_else(|| invalid("Container memory is too large"))?;
+        }
+        for (field, total) in [("cpu", reserved_cpu), ("memory", reserved_memory)] {
+            if definition[field]
+                .as_str()
+                .and_then(|v| v.parse::<u64>().ok())
+                .is_some_and(|limit| total > limit)
+            {
+                return Err(invalid(format!(
+                    "Container reservations exceed task {field}"
+                )));
             }
         }
     }
