@@ -569,6 +569,14 @@ impl Store {
                 brokers TEXT NOT NULL,
                 UNIQUE(account, region, name)
             );
+            CREATE TABLE IF NOT EXISTS msk_log_sources (
+                cluster_arn TEXT NOT NULL REFERENCES msk_clusters(arn) ON DELETE CASCADE,
+                broker INTEGER NOT NULL,
+                log_group TEXT NOT NULL,
+                file_identity TEXT NOT NULL,
+                offset INTEGER NOT NULL,
+                PRIMARY KEY(cluster_arn, broker)
+            );
             CREATE TABLE IF NOT EXISTS msk_scram (
                 cluster_arn TEXT NOT NULL REFERENCES msk_clusters(arn) ON DELETE CASCADE,
                 secret_arn TEXT NOT NULL,

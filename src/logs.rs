@@ -74,7 +74,8 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
     Ok(result)
 }
 
-pub(crate) fn dispatch(
+/// Handle a Logs action within the caller's transaction.
+pub fn dispatch(
     db: &Connection,
     ctx: &Context,
     action: &str,
