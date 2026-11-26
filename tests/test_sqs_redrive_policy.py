@@ -103,3 +103,23 @@ def test_missing_dead_letter_target_does_not_hide_source_messages(emulator,name)
     allow(api,dlq,'allowAll')
     assert not receive(api,source)
     assert receive(api,dlq)[0]['MessageId']==first['MessageId']
+
+
+@pytest.mark.parametrize('attribute',['Policy','RedrivePolicy','RedriveAllowPolicy'])
+def test_removed_queue_policies_are_absent_from_json_and_query_reads(emulator,name,attribute):
+    process,endpoint,_=emulator();api=client(endpoint,'sqs');source,dlq,origin=queues(api,name)
+    values={
+        'Policy':{'Version':'2012-10-17','Statement':[{'Effect':'Allow','Principal':'*','Action':'sqs:SendMessage','Resource':origin}]},
+        'RedrivePolicy':{'deadLetterTargetArn':arn(api,dlq),'maxReceiveCount':1},
+        'RedriveAllowPolicy':{'redrivePermission':'denyAll'},
+    }
+    api.set_queue_attributes(QueueUrl=source,Attributes={attribute:json.dumps(values[attribute])})
+    assert attribute in api.get_queue_attributes(QueueUrl=source,AttributeNames=['All'])['Attributes']
+    api.set_queue_attributes(QueueUrl=source,Attributes={attribute:''})
+    assert attribute not in api.get_queue_attributes(QueueUrl=source,AttributeNames=['All'])['Attributes']
+    assert not api.get_queue_attributes(QueueUrl=source,AttributeNames=[attribute]).get('Attributes')
+    assert api.create_queue(QueueName=source.rsplit('/',1)[1],Attributes={attribute:''})['QueueUrl']==source
+    process.kill();process.wait(timeout=10);emulator()
+    assert attribute not in api.get_queue_attributes(QueueUrl=source,AttributeNames=['All'])['Attributes']
+    raw=requests.post(endpoint,data={'Action':'GetQueueAttributes','Version':'2012-11-05','QueueUrl':source,'AttributeName.1':attribute},timeout=5)
+    assert raw.status_code==200 and f'>{attribute}<' not in raw.text

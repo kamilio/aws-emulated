@@ -672,6 +672,12 @@ fn get_attributes(
     let (visible,inflight,delayed): (i64,i64,i64) = db.query_row(
         "SELECT COALESCE(SUM(available<=?2),0), COALESCE(SUM(available>?2 AND receipt IS NOT NULL),0), COALESCE(SUM(available>?2 AND receipt IS NULL),0) FROM messages WHERE queue=?1 AND expires>?2", params![queue.id,time], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
     let mut attrs = queue.attributes.clone();
+    attrs.retain(|name, value| {
+        !matches!(
+            name.as_str(),
+            "Policy" | "RedrivePolicy" | "RedriveAllowPolicy"
+        ) || !value.is_empty()
+    });
     attrs.extend([
         ("QueueArn".into(), queue_arn(ctx, &queue.name)),
         ("CreatedTimestamp".into(), queue.created.to_string()),
