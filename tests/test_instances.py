@@ -1,4 +1,6 @@
 import os
+import json
+import subprocess
 import shutil
 import time
 from pathlib import Path
@@ -72,6 +74,9 @@ def test_real_guest_lifecycle_and_crash_recovery(emulator, vm_tools):
         assert instance["PrivateIpAddress"] in first.splitlines()[2].split()
         assert "AWS_MOCK_USER_DATA_COMPLETED" in ec2.get_console_output(InstanceId=id)["Output"]
         assert ec2.describe_volumes(VolumeIds=[volume])["Volumes"][0]["Size"] == 8
+        modification = ec2.modify_volume(VolumeId=volume, Size=9)["VolumeModification"]
+        assert modification["ModificationState"] == "completed" and modification["TargetSize"] == 9
+        assert wait_application(ip, ec2, id) == first
         ec2.modify_instance_attribute(InstanceId=id, DisableApiTermination={"Value": True})
         with pytest.raises(ClientError) as error:
             ec2.terminate_instances(InstanceIds=[id])
@@ -79,6 +84,8 @@ def test_real_guest_lifecycle_and_crash_recovery(emulator, vm_tools):
         ec2.modify_instance_attribute(InstanceId=id, DisableApiTermination={"Value": False})
         stopped = ec2.stop_instances(InstanceIds=[id])["StoppingInstances"][0]
         assert stopped["CurrentState"]["Name"] == "stopped"
+        disk_info = json.loads(subprocess.check_output([qemu_img, "info", "--output=json", str(database.with_suffix(".ec2") / id / "root.qcow2")]))
+        assert disk_info["virtual-size"] == 9 * 1024**3
         with requests.Session() as session:
             session.trust_env = False
             with pytest.raises(requests.RequestException):
@@ -93,6 +100,7 @@ def test_real_guest_lifecycle_and_crash_recovery(emulator, vm_tools):
         described = ec2.describe_instances(InstanceIds=[id])["Reservations"][0]["Instances"][0]
         assert described["PublicIpAddress"] == ip
         assert described["BlockDeviceMappings"][0]["Ebs"]["VolumeId"] == volume
+        assert ec2.describe_volumes(VolumeIds=[volume])["Volumes"][0]["Size"] == 9
     finally:
         ec2.terminate_instances(InstanceIds=[id])
         ec2.delete_security_group(GroupId=group)

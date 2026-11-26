@@ -1441,6 +1441,14 @@ fn selected(
             "launch-template-name" => "launchTemplateName",
             "image-id" => "imageId",
             "volume-id" => "volumeId",
+            "volume-type" if kind == "volume" => "volumeType",
+            "size" | "encrypted" if kind == "volume" => name,
+            "snapshot-id" if kind == "volume" => "snapshotId",
+            "attachment.instance-id" | "attachment.device" | "attachment.status"
+                if kind == "volume" =>
+            {
+                name
+            }
             "instance-state-name" => "instanceState.name",
             "private-ip-address" => "privateIpAddress",
             "status" => "status",
@@ -1506,6 +1514,9 @@ fn selected(
                         ("associationSet", "routeTableAssociationId")
                     }
                     "attachment.vpc-id" => ("attachmentSet", "vpcId"),
+                    "attachment.instance-id" => ("attachmentSet", "instanceId"),
+                    "attachment.device" => ("attachmentSet", "device"),
+                    "attachment.status" => ("attachmentSet", "status"),
                     _ => ("attachmentSet", "state"),
                 };
                 row[collection]

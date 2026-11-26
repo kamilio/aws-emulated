@@ -1,4 +1,5 @@
 use super::*;
+mod volumes;
 use base64::Engine;
 use std::{
     collections::HashMap,
@@ -360,6 +361,7 @@ async fn qmp(port: u16, command: Value) -> Result<Value, Error> {
 
 pub fn handles(action: &str) -> bool {
     super::metadata::handles(action)
+        || volumes::handles(action)
         || matches!(
             action,
             "RunInstances"
@@ -376,8 +378,6 @@ pub fn handles(action: &str) -> bool {
                 | "DescribeImages"
                 | "DescribeInstanceTypes"
                 | "DescribeVolumes"
-                | "DeleteVolume"
-                | "DescribeVolumesModifications"
         )
 }
 
@@ -400,6 +400,7 @@ pub async fn handle(
     input: &Value,
 ) -> Result<Value, Error> {
     match action {
+        action if volumes::handles(action) => volumes::handle(app, ctx, action, input).await,
         "RunInstances" => run(app, ctx, input).await,
         "StartInstances" | "StopInstances" | "TerminateInstances" | "RebootInstances" => {
             transition(app, ctx, action, input).await
@@ -1091,35 +1092,7 @@ fn read_or_modify(app: &App, ctx: &Context, action: &str, input: &Value) -> Resu
         "DescribeInstanceCreditSpecifications" => {
             json!({"instanceCreditSpecificationSet":selected(&tx,ctx,"instance","InstanceId",input)?.iter().map(|i|json!({"instanceId":i["instanceId"],"cpuCredits":"unlimited"})).collect::<Vec<_>>()})
         }
-        "DeleteVolume" => {
-            let id = required(input, "VolumeId")?;
-            let volume = load(&tx, ctx, "volume", id)?;
-            if volume["status"] != "available" {
-                return Err(Error::new(
-                    "VolumeInUse",
-                    "The volume is attached to an instance",
-                ));
-            }
-            let attrs: String = tx.query_row("SELECT attributes FROM ec2_resources WHERE account=?1 AND region=?2 AND kind='volume' AND id=?3", params![ctx.account, ctx.region, id], |row| row.get(0))?;
-            let attrs: Value = serde_json::from_str(&attrs)?;
-            if let Some(instance) = attrs["diskInstanceId"].as_str() {
-                let instance = load(&tx, ctx, "instance", instance)?;
-                if instance["instanceState"]["name"] != "terminated" {
-                    return Err(Error::new(
-                        "VolumeInUse",
-                        "The volume still belongs to an instance",
-                    ));
-                }
-                let directory = app.instances.directory(text(&instance, "instanceId"));
-                if directory.exists() {
-                    fs::remove_dir_all(directory).map_err(runtime_error)?;
-                }
-            }
-            remove(&tx, ctx, "volume", id)?;
-            json!({"return":true})
-        }
         "DescribeVolumes" => json!({"volumeSet":selected(&tx,ctx,"volume","VolumeId",input)?}),
-        "DescribeVolumesModifications" => json!({"volumeModificationSet":[]}),
         "GetConsoleOutput" => {
             let id = required(input, "InstanceId")?;
             load(&tx, ctx, "instance", id)?;
@@ -1316,6 +1289,7 @@ pub async fn restore(app: &Arc<App>) -> Result<(), Error> {
             _ => {}
         }
     }
+    volumes::reconcile(app).await?;
     Ok(())
 }
 
@@ -1327,6 +1301,9 @@ pub async fn monitor(app: Weak<App>) {
             return;
         };
         let _operation = app.instances.operations.lock().await;
+        if let Err(error) = volumes::reconcile(&app).await {
+            tracing::error!(%error,"Cannot reconcile EBS volume operations");
+        }
         let exited = {
             let mut children = app
                 .instances
