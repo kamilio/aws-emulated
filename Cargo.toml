@@ -15,7 +15,8 @@ name = "s3"
 required-features = ["s3"]
 
 [features]
-default = ["ecs", "cli", "s3", "sqs", "ec2", "autoscaling", "elbv2", "acm", "route53", "elasticache", "msk", "sts", "kms", "secretsmanager", "iam", "ssm", "sns", "dynamodb", "kinesis", "lambda", "logs", "rds", "cloudwatch", "eventbridge", "stepfunctions", "apigatewayv2"]
+default = ["ecr", "ecs", "cli", "s3", "sqs", "ec2", "autoscaling", "elbv2", "acm", "route53", "elasticache", "msk", "sts", "kms", "secretsmanager", "iam", "ssm", "sns", "dynamodb", "kinesis", "lambda", "logs", "rds", "cloudwatch", "eventbridge", "stepfunctions", "apigatewayv2"]
+ecr = ["dep:base64", "dep:sha2", "dep:regex", "dep:chrono", "dep:http-body-util", "dep:futures-util"]
 ecs = ["dep:chrono", "dep:base64", "dep:sha2", "dep:hyper", "dep:hyper-util", "tokio/process"]
 cli = ["dep:clap", "dep:tracing-subscriber", "dep:quick-xml"]
 s3 = ["dep:base64", "dep:md-5", "dep:chrono", "dep:percent-encoding", "dep:roxmltree", "dep:crc", "dep:sha1", "dep:sha2", "dep:quick-xml"]
@@ -49,6 +50,8 @@ stepfunctions = ["dep:base64", "dep:chrono", "dep:sha2", "dep:regex", "dep:serde
 apigatewayv2 = ["dep:base64", "dep:chrono", "dep:percent-encoding", "dep:reqwest", "dep:serde_yaml_ng", "dep:ring"]
 
 [dependencies]
+http-body-util = { version = "0.1", optional = true }
+futures-util = { version = "0.3", default-features = false, features = ["std"], optional = true }
 ssh-key = { version = "0.6.7", default-features = false, features = ["std", "rsa", "ed25519"], optional = true }
 hickory-proto = { version = "0.26.4", optional = true }
 rcgen = { version = "0.14", features = ["x509-parser"], optional = true }

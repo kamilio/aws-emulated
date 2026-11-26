@@ -26,6 +26,18 @@ impl Store {
         connection.pragma_update(None, "journal_mode", "WAL")?;
         connection.pragma_update(None, "foreign_keys", true)?;
         connection.busy_timeout(std::time::Duration::from_secs(5))?;
+        #[cfg(feature = "ecr")]
+        connection.execute_batch("CREATE TABLE IF NOT EXISTS ecr_repositories (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,account TEXT NOT NULL,region TEXT NOT NULL,name TEXT NOT NULL,
+            document TEXT NOT NULL,tags TEXT NOT NULL,policy TEXT,UNIQUE(account,region,name));
+            CREATE TABLE IF NOT EXISTS ecr_authorizations (token TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,expires REAL NOT NULL);
+            CREATE TABLE IF NOT EXISTS ecr_uploads (id TEXT PRIMARY KEY,repository INTEGER NOT NULL REFERENCES ecr_repositories(id) ON DELETE CASCADE,size INTEGER NOT NULL DEFAULT 0,created REAL NOT NULL);
+            CREATE TABLE IF NOT EXISTS ecr_upload_parts (upload TEXT NOT NULL REFERENCES ecr_uploads(id) ON DELETE CASCADE,offset INTEGER NOT NULL,data BLOB NOT NULL,PRIMARY KEY(upload,offset));
+            CREATE TABLE IF NOT EXISTS ecr_blobs (repository INTEGER NOT NULL REFERENCES ecr_repositories(id) ON DELETE CASCADE,digest TEXT NOT NULL,size INTEGER NOT NULL,PRIMARY KEY(repository,digest));
+            CREATE TABLE IF NOT EXISTS ecr_blob_chunks (repository INTEGER NOT NULL,digest TEXT NOT NULL,offset INTEGER NOT NULL,data BLOB NOT NULL,PRIMARY KEY(repository,digest,offset),FOREIGN KEY(repository,digest) REFERENCES ecr_blobs(repository,digest) ON DELETE CASCADE);
+            CREATE TABLE IF NOT EXISTS ecr_images (repository INTEGER NOT NULL REFERENCES ecr_repositories(id) ON DELETE CASCADE,digest TEXT NOT NULL,media_type TEXT NOT NULL,manifest TEXT NOT NULL,size INTEGER NOT NULL,pushed REAL NOT NULL,PRIMARY KEY(repository,digest));
+            CREATE TABLE IF NOT EXISTS ecr_image_tags (repository INTEGER NOT NULL,tag TEXT NOT NULL,digest TEXT NOT NULL,PRIMARY KEY(repository,tag),FOREIGN KEY(repository,digest) REFERENCES ecr_images(repository,digest) ON DELETE CASCADE);
+            CREATE TABLE IF NOT EXISTS ecr_downloads (token TEXT PRIMARY KEY,repository INTEGER NOT NULL,digest TEXT NOT NULL,expires REAL NOT NULL,FOREIGN KEY(repository,digest) REFERENCES ecr_blobs(repository,digest) ON DELETE CASCADE);")?;
         #[cfg(feature = "ecs")]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS ecs_clusters (account TEXT NOT NULL,region TEXT NOT NULL,arn TEXT NOT NULL,document TEXT NOT NULL,PRIMARY KEY(account,region,arn));
             CREATE TABLE IF NOT EXISTS ecs_task_definitions (account TEXT NOT NULL,region TEXT NOT NULL,arn TEXT NOT NULL,family TEXT NOT NULL,revision INTEGER NOT NULL,document TEXT NOT NULL,deleted INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(account,region,arn),UNIQUE(account,region,family,revision));

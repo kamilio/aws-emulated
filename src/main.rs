@@ -569,6 +569,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     ("dynamodb", cfg!(feature = "dynamodb")),
                     ("kinesis", cfg!(feature = "kinesis")),
                     ("ecs", cfg!(feature = "ecs")),
+                    ("ecr", cfg!(feature = "ecr")),
                     ("lambda", cfg!(feature = "lambda")),
                     ("logs", cfg!(feature = "logs")),
                     ("cloudwatch", cfg!(feature = "cloudwatch")),
@@ -609,6 +610,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .fallback(dispatch)
         .layer(DefaultBodyLimit::max(128 * 1024 * 1024))
         .with_state(app.clone());
+    #[cfg(feature = "ecr")]
+    let router = router.layer(axum::middleware::from_fn_with_state(
+        app.clone(),
+        ecr_registry,
+    ));
     tracing::info!(%address, "AWS endpoint listening");
     let result = axum::serve(
         listener,
@@ -732,6 +738,19 @@ async fn shutdown() {
     }
     #[cfg(not(unix))]
     ctrl_c.await;
+}
+
+#[cfg(feature = "ecr")]
+async fn ecr_registry(
+    State(app): State<Arc<App>>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if aws_mock::ecr::registry::is_request(request.uri(), request.headers()) {
+        aws_mock::ecr::registry::handle(Arc::clone(&app.store), request).await
+    } else {
+        next.run(request).await
+    }
 }
 
 async fn dispatch(
@@ -903,6 +922,8 @@ async fn dispatch(
             )
             .await
         }
+        #[cfg(feature = "ecr")]
+        "ecr" => aws_mock::ecr::handle(&app.store, &context, &request.action, &request.input),
         #[cfg(feature = "kms")]
         "kms" => kms::handle(&app.store, &context, &request.action, &request.input),
         #[cfg(feature = "sqs")]

@@ -88,6 +88,7 @@ impl Request {
                 .ok_or_else(|| Error::new("InvalidAction", "Invalid X-Amz-Target"))?;
             let service = match prefix {
                 "AmazonSQS" => "sqs",
+                "AmazonEC2ContainerRegistry_V20150921" => "ecr",
                 "AmazonEC2ContainerServiceV20141113" => "ecs",
                 "AWSEvents" => "events",
                 "AWSStepFunctions" => "states",
@@ -419,7 +420,10 @@ pub fn respond(service: &str, action: &str, query: bool, result: Result<Value, E
             Err(error) => error.json_response(),
         }
     };
-    if matches!(service, "kms" | "secretsmanager" | "ssm" | "logs" | "ecs") {
+    if matches!(
+        service,
+        "kms" | "secretsmanager" | "ssm" | "logs" | "ecs" | "ecr"
+    ) {
         response.headers_mut().insert(
             "content-type",
             "application/x-amz-json-1.1".parse().expect("content type"),
