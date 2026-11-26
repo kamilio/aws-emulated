@@ -12,10 +12,10 @@ from test_ecs_services import settled
 pytestmark = pytest.mark.skipif(os.environ.get('AWS_MOCK_TEST_ECS') != '1', reason='Set AWS_MOCK_TEST_ECS=1 with a reachable Docker daemon')
 
 
-@pytest.mark.parametrize("fixture", ["ecs-service", "ecs-fargate", "ecs-capacity", "ecs-role"])
+@pytest.mark.parametrize("fixture", ["ecs-service", "ecs-fargate", "ecs-capacity", "ecs-role", "ecs-role-bridge"])
 def test_terraform_ecs_service_steady_state_update_import_restart_and_destroy(runtime, emulator, tmp_path, fixture):
-    process, endpoint, _, owner = runtime
-    if fixture == 'ecs-role':
+    process, endpoint, database, owner = runtime
+    if fixture in ('ecs-role', 'ecs-role-bridge'):
         if not os.environ.get('AWS_MOCK_TEST_ECS_HOST'):
             pytest.skip('Set AWS_MOCK_TEST_ECS_HOST to the emulator address reachable from Docker')
         process.kill(); process.wait(timeout=15)
@@ -73,7 +73,7 @@ def test_terraform_ecs_service_steady_state_update_import_restart_and_destroy(ru
         variables[-1] = '-var=force_deployment=false'
         run('apply', '-auto-approve', *variables)
         assert {v['taskArn'] for v in tasks()} == {v['taskArn'] for v in deployed}
-    if fixture == 'ecs-role':
+    if fixture in ('ecs-role', 'ecs-role-bridge'):
         from test_ecs_credentials import sdk
         for task in deployed:
             assert sdk(task['containers'][0]['runtimeId'])['Arn'] == 'arn:aws:sts::000000000000:assumed-role/local-ecs-task/' + task['taskArn'].rsplit('/', 1)[1]
@@ -91,6 +91,9 @@ def test_terraform_ecs_service_steady_state_update_import_restart_and_destroy(ru
     run('destroy', '-auto-approve', *variables)
     assert api.list_clusters()['clusterArns'] == []
     empty(owner)
+    if fixture == 'ecs-role-bridge':
+        from test_ecs_credentials import released_bridge
+        released_bridge(database,owner)
     if fixture in ('ecs-fargate', 'ecs-capacity', 'ecs-role'):
         assert ec2.describe_network_interfaces()['NetworkInterfaces'] == []
         assert ec2.describe_vpcs()['Vpcs'] == []

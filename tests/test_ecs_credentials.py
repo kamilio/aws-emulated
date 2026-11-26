@@ -182,3 +182,110 @@ def test_role_task_cleanup_and_session_revocation_with_iam_sts_ec2_disabled(runt
     with pytest.raises(ClientError): api(endpoint,'sts',credentials=session).get_caller_identity()
     assert not ec2.describe_network_interfaces()['NetworkInterfaces']
     ec2.delete_security_group(GroupId=group); ec2.delete_subnet(SubnetId=subnet); ec2.delete_vpc(VpcId=vpc)
+
+
+def released_bridge(database,owner):
+    from test_ecs_runtime import empty
+    deadline=time.monotonic()+25
+    while time.monotonic()<deadline:
+        with sqlite3.connect(database) as db:
+            pending=db.execute("SELECT count(*) FROM ecs_tasks WHERE json_extract(internal,'$.cleaned')=0").fetchone()[0]
+        if not pending:
+            empty(owner)
+            assert not docker('network','ls','-q','--filter','label=aws-emulated.ecs.owner='+owner).strip()
+            return
+        time.sleep(.1)
+    raise AssertionError('Native task cleanup did not finish')
+
+
+@pytest.mark.parametrize('modes',[('bridge','bridge'),('host','host'),('bridge','host')])
+def test_bridge_and_host_roles_share_recoverable_proxy_with_distinct_container_addresses(runtime,emulator,modes):
+    from test_ecs import definition
+    from test_ecs_runtime import IMAGE
+    process,endpoint,database,owner=start(runtime,emulator)
+    ecs=client(endpoint); ecs.create_cluster(clusterName='app'); role_arn=role(api(endpoint,'iam'))
+    arns=[]
+    for index,mode in enumerate(modes):
+        value=definition(ecs,family='app-'+str(index),networkMode=mode,taskRoleArn=role_arn,containerDefinitions=[{'name':name,'image':IMAGE,'memory':64,'entryPoint':['python3','-u','-c'],'command':['import time;time.sleep(600)']} for name in ['app','worker']])
+        arns.append(ecs.run_task(cluster='app',taskDefinition=value['taskDefinitionArn'])['tasks'][0]['taskArn'])
+    tasks=[wait(ecs,arn,'RUNNING') for arn in arns]
+    natives={c['runtimeId'] for t in tasks for c in t['containers']}
+    addresses=[];ports=set()
+    for task,mode in zip(tasks,modes):
+        saved=stored(database,task['taskArn']);ports.add(saved['proxyPort'])
+        for container in task['containers']:
+            assert sdk(container['runtimeId'])['Arn']=='arn:aws:sts::000000000000:assumed-role/task-app/'+task['taskArn'].rsplit('/',1)[1]
+            actual=json.loads(docker('inspect',container['runtimeId']))[0]
+            assert actual['HostConfig']['NetworkMode']==('host' if mode=='host' else saved['network']['name'])
+            env=actual['Config']['Env']
+            assert 'AWS_EXECUTION_ENV=AWS_ECS_EC2' in env
+            if mode=='bridge':
+                addresses.append(saved['containerAddresses'][container['name']])
+                assert any(v.startswith('AWS_CONTAINER_CREDENTIALS_RELATIVE_URI=') for v in env)
+            else:
+                assert f"AWS_CONTAINER_CREDENTIALS_FULL_URI=http://127.0.0.1:{saved['proxyPort']}/__aws-emulated/ecs/credentials/{saved['id']}" in env
+    assert len(addresses)==len(set(addresses)) and len(ports)==1
+    proxies=[v for v in docker('ps','--format','{{.Names}}','--filter','label=aws-emulated.ecs.owner='+owner).split() if v.endswith('-credentials')]
+    assert len(proxies)==1
+    docker('rm','-fv',proxies[0])
+    assert sdk(tasks[1]['containers'][0]['runtimeId'])['Arn'].endswith('/'+arns[1].rsplit('/',1)[1])
+    assert stored(database,arns[1])['proxyPort']==next(iter(ports))
+    process.kill(); process.wait(timeout=15); process,_,_=emulator()
+    restored=[wait(ecs,arn,'RUNNING') for arn in arns]
+    assert {c['runtimeId'] for t in restored for c in t['containers']}==natives
+    ecs.stop_task(cluster='app',task=arns[0]); wait(ecs,arns[0],'STOPPED')
+    assert sdk(restored[1]['containers'][1]['runtimeId'])['Arn'].endswith('/'+arns[1].rsplit('/',1)[1])
+    ecs.stop_task(cluster='app',task=arns[1]); wait(ecs,arns[1],'STOPPED'); released_bridge(database,owner)
+    with sqlite3.connect(database) as db:
+        assert db.execute("SELECT count(*) FROM local_credentials WHERE json_extract(document,'$.Status')='Active'").fetchone()[0]==0
+
+
+def test_proxy_port_commit_failure_retries_before_starting_containers(runtime,emulator,tmp_path):
+    from test_ecs import definition
+    from test_ecs_runtime import IMAGE
+    process,endpoint,database,owner=start(runtime,emulator)
+    ecs=client(endpoint); ecs.create_cluster(clusterName='app')
+    definition(ecs,taskRoleArn=role(api(endpoint,'iam')),containerDefinitions=[{'name':'app','image':IMAGE,'memory':64,'entryPoint':['python3','-c'],'command':['import time;time.sleep(600)']}])
+    with sqlite3.connect(database) as db:
+        db.execute("CREATE TRIGGER fail_credential_port BEFORE UPDATE OF internal ON ecs_tasks WHEN json_type(NEW.internal,'$.credentials.proxyPort')='integer' BEGIN SELECT RAISE(ABORT,'injected credential port write failure'); END")
+    arn=ecs.run_task(cluster='app',taskDefinition='app')['tasks'][0]['taskArn']
+    deadline=time.monotonic()+30
+    while time.monotonic()<deadline:
+        if 'TaskCredentialStateUnavailable' in (tmp_path/'server.log').read_text(): break
+        time.sleep(.1)
+    else: raise AssertionError((tmp_path/'server.log').read_text())
+    task=ecs.describe_tasks(cluster='app',tasks=[arn])['tasks'][0]
+    assert task['lastStatus']=='PENDING' and task['desiredStatus']=='RUNNING'
+    proxies=docker('ps','-q','--filter','label=aws-emulated.ecs.owner='+owner).split()
+    assert len(proxies)==1
+    process.kill(); process.wait(timeout=15); emulator()
+    with sqlite3.connect(database) as db: db.execute('DROP TRIGGER fail_credential_port')
+    task=wait(ecs,arn,'RUNNING')
+    assert proxies[0] in docker('ps','-q','--filter','label=aws-emulated.ecs.owner='+owner).split()
+    assert sdk(task['containers'][0]['runtimeId'])['Arn'].endswith('/'+arn.rsplit('/',1)[1])
+    assert stored(database,arn)['proxyPort']>0
+    ecs.stop_task(cluster='app',task=arn); wait(ecs,arn,'STOPPED'); released_bridge(database,owner)
+
+
+def test_bridge_and_host_roles_without_ec2_feature(runtime,emulator):
+    from test_ecs import definition
+    from test_ecs_runtime import IMAGE
+    binary=os.environ.get('AWS_MOCK_ECS_ROLE_CORE_BINARY')
+    if not binary: pytest.skip('Set AWS_MOCK_ECS_ROLE_CORE_BINARY to a cli,ecs,iam,sts build')
+    process,endpoint,database,owner=runtime
+    process.kill();process.wait(timeout=15)
+    process,_,_=emulator('--endpoint',endpoint.replace('127.0.0.1',os.environ['AWS_MOCK_TEST_ECS_HOST']),executable=binary)
+    assert set(requests.get(endpoint+'/health',timeout=5).json()['services'])=={'ecs','iam','sts'}
+    ecs=client(endpoint);ecs.create_cluster(clusterName='app');role_arn=role(api(endpoint,'iam'))
+    tasks=[]
+    for mode in ['bridge','host']:
+        value=definition(ecs,family=mode,networkMode=mode,taskRoleArn=role_arn,containerDefinitions=[{'name':'app','image':IMAGE,'memory':64,'entryPoint':['python3','-c'],'command':['import time;time.sleep(600)']}])
+        arn=ecs.run_task(cluster='app',taskDefinition=value['taskDefinitionArn'])['tasks'][0]['taskArn']
+        tasks.append(wait(ecs,arn,'RUNNING'))
+    process.kill();process.wait(timeout=15);emulator(executable=binary)
+    for task in tasks:
+        restored=wait(ecs,task['taskArn'],'RUNNING')
+        assert restored['containers'][0]['runtimeId']==task['containers'][0]['runtimeId']
+        assert sdk(restored['containers'][0]['runtimeId'])['Arn'].endswith('/'+task['taskArn'].rsplit('/',1)[1])
+        ecs.stop_task(cluster='app',task=task['taskArn']);wait(ecs,task['taskArn'],'STOPPED')
+    released_bridge(database,owner)

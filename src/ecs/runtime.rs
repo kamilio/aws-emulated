@@ -234,7 +234,7 @@ impl Tasks {
                     }
                     if definition.get("taskRoleArn").is_some() {
                         internal["credentials"] =
-                            credentials::allocate(&tx, ctx, &task, &internal)?;
+                            credentials::allocate(&tx, ctx, &task, &internal, &self.owner)?;
                     }
                     if !ctx.endpoint.is_empty() {
                         internal["endpoint"] = json!(ctx.endpoint);
@@ -429,12 +429,9 @@ impl Tasks {
         }
         Ok(())
     }
-    async fn reconcile(&self, mut task: Value, internal: Value) -> Result<(), Error> {
+    async fn reconcile(&self, mut task: Value, mut internal: Value) -> Result<(), Error> {
         let arn = required(&task, "taskArn")?.to_owned();
         let names: Vec<String> = serde_json::from_value(internal["names"].clone())?;
-        let definitions = internal["definition"]["containerDefinitions"]
-            .as_array()
-            .expect("containers");
         let pending = task["lastStatus"] == "PENDING";
         if internal["network"].is_object() && task["desiredStatus"] == "RUNNING" {
             match network::prepare(self, &task, &internal).await {
@@ -456,6 +453,33 @@ impl Tasks {
                 Err(error) => return Err(error),
             }
         }
+        if internal["credentials"]["network"].is_object() && task["desiredStatus"] == "RUNNING" {
+            match credentials::prepare(self, &task, &internal).await {
+                Ok(Some(port)) => internal["credentials"]["proxyPort"] = json!(port),
+                Ok(None) => {}
+                Err(error)
+                    if (pending
+                        && !matches!(
+                            error.code.as_str(),
+                            "DockerOperationTimedOut" | "TaskCredentialStateUnavailable"
+                        ))
+                        || error.code == "TaskNetworkLost"
+                        || error.code == "ContainerOwnershipConflict" =>
+                {
+                    task["desiredStatus"] = json!("STOPPED");
+                    task["stopCode"] = json!(if pending {
+                        "TaskFailedToStart"
+                    } else {
+                        "EssentialContainerExited"
+                    });
+                    task["stoppedReason"] = json!(error.message);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        let definitions = internal["definition"]["containerDefinitions"]
+            .as_array()
+            .expect("containers");
         let mut states = vec![];
         for (index, name) in names.iter().enumerate() {
             // Observe cancellation between slow Docker calls.
@@ -649,6 +673,7 @@ impl Tasks {
             if internal["network"].is_object() {
                 network::cleanup(self, &task, &internal["network"]).await?;
             }
+            credentials::cleanup_bridge(self, &task, &internal).await?;
             let mut db = self.store.lock()?;
             let tx = db.transaction()?;
             if internal["network"].is_object() {
@@ -685,10 +710,19 @@ impl Tasks {
             "--network".into(),
             if network.is_object() {
                 format!("container:{}", required(network, "anchor")?)
+            } else if definition["networkMode"] == "bridge"
+                && internal["credentials"]["network"].is_object()
+            {
+                required(&internal["credentials"]["network"], "name")?.into()
             } else {
                 required(definition, "networkMode")?.into()
             },
         ];
+        if let Some(address) =
+            internal["credentials"]["containerAddresses"][required(container, "name")?].as_str()
+        {
+            args.extend(["--link-local-ip".into(), address.into()]);
+        }
         let container_override = overrides["containerOverrides"]
             .as_array()
             .and_then(|v| v.iter().find(|v| v["name"] == container["name"]));
@@ -773,13 +807,21 @@ impl Tasks {
         });
         if internal["credentials"].is_object() {
             if !custom_credentials_endpoint {
-                defaults.push((
-                    "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
-                    format!(
-                        "/__aws-emulated/ecs/credentials/{}",
-                        required(&internal["credentials"], "id")?
-                    ),
-                ));
+                let path = format!(
+                    "/__aws-emulated/ecs/credentials/{}",
+                    required(&internal["credentials"], "id")?
+                );
+                if definition["networkMode"] == "host" {
+                    let port = internal["credentials"]["proxyPort"]
+                        .as_u64()
+                        .ok_or_else(|| Error::internal("Missing credential proxy port"))?;
+                    defaults.push((
+                        "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+                        format!("http://127.0.0.1:{port}{path}"),
+                    ));
+                } else {
+                    defaults.push(("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", path));
+                }
                 defaults.push((
                     "AWS_CONTAINER_AUTHORIZATION_TOKEN",
                     required(&internal["credentials"], "token")?.to_owned(),
@@ -931,10 +973,8 @@ pub(super) fn validate_run(input: &Value, definition: &Value) -> Result<(), Erro
         if !cfg!(feature = "sts") {
             return Err(Error::unsupported("ECS task roles require the STS module"));
         }
-        if definition["networkMode"] != "awsvpc" {
-            return Err(Error::unsupported(
-                "ECS task roles currently require awsvpc networking",
-            ));
+        if definition["networkMode"] == "none" {
+            return Err(Error::unsupported("ECS task roles require network access"));
         }
     }
     for field in [
