@@ -1,4 +1,5 @@
 pub(crate) mod instances;
+mod keypairs;
 mod metadata;
 pub(crate) mod templates;
 pub(crate) use metadata::request as metadata_request;
@@ -22,6 +23,9 @@ pub async fn handle(
     action: &str,
     input: &Value,
 ) -> Result<Value, Error> {
+    if keypairs::handles(action) {
+        return keypairs::handle(app, ctx, action, input).await;
+    }
     if instances::handles(action) {
         return instances::handle(app, ctx, action, input).await;
     }
@@ -1381,6 +1385,7 @@ fn missing(kind: &str, id: &str) -> Error {
         "instance" => "InvalidInstanceID.NotFound",
         "launch-template" => "InvalidLaunchTemplateId.NotFound",
         "volume" => "InvalidVolume.NotFound",
+        "key-pair" => "InvalidKeyPair.NotFound",
         "iam-instance-profile-association" => "InvalidAssociationID.NotFound",
         _ => "InvalidID.NotFound",
     };
@@ -1440,6 +1445,10 @@ fn selected(
             "launch-template-id" => "launchTemplateId",
             "launch-template-name" => "launchTemplateName",
             "image-id" => "imageId",
+            "key-name" => "keyName",
+            "key-pair-id" if kind == "key-pair" => "keyPairId",
+            "fingerprint" if kind == "key-pair" => "keyFingerprint",
+            "key-type" if kind == "key-pair" => "keyType",
             "volume-id" => "volumeId",
             "volume-type" if kind == "volume" => "volumeType",
             "size" | "encrypted" if kind == "volume" => name,
@@ -1674,6 +1683,7 @@ fn kind_for_id(id: &str) -> Result<&'static str, Error> {
         ("i-", "instance"),
         ("vol-", "volume"),
         ("lt-", "launch-template"),
+        ("key-", "key-pair"),
     ] {
         if id.starts_with(prefix) {
             return Ok(kind);

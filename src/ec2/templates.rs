@@ -108,6 +108,7 @@ fn validate_data(data: &Value) -> Result<(), Error> {
             field,
             "ImageId"
                 | "InstanceType"
+                | "KeyName"
                 | "UserData"
                 | "IamInstanceProfile"
                 | "MetadataOptions"

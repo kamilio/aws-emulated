@@ -466,6 +466,12 @@ fn content(
         .filter(|v| v.is_empty() || v.starts_with('/'))
         .ok_or_else(missing)?
         .trim_start_matches('/');
+    if let Some(key) = attrs["sshPublicKey"].as_str() {
+        if path == "public-keys" {
+            return Ok(plain(format!("0={}", text(instance, "keyName"))));
+        }
+        entries.insert("public-keys/0/openssh-key".into(), key.into());
+    }
     if instance["metadataOptions"]["instanceMetadataTags"] == "enabled" {
         for tag in instance["tagSet"].as_array().into_iter().flatten() {
             entries.insert(

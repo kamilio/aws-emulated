@@ -467,7 +467,7 @@ async fn run(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<Value, Erro
             "This VM runtime currently supports t2.micro/small and t3.micro/small/medium",
         )
     })?;
-    for field in ["KeyName", "Ipv6", "InstanceMarketOptions."] {
+    for field in ["Ipv6", "InstanceMarketOptions."] {
         if input
             .as_object()
             .into_iter()
@@ -504,6 +504,10 @@ async fn run(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<Value, Erro
     let (instance, attrs, size) = {
         let mut db = app.store.lock()?;
         let tx = db.transaction()?;
+        let key_pair = input["KeyName"]
+            .as_str()
+            .map(|name| super::keypairs::by_name(&tx, ctx, name))
+            .transpose()?;
         let interfaces = indexed(input, "NetworkInterface");
         if interfaces.len() > 1 {
             return Err(Error::unsupported("Multiple instance network interfaces"));
@@ -624,6 +628,9 @@ async fn run(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<Value, Erro
             &interface,
         )?;
         let mut instance = json!({"instanceId":id,"reservationId":new_id("r"),"imageId":image,"instanceType":instance_type,"instanceState":state(0,"pending"),"launchTime":now,"architecture":"x86_64","virtualizationType":"hvm","hypervisor":"xen","rootDeviceType":"ebs","rootDeviceName":mappings[0]["deviceName"],"subnetId":interface["subnetId"],"vpcId":interface["vpcId"],"privateIpAddress":interface["privateIpAddress"],"privateDnsName":interface["privateDnsName"],"dnsName":"","sourceDestCheck":true,"ebsOptimized":false,"enaSupport":true,"placement":{"availabilityZone":subnet["availabilityZone"],"tenancy":"default"},"monitoring":{"state":"disabled"},"groupSet":interface["groupSet"],"networkInterfaceSet":[interface],"blockDeviceMapping":mappings,"maintenanceOptions":{"autoRecovery":"default"},"privateDnsNameOptions":{"hostnameType":"ip-name","enableResourceNameDnsARecord":false,"enableResourceNameDnsAAAARecord":false},"cpuOptions":{"coreCount":1,"threadsPerCore":cpus},"tagSet":tags(input,"instance")?});
+        if let Some(key) = &key_pair {
+            instance["keyName"] = key["keyName"].clone();
+        }
         if let Some(template) = template {
             let tags = instance["tagSet"].as_array_mut().expect("tags");
             tags.push(
@@ -639,7 +646,7 @@ async fn run(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<Value, Erro
             instance["ipAddress"] = json!(local_address);
             instance["dnsName"] = json!(local_address);
         }
-        let attrs = json!({"createdInterfaceId":if created {interface["networkInterfaceId"].clone()} else {Value::Null},"clientToken":input["ClientToken"],"request":request,"userData":user_data,"seedToken":uuid::Uuid::new_v4().simple().to_string(),"network":subnet["cidrBlock"],"gateway":std::net::Ipv4Addr::from(u32::from(cidr(text(&subnet,"cidrBlock"))?.network())+1).to_string(),"dns":std::net::Ipv4Addr::from(u32::from(cidr(text(&subnet,"cidrBlock"))?.network())+2).to_string(),"qmpPort":qmp_port,"localAddress":local_address,"ports":ports,"disableApiTermination":input["DisableApiTermination"].as_str().map(boolean).transpose()?.unwrap_or(false),"disableApiStop":input["DisableApiStop"].as_str().map(boolean).transpose()?.unwrap_or(false),"instanceInitiatedShutdownBehavior":"stop"});
+        let attrs = json!({"createdInterfaceId":if created {interface["networkInterfaceId"].clone()} else {Value::Null},"clientToken":input["ClientToken"],"request":request,"userData":user_data,"sshPublicKey":key_pair.as_ref().map(|key| key["publicKey"].clone()),"seedToken":uuid::Uuid::new_v4().simple().to_string(),"network":subnet["cidrBlock"],"gateway":std::net::Ipv4Addr::from(u32::from(cidr(text(&subnet,"cidrBlock"))?.network())+1).to_string(),"dns":std::net::Ipv4Addr::from(u32::from(cidr(text(&subnet,"cidrBlock"))?.network())+2).to_string(),"qmpPort":qmp_port,"localAddress":local_address,"ports":ports,"disableApiTermination":input["DisableApiTermination"].as_str().map(boolean).transpose()?.unwrap_or(false),"disableApiStop":input["DisableApiStop"].as_str().map(boolean).transpose()?.unwrap_or(false),"instanceInitiatedShutdownBehavior":"stop"});
         save(&tx, ctx, "instance", &id, &instance)?;
         save_attributes(&tx, ctx, &id, &attrs)?;
         tx.commit()?;
@@ -1167,11 +1174,18 @@ pub fn seed(app: &App, uri: &axum::http::Uri) -> Option<Response> {
             return Err(invalid("Invalid cloud-init token"));
         }
         let body = match parts[2] {
-            "meta-data" => format!(
-                "instance-id: {}\nlocal-hostname: ip-{}\n",
-                parts[0],
-                text(&instance, "privateIpAddress").replace('.', "-")
-            ),
+            "meta-data" => {
+                let keys = attrs["sshPublicKey"]
+                    .as_str()
+                    .map(|key| json!([key]))
+                    .unwrap_or_else(|| json!([]));
+                format!(
+                    "instance-id: {}\nlocal-hostname: ip-{}\npublic-keys: {}\n",
+                    parts[0],
+                    text(&instance, "privateIpAddress").replace('.', "-"),
+                    keys
+                )
+            }
             "boot-ready" => {
                 let mut attrs = attrs.clone();
                 attrs["rootDevicePinned"] = json!(true);
