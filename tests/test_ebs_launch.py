@@ -55,9 +55,14 @@ def test_launch_data_disks_root_aliases_order_tags_and_retention(emulator, vm_to
     api.delete_security_group(GroupId=group); api.delete_subnet(SubnetId=subnet); api.delete_vpc(VpcId=vpc)
 
 
-@pytest.mark.parametrize('mode', ['validation', 'runtime'])
+@pytest.mark.parametrize('mode', ['validation', 'runtime', 'image-runtime'])
 def test_failed_multi_disk_launch_leaves_no_allocated_resources(emulator, vm_tools, tmp_path, mode):
     qemu_bin, qemu_img, image = vm_tools
+    if mode == 'image-runtime':
+        import sys
+        counter, wrapper = tmp_path/'image-counter', tmp_path/'qemu-img-failing'
+        wrapper.write_text(f"#!{sys.executable}\nimport os,sys\nfrom pathlib import Path\nif 'create' in sys.argv and any(arg.endswith('creating.qcow2') for arg in sys.argv):\n p=Path({str(counter)!r})\n count=int(p.read_text())+1 if p.exists() else 1\n p.write_text(str(count))\n if count==2:raise SystemExit(23)\nos.execv({qemu_img!r},[{qemu_img!r},*sys.argv[1:]])\n")
+        wrapper.chmod(0o755); qemu_img = str(wrapper)
     _, endpoint, database = emulator('--qemu', str(tmp_path / 'missing-qemu') if mode == 'runtime' else qemu_bin, '--qemu-img', qemu_img, '--ec2-image', f'{AMI}={image}')
     api = ec2_client(endpoint)
     vpc, subnet, group = network(api)
@@ -173,3 +178,33 @@ def test_launch_crash_before_vm_start_reuses_created_disks(emulator, vm_tools, t
     assert not api.describe_volumes()['Volumes']
     assert not list(database.with_suffix('.ec2').iterdir())
     api.delete_security_group(GroupId=group); api.delete_subnet(SubnetId=subnet); api.delete_vpc(VpcId=vpc)
+
+
+def test_autoscaling_launch_template_disks_scale_restart_and_clean_up(emulator, vm_tools):
+    from test_autoscaling import client, wait_for
+    qemu_bin, qemu_img, image = vm_tools
+    process, endpoint, database = emulator('--qemu', qemu_bin, '--qemu-img', qemu_img, '--ec2-image', f'{AMI}={image}')
+    ec2 = ec2_client(endpoint); api = client(endpoint)
+    vpc, subnet, group = network(ec2)
+    template = ec2.create_launch_template(LaunchTemplateName='scaling-disks', LaunchTemplateData={'ImageId': AMI, 'InstanceType': 't3.micro', 'SecurityGroupIds': [group], 'BlockDeviceMappings': [{'DeviceName': '/dev/sdf', 'Ebs': {'VolumeSize': 1, 'VolumeType': 'gp3'}}]})['LaunchTemplate']['LaunchTemplateId']
+    api.create_auto_scaling_group(AutoScalingGroupName='disk-workers', MinSize=0, MaxSize=2, DesiredCapacity=1, VPCZoneIdentifier=subnet, LaunchTemplate={'LaunchTemplateId': template, 'Version': '1'})
+    def members(): return api.describe_auto_scaling_groups(AutoScalingGroupNames=['disk-workers'])['AutoScalingGroups'][0]['Instances']
+    first = wait_for(members, lambda rows: len(rows) == 1 and rows[0]['LifecycleState'] == 'InService')[0]['InstanceId']
+    before = {v['VolumeId'] for v in ec2.describe_volumes()['Volumes']}
+    assert len(before) == 2 and len(qmp_disks(database, first)) == 1
+    process.kill(); process.wait(timeout=10); emulator()
+    assert {v['VolumeId'] for v in ec2.describe_volumes()['Volumes']} == before
+    assert len(qmp_disks(database, first)) == 1
+    api.set_desired_capacity(AutoScalingGroupName='disk-workers', DesiredCapacity=2)
+    rows = wait_for(members, lambda rows: len(rows) == 2 and all(row['LifecycleState'] == 'InService' for row in rows))
+    assert len(ec2.describe_volumes()['Volumes']) == 4
+    data = [next(iter(qmp_disks(database, row['InstanceId']))) for row in rows]
+    assert len(set(data)) == 2
+    api.set_desired_capacity(AutoScalingGroupName='disk-workers', DesiredCapacity=0)
+    wait_for(members, lambda rows: not rows, timeout=100)
+    assert not ec2.describe_volumes()['Volumes']
+    assert not list(database.with_suffix('.ec2').iterdir())
+    api.delete_auto_scaling_group(AutoScalingGroupName='disk-workers')
+    wait_for(lambda: api.describe_auto_scaling_groups()['AutoScalingGroups'], lambda rows: not rows)
+    ec2.delete_launch_template(LaunchTemplateId=template)
+    ec2.delete_security_group(GroupId=group); ec2.delete_subnet(SubnetId=subnet); ec2.delete_vpc(VpcId=vpc)
