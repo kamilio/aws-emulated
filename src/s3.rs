@@ -6,7 +6,9 @@ mod lifecycle;
 pub use lifecycle::expire;
 mod multipart;
 mod notifications;
+mod website;
 pub use notifications::deliver;
+pub use website::bucket as website_bucket;
 
 use crate::{Context, Error, Store};
 use axum::{
@@ -71,6 +73,9 @@ pub fn router(
 }
 
 pub fn is_request(method: &Method, uri: &Uri, headers: &HeaderMap) -> bool {
+    if website::bucket(uri, headers).is_some() {
+        return true;
+    }
     if header(headers, "authorization").contains("/s3/aws4_request") {
         return true;
     }
@@ -102,19 +107,30 @@ pub fn handle(
     body: Bytes,
 ) -> Response {
     let mut ctx = ctx.clone();
-    let result = ctx.resolve_credentials(store, headers, uri).and_then(|_| {
-        expire(store)?;
-        if header(headers, "content-encoding")
-            .split(',')
-            .any(|value| value.trim().eq_ignore_ascii_case("aws-chunked"))
-        {
-            chunked::decode(headers, &body)
-                .and_then(|(headers, body)| dispatch(store, &ctx, method, uri, &headers, &body))
+    let website_bucket = website::bucket(uri, headers);
+    let result = if let Some(bucket) = website_bucket {
+        expire(store).and_then(|_| website::dispatch(store, &ctx, bucket, method, uri, headers))
+    } else {
+        ctx.resolve_credentials(store, headers, uri).and_then(|_| {
+            expire(store)?;
+            if header(headers, "content-encoding")
+                .split(',')
+                .any(|value| value.trim().eq_ignore_ascii_case("aws-chunked"))
+            {
+                chunked::decode(headers, &body)
+                    .and_then(|(headers, body)| dispatch(store, &ctx, method, uri, &headers, &body))
+            } else {
+                dispatch(store, &ctx, method, uri, headers, &body)
+            }
+        })
+    };
+    let mut response = result.unwrap_or_else(|error| {
+        if website_bucket.is_some() {
+            website::error_response(error)
         } else {
-            dispatch(store, &ctx, method, uri, headers, &body)
+            error_response(error)
         }
     });
-    let mut response = result.unwrap_or_else(error_response);
     if method == Method::HEAD {
         *response.body_mut() = axum::body::Body::empty();
     }
@@ -553,6 +569,7 @@ fn bucket_operation(
                     }
                     "tagging" => validate_tags(&document, 50)?,
                     "cors" => cors::validate(body)?,
+                    "website" => website::validate(body)?,
                     "encryption" => {
                         if document.descendants().any(|n| {
                             n.has_tag_name("SSEAlgorithm")
@@ -861,12 +878,18 @@ fn object_operation(
         let source = copy.then(|| copy_source(db, bucket, headers)).transpose()?;
         let data = if let Some(source) = &source {
             if header(headers, "x-amz-metadata-directive") != "REPLACE" {
-                stored_headers.retain(|name, _| name.starts_with("x-amz-server-side-encryption"));
+                stored_headers.retain(|name, _| {
+                    name.starts_with("x-amz-server-side-encryption")
+                        || name == "x-amz-website-redirect-location"
+                });
                 stored_headers.extend(
                     source
                         .headers
                         .iter()
-                        .filter(|(name, _)| !name.starts_with("x-amz-server-side-encryption"))
+                        .filter(|(name, _)| {
+                            !name.starts_with("x-amz-server-side-encryption")
+                                && name.as_str() != "x-amz-website-redirect-location"
+                        })
                         .map(|(name, value)| (name.clone(), value.clone())),
                 );
             }
@@ -1251,6 +1274,7 @@ fn metadata(
                         | "content-language"
                         | "cache-control"
                         | "expires"
+                        | "x-amz-website-redirect-location"
                 )
         })
         .map(|(name, value)| {
@@ -1264,6 +1288,9 @@ fn metadata(
         })
         .collect::<Result<_, Error>>()?;
 
+    if let Some(location) = stored.get("x-amz-website-redirect-location") {
+        website::validate_object_redirect(location)?;
+    }
     if headers.contains_key("x-amz-object-lock-mode") {
         return Err(Error::unsupported("S3 object locking"));
     }

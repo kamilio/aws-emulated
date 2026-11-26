@@ -706,6 +706,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         app.clone(),
         ecr_registry,
     ));
+    #[cfg(feature = "s3")]
+    let router = router.layer(axum::middleware::from_fn_with_state(
+        app.clone(),
+        s3_website,
+    ));
     tracing::info!(%address, "AWS endpoint listening");
     let result = axum::serve(
         listener,
@@ -851,6 +856,28 @@ async fn shutdown() {
     }
     #[cfg(not(unix))]
     ctrl_c.await;
+}
+
+#[cfg(feature = "s3")]
+async fn s3_website(
+    State(app): State<Arc<App>>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if s3::website_bucket(request.uri(), request.headers()).is_some() {
+        let context =
+            protocol::Context::from_request(request.headers(), request.uri(), &app.endpoint);
+        s3::handle(
+            &app.store,
+            &context,
+            request.method(),
+            request.uri(),
+            request.headers(),
+            Bytes::new(),
+        )
+    } else {
+        next.run(request).await
+    }
 }
 
 #[cfg(feature = "ecr")]
