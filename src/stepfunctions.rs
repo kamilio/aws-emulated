@@ -5,6 +5,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+mod activities;
 mod branches;
 mod callbacks;
 mod data;
@@ -223,18 +224,41 @@ fn configuration(ctx: &Context, input: &Value, document: &mut Value) -> Result<(
     Ok(())
 }
 
+/// HTTP dispatch, including the activity worker's bounded long poll.
+pub async fn dispatch(
+    store: &Store,
+    ctx: &Context,
+    action: &str,
+    input: &Value,
+) -> Result<Value, Error> {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let result = handle(store, ctx, action, input)?;
+        if action != "GetActivityTask"
+            || result["taskToken"]
+                .as_str()
+                .is_some_and(|token| !token.is_empty())
+            || tokio::time::Instant::now() >= deadline
+        {
+            return Ok(result);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
 pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
     if !input.is_object() {
         return Err(invalid("Request must be an object"));
     }
     let mut db = store.lock()?;
     let tx = db.transaction()?;
-    let result = dispatch(&tx, ctx, action, input)?;
+    let result = request(&tx, ctx, action, input)?;
     tx.commit()?;
     Ok(result)
 }
-fn dispatch(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
+fn request(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
     match action {
+        "CreateActivity" | "DescribeActivity" | "DeleteActivity" | "ListActivities"
+        | "GetActivityTask" => activities::handle(db, ctx, action, input),
         "CreateStateMachine" => {
             let n = required(input, "name")?;
             name(n)?;
@@ -342,6 +366,12 @@ fn dispatch(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Resu
             }
         }
         "TagResource" | "UntagResource" | "ListTagsForResource" => {
+            if input["resourceArn"]
+                .as_str()
+                .is_some_and(activities::is_activity)
+            {
+                return activities::handle(db, ctx, action, input);
+            }
             let n = resource(ctx, required(input, "resourceArn")?, "stateMachine")?;
             machine(db, ctx, n)?;
             let saved:String=db.query_row("SELECT tags FROM stepfunctions_machines WHERE account=?1 AND region=?2 AND name=?3",params![ctx.account,ctx.region,n],|r|r.get(0))?;

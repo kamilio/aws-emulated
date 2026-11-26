@@ -42,7 +42,7 @@ pub(super) fn handle(
         return Err(invalid("taskToken exceeds 2048 characters"));
     }
     let token = hash(token);
-    let row = db.query_row("SELECT c.task,c.heartbeat_seconds,CASE WHEN c.submitted IS NOT NULL THEN c.heartbeat END,e.arn,e.account,e.region,e.status,e.created,e.snapshot,t.deadline,t.outcome FROM stepfunctions_callbacks c JOIN stepfunctions_executions e ON e.arn=c.execution LEFT JOIN stepfunctions_tasks t ON t.id=c.task WHERE c.token=?1",[&token],|r|Ok((r.get::<_,Option<String>>(0)?,r.get::<_,Option<i64>>(1)?,r.get::<_,Option<f64>>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?,r.get::<_,String>(6)?,r.get::<_,f64>(7)?,r.get::<_,String>(8)?,r.get::<_,Option<f64>>(9)?,r.get::<_,Option<String>>(10)?))).optional()?;
+    let row = db.query_row("SELECT c.task,c.heartbeat_seconds,CASE WHEN c.submitted IS NOT NULL THEN c.heartbeat END,e.arn,e.account,e.region,e.status,e.created,e.snapshot,t.deadline,t.outcome,c.submitted IS NULL AND COALESCE(t.resource LIKE 'arn:%:states:%:activity:%',0) FROM stepfunctions_callbacks c JOIN stepfunctions_executions e ON e.arn=c.execution LEFT JOIN stepfunctions_tasks t ON t.id=c.task WHERE c.token=?1",[&token],|r|Ok((r.get::<_,Option<String>>(0)?,r.get::<_,Option<i64>>(1)?,r.get::<_,Option<f64>>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?,r.get::<_,String>(6)?,r.get::<_,f64>(7)?,r.get::<_,String>(8)?,r.get::<_,Option<f64>>(9)?,r.get::<_,Option<String>>(10)?,r.get::<_,bool>(11)?))).optional()?;
     let Some((
         task,
         interval,
@@ -55,6 +55,7 @@ pub(super) fn handle(
         snapshot,
         deadline,
         outcome,
+        unclaimed_activity,
     )) = row
     else {
         return Err(Error::new("InvalidToken", "Invalid task token"));
@@ -65,7 +66,7 @@ pub(super) fn handle(
             "Task token belongs to another account",
         ));
     }
-    if region != ctx.region {
+    if region != ctx.region || unclaimed_activity {
         return Err(Error::new("InvalidToken", "Invalid task token"));
     }
     let clock = now();

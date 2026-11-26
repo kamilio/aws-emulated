@@ -11,6 +11,10 @@ pub(super) fn task(resource: &str) -> Result<(&str, &str, bool), Error> {
     {
         return Ok(("lambda", "invoke", false));
     }
+    if matches!(parts.as_slice(), ["arn", "aws" | "aws-cn" | "aws-us-gov", "states", region, account, "activity", name] if !region.is_empty() && !account.is_empty() && !name.is_empty())
+    {
+        return Ok(("activity", "run", false));
+    }
     if parts.len() < 7
         || parts[0] != "arn"
         || !matches!(parts[1], "aws" | "aws-cn" | "aws-us-gov")
@@ -313,7 +317,9 @@ fn graph(definition: &Value, depth: usize) -> Result<(), Error> {
                 if state.contains_key("HeartbeatSeconds")
                     || state.contains_key("HeartbeatSecondsPath")
                 {
-                    if !callbacks::is_callback(state["Resource"].as_str().expect("resource")) {
+                    if !callbacks::is_callback(state["Resource"].as_str().expect("resource"))
+                        && !activities::is_activity(state["Resource"].as_str().expect("resource"))
+                    {
                         return Err(Error::unsupported("Heartbeat on a non-callback task"));
                     }
                     if state.contains_key("HeartbeatSeconds")

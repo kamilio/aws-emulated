@@ -835,6 +835,10 @@ impl Store {
                 UNIQUE(account,region,machine,name)
             );
             CREATE INDEX IF NOT EXISTS stepfunctions_executions_due ON stepfunctions_executions(status,available);
+            CREATE TABLE IF NOT EXISTS stepfunctions_activities (
+                account TEXT NOT NULL, region TEXT NOT NULL, name TEXT NOT NULL, document TEXT NOT NULL,
+                tags TEXT NOT NULL, PRIMARY KEY(account,region,name)
+            );
             CREATE TABLE IF NOT EXISTS stepfunctions_tasks (
                 id TEXT PRIMARY KEY, execution TEXT NOT NULL REFERENCES stepfunctions_executions(arn) ON DELETE CASCADE,
                 resource TEXT NOT NULL, input TEXT NOT NULL, deadline REAL NOT NULL,
@@ -844,7 +848,7 @@ impl Store {
             CREATE TABLE IF NOT EXISTS stepfunctions_callbacks (
                 token TEXT PRIMARY KEY, execution TEXT NOT NULL REFERENCES stepfunctions_executions(arn) ON DELETE CASCADE,
                 task TEXT UNIQUE REFERENCES stepfunctions_tasks(id) ON DELETE SET NULL,
-                heartbeat_seconds INTEGER, heartbeat REAL, submitted REAL DEFAULT 0
+                heartbeat_seconds INTEGER, heartbeat REAL, submitted REAL DEFAULT 0, timeout_seconds INTEGER NOT NULL DEFAULT 31536000
             );
             CREATE TABLE IF NOT EXISTS stepfunctions_history (
                 execution TEXT NOT NULL REFERENCES stepfunctions_executions(arn) ON DELETE CASCADE,
@@ -859,6 +863,9 @@ impl Store {
             connection.execute("CREATE INDEX IF NOT EXISTS stepfunctions_tasks_child ON stepfunctions_tasks(child)", [])?;
             if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('stepfunctions_callbacks') WHERE name='submitted')", [], |row|row.get::<_,bool>(0))? {
                 connection.execute("ALTER TABLE stepfunctions_callbacks ADD COLUMN submitted REAL DEFAULT 0", [])?;
+            }
+            if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('stepfunctions_callbacks') WHERE name='timeout_seconds')", [], |row|row.get::<_,bool>(0))? {
+                connection.execute("ALTER TABLE stepfunctions_callbacks ADD COLUMN timeout_seconds INTEGER NOT NULL DEFAULT 31536000", [])?;
             }
         }
         Ok(Self {

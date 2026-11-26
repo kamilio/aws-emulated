@@ -106,7 +106,7 @@ pub struct Task {
 pub fn claim_task(store: &Store, endpoint: &str) -> Result<Option<Task>, Error> {
     let mut db = store.lock()?;
     let tx = db.transaction()?;
-    let row=tx.query_row("SELECT t.id,t.execution,e.account,e.region,t.resource,t.input,t.version FROM stepfunctions_tasks t JOIN stepfunctions_executions e ON e.arn=t.execution LEFT JOIN stepfunctions_callbacks c ON c.task=t.id WHERE t.child IS NULL AND (c.task IS NULL AND t.outcome IS NULL OR c.task IS NOT NULL AND c.submitted IS NULL) AND t.claimed=0 AND t.deadline>?1 AND e.status='RUNNING' ORDER BY t.rowid LIMIT 1",[now()],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?,r.get::<_,Option<String>>(6)?))).optional()?;
+    let row=tx.query_row("SELECT t.id,t.execution,e.account,e.region,t.resource,t.input,t.version FROM stepfunctions_tasks t JOIN stepfunctions_executions e ON e.arn=t.execution LEFT JOIN stepfunctions_callbacks c ON c.task=t.id WHERE t.child IS NULL AND (t.resource LIKE 'arn:%:lambda:%:function:%' OR t.resource LIKE 'arn:%:states:::lambda:invoke%' OR t.resource LIKE 'arn:%:states:::aws-sdk:lambda:invoke') AND (c.task IS NULL AND t.outcome IS NULL OR c.task IS NOT NULL AND c.submitted IS NULL) AND t.claimed=0 AND t.deadline>?1 AND e.status='RUNNING' ORDER BY t.rowid LIMIT 1",[now()],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?,r.get::<_,Option<String>>(6)?))).optional()?;
     let Some((id, execution, account, region, resource, input, version)) = row else {
         return Ok(None);
     };

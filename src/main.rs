@@ -982,7 +982,8 @@ async fn dispatch(
         }
         #[cfg(feature = "stepfunctions")]
         "states" => {
-            aws_mock::stepfunctions::handle(&app.store, &context, &request.action, &request.input)
+            aws_mock::stepfunctions::dispatch(&app.store, &context, &request.action, &request.input)
+                .await
         }
         #[cfg(feature = "eventbridge")]
         "events" => {

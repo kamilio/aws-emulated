@@ -80,7 +80,8 @@ pub(super) fn task_history(
     ctx: &Context,
 ) -> Result<(), Error> {
     let direct = resource.split(':').nth(2) == Some("lambda");
-    if direct {
+    let activity = activities::is_activity(resource);
+    if direct || activity {
         if phase == "Scheduled" {
             details["resource"] = json!(resource);
             details["input"] = details["parameters"].clone();
@@ -89,10 +90,22 @@ pub(super) fn task_history(
                 .as_object_mut()
                 .expect("details")
                 .remove("parameters");
-        } else if phase == "Started" {
+        } else if phase == "Started" && direct {
             details = Value::Null;
         }
-        history(db, execution, &format!("LambdaFunction{phase}"), details)
+        history(
+            db,
+            execution,
+            &format!(
+                "{}{phase}",
+                if activity {
+                    "Activity"
+                } else {
+                    "LambdaFunction"
+                }
+            ),
+            details,
+        )
     } else {
         let (service, operation, sdk) = definition::task(resource)?;
         details["resourceType"] = json!(if sdk {
@@ -581,9 +594,9 @@ pub(super) fn step(
     }
     let mut context = context(doc, snapshot, runtime)?;
     if kind == "Task"
-        && state["Resource"]
-            .as_str()
-            .is_some_and(callbacks::is_callback)
+        && state["Resource"].as_str().is_some_and(|resource| {
+            callbacks::is_callback(resource) || activities::is_activity(resource)
+        })
     {
         if runtime.get("token").is_none() {
             runtime["token"] = json!(format!(
@@ -728,7 +741,7 @@ pub(super) fn step(
                 ));
             }
             let cached = runtime["task"].as_str().map(str::to_owned);
-            let enabled = matches!(service, "states" | "sfn")
+            let enabled = matches!(service, "states" | "sfn" | "activity")
                 || service == "sqs" && cfg!(feature = "sqs")
                 || service == "sns" && cfg!(feature = "sns")
                 || service == "dynamodb" && cfg!(feature = "dynamodb")
@@ -779,6 +792,19 @@ pub(super) fn step(
                     }
                 }
             } else {
+                if service == "activity"
+                    && let Err(error) = activities::get(db, ctx, resource)
+                {
+                    task_history(
+                        db,
+                        required(doc, "executionArn")?,
+                        resource,
+                        "ScheduleFailed",
+                        json!({"error":error.code,"cause":error.message}),
+                        ctx,
+                    )?;
+                    return task_failure(db, doc, runtime, state, &error, clock);
+                }
                 let mut scheduled =
                     json!({"parameters":input.to_string(),"timeoutInSeconds":timeout});
                 if let Some(heartbeat) = heartbeat {
@@ -792,6 +818,31 @@ pub(super) fn step(
                     scheduled,
                     ctx,
                 )?;
+                if service == "activity" {
+                    // Activity task and heartbeat clocks begin when a worker claims the task.
+                    let deadline = clock + 31536000.0;
+                    let id = tasks::schedule(
+                        db,
+                        required(doc, "executionArn")?,
+                        resource,
+                        &input,
+                        deadline,
+                    )?;
+                    callbacks::register(
+                        db,
+                        required(doc, "executionArn")?,
+                        &id,
+                        required(runtime, "token")?,
+                        heartbeat,
+                        None,
+                    )?;
+                    db.execute(
+                        "UPDATE stepfunctions_callbacks SET timeout_seconds=?2 WHERE task=?1",
+                        params![id, timeout as i64],
+                    )?;
+                    runtime["task"] = json!(id);
+                    return Ok(deadline);
+                }
                 if service == "lambda" {
                     let deadline = clock + timeout as f64;
                     let id = tasks::schedule(
@@ -1014,6 +1065,18 @@ pub fn tick(store: &Store) -> Result<usize, Error> {
                 clock
             }
         };
+        if doc["status"] == "RUNNING"
+            && runtime.get("outcome").is_none()
+            && available > clock
+            && tx.query_row(
+                "SELECT COALESCE(MAX(id),0)>=24999 FROM stepfunctions_history WHERE execution=?1",
+                [&arn],
+                |row| row.get::<_, bool>(0),
+            )?
+        {
+            branches::cancel(&tx, &arn, &runtime)?;
+            runtime["outcome"] = json!({"error":{"code":"States.HistoryLimitExceeded","message":"Execution history exceeded its local limit"}});
+        }
         if doc["status"] == "RUNNING"
             && let Some(outcome) = runtime.get("outcome")
         {
