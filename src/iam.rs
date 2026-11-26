@@ -1,5 +1,6 @@
 //! Persistent local IAM identities, policies, groups, and instance profiles.
 mod entities;
+mod oidc;
 mod policies;
 mod service_linked;
 use crate::iam_catalog::catalog;
@@ -19,6 +20,16 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
     let tx = db.transaction()?;
     service_linked::guard(&tx, ctx, action, input)?;
     let result = match action {
+        "CreateOpenIDConnectProvider"
+        | "GetOpenIDConnectProvider"
+        | "ListOpenIDConnectProviders"
+        | "DeleteOpenIDConnectProvider"
+        | "AddClientIDToOpenIDConnectProvider"
+        | "RemoveClientIDFromOpenIDConnectProvider"
+        | "UpdateOpenIDConnectProviderThumbprint"
+        | "TagOpenIDConnectProvider"
+        | "UntagOpenIDConnectProvider"
+        | "ListOpenIDConnectProviderTags" => oidc::handle(&tx, ctx, action, input)?,
         "CreateServiceLinkedRole"
         | "DeleteServiceLinkedRole"
         | "GetServiceLinkedRoleDeletionStatus" => service_linked::handle(&tx, ctx, action, input)?,

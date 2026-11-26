@@ -737,6 +737,12 @@ impl Store {
                 name TEXT NOT NULL COLLATE NOCASE,
                 document TEXT NOT NULL,
                 PRIMARY KEY(account,partition,kind,name)
+            );
+            CREATE TABLE IF NOT EXISTS iam_oidc_providers (
+                arn TEXT PRIMARY KEY,
+                account TEXT NOT NULL,
+                partition TEXT NOT NULL,
+                document TEXT NOT NULL
             );",
         )?;
         #[cfg(feature = "scheduler")]
