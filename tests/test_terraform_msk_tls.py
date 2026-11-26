@@ -12,8 +12,9 @@ from test_msk_scaling import create_topic
 from confluent_kafka.admin import AdminClient
 
 
+@pytest.mark.parametrize('provider_version', ['5.100.0', '6.70.0'])
 @pytest.mark.parametrize('authentication', ['tls', 'iam'])
-def test_terraform_default_tls_cluster_tags_restart_and_destroy(emulator, tmp_path, authentication):
+def test_terraform_default_tls_cluster_tags_restart_and_destroy(emulator, tmp_path, authentication, provider_version):
     terraform = shutil.which('terraform') or str(Path('.tools/terraform').resolve())
     if not Path(terraform).is_file(): pytest.skip('Terraform is required')
     binary = os.environ.get('AWS_MOCK_MSK_BINARY')
@@ -21,6 +22,10 @@ def test_terraform_default_tls_cluster_tags_restart_and_destroy(emulator, tmp_pa
     api = client('kafka', endpoint)
     work = tmp_path / 'terraform'
     shutil.copytree('tests/terraform/msk-' + authentication, work)
+    if provider_version != '6.70.0':
+        main = work/'main.tf'
+        main.write_text(main.read_text().replace('= 6.70.0', '= '+provider_version))
+        shutil.copyfile(Path('tests/terraform/provider-compatibility')/(provider_version+'.lock.hcl'), work/'.terraform.lock.hcl')
     output = 'bootstrap_brokers_sasl_iam' if authentication == 'iam' else 'bootstrap_brokers_tls'
     field = 'BootstrapBrokerStringSaslIam' if authentication == 'iam' else 'BootstrapBrokerStringTls'
     def run(*args):
