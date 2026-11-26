@@ -240,6 +240,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
             scope(input, true)?;
             let resource = required(input, "ResourceId")?;
             load(&tx, ctx, resource)?;
+            policies::remove_target_actions(&tx, ctx, resource)?;
             tx.execute("DELETE FROM application_scaling_targets WHERE account=?1 AND region=?2 AND resource=?3",params![ctx.account,ctx.region,resource])?;
             json!({})
         }

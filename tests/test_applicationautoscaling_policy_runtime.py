@@ -56,6 +56,10 @@ def test_metrics_scale_real_tasks_cooldowns_crash_and_scale_in(runtime,emulator)
     alarm(cw,arn,MetricName='Small');fire(cw,15)
     wait(lambda:len(activities(api,IncludeNotScaledActivities=True))>before)
     assert count(ecs)==3 # A different policy's shorter cooldown does not reset this one's wait.
+    api.delete_scaling_policy(**SCOPE,PolicyName='short')
+    before=len(activities(api,IncludeNotScaledActivities=True));fire(cw,15)
+    wait(lambda:len(activities(api,IncludeNotScaledActivities=True))>before)
+    assert count(ecs)==3 # Deleting the competing policy must also preserve this one's cooldown.
     cw.delete_alarms(AlarmNames=['requests']);api.deregister_scalable_target(**SCOPE)
     ecs.delete_service(cluster='app',service='web',force=True)
     settled(ecs,inactive=True);empty(owner)

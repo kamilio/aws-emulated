@@ -66,9 +66,11 @@ def test_policy_defaults_partial_updates_scope_pagination_associations_restart_a
     assert policies(api)[0]['PolicyARN']==arn and policies(api)[0]['Alarms']==linked
     api.delete_scaling_policy(**SCOPE,PolicyName='scale')
     assert len(cw.describe_alarms()['MetricAlarms'])==1
+    assert cw.describe_alarms()['MetricAlarms'][0]['AlarmActions']==[]
     error('ObjectNotFoundException',api.delete_scaling_policy,**SCOPE,PolicyName='scale')
+    remaining=policies(api)[0]['PolicyARN'];alarm(cw,remaining)
     api.deregister_scalable_target(**SCOPE)
-    assert policies(api)==[]
+    assert policies(api)==[] and cw.describe_alarms()['MetricAlarms'][0]['AlarmActions']==[]
 
 
 def test_policy_validation_and_failed_update_are_atomic(emulator):
@@ -221,3 +223,46 @@ def test_lower_threshold_step_intervals_include_the_upper_boundary(emulator,metr
     arn=policy(api,AdjustmentType='ExactCapacity',StepAdjustments=[{'MetricIntervalUpperBound':-10,'ScalingAdjustment':1},{'MetricIntervalLowerBound':-10,'MetricIntervalUpperBound':0,'ScalingAdjustment':2}])
     cw=client(endpoint,'cloudwatch');alarm(cw,arn,ComparisonOperator='LessThanOrEqualToThreshold')
     fire(cw,metric);wait(lambda:count(ecs)==expected)
+
+
+def test_policy_deletion_removes_only_its_actions_atomically(emulator):
+    _,endpoint,database,ecs,api=start(emulator)
+    api.register_scalable_target(**SCOPE,MinCapacity=0,MaxCapacity=5)
+    first=policy(api,'first');second=policy(api,'second');cw=client(endpoint,'cloudwatch')
+    sns='arn:aws:sns:us-east-1:000000000000:keep'
+    alarm(cw,first,AlarmActions=[first,second,sns],OKActions=[first],InsufficientDataActions=[second],ActionsEnabled=False)
+    original=cw.describe_alarms()['MetricAlarms'][0]
+    with sqlite3.connect(database) as db:db.execute("CREATE TRIGGER fail_delete BEFORE DELETE ON application_scaling_policies BEGIN SELECT RAISE(ABORT,'injected policy deletion failure'); END")
+    error('InternalError',api.delete_scaling_policy,**SCOPE,PolicyName='first')
+    assert cw.describe_alarms()['MetricAlarms'][0]==original and len(policies(api))==2
+    with sqlite3.connect(database) as db:db.execute('DROP TRIGGER fail_delete')
+    api.delete_scaling_policy(**SCOPE,PolicyName='first')
+    current=cw.describe_alarms()['MetricAlarms'][0]
+    assert current['AlarmActions']==[second,sns] and current['OKActions']==[] and current['InsufficientDataActions']==[second]
+    api.deregister_scalable_target(**SCOPE)
+    current=cw.describe_alarms()['MetricAlarms'][0]
+    assert current['AlarmActions']==[sns] and current['InsufficientDataActions']==[]
+    assert policies(api)==[]
+
+
+def test_delete_with_cloudwatch_omitted_removes_pending_actions(emulator):
+    cloudwatch=os.environ.get('AWS_MOCK_CLOUDWATCH_ONLY_BINARY')
+    scaling=os.environ.get('AWS_MOCK_APPLICATION_SCALING_ONLY_BINARY')
+    if not cloudwatch or not scaling:pytest.skip('Set CloudWatch-only and scaling-only binaries')
+    process,endpoint,database,ecs,api=start(emulator)
+    api.register_scalable_target(**SCOPE,MinCapacity=0,MaxCapacity=5)
+    arn=policy(api)
+    process.kill();process.wait(timeout=10)
+    process,_,_=emulator('--endpoint',endpoint,executable=cloudwatch)
+    cw=client(endpoint,'cloudwatch');alarm(cw,arn);fire(cw)
+    with sqlite3.connect(database) as db:assert db.execute('SELECT count(*) FROM cloudwatch_alarm_actions').fetchone()[0]==1
+    process.kill();process.wait(timeout=10)
+    process,_,_=emulator('--docker','/usr/bin/false',executable=scaling)
+    api.delete_scaling_policy(**SCOPE,PolicyName='scale')
+    with sqlite3.connect(database) as db:
+        assert db.execute('SELECT count(*) FROM cloudwatch_alarm_actions').fetchone()[0]==0
+        assert json.loads(db.execute('SELECT document FROM cloudwatch_alarms').fetchone()[0])['AlarmActions']==[]
+    process.kill();process.wait(timeout=10)
+    emulator(executable=os.environ.get('AWS_MOCK_APPLICATION_SCALING_BINARY'))
+    assert cw.describe_alarms()['MetricAlarms'][0]['AlarmActions']==[]
+    assert count(ecs)==0 and policies(api)==[]

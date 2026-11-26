@@ -203,7 +203,7 @@ pub(super) fn handle(
             ));
         }
         let previous: Value = serde_json::from_str(previous.as_deref().expect("policy"))?;
-        db.execute("DELETE FROM application_scaling_decisions WHERE account=?1 AND region=?2 AND resource=?3 AND json_extract(document,'$.policy')=?4",params![ctx.account,ctx.region,resource,required(&previous,"PolicyARN")?])?;
+        remove_actions(db, ctx, &[required(&previous, "PolicyARN")?.to_owned()])?;
         db.execute("DELETE FROM application_scaling_policies WHERE account=?1 AND region=?2 AND resource=?3 AND name=?4",params![ctx.account,ctx.region,resource,policy_name])?;
         return Ok(json!({}));
     }
@@ -230,4 +230,55 @@ pub(super) fn handle(
     let arn = required(&document, "PolicyARN")?;
     db.execute("INSERT INTO application_scaling_policies(account,region,resource,name,arn,document) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(account,region,resource,name) DO UPDATE SET document=excluded.document",params![ctx.account,ctx.region,resource,policy_name,arn,document.to_string()])?;
     Ok(json!({"PolicyARN":arn,"Alarms":alarms(db,ctx,arn)?}))
+}
+
+fn remove_actions(db: &Connection, ctx: &Context, arns: &[String]) -> Result<(), Error> {
+    if arns.is_empty() || !db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='cloudwatch_alarms')",[],|r|r.get::<_,bool>(0))? {
+        return Ok(());
+    }
+    let rows = {
+        let mut stmt = db.prepare(
+            "SELECT name,document FROM cloudwatch_alarms WHERE account=?1 AND region=?2",
+        )?;
+        stmt.query_map(params![ctx.account, ctx.region], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?
+    };
+    for (name, document) in rows {
+        let mut document: Value = serde_json::from_str(&document)?;
+        let mut changed = false;
+        for field in ["AlarmActions", "OKActions", "InsufficientDataActions"] {
+            if let Some(actions) = document[field].as_array_mut() {
+                let before = actions.len();
+                actions.retain(|action| !arns.iter().any(|arn| action.as_str() == Some(arn)));
+                changed |= actions.len() != before;
+            }
+        }
+        if changed {
+            document["AlarmConfigurationUpdatedTimestamp"] = json!(now());
+            db.execute("UPDATE cloudwatch_alarms SET document=?4 WHERE account=?1 AND region=?2 AND name=?3",params![ctx.account,ctx.region,name,document.to_string()])?;
+        }
+    }
+    for arn in arns {
+        db.execute(
+            "DELETE FROM cloudwatch_alarm_actions WHERE account=?1 AND region=?2 AND target=?3",
+            params![ctx.account, ctx.region, arn],
+        )?;
+    }
+    Ok(())
+}
+
+pub(super) fn remove_target_actions(
+    db: &Connection,
+    ctx: &Context,
+    resource: &str,
+) -> Result<(), Error> {
+    let mut stmt = db.prepare("SELECT arn FROM application_scaling_policies WHERE account=?1 AND region=?2 AND resource=?3")?;
+    let arns = stmt
+        .query_map(params![ctx.account, ctx.region, resource], |r| {
+            r.get::<_, String>(0)
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    remove_actions(db, ctx, &arns)
 }
