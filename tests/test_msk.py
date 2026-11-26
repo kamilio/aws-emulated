@@ -123,3 +123,30 @@ def test_configuration_revision_and_missing_errors(aws, name):
         kafka.delete_configuration(Arn=arn)
     assert error.value.response["Error"]["Code"] == "BadRequestException"
     assert "Configuration ARN does not exist" in error.value.response["Error"]["Message"]
+
+
+@pytest.mark.parametrize('compressed', [False, True])
+def test_rest_configuration_routing_and_compressed_bodies(emulator, name, compressed):
+    import base64
+    import gzip
+    import json
+    import requests
+    from test_rds import client
+
+    _, endpoint, _ = emulator()
+    if compressed and 'cloudwatch' not in requests.get(endpoint + '/health', timeout=5).json()['services']:
+        pytest.skip('Shared gzip decoding is enabled by the CloudWatch module')
+    api = client(endpoint, 'kafka')
+    properties = b'auto.create.topics.enable=true\n'
+    body = json.dumps({'name': name, 'kafkaVersions': ['3.9.x'], 'serverProperties': base64.b64encode(properties).decode()}).encode()
+    headers = {'Content-Type': 'application/json'}
+    if compressed:
+        body = gzip.compress(body)
+        headers['Content-Encoding'] = 'gzip'
+    response = requests.post(endpoint + '/v1/configurations', data=body, headers=headers, timeout=5)
+    assert response.status_code == 200, response.text
+    assert response.headers['content-type'] == 'application/json'
+    arn = response.json()['arn']
+    assert api.describe_configuration_revision(Arn=arn, Revision=1)['ServerProperties'] == properties
+    assert api.describe_configuration(Arn=arn)['Name'] == name
+    api.delete_configuration(Arn=arn)

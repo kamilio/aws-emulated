@@ -8,7 +8,6 @@ mod elbv2;
 mod kafka;
 #[cfg(feature = "msk")]
 mod msk;
-mod protocol;
 use aws_mock::Store;
 #[cfg(feature = "dynamodb")]
 use aws_mock::dynamodb;
@@ -20,6 +19,7 @@ use aws_mock::kms;
 use aws_mock::lambda;
 #[cfg(feature = "logs")]
 use aws_mock::logs;
+use aws_mock::protocol;
 #[cfg(feature = "rds")]
 use aws_mock::rds;
 #[cfg(feature = "s3")]
@@ -1034,12 +1034,19 @@ async fn dispatch(
             return error.json_response();
         }
     };
-    if let Err(error) = context.resolve_credentials(&app.store, &headers, &uri) {
+    let respond = |result| {
         #[cfg(feature = "cloudwatch")]
         if request.cbor {
-            return aws_mock::cloudwatch::cbor::respond(&request.action, Err(error));
+            return aws_mock::cloudwatch::cbor::respond(&request.action, result);
         }
-        return protocol::respond(&request.service, &request.action, request.query, Err(error));
+        #[cfg(feature = "ec2")]
+        if request.service == "ec2" {
+            return ec2::respond(&request.action, &uuid::Uuid::new_v4().to_string(), result);
+        }
+        protocol::respond(&request.service, &request.action, request.query, result)
+    };
+    if let Err(error) = context.resolve_credentials(&app.store, &headers, &uri) {
+        return respond(Err(error));
     }
     tracing::debug!(service = %request.service, action = %request.action, region = %context.region, "AWS request");
     let result = match request.service.as_str() {
@@ -1156,9 +1163,5 @@ async fn dispatch(
         "sts" => sts::handle(&app.store, &context, &request.action, &request.input),
         _ => Err(protocol::Error::unsupported(&request.action)),
     };
-    #[cfg(feature = "cloudwatch")]
-    if request.cbor {
-        return aws_mock::cloudwatch::cbor::respond(&request.action, result);
-    }
-    protocol::respond(&request.service, &request.action, request.query, result)
+    respond(result)
 }

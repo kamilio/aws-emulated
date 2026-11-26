@@ -1,3 +1,6 @@
+#[cfg(feature = "msk")]
+mod msk;
+
 use axum::{
     http::{HeaderMap, Method, Uri},
     response::{IntoResponse, Response},
@@ -5,7 +8,7 @@ use axum::{
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
-pub use aws_mock::{Context, Error};
+pub use crate::{Context, Error};
 
 pub struct Request {
     pub service: String,
@@ -55,7 +58,7 @@ impl Request {
             body
         };
         #[cfg(feature = "cloudwatch")]
-        if let Some(action) = aws_mock::cloudwatch::cbor::action(uri) {
+        if let Some(action) = crate::cloudwatch::cbor::action(uri) {
             if method != Method::POST || action.is_empty() || action.contains('/') {
                 return Err(Error::new(
                     "InvalidAction",
@@ -71,14 +74,14 @@ impl Request {
             return Ok(Self {
                 service: "cloudwatch".into(),
                 action: action.into(),
-                input: aws_mock::cloudwatch::cbor::decode(body)?,
+                input: crate::cloudwatch::cbor::decode(body)?,
                 query: false,
                 cbor: true,
             });
         }
         #[cfg(feature = "msk")]
         if (uri.path().starts_with("/v1/") || uri.path().starts_with("/api/v2/"))
-            && let Some(request) = crate::msk::request(method, uri, body)?
+            && let Some(request) = msk::request(method, uri, body)?
         {
             return Ok(request);
         }
@@ -190,7 +193,7 @@ impl Request {
             return Ok(Self {
                 service: service.into(),
                 action,
-                input: aws_mock::cloudwatch::query(&form)?,
+                input: crate::cloudwatch::query(&form)?,
                 query: true,
                 #[cfg(feature = "cloudwatch")]
                 cbor: false,
@@ -335,27 +338,23 @@ fn query_fields(form: &BTreeMap<String, String>) -> Result<serde_json::Map<Strin
 pub fn respond(service: &str, action: &str, query: bool, result: Result<Value, Error>) -> Response {
     #[cfg(feature = "cloudwatch")]
     let result = if service == "cloudwatch" && query {
-        result.map(aws_mock::cloudwatch::query_timestamps)
+        result.map(crate::cloudwatch::query_timestamps)
     } else {
         result
     };
     #[cfg(feature = "dynamodb")]
     if matches!(service, "dynamodb" | "dynamodbstreams") {
-        return aws_mock::dynamodb::respond(result);
+        return crate::dynamodb::respond(result);
     }
     #[cfg(feature = "elasticache")]
     if service == "elasticache" {
-        return aws_mock::elasticache::respond(action, result);
+        return crate::elasticache::respond(action, result);
     }
     #[cfg(feature = "rds")]
     if service == "rds" {
-        return aws_mock::rds::respond(action, result);
+        return crate::rds::respond(action, result);
     }
     let request_id = uuid::Uuid::new_v4().to_string();
-    #[cfg(feature = "ec2")]
-    if service == "ec2" {
-        return crate::ec2::respond(action, &request_id, result);
-    }
     let query_error = if service == "sqs" {
         result.as_ref().err().map(|error| {
             format!(

@@ -1,0 +1,150 @@
+use super::{Error, Request};
+use axum::http::{Method, Uri};
+use serde_json::json;
+
+pub(super) fn request(method: &Method, uri: &Uri, body: &[u8]) -> Result<Option<Request>, Error> {
+    let parts = uri
+        .path()
+        .split('/')
+        .filter(|p| !p.is_empty())
+        .map(|p| {
+            percent_encoding::percent_decode_str(p)
+                .decode_utf8()
+                .map(|v| v.into_owned())
+                .map_err(|_| Error::new("BadRequestException", "Invalid path encoding"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let p = parts.iter().map(String::as_str).collect::<Vec<_>>();
+    let mut input = if body.is_empty() {
+        json!({})
+    } else {
+        serde_json::from_slice(body)?
+    };
+    if !input.is_object() {
+        return Err(Error::new(
+            "BadRequestException",
+            "Request must be a JSON object",
+        ));
+    }
+    for (key, value) in url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes()) {
+        if key == "tagKeys" {
+            input
+                .as_object_mut()
+                .expect("object")
+                .entry("tagKeys")
+                .or_insert(json!([]))
+                .as_array_mut()
+                .ok_or_else(|| Error::new("BadRequestException", "tagKeys must be a list"))?
+                .push(json!(value));
+        } else {
+            input[key.as_ref()] = json!(value);
+        }
+    }
+    let action = match (method.as_str(), p.as_slice()) {
+        ("POST", ["api", "v2", "clusters"]) => "CreateClusterV2",
+        ("GET", ["api", "v2", "clusters"]) => "ListClustersV2",
+        ("GET", ["api", "v2", "clusters", arn]) => {
+            input["clusterArn"] = json!(arn);
+            "DescribeClusterV2"
+        }
+        ("POST", ["v1", "clusters"]) => "CreateCluster",
+        ("GET", ["v1", "clusters"]) => "ListClusters",
+        ("GET", ["v1", "clusters", arn]) => {
+            input["clusterArn"] = json!(arn);
+            "DescribeCluster"
+        }
+        ("DELETE", ["v1", "clusters", arn]) => {
+            input["clusterArn"] = json!(arn);
+            "DeleteCluster"
+        }
+        ("GET", ["v1", "clusters", arn, "bootstrap-brokers"]) => {
+            input["clusterArn"] = json!(arn);
+            "GetBootstrapBrokers"
+        }
+        ("GET", ["v1", "clusters", arn, "nodes"]) => {
+            input["clusterArn"] = json!(arn);
+            "ListNodes"
+        }
+        ("POST", ["v1", "clusters", arn, "scram-secrets"]) => {
+            input["clusterArn"] = json!(arn);
+            "BatchAssociateScramSecret"
+        }
+        ("PATCH", ["v1", "clusters", arn, "scram-secrets"]) => {
+            input["clusterArn"] = json!(arn);
+            "BatchDisassociateScramSecret"
+        }
+        ("GET", ["v1", "clusters", arn, "scram-secrets"]) => {
+            input["clusterArn"] = json!(arn);
+            "ListScramSecrets"
+        }
+        ("PUT", ["v1", "clusters", arn, "nodes", "count"]) => {
+            input["clusterArn"] = json!(arn);
+            "UpdateBrokerCount"
+        }
+        ("PUT", ["v1", "clusters", arn, "configuration"]) => {
+            input["clusterArn"] = json!(arn);
+            "UpdateClusterConfiguration"
+        }
+        ("GET", ["v1", "operations", arn]) => {
+            input["clusterOperationArn"] = json!(arn);
+            "DescribeClusterOperation"
+        }
+        ("GET", ["api", "v2", "operations", arn]) => {
+            input["clusterOperationArn"] = json!(arn);
+            "DescribeClusterOperationV2"
+        }
+        ("GET", ["v1", "clusters", arn, "operations"]) => {
+            input["clusterArn"] = json!(arn);
+            "ListClusterOperations"
+        }
+        ("GET", ["api", "v2", "clusters", arn, "operations"]) => {
+            input["clusterArn"] = json!(arn);
+            "ListClusterOperationsV2"
+        }
+        ("POST", ["v1", "configurations"]) => "CreateConfiguration",
+        ("GET", ["v1", "configurations"]) => "ListConfigurations",
+        ("GET", ["v1", "configurations", arn]) => {
+            input["arn"] = json!(arn);
+            "DescribeConfiguration"
+        }
+        ("PUT", ["v1", "configurations", arn]) => {
+            input["arn"] = json!(arn);
+            "UpdateConfiguration"
+        }
+        ("DELETE", ["v1", "configurations", arn]) => {
+            input["arn"] = json!(arn);
+            "DeleteConfiguration"
+        }
+        ("GET", ["v1", "configurations", arn, "revisions", revision]) => {
+            input["arn"] = json!(arn);
+            input["revision"] = json!(revision);
+            "DescribeConfigurationRevision"
+        }
+        ("GET", ["v1", "configurations", arn, "revisions"]) => {
+            input["arn"] = json!(arn);
+            "ListConfigurationRevisions"
+        }
+        ("GET", ["v1", "tags", arn]) => {
+            input["resourceArn"] = json!(arn);
+            "ListTagsForResource"
+        }
+        ("POST", ["v1", "tags", arn]) => {
+            input["resourceArn"] = json!(arn);
+            "TagResource"
+        }
+        ("DELETE", ["v1", "tags", arn]) => {
+            input["resourceArn"] = json!(arn);
+            "UntagResource"
+        }
+        ("GET", ["v1", "kafka-versions"]) => "ListKafkaVersions",
+        _ => return Ok(None),
+    };
+    Ok(Some(Request {
+        service: "kafka".into(),
+        action: action.into(),
+        input,
+        query: false,
+        #[cfg(feature = "cloudwatch")]
+        cbor: false,
+    }))
+}
