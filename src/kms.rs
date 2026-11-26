@@ -787,7 +787,12 @@ pub(crate) fn decrypt_data(
 }
 
 /// Resolve or create a persistent AWS-managed local service key.
-#[cfg(any(feature = "ssm", feature = "sqs", feature = "s3"))]
+#[cfg(any(
+    feature = "ssm",
+    feature = "sqs",
+    feature = "s3",
+    all(feature = "rds", feature = "secretsmanager")
+))]
 pub(crate) fn default_service_key(
     db: &Connection,
     ctx: &Context,
@@ -797,6 +802,7 @@ pub(crate) fn default_service_key(
         "ssm" => "SSM parameters",
         "sqs" => "SQS messages",
         "s3" => "S3 objects",
+        "secretsmanager" => "Secrets Manager secrets",
         _ => return Err(Error::internal("Unknown managed key service")),
     };
     let alias = format!("alias/aws/{service}");

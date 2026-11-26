@@ -11,13 +11,14 @@ from test_rds_instances import postgres, sql
 pytestmark = pytest.mark.skipif(os.environ.get('AWS_MOCK_TEST_RDS') != '1', reason='Set AWS_MOCK_TEST_RDS=1 for native PostgreSQL integration')
 
 
-def test_published_rds_module_sql_write_only_password_import_update_restart_destroy(emulator, postgres, tmp_path):
+@pytest.mark.parametrize('managed', [False, True], ids=['write-only', 'managed'])
+def test_published_rds_module_sql_password_import_update_restart_destroy(emulator, postgres, tmp_path, managed):
     process, endpoint, state = emulator('--postgres-bin', str(postgres))
     api = client(endpoint)
     terraform = str(Path('.tools/terraform').resolve())
     work = tmp_path / 'terraform'
     shutil.copytree('tests/terraform/rds-module', work, ignore=shutil.ignore_patterns('.terraform', 'terraform.tfstate*'))
-    variables = ['-var=endpoint=' + endpoint]
+    variables = ['-var=endpoint=' + endpoint, '-var=manage_password=' + str(managed).lower()]
     password = 'local-module-password'
     def run(*args):
         result = subprocess.run([terraform, args[0], '-input=false', '-no-color', *args[1:]], cwd=work, text=True, capture_output=True, timeout=240, env=dict(os.environ, TF_VAR_password=password))
@@ -31,20 +32,29 @@ def test_published_rds_module_sql_write_only_password_import_update_restart_dest
     run('apply', '-auto-approve', *variables)
     assert 'No changes' in run('plan', '-detailed-exitcode', *variables)
     first = outputs(); database = instance()
+    secrets = client(endpoint, 'secretsmanager')
+    if managed:
+        assert first['secret_arn'] == database['MasterUserSecret']['SecretArn']
+        password = json.loads(secrets.get_secret_value(SecretId=first['secret_arn'])['SecretString'])['password']
     assert first['database_endpoint'] == database['Endpoint']['Address'] + ':' + str(database['Endpoint']['Port'])
     assert database['DBParameterGroups'][0]['DBParameterGroupName'] == first['parameter_group_id']
     assert database['DBSubnetGroup']['DBSubnetGroupName'] == first['subnet_group_id']
     assert sql(postgres, database, state, 'SHOW statement_timeout;', password=password) == '1s'
     sql(postgres, database, state, "CREATE TABLE items (name text); INSERT INTO items VALUES ('module data');", password=password)
     assert password not in (work / 'terraform.tfstate').read_text()
-    old_password = password; password = 'rotated-module-password'
+    old_password = password
+    if not managed: password = 'rotated-module-password'
     variables += ['-var=environment=staging', '-var=statement_timeout=2000', '-var=password_version=2']
     run('apply', '-auto-approve', *variables)
     assert 'No changes' in run('plan', '-detailed-exitcode', *variables)
     assert outputs()['database_arn'] == first['database_arn']
     assert instance()['Endpoint'] == database['Endpoint']
     assert sql(postgres, database, state, 'SELECT name FROM items; SHOW statement_timeout;', password=password) == 'module data\n2s'
-    assert 'password authentication failed' in sql(postgres, database, state, 'SELECT 1;', password=old_password, success=False)
+    if not managed:
+        assert 'password authentication failed' in sql(postgres, database, state, 'SELECT 1;', password=old_password, success=False)
+    else:
+        assert outputs()['secret_arn'] == first['secret_arn']
+        assert json.loads(secrets.get_secret_value(SecretId=first['secret_arn'])['SecretString'])['password'] == password
     assert password not in (work / 'terraform.tfstate').read_text()
     process.kill(); process.wait(timeout=15); emulator()
     assert 'No changes' in run('plan', '-detailed-exitcode', *variables)
@@ -60,5 +70,6 @@ def test_published_rds_module_sql_write_only_password_import_update_restart_dest
     assert password not in (work / 'terraform.tfstate').read_text()
     run('destroy', '-auto-approve', *variables)
     assert not api.describe_db_instances()['DBInstances']
+    if managed: assert not secrets.list_secrets()['SecretList']
     assert not api.describe_db_subnet_groups()['DBSubnetGroups']
     assert not list(state.with_suffix('.rds').glob('*/pgdata'))

@@ -188,6 +188,25 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
         _ => {
             let mut secret = load(&tx, ctx, required(input, "SecretId")?)?;
             let arn = required(&secret, "ARN")?.to_owned();
+            if let Some(owner) = secret["OwningService"].as_str()
+                && matches!(
+                    action,
+                    "PutSecretValue"
+                        | "UpdateSecret"
+                        | "UpdateSecretVersionStage"
+                        | "DeleteSecret"
+                        | "RestoreSecret"
+                        | "RotateSecret"
+                        | "CancelRotateSecret"
+                )
+            {
+                return Err(Error::new(
+                    "InvalidRequestException",
+                    format!(
+                        "This secret is managed by {owner}; use the owning service to modify or delete it"
+                    ),
+                ));
+            }
             match action {
                 "DescribeSecret" => {
                     describe(&tx, &mut secret)?;
@@ -435,6 +454,50 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
     Ok(result)
 }
 
+/// Create encrypted credentials within the RDS instance creation transaction.
+#[cfg(all(feature = "rds", feature = "kms"))]
+pub(crate) fn create_rds_secret(
+    db: &Connection,
+    ctx: &Context,
+    resource_id: &str,
+    username: &str,
+    key_id: Option<&str>,
+) -> Result<(Value, String), Error> {
+    let key = match key_id {
+        Some(id) => resolve_key(db, ctx, id)?,
+        None => crate::kms::default_service_key(db, ctx, "secretsmanager")?,
+    };
+    let name = format!("rds!{resource_id}");
+    let arn = format!(
+        "arn:{}:secretsmanager:{}:{}:secret:{}-{}",
+        ctx.partition(),
+        ctx.region,
+        ctx.account,
+        name,
+        &uuid::Uuid::new_v4().simple().to_string()[..6]
+    );
+    let mut secret = json!({"ARN":arn,"Name":name,"CreatedDate":now(),"LastChangedDate":now(),"RotationEnabled":false,"OwningService":"rds","KmsKeyId":key,"Tags":[]});
+    db.execute(
+        "INSERT INTO secrets(arn,account,region,name,document) VALUES(?1,?2,?3,?4,?5)",
+        params![arn, ctx.account, ctx.region, name, secret.to_string()],
+    )?;
+    let password = format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    );
+    put_version(
+        db,
+        ctx,
+        &mut secret,
+        &json!({"SecretString":json!({"username":username,"password":password}).to_string()}),
+    )?;
+    Ok((
+        json!({"SecretArn":arn,"SecretStatus":"creating","KmsKeyId":key}),
+        password,
+    ))
+}
+
 fn load(db: &Connection, ctx: &Context, id: &str) -> Result<Value, Error> {
     let value: Option<String> = db
         .query_row(
@@ -620,6 +683,7 @@ fn matches_filter(secret: &Value, filter: &Value) -> Result<bool, Error> {
     let candidates = match key {
         "name" => vec![secret["Name"].as_str().unwrap_or_default()],
         "description" => vec![secret["Description"].as_str().unwrap_or_default()],
+        "owning-service" => vec![secret["OwningService"].as_str().unwrap_or_default()],
         "tag-key" | "tag-value" => secret["Tags"]
             .as_array()
             .expect("tags")

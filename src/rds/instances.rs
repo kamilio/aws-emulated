@@ -96,7 +96,7 @@ impl Databases {
             };
             if document["DBInstanceStatus"] == "deleting" {
                 self.remove(&document).await?;
-                store.lock()?.execute("DELETE FROM rds_resources WHERE account=?1 AND region=?2 AND kind='db' AND name=?3",params![ctx.account,ctx.region,required(&document,"DBInstanceIdentifier")?])?;
+                delete_instance(store, &ctx, &document)?;
                 continue;
             }
             if document["DBInstanceStatus"] == "stopping" {
@@ -120,6 +120,9 @@ impl Databases {
                     return Err(error);
                 }
                 document["DBInstanceStatus"] = json!("available");
+                if document.get("MasterUserSecret").is_some() {
+                    document["MasterUserSecret"]["SecretStatus"] = json!("active");
+                }
                 document["Local"]["Initialized"] = json!(true);
                 parameters::applied(&mut document);
                 save_instance(store, &ctx, &document)?;
@@ -428,6 +431,13 @@ pub async fn dispatch(
                 let mut db = store.lock()?;
                 let tx = db.transaction()?;
                 let result = create(&tx, databases, ctx, input, &version)?;
+                save(
+                    &tx,
+                    ctx,
+                    "db",
+                    required(&result.0, "DBInstanceIdentifier")?,
+                    &result.0,
+                )?;
                 #[cfg(feature = "iam")]
                 crate::iam::ensure_service_linked_role(&tx, ctx, "rds.amazonaws.com", None)?;
                 tx.commit()?;
@@ -443,6 +453,9 @@ pub async fn dispatch(
                 return Err(error);
             }
             document["DBInstanceStatus"] = json!("available");
+            if document.get("MasterUserSecret").is_some() {
+                document["MasterUserSecret"]["SecretStatus"] = json!("active");
+            }
             document["Local"]["Initialized"] = json!(true);
             parameters::applied(&mut document);
             save_instance(store, ctx, &document)?;
@@ -466,6 +479,10 @@ pub async fn dispatch(
             {
                 match key.as_str() {
                     "Action" | "Version" | "DBInstanceIdentifier" | "MasterUserPassword" => {}
+                    "ManageMasterUserPassword"
+                        if (value == "true" && document.get("MasterUserSecret").is_some())
+                            || (value == "false" && document.get("MasterUserSecret").is_none()) => {
+                    }
                     "AllowMajorVersionUpgrade" if value == "true" || value == "false" => {}
                     "EngineVersion" if value == "16" || *value == document["EngineVersion"] => {}
                     "ApplyImmediately" if value == "true" => {}
@@ -511,6 +528,9 @@ pub async fn dispatch(
                 }
             }
             if input.get("MasterUserPassword").is_some() {
+                if document.get("MasterUserSecret").is_some() {
+                    return Err(invalid("The master password is managed by RDS"));
+                }
                 if document["DBInstanceStatus"] != "available" {
                     return Err(Error::new(
                         "InvalidDBInstanceState",
@@ -675,7 +695,7 @@ pub async fn dispatch(
                 save_instance(store, ctx, &document)?;
             } else {
                 databases.remove(&document).await?;
-                store.lock()?.execute("DELETE FROM rds_resources WHERE account=?1 AND region=?2 AND kind='db' AND name=?3",params![ctx.account,ctx.region,name])?;
+                delete_instance(store, ctx, &document)?;
             }
             Ok(json!({"DBInstance":public(document)}))
         }
@@ -738,7 +758,6 @@ fn create(
             | "StorageEncrypted"
             | "EnableIAMDatabaseAuthentication"
             | "EnablePerformanceInsights"
-            | "ManageMasterUserPassword"
             | "EnableCustomerOwnedIp"
             | "DedicatedLogVolume"
                 if value == "false" => {}
@@ -748,6 +767,8 @@ fn create(
             "NetworkType" if value == "IPV4" => {}
             "DatabaseInsightsMode" if value == "standard" => {}
             "EngineLifecycleSupport" if value == "open-source-rds-extended-support-disabled" => {}
+            "ManageMasterUserPassword" if value == "true" || value == "false" => {}
+            "MasterUserSecretKmsKeyId" => {}
             _ => return Err(Error::unsupported(&format!("RDS CreateDBInstance {field}"))),
         }
     }
@@ -775,7 +796,17 @@ fn create(
     {
         return Err(invalid("Invalid PostgreSQL master username"));
     }
-    let password = master_password(input)?;
+    let managed = text(input, "ManageMasterUserPassword") == Some("true");
+    if managed && input.get("MasterUserPassword").is_some() {
+        return Err(invalid(
+            "MasterUserPassword cannot be supplied with ManageMasterUserPassword=true",
+        ));
+    }
+    if !managed && input.get("MasterUserSecretKmsKeyId").is_some() {
+        return Err(invalid(
+            "MasterUserSecretKmsKeyId requires ManageMasterUserPassword=true",
+        ));
+    }
     let database = text(input, "DBName").unwrap_or("postgres");
     if database.is_empty()
         || database.len() > 63
@@ -870,12 +901,32 @@ fn create(
             .expect("security groups")
             .push(json!({"VpcSecurityGroupId":id,"Status":"active"}));
     }
+    let password = if managed {
+        #[cfg(all(feature = "secretsmanager", feature = "kms"))]
+        {
+            let (secret, password) = crate::secretsmanager::create_rds_secret(
+                db,
+                ctx,
+                required(&document, "DbiResourceId")?,
+                username,
+                text(input, "MasterUserSecretKmsKeyId"),
+            )?;
+            document["MasterUserSecret"] = secret;
+            password
+        }
+        #[cfg(not(all(feature = "secretsmanager", feature = "kms")))]
+        return Err(Error::unsupported(
+            "RDS-managed credentials require the secretsmanager and kms features",
+        ));
+    } else {
+        master_password(input)?.to_owned()
+    };
     // The application master is not a PostgreSQL superuser and cannot read host files.
     let sql = format!(
         "SELECT format('CREATE ROLE %I LOGIN CREATEDB CREATEROLE', {user}) WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname={user})\n\\gexec\nALTER ROLE {identifier} PASSWORD {password};\nSELECT format('CREATE DATABASE %I OWNER %I', {database}, {user}) WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname={database})\n\\gexec\nALTER DATABASE {db_identifier} OWNER TO {identifier};\n",
         user = quote(username),
         identifier = identifier(username),
-        password = quote(password),
+        password = quote(&password),
         database = quote(database),
         db_identifier = identifier(database)
     );
@@ -905,6 +956,25 @@ fn instance_name(ctx: &Context, value: &str) -> Result<String, Error> {
         Ok(value.to_lowercase())
     }
 }
+fn delete_instance(store: &Store, ctx: &Context, document: &Value) -> Result<(), Error> {
+    let mut db = store.lock()?;
+    let tx = db.transaction()?;
+    if let Some(secret) = document["MasterUserSecret"]["SecretArn"].as_str() {
+        // Cleanup also works after removing Secrets Manager and KMS from the build.
+        tx.execute("DELETE FROM secrets WHERE arn=?1 AND account=?2 AND region=?3 AND json_extract(document,'$.OwningService')='rds'", params![secret,ctx.account,ctx.region])?;
+    }
+    tx.execute(
+        "DELETE FROM rds_resources WHERE account=?1 AND region=?2 AND kind='db' AND name=?3",
+        params![
+            ctx.account,
+            ctx.region,
+            required(document, "DBInstanceIdentifier")?
+        ],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
 fn save_instance(store: &Store, ctx: &Context, document: &Value) -> Result<(), Error> {
     save(
         &*store.lock()?,

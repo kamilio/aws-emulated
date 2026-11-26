@@ -9,6 +9,7 @@ variable "endpoint" { type = string }
 variable "environment" { default = "development" }
 variable "statement_timeout" { default = "1000" }
 variable "password_version" { default = 1 }
+variable "manage_password" { default = false }
 variable "password" {
   ephemeral = true
   default   = "local-module-password"
@@ -21,9 +22,11 @@ provider "aws" {
   skip_credentials_validation = true
   skip_metadata_api_check     = true
   endpoints {
-    ec2 = var.endpoint
-    rds = var.endpoint
-    sts = var.endpoint
+    ec2            = var.endpoint
+    rds            = var.endpoint
+    sts            = var.endpoint
+    secretsmanager = var.endpoint
+    kms            = var.endpoint
   }
   default_tags { tags = { ManagedBy = "Terraform" } }
 }
@@ -51,8 +54,8 @@ module "database" {
   storage_encrypted           = false
   username                    = "developer"
   db_name                     = "app"
-  manage_master_user_password = false
-  password_wo                 = var.password
+  manage_master_user_password = var.manage_password
+  password_wo                 = var.manage_password ? null : var.password
   password_wo_version         = var.password_version
   create_db_subnet_group      = true
   subnet_ids                  = aws_subnet.database[*].id
@@ -67,3 +70,5 @@ output "database_arn" { value = module.database.db_instance_arn }
 output "database_endpoint" { value = module.database.db_instance_endpoint }
 output "parameter_group_id" { value = module.database.db_parameter_group_id }
 output "subnet_group_id" { value = module.database.db_subnet_group_id }
+
+output "secret_arn" { value = module.database.db_instance_master_user_secret_arn }
