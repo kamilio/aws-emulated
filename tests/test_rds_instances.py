@@ -40,7 +40,13 @@ def test_real_postgres_tls_sql_stop_start_crash_recovery_delete(emulator, postgr
     api = client(endpoint)
     instance = create(api, Tags=[{'Key': 'Environment', 'Value': 'local'}])
     assert instance['DBInstanceStatus'] == 'available'
+    disabled = 'open-source-rds-extended-support-disabled'
+    instance = api.modify_db_instance(DBInstanceIdentifier='application', EngineLifecycleSupport=disabled, ApplyImmediately=True)['DBInstance']
+    assert instance['EngineLifecycleSupport'] == disabled
+    error('NotImplemented', api.modify_db_instance, DBInstanceIdentifier='application', EngineLifecycleSupport='open-source-rds-extended-support', ApplyImmediately=True)
     assert instance['EngineVersion'].startswith('16.')
+    assert api.modify_db_instance(DBInstanceIdentifier='application', EngineVersion='16', AllowMajorVersionUpgrade=False, ApplyImmediately=True)['DBInstance']['EngineVersion'] == instance['EngineVersion']
+    error('NotImplemented', api.modify_db_instance, DBInstanceIdentifier='application', EngineVersion='17', AllowMajorVersionUpgrade=True, ApplyImmediately=True)
     assert instance['DBParameterGroups'] == [{'DBParameterGroupName': 'default.postgres16', 'ParameterApplyStatus': 'in-sync'}]
     assert api.describe_db_instances(Filters=[{'Name': 'dbi-resource-id', 'Values': [instance['DbiResourceId']]}])['DBInstances'] == [instance]
     assert api.describe_db_instances(Filters=[{'Name': 'engine', 'Values': ['mysql']}])['DBInstances'] == []
@@ -85,6 +91,7 @@ def test_real_postgres_tls_sql_stop_start_crash_recovery_delete(emulator, postgr
     recovered = api.describe_db_instances(DBInstanceIdentifier='application')['DBInstances'][0]
     assert recovered['Endpoint'] == instance['Endpoint']
     assert recovered['DBInstanceStatus'] == 'available'
+    assert recovered['EngineLifecycleSupport'] == disabled
     assert (state.with_suffix('.rds') / 'ca.crt').read_bytes() == ca
     assert sql(postgres, recovered, state, 'SELECT name FROM items;') == 'durable'
     api.reboot_db_instance(DBInstanceIdentifier='application')
