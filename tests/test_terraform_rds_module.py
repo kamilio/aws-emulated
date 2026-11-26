@@ -55,6 +55,11 @@ def test_published_rds_module_sql_password_import_update_restart_destroy(emulato
     else:
         assert outputs()['secret_arn'] == first['secret_arn']
         assert json.loads(secrets.get_secret_value(SecretId=first['secret_arn'])['SecretString'])['password'] == password
+        api.modify_db_instance(DBInstanceIdentifier='module-postgres', RotateMasterUserPassword=True, ApplyImmediately=True)
+        password = json.loads(secrets.get_secret_value(SecretId=first['secret_arn'])['SecretString'])['password']
+        assert password != old_password
+        assert 'password authentication failed' in sql(postgres, database, state, 'SELECT 1;', password=old_password, success=False)
+        assert 'No changes' in run('plan', '-detailed-exitcode', *variables)
     assert password not in (work / 'terraform.tfstate').read_text()
     process.kill(); process.wait(timeout=15); emulator()
     assert 'No changes' in run('plan', '-detailed-exitcode', *variables)

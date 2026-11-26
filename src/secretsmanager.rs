@@ -476,7 +476,7 @@ pub(crate) fn create_rds_secret(
         name,
         &uuid::Uuid::new_v4().simple().to_string()[..6]
     );
-    let mut secret = json!({"ARN":arn,"Name":name,"CreatedDate":now(),"LastChangedDate":now(),"RotationEnabled":false,"OwningService":"rds","KmsKeyId":key,"Tags":[]});
+    let mut secret = json!({"ARN":arn,"Name":name,"CreatedDate":now(),"LastChangedDate":now(),"RotationEnabled":true,"RotationRules":{"AutomaticallyAfterDays":7},"NextRotationDate":now()+604800.0,"OwningService":"rds","KmsKeyId":key,"Tags":[]});
     db.execute(
         "INSERT INTO secrets(arn,account,region,name,document) VALUES(?1,?2,?3,?4,?5)",
         params![arn, ctx.account, ctx.region, name, secret.to_string()],
@@ -496,6 +496,105 @@ pub(crate) fn create_rds_secret(
         json!({"SecretArn":arn,"SecretStatus":"creating","KmsKeyId":key}),
         password,
     ))
+}
+
+#[cfg(all(feature = "rds", feature = "kms"))]
+pub(crate) fn prepare_rds_rotation(
+    db: &Connection,
+    ctx: &Context,
+    arn: &str,
+    username: &str,
+    pending: Option<&str>,
+) -> Result<(String, String), Error> {
+    let mut secret = load(db, ctx, arn)?;
+    if secret["OwningService"] != "rds" {
+        return Err(Error::new(
+            "InvalidRequestException",
+            "The secret is not owned by RDS",
+        ));
+    }
+    active(&secret)?;
+    if let Some(id) = pending {
+        let values = versions(db, arn)?;
+        let version = values
+            .get(id)
+            .ok_or_else(|| not_found("Pending RDS secret version is missing"))?;
+        let value = read_value(db, ctx, arn, id, version)?;
+        let credentials: Value = serde_json::from_str(required(&value, "SecretString")?)?;
+        if credentials["username"] != username {
+            return Err(Error::internal(
+                "Pending RDS secret username does not match the database",
+            ));
+        }
+        return Ok((id.into(), required(&credentials, "password")?.into()));
+    }
+    let password = format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    );
+    let result = put_version(
+        db,
+        ctx,
+        &mut secret,
+        &json!({"SecretString":json!({"username":username,"password":password}).to_string(),"VersionStages":["AWSPENDING"]}),
+    )?;
+    Ok((required(&result, "VersionId")?.into(), password))
+}
+
+#[cfg(all(feature = "rds", feature = "kms"))]
+pub(crate) fn finish_rds_rotation(
+    db: &Connection,
+    ctx: &Context,
+    arn: &str,
+    id: &str,
+) -> Result<(), Error> {
+    let mut secret = load(db, ctx, arn)?;
+    if secret["OwningService"] != "rds" {
+        return Err(Error::new(
+            "InvalidRequestException",
+            "The secret is not owned by RDS",
+        ));
+    }
+    let mut values = versions(db, arn)?;
+    if !values
+        .get(id)
+        .is_some_and(|v| stages(v).iter().any(|s| s == "AWSPENDING"))
+    {
+        return Err(Error::internal("Pending RDS secret version is missing"));
+    }
+    move_stage(&mut values, "AWSCURRENT", Some(id));
+    move_stage(&mut values, "AWSPENDING", None);
+    save_versions(db, arn, &values)?;
+    secret["LastRotatedDate"] = json!(now());
+    secret["LastChangedDate"] = secret["LastRotatedDate"].clone();
+    secret["RotationEnabled"] = json!(true);
+    secret["RotationRules"] = json!({"AutomaticallyAfterDays":7});
+    secret["NextRotationDate"] = json!(now() + 604800.0);
+    save(db, &secret)
+}
+
+#[cfg(all(feature = "rds", feature = "kms"))]
+pub(crate) fn schedule_rds_rotation(
+    db: &Connection,
+    ctx: &Context,
+    arn: &str,
+) -> Result<(), Error> {
+    let mut secret = load(db, ctx, arn)?;
+    if secret["OwningService"] != "rds" {
+        return Err(Error::new(
+            "InvalidRequestException",
+            "The secret is not owned by RDS",
+        ));
+    }
+    if secret.get("NextRotationDate").is_none() {
+        secret["RotationEnabled"] = json!(true);
+        secret["RotationRules"] = json!({"AutomaticallyAfterDays":7});
+        secret["NextRotationDate"] =
+            json!(secret["CreatedDate"].as_f64().unwrap_or_else(now) + 604800.0);
+        save(db, &secret)?;
+    }
+    Ok(())
 }
 
 fn load(db: &Connection, ctx: &Context, id: &str) -> Result<Value, Error> {

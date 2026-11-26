@@ -1,0 +1,102 @@
+//! Durable password rotation: persist an encrypted pending version before changing PostgreSQL.
+use super::*;
+
+impl Databases {
+    // The caller owns the instance-operation lock throughout both durable stages.
+    pub(super) async fn rotate_credentials(
+        &self,
+        store: &Store,
+        ctx: &Context,
+        document: &mut Value,
+    ) -> Result<(), Error> {
+        let arn = required(&document["MasterUserSecret"], "SecretArn")?.to_owned();
+        let username = required(document, "MasterUsername")?.to_owned();
+        let (id, password) = {
+            let mut db = store.lock()?;
+            let tx = db.transaction()?;
+            let result = crate::secretsmanager::prepare_rds_rotation(
+                &tx,
+                ctx,
+                &arn,
+                &username,
+                document["Local"]["PendingSecretVersion"].as_str(),
+            )?;
+            document["Local"]["PendingSecretVersion"] = json!(result.0);
+            document["MasterUserSecret"]["SecretStatus"] = json!("rotating");
+            save(
+                &tx,
+                ctx,
+                "db",
+                required(document, "DBInstanceIdentifier")?,
+                document,
+            )?;
+            tx.commit()?;
+            result
+        };
+        self.sql(
+            &self.directory(document)?.join("pgdata"),
+            document["Endpoint"]["Port"]
+                .as_u64()
+                .ok_or_else(|| runtime_error("Invalid database port"))?,
+            &format!(
+                "ALTER ROLE {} PASSWORD {};",
+                identifier(&username),
+                quote(&password)
+            ),
+        )
+        .await?;
+        let mut db = store.lock()?;
+        let tx = db.transaction()?;
+        crate::secretsmanager::finish_rds_rotation(&tx, ctx, &arn, &id)?;
+        document["Local"]
+            .as_object_mut()
+            .ok_or_else(|| runtime_error("Invalid local database state"))?
+            .remove("PendingSecretVersion");
+        document["MasterUserSecret"]["SecretStatus"] = json!("active");
+        save(
+            &tx,
+            ctx,
+            "db",
+            required(document, "DBInstanceIdentifier")?,
+            document,
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Retry interrupted rotations and rotate available databases at their persisted deadline.
+    pub async fn rotate_due_credentials(&self, store: &Store) -> Result<(), Error> {
+        let _live = self.children.lock().await;
+        let rows = {
+            let db = store.lock()?;
+            let mut query = db.prepare("SELECT r.account,r.region,r.document FROM rds_resources r JOIN secrets s ON s.arn=json_extract(r.document,'$.MasterUserSecret.SecretArn') AND s.account=r.account AND s.region=r.region WHERE r.kind='db' AND json_extract(r.document,'$.DBInstanceStatus')='available' AND (json_extract(r.document,'$.Local.PendingSecretVersion') IS NOT NULL OR json_extract(s.document,'$.NextRotationDate')<=?1)")?;
+            query
+                .query_map([chrono::Utc::now().timestamp() as f64], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        let mut failure = None;
+        for (account, region, document) in rows {
+            let ctx = Context {
+                account,
+                region,
+                endpoint: String::new(),
+                identity: None,
+                access_key: String::new(),
+            };
+            let mut document: Value = serde_json::from_str(&document)?;
+            if let Err(error) = self.rotate_credentials(store, &ctx, &mut document).await {
+                tracing::warn!(instance = %document["DBInstanceIdentifier"], %error, "RDS credential rotation will retry");
+                if failure.is_none() {
+                    failure = Some(error);
+                }
+            }
+        }
+        failure.map_or(Ok(()), Err)
+    }
+}

@@ -14,6 +14,9 @@ use tokio::{
     sync::Mutex,
 };
 
+#[cfg(all(feature = "secretsmanager", feature = "kms"))]
+mod credentials;
+
 /// PostgreSQL runtime settings and owned child processes.
 pub struct Databases {
     bin: PathBuf,
@@ -99,6 +102,10 @@ impl Databases {
                 delete_instance(store, &ctx, &document)?;
                 continue;
             }
+            #[cfg(all(feature = "secretsmanager", feature = "kms"))]
+            if let Some(arn) = document["MasterUserSecret"]["SecretArn"].as_str() {
+                crate::secretsmanager::schedule_rds_rotation(&*store.lock()?, &ctx, arn)?;
+            }
             if document["DBInstanceStatus"] == "stopping" {
                 document["DBInstanceStatus"] = json!("stopped");
                 save_instance(store, &ctx, &document)?;
@@ -120,7 +127,24 @@ impl Databases {
                     return Err(error);
                 }
                 document["DBInstanceStatus"] = json!("available");
-                if document.get("MasterUserSecret").is_some() {
+                #[cfg(all(feature = "secretsmanager", feature = "kms"))]
+                if document["Local"].get("PendingSecretVersion").is_some()
+                    && let Err(error) = self.rotate_credentials(store, &ctx, &mut document).await
+                {
+                    tracing::warn!(%error, "Pending RDS rotation will retry after startup");
+                    // Keep the API available so callers can restore a disabled KMS key.
+                    // A failed final commit may have changed the in-memory document.
+                    document = load(
+                        &*store.lock()?,
+                        &ctx,
+                        "db",
+                        required(&document, "DBInstanceIdentifier")?,
+                    )?;
+                    document["DBInstanceStatus"] = json!("available");
+                }
+                if document.get("MasterUserSecret").is_some()
+                    && document["Local"].get("PendingSecretVersion").is_none()
+                {
                     document["MasterUserSecret"]["SecretStatus"] = json!("active");
                 }
                 document["Local"]["Initialized"] = json!(true);
@@ -483,6 +507,7 @@ pub async fn dispatch(
                         if (value == "true" && document.get("MasterUserSecret").is_some())
                             || (value == "false" && document.get("MasterUserSecret").is_none()) => {
                     }
+                    "RotateMasterUserPassword" if value == "true" || value == "false" => {}
                     "AllowMajorVersionUpgrade" if value == "true" || value == "false" => {}
                     "EngineVersion" if value == "16" || *value == document["EngineVersion"] => {}
                     "ApplyImmediately" if value == "true" => {}
@@ -526,6 +551,37 @@ pub async fn dispatch(
                     }
                     _ => return Err(Error::unsupported(&format!("RDS ModifyDBInstance {key}"))),
                 }
+            }
+            if text(input, "RotateMasterUserPassword") == Some("true") {
+                if document.get("MasterUserSecret").is_none() {
+                    return Err(invalid(
+                        "RotateMasterUserPassword requires an RDS-managed secret",
+                    ));
+                }
+                if text(input, "ApplyImmediately") != Some("true")
+                    || input.get("MasterUserPassword").is_some()
+                {
+                    return Err(invalid(
+                        "Managed password rotation requires ApplyImmediately=true and no MasterUserPassword",
+                    ));
+                }
+                if document["DBInstanceStatus"] != "available" {
+                    return Err(Error::new(
+                        "InvalidDBInstanceState",
+                        "Password rotation requires an available instance",
+                    ));
+                }
+                #[cfg(all(feature = "secretsmanager", feature = "kms"))]
+                {
+                    databases
+                        .rotate_credentials(store, ctx, &mut document)
+                        .await?;
+                    return Ok(json!({"DBInstance":public(document)}));
+                }
+                #[cfg(not(all(feature = "secretsmanager", feature = "kms")))]
+                return Err(Error::unsupported(
+                    "RDS-managed rotation requires the secretsmanager and kms features",
+                ));
             }
             if input.get("MasterUserPassword").is_some() {
                 if document.get("MasterUserSecret").is_some() {
