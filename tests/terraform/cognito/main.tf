@@ -118,3 +118,10 @@ resource "aws_cognito_user_in_group" "developer" {
 }
 output "membership" { value = aws_cognito_user_in_group.developer.id }
 output "endpoint" { value = aws_cognito_user_pool.app.endpoint }
+variable "login_version" { default = 1 }
+resource "aws_cognito_user_pool_domain" "app" {
+  user_pool_id          = aws_cognito_user_pool.app.id
+  domain                = "local-identity"
+  managed_login_version = var.login_version
+}
+output "domain" { value = aws_cognito_user_pool_domain.app.domain }

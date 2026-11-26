@@ -62,11 +62,13 @@ pub(super) fn control(
                     "Id",
                     "Arn",
                     "CreationDate",
+                    "EstimatedNumberOfUsers",
                     "SchemaAttributes",
                     "UsernameConfiguration",
                     "AliasAttributes",
                     "UsernameAttributes",
                     "UserPoolTags",
+                    "Domain",
                 ],
             );
             if let Some(value) = input.get("UserPoolTags") {
@@ -82,6 +84,11 @@ pub(super) fn control(
             if pool["DeletionProtection"] == "ACTIVE" {
                 return Err(invalid(
                     "Disable deletion protection before deleting the user pool",
+                ));
+            }
+            if !list(db, ctx, "domain", Some(id))?.is_empty() {
+                return Err(invalid(
+                    "Delete the user pool domain before deleting its pool",
                 ));
             }
             db.execute("DELETE FROM cognito_sessions WHERE pool_id=?1", [id])?;

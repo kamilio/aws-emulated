@@ -37,6 +37,7 @@ def test_cognito_pool_client_import_update_restart_destroy(emulator, tmp_path):
     assert "No changes" in run("plan", "-detailed-exitcode")
     for resource, identifier in [
         ("aws_cognito_user_pool.app", first["pool"]),
+        ("aws_cognito_user_pool_domain.app", first["domain"]),
         ("aws_cognito_user.developer", first["pool"] + "/developer"),
         ("aws_cognito_user_group.developers", first["pool"] + "/developers"),
         ("aws_cognito_user_in_group.developer", first["membership"]),
@@ -61,17 +62,19 @@ def test_cognito_pool_client_import_update_restart_destroy(emulator, tmp_path):
     assert imported["pool"] == first["pool"] and imported["client"] != first["client"]
     assert imported["client_secret"] != first["client_secret"]
     first = imported
-    api = client(endpoint)
+    api = client(endpoint, account="test")
     app = {"ClientId": first["client"], "ClientSecret": first["client_secret"]}
     tokens = login(api, app)["AuthenticationResult"]
     assert api.get_user(AccessToken=tokens["AccessToken"])["Username"] == "developer"
     assert "No changes" in run("plan", "-detailed-exitcode")
-    variables += ["-var=environment=staging", "-var=token_minutes=30", "-var=extra_schema=true"]
+    variables += ["-var=environment=staging", "-var=token_minutes=30", "-var=extra_schema=true", "-var=login_version=2"]
     run("apply", "-auto-approve")
     assert outputs() == first
     process.kill()
     process.wait(timeout=15)
     emulator(executable=binary)
+    assert api.describe_user_pool_domain(Domain=first["domain"])["DomainDescription"]["ManagedLoginVersion"] == 2
+    assert api.describe_user_pool(UserPoolId=first["pool"])["UserPool"]["EstimatedNumberOfUsers"] == 1
     renewed = refresh(api, app, tokens["RefreshToken"])
     claims = json.loads(decode(renewed["IdToken"].split(".")[1]))
     assert claims["cognito:groups"] == ["developers"]
