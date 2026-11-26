@@ -794,13 +794,24 @@ pub(super) fn step(
                 )?;
                 if service == "lambda" {
                     let deadline = clock + timeout as f64;
-                    runtime["task"] = json!(tasks::schedule(
+                    let id = tasks::schedule(
                         db,
                         required(doc, "executionArn")?,
                         resource,
                         &input,
-                        deadline
-                    )?);
+                        deadline,
+                    )?;
+                    if callbacks::is_callback(resource) {
+                        callbacks::register(
+                            db,
+                            required(doc, "executionArn")?,
+                            &id,
+                            required(runtime, "token")?,
+                            heartbeat,
+                            None,
+                        )?;
+                    }
+                    runtime["task"] = json!(id);
                     return Ok(deadline);
                 }
                 task_history(
@@ -840,7 +851,7 @@ pub(super) fn step(
                             &id,
                             required(runtime, "token")?,
                             heartbeat,
-                            clock,
+                            Some(clock),
                         )?;
                         Ok((submitted, Some(id)))
                     } else {

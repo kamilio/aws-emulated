@@ -17,6 +17,7 @@ provider "aws" {
     lambda = var.endpoint
     sfn    = var.endpoint
     sts    = var.endpoint
+    sqs    = var.endpoint
   }
   default_tags { tags = { Environment = "local" } }
 }
@@ -31,7 +32,7 @@ resource "aws_lambda_function" "app" {
   description      = var.value
   timeout          = 10
   memory_size      = 256
-  environment { variables = { GREETING = var.value } }
+  environment { variables = { GREETING = var.value, WORK_QUEUE = aws_sqs_queue.callbacks.url } }
   tags = { Team = var.value }
 }
 output "function_name" { value = aws_lambda_function.app.function_name }
@@ -60,3 +61,25 @@ resource "aws_sfn_state_machine" "app" {
 }
 output "workflow_arn" { value = aws_sfn_state_machine.app.arn }
 output "alias_arn" { value = aws_lambda_alias.live.arn }
+
+resource "aws_sqs_queue" "callbacks" { name = "terraform-lambda-callbacks" }
+resource "aws_sfn_state_machine" "callback" {
+  name     = "lambda-callback-workflow"
+  role_arn = "arn:aws:iam::000000000000:role/workflows"
+  definition = jsonencode({
+    StartAt = "Invoke"
+    States = {
+      Invoke = {
+        Type = "Task", Resource = "arn:aws:states:::lambda:invoke.waitForTaskToken", End = true
+        Parameters = {
+          FunctionName = aws_lambda_alias.live.arn
+          Payload      = { "token.$" = "$$.Task.Token", "value.$" = "$" }
+        }
+        HeartbeatSeconds = 20
+        TimeoutSeconds   = 60
+      }
+    }
+  })
+}
+output "callback_workflow_arn" { value = aws_sfn_state_machine.callback.arn }
+output "callback_queue" { value = aws_sqs_queue.callbacks.url }

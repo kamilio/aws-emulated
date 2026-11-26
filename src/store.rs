@@ -844,7 +844,7 @@ impl Store {
             CREATE TABLE IF NOT EXISTS stepfunctions_callbacks (
                 token TEXT PRIMARY KEY, execution TEXT NOT NULL REFERENCES stepfunctions_executions(arn) ON DELETE CASCADE,
                 task TEXT UNIQUE REFERENCES stepfunctions_tasks(id) ON DELETE SET NULL,
-                heartbeat_seconds INTEGER, heartbeat REAL
+                heartbeat_seconds INTEGER, heartbeat REAL, submitted REAL DEFAULT 0
             );
             CREATE TABLE IF NOT EXISTS stepfunctions_history (
                 execution TEXT NOT NULL REFERENCES stepfunctions_executions(arn) ON DELETE CASCADE,
@@ -857,6 +857,9 @@ impl Store {
                 connection.execute("ALTER TABLE stepfunctions_tasks ADD COLUMN child TEXT", [])?;
             }
             connection.execute("CREATE INDEX IF NOT EXISTS stepfunctions_tasks_child ON stepfunctions_tasks(child)", [])?;
+            if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('stepfunctions_callbacks') WHERE name='submitted')", [], |row|row.get::<_,bool>(0))? {
+                connection.execute("ALTER TABLE stepfunctions_callbacks ADD COLUMN submitted REAL DEFAULT 0", [])?;
+            }
         }
         Ok(Self {
             connection: Mutex::new(connection),

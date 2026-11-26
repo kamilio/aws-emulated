@@ -43,7 +43,7 @@ pub(super) fn task(resource: &str) -> Result<(&str, &str, bool), Error> {
     }
     if !matches!(
         (service, action),
-        ("lambda", "invoke")
+        ("lambda", "invoke" | "invoke.waitForTaskToken")
             | (
                 "states",
                 "startExecution" | "startExecution.sync" | "startExecution.waitForTaskToken"

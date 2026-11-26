@@ -283,3 +283,19 @@ def test_callback_api_rejects_expired_tokens_before_the_scheduler_runs(emulator,
         with pytest.raises(ClientError, match='TaskTimedOut'): operation(taskToken=token, **({'output': '{}'} if operation.__name__ == 'send_task_success' else {}))
     assert api.describe_execution(executionArn=execution)['status'] == 'RUNNING'
     with sqlite3.connect(database) as db: assert db.execute('SELECT outcome FROM stepfunctions_tasks').fetchone() == (None,)
+
+
+def test_callback_submission_schema_migration_keeps_native_tokens_live(emulator):
+    binary = os.environ.get('AWS_MOCK_STEPFUNCTIONS_TERRAFORM_BINARY')
+    process, endpoint, database = emulator(executable=binary)
+    api, sqs = client(endpoint), service(endpoint, 'sqs')
+    url, _ = queue(sqs, 'migration')
+    arn = machine(api, {'Work': callback(url, HeartbeatSeconds=10, TimeoutSeconds=30)})['stateMachineArn']
+    execution = start(api, arn)
+    token = receive(sqs, url)[0]['token']
+    process.kill(); process.wait(timeout=10)
+    with sqlite3.connect(database) as db: db.execute('ALTER TABLE stepfunctions_callbacks DROP COLUMN submitted')
+    emulator(executable=binary)
+    api.send_task_heartbeat(taskToken=token)
+    api.send_task_success(taskToken=token, output='"migrated"')
+    assert json.loads(finished(api, execution)['output']) == 'migrated'

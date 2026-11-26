@@ -24,7 +24,7 @@ pub(super) fn schedule(
     Ok(id)
 }
 pub(super) fn ready(db: &Connection, id: &str, clock: f64) -> Result<bool, Error> {
-    Ok(db.query_row("SELECT t.outcome IS NOT NULL OR t.deadline<=?2 OR COALESCE(c.heartbeat<=?2,0) OR (t.child IS NOT NULL AND COALESCE(e.status,'MISSING')<>'RUNNING') FROM stepfunctions_tasks t LEFT JOIN stepfunctions_executions e ON e.arn=t.child LEFT JOIN stepfunctions_callbacks c ON c.task=t.id WHERE t.id=?1",params![id,clock],|row|row.get(0))?)
+    Ok(db.query_row("SELECT (t.outcome IS NOT NULL AND (c.task IS NULL OR c.submitted IS NOT NULL)) OR t.deadline<=?2 OR (c.submitted IS NOT NULL AND COALESCE(c.heartbeat<=?2,0)) OR (t.child IS NOT NULL AND COALESCE(e.status,'MISSING')<>'RUNNING') FROM stepfunctions_tasks t LEFT JOIN stepfunctions_executions e ON e.arn=t.child LEFT JOIN stepfunctions_callbacks c ON c.task=t.id WHERE t.id=?1",params![id,clock],|row|row.get(0))?)
 }
 pub(super) fn cancel(db: &Connection, id: &str) -> Result<(), Error> {
     let row: Option<(String, Option<String>)> = db
@@ -47,6 +47,11 @@ pub(super) fn poll(db: &Connection, id: &str, clock: f64) -> Result<Poll, Error>
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?)),
     )?;
     let (deadline, heartbeat) = callbacks::deadline(db, id, deadline)?;
+    let pending = callbacks::pending(db, id)?;
+    if pending && clock < deadline {
+        return Ok(Poll::Pending(deadline));
+    }
+    let outcome = outcome.filter(|_| !pending);
     let result = if let Some(child) = child {
         match nested::poll(db, &parent, &resource, &child, deadline, clock)? {
             Poll::Pending(deadline) => return Ok(Poll::Pending(deadline)),
@@ -80,7 +85,7 @@ pub(super) fn poll(db: &Connection, id: &str, clock: f64) -> Result<Poll, Error>
 #[cfg(feature = "lambda")]
 pub fn recover_tasks(store: &Store) -> Result<(), Error> {
     store.lock()?.execute(
-        "UPDATE stepfunctions_tasks SET claimed=0 WHERE outcome IS NULL",
+        "UPDATE stepfunctions_tasks SET claimed=0 WHERE outcome IS NULL OR id IN (SELECT task FROM stepfunctions_callbacks WHERE submitted IS NULL)",
         [],
     )?;
     Ok(())
@@ -99,7 +104,7 @@ pub struct Task {
 pub fn claim_task(store: &Store, endpoint: &str) -> Result<Option<Task>, Error> {
     let mut db = store.lock()?;
     let tx = db.transaction()?;
-    let row=tx.query_row("SELECT t.id,t.execution,e.account,e.region,t.resource,t.input,t.version FROM stepfunctions_tasks t JOIN stepfunctions_executions e ON e.arn=t.execution WHERE t.child IS NULL AND NOT EXISTS(SELECT 1 FROM stepfunctions_callbacks c WHERE c.task=t.id) AND t.claimed=0 AND t.outcome IS NULL AND t.deadline>?1 AND e.status='RUNNING' ORDER BY t.rowid LIMIT 1",[now()],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?,r.get::<_,Option<String>>(6)?))).optional()?;
+    let row=tx.query_row("SELECT t.id,t.execution,e.account,e.region,t.resource,t.input,t.version FROM stepfunctions_tasks t JOIN stepfunctions_executions e ON e.arn=t.execution LEFT JOIN stepfunctions_callbacks c ON c.task=t.id WHERE t.child IS NULL AND (c.task IS NULL AND t.outcome IS NULL OR c.task IS NOT NULL AND c.submitted IS NULL) AND t.claimed=0 AND t.deadline>?1 AND e.status='RUNNING' ORDER BY t.rowid LIMIT 1",[now()],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?,r.get::<_,Option<String>>(6)?))).optional()?;
     let Some((id, execution, account, region, resource, input, version)) = row else {
         return Ok(None);
     };
@@ -220,6 +225,17 @@ impl Task {
         }
     }
     fn save(&self, db: &Connection, outcome: &Value, completed: f64) -> Result<(), Error> {
+        if callbacks::is_callback(&self.resource) {
+            return callbacks::submitted(
+                db,
+                &self.ctx,
+                &self.execution,
+                &self.resource,
+                &self.id,
+                outcome,
+                completed,
+            );
+        }
         let changed=db.execute("UPDATE stepfunctions_tasks SET outcome=?2,completed=?3 WHERE id=?1 AND outcome IS NULL",params![self.id,outcome.to_string(),completed])?;
         if changed > 0 {
             db.execute("UPDATE stepfunctions_executions SET available=?2 WHERE arn=?1 AND status='RUNNING'",params![self.execution,now()])?;
