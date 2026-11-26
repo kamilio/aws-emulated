@@ -535,6 +535,17 @@ impl Tasks {
         let definitions = internal["definition"]["containerDefinitions"]
             .as_array()
             .expect("containers");
+        if pending && task["desiredStatus"] == "RUNNING" {
+            match volumes::prepare(self, &task, &internal).await {
+                Ok(()) => {}
+                Err(error) if error.code == "TaskVolumeSetupFailed" => {
+                    task["desiredStatus"] = json!("STOPPED");
+                    task["stopCode"] = json!("TaskFailedToStart");
+                    task["stoppedReason"] = json!(error.message);
+                }
+                Err(error) => return Err(error),
+            }
+        }
         let order = dependencies::order(definitions)?;
         let mut states = vec![None; names.len()];
         for &index in &order {
@@ -822,6 +833,7 @@ impl Tasks {
                 }
                 logs::forget(self, name)?;
             }
+            volumes::cleanup(self, &task, &internal).await?;
             if internal["network"].is_object() {
                 network::cleanup(self, &task, &internal["network"]).await?;
             }
@@ -866,6 +878,7 @@ impl Tasks {
             "Labels":{}, "Env":[], "ExposedPorts":{},
             "HostConfig":{"NetworkMode":network_mode,"PortBindings":{},"ReadonlyRootfs":container["readonlyRootFilesystem"]==true}
         });
+        volumes::mounts(container, internal, &mut config);
         if let Some(address) =
             internal["credentials"]["containerAddresses"][required(container, "name")?].as_str()
         {
@@ -1195,12 +1208,7 @@ pub(super) fn validate_run(input: &Value, definition: &Value) -> Result<(), Erro
             )));
         }
     }
-    if definition["volumes"]
-        .as_array()
-        .is_some_and(|v| !v.is_empty())
-    {
-        return Err(Error::unsupported("ECS task volumes"));
-    }
+    volumes::validate_run(definition)?;
     if definition["containerDefinitions"]
         .as_array()
         .expect("containers")
@@ -1225,8 +1233,6 @@ pub(super) fn validate_run(input: &Value, definition: &Value) -> Result<(), Erro
             "repositoryCredentials",
             "linuxParameters",
             "links",
-            "volumesFrom",
-            "mountPoints",
             "restartPolicy",
             "firelensConfiguration",
             "systemControls",

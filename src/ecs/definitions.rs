@@ -361,8 +361,10 @@ fn validate(value: &mut Value) -> Result<(), Error> {
         return Err(invalid("At least one container must be essential"));
     }
     dependencies::order(containers)?;
+    volumes::validate(value)?;
     let fargate = network == "awsvpc"
         && fargate_size(value)
+        && volumes::fargate(value)
         && value["ipcMode"].is_null()
         && value["pidMode"] != "host"
         && value["containerDefinitions"]

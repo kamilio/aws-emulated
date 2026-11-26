@@ -54,7 +54,19 @@ pub(super) fn order(containers: &[Value]) -> Result<Vec<usize>, Error> {
                     ));
                 }
             }
+            let sources = container["volumesFrom"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            for source in sources {
+                if !names.contains(required(source, "sourceContainer")?) {
+                    return Err(invalid("Invalid volumesFrom source container"));
+                }
+            }
             if !completed.contains(required(container, "name")?)
+                && sources
+                    .iter()
+                    .all(|v| completed.contains(v["sourceContainer"].as_str().unwrap_or_default()))
                 && dependencies
                     .iter()
                     .all(|v| completed.contains(v["containerName"].as_str().unwrap_or_default()))
@@ -85,6 +97,17 @@ pub(super) fn ready(
     states: &[Option<Value>],
 ) -> Result<bool, Error> {
     let mut ready = true;
+    for source in definitions[index]["volumesFrom"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        let source = definitions
+            .iter()
+            .position(|v| v["name"] == source["sourceContainer"])
+            .expect("validated volume source");
+        ready &= states[source].is_some();
+    }
     for dependency in definitions[index]["dependsOn"]
         .as_array()
         .into_iter()

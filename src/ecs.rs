@@ -16,6 +16,7 @@ mod network;
 mod runtime;
 mod secrets;
 mod services;
+mod volumes;
 pub use runtime::Tasks;
 
 pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
