@@ -97,6 +97,12 @@ pub(in crate::lambda::mappings) async fn run(
             tx.commit()?;
             return Ok(());
         };
+        // A failed fetch or oversized record must yield to the other partitions.
+        // Successful work replaces this retry time when it finishes.
+        tx.execute(
+            "UPDATE lambda_kafka_partitions SET next_poll=?3 WHERE mapping=?1 AND partition=?2",
+            params![job.id, partition, now() + 1.0],
+        )?;
         tx.commit()?;
         (
             partition,
