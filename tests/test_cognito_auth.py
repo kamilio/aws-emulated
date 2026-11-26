@@ -235,3 +235,41 @@ def test_admin_auth_legacy_refresh_and_client_revocation_configuration(emulator)
             ClientSecret=app['ClientSecret'], Token=tokens['RefreshToken'])
     api.admin_user_global_sign_out(UserPoolId=pool, Username='developer')
     failure('NotAuthorizedException', api.get_user, AccessToken=current['AccessToken'])
+
+
+def test_id_token_standard_claim_types_and_client_read_permissions(emulator):
+    _, endpoint, _ = emulator(executable=os.environ.get('AWS_MOCK_COGNITO_BINARY'))
+    api = client(endpoint)
+    pool, app = setup(api, secret=False)
+    create(api, pool, UserAttributes=[{'Name': 'email', 'Value': 'developer@example.com'},
+        {'Name': 'email_verified', 'Value': 'true'}, {'Name': 'updated_at', 'Value': '1760000000'},
+        {'Name': 'name', 'Value': 'Developer'}])
+    tokens = login(api, app)['AuthenticationResult']
+    claims = json.loads(decode(tokens['IdToken'].split('.')[1]))
+    assert claims['email_verified'] is True
+    assert claims['updated_at'] == 1760000000
+    flows = ['ALLOW_USER_PASSWORD_AUTH', 'ALLOW_REFRESH_TOKEN_AUTH']
+    api.update_user_pool_client(UserPoolId=pool, ClientId=app['ClientId'], ExplicitAuthFlows=flows, ReadAttributes=['email'])
+    tokens = refresh(api, app, tokens['RefreshToken'])
+    claims = json.loads(decode(tokens['IdToken'].split('.')[1]))
+    assert claims['email'] == 'developer@example.com' and claims['email_verified'] is True
+    assert 'name' not in claims and 'updated_at' not in claims
+    assert {a['Name'] for a in api.get_user(AccessToken=tokens['AccessToken'])['UserAttributes']} == {'sub', 'email', 'email_verified'}
+    api.update_user_pool_client(UserPoolId=pool, ClientId=app['ClientId'], ExplicitAuthFlows=flows, ReadAttributes=[])
+    tokens = login(api, app)['AuthenticationResult']
+    claims = json.loads(decode(tokens['IdToken'].split('.')[1]))
+    assert claims['name'] == 'Developer' and claims['updated_at'] == 1760000000
+
+
+def test_revocation_rejects_issued_access_and_identity_tokens(emulator):
+    _, endpoint, _ = emulator(executable=os.environ.get('AWS_MOCK_COGNITO_BINARY'))
+    api = client(endpoint)
+    pool, app = setup(api, secret=False)
+    create(api, pool)
+    tokens = login(api, app)['AuthenticationResult']
+    for kind in ['AccessToken', 'IdToken']:
+        failure('UnsupportedTokenTypeException', api.revoke_token, ClientId=app['ClientId'], Token=tokens[kind])
+    api.revoke_token(ClientId=app['ClientId'], Token='unknown-refresh-token')
+    assert api.get_user(AccessToken=tokens['AccessToken'])['Username'] == 'developer'
+    api.revoke_token(ClientId=app['ClientId'], Token=tokens['RefreshToken'])
+    failure('NotAuthorizedException', api.get_user, AccessToken=tokens['AccessToken'])

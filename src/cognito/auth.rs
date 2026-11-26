@@ -110,7 +110,23 @@ pub(super) fn control(
                 "Token revocation is disabled for this client",
             ));
         }
-        let token = crypto::digest(required(input, "Token")?);
+        let supplied = required(input, "Token")?;
+        if let Ok((header, claims, message, signature)) = crypto::decode(supplied) {
+            let usage = claims["token_use"].as_str().unwrap_or_default();
+            if matches!(usage, "access" | "id")
+                && (claims["client_id"] == client_id || claims["aud"] == client_id)
+            {
+                let saved = private(db, &ctx, "pool", pool_id)?;
+                let key = &saved["signingKeys"][usage]["public"];
+                if key.is_object() && crypto::verify(&header, &message, &signature, key).is_ok() {
+                    return Err(Error::new(
+                        "UnsupportedTokenTypeException",
+                        "Only refresh tokens can be revoked",
+                    ));
+                }
+            }
+        }
+        let token = crypto::digest(supplied);
         if let Some((user, document)) = session(db, &token, "refresh", pool_id, client_id)? {
             db.execute("DELETE FROM cognito_sessions WHERE pool_id=?1 AND client_id=?2 AND user_id=?3 AND json_extract(document,'$.family')=?4",params![pool_id,client_id,user,required(&document,"family")?])?;
         }
@@ -358,11 +374,20 @@ fn tokens(
         if name == "sub" {
             continue;
         }
-        identity[name] = if matches!(name, "email_verified" | "phone_number_verified") {
-            json!(attribute["Value"] == "true")
-        } else {
-            attribute["Value"].clone()
-        };
+        match name {
+            "email_verified" | "phone_number_verified" => {
+                identity[name] = json!(attribute["Value"] == "true")
+            }
+            "updated_at" => {
+                if let Some(timestamp) = attribute["Value"]
+                    .as_str()
+                    .and_then(|v| v.parse::<i64>().ok())
+                {
+                    identity[name] = json!(timestamp);
+                }
+            }
+            _ => identity[name] = attribute["Value"].clone(),
+        }
     }
     groups::token_claims(db, ctx, pool_id, user_id, &mut access, &mut identity)?;
     let access_key = crypto::key(db, ctx, pool_id, "access")?;
@@ -403,7 +428,11 @@ fn readable(user: &Value, client: &Value) -> Value {
             .filter(|a| a["Name"] == "sub"
                 || client["ReadAttributes"]
                     .as_array()
-                    .is_none_or(|names| names.contains(&a["Name"])))
+                    .filter(|names| !names.is_empty())
+                    .is_none_or(|names| names.contains(&a["Name"])
+                        || a["Name"] == "email_verified" && names.contains(&json!("email"))
+                        || a["Name"] == "phone_number_verified"
+                            && names.contains(&json!("phone_number"))))
             .cloned()
             .collect::<Vec<_>>()
     )
