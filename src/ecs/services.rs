@@ -469,14 +469,14 @@ fn reconcile_one(tasks: &Tasks, ctx: &Context, cluster: &str, arn: &str) -> Resu
             internal["pending"].clone()
         } else {
             let before = doc.clone();
-            let mut stmt=tx.prepare("SELECT document,internal FROM ecs_tasks WHERE account=?1 AND region=?2 AND cluster=?3 AND json_extract(document,'$.group')=?4 ORDER BY json_extract(document,'$.createdAt'),arn")?;
+            let mut stmt=tx.prepare("SELECT document,internal FROM ecs_tasks WHERE account=?1 AND region=?2 AND cluster=?3 AND json_extract(internal,'$.serviceArn')=?4 ORDER BY json_extract(document,'$.createdAt'),arn")?;
             let rows = stmt
                 .query_map(
                     params![
                         ctx.account,
                         ctx.region,
                         cluster,
-                        format!("service:{}", required(&doc, "serviceName")?)
+                        required(&doc, "serviceArn")?
                     ],
                     |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
                 )?

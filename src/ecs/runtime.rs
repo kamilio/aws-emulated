@@ -168,7 +168,7 @@ impl Tasks {
                 let mut counts = vec![0; strategy.len()];
                 if service {
                     for (index, provider) in strategy.iter().enumerate() {
-                        counts[index] = tx.query_row("SELECT count(*) FROM ecs_tasks WHERE cluster=?1 AND json_extract(document,'$.startedBy')=?2 AND json_extract(document,'$.desiredStatus')='RUNNING' AND json_extract(document,'$.lastStatus')!='STOPPED' AND json_extract(document,'$.capacityProviderName')=?3",params![cluster_arn,required(input,"startedBy")?,required(provider,"capacityProvider")?],|r|r.get::<_,i64>(0))? as u64;
+                        counts[index] = tx.query_row("SELECT count(*) FROM ecs_tasks WHERE cluster=?1 AND json_extract(document,'$.startedBy')=?2 AND json_extract(document,'$.desiredStatus')='RUNNING' AND json_extract(document,'$.lastStatus')!='STOPPED' AND json_extract(document,'$.capacityProviderName')=?3 AND json_extract(internal,'$.serviceArn') IS NOT NULL",params![cluster_arn,required(input,"startedBy")?,required(provider,"capacityProvider")?],|r|r.get::<_,i64>(0))? as u64;
                     }
                 }
                 let mut tasks = vec![];
@@ -298,25 +298,29 @@ impl Tasks {
                 if input.get("containerInstance").is_some() {
                     return Err(Error::unsupported("ECS container-instance task filters"));
                 }
-                let mut stmt=tx.prepare("SELECT document FROM ecs_tasks WHERE account=?1 AND region=?2 AND cluster=?3 ORDER BY arn")?;
+                let service_arn = input
+                    .get("serviceName")
+                    .map(|name| {
+                        let name = name
+                            .as_str()
+                            .filter(|v| !v.is_empty())
+                            .ok_or_else(|| invalid("Invalid serviceName"))?;
+                        Ok::<_, Error>(format!(
+                            "{}/{name}",
+                            cluster_arn.replacen(":cluster/", ":service/", 1)
+                        ))
+                    })
+                    .transpose()?;
+                let mut stmt=tx.prepare("SELECT document FROM ecs_tasks WHERE account=?1 AND region=?2 AND cluster=?3 AND (?4 IS NULL OR json_extract(internal,'$.serviceArn')=?4) ORDER BY arn")?;
                 let docs = stmt
-                    .query_map(params![ctx.account, ctx.region, cluster_arn], |r| {
-                        r.get::<_, String>(0)
-                    })?
+                    .query_map(
+                        params![ctx.account, ctx.region, cluster_arn, service_arn],
+                        |r| r.get::<_, String>(0),
+                    )?
                     .collect::<Result<Vec<_>, _>>()?;
                 let mut values = vec![];
                 for doc in docs {
                     let task: Value = serde_json::from_str(&doc)?;
-                    if let Some(name) = input.get("serviceName")
-                        && task["group"]
-                            != json!(format!(
-                                "service:{}",
-                                name.as_str()
-                                    .ok_or_else(|| invalid("Invalid serviceName"))?
-                            ))
-                    {
-                        continue;
-                    }
                     if task["desiredStatus"] != desired {
                         continue;
                     }

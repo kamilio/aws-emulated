@@ -145,3 +145,29 @@ def test_create_retry_cannot_reuse_a_service_name_while_it_is_draining(runtime):
     settled(api, inactive=True); empty(owner)
     service(api, desiredCount=0); settled(api)
     api.delete_service(cluster='app', service='web'); settled(api, inactive=True)
+
+
+def test_standalone_group_and_started_by_cannot_spoof_service_ownership(runtime):
+    from test_ecs import definition
+    from test_ecs_runtime import IMAGE
+    _, endpoint, _, owner = runtime
+    api = client(endpoint); api.create_cluster(clusterName='app')
+    definition(api, containerDefinitions=[{'name': 'worker', 'image': IMAGE,
+        'entryPoint': ['python3', '-c'], 'command': ['import time;time.sleep(600)'],
+        'memory': 64, 'stopTimeout': 1,
+        'healthCheck': {'command': ['CMD', 'python3', '-c', 'pass'], 'interval': 5, 'timeout': 2, 'retries': 2}}])
+    created = service(api, desiredCount=0)
+    settled(api)
+    standalone = api.run_task(cluster='app', taskDefinition='app', group='service:web',
+        startedBy=created['deployments'][0]['id'])['tasks'][0]['taskArn']
+    native = wait(api, standalone, 'RUNNING')['containers'][0]['runtimeId']
+    assert api.list_tasks(cluster='app', serviceName='web')['taskArns'] == []
+    assert api.list_tasks(cluster='app')['taskArns'] == [standalone]
+    api.update_service(cluster='app', service='web', desiredCount=1)
+    settled(api)
+    owned = running(api)
+    assert len(owned) == 1 and owned[0]['taskArn'] != standalone
+    api.delete_service(cluster='app', service='web', force=True); settled(api, inactive=True)
+    assert wait(api, standalone, 'RUNNING')['containers'][0]['runtimeId'] == native
+    assert json.loads(docker('inspect', native))[0]['State']['Running']
+    api.stop_task(cluster='app', task=standalone); wait(api, standalone, 'STOPPED'); empty(owner)
