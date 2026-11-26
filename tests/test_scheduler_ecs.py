@@ -106,7 +106,7 @@ def test_scheduler_launches_real_tasks_with_overrides_and_adopts_them_after_rest
     cluster = ecs.create_cluster(clusterName='app')['cluster']['clusterArn']
     task = app(ecs)
     request = config('native', target=cluster)
-    request['Target']['EcsParameters'] = {'TaskDefinitionArn': task['taskDefinitionArn'], 'TaskCount': 2, 'Tags': [{'key': 'source', 'value': 'schedule'}]}
+    request['Target']['EcsParameters'] = {'TaskDefinitionArn': task['taskDefinitionArn'], 'TaskCount': 2, 'EnableECSManagedTags': True, 'Tags': [{'key': 'source', 'value': 'schedule'}]}
     request['Target']['Input'] = json.dumps({'containerOverrides': [{'name': 'web', 'environment': [{'name': 'ENVIRONMENT', 'value': 'scheduled'}]}]})
     api.create_schedule(**request)
     arns = wait(lambda: ecs.list_tasks(cluster='app')['taskArns'])
@@ -117,7 +117,7 @@ def test_scheduler_launches_real_tasks_with_overrides_and_adopts_them_after_rest
         native = doc['containers'][0]['runtimeId']; natives[arn] = native
         result = docker('exec', native, 'python3', '-c', "import urllib.request;print(urllib.request.urlopen('http://127.0.0.1:8080').read().decode())")
         assert json.loads(result)['environment'] == 'scheduled'
-        assert doc['tags'] == [{'key': 'source', 'value': 'schedule'}]
+        assert {v['key']: v['value'] for v in doc['tags']} == {'source': 'schedule', 'aws:ecs:clusterName': 'app'}
     assert not records(database, 'SELECT * FROM scheduler_deliveries')
     process.kill(); process.wait(timeout=15); boot(emulator)
     for arn, native in natives.items():

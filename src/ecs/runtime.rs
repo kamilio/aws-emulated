@@ -279,6 +279,18 @@ impl Tasks {
                         }
                         task["tags"] = tags(&json!(inherited))?;
                     }
+                    if input["enableECSManagedTags"] == true {
+                        let task_tags = task["tags"].as_array_mut().expect("tags");
+                        task_tags.push(
+                            json!({"key":"aws:ecs:clusterName","value":cluster["clusterName"]}),
+                        );
+                        // Only scheduler-owned tasks receive a service tag; a
+                        // caller can choose any group on ordinary RunTask.
+                        if let Some(service) = &service_arn {
+                            let name = service.rsplit('/').next().expect("service ARN");
+                            task_tags.push(json!({"key":"aws:ecs:serviceName","value":name}));
+                        }
+                    }
                     let mut internal = json!({"definition":definition,"names":names,"cleaned":false,"loadBalancers":service_balancers,"serviceRegistries":service_registries});
                     if let Some(service) = &service_arn {
                         internal["serviceArn"] = json!(service);
@@ -1376,8 +1388,8 @@ pub(super) fn validate_run(input: &Value, definition: &Value) -> Result<(), Erro
             return Err(Error::unsupported(&format!("ECS RunTask {field}")));
         }
     }
-    if input["enableExecuteCommand"] == true || input["enableECSManagedTags"] == true {
-        return Err(Error::unsupported("ECS Exec and managed task tags"));
+    if input["enableExecuteCommand"] == true {
+        return Err(Error::unsupported("ECS Exec"));
     }
     if input
         .get("propagateTags")
@@ -1428,7 +1440,6 @@ pub(super) fn validate_run(input: &Value, definition: &Value) -> Result<(), Erro
         for field in [
             "environmentFiles",
             "repositoryCredentials",
-            "linuxParameters",
             "links",
             "restartPolicy",
             "firelensConfiguration",
@@ -1448,6 +1459,14 @@ pub(super) fn validate_run(input: &Value, definition: &Value) -> Result<(), Erro
                 return Err(Error::unsupported(&format!(
                     "ECS container execution with {field}"
                 )));
+            }
+        }
+        if let Some(parameters) = container.get("linuxParameters") {
+            if !parameters.as_object().is_some_and(|v| {
+                v.iter()
+                    .all(|(key, value)| key == "initProcessEnabled" && value == false)
+            }) {
+                return Err(Error::unsupported("ECS container Linux parameters"));
             }
         }
         for field in [

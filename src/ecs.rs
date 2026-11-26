@@ -278,11 +278,28 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                     current.retain(|old| old["key"] != tag["key"]);
                     current.push(tag.clone());
                 }
-                if current.len() > 50 {
+                if current
+                    .iter()
+                    .filter(|tag| {
+                        !tag["key"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_ascii_lowercase()
+                            .starts_with("aws:")
+                    })
+                    .count()
+                    > 50
+                {
                     return Err(invalid("A resource can have at most 50 tags"));
                 }
             } else if action == "UntagResource" {
                 let keys = strings(&input["tagKeys"], 50)?;
+                if keys
+                    .iter()
+                    .any(|key| key.to_ascii_lowercase().starts_with("aws:"))
+                {
+                    return Err(invalid("AWS-managed tags cannot be removed"));
+                }
                 current.retain(|tag| !keys.iter().any(|key| tag["key"] == *key));
             }
             value["tags"] = json!(current);
@@ -461,7 +478,7 @@ fn tags(value: &Value) -> Result<Value, Error> {
                 .ok_or_else(|| invalid("Tag values must be strings"))
         })?;
         if key.chars().count() > 128
-            || key.starts_with("aws:")
+            || key.to_ascii_lowercase().starts_with("aws:")
             || value.chars().count() > 256
             || !keys.insert(key)
         {

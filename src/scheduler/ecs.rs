@@ -55,7 +55,7 @@ pub(super) fn validate(ctx: &Context, parameters: &Value) -> Result<(), Error> {
             if !value.is_boolean() {
                 return Err(invalid(format!("{field} must be boolean")));
             }
-            if value == true {
+            if field == "EnableExecuteCommand" && value == true {
                 return Err(Error::unsupported(&format!("Scheduler ECS {field}")));
             }
         }
