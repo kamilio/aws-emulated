@@ -22,12 +22,16 @@ def test_terraform_template_version_update_import_restart_and_destroy(emulator,v
     variables=['-var=endpoint='+endpoint]
     run('init','-lockfile=readonly');run('apply','-auto-approve',*variables)
     first=output();assert first['version']==1
+    assert set(first['data_volumes']) == {'/dev/sdf'}
+    assert ec2.describe_volumes(VolumeIds=list(first['data_volumes'].values()))['Volumes'][0]['Size'] == 1
     assert wait_application(first['public_ip'],ec2,first['instance_id']).strip()=='version-one'
     assert 'No changes' in run('plan','-detailed-exitcode',*variables)
     variables+=['-var=greeting=version-two']
     run('apply','-auto-approve',*variables);second=output()
     assert second['template_id']==first['template_id'] and second['version']==2
     assert second['instance_id']!=first['instance_id']
+    assert second['data_volumes']['/dev/sdf'] != first['data_volumes']['/dev/sdf']
+    assert len(ec2.describe_volumes()['Volumes']) == 2
     assert wait_application(second['public_ip'],ec2,second['instance_id']).strip()=='version-two'
     assert 'No changes' in run('plan','-detailed-exitcode',*variables)
     subprocess.run([terraform,'state','rm','aws_launch_template.app'],cwd=work,check=True,capture_output=True)
@@ -50,4 +54,5 @@ def test_terraform_template_version_update_import_restart_and_destroy(emulator,v
     assert 'No changes' in run('plan','-detailed-exitcode',*variables)
     run('destroy','-auto-approve',*variables)
     assert ec2.describe_launch_templates()['LaunchTemplates']==[]
+    assert not ec2.describe_volumes()['Volumes']
     assert ec2.describe_iam_instance_profile_associations()['IamInstanceProfileAssociations']==[]

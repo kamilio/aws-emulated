@@ -74,6 +74,14 @@ resource "aws_launch_template" "app" {
       delete_on_termination = true
     }
   }
+  block_device_mappings {
+    device_name = "/dev/sdf"
+    ebs {
+      volume_size           = 1
+      volume_type           = "gp3"
+      delete_on_termination = true
+    }
+  }
   tag_specifications {
     resource_type = "volume"
     tags          = { Source = "template" }
@@ -95,3 +103,5 @@ output "template_id" { value = aws_launch_template.app.id }
 output "version" { value = aws_launch_template.app.latest_version }
 output "instance_id" { value = aws_instance.app.id }
 output "public_ip" { value = aws_instance.app.public_ip }
+
+output "data_volumes" { value = { for v in aws_instance.app.ebs_block_device : v.device_name => v.volume_id } }
