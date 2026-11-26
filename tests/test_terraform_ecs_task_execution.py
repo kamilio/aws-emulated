@@ -13,12 +13,17 @@ from test_scheduler import wait
 pytestmark = pytest.mark.skipif(os.environ.get('AWS_MOCK_TEST_ECS') != '1', reason='Requires Docker and the official Lambda Python image')
 
 
-def test_terraform_task_execution_overrides_replay_restart_and_cleanup(runtime, emulator, tmp_path):
+@pytest.mark.parametrize('version', ['5.100.0', '6.70.0'])
+def test_terraform_task_execution_overrides_replay_restart_and_cleanup(runtime, emulator, tmp_path, version):
     process, endpoint, _, owner = runtime
     ecs = client(endpoint)
     terraform = str(Path('.tools/terraform').resolve())
     work = tmp_path / 'terraform'
     shutil.copytree('tests/terraform/ecs-task-execution', work, ignore=shutil.ignore_patterns('.terraform', 'terraform.tfstate*'))
+    if version != '6.70.0':
+        main = work / 'main.tf'
+        main.write_text(main.read_text().replace('= 6.70.0', '= ' + version))
+        shutil.copyfile(Path('tests/terraform/provider-compatibility') / (version + '.lock.hcl'), work / '.terraform.lock.hcl')
     variables = ['-var=endpoint=' + endpoint]
 
     def run(*args, variables=variables):
