@@ -150,3 +150,91 @@ def test_ecs_only_can_stop_dns_tasks_and_remove_owned_forwarders(runtime,emulato
     assert proxies(owner)==[]
     process.terminate();process.wait(timeout=15);enable_dns(emulator,endpoint)
     cleanup(state,owner)
+
+
+def test_restart_restores_dns_and_role_helpers_while_task_finishes_shutdown(runtime,emulator):
+    from test_ecs import client,definition
+    from test_ecs_dependencies import container
+    from test_ecs_credentials import api as aws,role
+    from test_ecs_network import ec2_client,released
+    process,endpoint,_,owner=runtime
+    process.terminate();process.wait(timeout=15);process,_,_=enable_dns(emulator,endpoint)
+    api,ec2=client(endpoint),ec2_client(endpoint)
+    vpc=ec2.create_vpc(CidrBlock='10.233.0.0/16')['Vpc']['VpcId']
+    subnet=ec2.create_subnet(VpcId=vpc,CidrBlock='10.233.1.0/24')['Subnet']['SubnetId']
+    sg=ec2.create_security_group(VpcId=vpc,GroupName='shutdown',Description='shutdown')['GroupId']
+    r53=route53(endpoint)
+    zone=r53.create_hosted_zone(Name='shutdown.internal',CallerReference='shutdown',VPC={'VPCRegion':'us-east-1','VPCId':vpc})['HostedZone']['Id']
+    change(r53,zone,('CREATE',record('flush.shutdown.internal',values=('192.0.2.84',))))
+    sqs=aws(endpoint,'sqs');queue=sqs.create_queue(QueueName='shutdown-dns')['QueueUrl']
+    api.create_cluster(clusterName='app')
+    code='''import os,signal,sys,time
+stopping=False
+def stop(*args):
+ global stopping
+ if stopping:return
+ stopping=True
+ print('stopping',flush=True)
+ while not os.path.exists('/flush'):time.sleep(.05)
+ try:
+  import socket,boto3
+  value=socket.gethostbyname('flush.shutdown.internal')
+  client=boto3.client('sqs')
+  queue=client.get_queue_url(QueueName='shutdown-dns')['QueueUrl']
+  client.send_message(QueueUrl=queue,MessageBody=value)
+  print('flushed',flush=True)
+ except Exception as error:
+  print(type(error).__name__,flush=True);sys.exit(42)
+ sys.exit(0)
+signal.signal(signal.SIGTERM,stop)
+print('ready',flush=True)
+while True:time.sleep(.1)
+'''
+    definition(api,networkMode='awsvpc',taskRoleArn=role(aws(endpoint,'iam')),containerDefinitions=[container('app',code,memory=128,stopTimeout=120)])
+    arn=api.run_task(cluster='app',taskDefinition='app',networkConfiguration=configuration(subnet,sg))['tasks'][0]['taskArn']
+    task=wait(api,arn,'RUNNING');native=task['containers'][0]['runtimeId']
+    until(lambda:'ready' in docker('logs',native))
+    assert lookup(native,'flush.shutdown.internal')=={'192.0.2.84'}
+    api.stop_task(cluster='app',task=arn);until(lambda:'stopping' in docker('logs',native))
+    process.kill();process.wait(timeout=15)
+    helpers=[v for v in docker('ps','-a','--format','{{.Names}}','--filter','label=aws-emulated.ecs.owner='+owner).split() if v.endswith('-credentials')]
+    assert len(helpers)==1;docker('rm','-fv',helpers[0])
+    emulator()
+    wait_lookup(native,'flush.shutdown.internal',{'192.0.2.84'})
+    docker('exec',native,'touch','/flush')
+    stopped=wait(api,arn,'STOPPED');released(ec2,owner,subnet)
+    assert stopped['containers'][0]['exitCode']==0
+    assert sqs.receive_message(QueueUrl=queue)['Messages'][0]['Body']=='192.0.2.84'
+    assert proxies(owner)==[]
+
+
+def test_unavailable_dns_helper_does_not_prevent_native_stop_or_cleanup(runtime,emulator,tmp_path):
+    import shutil
+    import sys
+    from test_ecs import client,definition
+    from test_ecs_dependencies import container
+    from test_ecs_network import ec2_client,network,released
+    from test_ecs_logs import failure
+    process,endpoint,database,owner=runtime
+    process.terminate();process.wait(timeout=15);process,_,_=enable_dns(emulator,endpoint)
+    api,ec2=client(endpoint),ec2_client(endpoint)
+    vpc,subnet,sg=network(ec2);api.create_cluster(clusterName='app')
+    code='import signal,time;signal.signal(signal.SIGTERM,lambda *_:None);print("ready",flush=True);time.sleep(600)'
+    definition(api,networkMode='awsvpc',containerDefinitions=[container('app',code,stopTimeout=2)])
+    arn=api.run_task(cluster='app',taskDefinition='app',networkConfiguration=configuration(subnet,sg))['tasks'][0]['taskArn']
+    task=wait(api,arn,'RUNNING');native=task['containers'][0]['runtimeId'];until(lambda:'ready' in docker('logs',native))
+    process.kill();process.wait(timeout=15)
+    helper,=proxies(owner);docker('rm','-fv',helper['Id'])
+    wrapper=tmp_path/'docker-no-dns-image';executable=shutil.which('docker')
+    wrapper.write_text(f'''#!{sys.executable}
+import os,sys
+if sys.argv[1:]==['image','inspect','aws-emulated-ecs-dns:1']:
+ print('injected DNS runtime unavailable',file=sys.stderr);sys.exit(1)
+os.execv({executable!r},[{executable!r},*sys.argv[1:]])
+''')
+    wrapper.chmod(0o700)
+    emulator('--dns-bind','127.0.0.1:0','--endpoint',endpoint.replace('127.0.0.1',os.environ['AWS_MOCK_TEST_ECS_HOST']),'--docker',str(wrapper))
+    api.stop_task(cluster='app',task=arn)
+    failure(database,'ECS shutdown DNS helper will retry')
+    stopped=wait(api,arn,'STOPPED');released(ec2,owner,subnet)
+    assert stopped['containers'][0]['exitCode']==137 and proxies(owner)==[]

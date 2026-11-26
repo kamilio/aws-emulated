@@ -800,6 +800,25 @@ impl Tasks {
             discovery::remove(&tx, &task)?;
             tx.commit()?;
         }
+        if task["desiredStatus"] == "STOPPED"
+            && states
+                .iter()
+                .flatten()
+                .any(|v| v["State"]["Running"] == true)
+        {
+            // Applications may still need AWS credentials and private DNS to
+            // flush work after SIGTERM, including across emulator restarts.
+            // A failed helper must not prevent the configured stop deadline.
+            if let Err(error) = credentials::prepare(self, &task, &internal).await {
+                tracing::warn!(%arn,%error,"ECS shutdown credential helper will retry");
+            }
+            #[cfg(feature = "route53")]
+            if self.dns_bind.is_some()
+                && let Err(error) = dns::prepare(self, &internal).await
+            {
+                tracing::warn!(%arn,%error,"ECS shutdown DNS helper will retry");
+            }
+        }
         let draining = balancers::drain(self, &task, &internal)?;
         let stopping = task["desiredStatus"] == "STOPPED" && !draining;
         for &index in order.iter().rev() {
