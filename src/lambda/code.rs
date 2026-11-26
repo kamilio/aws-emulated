@@ -1,7 +1,12 @@
 use super::*;
 use std::io::{Cursor, Read};
 
-pub(super) fn decode(db: &Connection, ctx: &Context, input: &Value) -> Result<Vec<u8>, Error> {
+pub(super) fn decode(
+    db: &Connection,
+    ctx: &Context,
+    input: &Value,
+    package: &str,
+) -> Result<Vec<u8>, Error> {
     if input
         .get("SourceKMSKeyArn")
         .is_some_and(|value| value != "")
@@ -26,6 +31,13 @@ pub(super) fn decode(db: &Connection, ctx: &Context, input: &Value) -> Result<Ve
     {
         return Err(invalid("S3Key and S3ObjectVersion require S3Bucket"));
     }
+    if package == "Image" {
+        let uri = required(input, "ImageUri")?;
+        return super::image::resolve(db, ctx, uri);
+    }
+    if package != "Zip" {
+        return Err(invalid("PackageType must be Zip or Image"));
+    }
     let code = if input.get("S3Bucket").is_some() {
         let bucket = required(input, "S3Bucket")?;
         let key = required(input, "S3Key")?;
@@ -35,9 +47,7 @@ pub(super) fn decode(db: &Connection, ctx: &Context, input: &Value) -> Result<Ve
             .transpose()?;
         s3_code(db, ctx, bucket, key, version)?
     } else if input.get("ImageUri").is_some() {
-        return Err(Error::unsupported(
-            "Lambda container-image deployment sources",
-        ));
+        return Err(invalid("ImageUri requires PackageType Image"));
     } else {
         let encoded = required(input, "ZipFile")?;
         let code = base64::engine::general_purpose::STANDARD

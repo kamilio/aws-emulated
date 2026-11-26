@@ -2,6 +2,7 @@
 mod aliases;
 mod code;
 mod events;
+mod image;
 #[cfg(any(feature = "stepfunctions", feature = "apigatewayv2"))]
 mod invocation;
 mod layers;
@@ -304,7 +305,12 @@ fn dispatch(
                 if exists(&db, ctx, name, "$LATEST")? {
                     return Err(conflict("Function already exists"));
                 }
-                let code = code::decode(&db, ctx, &input["Code"])?;
+                let code = code::decode(
+                    &db,
+                    ctx,
+                    &input["Code"],
+                    input["PackageType"].as_str().unwrap_or("Zip"),
+                )?;
                 let config = configuration(&db, ctx, name, &input, None, &code)?;
                 let tags = input.get("Tags").cloned().unwrap_or(json!({}));
                 validate_tags(&tags)?;
@@ -453,6 +459,10 @@ fn dispatch(
     }
     match (method.as_str(), action) {
         ("GET", "") => {
+            if config["PackageType"] == "Image" {
+                let image: Value = serde_json::from_slice(&code)?;
+                return Ok(axum::Json(json!({"Configuration":config,"Code":{"RepositoryType":"ECR","ImageUri":image["ImageUri"],"ResolvedImageUri":image["ResolvedImageUri"]},"Tags":tags})).into_response());
+            }
             let encoded =
                 percent_encoding::utf8_percent_encode(&name, percent_encoding::NON_ALPHANUMERIC);
             let credential = format!("{}/local/{}/lambda/aws4_request", ctx.account, ctx.region);
@@ -462,7 +472,14 @@ fn dispatch(
                 .finish();
             Ok(axum::Json(json!({"Configuration":config,"Code":{"RepositoryType":"S3","Location":format!("{}/2015-03-31/functions/{encoded}/code?{query}",ctx.endpoint)},"Tags":tags})).into_response())
         }
-        ("GET", "code") => Ok(([("content-type", "application/zip")], code).into_response()),
+        ("GET", "code") => {
+            if config["PackageType"] == "Image" {
+                return Err(invalid(
+                    "Container-image functions do not expose ZIP downloads",
+                ));
+            }
+            Ok(([("content-type", "application/zip")], code).into_response())
+        }
         ("GET", "configuration") => Ok(axum::Json(config).into_response()),
         ("DELETE", "") => {
             revision(&config, query.get("RevisionId").map(String::as_str))?;
@@ -502,7 +519,12 @@ fn dispatch(
                 if input["DryRun"].as_bool() == Some(true) {
                     return Err(Error::unsupported("Lambda UpdateFunctionCode DryRun"));
                 }
-                code = code::decode(&db, ctx, &input)?;
+                code = code::decode(
+                    &db,
+                    ctx,
+                    &input,
+                    config["PackageType"].as_str().unwrap_or("Zip"),
+                )?;
                 config = configuration(&db, ctx, &name, &input, Some(&config), &code)?;
             } else {
                 config = configuration(&db, ctx, &name, &input, Some(&config), &code)?;
@@ -548,15 +570,22 @@ fn configuration(
     previous: Option<&Value>,
     code: &[u8],
 ) -> Result<Value, Error> {
-    if input.get("PackageType").is_some_and(|v| v != "Zip") {
-        return Err(Error::unsupported("Lambda image package"));
+    let package = previous
+        .map(|v| &v["PackageType"])
+        .or_else(|| input.get("PackageType"))
+        .and_then(Value::as_str)
+        .unwrap_or("Zip");
+    if !matches!(package, "Zip" | "Image") {
+        return Err(invalid("PackageType must be Zip or Image"));
+    }
+    if input.get("PackageType").is_some_and(|v| v != package) {
+        return Err(invalid("A function's PackageType cannot be changed"));
     }
     for field in [
         "CapacityProviderConfig",
         "DurableConfig",
         "RuntimeConfig",
         "AcceleratorConfig",
-        "ImageConfig",
     ] {
         if input.get(field).is_some() {
             return Err(Error::unsupported(&format!("Lambda {field}")));
@@ -606,6 +635,7 @@ fn configuration(
         return Err(Error::unsupported("Lambda SnapStart"));
     }
     let mut config = previous.cloned().unwrap_or_else(|| json!({"FunctionName":name,"FunctionArn":format!("arn:{}:lambda:{}:{}:function:{name}",ctx.partition(),ctx.region,ctx.account),"Version":"$LATEST","Description":"","Timeout":3,"MemorySize":128,"Architectures":["x86_64"],"EphemeralStorage":{"Size":512},"TracingConfig":{"Mode":"PassThrough"},"PackageType":"Zip","State":"Active","LastUpdateStatus":"Successful","Layers":[]}));
+    config["PackageType"] = json!(package);
     for field in [
         "Runtime",
         "Role",
@@ -626,21 +656,33 @@ fn configuration(
     } else if config.get("LoggingConfig").is_none() {
         config["LoggingConfig"] = logging_config(name, &json!({}))?;
     }
-    let runtime = required(&config, "Runtime")?;
-    if !matches!(
-        runtime,
-        "python3.11"
-            | "python3.12"
-            | "python3.13"
-            | "python3.14"
-            | "nodejs20.x"
-            | "nodejs22.x"
-            | "nodejs24.x"
-            | "nodejs18.x"
-    ) {
-        return Err(Error::unsupported(
-            "Lambda runtime (Python 3.11–3.14 and Node 18–24 are supported)",
-        ));
+    if package == "Zip" {
+        if input.get("ImageConfig").is_some() {
+            return Err(invalid("ImageConfig requires an image function"));
+        }
+        let runtime = required(&config, "Runtime")?;
+        if !matches!(
+            runtime,
+            "python3.11"
+                | "python3.12"
+                | "python3.13"
+                | "python3.14"
+                | "nodejs20.x"
+                | "nodejs22.x"
+                | "nodejs24.x"
+                | "nodejs18.x"
+        ) {
+            return Err(Error::unsupported(
+                "Lambda runtime (Python 3.11–3.14 and Node 18–24 are supported)",
+            ));
+        }
+        let handler = required(&config, "Handler")?;
+        if !handler.contains('.') || handler.chars().any(char::is_whitespace) || handler.len() > 128
+        {
+            return Err(invalid("Invalid handler"));
+        }
+    } else {
+        image::configure(input, &mut config)?;
     }
     let role = required(&config, "Role")?;
     if !role.starts_with(&format!(
@@ -652,10 +694,6 @@ fn configuration(
         return Err(invalid(
             "Role must be an IAM role ARN in the function account",
         ));
-    }
-    let handler = required(&config, "Handler")?;
-    if !handler.contains('.') || handler.chars().any(char::is_whitespace) || handler.len() > 128 {
-        return Err(invalid("Invalid handler"));
     }
     if config["Architectures"] != json!(["x86_64"]) {
         return Err(Error::unsupported("Lambda non-x86_64 architecture"));
@@ -717,10 +755,20 @@ fn configuration(
                 .remove("Environment");
         }
     }
-    layers::configure(db, ctx, input, &mut config, code)?;
-    config["CodeSize"] = json!(code.len());
-    config["CodeSha256"] =
-        json!(base64::engine::general_purpose::STANDARD.encode(Sha256::digest(code)));
+    if package == "Zip" {
+        layers::configure(db, ctx, input, &mut config, code)?;
+        config["CodeSize"] = json!(code.len());
+        config["CodeSha256"] =
+            json!(base64::engine::general_purpose::STANDARD.encode(Sha256::digest(code)));
+    } else {
+        let image: Value = serde_json::from_slice(code)?;
+        image::command(&image, &config)?;
+        config["CodeSize"] = image["Size"].clone();
+        config["CodeSha256"] = json!(
+            base64::engine::general_purpose::STANDARD
+                .encode(Sha256::digest(required(&image, "Manifest")?.as_bytes()))
+        );
+    }
     config["LastModified"] = json!(
         chrono::Utc::now()
             .format("%Y-%m-%dT%H:%M:%S%.3f+0000")

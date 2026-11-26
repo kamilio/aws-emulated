@@ -25,6 +25,7 @@ pub struct Runtimes {
     bind: IpAddr,
     owner: String,
     recovered: tokio::sync::OnceCell<()>,
+    images: Mutex<BTreeMap<String, String>>,
     functions: Mutex<BTreeMap<String, Arc<Mutex<Option<Running>>>>>,
 }
 
@@ -80,6 +81,7 @@ impl Runtimes {
             bind,
             owner: format!("{:x}", Sha256::digest(path.as_os_str().as_encoded_bytes())),
             recovered: tokio::sync::OnceCell::new(),
+            images: Mutex::new(BTreeMap::new()),
             functions: Mutex::new(BTreeMap::new()),
         })
     }
@@ -181,6 +183,24 @@ impl Runtimes {
             return Err(Error::internal(
                 "Lambda log recovery is incomplete; retained containers will be retried",
             ));
+        }
+        let output = self
+            .command(
+                &[
+                    "image".into(),
+                    "ls".into(),
+                    "--format".into(),
+                    "{{.Repository}}:{{.Tag}}".into(),
+                    "--filter".into(),
+                    format!("reference=aws-emulated-lambda-{}:*", self.owner),
+                ],
+                None,
+                30,
+            )
+            .await?;
+        for tag in String::from_utf8_lossy(&output.stdout).split_whitespace() {
+            self.command(&["image".into(), "rm".into(), tag.into()], None, 30)
+                .await?;
         }
         Ok(())
     }
@@ -521,8 +541,11 @@ impl Runtimes {
             collector: None,
         };
         let result = async {
-            let runtime = config["Runtime"].as_str().expect("runtime");
-            let image = if let Some(version) = runtime.strip_prefix("python") { format!("public.ecr.aws/lambda/python:{version}") } else { format!("public.ecr.aws/lambda/nodejs:{}",runtime.trim_start_matches("nodejs").trim_end_matches(".x")) };
+            let image_package = config["PackageType"] == "Image";
+            let runtime = config["Runtime"].as_str().unwrap_or_default();
+            let deployment: Value = if image_package {serde_json::from_slice(code)?} else {Value::Null};
+            let image = if image_package { image::load(&self.docker,&self.store,&deployment,&self.owner,&self.images).await? }
+                else if let Some(version) = runtime.strip_prefix("python") { format!("public.ecr.aws/lambda/python:{version}") } else { format!("public.ecr.aws/lambda/nodejs:{}",runtime.trim_start_matches("nodejs").trim_end_matches(".x")) };
             let mut endpoint = url::Url::parse(&ctx.endpoint).map_err(|_| invalid("Invalid emulator endpoint"))?;
             if endpoint.host_str().is_some_and(|h| h=="localhost" || h.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())) { endpoint.set_host(Some(&self.host)).map_err(|_| invalid("Invalid Lambda runtime host"))?; }
             let mut env = BTreeMap::from([
@@ -533,24 +556,32 @@ impl Runtimes {
                 ("AWS_LAMBDA_LOG_GROUP_NAME".into(),log_group.clone()),
                 ("AWS_LAMBDA_LOG_STREAM_NAME".into(),log_stream.clone()),
                 ("AWS_LAMBDA_LOG_FORMAT".into(),config["LoggingConfig"]["LogFormat"].as_str().unwrap_or("Text").into()),
-                ("AWS_EXECUTION_ENV".into(),format!("AWS_Lambda_{runtime}")),
                 ("AWS_REGION".into(),ctx.region.clone()),("AWS_DEFAULT_REGION".into(),ctx.region.clone()),
                 ("AWS_ACCESS_KEY_ID".into(),ctx.account.clone()),("AWS_SECRET_ACCESS_KEY".into(),"test".into()),
                 ("AWS_ENDPOINT_URL".into(),endpoint.as_str().trim_end_matches('/').into()),
             ]);
+            if !image_package { env.insert("AWS_EXECUTION_ENV".into(),format!("AWS_Lambda_{runtime}")); }
             if let Some(level)=config["LoggingConfig"]["ApplicationLogLevel"].as_str() {env.insert("AWS_LAMBDA_LOG_LEVEL".into(),level.into());}
             if let Some(vars) = config["Environment"]["Variables"].as_object() { for (key,value) in vars { env.insert(key.clone(),value.as_str().expect("environment string").into()); } }
             let mut args = vec!["create".into(),"--name".into(),name.clone(),"--label".into(),format!("aws-emulated.lambda.owner={}",self.owner),"--network".into(),"host".into(),"--user".into(),
                 "1000:1000".into(),"--tmpfs".into(),"/tmp:rw,nosuid,size=512m".into(),"--memory".into(),format!("{}m",config["MemorySize"]),"--memory-swap".into(),format!("{}m",config["MemorySize"]),"--log-driver".into(),"local".into(),"--log-opt".into(),"max-size=1m".into(),"--log-opt".into(),"max-file=2".into()];
             for (key,value) in env { args.extend(["--env".into(),format!("{key}={value}")]); }
-            args.extend([image,config["Handler"].as_str().expect("handler").into()]);
+            if image_package {
+                let (entry,command)=image::command(&deployment,config)?;
+                args.extend(["--read-only".into(),"--platform".into(),"linux/amd64".into(),"--entrypoint".into(),entry]);
+                if let Some(directory)=config["ImageConfigResponse"]["ImageConfig"]["WorkingDirectory"].as_str().filter(|v|!v.is_empty()) {args.extend(["--workdir".into(),directory.into()]);}
+                args.push(image);
+                args.extend(command);
+            } else {args.extend([image,config["Handler"].as_str().expect("handler").into()]);}
             self.command(&args,None,300).await?;
             #[cfg(feature="logs")]
             {running.source=Some(logs::Source::register(self.docker.clone(),self.store.clone(),name.clone(),ctx.clone(),log_group.clone(),log_stream.clone())?);}
+            if !image_package {
             self.command(&["cp".into(),"-".into(),format!("{name}:/var/task")],Some(code::archive(code)?),60).await?;
             let layer_codes = { let db = self.store.lock()?; layers::archives(&db,ctx,config)? };
             for layer in layer_codes {
                 self.command(&["cp".into(),"-".into(),format!("{name}:/opt")],Some(code::archive(&layer)?),60).await?;
+            }
             }
             let initializing=std::time::Instant::now();
             self.command(&["start".into(),name.clone()],None,30).await?;

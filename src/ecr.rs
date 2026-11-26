@@ -9,6 +9,10 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
 mod blobs;
+#[cfg(feature = "lambda")]
+mod deployment;
+#[cfg(feature = "lambda")]
+pub(crate) use deployment::{deployment, deployment_chunk};
 mod images;
 mod lifecycle;
 pub use lifecycle::expire;
