@@ -191,7 +191,7 @@ def test_cloudwatch_only_build_and_shared_database_preserve_other_modules(emulat
     assert requests.get(endpoint + '/health', timeout=5).json()['services'] == {'cloudwatch': 'running'}
     with sqlite3.connect(state) as db:
         tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-    assert tables == {'cloudwatch_metrics', 'cloudwatch_samples', 'cloudwatch_dashboards', 'cloudwatch_alarms', 'cloudwatch_alarm_history', 'cloudwatch_alarm_actions', 'sqlite_sequence'}
+    assert tables == {'cloudwatch_metrics', 'cloudwatch_samples', 'cloudwatch_dashboards', 'cloudwatch_alarms', 'cloudwatch_alarm_history', 'cloudwatch_alarm_actions', 'cloudwatch_scaling_firings', 'sqlite_sequence'}
     api = client(endpoint)
     start = timestamp()
     api.put_metric_data(Namespace='Development', MetricData=[{'MetricName': 'Requests', 'Value': 42, 'Timestamp': start}])
