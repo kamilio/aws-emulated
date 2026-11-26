@@ -82,7 +82,7 @@ resource "aws_ecs_service" "app" {
   tags                               = { Environment = var.environment }
   timeouts {
     create = "2m"
-    update = "2m"
+    update = "4m"
     delete = "2m"
   }
 }

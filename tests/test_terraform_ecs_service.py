@@ -25,7 +25,9 @@ def test_terraform_ecs_service_steady_state_update_import_restart_and_destroy(ru
     work = tmp_path / 'terraform'
     shutil.copytree('tests/terraform/' + fixture, work)
     def run(*args):
-        result = subprocess.run([terraform, args[0], '-input=false', '-no-color', *args[1:]], cwd=work, capture_output=True, text=True, timeout=180, env=dict(os.environ, AWS_ENDPOINT_URL=endpoint))
+        # Unmonitored 50/100 rollouts need two 40-second readiness windows,
+        # container startup, and the default 30-second stop grace.
+        result = subprocess.run([terraform, args[0], '-input=false', '-no-color', *args[1:]], cwd=work, capture_output=True, text=True, timeout=300, env=dict(os.environ, AWS_ENDPOINT_URL=endpoint))
         assert result.returncode == 0, result.stdout + result.stderr
         return result.stdout
     def outputs():
