@@ -12,8 +12,7 @@ from test_msk_scaling import create_topic
 from confluent_kafka.admin import AdminClient
 
 
-@pytest.mark.parametrize('provider_version', ['5.100.0', '6.70.0'])
-@pytest.mark.parametrize('authentication', ['tls', 'iam'])
+@pytest.mark.parametrize(('authentication', 'provider_version'), [('tls', '5.100.0'), ('tls', '6.70.0'), ('iam', '5.100.0'), ('iam', '6.70.0'), ('module', '6.70.0')])
 def test_terraform_default_tls_cluster_tags_restart_and_destroy(emulator, tmp_path, authentication, provider_version):
     terraform = shutil.which('terraform') or str(Path('.tools/terraform').resolve())
     if not Path(terraform).is_file(): pytest.skip('Terraform is required')
@@ -81,8 +80,9 @@ def test_terraform_default_tls_cluster_tags_restart_and_destroy(emulator, tmp_pa
     del admin
     send(config, 'terraform-tls', b'after-configuration-update')
     send(config, 'terraform-auto-create-disabled', success=False)
-    subprocess.run([terraform,'state','rm','aws_msk_cluster.app'],cwd=work,check=True,capture_output=True)
-    imported = subprocess.run([terraform,'import','-input=false','-no-color',*variables,'aws_msk_cluster.app',outputs['cluster_arn']],cwd=work,text=True,capture_output=True,timeout=120)
+    address = 'module.cluster.aws_msk_cluster.this[0]' if authentication == 'module' else 'aws_msk_cluster.app'
+    subprocess.run([terraform,'state','rm',address],cwd=work,check=True,capture_output=True)
+    imported = subprocess.run([terraform,'import','-input=false','-no-color',*variables,address,outputs['cluster_arn']],cwd=work,text=True,capture_output=True,timeout=120)
     assert imported.returncode == 0, imported.stdout+imported.stderr
     assert 'No changes' in run('plan','-detailed-exitcode',*variables)
     process.kill();process.wait(timeout=15);emulator(executable=binary)
