@@ -9,6 +9,7 @@ variable "endpoint" { type = string }
 variable "environment" { default = "development" }
 variable "auto_create_topics" { default = true }
 variable "broker_count" { default = 2 }
+variable "enable_logging" { default = false }
 provider "aws" {
   region                      = "us-east-1"
   access_key                  = "test"
@@ -17,9 +18,10 @@ provider "aws" {
   skip_metadata_api_check     = true
   skip_requesting_account_id  = true
   endpoints {
-    ec2   = var.endpoint
-    kafka = var.endpoint
-    sts   = var.endpoint
+    ec2            = var.endpoint
+    kafka          = var.endpoint
+    cloudwatchlogs = var.endpoint
+    sts            = var.endpoint
   }
   default_tags { tags = { ManagedBy = "Terraform" } }
 }
@@ -38,15 +40,18 @@ module "cluster" {
   source  = "terraform-aws-modules/msk-kafka-cluster/aws"
   version = "3.3.0"
 
-  name                        = "kafka-module"
-  kafka_version               = "3.9.x"
-  number_of_broker_nodes      = var.broker_count
-  broker_node_instance_type   = "kafka.t3.small"
-  broker_node_client_subnets  = aws_subnet.app[*].id
-  broker_node_security_groups = [aws_security_group.kafka.id]
-  broker_node_storage_info    = { ebs_storage_info = { volume_size = 10 } }
-  create_cloudwatch_log_group = false
-  enable_storage_autoscaling  = false
+  name                                   = "kafka-module"
+  kafka_version                          = "3.9.x"
+  number_of_broker_nodes                 = var.broker_count
+  broker_node_instance_type              = "kafka.t3.small"
+  broker_node_client_subnets             = aws_subnet.app[*].id
+  broker_node_security_groups            = [aws_security_group.kafka.id]
+  broker_node_storage_info               = { ebs_storage_info = { volume_size = 10 } }
+  create_cloudwatch_log_group            = var.enable_logging
+  cloudwatch_logs_enabled                = var.enable_logging
+  cloudwatch_log_group_name              = var.enable_logging ? "/aws/msk/kafka-${var.environment}" : null
+  cloudwatch_log_group_retention_in_days = 7
+  enable_storage_autoscaling             = false
   configuration_server_properties = {
     "auto.create.topics.enable"  = tostring(var.auto_create_topics)
     "default.replication.factor" = "1"
