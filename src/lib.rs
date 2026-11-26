@@ -14,6 +14,9 @@ pub use store::Store;
 #[cfg(any(feature = "cli", feature = "sqs"))]
 pub mod protocol;
 
+#[cfg(feature = "ses")]
+pub mod ses;
+
 #[cfg(feature = "cognito")]
 pub mod cognito;
 

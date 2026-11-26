@@ -89,6 +89,11 @@ impl Store {
             CREATE TABLE IF NOT EXISTS discovery_operations(id TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,document TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS discovery_requests(account TEXT NOT NULL,region TEXT NOT NULL,action TEXT NOT NULL,token TEXT NOT NULL,input TEXT NOT NULL,output TEXT NOT NULL,PRIMARY KEY(account,region,action,token));
             CREATE TABLE IF NOT EXISTS discovery_dns_records(service TEXT NOT NULL REFERENCES discovery_services(id) ON DELETE CASCADE,zone TEXT NOT NULL,name TEXT NOT NULL,kind TEXT NOT NULL,policy TEXT NOT NULL,document TEXT NOT NULL,PRIMARY KEY(zone,name,kind));")?;
+        #[cfg(feature = "ses")]
+        connection.execute_batch("CREATE TABLE IF NOT EXISTS ses_resources(account TEXT NOT NULL,region TEXT NOT NULL,kind TEXT NOT NULL,name TEXT NOT NULL,document TEXT NOT NULL,created REAL NOT NULL,PRIMARY KEY(account,region,kind,name));
+            CREATE TABLE IF NOT EXISTS ses_messages(id TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,document TEXT NOT NULL);
+            CREATE INDEX IF NOT EXISTS ses_message_scope ON ses_messages(account,region);
+            CREATE TABLE IF NOT EXISTS ses_send_stats(account TEXT NOT NULL,region TEXT NOT NULL,period INTEGER NOT NULL,recipients INTEGER NOT NULL,PRIMARY KEY(account,region,period));")?;
         #[cfg(feature = "acm")]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS acm_certificates (account TEXT NOT NULL,region TEXT NOT NULL,arn TEXT NOT NULL,document TEXT NOT NULL,material TEXT NOT NULL,tags TEXT NOT NULL,PRIMARY KEY(account,region,arn));
             CREATE TABLE IF NOT EXISTS acm_authority (id INTEGER PRIMARY KEY CHECK(id=1),material TEXT NOT NULL);

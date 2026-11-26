@@ -692,6 +692,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     ("cognito-idp", cfg!(feature = "cognito")),
                     ("sqs", cfg!(feature = "sqs")),
                     ("sns", cfg!(feature = "sns")),
+                    ("ses", cfg!(feature = "ses")),
                     ("ec2", cfg!(feature = "ec2")),
                     ("autoscaling", cfg!(feature = "autoscaling")),
                     ("elasticloadbalancing", cfg!(feature = "elbv2")),
@@ -1005,6 +1006,10 @@ async fn dispatch(
         .is_some_and(|v| v.starts_with("Kinesis_20131202."))
     {
         return aws_mock::kinesis::http(&app.store, &context, &method, &uri, &headers, body);
+    }
+    #[cfg(feature = "ses")]
+    if aws_mock::ses::is_request(&method, &uri, &headers, &body) {
+        return aws_mock::ses::http(&app.store, &method, &uri, &headers, &body, &app.endpoint);
     }
     #[cfg(feature = "s3")]
     if s3::is_request(&method, &uri, &headers) {

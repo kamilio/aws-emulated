@@ -1,0 +1,482 @@
+use super::*;
+use axum::{
+    body::Bytes,
+    extract::State,
+    http::{HeaderMap, Method, StatusCode, Uri},
+    response::{IntoResponse, Response},
+};
+use std::{collections::BTreeMap, sync::Arc};
+
+pub fn is_request(method: &Method, uri: &Uri, headers: &HeaderMap, body: &[u8]) -> bool {
+    let credential = headers
+        .get("authorization")
+        .and_then(|h| h.to_str().ok())
+        .and_then(|s| s.split("Credential=").nth(1))
+        .map(str::to_owned)
+        .or_else(|| {
+            url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes())
+                .find(|(k, _)| k == "X-Amz-Credential")
+                .map(|(_, v)| v.into_owned())
+        });
+    if let Some(service) = credential.as_deref().and_then(|s| s.split('/').nth(3)) {
+        return service == "ses";
+    }
+    if headers
+        .get("authorization")
+        .is_some_and(|h| h.as_bytes().starts_with(b"AWS "))
+        || url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes())
+            .any(|(k, _)| k == "AWSAccessKeyId")
+    {
+        return false;
+    }
+    if headers
+        .get("host")
+        .and_then(|h| h.to_str().ok())
+        .is_some_and(|h| h.contains(".s3.") || h.contains(".s3-website-"))
+    {
+        return false;
+    }
+    if uri.path() == "/_aws/ses" || uri.path().starts_with("/v2/email/") {
+        return true;
+    }
+    if uri.path() != "/" {
+        return false;
+    }
+    let encoded = if method == Method::GET {
+        uri.query().unwrap_or_default().as_bytes()
+    } else {
+        body
+    };
+    url::form_urlencoded::parse(encoded).any(|(k, v)| k == "Version" && v == "2010-12-01")
+}
+/// Embed SES without another service or the command-line executable.
+pub fn router(
+    data: impl AsRef<std::path::Path>,
+) -> Result<axum::Router, Box<dyn std::error::Error>> {
+    let store = Arc::new(Store::open(data.as_ref())?);
+    Ok(axum::Router::new()
+        .fallback(
+            |State(store): State<Arc<Store>>,
+             method: Method,
+             uri: Uri,
+             headers: HeaderMap,
+             body: Bytes| async move { http(&store, &method, &uri, &headers, &body, "") },
+        )
+        .layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024))
+        .with_state(store))
+}
+fn query(body: &[u8]) -> Result<Value, Error> {
+    let mut output = json!({});
+    for (name, value) in url::form_urlencoded::parse(body) {
+        if matches!(name.as_ref(), "Action" | "Version") {
+            continue;
+        }
+        let parts: Vec<_> = name.split('.').collect();
+        if parts.len() > 16 {
+            return Err(invalid("Query nesting exceeds the limit"));
+        }
+        let mut cursor = &mut output;
+        for (i, part) in parts.iter().enumerate() {
+            let object = cursor
+                .as_object_mut()
+                .ok_or_else(|| invalid("Conflicting Query fields"))?;
+            if i == parts.len() - 1 {
+                if object.contains_key(*part) {
+                    return Err(invalid("Duplicate Query field"));
+                }
+                let v = if matches!(
+                    *part,
+                    "Enabled"
+                        | "ForwardingEnabled"
+                        | "DkimEnabled"
+                        | "ReputationMetricsEnabled"
+                        | "SendingEnabled"
+                ) {
+                    json!(
+                        value
+                            .parse::<bool>()
+                            .map_err(|_| invalid("Invalid boolean"))?
+                    )
+                } else if matches!(*part, "MaxItems" | "MaxResults" | "PageSize") {
+                    json!(
+                        value
+                            .parse::<u64>()
+                            .map_err(|_| invalid("Invalid page size"))?
+                    )
+                } else {
+                    json!(value)
+                };
+                object.insert((*part).to_owned(), v);
+                break;
+            }
+            cursor = object
+                .entry((*part).to_owned())
+                .or_insert_with(|| json!({}));
+        }
+    }
+    fn arrays(value: Value) -> Result<Value, Error> {
+        if let Value::Object(mut object) = value {
+            if object.len() == 1 && object.contains_key("member") {
+                let members = object.remove("member").unwrap();
+                let map = members
+                    .as_object()
+                    .ok_or_else(|| invalid("Invalid Query list"))?;
+                if map.len() > 1000 {
+                    return Err(invalid("Query list too large"));
+                }
+                let mut rows = BTreeMap::new();
+                for (n, v) in map {
+                    let index = n
+                        .parse::<usize>()
+                        .ok()
+                        .filter(|i| *i > 0 && *i <= 1000)
+                        .ok_or_else(|| invalid("Invalid Query list index"))?;
+                    if rows.insert(index, arrays(v.clone())?).is_some() {
+                        return Err(invalid("Duplicate Query index"));
+                    }
+                }
+                return Ok(json!(rows.into_values().collect::<Vec<_>>()));
+            }
+            for v in object.values_mut() {
+                *v = arrays(v.take())?;
+            }
+            Ok(Value::Object(object))
+        } else {
+            Ok(value)
+        }
+    }
+    let mut output = arrays(output)?;
+    if let Some(value) = output
+        .as_object_mut()
+        .unwrap()
+        .remove("BehaviorOnMXFailure")
+    {
+        output["BehaviorOnMxFailure"] = value;
+    }
+    Ok(output)
+}
+fn rest(method: &Method, uri: &Uri, body: &[u8]) -> Result<(String, Value), Error> {
+    let path = uri
+        .path()
+        .strip_prefix("/v2/email/")
+        .ok_or_else(|| invalid("Invalid SES path"))?;
+    let segments = path
+        .split('/')
+        .map(|s| {
+            percent_encoding::percent_decode_str(s)
+                .decode_utf8()
+                .map(|v| v.into_owned())
+                .map_err(|_| invalid("Invalid URI encoding"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let parts: Vec<_> = segments.iter().map(String::as_str).collect();
+    let mut input = if body.is_empty() {
+        json!({})
+    } else {
+        serde_json::from_slice(body)?
+    };
+    if !input.is_object() {
+        return Err(invalid("Expected a JSON object"));
+    }
+    for (key, value) in url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes()) {
+        if key == "TagKeys" {
+            if input.get("TagKeys").is_none() {
+                input["TagKeys"] = json!([]);
+            }
+            input["TagKeys"]
+                .as_array_mut()
+                .ok_or_else(|| invalid("Invalid TagKeys"))?
+                .push(json!(value));
+        } else if key == "PageSize" {
+            input[key.as_ref()] = json!(
+                value
+                    .parse::<u64>()
+                    .map_err(|_| invalid("Invalid page size"))?
+            );
+        } else {
+            input[key.as_ref()] = json!(value);
+        }
+    }
+    let action = match (method.as_str(), parts.as_slice()) {
+        ("POST", ["identities"]) => "CreateEmailIdentity",
+        ("GET", ["identities"]) | ("POST", ["list-identities"]) => "ListEmailIdentities",
+        (method, ["identities", id]) => {
+            input["EmailIdentity"] = json!(id);
+            match method {
+                "GET" => "GetEmailIdentity",
+                "DELETE" => "DeleteEmailIdentity",
+                _ => return Err(Error::unsupported("SES identity method")),
+            }
+        }
+        ("PUT", ["identities", id, setting]) => {
+            input["EmailIdentity"] = json!(id);
+            match *setting {
+                "dkim" => "PutEmailIdentityDkimAttributes",
+                "feedback" => "PutEmailIdentityFeedbackAttributes",
+                "mail-from" => "PutEmailIdentityMailFromAttributes",
+                "configuration-set" => "PutEmailIdentityConfigurationSetAttributes",
+                _ => return Err(Error::unsupported("SES identity setting")),
+            }
+        }
+        ("POST", ["configuration-sets"]) => "CreateConfigurationSet",
+        ("POST", ["list-configuration-sets"]) => "ListConfigurationSets",
+        (method, ["configuration-sets", name]) => {
+            input["ConfigurationSetName"] = json!(name);
+            match method {
+                "GET" => "GetConfigurationSet",
+                "DELETE" => "DeleteConfigurationSet",
+                _ => return Err(Error::unsupported("SES configuration set method")),
+            }
+        }
+        ("PUT", ["configuration-sets", name, setting]) => {
+            input["ConfigurationSetName"] = json!(name);
+            match *setting {
+                "sending" => "PutConfigurationSetSendingOptions",
+                "reputation-options" => "PutConfigurationSetReputationOptions",
+                "delivery-options" => "PutConfigurationSetDeliveryOptions",
+                "tracking-options" => "PutConfigurationSetTrackingOptions",
+                _ => return Err(Error::unsupported("SES configuration set setting")),
+            }
+        }
+        ("POST", ["templates"]) => "CreateEmailTemplate",
+        ("GET", ["templates"]) => "ListEmailTemplates",
+        (method, ["templates", name]) => {
+            input["TemplateName"] = json!(name);
+            match method {
+                "GET" => "GetEmailTemplate",
+                "PUT" => "UpdateEmailTemplate",
+                "DELETE" => "DeleteEmailTemplate",
+                _ => return Err(Error::unsupported("SES template method")),
+            }
+        }
+        ("POST", ["outbound-emails"]) => "SendEmail",
+        ("GET", ["account"]) => "GetAccount",
+        ("PUT", ["account", "sending"]) => "PutAccountSendingAttributes",
+        (method, ["tags"]) => match method {
+            "GET" => "ListTagsForResource",
+            "POST" => "TagResource",
+            "DELETE" => "UntagResource",
+            _ => return Err(Error::unsupported("SES tags method")),
+        },
+        _ => return Err(Error::unsupported("SES API route")),
+    };
+    Ok((action.to_owned(), input))
+}
+fn inspect(store: &Store, ctx: &Context, method: &Method, uri: &Uri) -> Result<Value, Error> {
+    if !matches!(*method, Method::GET | Method::DELETE) {
+        return Err(invalid("Inbox accepts GET or DELETE"));
+    }
+    let query: BTreeMap<_, _> =
+        url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes())
+            .into_owned()
+            .collect();
+    let id = query.get("id");
+    let source = query.get("email");
+    let db = store.lock()?;
+    if *method == Method::DELETE {
+        db.execute(
+            "DELETE FROM ses_messages WHERE account=?1 AND region=?2 AND (?3 IS NULL OR id=?3)",
+            params![ctx.account, ctx.region, id],
+        )?;
+        return Ok(json!({}));
+    }
+    let mut stmt=db.prepare("SELECT document FROM ses_messages WHERE account=?1 AND region=?2 AND (?3 IS NULL OR id=?3) AND (?4 IS NULL OR json_extract(document,'$.Source')=?4) ORDER BY rowid")?;
+    let rows = stmt
+        .query_map(params![ctx.account, ctx.region, id, source], |r| {
+            r.get::<_, String>(0)
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(
+        json!({"messages":rows.iter().map(|r|serde_json::from_str::<Value>(r)).collect::<Result<Vec<_>,_>>()?}),
+    )
+}
+pub fn http(
+    store: &Store,
+    method: &Method,
+    uri: &Uri,
+    headers: &HeaderMap,
+    body: &[u8],
+    endpoint: &str,
+) -> Response {
+    let v2 = uri.path().starts_with("/v2/email/");
+    let inbox = uri.path() == "/_aws/ses";
+    let mut action = String::new();
+    let result = (|| {
+        let mut ctx = Context::from_request(headers, uri, endpoint);
+        ctx.resolve_credentials(store, headers, uri)?;
+        if inbox {
+            return inspect(store, &ctx, method, uri);
+        }
+        let input = if v2 {
+            let parsed = rest(method, uri, body)?;
+            action = parsed.0;
+            parsed.1
+        } else {
+            if !matches!(*method, Method::POST | Method::GET) {
+                return Err(invalid("Invalid Query method"));
+            }
+            let body = if *method == Method::GET {
+                uri.query().unwrap_or_default().as_bytes()
+            } else {
+                body
+            };
+            action = url::form_urlencoded::parse(body)
+                .find(|(key, _)| key == "Action")
+                .map(|(_, value)| value.into_owned())
+                .ok_or_else(|| invalid("Action is required"))?;
+            if action.is_empty() || !action.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                return Err(invalid("Invalid action"));
+            }
+            query(body)?
+        };
+        let mut output = handle(store, &ctx, &action, &input)?;
+        if v2 && action == "ListConfigurationSets" {
+            output["ConfigurationSets"] = json!(
+                output["ConfigurationSets"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|r| r["Name"].clone())
+                    .collect::<Vec<_>>()
+            );
+        }
+        if !v2
+            && action == "ListTemplates"
+            && let Some(rows) = output["TemplatesMetadata"].as_array_mut()
+        {
+            for row in rows {
+                if let Some(t) = row["CreatedTimestamp"].as_f64() {
+                    row["CreatedTimestamp"] = json!(
+                        chrono::DateTime::from_timestamp_millis((t * 1000.0) as i64)
+                            .unwrap()
+                            .to_rfc3339()
+                    );
+                }
+            }
+        }
+        if !v2
+            && action == "GetIdentityMailFromDomainAttributes"
+            && let Some(rows) = output["MailFromDomainAttributes"].as_object_mut()
+        {
+            for row in rows.values_mut() {
+                if row["MailFromDomainStatus"] == "SUCCESS" {
+                    row["MailFromDomainStatus"] = json!("Success");
+                }
+                if row["BehaviorOnMxFailure"] == "USE_DEFAULT_VALUE" {
+                    row["BehaviorOnMxFailure"] = json!("UseDefaultValue");
+                } else if row["BehaviorOnMxFailure"] == "REJECT_MESSAGE" {
+                    row["BehaviorOnMxFailure"] = json!("RejectMessage");
+                }
+                if let Some(value) = row.as_object_mut().unwrap().remove("BehaviorOnMxFailure") {
+                    row["BehaviorOnMXFailure"] = value;
+                }
+            }
+        }
+        Ok(output)
+    })();
+    let request_id = uuid::Uuid::new_v4().to_string();
+    let mut response = if v2 || inbox {
+        match result {
+            Ok(v) => axum::Json(v).into_response(),
+            Err(e) => {
+                let code = match e.code.as_str() {
+                    "InvalidParameterValue" | "MissingRenderingAttributeException" => {
+                        "BadRequestException"
+                    }
+                    "ConfigurationSetSendingPausedException" | "AccountSendingPausedException" => {
+                        "SendingPausedException"
+                    }
+                    "ConfigurationSetDoesNotExist" | "TemplateDoesNotExist" => "NotFoundException",
+                    other => other,
+                };
+                let status = if code == "NotFoundException" {
+                    StatusCode::NOT_FOUND
+                } else {
+                    e.status
+                };
+                (
+                    status,
+                    [("x-amzn-errortype", code.to_owned())],
+                    axum::Json(json!({"message":e.message})),
+                )
+                    .into_response()
+            }
+        }
+    } else {
+        let ns = "http://ses.amazonaws.com/doc/2010-12-01/";
+        match result {
+            Ok(value) => {
+                let mut xml = format!("<{action}Response xmlns=\"{ns}\"><{action}Result>");
+                for (key, value) in value.as_object().unwrap() {
+                    xml_value(&mut xml, key, value);
+                }
+                xml.push_str(&format!("</{action}Result><ResponseMetadata><RequestId>{request_id}</RequestId></ResponseMetadata></{action}Response>"));
+                ([("content-type", "text/xml")], xml).into_response()
+            }
+            Err(e) => {
+                let code = match e.code.as_str() {
+                    "NotFoundException" if action.contains("Template") => "TemplateDoesNotExist",
+                    "NotFoundException" if action.contains("ConfigurationSet") => {
+                        "ConfigurationSetDoesNotExist"
+                    }
+                    "AlreadyExistsException" if action == "CreateConfigurationSet" => {
+                        "ConfigurationSetAlreadyExists"
+                    }
+                    "AlreadyExistsException" => "AlreadyExists",
+                    other => other,
+                };
+                let xml = format!(
+                    "<ErrorResponse xmlns=\"{ns}\"><Error><Type>Sender</Type><Code>{}</Code><Message>{}</Message></Error><RequestId>{request_id}</RequestId></ErrorResponse>",
+                    escape(code),
+                    escape(&e.message)
+                );
+                (e.status, [("content-type", "text/xml")], xml).into_response()
+            }
+        }
+    };
+    response
+        .headers_mut()
+        .insert("x-amzn-requestid", request_id.parse().unwrap());
+    response
+}
+fn escape(s: &str) -> String {
+    quick_xml::escape::escape(s).into_owned()
+}
+fn xml_value(out: &mut String, key: &str, value: &Value) {
+    if value.is_null() {
+        return;
+    }
+    out.push_str(&format!("<{key}>"));
+    match value {
+        Value::Array(rows) => {
+            for row in rows {
+                xml_value(out, "member", row)
+            }
+        }
+        Value::Object(rows)
+            if matches!(
+                key,
+                "VerificationAttributes"
+                    | "DkimAttributes"
+                    | "MailFromDomainAttributes"
+                    | "NotificationAttributes"
+                    | "Policies"
+            ) =>
+        {
+            for (k, v) in rows {
+                out.push_str("<entry>");
+                xml_value(out, "key", &json!(k));
+                xml_value(out, "value", v);
+                out.push_str("</entry>");
+            }
+        }
+        Value::Object(rows) => {
+            for (k, v) in rows {
+                xml_value(out, k, v)
+            }
+        }
+        Value::String(s) => out.push_str(&escape(s)),
+        _ => out.push_str(&value.to_string()),
+    }
+    out.push_str(&format!("</{key}>"));
+}
