@@ -503,10 +503,8 @@ pub async fn dispatch(
             {
                 match key.as_str() {
                     "Action" | "Version" | "DBInstanceIdentifier" | "MasterUserPassword" => {}
-                    "ManageMasterUserPassword"
-                        if (value == "true" && document.get("MasterUserSecret").is_some())
-                            || (value == "false" && document.get("MasterUserSecret").is_none()) => {
-                    }
+                    "ManageMasterUserPassword" if value == "true" || value == "false" => {}
+                    "MasterUserSecretKmsKeyId" => {}
                     "RotateMasterUserPassword" if value == "true" || value == "false" => {}
                     "AllowMajorVersionUpgrade" if value == "true" || value == "false" => {}
                     "EngineVersion" if value == "16" || *value == document["EngineVersion"] => {}
@@ -552,7 +550,74 @@ pub async fn dispatch(
                     _ => return Err(Error::unsupported(&format!("RDS ModifyDBInstance {key}"))),
                 }
             }
+            let managed = document.get("MasterUserSecret").is_some();
+            let requested_management = text(input, "ManageMasterUserPassword").map(|v| v == "true");
+            if requested_management == Some(true) && input.get("MasterUserPassword").is_some() {
+                return Err(invalid(
+                    "MasterUserPassword cannot be supplied with ManageMasterUserPassword=true",
+                ));
+            }
+            if input.get("MasterUserSecretKmsKeyId").is_some()
+                && (managed || requested_management != Some(true))
+            {
+                return Err(invalid(
+                    "MasterUserSecretKmsKeyId can only be set when enabling password management",
+                ));
+            }
+            if requested_management.is_some()
+                && document["Local"].get("PendingSecretVersion").is_some()
+            {
+                return Err(Error::new(
+                    "InvalidDBInstanceState",
+                    "A managed password update is still in progress",
+                ));
+            }
+            if let Some(enabled) = requested_management.filter(|enabled| *enabled != managed) {
+                if document["DBInstanceStatus"] != "available" {
+                    return Err(Error::new(
+                        "InvalidDBInstanceState",
+                        "Changing password management requires an available instance",
+                    ));
+                }
+                if text(input, "RotateMasterUserPassword") == Some("true") {
+                    return Err(invalid(
+                        "Cannot rotate the secret while changing password management",
+                    ));
+                }
+                let password = if enabled {
+                    None
+                } else {
+                    Some(master_password(input)?)
+                };
+                #[cfg(all(feature = "secretsmanager", feature = "kms"))]
+                {
+                    databases
+                        .change_credential_management(
+                            store,
+                            ctx,
+                            &mut document,
+                            enabled,
+                            password,
+                            text(input, "MasterUserSecretKmsKeyId"),
+                        )
+                        .await?;
+                    return Ok(json!({"DBInstance":public(document)}));
+                }
+                #[cfg(not(all(feature = "secretsmanager", feature = "kms")))]
+                {
+                    let _ = password;
+                    return Err(Error::unsupported(
+                        "Changing RDS password management requires the secretsmanager and kms features",
+                    ));
+                }
+            }
             if text(input, "RotateMasterUserPassword") == Some("true") {
+                if document["Local"]["DisableManagedSecret"] == true {
+                    return Err(Error::new(
+                        "InvalidDBInstanceState",
+                        "Disabling password management is still in progress",
+                    ));
+                }
                 if document.get("MasterUserSecret").is_none() {
                     return Err(invalid(
                         "RotateMasterUserPassword requires an RDS-managed secret",
@@ -1012,13 +1077,18 @@ fn instance_name(ctx: &Context, value: &str) -> Result<String, Error> {
         Ok(value.to_lowercase())
     }
 }
+fn delete_managed_secret(db: &Connection, ctx: &Context, document: &Value) -> Result<(), Error> {
+    if let Some(secret) = document["MasterUserSecret"]["SecretArn"].as_str() {
+        // Cleanup also works after removing Secrets Manager and KMS from the build.
+        db.execute("DELETE FROM secrets WHERE arn=?1 AND account=?2 AND region=?3 AND json_extract(document,'$.OwningService')='rds'", params![secret,ctx.account,ctx.region])?;
+    }
+    Ok(())
+}
+
 fn delete_instance(store: &Store, ctx: &Context, document: &Value) -> Result<(), Error> {
     let mut db = store.lock()?;
     let tx = db.transaction()?;
-    if let Some(secret) = document["MasterUserSecret"]["SecretArn"].as_str() {
-        // Cleanup also works after removing Secrets Manager and KMS from the build.
-        tx.execute("DELETE FROM secrets WHERE arn=?1 AND account=?2 AND region=?3 AND json_extract(document,'$.OwningService')='rds'", params![secret,ctx.account,ctx.region])?;
-    }
+    delete_managed_secret(&tx, ctx, document)?;
     tx.execute(
         "DELETE FROM rds_resources WHERE account=?1 AND region=?2 AND kind='db' AND name=?3",
         params![

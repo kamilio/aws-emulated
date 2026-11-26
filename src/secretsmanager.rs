@@ -498,6 +498,28 @@ pub(crate) fn create_rds_secret(
     ))
 }
 
+/// Stage a newly managed credential without publishing it before PostgreSQL accepts it.
+#[cfg(all(feature = "rds", feature = "kms"))]
+pub(crate) fn prepare_rds_management(
+    db: &Connection,
+    ctx: &Context,
+    resource_id: &str,
+    username: &str,
+    key_id: Option<&str>,
+) -> Result<(Value, String), Error> {
+    let (secret, _) = create_rds_secret(db, ctx, resource_id, username, key_id)?;
+    let arn = required(&secret, "SecretArn")?;
+    let mut values = versions(db, arn)?;
+    let (id, version) = values
+        .iter_mut()
+        .next()
+        .ok_or_else(|| Error::internal("New RDS secret has no version"))?;
+    let id = id.clone();
+    version["VersionStages"] = json!(["AWSPENDING"]);
+    save_versions(db, arn, &values)?;
+    Ok((secret, id))
+}
+
 #[cfg(all(feature = "rds", feature = "kms"))]
 pub(crate) fn prepare_rds_rotation(
     db: &Connection,
@@ -505,6 +527,7 @@ pub(crate) fn prepare_rds_rotation(
     arn: &str,
     username: &str,
     pending: Option<&str>,
+    supplied_password: Option<&str>,
 ) -> Result<(String, String), Error> {
     let mut secret = load(db, ctx, arn)?;
     if secret["OwningService"] != "rds" {
@@ -528,11 +551,13 @@ pub(crate) fn prepare_rds_rotation(
         }
         return Ok((id.into(), required(&credentials, "password")?.into()));
     }
-    let password = format!(
-        "{}{}",
-        uuid::Uuid::new_v4().simple(),
-        uuid::Uuid::new_v4().simple()
-    );
+    let password = supplied_password.map(str::to_owned).unwrap_or_else(|| {
+        format!(
+            "{}{}",
+            uuid::Uuid::new_v4().simple(),
+            uuid::Uuid::new_v4().simple()
+        )
+    });
     let result = put_version(
         db,
         ctx,

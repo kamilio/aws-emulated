@@ -20,6 +20,7 @@ impl Databases {
                 &arn,
                 &username,
                 document["Local"]["PendingSecretVersion"].as_str(),
+                None,
             )?;
             document["Local"]["PendingSecretVersion"] = json!(result.0);
             document["MasterUserSecret"]["SecretStatus"] = json!("rotating");
@@ -47,12 +48,24 @@ impl Databases {
         .await?;
         let mut db = store.lock()?;
         let tx = db.transaction()?;
-        crate::secretsmanager::finish_rds_rotation(&tx, ctx, &arn, &id)?;
+        if document["Local"]["DisableManagedSecret"] == true {
+            delete_managed_secret(&tx, ctx, document)?;
+            document
+                .as_object_mut()
+                .expect("instance")
+                .remove("MasterUserSecret");
+            document["Local"]
+                .as_object_mut()
+                .expect("local instance")
+                .remove("DisableManagedSecret");
+        } else {
+            crate::secretsmanager::finish_rds_rotation(&tx, ctx, &arn, &id)?;
+            document["MasterUserSecret"]["SecretStatus"] = json!("active");
+        }
         document["Local"]
             .as_object_mut()
             .ok_or_else(|| runtime_error("Invalid local database state"))?
             .remove("PendingSecretVersion");
-        document["MasterUserSecret"]["SecretStatus"] = json!("active");
         save(
             &tx,
             ctx,
@@ -62,6 +75,54 @@ impl Databases {
         )?;
         tx.commit()?;
         Ok(())
+    }
+
+    pub(super) async fn change_credential_management(
+        &self,
+        store: &Store,
+        ctx: &Context,
+        document: &mut Value,
+        enabled: bool,
+        password: Option<&str>,
+        key_id: Option<&str>,
+    ) -> Result<(), Error> {
+        {
+            let mut db = store.lock()?;
+            let tx = db.transaction()?;
+            let pending = if enabled {
+                let (secret, id) = crate::secretsmanager::prepare_rds_management(
+                    &tx,
+                    ctx,
+                    required(document, "DbiResourceId")?,
+                    required(document, "MasterUsername")?,
+                    key_id,
+                )?;
+                document["MasterUserSecret"] = secret;
+                id
+            } else {
+                let (id, _) = crate::secretsmanager::prepare_rds_rotation(
+                    &tx,
+                    ctx,
+                    required(&document["MasterUserSecret"], "SecretArn")?,
+                    required(document, "MasterUsername")?,
+                    None,
+                    password,
+                )?;
+                document["Local"]["DisableManagedSecret"] = json!(true);
+                id
+            };
+            document["Local"]["PendingSecretVersion"] = json!(pending);
+            document["MasterUserSecret"]["SecretStatus"] = json!("rotating");
+            save(
+                &tx,
+                ctx,
+                "db",
+                required(document, "DBInstanceIdentifier")?,
+                document,
+            )?;
+            tx.commit()?;
+        }
+        self.rotate_credentials(store, ctx, document).await
     }
 
     /// Retry interrupted rotations and rotate available databases at their persisted deadline.
