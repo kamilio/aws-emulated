@@ -12,9 +12,14 @@ from test_ecs_services import settled
 pytestmark = pytest.mark.skipif(os.environ.get('AWS_MOCK_TEST_ECS') != '1', reason='Set AWS_MOCK_TEST_ECS=1 with a reachable Docker daemon')
 
 
-@pytest.mark.parametrize("fixture", ["ecs-service", "ecs-fargate", "ecs-capacity"])
+@pytest.mark.parametrize("fixture", ["ecs-service", "ecs-fargate", "ecs-capacity", "ecs-role"])
 def test_terraform_ecs_service_steady_state_update_import_restart_and_destroy(runtime, emulator, tmp_path, fixture):
     process, endpoint, _, owner = runtime
+    if fixture == 'ecs-role':
+        if not os.environ.get('AWS_MOCK_TEST_ECS_HOST'):
+            pytest.skip('Set AWS_MOCK_TEST_ECS_HOST to the emulator address reachable from Docker')
+        process.kill(); process.wait(timeout=15)
+        process, _, _ = emulator('--endpoint', endpoint.replace('127.0.0.1', os.environ['AWS_MOCK_TEST_ECS_HOST']))
     api = client(endpoint)
     terraform = str(Path('.tools/terraform').resolve())
     work = tmp_path / 'terraform'
@@ -45,7 +50,7 @@ def test_terraform_ecs_service_steady_state_update_import_restart_and_destroy(ru
     assert before['service_arn'] == after['service_arn']
     assert after['definition_arn'].endswith(':2')
     deployed = tasks(); assert len(deployed) == 2
-    if fixture in ('ecs-fargate', 'ecs-capacity'):
+    if fixture in ('ecs-fargate', 'ecs-capacity', 'ecs-role'):
         from test_ecs_network import ec2_client
         ec2 = ec2_client(endpoint)
         assert len(ec2.describe_network_interfaces()['NetworkInterfaces']) == 2
@@ -68,6 +73,10 @@ def test_terraform_ecs_service_steady_state_update_import_restart_and_destroy(ru
         variables[-1] = '-var=force_deployment=false'
         run('apply', '-auto-approve', *variables)
         assert {v['taskArn'] for v in tasks()} == {v['taskArn'] for v in deployed}
+    if fixture == 'ecs-role':
+        from test_ecs_credentials import sdk
+        for task in deployed:
+            assert sdk(task['containers'][0]['runtimeId'])['Arn'] == 'arn:aws:sts::000000000000:assumed-role/local-ecs-task/' + task['taskArn'].rsplit('/', 1)[1]
     before_restart = {v['taskArn']: v['containers'][0]['runtimeId'] for v in deployed}
     process.kill(); process.wait(timeout=15); start(emulator)
     settled(api, 'app', cluster='local-service')
@@ -82,7 +91,7 @@ def test_terraform_ecs_service_steady_state_update_import_restart_and_destroy(ru
     run('destroy', '-auto-approve', *variables)
     assert api.list_clusters()['clusterArns'] == []
     empty(owner)
-    if fixture in ('ecs-fargate', 'ecs-capacity'):
+    if fixture in ('ecs-fargate', 'ecs-capacity', 'ecs-role'):
         assert ec2.describe_network_interfaces()['NetworkInterfaces'] == []
         assert ec2.describe_vpcs()['Vpcs'] == []
         assert docker('network', 'ls', '-q', '--filter', 'label=aws-emulated.ecs.owner=' + owner).strip() == ''

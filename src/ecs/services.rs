@@ -80,7 +80,7 @@ pub(super) fn handle(
                 doc["tags"] = tags(value)?;
             }
             deploy(&mut doc);
-            let internal = json!({"createParameters":parameters,"pending":null,"retryAt":0});
+            let internal = json!({"createParameters":parameters,"pending":null,"retryAt":0,"endpoint":ctx.endpoint});
             save(db, ctx, &doc, &internal)?;
             Ok(json!({"service":doc}))
         }
@@ -174,6 +174,7 @@ pub(super) fn handle(
             // task launch remains discoverable from its deployment identity.
             internal["pending"] = Value::Null;
             internal["retryAt"] = json!(0);
+            internal["endpoint"] = json!(ctx.endpoint);
             save(db, ctx, &doc, &internal)?;
             Ok(json!({"service":doc}))
         }
@@ -410,24 +411,25 @@ fn save(db: &Connection, ctx: &Context, doc: &Value, internal: &Value) -> Result
 pub(super) fn reconcile(tasks: &Tasks) -> Result<(), Error> {
     let rows = {
         let db = tasks.store.lock()?;
-        let mut stmt=db.prepare("SELECT account,region,cluster,arn FROM ecs_services WHERE json_extract(document,'$.status')!='INACTIVE' ORDER BY arn")?;
+        let mut stmt=db.prepare("SELECT account,region,cluster,arn,coalesce(json_extract(internal,'$.endpoint'),'') FROM ecs_services WHERE json_extract(document,'$.status')!='INACTIVE' ORDER BY arn")?;
         stmt.query_map([], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
                 r.get::<_, String>(2)?,
                 r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
             ))
         })?
         .collect::<Result<Vec<_>, _>>()?
     };
-    for (account, region, cluster, arn) in rows {
+    for (account, region, cluster, arn, endpoint) in rows {
         let ctx = Context {
             account,
             region,
             access_key: String::new(),
             identity: None,
-            endpoint: String::new(),
+            endpoint,
         };
         if let Err(error) = reconcile_one(tasks, &ctx, &cluster, &arn) {
             tracing::warn!(%arn,%error,"ECS service reconciliation will retry");

@@ -282,7 +282,6 @@ pub fn instance_credentials(
     role_arn: &str,
     instance: &str,
 ) -> Result<Value, Error> {
-    let role = role(db, ctx, role_arn)?;
     let service = if ctx.partition() == "aws-cn" {
         "ec2.amazonaws.com.cn"
     } else {
@@ -294,6 +293,19 @@ pub fn instance_credentials(
         ctx.region,
         ctx.account
     );
+    service_credentials(db, ctx, role_arn, service, &source_arn, instance)
+}
+
+#[cfg(any(feature = "ec2", feature = "ecs"))]
+pub(crate) fn service_credentials(
+    db: &Connection,
+    ctx: &Context,
+    role_arn: &str,
+    service: &str,
+    source_arn: &str,
+    session_name: &str,
+) -> Result<Value, Error> {
+    let role = role(db, ctx, role_arn)?;
     let source = json!({"Service":service,"SourceArn":source_arn,"SourceAccount":ctx.account});
     let identity = json!({"Account":ctx.account});
     trust(
@@ -301,7 +313,7 @@ pub fn instance_credentials(
         ctx,
         &identity,
         &source,
-        &json!({"RoleSessionName":instance}),
+        &json!({"RoleSessionName":session_name}),
         "sts:AssumeRole",
         None,
     )?;
@@ -317,11 +329,11 @@ pub fn instance_credentials(
             ))
         })
         .collect::<BTreeMap<_, _>>();
-    let mut session = json!({"Account":ctx.account,"Partition":ctx.partition(),"Status":"Active","Arn":format!("arn:{}:sts::{}:assumed-role/{name}/{instance}",ctx.partition(),ctx.account),"UserId":format!("{}:{instance}",required(&role,"RoleId")?),"RoleArn":role_arn,"SessionType":"Role","PrincipalTags":tags,"SessionTags":{},"TransitiveTagKeys":[]});
+    let mut session = json!({"Account":ctx.account,"Partition":ctx.partition(),"Status":"Active","Arn":format!("arn:{}:sts::{}:assumed-role/{name}/{session_name}",ctx.partition(),ctx.account),"UserId":format!("{}:{session_name}",required(&role,"RoleId")?),"RoleArn":role_arn,"SessionType":"Role","SessionSourceArn":source_arn,"ServicePrincipal":service,"PrincipalTags":tags,"SessionTags":{},"TransitiveTagKeys":[]});
     issue(db, &mut session, 21600)
 }
 
-fn role(db: &Connection, ctx: &Context, arn: &str) -> Result<Value, Error> {
+pub(crate) fn role(db: &Connection, ctx: &Context, arn: &str) -> Result<Value, Error> {
     let fields: Vec<_> = arn.splitn(6, ':').collect();
     if fields.len() != 6
         || fields[0] != "arn"

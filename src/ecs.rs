@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
 mod capacity;
+mod credentials;
 mod definitions;
 mod deployments;
 mod network;

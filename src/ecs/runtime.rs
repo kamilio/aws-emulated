@@ -232,6 +232,14 @@ impl Tasks {
                         internal["network"] =
                             network::allocate(&tx, ctx, input, &mut task, &self.owner)?;
                     }
+                    if definition.get("taskRoleArn").is_some() {
+                        internal["credentials"] =
+                            credentials::allocate(&tx, ctx, &task, &internal)?;
+                    }
+                    if !ctx.endpoint.is_empty() {
+                        internal["endpoint"] = json!(ctx.endpoint);
+                    }
+                    internal["launchType"] = task["launchType"].clone();
                     if task["launchType"] == "FARGATE" {
                         task["platformVersion"] = json!("1.4.0");
                         task["platformFamily"] = json!("Linux");
@@ -421,7 +429,7 @@ impl Tasks {
         }
         Ok(())
     }
-    async fn reconcile(&self, mut task: Value, mut internal: Value) -> Result<(), Error> {
+    async fn reconcile(&self, mut task: Value, internal: Value) -> Result<(), Error> {
         let arn = required(&task, "taskArn")?.to_owned();
         let names: Vec<String> = serde_json::from_value(internal["names"].clone())?;
         let definitions = internal["definition"]["containerDefinitions"]
@@ -479,7 +487,7 @@ impl Tasks {
                     &internal["definition"],
                     &definitions[index],
                     &task["overrides"],
-                    &internal["network"],
+                    &internal,
                 )?;
                 match self.command(&args).await {
                     Ok(_) => state = self.inspect(name, &arn).await?,
@@ -641,7 +649,6 @@ impl Tasks {
             if internal["network"].is_object() {
                 network::cleanup(self, &task, &internal["network"]).await?;
             }
-            internal["cleaned"] = json!(true);
             let mut db = self.store.lock()?;
             let tx = db.transaction()?;
             if internal["network"].is_object() {
@@ -649,8 +656,8 @@ impl Tasks {
                 tx.execute("UPDATE ecs_tasks SET document=json_set(document,'$.attachments[0].status','DELETED') WHERE arn=?1", [&arn])?;
             }
             tx.execute(
-                "UPDATE ecs_tasks SET internal=?1 WHERE arn=?2",
-                params![internal.to_string(), arn],
+                "UPDATE ecs_tasks SET internal=json_set(internal,'$.cleaned',json('true')) WHERE arn=?1",
+                params![arn],
             )?;
             definitions::purge(&tx)?;
             tx.commit()?;
@@ -664,8 +671,9 @@ impl Tasks {
         definition: &Value,
         container: &Value,
         overrides: &Value,
-        network: &Value,
+        internal: &Value,
     ) -> Result<Vec<String>, Error> {
+        let network = &internal["network"];
         let mut args = vec![
             "create".into(),
             "--name".into(),
@@ -731,6 +739,62 @@ impl Tasks {
             for env in extra {
                 environment.retain(|v| v["name"] != env["name"]);
                 environment.push(env.clone());
+            }
+        }
+        let mut defaults = vec![
+            (
+                "AWS_REGION",
+                arn.split(':').nth(3).unwrap_or("us-east-1").to_owned(),
+            ),
+            (
+                "AWS_DEFAULT_REGION",
+                arn.split(':').nth(3).unwrap_or("us-east-1").to_owned(),
+            ),
+            (
+                "AWS_EXECUTION_ENV",
+                if internal["launchType"] == "FARGATE" {
+                    "AWS_ECS_FARGATE"
+                } else {
+                    "AWS_ECS_EC2"
+                }
+                .to_owned(),
+            ),
+        ];
+        if let Some(endpoint) = internal["endpoint"].as_str() {
+            defaults.push(("AWS_ENDPOINT_URL", endpoint.to_owned()));
+        }
+        let custom_credentials_endpoint = environment.iter().any(|v| {
+            matches!(
+                v["name"].as_str(),
+                Some(
+                    "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI" | "AWS_CONTAINER_CREDENTIALS_FULL_URI"
+                )
+            )
+        });
+        if internal["credentials"].is_object() {
+            if !custom_credentials_endpoint {
+                defaults.push((
+                    "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+                    format!(
+                        "/__aws-emulated/ecs/credentials/{}",
+                        required(&internal["credentials"], "id")?
+                    ),
+                ));
+                defaults.push((
+                    "AWS_CONTAINER_AUTHORIZATION_TOKEN",
+                    required(&internal["credentials"], "token")?.to_owned(),
+                ));
+            }
+        } else if !custom_credentials_endpoint {
+            defaults.push((
+                "AWS_ACCESS_KEY_ID",
+                arn.split(':').nth(4).unwrap_or("000000000000").to_owned(),
+            ));
+            defaults.push(("AWS_SECRET_ACCESS_KEY", "test".into()));
+        }
+        for (key, value) in defaults {
+            if !environment.iter().any(|v| v["name"] == key) {
+                environment.push(json!({"name":key,"value":value}));
             }
         }
         for env in environment {
@@ -800,6 +864,9 @@ fn load_task(db: &Connection, ctx: &Context, cluster: &str, id: &str) -> Result<
     serde_json::from_str(&saved.ok_or_else(|| invalid("Task not found"))?).map_err(Into::into)
 }
 fn save_task(db: &Connection, task: &Value) -> Result<(), Error> {
+    if task["desiredStatus"] == "STOPPED" {
+        credentials::revoke(db, required(task, "taskArn")?)?;
+    }
     db.execute(
         "UPDATE ecs_tasks SET document=?1 WHERE arn=?2",
         params![task.to_string(), required(task, "taskArn")?],
@@ -860,8 +927,17 @@ pub(super) fn validate_run(input: &Value, definition: &Value) -> Result<(), Erro
     {
         return Err(invalid("Invalid propagateTags"));
     }
+    if definition.get("taskRoleArn").is_some() {
+        if !cfg!(feature = "sts") {
+            return Err(Error::unsupported("ECS task roles require the STS module"));
+        }
+        if definition["networkMode"] != "awsvpc" {
+            return Err(Error::unsupported(
+                "ECS task roles currently require awsvpc networking",
+            ));
+        }
+    }
     for field in [
-        "taskRoleArn",
         "pidMode",
         "ipcMode",
         "proxyConfiguration",

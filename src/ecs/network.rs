@@ -225,6 +225,12 @@ pub(super) async fn prepare(tasks: &Tasks, task: &Value, internal: &Value) -> Re
             return Err(Error::new("TaskNetworkSetupFailed", error.message));
         }
     }
+    if let Err(error) = credentials::prepare(tasks, internal).await {
+        if pending && error.code != "DockerOperationTimedOut" {
+            return Err(Error::new("TaskNetworkSetupFailed", error.message));
+        }
+        return Err(error);
+    }
     let mut state = tasks.inspect(anchor, arn).await?;
     if state.is_none() {
         if !pending {
@@ -250,6 +256,9 @@ pub(super) async fn prepare(tasks: &Tasks, task: &Value, internal: &Value) -> Re
             "--memory".into(),
             "32m".into(),
         ];
+        if let Some(address) = internal["credentials"]["linkLocal"].as_str() {
+            args.extend(["--link-local-ip".into(), address.into()]);
+        }
         if let Some(public) = network["publicIp"].as_str() {
             let mut published = BTreeSet::new();
             for container in internal["definition"]["containerDefinitions"]
@@ -329,6 +338,7 @@ pub(super) async fn cleanup(tasks: &Tasks, task: &Value, network: &Value) -> Res
         }
     };
     if network_exists {
+        credentials::cleanup(tasks, network).await?;
         tasks
             .command(&[
                 "network".into(),

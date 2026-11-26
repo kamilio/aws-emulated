@@ -742,6 +742,10 @@ async fn dispatch(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    #[cfg(feature = "ecs")]
+    if let Some(response) = app.tasks.credentials_request(&method, &uri, &headers) {
+        return response;
+    }
     #[cfg(feature = "ec2")]
     if let Some(response) = ec2::metadata_request(&app, &method, &uri, &headers) {
         return response;
