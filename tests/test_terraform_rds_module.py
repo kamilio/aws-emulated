@@ -73,6 +73,42 @@ def test_published_rds_module_sql_password_import_update_restart_destroy(emulato
     assert sql(postgres, database, state, 'SELECT name FROM items;', password=password) == 'module data'
     assert {tag['Key']: tag['Value'] for tag in instance()['TagList']} == {'Environment': 'staging', 'ManagedBy': 'Terraform'}
     assert password not in (work / 'terraform.tfstate').read_text()
+    if not managed:
+        variables += ['-var=manage_password=true']
+        run('apply', '-auto-approve', *variables)
+        managed_arn = instance()['MasterUserSecret']['SecretArn']
+        # Provider 6.70 keeps the old computed block while planning this update.
+        # The resource state is current, but root outputs need a refresh-only apply.
+        assert not outputs().get('secret_arn')
+        output_plan = run('plan', *variables)
+        assert 'Changes to Outputs' in output_plan and 'without changing any real infrastructure' in output_plan
+        run('apply', '-refresh-only', '-auto-approve', *variables)
+        assert outputs()['secret_arn'] == managed_arn
+        password = json.loads(secrets.get_secret_value(SecretId=managed_arn)['SecretString'])['password']
+        assert instance()['MasterUserSecret']['SecretArn'] == managed_arn
+        assert sql(postgres, database, state, 'SELECT name FROM items;', password=password) == 'module data'
+        assert 'No changes' in run('plan', '-detailed-exitcode', *variables)
+    managed_arn = instance()['MasterUserSecret']['SecretArn']
+    previous = password
+    password = 'final-supplied-module-password'
+    variables += ['-var=manage_password=false', '-var=password_version=3']
+    run('apply', '-auto-approve', *variables)
+    assert 'MasterUserSecret' not in instance()
+    assert outputs()['secret_arn'] == managed_arn
+    output_plan = run('plan', *variables)
+    assert 'Changes to Outputs' in output_plan and 'without changing any real infrastructure' in output_plan
+    run('apply', '-refresh-only', '-auto-approve', *variables)
+    assert not outputs().get('secret_arn')
+    assert not secrets.list_secrets()['SecretList']
+    assert outputs()['database_arn'] == first['database_arn']
+    assert instance()['Endpoint'] == database['Endpoint']
+    assert sql(postgres, database, state, 'SELECT name FROM items;', password=password) == 'module data'
+    assert 'password authentication failed' in sql(postgres, database, state, 'SELECT 1;', password=previous, success=False)
+    assert password not in (work / 'terraform.tfstate').read_text()
+    assert 'No changes' in run('plan', '-detailed-exitcode', *variables)
+    emulator.stop(); emulator()
+    assert 'No changes' in run('plan', '-detailed-exitcode', *variables)
+    assert sql(postgres, database, state, 'SELECT name FROM items;', password=password) == 'module data'
     run('destroy', '-auto-approve', *variables)
     assert not api.describe_db_instances()['DBInstances']
     if managed: assert not secrets.list_secrets()['SecretList']
