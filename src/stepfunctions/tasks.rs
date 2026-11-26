@@ -23,9 +23,11 @@ pub(super) fn schedule(
     db.execute("INSERT INTO stepfunctions_tasks(id,execution,resource,input,deadline) VALUES(?1,?2,?3,?4,?5)",params![id,execution,resource,input.to_string(),deadline])?;
     Ok(id)
 }
-pub(super) fn ready(db: &Connection, id: &str, clock: f64) -> Result<bool, Error> {
-    Ok(db.query_row("SELECT (t.outcome IS NOT NULL AND (c.task IS NULL OR c.submitted IS NOT NULL)) OR t.deadline<=?2 OR (c.submitted IS NOT NULL AND COALESCE(c.heartbeat<=?2,0)) OR (t.child IS NOT NULL AND COALESCE(e.status,'MISSING')<>'RUNNING') FROM stepfunctions_tasks t LEFT JOIN stepfunctions_executions e ON e.arn=t.child LEFT JOIN stepfunctions_callbacks c ON c.task=t.id WHERE t.id=?1",params![id,clock],|row|row.get(0))?)
+pub(super) fn ready(db: &Connection, id: &str, clock: f64, available: f64) -> Result<bool, Error> {
+    // Submission can introduce a heartbeat deadline earlier than a branch's saved wake-up time.
+    Ok(db.query_row("SELECT (t.outcome IS NOT NULL AND (c.task IS NULL OR c.submitted IS NOT NULL)) OR t.deadline<=?2 OR MIN(t.deadline,COALESCE(CASE WHEN c.submitted IS NOT NULL THEN c.heartbeat END,t.deadline))<?3 OR (t.child IS NOT NULL AND COALESCE(e.status,'MISSING')<>'RUNNING') FROM stepfunctions_tasks t LEFT JOIN stepfunctions_executions e ON e.arn=t.child LEFT JOIN stepfunctions_callbacks c ON c.task=t.id WHERE t.id=?1",params![id,clock,available],|row|row.get(0))?)
 }
+
 pub(super) fn cancel(db: &Connection, id: &str) -> Result<(), Error> {
     let row: Option<(String, Option<String>)> = db
         .query_row(

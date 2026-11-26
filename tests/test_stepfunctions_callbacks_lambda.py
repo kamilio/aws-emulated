@@ -207,3 +207,19 @@ def test_lambda_callback_early_saved_reply_and_pinned_version_survive_interrupte
     assert json.loads(submitted['taskSubmittedEventDetails']['output'])['ExecutedVersion'] == first
     with sqlite3.connect(database) as db: assert db.execute('SELECT COUNT(*) FROM stepfunctions_tasks').fetchone()[0] == 0
     fn.delete_function(FunctionName=function)
+
+
+@pytest.mark.parametrize('parallel', [False, True])
+def test_lambda_callback_submission_reschedules_heartbeat_inside_branches(emulator, name, parallel):
+    from test_stepfunctions_branches import workflow
+    _, endpoint, _ = emulator()
+    api, fn, sqs, url, function = setup(endpoint, name)
+    mapping = workflow({'Each': {'Type': 'Map', 'ItemProcessor': workflow({'Invoke': task(function, HeartbeatSeconds=1, TimeoutSeconds=10)}), 'End': True}})
+    definition = workflow({'Together': {'Type': 'Parallel', 'Branches': [mapping, workflow({'Pause': {'Type': 'Wait', 'Seconds': 60, 'End': True}})], 'End': True}}) if parallel else mapping
+    arn = machine(api, definition['States'])['stateMachineArn']
+    execution = start(api, arn, [{'delay': 0, 'self_reply': False, 'fail': False}])
+    token = receive(sqs, url)[0]['token']
+    wait_for_history(api, execution, 'TaskSubmitted')
+    assert finished(api, execution, 'FAILED', timeout=4)['error'] == 'States.HeartbeatTimeout'
+    with pytest.raises(ClientError, match='TaskTimedOut'): api.send_task_success(taskToken=token, output='true')
+    fn.delete_function(FunctionName=function)

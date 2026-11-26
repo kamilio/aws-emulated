@@ -47,6 +47,26 @@ pub(super) fn cancel(db: &Connection, execution: &str, runtime: &Value) -> Resul
     }
     Ok(())
 }
+fn ready(db: &Connection, child: &Value, clock: f64) -> Result<bool, Error> {
+    let available = child["available"].as_f64().expect("available");
+    let runtime = &child["runtime"];
+    if available <= clock {
+        return Ok(true);
+    }
+    if let Some(task) = runtime["task"].as_str()
+        && tasks::ready(db, task, clock, available)?
+    {
+        return Ok(true);
+    }
+    if let Some(group) = runtime.get("group") {
+        for child in group["active"].as_array().expect("active branches") {
+            if ready(db, child, clock)? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run(
     db: &Connection,
@@ -140,14 +160,7 @@ pub(super) fn run(
         if *budget == 0 {
             break;
         }
-        let ready = child["available"].as_f64().expect("available") <= clock
-            || child["runtime"].get("group").is_some()
-            || child["runtime"]["task"]
-                .as_str()
-                .map(|task| tasks::ready(db, task, clock))
-                .transpose()?
-                .unwrap_or(false);
-        if !ready {
+        if !ready(db, child, clock)? {
             continue;
         }
         let index = child["index"].as_u64().expect("index") as usize;

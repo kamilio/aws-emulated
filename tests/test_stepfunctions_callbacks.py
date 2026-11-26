@@ -299,3 +299,20 @@ def test_callback_submission_schema_migration_keeps_native_tokens_live(emulator)
     api.send_task_heartbeat(taskToken=token)
     api.send_task_success(taskToken=token, output='"migrated"')
     assert json.loads(finished(api, execution)['output']) == 'migrated'
+
+
+@pytest.mark.parametrize("nested_branches", [False, True])
+def test_waiting_callbacks_do_not_starve_later_parallel_branches(emulator, nested_branches):
+    _, endpoint, _ = emulator(executable=os.environ.get('AWS_MOCK_STEPFUNCTIONS_TERRAFORM_BINARY'))
+    api, sqs = client(endpoint), service(endpoint, 'sqs')
+    url, _ = queue(sqs, 'fair-branches')
+    branches = [workflow({'Work': dict(callback(url), Parameters={
+        'QueueUrl': url, 'MessageBody': {'token.$': '$$.Task.Token', 'value': i}})}) for i in range(205)]
+    if nested_branches:
+        branches = [workflow({'Inner': {'Type': 'Parallel', 'Branches': [branch], 'End': True}}) for branch in branches]
+    arn = machine(api, {'Together': {'Type': 'Parallel', 'Branches': branches, 'End': True}})['stateMachineArn']
+    execution = start(api, arn)
+    items = receive(sqs, url, 205)
+    assert len({item['token'] for item in items}) == 205
+    for item in items: api.send_task_success(taskToken=item['token'], output=json.dumps(item['value']))
+    assert json.loads(finished(api, execution)['output']) == ([[i] for i in range(205)] if nested_branches else list(range(205)))
