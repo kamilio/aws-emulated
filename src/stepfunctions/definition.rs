@@ -51,10 +51,20 @@ pub(super) fn validate(raw: &str) -> Result<Value, Error> {
     }
     let definition: Value =
         serde_json::from_str(raw).map_err(|e| bad(format!("Invalid definition JSON: {e}")))?;
+    graph(&definition, 0)?;
+    Ok(definition)
+}
+fn graph(definition: &Value, depth: usize) -> Result<(), Error> {
+    if depth > 32 {
+        return Err(bad("Nested workflows exceed the local depth limit of 32"));
+    }
     let root = definition
         .as_object()
         .ok_or_else(|| bad("Definition must be an object"))?;
     for key in root.keys() {
+        if depth > 0 && matches!(key.as_str(), "Version" | "TimeoutSeconds") {
+            return Err(bad(format!("Nested workflow does not support {key}")));
+        }
         if ![
             "StartAt",
             "States",
@@ -106,7 +116,7 @@ pub(super) fn validate(raw: &str) -> Result<Value, Error> {
             .ok_or_else(|| bad("State Type is required"))?;
         if !matches!(
             kind,
-            "Pass" | "Task" | "Choice" | "Wait" | "Succeed" | "Fail"
+            "Pass" | "Task" | "Choice" | "Wait" | "Succeed" | "Fail" | "Map" | "Parallel"
         ) {
             return Err(Error::unsupported(&format!("ASL {kind} state")));
         }
@@ -115,20 +125,28 @@ pub(super) fn validate(raw: &str) -> Result<Value, Error> {
             let allowed = matches!(
                 key.as_str(),
                 "Type" | "Comment" | "InputPath" | "OutputPath" | "QueryLanguage"
-            ) || matches!(kind, "Pass" | "Task" | "Wait")
+            ) || matches!(kind, "Pass" | "Task" | "Wait" | "Map" | "Parallel")
                 && matches!(key.as_str(), "Next" | "End")
-                || matches!(kind, "Pass" | "Task")
+                || matches!(kind, "Pass" | "Task" | "Map" | "Parallel")
                     && matches!(key.as_str(), "Parameters" | "ResultPath")
                 || kind == "Pass" && key == "Result"
+                || matches!(kind, "Task" | "Map" | "Parallel")
+                    && matches!(key.as_str(), "ResultSelector" | "Retry" | "Catch")
+                || kind == "Parallel" && key == "Branches"
+                || kind == "Map"
+                    && matches!(
+                        key.as_str(),
+                        "ItemsPath"
+                            | "Iterator"
+                            | "ItemProcessor"
+                            | "ItemSelector"
+                            | "MaxConcurrency"
+                            | "MaxConcurrencyPath"
+                    )
                 || kind == "Task"
                     && matches!(
                         key.as_str(),
-                        "Resource"
-                            | "ResultSelector"
-                            | "Retry"
-                            | "Catch"
-                            | "TimeoutSeconds"
-                            | "TimeoutSecondsPath"
+                        "Resource" | "TimeoutSeconds" | "TimeoutSecondsPath"
                     )
                 || kind == "Wait"
                     && matches!(
@@ -159,7 +177,7 @@ pub(super) fn validate(raw: &str) -> Result<Value, Error> {
                 }
             }
         }
-        for key in ["Parameters", "ResultSelector"] {
+        for key in ["Parameters", "ResultSelector", "ItemSelector"] {
             if let Some(value) = state.get(key) {
                 if !value.is_object() {
                     return Err(bad(format!("{key} must be an object")));
@@ -194,6 +212,69 @@ pub(super) fn validate(raw: &str) -> Result<Value, Error> {
                 terminal = true;
             }
         }
+        if matches!(kind, "Task" | "Map" | "Parallel") {
+            for key in ["Retry", "Catch"] {
+                if let Some(entries) = state.get(key) {
+                    let entries = entries
+                        .as_array()
+                        .ok_or_else(|| bad(format!("{key} must be an array")))?;
+                    for (index, entry) in entries.iter().enumerate() {
+                        let errors = entry["ErrorEquals"]
+                            .as_array()
+                            .filter(|v| {
+                                !v.is_empty()
+                                    && v.iter().all(|e| e.as_str().is_some_and(|v| !v.is_empty()))
+                            })
+                            .ok_or_else(|| bad("ErrorEquals must list error names"))?;
+                        if errors.iter().any(|v| v == "States.ALL")
+                            && (errors.len() != 1 || index + 1 != entries.len())
+                        {
+                            return Err(bad("States.ALL must stand alone in the last handler"));
+                        }
+                        if key == "Catch" {
+                            transitions.push(
+                                entry["Next"]
+                                    .as_str()
+                                    .ok_or_else(|| bad("Catch Next is required"))?,
+                            );
+                            if let Some(path) = entry.get("ResultPath")
+                                && !path.is_null()
+                            {
+                                data::reference(
+                                    path.as_str()
+                                        .ok_or_else(|| bad("Invalid catch ResultPath"))?,
+                                )
+                                .map_err(|e| bad(e.message))?;
+                            }
+                        } else {
+                            for key in ["IntervalSeconds", "MaxDelaySeconds"] {
+                                if entry.get(key).is_some_and(|v| !positive(v, 99999999)) {
+                                    return Err(bad(format!("Invalid {key}")));
+                                }
+                            }
+                            if entry
+                                .get("MaxAttempts")
+                                .is_some_and(|v| !v.as_u64().is_some_and(|v| v <= 99999999))
+                            {
+                                return Err(bad("Invalid MaxAttempts"));
+                            }
+                            if entry
+                                .get("BackoffRate")
+                                .is_some_and(|v| !v.as_f64().is_some_and(|v| v >= 1.0))
+                            {
+                                return Err(bad("Invalid BackoffRate"));
+                            }
+                            if entry
+                                .get("JitterStrategy")
+                                .is_some_and(|v| v != "NONE" && v != "FULL")
+                            {
+                                return Err(bad("Invalid JitterStrategy"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
         match kind {
             "Task" => {
                 task(
@@ -216,68 +297,63 @@ pub(super) fn validate(raw: &str) -> Result<Value, Error> {
                     data::reference(path.as_str().ok_or_else(|| bad("Invalid timeout path"))?)
                         .map_err(|e| bad(e.message))?;
                 }
-                for key in ["Retry", "Catch"] {
-                    if let Some(entries) = state.get(key) {
-                        let entries = entries
-                            .as_array()
-                            .ok_or_else(|| bad(format!("{key} must be an array")))?;
-                        for (index, entry) in entries.iter().enumerate() {
-                            let errors = entry["ErrorEquals"]
-                                .as_array()
-                                .filter(|v| {
-                                    !v.is_empty()
-                                        && v.iter()
-                                            .all(|e| e.as_str().is_some_and(|v| !v.is_empty()))
-                                })
-                                .ok_or_else(|| bad("ErrorEquals must list error names"))?;
-                            if errors.iter().any(|v| v == "States.ALL")
-                                && (errors.len() != 1 || index + 1 != entries.len())
-                            {
-                                return Err(bad("States.ALL must stand alone in the last handler"));
-                            }
-                            if key == "Catch" {
-                                transitions.push(
-                                    entry["Next"]
-                                        .as_str()
-                                        .ok_or_else(|| bad("Catch Next is required"))?,
-                                );
-                                if let Some(path) = entry.get("ResultPath")
-                                    && !path.is_null()
-                                {
-                                    data::reference(
-                                        path.as_str()
-                                            .ok_or_else(|| bad("Invalid catch ResultPath"))?,
-                                    )
-                                    .map_err(|e| bad(e.message))?;
-                                }
-                            } else {
-                                for key in ["IntervalSeconds", "MaxDelaySeconds"] {
-                                    if entry.get(key).is_some_and(|v| !positive(v, 99999999)) {
-                                        return Err(bad(format!("Invalid {key}")));
-                                    }
-                                }
-                                if entry
-                                    .get("MaxAttempts")
-                                    .is_some_and(|v| !v.as_u64().is_some_and(|v| v <= 99999999))
-                                {
-                                    return Err(bad("Invalid MaxAttempts"));
-                                }
-                                if entry
-                                    .get("BackoffRate")
-                                    .is_some_and(|v| !v.as_f64().is_some_and(|v| v >= 1.0))
-                                {
-                                    return Err(bad("Invalid BackoffRate"));
-                                }
-                                if entry
-                                    .get("JitterStrategy")
-                                    .is_some_and(|v| v != "NONE" && v != "FULL")
-                                {
-                                    return Err(bad("Invalid JitterStrategy"));
-                                }
-                            }
-                        }
+            }
+            "Parallel" => {
+                let branches = state
+                    .get("Branches")
+                    .and_then(Value::as_array)
+                    .filter(|branches| !branches.is_empty())
+                    .ok_or_else(|| bad("Parallel requires nonempty Branches"))?;
+                for branch in branches {
+                    graph(branch, depth + 1)?;
+                }
+            }
+            "Map" => {
+                if state.contains_key("Iterator") == state.contains_key("ItemProcessor") {
+                    return Err(bad("Map requires exactly one of Iterator or ItemProcessor"));
+                }
+                if state.contains_key("Parameters") && state.contains_key("ItemSelector") {
+                    return Err(bad(
+                        "Map Parameters and ItemSelector are mutually exclusive",
+                    ));
+                }
+                if state.contains_key("MaxConcurrency") && state.contains_key("MaxConcurrencyPath")
+                {
+                    return Err(bad("Map concurrency value and path are mutually exclusive"));
+                }
+                if state
+                    .get("MaxConcurrency")
+                    .is_some_and(|v| v.as_u64().is_none_or(|v| v > 40))
+                {
+                    return Err(bad("Inline Map MaxConcurrency must be between 0 and 40"));
+                }
+                for key in ["ItemsPath", "MaxConcurrencyPath"] {
+                    if let Some(path) = state.get(key) {
+                        data::reference(
+                            path.as_str().ok_or_else(|| bad(format!("Invalid {key}")))?,
+                        )
+                        .map_err(|e| bad(e.message))?;
                     }
                 }
+                let mut processor = state
+                    .get("ItemProcessor")
+                    .or_else(|| state.get("Iterator"))
+                    .and_then(Value::as_object)
+                    .ok_or_else(|| bad("Map processor must be a workflow object"))?
+                    .clone();
+                if let Some(config) = processor.remove("ProcessorConfig") {
+                    if !state.contains_key("ItemProcessor") {
+                        return Err(bad("Iterator cannot contain ProcessorConfig"));
+                    }
+                    if config
+                        .as_object()
+                        .is_none_or(|fields| fields.keys().any(|key| key != "Mode"))
+                        || config.get("Mode").is_some_and(|mode| mode != "INLINE")
+                    {
+                        return Err(Error::unsupported("Distributed Map processing"));
+                    }
+                }
+                graph(&Value::Object(processor), depth + 1)?;
             }
             "Choice" => {
                 let choices = state
@@ -366,7 +442,7 @@ pub(super) fn validate(raw: &str) -> Result<Value, Error> {
     if seen.len() != states.len() {
         return Err(bad("Workflow contains unreachable states"));
     }
-    Ok(definition)
+    Ok(())
 }
 const COMPARATORS: &[&str] = &[
     "StringEquals",

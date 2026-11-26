@@ -1,0 +1,236 @@
+use super::*;
+
+fn processor(state: &Value, index: usize) -> &Value {
+    if state["Type"] == "Parallel" {
+        &state["Branches"][index]
+    } else {
+        state.get("ItemProcessor").unwrap_or(&state["Iterator"])
+    }
+}
+fn iteration(
+    db: &Connection,
+    execution: &str,
+    name: &Value,
+    index: usize,
+    phase: &str,
+) -> Result<(), Error> {
+    executions::history(
+        db,
+        execution,
+        &format!("MapIteration{phase}"),
+        json!({"name":name,"index":index}),
+    )
+}
+pub(super) fn cancel(db: &Connection, execution: &str, runtime: &Value) -> Result<(), Error> {
+    if let Some(task) = runtime["task"].as_str() {
+        db.execute("DELETE FROM stepfunctions_tasks WHERE id=?1", [task])?;
+    }
+    if let Some(group) = runtime.get("group") {
+        for child in group["active"].as_array().expect("active branches") {
+            cancel(db, execution, &child["runtime"])?;
+            if group["kind"] == "Map" {
+                iteration(
+                    db,
+                    execution,
+                    &runtime["state"],
+                    child["index"].as_u64().expect("index") as usize,
+                    "Aborted",
+                )?;
+            }
+        }
+        executions::history(
+            db,
+            execution,
+            &format!("{}StateAborted", group["kind"].as_str().expect("kind")),
+            Value::Null,
+        )?;
+    }
+    Ok(())
+}
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run(
+    db: &Connection,
+    ctx: &Context,
+    doc: &Value,
+    snapshot: &Value,
+    runtime: &mut Value,
+    state: &Value,
+    input: &Value,
+    context: &Value,
+    clock: f64,
+    budget: &mut usize,
+) -> Result<Option<Value>, Error> {
+    let execution = required(doc, "executionArn")?;
+    let map = state["Type"] == "Map";
+    let kind = required(state, "Type")?;
+    if runtime.get("group").is_none() {
+        let items = if map {
+            data::select(state["ItemsPath"].as_str().unwrap_or("$"), input, context)?
+                .as_array()
+                .ok_or_else(|| Error::new("States.Runtime", "Map ItemsPath must select an array"))?
+                .clone()
+        } else {
+            Vec::new()
+        };
+        let count = if map {
+            items.len()
+        } else {
+            state["Branches"].as_array().expect("branches").len()
+        };
+        let limit = if map {
+            let value = if let Some(path) = state["MaxConcurrencyPath"].as_str() {
+                data::select(path, input, context)?
+            } else {
+                state.get("MaxConcurrency").cloned().unwrap_or(json!(0))
+            };
+            let limit = value.as_u64().filter(|v| *v <= 40).ok_or_else(|| {
+                Error::new(
+                    "States.Runtime",
+                    "Inline Map concurrency must be an integer between 0 and 40",
+                )
+            })? as usize;
+            if limit == 0 { 40 } else { limit }
+        } else {
+            count
+        };
+        runtime["group"] = json!({"kind":kind,"items":items,"input":input,"next":0,"limit":limit,"results":vec![Value::Null;count],"active":[]});
+        executions::history(
+            db,
+            execution,
+            &format!("{kind}StateStarted"),
+            if map {
+                json!({"length":count})
+            } else {
+                Value::Null
+            },
+        )?;
+    }
+    let mut group = runtime["group"].clone();
+    let count = group["results"].as_array().expect("results").len();
+    let mut cursor = group["next"].as_u64().expect("cursor") as usize;
+    let limit = group["limit"].as_u64().expect("limit") as usize;
+    while cursor < count && group["active"].as_array().expect("active").len() < limit {
+        let child_input = if map {
+            let item = &group["items"][cursor];
+            if let Some(selector) = state
+                .get("ItemSelector")
+                .or_else(|| state.get("Parameters"))
+            {
+                let mut item_context = context.clone();
+                item_context["Map"] = json!({"Item":{"Index":cursor,"Value":item}});
+                data::template(selector, &group["input"], &item_context)?
+            } else {
+                item.clone()
+            }
+        } else {
+            group["input"].clone()
+        };
+        executions::size(&child_input)?;
+        let definition = processor(state, cursor);
+        group["active"].as_array_mut().expect("active").push(json!({"index":cursor,"available":clock,"runtime":{"state":definition["StartAt"],"data":child_input,"entered":false,"attempts":{},"retryCount":0}}));
+        if map {
+            iteration(db, execution, &runtime["state"], cursor, "Started")?;
+        }
+        cursor += 1;
+    }
+    group["next"] = json!(cursor);
+    let mut failure = None;
+    let mut active = std::mem::take(group["active"].as_array_mut().expect("active"));
+    for child in &mut active {
+        if *budget == 0 {
+            break;
+        }
+        let ready = child["available"].as_f64().expect("available") <= clock
+            || child["runtime"].get("group").is_some()
+            || child["runtime"]["task"]
+                .as_str()
+                .map(|task| tasks::ready(db, task, clock))
+                .transpose()?
+                .unwrap_or(false);
+        if !ready {
+            continue;
+        }
+        let index = child["index"].as_u64().expect("index") as usize;
+        let result = executions::step(
+            db,
+            ctx,
+            doc,
+            snapshot,
+            processor(state, index),
+            &mut child["runtime"],
+            clock,
+            budget,
+        );
+        let available = match result {
+            Ok(available) => available,
+            Err(error) if error.code == "ServiceDisabled" => clock + 1.0,
+            Err(error)
+                if error.status.is_server_error()
+                    || error.code == "States.HistoryLimitExceeded" =>
+            {
+                return Err(error);
+            }
+            Err(error) => {
+                child["runtime"]["outcome"] =
+                    json!({"error":{"code":error.code,"message":error.message}});
+                clock
+            }
+        };
+        child["available"] = json!(available);
+        if let Some(outcome) = child["runtime"].get("outcome") {
+            if let Some(error) = outcome.get("error") {
+                if map {
+                    iteration(db, execution, &runtime["state"], index, "Failed")?;
+                }
+                failure = Some(Error::new(
+                    required(error, "code")?,
+                    required(error, "message")?,
+                ));
+                break;
+            }
+            group["results"][index] = outcome["output"].clone();
+            if map {
+                iteration(db, execution, &runtime["state"], index, "Succeeded")?;
+            }
+        }
+    }
+    if let Some(error) = failure {
+        for child in &active {
+            cancel(db, execution, &child["runtime"])?;
+            if child["runtime"].get("outcome").is_none() && map {
+                iteration(
+                    db,
+                    execution,
+                    &runtime["state"],
+                    child["index"].as_u64().expect("index") as usize,
+                    "Aborted",
+                )?;
+            }
+        }
+        runtime.as_object_mut().expect("runtime").remove("group");
+        executions::history(db, execution, &format!("{kind}StateFailed"), Value::Null)?;
+        let available = executions::task_failure(db, doc, runtime, state, &error, clock)?;
+        runtime["available"] = json!(available);
+        return Ok(None);
+    }
+    active.retain(|child| child["runtime"].get("outcome").is_none());
+    if active.is_empty() && cursor == count {
+        runtime.as_object_mut().expect("runtime").remove("group");
+        let results = group["results"].take();
+        executions::size(&results)?;
+        executions::history(db, execution, &format!("{kind}StateSucceeded"), Value::Null)?;
+        return Ok(Some(results));
+    }
+    let available = if cursor < count && active.len() < limit || *budget == 0 {
+        clock
+    } else {
+        active
+            .iter()
+            .filter_map(|child| child["available"].as_f64())
+            .fold(f64::INFINITY, f64::min)
+    };
+    group["active"] = json!(active);
+    runtime["group"] = group;
+    runtime["available"] = json!(available);
+    Ok(None)
+}

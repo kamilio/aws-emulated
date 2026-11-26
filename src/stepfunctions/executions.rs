@@ -8,7 +8,7 @@ fn payload(raw: &str) -> Result<Value, Error> {
     }
     serde_json::from_str(raw).map_err(|e| Error::new("InvalidExecutionInput", e.to_string()))
 }
-fn size(value: &Value) -> Result<(), Error> {
+pub(super) fn size(value: &Value) -> Result<(), Error> {
     if value.to_string().len() > 262144 {
         Err(Error::new(
             "States.DataLimitExceeded",
@@ -23,12 +23,31 @@ fn stamp(clock: f64) -> String {
         .expect("timestamp")
         .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
-fn history(db: &Connection, execution: &str, kind: &str, details: Value) -> Result<(), Error> {
+pub(super) fn history(
+    db: &Connection,
+    execution: &str,
+    kind: &str,
+    details: Value,
+) -> Result<(), Error> {
     let previous: i64 = db.query_row(
         "SELECT COALESCE(max(id),0) FROM stepfunctions_history WHERE execution=?1",
         [execution],
         |r| r.get(0),
     )?;
+    if previous >= 24999
+        && !matches!(
+            kind,
+            "ExecutionSucceeded" | "ExecutionFailed" | "ExecutionTimedOut" | "ExecutionAborted"
+        )
+    {
+        if kind.ends_with("Aborted") {
+            return Ok(());
+        }
+        return Err(Error::new(
+            "States.HistoryLimitExceeded",
+            "Execution history exceeded its local limit",
+        ));
+    }
     let mut event =
         json!({"timestamp":now(),"type":kind,"id":previous+1,"previousEventId":previous});
     if !details.is_null() {
@@ -260,6 +279,12 @@ pub(super) fn handle(
                         .as_str()
                         .unwrap_or("Execution stopped by caller"),
                 );
+                let runtime: String = db.query_row(
+                    "SELECT runtime FROM stepfunctions_executions WHERE arn=?1",
+                    [resource_arn],
+                    |row| row.get(0),
+                )?;
+                branches::cancel(db, resource_arn, &serde_json::from_str::<Value>(&runtime)?)?;
                 complete(db, &mut doc, "ABORTED", None, Some(&error))?;
                 db.execute(
                     "UPDATE stepfunctions_executions SET status='ABORTED',document=?2 WHERE arn=?1",
@@ -321,9 +346,9 @@ fn context(doc: &Value, snapshot: &Value, runtime: &Value) -> Result<Value, Erro
         json!({"Execution":{"Id":doc["executionArn"],"Input":serde_json::from_str::<Value>(required(doc,"input")?)?,"Name":doc["name"],"RoleArn":snapshot["roleArn"],"StartTime":stamp(doc["startDate"].as_f64().expect("start"))},"StateMachine":{"Id":doc["stateMachineArn"],"Name":snapshot["name"]},"State":{"Name":runtime["state"],"EnteredTime":stamp(runtime["enteredAt"].as_f64().expect("entered")),"RetryCount":runtime["retryCount"]}}),
     )
 }
-fn advance(
+pub(super) fn advance(
     db: &Connection,
-    doc: &mut Value,
+    doc: &Value,
     runtime: &mut Value,
     state: &Value,
     output: Value,
@@ -339,7 +364,7 @@ fn advance(
     if let Some(next) = next {
         *runtime = json!({"state":next,"data":output,"entered":false,"attempts":{},"retryCount":0});
     } else {
-        complete(db, doc, "SUCCEEDED", Some(&output), None)?;
+        runtime["outcome"] = json!({"output":output});
     }
     Ok(())
 }
@@ -357,9 +382,9 @@ fn catches(errors: &Value, code: &str) -> bool {
                 )
     })
 }
-fn task_failure(
+pub(super) fn task_failure(
     db: &Connection,
-    doc: &mut Value,
+    doc: &Value,
     runtime: &mut Value,
     state: &Value,
     error: &Error,
@@ -405,7 +430,7 @@ fn task_failure(
             }
         }
     }
-    complete(db, doc, "FAILED", None, Some(error))?;
+    runtime["outcome"] = json!({"error":{"code":error.code,"message":error.message}});
     Ok(clock)
 }
 fn task(
@@ -476,31 +501,21 @@ fn task(
         }
     })
 }
-fn step(
+#[allow(clippy::too_many_arguments)]
+pub(super) fn step(
     db: &Connection,
     ctx: &Context,
-    doc: &mut Value,
+    doc: &Value,
     snapshot: &Value,
+    definition: &Value,
     runtime: &mut Value,
     clock: f64,
+    budget: &mut usize,
 ) -> Result<f64, Error> {
-    let definition: Value = serde_json::from_str(required(snapshot, "definition")?)?;
-    if clock
-        >= doc["startDate"].as_f64().expect("start")
-            + definition["TimeoutSeconds"].as_f64().unwrap_or(31536000.0)
-    {
-        complete(
-            db,
-            doc,
-            "TIMED_OUT",
-            None,
-            Some(&Error::new(
-                "States.Timeout",
-                "Execution exceeded its timeout",
-            )),
-        )?;
+    if *budget == 0 {
         return Ok(clock);
     }
+    *budget -= 1;
     let state = &definition["States"][required(runtime, "state")?];
     let kind = required(state, "Type")?;
     if runtime["entered"] != true {
@@ -519,7 +534,9 @@ fn step(
     size(&filtered)?;
     let input = if let Some(task) = runtime["task"].as_str() {
         tasks::input(db, task)?
-    } else if let Some(parameters) = state.get("Parameters") {
+    } else if kind != "Map"
+        && let Some(parameters) = state.get("Parameters")
+    {
         data::template(parameters, &filtered, &context)?
     } else {
         filtered.clone()
@@ -554,13 +571,7 @@ fn step(
                         .to_owned(),
                 );
             }
-            complete(
-                db,
-                doc,
-                "FAILED",
-                None,
-                Some(&Error::new(&parts[0], &parts[1])),
-            )?;
+            runtime["outcome"] = json!({"error":{"code":parts[0],"message":parts[1]}});
             return Ok(clock);
         }
         "Choice" => {
@@ -611,12 +622,24 @@ fn step(
             }
             let until = runtime["waitUntil"].as_f64().expect("wait");
             if until > clock {
-                return Ok(until.min(
-                    doc["startDate"].as_f64().expect("start")
-                        + definition["TimeoutSeconds"].as_f64().unwrap_or(31536000.0),
-                ));
+                return Ok(until);
             }
             input
+        }
+        "Map" | "Parallel" => {
+            let Some(result) = branches::run(
+                db, ctx, doc, snapshot, runtime, state, &input, &context, clock, budget,
+            )?
+            else {
+                return Ok(runtime["available"].as_f64().unwrap_or(clock));
+            };
+            let result = if let Some(selector) = state.get("ResultSelector") {
+                data::template(selector, &result, &context)?
+            } else {
+                result
+            };
+            size(&result)?;
+            data::merge(state.get("ResultPath"), &original, result)?
         }
         "Task" => {
             let resource = required(state, "Resource")?;
@@ -786,28 +809,68 @@ pub fn tick(store: &Store) -> Result<usize, Error> {
             [&arn],
             |r| r.get(0),
         )?;
-        let outcome = if history_count >= 24990 {
+        let definition: Value = serde_json::from_str(required(&snapshot, "definition")?)?;
+        let deadline = doc["startDate"].as_f64().expect("start")
+            + definition["TimeoutSeconds"].as_f64().unwrap_or(31536000.0);
+        let outcome = if clock >= deadline {
+            branches::cancel(&tx, &arn, &runtime)?;
+            complete(
+                &tx,
+                &mut doc,
+                "TIMED_OUT",
+                None,
+                Some(&Error::new(
+                    "States.Timeout",
+                    "Execution exceeded its timeout",
+                )),
+            )?;
+            Ok(clock)
+        } else if history_count >= 24999 {
             Err(Error::new(
                 "States.HistoryLimitExceeded",
                 "Execution history exceeded its local limit",
             ))
         } else {
-            step(&tx, &ctx, &mut doc, &snapshot, &mut runtime, clock)
+            step(
+                &tx,
+                &ctx,
+                &doc,
+                &snapshot,
+                &definition,
+                &mut runtime,
+                clock,
+                &mut 200,
+            )
         };
         let available = match outcome {
             Ok(available) => available,
             Err(error) if error.code == "ServiceDisabled" => clock + 1.0,
             Err(error) if error.status.is_server_error() => return Err(error),
             Err(error) => {
+                branches::cancel(&tx, &arn, &runtime)?;
                 complete(&tx, &mut doc, "FAILED", None, Some(&error))?;
                 clock
             }
         };
-        let definition: Value = serde_json::from_str(required(&snapshot, "definition")?)?;
-        let available = available.min(
-            doc["startDate"].as_f64().expect("start")
-                + definition["TimeoutSeconds"].as_f64().unwrap_or(31536000.0),
-        );
+        if doc["status"] == "RUNNING"
+            && let Some(outcome) = runtime.get("outcome")
+        {
+            if let Some(error) = outcome.get("error") {
+                complete(
+                    &tx,
+                    &mut doc,
+                    "FAILED",
+                    None,
+                    Some(&Error::new(
+                        required(error, "code")?,
+                        required(error, "message")?,
+                    )),
+                )?;
+            } else {
+                complete(&tx, &mut doc, "SUCCEEDED", Some(&outcome["output"]), None)?;
+            }
+        }
+        let available = available.min(deadline);
         tx.execute("UPDATE stepfunctions_executions SET document=?2,runtime=?3,status=?4,available=?5 WHERE arn=?1",params![arn,doc.to_string(),runtime.to_string(),required(&doc,"status")?,available])?;
     }
     tx.commit()?;

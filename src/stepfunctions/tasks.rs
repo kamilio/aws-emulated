@@ -23,6 +23,13 @@ pub(super) fn schedule(
     db.execute("INSERT INTO stepfunctions_tasks(id,execution,resource,input,deadline) VALUES(?1,?2,?3,?4,?5)",params![id,execution,resource,input.to_string(),deadline])?;
     Ok(id)
 }
+pub(super) fn ready(db: &Connection, id: &str, clock: f64) -> Result<bool, Error> {
+    Ok(db.query_row(
+        "SELECT outcome IS NOT NULL OR deadline<=?2 FROM stepfunctions_tasks WHERE id=?1",
+        params![id, clock],
+        |row| row.get(0),
+    )?)
+}
 pub(super) fn poll(db: &Connection, id: &str, clock: f64) -> Result<Poll, Error> {
     let (deadline, outcome, completed): (f64, Option<String>, Option<f64>) = db.query_row(
         "SELECT deadline,outcome,completed FROM stepfunctions_tasks WHERE id=?1",
