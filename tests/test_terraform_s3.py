@@ -121,3 +121,26 @@ def test_terraform_kms_encrypted_objects_lifecycle(emulator, tmp_path, managed_k
     assert s3.get_object(Bucket=bucket, Key="default.txt")["Body"].read() == b"Updated encrypted configuration"
     run("destroy", "-auto-approve", *variables)
     assert not s3.list_buckets()["Buckets"]
+
+
+def test_terraform_force_destroy_more_than_one_page_of_versions(emulator, tmp_path):
+    terraform = str(Path('.tools/terraform').resolve())
+    _, endpoint, _ = emulator()
+    s3 = boto3.client('s3', endpoint_url=endpoint, aws_access_key_id='test', aws_secret_access_key='test', region_name='us-east-1')
+    work = tmp_path / 'terraform'
+    shutil.copytree('tests/terraform/s3', work, ignore=shutil.ignore_patterns('.terraform', 'terraform.tfstate*'))
+    def run(*args):
+        result = subprocess.run([terraform, *args, '-input=false', '-no-color'], cwd=work, text=True, capture_output=True, timeout=180)
+        assert result.returncode == 0, result.stdout + result.stderr
+    run('init', '-lockfile=readonly')
+    variables = ['-var=endpoint=' + endpoint]
+    run('apply', '-auto-approve', *variables)
+    bucket = 'rust-terraform-s3'
+    # The provider lists 1,000 versions per page and deletes each page before
+    # resuming from its now-deleted version marker.
+    for number in range(1002):
+        s3.put_object(Bucket=bucket, Key='history', Body=str(number).encode())
+    page = s3.list_object_versions(Bucket=bucket, Prefix='history')
+    assert page['IsTruncated'] and len(page['Versions']) == 1000
+    run('destroy', '-auto-approve', *variables)
+    assert not s3.list_buckets()['Buckets']

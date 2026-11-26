@@ -535,9 +535,20 @@ pub(super) fn list(
     bucket: &str,
     query: &BTreeMap<String, String>,
 ) -> Result<Response, Error> {
-    if query.contains_key("delimiter") {
-        return Err(Error::unsupported("S3 multipart listing delimiter"));
+    let delimiter = query
+        .get("delimiter")
+        .map(String::as_str)
+        .unwrap_or_default();
+    if query.get("encoding-type").is_some_and(|v| v != "url") {
+        return Err(invalid("Invalid encoding-type"));
     }
+    let encode = |value: &str| {
+        if query.contains_key("encoding-type") {
+            percent_encoding::utf8_percent_encode(value, URL_CHARS).to_string()
+        } else {
+            value.to_owned()
+        }
+    };
     let prefix = query.get("prefix").map(String::as_str).unwrap_or_default();
     let marker = query
         .get("key-marker")
@@ -565,35 +576,61 @@ pub(super) fn list(
             ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
-    let rows = rows
-        .into_iter()
-        .filter(|(id, key, _)| {
-            key.starts_with(prefix)
-                && (key.as_str() > marker
-                    || key == marker && !id_marker.is_empty() && id.as_str() > id_marker)
-        })
-        .collect::<Vec<_>>();
-    let truncated = max > 0 && rows.len() > max;
+    let mut entries = vec![];
+    let mut prefixes = BTreeSet::new();
+    for (id, key, created) in rows {
+        let Some(suffix) = key.strip_prefix(prefix) else {
+            continue;
+        };
+        if !delimiter.is_empty()
+            && let Some(position) = suffix.find(delimiter)
+        {
+            let common = &key[..prefix.len() + position + delimiter.len()];
+            if common > marker && prefixes.insert(common.to_owned()) {
+                entries.push((common.to_owned(), None));
+            }
+        } else if key.as_str() > marker
+            || key == marker && !id_marker.is_empty() && id.as_str() > id_marker
+        {
+            entries.push((key, Some((id, created))));
+        }
+    }
+    let truncated = max > 0 && entries.len() > max;
     let mut content = format!(
-        "{}{}{}{}",
+        "{}{}{}{}{}{}",
         field("Bucket", bucket),
-        field("Prefix", prefix),
+        field("Prefix", &encode(prefix)),
+        field("KeyMarker", &encode(marker)),
+        field("UploadIdMarker", id_marker),
         field("MaxUploads", &max.to_string()),
         field("IsTruncated", if truncated { "true" } else { "false" })
     );
-    for (index, (id, key, created)) in rows.into_iter().take(max).enumerate() {
-        content.push_str(&format!(
-            "<Upload>{}{}{}{}</Upload>",
-            field("Key", &key),
-            field("UploadId", &id),
-            field("Initiated", &timestamp(created)),
-            field("StorageClass", "STANDARD")
-        ));
+    if query.contains_key("delimiter") {
+        content.push_str(&field("Delimiter", &encode(delimiter)));
+    }
+    if query.contains_key("encoding-type") {
+        content.push_str(&field("EncodingType", "url"));
+    }
+    for (index, (key, upload)) in entries.into_iter().take(max).enumerate() {
         if truncated && index + 1 == max {
+            content.push_str(&field("NextKeyMarker", &encode(&key)));
+            content.push_str(&field(
+                "NextUploadIdMarker",
+                upload.as_ref().map_or("", |v| v.0.as_str()),
+            ));
+        }
+        if let Some((id, created)) = upload {
             content.push_str(&format!(
-                "{}{}",
-                field("NextKeyMarker", &key),
-                field("NextUploadIdMarker", &id)
+                "<Upload>{}{}{}{}</Upload>",
+                field("Key", &encode(&key)),
+                field("UploadId", &id),
+                field("Initiated", &timestamp(created)),
+                field("StorageClass", "STANDARD")
+            ));
+        } else {
+            content.push_str(&format!(
+                "<CommonPrefixes>{}</CommonPrefixes>",
+                field("Prefix", &encode(&key))
             ));
         }
     }

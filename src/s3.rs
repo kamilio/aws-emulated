@@ -1593,9 +1593,23 @@ fn list_versions(
         .map_err(|_| invalid("Invalid max-keys"))?
         .unwrap_or(1000)
         .min(1000);
-    if query.get("delimiter").is_some_and(|s| !s.is_empty()) {
-        return Err(Error::unsupported("S3 version listing delimiter"));
+    let delimiter = query
+        .get("delimiter")
+        .map(String::as_str)
+        .unwrap_or_default();
+    if version_marker.is_some_and(|v| !v.is_empty()) && marker.is_empty() {
+        return Err(invalid("A version-id marker requires a key marker"));
     }
+    if query.get("encoding-type").is_some_and(|v| v != "url") {
+        return Err(invalid("Invalid encoding-type"));
+    }
+    let encode = |value: &str| {
+        if query.contains_key("encoding-type") {
+            percent_encoding::utf8_percent_encode(value, URL_CHARS).to_string()
+        } else {
+            value.to_owned()
+        }
+    };
     let mut statement=db.prepare("SELECT key,version,deleted,modified,etag,COALESCE(size,length(body)) FROM s3_objects WHERE bucket=?1 ORDER BY key,id DESC")?;
     let rows = statement
         .query_map([bucket], |r| {
@@ -1610,15 +1624,35 @@ fn list_versions(
         })?
         .collect::<Result<Vec<_>, _>>()?;
     let mut seen = BTreeSet::new();
+    let mut prefixes = BTreeSet::new();
     let mut entries = vec![];
-    let mut passed = version_marker.is_none();
+    // A client may delete a page before fetching its successor. If the marker
+    // version is gone, keep listing the remaining versions of that key.
+    let mut passed = version_marker.is_none_or(|target| {
+        target.is_empty()
+            || !rows
+                .iter()
+                .any(|(key, version, ..)| key == marker && version == target)
+    });
     for (key, version, deleted, modified, etag, size) in rows {
         let latest = seen.insert(key.clone());
-        if !key.starts_with(prefix) || key.as_str() < marker {
+        let Some(suffix) = key.strip_prefix(prefix) else {
+            continue;
+        };
+        if !delimiter.is_empty()
+            && let Some(position) = suffix.find(delimiter)
+        {
+            let common = &key[..prefix.len() + position + delimiter.len()];
+            if common > marker && prefixes.insert(common.to_owned()) {
+                entries.push((common.to_owned(), None));
+            }
+            continue;
+        }
+        if key.as_str() < marker {
             continue;
         }
         if key == marker {
-            if let Some(target) = version_marker {
+            if let Some(target) = version_marker.filter(|v| !v.is_empty()) {
                 if !passed {
                     if version == target {
                         passed = true;
@@ -1629,23 +1663,43 @@ fn list_versions(
                 continue;
             }
         }
-        entries.push((key, version, deleted, modified, etag, size, latest));
+        entries.push((key, Some((version, deleted, modified, etag, size, latest))));
     }
     let truncated = max > 0 && entries.len() > max;
     let mut content = format!(
-        "{}{}{}{}",
+        "{}{}{}{}{}{}",
         field("Name", bucket),
-        field("Prefix", prefix),
+        field("Prefix", &encode(prefix)),
+        field("KeyMarker", &encode(marker)),
+        field("VersionIdMarker", version_marker.unwrap_or_default()),
         field("MaxKeys", &max.to_string()),
         field("IsTruncated", if truncated { "true" } else { "false" })
     );
-    for (index, (key, version, deleted, modified, etag, size, latest)) in
-        entries.into_iter().take(max).enumerate()
-    {
+    if query.contains_key("delimiter") {
+        content.push_str(&field("Delimiter", &encode(delimiter)));
+    }
+    if query.contains_key("encoding-type") {
+        content.push_str(&field("EncodingType", "url"));
+    }
+    for (index, (key, object)) in entries.into_iter().take(max).enumerate() {
+        if truncated && index + 1 == max {
+            content.push_str(&field("NextKeyMarker", &encode(&key)));
+            content.push_str(&field(
+                "NextVersionIdMarker",
+                object.as_ref().map_or("", |v| v.0.as_str()),
+            ));
+        }
+        let Some((version, deleted, modified, etag, size, latest)) = object else {
+            content.push_str(&format!(
+                "<CommonPrefixes>{}</CommonPrefixes>",
+                field("Prefix", &encode(&key))
+            ));
+            continue;
+        };
         let kind = if deleted { "DeleteMarker" } else { "Version" };
         content.push_str(&format!(
             "<{kind}>{}{}{}{}",
-            field("Key", &key),
+            field("Key", &encode(&key)),
             field("VersionId", &version),
             field("IsLatest", if latest { "true" } else { "false" }),
             field("LastModified", &timestamp(modified))
@@ -1659,13 +1713,6 @@ fn list_versions(
             ));
         }
         content.push_str(&format!("</{kind}>"));
-        if truncated && index + 1 == max {
-            content.push_str(&format!(
-                "{}{}",
-                field("NextKeyMarker", &key),
-                field("NextVersionIdMarker", &version)
-            ));
-        }
     }
     Ok(xml_response(StatusCode::OK, "ListVersionsResult", &content))
 }
