@@ -18,7 +18,7 @@ pub(crate) enum Schedule {
 impl Schedule {
     pub(crate) fn parse(expression: &str) -> Result<Self, Error> {
         let bad = || invalid("Invalid ScheduleExpression");
-        if expression.len() > 256 {
+        if expression.len() > 1600 {
             return Err(bad());
         }
         if let Some(body) = expression

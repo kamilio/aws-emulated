@@ -209,3 +209,15 @@ def test_restart_orders_recurring_actions_by_their_latest_missed_occurrence(emul
     wait(lambda:due(database,'open')>clock and due(database,'close')>clock)
     # The most recent opening was five minutes ago, after the close 35 minutes ago.
     assert count(ecs)==1 and target(api)['MinCapacity']==1
+
+
+def test_schedule_length_uses_application_scaling_model_limit(emulator):
+    _,endpoint,database,ecs,api=start(emulator)
+    api.register_scalable_target(**SCOPE,MinCapacity=0,MaxCapacity=5)
+    expression='cron(0 0 1 JAN ? '+','.join(str(year) for year in range(2030,2100))+')'
+    assert len(expression)>256
+    put(api,Schedule=expression)
+    assert actions(api)[0]['Schedule']==expression and due(database)>time.time()
+    too_long='cron(0 0 1 JAN ? '+','.join(['2099']*330)+')'
+    error('ValidationException',lambda **kw:put(api,**kw),Schedule=too_long)
+    assert actions(api)[0]['Schedule']==expression

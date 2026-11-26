@@ -288,7 +288,11 @@ fn dispatch(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Resu
                 if selected != "default" {
                     return Err(invalid("Scheduled rules require the default event bus"));
                 }
-                crate::aws_schedule::Schedule::parse(required(input, "ScheduleExpression")?)?;
+                let expression = required(input, "ScheduleExpression")?;
+                if expression.len() > 256 {
+                    return Err(invalid("Invalid ScheduleExpression"));
+                }
+                crate::aws_schedule::Schedule::parse(expression)?;
             }
             let state = input
                 .get("State")

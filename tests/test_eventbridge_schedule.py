@@ -40,7 +40,7 @@ def test_schedule_configuration_updates_and_scope(emulator):
     api.create_event_bus(Name='custom')
     with pytest.raises(ClientError, match='ValidationException'):
         api.put_rule(Name='wrong-bus', EventBusName='custom', ScheduleExpression='rate(1 minute)')
-    for expression in ['rate(0 minutes)', 'rate(1 minutes)', 'rate(1 second)', 'cron(* * * * * *)', 'cron(0 0 ? * MON#1,TUE#2 *)']:
+    for expression in ['rate(0 minutes)', 'rate(1 minutes)', 'rate(1 second)', 'cron(* * * * * *)', 'cron(0 0 ? * MON#1,TUE#2 *)', 'cron(0 0 1 JAN ? '+','.join(str(y) for y in range(2030,2100))+')']:
         with pytest.raises(ClientError, match='ValidationException'):
             api.put_rule(Name='invalid', ScheduleExpression=expression)
     with pytest.raises(ClientError): api.put_rule(Name='empty')
