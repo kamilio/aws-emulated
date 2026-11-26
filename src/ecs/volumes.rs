@@ -251,6 +251,7 @@ pub(super) async fn prepare(tasks: &Tasks, task: &Value, internal: &Value) -> Re
 }
 pub(super) fn mounts(container: &Value, internal: &Value, config: &mut Value) {
     let mut mounts = vec![];
+    let mut binds = vec![];
     for mount in container["mountPoints"].as_array().into_iter().flatten() {
         let (index, volume) = internal["definition"]["volumes"]
             .as_array()
@@ -262,6 +263,21 @@ pub(super) fn mounts(container: &Value, internal: &Value, config: &mut Value) {
         let mut native =
             json!({"Target":mount["containerPath"],"ReadOnly":mount["readOnly"]==true});
         if let Some(path) = host(volume) {
+            let target = mount["containerPath"].as_str().expect("mount destination");
+            if !path.contains(':') && !target.contains(':') {
+                // Legacy binds create missing directories on the Docker host on
+                // every supported Engine version. Docker 20 ignores the newer
+                // Mounts.BindOptions.CreateMountpoint flag.
+                let mode = if mount["readOnly"] == true {
+                    "ro"
+                } else {
+                    "rw"
+                };
+                binds.push(format!("{path}:{target}:{mode}"));
+                continue;
+            }
+            // A colon is a delimiter in Binds, so retain the structured form for
+            // these paths rather than mounting a different source/destination.
             native["Type"] = json!("bind");
             native["Source"] = json!(path);
             native["BindOptions"] = json!({"CreateMountpoint":true});
@@ -272,6 +288,7 @@ pub(super) fn mounts(container: &Value, internal: &Value, config: &mut Value) {
         mounts.push(native);
     }
     config["HostConfig"]["Mounts"] = json!(mounts);
+    config["HostConfig"]["Binds"] = json!(binds);
     let mut sources = vec![];
     for source in container["volumesFrom"].as_array().into_iter().flatten() {
         let index = internal["definition"]["containerDefinitions"]

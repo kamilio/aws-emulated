@@ -100,17 +100,24 @@ def test_shared_volumes_use_literal_name_and_retain_data(runtime, preexisting):
         docker('volume', 'rm', name)
 
 
-def test_host_directory_is_created_on_docker_host_and_never_deleted(runtime):
+@pytest.mark.parametrize('suffix', ['', ',comma', ':colon'])
+def test_host_directory_is_created_on_docker_host_and_never_deleted(runtime, suffix):
     _, endpoint, _, owner = runtime
     api = client(endpoint); api.create_cluster(clusterName='app')
     # This is a path inside the Docker VM, not on the emulator client machine.
-    path = '/var/lib/aws-emulated-volume-test-' + uuid.uuid4().hex
+    path = '/var/lib/aws-emulated-volume-test-' + uuid.uuid4().hex + suffix
     try:
+        if ':' in suffix:
+            # Docker's legacy bind syntax cannot represent colons. Structured
+            # mounts still support an existing path on older Engine versions.
+            docker('run', '--rm', '--mount', 'type=bind,source=/var/lib,target=/host', '--entrypoint', 'mkdir', IMAGE, '/host/' + path.rsplit('/', 1)[1])
         arn, task = run(api, volumes=[{'name': 'data', 'host': {'sourcePath': path}}], containerDefinitions=[container('app', mountPoints=[mount()])])
         docker('exec', native(task), 'sh', '-c', 'echo persistent > /data/value')
         stop(api, arn, owner)
         arn, task = run(api, volumes=[{'name': 'data', 'host': {'sourcePath': path}}], containerDefinitions=[container('app', mountPoints=[mount(readonly=True)])])
         assert read(task) == 'persistent'
+        actual = json.loads(docker('inspect', native(task)))[0]['Mounts']
+        assert any(v['Source'] == path and v['Destination'] == '/data' and not v['RW'] for v in actual)
         stop(api, arn, owner)
     finally:
         docker('run', '--rm', '--mount', 'type=bind,source=/var/lib,target=/host', '--entrypoint', 'rm', IMAGE, '-rf', '/host/' + path.rsplit('/', 1)[1])
