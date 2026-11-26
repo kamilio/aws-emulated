@@ -354,6 +354,7 @@ fn public(config: &Value, bucket: &str, region: &str, key: &str) -> bool {
     }
     allowed
 }
+#[allow(clippy::too_many_arguments)]
 fn object(
     db: &Connection,
     config: &Value,

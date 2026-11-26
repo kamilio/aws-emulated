@@ -106,14 +106,14 @@ pub(super) fn validate(ctx: &Context, parameters: &Value) -> Result<(), Error> {
             .filter(|v| v.is_object())
             .ok_or_else(|| invalid("NetworkConfiguration requires awsvpcConfiguration"))?;
         for (field, maximum, required) in [("Subnets", 16, true), ("SecurityGroups", 5, false)] {
-            if required || config.get(field).is_some() {
-                if !config[field].as_array().is_some_and(|v| {
+            if (required || config.get(field).is_some())
+                && !config[field].as_array().is_some_and(|v| {
                     !v.is_empty()
                         && v.len() <= maximum
                         && v.iter().all(|v| v.as_str().is_some_and(|v| !v.is_empty()))
-                }) {
-                    return Err(invalid(format!("Invalid awsvpcConfiguration {field}")));
-                }
+                })
+            {
+                return Err(invalid(format!("Invalid awsvpcConfiguration {field}")));
             }
         }
         if config

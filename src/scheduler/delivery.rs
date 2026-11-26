@@ -84,13 +84,12 @@ pub(super) fn validate_target(ctx: &Context, target: &Value) -> Result<(), Error
         ("MaximumRetryAttempts", 0, 185),
         ("MaximumEventAgeInSeconds", 60, 86400),
     ] {
-        if let Some(value) = target["RetryPolicy"].get(field) {
-            if !value
+        if let Some(value) = target["RetryPolicy"].get(field)
+            && !value
                 .as_u64()
                 .is_some_and(|v| (minimum..=maximum).contains(&v))
-            {
-                return Err(invalid(format!("Invalid {field}")));
-            }
+        {
+            return Err(invalid(format!("Invalid {field}")));
         }
     }
     if let Some(value) = target["DeadLetterConfig"].get("Arn") {
@@ -103,12 +102,12 @@ pub(super) fn validate_target(ctx: &Context, target: &Value) -> Result<(), Error
             ));
         }
     }
-    if let Some(parameters) = target.get("SqsParameters") {
-        if service != "sqs" || required(parameters, "MessageGroupId")?.len() > 128 {
-            return Err(invalid(
-                "SqsParameters requires SQS and a valid MessageGroupId",
-            ));
-        }
+    if let Some(parameters) = target.get("SqsParameters")
+        && (service != "sqs" || required(parameters, "MessageGroupId")?.len() > 128)
+    {
+        return Err(invalid(
+            "SqsParameters requires SQS and a valid MessageGroupId",
+        ));
     }
     if service == "sqs"
         && arn.ends_with(".fifo")

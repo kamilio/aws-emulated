@@ -84,7 +84,7 @@ impl Tasks {
         let selector = input
             .get("cluster")
             .map_or(Ok("default"), |_| required(input, "cluster"))?;
-        let cluster = cluster(&tx, ctx, selector)?;
+        let cluster = cluster(tx, ctx, selector)?;
         let cluster_arn = required(&cluster, "clusterArn")?;
         let service_arn = if service {
             let current: Option<String> = tx
@@ -144,7 +144,7 @@ impl Tasks {
                         let ids: Vec<String> = serde_json::from_str(&ids)?;
                         let tasks = ids
                             .iter()
-                            .map(|id| load_task(&tx, ctx, cluster_arn, id))
+                            .map(|id| load_task(tx, ctx, cluster_arn, id))
                             .collect::<Result<Vec<_>, _>>()?;
                         return Ok(json!({"tasks":tasks,"failures":[]}));
                     }
@@ -154,7 +154,7 @@ impl Tasks {
                 let mut launch_request = input.clone();
                 launch_request["capacityProviderStrategy"] = json!(strategy);
                 let mut definition =
-                    definitions::load(&tx, ctx, required(input, "taskDefinition")?)?;
+                    definitions::load(tx, ctx, required(input, "taskDefinition")?)?;
                 if definition["status"] != "ACTIVE"
                     && !(service
                         && matches!(
@@ -297,12 +297,12 @@ impl Tasks {
                     }
                     if definition["networkMode"] == "awsvpc" {
                         internal["network"] =
-                            network::allocate(&tx, ctx, input, &mut task, &self.owner)?;
+                            network::allocate(tx, ctx, input, &mut task, &self.owner)?;
                         dns::allocate(self, ctx, &mut internal)?;
                     }
                     if definition.get("taskRoleArn").is_some() {
                         internal["credentials"] =
-                            credentials::allocate(&tx, ctx, &task, &internal, &self.owner)?;
+                            credentials::allocate(tx, ctx, &task, &internal, &self.owner)?;
                     }
                     if !ctx.endpoint.is_empty() {
                         internal["endpoint"] = json!(ctx.endpoint);
@@ -329,7 +329,7 @@ impl Tasks {
                 let mut tasks = vec![];
                 let mut failures = vec![];
                 for id in strings(&input["tasks"], 100)? {
-                    match load_task(&tx, ctx, cluster_arn, &id) {
+                    match load_task(tx, ctx, cluster_arn, &id) {
                         Ok(mut task) => {
                             if !include.contains(&"TAGS") {
                                 task.as_object_mut().expect("task").remove("tags");
@@ -404,7 +404,7 @@ impl Tasks {
                 page(ctx, action, input, "taskArns", values)?
             }
             "StopTask" => {
-                let mut task = load_task(&tx, ctx, cluster_arn, required(input, "task")?)?;
+                let mut task = load_task(tx, ctx, cluster_arn, required(input, "task")?)?;
                 if task["desiredStatus"] != "STOPPED" {
                     task["desiredStatus"] = json!("STOPPED");
                     task["lastStatus"] = json!("STOPPING");
@@ -418,8 +418,8 @@ impl Tasks {
                         .get("reason")
                         .cloned()
                         .unwrap_or(json!("Task stopped by user"));
-                    discovery::remove(&tx, &task)?;
-                    save_task(&tx, &task)?;
+                    discovery::remove(tx, &task)?;
+                    save_task(tx, &task)?;
                 }
                 json!({"task":task})
             }
@@ -1473,13 +1473,13 @@ pub(super) fn validate_run(input: &Value, definition: &Value) -> Result<(), Erro
                 )));
             }
         }
-        if let Some(parameters) = container.get("linuxParameters") {
-            if !parameters.as_object().is_some_and(|v| {
+        if let Some(parameters) = container.get("linuxParameters")
+            && !parameters.as_object().is_some_and(|v| {
                 v.iter()
                     .all(|(key, value)| key == "initProcessEnabled" && value == false)
-            }) {
-                return Err(Error::unsupported("ECS container Linux parameters"));
-            }
+            })
+        {
+            return Err(Error::unsupported("ECS container Linux parameters"));
         }
         for field in [
             "privileged",
@@ -1587,20 +1587,19 @@ pub(super) fn validate_run(input: &Value, definition: &Value) -> Result<(), Erro
             };
             let hard = resource("memory");
             let soft = resource("memoryReservation");
-            if let (Some(hard), Some(soft)) = (hard, soft) {
-                if soft > hard {
-                    return Err(invalid("memoryReservation cannot exceed memory"));
-                }
+            if let (Some(hard), Some(soft)) = (hard, soft)
+                && soft > hard
+            {
+                return Err(invalid("memoryReservation cannot exceed memory"));
             }
             if let (Some(hard), Some(limit)) = (
                 hard,
                 definition["memory"]
                     .as_str()
                     .and_then(|v| v.parse::<u64>().ok()),
-            ) {
-                if hard > limit {
-                    return Err(invalid("Container memory cannot exceed task memory"));
-                }
+            ) && hard > limit
+            {
+                return Err(invalid("Container memory cannot exceed task memory"));
             }
             reserved_cpu = reserved_cpu
                 .checked_add(resource("cpu").unwrap_or(0))

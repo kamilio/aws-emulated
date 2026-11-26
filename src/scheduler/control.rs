@@ -30,7 +30,7 @@ pub(super) fn dispatch(
     if let Some(token) = token {
         let cached: Option<(String,String)> = db.query_row("SELECT request,response FROM scheduler_tokens WHERE account=?1 AND region=?2 AND action=?3 AND token=?4 AND expires>?5",params![ctx.account,ctx.region,action,token,clock],|r| Ok((r.get(0)?,r.get(1)?))).optional()?;
         if let Some((previous, response)) = cached {
-            if previous != request.to_string() {
+            if previous != serde_json::to_string(&request)? {
                 return Err(conflict(
                     "ClientToken was already used for a different request",
                 ));
