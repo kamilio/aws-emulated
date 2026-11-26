@@ -561,22 +561,6 @@ async fn run(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<Value, Erro
         {
             return Err(invalid("Instance placement differs from its subnet"));
         }
-        let mappings = indexed(input, "BlockDeviceMapping");
-        if mappings.len() > 1 {
-            return Err(Error::unsupported("Additional instance block devices"));
-        }
-        let mapping = mappings.first().cloned().unwrap_or_else(|| json!({}));
-        if mapping["Ebs.Encrypted"] == "true" || mapping.get("Ebs.KmsKeyId").is_some() {
-            return Err(Error::unsupported("Encrypted EBS volumes"));
-        }
-        let volume_type = mapping["Ebs.VolumeType"].as_str().unwrap_or("gp3");
-        let size = mapping["Ebs.VolumeSize"]
-            .as_str()
-            .unwrap_or("8")
-            .parse::<u64>()
-            .ok()
-            .filter(|size| *size >= 1 && *size <= if volume_type == "gp3" { 65536 } else { 16384 })
-            .ok_or_else(|| invalid("Invalid root volume size"))?;
         let id = new_id("i");
         let bytes = uuid::Uuid::new_v4().into_bytes();
         let local_address = format!(
@@ -621,49 +605,12 @@ async fn run(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<Value, Erro
         }
         let listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(runtime_error)?;
         let qmp_port = listener.local_addr().map_err(runtime_error)?.port();
-        let volume = new_id("vol");
         let now = chrono::Utc::now().to_rfc3339();
-        let delete_on_termination = mapping["Ebs.DeleteOnTermination"]
-            .as_str()
-            .map(boolean)
-            .transpose()?
-            .unwrap_or(true);
-        let (iops, throughput) = match volume_type {
-            "gp3" => {
-                let iops = mapping["Ebs.Iops"]
-                    .as_str()
-                    .unwrap_or("3000")
-                    .parse::<u64>()
-                    .ok()
-                    .filter(|value| (3000..=80000).contains(value))
-                    .ok_or_else(|| invalid("Invalid gp3 IOPS"))?;
-                let throughput = mapping["Ebs.Throughput"]
-                    .as_str()
-                    .unwrap_or("125")
-                    .parse::<u64>()
-                    .ok()
-                    .filter(|value| (125..=2000).contains(value))
-                    .ok_or_else(|| invalid("Invalid gp3 throughput"))?;
-                volumes::validate_gp3(size, iops, throughput)?;
-                (iops, Some(throughput))
-            }
-            "gp2" => {
-                if mapping.get("Ebs.Iops").is_some() || mapping.get("Ebs.Throughput").is_some() {
-                    return Err(invalid(
-                        "IOPS and throughput cannot be specified for gp2 volumes",
-                    ));
-                }
-                ((size * 3).clamp(100, 16000), None)
-            }
-            _ => {
-                return Err(Error::unsupported(
-                    "Only gp2 and gp3 root volumes are currently supported",
-                ));
-            }
-        };
-        let volume_info = json!({"volumeId":volume,"size":size,"availabilityZone":subnet["availabilityZone"],"status":"in-use","volumeType":volume_type,"encrypted":false,"iops":iops,"throughput":throughput,"multiAttachEnabled":false,"createTime":now,"attachmentSet":[{"volumeId":volume,"instanceId":id,"device":"/dev/vda","status":"attached","attachTime":now,"deleteOnTermination":delete_on_termination}],"tagSet":tags(input,"volume")?});
-        save(&tx, ctx, "volume", &volume, &volume_info)?;
-        tx.execute("UPDATE ec2_resources SET attributes=?1 WHERE account=?2 AND region=?3 AND kind='volume' AND id=?4", params![json!({"diskInstanceId":id}).to_string(), ctx.account, ctx.region, volume])?;
+        let mappings =
+            volumes::launch_mappings(&tx, ctx, input, &id, text(&subnet, "availabilityZone"))?;
+        let size = load(&tx, ctx, "volume", text(&mappings[0]["ebs"], "volumeId"))?["size"]
+            .as_u64()
+            .ok_or_else(|| Error::internal("Missing root volume size"))?;
         interface["status"] = json!("in-use");
         interface["attachment"] = json!({"attachmentId":new_id("eni-attach"),"instanceId":id,"instanceOwnerId":ctx.account,"deviceIndex":0,"networkCardIndex":0,"status":"attached","attachTime":now,"deleteOnTermination":spec.and_then(|s|s["DeleteOnTermination"].as_str()).map(boolean).transpose()?.unwrap_or(created)});
         if public {
@@ -676,7 +623,7 @@ async fn run(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<Value, Erro
             text(&interface, "networkInterfaceId"),
             &interface,
         )?;
-        let mut instance = json!({"instanceId":id,"reservationId":new_id("r"),"imageId":image,"instanceType":instance_type,"instanceState":state(0,"pending"),"launchTime":now,"architecture":"x86_64","virtualizationType":"hvm","hypervisor":"xen","rootDeviceType":"ebs","rootDeviceName":"/dev/vda","subnetId":interface["subnetId"],"vpcId":interface["vpcId"],"privateIpAddress":interface["privateIpAddress"],"privateDnsName":interface["privateDnsName"],"dnsName":"","sourceDestCheck":true,"ebsOptimized":false,"enaSupport":true,"placement":{"availabilityZone":subnet["availabilityZone"],"tenancy":"default"},"monitoring":{"state":"disabled"},"groupSet":interface["groupSet"],"networkInterfaceSet":[interface],"blockDeviceMapping":[{"deviceName":"/dev/vda","ebs":{"volumeId":volume,"status":"attached","attachTime":now,"deleteOnTermination":delete_on_termination}}],"maintenanceOptions":{"autoRecovery":"default"},"privateDnsNameOptions":{"hostnameType":"ip-name","enableResourceNameDnsARecord":false,"enableResourceNameDnsAAAARecord":false},"cpuOptions":{"coreCount":1,"threadsPerCore":cpus},"tagSet":tags(input,"instance")?});
+        let mut instance = json!({"instanceId":id,"reservationId":new_id("r"),"imageId":image,"instanceType":instance_type,"instanceState":state(0,"pending"),"launchTime":now,"architecture":"x86_64","virtualizationType":"hvm","hypervisor":"xen","rootDeviceType":"ebs","rootDeviceName":mappings[0]["deviceName"],"subnetId":interface["subnetId"],"vpcId":interface["vpcId"],"privateIpAddress":interface["privateIpAddress"],"privateDnsName":interface["privateDnsName"],"dnsName":"","sourceDestCheck":true,"ebsOptimized":false,"enaSupport":true,"placement":{"availabilityZone":subnet["availabilityZone"],"tenancy":"default"},"monitoring":{"state":"disabled"},"groupSet":interface["groupSet"],"networkInterfaceSet":[interface],"blockDeviceMapping":mappings,"maintenanceOptions":{"autoRecovery":"default"},"privateDnsNameOptions":{"hostnameType":"ip-name","enableResourceNameDnsARecord":false,"enableResourceNameDnsAAAARecord":false},"cpuOptions":{"coreCount":1,"threadsPerCore":cpus},"tagSet":tags(input,"instance")?});
         if let Some(template) = template {
             let tags = instance["tagSet"].as_array_mut().expect("tags");
             tags.push(
@@ -701,6 +648,7 @@ async fn run(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<Value, Erro
     let id = text(&instance, "instanceId");
     let result = async {
         app.instances.prepare_disk(id, image, size).await?;
+        volumes::prepare_launch_disks(app, ctx, &instance).await?;
         app.instances.start(app, ctx, &instance, &attrs).await
     }
     .await;
@@ -1287,6 +1235,7 @@ pub async fn restore(app: &Arc<App>) -> Result<(), Error> {
                     app.instances
                         .prepare_disk(&id, text(&instance, "imageId"), size)
                         .await?;
+                    volumes::prepare_launch_disks(app, &ctx, &instance).await?;
                     app.instances.start(app, &ctx, &instance, &attrs).await
                 }
                 .await;

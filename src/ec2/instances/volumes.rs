@@ -405,7 +405,14 @@ async fn complete(app: &App, ctx: &Context, id: &str) -> Result<(), Error> {
         let mut current = load(&tx, ctx, "volume", id)?;
         let mut attributes = volume_attributes(&tx, ctx, id)?;
         if operation == "create" {
-            current["status"] = json!("available");
+            current["status"] = json!(if current["attachmentSet"]
+                .as_array()
+                .is_some_and(|v| !v.is_empty())
+            {
+                "in-use"
+            } else {
+                "available"
+            });
         } else {
             for (key, value) in attrs["target"]
                 .as_object()
@@ -805,6 +812,106 @@ pub(super) fn terminate(
         }
         save(db, ctx, "volume", id, &volume)?;
         store_attributes(db, ctx, id, &attrs)?;
+    }
+    Ok(())
+}
+
+pub(super) fn launch_mappings(
+    db: &Connection,
+    ctx: &Context,
+    input: &Value,
+    instance: &str,
+    zone: &str,
+) -> Result<Vec<Value>, Error> {
+    let is_root = |device: &str| {
+        matches!(
+            device,
+            "/dev/vda" | "/dev/vda1" | "/dev/sda" | "/dev/sda1" | "/dev/xvda" | "/dev/xvda1"
+        )
+    };
+    let mut requested = indexed(input, "BlockDeviceMapping");
+    if !requested
+        .iter()
+        .any(|mapping| is_root(text(mapping, "DeviceName")))
+    {
+        requested.insert(0, json!({"DeviceName":"/dev/vda"}));
+    }
+    requested.sort_by_key(|mapping| !is_root(text(mapping, "DeviceName")));
+    let mut seen = std::collections::BTreeSet::new();
+    let mut mappings = Vec::new();
+    for mapping in requested {
+        let device = required(&mapping, "DeviceName")?;
+        let root = is_root(device);
+        let slot = if root { "a" } else { device_slot(device)? };
+        if !seen.insert(slot.to_owned()) {
+            return Err(invalid("Duplicate block device name or alias"));
+        }
+        if mapping.get("NoDevice").is_some() || mapping.get("VirtualName").is_some() {
+            return Err(Error::unsupported(
+                "Suppressed or ephemeral launch block devices",
+            ));
+        }
+        let mut options = json!({});
+        for (key, value) in mapping.as_object().into_iter().flatten() {
+            if let Some(field) = key.strip_prefix("Ebs.") {
+                options[field] = value.clone();
+            }
+        }
+        let delete = options["DeleteOnTermination"]
+            .as_str()
+            .map(boolean)
+            .transpose()?
+            .unwrap_or(true);
+        if root {
+            if options.get("VolumeSize").is_none() {
+                options["VolumeSize"] = json!("8");
+            }
+            if options.get("VolumeType").is_none() {
+                options["VolumeType"] = json!("gp3");
+            }
+        }
+        if let Some(size) = options.as_object_mut().unwrap().remove("VolumeSize") {
+            options["Size"] = size;
+        }
+        let mut volume = settings(&options, None)?;
+        let id = new_id("vol");
+        let now = chrono::Utc::now().to_rfc3339();
+        volume.as_object_mut().unwrap().extend(json!({"volumeId":id,"availabilityZone":zone,"availabilityZoneId":zone_id(zone),"status":if root {"in-use"} else {"creating"},"createTime":now,"snapshotId":"","attachmentSet":[{"volumeId":id,"instanceId":instance,"device":device,"status":"attached","attachTime":now,"deleteOnTermination":delete}],"tagSet":tags(input,"volume")?}).as_object().unwrap().clone());
+        save(db, ctx, "volume", &id, &volume)?;
+        store_attributes(
+            db,
+            ctx,
+            &id,
+            &if root {
+                json!({"diskInstanceId":instance})
+            } else {
+                json!({"operation":"create"})
+            },
+        )?;
+        mappings.push(json!({"deviceName":device,"ebs":{"volumeId":id,"status":"attached","attachTime":now,"deleteOnTermination":delete}}));
+    }
+    Ok(mappings)
+}
+
+pub(super) async fn prepare_launch_disks(
+    app: &App,
+    ctx: &Context,
+    instance: &Value,
+) -> Result<(), Error> {
+    for mapping in instance["blockDeviceMapping"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .skip(1)
+    {
+        let id = required(&mapping["ebs"], "volumeId")?;
+        let creating = {
+            let db = app.store.lock()?;
+            volume_attributes(&db, ctx, id)?["operation"] == "create"
+        };
+        if creating {
+            complete(app, ctx, id).await?;
+        }
     }
     Ok(())
 }
