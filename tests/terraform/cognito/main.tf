@@ -117,3 +117,4 @@ resource "aws_cognito_user_in_group" "developer" {
   username     = aws_cognito_user.developer.username
 }
 output "membership" { value = aws_cognito_user_in_group.developer.id }
+output "endpoint" { value = aws_cognito_user_pool.app.endpoint }

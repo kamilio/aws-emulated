@@ -7,6 +7,7 @@ variable "endpoint" { type = string }
 variable "backend" { type = string }
 variable "issuer" { type = string }
 variable "audience" { default = "application" }
+variable "scopes" { default = ["orders.read"] }
 provider "aws" {
   region                      = "us-east-1"
   access_key                  = "test"
@@ -45,7 +46,7 @@ resource "aws_apigatewayv2_route" "app" {
   target               = "integrations/${aws_apigatewayv2_integration.backend.id}"
   authorization_type   = "JWT"
   authorizer_id        = aws_apigatewayv2_authorizer.jwt.id
-  authorization_scopes = ["orders.read"]
+  authorization_scopes = var.scopes
 }
 resource "aws_apigatewayv2_stage" "app" {
   api_id      = aws_apigatewayv2_api.app.id
