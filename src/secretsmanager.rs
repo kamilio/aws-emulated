@@ -104,7 +104,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                 name,
                 &uuid::Uuid::new_v4().simple().to_string()[..6]
             );
-            let mut secret = json!({"ARN":arn,"Name":name,"CreatedDate":now(),"LastChangedDate":now(),"RotationEnabled":false,"Tags":[]});
+            let mut secret = json!({"ARN":arn,"Name":name,"CreatedDate":now(),"LastChangedDate":now(),"Tags":[]});
             if let Some(description) = input.get("Description") {
                 validate_description(description)?;
                 secret["Description"] = description.clone();
@@ -244,7 +244,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                     for field in ["VersionStages", "CreatedDate"] {
                         result[field] = version[field].clone();
                     }
-                    secret["LastAccessedDate"] = json!(now());
+                    secret["LastAccessedDate"] = json!((now() / 86400.0).floor() * 86400.0);
                     save(&tx, &secret)?;
                     result
                 }
@@ -790,6 +790,20 @@ fn put_version(
     Ok(result)
 }
 fn describe(db: &Connection, secret: &mut Value) -> Result<(), Error> {
+    // Older state wrote a false flag even when rotation had never been configured.
+    if secret["RotationEnabled"] == false
+        && ["RotationRules", "RotationLambdaARN", "LastRotatedDate"]
+            .iter()
+            .all(|field| secret.get(*field).is_none())
+    {
+        secret
+            .as_object_mut()
+            .expect("secret")
+            .remove("RotationEnabled");
+    }
+    if let Some(accessed) = secret["LastAccessedDate"].as_f64() {
+        secret["LastAccessedDate"] = json!((accessed / 86400.0).floor() * 86400.0);
+    }
     secret["VersionIdsToStages"] = json!(
         versions(db, required(secret, "ARN")?)?
             .into_iter()
