@@ -247,11 +247,11 @@ fn update(doc: &mut Value, input: &Value, definition: &Value) -> Result<(), Erro
     if input.get("role").is_some() {
         return Err(Error::unsupported("ECS service roles"));
     }
-    if input
-        .get("healthCheckGracePeriodSeconds")
-        .is_some_and(|v| v != 0)
-    {
-        return Err(Error::unsupported("ECS load-balancer health grace periods"));
+    if let Some(value) = input.get("healthCheckGracePeriodSeconds") {
+        if !value.as_u64().is_some_and(|v| v <= 2147483647) {
+            return Err(invalid("Invalid healthCheckGracePeriodSeconds"));
+        }
+        doc["healthCheckGracePeriodSeconds"] = value.clone();
     }
     doc["desiredCount"] = doc_count(input, doc)?;
     doc["taskDefinition"] = definition["taskDefinitionArn"].clone();
@@ -449,7 +449,7 @@ fn reconcile_one(tasks: &Tasks, ctx: &Context, cluster: &str, arn: &str) -> Resu
             internal["pending"].clone()
         } else {
             let before = doc.clone();
-            let mut stmt=tx.prepare("SELECT document FROM ecs_tasks WHERE account=?1 AND region=?2 AND cluster=?3 AND json_extract(document,'$.group')=?4 ORDER BY json_extract(document,'$.createdAt'),arn")?;
+            let mut stmt=tx.prepare("SELECT document,json_extract(internal,'$.definition.containerDefinitions') FROM ecs_tasks WHERE account=?1 AND region=?2 AND cluster=?3 AND json_extract(document,'$.group')=?4 ORDER BY json_extract(document,'$.createdAt'),arn")?;
             let rows = stmt
                 .query_map(
                     params![
@@ -458,7 +458,7 @@ fn reconcile_one(tasks: &Tasks, ctx: &Context, cluster: &str, arn: &str) -> Resu
                         cluster,
                         format!("service:{}", required(&doc, "serviceName")?)
                     ],
-                    |r| r.get::<_, String>(0),
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
                 )?
                 .collect::<Result<Vec<_>, _>>()?;
             let ids = doc["deployments"]
@@ -467,13 +467,39 @@ fn reconcile_one(tasks: &Tasks, ctx: &Context, cluster: &str, arn: &str) -> Resu
                 .iter()
                 .map(|d| d["id"].clone())
                 .collect::<Vec<_>>();
-            let all = rows
-                .iter()
-                .map(|v| serde_json::from_str::<Value>(v))
-                .collect::<Result<Vec<_>, _>>()?
-                .into_iter()
-                .filter(|t| ids.contains(&t["startedBy"]))
-                .collect::<Vec<_>>();
+            let mut checked = BTreeSet::new();
+            let mut all = Vec::new();
+            for (task, definitions) in rows {
+                let task: Value = serde_json::from_str(&task)?;
+                let definitions: Vec<Value> = serde_json::from_str(&definitions)?;
+                if definitions.iter().any(health::monitored) {
+                    checked.insert(required(&task, "taskArn")?.to_owned());
+                }
+                if ids.contains(&task["startedBy"]) {
+                    all.push(task);
+                }
+            }
+            let observed_at = now();
+            let ready = |task: &Value| {
+                task["lastStatus"] == "RUNNING"
+                    && task["desiredStatus"] == "RUNNING"
+                    && if checked.contains(task["taskArn"].as_str().unwrap_or_default()) {
+                        task["healthStatus"] == "HEALTHY"
+                    } else {
+                        task["startedAt"]
+                            .as_f64()
+                            .is_some_and(|time| observed_at >= time + 40.0)
+                    }
+            };
+            let grace = doc["healthCheckGracePeriodSeconds"].as_u64().unwrap_or(0) as f64;
+            let unhealthy = |task: &Value| {
+                task["lastStatus"] == "RUNNING"
+                    && task["desiredStatus"] == "RUNNING"
+                    && task["healthStatus"] == "UNHEALTHY"
+                    && task["startedAt"]
+                        .as_f64()
+                        .is_some_and(|time| observed_at >= time + grace)
+            };
             let live = all
                 .iter()
                 .filter(|t| t["lastStatus"] != "STOPPED")
@@ -485,10 +511,14 @@ fn reconcile_one(tasks: &Tasks, ctx: &Context, cluster: &str, arn: &str) -> Resu
                 .filter(|t| t["startedBy"] == primary && t["desiredStatus"] == "RUNNING")
                 .copied()
                 .collect::<Vec<_>>();
-            let healthy = live
+            let healthy = live.iter().filter(|t| ready(t)).count();
+            let usable_current = current.iter().filter(|t| !unhealthy(t)).count();
+            let ready_current = current.iter().filter(|t| ready(t)).count();
+            let unhealthy_tasks = live
                 .iter()
-                .filter(|t| t["lastStatus"] == "RUNNING" && t["desiredStatus"] == "RUNNING")
-                .count();
+                .copied()
+                .filter(|t| unhealthy(t))
+                .collect::<Vec<_>>();
             let running = live.iter().filter(|t| t["lastStatus"] == "RUNNING").count();
             let waiting = live.iter().filter(|t| t["lastStatus"] == "PENDING").count();
             doc["runningCount"] = json!(running);
@@ -515,7 +545,8 @@ fn reconcile_one(tasks: &Tasks, ctx: &Context, cluster: &str, arn: &str) -> Resu
                     assigned
                         .iter()
                         .filter(|t| t["stopCode"] == "TaskFailedToStart"
-                            || t["stopCode"] == "EssentialContainerExited")
+                            || t["stopCode"] == "EssentialContainerExited"
+                            || t["stoppedReason"] == health::FAILED)
                         .count()
                 );
                 if deployment["status"] == "PRIMARY" {
@@ -560,11 +591,19 @@ fn reconcile_one(tasks: &Tasks, ctx: &Context, cluster: &str, arn: &str) -> Resu
                 .copied()
                 .filter(|t| t["startedBy"] != primary && t["desiredStatus"] == "RUNNING")
                 .collect::<Vec<_>>();
-            let may_stop = |t: &&Value| t["lastStatus"] != "RUNNING" || healthy > minimum;
+            let may_stop = |t: &&Value| !ready(t) || healthy > minimum;
             let stop = if doc["status"] == "DRAINING" || desired == 0 {
                 live.iter()
                     .copied()
                     .find(|t| t["desiredStatus"] == "RUNNING")
+            } else if !unhealthy_tasks.is_empty() {
+                // Keep the unhealthy task until a replacement is ready when capacity permits.
+                // At the deployment ceiling, free one slot if no sufficient replacement is in flight.
+                if ready_current >= desired || (live.len() >= maximum && usable_current < desired) {
+                    unhealthy_tasks.first().copied()
+                } else {
+                    None
+                }
             } else if current.len() > desired {
                 let strategy = doc["capacityProviderStrategy"]
                     .as_array()
@@ -603,21 +642,30 @@ fn reconcile_one(tasks: &Tasks, ctx: &Context, cluster: &str, arn: &str) -> Resu
                 None
             };
             if let Some(task) = stop {
-                internal["pending"] = json!({"action":"StopTask","request":{"cluster":cluster,"task":task["taskArn"],"reason":format!("Scaling activity initiated by (deployment {})",required(task,"startedBy")?)}});
-            } else if doc["status"] == "ACTIVE" && current.len() < desired && live.len() < maximum {
+                let reason = if unhealthy(task) && doc["status"] == "ACTIVE" && desired > 0 {
+                    health::FAILED.to_owned()
+                } else {
+                    format!(
+                        "Scaling activity initiated by (deployment {})",
+                        required(task, "startedBy")?
+                    )
+                };
+                internal["pending"] = json!({"action":"StopTask","request":{"cluster":cluster,"task":task["taskArn"],"reason":reason}});
+            } else if doc["status"] == "ACTIVE" && usable_current < desired && live.len() < maximum
+            {
                 let recent_failure = all.iter().any(|t| {
                     t["startedBy"] == primary
                         && t["lastStatus"] == "STOPPED"
-                        && matches!(
+                        && (matches!(
                             t["stopCode"].as_str(),
                             Some("TaskFailedToStart" | "EssentialContainerExited")
-                        )
+                        ) || t["stoppedReason"] == health::FAILED)
                         && t["stoppedAt"].as_f64().unwrap_or(0.0) > now() - 5.0
                 });
                 if !recent_failure {
                     let mut input = request(&doc);
                     input["count"] =
-                        json!((desired - current.len()).min(maximum - live.len()).min(10));
+                        json!((desired - usable_current).min(maximum - live.len()).min(10));
                     input["clientToken"] = json!(uuid::Uuid::new_v4().simple().to_string());
                     input["startedBy"] = primary;
                     internal["pending"] = json!({"action":"RunTask","request":input});

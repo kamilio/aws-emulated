@@ -40,6 +40,9 @@ def test_terraform_ecs_service_steady_state_update_import_restart_and_destroy(ru
     before = outputs()
     original = tasks()
     assert len(original) == 1
+    if fixture in ('ecs-service', 'ecs-fargate'):
+        assert original[0]['healthStatus'] == 'HEALTHY'
+        assert api.describe_services(cluster='local-service', services=['app'])['services'][0]['healthCheckGracePeriodSeconds'] == 15
     response = docker('exec', original[0]['containers'][0]['runtimeId'], 'python3', '-c', "import urllib.request;print(urllib.request.urlopen('http://127.0.0.1:8080').status)")
     assert response.strip() == '200'
     # This count change lets the 50/100 rolling limits retain one healthy task.
@@ -50,6 +53,9 @@ def test_terraform_ecs_service_steady_state_update_import_restart_and_destroy(ru
     assert before['service_arn'] == after['service_arn']
     assert after['definition_arn'].endswith(':2')
     deployed = tasks(); assert len(deployed) == 2
+    if fixture in ('ecs-service', 'ecs-fargate'):
+        assert all(v['healthStatus'] == 'HEALTHY' for v in deployed)
+        assert api.describe_services(cluster='local-service', services=['app'])['services'][0]['healthCheckGracePeriodSeconds'] == 5
     if fixture in ('ecs-fargate', 'ecs-capacity', 'ecs-role'):
         from test_ecs_network import ec2_client
         ec2 = ec2_client(endpoint)
@@ -105,7 +111,10 @@ def test_terraform_ecs_service_steady_state_update_import_restart_and_destroy(ru
     assert {v['taskArn']: v['containers'][0]['runtimeId'] for v in tasks()} == before_restart
     assert 'No changes' in run('plan', '-detailed-exitcode', *variables)
     if fixture in ('ecs-service', 'ecs-fargate', 'ecs-secrets'):
-        assert {v['eventId'] for v in events(logs, group)} == {v['eventId'] for v in records}
+        restored = events(logs, group)
+        assert {v['eventId'] for v in records} <= {v['eventId'] for v in restored}
+        for label in ['development', 'staging']:
+            assert sum(v['message'].strip() == label for v in restored) == sum(v['message'].strip() == label for v in records)
     if fixture == 'ecs-secrets':
         for task in tasks():
             assert environment(task, ['DB_PASSWORD', 'CONFIG_VALUE']) == {'DB_PASSWORD': 'staging-secret', 'CONFIG_VALUE': 'staging-parameter'}

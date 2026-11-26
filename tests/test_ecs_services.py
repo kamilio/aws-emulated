@@ -13,7 +13,7 @@ def describe(api, name='web', cluster='app'):
     return api.describe_services(cluster=cluster, services=[name], include=['TAGS'])['services'][0]
 
 
-def settled(api, name='web', cluster='app', inactive=False, timeout=90):
+def settled(api, name='web', cluster='app', inactive=False, timeout=150):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         doc = describe(api, name, cluster)
@@ -128,3 +128,36 @@ def test_deployment_history_filters_revisions_scope_and_restart(emulator):
     assert api.describe_service_deployments(serviceDeploymentArns=[initial['serviceDeploymentArn']])['serviceDeployments'][0] == historic
     api.delete_service(cluster='app', service='web'); settled(api, inactive=True)
     assert len(api.list_service_deployments(cluster='app', service='web')['serviceDeployments']) == 2
+
+
+def test_new_deployment_timestamps_remain_after_request_start_at_sdk_precision(emulator):
+    import http.client
+    import json
+    import time
+    from decimal import Decimal
+    from urllib.parse import urlsplit
+
+    _, endpoint, _ = start(emulator)
+    api = client(endpoint); api.create_cluster(clusterName='app'); definition(api)
+    address = urlsplit(endpoint)
+    connection = http.client.HTTPConnection(address.hostname, address.port, timeout=5)
+    try:
+        # Keep the connection warm: the local deployment can otherwise be hidden
+        # by the Go SDK's millisecond truncation of CreatedAt. Terraform compares
+        # this time with its request start to decide whether to wait for health.
+        connection.request('GET', '/health'); connection.getresponse().read()
+        for index in range(20):
+            action = 'CreateService' if index == 0 else 'UpdateService'
+            request = {'cluster': 'app', 'desiredCount': 0, 'taskDefinition': 'app'}
+            request['serviceName' if index == 0 else 'service'] = 'timing'
+            if index: request['forceNewDeployment'] = True
+            body = json.dumps(request)
+            before = time.time_ns()
+            connection.request('POST', '/', body, {'Content-Type': 'application/x-amz-json-1.1', 'X-Amz-Target': 'AmazonEC2ContainerServiceV20141113.' + action})
+            response = connection.getresponse(); document = json.loads(response.read())
+            assert response.status == 200, document
+            created = document['service']['deployments'][0]['createdAt']
+            sdk_milliseconds = int(Decimal.from_float(created) * 1000)
+            assert sdk_milliseconds * 1_000_000 > before, (before, created)
+    finally:
+        connection.close()

@@ -273,6 +273,7 @@ fn validate(value: &mut Value) -> Result<(), Error> {
         }
         required(container, "image")?;
         secrets::validate(container)?;
+        health::validate(container)?;
         if container.get("essential").is_none() {
             container["essential"] = json!(true);
         }

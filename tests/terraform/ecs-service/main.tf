@@ -42,6 +42,12 @@ resource "aws_ecs_task_definition" "app" {
     memory     = 64
     entryPoint = ["python3", "-u", "-c"]
     command    = ["import http.server,os;print(os.environ['ENVIRONMENT'],flush=True);http.server.HTTPServer(('0.0.0.0',8080),http.server.SimpleHTTPRequestHandler).serve_forever()"]
+    healthCheck = {
+      command  = ["CMD", "python3", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8080')"]
+      interval = 5
+      timeout  = 10
+      retries  = 1
+    }
     logConfiguration = {
       logDriver = "awslogs"
       options = {
@@ -64,6 +70,7 @@ resource "aws_ecs_service" "app" {
   propagate_tags                     = "SERVICE"
   deployment_minimum_healthy_percent = 50
   deployment_maximum_percent         = 100
+  health_check_grace_period_seconds  = var.environment == "development" ? 15 : 5
   wait_for_steady_state              = true
   availability_zone_rebalancing      = "DISABLED"
   tags                               = { Environment = var.environment }

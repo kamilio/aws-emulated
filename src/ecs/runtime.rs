@@ -663,6 +663,8 @@ impl Tasks {
             }
             let container = &mut task["containers"][index];
             if let Some(state) = &states[index] {
+                container["healthStatus"] =
+                    json!(health::container_status(&definitions[index], state));
                 container["runtimeId"] = state["Id"].clone();
                 container["lastStatus"] = json!(if state["State"]["Running"] == true {
                     "RUNNING"
@@ -696,6 +698,10 @@ impl Tasks {
                 container["lastStatus"] = json!("STOPPED");
             }
         }
+        task["healthStatus"] = json!(health::task_status(
+            definitions,
+            task["containers"].as_array().expect("containers")
+        ));
         if task.get("startedAt").is_none()
             && states.iter().flatten().any(|state| {
                 state["State"]["StartedAt"]
@@ -818,6 +824,9 @@ impl Tasks {
         {
             config["NetworkingConfig"] =
                 json!({"EndpointsConfig":{network_mode:{"IPAMConfig":{"LinkLocalIPs":[address]}}}});
+        }
+        if let Some(check) = container.get("healthCheck") {
+            config["Healthcheck"] = health::docker(check);
         }
         if container.get("logConfiguration").is_some() {
             let size = container["logConfiguration"]["options"]["max-buffer-size"]
@@ -1162,9 +1171,9 @@ pub(super) fn validate_run(input: &Value, definition: &Value) -> Result<(), Erro
     {
         logs::validate(container, launch)?;
         secrets::validate_run(container)?;
+        health::validate(container)?;
         for field in [
             "dependsOn",
-            "healthCheck",
             "environmentFiles",
             "repositoryCredentials",
             "linuxParameters",

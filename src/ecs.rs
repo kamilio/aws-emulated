@@ -9,6 +9,7 @@ mod capacity;
 mod credentials;
 mod definitions;
 mod deployments;
+mod health;
 mod logs;
 mod network;
 mod runtime;
@@ -19,6 +20,13 @@ pub use runtime::Tasks;
 pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
     if !input.is_object() {
         return Err(invalid("Expected a JSON object"));
+    }
+    if matches!(action, "CreateService" | "UpdateService") {
+        // The Go SDK truncates epoch timestamps to milliseconds. Terraform
+        // compares deployment creation with its request start; an instantaneous
+        // local mutation can look older and bypass its deployment-health waiter.
+        // Advance the clock before taking the store lock, preserving real times.
+        std::thread::sleep(std::time::Duration::from_millis(1));
     }
     let mut db = store.lock()?;
     let tx = db.transaction()?;
