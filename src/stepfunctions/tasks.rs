@@ -24,20 +24,34 @@ pub(super) fn schedule(
     Ok(id)
 }
 pub(super) fn ready(db: &Connection, id: &str, clock: f64) -> Result<bool, Error> {
-    Ok(db.query_row(
-        "SELECT outcome IS NOT NULL OR deadline<=?2 FROM stepfunctions_tasks WHERE id=?1",
-        params![id, clock],
-        |row| row.get(0),
-    )?)
+    Ok(db.query_row("SELECT t.outcome IS NOT NULL OR t.deadline<=?2 OR (t.child IS NOT NULL AND COALESCE(e.status,'MISSING')<>'RUNNING') FROM stepfunctions_tasks t LEFT JOIN stepfunctions_executions e ON e.arn=t.child WHERE t.id=?1",params![id,clock],|row|row.get(0))?)
+}
+pub(super) fn cancel(db: &Connection, id: &str) -> Result<(), Error> {
+    let row: Option<(String, Option<String>)> = db
+        .query_row(
+            "SELECT execution,child FROM stepfunctions_tasks WHERE id=?1",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    if let Some((parent, Some(child))) = row {
+        executions::stop_child(db, &child, &parent)?;
+    }
+    db.execute("DELETE FROM stepfunctions_tasks WHERE id=?1", [id])?;
+    Ok(())
 }
 pub(super) fn poll(db: &Connection, id: &str, clock: f64) -> Result<Poll, Error> {
-    let (deadline, outcome, completed): (f64, Option<String>, Option<f64>) = db.query_row(
-        "SELECT deadline,outcome,completed FROM stepfunctions_tasks WHERE id=?1",
+    let (deadline, outcome, completed, resource, parent, child): (f64, Option<String>, Option<f64>,String,String,Option<String>) = db.query_row(
+        "SELECT deadline,outcome,completed,resource,execution,child FROM stepfunctions_tasks WHERE id=?1",
         [id],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?)),
     )?;
-    let result = if let Some(outcome) = outcome.filter(|_| completed.is_some_and(|v| v <= deadline))
-    {
+    let result = if let Some(child) = child {
+        match nested::poll(db, &parent, &resource, &child, deadline, clock)? {
+            Poll::Pending(deadline) => return Ok(Poll::Pending(deadline)),
+            Poll::Finished(result) => result,
+        }
+    } else if let Some(outcome) = outcome.filter(|_| completed.is_some_and(|v| v <= deadline)) {
         let outcome: Value = serde_json::from_str(&outcome)?;
         if let Some(error) = outcome.get("error") {
             Err(Error::new(
@@ -80,7 +94,7 @@ pub struct Task {
 pub fn claim_task(store: &Store, endpoint: &str) -> Result<Option<Task>, Error> {
     let mut db = store.lock()?;
     let tx = db.transaction()?;
-    let row=tx.query_row("SELECT t.id,t.execution,e.account,e.region,t.resource,t.input,t.version FROM stepfunctions_tasks t JOIN stepfunctions_executions e ON e.arn=t.execution WHERE t.claimed=0 AND t.outcome IS NULL AND t.deadline>?1 AND e.status='RUNNING' ORDER BY t.rowid LIMIT 1",[now()],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?,r.get::<_,Option<String>>(6)?))).optional()?;
+    let row=tx.query_row("SELECT t.id,t.execution,e.account,e.region,t.resource,t.input,t.version FROM stepfunctions_tasks t JOIN stepfunctions_executions e ON e.arn=t.execution WHERE t.child IS NULL AND t.claimed=0 AND t.outcome IS NULL AND t.deadline>?1 AND e.status='RUNNING' ORDER BY t.rowid LIMIT 1",[now()],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?,r.get::<_,Option<String>>(6)?))).optional()?;
     let Some((id, execution, account, region, resource, input, version)) = row else {
         return Ok(None);
     };

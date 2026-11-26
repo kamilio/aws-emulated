@@ -838,7 +838,7 @@ impl Store {
             CREATE TABLE IF NOT EXISTS stepfunctions_tasks (
                 id TEXT PRIMARY KEY, execution TEXT NOT NULL REFERENCES stepfunctions_executions(arn) ON DELETE CASCADE,
                 resource TEXT NOT NULL, input TEXT NOT NULL, deadline REAL NOT NULL,
-                claimed INTEGER NOT NULL DEFAULT 0, version TEXT, outcome TEXT, completed REAL
+                claimed INTEGER NOT NULL DEFAULT 0, version TEXT, outcome TEXT, completed REAL, child TEXT
             );
             CREATE INDEX IF NOT EXISTS stepfunctions_tasks_pending ON stepfunctions_tasks(claimed,deadline);
             CREATE TABLE IF NOT EXISTS stepfunctions_history (
@@ -846,6 +846,13 @@ impl Store {
                 id INTEGER NOT NULL, document TEXT NOT NULL, PRIMARY KEY(execution,id)
             );"
         )?;
+        #[cfg(feature = "stepfunctions")]
+        {
+            if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('stepfunctions_tasks') WHERE name='child')", [], |row|row.get::<_,bool>(0))? {
+                connection.execute("ALTER TABLE stepfunctions_tasks ADD COLUMN child TEXT", [])?;
+            }
+            connection.execute("CREATE INDEX IF NOT EXISTS stepfunctions_tasks_child ON stepfunctions_tasks(child)", [])?;
+        }
         Ok(Self {
             connection: Mutex::new(connection),
             _lock: lock,

@@ -18,7 +18,7 @@ pub(super) fn size(value: &Value) -> Result<(), Error> {
         Ok(())
     }
 }
-fn stamp(clock: f64) -> String {
+pub(super) fn stamp(clock: f64) -> String {
     chrono::DateTime::from_timestamp_millis((clock * 1000.0) as i64)
         .expect("timestamp")
         .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
@@ -129,10 +129,19 @@ fn complete(
         details = json!({"output":output.to_string(),"outputDetails":{"truncated":false}});
     }
     if let Some(error) = error {
-        doc["error"] = json!(error.code);
-        doc["cause"] = json!(error.message);
-        details = json!({"error":error.code,"cause":error.message});
+        if !error.code.is_empty() {
+            doc["error"] = json!(error.code);
+            details["error"] = json!(error.code);
+        }
+        if !error.message.is_empty() {
+            doc["cause"] = json!(error.message);
+            details["cause"] = json!(error.message);
+        }
     }
+    if status == "SUCCEEDED" {
+        doc["redriveStatusReason"] = json!("Execution is SUCCEEDED and cannot be redriven");
+    }
+    db.execute("UPDATE stepfunctions_executions SET available=?2 WHERE arn IN (SELECT execution FROM stepfunctions_tasks WHERE child=?1) AND status='RUNNING'",params![required(doc,"executionArn")?,now()])?;
     let kind = match status {
         "SUCCEEDED" => "ExecutionSucceeded",
         "ABORTED" => "ExecutionAborted",
@@ -274,10 +283,8 @@ pub(super) fn handle(
         "StopExecution" => {
             if doc["status"] == "RUNNING" {
                 let error = Error::new(
-                    input["error"].as_str().unwrap_or("ExecutionAborted"),
-                    input["cause"]
-                        .as_str()
-                        .unwrap_or("Execution stopped by caller"),
+                    input["error"].as_str().unwrap_or(""),
+                    input["cause"].as_str().unwrap_or(""),
                 );
                 let runtime: String = db.query_row(
                     "SELECT runtime FROM stepfunctions_executions WHERE arn=?1",
@@ -340,6 +347,49 @@ pub(super) fn handle(
         }
         _ => Err(Error::unsupported(action)),
     }
+}
+pub(super) fn stop_child(db: &Connection, child: &str, parent: &str) -> Result<(), Error> {
+    if !db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM stepfunctions_executions WHERE arn=?1 AND status='RUNNING')",
+        [child],
+        |row| row.get::<_, bool>(0),
+    )? {
+        return Ok(());
+    }
+    let rows = {
+        let mut statement = db.prepare("WITH RECURSIVE descendants(arn) AS (SELECT ?1 UNION SELECT t.child FROM stepfunctions_tasks t JOIN descendants d ON t.execution=d.arn WHERE t.child IS NOT NULL) SELECT e.arn,e.document,e.runtime,(SELECT t.execution FROM stepfunctions_tasks t WHERE t.child=e.arn AND t.execution IN (SELECT arn FROM descendants) LIMIT 1) FROM stepfunctions_executions e JOIN descendants d ON d.arn=e.arn WHERE e.status='RUNNING'")?;
+        statement
+            .query_map([child], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    // Mark the whole affected subtree before cancelling tasks so long chains need no recursion.
+    for (arn, _, _, _) in &rows {
+        db.execute(
+            "UPDATE stepfunctions_executions SET status='ABORTED' WHERE arn=?1",
+            [arn],
+        )?;
+    }
+    for (arn, document, runtime, owner) in rows {
+        let mut doc: Value = serde_json::from_str(&document)?;
+        branches::cancel(db, &arn, &serde_json::from_str::<Value>(&runtime)?)?;
+        let cause = format!(
+            "The Task state in AWS Step Functions execution [{}] which was managing this resource was aborted",
+            owner.as_deref().unwrap_or(parent)
+        );
+        complete(db, &mut doc, "ABORTED", None, Some(&Error::new("", cause)))?;
+        db.execute(
+            "UPDATE stepfunctions_executions SET document=?2 WHERE arn=?1",
+            params![arn, doc.to_string()],
+        )?;
+    }
+    Ok(())
 }
 fn context(doc: &Value, snapshot: &Value, runtime: &Value) -> Result<Value, Error> {
     Ok(
@@ -663,7 +713,8 @@ pub(super) fn step(
                 ));
             }
             let cached = runtime["task"].as_str().map(str::to_owned);
-            let enabled = service == "sqs" && cfg!(feature = "sqs")
+            let enabled = matches!(service, "states" | "sfn")
+                || service == "sqs" && cfg!(feature = "sqs")
                 || service == "sns" && cfg!(feature = "sns")
                 || service == "dynamodb" && cfg!(feature = "dynamodb")
                 || service == "lambda" && cfg!(feature = "lambda");
@@ -720,13 +771,40 @@ pub(super) fn step(
                     ctx,
                 )?;
                 db.execute_batch("SAVEPOINT workflow_task")?;
-                let result = task(db, ctx, resource, &input);
+                let result = if matches!(service, "states" | "sfn") {
+                    nested::start(
+                        db,
+                        ctx,
+                        required(doc, "executionArn")?,
+                        resource,
+                        &input,
+                        &state["Parameters"],
+                        clock + timeout as f64,
+                    )
+                } else {
+                    task(db, ctx, resource, &input).map(|value| (value, None))
+                };
                 if result.is_ok() {
                     db.execute_batch("RELEASE workflow_task")?;
                 } else {
                     db.execute_batch("ROLLBACK TO workflow_task; RELEASE workflow_task")?;
                 }
-                result
+                match result {
+                    Ok((submitted, Some(id))) => {
+                        runtime["task"] = json!(id);
+                        task_history(
+                            db,
+                            required(doc, "executionArn")?,
+                            resource,
+                            "Submitted",
+                            json!({"output":submitted.to_string(),"outputDetails":{"truncated":false}}),
+                            ctx,
+                        )?;
+                        return Ok(clock + timeout as f64);
+                    }
+                    Ok((result, None)) => Ok(result),
+                    Err(error) => Err(error),
+                }
             };
             match result {
                 Ok(result) => {
@@ -794,6 +872,13 @@ pub fn tick(store: &Store) -> Result<usize, Error> {
     };
     let count = rows.len();
     for (arn, account, region, document, snapshot, runtime) in rows {
+        if !tx.query_row(
+            "SELECT status='RUNNING' FROM stepfunctions_executions WHERE arn=?1",
+            [&arn],
+            |row| row.get::<_, bool>(0),
+        )? {
+            continue;
+        }
         let ctx = Context {
             account,
             region,

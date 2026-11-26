@@ -23,7 +23,7 @@ fn iteration(
 }
 pub(super) fn cancel(db: &Connection, execution: &str, runtime: &Value) -> Result<(), Error> {
     if let Some(task) = runtime["task"].as_str() {
-        db.execute("DELETE FROM stepfunctions_tasks WHERE id=?1", [task])?;
+        tasks::cancel(db, task)?;
     }
     if let Some(group) = runtime.get("group") {
         for child in group["active"].as_array().expect("active branches") {

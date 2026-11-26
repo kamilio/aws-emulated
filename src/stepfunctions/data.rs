@@ -158,6 +158,11 @@ enum Expr {
     Literal(Value),
     Call(String, Vec<Expr>),
 }
+pub(super) fn json_to_string_input(parameters: &Value) -> bool {
+    parameters["Input.$"].as_str().is_some_and(
+        |source| matches!(expression(source, 0), Ok(Expr::Call(name, _)) if name == "JsonToString"),
+    )
+}
 fn expression(source: &str, depth: usize) -> Result<Expr, Error> {
     if depth > 10 {
         return Err(runtime("At most ten nested intrinsic functions"));

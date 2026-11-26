@@ -20,6 +20,13 @@ pub(super) fn task(resource: &str) -> Result<(&str, &str, bool), Error> {
     {
         return Err(Error::unsupported("Step Functions task resource"));
     }
+    if parts.len() == 8
+        && parts[5] == "states"
+        && parts[6] == "startExecution.sync"
+        && parts[7] == "2"
+    {
+        return Ok(("states", "startExecution.sync:2", false));
+    }
     let (service, action, sdk) = if parts.len() == 8 && parts[5] == "aws-sdk" {
         (parts[6], parts[7], true)
     } else if parts.len() == 7 {
@@ -29,9 +36,16 @@ pub(super) fn task(resource: &str) -> Result<(&str, &str, bool), Error> {
             "Step Functions task integration pattern",
         ));
     };
+    if service == "states" && sdk || service == "sfn" && !sdk {
+        return Err(Error::unsupported(
+            "Step Functions task integration pattern",
+        ));
+    }
     if !matches!(
         (service, action),
         ("lambda", "invoke")
+            | ("states", "startExecution" | "startExecution.sync")
+            | ("sfn", "startExecution")
             | ("sqs", "sendMessage")
             | ("sns", "publish")
             | (
