@@ -19,7 +19,7 @@ fn task_error(error: Error, sdk: bool) -> Error {
     )
 }
 #[allow(clippy::too_many_arguments)]
-pub(super) fn start(
+pub(super) fn invoke(
     db: &Connection,
     ctx: &Context,
     parent: &str,
@@ -30,6 +30,40 @@ pub(super) fn start(
 ) -> Result<(Value, Option<String>), Error> {
     let (service, action, sdk) = definition::task(resource)?;
     debug_assert!(matches!(service, "states" | "sfn"));
+    if !input.is_object() {
+        return Err(Error::new(
+            "States.Runtime",
+            "Task parameters must be an object",
+        ));
+    }
+    if sdk
+        && matches!(
+            action,
+            "sendTaskSuccess" | "sendTaskFailure" | "sendTaskHeartbeat"
+        )
+    {
+        let mut request = json!({});
+        for (parameter, field) in [
+            ("TaskToken", "taskToken"),
+            ("Error", "error"),
+            ("Cause", "cause"),
+        ] {
+            if let Some(value) = input.get(parameter) {
+                request[field] = value.clone();
+            }
+        }
+        if action == "sendTaskSuccess" {
+            request["output"] = json!(match input.get("Output") {
+                None | Some(Value::Null) => "{}".to_owned(),
+                Some(Value::String(value)) => value.clone(),
+                Some(value) => value.to_string(),
+            });
+        }
+        let action = format!("{}{}", action[..1].to_ascii_uppercase(), &action[1..]);
+        let response = callbacks::handle(db, ctx, &action, &request)
+            .map_err(|error| task_error(error, true))?;
+        return Ok((response, None));
+    }
     let machine = input["StateMachineArn"]
         .as_str()
         .filter(|value| !value.is_empty())

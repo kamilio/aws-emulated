@@ -824,7 +824,7 @@ pub(super) fn step(
                 )?;
                 db.execute_batch("SAVEPOINT workflow_task")?;
                 let result = if matches!(service, "states" | "sfn") {
-                    nested::start(
+                    nested::invoke(
                         db,
                         ctx,
                         required(doc, "executionArn")?,

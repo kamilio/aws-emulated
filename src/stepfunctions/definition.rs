@@ -48,7 +48,10 @@ pub(super) fn task(resource: &str) -> Result<(&str, &str, bool), Error> {
                 "states",
                 "startExecution" | "startExecution.sync" | "startExecution.waitForTaskToken"
             )
-            | ("sfn", "startExecution")
+            | (
+                "sfn",
+                "startExecution" | "sendTaskSuccess" | "sendTaskFailure" | "sendTaskHeartbeat"
+            )
             | ("sqs", "sendMessage" | "sendMessage.waitForTaskToken")
             | ("sns", "publish" | "publish.waitForTaskToken")
             | (
