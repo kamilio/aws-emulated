@@ -1,0 +1,56 @@
+import json
+import os
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+from test_ecs import client
+from test_ecs_runtime import runtime,docker,empty
+from test_ecs_services import settled
+from test_servicediscovery import client as discovery
+from test_ecs_discovery import dns_address
+from test_route53_dns import query,values
+
+pytestmark=pytest.mark.skipif(os.environ.get('AWS_MOCK_TEST_ECS')!='1',reason='Requires Docker')
+
+
+def test_terraform_ecs_cloud_map_registers_native_tasks_import_update_restart_destroy(runtime,emulator,tmp_path):
+    process,endpoint,_,owner=runtime
+    process.terminate();process.wait(timeout=15);process,_,_=emulator('--dns-bind','127.0.0.1:0')
+    api,cloud=client(endpoint),discovery(endpoint)
+    terraform=str(Path('.tools/terraform').resolve());work=tmp_path/'terraform'
+    shutil.copytree('tests/terraform/ecs-discovery',work,ignore=shutil.ignore_patterns('.terraform','terraform.tfstate*'))
+    variables=['-var=endpoint='+endpoint]
+    def run(*args,variables=variables):
+        result=subprocess.run([terraform,args[0],'-input=false','-no-color',*variables,*args[1:]],cwd=work,text=True,capture_output=True,timeout=180)
+        assert result.returncode==0,result.stdout+result.stderr
+        return result.stdout+result.stderr
+    def output():return {k:v['value'] for k,v in json.loads(subprocess.check_output([terraform,'output','-json'],cwd=work)).items()}
+    def tasks():
+        ids=api.list_tasks(cluster='local-discovery',serviceName='app')['taskArns']
+        return api.describe_tasks(cluster='local-discovery',tasks=ids)['tasks'] if ids else []
+    def check(count,port):
+        deployed=tasks();instances=cloud.discover_instances(NamespaceName='terraform.internal',ServiceName='app')['Instances']
+        assert len(deployed)==len(instances)==count
+        assert {v['InstanceId'] for v in instances}=={t['taskArn'].rsplit('/',1)[1] for t in deployed}
+        host,dns_port=dns_address(endpoint)
+        assert values(query(host,dns_port,'app.terraform.internal','SRV'))=={f'1 1 {port} '+v['InstanceId']+'.app.terraform.internal.' for v in instances}
+        # Each discovered address reaches the real application's listener.
+        for value in instances:
+            address=value['Attributes']['AWS_INSTANCE_IPV4'];assert value['Attributes']['AWS_INSTANCE_PORT']==str(port)
+            result=docker('exec',deployed[0]['containers'][0]['runtimeId'],'python3','-c',f"import urllib.request;print(urllib.request.urlopen('http://{address}:{port}').status)")
+            assert result.strip()=='200'
+        return {v['taskArn']:v['containers'][0]['runtimeId'] for v in deployed}
+    run('init','-lockfile=readonly',variables=[]);run('apply','-auto-approve');first=output();check(1,8080)
+    assert 'No changes' in run('plan','-detailed-exitcode')
+    variables+=['-var=environment=staging','-var=desired_count=2','-var=port=9090']
+    run('apply','-auto-approve');assert output()==first;native=check(2,9090)
+    assert 'No changes' in run('plan','-detailed-exitcode')
+    subprocess.run([terraform,'state','rm','aws_ecs_service.app'],cwd=work,capture_output=True,check=True)
+    run('import','aws_ecs_service.app','local-discovery/app');run('apply','-auto-approve')
+    assert check(2,9090)==native
+    process.kill();process.wait(timeout=15);emulator();settled(api,'app',cluster='local-discovery')
+    assert check(2,9090)==native and 'No changes' in run('plan','-detailed-exitcode')
+    run('destroy','-auto-approve');empty(owner)
+    assert api.list_clusters()['clusterArns']==[] and cloud.list_namespaces()['Namespaces']==[] and cloud.list_services()['Services']==[]

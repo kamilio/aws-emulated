@@ -134,6 +134,7 @@ impl Tasks {
                 }
                 validate_run(&launch_request, &definition)?;
                 let mut service_balancers = json!([]);
+                let mut service_registries = json!([]);
                 if service {
                     let service_name = required(input, "group")?
                         .strip_prefix("service:")
@@ -154,6 +155,7 @@ impl Tasks {
                         &doc.ok_or_else(|| invalid("Service no longer exists"))?,
                     )?;
                     service_balancers = doc["loadBalancers"].clone();
+                    service_registries = doc["serviceRegistries"].clone();
                     if doc["status"] != "ACTIVE"
                         || doc["desiredCount"] == 0
                         || doc["deployments"][0]["id"] != input["startedBy"]
@@ -236,7 +238,7 @@ impl Tasks {
                         }
                         task["tags"] = tags(&json!(inherited))?;
                     }
-                    let mut internal = json!({"definition":definition,"names":names,"cleaned":false,"loadBalancers":service_balancers});
+                    let mut internal = json!({"definition":definition,"names":names,"cleaned":false,"loadBalancers":service_balancers,"serviceRegistries":service_registries});
                     if let Some(service) = &service_arn {
                         internal["serviceArn"] = json!(service);
                     }
@@ -362,6 +364,7 @@ impl Tasks {
                         .get("reason")
                         .cloned()
                         .unwrap_or(json!("Task stopped by user"));
+                    discovery::remove(&tx, &task)?;
                     save_task(&tx, &task)?;
                 }
                 json!({"task":task})
@@ -464,6 +467,14 @@ impl Tasks {
         {
             return Err(Error::unsupported(
                 "ECS load balancers require the ELBv2 module",
+            ));
+        }
+        if discovery::configured(&internal)
+            && !cfg!(feature = "servicediscovery")
+            && task["desiredStatus"] == "RUNNING"
+        {
+            return Err(Error::unsupported(
+                "ECS service discovery requires the Cloud Map module",
             ));
         }
         let definitions = internal["definition"]["containerDefinitions"]
@@ -731,6 +742,12 @@ impl Tasks {
             }
             states[index] = state;
         }
+        if task["desiredStatus"] == "STOPPED" {
+            let mut db = self.store.lock()?;
+            let tx = db.transaction()?;
+            discovery::remove(&tx, &task)?;
+            tx.commit()?;
+        }
         let draining = balancers::drain(self, &task, &internal)?;
         let stopping = task["desiredStatus"] == "STOPPED" && !draining;
         for &index in order.iter().rev() {
@@ -854,6 +871,7 @@ impl Tasks {
                 }
             }
             balancers::register(&tx, &task, &internal)?;
+            discovery::sync(&tx, &task, &internal)?;
             if task != latest {
                 task["version"] = json!(latest["version"].as_u64().unwrap_or(0) + 1);
                 save_task(&tx, &task)?;

@@ -1,6 +1,6 @@
 //! Persistent Cloud Map namespaces, service registrations and DNS discovery.
 mod dns;
-mod instances;
+pub(crate) mod instances;
 mod namespaces;
 mod services;
 mod wire;
@@ -63,7 +63,7 @@ fn resource_id<'a>(ctx: &Context, kind: &str, value: &'a str) -> Result<&'a str,
         Ok(value)
     }
 }
-fn namespace(db: &Connection, ctx: &Context, id: &str) -> Result<Value, Error> {
+pub(crate) fn namespace(db: &Connection, ctx: &Context, id: &str) -> Result<Value, Error> {
     let id = resource_id(ctx, "namespace", id)?;
     let saved: Option<String> = db
         .query_row(
@@ -80,7 +80,7 @@ fn namespace(db: &Connection, ctx: &Context, id: &str) -> Result<Value, Error> {
     )?);
     Ok(doc)
 }
-fn service(db: &Connection, ctx: &Context, id: &str) -> Result<Value, Error> {
+pub(crate) fn service(db: &Connection, ctx: &Context, id: &str) -> Result<Value, Error> {
     let id = resource_id(ctx, "service", id)?;
     let saved:Option<String>=db.query_row("SELECT s.document FROM discovery_services s JOIN discovery_namespaces n ON n.id=s.namespace WHERE n.account=?1 AND n.region=?2 AND s.id=?3",params![ctx.account,ctx.region,id],|r|r.get(0)).optional()?;
     let mut doc: Value = serde_json::from_str(&saved.ok_or_else(|| missing("Service"))?)?;
@@ -330,6 +330,14 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
         }
         _ => return Err(Error::unsupported(action)),
     };
+    if action == "RegisterInstance" {
+        // An explicit API replacement takes ownership from the ECS scheduler.
+        let sid = resource_id(ctx, "service", required(input, "ServiceId")?)?;
+        tx.execute(
+            "DELETE FROM discovery_ecs_instances WHERE service=?1 AND id=?2",
+            params![sid, required(input, "InstanceId")?],
+        )?;
+    }
     if let Some(token) = token {
         tx.execute("INSERT INTO discovery_requests(account,region,action,token,input,output) VALUES(?1,?2,?3,?4,?5,?6)",params![ctx.account,ctx.region,action,token,input.to_string(),output.to_string()])?;
     }

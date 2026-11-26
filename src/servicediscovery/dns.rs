@@ -43,7 +43,7 @@ pub(super) fn sync(db: &Connection, ctx: &Context, service: &Value) -> Result<()
             .entry(key)
             .or_insert_with(|| (routing.to_owned(), vec![]))
             .1
-            .push(json!({"record":record,"health":health}));
+            .push(json!({"record":record,"health":health,"instance":id}));
         Ok(())
     };
     for (instance, health) in instances::rows(db, sid)? {

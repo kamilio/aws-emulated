@@ -11,6 +11,7 @@ mod credentials;
 mod definitions;
 mod dependencies;
 mod deployments;
+mod discovery;
 mod forward;
 mod health;
 mod images;

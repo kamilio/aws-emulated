@@ -174,7 +174,7 @@ fn discover(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Resu
         json!({"InstancesRevision":revision,"Instances":rows.into_iter().map(|(doc,health)|json!({"InstanceId":doc["Id"],"NamespaceName":name,"ServiceName":service_name,"HealthStatus":health,"Attributes":doc["Attributes"]})).collect::<Vec<_>>()}),
     )
 }
-pub(super) fn handle(
+pub(crate) fn handle(
     db: &Connection,
     ctx: &Context,
     action: &str,

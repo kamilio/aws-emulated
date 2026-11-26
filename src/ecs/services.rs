@@ -74,6 +74,7 @@ pub(crate) fn handle(
             settings["capacityProviderStrategy"] = capacity::resolve(&cluster, input)?;
             update(&mut doc, &settings, &definition)?;
             balancers::validate(db, ctx, &doc, &definition)?;
+            discovery::validate(db, ctx, &doc, &definition)?;
             if definition["networkMode"] == "awsvpc" {
                 network::resources(db, ctx, &request(&doc))?;
             }
@@ -157,6 +158,7 @@ pub(crate) fn handle(
             }
             update(&mut doc, input, &definition)?;
             balancers::validate(db, ctx, &doc, &definition)?;
+            discovery::validate(db, ctx, &doc, &definition)?;
             if definition["networkMode"] == "awsvpc" {
                 network::resources(db, ctx, &request(&doc))?;
             }
@@ -166,6 +168,7 @@ pub(crate) fn handle(
                     "networkConfiguration",
                     "platformVersion",
                     "loadBalancers",
+                    "serviceRegistries",
                 ]
                 .iter()
                 .any(|field| before[*field] != doc[*field])
@@ -214,7 +217,6 @@ fn doc_count(input: &Value, doc: &Value) -> Result<Value, Error> {
 }
 fn update(doc: &mut Value, input: &Value, definition: &Value) -> Result<(), Error> {
     for field in [
-        "serviceRegistries",
         "placementConstraints",
         "placementStrategy",
         "volumeConfigurations",
@@ -260,6 +262,9 @@ fn update(doc: &mut Value, input: &Value, definition: &Value) -> Result<(), Erro
             return Err(invalid("Invalid healthCheckGracePeriodSeconds"));
         }
         doc["healthCheckGracePeriodSeconds"] = value.clone();
+    }
+    if let Some(value) = input.get("serviceRegistries") {
+        doc["serviceRegistries"] = value.clone();
     }
     if let Some(value) = input.get("loadBalancers") {
         doc["loadBalancers"] = value.clone();
@@ -460,6 +465,15 @@ fn reconcile_one(tasks: &Tasks, ctx: &Context, cluster: &str, arn: &str) -> Resu
         {
             return Err(Error::unsupported(
                 "ECS load balancers require the ELBv2 module",
+            ));
+        }
+        if !cfg!(feature = "servicediscovery")
+            && discovery::configured(&doc)
+            && doc["status"] == "ACTIVE"
+            && doc["desiredCount"].as_u64().unwrap_or(0) > 0
+        {
+            return Err(Error::unsupported(
+                "ECS service discovery requires the Cloud Map module",
             ));
         }
         if internal["retryAt"].as_f64().unwrap_or(0.0) > now() {
