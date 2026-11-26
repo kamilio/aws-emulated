@@ -12,7 +12,7 @@ pub(super) fn tag(value: &str) -> bool {
             c.is_ascii_alphanumeric() || c == b'_' || (i > 0 && matches!(c, b'.' | b'-'))
         })
 }
-fn wildcard(pattern: &str, value: &str) -> bool {
+pub(super) fn wildcard(pattern: &str, value: &str) -> bool {
     let pattern = format!(
         "^{}$",
         pattern

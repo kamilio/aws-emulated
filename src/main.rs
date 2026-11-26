@@ -381,6 +381,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         })
     };
+    #[cfg(feature = "ecr")]
+    let ecr_lifecycle_monitor = {
+        let app = Arc::downgrade(&app);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
+            loop {
+                interval.tick().await;
+                let Some(app) = app.upgrade() else { break };
+                if let Err(error) = aws_mock::ecr::expire(&app.store) {
+                    tracing::error!(%error, "ECR lifecycle expiration failed");
+                }
+            }
+        })
+    };
     #[cfg(feature = "s3")]
     let lifecycle_monitor = {
         let app = Arc::downgrade(&app);
@@ -684,6 +698,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     event_worker.abort();
     #[cfg(feature = "eventbridge")]
     let _ = event_worker.await;
+    #[cfg(feature = "ecr")]
+    ecr_lifecycle_monitor.abort();
+    #[cfg(feature = "ecr")]
+    let _ = ecr_lifecycle_monitor.await;
     #[cfg(feature = "s3")]
     lifecycle_monitor.abort();
     #[cfg(feature = "s3")]

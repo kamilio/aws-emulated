@@ -10,6 +10,8 @@ use std::collections::BTreeMap;
 
 mod blobs;
 mod images;
+mod lifecycle;
+pub use lifecycle::expire;
 pub mod registry;
 
 /// Open the ECR API and streaming Docker registry without other services.
@@ -503,6 +505,9 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                 text
             };
             json!({"registryId":ctx.account,"repositoryName":document["repositoryName"],(field):text})
+        }
+        "PutLifecyclePolicy" | "GetLifecyclePolicy" | "DeleteLifecyclePolicy" => {
+            lifecycle::api(&tx, ctx, action, input)?
         }
         _ => images::api(&tx, ctx, action, input)?,
     };

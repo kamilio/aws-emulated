@@ -7,6 +7,10 @@ terraform {
 variable "endpoint" { type = string }
 variable "environment" { default = "development" }
 variable "mutability" { default = "MUTABLE" }
+variable "keep_images" {
+  type    = number
+  default = 10
+}
 provider "aws" {
   region                      = "us-east-1"
   access_key                  = "test"
@@ -30,7 +34,12 @@ resource "aws_ecr_repository" "app" {
 }
 resource "aws_ecr_repository_policy" "app" {
   repository = aws_ecr_repository.app.name
-  policy = jsonencode({ Version = "2012-10-17", Statement = [{ Sid = "ReadImages", Effect = "Allow", Principal = { AWS = "arn:aws:iam::000000000000:root" }, Action = ["ecr:BatchGetImage", "ecr:GetDownloadUrlForLayer"] }] })
+  policy     = jsonencode({ Version = "2012-10-17", Statement = [{ Sid = "ReadImages", Effect = "Allow", Principal = { AWS = "arn:aws:iam::000000000000:root" }, Action = ["ecr:BatchGetImage", "ecr:GetDownloadUrlForLayer"] }] })
 }
 data "aws_ecr_repository" "app" { name = aws_ecr_repository.app.name }
 output "repository_url" { value = data.aws_ecr_repository.app.repository_url }
+
+resource "aws_ecr_lifecycle_policy" "app" {
+  repository = aws_ecr_repository.app.name
+  policy     = jsonencode({ rules = [{ rulePriority = 1, description = "Keep recent images", selection = { tagStatus = "any", countType = "imageCountMoreThan", countNumber = var.keep_images }, action = { type = "expire" } }] })
+}
