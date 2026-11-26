@@ -1,6 +1,7 @@
 //! Persistent local IAM identities, policies, groups, and instance profiles.
 mod entities;
 mod policies;
+mod service_linked;
 use crate::iam_catalog::catalog;
 use crate::{Context, Error, Store};
 use axum::http::StatusCode;
@@ -15,7 +16,11 @@ use std::collections::BTreeMap;
 pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
     let mut db = store.lock()?;
     let tx = db.transaction()?;
+    service_linked::guard(&tx, ctx, action, input)?;
     let result = match action {
+        "CreateServiceLinkedRole"
+        | "DeleteServiceLinkedRole"
+        | "GetServiceLinkedRoleDeletionStatus" => service_linked::handle(&tx, ctx, action, input)?,
         "CreateUser" | "CreateRole" | "CreateGroup" | "CreateInstanceProfile" => {
             let kind = action.strip_prefix("Create").expect("create");
             let name = required(input, &format!("{kind}Name"))?;
@@ -342,6 +347,7 @@ fn remove(db: &Connection, ctx: &Context, kind: &str, name: &str) -> Result<(), 
 fn present(db: &Connection, ctx: &Context, kind: &str, value: &Value) -> Result<Value, Error> {
     let mut result = value.clone();
     for key in [
+        "ServiceLinkedRole",
         "InlinePolicies",
         "AttachedPolicies",
         "Groups",

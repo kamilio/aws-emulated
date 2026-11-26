@@ -1,0 +1,238 @@
+use super::*;
+
+const DELETION: &str = "ServiceLinkedRoleDeletion";
+
+fn invalid(message: impl Into<String>) -> Error {
+    iam_error("InvalidInput", message, StatusCode::BAD_REQUEST)
+}
+
+fn service(name: &str) -> Result<(&'static str, &'static str), Error> {
+    match name {
+        "autoscaling.amazonaws.com" => Ok((
+            "AWSServiceRoleForAutoScaling",
+            "AutoScalingServiceRolePolicy",
+        )),
+        "ecs.amazonaws.com" => Ok(("AWSServiceRoleForECS", "AmazonECSServiceRolePolicy")),
+        "elasticloadbalancing.amazonaws.com" => Ok((
+            "AWSServiceRoleForElasticLoadBalancing",
+            "AWSElasticLoadBalancingServiceRolePolicy",
+        )),
+        "rds.amazonaws.com" => Ok(("AWSServiceRoleForRDS", "AmazonRDSServiceRolePolicy")),
+        "kafka.amazonaws.com" => Ok(("AWSServiceRoleForKafka", "KafkaServiceRolePolicy")),
+        "elasticache.amazonaws.com" => Ok((
+            "AWSServiceRoleForElastiCache",
+            "ElastiCacheServiceRolePolicy",
+        )),
+        _ => Err(invalid("This service-linked role is not supported")),
+    }
+}
+
+pub(super) fn guard(
+    db: &Connection,
+    ctx: &Context,
+    action: &str,
+    input: &Value,
+) -> Result<(), Error> {
+    if !matches!(
+        action,
+        "DeleteRole"
+            | "UpdateRole"
+            | "UpdateRoleDescription"
+            | "UpdateAssumeRolePolicy"
+            | "AttachRolePolicy"
+            | "DetachRolePolicy"
+            | "PutRolePolicy"
+            | "DeleteRolePolicy"
+            | "PutRolePermissionsBoundary"
+            | "DeleteRolePermissionsBoundary"
+            | "AddRoleToInstanceProfile"
+    ) {
+        return Ok(());
+    }
+    let Some(name) = string(input, "RoleName") else {
+        return Ok(());
+    };
+    let role = load(db, ctx, "Role", name)?;
+    if role.get("ServiceLinkedRole").is_none() {
+        return Ok(());
+    }
+    if matches!(action, "UpdateRole" | "UpdateRoleDescription")
+        && input.get("MaxSessionDuration").is_none()
+    {
+        description(input)?;
+        return Ok(());
+    }
+    Err(iam_error(
+        "UnmodifiableEntity",
+        "Service-linked role permissions and trust are managed by the service; use DeleteServiceLinkedRole to delete it",
+        StatusCode::BAD_REQUEST,
+    ))
+}
+
+fn description(input: &Value) -> Result<(), Error> {
+    if string(input, "Description").is_some_and(|s| s.chars().count() > 1000 || s.contains('\0')) {
+        return Err(invalid(
+            "Role description must contain at most 1000 characters without NUL",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn handle(
+    db: &Connection,
+    ctx: &Context,
+    action: &str,
+    input: &Value,
+) -> Result<Value, Error> {
+    if action == "CreateServiceLinkedRole" {
+        let principal = required(input, "AWSServiceName")?;
+        let (base, policy_name) = service(principal)?;
+        let name = if let Some(suffix) = string(input, "CustomSuffix") {
+            if principal != "autoscaling.amazonaws.com" {
+                return Err(invalid(
+                    "Custom suffixes are supported only for Auto Scaling service-linked roles",
+                ));
+            }
+            valid_name(suffix, 64).map_err(|e| invalid(e.message))?;
+            format!("{base}_{suffix}")
+        } else {
+            base.to_owned()
+        };
+        valid_name(&name, 64).map_err(|e| invalid(e.message))?;
+        description(input)?;
+        if find(db, ctx, "Role", &name)?.is_some() {
+            return Err(invalid("The service-linked role name is already in use"));
+        }
+        let policy_arn = format!(
+            "arn:{}:iam::aws:policy/aws-service-role/{policy_name}",
+            ctx.partition()
+        );
+        policy(db, ctx, &policy_arn)?;
+        let path = format!("/aws-service-role/{principal}/");
+        let trust = json!({"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":principal},"Action":"sts:AssumeRole"}]}).to_string();
+        let mut role = json!({"RoleName":name,"RoleId":identifier("AROA"),"Path":path,"Arn":format!("arn:{}:iam::{}:role{path}{name}",ctx.partition(),ctx.account),"CreateDate":now(),"Tags":[],"InlinePolicies":{},"AttachedPolicies":[policy_arn],"AssumeRolePolicyDocument":trust,"MaxSessionDuration":3600,"ServiceLinkedRole":principal});
+        if let Some(value) = string(input, "Description") {
+            role["Description"] = json!(value);
+        }
+        save(db, ctx, "Role", &name, &role)?;
+        return Ok(json!({"Role":present(db,ctx,"Role",&role)?}));
+    }
+    if action == "DeleteServiceLinkedRole" {
+        let role = load(db, ctx, "Role", required(input, "RoleName")?)?;
+        let principal = string(&role, "ServiceLinkedRole")
+            .ok_or_else(|| missing("The service-linked role does not exist"))?;
+        for task in all(db, ctx, DELETION)? {
+            if task["RoleId"] == role["RoleId"] && task["Status"] == "IN_PROGRESS" {
+                return Ok(json!({"DeletionTaskId":task["DeletionTaskId"]}));
+            }
+        }
+        let id = format!(
+            "task/aws-service-role/{principal}/{}/{}",
+            required(&role, "RoleName")?,
+            uuid::Uuid::new_v4()
+        );
+        let task = json!({"DeletionTaskId":id,"RoleName":role["RoleName"],"RoleId":role["RoleId"],"Status":"IN_PROGRESS"});
+        save(db, ctx, DELETION, &id, &task)?;
+        return Ok(json!({"DeletionTaskId":id}));
+    }
+    let id = required(input, "DeletionTaskId")?;
+    let mut task = load(db, ctx, DELETION, id)?;
+    if task["Status"] == "IN_PROGRESS" {
+        let role = find(db, ctx, "Role", required(&task, "RoleName")?)?;
+        if let Some(role) = role.filter(|role| role["RoleId"] == task["RoleId"]) {
+            let usage = usage(db, ctx, &role)?;
+            if usage.is_empty() {
+                remove(db, ctx, "Role", required(&role, "RoleName")?)?;
+                task["Status"] = json!("SUCCEEDED");
+            } else {
+                task["Status"] = json!("FAILED");
+                task["Reason"] = json!({"Reason":"Delete dependent service resources before deleting this role","RoleUsageList":usage});
+            }
+        } else {
+            // A completed deletion must never remove a replacement role with the same name.
+            task["Status"] = json!("SUCCEEDED");
+        }
+        save(db, ctx, DELETION, id, &task)?;
+    }
+    let mut result = json!({"Status":task["Status"]});
+    if let Some(reason) = task.get("Reason") {
+        result["Reason"] = reason.clone();
+    }
+    Ok(result)
+}
+
+fn usage(db: &Connection, ctx: &Context, role: &Value) -> Result<Vec<Value>, Error> {
+    let (table, query, field) = match required(role, "ServiceLinkedRole")? {
+        "autoscaling.amazonaws.com" => (
+            "autoscaling_groups",
+            "SELECT region,document FROM autoscaling_groups WHERE account=?1",
+            "AutoScalingGroupARN",
+        ),
+        "ecs.amazonaws.com" => (
+            "ecs_clusters",
+            "SELECT region,document FROM ecs_clusters WHERE account=?1 AND json_extract(document,'$.status')!='INACTIVE'",
+            "clusterArn",
+        ),
+        "elasticloadbalancing.amazonaws.com" => (
+            "elbv2_resources",
+            "SELECT region,document FROM elbv2_resources WHERE account=?1 AND kind='loadbalancer'",
+            "LoadBalancerArn",
+        ),
+        "rds.amazonaws.com" => (
+            "rds_resources",
+            "SELECT region,document FROM rds_resources WHERE account=?1 AND kind='db'",
+            "DBInstanceArn",
+        ),
+        "kafka.amazonaws.com" => (
+            "msk_clusters",
+            "SELECT region,info FROM msk_clusters WHERE account=?1",
+            "clusterArn",
+        ),
+        "elasticache.amazonaws.com" => (
+            "elasticache_resources",
+            "SELECT region,document FROM elasticache_resources WHERE account=?1 AND kind IN ('cluster','replicationgroup')",
+            "ARN",
+        ),
+        _ => return Err(invalid("Unknown service-linked role")),
+    };
+    let exists: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+        [table],
+        |r| r.get(0),
+    )?;
+    if !exists {
+        return Ok(vec![]);
+    }
+    let mut regions: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut statement = db.prepare(query)?;
+    for row in statement.query_map([&ctx.account], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    })? {
+        let (region, document) = row?;
+        if (Context {
+            region: region.clone(),
+            ..ctx.clone()
+        })
+        .partition()
+            != ctx.partition()
+        {
+            continue;
+        }
+        let document: Value = serde_json::from_str(&document)?;
+        if table == "autoscaling_groups" && document["ServiceLinkedRoleARN"] != role["Arn"] {
+            continue;
+        }
+        regions
+            .entry(region)
+            .or_default()
+            .push(required(&document, field)?.into());
+    }
+    Ok(regions
+        .into_iter()
+        .map(|(region, mut resources)| {
+            resources.sort();
+            resources.dedup();
+            json!({"Region":region,"Resources":resources})
+        })
+        .collect())
+}
