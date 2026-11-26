@@ -558,12 +558,13 @@ async fn run(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<Value, Erro
         if mapping["Ebs.Encrypted"] == "true" || mapping.get("Ebs.KmsKeyId").is_some() {
             return Err(Error::unsupported("Encrypted EBS volumes"));
         }
+        let volume_type = mapping["Ebs.VolumeType"].as_str().unwrap_or("gp3");
         let size = mapping["Ebs.VolumeSize"]
             .as_str()
             .unwrap_or("8")
             .parse::<u64>()
             .ok()
-            .filter(|size| *size >= 3 && *size <= 16384)
+            .filter(|size| *size >= 1 && *size <= if volume_type == "gp3" { 65536 } else { 16384 })
             .ok_or_else(|| invalid("Invalid root volume size"))?;
         let id = new_id("i");
         let bytes = uuid::Uuid::new_v4().into_bytes();
@@ -616,7 +617,6 @@ async fn run(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<Value, Erro
             .map(boolean)
             .transpose()?
             .unwrap_or(true);
-        let volume_type = mapping["Ebs.VolumeType"].as_str().unwrap_or("gp3");
         let (iops, throughput) = match volume_type {
             "gp3" => {
                 let iops = mapping["Ebs.Iops"]
@@ -633,6 +633,7 @@ async fn run(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<Value, Erro
                     .ok()
                     .filter(|value| (125..=2000).contains(value))
                     .ok_or_else(|| invalid("Invalid gp3 throughput"))?;
+                volumes::validate_gp3(size, iops, throughput)?;
                 (iops, Some(throughput))
             }
             "gp2" => {

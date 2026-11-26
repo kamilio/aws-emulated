@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 from botocore.exceptions import ClientError
-from test_instances import ec2_client, vm_tools
+from test_instances import AMI, ec2_client, vm_tools
 from test_sns import client
 
 
@@ -32,22 +32,22 @@ def disk_io(qemu_img,path,command):
 def test_ebs_real_storage_growth_configuration_and_restart(emulator,vm_tools,kind):
     _,qemu_img,_=vm_tools
     process,endpoint,database=emulator('--qemu-img',qemu_img);api=ec2_client(endpoint)
-    options={'Iops':4000,'Throughput':250} if kind=='gp3' else {}
+    options={'Iops':3000,'Throughput':250} if kind=='gp3' else {}
     volume=api.create_volume(AvailabilityZone='us-east-1a',Size=1,VolumeType=kind,ClientToken='persistent-disk',TagSpecifications=[{'ResourceType':'volume','Tags':[{'Key':'Name','Value':'development-data'}]}],**options)
     id=volume['VolumeId'];path=database.with_suffix('.ec2')/id/'volume.qcow2'
     assert volume['State']=='available' and volume['Size']==1 and not volume['Encrypted']
     assert image_info(qemu_img,path)['virtual-size']==1024**3
     disk_io(qemu_img,path,'write -P 0x5a 4096 4096')
-    changed=api.modify_volume(VolumeId=id,Size=2,VolumeType='gp3',Iops=5000,Throughput=300)['VolumeModification']
-    assert changed['ModificationState']=='completed' and changed['TargetSize']==2 and changed['OriginalSize']==1 and changed['Progress']==100
-    assert image_info(qemu_img,path)['virtual-size']==2*1024**3
+    changed=api.modify_volume(VolumeId=id,Size=10,VolumeType='gp3',Iops=5000,Throughput=300)['VolumeModification']
+    assert changed['ModificationState']=='completed' and changed['TargetSize']==10 and changed['OriginalSize']==1 and changed['Progress']==100
+    assert image_info(qemu_img,path)['virtual-size']==10*1024**3
     disk_io(qemu_img,path,'read -P 0x5a 4096 4096')
     process.kill();process.wait(timeout=10);emulator()
     read=api.describe_volumes(VolumeIds=[id])['Volumes'][0]
-    assert read['Size']==2 and read['Iops']==5000 and read['Throughput']==300 and read['VolumeType']=='gp3'
+    assert read['Size']==10 and read['Iops']==5000 and read['Throughput']==300 and read['VolumeType']=='gp3'
     assert api.describe_volumes_modifications(VolumeIds=[id])['VolumesModifications'][0]['ModificationState']=='completed'
     assert api.describe_volumes(Filters=[{'Name':'tag:Name','Values':['development-*']}])['Volumes'][0]['VolumeId']==id
-    assert api.describe_volumes(Filters=[{'Name':'volume-type','Values':['gp3']},{'Name':'size','Values':['2']},{'Name':'encrypted','Values':['false']}])['Volumes'][0]['VolumeId']==id
+    assert api.describe_volumes(Filters=[{'Name':'volume-type','Values':['gp3']},{'Name':'size','Values':['10']},{'Name':'encrypted','Values':['false']}])['Volumes'][0]['VolumeId']==id
     disk_io(qemu_img,path,'read -P 0x5a 4096 4096')
     with pytest.raises(ClientError):api.modify_volume(VolumeId=id,Size=1)
     api.modify_volume(VolumeId=id,VolumeType='gp2')
@@ -78,7 +78,7 @@ def test_ebs_zone_ids_validation_and_no_side_effects(emulator,vm_tools):
     zone=api.describe_availability_zones()['AvailabilityZones'][0]
     volume=api.create_volume(AvailabilityZoneId=zone['ZoneId'],Size=1)
     assert volume['AvailabilityZone']==zone['ZoneName']
-    bad=[{'Size':0},{'VolumeType':'io2'},{'Encrypted':True},{'KmsKeyId':'key'},{'SnapshotId':'snap-00000000000000001'},{'MultiAttachEnabled':True},{'VolumeType':'gp3','Iops':2999},{'VolumeType':'gp3','Throughput':2001},{'AvailabilityZone':'us-west-2a'},{'AvailabilityZoneId':zone['ZoneId'],'AvailabilityZone':'us-east-1b'}]
+    bad=[{'Size':0},{'VolumeType':'io2'},{'Encrypted':True},{'KmsKeyId':'key'},{'SnapshotId':'snap-00000000000000001'},{'MultiAttachEnabled':True},{'VolumeType':'gp3','Iops':2999},{'VolumeType':'gp3','Throughput':2001},{'VolumeType':'gp3','Iops':3001},{'VolumeType':'gp3','Throughput':751},{'AvailabilityZone':'us-west-2a'},{'AvailabilityZoneId':zone['ZoneId'],'AvailabilityZone':'us-east-1b'}]
     for options in bad:
         with pytest.raises(ClientError):api.create_volume(**{'AvailabilityZone':'us-east-1a','Size':1,**options})
     assert len(api.describe_volumes()['Volumes'])==1
@@ -130,3 +130,40 @@ def test_ebs_delete_failed_intent_does_not_remove_disk(emulator,vm_tools):
     assert api.describe_volumes(VolumeIds=[volume])['Volumes'][0]['State']=='available'
     with sqlite3.connect(database) as db:db.execute('DROP TRIGGER fail_volume_intent')
     api.delete_volume(VolumeId=volume);assert not path.exists()
+
+
+def test_gp3_performance_limits_reject_changes_before_touching_disk(emulator, vm_tools):
+    _, qemu_img, _ = vm_tools
+    _, endpoint, database = emulator("--qemu-img", qemu_img)
+    api = ec2_client(endpoint)
+    volume = api.create_volume(AvailabilityZone="us-east-1a", Size=1, VolumeType="gp3")["VolumeId"]
+    disk = database.with_suffix(".ec2") / volume / "volume.qcow2"
+    for options in [{"Iops": 3001}, {"Throughput": 751}, {"Size": 10, "Iops": 5001}, {"Size": 10, "Iops": 5000, "Throughput": 1251}]:
+        with pytest.raises(ClientError):
+            api.modify_volume(VolumeId=volume, **options)
+        assert api.describe_volumes(VolumeIds=[volume])["Volumes"][0]["Size"] == 1
+        assert image_info(qemu_img, disk)["virtual-size"] == 1024**3
+        assert not api.describe_volumes_modifications(VolumeIds=[volume])["VolumesModifications"]
+    api.modify_volume(VolumeId=volume, Size=16, Iops=8000, Throughput=2000)
+    api.modify_volume(VolumeId=volume, Size=65536, Iops=80000, Throughput=2000)
+    assert image_info(qemu_img, disk)["virtual-size"] == 65536 * 1024**3
+    with pytest.raises(ClientError):
+        api.modify_volume(VolumeId=volume, VolumeType="gp2")
+    api.delete_volume(VolumeId=volume)
+
+
+def test_root_gp3_performance_limits_do_not_allocate_resources(emulator, vm_tools):
+    qemu, qemu_img, image = vm_tools
+    _, endpoint, database = emulator("--qemu", qemu, "--qemu-img", qemu_img, "--ec2-image", f"{AMI}={image}")
+    api = ec2_client(endpoint)
+    vpc = api.create_vpc(CidrBlock="10.99.0.0/16")["Vpc"]["VpcId"]
+    subnet = api.create_subnet(VpcId=vpc, CidrBlock="10.99.0.0/24")["Subnet"]["SubnetId"]
+    for options in [{"Iops": 4001}, {"Iops": 4000, "Throughput": 1001}]:
+        with pytest.raises(ClientError):
+            api.run_instances(ImageId=AMI, InstanceType="t3.micro", MinCount=1, MaxCount=1, SubnetId=subnet, BlockDeviceMappings=[{"DeviceName": "/dev/vda", "Ebs": {"VolumeSize": 8, "VolumeType": "gp3", **options}}])
+        assert not api.describe_volumes()["Volumes"]
+        assert not api.describe_instances()["Reservations"]
+        assert not api.describe_network_interfaces()["NetworkInterfaces"]
+        assert not list(database.with_suffix(".ec2").iterdir())
+    api.delete_subnet(SubnetId=subnet)
+    api.delete_vpc(VpcId=vpc)

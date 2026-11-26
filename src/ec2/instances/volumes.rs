@@ -62,20 +62,20 @@ fn settings(input: &Value, previous: Option<&Value>) -> Result<Value, Error> {
             return Err(Error::unsupported(&format!("EBS {key}")));
         }
     }
+    let kind = input["VolumeType"]
+        .as_str()
+        .or_else(|| previous.and_then(|v| v["volumeType"].as_str()))
+        .unwrap_or("gp2");
     let size = number(
         input,
         "Size",
         previous.and_then(|v| v["size"].as_u64()),
         1,
-        16384,
+        if kind == "gp3" { 65536 } else { 16384 },
     )?;
     if previous.is_some_and(|v| v["size"].as_u64().is_some_and(|old| size < old)) {
         return Err(invalid("EBS volumes cannot shrink"));
     }
-    let kind = input["VolumeType"]
-        .as_str()
-        .or_else(|| previous.and_then(|v| v["volumeType"].as_str()))
-        .unwrap_or("gp2");
     let (iops, throughput) = match kind {
         "gp2" => {
             if input.get("Iops").is_some() || input.get("Throughput").is_some() {
@@ -106,9 +106,22 @@ fn settings(input: &Value, previous: Option<&Value>) -> Result<Value, Error> {
         }
         _ => return Err(Error::unsupported("EBS volume type; select gp2 or gp3")),
     };
+    if let Some(throughput) = throughput {
+        validate_gp3(size, iops, throughput)?;
+    }
     Ok(
         json!({"size":size,"volumeType":kind,"iops":iops,"throughput":throughput,"multiAttachEnabled":false,"encrypted":false}),
     )
+}
+
+pub(super) fn validate_gp3(size: u64, iops: u64, throughput: u64) -> Result<(), Error> {
+    if iops > (size * 500).max(3000) {
+        return Err(invalid("gp3 IOPS above 3000 cannot exceed 500 per GiB"));
+    }
+    if throughput * 4 > iops {
+        return Err(invalid("gp3 throughput cannot exceed 0.25 MiB/s per IOPS"));
+    }
+    Ok(())
 }
 
 pub(super) async fn handle(
