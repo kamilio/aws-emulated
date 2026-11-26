@@ -437,6 +437,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         })
     };
+    #[cfg(all(feature = "ecs", feature = "cloudwatch"))]
+    let ecs_metrics_monitor = {
+        let app = Arc::downgrade(&app);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(20));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                let Some(app) = app.upgrade() else { break };
+                if let Err(error) = app.tasks.publish_metrics().await {
+                    tracing::warn!(%error,"ECS utilization metrics will retry");
+                }
+            }
+        })
+    };
     #[cfg(feature = "cloudwatch")]
     let alarm_monitor = {
         let app = Arc::downgrade(&app);
@@ -732,6 +747,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     ttl_monitor.abort();
     #[cfg(feature = "dynamodb")]
     let _ = ttl_monitor.await;
+    #[cfg(all(feature = "ecs", feature = "cloudwatch"))]
+    {
+        ecs_metrics_monitor.abort();
+        let _ = ecs_metrics_monitor.await;
+    }
     #[cfg(feature = "cloudwatch")]
     alarm_monitor.abort();
     #[cfg(feature = "cloudwatch")]

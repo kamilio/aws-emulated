@@ -15,6 +15,8 @@ mod forward;
 mod health;
 mod images;
 mod logs;
+#[cfg(feature = "cloudwatch")]
+mod metrics;
 mod network;
 mod runtime;
 mod secrets;

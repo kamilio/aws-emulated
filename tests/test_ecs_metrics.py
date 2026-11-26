@@ -1,0 +1,133 @@
+import datetime as dt
+import os
+import sqlite3
+import time
+
+import pytest
+
+from test_ecs import client, definition, start
+from test_ecs_runtime import IMAGE, docker, empty, runtime, wait
+from test_ecs_services import settled
+from test_ecs_service_runtime import running
+from test_cloudwatch_metrics import client as cloudwatch
+
+pytestmark = pytest.mark.skipif(os.environ.get('AWS_MOCK_TEST_ECS') != '1', reason='Requires Docker and cached Python 3.11 Lambda image')
+
+WORKLOAD = '''import pathlib,time
+memory=None
+while True:
+ if pathlib.Path('/load-high').exists():
+  if memory is None: memory=bytearray(40*1024*1024)
+  until=time.monotonic()+.08
+  while time.monotonic()<until: pass
+  time.sleep(.02)
+ else:
+  memory=None
+  time.sleep(.1)
+'''
+DIMS = [{'Name': 'ClusterName', 'Value': 'app'}, {'Name': 'ServiceName', 'Value': 'web'}]
+
+
+def service(api):
+    api.create_cluster(clusterName='app')
+    definition(api, cpu='256', memory='128', containerDefinitions=[{
+        'name': 'worker', 'image': IMAGE, 'entryPoint': ['python3', '-u', '-c'],
+        'command': [WORKLOAD], 'memory': 128, 'cpu': 256, 'stopTimeout': 1,
+    }])
+    api.create_service(cluster='app', serviceName='web', taskDefinition='app', desiredCount=1)
+    settled(api)
+    return running(api)[0]['containers'][0]['runtimeId']
+
+
+def samples(database, after=0):
+    with sqlite3.connect(database) as db:
+        return db.execute("""SELECT s.id,m.name,s.sum,s.timestamp FROM cloudwatch_samples s
+            JOIN cloudwatch_metrics m ON s.metric=m.id
+            WHERE m.namespace='AWS/ECS' AND s.timestamp>? ORDER BY s.id""", [after]).fetchall()
+
+
+def measured(database, after=0, predicate=lambda values: True):
+    deadline = time.monotonic() + 65
+    values = {}
+    while time.monotonic() < deadline:
+        values = {name: value for _, name, value, _ in samples(database, after)}
+        if set(values) == {'CPUUtilization', 'MemoryUtilization'} and predicate(values):
+            return values
+        time.sleep(.1)
+    raise AssertionError((values, database.with_name('server.log').read_text()))
+
+
+def test_native_load_metrics_sdk_scope_restart_and_zero_tasks(runtime, emulator):
+    process, endpoint, database, owner = runtime
+    ecs = client(endpoint); cw = cloudwatch(endpoint, account='000000000000')
+    native = service(ecs)
+    docker('exec', native, 'touch', '/load-high')
+    high = measured(database, time.time(), lambda v: v['CPUUtilization'] > 40 and v['MemoryUtilization'] > 25)
+    assert high['CPUUtilization'] < 120 and high['MemoryUtilization'] < 100
+    metrics = cw.list_metrics(Namespace='AWS/ECS')['Metrics']
+    assert {m['MetricName'] for m in metrics} == {'CPUUtilization', 'MemoryUtilization'}
+    assert all(m['Dimensions'] == DIMS for m in metrics)
+    for name in ['CPUUtilization', 'MemoryUtilization']:
+        points = cw.get_metric_statistics(Namespace='AWS/ECS', MetricName=name, Dimensions=DIMS,
+            StartTime=dt.datetime.now(dt.timezone.utc)-dt.timedelta(minutes=5),
+            EndTime=dt.datetime.now(dt.timezone.utc)+dt.timedelta(minutes=1), Period=60,
+            Statistics=['Average', 'Minimum', 'Maximum', 'SampleCount'], Unit='Percent')['Datapoints']
+        assert points and all(p['Minimum'] <= p['Average'] <= p['Maximum'] for p in points)
+    for other in [cloudwatch(endpoint, account='111111111111'), cloudwatch(endpoint, region='eu-west-1', account='000000000000')]:
+        assert other.list_metrics(Namespace='AWS/ECS')['Metrics'] == []
+    docker('exec', native, 'rm', '/load-high')
+    low = measured(database, time.time(), lambda v: v['CPUUtilization'] < 10 and v['MemoryUtilization'] < 20)
+    assert low['MemoryUtilization'] < high['MemoryUtilization'] / 2
+    # Start early in a slot, publish once, then crash and restart in that slot.
+    process.terminate(); process.wait(timeout=15)
+    while time.time() % 20 > 2: time.sleep(.1)
+    after = time.time()
+    process, _, _ = start(emulator)
+    measured(database, after)
+    before = samples(database)
+    process.kill(); process.wait(timeout=15); start(emulator)
+    time.sleep(1)
+    assert samples(database) == before
+    assert running(ecs)[0]['containers'][0]['runtimeId'] == native
+    # A standalone task can spoof the group label but must never enter service metrics.
+    standalone = ecs.run_task(cluster='app', taskDefinition='app', group='service:web')['tasks'][0]['taskArn']
+    wait(ecs, standalone, 'RUNNING')
+    ecs.update_service(cluster='app', service='web', desiredCount=0); settled(ecs)
+    before = samples(database)
+    time.sleep(22)
+    assert samples(database) == before
+    ecs.stop_task(cluster='app', task=standalone); wait(ecs, standalone, 'STOPPED'); empty(owner)
+
+
+def test_failed_checkpoint_rolls_back_metrics_then_recovers_and_preserves_module_state(runtime, emulator):
+    process, endpoint, database, owner = runtime
+    ecs = client(endpoint)
+    with sqlite3.connect(database) as db:
+        db.execute("""CREATE TRIGGER fail_metric_checkpoint BEFORE INSERT ON ecs_metric_checkpoints
+            BEGIN SELECT RAISE(FAIL,'injected metric checkpoint failure'); END""")
+    native = service(ecs)
+    deadline = time.monotonic()+45
+    while time.monotonic() < deadline:
+        if 'injected metric checkpoint failure' in database.with_name('server.log').read_text(): break
+        time.sleep(.1)
+    else: raise AssertionError(database.with_name('server.log').read_text())
+    with sqlite3.connect(database) as db:
+        assert db.execute('SELECT count(*) FROM cloudwatch_metrics').fetchone()[0] == 0
+        assert db.execute('SELECT count(*) FROM cloudwatch_samples').fetchone()[0] == 0
+        assert db.execute('SELECT count(*) FROM ecs_metric_checkpoints').fetchone()[0] == 0
+        db.execute('DROP TRIGGER fail_metric_checkpoint')
+    process.kill(); process.wait(timeout=15); process, _, _ = start(emulator)
+    measured(database)
+    reduced = os.environ.get('AWS_MOCK_ECS_NO_CLOUDWATCH_BINARY')
+    if reduced:
+        process.terminate(); process.wait(timeout=15)
+        before = samples(database)
+        process, _, _ = emulator(executable=reduced)
+        settled(ecs)
+        assert running(ecs)[0]['containers'][0]['runtimeId'] == native
+        time.sleep(22)
+        assert samples(database) == before
+        process.terminate(); process.wait(timeout=15); start(emulator)
+        measured(database, time.time())
+        assert running(ecs)[0]['containers'][0]['runtimeId'] == native
+    ecs.delete_service(cluster='app', service='web', force=True); settled(ecs, inactive=True); empty(owner)

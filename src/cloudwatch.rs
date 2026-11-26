@@ -146,7 +146,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
     Ok(result)
 }
 
-fn put(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
+pub(crate) fn put(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
     let namespace = text(input, "Namespace", 255)?;
     if input.get("EntityMetricData").is_some() {
         return Err(Error::unsupported("CloudWatch entity metrics"));

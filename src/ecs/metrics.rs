@@ -1,0 +1,277 @@
+use super::*;
+use std::{collections::BTreeMap, time::Duration};
+
+fn resources(task: &Value, field: &str) -> f64 {
+    if let Some(value) = task[field]
+        .as_str()
+        .and_then(|v| v.parse::<f64>().ok())
+        .filter(|v| *v > 0.0)
+    {
+        return value;
+    }
+    task["containers"]
+        .as_array()
+        .expect("containers")
+        .iter()
+        .map(|container| {
+            let value = if field == "memory" {
+                container
+                    .get("memoryReservation")
+                    .unwrap_or(&container["memory"])
+            } else {
+                &container[field]
+            };
+            value
+                .as_str()
+                .and_then(|v| v.parse::<f64>().ok())
+                .unwrap_or(0.0)
+        })
+        .sum()
+}
+fn usage(stats: &Value) -> (Option<f64>, Option<f64>) {
+    let cpu = (|| {
+        let current = &stats["cpu_stats"];
+        let previous = &stats["precpu_stats"];
+        let elapsed = current["system_cpu_usage"]
+            .as_u64()?
+            .checked_sub(previous["system_cpu_usage"].as_u64()?)?;
+        if elapsed == 0 {
+            return None;
+        }
+        let used = current["cpu_usage"]["total_usage"]
+            .as_u64()?
+            .checked_sub(previous["cpu_usage"]["total_usage"].as_u64()?)?;
+        let cpus = current["online_cpus"]
+            .as_u64()
+            .filter(|v| *v > 0)
+            .or_else(|| {
+                current["cpu_usage"]["percpu_usage"]
+                    .as_array()
+                    .filter(|v| !v.is_empty())
+                    .map(|v| v.len() as u64)
+            })?;
+        Some(used as f64 / elapsed as f64 * cpus as f64 * 1024.0)
+    })();
+    let memory = stats["memory_stats"]["usage"].as_u64().map(|used| {
+        let data = &stats["memory_stats"]["stats"];
+        let cache = data["total_inactive_file"]
+            .as_u64()
+            .or_else(|| data["inactive_file"].as_u64())
+            .or_else(|| data["cache"].as_u64())
+            .unwrap_or(0);
+        used.saturating_sub(cache) as f64 / (1024.0 * 1024.0)
+    });
+    (cpu, memory)
+}
+fn running(db: &Connection, ctx: &Context, service: &str) -> Result<Vec<Value>, Error> {
+    let mut stmt = db.prepare("SELECT document FROM ecs_tasks WHERE account=?1 AND region=?2 AND json_extract(internal,'$.serviceArn')=?3 AND json_extract(document,'$.lastStatus')='RUNNING' ORDER BY arn")?;
+    stmt.query_map(params![ctx.account, ctx.region, service], |r| {
+        r.get::<_, String>(0)
+    })?
+    .map(|row| Ok(serde_json::from_str(&row?)?))
+    .collect()
+}
+fn identities(tasks: &[Value]) -> BTreeMap<String, Vec<String>> {
+    tasks
+        .iter()
+        .map(|task| {
+            (
+                task["taskArn"].as_str().expect("task ARN").to_owned(),
+                task["containers"]
+                    .as_array()
+                    .expect("containers")
+                    .iter()
+                    .filter(|container| container["lastStatus"] == "RUNNING")
+                    .map(|container| {
+                        container["runtimeId"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_owned()
+                    })
+                    .collect(),
+            )
+        })
+        .collect()
+}
+
+impl Tasks {
+    /// Sample actual service containers and atomically publish standard AWS/ECS metrics.
+    /// A durable twenty-second checkpoint prevents duplicate samples after restart.
+    pub async fn publish_metrics(&self) -> Result<(), Error> {
+        let slot = now() as i64 / 20 * 20;
+        let services = {
+            let db = self.store.lock()?;
+            let mut stmt = db.prepare("SELECT s.account,s.region,s.arn,s.document FROM ecs_services s LEFT JOIN ecs_metric_checkpoints m ON m.account=s.account AND m.region=s.region AND m.service=s.arn WHERE json_extract(s.document,'$.status')='ACTIVE' AND COALESCE(m.slot,-1)<?1 ORDER BY s.account,s.region,s.arn")?;
+            stmt.query_map([slot], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?
+        };
+        for (account, region, arn, document) in services {
+            let ctx = Context {
+                account,
+                region,
+                endpoint: String::new(),
+                identity: None,
+                access_key: String::new(),
+            };
+            let service: Value = serde_json::from_str(&document)?;
+            if let Err(error) = self.service_metrics(&ctx, &arn, &service).await {
+                tracing::warn!(%arn,%error,"ECS utilization metrics will retry");
+            }
+        }
+        Ok(())
+    }
+    async fn service_metrics(
+        &self,
+        ctx: &Context,
+        service: &str,
+        document: &Value,
+    ) -> Result<(), Error> {
+        let tasks = running(&*self.store.lock()?, ctx, service)?;
+        if tasks.is_empty() {
+            return Ok(());
+        }
+        let ids = identities(&tasks);
+        let containers: Vec<_> = ids.values().flatten().cloned().collect();
+        if ids.values().any(Vec::is_empty)
+            || containers
+                .iter()
+                .any(|v| v.len() != 64 || !v.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            return Ok(());
+        }
+        let mut samples = BTreeMap::new();
+        for chunk in containers.chunks(16) {
+            let mut requests = tokio::task::JoinSet::new();
+            for id in chunk {
+                let docker = self.docker.clone();
+                let id = id.clone();
+                requests.spawn(async move {
+                    let (status, bytes) = tokio::time::timeout(
+                        Duration::from_secs(10),
+                        crate::docker::request(
+                            &docker,
+                            axum::http::Method::GET,
+                            &format!("/containers/{id}/stats?stream=false"),
+                            vec![],
+                        ),
+                    )
+                    .await
+                    .map_err(|_| {
+                        Error::new(
+                            "DockerOperationTimedOut",
+                            "Docker metric sampling timed out",
+                        )
+                    })??;
+                    if !status.is_success() {
+                        return Err(Error::new(
+                            "DockerMetricUnavailable",
+                            format!("Docker stats returned {status}"),
+                        ));
+                    }
+                    let stats: Value = serde_json::from_slice(&bytes)?;
+                    if stats["id"] != id {
+                        return Err(Error::new(
+                            "DockerMetricUnavailable",
+                            "Docker returned statistics for another container",
+                        ));
+                    }
+                    Ok::<_, Error>((id, usage(&stats)))
+                });
+            }
+            while let Some(result) = requests.join_next().await {
+                let (id, sample) = result.map_err(|error| Error::internal(error.to_string()))??;
+                samples.insert(id, sample);
+            }
+        }
+        let dimensions = json!([{"Name":"ClusterName","Value":required(document,"clusterArn")?.rsplit('/').next().expect("cluster name")},{"Name":"ServiceName","Value":required(document,"serviceName")?}]);
+        let sampled_at = now();
+        let slot = sampled_at as i64 / 20 * 20;
+        let mut metrics = Vec::new();
+        for (field, name) in [("cpu", "CPUUtilization"), ("memory", "MemoryUtilization")] {
+            let mut values = Vec::new();
+            for task in &tasks {
+                let reserved = resources(task, field);
+                if reserved <= 0.0 {
+                    break;
+                }
+                let used: Option<f64> = ids[required(task, "taskArn")?]
+                    .iter()
+                    .map(|id| {
+                        if field == "cpu" {
+                            samples[id].0
+                        } else {
+                            samples[id].1
+                        }
+                    })
+                    .sum();
+                let Some(used) = used else { break };
+                values.push((used, reserved));
+            }
+            if values.len() != tasks.len() {
+                continue;
+            }
+            let average = values.iter().map(|(used, _)| used).sum::<f64>()
+                / values.iter().map(|(_, reserved)| reserved).sum::<f64>()
+                * 100.0;
+            let minimum = values
+                .iter()
+                .map(|(used, reserved)| used / reserved * 100.0)
+                .fold(f64::INFINITY, f64::min);
+            let maximum = values
+                .iter()
+                .map(|(used, reserved)| used / reserved * 100.0)
+                .fold(f64::NEG_INFINITY, f64::max);
+            metrics.push(json!({"MetricName":name,"Dimensions":dimensions,"Unit":"Percent","Timestamp":sampled_at,"StorageResolution":60,"StatisticValues":{"SampleCount":1,"Sum":average,"Minimum":minimum,"Maximum":maximum}}));
+        }
+        if metrics.is_empty() {
+            return Ok(());
+        }
+        let mut db = self.store.lock()?;
+        let tx = db.transaction()?;
+        let active: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM ecs_services WHERE account=?1 AND region=?2 AND arn=?3 AND json_extract(document,'$.status')='ACTIVE')",params![ctx.account,ctx.region,service],|r|r.get(0))?;
+        let previous: Option<i64> = tx.query_row("SELECT slot FROM ecs_metric_checkpoints WHERE account=?1 AND region=?2 AND service=?3",params![ctx.account,ctx.region,service],|r|r.get(0)).optional()?;
+        if !active
+            || previous.is_some_and(|v| v >= slot)
+            || identities(&running(&tx, ctx, service)?) != ids
+        {
+            return Ok(());
+        }
+        crate::cloudwatch::put(
+            &tx,
+            ctx,
+            &json!({"Namespace":"AWS/ECS","MetricData":metrics}),
+        )?;
+        tx.execute("INSERT INTO ecs_metric_checkpoints(account,region,service,slot) VALUES(?1,?2,?3,?4) ON CONFLICT(account,region,service) DO UPDATE SET slot=excluded.slot",params![ctx.account,ctx.region,service,slot])?;
+        tx.commit()?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn native_cgroup_usage_and_resource_reservations() {
+        let stats = json!({"cpu_stats":{"system_cpu_usage":2000,"online_cpus":4,"cpu_usage":{"total_usage":500}},"precpu_stats":{"system_cpu_usage":1000,"cpu_usage":{"total_usage":250}},"memory_stats":{"usage":41943040,"stats":{"inactive_file":8388608}}});
+        assert_eq!(usage(&stats), (Some(1024.0), Some(32.0)));
+        let mut reset = stats.clone();
+        reset["precpu_stats"]["cpu_usage"]["total_usage"] = json!(501);
+        assert_eq!(usage(&reset).0, None);
+        reset["memory_stats"]["stats"]["total_inactive_file"] = json!(16777216);
+        assert_eq!(usage(&reset).1, Some(24.0));
+        let mut task = json!({"containers":[{"cpu":"128","memory":"64","memoryReservation":"32"},{"cpu":"256","memory":"128"}]});
+        assert_eq!(resources(&task, "cpu"), 384.0);
+        assert_eq!(resources(&task, "memory"), 160.0);
+        task["cpu"] = json!("512");
+        task["memory"] = json!("1024");
+        assert_eq!(resources(&task, "cpu"), 512.0);
+        assert_eq!(resources(&task, "memory"), 1024.0);
+    }
+}
