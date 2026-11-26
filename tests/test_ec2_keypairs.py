@@ -160,3 +160,24 @@ def test_malformed_rsa_der_and_filter_errors(api, keys, name):
     with pytest.raises(ClientError) as error: api.describe_key_pairs(Filters=[{'Name':'owner-id','Values':['123456789012']}])
     assert error.value.response['Error']['Code'] == 'InvalidParameterValue'
     assert api.describe_key_pairs()['KeyPairs'] == []
+
+
+def test_selectors_validate_before_lookup_and_failed_deletes_preserve_keys(api, keys, name):
+    client, _, _, _ = api; api = client()
+    created = api.import_key_pair(KeyName=name, PublicKeyMaterial=public_key(keys['ed25519']))
+    kid = created['KeyPairId']
+    assert len(api.describe_key_pairs(KeyPairIds=[kid,kid])['KeyPairs']) == 1
+    for bad in ['not-key-id', 'key-xyz', 'key-ABCDEF12', 'key-012345678']:
+        for operation, kwargs in [(api.describe_key_pairs, {'KeyNames':['absent'], 'KeyPairIds':[bad]}), (api.delete_key_pair, {'KeyPairId':bad})]:
+            with pytest.raises(ClientError) as error: operation(**kwargs)
+            assert error.value.response['Error']['Code'] == 'InvalidParameterValue'
+    for bad in ['space ', 'λ', 'x'*256]:
+        for operation, kwargs in [(api.describe_key_pairs, {'KeyNames':[bad]}), (api.delete_key_pair, {'KeyName':bad})]:
+            with pytest.raises(ClientError) as error: operation(**kwargs)
+            assert error.value.response['Error']['Code'] == 'InvalidParameterValue'
+    with pytest.raises(ClientError) as error: api.delete_key_pair(KeyPairId=kid, KeyName='different')
+    assert error.value.response['Error']['Code'] == 'InvalidParameterCombination'
+    with pytest.raises(ClientError) as error: api.delete_key_pair()
+    assert error.value.response['Error']['Code'] == 'MissingParameter'
+    assert api.describe_key_pairs(KeyNames=[name])['KeyPairs'][0]['KeyPairId'] == kid
+    api.delete_key_pair(KeyPairId=kid, KeyName=name)

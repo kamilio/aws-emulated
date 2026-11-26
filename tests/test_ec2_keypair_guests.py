@@ -71,6 +71,12 @@ def test_key_pair_guest_login_metadata_snapshot_and_restart(emulator, vm_tools, 
     instance = api.run_instances(**arguments, MinCount=1, MaxCount=1, ClientToken='ssh-launch')['Instances'][0]
     iid, address = instance['InstanceId'], instance['PublicIpAddress']
     assert instance['KeyName'] == 'guest-login'
+    replacement = ed25519.Ed25519PrivateKey.generate()
+    alternate = tmp_path/'replacement'; alternate.write_bytes(replacement.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.OpenSSH, serialization.NoEncryption())); alternate.chmod(0o600)
+    def replace_pair():
+        api.delete_key_pair(KeyName='guest-login')
+        api.import_key_pair(KeyName='guest-login', PublicKeyMaterial=public_key(replacement))
+    if template: replace_pair()
     wait_ssh(private, address, api, iid)
     metadata_code = '''import json,urllib.request
 base='http://169.254.169.254/latest/'
@@ -84,10 +90,7 @@ print(json.dumps({p:opener.open(urllib.request.Request(base+p,headers={'X-aws-ec
         assert values['meta-data/public-keys/0'] == 'openssh-key'
         assert values['meta-data/public-keys/0/openssh-key'].encode() == public
     verify()
-    replacement = ed25519.Ed25519PrivateKey.generate()
-    alternate = tmp_path/'replacement'; alternate.write_bytes(replacement.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.OpenSSH, serialization.NoEncryption())); alternate.chmod(0o600)
-    api.delete_key_pair(KeyName='guest-login')
-    api.import_key_pair(KeyName='guest-login', PublicKeyMaterial=public_key(replacement))
+    if not template: replace_pair()
     assert api.run_instances(**arguments, MinCount=1, MaxCount=1, ClientToken='ssh-launch')['Instances'][0]['InstanceId'] == iid
     assert ssh(alternate, address, 'true', check=False).returncode != 0
     ssh(private, address, 'sudo sync')

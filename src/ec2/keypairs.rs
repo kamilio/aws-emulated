@@ -30,15 +30,7 @@ pub(super) async fn handle(
 ) -> Result<Value, Error> {
     let material = if matches!(action, "CreateKeyPair" | "ImportKeyPair") {
         let name = required(input, "KeyName")?;
-        if name.len() > 255
-            || !name.is_ascii()
-            || name.trim() != name
-            || name.bytes().any(|b| b.is_ascii_control())
-        {
-            return Err(invalid(
-                "KeyName must contain 1 to 255 ASCII characters without leading or trailing whitespace or control characters",
-            ));
-        }
+        validate_name(name)?;
         let input = input.clone();
         let create = action == "CreateKeyPair";
         Some(
@@ -93,10 +85,20 @@ pub(super) async fn handle(
             }
             let names = values(input, "KeyName");
             for name in &names {
+                validate_name(name)?;
+            }
+            for id in values(input, "KeyPairId") {
+                validate_id(&id)?;
+            }
+            for name in &names {
                 by_name(&tx, ctx, name)?;
             }
             let mut keys = selected(&tx, ctx, "key-pair", "KeyPairId", input)?;
-            keys.retain(|k| names.is_empty() || names.iter().any(|n| k["keyName"] == *n));
+            let mut seen = std::collections::BTreeSet::new();
+            keys.retain(|k| {
+                (names.is_empty() || names.iter().any(|n| k["keyName"] == *n))
+                    && seen.insert(text(k, "keyPairId").to_owned())
+            });
             let public = input["IncludePublicKey"]
                 .as_str()
                 .map(boolean)
@@ -112,8 +114,17 @@ pub(super) async fn handle(
         "DeleteKeyPair" => {
             let id = input["KeyPairId"].as_str().filter(|v| !v.is_empty());
             let name = input["KeyName"].as_str().filter(|v| !v.is_empty());
+            if let Some(id) = id {
+                validate_id(id)?;
+            }
+            if let Some(name) = name {
+                validate_name(name)?;
+            }
             if id.is_none() && name.is_none() {
-                return Err(invalid("KeyName or KeyPairId is required"));
+                return Err(Error::new(
+                    "MissingParameter",
+                    "KeyName or KeyPairId is required",
+                ));
             }
             let key = if let Some(id) = id {
                 load(&tx, ctx, "key-pair", id)
@@ -128,7 +139,10 @@ pub(super) async fn handle(
             let mut result = json!({"return":true});
             if let Some(key) = key {
                 if name.is_some_and(|name| key["keyName"] != name) {
-                    return Err(missing("key-pair", name.expect("name")));
+                    return Err(Error::new(
+                        "InvalidParameterCombination",
+                        "KeyPairId and KeyName identify different key pairs",
+                    ));
                 }
                 let id = text(&key, "keyPairId");
                 remove(&tx, ctx, "key-pair", id)?;
@@ -140,6 +154,33 @@ pub(super) async fn handle(
     };
     tx.commit()?;
     Ok(result)
+}
+
+fn validate_name(name: &str) -> Result<(), Error> {
+    if name.is_empty()
+        || name.len() > 255
+        || !name.is_ascii()
+        || name.trim() != name
+        || name.bytes().any(|b| b.is_ascii_control())
+    {
+        return Err(invalid(
+            "KeyName must contain 1 to 255 ASCII characters without leading or trailing whitespace or control characters",
+        ));
+    }
+    Ok(())
+}
+fn validate_id(id: &str) -> Result<(), Error> {
+    if !id.strip_prefix("key-").is_some_and(|value| {
+        [8, 17].contains(&value.len())
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    }) {
+        return Err(invalid(
+            "KeyPairId must be key- followed by 8 or 17 lowercase hexadecimal digits",
+        ));
+    }
+    Ok(())
 }
 
 fn malformed() -> Error {
