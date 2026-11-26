@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 mod auth;
 mod clients;
 mod crypto;
+mod groups;
 mod http;
 pub use http::request as http_request;
 mod pools;
@@ -72,6 +73,8 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
         auth::control(&tx, ctx, action, input)
     } else if users::handles(action) {
         users::control(&tx, ctx, action, input)
+    } else if groups::handles(action) {
+        groups::control(&tx, ctx, action, input)
     } else if clients::handles(action) {
         clients::control(&tx, ctx, action, input)
     } else {

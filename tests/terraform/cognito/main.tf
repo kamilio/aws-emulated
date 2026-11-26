@@ -104,3 +104,16 @@ resource "aws_cognito_user" "developer" {
     tenant         = var.environment
   }
 }
+resource "aws_cognito_user_group" "developers" {
+  user_pool_id = aws_cognito_user_pool.app.id
+  name         = "developers"
+  description  = "${var.environment} developers"
+  precedence   = var.environment == "development" ? 5 : 2
+  role_arn     = "arn:aws:iam::123456789012:role/${var.environment}-developer"
+}
+resource "aws_cognito_user_in_group" "developer" {
+  user_pool_id = aws_cognito_user_pool.app.id
+  group_name   = aws_cognito_user_group.developers.name
+  username     = aws_cognito_user.developer.username
+}
+output "membership" { value = aws_cognito_user_in_group.developer.id }

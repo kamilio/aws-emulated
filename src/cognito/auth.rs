@@ -364,6 +364,7 @@ fn tokens(
             attribute["Value"].clone()
         };
     }
+    groups::token_claims(db, ctx, pool_id, user_id, &mut access, &mut identity)?;
     let access_key = crypto::key(db, ctx, pool_id, "access")?;
     let identity_key = crypto::key(db, ctx, pool_id, "id")?;
     let mut result = json!({"AccessToken":crypto::sign(&access_key,&access)?,"IdToken":crypto::sign(&identity_key,&identity)?,"TokenType":"Bearer","ExpiresIn":duration(client,"AccessToken")});

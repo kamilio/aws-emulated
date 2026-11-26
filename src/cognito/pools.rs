@@ -85,6 +85,7 @@ pub(super) fn control(
                 ));
             }
             db.execute("DELETE FROM cognito_sessions WHERE pool_id=?1", [id])?;
+            db.execute("DELETE FROM cognito_group_users WHERE pool_id=?1", [id])?;
             db.execute(
                 "UPDATE cognito_issuers SET jwks=?1 WHERE pool_id=?2",
                 params![json!({"keys":[]}).to_string(), id],

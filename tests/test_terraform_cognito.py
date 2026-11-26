@@ -5,7 +5,7 @@ import subprocess
 from pathlib import Path
 
 from test_cognito import client
-from test_cognito_auth import login, refresh
+from test_cognito_auth import login, refresh, decode
 
 
 def test_cognito_pool_client_import_update_restart_destroy(emulator, tmp_path):
@@ -38,6 +38,8 @@ def test_cognito_pool_client_import_update_restart_destroy(emulator, tmp_path):
     for resource, identifier in [
         ("aws_cognito_user_pool.app", first["pool"]),
         ("aws_cognito_user.developer", first["pool"] + "/developer"),
+        ("aws_cognito_user_group.developers", first["pool"] + "/developers"),
+        ("aws_cognito_user_in_group.developer", first["membership"]),
         ("aws_cognito_user_pool_client.app", first["pool"] + "/" + first["client"]),
     ]:
         subprocess.run([terraform, "state", "rm", resource], cwd=work, check=True, capture_output=True)
@@ -71,6 +73,9 @@ def test_cognito_pool_client_import_update_restart_destroy(emulator, tmp_path):
     process.wait(timeout=15)
     emulator(executable=binary)
     renewed = refresh(api, app, tokens["RefreshToken"])
+    claims = json.loads(decode(renewed["IdToken"].split(".")[1]))
+    assert claims["cognito:groups"] == ["developers"]
+    assert claims["cognito:preferred_role"] == "arn:aws:iam::123456789012:role/staging-developer"
     attributes = api.get_user(AccessToken=renewed["AccessToken"])["UserAttributes"]
     assert {"Name": "custom:tenant", "Value": "staging"} in attributes
     assert {"Name": "email_verified", "Value": "true"} in attributes

@@ -612,7 +612,9 @@ impl Store {
                 CREATE TABLE IF NOT EXISTS cognito_sessions(token TEXT PRIMARY KEY,kind TEXT NOT NULL,pool_id TEXT NOT NULL,client_id TEXT NOT NULL,user_id TEXT NOT NULL,expires REAL NOT NULL,document TEXT NOT NULL);
                 CREATE INDEX IF NOT EXISTS cognito_sessions_user ON cognito_sessions(user_id);
                 CREATE INDEX IF NOT EXISTS cognito_sessions_expiry ON cognito_sessions(expires);
-                CREATE TABLE IF NOT EXISTS cognito_issuers(issuer TEXT PRIMARY KEY,pool_id TEXT NOT NULL,jwks TEXT NOT NULL);")?;
+                CREATE TABLE IF NOT EXISTS cognito_issuers(issuer TEXT PRIMARY KEY,pool_id TEXT NOT NULL,jwks TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS cognito_group_users(pool_id TEXT NOT NULL,group_name TEXT NOT NULL,user_id TEXT NOT NULL,PRIMARY KEY(pool_id,group_name,user_id));
+                CREATE INDEX IF NOT EXISTS cognito_group_users_user ON cognito_group_users(user_id);")?;
         }
         #[cfg(feature = "secretsmanager")]
         connection.execute_batch(
