@@ -12,6 +12,10 @@ fn service(name: &str) -> Result<(&'static str, &'static str), Error> {
             "AWSServiceRoleForAutoScaling",
             "AutoScalingServiceRolePolicy",
         )),
+        "ecs.application-autoscaling.amazonaws.com" => Ok((
+            "AWSServiceRoleForApplicationAutoScaling_ECSService",
+            "AWSApplicationAutoscalingECSServicePolicy",
+        )),
         "ecs.amazonaws.com" => Ok(("AWSServiceRoleForECS", "AmazonECSServiceRolePolicy")),
         "elasticloadbalancing.amazonaws.com" => Ok((
             "AWSServiceRoleForElasticLoadBalancing",
@@ -211,6 +215,11 @@ fn usage(db: &Connection, ctx: &Context, role: &Value) -> Result<Vec<Value>, Err
             "autoscaling_groups",
             "SELECT region,document FROM autoscaling_groups WHERE account=?1",
             "AutoScalingGroupARN",
+        ),
+        "ecs.application-autoscaling.amazonaws.com" => (
+            "application_scaling_targets",
+            "SELECT region,document FROM application_scaling_targets WHERE account=?1",
+            "ScalableTargetARN",
         ),
         "ecs.amazonaws.com" => (
             "ecs_clusters",

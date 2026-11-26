@@ -583,6 +583,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     ("dynamodb", cfg!(feature = "dynamodb")),
                     ("kinesis", cfg!(feature = "kinesis")),
                     ("ecs", cfg!(feature = "ecs")),
+                    (
+                        "application-autoscaling",
+                        cfg!(feature = "applicationautoscaling"),
+                    ),
                     ("ecr", cfg!(feature = "ecr")),
                     ("lambda", cfg!(feature = "lambda")),
                     ("logs", cfg!(feature = "logs")),
@@ -912,6 +916,13 @@ async fn dispatch(
         }
         #[cfg(feature = "logs")]
         "logs" => logs::handle(&app.store, &context, &request.action, &request.input),
+        #[cfg(feature = "applicationautoscaling")]
+        "application-autoscaling" => aws_mock::applicationautoscaling::handle(
+            &app.store,
+            &context,
+            &request.action,
+            &request.input,
+        ),
         #[cfg(feature = "ecs")]
         "ecs" => app.tasks.handle(&context, &request.action, &request.input),
         #[cfg(feature = "dynamodb")]

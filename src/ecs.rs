@@ -18,7 +18,7 @@ mod logs;
 mod network;
 mod runtime;
 mod secrets;
-mod services;
+pub(crate) mod services;
 mod volumes;
 pub use runtime::Tasks;
 

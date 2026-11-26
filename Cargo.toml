@@ -15,7 +15,8 @@ name = "s3"
 required-features = ["s3"]
 
 [features]
-default = ["ecr", "ecs", "cli", "s3", "sqs", "ec2", "autoscaling", "elbv2", "acm", "route53", "elasticache", "msk", "sts", "kms", "secretsmanager", "iam", "ssm", "sns", "dynamodb", "kinesis", "lambda", "logs", "rds", "cloudwatch", "eventbridge", "stepfunctions", "apigatewayv2"]
+default = ["applicationautoscaling", "ecr", "ecs", "cli", "s3", "sqs", "ec2", "autoscaling", "elbv2", "acm", "route53", "elasticache", "msk", "sts", "kms", "secretsmanager", "iam", "ssm", "sns", "dynamodb", "kinesis", "lambda", "logs", "rds", "cloudwatch", "eventbridge", "stepfunctions", "apigatewayv2"]
+applicationautoscaling = ["ecs"]
 ecr = ["dep:base64", "dep:sha2", "dep:regex", "dep:chrono", "dep:http-body-util", "dep:futures-util"]
 ecs = ["dep:tar", "dep:chrono", "dep:base64", "dep:sha2", "dep:hyper", "dep:hyper-util", "tokio/process"]
 cli = ["dep:clap", "dep:tracing-subscriber", "dep:quick-xml"]

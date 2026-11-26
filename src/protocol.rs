@@ -90,6 +90,7 @@ impl Request {
                 "AmazonSQS" => "sqs",
                 "AmazonEC2ContainerRegistry_V20150921" => "ecr",
                 "AmazonEC2ContainerServiceV20141113" => "ecs",
+                "AnyScaleFrontendService" => "application-autoscaling",
                 "AWSEvents" => "events",
                 "AWSStepFunctions" => "states",
                 "GraniteServiceVersion20100801" => "cloudwatch",
@@ -422,7 +423,7 @@ pub fn respond(service: &str, action: &str, query: bool, result: Result<Value, E
     };
     if matches!(
         service,
-        "kms" | "secretsmanager" | "ssm" | "logs" | "ecs" | "ecr"
+        "kms" | "secretsmanager" | "ssm" | "logs" | "ecs" | "ecr" | "application-autoscaling"
     ) {
         response.headers_mut().insert(
             "content-type",

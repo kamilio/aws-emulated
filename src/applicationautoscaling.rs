@@ -1,0 +1,346 @@
+//! Persistent Application Auto Scaling targets for local ECS services.
+use crate::{Context, Error, Store};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+const DIMENSION: &str = "ecs:service:DesiredCount";
+const PRINCIPAL: &str = "ecs.application-autoscaling.amazonaws.com";
+const ROLE: &str = "AWSServiceRoleForApplicationAutoScaling_ECSService";
+fn now() -> f64 {
+    chrono::Utc::now().timestamp_millis() as f64 / 1000.0
+}
+fn invalid(message: impl Into<String>) -> Error {
+    Error::new("ValidationException", message)
+}
+fn missing() -> Error {
+    Error::new("ObjectNotFoundException", "Scalable target does not exist")
+}
+fn required<'a>(input: &'a Value, field: &str) -> Result<&'a str, Error> {
+    input[field]
+        .as_str()
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| invalid(format!("{field} is required")))
+}
+fn scope(input: &Value, dimension_required: bool) -> Result<(), Error> {
+    if required(input, "ServiceNamespace")? != "ecs" {
+        return Err(invalid("Only the ecs service namespace is supported"));
+    }
+    if (dimension_required || input.get("ScalableDimension").is_some())
+        && input["ScalableDimension"] != DIMENSION
+    {
+        return Err(invalid("Only ecs:service:DesiredCount is supported"));
+    }
+    Ok(())
+}
+fn parts(resource: &str) -> Result<(&str, &str), Error> {
+    let fields: Vec<_> = resource.split('/').collect();
+    if fields.len() != 3
+        || fields[0] != "service"
+        || fields[1..].iter().any(|s| {
+            s.is_empty()
+                || s.len() > 255
+                || !s
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+        })
+    {
+        return Err(invalid(
+            "ResourceId must identify service/cluster-name/service-name",
+        ));
+    }
+    Ok((fields[1], fields[2]))
+}
+fn service(db: &Connection, ctx: &Context, resource: &str) -> Result<Value, Error> {
+    let (cluster, name) = parts(resource)?;
+    let cluster = format!(
+        "arn:{}:ecs:{}:{}:cluster/{cluster}",
+        ctx.partition(),
+        ctx.region,
+        ctx.account
+    );
+    let (document, _) = crate::ecs::services::load(db, ctx, &cluster, name).map_err(|error| {
+        if error.status.is_server_error() {
+            error
+        } else {
+            invalid("ECS service does not exist in this account and region")
+        }
+    })?;
+    if document["status"] != "ACTIVE" {
+        return Err(invalid("ECS service is not active"));
+    }
+    Ok(document)
+}
+fn load(db: &Connection, ctx: &Context, resource: &str) -> Result<Value, Error> {
+    let value:Option<String>=db.query_row("SELECT document FROM application_scaling_targets WHERE account=?1 AND region=?2 AND resource=?3",params![ctx.account,ctx.region,resource],|r|r.get(0)).optional()?;
+    Ok(serde_json::from_str(&value.ok_or_else(missing)?)?)
+}
+fn tags(value: &Value) -> Result<Value, Error> {
+    let values = value
+        .as_object()
+        .filter(|v| v.len() <= 50)
+        .ok_or_else(|| invalid("Tags must contain at most 50 key/value pairs"))?;
+    if values.iter().any(|(key, value)| {
+        key.is_empty()
+            || key.chars().count() > 128
+            || key.to_ascii_lowercase().starts_with("aws:")
+            || value.as_str().is_none_or(|v| v.chars().count() > 256)
+    }) {
+        return Err(invalid("Invalid tag key or value"));
+    }
+    Ok(value.clone())
+}
+fn capacity(value: &Value, field: &str) -> Result<u64, Error> {
+    value[field]
+        .as_u64()
+        .filter(|v| *v <= 10000)
+        .ok_or_else(|| invalid(format!("{field} must be between zero and 10000")))
+}
+fn page(
+    ctx: &Context,
+    action: &str,
+    input: &Value,
+    field: &str,
+    values: Vec<Value>,
+) -> Result<Value, Error> {
+    let limit = input
+        .get("MaxResults")
+        .map_or(Some(50), Value::as_u64)
+        .filter(|v| (1..=50).contains(v))
+        .ok_or_else(|| invalid("MaxResults must be between 1 and 50"))? as usize;
+    let mut filters = input.clone();
+    filters.as_object_mut().expect("input").remove("MaxResults");
+    filters.as_object_mut().expect("input").remove("NextToken");
+    let scope = format!(
+        "{:x}",
+        Sha256::digest(format!("{}:{}:{action}:{filters}", ctx.account, ctx.region))
+    );
+    let bad = || Error::new("InvalidNextTokenException", "Invalid pagination token");
+    let start = if let Some(token) = input.get("NextToken") {
+        let token: Value = serde_json::from_slice(
+            &URL_SAFE_NO_PAD
+                .decode(token.as_str().ok_or_else(bad)?)
+                .map_err(|_| bad())?,
+        )
+        .map_err(|_| bad())?;
+        if token["scope"] != scope {
+            return Err(bad());
+        }
+        token["offset"]
+            .as_u64()
+            .filter(|v| *v <= values.len() as u64)
+            .ok_or_else(bad)? as usize
+    } else {
+        0
+    };
+    let end = (start + limit).min(values.len());
+    let mut result = json!({field:values[start..end]});
+    if end < values.len() {
+        result["NextToken"] =
+            json!(URL_SAFE_NO_PAD.encode(json!({"scope":scope,"offset":end}).to_string()));
+    }
+    Ok(result)
+}
+
+/// Handle the AWS JSON Application Auto Scaling API.
+pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
+    if !input.is_object() {
+        return Err(invalid("Expected a JSON object"));
+    }
+    let mut db = store.lock()?;
+    let tx = db.transaction()?;
+    let result = match action {
+        "RegisterScalableTarget" => {
+            scope(input, true)?;
+            let resource = required(input, "ResourceId")?;
+            let current = service(&tx, ctx, resource)?;
+            let previous:Option<(String,String)>=tx.query_row("SELECT document,tags FROM application_scaling_targets WHERE account=?1 AND region=?2 AND resource=?3",params![ctx.account,ctx.region,resource],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+            let exists = previous.is_some();
+            let role = format!(
+                "arn:{}:iam::{}:role/aws-service-role/{PRINCIPAL}/{ROLE}",
+                ctx.partition(),
+                ctx.account
+            );
+            let (mut document, mut saved_tags) = match previous {
+                Some((document, tags)) => (
+                    serde_json::from_str::<Value>(&document)?,
+                    serde_json::from_str::<Value>(&tags)?,
+                ),
+                None => (
+                    json!({"ServiceNamespace":"ecs","ResourceId":resource,"ScalableDimension":DIMENSION,"RoleARN":role,"CreationTime":now(),"ScalableTargetARN":format!("arn:{}:application-autoscaling:{}:{}:scalable-target/{}",ctx.partition(),ctx.region,ctx.account,uuid::Uuid::new_v4().simple()),"SuspendedState":{"DynamicScalingInSuspended":false,"DynamicScalingOutSuspended":false,"ScheduledScalingSuspended":false}}),
+                    json!({}),
+                ),
+            };
+            for field in ["MinCapacity", "MaxCapacity"] {
+                if let Some(value) = input.get(field) {
+                    document[field] = value.clone();
+                }
+            }
+            let min = capacity(&document, "MinCapacity")?;
+            let max = capacity(&document, "MaxCapacity")?;
+            if min > max {
+                return Err(invalid("MinCapacity cannot exceed MaxCapacity"));
+            }
+            if input.get("RoleARN").is_some_and(|v| v != &role) {
+                return Err(invalid(
+                    "ECS scaling uses its Application Auto Scaling service-linked role",
+                ));
+            }
+            if let Some(state) = input.get("SuspendedState") {
+                let state = state
+                    .as_object()
+                    .ok_or_else(|| invalid("Invalid SuspendedState"))?;
+                for (key, value) in state {
+                    if document["SuspendedState"].get(key).is_none() || !value.is_boolean() {
+                        return Err(invalid("Invalid SuspendedState"));
+                    }
+                    document["SuspendedState"][key] = value.clone();
+                }
+            }
+            if let Some(value) = input.get("Tags") {
+                let value = tags(value)?;
+                if exists && value != saved_tags && !value.as_object().expect("tags").is_empty() {
+                    return Err(invalid(
+                        "Use TagResource to update an existing target's tags",
+                    ));
+                }
+                if !exists {
+                    saved_tags = value;
+                }
+            }
+            #[cfg(feature = "iam")]
+            crate::iam::ensure_service_linked_role(&tx, ctx, PRINCIPAL, None)?;
+            let desired = current["desiredCount"].as_u64().expect("service capacity");
+            let bounded = desired.clamp(min, max);
+            if desired != bounded {
+                scale(
+                    &tx,
+                    ctx,
+                    resource,
+                    bounded,
+                    "RegisterScalableTarget adjusted the service to its capacity bounds",
+                )?;
+            }
+            tx.execute("INSERT INTO application_scaling_targets(account,region,resource,arn,document,tags) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(account,region,resource) DO UPDATE SET document=excluded.document,tags=excluded.tags",params![ctx.account,ctx.region,resource,required(&document,"ScalableTargetARN")?,document.to_string(),saved_tags.to_string()])?;
+            json!({"ScalableTargetARN":document["ScalableTargetARN"]})
+        }
+        "DeregisterScalableTarget" => {
+            scope(input, true)?;
+            let resource = required(input, "ResourceId")?;
+            load(&tx, ctx, resource)?;
+            tx.execute("DELETE FROM application_scaling_targets WHERE account=?1 AND region=?2 AND resource=?3",params![ctx.account,ctx.region,resource])?;
+            json!({})
+        }
+        "DescribeScalableTargets" | "DescribeScalingActivities" => {
+            scope(input, false)?;
+            let mut ids = Vec::new();
+            if let Some(values) = input.get("ResourceIds") {
+                let values = values
+                    .as_array()
+                    .filter(|v| !v.is_empty() && v.len() <= 50)
+                    .ok_or_else(|| invalid("ResourceIds must contain 1 to 50 IDs"))?;
+                for value in values {
+                    let id = value
+                        .as_str()
+                        .ok_or_else(|| invalid("Invalid ResourceId"))?;
+                    parts(id)?;
+                    ids.push(id);
+                }
+            }
+            if let Some(value) = input.get("ResourceId") {
+                let id = value
+                    .as_str()
+                    .ok_or_else(|| invalid("Invalid ResourceId"))?;
+                parts(id)?;
+                ids.push(id);
+            }
+            if input
+                .get("IncludeNotScaledActivities")
+                .is_some_and(|v| !v.is_boolean())
+            {
+                return Err(invalid("IncludeNotScaledActivities must be a boolean"));
+            }
+            let targets = action == "DescribeScalableTargets";
+            let sql = if targets {
+                "SELECT resource,document FROM application_scaling_targets WHERE account=?1 AND region=?2 ORDER BY resource"
+            } else {
+                "SELECT resource,document FROM application_scaling_activities WHERE account=?1 AND region=?2 ORDER BY json_extract(document,'$.StartTime') DESC,id"
+            };
+            let mut stmt = tx.prepare(sql)?;
+            let mut values = Vec::new();
+            for row in stmt.query_map(params![ctx.account, ctx.region], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })? {
+                let (resource, document) = row?;
+                if ids.is_empty() || ids.contains(&resource.as_str()) {
+                    values.push(serde_json::from_str(&document)?);
+                }
+            }
+            page(
+                ctx,
+                action,
+                input,
+                if targets {
+                    "ScalableTargets"
+                } else {
+                    "ScalingActivities"
+                },
+                values,
+            )?
+        }
+        "TagResource" | "UntagResource" | "ListTagsForResource" => {
+            let arn = required(input, "ResourceARN")?;
+            let saved:Option<String>=tx.query_row("SELECT tags FROM application_scaling_targets WHERE account=?1 AND region=?2 AND arn=?3",params![ctx.account,ctx.region,arn],|r|r.get(0)).optional()?;
+            let mut saved: Value = serde_json::from_str(&saved.ok_or_else(missing)?)?;
+            if action == "ListTagsForResource" {
+                json!({"Tags":saved})
+            } else {
+                if action == "TagResource" {
+                    saved
+                        .as_object_mut()
+                        .expect("tags")
+                        .extend(tags(&input["Tags"])?.as_object().expect("tags").clone());
+                    tags(&saved)?;
+                } else {
+                    let keys = input["TagKeys"]
+                        .as_array()
+                        .filter(|v| v.len() <= 50)
+                        .ok_or_else(|| invalid("TagKeys must contain at most 50 keys"))?;
+                    for key in keys {
+                        saved
+                            .as_object_mut()
+                            .expect("tags")
+                            .remove(key.as_str().ok_or_else(|| invalid("Invalid tag key"))?);
+                    }
+                }
+                tx.execute("UPDATE application_scaling_targets SET tags=?4 WHERE account=?1 AND region=?2 AND arn=?3",params![ctx.account,ctx.region,arn,saved.to_string()])?;
+                json!({})
+            }
+        }
+        _ => return Err(Error::unsupported(action)),
+    };
+    tx.commit()?;
+    Ok(result)
+}
+
+fn scale(
+    db: &Connection,
+    ctx: &Context,
+    resource: &str,
+    desired: u64,
+    cause: &str,
+) -> Result<(), Error> {
+    let (cluster, name) = parts(resource)?;
+    crate::ecs::services::handle(
+        db,
+        ctx,
+        "UpdateService",
+        &json!({"cluster":cluster,"service":name,"desiredCount":desired}),
+    )?;
+    let id = uuid::Uuid::new_v4().to_string();
+    let time = now();
+    let document = json!({"ActivityId":id,"ServiceNamespace":"ecs","ResourceId":resource,"ScalableDimension":DIMENSION,"Description":format!("Setting desired count to {desired}."),"Cause":cause,"StartTime":time,"EndTime":time,"StatusCode":"Successful","StatusMessage":"ECS desired count updated"});
+    db.execute("INSERT INTO application_scaling_activities(id,account,region,resource,document) VALUES(?1,?2,?3,?4,?5)",params![id,ctx.account,ctx.region,resource,document.to_string()])?;
+    Ok(())
+}

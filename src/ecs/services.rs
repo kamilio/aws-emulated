@@ -1,7 +1,7 @@
 use super::*;
 use runtime::Tasks;
 
-pub(super) fn handle(
+pub(crate) fn handle(
     db: &Connection,
     ctx: &Context,
     action: &str,
@@ -402,7 +402,7 @@ fn load_optional(
     })
     .transpose()
 }
-pub(super) fn load(
+pub(crate) fn load(
     db: &Connection,
     ctx: &Context,
     cluster: &str,

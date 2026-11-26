@@ -94,3 +94,6 @@ pub mod elbv2_catalog;
 
 #[cfg(feature = "ecr")]
 pub mod ecr;
+
+#[cfg(feature = "applicationautoscaling")]
+pub mod applicationautoscaling;
