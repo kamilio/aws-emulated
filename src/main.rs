@@ -367,6 +367,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         })
     };
+    #[cfg(feature = "scheduler")]
+    let scheduler_worker = {
+        let app = Arc::downgrade(&app);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_millis(100));
+            loop {
+                interval.tick().await;
+                let Some(app) = app.upgrade() else {
+                    break;
+                };
+                match aws_mock::scheduler::tick(&app.store) {
+                    #[cfg(feature = "sqs")]
+                    Ok(count) if count > 0 => app.messages.notify_waiters(),
+                    Ok(_) => {}
+                    Err(error) => tracing::error!(%error,"Scheduler delivery failed"),
+                }
+            }
+        })
+    };
     #[cfg(feature = "eventbridge")]
     let event_worker = {
         let app = Arc::downgrade(&app);
@@ -638,6 +657,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     ("logs", cfg!(feature = "logs")),
                     ("cloudwatch", cfg!(feature = "cloudwatch")),
                     ("events", cfg!(feature = "eventbridge")),
+                    ("scheduler", cfg!(feature = "scheduler")),
                     ("states", cfg!(feature = "stepfunctions")),
                     ("rds", cfg!(feature = "rds")),
                     ("elasticache", cfg!(feature = "elasticache")),
@@ -751,6 +771,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     redrive_worker.abort();
     #[cfg(feature = "sqs")]
     let _ = redrive_worker.await;
+    #[cfg(feature = "scheduler")]
+    scheduler_worker.abort();
+    #[cfg(feature = "scheduler")]
+    let _ = scheduler_worker.await;
     #[cfg(feature = "eventbridge")]
     event_worker.abort();
     #[cfg(feature = "applicationautoscaling")]
@@ -901,6 +925,10 @@ async fn dispatch(
             body,
         )
         .await;
+    }
+    #[cfg(feature = "scheduler")]
+    if aws_mock::scheduler::is_request(&uri, &headers) {
+        return aws_mock::scheduler::handle(&app.store, &context, &method, &uri, &headers, body);
     }
     #[cfg(feature = "apigatewayv2")]
     if aws_mock::apigatewayv2::is_request(&uri, &headers) {

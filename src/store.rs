@@ -705,6 +705,29 @@ impl Store {
                 PRIMARY KEY(account,partition,kind,name)
             );",
         )?;
+        #[cfg(feature = "scheduler")]
+        connection.execute_batch("CREATE TABLE IF NOT EXISTS scheduler_groups (
+            account TEXT NOT NULL, region TEXT NOT NULL, name TEXT NOT NULL, document TEXT NOT NULL, tags TEXT NOT NULL,
+            PRIMARY KEY(account,region,name)
+        );
+        CREATE TABLE IF NOT EXISTS scheduler_schedules (
+            arn TEXT PRIMARY KEY, account TEXT NOT NULL, region TEXT NOT NULL, group_name TEXT NOT NULL, name TEXT NOT NULL,
+            document TEXT NOT NULL, due REAL, completed INTEGER NOT NULL DEFAULT 0,
+            UNIQUE(account,region,group_name,name),
+            FOREIGN KEY(account,region,group_name) REFERENCES scheduler_groups(account,region,name) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS scheduler_schedules_due ON scheduler_schedules(due);
+        CREATE TABLE IF NOT EXISTS scheduler_deliveries (
+            id TEXT PRIMARY KEY, schedule TEXT NOT NULL REFERENCES scheduler_schedules(arn) ON DELETE CASCADE,
+            document TEXT NOT NULL, scheduled REAL NOT NULL, created REAL NOT NULL, available REAL NOT NULL,
+            attempts INTEGER NOT NULL DEFAULT 0, terminal TEXT, last_error TEXT
+        );
+        CREATE INDEX IF NOT EXISTS scheduler_deliveries_due ON scheduler_deliveries(available);
+        CREATE TABLE IF NOT EXISTS scheduler_tokens (
+            account TEXT NOT NULL, region TEXT NOT NULL, action TEXT NOT NULL, token TEXT NOT NULL,
+            request TEXT NOT NULL, response TEXT NOT NULL, expires REAL NOT NULL,
+            PRIMARY KEY(account,region,action,token)
+        );")?;
         #[cfg(feature = "eventbridge")]
         connection.execute_batch(
             "CREATE TABLE IF NOT EXISTS eventbridge_buses (

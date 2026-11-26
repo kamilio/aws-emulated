@@ -62,6 +62,9 @@ pub mod cloudwatch;
 #[cfg(feature = "eventbridge")]
 pub mod eventbridge;
 
+#[cfg(feature = "scheduler")]
+pub mod scheduler;
+
 #[cfg(feature = "stepfunctions")]
 pub mod stepfunctions;
 
@@ -112,5 +115,9 @@ pub mod ecr;
 #[cfg(feature = "applicationautoscaling")]
 pub mod applicationautoscaling;
 
-#[cfg(any(feature = "eventbridge", feature = "applicationautoscaling"))]
+#[cfg(any(
+    feature = "eventbridge",
+    feature = "applicationautoscaling",
+    feature = "scheduler"
+))]
 mod aws_schedule;

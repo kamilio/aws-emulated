@@ -15,7 +15,8 @@ name = "s3"
 required-features = ["s3"]
 
 [features]
-default = ["cognito", "servicediscovery", "applicationautoscaling", "ecr", "ecs", "cli", "s3", "sqs", "ec2", "autoscaling", "elbv2", "acm", "route53", "elasticache", "msk", "sts", "kms", "secretsmanager", "iam", "ssm", "sns", "dynamodb", "kinesis", "lambda", "logs", "rds", "cloudwatch", "eventbridge", "stepfunctions", "apigatewayv2"]
+default = ["scheduler", "cognito", "servicediscovery", "applicationautoscaling", "ecr", "ecs", "cli", "s3", "sqs", "ec2", "autoscaling", "elbv2", "acm", "route53", "elasticache", "msk", "sts", "kms", "secretsmanager", "iam", "ssm", "sns", "dynamodb", "kinesis", "lambda", "logs", "rds", "cloudwatch", "eventbridge", "stepfunctions", "apigatewayv2"]
+scheduler = ["dep:chrono", "dep:chrono-tz", "dep:croner", "dep:regex", "dep:base64", "dep:sha2", "dep:percent-encoding"]
 cognito = ["dep:chrono", "dep:bigdecimal", "dep:base64", "dep:ring", "dep:rsa", "dep:rand"]
 servicediscovery = ["route53", "dep:base64", "dep:ciborium"]
 applicationautoscaling = ["ecs", "dep:croner", "dep:chrono-tz", "dep:regex"]

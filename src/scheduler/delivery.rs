@@ -1,0 +1,449 @@
+use super::*;
+use chrono::{DateTime, SecondsFormat, Utc};
+
+fn service<'a>(ctx: &Context, arn: &'a str) -> Result<&'a str, Error> {
+    let parts: Vec<_> = arn.split(':').collect();
+    if arn.len() > 1600
+        || parts.len() < 6
+        || parts[0] != "arn"
+        || parts[1] != ctx.partition()
+        || parts[3] != ctx.region
+        || parts[4] != ctx.account
+        || parts[5].is_empty()
+    {
+        return Err(invalid(
+            "Target ARN must belong to this local account and region",
+        ));
+    }
+    let valid = match parts[2] {
+        "sqs" | "sns" => parts.len() == 6,
+        "lambda" => {
+            (parts.len() == 7 || parts.len() == 8) && parts[5] == "function" && !parts[6].is_empty()
+        }
+        "states" => {
+            (parts.len() == 7 || parts.len() == 8)
+                && parts[5] == "stateMachine"
+                && !parts[6].is_empty()
+        }
+        "kinesis" => parts.len() == 6 && parts[5].starts_with("stream/") && parts[5].len() > 7,
+        "events" => parts.len() == 6 && parts[5].starts_with("event-bus/") && parts[5].len() > 10,
+        _ => return Err(Error::unsupported("Scheduler target service")),
+    };
+    if !valid {
+        return Err(invalid("Invalid target ARN"));
+    }
+    Ok(parts[2])
+}
+pub(super) fn validate_target(ctx: &Context, target: &Value) -> Result<(), Error> {
+    for field in [
+        "RetryPolicy",
+        "DeadLetterConfig",
+        "SqsParameters",
+        "KinesisParameters",
+        "EventBridgeParameters",
+    ] {
+        if target.get(field).is_some_and(|v| !v.is_object()) {
+            return Err(invalid(format!("{field} must be an object")));
+        }
+    }
+    let arn = required(target, "Arn")?;
+    let service = service(ctx, arn)?;
+    let role = required(target, "RoleArn")?;
+    let prefix = format!("arn:{}:iam::{}:role/", ctx.partition(), ctx.account);
+    if !role.starts_with(&prefix) || role.len() <= prefix.len() || role.len() > 1600 {
+        return Err(invalid("Target RoleArn must identify a local account role"));
+    }
+    for field in [
+        "EcsParameters",
+        "SageMakerPipelineParameters",
+        "EventBridgePutEventsV2Parameters",
+        "EventBridgePutRawEventsParameters",
+    ] {
+        if target.get(field).is_some() {
+            return Err(Error::unsupported(&format!("Scheduler {field}")));
+        }
+    }
+    if let Some(input) = target.get("Input") {
+        let input = input
+            .as_str()
+            .filter(|v| !v.is_empty() && v.len() <= 262144)
+            .ok_or_else(|| invalid("Target Input must contain 1–262144 bytes"))?;
+        if !matches!(service, "sqs" | "sns") && serde_json::from_str::<Value>(input).is_err() {
+            return Err(invalid("Target Input must be valid JSON"));
+        }
+    }
+    for (field, minimum, maximum) in [
+        ("MaximumRetryAttempts", 0, 185),
+        ("MaximumEventAgeInSeconds", 60, 86400),
+    ] {
+        if let Some(value) = target["RetryPolicy"].get(field) {
+            if !value
+                .as_u64()
+                .is_some_and(|v| (minimum..=maximum).contains(&v))
+            {
+                return Err(invalid(format!("Invalid {field}")));
+            }
+        }
+    }
+    if let Some(value) = target["DeadLetterConfig"].get("Arn") {
+        let arn = value
+            .as_str()
+            .ok_or_else(|| invalid("Invalid dead-letter ARN"))?;
+        if service_for_queue(ctx, arn).is_err() || arn.ends_with(".fifo") {
+            return Err(invalid(
+                "DeadLetterConfig requires a local standard SQS queue",
+            ));
+        }
+    }
+    if let Some(parameters) = target.get("SqsParameters") {
+        if service != "sqs" || required(parameters, "MessageGroupId")?.len() > 128 {
+            return Err(invalid(
+                "SqsParameters requires SQS and a valid MessageGroupId",
+            ));
+        }
+    }
+    if service == "sqs"
+        && arn.ends_with(".fifo")
+        && target["SqsParameters"]["MessageGroupId"].as_str().is_none()
+    {
+        return Err(invalid("FIFO targets require SqsParameters.MessageGroupId"));
+    }
+    if service == "sns" && arn.ends_with(".fifo") {
+        return Err(Error::unsupported("Scheduler SNS FIFO targets"));
+    }
+    if service == "kinesis" {
+        if required(&target["KinesisParameters"], "PartitionKey")?
+            .chars()
+            .count()
+            > 256
+        {
+            return Err(invalid("Kinesis PartitionKey exceeds 256 characters"));
+        }
+    } else if target.get("KinesisParameters").is_some() {
+        return Err(invalid("KinesisParameters requires a Kinesis target"));
+    }
+    if service == "events" {
+        for field in ["Source", "DetailType"] {
+            if required(&target["EventBridgeParameters"], field)?.len() > 256 {
+                return Err(invalid(format!("Invalid EventBridge {field}")));
+            }
+        }
+        if target["EventBridgeParameters"]["Source"]
+            .as_str()
+            .is_some_and(|v| v.starts_with("aws."))
+        {
+            return Err(invalid("Custom events cannot use AWS service sources"));
+        }
+    } else if target.get("EventBridgeParameters").is_some() {
+        return Err(invalid(
+            "EventBridgeParameters requires an EventBridge target",
+        ));
+    }
+    Ok(())
+}
+fn service_for_queue(ctx: &Context, arn: &str) -> Result<(), Error> {
+    if service(ctx, arn)? != "sqs" {
+        return Err(invalid("Expected SQS queue ARN"));
+    }
+    Ok(())
+}
+fn stamp(clock: f64) -> Result<String, Error> {
+    Ok(
+        DateTime::<Utc>::from_timestamp_millis((clock * 1000.0) as i64)
+            .ok_or_else(|| invalid("Invalid occurrence time"))?
+            .to_rfc3339_opts(SecondsFormat::Secs, true),
+    )
+}
+fn payload(
+    ctx: &Context,
+    schedule: &Value,
+    id: &str,
+    due: f64,
+    attempt: i64,
+    execution: &str,
+) -> Result<String, Error> {
+    let time = stamp(due)?;
+    if let Some(input) = schedule["Target"]["Input"].as_str() {
+        Ok(substitute(
+            input,
+            &[
+                ("<aws.scheduler.schedule-arn>", required(schedule, "Arn")?),
+                ("<aws.scheduler.scheduled-time>", &time),
+                ("<aws.scheduler.execution-id>", execution),
+                ("<aws.scheduler.attempt-number>", &attempt.to_string()),
+            ],
+        ))
+    } else {
+        Ok(json!({"version":"0","id":id,"detail-type":"Scheduled Event","source":"aws.scheduler","account":ctx.account,"region":ctx.region,"time":time,"resources":[schedule["Arn"]],"detail":"{}"}).to_string())
+    }
+}
+// Terraform JSON escapes the angle brackets. Decode individual JSON strings so
+// substitution also works there, while preserving whitespace and numeric literals.
+fn substitute(input: &str, context: &[(&str, &str)]) -> String {
+    let replace = |text: &str| {
+        context.iter().fold(text.to_owned(), |text, (key, value)| {
+            text.replace(key, value)
+        })
+    };
+    if serde_json::from_str::<Value>(input).is_err() {
+        return replace(input);
+    }
+    let bytes = input.as_bytes();
+    let mut output = String::with_capacity(input.len());
+    let (mut index, mut copied) = (0, 0);
+    while index < bytes.len() {
+        if bytes[index] != b'"' {
+            index += 1;
+            continue;
+        }
+        let start = index;
+        index += 1;
+        while index < bytes.len() {
+            if bytes[index] == b'\\' {
+                index += 2;
+                continue;
+            }
+            if bytes[index] == b'"' {
+                index += 1;
+                break;
+            }
+            index += 1;
+        }
+        let decoded: String =
+            serde_json::from_str(&input[start..index]).expect("validated JSON string");
+        let replaced = replace(&decoded);
+        if replaced != decoded {
+            output.push_str(&input[copied..start]);
+            output.push_str(&serde_json::to_string(&replaced).expect("string"));
+            copied = index;
+        }
+    }
+    output.push_str(&input[copied..]);
+    output
+}
+
+fn request(ctx: &Context, target: &Value, payload: &str) -> Result<Value, Error> {
+    let arn = required(target, "Arn")?;
+    Ok(match service(ctx, arn)? {
+        "sqs" => {
+            let name = arn.rsplit(':').next().expect("ARN");
+            let suffix = if ctx.partition() == "aws-cn" {
+                "amazonaws.com.cn"
+            } else {
+                "amazonaws.com"
+            };
+            let mut request = json!({"QueueUrl":format!("https://sqs.{}.{suffix}/{}/{name}",ctx.region,ctx.account),"MessageBody":payload});
+            if let Some(group) = target["SqsParameters"].get("MessageGroupId") {
+                request["MessageGroupId"] = group.clone();
+            }
+            request
+        }
+        "sns" => json!({"TopicArn":arn,"Message":payload}),
+        "states" => json!({"stateMachineArn":arn,"input":payload}),
+        "lambda" => json!({"FunctionName":arn,"InvocationType":"Event","Payload":payload}),
+        "kinesis" => {
+            json!({"StreamARN":arn,"PartitionKey":target["KinesisParameters"]["PartitionKey"],"Data":base64::engine::general_purpose::STANDARD.encode(payload)})
+        }
+        "events" => {
+            json!({"Entries":[{"EventBusName":arn,"Source":target["EventBridgeParameters"]["Source"],"DetailType":target["EventBridgeParameters"]["DetailType"],"Detail":payload}]})
+        }
+        _ => unreachable!("validated service"),
+    })
+}
+fn send(_db: &Connection, ctx: &Context, target: &Value, _request: &Value) -> Result<(), Error> {
+    match service(ctx, required(target, "Arn")?)? {
+        #[cfg(feature = "sqs")]
+        "sqs" => {
+            crate::sqs::send_to_arn(_db, required(target, "Arn")?, _request)?;
+            Ok(())
+        }
+        #[cfg(feature = "sns")]
+        "sns" => {
+            crate::sns::publish(_db, ctx, _request)?;
+            Ok(())
+        }
+        #[cfg(feature = "stepfunctions")]
+        "states" => {
+            crate::stepfunctions::request(_db, ctx, "StartExecution", _request)?;
+            Ok(())
+        }
+        #[cfg(feature = "lambda")]
+        "lambda" => crate::lambda::enqueue_event(
+            _db,
+            ctx,
+            required(target, "Arn")?,
+            required(_request, "Payload")?.as_bytes(),
+        ),
+        #[cfg(feature = "kinesis")]
+        "kinesis" => {
+            crate::kinesis::put_record(_db, ctx, _request)?;
+            Ok(())
+        }
+        #[cfg(feature = "eventbridge")]
+        "events" => {
+            let response = crate::eventbridge::put_events(_db, ctx, _request)?;
+            if response["FailedEntryCount"].as_u64().unwrap_or(0) > 0 {
+                return Err(Error::new(
+                    required(&response["Entries"][0], "ErrorCode")?,
+                    required(&response["Entries"][0], "ErrorMessage")?,
+                ));
+            }
+            Ok(())
+        }
+        _ => Err(Error::new(
+            "ServiceDisabled",
+            "The Scheduler target service is not enabled in this build",
+        )),
+    }
+}
+fn dead_letter(_db: &Connection, target: &Value, terminal: &Value) -> Result<(), Error> {
+    let Some(_arn) = target["DeadLetterConfig"]["Arn"].as_str() else {
+        return Ok(());
+    };
+    #[cfg(feature = "sqs")]
+    {
+        let mut attributes = json!({});
+        for (key, value) in terminal["Attributes"].as_object().expect("attributes") {
+            attributes[key] = json!({"DataType":"String","StringValue":value});
+        }
+        crate::sqs::send_to_arn(
+            _db,
+            _arn,
+            &json!({"MessageBody":terminal["Request"].to_string(),"MessageAttributes":attributes}),
+        )?;
+        Ok(())
+    }
+    #[cfg(not(feature = "sqs"))]
+    {
+        let _ = terminal;
+        Err(Error::new(
+            "ServiceDisabled",
+            "Scheduler dead letters require SQS",
+        ))
+    }
+}
+
+/// Commit each occurrence and its next checkpoint together, then deliver accepted work.
+pub fn tick(store: &Store) -> Result<usize, Error> {
+    let mut db = store.lock()?;
+    let tx = db.transaction()?;
+    let clock = now();
+    let due = {
+        let mut stmt = tx.prepare(
+            "SELECT document,due FROM scheduler_schedules WHERE due<=?1 ORDER BY due,arn LIMIT 100",
+        )?;
+        stmt.query_map([clock], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?
+    };
+    for (raw, due) in due {
+        let document: Value = serde_json::from_str(&raw)?;
+        let id = uuid::Uuid::new_v4().to_string();
+        let delay = if document["FlexibleTimeWindow"]["Mode"] == "FLEXIBLE" {
+            let limit = document["FlexibleTimeWindow"]["MaximumWindowInMinutes"]
+                .as_u64()
+                .expect("window")
+                * 60;
+            u64::from_be_bytes(
+                Sha256::digest(id.as_bytes())[..8]
+                    .try_into()
+                    .expect("digest"),
+            ) % limit
+        } else {
+            0
+        };
+        let available = clock + delay as f64;
+        let next = timing::next(&document, due, clock)?;
+        tx.execute("INSERT INTO scheduler_deliveries(id,schedule,document,scheduled,created,available) VALUES(?1,?2,?3,?4,?5,?6)",params![id,required(&document,"Arn")?,raw,due,available,available])?;
+        tx.execute(
+            "UPDATE scheduler_schedules SET due=?2,completed=?3 WHERE arn=?1",
+            params![required(&document, "Arn")?, next, next.is_none()],
+        )?;
+    }
+    let rows = {
+        let mut stmt=tx.prepare("SELECT d.id,s.account,s.region,d.document,d.scheduled,d.created,d.attempts,d.terminal FROM scheduler_deliveries d JOIN scheduler_schedules s ON s.arn=d.schedule WHERE d.available<=?1 ORDER BY d.available,d.id LIMIT 100")?;
+        stmt.query_map([clock], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, f64>(4)?,
+                r.get::<_, f64>(5)?,
+                r.get::<_, i64>(6)?,
+                r.get::<_, Option<String>>(7)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?
+    };
+    let mut count = 0;
+    for (id, account, region, raw, scheduled, created, attempts, terminal) in rows {
+        let ctx = context(account, region);
+        let document: Value = serde_json::from_str(&raw)?;
+        let target = &document["Target"];
+        let mut terminal: Option<Value> = terminal.map(|v| serde_json::from_str(&v)).transpose()?;
+        if terminal.is_none() {
+            let execution = uuid::Uuid::new_v4().simple().to_string()[..16].to_owned();
+            let payload = payload(&ctx, &document, &id, scheduled, attempts + 1, &execution)?;
+            let request = request(&ctx, target, &payload)?;
+            let expired = clock - created
+                >= target["RetryPolicy"]["MaximumEventAgeInSeconds"]
+                    .as_f64()
+                    .unwrap_or(86400.0);
+            tx.execute_batch("SAVEPOINT scheduler_delivery")?;
+            let result = if expired {
+                Err(Error::new(
+                    "EventAgeExceeded",
+                    "Event exceeded MaximumEventAgeInSeconds",
+                ))
+            } else {
+                send(&tx, &ctx, target, &request)
+            };
+            match result {
+                Ok(()) => {
+                    tx.execute_batch("RELEASE scheduler_delivery")?;
+                    tx.execute("DELETE FROM scheduler_deliveries WHERE id=?1", [&id])?;
+                    count += 1;
+                    continue;
+                }
+                Err(error) => {
+                    tx.execute_batch("ROLLBACK TO scheduler_delivery; RELEASE scheduler_delivery")?;
+                    if error.code == "ServiceDisabled" {
+                        tx.execute("UPDATE scheduler_deliveries SET available=?2,last_error=?3 WHERE id=?1",params![id,clock+1.0,error.to_string()])?;
+                        continue;
+                    }
+                    if expired
+                        || attempts
+                            >= target["RetryPolicy"]["MaximumRetryAttempts"]
+                                .as_i64()
+                                .unwrap_or(185)
+                    {
+                        terminal = Some(
+                            json!({"Request":request,"Attributes":{"ERROR_CODE":error.code,"ERROR_MESSAGE":error.message,"EXECUTION_ID":execution,"EXHAUSTED_RETRY_CONDITION":if expired {"MaximumEventAgeInSeconds"} else {"MaximumRetryAttempts"},"IS_PAYLOAD_TRUNCATED":"false","RETRY_ATTEMPTS":attempts.to_string(),"SCHEDULED_TIME":stamp(scheduled)?,"SCHEDULE_ARN":document["Arn"],"TARGET_ARN":target["Arn"]}}),
+                        );
+                    } else {
+                        tx.execute("UPDATE scheduler_deliveries SET attempts=?2,available=?3,last_error=?4 WHERE id=?1",params![id,attempts+1,clock+(1i64<<attempts.min(6)).min(60) as f64,error.to_string()])?;
+                        continue;
+                    }
+                }
+            }
+        }
+        let terminal = terminal.expect("exhausted delivery");
+        tx.execute_batch("SAVEPOINT scheduler_deadletter")?;
+        match dead_letter(&tx, target, &terminal) {
+            Ok(()) => {
+                tx.execute_batch("RELEASE scheduler_deadletter")?;
+                tx.execute("DELETE FROM scheduler_deliveries WHERE id=?1", [&id])?;
+                count += 1;
+            }
+            Err(error) => {
+                tx.execute_batch("ROLLBACK TO scheduler_deadletter; RELEASE scheduler_deadletter")?;
+                tx.execute("UPDATE scheduler_deliveries SET terminal=?2,available=?3,last_error=?4 WHERE id=?1",params![id,terminal.to_string(),clock+1.0,error.to_string()])?;
+            }
+        }
+    }
+    tx.execute("DELETE FROM scheduler_schedules WHERE completed=1 AND json_extract(document,'$.ActionAfterCompletion')='DELETE' AND NOT EXISTS(SELECT 1 FROM scheduler_deliveries d WHERE d.schedule=scheduler_schedules.arn)",[])?;
+    tx.commit()?;
+    Ok(count)
+}

@@ -1221,6 +1221,7 @@ pub(crate) fn receive_matching(
 
 /// Deliver within the caller's transaction so acknowledgement and queue insertion are atomic.
 #[cfg(any(
+    feature = "scheduler",
     feature = "sns",
     feature = "lambda",
     feature = "eventbridge",

@@ -571,7 +571,7 @@ fn permission(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Re
     )?;
     Ok(json!({}))
 }
-fn put_events(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
+pub(crate) fn put_events(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
     if input.get("EndpointId").is_some() {
         return Err(Error::unsupported("EventBridge global endpoints"));
     }
