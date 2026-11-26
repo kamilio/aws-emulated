@@ -80,7 +80,6 @@ def network(aws):
 def emulator(tmp_path):
     metadata = json.loads(subprocess.check_output(["cargo", "metadata", "--no-deps", "--format-version", "1"]))
     binary = Path(metadata["target_directory"]) / "debug" / "aws-mock"
-    redpanda = os.environ.get("AWS_MOCK_REDPANDA", str(Path(".tools/redpanda/run").resolve()))
     database = tmp_path / "state.sqlite"
     log = tmp_path / "server.log"
     processes = []
@@ -95,6 +94,7 @@ def emulator(tmp_path):
         supports_brokers = "--redpanda" in subprocess.check_output([executable, "--help"], text=True)
         command = [executable, "--bind", endpoint.removeprefix("http://") if endpoint else f"{bind}:0", "--data", str(database)]
         if supports_brokers:
+            redpanda = os.environ.get("AWS_MOCK_REDPANDA", str(Path(".tools/redpanda/run").resolve()))
             command += ["--redpanda", redpanda]
         with log.open("w") as output:
             process = subprocess.Popen([*command, *extra_arguments], stdout=output, stderr=output)

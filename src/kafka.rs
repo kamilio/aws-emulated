@@ -6,7 +6,13 @@ use kafka_protocol::{
     },
     protocol::{Decodable, Encodable},
 };
-use std::io;
+use std::{
+    io,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpListener, TcpStream, tcp::OwnedWriteHalf},
@@ -18,7 +24,7 @@ const MAX_FRAME: usize = 100 * 1024 * 1024;
 pub async fn serve(
     listener: TcpListener,
     backend: u16,
-    broker_count: usize,
+    broker_count: Arc<AtomicUsize>,
     tls: Option<tokio_rustls::TlsAcceptor>,
 ) {
     let mut connections = JoinSet::new();
@@ -28,6 +34,7 @@ pub async fn serve(
                 match accepted {
                     Ok((client,_))=>{
                         let tls=tls.clone();
+                        let broker_count=Arc::clone(&broker_count);
                         connections.spawn(async move {
                             let result=if let Some(tls)=tls {
                                 match tokio::time::timeout(std::time::Duration::from_secs(5),tls.accept(client)).await {
@@ -50,7 +57,7 @@ pub async fn serve(
 async fn connect(
     client: impl AsyncRead + AsyncWrite + Unpin,
     backend: u16,
-    broker_count: usize,
+    broker_count: Arc<AtomicUsize>,
 ) -> io::Result<()> {
     let server = TcpStream::connect(("127.0.0.1", backend)).await?;
     let (client_read, mut client_write) = tokio::io::split(client);
@@ -65,7 +72,7 @@ async fn connect(
 async fn forward(
     mut source: impl AsyncRead + Unpin,
     mut target: OwnedWriteHalf,
-    broker_count: usize,
+    broker_count: Arc<AtomicUsize>,
 ) -> io::Result<()> {
     loop {
         let size = match source.read_i32().await {
@@ -78,7 +85,7 @@ async fn forward(
         };
         let mut frame = vec![0; size];
         source.read_exact(&mut frame).await?;
-        let frame = replica_assignments(Bytes::from(frame), broker_count)?;
+        let frame = replica_assignments(Bytes::from(frame), broker_count.load(Ordering::Relaxed))?;
         if frame.len() > MAX_FRAME {
             return Err(invalid("Kafka frame exceeds the broker limit"));
         }

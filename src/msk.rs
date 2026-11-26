@@ -14,7 +14,10 @@ use std::{
     net::{IpAddr, TcpListener},
     path::PathBuf,
     process::Stdio,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
@@ -35,6 +38,11 @@ struct Broker {
     admin: u16,
 }
 
+struct BrokerProxies {
+    count: Arc<AtomicUsize>,
+    tasks: tokio::task::JoinSet<()>,
+}
+
 pub struct Brokers {
     executable: PathBuf,
     root: PathBuf,
@@ -42,7 +50,7 @@ pub struct Brokers {
     host: String,
     children: Mutex<HashMap<String, Vec<Child>>>,
     tasks: Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
-    proxies: Mutex<HashMap<String, tokio::task::JoinSet<()>>>,
+    proxies: Mutex<HashMap<String, BrokerProxies>>,
     http: reqwest::Client,
     stopping: tokio::sync::Mutex<()>,
     scram_changes: tokio::sync::Mutex<()>,
@@ -84,7 +92,18 @@ impl Brokers {
         brokers: &[Broker],
         properties: &Value,
         info: &Value,
+        existing: usize,
     ) -> Result<(), Error> {
+        let count = if existing == 0 {
+            Arc::new(AtomicUsize::new(brokers.len()))
+        } else {
+            self.proxies
+                .lock()
+                .map_err(|_| runtime_error("Broker state lock poisoned"))?
+                .get(arn)
+                .map(|entry| Arc::clone(&entry.count))
+                .ok_or_else(|| runtime_error("Existing broker listeners are unavailable"))?
+        };
         let root = self.directory(arn);
         fs::create_dir_all(&root).map_err(runtime_error)?;
         let cluster_tls = info["encryptionInfo"]["encryptionInTransit"]["inCluster"]
@@ -102,7 +121,7 @@ impl Brokers {
         };
         let mut children = vec![];
         let mut proxies = tokio::task::JoinSet::new();
-        for broker in brokers {
+        for broker in brokers.iter().skip(existing) {
             for (port, backend, encrypted) in [
                 (broker.kafka, broker.backend, false),
                 (broker.kafka_tls, broker.backend_tls, true),
@@ -116,14 +135,14 @@ impl Brokers {
                 let listener = tokio::net::TcpListener::bind((self.bind, port))
                     .await
                     .map_err(runtime_error)?;
-                let count = brokers.len();
+                let count = Arc::clone(&count);
                 let acceptor = if encrypted { tls.clone() } else { None };
                 proxies.spawn(async move {
                     crate::kafka::serve(listener, backend, count, acceptor).await;
                 });
             }
         }
-        for (index, broker) in brokers.iter().enumerate() {
+        for (index, broker) in brokers.iter().enumerate().skip(existing) {
             let directory = root.join(index.to_string());
             fs::create_dir_all(&directory).map_err(runtime_error)?;
             wait_for_broker_shutdown(&directory).await?;
@@ -225,7 +244,8 @@ impl Brokers {
                 )));
             }
             let mut ready = true;
-            for (index, (broker, child)) in brokers.iter().zip(&children).enumerate() {
+            for ((index, broker), child) in brokers.iter().enumerate().skip(existing).zip(&children)
+            {
                 let pid = fs::read_to_string(root.join(index.to_string()).join("data/pid.lock"))
                     .ok()
                     .and_then(|value| value.trim().parse::<u32>().ok());
@@ -294,14 +314,37 @@ impl Brokers {
             stop_children(&mut children).await;
             return Err(error);
         }
-        self.proxies
-            .lock()
-            .map_err(|_| runtime_error("Broker state lock poisoned"))?
-            .insert(arn.into(), proxies);
-        self.children
-            .lock()
-            .map_err(|_| runtime_error("Broker state lock poisoned"))?
-            .insert(arn.into(), children);
+        if existing == 0 {
+            self.proxies
+                .lock()
+                .map_err(|_| runtime_error("Broker state lock poisoned"))?
+                .insert(
+                    arn.into(),
+                    BrokerProxies {
+                        count,
+                        tasks: proxies,
+                    },
+                );
+            self.children
+                .lock()
+                .map_err(|_| runtime_error("Broker state lock poisoned"))?
+                .insert(arn.into(), children);
+        } else {
+            self.proxies
+                .lock()
+                .map_err(|_| runtime_error("Broker state lock poisoned"))?
+                .get_mut(arn)
+                .ok_or_else(|| runtime_error("Existing broker listeners are unavailable"))?
+                .tasks
+                .spawn(async move { while proxies.join_next().await.is_some() {} });
+            self.children
+                .lock()
+                .map_err(|_| runtime_error("Broker state lock poisoned"))?
+                .get_mut(arn)
+                .ok_or_else(|| runtime_error("Existing brokers are unavailable"))?
+                .extend(children);
+            count.store(brokers.len(), Ordering::Relaxed);
+        }
         Ok(())
     }
 
@@ -578,6 +621,10 @@ pub fn request(method: &Method, uri: &Uri, body: &[u8]) -> Result<Option<Request
             input["clusterArn"] = json!(arn);
             "ListScramSecrets"
         }
+        ("PUT", ["v1", "clusters", arn, "nodes", "count"]) => {
+            input["clusterArn"] = json!(arn);
+            "UpdateBrokerCount"
+        }
         ("PUT", ["v1", "clusters", arn, "configuration"]) => {
             input["clusterArn"] = json!(arn);
             "UpdateClusterConfiguration"
@@ -659,6 +706,7 @@ pub async fn handle(
         }
         "ListScramSecrets" => scram::list(app, ctx, &input),
         "UpdateClusterConfiguration" => operations::update(app, ctx, &input),
+        "UpdateBrokerCount" => operations::scale(app, ctx, &input),
         "DeleteCluster" => {
             let arn = required(&input, "clusterArn")?;
             {
@@ -845,7 +893,7 @@ async fn create_cluster(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<
     let task = tokio::spawn(async move {
         let result = task_app
             .brokers
-            .start(&task_arn, &brokers, &properties, &info)
+            .start(&task_arn, &brokers, &properties, &info, 0)
             .await;
         let update = (|| -> Result<(), Error> {
             let db = task_app.store.lock()?;
@@ -1019,6 +1067,14 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
             ] {
                 let endpoints = brokers
                     .iter()
+                    // A bootstrap list need not contain every broker. Keep one
+                    // seed per subnet stable as membership grows; Kafka metadata
+                    // and ListNodes expose the complete broker set.
+                    .take(
+                        info["brokerNodeGroupInfo"]["clientSubnets"]
+                            .as_array()
+                            .map_or(brokers.len(), Vec::len),
+                    )
                     .filter_map(|broker| match field {
                         "bootstrapBrokerStringTls" => broker.kafka_tls,
                         "bootstrapBrokerStringSaslScram" => broker.kafka_scram,
@@ -1071,7 +1127,7 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
             )?;
             let brokers: Vec<Broker> = serde_json::from_str(&value)?;
             Ok(
-                json!({"nodeInfoList":brokers.iter().enumerate().map(|(i,b)| json!({"nodeType":"BROKER","brokerNodeInfo":{"brokerId":i,"endpoints":([b.kafka,b.kafka_tls,b.kafka_scram].into_iter().flatten().map(|port|format!("{}:{port}",app.brokers.host)).collect::<Vec<_>>()),"clientSubnet":info["brokerNodeGroupInfo"]["clientSubnets"][i%info["brokerNodeGroupInfo"]["clientSubnets"].as_array().map(Vec::len).unwrap_or(1)]}})).collect::<Vec<_>>()}),
+                json!({"nodeInfoList":brokers.iter().take(info["numberOfBrokerNodes"].as_u64().unwrap_or(brokers.len() as u64) as usize).enumerate().map(|(i,b)| json!({"nodeType":"BROKER","brokerNodeInfo":{"brokerId":i,"endpoints":([b.kafka,b.kafka_tls,b.kafka_scram].into_iter().flatten().map(|port|format!("{}:{port}",app.brokers.host)).collect::<Vec<_>>()),"clientSubnet":info["brokerNodeGroupInfo"]["clientSubnets"][i%info["brokerNodeGroupInfo"]["clientSubnets"].as_array().map(Vec::len).unwrap_or(1)]}})).collect::<Vec<_>>()}),
             )
         }
         "DescribeClusterOperation"
@@ -1312,7 +1368,7 @@ pub async fn restore(app: &App) -> Result<(), Error> {
             };
             let configuration = pending
                 .as_ref()
-                .map(|operation| &operation["targetClusterInfo"]["configurationInfo"])
+                .and_then(|operation| operation["targetClusterInfo"].get("configurationInfo"))
                 .or_else(|| info.get("configurationInfo"));
             (
                 configuration_properties(&db, &context, configuration)?,
@@ -1320,7 +1376,19 @@ pub async fn restore(app: &App) -> Result<(), Error> {
             )
         };
         let brokers: Vec<Broker> = serde_json::from_str(&brokers)?;
-        let result = app.brokers.start(&arn, &brokers, &properties, &info).await;
+        let result = app
+            .brokers
+            .start(&arn, &brokers, &properties, &info, 0)
+            .await;
+        // A partial scale-out can already have joined the Raft group. Keep its
+        // durable intent if recovery fails; never discard added broker data.
+        if pending
+            .as_ref()
+            .is_some_and(|op| op["operationType"] == "UPDATE_BROKER_COUNT")
+            && result.is_err()
+        {
+            return result;
+        }
         let mut db = app.store.lock()?;
         let tx = db.transaction()?;
         if let Some(pending) = pending {

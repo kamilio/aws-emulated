@@ -107,6 +107,161 @@ pub(super) fn update(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<Val
     Ok(json!({"clusterArn":arn,"clusterOperationArn":operation_arn}))
 }
 
+pub(super) fn scale(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<Value, Error> {
+    let arn = required(input, "clusterArn")?;
+    let mut tasks = app
+        .brokers
+        .tasks
+        .lock()
+        .map_err(|_| runtime_error("Broker task lock poisoned"))?;
+    let (operation_arn, brokers, properties, info, existing) = {
+        let mut db = app.store.lock()?;
+        let tx = db.transaction()?;
+        let mut info = cluster(&tx, ctx, arn)?;
+        if info["state"] != "ACTIVE" {
+            return Err(bad("The cluster must be ACTIVE before scaling"));
+        }
+        if info["currentVersion"] != required(input, "currentVersion")? {
+            return Err(bad(
+                "The supplied currentVersion does not match the cluster",
+            ));
+        }
+        let existing = info["numberOfBrokerNodes"]
+            .as_u64()
+            .ok_or_else(|| runtime_error("Missing broker count"))? as usize;
+        let count = input["targetNumberOfBrokerNodes"]
+            .as_u64()
+            .filter(|n| *n > 0 && *n <= 30)
+            .ok_or_else(|| bad("targetNumberOfBrokerNodes must be between 1 and 30"))?
+            as usize;
+        if count <= existing {
+            return Err(bad(
+                "Target broker count must increase; scale-down is not implemented",
+            ));
+        }
+        let subnets = info["brokerNodeGroupInfo"]["clientSubnets"]
+            .as_array()
+            .ok_or_else(|| runtime_error("Missing cluster subnets"))?;
+        if subnets.is_empty() || !count.is_multiple_of(subnets.len()) {
+            return Err(bad("Broker count must be a multiple of the subnet count"));
+        }
+        let saved: String = tx.query_row(
+            "SELECT brokers FROM msk_clusters WHERE arn=?1",
+            [arn],
+            |row| row.get(0),
+        )?;
+        let mut brokers: Vec<Broker> = serde_json::from_str(&saved)?;
+        if brokers.len() != existing {
+            return Err(runtime_error(
+                "Saved broker count differs from the active cluster",
+            ));
+        }
+        let template = brokers
+            .first()
+            .ok_or_else(|| runtime_error("Missing existing brokers"))?
+            .clone();
+        let mut reservations = Vec::new();
+        let mut allocate = |bind| -> Result<u16, Error> {
+            let listener = std::net::TcpListener::bind((bind, 0)).map_err(runtime_error)?;
+            let port = listener.local_addr().map_err(runtime_error)?.port();
+            reservations.push(listener);
+            Ok(port)
+        };
+        let loopback = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+        for _ in existing..count {
+            brokers.push(Broker {
+                kafka: template
+                    .kafka
+                    .map(|_| allocate(app.brokers.bind))
+                    .transpose()?,
+                backend: template.backend.map(|_| allocate(loopback)).transpose()?,
+                kafka_tls: template
+                    .kafka_tls
+                    .map(|_| allocate(app.brokers.bind))
+                    .transpose()?,
+                backend_tls: template
+                    .backend_tls
+                    .map(|_| allocate(loopback))
+                    .transpose()?,
+                kafka_scram: template
+                    .kafka_scram
+                    .map(|_| allocate(app.brokers.bind))
+                    .transpose()?,
+                backend_scram: template
+                    .backend_scram
+                    .map(|_| allocate(loopback))
+                    .transpose()?,
+                rpc: allocate(loopback)?,
+                admin: allocate(loopback)?,
+            });
+        }
+        let properties = configuration_properties(&tx, ctx, info.get("configurationInfo"))?;
+        let operation_arn = format!(
+            "{}/{}",
+            arn.replacen(":cluster/", ":cluster-operation/", 1),
+            uuid::Uuid::new_v4()
+        );
+        let operation = json!({"operationArn":operation_arn,"clusterArn":arn,"creationTime":timestamp(),"operationState":"UPDATE_IN_PROGRESS","operationType":"UPDATE_BROKER_COUNT","sourceClusterInfo":{"numberOfBrokerNodes":existing},"targetClusterInfo":{"numberOfBrokerNodes":count}});
+        tx.execute("INSERT INTO msk_operations(account,region,arn,cluster_arn,info) VALUES (?1,?2,?3,?4,?5)",params![ctx.account,ctx.region,operation_arn,arn,operation.to_string()])?;
+        info["state"] = json!("UPDATING");
+        info["activeOperationArn"] = json!(operation_arn);
+        save_cluster(&tx, arn, &info)?;
+        tx.execute(
+            "UPDATE msk_clusters SET brokers=?1 WHERE arn=?2",
+            params![serde_json::to_string(&brokers)?, arn],
+        )?;
+        tx.commit()?;
+        (operation_arn, brokers, properties, info, existing)
+    };
+    let context = ctx.clone();
+    let task_app = Arc::clone(app);
+    let task_arn = arn.to_owned();
+    let task_operation = operation_arn.clone();
+    let task = tokio::spawn(async move {
+        let mut ready = false;
+        loop {
+            let result = if ready {
+                Ok(())
+            } else {
+                task_app
+                    .brokers
+                    .start(&task_arn, &brokers, &properties, &info, existing)
+                    .await
+            };
+            ready = result.is_ok();
+            let recorded = (|| -> Result<bool, Error> {
+                let mut db = task_app.store.lock()?;
+                let tx = db.transaction()?;
+                let mut info = cluster(&tx, &context, &task_arn)?;
+                if info["state"] != "UPDATING" || info["activeOperationArn"] != task_operation {
+                    return Ok(true);
+                }
+                if ready {
+                    finish(&tx, &context, &task_arn, &task_operation, Ok(()), true)?;
+                } else if let Err(error) = &result {
+                    // Joining nodes may already hold replicas. Retry their saved
+                    // identities and directories instead of rolling back membership.
+                    info["stateInfo"] =
+                        json!({"code":"BROKER_SCALE_RETRY","message":error.message});
+                    save_cluster(&tx, &task_arn, &info)?;
+                }
+                tx.commit()?;
+                Ok(ready)
+            })();
+            match recorded {
+                Ok(true) => return,
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::error!(%error, arn=%task_arn, "Cannot record MSK broker scale-out")
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
+    });
+    tasks.insert(arn.to_owned(), task);
+    Ok(json!({"clusterArn":arn,"clusterOperationArn":operation_arn}))
+}
+
 pub(super) fn load(db: &Connection, ctx: &Context, arn: &str) -> Result<Value, Error> {
     let saved: String = db
         .query_row(
@@ -135,10 +290,16 @@ pub(super) fn finish(
     operation["endTime"] = json!(timestamp());
     match result {
         Ok(()) => {
-            let target = &operation["targetClusterInfo"]["configurationInfo"];
-            info["configurationInfo"] = target.clone();
-            info["currentBrokerSoftwareInfo"]["configurationArn"] = target["arn"].clone();
-            info["currentBrokerSoftwareInfo"]["configurationRevision"] = target["revision"].clone();
+            if operation["operationType"] == "UPDATE_BROKER_COUNT" {
+                info["numberOfBrokerNodes"] =
+                    operation["targetClusterInfo"]["numberOfBrokerNodes"].clone();
+            } else {
+                let target = &operation["targetClusterInfo"]["configurationInfo"];
+                info["configurationInfo"] = target.clone();
+                info["currentBrokerSoftwareInfo"]["configurationArn"] = target["arn"].clone();
+                info["currentBrokerSoftwareInfo"]["configurationRevision"] =
+                    target["revision"].clone();
+            }
             info["currentVersion"] = json!(uuid::Uuid::new_v4().simple().to_string());
             info["state"] = json!("ACTIVE");
             info.as_object_mut().expect("cluster").remove("stateInfo");
