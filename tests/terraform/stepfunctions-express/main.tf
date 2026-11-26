@@ -76,3 +76,23 @@ output "machine" { value = aws_sfn_state_machine.workflow.arn }
 output "version" { value = aws_sfn_state_machine.workflow.state_machine_version_arn }
 output "alias" { value = aws_sfn_alias.live.arn }
 output "parent" { value = aws_sfn_state_machine.parent.arn }
+
+resource "aws_sfn_state_machine" "sync_parent" {
+  name     = "express-sync-parent"
+  role_arn = "arn:aws:iam::000000000000:role/workflows"
+  definition = jsonencode({
+    StartAt = "Work"
+    States = {
+      Work = {
+        Type = "Task", Resource = "arn:aws:states:::aws-sdk:sfn:startSyncExecution", End = true
+        Parameters = {
+          StateMachineArn = aws_sfn_alias.live.arn
+          Name            = "terraform-sync-child"
+          Input           = { "values.$" = "$" }
+        }
+        ResultSelector = { "values.$" = "States.StringToJson($.Output)", "childStatus.$" = "$.Status" }
+      }
+    }
+  })
+}
+output "sync_parent" { value = aws_sfn_state_machine.sync_parent.arn }

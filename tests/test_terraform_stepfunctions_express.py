@@ -32,7 +32,8 @@ def test_terraform_express_sync_async_versions_import_restart_destroy(emulator, 
     assert api.describe_state_machine(stateMachineArn=resources['machine'])['type'] == 'EXPRESS'
     assert json.loads(sync(api, resources['alias'], {'values': [1, 2, 3]})['output']) == expected('development')
     assert json.loads(finished(api, start(api, resources['parent'], [1, 2, 3]))['output']) == expected('development')
-    for address, identity in [('aws_sfn_state_machine.workflow', resources['machine']), ('aws_sfn_state_machine.parent', resources['parent']), ('aws_sfn_alias.live', resources['alias'])]:
+    assert json.loads(finished(api, start(api, resources['sync_parent'], [1, 2, 3]))['output']) == {'values': expected('development'), 'childStatus': 'SUCCEEDED'}
+    for address, identity in [('aws_sfn_state_machine.sync_parent', resources['sync_parent']), ('aws_sfn_state_machine.workflow', resources['machine']), ('aws_sfn_state_machine.parent', resources['parent']), ('aws_sfn_alias.live', resources['alias'])]:
         subprocess.run([terraform, 'state', 'rm', address], cwd=work, check=True, capture_output=True)
         run('import', address, identity)
     run('apply', '-auto-approve')
@@ -47,8 +48,12 @@ def test_terraform_express_sync_async_versions_import_restart_destroy(emulator, 
     assert json.loads(sync(api, resources['alias'], {'values': [1, 2, 3]})['output']) == expected('staging')
     execution = start(api, resources['parent'], [1, 2, 3])
     wait_for_history(api, execution, 'TaskSubmitted')
-    process.kill(); process.wait(timeout=15); emulator(executable=binary)
+    process.kill(); process.wait(timeout=15); process, _, _ = emulator(executable=binary)
     assert json.loads(finished(api, execution)['output']) == expected('staging')
+    execution = start(api, resources['sync_parent'], [1, 2, 3])
+    wait_for_history(api, execution, 'TaskStarted')
+    process.kill(); process.wait(timeout=15); emulator(executable=binary)
+    assert json.loads(finished(api, execution)['output']) == {'values': expected('staging'), 'childStatus': 'SUCCEEDED'}
     assert 'No changes' in run('plan', '-detailed-exitcode')
     assert output() == updated
     run('destroy', '-auto-approve')

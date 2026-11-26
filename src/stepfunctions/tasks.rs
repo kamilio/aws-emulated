@@ -55,7 +55,15 @@ pub(super) fn poll(db: &Connection, id: &str, clock: f64) -> Result<Poll, Error>
     }
     let outcome = outcome.filter(|_| !pending);
     let result = if let Some(child) = child {
-        match nested::poll(db, &parent, &resource, &child, deadline, clock)? {
+        match nested::poll(
+            db,
+            &parent,
+            &resource,
+            &input(db, id)?,
+            &child,
+            deadline,
+            clock,
+        )? {
             Poll::Pending(deadline) => return Ok(Poll::Pending(deadline)),
             Poll::Finished(result) => result,
         }

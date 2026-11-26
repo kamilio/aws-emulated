@@ -54,7 +54,11 @@ pub(super) fn task(resource: &str) -> Result<(&str, &str, bool), Error> {
             )
             | (
                 "sfn",
-                "startExecution" | "sendTaskSuccess" | "sendTaskFailure" | "sendTaskHeartbeat"
+                "startExecution"
+                    | "startSyncExecution"
+                    | "sendTaskSuccess"
+                    | "sendTaskFailure"
+                    | "sendTaskHeartbeat"
             )
             | ("sqs", "sendMessage" | "sendMessage.waitForTaskToken")
             | ("sns", "publish" | "publish.waitForTaskToken")

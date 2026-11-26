@@ -8,7 +8,7 @@ import pytest
 from botocore.config import Config
 from botocore.exceptions import ReadTimeoutError
 
-from test_stepfunctions import client, machine, start
+from test_stepfunctions import client, machine, start, finished
 from test_stepfunctions_express import sync, stored
 from test_sns import client as service, queue, messages
 
@@ -77,7 +77,12 @@ def test_sync_real_lambda_direct_optimized_sdk_retry_and_error(emulator, name):
     failed = sync(api, arn, {'fail': True})
     assert failed['status'] == 'FAILED' and failed['error'] == 'ValueError'
     assert failed['ResponseMetadata']['HTTPStatusCode'] == 200 and 'output' not in failed
+    parent = machine(api, {'Run': {'Type': 'Task', 'Resource': 'arn:aws:states:::aws-sdk:sfn:startSyncExecution',
+        'Parameters': {'StateMachineArn': arn, 'Input': {'nested': True}}, 'End': True}}, name='sdk-parent')['stateMachineArn']
+    result = json.loads(finished(api, start(api, parent), timeout=30)['output'])
+    assert result['Status'] == 'SUCCEEDED'
+    assert json.loads(result['Output'])['Payload']['value'] == {'nested': True}
     with sqlite3.connect(database) as db:
-        assert db.execute('SELECT count(*) FROM stepfunctions_history').fetchone()[0] == 0
+        assert db.execute("SELECT count(*) FROM stepfunctions_history h JOIN stepfunctions_executions e ON e.arn=h.execution WHERE json_extract(e.snapshot,'$.type')='EXPRESS'").fetchone()[0] == 0
         assert db.execute('SELECT count(*) FROM stepfunctions_tasks').fetchone()[0] == 0
     fn.delete_function(FunctionName=name)

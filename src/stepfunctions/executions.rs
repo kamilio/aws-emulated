@@ -409,6 +409,10 @@ pub(super) fn handle(
     }
 }
 pub(super) fn stop_child(db: &Connection, child: &str, parent: &str) -> Result<(), Error> {
+    // Express Request/Response work cannot be stopped after its caller cancels or times out.
+    if express::is_execution(child) {
+        return Ok(());
+    }
     if !db.query_row(
         "SELECT EXISTS(SELECT 1 FROM stepfunctions_executions WHERE arn=?1 AND status='RUNNING')",
         [child],
@@ -417,7 +421,7 @@ pub(super) fn stop_child(db: &Connection, child: &str, parent: &str) -> Result<(
         return Ok(());
     }
     let rows = {
-        let mut statement = db.prepare("WITH RECURSIVE descendants(arn) AS (SELECT ?1 UNION SELECT t.child FROM stepfunctions_tasks t JOIN descendants d ON t.execution=d.arn WHERE t.child IS NOT NULL) SELECT e.arn,e.document,e.runtime,(SELECT t.execution FROM stepfunctions_tasks t WHERE t.child=e.arn AND t.execution IN (SELECT arn FROM descendants) LIMIT 1) FROM stepfunctions_executions e JOIN descendants d ON d.arn=e.arn WHERE e.status='RUNNING'")?;
+        let mut statement = db.prepare("WITH RECURSIVE descendants(arn) AS (SELECT ?1 UNION SELECT t.child FROM stepfunctions_tasks t JOIN descendants d ON t.execution=d.arn JOIN stepfunctions_executions c ON c.arn=t.child WHERE json_extract(c.snapshot,'$.type')='STANDARD') SELECT e.arn,e.document,e.runtime,(SELECT t.execution FROM stepfunctions_tasks t WHERE t.child=e.arn AND t.execution IN (SELECT arn FROM descendants) LIMIT 1) FROM stepfunctions_executions e JOIN descendants d ON d.arn=e.arn WHERE e.status='RUNNING'")?;
         statement
             .query_map([child], |row| {
                 Ok((
@@ -977,14 +981,16 @@ pub(super) fn step(
                 match result {
                     Ok((submitted, Some(id))) => {
                         runtime["task"] = json!(id);
-                        task_history(
-                            db,
-                            required(doc, "executionArn")?,
-                            resource,
-                            "Submitted",
-                            json!({"output":submitted.to_string(),"outputDetails":{"truncated":false}}),
-                            ctx,
-                        )?;
+                        if !resource.ends_with(":aws-sdk:sfn:startSyncExecution") {
+                            task_history(
+                                db,
+                                required(doc, "executionArn")?,
+                                resource,
+                                "Submitted",
+                                json!({"output":submitted.to_string(),"outputDetails":{"truncated":false}}),
+                                ctx,
+                            )?;
+                        }
                         return Ok(clock + heartbeat.unwrap_or(timeout) as f64);
                     }
                     Ok((result, None)) => Ok(result),

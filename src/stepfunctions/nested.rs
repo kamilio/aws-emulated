@@ -103,8 +103,20 @@ pub(super) fn invoke(
     if let Some(trace) = input.get("TraceHeader") {
         request["traceHeader"] = trace.clone();
     }
-    let response = executions::handle(db, ctx, "StartExecution", &request)
-        .map_err(|error| task_error(error, sdk))?;
+    if action == "startSyncExecution" {
+        express::included(input.get("IncludedData")).map_err(|error| task_error(error, sdk))?;
+    }
+    let response = executions::handle(
+        db,
+        ctx,
+        if action == "startSyncExecution" {
+            "StartSyncExecution"
+        } else {
+            "StartExecution"
+        },
+        &request,
+    )
+    .map_err(|error| task_error(error, sdk))?;
     let child = required(&response, "executionArn")?;
     let clock = response["startDate"]
         .as_f64()
@@ -169,6 +181,7 @@ pub(super) fn poll(
     db: &Connection,
     parent: &str,
     resource: &str,
+    input: &Value,
     child: &str,
     deadline: f64,
     clock: f64,
@@ -192,6 +205,21 @@ pub(super) fn poll(
             .as_f64()
             .is_some_and(|stopped| stopped <= deadline)
     {
+        if resource.ends_with(":aws-sdk:sfn:startSyncExecution") {
+            let doc = express::response(doc, express::included(input.get("IncludedData"))?);
+            let mut output = json!({});
+            for (field, value) in doc.as_object().expect("execution") {
+                let key = format!("{}{}", field[..1].to_ascii_uppercase(), &field[1..]);
+                output[key] = match field.as_str() {
+                    "startDate" | "stopDate" => {
+                        json!(executions::stamp(value.as_f64().expect("timestamp")))
+                    }
+                    "inputDetails" | "outputDetails" => json!({"Included":value["included"]}),
+                    _ => value.clone(),
+                };
+            }
+            return Ok(tasks::Poll::Finished(Ok(output)));
+        }
         return Ok(tasks::Poll::Finished(if doc["status"] == "SUCCEEDED" {
             Ok(envelope(&doc, resource.ends_with(".sync:2"))?)
         } else {
