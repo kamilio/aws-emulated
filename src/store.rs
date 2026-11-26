@@ -41,7 +41,8 @@ impl Store {
             CREATE TABLE IF NOT EXISTS ecr_downloads (token TEXT PRIMARY KEY,repository INTEGER NOT NULL,digest TEXT NOT NULL,expires REAL NOT NULL,FOREIGN KEY(repository,digest) REFERENCES ecr_blobs(repository,digest) ON DELETE CASCADE);")?;
         #[cfg(feature = "applicationautoscaling")]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS application_scaling_targets (account TEXT NOT NULL,region TEXT NOT NULL,resource TEXT NOT NULL,arn TEXT NOT NULL UNIQUE,document TEXT NOT NULL,tags TEXT NOT NULL,PRIMARY KEY(account,region,resource));
-            CREATE TABLE IF NOT EXISTS application_scaling_activities (id TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,resource TEXT NOT NULL,document TEXT NOT NULL);")?;
+            CREATE TABLE IF NOT EXISTS application_scaling_activities (id TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,resource TEXT NOT NULL,document TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS application_scaling_schedules (account TEXT NOT NULL,region TEXT NOT NULL,resource TEXT NOT NULL,name TEXT NOT NULL,document TEXT NOT NULL,due REAL,PRIMARY KEY(account,region,resource,name),FOREIGN KEY(account,region,resource) REFERENCES application_scaling_targets(account,region,resource) ON DELETE CASCADE);")?;
         #[cfg(feature = "ecs")]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS ecs_clusters (account TEXT NOT NULL,region TEXT NOT NULL,arn TEXT NOT NULL,document TEXT NOT NULL,PRIMARY KEY(account,region,arn));
             CREATE TABLE IF NOT EXISTS ecs_task_definitions (account TEXT NOT NULL,region TEXT NOT NULL,arn TEXT NOT NULL,family TEXT NOT NULL,revision INTEGER NOT NULL,document TEXT NOT NULL,deleted INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(account,region,arn),UNIQUE(account,region,family,revision));

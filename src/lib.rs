@@ -97,3 +97,6 @@ pub mod ecr;
 
 #[cfg(feature = "applicationautoscaling")]
 pub mod applicationautoscaling;
+
+#[cfg(any(feature = "eventbridge", feature = "applicationautoscaling"))]
+mod aws_schedule;

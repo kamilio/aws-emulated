@@ -58,3 +58,21 @@ resource "aws_appautoscaling_target" "app" {
   max_capacity       = var.capacity
   tags               = { Environment = var.environment }
 }
+variable "schedule" { default = "cron(0 9 * * ? *)" }
+variable "timezone" { default = "America/New_York" }
+variable "schedule_start" { default = "2099-01-01T00:00:00Z" }
+variable "schedule_end" { default = "2099-03-01T00:00:00Z" }
+resource "aws_appautoscaling_scheduled_action" "app" {
+  name               = "business-hours"
+  service_namespace  = aws_appautoscaling_target.app.service_namespace
+  scalable_dimension = aws_appautoscaling_target.app.scalable_dimension
+  resource_id        = aws_appautoscaling_target.app.resource_id
+  schedule           = var.schedule
+  timezone           = var.timezone
+  start_time         = var.schedule_start
+  end_time           = var.schedule_end
+  scalable_target_action {
+    min_capacity = var.capacity + 1
+    max_capacity = var.capacity + 1
+  }
+}

@@ -346,6 +346,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         })
     };
+    #[cfg(feature = "applicationautoscaling")]
+    let application_scaling_worker = {
+        let app = Arc::downgrade(&app);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_millis(100));
+            loop {
+                interval.tick().await;
+                let Some(app) = app.upgrade() else { break };
+                if let Err(error) = aws_mock::applicationautoscaling::tick(&app.store) {
+                    tracing::error!(%error, "Application Auto Scaling scheduled action failed");
+                }
+            }
+        })
+    };
     #[cfg(feature = "eventbridge")]
     let event_worker = {
         let app = Arc::downgrade(&app);
@@ -700,6 +714,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _ = redrive_worker.await;
     #[cfg(feature = "eventbridge")]
     event_worker.abort();
+    #[cfg(feature = "applicationautoscaling")]
+    application_scaling_worker.abort();
+    #[cfg(feature = "applicationautoscaling")]
+    let _ = application_scaling_worker.await;
     #[cfg(feature = "eventbridge")]
     let _ = event_worker.await;
     #[cfg(feature = "ecr")]

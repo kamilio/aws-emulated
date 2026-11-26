@@ -1,7 +1,9 @@
 //! Persistent Application Auto Scaling targets for local ECS services.
+mod schedules;
 use crate::{Context, Error, Store};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use rusqlite::{Connection, OptionalExtension, params};
+pub use schedules::tick;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -151,6 +153,9 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
     let mut db = store.lock()?;
     let tx = db.transaction()?;
     let result = match action {
+        "PutScheduledAction" | "DeleteScheduledAction" | "DescribeScheduledActions" => {
+            schedules::handle(&tx, ctx, action, input)?
+        }
         "RegisterScalableTarget" => {
             scope(input, true)?;
             let resource = required(input, "ResourceId")?;
@@ -338,9 +343,23 @@ fn scale(
         "UpdateService",
         &json!({"cluster":cluster,"service":name,"desiredCount":desired}),
     )?;
+    activity(
+        db,
+        ctx,
+        resource,
+        json!({"Description":format!("Setting desired count to {desired}."),"Cause":cause,"StatusCode":"Successful","StatusMessage":"ECS desired count updated"}),
+    )
+}
+
+fn activity(
+    db: &Connection,
+    ctx: &Context,
+    resource: &str,
+    mut document: Value,
+) -> Result<(), Error> {
     let id = uuid::Uuid::new_v4().to_string();
     let time = now();
-    let document = json!({"ActivityId":id,"ServiceNamespace":"ecs","ResourceId":resource,"ScalableDimension":DIMENSION,"Description":format!("Setting desired count to {desired}."),"Cause":cause,"StartTime":time,"EndTime":time,"StatusCode":"Successful","StatusMessage":"ECS desired count updated"});
+    document.as_object_mut().expect("activity").extend(json!({"ActivityId":id,"ServiceNamespace":"ecs","ResourceId":resource,"ScalableDimension":DIMENSION,"StartTime":time,"EndTime":time}).as_object().expect("fields").clone());
     db.execute("INSERT INTO application_scaling_activities(id,account,region,resource,document) VALUES(?1,?2,?3,?4,?5)",params![id,ctx.account,ctx.region,resource,document.to_string()])?;
     Ok(())
 }

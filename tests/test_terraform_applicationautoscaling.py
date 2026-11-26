@@ -31,9 +31,13 @@ def test_terraform_scalable_target_actual_capacity_import_tags_restart_and_destr
     subprocess.run([terraform,'state','rm','aws_appautoscaling_target.app'],cwd=work,check=True,capture_output=True)
     run('import',*variables,'aws_appautoscaling_target.app','ecs/service/app/web/ecs:service:DesiredCount')
     assert 'No changes' in run('plan','-detailed-exitcode',*variables)
-    variables+=['-var=capacity=1','-var=environment=staging']
+    variables+=['-var=capacity=1','-var=environment=staging','-var=schedule=cron(0 10 * * ? *)','-var=timezone=Asia/Kathmandu','-var=schedule_start=2099-02-01T00:00:00Z']
     run('apply','-auto-approve',*variables)
     settled(ecs);assert len(running(ecs))==1
+    scheduled=api.describe_scheduled_actions(**SCOPE)['ScheduledActions'][0]
+    assert scheduled['Schedule']=='cron(0 10 * * ? *)' and scheduled['Timezone']=='Asia/Kathmandu'
+    assert scheduled['ScalableTargetAction']=={'MinCapacity':2,'MaxCapacity':2}
+    assert scheduled['StartTime'].isoformat()=='2099-02-01T00:00:00+00:00'
     target=api.describe_scalable_targets(ServiceNamespace='ecs')['ScalableTargets'][0]
     assert api.list_tags_for_resource(ResourceARN=target['ScalableTargetARN'])['Tags']=={'Environment':'staging','ManagedBy':'Terraform'}
     before=running(ecs)[0]['containers'][0]['runtimeId']
@@ -43,3 +47,4 @@ def test_terraform_scalable_target_actual_capacity_import_tags_restart_and_destr
     run('destroy','-auto-approve',*variables)
     empty(owner)
     assert api.describe_scalable_targets(ServiceNamespace='ecs')['ScalableTargets']==[]
+    assert api.describe_scheduled_actions(ServiceNamespace='ecs')['ScheduledActions']==[]

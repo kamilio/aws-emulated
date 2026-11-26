@@ -16,7 +16,7 @@ required-features = ["s3"]
 
 [features]
 default = ["applicationautoscaling", "ecr", "ecs", "cli", "s3", "sqs", "ec2", "autoscaling", "elbv2", "acm", "route53", "elasticache", "msk", "sts", "kms", "secretsmanager", "iam", "ssm", "sns", "dynamodb", "kinesis", "lambda", "logs", "rds", "cloudwatch", "eventbridge", "stepfunctions", "apigatewayv2"]
-applicationautoscaling = ["ecs"]
+applicationautoscaling = ["ecs", "dep:croner", "dep:chrono-tz", "dep:regex"]
 ecr = ["dep:base64", "dep:sha2", "dep:regex", "dep:chrono", "dep:http-body-util", "dep:futures-util"]
 ecs = ["dep:tar", "dep:chrono", "dep:base64", "dep:sha2", "dep:hyper", "dep:hyper-util", "tokio/process"]
 cli = ["dep:clap", "dep:tracing-subscriber", "dep:quick-xml"]
@@ -51,6 +51,7 @@ stepfunctions = ["dep:base64", "dep:chrono", "dep:sha2", "dep:regex", "dep:serde
 apigatewayv2 = ["dep:base64", "dep:chrono", "dep:percent-encoding", "dep:reqwest", "dep:serde_yaml_ng", "dep:ring"]
 
 [dependencies]
+chrono-tz = { version = "0.10", optional = true }
 http-body-util = { version = "0.1", optional = true }
 futures-util = { version = "0.3", default-features = false, features = ["std"], optional = true }
 ssh-key = { version = "0.6.7", default-features = false, features = ["std", "rsa", "ed25519"], optional = true }
