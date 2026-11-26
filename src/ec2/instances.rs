@@ -4,6 +4,7 @@ use base64::Engine;
 use std::{
     collections::HashMap,
     fs,
+    io::Read,
     path::PathBuf,
     process::Stdio,
     sync::{Arc, Mutex, Weak},
@@ -233,9 +234,14 @@ impl Instances {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
         loop {
             if let Some(status) = child.try_wait().map_err(runtime_error)? {
+                let mut diagnostic = Vec::new();
+                if let Ok(log) = fs::File::open(directory.join("qemu.log")) {
+                    let _ = log.take(4096).read_to_end(&mut diagnostic);
+                }
+                // Failed launches remove their directory; retain the reason in the API error.
                 return Err(runtime_error(format!(
-                    "QEMU exited ({status}); see {}",
-                    directory.join("qemu.log").display()
+                    "QEMU exited ({status}): {}",
+                    String::from_utf8_lossy(&diagnostic).trim()
                 )));
             }
             if qmp(port, json!({"execute":"query-status"})).await.is_ok() {

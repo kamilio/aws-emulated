@@ -57,7 +57,7 @@ def test_launch_data_disks_root_aliases_order_tags_and_retention(emulator, vm_to
     api.delete_security_group(GroupId=group); api.delete_subnet(SubnetId=subnet); api.delete_vpc(VpcId=vpc)
 
 
-@pytest.mark.parametrize('mode', ['validation', 'runtime', 'image-runtime'])
+@pytest.mark.parametrize('mode', ['validation', 'runtime', 'image-runtime', 'qemu-error'])
 def test_failed_multi_disk_launch_leaves_no_allocated_resources(emulator, vm_tools, tmp_path, mode):
     qemu_bin, qemu_img, image = vm_tools
     if mode == 'image-runtime':
@@ -65,6 +65,10 @@ def test_failed_multi_disk_launch_leaves_no_allocated_resources(emulator, vm_too
         counter, wrapper = tmp_path/'image-counter', tmp_path/'qemu-img-failing'
         wrapper.write_text(f"#!{sys.executable}\nimport os,sys\nfrom pathlib import Path\nif 'create' in sys.argv and any(arg.endswith('creating.qcow2') for arg in sys.argv):\n p=Path({str(counter)!r})\n count=int(p.read_text())+1 if p.exists() else 1\n p.write_text(str(count))\n if count==2:raise SystemExit(23)\nos.execv({qemu_img!r},[{qemu_img!r},*sys.argv[1:]])\n")
         wrapper.chmod(0o755); qemu_img = str(wrapper)
+    if mode == 'qemu-error':
+        wrapper = tmp_path/'qemu-exit'
+        wrapper.write_text('#!/bin/sh\nprintf "host forwarding rule could not be set up\\n" >&2\nexit 23\n')
+        wrapper.chmod(0o755); qemu_bin = str(wrapper)
     _, endpoint, database = emulator('--qemu', str(tmp_path / 'missing-qemu') if mode == 'runtime' else qemu_bin, '--qemu-img', qemu_img, '--ec2-image', f'{AMI}={image}')
     api = ec2_client(endpoint)
     vpc, subnet, group = network(api)
@@ -85,7 +89,10 @@ def test_failed_multi_disk_launch_leaves_no_allocated_resources(emulator, vm_too
         ]
     else: invalid = [None]
     for extra in invalid:
-        with pytest.raises(ClientError): launch(api, subnet, group, BlockDeviceMappings=mappings + ([extra] if extra else []))
+        with pytest.raises(ClientError) as error: launch(api, subnet, group, BlockDeviceMappings=mappings + ([extra] if extra else []))
+        if mode == 'qemu-error':
+            assert 'host forwarding rule could not be set up' in error.value.response['Error']['Message']
+            assert 'exit status: 23' in error.value.response['Error']['Message']
         assert not api.describe_volumes()['Volumes']
         assert not api.describe_instances()['Reservations']
         assert not api.describe_network_interfaces()['NetworkInterfaces']
