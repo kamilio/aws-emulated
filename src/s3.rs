@@ -6,6 +6,7 @@ mod lifecycle;
 pub use lifecycle::expire;
 mod multipart;
 mod notifications;
+mod object_lock;
 mod website;
 pub use notifications::deliver;
 pub use website::bucket as website_bucket;
@@ -262,7 +263,12 @@ fn dispatch(
                 }
             }
             if header(headers, "x-amz-bucket-object-lock-enabled") == "true" {
-                return Err(Error::unsupported("S3 object locking"));
+                configuration["object-lock"] = json!(format!(
+                    "<ObjectLockConfiguration xmlns=\"{NS}\"><ObjectLockEnabled>Enabled</ObjectLockEnabled></ObjectLockConfiguration>"
+                ));
+                configuration["versioning"] = json!(format!(
+                    "<VersioningConfiguration xmlns=\"{NS}\"><Status>Enabled</Status></VersioningConfiguration>"
+                ));
             }
             tx.execute("INSERT INTO s3_buckets(name,account,region,created,configuration) VALUES(?1,?2,?3,?4,?5)",params![bucket,ctx.account,location,now(),configuration.to_string()])?;
         }
@@ -414,10 +420,25 @@ fn bucket_operation(
         if entries.is_empty() || entries.len() > 1000 {
             return Err(invalid("DeleteObjects requires 1 to 1000 objects"));
         }
+        let bypass = object_lock::bypass(headers)?;
         for entry in entries {
             let key = child_text(entry, "Key").ok_or_else(|| invalid("Missing object key"))?;
             let version = child_text(entry, "VersionId");
-            let (id, marker) = delete_object(db, bucket, key, version, config, false)?;
+            let (id, marker) = match delete_object(db, bucket, key, version, config, bypass, false)
+            {
+                Ok(result) => result,
+                Err(error) if error.code == "AccessDenied" => {
+                    result.push_str(&format!(
+                        "<Error>{}{}{}{}</Error>",
+                        field("Key", key),
+                        version.map(|v| field("VersionId", v)).unwrap_or_default(),
+                        field("Code", &error.code),
+                        field("Message", &error.message)
+                    ));
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
             if !quiet {
                 result.push_str(&format!(
                     "<Deleted>{}{}{}{}</Deleted>",
@@ -557,7 +578,9 @@ fn bucket_operation(
             } else {
                 let document = xml(body)?;
                 match operation {
+                    "object-lock" => object_lock::configuration(&config, body)?,
                     "versioning" => {
+                        object_lock::prevent_suspension(&config, text(&document, "Status"))?;
                         if !matches!(text(&document, "Status"), Some("Enabled" | "Suspended")) {
                             return Err(invalid("Versioning status must be Enabled or Suspended"));
                         }
@@ -813,6 +836,8 @@ fn object_operation(
             "versionId"
                 | "tagging"
                 | "attributes"
+                | "retention"
+                | "legal-hold"
                 | "uploads"
                 | "uploadId"
                 | "partNumber"
@@ -826,6 +851,9 @@ fn object_operation(
             && !key.starts_with("response-")
     }) {
         return Err(Error::unsupported("S3 object subresource"));
+    }
+    if query.contains_key("retention") || query.contains_key("legal-hold") {
+        return object_lock::object(db, method, bucket, key, query, headers, config, body);
     }
     let version = query.get("versionId").map(String::as_str);
     if query.contains_key("uploads") || query.contains_key("uploadId") {
@@ -856,7 +884,15 @@ fn object_operation(
     if method == Method::DELETE && !query.contains_key("tagging") {
         let existing = load_object(db, bucket, key, version, false)?;
         conditions(headers, existing.as_ref().filter(|o| !o.deleted), false)?;
-        let (id, marker) = delete_object(db, bucket, key, version, config, false)?;
+        let (id, marker) = delete_object(
+            db,
+            bucket,
+            key,
+            version,
+            config,
+            object_lock::bypass(headers)?,
+            false,
+        )?;
         let mut result = vec![];
         if version.is_some() || config.get("versioning").is_some() {
             result.push(("x-amz-version-id", id));
@@ -881,6 +917,7 @@ fn object_operation(
                 stored_headers.retain(|name, _| {
                     name.starts_with("x-amz-server-side-encryption")
                         || name == "x-amz-website-redirect-location"
+                        || name.starts_with("x-amz-object-lock-")
                 });
                 stored_headers.extend(
                     source
@@ -889,6 +926,7 @@ fn object_operation(
                         .filter(|(name, _)| {
                             !name.starts_with("x-amz-server-side-encryption")
                                 && name.as_str() != "x-amz-website-redirect-location"
+                                && !name.starts_with("x-amz-object-lock-")
                         })
                         .map(|(name, value)| (name.clone(), value.clone())),
                 );
@@ -955,6 +993,7 @@ fn object_operation(
         }
         let etag = format!("\"{:x}\"", Md5::digest(data));
         let modified = now();
+        object_lock::defaults(config, &mut stored_headers, modified)?;
         let version = write_object(
             db,
             bucket,
@@ -1291,9 +1330,7 @@ fn metadata(
     if let Some(location) = stored.get("x-amz-website-redirect-location") {
         website::validate_object_redirect(location)?;
     }
-    if headers.contains_key("x-amz-object-lock-mode") {
-        return Err(Error::unsupported("S3 object locking"));
-    }
+    object_lock::metadata(headers, config, &mut stored)?;
     stored
         .entry("content-type".into())
         .or_insert_with(|| "binary/octet-stream".into());
@@ -1335,12 +1372,14 @@ fn write_object(
     Ok(version)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn delete_object(
     db: &Connection,
     bucket: &str,
     key: &str,
     version: Option<&str>,
     config: &Value,
+    bypass: bool,
     lifecycle: bool,
 ) -> Result<(String, bool), Error> {
     let removed_event = if lifecycle {
@@ -1350,6 +1389,9 @@ fn delete_object(
     };
     if let Some(version) = version {
         let existing = load_object(db, bucket, key, Some(version), false)?;
+        if let Some(object) = &existing {
+            object_lock::protect(object, bypass)?;
+        }
         let marker = existing.as_ref().is_some_and(|o| o.deleted);
         db.execute(
             "DELETE FROM s3_objects WHERE bucket=?1 AND key=?2 AND version=?3",

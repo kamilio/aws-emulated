@@ -9,6 +9,7 @@ import time
 import pytest
 import requests
 from test_s3_website import setup, browser
+from test_s3_object_lock import future, rejected
 
 
 def test_embedded_s3_router_serves_website_and_rest_without_other_services(tmp_path):
@@ -31,6 +32,8 @@ def test_embedded_s3_router_serves_website_and_rest_without_other_services(tmp_p
         raise AssertionError(log.read_text())
     try:
         process=start();s3=setup(endpoint)
+        s3.create_bucket(Bucket='embedded-lock',ObjectLockEnabledForBucket=True)
+        locked=s3.put_object(Bucket='embedded-lock',Key='protected',Body=b'locked data',ObjectLockMode='GOVERNANCE',ObjectLockRetainUntilDate=future())['VersionId']
         assert browser(endpoint).status_code==200
         assert s3.get_object(Bucket='local-website',Key='index.html')['Body'].read()==b'<h1>Local website</h1>'
         with sqlite3.connect(database) as db:
@@ -38,6 +41,8 @@ def test_embedded_s3_router_serves_website_and_rest_without_other_services(tmp_p
             assert tables and all(t.startswith(('s3_','sqlite_')) for t in tables),tables
         process.kill();process.wait(timeout=10);start()
         assert browser(endpoint).text=='<h1>Local website</h1>'
+        rejected(s3.delete_object,Bucket='embedded-lock',Key='protected',VersionId=locked)
+        assert s3.get_object(Bucket='embedded-lock',Key='protected',VersionId=locked)['Body'].read()==b'locked data'
         assert s3.get_bucket_website(Bucket='local-website')['IndexDocument']=={'Suffix':'index.html'}
     finally:
         for process in processes:

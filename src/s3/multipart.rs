@@ -389,6 +389,7 @@ pub(super) fn object(
     stored.insert(checksum_header.clone(), checksum.clone());
     stored.insert("x-amz-checksum-type".into(), upload.checksum_type.clone());
     let modified = now();
+    object_lock::defaults(config, &mut stored, modified)?;
     let version = write_object(
         db,
         bucket,

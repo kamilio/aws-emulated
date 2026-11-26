@@ -464,7 +464,14 @@ pub fn expire(store: &Store) -> Result<usize, Error> {
                     }
                 }
                 if due && count < 1000 {
-                    delete_object(&tx, &bucket, &key, Some(version), &config, true)?;
+                    if let Some(object) = load_object(&tx, &bucket, &key, Some(version), false)? {
+                        match object_lock::protect(&object, false) {
+                            Ok(()) => {}
+                            Err(error) if error.code == "AccessDenied" => continue,
+                            Err(error) => return Err(error),
+                        }
+                    }
+                    delete_object(&tx, &bucket, &key, Some(version), &config, false, true)?;
                     count += 1;
                 }
             }
@@ -498,6 +505,7 @@ pub fn expire(store: &Store) -> Result<usize, Error> {
                         &key,
                         if *deleted { Some(version) } else { None },
                         &config,
+                        false,
                         true,
                     )?;
                     count += 1;
