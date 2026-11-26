@@ -1,0 +1,317 @@
+use super::*;
+
+fn current(db: &Connection, job: &Mapping) -> Result<bool, Error> {
+    let revision: Option<i64> = db
+        .query_row(
+            "SELECT revision FROM lambda_mappings WHERE id=?1",
+            [&job.id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if revision == Some(job.revision) {
+        return Ok(true);
+    }
+    db.execute(
+        "UPDATE lambda_mappings SET claimed=0 WHERE id=?1",
+        [&job.id],
+    )?;
+    Ok(false)
+}
+fn finish(
+    db: &Connection,
+    job: &Mapping,
+    partition: i32,
+    next: f64,
+    result: &str,
+) -> Result<(), Error> {
+    db.execute(
+        "UPDATE lambda_kafka_partitions SET next_poll=?3 WHERE mapping=?1 AND partition=?2",
+        params![job.id, partition, next],
+    )?;
+    db.execute("UPDATE lambda_mappings SET claimed=0,next_poll=?2,document=json_set(document,'$.LastProcessingResult',?3) WHERE id=?1",params![job.id,now()+0.1,result])?;
+    Ok(())
+}
+fn payload(job: &Mapping, bootstrap: &str, topic: &str, partition: i32, records: &Value) -> Value {
+    json!({"eventSource":"aws:kafka","eventSourceArn":job.document["EventSourceArn"],"bootstrapServers":bootstrap,"records":{format!("{topic}-{partition}"):records}})
+}
+
+pub(in crate::lambda::mappings) async fn run(
+    job: &Mapping,
+    store: &Store,
+    runtimes: &Runtimes,
+) -> Result<(), Error> {
+    let source = required(&job.document, "EventSourceArn")?;
+    let topic = job.document["Topics"][0].as_str().expect("topic");
+    let group = required(
+        &job.document["AmazonManagedKafkaEventSourceConfig"],
+        "ConsumerGroupId",
+    )?;
+    let (info, brokers) = {
+        let db = store.lock()?;
+        if !current(&db, job)? {
+            return Ok(());
+        }
+        cluster(&db, &job.ctx, source)?
+    };
+    let metadata = wire::metadata(&brokers, topic).await?;
+    let (partition, mut checkpoint, mut pending, window) = {
+        let mut db = store.lock()?;
+        let tx = db.transaction()?;
+        if !current(&tx, job)? {
+            tx.commit()?;
+            return Ok(());
+        }
+        let (id, window): (Option<String>, f64) = tx.query_row(
+            "SELECT topic_id,window FROM lambda_kafka_sources WHERE mapping=?1",
+            [&job.id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        if id
+            .as_ref()
+            .is_some_and(|v| *v != metadata.topic_id.to_string())
+        {
+            return Err(invalid(
+                "Kafka source topic was replaced; recreate the mapping",
+            ));
+        }
+        tx.execute(
+            "UPDATE lambda_kafka_sources SET topic_id=?2 WHERE mapping=?1",
+            params![job.id, metadata.topic_id.to_string()],
+        )?;
+        for partition in &metadata.partitions {
+            tx.execute(
+                "INSERT OR IGNORE INTO lambda_kafka_partitions(mapping,partition) VALUES(?1,?2)",
+                params![job.id, partition.partition_index],
+            )?;
+        }
+        let selected:Option<(i32,Option<i64>,String)>=tx.query_row("SELECT partition,checkpoint,pending FROM lambda_kafka_partitions WHERE mapping=?1 AND next_poll<=?2 ORDER BY next_poll,partition LIMIT 1",params![job.id,now()],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
+        let Some((partition, checkpoint, pending)) = selected else {
+            tx.execute(
+                "UPDATE lambda_mappings SET claimed=0,next_poll=?2 WHERE id=?1",
+                params![job.id, now() + 0.1],
+            )?;
+            tx.commit()?;
+            return Ok(());
+        };
+        tx.commit()?;
+        (
+            partition,
+            checkpoint,
+            serde_json::from_str::<Value>(&pending)?,
+            window,
+        )
+    };
+    let partition = metadata
+        .partitions
+        .iter()
+        .find(|v| v.partition_index == partition)
+        .ok_or_else(|| invalid("Kafka partition no longer exists"))?;
+    if checkpoint.is_none() {
+        let committed = wire::committed(&brokers, group, topic, partition.partition_index).await?;
+        let offset = if committed >= 0 {
+            committed
+        } else {
+            let stamp = match required(&job.document, "StartingPosition")? {
+                "TRIM_HORIZON" => -2,
+                "AT_TIMESTAMP" => {
+                    (job.document["StartingPositionTimestamp"]
+                        .as_f64()
+                        .expect("timestamp")
+                        * 1000.0) as i64
+                }
+                _ => -1,
+            };
+            let offset = wire::offset(&brokers, topic, partition, stamp).await?;
+            if offset < 0 {
+                wire::offset(&brokers, topic, partition, -1).await?
+            } else {
+                offset
+            }
+        };
+        let mut db = store.lock()?;
+        let tx = db.transaction()?;
+        if !current(&tx, job)? {
+            tx.commit()?;
+            return Ok(());
+        }
+        tx.execute("UPDATE lambda_kafka_partitions SET checkpoint=?3 WHERE mapping=?1 AND partition=?2 AND checkpoint IS NULL",params![job.id,partition.partition_index,offset])?;
+        tx.commit()?;
+        checkpoint = Some(offset);
+    }
+    let checkpoint = checkpoint.expect("checkpoint");
+    let earliest = wire::offset(&brokers, topic, partition, -2).await?;
+    let url = url::Url::parse(&job.ctx.endpoint).map_err(|e| Error::internal(e.to_string()))?;
+    let host = url.host_str().unwrap_or("127.0.0.1");
+    let host = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_owned()
+    };
+    let count = if info["clusterType"] == "SERVERLESS" {
+        1
+    } else {
+        info["brokerNodeGroupInfo"]["clientSubnets"]
+            .as_array()
+            .map_or(brokers.len(), Vec::len)
+    };
+    let bootstrap = brokers
+        .iter()
+        .take(count)
+        .filter_map(|broker| {
+            ["kafka", "kafka_tls", "kafka_iam"]
+                .iter()
+                .find_map(|k| broker[*k].as_u64())
+        })
+        .map(|port| format!("{host}:{port}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    if !pending.is_object() || pending.get("next").is_none() {
+        pending = json!({"records":[],"next":checkpoint.max(earliest),"started":now(),"ready":false,"completed":false});
+    }
+    let next = pending["next"]
+        .as_i64()
+        .expect("pending offset")
+        .max(earliest);
+    pending["next"] = json!(next);
+    pending["records"]
+        .as_array_mut()
+        .expect("records")
+        .retain(|v| v["offset"].as_i64().is_some_and(|v| v >= earliest));
+    let batch = job.document["BatchSize"].as_u64().expect("batch") as usize;
+    if pending["completed"] != true && pending["ready"] != true {
+        let response = wire::fetch(&brokers, topic, partition, next).await?;
+        let (records, end) = records::decode(
+            &response,
+            topic,
+            next,
+            batch.saturating_sub(pending["records"].as_array().expect("records").len()),
+        )?;
+        let patterns = filters::parse(&job.document)?;
+        let mut accepted = pending["records"].as_array().expect("records").clone();
+        let mut size = serde_json::to_vec(&payload(
+            job,
+            &bootstrap,
+            topic,
+            partition.partition_index,
+            &pending["records"],
+        ))?
+        .len();
+        let mut end = end;
+        for record in records {
+            if !filters::kafka(&patterns, &record) {
+                continue;
+            }
+            let length = serde_json::to_vec(&record)?.len() + usize::from(!accepted.is_empty());
+            if size + length > 6 * 1024 * 1024 {
+                if accepted.is_empty() {
+                    return Err(invalid(
+                        "Kafka record exceeds the 6 MiB Lambda event payload limit",
+                    ));
+                }
+                end = record["offset"].as_i64().expect("offset");
+                pending["ready"] = json!(true);
+                break;
+            }
+            size += length;
+            accepted.push(record);
+        }
+        pending["records"] = json!(accepted);
+        pending["next"] = json!(end);
+        if pending["records"].as_array().expect("records").is_empty() {
+            if end == checkpoint {
+                let mut db = store.lock()?;
+                let tx = db.transaction()?;
+                finish(&tx, job, partition.partition_index, now() + 0.2, "OK")?;
+                tx.commit()?;
+                return Ok(());
+            }
+            pending["completed"] = json!(true);
+        }
+        if pending["records"].as_array().expect("records").len() >= batch
+            || now() - pending["started"].as_f64().expect("window") >= window
+        {
+            pending["ready"] = json!(true);
+        }
+        let mut db = store.lock()?;
+        let tx = db.transaction()?;
+        if !current(&tx, job)? {
+            tx.commit()?;
+            return Ok(());
+        }
+        tx.execute(
+            "UPDATE lambda_kafka_partitions SET pending=?3 WHERE mapping=?1 AND partition=?2",
+            params![job.id, partition.partition_index, pending.to_string()],
+        )?;
+        if pending["ready"] != true && pending["completed"] != true {
+            finish(&tx, job, partition.partition_index, now() + 0.1, "OK")?;
+            tx.commit()?;
+            return Ok(());
+        }
+        tx.commit()?;
+    }
+    if pending["completed"] != true && !pending["records"].as_array().expect("records").is_empty() {
+        let (mut function, code, _) = {
+            let db = store.lock()?;
+            if !current(&db, job)? {
+                return Ok(());
+            }
+            let version = aliases::version(&db, &job.ctx, &job.name, &job.version, true)?;
+            load(&db, &job.ctx, &job.name, &version, false)?
+        };
+        function["FunctionArn"] = json!(function_arn(&job.ctx, &job.name, &job.version));
+        let result = runtimes
+            .invoke(
+                &job.ctx,
+                &function,
+                &code,
+                serde_json::to_vec(&payload(
+                    job,
+                    &bootstrap,
+                    topic,
+                    partition.partition_index,
+                    &pending["records"],
+                ))?
+                .into(),
+                None,
+                false,
+                &uuid::Uuid::new_v4().to_string(),
+            )
+            .await?;
+        if result.failed {
+            let mut db = store.lock()?;
+            let tx = db.transaction()?;
+            finish(
+                &tx,
+                job,
+                partition.partition_index,
+                now() + 1.0,
+                "Function error; Kafka batch will retry",
+            )?;
+            tx.commit()?;
+            return Ok(());
+        }
+    }
+    pending["completed"] = json!(true);
+    {
+        let db = store.lock()?;
+        if db.execute(
+            "UPDATE lambda_kafka_partitions SET pending=?3 WHERE mapping=?1 AND partition=?2",
+            params![job.id, partition.partition_index, pending.to_string()],
+        )? == 0
+        {
+            return Ok(());
+        }
+    }
+    let next = pending["next"].as_i64().expect("offset");
+    // A durable completed batch retries only the native offset commit after a crash.
+    let committed = wire::committed(&brokers, group, topic, partition.partition_index).await?;
+    if committed < next {
+        wire::commit(&brokers, group, topic, partition.partition_index, next).await?;
+    }
+    let mut db = store.lock()?;
+    let tx = db.transaction()?;
+    tx.execute("UPDATE lambda_kafka_partitions SET checkpoint=?3,pending='{}' WHERE mapping=?1 AND partition=?2",params![job.id,partition.partition_index,next.max(committed)])?;
+    finish(&tx, job, partition.partition_index, now() + 0.1, "OK")?;
+    tx.commit()?;
+    Ok(())
+}

@@ -78,7 +78,12 @@ pub mod kinesis;
     feature = "eventbridge",
     all(
         feature = "lambda",
-        any(feature = "sqs", feature = "kinesis", feature = "dynamodb")
+        any(
+            feature = "sqs",
+            feature = "kinesis",
+            feature = "dynamodb",
+            feature = "msk"
+        )
     )
 ))]
 mod event_pattern;

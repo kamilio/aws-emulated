@@ -12,7 +12,12 @@ mod policy;
 mod urls;
 pub use events::{claim_event, recover_events};
 pub use urls::Urls;
-#[cfg(any(feature = "sqs", feature = "kinesis", feature = "dynamodb"))]
+#[cfg(any(
+    feature = "sqs",
+    feature = "kinesis",
+    feature = "dynamodb",
+    feature = "msk"
+))]
 mod mappings;
 mod runtime;
 use crate::{Context, Error, Store};
@@ -22,7 +27,12 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use base64::Engine;
-#[cfg(any(feature = "sqs", feature = "kinesis", feature = "dynamodb"))]
+#[cfg(any(
+    feature = "sqs",
+    feature = "kinesis",
+    feature = "dynamodb",
+    feature = "msk"
+))]
 pub use mappings::{claim_mapping, recover_mappings};
 pub use runtime::Runtimes;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -279,7 +289,12 @@ fn dispatch(
     {
         return layers::handle(&mut db, ctx, method, &parts, &query, &input);
     }
-    #[cfg(any(feature = "sqs", feature = "kinesis", feature = "dynamodb"))]
+    #[cfg(any(
+        feature = "sqs",
+        feature = "kinesis",
+        feature = "dynamodb",
+        feature = "msk"
+    ))]
     if parts.first().is_some_and(|part| part == "2015-03-31")
         && parts
             .get(1)
@@ -345,7 +360,12 @@ fn dispatch(
         return Err(Error::unsupported("Lambda path"));
     }
     if parts[0] == "2017-03-31" && parts[1] == "tags" && parts.len() == 3 {
-        #[cfg(any(feature = "sqs", feature = "kinesis", feature = "dynamodb"))]
+        #[cfg(any(
+            feature = "sqs",
+            feature = "kinesis",
+            feature = "dynamodb",
+            feature = "msk"
+        ))]
         if parts[2].contains(":event-source-mapping:") {
             return mappings::tags(&db, ctx, &parts[2], method, uri, &input);
         }

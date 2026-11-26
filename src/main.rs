@@ -556,12 +556,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     #[cfg(all(
         feature = "lambda",
-        any(feature = "sqs", feature = "kinesis", feature = "dynamodb")
+        any(
+            feature = "sqs",
+            feature = "kinesis",
+            feature = "dynamodb",
+            feature = "msk"
+        )
     ))]
     lambda::recover_mappings(&app.store)?;
     #[cfg(all(
         feature = "lambda",
-        any(feature = "sqs", feature = "kinesis", feature = "dynamodb")
+        any(
+            feature = "sqs",
+            feature = "kinesis",
+            feature = "dynamodb",
+            feature = "msk"
+        )
     ))]
     let mapping_worker = {
         let app = Arc::downgrade(&app);
@@ -673,7 +683,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     drop(dns_server);
     #[cfg(all(
         feature = "lambda",
-        any(feature = "sqs", feature = "kinesis", feature = "dynamodb")
+        any(
+            feature = "sqs",
+            feature = "kinesis",
+            feature = "dynamodb",
+            feature = "msk"
+        )
     ))]
     {
         mapping_worker.abort();

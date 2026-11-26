@@ -329,6 +329,11 @@ impl Store {
         connection.execute("UPDATE lambda_functions SET configuration=json_set(configuration,'$.LoggingConfig',json_object('LogFormat','Text','LogGroup','/aws/lambda/'||name)) WHERE json_type(configuration,'$.LoggingConfig') IS NULL", [])?;
         #[cfg(feature = "lambda")]
         lambda_targets(&connection)?;
+        #[cfg(feature = "lambda")]
+        lambda_mapping_topics(&connection)?;
+        #[cfg(all(feature = "lambda", feature = "msk"))]
+        connection.execute_batch("CREATE TABLE IF NOT EXISTS lambda_kafka_sources(mapping TEXT PRIMARY KEY REFERENCES lambda_mappings(id) ON DELETE CASCADE,topic_id TEXT,window REAL NOT NULL);
+            CREATE TABLE IF NOT EXISTS lambda_kafka_partitions(mapping TEXT NOT NULL REFERENCES lambda_kafka_sources(mapping) ON DELETE CASCADE,partition INTEGER NOT NULL,checkpoint INTEGER,next_poll REAL NOT NULL DEFAULT 0,pending TEXT NOT NULL DEFAULT '{}',PRIMARY KEY(mapping,partition));")?;
         #[cfg(all(feature = "lambda", any(feature = "kinesis", feature = "dynamodb")))]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS lambda_stream_sources (mapping TEXT PRIMARY KEY REFERENCES lambda_mappings(id) ON DELETE CASCADE,stream INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS lambda_stream_shards (mapping TEXT NOT NULL REFERENCES lambda_stream_sources(mapping) ON DELETE CASCADE,shard TEXT NOT NULL,checkpoint INTEGER NOT NULL DEFAULT 0,window_started REAL,batch_end INTEGER,next_poll REAL NOT NULL DEFAULT 0,done INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(mapping,shard));")?;
@@ -844,7 +849,7 @@ fn lambda_targets(connection: &Connection) -> rusqlite::Result<()> {
         ),
         (
             "lambda_mappings",
-            "id TEXT PRIMARY KEY, account TEXT NOT NULL, region TEXT NOT NULL, source TEXT NOT NULL, name TEXT NOT NULL, version TEXT NOT NULL, document TEXT NOT NULL, tags TEXT NOT NULL, pending TEXT NOT NULL DEFAULT '[]', window_started REAL, claimed INTEGER NOT NULL DEFAULT 0, next_poll REAL NOT NULL DEFAULT 0, revision INTEGER NOT NULL DEFAULT 0, UNIQUE(account,region,source,name,version)",
+            "id TEXT PRIMARY KEY, account TEXT NOT NULL, region TEXT NOT NULL, source TEXT NOT NULL, name TEXT NOT NULL, version TEXT NOT NULL, document TEXT NOT NULL, tags TEXT NOT NULL, pending TEXT NOT NULL DEFAULT '[]', window_started REAL, claimed INTEGER NOT NULL DEFAULT 0, next_poll REAL NOT NULL DEFAULT 0, revision INTEGER NOT NULL DEFAULT 0",
         ),
     ] {
         let exists: bool = tx.query_row(
@@ -856,7 +861,8 @@ fn lambda_targets(connection: &Connection) -> rusqlite::Result<()> {
             && !cfg!(any(
                 feature = "sqs",
                 feature = "kinesis",
-                feature = "dynamodb"
+                feature = "dynamodb",
+                feature = "msk"
             ))
             && !exists
         {
@@ -886,4 +892,49 @@ fn lambda_targets(connection: &Connection) -> rusqlite::Result<()> {
         "CREATE INDEX IF NOT EXISTS lambda_events_ready ON lambda_events(claimed,available);",
     )?;
     tx.commit()
+}
+
+// Kafka mappings distinguish topics within one cluster. Rebuild the former
+// table-level uniqueness constraint without cascading deletion into checkpoints.
+#[cfg(feature = "lambda")]
+fn lambda_mapping_topics(connection: &Connection) -> rusqlite::Result<()> {
+    let exists: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='lambda_mappings')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !exists {
+        return Ok(());
+    }
+    let old: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_index_list('lambda_mappings') WHERE origin='u')",
+        [],
+        |r| r.get(0),
+    )?;
+    if old {
+        connection.pragma_update(None, "foreign_keys", false)?;
+        let result = (|| -> rusqlite::Result<()> {
+            let tx = connection.unchecked_transaction()?;
+            tx.execute_batch("CREATE TABLE lambda_mappings_new (
+                id TEXT PRIMARY KEY, account TEXT NOT NULL, region TEXT NOT NULL, source TEXT NOT NULL,
+                name TEXT NOT NULL, version TEXT NOT NULL, document TEXT NOT NULL, tags TEXT NOT NULL,
+                pending TEXT NOT NULL DEFAULT '[]', window_started REAL, claimed INTEGER NOT NULL DEFAULT 0,
+                next_poll REAL NOT NULL DEFAULT 0, revision INTEGER NOT NULL DEFAULT 0);
+                INSERT INTO lambda_mappings_new SELECT * FROM lambda_mappings;
+                DROP TABLE lambda_mappings;
+                ALTER TABLE lambda_mappings_new RENAME TO lambda_mappings;")?;
+            let broken: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_foreign_key_check)",
+                [],
+                |r| r.get(0),
+            )?;
+            if broken {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            tx.commit()
+        })();
+        connection.pragma_update(None, "foreign_keys", true)?;
+        result?;
+    }
+    connection.execute_batch("CREATE UNIQUE INDEX IF NOT EXISTS lambda_mapping_target ON lambda_mappings(account,region,source,name,version,CASE WHEN source LIKE 'arn:%:kafka:%' THEN COALESCE(json_extract(document,'$.Topics[0]'),'') ELSE '' END);")
 }

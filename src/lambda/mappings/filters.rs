@@ -122,3 +122,27 @@ pub(super) fn stream(patterns: &[Value], event: &Value) -> bool {
         }
     })
 }
+
+#[cfg(feature = "msk")]
+pub(super) fn kafka(patterns: &[Value], event: &Value) -> bool {
+    if patterns.is_empty() {
+        return true;
+    }
+    let mut event = event.clone();
+    let parsed = event["value"]
+        .as_str()
+        .and_then(|v| base64::engine::general_purpose::STANDARD.decode(v).ok())
+        .and_then(|v| serde_json::from_slice::<Value>(&v).ok())
+        .filter(|v| v.is_object() || v.is_array());
+    let valid = parsed.is_some();
+    if let Some(value) = parsed {
+        event["value"] = value;
+    }
+    patterns.iter().any(|pattern| {
+        if valid {
+            event_pattern::matches(pattern, &event)
+        } else {
+            non_json_matches(pattern, &event, "value", false)
+        }
+    })
+}
