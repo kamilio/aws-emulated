@@ -10,6 +10,8 @@ variable "endpoint" {
   default = "http://127.0.0.1:4566"
 }
 
+variable "root_size" { default = 8 }
+
 provider "aws" {
   region                      = "us-east-1"
   access_key                  = "test"
@@ -57,7 +59,7 @@ resource "aws_instance" "app" {
   associate_public_ip_address = true
   user_data                   = file("${path.module}/user-data.sh")
   root_block_device {
-    volume_size = 8
+    volume_size = var.root_size
     volume_type = "gp3"
     encrypted   = false
   }
