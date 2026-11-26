@@ -25,10 +25,13 @@ pub(super) fn control(
     let mut pool = load(db, ctx, "pool", pool_id)?;
     match action {
         "AdminCreateUser" => {
-            if input["MessageAction"] != "SUPPRESS" {
-                return Err(Error::unsupported(
-                    "Cognito invitation delivery; use MessageAction SUPPRESS for local administrative creation",
-                ));
+            if input.get("MessageAction").is_some()
+                && !matches!(input["MessageAction"].as_str(), Some("SUPPRESS" | "RESEND"))
+            {
+                return Err(invalid("Invalid invitation message action"));
+            }
+            if input["ForceAliasCreation"] == true {
+                return Err(Error::unsupported("Forcing Cognito alias migration"));
             }
             let generated = format!(
                 "Aa1!{}{}{}{}",
@@ -40,7 +43,25 @@ pub(super) fn control(
             let password = input["TemporaryPassword"]
                 .as_str()
                 .unwrap_or(&generated[..100]);
-            let user = create(db, ctx, &mut pool, input, password, "FORCE_CHANGE_PASSWORD")?;
+            let user = if input["MessageAction"] == "RESEND" {
+                let (id, mut user) = find(db, ctx, &pool, required(input, "Username")?)?;
+                if user["UserStatus"] != "FORCE_CHANGE_PASSWORD" {
+                    return Err(Error::new(
+                        "UnsupportedUserStateException",
+                        "Only users awaiting a new password can be reinvited",
+                    ));
+                }
+                set_password(db, ctx, &pool, &id, password, false)?;
+                revoke(db, &id)?;
+                user["UserLastModifiedDate"] = json!(now());
+                save(db, ctx, "user", &id, pool_id, &user)?;
+                user
+            } else {
+                create(db, ctx, &mut pool, input, password, "FORCE_CHANGE_PASSWORD")?
+            };
+            if input["MessageAction"] != "SUPPRESS" {
+                verification::invitation(db, ctx, &pool, &user, input, password)?;
+            }
             Ok(json!({"User":user}))
         }
         "ListUsers" => {

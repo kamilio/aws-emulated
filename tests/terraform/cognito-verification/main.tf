@@ -23,7 +23,13 @@ resource "aws_ses_configuration_set" "app" { name = "identity-mail" }
 resource "aws_cognito_user_pool" "app" {
   name                     = "local-signup"
   auto_verified_attributes = ["email"]
-  admin_create_user_config { allow_admin_create_user_only = false }
+  admin_create_user_config {
+    allow_admin_create_user_only = false
+    invite_message_template {
+      email_subject = "Your local invitation"
+      email_message = "Username: {username}. Temporary password: {####}."
+    }
+  }
   account_recovery_setting {
     recovery_mechanism {
       name     = "verified_email"
@@ -70,4 +76,12 @@ output "client" { value = aws_cognito_user_pool_client.app.id }
 output "client_secret" {
   value     = aws_cognito_user_pool_client.app.client_secret
   sensitive = true
+}
+
+resource "aws_cognito_user" "invited" {
+  user_pool_id             = aws_cognito_user_pool.app.id
+  username                 = "invited-developer"
+  desired_delivery_mediums = ["EMAIL"]
+  temporary_password       = "Temporary-Password-123!"
+  attributes               = { email = "invited@example.test" }
 }

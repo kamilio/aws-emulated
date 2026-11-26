@@ -9,7 +9,7 @@ from pathlib import Path
 import requests
 
 from test_cognito import client, failure
-from test_cognito_auth import login, TEMPORARY
+from test_cognito_auth import login, TEMPORARY, PASSWORD, secret_hash
 from test_cognito_verification import signup, params, code
 from test_ses import inbox
 
@@ -35,6 +35,14 @@ def test_terraform_signup_link_recovery_import_restart_destroy(emulator, tmp_pat
     output = {k:v['value'] for k,v in json.loads(subprocess.check_output([terraform,'output','-json'],cwd=work)).items()}
     api = client(endpoint, account='test')
     app = {'ClientId':output['client'], 'ClientSecret':output['client_secret']}
+    invitation = inbox(endpoint)[0]
+    assert invitation['Subject'] == 'Your local invitation'
+    assert TEMPORARY in invitation['Body']['text_part']
+    challenge = login(api, app, username='invited-developer', password=TEMPORARY)
+    assert challenge['ChallengeName'] == 'NEW_PASSWORD_REQUIRED'
+    api.respond_to_auth_challenge(ClientId=app['ClientId'], ChallengeName='NEW_PASSWORD_REQUIRED',
+        Session=challenge['Session'], ChallengeResponses={'USERNAME':'invited-developer',
+            'NEW_PASSWORD':PASSWORD, **secret_hash(app,'invited-developer')})
     signup(api, app)
     assert inbox(endpoint)[-1]['Subject'] == 'Local signup code'
     api.confirm_sign_up(**params(app), ConfirmationCode=code(endpoint))

@@ -262,13 +262,7 @@ fn issue(
     let salt = crypto::random()?;
     let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, salt.as_bytes());
     let hash = STANDARD.encode(ring::hmac::sign(&key, code.as_bytes()).as_ref());
-    send(db, ctx, pool, client, user, email, &code, purpose).map_err(|e| {
-        if e.status.is_server_error() || e.code == "InvalidParameterException" {
-            e
-        } else {
-            Error::new("CodeDeliveryFailureException", e.message)
-        }
-    })?;
+    send(db, ctx, pool, client, user, email, &code, purpose).map_err(delivery_error)?;
     saved["verification"][purpose] = json!({"hash":hash,"salt":salt,"destination":email,"issued":now(),"expires":now()+if purpose=="signup"{86400.0}else{3600.0},"attempts":0,"passwordVersion":saved["passwordVersion"]});
     save_private(db, ctx, "user", &id, &saved)
 }
@@ -320,6 +314,59 @@ fn consume(
         .remove(purpose);
     save_private(db, ctx, "user", id, &saved)
 }
+pub(super) fn invitation(
+    db: &Connection,
+    ctx: &Context,
+    pool: &Value,
+    user: &Value,
+    input: &Value,
+    password: &str,
+) -> Result<(), Error> {
+    let default = json!(["SMS"]);
+    let mediums = input
+        .get("DesiredDeliveryMediums")
+        .unwrap_or(&default)
+        .as_array()
+        .ok_or_else(|| invalid("DesiredDeliveryMediums must be an array"))?;
+    for medium in mediums {
+        match medium.as_str() {
+            Some("EMAIL") if users::attribute(user, "email").is_none() => {
+                return Err(invalid("Email delivery requires an email attribute"));
+            }
+            Some("SMS") if users::attribute(user, "phone_number").is_some() => {
+                return Err(Error::unsupported("Cognito SMS invitation delivery"));
+            }
+            Some("SMS") if input.get("DesiredDeliveryMediums").is_some() => {
+                return Err(invalid("SMS delivery requires a phone_number attribute"));
+            }
+            Some("EMAIL" | "SMS") => {}
+            _ => return Err(invalid("Invalid invitation delivery medium")),
+        }
+    }
+    if mediums.contains(&json!("EMAIL")) {
+        send(
+            db,
+            ctx,
+            pool,
+            &Value::Null,
+            user,
+            users::attribute(user, "email").expect("validated email"),
+            password,
+            "invitation",
+        )
+        .map_err(delivery_error)?;
+    }
+    Ok(())
+}
+
+fn delivery_error(error: Error) -> Error {
+    if error.status.is_server_error() || error.code == "InvalidParameterException" {
+        error
+    } else {
+        Error::new("CodeDeliveryFailureException", error.message)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn send(
     _db: &Connection,
@@ -379,60 +426,92 @@ fn send(
             source.to_owned()
         };
         let template = &_pool["VerificationMessageTemplate"];
-        let (subject, text, html) =
-            if _purpose == "signup" && template["DefaultEmailOption"] == "CONFIRM_WITH_LINK" {
-                let mut link = url::Url::parse(&format!(
-                    "{}/_aws/cognito/{}/confirmUser",
-                    ctx.endpoint.trim_end_matches('/'),
-                    required(_pool, "Id")?
-                ))
-                .map_err(|_| invalid("A local endpoint is required for confirmation links"))?;
-                link.query_pairs_mut()
-                    .append_pair("client_id", required(_client, "ClientId")?)
-                    .append_pair("user_name", required(_user, "Username")?)
-                    .append_pair("confirmation_code", _code);
-                let subject = template["EmailSubjectByLink"]
-                    .as_str()
-                    .unwrap_or("Confirm your email address")
-                    .to_owned();
-                let body = template["EmailMessageByLink"]
-                    .as_str()
-                    .unwrap_or("Please {##verify your email address##}.");
-                let start = body.find("{##").ok_or_else(|| {
-                    invalid("Confirmation template requires a {##link text##} placeholder")
-                })?;
-                let end = body[start + 3..]
-                    .find("##}")
-                    .map(|n| start + 3 + n)
-                    .ok_or_else(|| invalid("Invalid confirmation link placeholder"))?;
-                let label = &body[start + 3..end];
-                if label.is_empty() {
-                    return Err(invalid("Confirmation link text is required"));
-                }
-                let html = format!(
-                    "{}<a href=\"{}\">{}</a>{}",
-                    &body[..start],
-                    link.as_str().replace('&', "&amp;").replace('\"', "&quot;"),
-                    label,
-                    &body[end + 3..]
-                );
-                (subject, format!("Confirm your email address: {link}"), html)
+        let (subject, text, html) = if _purpose == "invitation" {
+            let template = &_pool["AdminCreateUserConfig"]["InviteMessageTemplate"];
+            let subject = template["EmailSubject"]
+                .as_str()
+                .unwrap_or("Your temporary password")
+                .to_owned();
+            let body = template["EmailMessage"]
+                .as_str()
+                .unwrap_or("Your username is {username} and temporary password is {####}.");
+            if !body.contains("{username}") || !body.contains("{####}") {
+                return Err(invalid(
+                    "Invitation templates require {username} and {####}",
+                ));
+            }
+            let username = if _pool["UsernameAttributes"]
+                .as_array()
+                .is_some_and(|v| v.contains(&json!("email")))
+            {
+                _email
             } else {
-                let subject = template["EmailSubject"]
-                    .as_str()
-                    .or_else(|| _pool["EmailVerificationSubject"].as_str())
-                    .unwrap_or("Your verification code")
-                    .to_owned();
-                let body = template["EmailMessage"]
-                    .as_str()
-                    .or_else(|| _pool["EmailVerificationMessage"].as_str())
-                    .unwrap_or("Your verification code is {####}.");
-                if !body.contains("{####}") {
-                    return Err(invalid("Verification email template must include {####}"));
-                }
-                let body = body.replace("{####}", _code);
-                (subject, body.clone(), body)
+                required(_user, "Username")?
             };
+            let render = |username: &str, password: &str| {
+                body.split("{username}")
+                    .map(|part| part.replace("{####}", password))
+                    .collect::<Vec<_>>()
+                    .join(username)
+            };
+            (
+                subject,
+                render(username, _code),
+                render(&escape(username), &escape(_code)),
+            )
+        } else if _purpose == "signup" && template["DefaultEmailOption"] == "CONFIRM_WITH_LINK" {
+            let mut link = url::Url::parse(&format!(
+                "{}/_aws/cognito/{}/confirmUser",
+                ctx.endpoint.trim_end_matches('/'),
+                required(_pool, "Id")?
+            ))
+            .map_err(|_| invalid("A local endpoint is required for confirmation links"))?;
+            link.query_pairs_mut()
+                .append_pair("client_id", required(_client, "ClientId")?)
+                .append_pair("user_name", required(_user, "Username")?)
+                .append_pair("confirmation_code", _code);
+            let subject = template["EmailSubjectByLink"]
+                .as_str()
+                .unwrap_or("Confirm your email address")
+                .to_owned();
+            let body = template["EmailMessageByLink"]
+                .as_str()
+                .unwrap_or("Please {##verify your email address##}.");
+            let start = body.find("{##").ok_or_else(|| {
+                invalid("Confirmation template requires a {##link text##} placeholder")
+            })?;
+            let end = body[start + 3..]
+                .find("##}")
+                .map(|n| start + 3 + n)
+                .ok_or_else(|| invalid("Invalid confirmation link placeholder"))?;
+            let label = &body[start + 3..end];
+            if label.is_empty() {
+                return Err(invalid("Confirmation link text is required"));
+            }
+            let html = format!(
+                "{}<a href=\"{}\">{}</a>{}",
+                &body[..start],
+                link.as_str().replace('&', "&amp;").replace('\"', "&quot;"),
+                label,
+                &body[end + 3..]
+            );
+            (subject, format!("Confirm your email address: {link}"), html)
+        } else {
+            let subject = template["EmailSubject"]
+                .as_str()
+                .or_else(|| _pool["EmailVerificationSubject"].as_str())
+                .unwrap_or("Your verification code")
+                .to_owned();
+            let body = template["EmailMessage"]
+                .as_str()
+                .or_else(|| _pool["EmailVerificationMessage"].as_str())
+                .unwrap_or("Your verification code is {####}.");
+            if !body.contains("{####}") {
+                return Err(invalid("Verification email template must include {####}"));
+            }
+            let body = body.replace("{####}", _code);
+            (subject, body.clone(), body)
+        };
         let mut input = json!({"Source":source,"Destination":{"ToAddresses":[_email]},"Message":{"Subject":{"Data":subject},"Body":{"Text":{"Data":text},"Html":{"Data":html}}}});
         if let Some(value) = config.get("ReplyToEmailAddress") {
             input["ReplyToAddresses"] = json!([value]);

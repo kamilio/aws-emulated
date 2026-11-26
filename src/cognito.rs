@@ -115,6 +115,14 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
     tx.commit()?;
     Ok(result)
 }
+fn escape(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
 fn now() -> f64 {
     chrono::Utc::now().timestamp_millis() as f64 / 1000.0
 }

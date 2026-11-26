@@ -27,14 +27,6 @@ fn cookie(headers: &HeaderMap) -> Option<&str> {
             .then_some(value)
         })
 }
-fn escape(value: &str) -> String {
-    value
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&#39;")
-}
 fn login_page(
     pool: &str,
     client: &Value,
