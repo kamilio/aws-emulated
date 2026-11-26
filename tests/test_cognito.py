@@ -32,6 +32,7 @@ def test_pool_client_configuration_scope_and_restart(emulator):
     app = api.create_user_pool_client(UserPoolId=identifier, ClientName="application", GenerateSecret=True,
                                      ExplicitAuthFlows=["ALLOW_USER_PASSWORD_AUTH", "ALLOW_REFRESH_TOKEN_AUTH"],
                                      ReadAttributes=["custom:tenant"], WriteAttributes=["custom:tenant"])["UserPoolClient"]
+    assert "TokenValidityUnits" not in app
     app_id = app["ClientId"]
     assert len(app["ClientSecret"]) >= 32
     listed = api.list_user_pool_clients(UserPoolId=identifier, MaxResults=1)["UserPoolClients"]
@@ -50,6 +51,12 @@ def test_pool_client_configuration_scope_and_restart(emulator):
     process.kill(); process.wait(timeout=15); emulator(executable=binary)
     assert api.list_tags_for_resource(ResourceArn=pool["Arn"])["Tags"] == {"Name": "updated"}
     assert api.describe_user_pool_client(UserPoolId=identifier, ClientId=app_id)["UserPoolClient"]["ClientSecret"] == app["ClientSecret"]
+    assert "TokenValidityUnits" not in api.describe_user_pool_client(UserPoolId=identifier, ClientId=app_id)["UserPoolClient"]
+    updated = api.update_user_pool_client(UserPoolId=identifier, ClientId=app_id,
+        AccessTokenValidity=5, TokenValidityUnits={"AccessToken": "minutes"})["UserPoolClient"]
+    assert updated["TokenValidityUnits"]["AccessToken"] == "minutes"
+    updated = api.update_user_pool_client(UserPoolId=identifier, ClientId=app_id)["UserPoolClient"]
+    assert "TokenValidityUnits" not in updated and updated["AccessTokenValidity"] == 1
     page = api.list_user_pools(MaxResults=1)
     assert len(page["UserPools"]) == 1
     next_page = api.list_user_pools(MaxResults=1, NextToken=page["NextToken"])

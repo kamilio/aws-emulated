@@ -227,6 +227,13 @@ fn configuration(input: &Value, pool: &Value) -> Result<Value, Error> {
                 )
                 .map_err(|_| invalid("Invalid callback URL"))?;
                 if url.fragment().is_some()
+                    || matches!(
+                        url.scheme(),
+                        "javascript" | "data" | "file" | "vbscript" | "about"
+                    )
+                    || value
+                        .as_str()
+                        .is_some_and(|value| value.chars().any(char::is_control))
                     || url.scheme() == "http"
                         && !matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
                 {
@@ -243,6 +250,12 @@ fn configuration(input: &Value, pool: &Value) -> Result<Value, Error> {
             .is_some_and(|urls| urls.contains(uri))
     {
         return Err(invalid("DefaultRedirectURI must be a callback URL"));
+    }
+    if input.get("TokenValidityUnits").is_none() {
+        client
+            .as_object_mut()
+            .expect("client")
+            .remove("TokenValidityUnits");
     }
     Ok(client)
 }

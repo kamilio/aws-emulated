@@ -7,6 +7,7 @@ mod clients;
 mod crypto;
 mod domains;
 mod groups;
+mod hosted;
 mod http;
 pub use http::request as http_request;
 mod oauth;
@@ -32,8 +33,16 @@ pub fn router(
              uri: Uri,
              headers: HeaderMap,
              body: Bytes| async move {
+                let endpoint = format!(
+                    "{}://{}",
+                    uri.scheme_str().unwrap_or("http"),
+                    headers
+                        .get("host")
+                        .and_then(|value| value.to_str().ok())
+                        .unwrap_or("localhost")
+                );
                 if let Some(response) =
-                    http_request(store.clone(), &method, &uri, &headers, &body).await
+                    http_request(store.clone(), &method, &uri, &headers, &body, &endpoint).await
                 {
                     return response;
                 }

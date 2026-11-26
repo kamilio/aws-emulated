@@ -64,6 +64,26 @@ async fn embedded_cognito_api_persists_without_other_services() {
         )
         .await;
         assert_eq!(status, 400);
+        let mut socket = tokio::net::TcpStream::connect(address).await.unwrap();
+        socket.write_all(format!("GET /_aws/cognito/{pool_id}/.well-known/openid-configuration HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+        let mut bytes = Vec::new();
+        socket.read_to_end(&mut bytes).await.unwrap();
+        let response = String::from_utf8(bytes).unwrap();
+        let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+        assert!(headers.starts_with("HTTP/1.1 200"));
+        let metadata: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(
+            metadata["issuer"],
+            format!("https://cognito-idp.us-east-1.amazonaws.com/{pool_id}")
+        );
+        assert_eq!(
+            metadata["authorization_endpoint"],
+            format!("http://{address}/_aws/cognito/{pool_id}/oauth2/authorize")
+        );
+        assert_eq!(
+            metadata["token_endpoint"],
+            format!("http://{address}/_aws/cognito/{pool_id}/oauth2/token")
+        );
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
     }

@@ -10,6 +10,7 @@ pub async fn request(
     uri: &Uri,
     headers: &HeaderMap,
     body: &[u8],
+    endpoint: &str,
 ) -> Option<Response> {
     if headers
         .get("authorization")
@@ -23,6 +24,24 @@ pub async fn request(
         return None;
     }
     let pool_path = uri.path().strip_prefix("/_aws/cognito/");
+    if let Some((pool, path)) = pool_path.and_then(|path| path.split_once('/'))
+        && !pool.is_empty()
+        && hosted::handles(path)
+    {
+        return Some(
+            hosted::request(
+                store,
+                pool.to_owned(),
+                path.to_owned(),
+                method.clone(),
+                uri.clone(),
+                headers.clone(),
+                body.to_vec(),
+                endpoint.to_owned(),
+            )
+            .await,
+        );
+    }
     let token_pool = pool_path.and_then(|path| path.strip_suffix("/oauth2/token"));
     if (method == Method::POST
         && matches!(uri.path(), "/oauth2/token" | "/cognito-idp/oauth2/token"))
@@ -30,6 +49,22 @@ pub async fn request(
     {
         if token_pool.is_some_and(|pool| pool.is_empty() || pool.contains('/')) {
             return None;
+        }
+        if method == Method::OPTIONS {
+            return Some(
+                (
+                    StatusCode::NO_CONTENT,
+                    [
+                        ("access-control-allow-origin", "*"),
+                        ("access-control-allow-methods", "POST, OPTIONS"),
+                        (
+                            "access-control-allow-headers",
+                            "Authorization, Content-Type",
+                        ),
+                    ],
+                )
+                    .into_response(),
+            );
         }
         if method != Method::POST {
             return Some(StatusCode::METHOD_NOT_ALLOWED.into_response());
@@ -65,7 +100,10 @@ pub async fn request(
     .and_then(|v| v);
     Some(match result {
         Ok(keys) => (
-            [("cache-control", "public, max-age=7200")],
+            [
+                ("cache-control", "public, max-age=7200"),
+                ("access-control-allow-origin", "*"),
+            ],
             axum::Json(keys),
         )
             .into_response(),

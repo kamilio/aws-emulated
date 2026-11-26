@@ -25,7 +25,12 @@ pub(super) fn control(
         action,
         "GetUser" | "GlobalSignOut" | "ChangePassword" | "DeleteUser"
     ) {
-        let authenticated = authenticate(db, caller, required(input, "AccessToken")?)?;
+        let authenticated = authenticate(
+            db,
+            caller,
+            required(input, "AccessToken")?,
+            "aws.cognito.signin.user.admin",
+        )?;
         let ctx = &authenticated.ctx;
         return match action {
             "GetUser" => Ok(
@@ -197,7 +202,7 @@ pub(super) fn control(
         user["UserLastModifiedDate"] = json!(now());
         save(db, &ctx, "user", &user_id, pool_id, &user)?;
         db.execute("DELETE FROM cognito_sessions WHERE token=?1", [token])?;
-        return tokens(db, &ctx, &pool, &client, &user_id, &user, None);
+        return tokens(db, &ctx, &pool, &client, &user_id, &user, None, None);
     }
     let flow = required(input, "AuthFlow")?;
     let parameters = &input["AuthParameters"];
@@ -224,7 +229,16 @@ pub(super) fn control(
             required(&user, "Username")?
         };
         crypto::secret_hash(&client, username, parameters["SECRET_HASH"].as_str())?;
-        return tokens(db, &ctx, &pool, &client, &user_id, &user, Some(&document));
+        return tokens(
+            db,
+            &ctx,
+            &pool,
+            &client,
+            &user_id,
+            &user,
+            Some(&document),
+            None,
+        );
     }
     match (action, flow) {
         ("InitiateAuth", "USER_PASSWORD_AUTH") => allowed(
@@ -242,24 +256,7 @@ pub(super) fn control(
     let username = required(parameters, "USERNAME")?;
     let password = required(parameters, "PASSWORD")?;
     crypto::secret_hash(&client, username, parameters["SECRET_HASH"].as_str())?;
-    let (user_id, user) = match users::find(db, &ctx, &pool, username) {
-        Ok(user) => user,
-        Err(error)
-            if error.code == "UserNotFoundException"
-                && client["PreventUserExistenceErrors"] == "ENABLED" =>
-        {
-            let _ = crypto::password(password)?;
-            return Err(denied("Incorrect username or password"));
-        }
-        Err(error) => return Err(error),
-    };
-    let saved = private(db, &ctx, "user", &user_id)?;
-    if !crypto::verify_password(password, &saved["password"]) {
-        return Err(denied("Incorrect username or password"));
-    }
-    if user["Enabled"] != true {
-        return Err(denied("User is disabled"));
-    }
+    let (user_id, user, saved) = password_user(db, &ctx, &pool, &client, username, password)?;
     if saved["temporary"] == true || user["UserStatus"] == "FORCE_CHANGE_PASSWORD" {
         if saved["passwordExpires"].as_f64().is_none_or(|v| v <= now()) {
             return Err(denied("Temporary password has expired"));
@@ -307,7 +304,35 @@ pub(super) fn control(
             "User is not confirmed",
         ));
     }
-    tokens(db, &ctx, &pool, &client, &user_id, &user, None)
+    tokens(db, &ctx, &pool, &client, &user_id, &user, None, None)
+}
+pub(super) fn password_user(
+    db: &Connection,
+    ctx: &Context,
+    pool: &Value,
+    client: &Value,
+    username: &str,
+    password: &str,
+) -> Result<(String, Value, Value), Error> {
+    let (user_id, user) = match users::find(db, ctx, pool, username) {
+        Ok(user) => user,
+        Err(error)
+            if error.code == "UserNotFoundException"
+                && client["PreventUserExistenceErrors"] == "ENABLED" =>
+        {
+            let _ = crypto::password(password)?;
+            return Err(denied("Incorrect username or password"));
+        }
+        Err(error) => return Err(error),
+    };
+    let saved = private(db, ctx, "user", &user_id)?;
+    if !crypto::verify_password(password, &saved["password"]) {
+        return Err(denied("Incorrect username or password"));
+    }
+    if user["Enabled"] != true {
+        return Err(denied("User is disabled"));
+    }
+    Ok((user_id, user, saved))
 }
 fn allowed(client: &Value, flow: &str, legacy: Option<&str>) -> Result<(), Error> {
     if !client["ExplicitAuthFlows"].as_array().is_some_and(|flows| {
@@ -343,7 +368,8 @@ pub(super) fn duration(client: &Value, kind: &str) -> i64 {
         .unwrap_or(if kind == "RefreshToken" { 30 } else { 1 })
         * multiplier
 }
-fn tokens(
+#[allow(clippy::too_many_arguments)]
+pub(super) fn tokens(
     db: &Connection,
     ctx: &Context,
     pool: &Value,
@@ -351,6 +377,7 @@ fn tokens(
     user_id: &str,
     user: &Value,
     previous: Option<&Value>,
+    authorization: Option<&Value>,
 ) -> Result<Value, Error> {
     let pool_id = required(pool, "Id")?;
     let client_id = required(client, "ClientId")?;
@@ -359,40 +386,62 @@ fn tokens(
         .and_then(|v| v["family"].as_str())
         .map(str::to_owned)
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-    let auth_time = previous.and_then(|v| v["authTime"].as_i64()).unwrap_or(now);
+    let grant = previous.or(authorization);
+    let auth_time = grant.and_then(|v| v["authTime"].as_i64()).unwrap_or(now);
+    let oauth_scopes = grant.and_then(|value| value["oauthScopes"].as_array());
+    if previous.is_some()
+        && let Some(scopes) = oauth_scopes
+    {
+        let allowed = oauth::allowed_scopes(db, ctx, client)?;
+        if scopes
+            .iter()
+            .any(|scope| scope.as_str().is_none_or(|scope| !allowed.contains(scope)))
+            || client["AllowedOAuthFlowsUserPoolClient"] != true
+        {
+            return Err(denied(
+                "Client is no longer allowed to refresh these OAuth scopes",
+            ));
+        }
+    }
     let subject =
         users::attribute(user, "sub").ok_or_else(|| Error::internal("User has no subject"))?;
     let access_id = uuid::Uuid::new_v4().to_string();
     let mut access = json!({"sub":subject,"iss":crate::cognito_catalog::issuer(&ctx.region,pool_id),"client_id":client_id,"token_use":"access","scope":"aws.cognito.signin.user.admin","auth_time":auth_time,"iat":now,"exp":now+duration(client,"AccessToken"),"jti":access_id,"username":user["Username"],"version":2});
     let mut identity = json!({"sub":subject,"iss":crate::cognito_catalog::issuer(&ctx.region,pool_id),"aud":client_id,"token_use":"id","auth_time":auth_time,"iat":now,"exp":now+duration(client,"IdToken"),"jti":uuid::Uuid::new_v4().to_string(),"cognito:username":user["Username"]});
+    if let Some(scopes) = oauth_scopes {
+        let scopes = scopes
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join(" ");
+        if scopes.is_empty() {
+            access.as_object_mut().expect("access").remove("scope");
+        } else {
+            access["scope"] = json!(scopes);
+        }
+    }
+    if let Some(nonce) = authorization.and_then(|value| value.get("nonce")) {
+        identity["nonce"] = nonce.clone();
+    }
     if client["EnableTokenRevocation"] == true {
         access["origin_jti"] = json!(family);
         identity["origin_jti"] = json!(family);
     }
-    for attribute in readable(user, client).as_array().expect("attributes") {
-        let name = required(attribute, "Name")?;
-        if name == "sub" {
-            continue;
-        }
-        match name {
-            "email_verified" | "phone_number_verified" => {
-                identity[name] = json!(attribute["Value"] == "true")
-            }
-            "updated_at" => {
-                if let Some(timestamp) = attribute["Value"]
-                    .as_str()
-                    .and_then(|v| v.parse::<i64>().ok())
-                {
-                    identity[name] = json!(timestamp);
-                }
-            }
-            _ => identity[name] = attribute["Value"].clone(),
-        }
-    }
+    identity
+        .as_object_mut()
+        .expect("identity")
+        .extend(oidc_attributes(
+            user,
+            client,
+            oauth_scopes.and_then(|_| access["scope"].as_str()),
+        )?);
     groups::token_claims(db, ctx, pool_id, user_id, &mut access, &mut identity)?;
     let access_key = crypto::key(db, ctx, pool_id, "access")?;
-    let identity_key = crypto::key(db, ctx, pool_id, "id")?;
-    let mut result = json!({"AccessToken":crypto::sign(&access_key,&access)?,"IdToken":crypto::sign(&identity_key,&identity)?,"TokenType":"Bearer","ExpiresIn":duration(client,"AccessToken")});
+    let mut result = json!({"AccessToken":crypto::sign(&access_key,&access)?,"TokenType":"Bearer","ExpiresIn":duration(client,"AccessToken")});
+    if oauth_scopes.is_none_or(|scopes| scopes.contains(&json!("openid"))) {
+        let identity_key = crypto::key(db, ctx, pool_id, "id")?;
+        result["IdToken"] = json!(crypto::sign(&identity_key, &identity)?);
+    }
     save_session(
         db,
         &crypto::digest(&access_id),
@@ -405,6 +454,10 @@ fn tokens(
     )?;
     if previous.is_none() {
         let refresh = crypto::random()?;
+        let mut document = json!({"family":family,"authTime":auth_time});
+        if let Some(scopes) = oauth_scopes {
+            document["oauthScopes"] = json!(scopes);
+        }
         save_session(
             db,
             &crypto::digest(&refresh),
@@ -413,7 +466,7 @@ fn tokens(
             client_id,
             user_id,
             (now + duration(client, "RefreshToken")) as f64,
-            &json!({"family":family,"authTime":auth_time}),
+            &document,
         )?;
         result["RefreshToken"] = json!(refresh);
     }
@@ -437,14 +490,65 @@ fn readable(user: &Value, client: &Value) -> Value {
             .collect::<Vec<_>>()
     )
 }
-struct Authenticated {
-    ctx: Context,
-    pool: Value,
-    client: Value,
-    user: Value,
-    user_id: String,
+pub(super) fn oidc_attributes(
+    user: &Value,
+    client: &Value,
+    scopes: Option<&str>,
+) -> Result<serde_json::Map<String, Value>, Error> {
+    let scopes = scopes
+        .unwrap_or_default()
+        .split_ascii_whitespace()
+        .collect::<Vec<_>>();
+    let restricted = scopes
+        .iter()
+        .any(|scope| matches!(*scope, "email" | "phone" | "profile"));
+    let mut claims = serde_json::Map::new();
+    for attribute in readable(user, client).as_array().expect("attributes") {
+        let name = required(attribute, "Name")?;
+        if restricted && name != "sub" {
+            let allowed = match name {
+                "email" | "email_verified" => scopes.contains(&"email"),
+                "phone_number" | "phone_number_verified" => scopes.contains(&"phone"),
+                "name" | "family_name" | "given_name" | "middle_name" | "nickname"
+                | "preferred_username" | "profile" | "picture" | "website" | "gender"
+                | "birthdate" | "zoneinfo" | "locale" | "updated_at" => scopes.contains(&"profile"),
+                _ => name.starts_with("custom:") && scopes.contains(&"profile"),
+            };
+            if !allowed {
+                continue;
+            }
+        }
+        let value = match name {
+            "email_verified" | "phone_number_verified" => json!(attribute["Value"] == "true"),
+            "updated_at" => {
+                let Some(timestamp) = attribute["Value"]
+                    .as_str()
+                    .and_then(|value| value.parse::<i64>().ok())
+                else {
+                    continue;
+                };
+                json!(timestamp)
+            }
+            _ => attribute["Value"].clone(),
+        };
+        claims.insert(name.to_owned(), value);
+    }
+    Ok(claims)
 }
-fn authenticate(db: &Connection, caller: &Context, token: &str) -> Result<Authenticated, Error> {
+pub(super) struct Authenticated {
+    pub(super) claims: Value,
+    pub(super) ctx: Context,
+    pub(super) pool: Value,
+    pub(super) client: Value,
+    pub(super) user: Value,
+    pub(super) user_id: String,
+}
+pub(super) fn authenticate(
+    db: &Connection,
+    caller: &Context,
+    token: &str,
+    scope: &str,
+) -> Result<Authenticated, Error> {
     let (header, claims, message, signature) = crypto::decode(token)?;
     if claims["token_use"] != "access"
         || claims["exp"].as_f64().is_none_or(|v| v <= now())
@@ -468,6 +572,12 @@ fn authenticate(db: &Connection, caller: &Context, token: &str) -> Result<Authen
         return Err(denied("Unknown signing key"));
     }
     crypto::verify(&header, &message, &signature, key)?;
+    if !claims["scope"]
+        .as_str()
+        .is_some_and(|scopes| scopes.split_ascii_whitespace().any(|held| held == scope))
+    {
+        return Err(denied("Access token does not have the required scope"));
+    }
     let client_id = required(&claims, "client_id").map_err(|_| denied("Invalid token client"))?;
     let client = load(db, &ctx, "client", client_id).map_err(|_| denied("Invalid token client"))?;
     if client["UserPoolId"] != pool_id {
@@ -489,6 +599,7 @@ fn authenticate(db: &Connection, caller: &Context, token: &str) -> Result<Authen
         return Err(denied("Invalid token user"));
     }
     Ok(Authenticated {
+        claims,
         ctx,
         pool,
         client,
@@ -496,7 +607,7 @@ fn authenticate(db: &Connection, caller: &Context, token: &str) -> Result<Authen
         user_id,
     })
 }
-fn session(
+pub(super) fn session(
     db: &Connection,
     token: &str,
     kind: &str,
@@ -508,7 +619,7 @@ fn session(
         .transpose()
 }
 #[allow(clippy::too_many_arguments)]
-fn save_session(
+pub(super) fn save_session(
     db: &Connection,
     token: &str,
     kind: &str,
