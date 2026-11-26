@@ -3,7 +3,12 @@ use super::*;
 pub(super) fn handles(action: &str) -> bool {
     matches!(
         action,
-        "CreateVolume" | "DeleteVolume" | "ModifyVolume" | "DescribeVolumesModifications"
+        "CreateVolume"
+            | "DeleteVolume"
+            | "ModifyVolume"
+            | "DescribeVolumesModifications"
+            | "AttachVolume"
+            | "DetachVolume"
     )
 }
 
@@ -131,6 +136,9 @@ pub(super) async fn handle(
     input: &Value,
 ) -> Result<Value, Error> {
     let _operation = app.instances.operations.lock().await;
+    if matches!(action, "AttachVolume" | "DetachVolume") {
+        return attachment(app, ctx, action, input).await;
+    }
     if action == "DescribeVolumesModifications" {
         let db = app.store.lock()?;
         let mut selectors = input.clone();
@@ -306,6 +314,9 @@ async fn complete(app: &App, ctx: &Context, id: &str) -> Result<(), Error> {
     let Some(operation) = attrs["operation"].as_str() else {
         return Ok(());
     };
+    if matches!(operation, "attach" | "detach") {
+        return complete_attachment(app, ctx, id, &volume, &attrs).await;
+    }
     let path = disk(app, id, &attrs);
     match operation {
         "create" => {
@@ -357,15 +368,18 @@ async fn complete(app: &App, ctx: &Context, id: &str) -> Result<(), Error> {
                     let db = app.store.lock()?;
                     let instance = load(&db, ctx, "instance", required(attachment, "instanceId")?)?;
                     if instance["instanceState"]["name"] == "running" {
-                        Some(attributes(&db, ctx, text(&instance, "instanceId"))?)
+                        Some((
+                            attributes(&db, ctx, text(&instance, "instanceId"))?,
+                            instance["blockDeviceMapping"][0]["ebs"]["volumeId"] == id,
+                        ))
                     } else {
                         None
                     }
                 } else {
                     None
                 };
-                if let Some(instance) = live {
-                    qmp(instance["qmpPort"].as_u64().ok_or_else(||Error::internal("Missing VM control port"))? as u16,json!({"execute":"block_resize","arguments":{"node-name":if attrs["diskInstanceId"].is_string(){"root"}else{id},"size":size*1024*1024*1024}})).await?;
+                if let Some((instance, root)) = live {
+                    qmp(instance["qmpPort"].as_u64().ok_or_else(||Error::internal("Missing VM control port"))? as u16,json!({"execute":"block_resize","arguments":{"node-name":if root {"root"}else{id},"size":size*1024*1024*1024}})).await?;
                 } else {
                     let output = Command::new(&app.instances.qemu_img)
                         .kill_on_drop(true)
@@ -436,6 +450,353 @@ pub(super) async fn reconcile(app: &App) -> Result<(), Error> {
         if let Err(error) = complete(app, &ctx, &id).await {
             tracing::error!(%id,%error,"EBS volume operation failed");
         }
+    }
+    Ok(())
+}
+
+fn device_slot(device: &str) -> Result<&str, Error> {
+    let slot = device.strip_prefix("/dev/sd")
+        .or_else(|| device.strip_prefix("/dev/xvd"))
+        .or_else(|| device.strip_prefix("/dev/vd"))
+        .filter(|slot| slot.len() == 1 && matches!(slot.as_bytes()[0], b'b'..=b'z'))
+        .ok_or_else(|| invalid("Use a data device from /dev/sdb through /dev/sdz, /dev/xvdb through /dev/xvdz, or /dev/vdb through /dev/vdz"))?;
+    Ok(slot)
+}
+
+async fn attachment(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
+    let id = required(input, "VolumeId")?;
+    let attach = action == "AttachVolume";
+    {
+        let mut db = app.store.lock()?;
+        let tx = db.transaction()?;
+        let mut volume = load(&tx, ctx, "volume", id)?;
+        let mut attrs = volume_attributes(&tx, ctx, id)?;
+        let old = volume["attachmentSet"]
+            .as_array()
+            .and_then(|v| v.first())
+            .cloned();
+        if attach {
+            let instance_id = required(input, "InstanceId")?;
+            let device = required(input, "Device")?;
+            let slot = device_slot(device)?;
+            let mut instance = load(&tx, ctx, "instance", instance_id)?;
+            if !matches!(
+                text(&instance["instanceState"], "name"),
+                "running" | "stopped"
+            ) {
+                return Err(Error::new(
+                    "IncorrectInstanceState",
+                    "Attach volumes to a running or stopped instance",
+                ));
+            }
+            if instance["placement"]["availabilityZone"] != volume["availabilityZone"] {
+                return Err(invalid(
+                    "The volume and instance must be in the same availability zone",
+                ));
+            }
+            if let Some(old) = old {
+                if old["instanceId"] != instance_id
+                    || old["device"] != device
+                    || old["status"] == "detaching"
+                {
+                    return Err(Error::new(
+                        "VolumeInUse",
+                        "The volume already has an attachment",
+                    ));
+                }
+                if old["status"] == "attached" {
+                    return Ok(old);
+                }
+            } else {
+                if volume["status"] != "available" || attrs.get("operation").is_some() {
+                    return Err(Error::new("IncorrectState", "The volume is not available"));
+                }
+                if let Some(origin) = attrs["diskInstanceId"].as_str()
+                    && load(&tx, ctx, "instance", origin)?["instanceState"]["name"] != "terminated"
+                {
+                    return Err(Error::new(
+                        "VolumeInUse",
+                        "A retained root disk requires its original instance to be terminated",
+                    ));
+                }
+                if instance["blockDeviceMapping"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|mapping| device_slot(text(mapping, "deviceName")).ok() == Some(slot))
+                {
+                    return Err(invalid("The device name is already in use"));
+                }
+                let now = chrono::Utc::now().to_rfc3339();
+                let attachment = json!({"volumeId":id,"instanceId":instance_id,"device":device,"status":"attaching","attachTime":now,"deleteOnTermination":false});
+                volume["attachmentSet"] = json!([attachment]);
+                volume["status"] = json!("in-use");
+                attrs["operation"] = json!("attach");
+                instance["blockDeviceMapping"].as_array_mut().ok_or_else(|| Error::internal("Missing instance block devices"))?.push(json!({"deviceName":device,"ebs":{"volumeId":id,"status":"attaching","attachTime":now,"deleteOnTermination":false}}));
+                save(&tx, ctx, "instance", instance_id, &instance)?;
+                save(&tx, ctx, "volume", id, &volume)?;
+                store_attributes(&tx, ctx, id, &attrs)?;
+            }
+        } else {
+            let old =
+                old.ok_or_else(|| Error::new("IncorrectState", "The volume is not attached"))?;
+            if input["InstanceId"]
+                .as_str()
+                .is_some_and(|v| old["instanceId"] != v)
+                || input["Device"].as_str().is_some_and(|v| old["device"] != v)
+            {
+                return Err(Error::new(
+                    "InvalidAttachment.NotFound",
+                    "No matching volume attachment",
+                ));
+            }
+            let instance_id = required(&old, "instanceId")?;
+            let mut instance = load(&tx, ctx, "instance", instance_id)?;
+            if instance["blockDeviceMapping"][0]["ebs"]["volumeId"] == id {
+                return Err(Error::unsupported("Detaching an instance root volume"));
+            }
+            if !matches!(
+                text(&instance["instanceState"], "name"),
+                "running" | "stopped"
+            ) {
+                return Err(Error::new(
+                    "IncorrectInstanceState",
+                    "Detach volumes from a running or stopped instance",
+                ));
+            }
+            if attrs.get("operation").is_some() && attrs["operation"] != "detach" {
+                return Err(Error::new(
+                    "IncorrectState",
+                    "The volume has a pending operation",
+                ));
+            }
+            if let Some(force) = input["Force"].as_str() {
+                boolean(force)?;
+            }
+            volume["attachmentSet"][0]["status"] = json!("detaching");
+            attrs["operation"] = json!("detach");
+            for mapping in instance["blockDeviceMapping"]
+                .as_array_mut()
+                .into_iter()
+                .flatten()
+            {
+                if mapping["ebs"]["volumeId"] == id {
+                    mapping["ebs"]["status"] = json!("detaching");
+                }
+            }
+            save(&tx, ctx, "instance", instance_id, &instance)?;
+            save(&tx, ctx, "volume", id, &volume)?;
+            store_attributes(&tx, ctx, id, &attrs)?;
+        }
+        tx.commit()?;
+    }
+    // Keep the detached response even though completion removes the attachment.
+    let mut response = {
+        let db = app.store.lock()?;
+        load(&db, ctx, "volume", id)?["attachmentSet"][0].clone()
+    };
+    complete(app, ctx, id).await?;
+    let db = app.store.lock()?;
+    let volume = load(&db, ctx, "volume", id)?;
+    if attach {
+        Ok(volume["attachmentSet"][0].clone())
+    } else {
+        response["status"] = json!(if volume["status"] == "available" {
+            "detached"
+        } else {
+            "detaching"
+        });
+        Ok(response)
+    }
+}
+
+fn block_device(app: &App, id: &str, attrs: &Value) -> Value {
+    json!({"driver":"qcow2","node-name":id,"file":{"driver":"file","filename":disk(app,id,attrs)}})
+}
+fn guest_device(id: &str) -> Value {
+    json!({"driver":"scsi-hd","bus":"ebs.0","drive":id,"id":id,"serial":id})
+}
+
+pub(super) fn add_devices(
+    app: &App,
+    ctx: &Context,
+    instance: &Value,
+    command: &mut Command,
+) -> Result<(), Error> {
+    command.args(["-device", "virtio-scsi-pci,id=ebs"]);
+    let db = app.store.lock()?;
+    for mapping in instance["blockDeviceMapping"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .skip(1)
+    {
+        let id = required(&mapping["ebs"], "volumeId")?;
+        let volume = load(&db, ctx, "volume", id)?;
+        if volume["attachmentSet"][0]["status"] == "detaching" {
+            continue;
+        }
+        let attrs = volume_attributes(&db, ctx, id)?;
+        command
+            .arg("-blockdev")
+            .arg(block_device(app, id, &attrs).to_string());
+        command.arg("-device").arg(guest_device(id).to_string());
+    }
+    Ok(())
+}
+
+async fn device_present(port: u16, id: &str) -> Result<bool, Error> {
+    let devices = qmp(
+        port,
+        json!({"execute":"qom-list","arguments":{"path":"/machine/peripheral"}}),
+    )
+    .await?;
+    Ok(devices
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|device| device["name"] == id))
+}
+async fn block_present(port: u16, id: &str) -> Result<bool, Error> {
+    let nodes = qmp(port, json!({"execute":"query-named-block-nodes"})).await?;
+    Ok(nodes
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|node| node["node-name"] == id))
+}
+
+async fn complete_attachment(
+    app: &App,
+    ctx: &Context,
+    id: &str,
+    volume: &Value,
+    attrs: &Value,
+) -> Result<(), Error> {
+    let attached = volume["attachmentSet"]
+        .as_array()
+        .and_then(|v| v.first())
+        .ok_or_else(|| Error::internal("Missing pending volume attachment"))?;
+    let instance_id = required(attached, "instanceId")?;
+    let (instance, instance_attrs) = {
+        let db = app.store.lock()?;
+        (
+            load(&db, ctx, "instance", instance_id)?,
+            attributes(&db, ctx, instance_id)?,
+        )
+    };
+    let attach = attrs["operation"] == "attach";
+    if instance["instanceState"]["name"] == "running" {
+        let port = instance_attrs["qmpPort"]
+            .as_u64()
+            .ok_or_else(|| Error::internal("Missing VM control port"))? as u16;
+        if attach {
+            if !block_present(port, id).await? {
+                qmp(
+                    port,
+                    json!({"execute":"blockdev-add","arguments":block_device(app,id,attrs)}),
+                )
+                .await?;
+            }
+            if !device_present(port, id).await? {
+                qmp(
+                    port,
+                    json!({"execute":"device_add","arguments":guest_device(id)}),
+                )
+                .await?;
+            }
+        } else {
+            if device_present(port, id).await? {
+                qmp(port, json!({"execute":"device_del","arguments":{"id":id}})).await?;
+                // SCSI removal normally completes immediately. Keep the saved intent
+                // while an outstanding guest request is still releasing the device.
+                for _ in 0..20 {
+                    if !device_present(port, id).await? {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                if device_present(port, id).await? {
+                    return Ok(());
+                }
+            }
+            if block_present(port, id).await? {
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+                loop {
+                    match qmp(
+                        port,
+                        json!({"execute":"blockdev-del","arguments":{"node-name":id}}),
+                    )
+                    .await
+                    {
+                        Ok(_) => break,
+                        Err(error) if error.message.contains("is in use") => {
+                            if tokio::time::Instant::now() >= deadline {
+                                return Ok(());
+                            }
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+            }
+        }
+    }
+    let mut db = app.store.lock()?;
+    let tx = db.transaction()?;
+    let mut volume = load(&tx, ctx, "volume", id)?;
+    let mut attrs = volume_attributes(&tx, ctx, id)?;
+    let mut instance = load(&tx, ctx, "instance", instance_id)?;
+    if attach {
+        volume["attachmentSet"][0]["status"] = json!("attached");
+        for mapping in instance["blockDeviceMapping"]
+            .as_array_mut()
+            .into_iter()
+            .flatten()
+        {
+            if mapping["ebs"]["volumeId"] == id {
+                mapping["ebs"]["status"] = json!("attached");
+            }
+        }
+    } else {
+        volume["attachmentSet"] = json!([]);
+        volume["status"] = json!("available");
+        instance["blockDeviceMapping"]
+            .as_array_mut()
+            .ok_or_else(|| Error::internal("Missing instance block devices"))?
+            .retain(|mapping| mapping["ebs"]["volumeId"] != id);
+    }
+    attrs.as_object_mut().unwrap().remove("operation");
+    save(&tx, ctx, "instance", instance_id, &instance)?;
+    save(&tx, ctx, "volume", id, &volume)?;
+    store_attributes(&tx, ctx, id, &attrs)?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub(super) fn terminate(
+    app: &App,
+    db: &Connection,
+    ctx: &Context,
+    mapping: &Value,
+) -> Result<(), Error> {
+    let id = required(&mapping["ebs"], "volumeId")?;
+    let mut volume = load(db, ctx, "volume", id)?;
+    let mut attrs = volume_attributes(db, ctx, id)?;
+    if mapping["ebs"]["deleteOnTermination"] == true {
+        let path = directory(app, id, &attrs);
+        if path.exists() {
+            fs::remove_dir_all(path).map_err(runtime_error)?;
+        }
+        remove(db, ctx, "volume", id)?;
+    } else {
+        volume["status"] = json!("available");
+        volume["attachmentSet"] = json!([]);
+        if matches!(text(&attrs, "operation"), "attach" | "detach") {
+            attrs.as_object_mut().unwrap().remove("operation");
+        }
+        save(db, ctx, "volume", id, &volume)?;
+        store_attributes(db, ctx, id, &attrs)?;
     }
     Ok(())
 }

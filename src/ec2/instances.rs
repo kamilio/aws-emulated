@@ -112,10 +112,12 @@ impl Instances {
 
     async fn start(
         &self,
+        app: &App,
+        ctx: &Context,
         instance: &Value,
         attrs: &Value,
-        api_address: std::net::SocketAddr,
     ) -> Result<(), Error> {
+        let api_address = app.api_address;
         let id = text(instance, "instanceId");
         let directory = self.directory(id);
         let port = attrs["qmpPort"]
@@ -191,7 +193,11 @@ impl Instances {
             .arg(format!("tcp:127.0.0.1:{port},server=on,wait=off"))
             .arg("-blockdev")
             .arg(block.to_string())
-            .args(["-device", "virtio-blk-pci,drive=root", "-netdev"])
+            .args([
+                "-device",
+                "virtio-blk-pci,drive=root,bootindex=1",
+                "-netdev",
+            ])
             .arg(net)
             .arg("-device")
             .arg(format!(
@@ -206,6 +212,7 @@ impl Instances {
             .stdin(Stdio::null())
             .stdout(log.try_clone().map_err(runtime_error)?)
             .stderr(log);
+        volumes::add_devices(app, ctx, instance, &mut command)?;
         #[cfg(target_os = "linux")]
         {
             use std::os::unix::process::CommandExt;
@@ -402,6 +409,10 @@ pub async fn handle(
     match action {
         action if volumes::handles(action) => volumes::handle(app, ctx, action, input).await,
         "RunInstances" => run(app, ctx, input).await,
+        "ModifyInstanceAttribute" => {
+            let _operation = app.instances.operations.lock().await;
+            read_or_modify(app, ctx, action, input)
+        }
         "StartInstances" | "StopInstances" | "TerminateInstances" | "RebootInstances" => {
             transition(app, ctx, action, input).await
         }
@@ -690,9 +701,7 @@ async fn run(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<Value, Erro
     let id = text(&instance, "instanceId");
     let result = async {
         app.instances.prepare_disk(id, image, size).await?;
-        app.instances
-            .start(&instance, &attrs, app.api_address)
-            .await
+        app.instances.start(app, ctx, &instance, &attrs).await
     }
     .await;
     let mut instance = instance;
@@ -857,9 +866,7 @@ async fn transition(
         match action {
             "StartInstances" => {
                 if previous["name"] != "running" {
-                    app.instances
-                        .start(&instance, &attrs, app.api_address)
-                        .await?;
+                    app.instances.start(app, ctx, &instance, &attrs).await?;
                     instance["instanceState"] = state(16, "running");
                     instance
                         .as_object_mut()
@@ -937,25 +944,12 @@ fn finish_termination(
             )?;
         }
     }
-    let mut keep_disk = false;
     for mapping in instance["blockDeviceMapping"]
         .as_array()
         .into_iter()
         .flatten()
     {
-        let volume_id = text(&mapping["ebs"], "volumeId");
-        if mapping["ebs"]["deleteOnTermination"] == true {
-            remove(db, ctx, "volume", volume_id)?;
-        } else {
-            keep_disk = true;
-            let mut volume = load(db, ctx, "volume", volume_id)?;
-            volume["status"] = json!("available");
-            volume["attachmentSet"] = json!([]);
-            save(db, ctx, "volume", volume_id, &volume)?;
-        }
-    }
-    if !keep_disk && app.instances.directory(id).exists() {
-        fs::remove_dir_all(app.instances.directory(id)).map_err(runtime_error)?;
+        volumes::terminate(app, db, ctx, mapping)?;
     }
     instance["networkInterfaceSet"] = json!([]);
     instance["blockDeviceMapping"] = json!([]);
@@ -1074,6 +1068,33 @@ fn read_or_modify(app: &App, ctx: &Context, action: &str, input: &Value) -> Resu
                     )
                     .map_err(|_| invalid("User data must be UTF-8"))?
                 );
+                changed = true;
+            }
+            for change in indexed(input, "BlockDeviceMapping") {
+                let device = required(&change, "DeviceName")?;
+                if change.get("NoDevice").is_some() || change.get("VirtualName").is_some() {
+                    return Err(Error::unsupported(
+                        "Changing instance virtual block devices",
+                    ));
+                }
+                let delete = boolean(required(&change, "Ebs.DeleteOnTermination")?)?;
+                let mapping = instance["blockDeviceMapping"]
+                    .as_array_mut()
+                    .into_iter()
+                    .flatten()
+                    .find(|mapping| mapping["deviceName"] == device)
+                    .ok_or_else(|| invalid("The device is not attached to this instance"))?;
+                let volume_id = required(&mapping["ebs"], "volumeId")?.to_owned();
+                if change["Ebs.VolumeId"]
+                    .as_str()
+                    .is_some_and(|id| id != volume_id)
+                {
+                    return Err(invalid("The volume ID does not match the instance device"));
+                }
+                let mut volume = load(&tx, ctx, "volume", &volume_id)?;
+                mapping["ebs"]["deleteOnTermination"] = json!(delete);
+                volume["attachmentSet"][0]["deleteOnTermination"] = json!(delete);
+                save(&tx, ctx, "volume", &volume_id, &volume)?;
                 changed = true;
             }
             if !changed {
@@ -1257,9 +1278,7 @@ pub async fn restore(app: &Arc<App>) -> Result<(), Error> {
                     app.instances
                         .prepare_disk(&id, text(&instance, "imageId"), size)
                         .await?;
-                    app.instances
-                        .start(&instance, &attrs, app.api_address)
-                        .await
+                    app.instances.start(app, &ctx, &instance, &attrs).await
                 }
                 .await;
                 if let Err(error) = result {
