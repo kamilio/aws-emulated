@@ -167,3 +167,32 @@ def test_root_gp3_performance_limits_do_not_allocate_resources(emulator, vm_tool
         assert not list(database.with_suffix(".ec2").iterdir())
     api.delete_subnet(SubnetId=subnet)
     api.delete_vpc(VpcId=vpc)
+
+
+def test_volume_modification_filters_use_original_and_target_values(emulator, vm_tools):
+    _, qemu_img, _ = vm_tools
+    _, endpoint, _ = emulator("--qemu-img", qemu_img)
+    api = ec2_client(endpoint)
+    first = api.create_volume(AvailabilityZone="us-east-1a", Size=1)["VolumeId"]
+    second = api.create_volume(AvailabilityZone="us-east-1a", Size=2, VolumeType="gp3")["VolumeId"]
+    api.modify_volume(VolumeId=first, Size=10, VolumeType="gp3", Iops=5000, Throughput=1000)
+    api.modify_volume(VolumeId=second, Size=3)
+    filters = [
+        {"Name": "modification-state", "Values": ["completed"]},
+        {"Name": "original-size", "Values": ["1"]},
+        {"Name": "original-volume-type", "Values": ["gp2"]},
+        {"Name": "original-iops", "Values": ["100"]},
+        {"Name": "target-size", "Values": ["10"]},
+        {"Name": "target-volume-type", "Values": ["gp3"]},
+        {"Name": "target-iops", "Values": ["5000"]},
+        {"Name": "originalMultiAttachEnabled", "Values": ["false"]},
+        {"Name": "targetMultiAttachEnabled", "Values": ["false"]},
+    ]
+    rows = api.describe_volumes_modifications(Filters=filters)["VolumesModifications"]
+    assert [row["VolumeId"] for row in rows] == [first]
+    assert not api.describe_volumes_modifications(VolumeIds=[second], Filters=filters)["VolumesModifications"]
+    assert not api.describe_volumes_modifications(Filters=[{"Name": "modification-state", "Values": ["failed"]}])["VolumesModifications"]
+    assert len(api.describe_volumes_modifications(Filters=[{"Name": "original-size", "Values": ["1", "2"]}])["VolumesModifications"]) == 2
+    assert len(api.describe_volumes_modifications(Filters=[{"Name": "start-time", "Values": [rows[0]["StartTime"].strftime("%Y-%m-%d") + "*"]}])["VolumesModifications"]) == 2
+    with pytest.raises(ClientError):
+        api.describe_volumes_modifications(Filters=[{"Name": "unsupported", "Values": ["*"]}])

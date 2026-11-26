@@ -133,13 +133,48 @@ pub(super) async fn handle(
     let _operation = app.instances.operations.lock().await;
     if action == "DescribeVolumesModifications" {
         let db = app.store.lock()?;
-        let volumes = selected(&db, ctx, "volume", "VolumeId", input)?;
+        let mut selectors = input.clone();
+        selectors
+            .as_object_mut()
+            .unwrap()
+            .retain(|key, _| !key.starts_with("Filter."));
+        let volumes = selected(&db, ctx, "volume", "VolumeId", &selectors)?;
         let mut changes = Vec::new();
         for volume in volumes {
             let attrs = volume_attributes(&db, ctx, text(&volume, "volumeId"))?;
             if let Some(modification) = attrs.get("modification") {
                 changes.push(modification.clone());
             }
+        }
+        for filter in indexed(input, "Filter") {
+            let name = required(&filter, "Name")?;
+            let key = match name {
+                "modification-state" => "modificationState",
+                "original-iops" => "originalIops",
+                "original-size" => "originalSize",
+                "original-volume-type" => "originalVolumeType",
+                "originalMultiAttachEnabled" => "originalMultiAttachEnabled",
+                "start-time" => "startTime",
+                "target-iops" => "targetIops",
+                "target-size" => "targetSize",
+                "target-volume-type" => "targetVolumeType",
+                "targetMultiAttachEnabled" => "targetMultiAttachEnabled",
+                "volume-id" => "volumeId",
+                _ => return Err(invalid(&format!("Unsupported modification filter {name}"))),
+            };
+            let patterns = values(&filter, "Value")
+                .iter()
+                .map(|value| {
+                    glob::Pattern::new(value).map_err(|_| invalid("Invalid filter pattern"))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            changes.retain(|change| {
+                let value = change[key]
+                    .as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| change[key].to_string());
+                patterns.iter().any(|pattern| pattern.matches(&value))
+            });
         }
         return Ok(json!({"volumeModificationSet":changes}));
     }
