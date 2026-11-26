@@ -486,7 +486,7 @@ fn describe(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Resu
     let scope = scope(ctx, action, input);
     let (offset, _) = cursor(input, &scope)?.unwrap_or((0, 0));
     let more = alarms.len().saturating_sub(offset) > limit;
-    let mut result = json!({"MetricAlarms":alarms.into_iter().skip(offset).take(limit).collect::<Vec<_>>(),"CompositeAlarms":[]});
+    let mut result = json!({"MetricAlarms":alarms.into_iter().skip(offset).take(limit).collect::<Vec<_>>(),"CompositeAlarms":[],"LogAlarms":[]});
     if more {
         result["NextToken"] = token(&scope, offset + limit, 0);
     }

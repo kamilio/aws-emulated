@@ -16,6 +16,23 @@ pub(super) fn control(
     action: &str,
     input: &Value,
 ) -> Result<Value, Error> {
+    if matches!(action, "CreateUserPoolClient" | "UpdateUserPoolClient")
+        && let Some(value) = input.get("AuthSessionValidity")
+    {
+        let minutes = value
+            .as_i64()
+            .ok_or_else(|| invalid("AuthSessionValidity must be an integer"))?;
+        if !(3..=15).contains(&minutes) {
+            let constraint = if minutes < 3 {
+                "Member must have value greater than or equal to 3"
+            } else {
+                "Member must have value less than or equal to 15"
+            };
+            return Err(invalid(format!(
+                "1 validation error detected: Value '{minutes}' at 'authSessionValidity' failed to satisfy constraint: {constraint}"
+            )));
+        }
+    }
     let pool_id = required(input, "UserPoolId")?;
     let pool = load(db, ctx, "pool", pool_id)?;
     match action {
@@ -142,12 +159,6 @@ fn configuration(input: &Value, pool: &Value) -> Result<Value, Error> {
         if !(min..=max).contains(&seconds) {
             return Err(invalid("Token validity is outside supported bounds"));
         }
-    }
-    if client["AuthSessionValidity"]
-        .as_u64()
-        .is_none_or(|v| !(3..=15).contains(&v))
-    {
-        return Err(invalid("AuthSessionValidity must be between 3 and 15"));
     }
     if !matches!(
         client["PreventUserExistenceErrors"].as_str(),

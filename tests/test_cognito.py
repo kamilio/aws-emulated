@@ -100,3 +100,20 @@ def test_custom_schema_additions_validate_and_commit_atomically(emulator):
             CustomAttributes=[dict(attribute, Name="bounds", StringAttributeConstraints={"MinLength": "65", "MaxLength": "64"})])
     assert api.describe_user_pool(UserPoolId=pool)["UserPool"]["SchemaAttributes"] == before
     api.delete_user_pool(UserPoolId=pool)
+
+
+@pytest.mark.parametrize('minutes', [2, 16])
+def test_client_session_bounds_precede_resource_lookup_and_leave_config_unchanged(emulator, minutes):
+    _, endpoint, _ = emulator(executable=os.environ.get("AWS_MOCK_COGNITO_BINARY"))
+    api = client(endpoint)
+    pool = api.create_user_pool(PoolName='sessions')['UserPool']['Id']
+    app = api.create_user_pool_client(UserPoolId=pool, ClientName='app', AuthSessionValidity=10)['UserPoolClient']
+    for request in [
+        lambda: api.create_user_pool_client(UserPoolId='us-east-1_missing', ClientName='app', AuthSessionValidity=minutes),
+        lambda: api.update_user_pool_client(UserPoolId=pool, ClientId=app['ClientId'], ClientName='changed', AuthSessionValidity=minutes),
+    ]:
+        with pytest.raises(ClientError) as error: request()
+        assert error.value.response['Error']['Code'] == 'InvalidParameterException'
+        assert "at 'authSessionValidity' failed to satisfy constraint" in error.value.response['Error']['Message']
+        assert api.describe_user_pool_client(UserPoolId=pool, ClientId=app['ClientId'])['UserPoolClient'] == app
+    api.delete_user_pool(UserPoolId=pool)
