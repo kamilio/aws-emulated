@@ -1,5 +1,5 @@
 //! Modular Route 53 hosted zones and DNS record management.
-mod control;
+pub(crate) mod control;
 pub mod dns;
 use crate::{Context, Error, Store};
 use axum::{
@@ -84,11 +84,39 @@ fn save(db: &Connection, zone: &Value, private: &Value) -> Result<(), Error> {
     )?;
     Ok(())
 }
+fn discovery_records(db: &Connection, zone: &str) -> Result<Vec<(String, Value)>, Error> {
+    let exists: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='discovery_dns_records')", [], |r|r.get(0))?;
+    if !exists {
+        return Ok(vec![]);
+    }
+    let mut statement =
+        db.prepare("SELECT policy,document FROM discovery_dns_records WHERE zone=?1")?;
+    statement
+        .query_map([id(zone)], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?
+        .map(|r| {
+            let (policy, document) = r?;
+            Ok((policy, serde_json::from_str(&document)?))
+        })
+        .collect()
+}
 fn records(db: &Connection, zone: &str) -> Result<Vec<Value>, Error> {
     let mut stmt = db.prepare("SELECT document FROM route53_records WHERE zone=?1")?;
-    stmt.query_map([id(zone)], |r| r.get::<_, String>(0))?
+    let mut records = stmt
+        .query_map([id(zone)], |r| r.get::<_, String>(0))?
         .map(|v| Ok(serde_json::from_str(&v?)?))
-        .collect()
+        .collect::<Result<Vec<_>, Error>>()?;
+    for (_, group) in discovery_records(db, zone)? {
+        records.extend(
+            group
+                .as_array()
+                .ok_or_else(|| Error::internal("Invalid Cloud Map DNS state"))?
+                .iter()
+                .map(|v| v["record"].clone()),
+        );
+    }
+    Ok(records)
 }
 fn change(db: &Connection, ctx: &Context, comment: &str) -> Result<Value, Error> {
     let identifier = format!(

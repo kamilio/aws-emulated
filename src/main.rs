@@ -637,6 +637,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     ("kms", cfg!(feature = "kms")),
                     ("acm", cfg!(feature = "acm")),
                     ("route53", cfg!(feature = "route53")),
+                    ("servicediscovery", cfg!(feature = "servicediscovery")),
                     ("iam", cfg!(feature = "iam")),
                     ("secretsmanager", cfg!(feature = "secretsmanager")),
                     ("sqs", cfg!(feature = "sqs")),
@@ -883,6 +884,12 @@ async fn dispatch(
     #[cfg(feature = "apigatewayv2")]
     if aws_mock::apigatewayv2::is_request(&uri, &headers) {
         return aws_mock::apigatewayv2::handle(&app.store, &context, &method, &uri, &headers, body);
+    }
+    #[cfg(feature = "servicediscovery")]
+    if aws_mock::servicediscovery::is_request(&uri, &headers) {
+        return aws_mock::servicediscovery::http(
+            &app.store, &context, &method, &uri, &headers, body,
+        );
     }
     #[cfg(feature = "route53")]
     if aws_mock::route53::is_request(&uri, &headers) {

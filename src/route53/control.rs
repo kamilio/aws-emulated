@@ -63,7 +63,7 @@ fn associate_conflict(
     }
     Ok(())
 }
-fn canonical_record(input: &Value, zone: &str) -> Result<Value, Error> {
+pub(crate) fn canonical_record(input: &Value, zone: &str) -> Result<Value, Error> {
     let fail = |message: &str| Error::new("InvalidChangeBatch", message);
     let name = dns_name(required(input, "Name")?).map_err(|_| fail("Invalid record name"))?;
     if name != zone && !name.ends_with(&format!(".{zone}")) {
@@ -180,7 +180,7 @@ fn equivalent(a: &Value, b: &Value) -> bool {
     };
     values(a) == values(b)
 }
-fn put_record(db: &Connection, zone: &str, record: &Value) -> Result<(), Error> {
+pub(crate) fn put_record(db: &Connection, zone: &str, record: &Value) -> Result<(), Error> {
     db.execute("INSERT INTO route53_records(zone,name,kind,document) VALUES(?1,?2,?3,?4) ON CONFLICT(zone,name,kind) DO UPDATE SET document=excluded.document",params![id(zone),required(record,"Name")?,required(record,"Type")?,record.to_string()])?;
     Ok(())
 }
@@ -199,6 +199,19 @@ fn batch(db: &Connection, ctx: &Context, identifier: &str, input: &Value) -> Res
         })?;
     for change in changes {
         let record = canonical_record(&change["ResourceRecordSet"], name)?;
+        let managed = discovery_records(db, identifier)?.iter().any(|(_, group)| {
+            group.as_array().is_some_and(|v| {
+                v.iter().any(|v| {
+                    v["record"]["Name"] == record["Name"] && v["record"]["Type"] == record["Type"]
+                })
+            })
+        });
+        if managed {
+            return Err(Error::new(
+                "InvalidChangeBatch",
+                "Change Cloud Map registrations through the service discovery API",
+            ));
+        }
         let existing = records(db, identifier)?;
         let previous = existing
             .iter()
@@ -257,7 +270,7 @@ fn max_items(query: &Value) -> Result<usize, Error> {
     }
     Ok(n as usize)
 }
-pub(super) fn dispatch(
+pub(crate) fn dispatch(
     db: &Connection,
     ctx: &Context,
     method: &Method,
@@ -360,6 +373,18 @@ pub(super) fn dispatch(
         }
         ("DELETE", ["hostedzone", identifier]) => {
             let (zone, _) = load(db, ctx, identifier)?;
+            let exists:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='discovery_namespaces')",[],|r|r.get(0))?;
+            if exists
+                && db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM discovery_namespaces WHERE zone=?1)",
+                    [identifier],
+                    |r| r.get::<_, bool>(0),
+                )?
+            {
+                return Err(invalid(
+                    "Delete the owning Cloud Map namespace to remove this hosted zone",
+                ));
+            }
             if records(db, identifier)?
                 .iter()
                 .any(|r| r["Name"] != zone["Name"] || !["NS", "SOA"].contains(&text(r, "Type")))
@@ -465,17 +490,33 @@ pub(super) fn dispatch(
         ("GET", ["hostedzone", identifier, "rrset"]) => {
             load(db, ctx, identifier)?;
             let mut rows = records(db, identifier)?;
-            rows.sort_by_key(|r| (sort_name(text(r, "Name")), text(r, "Type").to_owned()));
-            if query.get("identifier").is_some() {
-                return Err(Error::unsupported("Routing policy record sets"));
+            rows.sort_by_key(|r| {
+                (
+                    sort_name(text(r, "Name")),
+                    text(r, "Type").to_owned(),
+                    text(r, "SetIdentifier").to_owned(),
+                )
+            });
+            if query.get("identifier").is_some() && query.get("type").is_none() {
+                return Err(invalid("name and type are required with identifier"));
             }
             if query.get("type").is_some() && query.get("name").is_none() {
                 return Err(invalid("name is required with type"));
             }
             let start = if let Some(name) = query["name"].as_str() {
-                let key = (sort_name(&dns_name(name)?), text(query, "type").to_owned());
+                let key = (
+                    sort_name(&dns_name(name)?),
+                    text(query, "type").to_owned(),
+                    text(query, "identifier").to_owned(),
+                );
                 rows.iter()
-                    .position(|r| (sort_name(text(r, "Name")), text(r, "Type").to_owned()) >= key)
+                    .position(|r| {
+                        (
+                            sort_name(text(r, "Name")),
+                            text(r, "Type").to_owned(),
+                            text(r, "SetIdentifier").to_owned(),
+                        ) >= key
+                    })
                     .unwrap_or(rows.len())
             } else {
                 0
@@ -485,7 +526,10 @@ pub(super) fn dispatch(
             let mut result = json!({"ResourceRecordSets":rows[start..end],"IsTruncated":end<rows.len(),"MaxItems":max.to_string()});
             if end < rows.len() {
                 result["NextRecordName"] = rows[end]["Name"].clone();
-                result["NextRecordType"] = rows[end]["Type"].clone()
+                result["NextRecordType"] = rows[end]["Type"].clone();
+                if let Some(id) = rows[end].get("SetIdentifier") {
+                    result["NextRecordIdentifier"] = id.clone();
+                }
             }
             ("ListResourceRecordSets", result)
         }

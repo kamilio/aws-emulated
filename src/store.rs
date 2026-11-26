@@ -81,6 +81,13 @@ impl Store {
         connection.execute_batch("CREATE TABLE IF NOT EXISTS route53_zones (id TEXT PRIMARY KEY,account TEXT NOT NULL,name TEXT NOT NULL,reference TEXT NOT NULL,document TEXT NOT NULL,internal TEXT NOT NULL,UNIQUE(account,reference));
             CREATE TABLE IF NOT EXISTS route53_records (zone TEXT NOT NULL REFERENCES route53_zones(id) ON DELETE CASCADE,name TEXT NOT NULL,kind TEXT NOT NULL,document TEXT NOT NULL,PRIMARY KEY(zone,name,kind));
             CREATE TABLE IF NOT EXISTS route53_changes (id TEXT PRIMARY KEY,account TEXT NOT NULL,document TEXT NOT NULL);")?;
+        #[cfg(feature = "servicediscovery")]
+        connection.execute_batch("CREATE TABLE IF NOT EXISTS discovery_namespaces(id TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,name TEXT NOT NULL,document TEXT NOT NULL,tags TEXT NOT NULL,zone TEXT UNIQUE REFERENCES route53_zones(id),UNIQUE(account,region,name));
+            CREATE TABLE IF NOT EXISTS discovery_services(id TEXT PRIMARY KEY,namespace TEXT NOT NULL REFERENCES discovery_namespaces(id),name TEXT NOT NULL,document TEXT NOT NULL,tags TEXT NOT NULL,attributes TEXT NOT NULL DEFAULT '{}',revision INTEGER NOT NULL DEFAULT 1,UNIQUE(namespace,name));
+            CREATE TABLE IF NOT EXISTS discovery_instances(service TEXT NOT NULL REFERENCES discovery_services(id) ON DELETE CASCADE,id TEXT NOT NULL,document TEXT NOT NULL,health TEXT NOT NULL,PRIMARY KEY(service,id));
+            CREATE TABLE IF NOT EXISTS discovery_operations(id TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,document TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS discovery_requests(account TEXT NOT NULL,region TEXT NOT NULL,action TEXT NOT NULL,token TEXT NOT NULL,input TEXT NOT NULL,output TEXT NOT NULL,PRIMARY KEY(account,region,action,token));
+            CREATE TABLE IF NOT EXISTS discovery_dns_records(service TEXT NOT NULL REFERENCES discovery_services(id) ON DELETE CASCADE,zone TEXT NOT NULL,name TEXT NOT NULL,kind TEXT NOT NULL,policy TEXT NOT NULL,document TEXT NOT NULL,PRIMARY KEY(zone,name,kind));")?;
         #[cfg(feature = "acm")]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS acm_certificates (account TEXT NOT NULL,region TEXT NOT NULL,arn TEXT NOT NULL,document TEXT NOT NULL,material TEXT NOT NULL,tags TEXT NOT NULL,PRIMARY KEY(account,region,arn));
             CREATE TABLE IF NOT EXISTS acm_authority (id INTEGER PRIMARY KEY CHECK(id=1),material TEXT NOT NULL);

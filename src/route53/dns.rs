@@ -134,7 +134,28 @@ impl Resolver<'_> {
         }) {
             return Err(Error::internal("DNS zone selection is ambiguous"));
         }
-        Ok(Some((name.clone(), records(self.db, id)?)))
+        let mut records = records(self.db, id)?;
+        for (policy, group) in discovery_records(self.db, id)? {
+            let group = group
+                .as_array()
+                .ok_or_else(|| Error::internal("Invalid Cloud Map DNS records"))?;
+            let Some(first) = group.first() else {
+                continue;
+            };
+            records.retain(|record| {
+                record["Name"] != first["record"]["Name"]
+                    || record["Type"] != first["record"]["Type"]
+            });
+            let healthy = group.iter().any(|v| v["health"] != "UNHEALTHY");
+            let mut selected = group
+                .iter()
+                .filter(|v| !healthy || v["health"] != "UNHEALTHY")
+                .collect::<Vec<_>>();
+            selected.sort_by_cached_key(|_| uuid::Uuid::new_v4());
+            selected.truncate(if policy == "MULTIVALUE" { 8 } else { 1 });
+            records.extend(selected.into_iter().map(|v| v["record"].clone()));
+        }
+        Ok(Some((name.clone(), records)))
     }
     fn negative(&self, zone: &str, records: &[Value], response: &mut Message) -> Result<(), Error> {
         if let Some(soa) = records
@@ -305,7 +326,20 @@ impl Resolver<'_> {
                         .map_err(|_| Error::internal("Invalid alias type"))?;
                     self.alias(name, kind, target, response, depth)?;
                 } else {
-                    response.answers.extend(wire_record(name, value)?)
+                    let answers = wire_record(name, value)?;
+                    for answer in &answers {
+                        if let RData::SRV(srv) = &answer.data {
+                            let target = srv.target.to_lowercase().to_ascii();
+                            for glue in records.iter().filter(|r| {
+                                r["Name"] == target
+                                    && matches!(r["Type"].as_str(), Some("A" | "AAAA"))
+                                    && r.get("AliasTarget").is_none()
+                            }) {
+                                response.additionals.extend(wire_record(&srv.target, glue)?);
+                            }
+                        }
+                    }
+                    response.answers.extend(answers)
                 }
             }
             if response.answers.is_empty() {

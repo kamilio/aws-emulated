@@ -68,6 +68,9 @@ pub mod acm;
 #[cfg(feature = "route53")]
 pub mod route53;
 
+#[cfg(feature = "servicediscovery")]
+pub mod servicediscovery;
+
 #[cfg(feature = "elasticache")]
 pub mod elasticache;
 
