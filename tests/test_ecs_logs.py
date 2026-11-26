@@ -282,7 +282,7 @@ def test_existing_stream_with_creation_disabled(runtime, emulator, tmp_path):
     wrapper.write_text(f'''#!{sys.executable}
 import os,sys,time
 from pathlib import Path
-if sys.argv[1]=='create':
+if sys.argv[1:]==['system','dial-stdio']:
  Path({str(marker_path)!r}).touch()
  while Path({str(gate)!r}).exists(): time.sleep(.05)
 os.execv({executable!r},[{executable!r},*sys.argv[1:]])

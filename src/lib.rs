@@ -2,6 +2,8 @@
 #[cfg(all(feature = "logs", any(feature = "lambda", feature = "ecs")))]
 mod container_logs;
 mod context;
+#[cfg(any(feature = "ecs", all(feature = "lambda", feature = "logs")))]
+mod docker;
 #[cfg(any(feature = "iam", feature = "lambda"))]
 mod iam_catalog;
 mod store;

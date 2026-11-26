@@ -191,7 +191,7 @@ def test_stop_during_docker_create_never_starts_created_container(emulator, tmp_
     wrapper.write_text(f'''#!{sys.executable}
 import os,sys,time
 from pathlib import Path
-if sys.argv[1]=='create':
+if sys.argv[1:]==['system','dial-stdio']:
  Path({str(marker)!r}).touch()
  while Path({str(gate)!r}).exists(): time.sleep(.05)
 if sys.argv[1]=='start': Path({str(tmp_path/'unexpected-start')!r}).touch()

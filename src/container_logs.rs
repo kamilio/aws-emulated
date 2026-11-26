@@ -5,8 +5,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, path::PathBuf, process::Stdio, sync::Arc, time::Duration};
-use tokio::process::Command;
+use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
 use tokio::sync::Mutex;
 #[cfg(feature = "lambda")]
 use tokio::task::JoinHandle;
@@ -210,59 +209,20 @@ impl Source {
         Ok(())
     }
     async fn snapshot(&self) -> Result<Bytes, Error> {
-        // The CLI's textual `logs` output loses frame boundaries and inserts timestamps
-        // inside UTF-8 characters. Dial through the CLI to retain Docker contexts/TLS/SSH,
-        // then read the Engine API's multiplexed frames without that conversion.
-        let mut child = Command::new(&self.docker)
-            .args(["system", "dial-stdio"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|error| Error::internal(format!("Unable to connect to Docker: {error}")))?;
-        let io = tokio::io::join(
-            child.stdout.take().expect("stdout"),
-            child.stdin.take().expect("stdin"),
-        );
-        let (mut sender, connection) =
-            hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(io))
-                .await
-                .map_err(|error| Error::internal(format!("Docker handshake failed: {error}")))?;
-        let request = axum::http::Request::builder()
-            .uri(format!(
+        // Preserve the Engine's multiplexed frames and timestamps without CLI text conversion.
+        let (status, bytes) = crate::docker::request(
+            &self.docker,
+            axum::http::Method::GET,
+            &format!(
                 "/containers/{}/logs?stdout=1&stderr=1&timestamps=1",
                 self.container
-            ))
-            .header("host", "docker")
-            .header("connection", "close")
-            .body(axum::body::Body::empty())
-            .expect("Docker log request");
-        let (_, bytes) = tokio::try_join!(
-            async {
-                connection
-                    .await
-                    .map_err(|error| Error::internal(format!("Docker connection failed: {error}")))
-            },
-            async {
-                let response = sender
-                    .send_request(request)
-                    .await
-                    .map_err(|error| Error::internal(format!("Docker logs failed: {error}")))?;
-                if !response.status().is_success() {
-                    return Err(Error::internal(format!(
-                        "Docker logs returned {}",
-                        response.status()
-                    )));
-                }
-                axum::body::to_bytes(
-                    axum::body::Body::new(response.into_body()),
-                    16 * 1024 * 1024,
-                )
-                .await
-                .map_err(|error| Error::internal(format!("Reading Docker logs failed: {error}")))
-            }
-        )?;
+            ),
+            Vec::new(),
+        )
+        .await?;
+        if !status.is_success() {
+            return Err(Error::internal(format!("Docker logs returned {status}")));
+        }
         Ok(bytes)
     }
     #[cfg(feature = "lambda")]

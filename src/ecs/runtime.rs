@@ -560,18 +560,20 @@ impl Tasks {
                         "Container changed during ECS secret preparation",
                     ));
                 }
-                let args = self.create_arguments(
-                    name,
-                    &arn,
-                    &definitions[index],
-                    &task["overrides"],
-                    &internal,
-                    secret_values
-                        .get(name)
-                        .map(Vec::as_slice)
-                        .unwrap_or_default(),
-                )?;
-                match self.command(&args).await {
+                match self
+                    .create_container(
+                        name,
+                        &arn,
+                        &definitions[index],
+                        &task["overrides"],
+                        &internal,
+                        secret_values
+                            .get(name)
+                            .map(Vec::as_slice)
+                            .unwrap_or_default(),
+                    )
+                    .await
+                {
                     Ok(_) => state = self.inspect(name, &arn).await?,
                     Err(mut error) => {
                         if secret_values.get(name).is_some_and(|v| !v.is_empty())
@@ -786,7 +788,7 @@ impl Tasks {
         }
         Ok(())
     }
-    fn create_arguments(
+    async fn create_container(
         &self,
         name: &str,
         arn: &str,
@@ -794,48 +796,34 @@ impl Tasks {
         overrides: &Value,
         internal: &Value,
         secrets: &[(String, String)],
-    ) -> Result<Vec<String>, Error> {
+    ) -> Result<(), Error> {
         let definition = &internal["definition"];
         let network = &internal["network"];
-        let mut args = vec![
-            "create".into(),
-            "--name".into(),
-            name.into(),
-            "--label".into(),
-            format!("aws-emulated.ecs.owner={}", self.owner),
-            "--label".into(),
-            format!("aws-emulated.ecs.task={arn}"),
-            "--network".into(),
-            if network.is_object() {
-                format!("container:{}", required(network, "anchor")?)
-            } else if definition["networkMode"] == "bridge"
-                && internal["credentials"]["network"].is_object()
-            {
-                required(&internal["credentials"]["network"], "name")?.into()
-            } else {
-                required(definition, "networkMode")?.into()
-            },
-        ];
+        let network_mode = if network.is_object() {
+            format!("container:{}", required(network, "anchor")?)
+        } else if definition["networkMode"] == "bridge"
+            && internal["credentials"]["network"].is_object()
+        {
+            required(&internal["credentials"]["network"], "name")?.into()
+        } else {
+            required(definition, "networkMode")?.to_owned()
+        };
+        let mut config = json!({
+            "Image":required(container,"image")?,
+            "Labels":{}, "Env":[], "ExposedPorts":{},
+            "HostConfig":{"NetworkMode":network_mode,"PortBindings":{},"ReadonlyRootfs":container["readonlyRootFilesystem"]==true}
+        });
         if let Some(address) =
             internal["credentials"]["containerAddresses"][required(container, "name")?].as_str()
         {
-            args.extend(["--link-local-ip".into(), address.into()]);
+            config["NetworkingConfig"] =
+                json!({"EndpointsConfig":{network_mode:{"IPAMConfig":{"LinkLocalIPs":[address]}}}});
         }
         if container.get("logConfiguration").is_some() {
-            args.extend([
-                "--log-driver".into(),
-                "local".into(),
-                "--log-opt".into(),
-                "max-size=1m".into(),
-                "--log-opt".into(),
-                "max-file=2".into(),
-                "--log-opt".into(),
-                "mode=non-blocking".into(),
-            ]);
             let size = container["logConfiguration"]["options"]["max-buffer-size"]
                 .as_str()
                 .unwrap_or("10m");
-            args.extend(["--log-opt".into(), format!("max-buffer-size={size}")]);
+            config["HostConfig"]["LogConfig"] = json!({"Type":"local","Config":{"max-size":"1m","max-file":"2","mode":"non-blocking","max-buffer-size":size}});
         }
         let container_override = overrides["containerOverrides"]
             .as_array()
@@ -844,40 +832,40 @@ impl Tasks {
             .and_then(|v| v["memory"].as_u64())
             .or_else(|| container["memory"].as_u64())
             .or_else(|| definition["memory"].as_str().and_then(|v| v.parse().ok()));
-        if let Some(memory) = memory {
-            args.extend(["--memory".into(), format!("{memory}m")]);
+        for (field, size) in [
+            ("Memory", memory),
+            ("MemoryReservation", container["memoryReservation"].as_u64()),
+        ] {
+            if let Some(size) = size {
+                config["HostConfig"][field] = json!(
+                    size.checked_mul(1024 * 1024)
+                        .ok_or_else(|| invalid("Container memory is too large"))?
+                );
+            }
         }
         let cpu = container_override
             .and_then(|v| v["cpu"].as_u64())
             .or_else(|| container["cpu"].as_u64())
             .unwrap_or(0);
-        args.extend(["--cpu-shares".into(), cpu.max(2).to_string()]);
+        config["HostConfig"]["CpuShares"] = json!(cpu.max(2));
         if let Some(cpu) = definition["cpu"]
             .as_str()
             .and_then(|v| v.parse::<u64>().ok())
         {
-            args.extend(["--cpus".into(), (cpu as f64 / 1024.0).to_string()]);
+            config["HostConfig"]["NanoCpus"] = json!(
+                cpu.checked_mul(1_000_000_000)
+                    .ok_or_else(|| invalid("Task CPU is too large"))?
+                    / 1024
+            );
         }
-        if let Some(memory) = container["memoryReservation"].as_u64() {
-            args.extend(["--memory-reservation".into(), format!("{memory}m")]);
-        }
-        if let Some(arch) = definition["runtimePlatform"]["cpuArchitecture"].as_str() {
-            args.extend([
-                "--platform".into(),
-                format!("linux/{}", if arch == "ARM64" { "arm64" } else { "amd64" }),
-            ]);
-        }
-        for (field, flag) in [
-            ("user", "--user"),
-            ("workingDirectory", "--workdir"),
-            ("hostname", "--hostname"),
+        for (field, key) in [
+            ("user", "User"),
+            ("workingDirectory", "WorkingDir"),
+            ("hostname", "Hostname"),
         ] {
-            if let Some(v) = container[field].as_str() {
-                args.extend([flag.into(), v.into()]);
+            if let Some(value) = container[field].as_str() {
+                config[key] = json!(value);
             }
-        }
-        if container["readonlyRootFilesystem"] == true {
-            args.push("--read-only".into());
         }
         let mut environment = container["environment"]
             .as_array()
@@ -957,61 +945,105 @@ impl Tasks {
                 environment.push(json!({"name":key,"value":value}));
             }
         }
-        for env in environment {
-            args.extend([
-                "--env".into(),
-                format!(
-                    "{}={}",
-                    required(&env, "name")?,
-                    env["value"]
-                        .as_str()
-                        .ok_or_else(|| invalid("Invalid environment override"))?
-                ),
-            ]);
-        }
+        config["Env"] = json!(
+            environment
+                .iter()
+                .map(|env| {
+                    Ok(format!(
+                        "{}={}",
+                        required(env, "name")?,
+                        env["value"]
+                            .as_str()
+                            .ok_or_else(|| invalid("Invalid environment override"))?
+                    ))
+                })
+                .collect::<Result<Vec<_>, Error>>()?
+        );
         if let Some(labels) = container["dockerLabels"].as_object() {
             for (key, value) in labels {
-                args.extend([
-                    "--label".into(),
-                    format!(
-                        "{key}={}",
-                        value
-                            .as_str()
-                            .ok_or_else(|| invalid("Invalid Docker label"))?
-                    ),
-                ]);
+                config["Labels"][key] = json!(
+                    value
+                        .as_str()
+                        .ok_or_else(|| invalid("Invalid Docker label"))?
+                );
             }
         }
-        for port in container["portMappings"].as_array().expect("ports") {
-            if definition["networkMode"] == "bridge" {
-                args.extend([
-                    "--publish".into(),
-                    format!(
-                        "127.0.0.1:{}:{}/{}",
-                        port["hostPort"].as_u64().unwrap_or(0),
-                        port["containerPort"].as_u64().unwrap_or(0),
-                        required(port, "protocol")?
-                    ),
-                ]);
+        config["Labels"]["aws-emulated.ecs.owner"] = json!(self.owner);
+        config["Labels"]["aws-emulated.ecs.task"] = json!(arn);
+        if definition["networkMode"] == "bridge" {
+            for port in container["portMappings"].as_array().expect("ports") {
+                let key = format!(
+                    "{}/{}",
+                    port["containerPort"].as_u64().unwrap_or(0),
+                    required(port, "protocol")?
+                );
+                config["ExposedPorts"][&key] = json!({});
+                config["HostConfig"]["PortBindings"][&key] = json!([{"HostIp":"127.0.0.1","HostPort":port["hostPort"].as_u64().unwrap_or(0).to_string()}]);
             }
         }
-        let entry = container
-            .get("entryPoint")
-            .map(|v| arguments(v, 100))
-            .transpose()?
-            .unwrap_or_default();
-        if let Some(first) = entry.first() {
-            args.extend(["--entrypoint".into(), first.clone()]);
+        if let Some(entry) = container.get("entryPoint") {
+            let entry = arguments(entry, 100)?;
+            if !entry.is_empty() {
+                config["Entrypoint"] = json!(entry);
+            }
         }
-        args.push(required(container, "image")?.into());
-        args.extend(entry.into_iter().skip(1));
         if let Some(command) = container_override
             .and_then(|v| v.get("command"))
             .or_else(|| container.get("command"))
         {
-            args.extend(arguments(command, 1000)?);
+            config["Cmd"] = json!(arguments(command, 1000)?);
         }
-        Ok(args)
+        let platform = definition["runtimePlatform"]["cpuArchitecture"]
+            .as_str()
+            .map(|arch| {
+                if arch == "ARM64" {
+                    "linux/arm64"
+                } else {
+                    "linux/amd64"
+                }
+            });
+        let mut path = format!("/containers/create?name={name}");
+        if let Some(platform) = platform {
+            path.push_str(&format!("&platform={platform}"));
+        }
+        let mut pulled = false;
+        loop {
+            let (status, bytes) = tokio::time::timeout(
+                Duration::from_secs(120),
+                crate::docker::request(
+                    &self.docker,
+                    axum::http::Method::POST,
+                    &path,
+                    serde_json::to_vec(&config)?,
+                ),
+            )
+            .await
+            .map_err(|_| Error::new("DockerOperationTimedOut", "Docker operation timed out"))??;
+            if status.is_success() {
+                return Ok(());
+            }
+            let response: Value = serde_json::from_slice(&bytes)?;
+            let message = response["message"]
+                .as_str()
+                .unwrap_or("Container creation failed");
+            if !pulled
+                && status == axum::http::StatusCode::NOT_FOUND
+                && message.starts_with("No such image:")
+            {
+                let mut args = vec!["pull".into()];
+                if let Some(platform) = platform {
+                    args.extend(["--platform".into(), platform.into()]);
+                }
+                args.push(required(container, "image")?.into());
+                self.command(&args).await?;
+                pulled = true;
+                continue;
+            }
+            return Err(Error::internal(format!(
+                "Docker failed: {}",
+                message.chars().take(2048).collect::<String>()
+            )));
+        }
     }
 }
 fn load_task(db: &Connection, ctx: &Context, cluster: &str, id: &str) -> Result<Value, Error> {

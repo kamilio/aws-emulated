@@ -172,7 +172,7 @@ def test_docker_creation_errors_do_not_publish_secret_values(runtime, emulator, 
     executable = shutil.which('docker')
     wrapper.write_text(f'''#!{sys.executable}
 import os,sys
-if sys.argv[1]=='create':
+if sys.argv[1:]==['system','dial-stdio']:
  print('private-sensitive-value',file=sys.stderr)
  raise SystemExit(1)
 os.execv({executable!r},[{executable!r},*sys.argv[1:]])
