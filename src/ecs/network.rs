@@ -231,6 +231,7 @@ pub(super) async fn prepare(tasks: &Tasks, task: &Value, internal: &Value) -> Re
         }
         return Err(error);
     }
+    dns::prepare(tasks, internal).await?;
     let mut state = tasks.inspect(anchor, arn).await?;
     if state.is_none() {
         if !pending {
@@ -256,6 +257,9 @@ pub(super) async fn prepare(tasks: &Tasks, task: &Value, internal: &Value) -> Re
             "--memory".into(),
             "32m".into(),
         ];
+        if network["dns"] == true {
+            args.extend(["--dns".into(), dns::address(network)?]);
+        }
         if let Some(address) = internal["credentials"]["linkLocal"].as_str() {
             args.extend(["--link-local-ip".into(), address.into()]);
         }
@@ -337,6 +341,9 @@ pub(super) async fn cleanup(tasks: &Tasks, task: &Value, network: &Value) -> Res
             Err(error) => return Err(error),
         }
     };
+    if !others {
+        dns::cleanup(tasks, network).await?;
+    }
     if network_exists {
         credentials::cleanup(tasks, network).await?;
         tasks

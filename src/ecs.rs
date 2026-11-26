@@ -12,6 +12,7 @@ mod definitions;
 mod dependencies;
 mod deployments;
 mod discovery;
+mod dns;
 mod forward;
 mod health;
 mod images;

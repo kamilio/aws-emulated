@@ -182,11 +182,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         None
     };
     #[cfg(feature = "ecs")]
-    let tasks = Arc::new(aws_mock::ecs::Tasks::new(
-        store.clone(),
-        args.docker,
-        &args.data,
-    )?);
+    let tasks = {
+        #[allow(unused_mut)]
+        let mut tasks = aws_mock::ecs::Tasks::new(store.clone(), args.docker, &args.data)?;
+        #[cfg(feature = "route53")]
+        if let Some(bind) = args.dns_bind {
+            tasks.enable_dns(bind.ip());
+        }
+        Arc::new(tasks)
+    };
     #[cfg(feature = "ecs")]
     let ecs_worker = {
         let tasks = tasks.clone();

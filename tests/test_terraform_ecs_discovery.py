@@ -9,7 +9,7 @@ from test_ecs import client
 from test_ecs_runtime import runtime,docker,empty
 from test_ecs_services import settled
 from test_servicediscovery import client as discovery
-from test_ecs_discovery import dns_address
+from test_ecs_discovery import dns_address,enable_dns
 from test_route53_dns import query,values
 
 pytestmark=pytest.mark.skipif(os.environ.get('AWS_MOCK_TEST_ECS')!='1',reason='Requires Docker')
@@ -17,7 +17,7 @@ pytestmark=pytest.mark.skipif(os.environ.get('AWS_MOCK_TEST_ECS')!='1',reason='R
 
 def test_terraform_ecs_cloud_map_registers_native_tasks_import_update_restart_destroy(runtime,emulator,tmp_path):
     process,endpoint,_,owner=runtime
-    process.terminate();process.wait(timeout=15);process,_,_=emulator('--dns-bind','127.0.0.1:0')
+    process.terminate();process.wait(timeout=15);process,_,_=enable_dns(emulator,endpoint)
     api,cloud=client(endpoint),discovery(endpoint)
     terraform=str(Path('.tools/terraform').resolve());work=tmp_path/'terraform'
     shutil.copytree('tests/terraform/ecs-discovery',work,ignore=shutil.ignore_patterns('.terraform','terraform.tfstate*'))
@@ -40,6 +40,9 @@ def test_terraform_ecs_cloud_map_registers_native_tasks_import_update_restart_de
         for value in instances:
             address=value['Attributes']['AWS_INSTANCE_IPV4'];assert value['Attributes']['AWS_INSTANCE_PORT']==str(port)
             result=docker('exec',deployed[0]['containers'][0]['runtimeId'],'python3','-c',f"import urllib.request;print(urllib.request.urlopen('http://{address}:{port}').status)")
+            assert result.strip()=='200'
+            target=value['InstanceId']+'.app.terraform.internal'
+            result=docker('exec',deployed[0]['containers'][0]['runtimeId'],'python3','-c',f"import urllib.request;print(urllib.request.urlopen('http://{target}:{port}',timeout=5).status)")
             assert result.strip()=='200'
         return {v['taskArn']:v['containers'][0]['runtimeId'] for v in deployed}
     run('init','-lockfile=readonly',variables=[]);run('apply','-auto-approve');first=output();check(1,8080)

@@ -1,0 +1,167 @@
+use super::*;
+#[cfg(feature = "route53")]
+use sha2::{Digest, Sha256};
+#[cfg(feature = "route53")]
+const IMAGE: &str = "aws-emulated-ecs-dns:1";
+
+pub(super) fn allocate(tasks: &Tasks, ctx: &Context, internal: &mut Value) -> Result<(), Error> {
+    #[cfg(feature = "route53")]
+    if tasks.dns_bind.is_some() {
+        upstream(ctx.endpoint.as_str())?;
+        internal["network"]["dns"] = json!(true);
+    }
+    let _ = (tasks, ctx, internal);
+    Ok(())
+}
+#[cfg(feature = "route53")]
+fn upstream(endpoint: &str) -> Result<std::net::Ipv4Addr, Error> {
+    url::Url::parse(endpoint)
+        .ok()
+        .and_then(|v| v.host_str()?.parse::<std::net::Ipv4Addr>().ok())
+        .filter(|v| !v.is_loopback() && !v.is_unspecified() && !v.is_multicast())
+        .ok_or_else(|| {
+            invalid("ECS DNS requires --endpoint with an IPv4 address reachable from Docker")
+        })
+}
+pub(super) fn address(network: &Value) -> Result<String, Error> {
+    let base = required(network, "cidr")?
+        .split('/')
+        .next()
+        .expect("CIDR")
+        .parse::<std::net::Ipv4Addr>()
+        .map_err(|_| invalid("Invalid subnet CIDR"))?;
+    Ok(std::net::Ipv4Addr::from(u32::from(base) + 3).to_string())
+}
+fn name(network: &Value) -> Result<String, Error> {
+    Ok(format!("{}-dns", required(network, "name")?))
+}
+fn owner(network: &Value) -> Result<String, Error> {
+    Ok(format!("dns:{}", required(network, "name")?))
+}
+
+pub(super) async fn prepare(tasks: &Tasks, internal: &Value) -> Result<(), Error> {
+    let network = &internal["network"];
+    if network["dns"] != true {
+        return Ok(());
+    }
+    #[cfg(not(feature = "route53"))]
+    {
+        let _ = tasks;
+        Err(Error::unsupported(
+            "ECS task DNS requires the Route 53 module",
+        ))
+    }
+    #[cfg(feature = "route53")]
+    {
+        let bind = tasks
+            .dns_bind
+            .ok_or_else(|| Error::unsupported("Restart with --dns-bind to restore ECS task DNS"))?;
+        let endpoint = upstream(required(internal, "endpoint")?)?;
+        let account = required(network, "account")?;
+        let scope = (
+            required(network, "region")?.to_owned(),
+            required(network, "vpc")?.to_owned(),
+        );
+        let key = required(network, "name")?;
+        let port = {
+            let mut servers = tasks.dns_servers.lock().await;
+            if !servers.contains_key(key) {
+                let server = crate::route53::dns::bind_scoped(
+                    tasks.store.clone(),
+                    std::net::SocketAddr::new(bind, 0),
+                    account.to_owned(),
+                    Some(scope.clone()),
+                )
+                .await
+                .map_err(|e| Error::internal(e.to_string()))?;
+                servers.insert(key.to_owned(), server);
+            }
+            servers[key].address.port()
+        };
+        let mut names =
+            crate::route53::dns::visible_zones(&*tasks.store.lock()?, account, Some(&scope))?
+                .into_iter()
+                .map(|(_, name, _)| name.trim_end_matches('.').to_owned())
+                .collect::<Vec<_>>();
+        names.sort();
+        names.dedup();
+        let forward = names
+            .iter()
+            .map(|zone| format!("--server=/{zone}/{endpoint}#{port}"))
+            .collect::<Vec<_>>();
+        let configuration = format!(
+            "{:x}",
+            Sha256::digest(json!([IMAGE, forward]).to_string().as_bytes())
+        );
+        let name = name(network)?;
+        let owner = owner(network)?;
+        let mut state = tasks.inspect(&name, &owner).await?;
+        if state
+            .as_ref()
+            .is_some_and(|v| v["Config"]["Labels"]["aws-emulated.ecs.dns-config"] != configuration)
+        {
+            tasks
+                .command(&["rm".into(), "-fv".into(), name.clone()])
+                .await?;
+            state = None;
+        }
+        if state.is_none() {
+            tasks.command(&["image".into(),"inspect".into(),IMAGE.into()]).await.map_err(|_| Error::new("TaskNetworkSetupFailed","Build the local DNS runtime first: docker build -t aws-emulated-ecs-dns:1 runtime/ecs-dns"))?;
+            let hash = Sha256::digest(name.as_bytes());
+            let mac = format!(
+                "02:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+                hash[0], hash[1], hash[2], hash[3], hash[4]
+            );
+            let mut args = vec![
+                "create".into(),
+                "--name".into(),
+                name.clone(),
+                "--network".into(),
+                key.into(),
+                "--ip".into(),
+                address(network)?,
+                "--mac-address".into(),
+                mac,
+                "--memory".into(),
+                "32m".into(),
+                "--label".into(),
+                format!("aws-emulated.ecs.owner={}", tasks.owner),
+                "--label".into(),
+                format!("aws-emulated.ecs.task={owner}"),
+                "--label".into(),
+                format!("aws-emulated.ecs.dns-config={configuration}"),
+                IMAGE.into(),
+            ];
+            args.extend(forward);
+            if let Err(error) = tasks.command(&args).await
+                && tasks.inspect(&name, &owner).await?.is_none()
+            {
+                return Err(error);
+            }
+            state = tasks.inspect(&name, &owner).await?;
+        }
+        if state.as_ref().is_none_or(|v| v["State"]["Running"] != true) {
+            tasks.command(&["start".into(), name]).await?;
+        }
+        Ok(())
+    }
+}
+
+pub(super) async fn cleanup(tasks: &Tasks, network: &Value) -> Result<(), Error> {
+    let name = name(network)?;
+    match tasks.inspect(&name, &owner(network)?).await {
+        Ok(Some(_)) => {
+            tasks.command(&["rm".into(), "-fv".into(), name]).await?;
+        }
+        Ok(None) => {}
+        Err(error) if error.code == "ContainerOwnershipConflict" => {}
+        Err(error) => return Err(error),
+    }
+    #[cfg(feature = "route53")]
+    tasks
+        .dns_servers
+        .lock()
+        .await
+        .remove(required(network, "name")?);
+    Ok(())
+}

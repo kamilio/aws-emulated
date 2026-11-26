@@ -13,6 +13,11 @@ pub struct Tasks {
     pub(super) owner: String,
     pub(super) forwarders: forward::Forwarders,
     pub(super) images: tokio::sync::Mutex<std::collections::BTreeMap<String, String>>,
+    #[cfg(feature = "route53")]
+    pub(super) dns_bind: Option<std::net::IpAddr>,
+    #[cfg(feature = "route53")]
+    pub(super) dns_servers:
+        tokio::sync::Mutex<std::collections::BTreeMap<String, crate::route53::dns::Server>>,
 }
 impl Tasks {
     pub fn new(
@@ -24,10 +29,19 @@ impl Tasks {
         Ok(Self {
             store,
             docker,
+            #[cfg(feature = "route53")]
+            dns_bind: None,
+            #[cfg(feature = "route53")]
+            dns_servers: tokio::sync::Mutex::new(std::collections::BTreeMap::new()),
             forwarders: forward::Forwarders::default(),
             images: tokio::sync::Mutex::new(std::collections::BTreeMap::new()),
             owner: format!("{:x}", Sha256::digest(path.as_os_str().as_encoded_bytes())),
         })
+    }
+    /// Enable VPC-scoped DNS for newly allocated awsvpc tasks.
+    #[cfg(feature = "route53")]
+    pub fn enable_dns(&mut self, bind: std::net::IpAddr) {
+        self.dns_bind = Some(bind);
     }
     pub fn handle(&self, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
         self.dispatch(ctx, action, input, false)
@@ -245,6 +259,7 @@ impl Tasks {
                     if definition["networkMode"] == "awsvpc" {
                         internal["network"] =
                             network::allocate(&tx, ctx, input, &mut task, &self.owner)?;
+                        dns::allocate(self, ctx, &mut internal)?;
                     }
                     if definition.get("taskRoleArn").is_some() {
                         internal["credentials"] =
@@ -467,6 +482,14 @@ impl Tasks {
         {
             return Err(Error::unsupported(
                 "ECS load balancers require the ELBv2 module",
+            ));
+        }
+        if internal["network"]["dns"] == true
+            && !cfg!(feature = "route53")
+            && task["desiredStatus"] == "RUNNING"
+        {
+            return Err(Error::unsupported(
+                "ECS task DNS requires the Route 53 module",
             ));
         }
         if discovery::configured(&internal)

@@ -17,6 +17,12 @@ from test_servicediscovery import client as discovery, namespace
 from test_route53_dns import query, values
 
 
+def enable_dns(emulator,endpoint):
+    host=os.environ.get('AWS_MOCK_TEST_ECS_HOST')
+    if not host:pytest.skip('AWS_MOCK_TEST_ECS_HOST must be reachable from Docker for task DNS')
+    return emulator('--dns-bind','127.0.0.1:0','--endpoint',endpoint.replace('127.0.0.1',host))
+
+
 def setup(endpoint, kind='A', count=0, checked=True):
     api,ec2,cloud=client(endpoint),ec2_client(endpoint),discovery(endpoint)
     vpc=ec2.create_vpc(CidrBlock='10.239.0.0/16')['Vpc']['VpcId']
@@ -77,7 +83,7 @@ def test_registry_validation_updates_are_atomic_and_isolated(emulator):
 def test_native_registration_scaling_updates_health_dns_and_restart(runtime,emulator,kind):
     process,endpoint,database,owner=runtime
     # Restart with the same database and native owner, adding the DNS listener.
-    process.terminate();process.wait(timeout=15);process,_,_=emulator('--dns-bind','127.0.0.1:0')
+    process.terminate();process.wait(timeout=15);process,_,_=enable_dns(emulator,endpoint)
     state=setup(endpoint,kind=kind,count=2);api,_,cloud,_,_,_,ns,registry=state
     settled(api);original=tasks(api);assert len(original)==2
     items=registered(cloud,registry);assert {v['Id'] for v in items}=={t['taskArn'].rsplit('/',1)[1] for t in original}
@@ -156,7 +162,7 @@ def test_missing_cloud_map_module_preserves_tasks_but_still_cleans_owned_dns(run
     binary=os.environ.get('AWS_MOCK_ECS_NO_DISCOVERY_BINARY')
     if not binary:pytest.skip('An ECS build without Cloud Map is required')
     process,endpoint,database,owner=runtime
-    process.terminate();process.wait(timeout=15);process,_,_=emulator('--dns-bind','127.0.0.1:0')
+    process.terminate();process.wait(timeout=15);process,_,_=enable_dns(emulator,endpoint)
     state=setup(endpoint,kind='SRV',count=1);api,_,cloud,_,_,_,ns,registry=state
     settled(api);task,=tasks(api)
     cloud.register_instance(ServiceId=registry['Id'],InstanceId='external',Attributes={'AWS_INSTANCE_IPV4':'192.0.2.78','AWS_INSTANCE_PORT':'4444'})

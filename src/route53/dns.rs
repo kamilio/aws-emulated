@@ -29,11 +29,20 @@ pub async fn bind(
     address: SocketAddr,
     account: String,
 ) -> Result<Server, Box<dyn std::error::Error>> {
+    bind_scoped(store, address, account, None).await
+}
+pub(crate) async fn bind_scoped(
+    store: Arc<Store>,
+    address: SocketAddr,
+    account: String,
+    vpc: Option<(String, String)>,
+) -> Result<Server, Box<dyn std::error::Error>> {
     let tcp = TcpListener::bind(address).await?;
     let address = tcp.local_addr()?;
     let udp = UdpSocket::bind(address).await?;
     let udp_store = store.clone();
     let udp_account = account.clone();
+    let udp_vpc = vpc.clone();
     let udp_task = tokio::spawn(async move {
         let mut packet = vec![0; 65535];
         loop {
@@ -44,7 +53,13 @@ pub async fn bind(
                     break;
                 }
             };
-            if let Some(reply) = answer(&udp_store, &udp_account, &packet[..length], false) {
+            if let Some(reply) = answer(
+                &udp_store,
+                &udp_account,
+                udp_vpc.as_ref(),
+                &packet[..length],
+                false,
+            ) {
                 let _ = udp.send_to(&reply, peer).await;
             }
         }
@@ -56,14 +71,14 @@ pub async fn bind(
                 _=connections.join_next(),if !connections.is_empty()=>{},
                 accepted=tcp.accept()=>{
                     let (mut stream,_)=match accepted{Ok(value)=>value,Err(error)=>{tracing::error!(%error,"DNS accept failed");tokio::time::sleep(Duration::from_millis(100)).await;continue}};
-                    let store=store.clone();let account=account.clone();
+                    let store=store.clone();let account=account.clone();let vpc=vpc.clone();
                     connections.spawn(async move{
                         loop{
                             let read=async{
                                 let length=stream.read_u16().await?;let mut packet=vec![0;length as usize];stream.read_exact(&mut packet).await?;Ok::<_,std::io::Error>(packet)
                             };
                             let packet=match tokio::time::timeout(Duration::from_secs(30),read).await{Ok(Ok(packet))=>packet,_=>break};
-                            let Some(reply)=answer(&store,&account,&packet,true)else{break};
+                            let Some(reply)=answer(&store,&account,vpc.as_ref(),&packet,true)else{break};
                             let write=async{stream.write_u16(reply.len() as u16).await?;stream.write_all(&reply).await};
                             if !matches!(tokio::time::timeout(Duration::from_secs(30),write).await,Ok(Ok(()))){break}
                         }
@@ -92,9 +107,36 @@ fn wire_record(owner: &Name, value: &Value) -> Result<Vec<Record>, Error> {
         })
         .collect()
 }
+pub(crate) fn visible_zones(
+    db: &Connection,
+    account: &str,
+    vpc: Option<&(String, String)>,
+) -> Result<Vec<(String, String, Value)>, Error> {
+    let mut stmt = db.prepare("SELECT id,name,document FROM route53_zones WHERE account=?1 AND (?2 IS NULL OR json_extract(document,'$.Config.PrivateZone')=0 OR EXISTS(SELECT 1 FROM json_each(internal,'$.VPCs') WHERE json_extract(value,'$.VPCRegion')=?2 AND json_extract(value,'$.VPCId')=?3))")?;
+    stmt.query_map(
+        params![
+            account,
+            vpc.map(|v| v.0.as_str()),
+            vpc.map(|v| v.1.as_str())
+        ],
+        |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        },
+    )?
+    .map(|row| {
+        let (id, name, doc) = row?;
+        Ok((id, name, serde_json::from_str(&doc)?))
+    })
+    .collect()
+}
 struct Resolver<'a> {
     db: &'a Connection,
     account: &'a str,
+    vpc: Option<&'a (String, String)>,
 }
 impl Resolver<'_> {
     fn zone(
@@ -102,22 +144,12 @@ impl Resolver<'_> {
         name: &str,
         forced: Option<&str>,
     ) -> Result<Option<(String, Vec<Value>)>, Error> {
-        let mut stmt = self
-            .db
-            .prepare("SELECT id,name,document FROM route53_zones WHERE account=?1")?;
         let mut zones = vec![];
-        for row in stmt.query_map([self.account], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-            ))
-        })? {
-            let (id, zone, doc) = row?;
+        for (id, zone, doc) in visible_zones(self.db, self.account, self.vpc)? {
             if (name == zone || name.ends_with(&format!(".{zone}")))
                 && forced.is_none_or(|f| f == id)
             {
-                zones.push((id, zone, serde_json::from_str::<Value>(&doc)?))
+                zones.push((id, zone, doc))
             }
         }
         zones.sort_by_key(|(_, name, doc)| {
@@ -368,7 +400,13 @@ impl Resolver<'_> {
         self.negative(&zone, &records, response)
     }
 }
-fn answer(store: &Store, account: &str, packet: &[u8], tcp: bool) -> Option<Vec<u8>> {
+fn answer(
+    store: &Store,
+    account: &str,
+    vpc: Option<&(String, String)>,
+    packet: &[u8],
+    tcp: bool,
+) -> Option<Vec<u8>> {
     if packet.len() < 2 {
         return None;
     }
@@ -418,7 +456,11 @@ fn answer(store: &Store, account: &str, packet: &[u8], tcp: bool) -> Option<Vec<
     } else {
         let result = (|| {
             let db = store.lock()?;
-            let resolver = Resolver { db: &db, account };
+            let resolver = Resolver {
+                db: &db,
+                account,
+                vpc,
+            };
             let query = &request.queries[0];
             resolver.resolve(&query.name, query.query_type, None, &mut response, 0)
         })();
