@@ -297,6 +297,7 @@ pub fn save(
 }
 pub fn missing(kind: &str, id: &str) -> Error {
     let code = match kind {
+        "elastic-ip" => "InvalidAllocationID.NotFound",
         "vpc" => "InvalidVpcID.NotFound",
         "subnet" => "InvalidSubnetID.NotFound",
         "security-group" => "InvalidGroup.NotFound",

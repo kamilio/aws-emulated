@@ -5,6 +5,7 @@ use aws_mock::ec2_catalog::{
 };
 pub(crate) use aws_mock::ec2_catalog::{list, load, save};
 mod acls;
+mod addresses;
 pub(crate) mod instances;
 mod keypairs;
 mod metadata;
@@ -43,6 +44,7 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
     let mut db = app.store.lock()?;
     let tx = db.transaction()?;
     let result = match action {
+        action if addresses::handles(action) => addresses::control(&tx, ctx, action, input),
         action if acls::handles(action) => acls::control(&tx, ctx, action, input),
         action if templates::handles(action) => templates::control(&tx, ctx, action, input),
         "CreateVpc" => {
@@ -1137,6 +1139,12 @@ fn selected(
             .map(|v| glob::Pattern::new(&v).map_err(|_| invalid("Invalid filter pattern")))
             .collect::<Result<Vec<_>, _>>()?;
         let key = match name {
+            "allocation-id" if kind == "elastic-ip" => "allocationId",
+            "association-id" if kind == "elastic-ip" => "associationId",
+            "public-ip" if kind == "elastic-ip" => "publicIp",
+            "domain" if kind == "elastic-ip" => "domain",
+            "network-border-group" if kind == "elastic-ip" => "networkBorderGroup",
+            "public-ipv4-pool" if kind == "elastic-ip" => "publicIpv4Pool",
             "vpc-id" => "vpcId",
             "subnet-id" => "subnetId",
             "network-interface-id" => "networkInterfaceId",
@@ -1378,6 +1386,7 @@ fn matches_permission(rule: &Value, permission: &Value) -> bool {
 }
 fn kind_for_id(id: &str) -> Result<&'static str, Error> {
     for (prefix, kind) in [
+        ("eipalloc-", "elastic-ip"),
         ("vpc-", "vpc"),
         ("subnet-", "subnet"),
         ("sg-", "security-group"),
