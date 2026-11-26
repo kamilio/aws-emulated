@@ -844,7 +844,7 @@ async fn dispatch(
 ) -> Response {
     #[cfg(feature = "cognito")]
     if let Some(response) =
-        aws_mock::cognito::http_request(app.store.clone(), &method, &uri, &headers).await
+        aws_mock::cognito::http_request(app.store.clone(), &method, &uri, &headers, &body).await
     {
         return response;
     }

@@ -8,7 +8,9 @@ mod crypto;
 mod groups;
 mod http;
 pub use http::request as http_request;
+mod oauth;
 mod pools;
+mod resource_servers;
 mod users;
 
 /// Open an independently selectable Cognito JSON endpoint.
@@ -29,7 +31,9 @@ pub fn router(
              uri: Uri,
              headers: HeaderMap,
              body: Bytes| async move {
-                if let Some(response) = http_request(store.clone(), &method, &uri, &headers).await {
+                if let Some(response) =
+                    http_request(store.clone(), &method, &uri, &headers, &body).await
+                {
                     return response;
                 }
                 let result = (|| {
@@ -73,6 +77,8 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
         auth::control(&tx, ctx, action, input)
     } else if users::handles(action) {
         users::control(&tx, ctx, action, input)
+    } else if resource_servers::handles(action) {
+        resource_servers::control(&tx, ctx, action, input)
     } else if groups::handles(action) {
         groups::control(&tx, ctx, action, input)
     } else if clients::handles(action) {

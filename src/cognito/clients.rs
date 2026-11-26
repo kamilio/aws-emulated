@@ -35,6 +35,7 @@ pub(super) fn control(
                     uuid::Uuid::new_v4().simple()
                 ));
             }
+            oauth::validate_client(db, ctx, pool_id, &client)?;
             save(db, ctx, "client", &id, pool_id, &client)?;
             Ok(json!({"UserPoolClient":client}))
         }
@@ -69,6 +70,7 @@ pub(super) fn control(
                         &mut client,
                         &["ClientId", "UserPoolId", "CreationDate", "ClientSecret"],
                     );
+                    oauth::validate_client(db, ctx, pool_id, &client)?;
                     save(db, ctx, "client", id, pool_id, &client)?;
                     Ok(json!({"UserPoolClient":client}))
                 }

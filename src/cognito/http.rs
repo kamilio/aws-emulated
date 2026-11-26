@@ -9,12 +9,8 @@ pub async fn request(
     method: &Method,
     uri: &Uri,
     headers: &HeaderMap,
+    body: &[u8],
 ) -> Option<Response> {
-    let path = uri.path().strip_prefix("/_aws/cognito/")?;
-    let pool = path.strip_suffix("/.well-known/jwks.json")?;
-    if pool.contains('/') || pool.is_empty() {
-        return None;
-    }
     if headers
         .get("authorization")
         .and_then(|h| h.to_str().ok())
@@ -24,6 +20,24 @@ pub async fn request(
                 .any(|(key, _)| matches!(key.as_ref(), "X-Amz-Credential" | "AWSAccessKeyId"))
         })
     {
+        return None;
+    }
+    let pool_path = uri.path().strip_prefix("/_aws/cognito/");
+    let token_pool = pool_path.and_then(|path| path.strip_suffix("/oauth2/token"));
+    if (method == Method::POST
+        && matches!(uri.path(), "/oauth2/token" | "/cognito-idp/oauth2/token"))
+        || token_pool.is_some()
+    {
+        if token_pool.is_some_and(|pool| pool.is_empty() || pool.contains('/')) {
+            return None;
+        }
+        if method != Method::POST {
+            return Some(StatusCode::METHOD_NOT_ALLOWED.into_response());
+        }
+        return Some(oauth::token(store, token_pool.map(str::to_owned), headers, body).await);
+    }
+    let pool = pool_path?.strip_suffix("/.well-known/jwks.json")?;
+    if pool.contains('/') || pool.is_empty() {
         return None;
     }
     if method != Method::GET {

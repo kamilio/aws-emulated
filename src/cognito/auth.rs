@@ -324,7 +324,7 @@ fn allowed(client: &Value, flow: &str, legacy: Option<&str>) -> Result<(), Error
     }
     Ok(())
 }
-fn duration(client: &Value, kind: &str) -> i64 {
+pub(super) fn duration(client: &Value, kind: &str) -> i64 {
     let unit = client["TokenValidityUnits"][kind]
         .as_str()
         .unwrap_or(if kind == "RefreshToken" {
