@@ -730,7 +730,7 @@ terraform -chdir=tests/terraform/instance destroy
 
 ## Terraform verification
 
-Fixtures pin Terraform 1.15.8 or newer and AWS provider 6.70.0. Use a separate local Terraform state and fake credentials. Point every provider/service used by a configuration at a local endpoint; configuring only some endpoints can leave other services pointing at AWS.
+The main fixtures pin Terraform 1.15.8 or newer and AWS provider 6.70.0. Provider compatibility checks also pin AWS provider 5.100.0. Use a separate local Terraform state and fake credentials. Point every provider/service used by a configuration at a local endpoint; configuring only some endpoints can leave other services pointing at AWS.
 
 ```sh
 terraform -chdir=tests/terraform/core init
@@ -743,6 +743,8 @@ terraform -chdir=tests/terraform/core destroy \
 ```
 
 The combined fixture exercises VPCs, subnets, security-group rules, standard/dead-letter queues, and MSK configuration/cluster creation. Apply, zero-change refresh, refresh after server restart, and destroy have been exercised. Separate SQS and networking fixtures also exercise updates, including growing and shrinking an interface’s secondary IPv4 allocation, replacing route-table associations, and switching route targets. The instance fixture also passed apply, a real guest HTTP request, zero-change refresh before and after emulator restart, and destroy. The instance-profile fixture additionally checks live profile replacement and metadata-option changes without replacing the VM. The S3 fixture passed create, zero-change refresh after switching to the S3-only build, an object-content update, and destroy. A separate S3 backend test verifies Terraform state storage, lock conflicts, emulator crash recovery, and destroy without an AWS provider. The S3/KMS fixture also exercises bucket-default and explicit object encryption, updates, zero-change refresh after a crash, and destroy. The backend tests cover both unencrypted and KMS-encrypted state. Actual production Terraform has not been applied or verified.
+
+`tests/terraform/provider-compatibility` verifies the same application configuration with AWS providers 5.100.0 and 6.70.0: VPC/subnet/security-group resources, IAM instance profiles and versioned launch templates, versioned S3 objects with SNS-to-SQS notifications, DynamoDB items, SSM parameters and Secrets Manager versions. The test checks real data through the SDK, imports, tag/configuration updates, unchanged plans, crash recovery and destruction. The environment-endpoint test also runs both versions with ordinary provider HCL and endpoint/credential environment variables. These checks cover the included resources; other provider versions and arbitrary production configurations still need verification.
 
 For a provider without explicit endpoint overrides, `AWS_ENDPOINT_URL` selects the local API without editing its HCL. AWS provider 6.70.0 uses S3 Control to read and update bucket tags when it knows the account ID. S3 Control adds `<account-id>.` to the endpoint hostname, and S3 can add `<bucket>.`. Configure local DNS for a hostname such as `aws.test` and `*.aws.test`, both pointing at the emulator, and start it with `--endpoint http://aws.test:4566`. Then run Terraform with `AWS_ENDPOINT_URL=http://aws.test:4566`, `AWS_ACCESS_KEY_ID=123456789012`, `AWS_SECRET_ACCESS_KEY=local`, and `AWS_EC2_METADATA_DISABLED=true`. Use an isolated local state/backend. Explicit provider endpoints take precedence; Terraform backend endpoints are configured separately.
 
