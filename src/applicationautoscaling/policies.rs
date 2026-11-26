@@ -1,0 +1,233 @@
+#[cfg(feature = "cloudwatch")]
+mod execution;
+use super::*;
+#[cfg(feature = "cloudwatch")]
+pub(crate) use execution::execute_policy;
+
+fn name(value: &str) -> Result<(), Error> {
+    if value.is_empty() || value.chars().count() > 256 || value.chars().any(char::is_control) {
+        return Err(invalid("Invalid PolicyName"));
+    }
+    Ok(())
+}
+fn bound(step: &Value, key: &str, default: f64) -> Result<f64, Error> {
+    step.get(key).map_or(Ok(default), |v| {
+        v.as_f64()
+            .filter(|v| v.is_finite())
+            .ok_or_else(|| invalid(format!("Invalid {key}")))
+    })
+}
+fn configuration(previous: Option<&Value>, value: Option<&Value>) -> Result<Value, Error> {
+    let mut result = previous
+        .cloned()
+        .unwrap_or(json!({"Cooldown":300,"MetricAggregationType":"Average"}));
+    if let Some(value) = value {
+        let value = value
+            .as_object()
+            .ok_or_else(|| invalid("Invalid StepScalingPolicyConfiguration"))?;
+        if value.keys().any(|k| {
+            ![
+                "AdjustmentType",
+                "StepAdjustments",
+                "Cooldown",
+                "MetricAggregationType",
+                "MinAdjustmentMagnitude",
+            ]
+            .contains(&k.as_str())
+        }) {
+            return Err(invalid("Invalid StepScalingPolicyConfiguration field"));
+        }
+        result
+            .as_object_mut()
+            .expect("configuration")
+            .extend(value.clone());
+    }
+    let adjustment = required(&result, "AdjustmentType")?;
+    if ![
+        "ChangeInCapacity",
+        "ExactCapacity",
+        "PercentChangeInCapacity",
+    ]
+    .contains(&adjustment)
+    {
+        return Err(invalid("Invalid AdjustmentType"));
+    }
+    if result["Cooldown"]
+        .as_u64()
+        .is_none_or(|v| v > i32::MAX as u64)
+    {
+        return Err(invalid("Cooldown must be a nonnegative integer"));
+    }
+    if !["Average", "Minimum", "Maximum"].contains(&required(&result, "MetricAggregationType")?) {
+        return Err(invalid("Invalid MetricAggregationType"));
+    }
+    if let Some(value) = result.get("MinAdjustmentMagnitude")
+        && (adjustment != "PercentChangeInCapacity"
+            || value.as_u64().is_none_or(|v| v == 0 || v > i32::MAX as u64))
+    {
+        return Err(invalid(
+            "MinAdjustmentMagnitude requires a positive integer and PercentChangeInCapacity",
+        ));
+    }
+    let steps = result["StepAdjustments"]
+        .as_array()
+        .filter(|v| !v.is_empty() && v.len() <= 20)
+        .ok_or_else(|| invalid("StepAdjustments must contain 1 to 20 entries"))?;
+    let mut ranges = Vec::new();
+    for step in steps {
+        if step.as_object().is_none_or(|v| {
+            v.keys().any(|k| {
+                ![
+                    "MetricIntervalLowerBound",
+                    "MetricIntervalUpperBound",
+                    "ScalingAdjustment",
+                ]
+                .contains(&k.as_str())
+            })
+        }) {
+            return Err(invalid("Invalid StepAdjustment"));
+        }
+        let lower = bound(step, "MetricIntervalLowerBound", f64::NEG_INFINITY)?;
+        let upper = bound(step, "MetricIntervalUpperBound", f64::INFINITY)?;
+        if lower >= upper || (!lower.is_finite() && !upper.is_finite()) {
+            return Err(invalid(
+                "Each step needs an ordered interval and at least one finite bound",
+            ));
+        }
+        let change = step["ScalingAdjustment"]
+            .as_i64()
+            .filter(|v| i32::try_from(*v).is_ok())
+            .ok_or_else(|| invalid("Invalid ScalingAdjustment"))?;
+        if adjustment == "ExactCapacity" && change < 0 {
+            return Err(invalid("ExactCapacity cannot be negative"));
+        }
+        ranges.push((lower, upper));
+    }
+    ranges.sort_by(|a, b| a.0.total_cmp(&b.0));
+    if ranges.windows(2).any(|pair| pair[0].1 != pair[1].0)
+        || (ranges.iter().any(|(lower, _)| *lower < 0.0) && ranges[0].0 != f64::NEG_INFINITY)
+        || (ranges.iter().any(|(_, upper)| *upper > 0.0)
+            && ranges.last().expect("range").1 != f64::INFINITY)
+    {
+        return Err(invalid(
+            "Step intervals must not overlap or have gaps and must extend to infinity on their applicable side",
+        ));
+    }
+    Ok(result)
+}
+fn alarms(db: &Connection, ctx: &Context, arn: &str) -> Result<Value, Error> {
+    if !db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='cloudwatch_alarms')",[],|r| r.get::<_,bool>(0))? { return Ok(json!([])); }
+    let mut stmt = db.prepare(
+        "SELECT document FROM cloudwatch_alarms WHERE account=?1 AND region=?2 ORDER BY name",
+    )?;
+    let mut alarms = Vec::new();
+    for row in stmt.query_map(params![ctx.account, ctx.region], |r| r.get::<_, String>(0))? {
+        let alarm: Value = serde_json::from_str(&row?)?;
+        if ["AlarmActions", "OKActions", "InsufficientDataActions"]
+            .iter()
+            .any(|k| {
+                alarm[k]
+                    .as_array()
+                    .is_some_and(|v| v.iter().any(|v| v.as_str() == Some(arn)))
+            })
+        {
+            alarms.push(json!({"AlarmName":alarm["AlarmName"],"AlarmARN":alarm["AlarmArn"]}));
+        }
+    }
+    Ok(json!(alarms))
+}
+
+pub(super) fn handle(
+    db: &Connection,
+    ctx: &Context,
+    action: &str,
+    input: &Value,
+) -> Result<Value, Error> {
+    scope(input, action != "DescribeScalingPolicies")?;
+    if action == "DescribeScalingPolicies" {
+        let resource = input
+            .get("ResourceId")
+            .map(|v| v.as_str().ok_or_else(|| invalid("Invalid ResourceId")))
+            .transpose()?;
+        if let Some(id) = resource {
+            parts(id)?;
+        }
+        if input.get("ScalableDimension").is_some() && resource.is_none() {
+            return Err(invalid("ResourceId is required with ScalableDimension"));
+        }
+        let mut names = Vec::new();
+        if let Some(values) = input.get("PolicyNames") {
+            for value in values
+                .as_array()
+                .filter(|v| v.len() <= 50)
+                .ok_or_else(|| invalid("PolicyNames must contain at most 50 names"))?
+            {
+                let value = value
+                    .as_str()
+                    .ok_or_else(|| invalid("Invalid PolicyName"))?;
+                name(value)?;
+                names.push(value);
+            }
+        }
+        let mut stmt = db.prepare("SELECT resource,name,document FROM application_scaling_policies WHERE account=?1 AND region=?2 ORDER BY resource,name")?;
+        let mut values = Vec::new();
+        for row in stmt.query_map(params![ctx.account, ctx.region], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })? {
+            let (id, name, document) = row?;
+            if resource.is_none_or(|v| v == id)
+                && (names.is_empty() || names.contains(&name.as_str()))
+            {
+                let mut document: Value = serde_json::from_str(&document)?;
+                document["Alarms"] = alarms(db, ctx, required(&document, "PolicyARN")?)?;
+                values.push(document);
+            }
+        }
+        return page(ctx, action, input, "ScalingPolicies", values);
+    }
+    let resource = required(input, "ResourceId")?;
+    parts(resource)?;
+    let policy_name = required(input, "PolicyName")?;
+    name(policy_name)?;
+    load(db, ctx, resource)?;
+    let previous: Option<String> = db.query_row("SELECT document FROM application_scaling_policies WHERE account=?1 AND region=?2 AND resource=?3 AND name=?4",params![ctx.account,ctx.region,resource,policy_name],|r|r.get(0)).optional()?;
+    if action == "DeleteScalingPolicy" {
+        if previous.is_none() {
+            return Err(Error::new(
+                "ObjectNotFoundException",
+                "Scaling policy does not exist",
+            ));
+        }
+        let previous: Value = serde_json::from_str(previous.as_deref().expect("policy"))?;
+        db.execute("DELETE FROM application_scaling_decisions WHERE account=?1 AND region=?2 AND resource=?3 AND json_extract(document,'$.policy')=?4",params![ctx.account,ctx.region,resource,required(&previous,"PolicyARN")?])?;
+        db.execute("DELETE FROM application_scaling_policies WHERE account=?1 AND region=?2 AND resource=?3 AND name=?4",params![ctx.account,ctx.region,resource,policy_name])?;
+        return Ok(json!({}));
+    }
+    if input.get("PolicyType").is_some_and(|v| v != "StepScaling")
+        || input
+            .get("TargetTrackingScalingPolicyConfiguration")
+            .is_some()
+        || input.get("PredictiveScalingPolicyConfiguration").is_some()
+    {
+        return Err(Error::unsupported(
+            "Only StepScaling policies are implemented",
+        ));
+    }
+    let mut document: Value = match previous {
+        Some(previous) => serde_json::from_str(&previous)?,
+        None => {
+            json!({"PolicyName":policy_name,"PolicyARN":format!("arn:{}:autoscaling:{}:{}:scalingPolicy:{}:resource/ecs/service/{}/policyName/{policy_name}",ctx.partition(),ctx.region,ctx.account,uuid::Uuid::new_v4(),resource.strip_prefix("service/").expect("resource")),"ServiceNamespace":"ecs","ScalableDimension":DIMENSION,"ResourceId":resource,"PolicyType":"StepScaling","CreationTime":now()})
+        }
+    };
+    document["StepScalingPolicyConfiguration"] = configuration(
+        document.get("StepScalingPolicyConfiguration"),
+        input.get("StepScalingPolicyConfiguration"),
+    )?;
+    let arn = required(&document, "PolicyARN")?;
+    db.execute("INSERT INTO application_scaling_policies(account,region,resource,name,arn,document) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(account,region,resource,name) DO UPDATE SET document=excluded.document",params![ctx.account,ctx.region,resource,policy_name,arn,document.to_string()])?;
+    Ok(json!({"PolicyARN":arn,"Alarms":alarms(db,ctx,arn)?}))
+}

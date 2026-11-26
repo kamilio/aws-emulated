@@ -42,7 +42,9 @@ impl Store {
         #[cfg(feature = "applicationautoscaling")]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS application_scaling_targets (account TEXT NOT NULL,region TEXT NOT NULL,resource TEXT NOT NULL,arn TEXT NOT NULL UNIQUE,document TEXT NOT NULL,tags TEXT NOT NULL,PRIMARY KEY(account,region,resource));
             CREATE TABLE IF NOT EXISTS application_scaling_activities (id TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,resource TEXT NOT NULL,document TEXT NOT NULL);
-            CREATE TABLE IF NOT EXISTS application_scaling_schedules (account TEXT NOT NULL,region TEXT NOT NULL,resource TEXT NOT NULL,name TEXT NOT NULL,document TEXT NOT NULL,due REAL,PRIMARY KEY(account,region,resource,name),FOREIGN KEY(account,region,resource) REFERENCES application_scaling_targets(account,region,resource) ON DELETE CASCADE);")?;
+            CREATE TABLE IF NOT EXISTS application_scaling_schedules (account TEXT NOT NULL,region TEXT NOT NULL,resource TEXT NOT NULL,name TEXT NOT NULL,document TEXT NOT NULL,due REAL,PRIMARY KEY(account,region,resource,name),FOREIGN KEY(account,region,resource) REFERENCES application_scaling_targets(account,region,resource) ON DELETE CASCADE);
+            CREATE TABLE IF NOT EXISTS application_scaling_policies (account TEXT NOT NULL,region TEXT NOT NULL,resource TEXT NOT NULL,name TEXT NOT NULL,arn TEXT NOT NULL UNIQUE,document TEXT NOT NULL,movement TEXT NOT NULL DEFAULT '{}',PRIMARY KEY(account,region,resource,name),FOREIGN KEY(account,region,resource) REFERENCES application_scaling_targets(account,region,resource) ON DELETE CASCADE);
+            CREATE TABLE IF NOT EXISTS application_scaling_decisions (account TEXT NOT NULL,region TEXT NOT NULL,resource TEXT NOT NULL,document TEXT NOT NULL,PRIMARY KEY(account,region,resource),FOREIGN KEY(account,region,resource) REFERENCES application_scaling_targets(account,region,resource) ON DELETE CASCADE);")?;
         #[cfg(feature = "ecs")]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS ecs_clusters (account TEXT NOT NULL,region TEXT NOT NULL,arn TEXT NOT NULL,document TEXT NOT NULL,PRIMARY KEY(account,region,arn));
             CREATE TABLE IF NOT EXISTS ecs_task_definitions (account TEXT NOT NULL,region TEXT NOT NULL,arn TEXT NOT NULL,family TEXT NOT NULL,revision INTEGER NOT NULL,document TEXT NOT NULL,deleted INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(account,region,arn),UNIQUE(account,region,family,revision));
@@ -766,6 +768,11 @@ impl Store {
                 available REAL NOT NULL,
                 attempts INTEGER NOT NULL DEFAULT 0,
                 last_error TEXT
+            );
+            CREATE TABLE IF NOT EXISTS cloudwatch_scaling_firings (
+                account TEXT NOT NULL,region TEXT NOT NULL,name TEXT NOT NULL,last REAL NOT NULL,
+                PRIMARY KEY(account,region,name),
+                FOREIGN KEY(account,region,name) REFERENCES cloudwatch_alarms(account,region,name) ON DELETE CASCADE
             );",
         )?;
         #[cfg(feature = "stepfunctions")]

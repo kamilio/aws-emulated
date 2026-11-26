@@ -1,4 +1,7 @@
 //! Persistent Application Auto Scaling targets for local ECS services.
+mod policies;
+#[cfg(feature = "cloudwatch")]
+pub(crate) use policies::execute_policy;
 mod schedules;
 use crate::{Context, Error, Store};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -153,6 +156,9 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
     let mut db = store.lock()?;
     let tx = db.transaction()?;
     let result = match action {
+        "PutScalingPolicy" | "DeleteScalingPolicy" | "DescribeScalingPolicies" => {
+            policies::handle(&tx, ctx, action, input)?
+        }
         "PutScheduledAction" | "DeleteScheduledAction" | "DescribeScheduledActions" => {
             schedules::handle(&tx, ctx, action, input)?
         }
@@ -279,7 +285,13 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
             })? {
                 let (resource, document) = row?;
                 if ids.is_empty() || ids.contains(&resource.as_str()) {
-                    values.push(serde_json::from_str(&document)?);
+                    let document: Value = serde_json::from_str(&document)?;
+                    if targets
+                        || input["IncludeNotScaledActivities"] == true
+                        || document.get("NotScaledReasons").is_none()
+                    {
+                        values.push(document);
+                    }
                 }
             }
             page(

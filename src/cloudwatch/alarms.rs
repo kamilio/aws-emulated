@@ -185,9 +185,18 @@ fn put(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
             let arn = action
                 .as_str()
                 .ok_or_else(|| invalid("Alarm actions must be ARNs"))?;
-            if !arn.starts_with(&prefix) || arn.len() == prefix.len() {
+            let scaling_prefix = format!(
+                "arn:{}:autoscaling:{}:{}:scalingPolicy:",
+                ctx.partition(),
+                ctx.region,
+                ctx.account
+            );
+            let scaling = arn.starts_with(&scaling_prefix)
+                && arn.contains(":resource/ecs/service/")
+                && arn.contains("/policyName/");
+            if !(arn.starts_with(&prefix) && arn.len() > prefix.len()) && !scaling {
                 return Err(Error::unsupported(
-                    "Only SNS alarm actions in the alarm's account and region are supported",
+                    "Only SNS and ECS Application Auto Scaling actions in the alarm's account and region are supported",
                 ));
             }
         }
@@ -600,6 +609,18 @@ fn transition(
         ),
         json!({"version":"1.0","oldState":old,"newState":{"stateValue":state,"stateReason":reason,"stateReasonData":alarm.get("StateReasonData").and_then(Value::as_str).and_then(|v|serde_json::from_str::<Value>(v).ok())}}),
     )?;
+    enqueue(db, ctx, alarm, &old["stateValue"], false)
+}
+fn enqueue(
+    db: &Connection,
+    ctx: &Context,
+    alarm: &Value,
+    old_state: &Value,
+    scaling_only: bool,
+) -> Result<(), Error> {
+    let name = required(alarm, "AlarmName")?;
+    let state = required(alarm, "StateValue")?;
+    let reason = required(alarm, "StateReason")?;
     if alarm["ActionsEnabled"] != true {
         return Ok(());
     }
@@ -635,17 +656,33 @@ fn transition(
             .map(|v| json!({"name":v["Name"],"value":v["Value"]}))
             .collect::<Vec<_>>()
     );
-    let message=json!({"AlarmName":name,"AlarmDescription":alarm["AlarmDescription"],"AWSAccountId":ctx.account,"AlarmArn":alarm["AlarmArn"],"NewStateValue":state,"NewStateReason":reason,"StateChangeTime":iso(now()),"Region":ctx.region,"OldStateValue":old["stateValue"],"OKActions":alarm["OKActions"],"AlarmActions":alarm["AlarmActions"],"InsufficientDataActions":alarm["InsufficientDataActions"],"Trigger":trigger}).to_string();
+    let message=json!({"AlarmName":name,"AlarmDescription":alarm["AlarmDescription"],"AWSAccountId":ctx.account,"AlarmArn":alarm["AlarmArn"],"NewStateValue":state,"NewStateReason":reason,"StateChangeTime":iso(now()),"Region":ctx.region,"OldStateValue":old_state,"OKActions":alarm["OKActions"],"AlarmActions":alarm["AlarmActions"],"InsufficientDataActions":alarm["InsufficientDataActions"],"Trigger":trigger}).to_string();
     let subject = format!("{state}: \"{name}\" in {}", ctx.region)
         .chars()
         .take(100)
         .collect::<String>();
     let mut targets = HashSet::new();
+    let event = uuid::Uuid::new_v4().to_string();
+    let mut scaled = false;
     for target in alarm[field].as_array().expect("actions") {
         let target = target.as_str().expect("ARN");
-        if targets.insert(target) {
-            db.execute("INSERT INTO cloudwatch_alarm_actions(account,region,name,target,message,subject,available) VALUES (?1,?2,?3,?4,?5,?6,?7)",params![ctx.account,ctx.region,name,target,message,subject,now()])?;
+        let scaling = target.split(':').nth(2) == Some("autoscaling");
+        if scaling_only && !scaling {
+            continue;
         }
+        if targets.insert(target) {
+            // Scaling actions retain evaluated datapoints without changing SNS's wire payload.
+            let payload = if scaling {
+                json!({"Alarm":alarm,"EventId":event}).to_string()
+            } else {
+                message.clone()
+            };
+            db.execute("INSERT INTO cloudwatch_alarm_actions(account,region,name,target,message,subject,available) VALUES (?1,?2,?3,?4,?5,?6,?7)",params![ctx.account,ctx.region,name,target,payload,subject,now()])?;
+            scaled |= scaling;
+        }
+    }
+    if scaled {
+        db.execute("INSERT INTO cloudwatch_scaling_firings(account,region,name,last) VALUES(?1,?2,?3,?4) ON CONFLICT(account,region,name) DO UPDATE SET last=excluded.last",params![ctx.account,ctx.region,name,now()])?;
     }
     Ok(())
 }
@@ -779,19 +816,35 @@ pub fn tick(store: &Store) -> Result<(), Error> {
         let cadence = if period < 60 { 10 } else { 60 };
         let boundary = (now() as i64 / cadence) * cadence;
         let (id, sample) = metric(&tx, &ctx, &alarm)?;
-        if boundary == evaluated_boundary && sample == evaluated_sample {
-            continue;
+        if boundary != evaluated_boundary || sample != evaluated_sample {
+            evaluate(&tx, &ctx, &mut alarm, id, boundary)?;
+            tx.execute("UPDATE cloudwatch_alarms SET evaluated_boundary=?4,evaluated_sample=?5 WHERE account=?1 AND region=?2 AND name=?3",params![ctx.account,ctx.region,required(&alarm,"AlarmName")?,boundary,sample])?;
         }
-        evaluate(&tx, &ctx, &mut alarm, id, boundary)?;
-        tx.execute("UPDATE cloudwatch_alarms SET evaluated_boundary=?4,evaluated_sample=?5 WHERE account=?1 AND region=?2 AND name=?3",params![ctx.account,ctx.region,required(&alarm,"AlarmName")?,boundary,sample])?;
+        let actions = match alarm["StateValue"].as_str().expect("state") {
+            "ALARM" => "AlarmActions",
+            "OK" => "OKActions",
+            _ => "InsufficientDataActions",
+        };
+        if alarm["ActionsEnabled"] == true
+            && alarm[actions].as_array().expect("actions").iter().any(|v| {
+                v.as_str()
+                    .is_some_and(|v| v.split(':').nth(2) == Some("autoscaling"))
+            })
+        {
+            let last: Option<f64> = tx.query_row("SELECT last FROM cloudwatch_scaling_firings WHERE account=?1 AND region=?2 AND name=?3",params![ctx.account,ctx.region,required(&alarm,"AlarmName")?],|r|r.get(0)).optional()?;
+            if last.is_none_or(|last| now() >= last + 60.0) {
+                enqueue(&tx, &ctx, &alarm, &alarm["StateValue"], true)?;
+            }
+        }
     }
-    #[cfg(feature = "sns")]
+    #[cfg(any(feature = "sns", feature = "applicationautoscaling"))]
     deliver(&tx)?;
     tx.commit()?;
     Ok(())
 }
-#[cfg(feature = "sns")]
+#[cfg(any(feature = "sns", feature = "applicationautoscaling"))]
 fn deliver(db: &Connection) -> Result<(), Error> {
+    #[cfg(feature = "sns")]
     use sha2::{Digest, Sha256};
     let rows = {
         let mut statement=db.prepare("SELECT id,account,region,name,target,message,subject,attempts,last_error FROM cloudwatch_alarm_actions WHERE available<=?1 ORDER BY id LIMIT 100")?;
@@ -811,6 +864,8 @@ fn deliver(db: &Connection) -> Result<(), Error> {
             })?
             .collect::<Result<Vec<_>, _>>()?
     };
+    #[cfg(feature = "applicationautoscaling")]
+    let batch = uuid::Uuid::new_v4().to_string();
     for (id, account, region, name, target, message, subject, attempts, previous_error) in rows {
         let ctx = Context {
             account,
@@ -819,16 +874,45 @@ fn deliver(db: &Connection) -> Result<(), Error> {
             identity: None,
             access_key: String::new(),
         };
-        let mut input = json!({"TopicArn":target,"Message":message,"Subject":subject});
-        if target.ends_with(".fifo") {
-            input["MessageGroupId"] = json!(format!(
-                "{:x}",
-                Sha256::digest(format!("{}:{}:{name}", ctx.account, ctx.region).as_bytes())
-            ));
-            input["MessageDeduplicationId"] = json!(format!("cloudwatch-alarm-{id}"));
-        }
         db.execute_batch("SAVEPOINT cloudwatch_action")?;
-        match crate::sns::publish(db, &ctx, &input) {
+        let result = if target.split(':').nth(2) == Some("autoscaling") {
+            #[cfg(feature = "applicationautoscaling")]
+            {
+                crate::applicationautoscaling::execute_policy(
+                    db,
+                    &ctx,
+                    &target,
+                    &serde_json::from_str(&message)?,
+                    &batch,
+                )
+            }
+            #[cfg(not(feature = "applicationautoscaling"))]
+            {
+                Err(Error::new(
+                    "ServiceDisabled",
+                    "Application Auto Scaling is not enabled",
+                ))
+            }
+        } else {
+            #[cfg(feature = "sns")]
+            {
+                let mut input = json!({"TopicArn":target,"Message":message,"Subject":subject});
+                if target.ends_with(".fifo") {
+                    input["MessageGroupId"] = json!(format!(
+                        "{:x}",
+                        Sha256::digest(format!("{}:{}:{name}", ctx.account, ctx.region).as_bytes())
+                    ));
+                    input["MessageDeduplicationId"] = json!(format!("cloudwatch-alarm-{id}"));
+                }
+                crate::sns::publish(db, &ctx, &input).map(|_| ())
+            }
+            #[cfg(not(feature = "sns"))]
+            {
+                let _ = (&message, &subject);
+                Err(Error::new("ServiceDisabled", "SNS is not enabled"))
+            }
+        };
+        match result {
             Ok(_) => {
                 db.execute_batch("RELEASE cloudwatch_action")?;
                 db.execute("DELETE FROM cloudwatch_alarm_actions WHERE id=?1", [id])?;
