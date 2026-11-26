@@ -4,6 +4,7 @@ use aws_mock::ec2_catalog::{
     update_subnet_capacity, values,
 };
 pub(crate) use aws_mock::ec2_catalog::{list, load, save};
+mod acls;
 pub(crate) mod instances;
 mod keypairs;
 mod metadata;
@@ -42,6 +43,7 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
     let mut db = app.store.lock()?;
     let tx = db.transaction()?;
     let result = match action {
+        action if acls::handles(action) => acls::control(&tx, ctx, action, input),
         action if templates::handles(action) => templates::control(&tx, ctx, action, input),
         "CreateVpc" => {
             let network = cidr(required(input, "CidrBlock")?)?;
@@ -150,6 +152,15 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
                 return Err(Error::new(
                     "DependencyViolation",
                     "VPC has an internet gateway or a custom route table",
+                ));
+            }
+            if list(&tx, ctx, "network-acl")?
+                .iter()
+                .any(|acl| acl["vpcId"] == vpc && acl["isDefault"] != true)
+            {
+                return Err(Error::new(
+                    "DependencyViolation",
+                    "VPC has a custom network ACL",
                 ));
             }
             for kind in ["security-group", "route-table", "network-acl"] {
@@ -899,9 +910,6 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
             }
             Ok(json!({"routeTableSet":tables}))
         }
-        "DescribeNetworkAcls" => {
-            Ok(json!({"networkAclSet":selected(&tx,ctx,"network-acl","NetworkAclId",input)?}))
-        }
         "DescribeTags" => {
             let mut statement = tx.prepare("SELECT kind,id,document FROM ec2_resources WHERE account=?1 AND region=?2 ORDER BY id")?;
             let rows = statement
@@ -1169,6 +1177,8 @@ fn selected(
             "security-group-rule-id" => "securityGroupRuleId",
             "association.main"
             | "association.subnet-id"
+            | "association.network-acl-association-id"
+            | "association.network-acl-id"
             | "association.route-table-association-id"
             | "attachment.vpc-id"
             | "attachment.state" => name,
@@ -1209,6 +1219,10 @@ fn selected(
                     .collect()
             } else if key.starts_with("association.") || key.starts_with("attachment.") {
                 let (collection, field) = match key {
+                    "association.network-acl-association-id" => {
+                        ("associationSet", "networkAclAssociationId")
+                    }
+                    "association.network-acl-id" => ("associationSet", "networkAclId"),
                     "association.main" => ("associationSet", "main"),
                     "association.subnet-id" => ("associationSet", "subnetId"),
                     "association.route-table-association-id" => {
