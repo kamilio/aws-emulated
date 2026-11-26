@@ -36,9 +36,9 @@ impl Request {
         headers: &HeaderMap,
         body: &[u8],
     ) -> Result<Self, Error> {
-        #[cfg(feature = "cloudwatch")]
+        #[cfg(any(feature = "cloudwatch", feature = "msk"))]
         let decoded;
-        #[cfg(feature = "cloudwatch")]
+        #[cfg(any(feature = "cloudwatch", feature = "msk"))]
         let body = if headers.get("content-encoding").is_some_and(|v| v == "gzip") {
             use std::io::Read;
             let mut output = Vec::new();

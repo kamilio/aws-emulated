@@ -134,8 +134,6 @@ def test_rest_configuration_routing_and_compressed_bodies(emulator, name, compre
     from test_rds import client
 
     _, endpoint, _ = emulator()
-    if compressed and 'cloudwatch' not in requests.get(endpoint + '/health', timeout=5).json()['services']:
-        pytest.skip('Shared gzip decoding is enabled by the CloudWatch module')
     api = client(endpoint, 'kafka')
     properties = b'auto.create.topics.enable=true\n'
     body = json.dumps({'name': name, 'kafkaVersions': ['3.9.x'], 'serverProperties': base64.b64encode(properties).decode()}).encode()
