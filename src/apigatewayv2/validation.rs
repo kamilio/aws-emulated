@@ -45,6 +45,8 @@ pub(super) fn validate(kind: &str, value: &Value) -> Result<(), Error> {
             "payloadFormatVersion",
             "timeoutInMillis",
             "connectionType",
+            "connectionId",
+            "requestParameters",
             "description",
         ],
         "routes" => &[
@@ -162,6 +164,19 @@ pub(super) fn validate(kind: &str, value: &Value) -> Result<(), Error> {
                     return Err(invalid("Invalid stage variables"));
                 }
             }
+            "requestParameters" => {
+                let mappings = v
+                    .as_object()
+                    .ok_or_else(|| invalid("requestParameters must be an object"))?;
+                if mappings
+                    .iter()
+                    .any(|(key, value)| key != "overwrite:path" || value != "$request.path")
+                {
+                    return Err(Error::unsupported(
+                        "Only overwrite:path=$request.path is supported",
+                    ));
+                }
+            }
             "corsConfiguration" => cors(v)?,
             "defaultRouteSettings" | "routeSettings" => {
                 if !v.is_object() || !v.as_object().expect("object").is_empty() {
@@ -235,8 +250,35 @@ pub(super) fn validate(kind: &str, value: &Value) -> Result<(), Error> {
         {
             return Err(Error::unsupported("Integration type"));
         }
-        if value.get("connectionType").is_some_and(|v| v != "INTERNET") {
-            return Err(Error::unsupported("Private integrations"));
+        if value
+            .get("connectionType")
+            .is_some_and(|v| v != "INTERNET" && v != "VPC_LINK")
+        {
+            return Err(invalid("Invalid connectionType"));
+        }
+        if value["connectionType"] == "VPC_LINK" {
+            if value
+                .get("integrationType")
+                .is_some_and(|v| v != "HTTP_PROXY")
+            {
+                return Err(invalid("VPC links require HTTP_PROXY integrations"));
+            }
+        } else if value.get("connectionType").is_some()
+            && value["connectionId"]
+                .as_str()
+                .is_some_and(|v| !v.is_empty())
+        {
+            return Err(invalid("connectionId requires VPC_LINK"));
+        }
+        if value.get("connectionType").is_some()
+            && value["connectionType"] != "VPC_LINK"
+            && value["requestParameters"]
+                .as_object()
+                .is_some_and(|v| !v.is_empty())
+        {
+            return Err(Error::unsupported(
+                "Path overrides currently require a private integration",
+            ));
         }
         if value
             .get("payloadFormatVersion")
@@ -267,7 +309,9 @@ pub(super) fn validate(kind: &str, value: &Value) -> Result<(), Error> {
                 if value.get("integrationMethod").is_some_and(|v| v != "POST") {
                     return Err(invalid("Lambda integrations require POST"));
                 }
-            } else if value["integrationType"] == "HTTP_PROXY" {
+            } else if value["integrationType"] == "HTTP_PROXY"
+                && value["connectionType"] != "VPC_LINK"
+            {
                 let url = url::Url::parse(uri).map_err(|_| invalid("Invalid integration URI"))?;
                 if !matches!(url.scheme(), "http" | "https")
                     || url.host_str().is_none()

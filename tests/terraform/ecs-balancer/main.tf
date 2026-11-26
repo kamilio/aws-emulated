@@ -14,6 +14,7 @@ provider "aws" {
   skip_credentials_validation = true
   skip_metadata_api_check     = true
   endpoints {
+    apigatewayv2   = var.endpoint
     elbv2          = var.endpoint
     ec2            = var.endpoint
     ecs            = var.endpoint
@@ -162,3 +163,38 @@ resource "aws_lb_listener" "app" {
 }
 output "url" { value = "http://${aws_lb.app.dns_name}:${aws_lb_listener.app.port}" }
 output "target_group_arn" { value = aws_lb_target_group.app.arn }
+
+resource "aws_apigatewayv2_vpc_link" "app" {
+  name               = "local-${var.environment}"
+  subnet_ids         = [aws_subnet.app.id, aws_subnet.balancer.id]
+  security_group_ids = [aws_security_group.app.id]
+  tags               = { Environment = var.environment }
+}
+resource "aws_apigatewayv2_api" "app" {
+  name          = "local-private-api"
+  protocol_type = "HTTP"
+}
+resource "aws_apigatewayv2_integration" "app" {
+  api_id                 = aws_apigatewayv2_api.app.id
+  integration_type       = "HTTP_PROXY"
+  integration_method     = "ANY"
+  integration_uri        = aws_lb_listener.app.arn
+  connection_type        = "VPC_LINK"
+  connection_id          = aws_apigatewayv2_vpc_link.app.id
+  payload_format_version = "1.0"
+  request_parameters     = { "overwrite:path" = "$request.path" }
+}
+resource "aws_apigatewayv2_route" "app" {
+  api_id    = aws_apigatewayv2_api.app.id
+  route_key = "$default"
+  target    = "integrations/${aws_apigatewayv2_integration.app.id}"
+}
+resource "aws_apigatewayv2_stage" "app" {
+  api_id      = aws_apigatewayv2_api.app.id
+  name        = "local"
+  auto_deploy = true
+}
+output "gateway_url" { value = "${aws_apigatewayv2_api.app.api_endpoint}/${aws_apigatewayv2_stage.app.name}/" }
+output "api_id" { value = aws_apigatewayv2_api.app.id }
+output "integration_id" { value = aws_apigatewayv2_integration.app.id }
+output "vpc_link_id" { value = aws_apigatewayv2_vpc_link.app.id }

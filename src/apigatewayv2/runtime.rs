@@ -90,7 +90,14 @@ pub async fn invoke(
         let timeout = Duration::from_millis(integration["timeoutInMillis"].as_u64().unwrap_or(30000));
         let result = tokio::time::timeout(timeout, async {
             match integration["integrationType"].as_str() {
-                Some("HTTP_PROXY") => proxy::invoke(&request,&integration).await,
+                Some("HTTP_PROXY") => {
+                    if integration["connectionType"] == "VPC_LINK" {
+                        let target = vpc_links::target(&*store.lock()?, &request.ctx, &integration).map_err(|_|gateway())?;
+                        let path = if integration["requestParameters"]["overwrite:path"] == "$request.path" { request.route_path } else { request.raw_path };
+                        integration["integrationUri"] = json!(format!("{target}{path}"));
+                    }
+                    proxy::invoke(&request,&integration).await
+                },
                 Some("AWS_PROXY") => {
                     #[cfg(feature = "lambda")]
                     { lambda::invoke(store,runtimes,&request,&integration).await }

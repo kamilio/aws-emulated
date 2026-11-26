@@ -113,6 +113,7 @@ impl Store {
             id TEXT PRIMARY KEY, account TEXT NOT NULL, region TEXT NOT NULL, document TEXT NOT NULL
         );
         CREATE INDEX IF NOT EXISTS apigateway_scope ON apigateway_apis(account,region,id);
+        CREATE TABLE IF NOT EXISTS apigateway_vpc_links(id TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,vpc TEXT NOT NULL,document TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS apigateway_jwks (issuer TEXT PRIMARY KEY,document TEXT NOT NULL,expires INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS apigateway_authorizer_generations (
             api TEXT NOT NULL REFERENCES apigateway_apis(id) ON DELETE CASCADE,

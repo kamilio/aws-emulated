@@ -323,7 +323,12 @@ fn integration(document: &Value, value: &Value) -> Result<Value, Error> {
             "type" => "integrationType",
             "uri" => "integrationUri",
             "httpMethod" => "integrationMethod",
-            "payloadFormatVersion" | "timeoutInMillis" | "connectionType" | "description" => key,
+            "payloadFormatVersion"
+            | "timeoutInMillis"
+            | "connectionType"
+            | "connectionId"
+            | "requestParameters"
+            | "description" => key,
             _ => return Err(Error::unsupported(&format!("OpenAPI integration {key}"))),
         };
         result[field] = if ["type", "httpMethod", "connectionType"].contains(&key.as_str()) {

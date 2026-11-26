@@ -96,10 +96,11 @@ def test_auto_deployment_quick_create_and_atomic_validation(emulator):
     assert len(api.get_routes(ApiId=aid)['Items']) == 1
 
 
-def test_s3_signed_paths_are_not_hijacked(emulator):
+@pytest.mark.parametrize("path", ["/v2/apis", "/v2/vpclinks"])
+def test_s3_signed_paths_are_not_hijacked(emulator, path):
     _, endpoint, _ = emulator()
     import requests
-    response = requests.get(endpoint + '/v2/apis', headers={'Authorization': 'AWS4-HMAC-SHA256 Credential=test/20261125/us-east-1/s3/aws4_request, SignedHeaders=host, Signature=test'}, timeout=5)
+    response = requests.get(endpoint + path, headers={'Authorization': 'AWS4-HMAC-SHA256 Credential=test/20261125/us-east-1/s3/aws4_request, SignedHeaders=host, Signature=test'}, timeout=5)
     assert response.status_code == 404
     assert '<Code>NoSuchBucket</Code>' in response.text
 

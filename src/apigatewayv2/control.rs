@@ -19,6 +19,9 @@ pub(super) fn dispatch(
                 .map_err(|_| invalid("Invalid path"))
         })
         .collect::<Result<Vec<_>, _>>()?;
+    if path.get(1).is_some_and(|v| v == "vpclinks") {
+        return vpc_links::dispatch(db, ctx, method, uri, &path, input);
+    }
     if *method == Method::PUT && matches!(path.len(), 2 | 3) {
         return super::openapi::import(db, ctx, uri, path.get(2).map(String::as_str), input);
     }
@@ -131,7 +134,7 @@ pub(super) fn dispatch(
                         }
                         if let Some(key) = input.get("routeKey") {
                             route["routeKey"] = key.clone();
-                            relations(db, api_id, "routes", &route_id, &route, input)?;
+                            relations(db, ctx, api_id, "routes", &route_id, &route, input)?;
                             save(db, api_id, "routes", &route_id, &route)?;
                         }
                     }
@@ -214,7 +217,7 @@ pub(super) fn dispatch(
                 };
                 merge(&mut value, input);
                 value[key] = json!(id);
-                relations(db, api_id, kind, &id, &value, input)?;
+                relations(db, ctx, api_id, kind, &id, &value, input)?;
                 if kind == "deployments" {
                     let snapshot = snapshot(db, api_id)?;
                     if snapshot["routes"].as_array().is_none_or(Vec::is_empty) {
@@ -254,7 +257,7 @@ pub(super) fn dispatch(
                             patch["jwtConfiguration"] = merged;
                         }
                         merge(&mut value, &patch);
-                        relations(db, api_id, kind, id, &value, input)?;
+                        relations(db, ctx, api_id, kind, id, &value, input)?;
                         if kind == "stages" {
                             value["lastUpdatedDate"] = json!(now());
                         }
@@ -332,6 +335,7 @@ fn endpoint(ctx: &Context, mut value: Value) -> Value {
 }
 fn relations(
     db: &Connection,
+    ctx: &Context,
     api: &str,
     kind: &str,
     id: &str,
@@ -339,6 +343,9 @@ fn relations(
     input: &Value,
 ) -> Result<(), Error> {
     validation::validate(kind, value)?;
+    if kind == "integrations" && value["connectionType"] == "VPC_LINK" {
+        vpc_links::target(db, ctx, value)?;
+    }
     if kind == "authorizers" {
         authorizers::configuration(value)?;
         for (_, route) in resources(db, api, "routes")? {
@@ -480,7 +487,7 @@ pub(super) fn auto_deploy(db: &Connection, api: &str) -> Result<(), Error> {
     }
     Ok(())
 }
-fn page(ctx: &Context, uri: &Uri, rows: Vec<(String, Value)>) -> Result<Value, Error> {
+pub(super) fn page(ctx: &Context, uri: &Uri, rows: Vec<(String, Value)>) -> Result<Value, Error> {
     let query = url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes())
         .collect::<std::collections::BTreeMap<_, _>>();
     let size = query
@@ -532,19 +539,25 @@ fn tags(
     arn: &str,
     input: &Value,
 ) -> Result<(StatusCode, Value), Error> {
-    let prefix = format!("arn:{}:apigateway:{}::/apis/", ctx.partition(), ctx.region);
+    let prefix = format!("arn:{}:apigateway:{}::/", ctx.partition(), ctx.region);
     let parts = arn
         .strip_prefix(&prefix)
         .ok_or_else(missing)?
         .split('/')
         .collect::<Vec<_>>();
-    let id = parts[0];
-    let mut value = api(db, ctx, id)?;
-    let stage = if parts.len() == 3 && parts[1] == "stages" {
-        value = resource(db, id, "stages", parts[2])?;
-        Some(parts[2])
-    } else if parts.len() == 1 {
-        None
+    let id = *parts.get(1).ok_or_else(missing)?;
+    let link = parts[0] == "vpclinks";
+    let (mut value, stage) = if link && parts.len() == 2 {
+        (vpc_links::load(db, ctx, id)?.0, None)
+    } else if parts[0] == "apis" {
+        let value = api(db, ctx, id)?;
+        if parts.len() == 4 && parts[2] == "stages" {
+            (resource(db, id, "stages", parts[3])?, Some(parts[3]))
+        } else if parts.len() == 2 {
+            (value, None)
+        } else {
+            return Err(missing());
+        }
     } else {
         return Err(missing());
     };
@@ -572,7 +585,9 @@ fn tags(
     } else {
         return Err(Error::unsupported(method.as_str()));
     }
-    if let Some(stage) = stage {
+    if link {
+        vpc_links::save(db, id, &value)?;
+    } else if let Some(stage) = stage {
         save(db, id, "stages", stage, &value)?;
     } else {
         db.execute(

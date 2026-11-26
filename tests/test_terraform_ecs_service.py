@@ -25,7 +25,7 @@ def test_terraform_ecs_service_steady_state_update_import_restart_and_destroy(ru
     work = tmp_path / 'terraform'
     shutil.copytree('tests/terraform/' + fixture, work)
     def run(*args):
-        result = subprocess.run([terraform, args[0], '-input=false', '-no-color', *args[1:]], cwd=work, capture_output=True, text=True, timeout=180)
+        result = subprocess.run([terraform, args[0], '-input=false', '-no-color', *args[1:]], cwd=work, capture_output=True, text=True, timeout=180, env=dict(os.environ, AWS_ENDPOINT_URL=endpoint))
         assert result.returncode == 0, result.stdout + result.stderr
         return result.stdout
     def outputs():
@@ -44,6 +44,7 @@ def test_terraform_ecs_service_steady_state_update_import_restart_and_destroy(ru
         http = requests.Session(); http.trust_env = False
         elb = elb_client(endpoint)
         assert http.get(before['url'], timeout=15).text == 'development'
+        assert http.get(before['gateway_url'], timeout=15).text == 'development'
     original = tasks()
     assert len(original) == 1
     if fixture in ('ecs-service', 'ecs-dependencies', 'ecs-fargate', 'ecs-balancer'):
@@ -61,6 +62,7 @@ def test_terraform_ecs_service_steady_state_update_import_restart_and_destroy(ru
     deployed = tasks(); assert len(deployed) == 2
     if fixture == 'ecs-balancer':
         assert http.get(after['url'], timeout=15).text == 'staging'
+        assert http.get(after['gateway_url'], timeout=15).text == 'staging'
         targets = elb.describe_target_health(TargetGroupArn=after['target_group_arn'])['TargetHealthDescriptions']
         assert len(targets) == 2 and all(t['TargetHealth']['State'] == 'healthy' and t['Target']['Port'] == 8080 for t in targets)
         assert {t['Target']['Id'] for t in targets} == {t['containers'][0]['networkInterfaces'][0]['privateIpv4Address'] for t in deployed}
@@ -131,6 +133,10 @@ def test_terraform_ecs_service_steady_state_update_import_restart_and_destroy(ru
     assert 'No changes' in run('plan', '-detailed-exitcode', *variables)
     subprocess.run([terraform, 'state', 'rm', 'aws_ecs_service.app'], cwd=work, check=True, capture_output=True)
     run('import', *variables, 'aws_ecs_service.app', 'local-service/app')
+    if fixture == 'ecs-balancer':
+        for address,value in [('aws_apigatewayv2_vpc_link.app',after['vpc_link_id']),('aws_apigatewayv2_integration.app',after['api_id']+'/'+after['integration_id'])]:
+            subprocess.run([terraform,'state','rm',address],cwd=work,check=True,capture_output=True)
+            run('import',*variables,address,value)
     # Provider-only wait/timeouts and ARN spelling are not restored by AWS import.
     run('apply', '-auto-approve', *variables)
     assert {v['taskArn']: v['containers'][0]['runtimeId'] for v in tasks()} == before_restart
@@ -149,11 +155,15 @@ def test_terraform_ecs_service_steady_state_update_import_restart_and_destroy(ru
             assert docker('exec', task['containers'][0]['runtimeId'], 'cat', path).strip() == value
     if fixture == 'ecs-balancer':
         assert http.get(after['url'], timeout=15).text == 'staging'
+        assert http.get(after['gateway_url'], timeout=15).text == 'staging'
     run('destroy', '-auto-approve', *variables)
     if fixture in ('ecs-service', 'ecs-dependencies', 'ecs-fargate', 'ecs-balancer', 'ecs-secrets'):
         assert logs.describe_log_groups(logGroupNamePrefix=group)['logGroups'] == []
     if fixture == 'ecs-balancer':
         assert elb.describe_target_groups()['TargetGroups'] == [] and elb.describe_load_balancers()['LoadBalancers'] == []
+        from test_sns import client as aws_client
+        gateway=aws_client(endpoint,'apigatewayv2')
+        assert gateway.get_apis()['Items']==[] and gateway.get_vpc_links()['Items']==[]
         http.close()
     assert api.list_clusters()['clusterArns'] == []
     empty(owner)

@@ -4,6 +4,7 @@ mod control;
 mod openapi;
 mod runtime;
 mod validation;
+mod vpc_links;
 use crate::{Context, Error, Store};
 use axum::{
     body::Bytes,
@@ -36,7 +37,9 @@ pub fn is_request(uri: &Uri, headers: &HeaderMap) -> bool {
     {
         return false;
     }
-    uri.path() == "/v2/apis"
+    uri.path() == "/v2/vpclinks"
+        || uri.path().starts_with("/v2/vpclinks/")
+        || uri.path() == "/v2/apis"
         || uri.path().starts_with("/v2/apis/")
         || uri.path().starts_with("/v2/tags/")
 }

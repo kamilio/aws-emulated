@@ -189,6 +189,8 @@ pub(in crate::apigatewayv2) fn export(
                 ("payloadFormatVersion", "payloadFormatVersion"),
                 ("timeoutInMillis", "timeoutInMillis"),
                 ("connectionType", "connectionType"),
+                ("connectionId", "connectionId"),
+                ("requestParameters", "requestParameters"),
                 ("description", "description"),
             ] {
                 if let Some(value) = integration.get(key) {

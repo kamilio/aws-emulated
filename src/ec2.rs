@@ -249,6 +249,7 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
             let id = required(input, "SubnetId")?;
             load(&tx, ctx, "subnet", id)?;
             check_msk_dependency(&tx, ctx, "clientSubnets", id)?;
+            check_vpc_link_dependency(&tx, ctx, "$.subnetIds", id)?;
             check_elbv2_dependency(&tx, ctx, "$.AvailabilityZones", "$.SubnetId", id)?;
             check_rds_dependency(&tx, ctx, "$.DBSubnetGroup.Subnets", "SubnetIdentifier", id)?;
             check_elasticache_dependency(&tx, ctx, "$.Local.SubnetIds", "$", id)?;
@@ -333,6 +334,7 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
                 ));
             }
             check_msk_dependency(&tx, ctx, "securityGroups", id)?;
+            check_vpc_link_dependency(&tx, ctx, "$.securityGroupIds", id)?;
             check_elbv2_dependency(&tx, ctx, "$.SecurityGroups", "$", id)?;
             check_rds_dependency(&tx, ctx, "$.VpcSecurityGroups", "VpcSecurityGroupId", id)?;
             check_elasticache_dependency(&tx, ctx, "$.SecurityGroups", "$.SecurityGroupId", id)?;
@@ -1442,4 +1444,23 @@ fn xml(output: &mut String, name: &str, value: &Value) {
         _ => output.push_str(&value.to_string()),
     }
     output.push_str(&format!("</{name}>"));
+}
+
+fn check_vpc_link_dependency(
+    db: &Connection,
+    ctx: &Context,
+    path: &str,
+    id: &str,
+) -> Result<(), Error> {
+    let exists: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='apigateway_vpc_links' AND type='table')", [], |r| r.get(0))?;
+    if exists {
+        let used: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM apigateway_vpc_links l,json_each(l.document,?3) WHERE l.account=?1 AND l.region=?2 AND json_each.value=?4)",params![ctx.account,ctx.region,path,id],|r|r.get(0))?;
+        if used {
+            return Err(Error::new(
+                "DependencyViolation",
+                "Resource is in use by an API Gateway VPC link",
+            ));
+        }
+    }
+    Ok(())
 }
