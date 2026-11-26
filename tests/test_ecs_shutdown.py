@@ -86,3 +86,68 @@ def test_shutdown_timeouts_validate_without_allocating_definition_revisions(runt
             definition(api, networkMode='awsvpc', cpu='256', memory='512', requiresCompatibilities=['FARGATE'], containerDefinitions=[{'name': 'app', 'image': IMAGE, 'stopTimeout': value}])
     assert app(api, timeout=0)['revision'] == 1
     empty(owner)
+
+
+def test_shutdown_grace_does_not_block_other_tasks_or_independent_containers(runtime):
+    from test_ecs_dependencies import container
+    _,endpoint,_,owner=runtime
+    api=client(endpoint);api.create_cluster(clusterName='app')
+    code='''import os,signal,sys,time
+def stop(*args):
+ print('stopping',flush=True)
+ while not os.path.exists('/finish'):time.sleep(.05)
+ print('flushed',flush=True);sys.exit(0)
+signal.signal(signal.SIGTERM,stop)
+print('ready',flush=True)
+while True:time.sleep(.1)
+'''
+    definition(api,containerDefinitions=[container('first',code,stopTimeout=60),container('second',code,stopTimeout=60)])
+    arn=api.run_task(cluster='app',taskDefinition='app')['tasks'][0]['taskArn']
+    task=wait(api,arn,'RUNNING');native=[v['runtimeId'] for v in task['containers']]
+    until(lambda:all('ready' in docker('logs',v) for v in native))
+    api.stop_task(cluster='app',task=arn)
+    try:
+        # Both independent containers receive SIGTERM before either exits.
+        until(lambda:all('stopping' in docker('logs',v) for v in native),timeout=10)
+        value=api.describe_tasks(cluster='app',tasks=[arn])['tasks'][0]
+        assert value['lastStatus']=='STOPPING' and 'stoppedAt' not in value
+        definition(api,containerDefinitions=[container('other')])
+        other=api.run_task(cluster='app',taskDefinition='app')['tasks'][0]['taskArn']
+        until(lambda:api.describe_tasks(cluster='app',tasks=[other])['tasks'][0]['lastStatus']=='RUNNING',timeout=10)
+        api.stop_task(cluster='app',task=other)
+        until(lambda:api.describe_tasks(cluster='app',tasks=[other])['tasks'][0]['lastStatus']=='STOPPED',timeout=10)
+        assert all(json.loads(docker('inspect',v))[0]['State']['Running'] for v in native)
+    finally:
+        for value in native:docker('exec',value,'touch','/finish')
+    task=wait(api,arn,'STOPPED');empty(owner)
+    assert all(v['exitCode']==0 for v in task['containers'])
+
+
+def test_failed_native_stop_retries_without_repeating_a_pending_request(runtime,emulator,tmp_path):
+    import shutil
+    import sys
+    from test_ecs_logs import failure
+    process,endpoint,database,owner=runtime
+    process.terminate();process.wait(timeout=15)
+    attempts=tmp_path/'stop-attempts'
+    wrapper=tmp_path/'docker-fail-stop-once'
+    executable=shutil.which('docker')
+    wrapper.write_text(f'''#!{sys.executable}
+import os,sys
+from pathlib import Path
+if sys.argv[1]=='stop':
+ path=Path({str(attempts)!r})
+ first=not path.exists()
+ with path.open('a') as output:output.write(sys.argv[-1]+'\\n')
+ if first:
+  print('injected native stop failure',file=sys.stderr);sys.exit(1)
+os.execv({executable!r},[{executable!r},*sys.argv[1:]])
+''')
+    wrapper.chmod(0o700);emulator('--docker',str(wrapper))
+    api,logs,arn,native=setup(endpoint,timeout=20,delay=5)
+    api.stop_task(cluster='app',task=arn)
+    failure(database,'injected native stop failure')
+    task=wait(api,arn,'STOPPED');empty(owner)
+    assert task['containers'][0]['exitCode']==0
+    assert attempts.read_text().splitlines()==[native,native]
+    assert [v['message'].strip() for v in events(logs,GROUP)]==['ready','stopping','flushed']

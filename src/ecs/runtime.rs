@@ -7,10 +7,13 @@ use std::{
 };
 use tokio::process::Command;
 
+type StopRequest = tokio::task::JoinHandle<Result<(), Error>>;
+
 pub struct Tasks {
     pub(super) store: Arc<Store>,
     pub(super) docker: PathBuf,
     pub(super) owner: String,
+    stops: tokio::sync::Mutex<std::collections::BTreeMap<String, StopRequest>>,
     pub(super) forwarders: forward::Forwarders,
     pub(super) images: tokio::sync::Mutex<std::collections::BTreeMap<String, String>>,
     #[cfg(feature = "route53")]
@@ -33,6 +36,7 @@ impl Tasks {
             dns_bind: None,
             #[cfg(feature = "route53")]
             dns_servers: tokio::sync::Mutex::new(std::collections::BTreeMap::new()),
+            stops: tokio::sync::Mutex::new(std::collections::BTreeMap::new()),
             forwarders: forward::Forwarders::default(),
             images: tokio::sync::Mutex::new(std::collections::BTreeMap::new()),
             owner: format!("{:x}", Sha256::digest(path.as_os_str().as_encoded_bytes())),
@@ -390,6 +394,9 @@ impl Tasks {
         Ok(result)
     }
     pub(super) async fn command(&self, args: &[String]) -> Result<Vec<u8>, Error> {
+        Self::docker_command(&self.docker, args).await
+    }
+    async fn docker_command(docker: &Path, args: &[String]) -> Result<Vec<u8>, Error> {
         // A configured stop grace can exceed the ordinary Docker request limit.
         // Leave time for the native grace period and force-kill cleanup to finish.
         let timeout = if args.first().is_some_and(|v| v == "stop") {
@@ -401,7 +408,7 @@ impl Tasks {
         };
         let output = tokio::time::timeout(
             Duration::from_secs(timeout),
-            Command::new(&self.docker)
+            Command::new(docker)
                 .args(args)
                 .kill_on_drop(true)
                 .stdin(std::process::Stdio::null())
@@ -449,6 +456,28 @@ impl Tasks {
         Ok(Some(value))
     }
     pub async fn tick(&self) -> Result<(), Error> {
+        // Docker owns the accepted grace period. Observe its completion without
+        // holding up other tasks or serializing unrelated container shutdowns.
+        let finished = {
+            let mut stops = self.stops.lock().await;
+            let ids = stops
+                .iter()
+                .filter(|(_, request)| request.is_finished())
+                .map(|(id, _)| id.clone())
+                .collect::<Vec<_>>();
+            ids.into_iter()
+                .filter_map(|id| stops.remove(&id).map(|request| (id, request)))
+                .collect::<Vec<_>>()
+        };
+        for (id, request) in finished {
+            match request.await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    tracing::warn!(%id,%error,"ECS container stop will retry if still running")
+                }
+                Err(error) => tracing::warn!(%id,%error,"ECS container stop worker failed"),
+            }
+        }
         services::reconcile(self)?;
         definitions::purge(&*self.store.lock()?)?;
         let rows = {
@@ -774,20 +803,31 @@ impl Tasks {
         let draining = balancers::drain(self, &task, &internal)?;
         let stopping = task["desiredStatus"] == "STOPPED" && !draining;
         for &index in order.iter().rev() {
-            let name = &names[index];
             if stopping
                 && states[index]
                     .as_ref()
                     .is_some_and(|v| v["State"]["Running"] == true)
+                && dependencies::can_stop(index, definitions, &states)
             {
                 let timeout = definitions[index]["stopTimeout"]
                     .as_u64()
                     .filter(|v| *v > 0)
                     .unwrap_or(30)
                     .to_string();
-                self.command(&["stop".into(), "-t".into(), timeout, name.clone()])
-                    .await?;
-                states[index] = self.inspect(name, &arn).await?;
+                // Use the inspected immutable ID so replacing a container
+                // with the same name cannot redirect an accepted stop.
+                let id = required(states[index].as_ref().expect("running"), "Id")?;
+                self.stops
+                    .lock()
+                    .await
+                    .entry(id.to_owned())
+                    .or_insert_with(|| {
+                        let docker = self.docker.clone();
+                        let args = vec!["stop".into(), "-t".into(), timeout, id.to_owned()];
+                        tokio::spawn(async move {
+                            Self::docker_command(&docker, &args).await.map(|_| ())
+                        })
+                    });
             }
             let container = &mut task["containers"][index];
             if let Some(state) = &states[index] {
@@ -850,21 +890,28 @@ impl Tasks {
         {
             task["startedAt"] = json!(started);
         }
+        let stopped = stopping
+            && !states
+                .iter()
+                .flatten()
+                .any(|v| v["State"]["Running"] == true);
         task["lastStatus"] = json!(if draining {
             "DEACTIVATING"
-        } else if stopping {
+        } else if stopped {
             "STOPPED"
+        } else if stopping {
+            "STOPPING"
         } else if waiting {
             "PENDING"
         } else {
             "RUNNING"
         });
-        if stopping {
+        if stopped {
             if task.get("stoppedAt").is_none() {
                 task["stoppedAt"] = json!(now());
                 task["executionStoppedAt"] = json!(now());
             }
-        } else if task.get("connectivityAt").is_none() {
+        } else if !stopping && task.get("connectivityAt").is_none() {
             task["connectivity"] = json!("CONNECTED");
             task["connectivityAt"] = json!(now());
         }
@@ -911,12 +958,12 @@ impl Tasks {
                     self,
                     container,
                     name,
-                    stopping || value["State"]["Status"] == "exited",
+                    stopped || value["State"]["Status"] == "exited",
                 )
                 .await?;
             }
         }
-        if stopping {
+        if stopped {
             for (name, state) in names.iter().zip(&states) {
                 if state.is_some() {
                     self.command(&["rm".into(), "-v".into(), name.clone()])
@@ -1452,4 +1499,12 @@ fn arguments(value: &Value, max: usize) -> Result<Vec<String>, Error> {
                 .ok_or_else(|| invalid("Command arguments must be strings"))
         })
         .collect()
+}
+
+impl Drop for Tasks {
+    fn drop(&mut self) {
+        for request in self.stops.get_mut().values() {
+            request.abort();
+        }
+    }
 }

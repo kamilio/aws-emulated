@@ -161,3 +161,20 @@ pub(super) fn ready(
     }
     Ok(ready)
 }
+
+// A dependency remains alive until all containers using it have exited.
+pub(super) fn can_stop(index: usize, definitions: &[Value], states: &[Option<Value>]) -> bool {
+    definitions.iter().zip(states).all(|(container, state)| {
+        let uses = container["dependsOn"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|v| v["containerName"] == definitions[index]["name"])
+            || container["volumesFrom"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|v| v["sourceContainer"] == definitions[index]["name"]);
+        !uses || state.as_ref().is_none_or(|v| v["State"]["Running"] != true)
+    })
+}
