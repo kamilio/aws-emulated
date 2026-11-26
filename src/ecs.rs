@@ -20,6 +20,7 @@ mod logs;
 #[cfg(feature = "cloudwatch")]
 mod metrics;
 mod network;
+mod restart;
 mod runtime;
 mod secrets;
 pub(crate) mod services;

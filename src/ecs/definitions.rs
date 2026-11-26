@@ -281,6 +281,7 @@ pub(super) fn validate(value: &mut Value) -> Result<(), Error> {
         secrets::validate(container)?;
         health::validate(container)?;
         dependencies::validate_timeouts(container)?;
+        restart::validate(container)?;
         if container.get("essential").is_none() {
             container["essential"] = json!(true);
         }

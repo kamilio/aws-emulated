@@ -86,6 +86,7 @@ def test_scheduler_ecs_delivery_waits_for_module_restoration(emulator, monkeypat
         pytest.skip('Set AWS_MOCK_SCHEDULER_NO_ECS_BINARY to test module removal')
     process, endpoint, database, ecs, api, request = setup(emulator, monkeypatch)
     request['State'] = 'DISABLED'
+    request['Target']['EcsParameters']['EnableECSManagedTags'] = True
     api.create_schedule(**request)
     process.kill(); process.wait(timeout=15)
     process, _, _ = emulator(executable=disabled)
@@ -97,6 +98,7 @@ def test_scheduler_ecs_delivery_waits_for_module_restoration(emulator, monkeypat
     process.kill(); process.wait(timeout=15); boot(emulator)
     wait(lambda: len(tasks(database)) == 2)
     assert not records(database, 'SELECT * FROM scheduler_deliveries')
+    assert all({'key': 'aws:ecs:clusterName', 'value': 'jobs'} in task['tags'] for task in tasks(database))
 
 
 @pytest.mark.skipif(os.environ.get('AWS_MOCK_TEST_ECS') != '1', reason='Requires Docker and the official Lambda Python image')

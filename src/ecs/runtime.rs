@@ -815,6 +815,18 @@ impl Tasks {
                 }
             }
             if let Some(value) = &state
+                && task["desiredStatus"] == "RUNNING"
+                && restart::eligible(&definitions[index], value)
+            {
+                // Finish partial log lines before the same container starts a
+                // new run. Native timestamps make retry after a crash safe.
+                logs::sync(self, &definitions[index], name, true).await?;
+                if !self.store.lock()?.query_row("SELECT json_extract(document,'$.desiredStatus')='STOPPED' FROM ecs_tasks WHERE arn=?1", [&arn], |r| r.get::<_, bool>(0))? {
+                    self.command(&["start".into(), name.clone()]).await?;
+                    state = self.inspect(name, &arn).await?;
+                }
+            }
+            if let Some(value) = &state
                 && value["State"]["Status"] == "exited"
                 && definitions[index]["essential"] == true
                 && task["desiredStatus"] == "RUNNING"
@@ -1437,11 +1449,11 @@ pub(super) fn validate_run(input: &Value, definition: &Value) -> Result<(), Erro
         secrets::validate_run(container)?;
         health::validate(container)?;
         dependencies::validate_timeouts(container)?;
+        restart::validate(container)?;
         for field in [
             "environmentFiles",
             "repositoryCredentials",
             "links",
-            "restartPolicy",
             "firelensConfiguration",
             "systemControls",
             "ulimits",

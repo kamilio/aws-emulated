@@ -67,7 +67,6 @@ module "service" {
         timeout  = 10
         retries  = 3
       }
-      restartPolicy                          = { enabled = false }
       stopTimeout                            = 2
       cloudwatch_log_group_retention_in_days = 7
     }
