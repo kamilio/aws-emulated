@@ -253,6 +253,7 @@ pub(super) fn vendor(app: &App, instance: &Value, attrs: &Value) -> Result<Strin
     );
     let proxy = include_str!("imds_proxy.py").replace("__BACKEND__", &serde_json::to_string(&url)?);
     let encoded = base64::engine::general_purpose::STANDARD.encode(proxy);
+    let ready_url = serde_json::to_string(&url.replace("/imds", "/boot-ready"))?;
     let install = format!(
         r#"import base64, pathlib, subprocess
 root=pathlib.Path('/var/lib/aws-emulated')
@@ -265,6 +266,35 @@ subprocess.run(['ip','-6','route','replace','blackhole','fd00:ec2::254/128'],che
 subprocess.run(['ip','address','replace','169.254.169.254/32','dev','lo'],check=True)
 subprocess.run(['systemctl','daemon-reload'],check=True)
 subprocess.run(['systemctl','enable','--now','aws-emulated-imds.service'],check=True)
+# Cloned cloud images share partition IDs. Pin GRUB and fstab to the
+# primary virtio disk before allowing another retained root as a data disk.
+import re, urllib.request
+source=subprocess.check_output(['findmnt','-n','-o','SOURCE','/'],text=True).strip()
+if re.fullmatch(r'/dev/vda[0-9]*',source) and pathlib.Path('/usr/sbin/update-grub').is_file():
+ grub=pathlib.Path('/etc/default/grub.d/99-aws-emulated-root.cfg')
+ desired='GRUB_DISABLE_LINUX_UUID=true\nGRUB_DISABLE_LINUX_PARTUUID=true\n'
+ marker=root/'root-device-pinned'
+ changed=not marker.exists() or marker.read_text()!=source or not grub.exists() or grub.read_text()!=desired
+ grub.parent.mkdir(parents=True,exist_ok=True)
+ if changed:grub.write_text(desired)
+ fstab=pathlib.Path('/etc/fstab')
+ lines=[]
+ for line in fstab.read_text().splitlines():
+  fields=line.split()
+  if fields and not fields[0].startswith('#') and len(fields)>=2 and fields[1] in ['/', '/boot', '/boot/efi']:
+   found=subprocess.run(['findmnt','-n','-o','SOURCE','--mountpoint',fields[1]],text=True,capture_output=True)
+   device=found.stdout.strip()
+   if found.returncode==0 and re.fullmatch(r'/dev/vda[0-9]*',device) and fields[0]!=device:
+    fields[0]=device;line=' '.join(fields);changed=True
+  lines.append(line)
+ if changed:
+  staged=fstab.with_name('fstab.aws-emulated')
+  staged.write_text('\n'.join(lines)+'\n')
+  staged.replace(fstab)
+  subprocess.run(['/usr/sbin/update-grub'],check=True,timeout=60)
+  marker.write_text(source)
+  subprocess.run(['sync'],check=True)
+ urllib.request.build_opener(urllib.request.ProxyHandler({{}})).open({ready_url},timeout=5).close()
 "#
     );
     Ok(format!(

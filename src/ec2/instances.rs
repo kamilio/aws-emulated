@@ -1224,6 +1224,15 @@ pub fn seed(app: &App, uri: &axum::http::Uri) -> Option<Response> {
                 parts[0],
                 text(&instance, "privateIpAddress").replace('.', "-")
             ),
+            "boot-ready" => {
+                let mut attrs = attrs.clone();
+                attrs["rootDevicePinned"] = json!(true);
+                db.execute(
+                    "UPDATE ec2_resources SET attributes=?1 WHERE kind='instance' AND id=?2",
+                    params![attrs.to_string(), parts[0]],
+                )?;
+                String::new()
+            }
             "user-data" => text(&attrs, "userData").to_owned(),
             "vendor-data" => super::metadata::vendor(app, &instance, &attrs)?,
             "network-config" => {

@@ -519,6 +519,14 @@ async fn attachment(app: &App, ctx: &Context, action: &str, input: &Value) -> Re
                         "A retained root disk requires its original instance to be terminated",
                     ));
                 }
+                if attrs["diskInstanceId"].is_string()
+                    && attributes(&tx, ctx, instance_id)?["rootDevicePinned"] != true
+                {
+                    return Err(Error::new(
+                        "IncorrectInstanceState",
+                        "Let the supported guest finish its initial boot before attaching a retained root disk; its boot device must be pinned first",
+                    ));
+                }
                 if instance["blockDeviceMapping"]
                     .as_array()
                     .into_iter()

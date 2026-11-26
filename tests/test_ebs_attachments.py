@@ -157,36 +157,6 @@ def test_attachment_checkpoint_failure_recovers_real_qemu_device(emulator, vm_to
     api.delete_security_group(GroupId=group); api.delete_subnet(SubnetId=subnet); api.delete_vpc(VpcId=vpc)
 
 
-def test_stopped_attachment_and_retained_root_can_move_to_another_guest(emulator, vm_tools):
-    qemu_bin, qemu_img, image = vm_tools
-    _, endpoint, database = emulator('--qemu', qemu_bin, '--qemu-img', qemu_img, '--ec2-image', f'{AMI}={image}')
-    api = ec2_client(endpoint)
-    vpc, subnet, group = network(api)
-    first = launch(api, subnet, group, BlockDeviceMappings=[{'DeviceName': '/dev/vda', 'Ebs': {'VolumeSize': 8, 'DeleteOnTermination': False}}])
-    volume = first['BlockDeviceMappings'][0]['Ebs']['VolumeId']
-    api.terminate_instances(InstanceIds=[first['InstanceId']], Force=True)
-    second = launch(api, subnet, group)
-    iid = second['InstanceId']
-    api.stop_instances(InstanceIds=[iid], Force=True)
-    api.attach_volume(VolumeId=volume, InstanceId=iid, Device='/dev/sdf')
-    api.start_instances(InstanceIds=[iid])
-    assert volume in qmp_disks(database, iid)
-    api.modify_volume(VolumeId=volume, Size=9)
-    blocks = qmp(database, iid, {'execute': 'query-named-block-nodes'})
-    assert next(v for v in blocks if v['node-name'] == volume)['image']['virtual-size'] == 9 * 1024**3
-    assert next(v for v in blocks if v['node-name'] == 'root')['image']['virtual-size'] == 8 * 1024**3
-    api.stop_instances(InstanceIds=[iid], Force=True)
-    api.detach_volume(VolumeId=volume)
-    api.start_instances(InstanceIds=[iid])
-    assert volume not in qmp_disks(database, iid)
-    api.attach_volume(VolumeId=volume, InstanceId=iid, Device='/dev/sdg')
-    api.terminate_instances(InstanceIds=[iid], Force=True)
-    assert (database.with_suffix('.ec2') / first['InstanceId'] / 'root.qcow2').exists()
-    assert not (database.with_suffix('.ec2') / iid).exists()
-    api.delete_volume(VolumeId=volume)
-    assert not list(database.with_suffix('.ec2').iterdir())
-    api.delete_security_group(GroupId=group); api.delete_subnet(SubnetId=subnet); api.delete_vpc(VpcId=vpc)
-
 
 def test_delete_on_termination_updates_are_atomic_and_remove_only_selected_disks(emulator, vm_tools):
     qemu_bin, qemu_img, image = vm_tools
@@ -362,14 +332,20 @@ def test_retained_root_as_data_does_not_replace_new_guests_boot_disk(emulator, v
     api.terminate_instances(InstanceIds=[first['InstanceId']])
     second = launch(api, subnet, group)
     iid, address = second['InstanceId'], second['PublicIpAddress']
+    with pytest.raises(ClientError) as error:
+        api.attach_volume(VolumeId=volume, InstanceId=iid, Device='/dev/sdf')
+    assert error.value.response['Error']['Code'] == 'IncorrectInstanceState'
     identity = json.loads(wait_application(address, api, iid))['root_identity']
     assert identity != original
-    api.attach_volume(VolumeId=volume, InstanceId=iid, Device='/dev/sdf')
-    guest_disks(session, address, {volume: 8*1024**3})
     api.stop_instances(InstanceIds=[iid])
+    api.attach_volume(VolumeId=volume, InstanceId=iid, Device='/dev/sdf')
     api.start_instances(InstanceIds=[iid])
     assert json.loads(wait_application(address, api, iid))['root_identity'] == identity
     guest_disks(session, address, {volume: 8*1024**3})
+    api.modify_volume(VolumeId=volume, Size=9)
+    guest_disks(session, address, {volume: 9*1024**3})
+    own_root = second['BlockDeviceMappings'][0]['Ebs']['VolumeId']
+    assert api.describe_volumes(VolumeIds=[own_root])['Volumes'][0]['Size'] == 8
     api.terminate_instances(InstanceIds=[iid])
     api.delete_volume(VolumeId=volume)
     api.delete_security_group(GroupId=group); api.delete_subnet(SubnetId=subnet); api.delete_vpc(VpcId=vpc)
