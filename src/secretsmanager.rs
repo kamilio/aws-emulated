@@ -244,7 +244,12 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                     for field in ["VersionStages", "CreatedDate"] {
                         result[field] = version[field].clone();
                     }
-                    secret["LastAccessedDate"] = json!((now() / 86400.0).floor() * 86400.0);
+                    let accessed = (now() / 86400.0).floor() * 86400.0;
+                    tx.execute(
+                        "UPDATE secret_versions SET document=json_set(document,'$.LastAccessedDate',?3) WHERE arn=?1 AND id=?2",
+                        params![arn, id, accessed],
+                    )?;
+                    secret["LastAccessedDate"] = json!(accessed);
                     save(&tx, &secret)?;
                     result
                 }
@@ -339,7 +344,13 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                     active(&secret)?;
                     let values = versions(&tx, &arn)?.into_iter()
                         .filter(|(_, version)| input["IncludeDeprecated"] == true || !stages(version).is_empty())
-                        .map(|(id, version)| json!({"VersionId":id,"VersionStages":version["VersionStages"],"CreatedDate":version["CreatedDate"]})).collect();
+                        .map(|(id, version)| {
+                            let mut value = json!({"VersionId":id,"VersionStages":version["VersionStages"],"CreatedDate":version["CreatedDate"]});
+                            if let Some(accessed) = version.get("LastAccessedDate") {
+                                value["LastAccessedDate"] = accessed.clone();
+                            }
+                            value
+                        }).collect();
                     let mut result = page("Versions", values, input)?;
                     result["ARN"] = secret["ARN"].clone();
                     result["Name"] = secret["Name"].clone();

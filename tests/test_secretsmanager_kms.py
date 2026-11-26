@@ -30,10 +30,14 @@ def test_encrypted_versions_key_states_and_crash_recovery(clients, emulator):
     assert all("private value" not in value for (value,) in stored)
     assert secrets.get_secret_value(SecretId=arn)["SecretBinary"] == b"binary private value"
     kms.disable_key(KeyId=key["KeyId"])
+    access_dates = {v['VersionId']: v.get('LastAccessedDate') for v in secrets.list_secret_version_ids(SecretId=arn)['Versions']}
     for operation, code in [(lambda: secrets.get_secret_value(SecretId=arn), "DecryptionFailure"), (lambda: secrets.put_secret_value(SecretId=arn, SecretString="must fail"), "EncryptionFailure")]:
         with pytest.raises(ClientError) as error:
             operation()
         assert error.value.response["Error"]["Code"] == code
+    assert {v['VersionId']: v.get('LastAccessedDate') for v in secrets.list_secret_version_ids(SecretId=arn)['Versions']} == access_dates
+    assert access_dates[token] is not None
+    assert sum(value is not None for value in access_dates.values()) == 1
     secrets.update_secret(SecretId=arn, Description="metadata remains available")
     assert len(secrets.list_secret_version_ids(SecretId=arn)["Versions"]) == 2
     kms.enable_key(KeyId=key["KeyId"])
