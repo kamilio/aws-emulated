@@ -171,7 +171,13 @@ pub async fn handle(
                         }
                         attributes.insert(name.clone(), value.clone());
                     }
-                    validate_attributes(&tx, ctx, &queue.name, &attributes)?;
+                    validate_attributes(
+                        &tx,
+                        ctx,
+                        &queue.name,
+                        &attributes,
+                        changes.contains_key("RedrivePolicy"),
+                    )?;
                     encryption::configure(&mut attributes, &changes)?;
                     tx.execute(
                         "UPDATE queues SET attributes=?1, modified=?2 WHERE id=?3",
@@ -379,7 +385,7 @@ fn create_queue(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, 
         ]);
     }
     attributes.extend(changes.clone());
-    validate_attributes(db, ctx, name, &attributes)?;
+    validate_attributes(db, ctx, name, &attributes, true)?;
     encryption::configure(&mut attributes, &changes)?;
     match queue_by_name(db, ctx, name) {
         Ok(existing) => {
@@ -414,11 +420,105 @@ fn validate_tags(tags: &Attributes) -> Result<(), Error> {
     Ok(())
 }
 
+fn validate_redrive_allow(ctx: &Context, value: &str) -> Result<(), Error> {
+    if value.is_empty() {
+        return Ok(());
+    }
+    let policy: Value = serde_json::from_str(value).map_err(|_| {
+        Error::new(
+            "InvalidParameterValue",
+            "RedriveAllowPolicy must be a JSON object",
+        )
+    })?;
+    if !policy.is_object() {
+        return Err(Error::new(
+            "InvalidParameterValue",
+            "RedriveAllowPolicy must be a JSON object",
+        ));
+    }
+    let permission = match policy.get("redrivePermission") {
+        None => "allowAll",
+        Some(value) => value.as_str().unwrap_or("").trim(),
+    };
+    if !matches!(permission, "allowAll" | "denyAll" | "byQueue") {
+        return Err(Error::new(
+            "InvalidAttributeValue",
+            "Invalid redrivePermission",
+        ));
+    }
+    let sources = policy.get("sourceQueueArns");
+    if permission != "byQueue" {
+        if sources.is_some() {
+            return Err(Error::new(
+                "InvalidParameterValue",
+                "sourceQueueArns requires byQueue",
+            ));
+        }
+        return Ok(());
+    }
+    let sources = sources
+        .and_then(Value::as_array)
+        .filter(|v| (1..=10).contains(&v.len()))
+        .ok_or_else(|| {
+            Error::new(
+                "InvalidParameterValue",
+                "byQueue requires one to ten sourceQueueArns",
+            )
+        })?;
+    for source in sources {
+        let fields: Vec<_> = source.as_str().unwrap_or("").trim().split(':').collect();
+        if fields.len() != 6
+            || fields[0] != "arn"
+            || fields[1] != ctx.partition()
+            || fields[2] != "sqs"
+            || fields[3] != ctx.region
+            || fields[4].len() != 12
+            || !fields[4].bytes().all(|b| b.is_ascii_digit())
+            || fields[5].is_empty()
+        {
+            return Err(Error::new(
+                "InvalidParameterValue",
+                "sourceQueueArns must contain SQS queue ARNs in this region",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn redrive_allowed(queue: &Queue, source: &str) -> Result<bool, Error> {
+    let Some(value) = queue
+        .attributes
+        .get("RedriveAllowPolicy")
+        .filter(|v| !v.is_empty())
+    else {
+        return Ok(true);
+    };
+    let policy: Value = serde_json::from_str(value)?;
+    if !policy.is_object() {
+        return Ok(false);
+    }
+    Ok(
+        match policy
+            .get("redrivePermission")
+            .map(|v| v.as_str().unwrap_or("").trim())
+        {
+            None | Some("allowAll") => true,
+            Some("byQueue") => policy["sourceQueueArns"].as_array().is_some_and(|sources| {
+                sources
+                    .iter()
+                    .any(|arn| arn.as_str().is_some_and(|arn| arn.trim() == source))
+            }),
+            _ => false,
+        },
+    )
+}
+
 fn validate_attributes(
     db: &Connection,
     ctx: &Context,
     name: &str,
     attrs: &Attributes,
+    redrive_changed: bool,
 ) -> Result<(), Error> {
     for (key, value) in attrs {
         let range = match key.as_str() {
@@ -455,7 +555,11 @@ fn validate_attributes(
                 }
                 None
             }
-            "Policy" | "RedriveAllowPolicy" => {
+            "RedriveAllowPolicy" => {
+                validate_redrive_allow(ctx, value)?;
+                None
+            }
+            "Policy" => {
                 if !value.is_empty() {
                     let _: Value = serde_json::from_str(value)?;
                 }
@@ -478,6 +582,9 @@ fn validate_attributes(
                             "Invalid maxReceiveCount",
                         ));
                     }
+                    if !redrive_changed {
+                        continue;
+                    }
                     let target_name = arn.rsplit(':').next().unwrap_or_default();
                     let target = queue_by_name(db, ctx, target_name).map_err(|_| {
                         Error::new("InvalidParameterValue", "Dead letter queue does not exist")
@@ -489,6 +596,14 @@ fn validate_attributes(
                         return Err(Error::new(
                             "InvalidParameterValue",
                             "Invalid dead letter queue",
+                        ));
+                    }
+                    if !redrive_allowed(&target, &queue_arn(ctx, name))? {
+                        return Err(Error::new(
+                            "InvalidParameterValue",
+                            format!(
+                                "Value RedrivePolicy(maxReceiveCount={count}, deadLetterTargetArn={arn}) for parameter RedrivePolicy is invalid. Reason: The value for the dead-letter queue's RedriveAllowPolicy attribute prevents you from completing this request."
+                            ),
                         ));
                     }
                 }
@@ -983,15 +1098,23 @@ pub(crate) fn receive_matching(
                     .rsplit(':')
                     .next()
                     .unwrap_or_default();
-                let dlq = queue_by_name(&tx, ctx, target)?;
-                // Standard DLQs retain the original enqueue age; FIFO retention starts
-                // at the move. SentTimestamp and delivery history stay with the message.
-                let retention = if fifo(&dlq) { time } else { sent };
-                tx.execute("DELETE FROM messages WHERE sequence=?1", [sequence])?;
-                // Reinsertion gives the arrival a new FIFO ordering position while keeping
-                // its message ID and original encrypted payload/key context intact.
-                tx.execute("INSERT INTO messages(id,queue,body,encryption,attributes,sent,available,expires,receives,first_received,group_id,dedup_id,dead_letter_source) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",params![id,dlq.id,body,encryption,attributes,sent,time,retention+attr_int(&dlq,"MessageRetentionPeriod")*1000,receives,first_received,group,if fifo(&dlq){Some(&id)}else{dedup.as_ref()},queue_arn(ctx,&queue.name)])?;
-                continue;
+                let dlq = match queue_by_name(&tx, ctx, target) {
+                    Ok(queue) => Some(queue),
+                    Err(error) if error.code == "QueueDoesNotExist" => None,
+                    Err(error) => return Err(error),
+                };
+                if let Some(dlq) = dlq
+                    && redrive_allowed(&dlq, &queue_arn(ctx, &queue.name))?
+                {
+                    // Standard DLQs retain the original enqueue age; FIFO retention starts
+                    // at the move. SentTimestamp and delivery history stay with the message.
+                    let retention = if fifo(&dlq) { time } else { sent };
+                    tx.execute("DELETE FROM messages WHERE sequence=?1", [sequence])?;
+                    // Reinsertion gives the arrival a new FIFO ordering position while keeping
+                    // its message ID and original encrypted payload/key context intact.
+                    tx.execute("INSERT INTO messages(id,queue,body,encryption,attributes,sent,available,expires,receives,first_received,group_id,dedup_id,dead_letter_source) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",params![id,dlq.id,body,encryption,attributes,sent,time,retention+attr_int(&dlq,"MessageRetentionPeriod")*1000,receives,first_received,group,if fifo(&dlq){Some(&id)}else{dedup.as_ref()},queue_arn(ctx,&queue.name)])?;
+                    continue;
+                }
             }
         }
         let encryption: Option<Value> = encryption
