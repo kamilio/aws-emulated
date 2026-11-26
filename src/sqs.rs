@@ -179,6 +179,28 @@ pub async fn handle(
                         changes.contains_key("RedrivePolicy"),
                     )?;
                     encryption::configure(&mut attributes, &changes)?;
+                    if let Some(retention) = changes.get("MessageRetentionPeriod") {
+                        let period = retention.parse::<i64>().expect("validated retention");
+                        let time = now();
+                        // Discard already-expired messages before extending any deadlines.
+                        tx.execute(
+                            "DELETE FROM messages WHERE queue=?1 AND expires<=?2",
+                            params![queue.id, time],
+                        )?;
+                        // Adjust saved deadlines, retaining each message's own retention origin.
+                        // FIFO dead letters can have an older SentTimestamp than that origin.
+                        tx.execute(
+                            "UPDATE messages SET expires=expires+?1 WHERE queue=?2",
+                            params![
+                                (period - attr_int(&queue, "MessageRetentionPeriod")) * 1000,
+                                queue.id
+                            ],
+                        )?;
+                        tx.execute(
+                            "DELETE FROM messages WHERE queue=?1 AND expires<=?2",
+                            params![queue.id, time],
+                        )?;
+                    }
                     tx.execute(
                         "UPDATE queues SET attributes=?1, modified=?2 WHERE id=?3",
                         params![serde_json::to_string(&attributes)?, now() / 1000, queue.id],
