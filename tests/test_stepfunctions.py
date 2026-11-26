@@ -270,7 +270,7 @@ def test_workflow_only_build_creates_only_its_own_tables(emulator):
     import requests
     assert requests.get(endpoint + '/health', timeout=5).json()['services'] == {'states': 'running'}
     with sqlite3.connect(state_file) as db:
-        assert {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")} == {'stepfunctions_machines', 'stepfunctions_versions', 'stepfunctions_aliases', 'stepfunctions_executions', 'stepfunctions_history', 'stepfunctions_tasks'}
+        assert {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")} == {'stepfunctions_machines', 'stepfunctions_versions', 'stepfunctions_aliases', 'stepfunctions_executions', 'stepfunctions_history', 'stepfunctions_tasks', 'stepfunctions_callbacks'}
 
 
 def test_alias_pins_running_version_and_machine_deletion_keeps_execution(emulator):

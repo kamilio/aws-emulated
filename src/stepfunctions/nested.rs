@@ -62,7 +62,7 @@ pub(super) fn start(
         .as_f64()
         .ok_or_else(|| Error::internal("Missing child start date"))?;
     let response = json!({"ExecutionArn":child,"StartDate":if sdk {json!(executions::stamp(clock))}else{json!((clock*1000.0).round() as i64)}});
-    if action == "startExecution" {
+    if action == "startExecution" || callbacks::is_callback(resource) {
         return Ok((response, None));
     }
     let cyclic: bool = db.query_row("WITH RECURSIVE descendants(arn) AS (SELECT ?1 UNION SELECT t.child FROM stepfunctions_tasks t JOIN descendants d ON t.execution=d.arn WHERE t.child IS NOT NULL) SELECT EXISTS(SELECT 1 FROM descendants WHERE arn=?2)",params![child,parent],|row|row.get(0))?;

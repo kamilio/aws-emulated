@@ -183,8 +183,8 @@ pub(super) fn run(
                     iteration(db, execution, &runtime["state"], index, "Failed")?;
                 }
                 failure = Some(Error::new(
-                    required(error, "code")?,
-                    required(error, "message")?,
+                    error["code"].as_str().expect("error code"),
+                    error["message"].as_str().expect("error message"),
                 ));
                 break;
             }

@@ -44,10 +44,13 @@ pub(super) fn task(resource: &str) -> Result<(&str, &str, bool), Error> {
     if !matches!(
         (service, action),
         ("lambda", "invoke")
-            | ("states", "startExecution" | "startExecution.sync")
+            | (
+                "states",
+                "startExecution" | "startExecution.sync" | "startExecution.waitForTaskToken"
+            )
             | ("sfn", "startExecution")
-            | ("sqs", "sendMessage")
-            | ("sns", "publish")
+            | ("sqs", "sendMessage" | "sendMessage.waitForTaskToken")
+            | ("sns", "publish" | "publish.waitForTaskToken")
             | (
                 "dynamodb",
                 "getItem" | "putItem" | "updateItem" | "deleteItem"
@@ -56,6 +59,9 @@ pub(super) fn task(resource: &str) -> Result<(&str, &str, bool), Error> {
         return Err(Error::unsupported(&format!(
             "Step Functions {service}:{action}"
         )));
+    }
+    if sdk && callbacks::is_callback(resource) {
+        return Err(Error::unsupported("AWS SDK callback integration"));
     }
     Ok((service, action, sdk))
 }
@@ -160,7 +166,11 @@ fn graph(definition: &Value, depth: usize) -> Result<(), Error> {
                 || kind == "Task"
                     && matches!(
                         key.as_str(),
-                        "Resource" | "TimeoutSeconds" | "TimeoutSecondsPath"
+                        "Resource"
+                            | "TimeoutSeconds"
+                            | "TimeoutSecondsPath"
+                            | "HeartbeatSeconds"
+                            | "HeartbeatSecondsPath"
                     )
                 || kind == "Wait"
                     && matches!(
@@ -297,6 +307,37 @@ fn graph(definition: &Value, depth: usize) -> Result<(), Error> {
                         .and_then(Value::as_str)
                         .ok_or_else(|| bad("Task Resource is required"))?,
                 )?;
+                if state.contains_key("HeartbeatSeconds")
+                    || state.contains_key("HeartbeatSecondsPath")
+                {
+                    if !callbacks::is_callback(state["Resource"].as_str().expect("resource")) {
+                        return Err(Error::unsupported("Heartbeat on a non-callback task"));
+                    }
+                    if state.contains_key("HeartbeatSeconds")
+                        && state.contains_key("HeartbeatSecondsPath")
+                    {
+                        return Err(bad("Only one heartbeat interval may be supplied"));
+                    }
+                    if state
+                        .get("HeartbeatSeconds")
+                        .is_some_and(|v| !positive(v, 99999999))
+                    {
+                        return Err(bad("Invalid task HeartbeatSeconds"));
+                    }
+                    if let (Some(heartbeat), Some(timeout)) = (
+                        state.get("HeartbeatSeconds").and_then(Value::as_u64),
+                        state.get("TimeoutSeconds").and_then(Value::as_u64),
+                    ) && heartbeat >= timeout
+                    {
+                        return Err(bad("HeartbeatSeconds must be less than TimeoutSeconds"));
+                    }
+                    if let Some(path) = state.get("HeartbeatSecondsPath") {
+                        data::reference(
+                            path.as_str().ok_or_else(|| bad("Invalid heartbeat path"))?,
+                        )
+                        .map_err(|e| bad(e.message))?;
+                    }
+                }
                 if state
                     .get("TimeoutSeconds")
                     .is_some_and(|v| !positive(v, 99999999))

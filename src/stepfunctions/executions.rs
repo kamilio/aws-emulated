@@ -440,6 +440,7 @@ pub(super) fn task_failure(
     error: &Error,
     clock: f64,
 ) -> Result<f64, Error> {
+    runtime.as_object_mut().expect("runtime").remove("token");
     if let Some(retries) = state["Retry"].as_array() {
         for (i, retry) in retries.iter().enumerate() {
             if catches(&retry["ErrorEquals"], &error.code) {
@@ -578,7 +579,21 @@ pub(super) fn step(
         runtime["entered"] = json!(true);
         runtime["enteredAt"] = json!(clock);
     }
-    let context = context(doc, snapshot, runtime)?;
+    let mut context = context(doc, snapshot, runtime)?;
+    if kind == "Task"
+        && state["Resource"]
+            .as_str()
+            .is_some_and(callbacks::is_callback)
+    {
+        if runtime.get("token").is_none() {
+            runtime["token"] = json!(format!(
+                "{}{}",
+                uuid::Uuid::new_v4().simple(),
+                uuid::Uuid::new_v4().simple()
+            ));
+        }
+        context["Task"] = json!({"Token":runtime["token"]});
+    }
     let original = runtime["data"].clone();
     let filtered = data::filter(state.get("InputPath"), &original, &context)?;
     size(&filtered)?;
@@ -734,6 +749,27 @@ pub(super) fn step(
             } else {
                 state["TimeoutSeconds"].as_u64().unwrap_or(31536000)
             };
+            let heartbeat = if let Some(path) = state.get("HeartbeatSecondsPath") {
+                Some(
+                    data::select(path.as_str().expect("path"), &filtered, &context)?
+                        .as_u64()
+                        .filter(|v| *v > 0 && *v <= 99999999)
+                        .ok_or_else(|| {
+                            Error::new(
+                                "States.Runtime",
+                                "Heartbeat interval must be a positive integer",
+                            )
+                        })?,
+                )
+            } else {
+                state["HeartbeatSeconds"].as_u64()
+            };
+            if heartbeat.is_some_and(|value| value >= timeout) {
+                return Err(Error::new(
+                    "States.Runtime",
+                    "Heartbeat interval must be less than task timeout",
+                ));
+            }
             let result = if let Some(id) = cached {
                 match tasks::poll(db, &id, clock)? {
                     tasks::Poll::Pending(deadline) => return Ok(deadline),
@@ -743,12 +779,17 @@ pub(super) fn step(
                     }
                 }
             } else {
+                let mut scheduled =
+                    json!({"parameters":input.to_string(),"timeoutInSeconds":timeout});
+                if let Some(heartbeat) = heartbeat {
+                    scheduled["heartbeatInSeconds"] = json!(heartbeat);
+                }
                 task_history(
                     db,
                     required(doc, "executionArn")?,
                     resource,
                     "Scheduled",
-                    json!({"parameters":input.to_string(),"timeoutInSeconds":timeout}),
+                    scheduled,
                     ctx,
                 )?;
                 if service == "lambda" {
@@ -784,6 +825,28 @@ pub(super) fn step(
                 } else {
                     task(db, ctx, resource, &input).map(|value| (value, None))
                 };
+                let result = result.and_then(|(submitted, id)| {
+                    if callbacks::is_callback(resource) {
+                        let id = tasks::schedule(
+                            db,
+                            required(doc, "executionArn")?,
+                            resource,
+                            &input,
+                            clock + timeout as f64,
+                        )?;
+                        callbacks::register(
+                            db,
+                            required(doc, "executionArn")?,
+                            &id,
+                            required(runtime, "token")?,
+                            heartbeat,
+                            clock,
+                        )?;
+                        Ok((submitted, Some(id)))
+                    } else {
+                        Ok((submitted, id))
+                    }
+                });
                 if result.is_ok() {
                     db.execute_batch("RELEASE workflow_task")?;
                 } else {
@@ -800,7 +863,7 @@ pub(super) fn step(
                             json!({"output":submitted.to_string(),"outputDetails":{"truncated":false}}),
                             ctx,
                         )?;
-                        return Ok(clock + timeout as f64);
+                        return Ok(clock + heartbeat.unwrap_or(timeout) as f64);
                     }
                     Ok((result, None)) => Ok(result),
                     Err(error) => Err(error),
@@ -833,7 +896,10 @@ pub(super) fn step(
                         db,
                         required(doc, "executionArn")?,
                         resource,
-                        if error.code == "States.Timeout" {
+                        if matches!(
+                            error.code.as_str(),
+                            "States.Timeout" | "States.HeartbeatTimeout"
+                        ) {
                             "TimedOut"
                         } else {
                             "Failed"
@@ -947,8 +1013,8 @@ pub fn tick(store: &Store) -> Result<usize, Error> {
                     "FAILED",
                     None,
                     Some(&Error::new(
-                        required(error, "code")?,
-                        required(error, "message")?,
+                        error["code"].as_str().expect("error code"),
+                        error["message"].as_str().expect("error message"),
                     )),
                 )?;
             } else {

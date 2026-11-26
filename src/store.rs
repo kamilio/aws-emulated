@@ -841,6 +841,11 @@ impl Store {
                 claimed INTEGER NOT NULL DEFAULT 0, version TEXT, outcome TEXT, completed REAL, child TEXT
             );
             CREATE INDEX IF NOT EXISTS stepfunctions_tasks_pending ON stepfunctions_tasks(claimed,deadline);
+            CREATE TABLE IF NOT EXISTS stepfunctions_callbacks (
+                token TEXT PRIMARY KEY, execution TEXT NOT NULL REFERENCES stepfunctions_executions(arn) ON DELETE CASCADE,
+                task TEXT UNIQUE REFERENCES stepfunctions_tasks(id) ON DELETE SET NULL,
+                heartbeat_seconds INTEGER, heartbeat REAL
+            );
             CREATE TABLE IF NOT EXISTS stepfunctions_history (
                 execution TEXT NOT NULL REFERENCES stepfunctions_executions(arn) ON DELETE CASCADE,
                 id INTEGER NOT NULL, document TEXT NOT NULL, PRIMARY KEY(execution,id)

@@ -1,0 +1,131 @@
+use super::*;
+
+pub(super) fn is_callback(resource: &str) -> bool {
+    resource.ends_with(".waitForTaskToken")
+}
+fn hash(token: &str) -> String {
+    format!("{:x}", Sha256::digest(token))
+}
+pub(super) fn register(
+    db: &Connection,
+    execution: &str,
+    task: &str,
+    token: &str,
+    heartbeat: Option<u64>,
+    clock: f64,
+) -> Result<(), Error> {
+    db.execute("INSERT INTO stepfunctions_callbacks(token,execution,task,heartbeat_seconds,heartbeat) VALUES(?1,?2,?3,?4,?5)",params![hash(token),execution,task,heartbeat.map(|v|v as i64),heartbeat.map(|seconds|clock+seconds as f64)])?;
+    Ok(())
+}
+pub(super) fn deadline(db: &Connection, task: &str, deadline: f64) -> Result<(f64, bool), Error> {
+    let heartbeat: Option<f64> = db
+        .query_row(
+            "SELECT heartbeat FROM stepfunctions_callbacks WHERE task=?1",
+            [task],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten();
+    Ok(match heartbeat {
+        Some(heartbeat) if heartbeat < deadline => (heartbeat, true),
+        _ => (deadline, false),
+    })
+}
+pub(super) fn handle(
+    db: &Connection,
+    ctx: &Context,
+    action: &str,
+    input: &Value,
+) -> Result<Value, Error> {
+    let token = required(input, "taskToken")?;
+    if token.len() > 2048 {
+        return Err(invalid("taskToken exceeds 2048 characters"));
+    }
+    let token = hash(token);
+    let row = db.query_row("SELECT c.task,c.heartbeat_seconds,c.heartbeat,e.arn,e.account,e.region,e.status,e.created,e.snapshot,t.deadline,t.outcome FROM stepfunctions_callbacks c JOIN stepfunctions_executions e ON e.arn=c.execution LEFT JOIN stepfunctions_tasks t ON t.id=c.task WHERE c.token=?1",[&token],|r|Ok((r.get::<_,Option<String>>(0)?,r.get::<_,Option<i64>>(1)?,r.get::<_,Option<f64>>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?,r.get::<_,String>(6)?,r.get::<_,f64>(7)?,r.get::<_,String>(8)?,r.get::<_,Option<f64>>(9)?,r.get::<_,Option<String>>(10)?))).optional()?;
+    let Some((
+        task,
+        interval,
+        heartbeat,
+        execution,
+        account,
+        region,
+        status,
+        started,
+        snapshot,
+        deadline,
+        outcome,
+    )) = row
+    else {
+        return Err(Error::new("InvalidToken", "Invalid task token"));
+    };
+    if account != ctx.account {
+        return Err(Error::new(
+            "AccessDeniedException",
+            "Task token belongs to another account",
+        ));
+    }
+    if region != ctx.region {
+        return Err(Error::new("InvalidToken", "Invalid task token"));
+    }
+    let clock = now();
+    let snapshot: Value = serde_json::from_str(&snapshot)?;
+    let definition: Value = serde_json::from_str(required(&snapshot, "definition")?)?;
+    let expired = || {
+        Error::new(
+            "TaskTimedOut",
+            "Task token has expired or its task has already closed",
+        )
+    };
+    let task = task.ok_or_else(expired)?;
+    if status != "RUNNING"
+        || outcome.is_some()
+        || deadline.is_none_or(|value| value <= clock)
+        || heartbeat.is_some_and(|value| value <= clock)
+        || started + definition["TimeoutSeconds"].as_f64().unwrap_or(31536000.0) <= clock
+    {
+        return Err(expired());
+    }
+    if action == "SendTaskHeartbeat" {
+        db.execute(
+            "UPDATE stepfunctions_callbacks SET heartbeat=?2 WHERE token=?1",
+            params![token, interval.map(|seconds| clock + seconds as f64)],
+        )?;
+        return Ok(json!({}));
+    }
+    let outcome = if action == "SendTaskSuccess" {
+        let raw = input["output"]
+            .as_str()
+            .ok_or_else(|| invalid("output must be a JSON string"))?;
+        if raw.len() > 262144 {
+            return Err(invalid("output exceeds 256 KiB"));
+        }
+        let output: Value = serde_json::from_str(raw)
+            .map_err(|_| Error::new("InvalidOutput", "Output must contain valid JSON"))?;
+        json!({"result":output})
+    } else {
+        let mut values = Vec::new();
+        for (field, maximum) in [("error", 256), ("cause", 32768)] {
+            let value = match input.get(field) {
+                None | Some(Value::Null) => "",
+                Some(value) => value
+                    .as_str()
+                    .ok_or_else(|| invalid(format!("{field} must be a string")))?,
+            };
+            if value.chars().count() > maximum {
+                return Err(invalid(format!("{field} exceeds {maximum} characters")));
+            }
+            values.push(value);
+        }
+        json!({"error":{"code":values[0],"message":values[1]}})
+    };
+    db.execute(
+        "UPDATE stepfunctions_tasks SET outcome=?2,completed=?3 WHERE id=?1",
+        params![task, outcome.to_string(), clock],
+    )?;
+    db.execute(
+        "UPDATE stepfunctions_executions SET available=?2 WHERE arn=?1",
+        params![execution, clock],
+    )?;
+    Ok(json!({}))
+}

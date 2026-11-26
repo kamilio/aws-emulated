@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 mod branches;
+mod callbacks;
 mod data;
 mod definition;
 mod executions;
@@ -374,6 +375,9 @@ fn dispatch(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Resu
         | "DescribeStateMachineAlias"
         | "DeleteStateMachineAlias"
         | "ListStateMachineAliases" => versions::handle(db, ctx, action, input),
+        "SendTaskSuccess" | "SendTaskFailure" | "SendTaskHeartbeat" => {
+            callbacks::handle(db, ctx, action, input)
+        }
         "StartExecution"
         | "DescribeExecution"
         | "ListExecutions"
