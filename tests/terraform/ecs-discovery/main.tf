@@ -27,9 +27,10 @@ provider "aws" {
 }
 resource "aws_vpc" "app" { cidr_block = "10.237.0.0/16" }
 resource "aws_subnet" "app" {
+  count             = 2
   vpc_id            = aws_vpc.app.id
-  cidr_block        = "10.237.1.0/24"
-  availability_zone = "us-east-1a"
+  cidr_block        = "10.237.${count.index + 1}.0/24"
+  availability_zone = ["us-east-1a", "us-east-1b"][count.index]
 }
 resource "aws_service_discovery_private_dns_namespace" "app" {
   name = "terraform.internal"
@@ -79,7 +80,7 @@ resource "aws_ecs_service" "app" {
   task_definition = aws_ecs_task_definition.app.arn
   desired_count   = var.desired_count
   launch_type     = "FARGATE"
-  network_configuration { subnets = [aws_subnet.app.id] }
+  network_configuration { subnets = aws_subnet.app[*].id }
   service_registries {
     registry_arn = aws_service_discovery_service.app.arn
     port         = var.port

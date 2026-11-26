@@ -151,8 +151,17 @@ pub(super) fn allocate(
             .rsplit('/')
             .next()
             .expect("task ID");
+        // Keep existing subnet bridges until their last task has been cleaned up.
+        // Mixing a VPC bridge with those networks would overlap Docker's IP pools.
+        let legacy: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM ecs_tasks WHERE account=?1 AND region=?2 AND json_extract(internal,'$.network.vpc')=?3 AND json_extract(internal,'$.cleaned')=0 AND coalesce(json_extract(internal,'$.network.vpcBridge'),0)=0)",params![ctx.account,ctx.region,required(&subnet,"vpcId")?],|r|r.get(0))?;
+        let bridge = if legacy {
+            subnet.clone()
+        } else {
+            crate::ec2_catalog::load(db, ctx, "vpc", required(&subnet, "vpcId")?)?
+        };
+        let bridge_id = required(&subnet, if legacy { "subnetId" } else { "vpcId" })?;
         Ok(
-            json!({"account":ctx.account,"region":ctx.region,"vpc":subnet["vpcId"],"interface":id,"subnet":subnet["subnetId"],"cidr":subnet["cidrBlock"],"privateIp":interface["privateIpAddress"],"mac":interface["macAddress"],"publicIp":public,"name":format!("aws-emulated-ecs-{}-{}",&owner[..12],required(&subnet,"subnetId")?),"anchor":format!("aws-emulated-ecs-{}-{task_id}-net",&owner[..12])}),
+            json!({"account":ctx.account,"region":ctx.region,"vpc":subnet["vpcId"],"vpcBridge":!legacy,"interface":id,"subnet":subnet["subnetId"],"cidr":bridge["cidrBlock"],"privateIp":interface["privateIpAddress"],"mac":interface["macAddress"],"publicIp":public,"name":format!("aws-emulated-ecs-{}-{bridge_id}",&owner[..12]),"anchor":format!("aws-emulated-ecs-{}-{task_id}-net",&owner[..12])}),
         )
     }
 }
@@ -179,15 +188,20 @@ async fn native_network(tasks: &Tasks, network: &Value) -> Result<Option<Value>,
         .into_iter()
         .next()
         .ok_or_else(|| Error::internal("Missing Docker network inspection"))?;
+    let scope = if network["vpcBridge"] == true {
+        "vpc"
+    } else {
+        "subnet"
+    };
     if saved["Labels"]["aws-emulated.ecs.owner"] != tasks.owner
-        || saved["Labels"]["aws-emulated.ecs.subnet"] != network["subnet"]
+        || saved["Labels"][format!("aws-emulated.ecs.{scope}")] != network[scope]
         || !saved["IPAM"]["Config"]
             .as_array()
             .is_some_and(|v| v.iter().any(|v| v["Subnet"] == network["cidr"]))
     {
         return Err(Error::new(
             "ContainerOwnershipConflict",
-            "Docker network does not match the task subnet owner",
+            "Docker network does not match the task network owner",
         ));
     }
     Ok(Some(saved))
@@ -205,13 +219,18 @@ pub(super) async fn prepare(tasks: &Tasks, task: &Value, internal: &Value) -> Re
                 "Task bridge network was removed",
             ));
         }
+        let scope = if network["vpcBridge"] == true {
+            "vpc"
+        } else {
+            "subnet"
+        };
         let args = vec![
             "network".into(),
             "create".into(),
             "--label".into(),
             format!("aws-emulated.ecs.owner={}", tasks.owner),
             "--label".into(),
-            format!("aws-emulated.ecs.subnet={}", required(network, "subnet")?),
+            format!("aws-emulated.ecs.{scope}={}", required(network, scope)?),
             "--subnet".into(),
             required(network, "cidr")?.into(),
             required(network, "name")?.into(),

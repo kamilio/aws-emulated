@@ -98,7 +98,7 @@ def test_container_dns_vpc_scope_external_names_dynamic_zones_helper_loss_and_re
     value=record('app.added.internal',values=('192.0.2.11',));change(r53,added,('CREATE',value))
     until(lambda:any(any('added.internal' in arg for arg in p['Config']['Cmd']) for p in proxies(owner)))
     assert lookup(native,'app.added.internal')=={'192.0.2.11'}
-    helper=next(p for p in proxies(owner) if p['NetworkSettings']['Networks'].get('aws-emulated-ecs-'+owner[:12]+'-'+subnet))
+    helper=next(p for p in proxies(owner) if p['NetworkSettings']['Networks'].get('aws-emulated-ecs-'+owner[:12]+'-'+vpc))
     mac=next(iter(helper['NetworkSettings']['Networks'].values()))['MacAddress']
     docker('rm','-f',helper['Id'])
     until(lambda:any(p['Name']==helper['Name'] and p['State']['Running'] for p in proxies(owner)))

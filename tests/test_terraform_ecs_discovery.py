@@ -33,6 +33,7 @@ def test_terraform_ecs_cloud_map_registers_native_tasks_import_update_restart_de
     def check(count,port):
         deployed=tasks();instances=cloud.discover_instances(NamespaceName='terraform.internal',ServiceName='app')['Instances']
         assert len(deployed)==len(instances)==count
+        if count==2:assert {t['availabilityZone'] for t in deployed}=={'us-east-1a','us-east-1b'}
         assert {v['InstanceId'] for v in instances}=={t['taskArn'].rsplit('/',1)[1] for t in deployed}
         host,dns_port=dns_address(endpoint)
         assert values(query(host,dns_port,'app.terraform.internal','SRV'))=={f'1 1 {port} '+v['InstanceId']+'.app.terraform.internal.' for v in instances}
