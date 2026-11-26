@@ -36,13 +36,15 @@ resource "aws_ecs_task_definition" "app" {
   requires_compatibilities = ["FARGATE"]
   cpu                      = "256"
   memory                   = "512"
+  volume { name = "scratch" }
   container_definitions = jsonencode([{
-    name       = "app"
-    image      = "public.ecr.aws/lambda/python:3.11"
-    essential  = true
-    memory     = 64
-    entryPoint = ["python3", "-u", "-c"]
-    command    = ["import http.server,os;print(os.environ['ENVIRONMENT'],flush=True);http.server.HTTPServer(('0.0.0.0',8080),http.server.SimpleHTTPRequestHandler).serve_forever()"]
+    mountPoints = [{ sourceVolume = "scratch", containerPath = "/scratch", readOnly = false }]
+    name        = "app"
+    image       = "public.ecr.aws/lambda/python:3.11"
+    essential   = true
+    memory      = 64
+    entryPoint  = ["python3", "-u", "-c"]
+    command     = ["import http.server,os;print(os.environ['ENVIRONMENT'],flush=True);http.server.HTTPServer(('0.0.0.0',8080),http.server.SimpleHTTPRequestHandler).serve_forever()"]
     healthCheck = {
       command  = ["CMD", "python3", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8080')"]
       interval = 5

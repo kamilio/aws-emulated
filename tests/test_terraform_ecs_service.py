@@ -65,8 +65,12 @@ def test_terraform_ecs_service_steady_state_update_import_restart_and_destroy(ru
         assert task['taskDefinitionArn'] == after['definition_arn']
         assert {t['key']: t['value'] for t in task['tags']} == {'ManagedBy': 'Terraform', 'Environment': 'staging'}
         assert docker('exec', task['containers'][0]['runtimeId'], 'printenv', 'ENVIRONMENT').strip() == 'staging'
+    if fixture in ('ecs-dependencies', 'ecs-fargate'):
+        from test_ecs_volumes import volumes
+        assert len(volumes(owner)) == 2
     if fixture == 'ecs-dependencies':
         for task in deployed:
+            assert docker('exec', task['containers'][0]['runtimeId'], 'cat', '/data/index.html') == 'staging'
             init = task['containers'][1]
             assert init['name'] == 'initialize' and init['lastStatus'] == 'STOPPED' and init['exitCode'] == 0
             source = json.loads(docker('inspect', init['runtimeId']))[0]['State']
@@ -106,6 +110,9 @@ def test_terraform_ecs_service_steady_state_update_import_restart_and_destroy(ru
         from test_ecs_secrets import environment
         for task in deployed:
             assert environment(task, ['DB_PASSWORD', 'CONFIG_VALUE']) == {'DB_PASSWORD': 'staging-secret', 'CONFIG_VALUE': 'staging-parameter'}
+    if fixture == 'ecs-fargate':
+        for task in deployed:
+            docker('exec', task['containers'][0]['runtimeId'], 'sh', '-c', 'echo persisted > /scratch/value')
     before_restart = {v['taskArn']: v['containers'][0]['runtimeId'] for v in deployed}
     process.kill(); process.wait(timeout=15); start(emulator)
     settled(api, 'app', cluster='local-service')
@@ -125,11 +132,17 @@ def test_terraform_ecs_service_steady_state_update_import_restart_and_destroy(ru
     if fixture == 'ecs-secrets':
         for task in tasks():
             assert environment(task, ['DB_PASSWORD', 'CONFIG_VALUE']) == {'DB_PASSWORD': 'staging-secret', 'CONFIG_VALUE': 'staging-parameter'}
+    if fixture in ('ecs-dependencies', 'ecs-fargate'):
+        for task in tasks():
+            path, value = ('/data/index.html', 'staging') if fixture == 'ecs-dependencies' else ('/scratch/value', 'persisted')
+            assert docker('exec', task['containers'][0]['runtimeId'], 'cat', path).strip() == value
     run('destroy', '-auto-approve', *variables)
     if fixture in ('ecs-service', 'ecs-dependencies', 'ecs-fargate', 'ecs-secrets'):
         assert logs.describe_log_groups(logGroupNamePrefix=group)['logGroups'] == []
     assert api.list_clusters()['clusterArns'] == []
     empty(owner)
+    if fixture in ('ecs-dependencies', 'ecs-fargate'):
+        until(lambda: not volumes(owner))
     if fixture == 'ecs-role-bridge':
         from test_ecs_credentials import released_bridge
         released_bridge(database,owner)

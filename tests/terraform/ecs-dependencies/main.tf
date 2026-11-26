@@ -33,14 +33,25 @@ resource "aws_ecs_task_definition" "app" {
   family                   = "local-service"
   network_mode             = "bridge"
   requires_compatibilities = ["EC2"]
+  volume {
+    name = "initialized"
+    docker_volume_configuration {
+      scope         = "task"
+      driver        = "local"
+      autoprovision = false
+      labels        = { Environment = var.environment }
+    }
+  }
   container_definitions = jsonencode([{
-    name       = "app"
-    image      = "public.ecr.aws/lambda/python:3.11"
-    essential  = true
-    memory     = 64
-    entryPoint = ["python3", "-u", "-c"]
-    command    = ["import http.server,os;print(os.environ['ENVIRONMENT'],flush=True);http.server.HTTPServer(('0.0.0.0',8080),http.server.SimpleHTTPRequestHandler).serve_forever()"]
-    dependsOn  = [{ containerName = "initialize", condition = "SUCCESS" }]
+    name             = "app"
+    image            = "public.ecr.aws/lambda/python:3.11"
+    essential        = true
+    memory           = 64
+    entryPoint       = ["python3", "-u", "-c"]
+    command          = ["import http.server,os;print(os.environ['ENVIRONMENT'],flush=True);http.server.HTTPServer(('0.0.0.0',8080),http.server.SimpleHTTPRequestHandler).serve_forever()"]
+    mountPoints      = [{ sourceVolume = "initialized", containerPath = "/data", readOnly = true }]
+    workingDirectory = "/data"
+    dependsOn        = [{ containerName = "initialize", condition = "SUCCESS" }]
     healthCheck = {
       command  = ["CMD", "python3", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8080')"]
       interval = 5
@@ -63,8 +74,9 @@ resource "aws_ecs_task_definition" "app" {
     essential    = false
     memory       = 64
     entryPoint   = ["python3", "-u", "-c"]
-    command      = ["import os;print('initialize '+os.environ['ENVIRONMENT'],flush=True)"]
+    command      = ["import os;open('/data/index.html','w').write(os.environ['ENVIRONMENT']);print('initialize '+os.environ['ENVIRONMENT'],flush=True)"]
     environment  = [{ name = "ENVIRONMENT", value = var.environment }]
+    mountPoints  = [{ sourceVolume = "initialized", containerPath = "/data", readOnly = false }]
     startTimeout = 30
     stopTimeout  = 2
   }])
