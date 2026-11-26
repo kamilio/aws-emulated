@@ -1,4 +1,5 @@
 mod chunked;
+mod control;
 mod cors;
 mod encryption;
 mod lifecycle;
@@ -141,6 +142,9 @@ fn dispatch(
     headers: &HeaderMap,
     body: &[u8],
 ) -> Result<Response, Error> {
+    if control::is_request(uri, headers) {
+        return control::dispatch(store, ctx, method, uri, headers, body);
+    }
     let query: BTreeMap<String, String> =
         url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes())
             .into_owned()
