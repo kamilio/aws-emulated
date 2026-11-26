@@ -369,10 +369,17 @@ impl Brokers {
         let mut properties = properties.clone();
         properties["enable_sasl"] = json!(brokers.iter().any(|b| b.kafka_scram.is_some()));
         properties["kafka_enable_authorization"] = json!(false);
-        let remove = ["auto_create_topics_enabled", "default_topic_replications"]
-            .into_iter()
-            .filter(|name| properties.get(*name).is_none())
-            .collect::<Vec<_>>();
+        let remove = [
+            "auto_create_topics_enabled",
+            "default_topic_replications",
+            "default_topic_partitions",
+            "log_retention_ms",
+            "retention_bytes",
+            "kafka_batch_max_bytes",
+        ]
+        .into_iter()
+        .filter(|name| properties.get(*name).is_none())
+        .collect::<Vec<_>>();
         let response = self
             .http
             .put(format!(
@@ -1003,6 +1010,8 @@ fn configuration_properties(
             .map_err(|_| bad("Invalid server properties"))?;
         let text =
             std::str::from_utf8(&bytes).map_err(|_| bad("Server properties must be UTF-8"))?;
+        // Kafka chooses milliseconds before minutes before hours, regardless of line order.
+        let mut retention = [None; 3];
         for line in text
             .lines()
             .map(str::trim)
@@ -1028,6 +1037,57 @@ fn configuration_properties(
                             .map_err(|_| bad("Invalid default.replication.factor"))?
                     );
                 }
+                "num.partitions" | "message.max.bytes" => {
+                    let number = value
+                        .trim()
+                        .parse::<i32>()
+                        .ok()
+                        .filter(|number| {
+                            *number >= if key.trim() == "num.partitions" { 1 } else { 0 }
+                        })
+                        .ok_or_else(|| bad(format!("Invalid {}", key.trim())))?;
+                    let property = if key.trim() == "num.partitions" {
+                        "default_topic_partitions"
+                    } else {
+                        "kafka_batch_max_bytes"
+                    };
+                    properties[property] = json!(number);
+                }
+                "log.retention.bytes" => {
+                    let number = value
+                        .trim()
+                        .parse::<i64>()
+                        .ok()
+                        .filter(|number| *number >= -1)
+                        .ok_or_else(|| bad("Invalid log.retention.bytes"))?;
+                    properties["retention_bytes"] = if number == -1 {
+                        Value::Null
+                    } else {
+                        json!(number)
+                    };
+                }
+                "log.retention.hours" | "log.retention.minutes" | "log.retention.ms" => {
+                    let (index, multiplier) = match key.trim() {
+                        "log.retention.hours" => (0, 3_600_000),
+                        "log.retention.minutes" => (1, 60_000),
+                        _ => (2, 1),
+                    };
+                    let number = value
+                        .trim()
+                        .parse::<i64>()
+                        .ok()
+                        .filter(|number| {
+                            *number >= -1 && (index == 2 || *number <= i32::MAX as i64)
+                        })
+                        .ok_or_else(|| bad(format!("Invalid {}", key.trim())))?;
+                    retention[index] = Some(if number == -1 {
+                        -1
+                    } else {
+                        number
+                            .checked_mul(multiplier)
+                            .ok_or_else(|| bad(format!("Invalid {}", key.trim())))?
+                    });
+                }
                 _ => {
                     return Err(Error::unsupported(&format!(
                         "Kafka server property {}",
@@ -1035,6 +1095,9 @@ fn configuration_properties(
                     )));
                 }
             }
+        }
+        if let Some(value) = retention.into_iter().rev().flatten().next() {
+            properties["log_retention_ms"] = json!(value);
         }
     }
     Ok(properties)

@@ -50,6 +50,10 @@ module "cluster" {
   configuration_server_properties = {
     "auto.create.topics.enable"  = tostring(var.auto_create_topics)
     "default.replication.factor" = "1"
+    "num.partitions"             = "3"
+    "log.retention.hours"        = "168"
+    "log.retention.bytes"        = "67108864"
+    "message.max.bytes"          = "2097152"
   }
   tags = { Environment = var.environment }
 }
