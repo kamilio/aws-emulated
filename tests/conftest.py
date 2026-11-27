@@ -15,6 +15,10 @@ from botocore.config import Config
 from botocore.exceptions import ClientError
 
 
+def pytest_configure():
+    Path(".work").mkdir(exist_ok=True)
+
+
 @pytest.fixture
 def name():
     return f"rust-compat-{uuid.uuid4().hex[:12]}"
