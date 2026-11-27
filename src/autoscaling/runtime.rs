@@ -165,6 +165,7 @@ pub(crate) fn recover(app: &App) -> Result<(), Error> {
 fn claim(app: &App) -> Result<Option<Job>, Error> {
     let mut db = app.store.lock()?;
     let tx = db.transaction()?;
+    schedules::tick(&tx, &app.endpoint, chrono::Utc::now().timestamp())?;
     let rows = {
         let mut statement = tx.prepare(
             "SELECT account,region,name,document,internal FROM autoscaling_groups ORDER BY name",

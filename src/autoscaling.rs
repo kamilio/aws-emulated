@@ -1,4 +1,5 @@
 mod runtime;
+mod schedules;
 #[cfg(feature = "elbv2")]
 mod targets;
 pub(crate) use runtime::{monitor, recover};
@@ -386,6 +387,9 @@ pub(crate) fn handle(
     let mut db = app.store.lock()?;
     let tx = db.transaction()?;
     let result = match action {
+        "PutScheduledUpdateGroupAction" | "DeleteScheduledAction" | "DescribeScheduledActions" => {
+            schedules::handle(&tx, ctx, action, input)?
+        }
         "CreateAutoScalingGroup" => {
             let name = required(input, "AutoScalingGroupName")?;
             if name.len() > 255 || name.chars().any(char::is_control) || name.starts_with("arn:") {
@@ -498,12 +502,15 @@ pub(crate) fn handle(
                             "Launch".into(),
                             "Terminate".into(),
                             "ReplaceUnhealthy".into(),
+                            "ScheduledActions".into(),
                         ];
                     }
-                    if processes
-                        .iter()
-                        .any(|p| !matches!(p.as_str(), "Launch" | "Terminate" | "ReplaceUnhealthy"))
-                    {
+                    if processes.iter().any(|p| {
+                        !matches!(
+                            p.as_str(),
+                            "Launch" | "Terminate" | "ReplaceUnhealthy" | "ScheduledActions"
+                        )
+                    }) {
                         return Err(Error::unsupported("Scaling process"));
                     }
                     let suspended = group["SuspendedProcesses"]
@@ -675,7 +682,7 @@ pub(crate) fn handle(
             json!({})
         }
         "DescribeScalingProcessTypes" => {
-            json!({"Processes":[{"ProcessName":"Launch"},{"ProcessName":"Terminate"},{"ProcessName":"ReplaceUnhealthy"}]})
+            json!({"Processes":[{"ProcessName":"Launch"},{"ProcessName":"Terminate"},{"ProcessName":"ReplaceUnhealthy"},{"ProcessName":"ScheduledActions"}]})
         }
         "DescribeTerminationPolicyTypes" => {
             json!({"TerminationPolicyTypes":["Default","OldestInstance","NewestInstance"]})

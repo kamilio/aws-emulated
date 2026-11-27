@@ -120,7 +120,12 @@ impl Store {
         CREATE TABLE IF NOT EXISTS autoscaling_activities (
             id TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,group_name TEXT NOT NULL,document TEXT NOT NULL
         );
-        CREATE INDEX IF NOT EXISTS autoscaling_activity_scope ON autoscaling_activities(account,region,group_name);")?;
+        CREATE INDEX IF NOT EXISTS autoscaling_activity_scope ON autoscaling_activities(account,region,group_name);
+        CREATE TABLE IF NOT EXISTS autoscaling_schedules (
+            account TEXT NOT NULL,region TEXT NOT NULL,group_name TEXT NOT NULL,name TEXT NOT NULL,document TEXT NOT NULL,due INTEGER,
+            PRIMARY KEY(account,region,group_name,name),
+            FOREIGN KEY(account,region,group_name) REFERENCES autoscaling_groups(account,region,name) ON DELETE CASCADE
+        );")?;
         #[cfg(feature = "apigatewayv2")]
         connection.execute_batch(
             "CREATE TABLE IF NOT EXISTS apigateway_apis (
