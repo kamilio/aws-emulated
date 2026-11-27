@@ -4,6 +4,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+mod public;
 mod reference;
 
 /// Open Parameter Store as an Axum router without other AWS services.
@@ -153,9 +154,16 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
             for filter in &filters {
                 matches_filter(&json!({}), filter, path.is_some())?;
             }
+            let mut parameters = rows
+                .into_iter()
+                .map(|row| serde_json::from_str::<Value>(&row))
+                .collect::<Result<Vec<_>, _>>()?;
+            if path.is_some() {
+                parameters.extend(public::list(ctx));
+                parameters.sort_by(|a, b| a["Name"].as_str().cmp(&b["Name"].as_str()));
+            }
             let mut result = Vec::new();
-            for row in rows {
-                let parameter: Value = serde_json::from_str(&row)?;
+            for parameter in parameters {
                 let name = required(&parameter, "Name")?;
                 if let Some(path) = path {
                     let prefix = format!("{path}/");
@@ -524,7 +532,17 @@ fn selected(
         ctx.region,
         ctx.account
     );
-    let name = if requested.starts_with("arn:") {
+    let public_prefix = format!("arn:{}:ssm:{}::parameter/", ctx.partition(), ctx.region);
+    let name = if let Some(bare) = requested.strip_prefix(&public_prefix) {
+        let (base, _) = bare.split_once(':').unwrap_or((bare, ""));
+        if public::get(ctx, &format!("/{base}")).is_none() {
+            return Err(Error::new(
+                "ParameterNotFound",
+                "The public parameter does not exist",
+            ));
+        }
+        format!("/{bare}")
+    } else if requested.starts_with("arn:") {
         let bare = requested.strip_prefix(&prefix).ok_or_else(|| {
             Error::new(
                 "ParameterNotFound",
@@ -545,8 +563,11 @@ fn selected(
         .rsplit_once(':')
         .map(|(name, selector)| (name, Some(selector)))
         .unwrap_or((&name, None));
-    let parameter = load(db, ctx, name)?;
-    let history = versions(db, ctx, name)?;
+    let (parameter, history) = if let Some(parameter) = public::get(ctx, name) {
+        (parameter.clone(), vec![parameter])
+    } else {
+        (load(db, ctx, name)?, versions(db, ctx, name)?)
+    };
     let version = history
         .into_iter()
         .find(|value| {

@@ -280,3 +280,15 @@ def test_encrypted_pending_task_waits_for_kms_module(runtime, emulator, kind):
     task = wait(api, task_arn, 'RUNNING')
     assert environment(task, ['PRIVATE']) == {'PRIVATE': 'encrypted-private'}
     api.stop_task(cluster='app', task=task_arn); wait(api, task_arn, 'STOPPED'); empty(owner)
+
+
+def test_public_ssm_parameters_by_name_and_accountless_cross_region_arn(runtime):
+    _, endpoint, _, owner = runtime
+    api = client(endpoint); api.create_cluster(clusterName='app')
+    name = '/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64'
+    public = service(endpoint, 'ssm', region='eu-west-1').get_parameter(Name=name)['Parameter']
+    definition(api, containerDefinitions=[container({'LOCAL':name, 'REMOTE':public['ARN']+':1'})])
+    arn = api.run_task(cluster='app',taskDefinition='app')['tasks'][0]['taskArn']
+    task = wait(api,arn,'RUNNING')
+    assert environment(task,['LOCAL','REMOTE']) == {'LOCAL':public['Value'],'REMOTE':public['Value']}
+    api.stop_task(cluster='app',task=arn);wait(api,arn,'STOPPED');empty(owner)

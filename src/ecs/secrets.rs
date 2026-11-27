@@ -104,7 +104,10 @@ fn read(store: &Store, task: &str, reference: &str) -> Result<String, Error> {
         if parts.len() != 6
             || parts[1] != task_parts[1]
             || parts[3].is_empty()
-            || parts[4] != ctx.account
+            || (parts[4] != ctx.account
+                && !(parts[4].is_empty()
+                    && parts[2] == "ssm"
+                    && parts[5].starts_with("parameter/aws/service/")))
         {
             return Err(invalid(
                 "Secret ARN must belong to the task's account and partition",
