@@ -20,7 +20,7 @@ required-features = ["sqs"]
 
 [features]
 default = ["firehose", "ses", "scheduler", "cognito", "servicediscovery", "applicationautoscaling", "ecr", "ecs", "cli", "s3", "sqs", "ec2", "autoscaling", "elbv2", "acm", "route53", "elasticache", "msk", "sts", "kms", "secretsmanager", "iam", "ssm", "sns", "dynamodb", "kinesis", "lambda", "logs", "rds", "cloudwatch", "eventbridge", "stepfunctions", "apigatewayv2"]
-firehose = ["dep:base64", "dep:chrono", "dep:chrono-tz", "dep:flate2", "dep:zip", "dep:snap"]
+firehose = ["dep:prost", "dep:base64", "dep:chrono", "dep:chrono-tz", "dep:flate2", "dep:zip", "dep:snap"]
 ses = ["dep:base64", "dep:chrono", "dep:quick-xml", "dep:percent-encoding", "dep:mailparse", "dep:handlebars"]
 scheduler = ["dep:chrono", "dep:chrono-tz", "dep:croner", "dep:regex", "dep:base64", "dep:sha2", "dep:percent-encoding"]
 cognito = ["dep:chrono", "dep:bigdecimal", "dep:base64", "dep:ring", "dep:rsa", "dep:rand"]
@@ -60,6 +60,7 @@ stepfunctions = ["dep:base64", "dep:chrono", "dep:sha2", "dep:regex", "dep:serde
 apigatewayv2 = ["dep:base64", "dep:chrono", "dep:percent-encoding", "dep:reqwest", "dep:serde_yaml_ng", "dep:ring"]
 
 [dependencies]
+prost = { version = "0.14", optional = true }
 mailparse = { version = "0.16", optional = true }
 handlebars = { version = "6", default-features = false, optional = true }
 pkcs8 = { version = "0.10", features = ["encryption", "pem", "std"], optional = true }

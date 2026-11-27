@@ -3,6 +3,7 @@ use super::*;
 /// Flush due buffers. Object writes and record deletion share a SQLite transaction.
 pub fn tick(store: &Store) -> Result<usize, Error> {
     let mut db = store.lock()?;
+    super::source::poll(&mut db)?;
     let ids = {
         let mut stmt=db.prepare("SELECT id FROM firehose_streams WHERE retry_at<=?1 AND EXISTS(SELECT 1 FROM firehose_records WHERE stream=firehose_streams.id) ORDER BY id")?;
         stmt.query_map([now()], |r| r.get::<_, i64>(0))?
