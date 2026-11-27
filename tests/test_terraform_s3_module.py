@@ -7,14 +7,20 @@ from pathlib import Path
 
 import boto3
 import requests
+import pytest
 
 
-def test_standard_s3_module_apply_import_update_restart_and_destroy(emulator, tmp_path):
+@pytest.mark.parametrize("version", ["6.70.0", "6.74.0"])
+def test_standard_s3_module_apply_import_update_restart_and_destroy(emulator, tmp_path, version):
     binary = os.environ.get("AWS_MOCK_S3_STS_BINARY")
     process, endpoint, database = emulator(executable=binary)
     terraform = str(Path(".tools/terraform").resolve())
     work = tmp_path / "terraform"
     shutil.copytree("tests/terraform/s3-module", work, ignore=shutil.ignore_patterns(".terraform", "terraform.tfstate*"))
+    if version != "6.70.0":
+        main = work / "main.tf"
+        main.write_text(main.read_text().replace("= 6.70.0", "= " + version))
+        shutil.copyfile(Path("tests/terraform/provider-compatibility") / (version + ".lock.hcl"), work / ".terraform.lock.hcl")
     variables = ["-var=endpoint=" + endpoint]
     s3 = boto3.client("s3", endpoint_url=endpoint, region_name="us-east-1", aws_access_key_id="test", aws_secret_access_key="test")
 
