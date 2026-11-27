@@ -10,7 +10,7 @@ from botocore.exceptions import ClientError
 from test_instances import ec2_client, vm_tools, wait_application
 from test_ebs_snapshots import snapshot
 from test_ec2_images import registration, rejected
-from test_ebs_attachments import network, guest_disks
+from test_ebs_attachments import network, guest_disks, guest_request
 from test_ebs_volumes import disk_io
 
 
@@ -64,9 +64,18 @@ def test_registered_image_boots_without_mapped_ami_and_survives_deregistration(e
     if template:
         volumes = {v['VolumeId']: v for v in api.describe_volumes()['Volumes']}
         assert volumes[mappings['/dev/xvda1']]['Size'] == 9 and volumes[mappings['/dev/xvda1']]['VolumeType'] == 'gp2'
+        # Persist guest writes before the hard crash; dirty guest memory is not disk state.
+        disk = mappings['/dev/sdg']
+        guest_request(session, address, disk, 'format')
+        guest_request(session, address, disk, 'mount')
+        guest_request(session, address, disk, 'write', value='registered image data')
+        guest_request(session, address, disk, 'unmount')
         process.kill(); process.wait(timeout=10); emulator(executable=binary)
         api = ec2_client(endpoint)
         assert json.loads(wait_application(address, api, iid))['root_identity'] == identity
+        guest_request(session, address, disk, 'mount')
+        assert guest_request(session, address, disk, 'read')['value'] == 'registered image data'
+        guest_request(session, address, disk, 'unmount')
     else:
         api.stop_instances(InstanceIds=[iid], Force=True)
         disk_io(qemu_img, root / mappings['/dev/sdf'] / 'volume.qcow2', 'read -P 0x73 4096 4096')
