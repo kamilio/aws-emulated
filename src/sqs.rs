@@ -294,6 +294,20 @@ pub async fn handle(
                             params![queue.id, time],
                         )?;
                     }
+                    if fifo(&queue)
+                        && let Some(delay) = changes.get("DelaySeconds")
+                    {
+                        let delay = delay.parse::<i64>().expect("validated delay");
+                        let retention = attributes["MessageRetentionPeriod"]
+                            .parse::<i64>()
+                            .expect("validated retention");
+                        // A FIFO delay change applies from arrival in this queue, until
+                        // its first delivery here. Dead letters retain an older sent time.
+                        tx.execute(
+                            "UPDATE messages SET available=expires-?1+?2 WHERE queue=?3 AND queue_receives=0",
+                            params![retention * 1000, delay * 1000, queue.id],
+                        )?;
+                    }
                     tx.execute(
                         "UPDATE queues SET attributes=?1, modified=?2 WHERE id=?3",
                         params![serde_json::to_string(&attributes)?, now() / 1000, queue.id],
