@@ -104,6 +104,51 @@ fn dimensions(instance: &Value) -> Value {
     json!(sets)
 }
 
+// Read persisted group state even when Auto Scaling is omitted from the build.
+// Its existing instances and their CloudWatch collection can continue running.
+fn group_warmup(db: &Connection, ctx: &Context, id: &str, sets: &Value) -> Result<f64, Error> {
+    let Some(name) = sets
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|d| d[0]["Name"] == "AutoScalingGroupName")
+        .and_then(|d| d[0]["Value"].as_str())
+    else {
+        return Ok(0.0);
+    };
+    let exists: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='autoscaling_groups')", [], |r| r.get(0))?;
+    if !exists {
+        return Ok(0.0);
+    }
+    let row: Option<(String, String)> = db.query_row("SELECT document,internal FROM autoscaling_groups WHERE account=?1 AND region=?2 AND name=?3", params![ctx.account,ctx.region,name], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+    let Some((group, internal)) = row else {
+        return Ok(0.0);
+    };
+    let group: Value = serde_json::from_str(&group)?;
+    let internal: Value = serde_json::from_str(&internal)?;
+    if internal["deleting"] == true
+        || !group["Instances"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|m| m["InstanceId"] == id && m["LifecycleState"] == "InService")
+    {
+        return Ok(f64::INFINITY);
+    }
+    // A policy launch retains its own warmup deadline. With no configured warmup,
+    // ordinary launches contribute immediately; do not invent a default delay.
+    Ok(internal["memberWarmups"][id]
+        .as_i64()
+        .or_else(|| {
+            Some(
+                internal["memberTimes"][id]
+                    .as_i64()?
+                    .saturating_add(group["DefaultInstanceWarmup"].as_i64()?),
+            )
+        })
+        .unwrap_or(0) as f64)
+}
+
 /// The private guest transport uses the same per-instance capability as cloud-init.
 /// It is independent of IMDS being enabled and cannot be reached through IMDS paths.
 pub fn request(store: &Store, method: &Method, uri: &Uri, body: &[u8]) -> Option<Response> {
@@ -160,7 +205,8 @@ fn ingest(
     } else {
         300
     };
-    let dimensions = dimensions(instance).to_string();
+    let sets = dimensions(instance);
+    let dimensions = sets.to_string();
     let previous: Option<(String,String)>=db.query_row("SELECT document,published FROM ec2_metric_samples WHERE account=?1 AND region=?2 AND instance=?3",params![ctx.account,ctx.region,id],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
     let (previous, published): (Value, Value) = previous
         .map(|(a, b)| Ok::<_, Error>((serde_json::from_str(&a)?, serde_json::from_str(&b)?)))
@@ -220,10 +266,22 @@ fn ingest(
         return Ok(());
     };
     let until = published[period.to_string()].as_f64().unwrap_or(0.0);
+    let warmup = group_warmup(db, ctx, id, &sets)?;
     let mut cursor = start;
     while cursor < now {
         let slot = (cursor / period as f64).floor() as i64 * period;
-        let end = now.min((slot + period) as f64);
+        let mut end = now.min((slot + period) as f64);
+        let mut selected = sets.clone();
+        if cursor < warmup {
+            // Split at the exact saved deadline. Instance/image/type series keep
+            // the whole observation while the group receives only its eligible part.
+            end = end.min(warmup);
+            selected
+                .as_array_mut()
+                .expect("dimension sets")
+                .retain(|d| d[0]["Name"] != "AutoScalingGroupName");
+        }
+        let dimensions = selected.to_string();
         let weight = end - cursor;
         if slot as f64 >= until {
             db.execute("INSERT INTO ec2_metric_buckets(account,region,instance,period,slot,dimensions,weight,cpu_sum,cpu_min,cpu_max,bytes_in,bytes_out) VALUES(?1,?2,?3,?4,?5,?6,?7,?7*?8,?8,?8,?9,?10) ON CONFLICT(account,region,instance,period,slot,dimensions) DO UPDATE SET weight=weight+excluded.weight,cpu_sum=cpu_sum+excluded.cpu_sum,cpu_min=MIN(cpu_min,excluded.cpu_min),cpu_max=MAX(cpu_max,excluded.cpu_max),bytes_in=bytes_in+excluded.bytes_in,bytes_out=bytes_out+excluded.bytes_out",params![ctx.account,ctx.region,id,period,slot,dimensions,weight,cpu,bytes[0] as f64*weight/(now-start),bytes[1] as f64*weight/(now-start)])?;
@@ -244,7 +302,7 @@ pub fn publish(store: &Store) -> Result<(), Error> {
         [now - 14.0 * 86400.0],
     )?;
     let rows = {
-        let mut stmt=tx.prepare("SELECT b.account,b.region,b.instance,b.period,b.slot,b.dimensions,b.weight,b.cpu_sum,b.cpu_min,b.cpu_max,b.bytes_in,b.bytes_out FROM ec2_metric_buckets b JOIN ec2_metric_samples s ON s.account=b.account AND s.region=b.region AND s.instance=b.instance JOIN ec2_resources i ON i.account=b.account AND i.region=b.region AND i.kind='instance' AND i.id=b.instance WHERE b.slot+b.period<=?1 AND (json_extract(s.document,'$.at')>=b.slot+b.period OR json_extract(i.document,'$.instanceState.name')!='running' OR json_extract(s.document,'$.at')<?1-120) ORDER BY b.slot LIMIT 128")?;
+        let mut stmt=tx.prepare("WITH due AS (SELECT b.account,b.region,b.instance,b.period,b.slot FROM ec2_metric_buckets b JOIN ec2_metric_samples s ON s.account=b.account AND s.region=b.region AND s.instance=b.instance JOIN ec2_resources i ON i.account=b.account AND i.region=b.region AND i.kind='instance' AND i.id=b.instance WHERE b.slot+b.period<=?1 AND (json_extract(s.document,'$.at')>=b.slot+b.period OR json_extract(i.document,'$.instanceState.name')!='running' OR json_extract(s.document,'$.at')<?1-120) GROUP BY b.account,b.region,b.instance,b.period,b.slot ORDER BY b.slot LIMIT 128) SELECT b.account,b.region,b.instance,b.period,b.slot,b.dimensions,b.weight,b.cpu_sum,b.cpu_min,b.cpu_max,b.bytes_in,b.bytes_out FROM ec2_metric_buckets b JOIN due USING(account,region,instance,period,slot)")?;
         stmt.query_map([now], |r| {
             Ok((
                 r.get::<_, String>(0)?,
@@ -265,9 +323,29 @@ pub fn publish(store: &Store) -> Result<(), Error> {
         })?
         .collect::<Result<Vec<_>, _>>()?
     };
-    for (account, region, id, period, slot, raw, [weight, sum, min, max, bytes_in, bytes_out]) in
-        rows
-    {
+    // A warmup boundary may split one instance window into several dimension
+    // sets. Merge each series before publication so Network Average/SampleCount
+    // still describe one byte total per instance and period, including old buckets.
+    let mut windows = BTreeMap::<_, BTreeMap<String, [f64; 6]>>::new();
+    for (account, region, id, period, slot, raw, values) in rows {
+        let series = windows
+            .entry((account, region, id, period, slot))
+            .or_default();
+        for dimensions in serde_json::from_str::<Vec<Value>>(&raw)? {
+            series
+                .entry(dimensions.to_string())
+                .and_modify(|v| {
+                    v[0] += values[0];
+                    v[1] += values[1];
+                    v[2] = v[2].min(values[2]);
+                    v[3] = v[3].max(values[3]);
+                    v[4] += values[4];
+                    v[5] += values[5];
+                })
+                .or_insert(values);
+        }
+    }
+    for ((account, region, id, period, slot), series) in windows {
         let ctx = Context {
             account,
             region,
@@ -275,9 +353,9 @@ pub fn publish(store: &Store) -> Result<(), Error> {
             identity: None,
             access_key: String::new(),
         };
-        let sets: Vec<Value> = serde_json::from_str(&raw)?;
         let mut data = Vec::new();
-        for dimensions in sets {
+        for (raw, [weight, sum, min, max, bytes_in, bytes_out]) in series {
+            let dimensions: Value = serde_json::from_str(&raw)?;
             // Weight CPU observations by measured duration, independently of vCPU
             // count. This preserves averages across partial windows and instances.
             data.push(json!({"MetricName":"CPUUtilization","Dimensions":dimensions,"Timestamp":slot,"Unit":"Percent","StorageResolution":60,"StatisticValues":{"SampleCount":weight/20.0,"Sum":sum/20.0,"Minimum":min,"Maximum":max}}));
@@ -288,7 +366,7 @@ pub fn publish(store: &Store) -> Result<(), Error> {
         crate::cloudwatch::put(&tx, &ctx, &json!({"Namespace":"AWS/EC2","MetricData":data}))?;
         let path = format!("$.\"{period}\"");
         tx.execute("UPDATE ec2_metric_samples SET published=json_set(published,?4,MAX(COALESCE(json_extract(published,?4),0),?5)) WHERE account=?1 AND region=?2 AND instance=?3",params![ctx.account,ctx.region,id,path,slot+period])?;
-        tx.execute("DELETE FROM ec2_metric_buckets WHERE account=?1 AND region=?2 AND instance=?3 AND period=?4 AND slot=?5 AND dimensions=?6",params![ctx.account,ctx.region,id,period,slot,raw])?;
+        tx.execute("DELETE FROM ec2_metric_buckets WHERE account=?1 AND region=?2 AND instance=?3 AND period=?4 AND slot=?5",params![ctx.account,ctx.region,id,period,slot])?;
     }
     tx.commit()?;
     Ok(())
@@ -440,6 +518,112 @@ mod tests {
                 (anchor + 120) as f64,
             );
             assert_eq!(pending(&store), 0);
+            drop(store);
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[cfg(feature = "autoscaling")]
+    #[test]
+    fn group_warmup_splits_observations_without_losing_instance_metrics() {
+        for detailed in [false, true] {
+            let (store, ctx, instance, root) = setup(detailed);
+            let anchor = (clock() as i64 / 300) * 300 - 900;
+            let group = json!({"DefaultInstanceWarmup":1000,"Instances":[{"InstanceId":"i-test","LifecycleState":"InService"}]});
+            let internal =
+                json!({"memberTimes":{"i-test":anchor},"memberWarmups":{"i-test":anchor+30}});
+            store.lock().unwrap().execute("INSERT INTO autoscaling_groups(account,region,name,document,internal) VALUES(?1,?2,'workers',?3,?4)", params![ctx.account,ctx.region,group.to_string(),internal.to_string()]).unwrap();
+            add(
+                &store,
+                &ctx,
+                &instance,
+                &sample(10, 100, 900, 1000, 2000),
+                (anchor + 10) as f64,
+            );
+            // Persisted policy warmup overrides the group's longer default and survives reopening.
+            drop(store);
+            let store = Store::open(&root.join("state.sqlite")).unwrap();
+            add(
+                &store,
+                &ctx,
+                &instance,
+                &sample(50, 300, 1100, 3000, 6000),
+                (anchor + 50) as f64,
+            );
+            assert_eq!(pending(&store), 2);
+            let period = if detailed { 60 } else { 300 };
+            for index in 1..128 {
+                store.lock().unwrap().execute("INSERT INTO ec2_metric_buckets SELECT account,region,instance,period,?1,dimensions,weight,cpu_sum,cpu_min,cpu_max,bytes_in,bytes_out FROM ec2_metric_buckets WHERE slot=?2 LIMIT 1", params![anchor-index*period,anchor]).unwrap();
+            }
+            assert_eq!(pending(&store), 129);
+            publish(&store).unwrap();
+            assert_eq!(pending(&store), 0); // All parts of each of the 128 windows publish together.
+            publish(&store).unwrap();
+            let own = json!([{"Name":"InstanceId","Value":"i-test"}]);
+            let shared = json!([{"Name":"AutoScalingGroupName","Value":"workers"}]);
+            assert_eq!(
+                points(&store, &ctx, anchor, "NetworkIn", own.clone())[0]["Sum"],
+                2000.0
+            );
+            assert_eq!(
+                points(&store, &ctx, anchor, "NetworkIn", shared.clone())[0]["Sum"],
+                1000.0
+            );
+            assert_eq!(
+                points(&store, &ctx, anchor, "NetworkOut", shared.clone())[0]["Sum"],
+                2000.0
+            );
+            assert_eq!(
+                points(&store, &ctx, anchor, "NetworkIn", own.clone())[0]["SampleCount"],
+                1.0
+            );
+            assert_eq!(
+                points(&store, &ctx, anchor, "NetworkIn", own.clone())[0]["Average"],
+                2000.0
+            );
+            let cpu = points(&store, &ctx, anchor, "CPUUtilization", own);
+            let group_cpu = points(&store, &ctx, anchor, "CPUUtilization", shared);
+            assert_eq!(cpu[0]["SampleCount"], 2.0);
+            assert_eq!(group_cpu[0]["SampleCount"], 1.0);
+            assert_eq!(cpu[0]["Average"], group_cpu[0]["Average"]);
+            assert_eq!(group_cpu[0]["Average"], 50.0);
+            let db = store.lock().unwrap();
+            assert_eq!(
+                group_warmup(&db, &ctx, "i-test", &dimensions(&instance)).unwrap(),
+                (anchor + 30) as f64
+            );
+            let mut other = ctx.clone();
+            other.region = "eu-west-1".into();
+            assert_eq!(
+                group_warmup(&db, &other, "i-test", &dimensions(&instance)).unwrap(),
+                0.0
+            );
+            other = ctx.clone();
+            other.account = "111122223333".into();
+            assert_eq!(
+                group_warmup(&db, &other, "i-test", &dimensions(&instance)).unwrap(),
+                0.0
+            );
+            db.execute(
+                "UPDATE autoscaling_groups SET internal=json_remove(internal,'$.memberWarmups')",
+                [],
+            )
+            .unwrap();
+            assert_eq!(
+                group_warmup(&db, &ctx, "i-test", &dimensions(&instance)).unwrap(),
+                (anchor + 1000) as f64
+            );
+            db.execute("UPDATE autoscaling_groups SET document=json_remove(document,'$.DefaultInstanceWarmup')", []).unwrap();
+            assert_eq!(
+                group_warmup(&db, &ctx, "i-test", &dimensions(&instance)).unwrap(),
+                0.0
+            );
+            db.execute("UPDATE autoscaling_groups SET document=json_set(document,'$.Instances[0].LifecycleState','Terminating')", []).unwrap();
+            assert_eq!(
+                group_warmup(&db, &ctx, "i-test", &dimensions(&instance)).unwrap(),
+                f64::INFINITY
+            );
+            drop(db);
             drop(store);
             std::fs::remove_dir_all(root).unwrap();
         }
