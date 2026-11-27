@@ -3,10 +3,18 @@ mod aliases;
 mod code;
 mod events;
 mod image;
-#[cfg(any(feature = "stepfunctions", feature = "apigatewayv2"))]
+#[cfg(any(
+    feature = "stepfunctions",
+    feature = "apigatewayv2",
+    feature = "apigateway"
+))]
 mod invocation;
 mod layers;
-#[cfg(any(feature = "stepfunctions", feature = "apigatewayv2"))]
+#[cfg(any(
+    feature = "stepfunctions",
+    feature = "apigatewayv2",
+    feature = "apigateway"
+))]
 pub(crate) use invocation::Invocation as ServiceInvocation;
 mod policy;
 mod urls;
