@@ -41,6 +41,7 @@ def test_secrets_selectors_parameters_rotation_precedence_and_restart(runtime, e
     remote_ssm.put_parameter(Name='/remote/config', Type='String', Value='remote-parameter')
     remote_parameter = remote_ssm.get_parameter(Name='/remote/config')['Parameter']['ARN']
     references = {'REMOTE_PARAMETER': remote_parameter, 'WHOLE': arn, 'PASSWORD': arn + ':password::', 'PREVIOUS': arn + ':password:AWSPREVIOUS:', 'PINNED': arn + ':password::' + created['VersionId'], 'BOTH': arn + ':password:AWSCURRENT:' + latest['VersionId'], 'NUMBER': arn + ':number::', 'SMALL': arn + ':small::', 'NULL': arn + ':null::', 'OBJECT': arn + ':object::', 'BLANK': arn + ':blank::', 'PARAMETER': '/app/password', 'LABEL': parameter + ':stable', 'VERSION': '/app/password:1', 'REMOTE': remote}
+    references.update({'SSM_CURRENT':'/aws/reference/secretsmanager/task-config','SSM_PINNED':'/aws/reference/secretsmanager/task-config:'+created['VersionId']})
     value = container(references, environment=[{'name': 'PASSWORD', 'value': 'ordinary'}, {'name': 'UNCHANGED', 'value': 'ordinary'}])
     definition(api, containerDefinitions=[value])
     request = dict(cluster='app', taskDefinition='app', overrides={'containerOverrides': [{'name': 'app', 'environment': [{'name': 'PASSWORD', 'value': 'override'}, {'name': 'UNCHANGED', 'value': 'override'}]}]})
@@ -48,6 +49,7 @@ def test_secrets_selectors_parameters_rotation_precedence_and_restart(runtime, e
     keys = list(references) + ['UNCHANGED']
     actual = environment(task, keys)
     expected = {'REMOTE_PARAMETER': 'remote-parameter', 'WHOLE': json.dumps(dict(initial, password='private-current')), 'PASSWORD': 'private-current', 'PREVIOUS': initial['password'], 'PINNED': initial['password'], 'BOTH': 'private-current', 'NUMBER': '1e+07', 'SMALL': '1e-05', 'NULL': '<nil>', 'OBJECT': 'map[a:[value 2] x:true]', 'BLANK': '', 'PARAMETER': 'parameter-current', 'LABEL': 'parameter-first', 'VERSION': 'parameter-first', 'REMOTE': 'remote-value', 'UNCHANGED': 'override'}
+    expected.update({'SSM_CURRENT':json.dumps(dict(initial,password='private-current')),'SSM_PINNED':raw})
     assert actual == expected
     secrets.put_secret_value(SecretId=arn, SecretString=json.dumps(dict(initial, password='private-rotated')))
     ssm.put_parameter(Name='/app/password', Type='SecureString', Value='parameter-rotated', KeyId=key, Overwrite=True)
@@ -64,6 +66,7 @@ def test_secrets_selectors_parameters_rotation_precedence_and_restart(runtime, e
     definition(api, containerDefinitions=[container(references)])
     fresh = api.run_task(cluster='app', taskDefinition='app')['tasks'][0]['taskArn']
     fresh_task = wait(api, fresh, 'RUNNING')
+    assert environment(fresh_task,['SSM_CURRENT','SSM_PINNED'])=={'SSM_CURRENT':json.dumps(dict(initial,password='private-rotated')),'SSM_PINNED':raw}
     values = environment(fresh_task, ['PASSWORD', 'PARAMETER', 'PINNED', 'PREVIOUS'])
     assert values == {'PASSWORD': 'private-rotated', 'PARAMETER': 'parameter-rotated', 'PINNED': initial['password'], 'PREVIOUS': 'private-current'}
     with sqlite3.connect(database) as db:
@@ -139,13 +142,16 @@ def test_created_container_recovery_keeps_values_without_secret_modules(runtime,
     api.stop_task(cluster='app', task=task_arn); wait(api, task_arn, 'STOPPED'); empty(owner)
 
 
-def test_pending_task_waits_for_secret_module_then_recovers(runtime, emulator):
-    binary = os.environ.get('AWS_MOCK_ECS_ONLY_BINARY')
-    if not binary: pytest.skip('Set AWS_MOCK_ECS_ONLY_BINARY to check module recovery')
+@pytest.mark.parametrize('reference_kind',['direct','ssm'])
+def test_pending_task_waits_for_secret_module_then_recovers(runtime, emulator, reference_kind):
+    variable = 'AWS_MOCK_ECS_SSM_BINARY' if reference_kind=='ssm' else 'AWS_MOCK_ECS_ONLY_BINARY'
+    binary = os.environ.get(variable)
+    if not binary: pytest.skip(f'Set {variable} to check module recovery')
     process, endpoint, database, owner = runtime
     api = client(endpoint); api.create_cluster(clusterName='app')
     sm = service(endpoint, 'secretsmanager')
     secret = sm.create_secret(Name='app-secret', SecretString='startup-private')['ARN']
+    if reference_kind=='ssm':secret='/aws/reference/secretsmanager/app-secret'
     definition(api, containerDefinitions=[container({'PRIVATE': secret})])
     with sqlite3.connect(database) as db:
         db.execute("CREATE TRIGGER fail_secret BEFORE UPDATE ON secrets BEGIN SELECT RAISE(FAIL,'injected store failure'); END")
