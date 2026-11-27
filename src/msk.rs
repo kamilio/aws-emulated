@@ -1175,15 +1175,64 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
             let arn = required(input, "clusterArn")?;
             let info = cluster(&tx, ctx, arn)?;
             serverless::provisioned(&info)?;
+            let limit = match input.get("maxResults") {
+                None => 100,
+                Some(value) => value
+                    .as_u64()
+                    .or_else(|| value.as_str()?.parse().ok())
+                    .filter(|n| (1..=100).contains(n))
+                    .ok_or_else(|| bad("maxResults must be between 1 and 100"))?
+                    as usize,
+            };
+            let scope = json!([ctx.account, ctx.region, action, arn]);
+            let after = if let Some(token) = input.get("nextToken") {
+                let invalid = || bad("Invalid nextToken for this node list");
+                let token = token
+                    .as_str()
+                    .filter(|s| s.len() <= 4096)
+                    .ok_or_else(invalid)?;
+                let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                    .decode(token)
+                    .map_err(|_| invalid())?;
+                let cursor: Value = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+                if cursor["scope"] != scope {
+                    return Err(invalid());
+                }
+                Some(cursor["after"].as_u64().ok_or_else(invalid)?)
+            } else {
+                None
+            };
             let value: String = tx.query_row(
                 "SELECT brokers FROM msk_clusters WHERE arn=?1",
                 [arn],
                 |r| r.get(0),
             )?;
             let brokers: Vec<Broker> = serde_json::from_str(&value)?;
-            Ok(
-                json!({"nodeInfoList":brokers.iter().take(info["numberOfBrokerNodes"].as_u64().unwrap_or(brokers.len() as u64) as usize).enumerate().map(|(i,b)| json!({"nodeType":"BROKER","brokerNodeInfo":{"brokerId":i,"endpoints":([b.kafka,b.kafka_tls,b.kafka_scram,b.kafka_iam].into_iter().flatten().map(|port|format!("{}:{port}",app.brokers.host)).collect::<Vec<_>>()),"clientSubnet":info["brokerNodeGroupInfo"]["clientSubnets"][i%info["brokerNodeGroupInfo"]["clientSubnets"].as_array().map(Vec::len).unwrap_or(1)]}})).collect::<Vec<_>>()}),
-            )
+            let count = info["numberOfBrokerNodes"]
+                .as_u64()
+                .unwrap_or(brokers.len() as u64) as usize;
+            let subnets = &info["brokerNodeGroupInfo"]["clientSubnets"];
+            let mut nodes = brokers.iter().take(count).enumerate()
+                .filter(|(i, _)| after.is_none_or(|after| *i as u64 > after))
+                .take(limit + 1)
+                .map(|(i, broker)| json!({
+                    "nodeType":"BROKER",
+                    "brokerNodeInfo":{
+                        "brokerId":i,
+                        "endpoints":([broker.kafka, broker.kafka_tls, broker.kafka_scram, broker.kafka_iam]
+                            .into_iter().flatten().map(|port| format!("{}:{port}", app.brokers.host)).collect::<Vec<_>>()),
+                        "clientSubnet":subnets[i % subnets.as_array().map(Vec::len).unwrap_or(1)]
+                    }
+                })).collect::<Vec<_>>();
+            let mut result = json!({});
+            if nodes.len() > limit {
+                nodes.truncate(limit);
+                result["nextToken"] = json!(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+                    json!({"scope":scope,"after":nodes.last().expect("nonempty page")["brokerNodeInfo"]["brokerId"]}).to_string()
+                ));
+            }
+            result["nodeInfoList"] = json!(nodes);
+            Ok(result)
         }
         "DescribeClusterOperation"
         | "DescribeClusterOperationV2"
@@ -1420,7 +1469,20 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
                 json!({})
             })
         }
-        "ListKafkaVersions" => Ok(json!({"kafkaVersions":[{"version":"3.9.x","status":"ACTIVE"}]})),
+        "ListKafkaVersions" => {
+            if let Some(value) = input.get("maxResults") {
+                value
+                    .as_u64()
+                    .or_else(|| value.as_str()?.parse().ok())
+                    .filter(|n| (1..=100).contains(n))
+                    .ok_or_else(|| bad("maxResults must be between 1 and 100"))?;
+            }
+            // The local catalog has one entry, so it never issues a continuation token.
+            if input.get("nextToken").is_some() {
+                return Err(bad("Invalid nextToken for this Kafka version list"));
+            }
+            Ok(json!({"kafkaVersions":[{"version":"3.9.x","status":"ACTIVE"}]}))
+        }
         _ => Err(Error::unsupported(action)),
     }?;
     tx.commit()?;
