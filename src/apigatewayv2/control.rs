@@ -322,7 +322,11 @@ fn quick_target(value: &mut Value, target: &Value) -> Result<(), Error> {
 }
 fn merge(value: &mut Value, input: &Value) {
     for (k, v) in input.as_object().expect("input object") {
-        value[k] = v.clone();
+        if k == "tlsConfig" && v["serverNameToVerify"].as_str().is_none_or(str::is_empty) {
+            value.as_object_mut().expect("object").remove(k);
+        } else {
+            value[k] = v.clone();
+        }
     }
 }
 fn endpoint(ctx: &Context, mut value: Value) -> Value {

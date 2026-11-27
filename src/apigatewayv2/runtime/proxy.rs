@@ -20,7 +20,11 @@ pub(super) fn hop_header(name: &str, headers: &HeaderMap) -> bool {
         .flat_map(|v| v.split(','))
         .any(|v| v.trim().eq_ignore_ascii_case(name))
 }
-pub(super) async fn invoke(request: &Request<'_>, integration: &Value) -> Result<Response, Error> {
+pub(super) async fn invoke(
+    store: &Store,
+    request: &Request<'_>,
+    integration: &Value,
+) -> Result<Response, Error> {
     let mut target = required(integration, "integrationUri")?.to_owned();
     for (key, value) in &request.parameters {
         // Encode each segment; a greedy parameter preserves its separators.
@@ -64,11 +68,40 @@ pub(super) async fn invoke(request: &Request<'_>, integration: &Value) -> Result
         .transpose()
         .map_err(|_| gateway())?
         .unwrap_or_else(|| request.method.clone());
-    let client = reqwest::Client::builder()
+    let mut client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
-        .no_proxy()
-        .build()
-        .map_err(|_| gateway())?;
+        .no_proxy();
+    if integration["connectionType"] == "VPC_LINK" && target.scheme() == "https" {
+        let address = target
+            .host_str()
+            .and_then(|v| v.parse().ok())
+            .ok_or_else(gateway)?;
+        let port = target.port_or_known_default().ok_or_else(gateway)?;
+        let name = required(&integration["tlsConfig"], "serverNameToVerify")?;
+        target.set_host(Some(name)).map_err(|_| gateway())?;
+        // Use the requested identity for certificate verification and SNI, but dial
+        // only the scoped listener address resolved from our local catalog.
+        client = client.resolve(
+            target.host_str().ok_or_else(gateway)?,
+            SocketAddr::new(address, port),
+        );
+        // Local ACM issuance substitutes for publicly trusted ACM certificates.
+        // Imported roots do not become trusted merely by attaching a certificate.
+        let root: Option<String> = store
+            .lock()?
+            .query_row(
+                "SELECT json_extract(material,'$.Certificate') FROM acm_authority WHERE id=1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(root) = root {
+            client = client.add_root_certificate(
+                reqwest::Certificate::from_pem(root.as_bytes()).map_err(|_| gateway())?,
+            );
+        }
+    }
+    let client = client.build().map_err(|_| gateway())?;
     let mut headers = HeaderMap::new();
     for (name, value) in request.headers {
         if name == "host" || hop_header(name.as_str(), request.headers) {

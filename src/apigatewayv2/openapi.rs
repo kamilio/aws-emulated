@@ -327,6 +327,7 @@ fn integration(document: &Value, value: &Value) -> Result<Value, Error> {
             | "timeoutInMillis"
             | "connectionType"
             | "connectionId"
+            | "tlsConfig"
             | "requestParameters"
             | "description" => key,
             _ => return Err(Error::unsupported(&format!("OpenAPI integration {key}"))),

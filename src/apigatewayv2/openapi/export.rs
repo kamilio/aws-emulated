@@ -190,6 +190,7 @@ pub(in crate::apigatewayv2) fn export(
                 ("timeoutInMillis", "timeoutInMillis"),
                 ("connectionType", "connectionType"),
                 ("connectionId", "connectionId"),
+                ("tlsConfig", "tlsConfig"),
                 ("requestParameters", "requestParameters"),
                 ("description", "description"),
             ] {

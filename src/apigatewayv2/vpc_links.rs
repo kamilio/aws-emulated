@@ -202,14 +202,28 @@ pub(super) fn target(db: &Connection, ctx: &Context, integration: &Value) -> Res
         if balancer["VpcId"] != vpc {
             return Err(invalid("Listener and VPC link must belong to the same VPC"));
         }
-        if listener["Protocol"] != "HTTP" && listener["Protocol"] != "TCP" {
+        if !matches!(
+            listener["Protocol"].as_str(),
+            Some("HTTP" | "HTTPS" | "TCP" | "TLS")
+        ) {
             return Err(Error::unsupported(
-                "Private integrations currently support HTTP ALB or TCP NLB listeners",
+                "Private integrations require an HTTP/HTTPS ALB or TCP/TLS NLB listener",
             ));
         }
         let port = listener["Port"]
             .as_u64()
             .ok_or_else(|| Error::internal("Invalid listener port"))?;
-        Ok(format!("http://{}:{port}", required(&balancer, "DNSName")?))
+        let scheme = if integration["tlsConfig"]["serverNameToVerify"]
+            .as_str()
+            .is_some_and(|v| !v.is_empty())
+        {
+            "https"
+        } else {
+            "http"
+        };
+        Ok(format!(
+            "{scheme}://{}:{port}",
+            required(&balancer, "DNSName")?
+        ))
     }
 }

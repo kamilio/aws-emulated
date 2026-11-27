@@ -46,6 +46,7 @@ pub(super) fn validate(kind: &str, value: &Value) -> Result<(), Error> {
             "timeoutInMillis",
             "connectionType",
             "connectionId",
+            "tlsConfig",
             "requestParameters",
             "description",
         ],
@@ -164,6 +165,34 @@ pub(super) fn validate(kind: &str, value: &Value) -> Result<(), Error> {
                     return Err(invalid("Invalid stage variables"));
                 }
             }
+            "tlsConfig" => {
+                let config = v
+                    .as_object()
+                    .ok_or_else(|| invalid("tlsConfig must be an object"))?;
+                if config.keys().any(|key| key != "serverNameToVerify") {
+                    return Err(invalid("Unknown TLS configuration field"));
+                }
+                if let Some(name) = config.get("serverNameToVerify") {
+                    let name = name
+                        .as_str()
+                        .ok_or_else(|| invalid("Invalid TLS server name"))?;
+                    if !name.is_empty()
+                        && (name.len() > 253
+                            || !matches!(url::Host::parse(name), Ok(url::Host::Domain(_)))
+                            || name.split('.').any(|label| {
+                                label.is_empty()
+                                    || label.len() > 63
+                                    || label.starts_with('-')
+                                    || label.ends_with('-')
+                                    || !label
+                                        .bytes()
+                                        .all(|c| c.is_ascii_alphanumeric() || c == b'-')
+                            }))
+                    {
+                        return Err(invalid("TLS server name must be a DNS hostname"));
+                    }
+                }
+            }
             "requestParameters" => {
                 let mappings = v
                     .as_object()
@@ -256,6 +285,13 @@ pub(super) fn validate(kind: &str, value: &Value) -> Result<(), Error> {
         {
             return Err(invalid("Invalid connectionType"));
         }
+        if value["tlsConfig"]["serverNameToVerify"]
+            .as_str()
+            .is_some_and(|v| !v.is_empty())
+            && value.get("connectionType").is_some_and(|v| v != "VPC_LINK")
+        {
+            return Err(invalid("TLS configuration requires a private integration"));
+        }
         if value["connectionType"] == "VPC_LINK" {
             if value
                 .get("integrationType")
@@ -310,7 +346,7 @@ pub(super) fn validate(kind: &str, value: &Value) -> Result<(), Error> {
                     return Err(invalid("Lambda integrations require POST"));
                 }
             } else if value["integrationType"] == "HTTP_PROXY"
-                && value["connectionType"] != "VPC_LINK"
+                && value.get("connectionType").is_some_and(|v| v != "VPC_LINK")
             {
                 let url = url::Url::parse(uri).map_err(|_| invalid("Invalid integration URI"))?;
                 if !matches!(url.scheme(), "http" | "https")

@@ -96,7 +96,7 @@ pub async fn invoke(
                         let path = if integration["requestParameters"]["overwrite:path"] == "$request.path" { request.route_path } else { request.raw_path };
                         integration["integrationUri"] = json!(format!("{target}{path}"));
                     }
-                    proxy::invoke(&request,&integration).await
+                    proxy::invoke(store,&request,&integration).await
                 },
                 Some("AWS_PROXY") => {
                     #[cfg(feature = "lambda")]
