@@ -443,7 +443,16 @@ async fn complete(app: &App, ctx: &Context, id: &str) -> Result<(), Error> {
 pub(super) async fn reconcile(app: &App) -> Result<(), Error> {
     let rows = {
         let db = app.store.lock()?;
-        let mut stmt=db.prepare("SELECT account,region,id FROM ec2_resources WHERE kind='volume' AND json_extract(attributes,'$.operation') IS NOT NULL")?;
+        // Snapshot-backed pending launches own their disk preparation and failure cleanup.
+        let mut stmt = db.prepare(
+            "SELECT v.account,v.region,v.id FROM ec2_resources v
+            WHERE v.kind='volume' AND json_extract(v.attributes,'$.operation') IS NOT NULL
+            AND NOT EXISTS (SELECT 1 FROM ec2_resources i WHERE i.kind='instance'
+                AND i.account=v.account AND i.region=v.region
+                AND i.id=json_extract(v.document,'$.attachmentSet[0].instanceId')
+                AND json_extract(i.document,'$.instanceState.name')='pending'
+                AND json_extract(i.attributes,'$.asyncLaunch')=true)",
+        )?;
         stmt.query_map([], |r| {
             Ok((
                 r.get::<_, String>(0)?,

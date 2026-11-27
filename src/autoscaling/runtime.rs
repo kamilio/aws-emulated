@@ -353,7 +353,13 @@ fn claim(app: &App) -> Result<Option<Job>, Error> {
 }
 async fn deliver(app: &Arc<App>, job: Job) -> Result<(), Error> {
     let result = if job.task["kind"] == "launch" {
-        ec2::handle(app, &job.ctx, "RunInstances", &job.task["request"]).await
+        if let Some(id) = job.task["instance"].as_str() {
+            let db = app.store.lock()?;
+            ec2::load(&db, &job.ctx, "instance", id)
+                .map(|instance| json!({"instancesSet":[instance]}))
+        } else {
+            ec2::handle(app, &job.ctx, "RunInstances", &job.task["request"]).await
+        }
     } else {
         // Auto Scaling owns termination of its members; EC2 API termination
         // protection does not protect an instance from its owning group.
@@ -375,6 +381,24 @@ async fn deliver(app: &Arc<App>, job: Job) -> Result<(), Error> {
             },
         }
     };
+    let result = result.and_then(|result| {
+        let instance = &result["instancesSet"][0];
+        if job.task["kind"] == "launch"
+            && !matches!(
+                text(&instance["instanceState"], "name"),
+                "running" | "pending"
+            )
+        {
+            Err(Error::new(
+                "LaunchFailure",
+                instance["stateReason"]["message"]
+                    .as_str()
+                    .unwrap_or("The instance failed to start"),
+            ))
+        } else {
+            Ok(result)
+        }
+    });
     let mut db = app.store.lock()?;
     let tx = db.transaction()?;
     let (mut group, mut internal) = load(&tx, &job.ctx, &job.name)?;
@@ -390,6 +414,14 @@ async fn deliver(app: &Arc<App>, job: Job) -> Result<(), Error> {
             if job.task["kind"] == "launch" {
                 let instance = &result["instancesSet"][0];
                 let id = required(instance, "instanceId")?;
+                if instance["instanceState"]["name"] == "pending" {
+                    internal["task"]["instance"] = json!(id);
+                    internal["task"]["readyAt"] =
+                        json!(chrono::Utc::now().timestamp_millis() + 500);
+                    save(&tx, &job.ctx, &group, &internal)?;
+                    tx.commit()?;
+                    return Ok(());
+                }
                 let mut persisted = ec2::load(&tx, &job.ctx, "instance", id)?;
                 let tags = persisted["tagSet"].as_array_mut().expect("tags");
                 tags.retain(|v| v["key"] != "aws:autoscaling:groupName");

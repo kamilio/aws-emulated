@@ -469,7 +469,7 @@ async fn run(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<Value, Erro
         .decode(input["UserData"].as_str().unwrap_or_default())
         .map_err(|_| invalid("Invalid base64 user data"))?;
     let user_data = String::from_utf8(user_data).map_err(|_| invalid("User data must be UTF-8"))?;
-    let (instance, attrs, size) = {
+    let (instance, attrs) = {
         let mut db = app.store.lock()?;
         let tx = db.transaction()?;
         let key_pair = input["KeyName"]
@@ -580,9 +580,6 @@ async fn run(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<Value, Erro
         let now = chrono::Utc::now().to_rfc3339();
         let mappings =
             volumes::launch_mappings(&tx, ctx, input, &id, text(&subnet, "availabilityZone"))?;
-        let size = load(&tx, ctx, "volume", text(&mappings[0]["ebs"], "volumeId"))?["size"]
-            .as_u64()
-            .ok_or_else(|| Error::internal("Missing root volume size"))?;
         interface["status"] = json!("in-use");
         interface["attachment"] = json!({"attachmentId":new_id("eni-attach"),"instanceId":id,"instanceOwnerId":ctx.account,"deviceIndex":0,"networkCardIndex":0,"status":"attached","attachTime":now,"deleteOnTermination":spec.and_then(|s|s["DeleteOnTermination"].as_str()).map(boolean).transpose()?.unwrap_or(created)});
         if public {
@@ -615,20 +612,62 @@ async fn run(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<Value, Erro
             instance["ipAddress"] = json!(local_address);
             instance["dnsName"] = json!(local_address);
         }
-        let attrs = json!({"createdInterfaceId":if created {interface["networkInterfaceId"].clone()} else {Value::Null},"clientToken":input["ClientToken"],"request":request,"userData":user_data,"sshPublicKey":key_pair.as_ref().map(|key| key["publicKey"].clone()),"seedToken":uuid::Uuid::new_v4().simple().to_string(),"network":subnet["cidrBlock"],"gateway":std::net::Ipv4Addr::from(u32::from(cidr(text(&subnet,"cidrBlock"))?.network())+1).to_string(),"dns":std::net::Ipv4Addr::from(u32::from(cidr(text(&subnet,"cidrBlock"))?.network())+2).to_string(),"qmpPort":qmp_port,"localAddress":local_address,"ports":ports,"disableApiTermination":input["DisableApiTermination"].as_str().map(boolean).transpose()?.unwrap_or(false),"disableApiStop":input["DisableApiStop"].as_str().map(boolean).transpose()?.unwrap_or(false),"instanceInitiatedShutdownBehavior":"stop"});
+        let mut attrs = json!({"createdInterfaceId":if created {interface["networkInterfaceId"].clone()} else {Value::Null},"clientToken":input["ClientToken"],"request":request,"userData":user_data,"sshPublicKey":key_pair.as_ref().map(|key| key["publicKey"].clone()),"seedToken":uuid::Uuid::new_v4().simple().to_string(),"network":subnet["cidrBlock"],"gateway":std::net::Ipv4Addr::from(u32::from(cidr(text(&subnet,"cidrBlock"))?.network())+1).to_string(),"dns":std::net::Ipv4Addr::from(u32::from(cidr(text(&subnet,"cidrBlock"))?.network())+2).to_string(),"qmpPort":qmp_port,"localAddress":local_address,"ports":ports,"disableApiTermination":input["DisableApiTermination"].as_str().map(boolean).transpose()?.unwrap_or(false),"disableApiStop":input["DisableApiStop"].as_str().map(boolean).transpose()?.unwrap_or(false),"instanceInitiatedShutdownBehavior":"stop"});
+        if input
+            .as_object()
+            .expect("instance input")
+            .keys()
+            .any(|key| key.starts_with("BlockDeviceMapping.") && key.ends_with(".Ebs.SnapshotId"))
+        {
+            attrs["asyncLaunch"] = json!(true);
+        }
         save(&tx, ctx, "instance", &id, &instance)?;
         save_attributes(&tx, ctx, &id, &attrs)?;
         tx.commit()?;
-        (instance, attrs, size)
+        (instance, attrs)
     };
+    let instance = if attrs["asyncLaunch"] == true {
+        instance
+    } else {
+        complete_launch(app, ctx, instance, &attrs).await?
+    };
+    Ok(
+        json!({"reservationId":instance["reservationId"],"ownerId":ctx.account,"instancesSet":[instance]}),
+    )
+}
+
+async fn complete_launch(
+    app: &Arc<App>,
+    ctx: &Context,
+    mut instance: Value,
+    attrs: &Value,
+) -> Result<Value, Error> {
     let id = text(&instance, "instanceId");
     let result = async {
-        volumes::prepare_launch_disks(app, ctx, &instance).await?;
-        app.instances.prepare_disk(id, image, size).await?;
-        app.instances.start(app, ctx, &instance, &attrs).await
+        let size = {
+            let db = app.store.lock()?;
+            let volume = text(&instance["blockDeviceMapping"][0]["ebs"], "volumeId");
+            load(&db, ctx, "volume", volume)?["size"]
+                .as_u64()
+                .ok_or_else(|| Error::internal("Missing root volume size"))?
+        };
+        let image = text(&instance, "imageId");
+        // A failed running-state checkpoint must not start a second QEMU process.
+        let running = app
+            .instances
+            .children
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_mut(id)
+            .is_some_and(|child| matches!(child.try_wait(), Ok(None)));
+        if !running {
+            volumes::prepare_launch_disks(app, ctx, &instance).await?;
+            app.instances.prepare_disk(id, image, size).await?;
+            app.instances.start(app, ctx, &instance, attrs).await?;
+        }
+        Ok::<(), Error>(())
     }
     .await;
-    let mut instance = instance;
     let mut db = app.store.lock()?;
     if let Err(error) = result {
         let tx = db.transaction()?;
@@ -663,8 +702,20 @@ async fn run(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<Value, Erro
                 &interface,
             )?;
         }
+        instance["stateReason"] = json!({"code":"Server.InternalError","message":error.message});
+        instance["instanceState"] = state(32, "shutting-down");
+        save(&tx, ctx, "instance", &id, &instance)?;
+        let mut failed_attrs = attrs.clone();
+        failed_attrs["disableApiTermination"] = json!(false);
+        save_attributes(&tx, ctx, &id, &failed_attrs)?;
+        // Persist cleanup intent before deleting disks: a failed checkpoint must
+        // resume termination, not boot a replacement for a disk already removed.
+        tx.commit()?;
+        let tx = db.transaction()?;
         finish_termination(app, &tx, ctx, &id, &mut instance)?;
-        remove(&tx, ctx, "instance", &id)?;
+        if attrs["asyncLaunch"] != true {
+            remove(&tx, ctx, "instance", &id)?;
+        }
         tx.commit()?;
         return Err(error);
     }
@@ -676,9 +727,7 @@ async fn run(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<Value, Erro
         text(&instance, "instanceId"),
         &instance,
     )?;
-    Ok(
-        json!({"reservationId":instance["reservationId"],"ownerId":ctx.account,"instancesSet":[instance]}),
-    )
+    Ok(instance)
 }
 
 async fn transition(
@@ -701,6 +750,15 @@ async fn transition(
             .collect::<Result<Vec<_>, Error>>()?
     };
     for (instance, attrs) in &instances {
+        if instance["instanceState"]["name"] == "pending"
+            && attrs["asyncLaunch"] == true
+            && action != "TerminateInstances"
+        {
+            return Err(Error::new(
+                "IncorrectInstanceState",
+                "Wait for the snapshot-backed instance to finish launching",
+            ));
+        }
         let db = app.store.lock()?;
         for mapping in instance["blockDeviceMapping"]
             .as_array()
@@ -1370,6 +1428,8 @@ pub async fn restore(app: &Arc<App>) -> Result<(), Error> {
         let mut instance: Value = serde_json::from_str(&document)?;
         let attrs: Value = serde_json::from_str(&attrs)?;
         match text(&instance["instanceState"], "name") {
+            // Resume copying after the API starts serving instance waiters.
+            "pending" if attrs["asyncLaunch"] == true => {}
             "running" | "pending" => {
                 let result = async {
                     let size = {
@@ -1418,6 +1478,38 @@ pub async fn restore(app: &Arc<App>) -> Result<(), Error> {
     Ok(())
 }
 
+async fn pending_launches(app: &Arc<App>) -> Result<(), Error> {
+    let rows = {
+        let db = app.store.lock()?;
+        let mut stmt = db.prepare("SELECT account,region,document,attributes FROM ec2_resources WHERE kind='instance' AND json_extract(document,'$.instanceState.name')='pending' AND json_extract(attributes,'$.asyncLaunch')=true")?;
+        stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?
+    };
+    for (account, region, document, attrs) in rows {
+        let ctx = Context {
+            account,
+            region,
+            endpoint: app.endpoint.clone(),
+            identity: None,
+            access_key: String::new(),
+        };
+        let instance: Value = serde_json::from_str(&document)?;
+        let attrs: Value = serde_json::from_str(&attrs)?;
+        let id = text(&instance, "instanceId").to_owned();
+        if let Err(error) = complete_launch(app, &ctx, instance, &attrs).await {
+            tracing::error!(%id,%error,"Could not complete EC2 launch");
+        }
+    }
+    Ok(())
+}
+
 pub async fn monitor(app: Weak<App>) {
     let mut interval = tokio::time::interval(Duration::from_secs(1));
     loop {
@@ -1428,6 +1520,9 @@ pub async fn monitor(app: Weak<App>) {
         let _operation = app.store.ec2_operations.lock().await;
         if let Err(error) = snapshots::reconcile(&app).await {
             tracing::error!(%error,"Cannot reconcile EBS snapshots");
+        }
+        if let Err(error) = pending_launches(&app).await {
+            tracing::error!(%error,"Cannot reconcile pending EC2 launches");
         }
         if let Err(error) = volumes::reconcile(&app).await {
             tracing::error!(%error,"Cannot reconcile EBS volume operations");
