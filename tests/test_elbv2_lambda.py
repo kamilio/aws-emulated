@@ -88,7 +88,7 @@ def test_lambda_target_group_network_restrictions_and_persistence(emulator):
 
 @native
 def test_lambda_target_real_http_multivalue_binary_limits_errors_and_restart(emulator,name):
-    process,endpoint,_=start(emulator);api=client(endpoint);ec2=ec2_client(endpoint);functions=aws(endpoint,'lambda');fn=create(functions,name,source=SOURCE)
+    process,endpoint,database=start(emulator);api=client(endpoint);ec2=ec2_client(endpoint);functions=aws(endpoint,'lambda');fn=create(functions,name,source=SOURCE)
     lb,group,listener,url,vpc,subnets=setup(api,ec2,fn['FunctionArn']);tg=group['TargetGroupArn']
     health=api.describe_target_health(TargetGroupArn=tg)['TargetHealthDescriptions'][0]
     assert health['Target']=={'Id':fn['FunctionArn']} and 'HealthCheckPort' not in health
@@ -128,6 +128,9 @@ def test_lambda_target_real_http_multivalue_binary_limits_errors_and_restart(emu
     assert status==201 and 'headers' not in event and 'queryStringParameters' not in event
     assert event['multiValueHeaders']['x-duplicate']==['one','two'] and event['multiValueQueryStringParameters']=={'dup':['one','two']}
     assert [v for k,v in headers if k.lower()=='set-cookie']==['one=1','two=2']
+    with sqlite3.connect(database) as db:
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name='elbv2_request_counts'").fetchone():
+            assert db.execute('SELECT COUNT(*) FROM elbv2_request_counts WHERE target_group=?',(tg,)).fetchone()[0]==0
     cleanup(api,ec2,lb,group,vpc,subnets);acm.delete_certificate(CertificateArn=cert);functions.delete_function(FunctionName=name)
 
 
