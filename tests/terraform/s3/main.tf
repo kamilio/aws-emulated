@@ -36,7 +36,10 @@ resource "aws_s3_bucket" "app" {
 }
 resource "aws_s3_bucket_versioning" "app" {
   bucket = aws_s3_bucket.app.id
-  versioning_configuration { status = "Enabled" }
+  versioning_configuration {
+    status     = var.versioning_status
+    mfa_delete = "Disabled"
+  }
 }
 resource "aws_s3_bucket_public_access_block" "app" {
   bucket                  = aws_s3_bucket.app.id
@@ -78,3 +81,5 @@ resource "aws_s3_object" "config" {
 }
 output "bucket" { value = aws_s3_bucket.app.id }
 output "object_version" { value = aws_s3_object.config.version_id }
+
+variable "versioning_status" { default = "Enabled" }

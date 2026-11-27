@@ -584,10 +584,11 @@ fn bucket_operation(
                         if !matches!(text(&document, "Status"), Some("Enabled" | "Suspended")) {
                             return Err(invalid("Versioning status must be Enabled or Suspended"));
                         }
-                        if text(&document, "MfaDelete").is_some()
-                            || text(&document, "MFADelete").is_some()
+                        match text(&document, "MfaDelete").or_else(|| text(&document, "MFADelete"))
                         {
-                            return Err(Error::unsupported("S3 MFA delete"));
+                            None | Some("Disabled") => {}
+                            Some("Enabled") => return Err(Error::unsupported("S3 MFA delete")),
+                            _ => return Err(invalid("MFA delete must be Enabled or Disabled")),
                         }
                     }
                     "tagging" => validate_tags(&document, 50)?,

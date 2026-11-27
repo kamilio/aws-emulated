@@ -120,3 +120,26 @@ def test_control_path_does_not_shadow_an_s3_object(clients):
     s3.put_object(Bucket=bucket, Key=key, Body=b'ordinary S3 object')
     assert s3.get_object(Bucket=bucket, Key=key)['Body'].read() == b'ordinary S3 object'
     s3.delete_object(Bucket=bucket, Key=key); s3.delete_bucket(Bucket=bucket)
+
+
+def test_explicitly_disabled_mfa_delete_preserves_versions_and_rejects_enabling(clients, emulator, name):
+    client, process, binary = clients
+    s3=client('s3')
+    s3.create_bucket(Bucket=name)
+    configured={'Status':'Enabled','MFADelete':'Disabled'}
+    s3.put_bucket_versioning(Bucket=name,VersioningConfiguration=configured)
+    current=s3.get_bucket_versioning(Bucket=name)
+    assert {key:current[key] for key in configured}==configured
+    version=s3.put_object(Bucket=name,Key='data',Body=b'versioned')['VersionId']
+    for mfa, code in [('Enabled','NotImplemented'),('invalid','InvalidArgument')]:
+        with pytest.raises(ClientError) as error:
+            s3.put_bucket_versioning(Bucket=name,VersioningConfiguration={'Status':'Suspended','MFADelete':mfa})
+        assert error.value.response['Error']['Code']==code
+        assert s3.get_bucket_versioning(Bucket=name)['Status']=='Enabled'
+    process.kill();process.wait(timeout=15)
+    emulator(executable=binary)
+    assert s3.get_bucket_versioning(Bucket=name)['MFADelete']=='Disabled'
+    assert s3.get_object(Bucket=name,Key='data',VersionId=version)['Body'].read()==b'versioned'
+    s3.put_bucket_versioning(Bucket=name,VersioningConfiguration={'Status':'Suspended','MFADelete':'Disabled'})
+    assert s3.put_object(Bucket=name,Key='data',Body=b'current')['VersionId']=='null'
+    assert s3.get_object(Bucket=name,Key='data',VersionId=version)['Body'].read()==b'versioned'

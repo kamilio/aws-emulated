@@ -144,3 +144,39 @@ def test_terraform_force_destroy_more_than_one_page_of_versions(emulator, tmp_pa
     assert page['IsTruncated'] and len(page['Versions']) == 1000
     run('destroy', '-auto-approve', *variables)
     assert not s3.list_buckets()['Buckets']
+
+
+def test_terraform_explicit_disabled_mfa_versioning_import_update_restart(emulator, tmp_path):
+    import os
+    binary=os.environ.get('AWS_MOCK_S3_BINARY')
+    process,endpoint,_=emulator(executable=binary)
+    terraform=str(Path('.tools/terraform').resolve())
+    work=tmp_path/'terraform'
+    shutil.copytree('tests/terraform/s3',work,ignore=shutil.ignore_patterns('.terraform','terraform.tfstate*'))
+    variables=['-var=endpoint='+endpoint]
+    def run(*args, variables=variables):
+        result=subprocess.run([terraform,args[0],'-input=false','-no-color',*variables,*args[1:]],cwd=work,text=True,capture_output=True,timeout=180)
+        assert result.returncode==0,result.stdout+result.stderr
+        return result.stdout
+    run('init','-lockfile=readonly',variables=[])
+    run('apply','-auto-approve')
+    s3=boto3.client('s3',endpoint_url=endpoint,aws_access_key_id='test',aws_secret_access_key='test',region_name='us-east-1')
+    bucket='rust-terraform-s3'
+    version=s3.head_object(Bucket=bucket,Key='configuration/app.json')['VersionId']
+    assert s3.get_bucket_versioning(Bucket=bucket)['MFADelete']=='Disabled'
+    assert 'No changes' in run('plan','-detailed-exitcode')
+    subprocess.run([terraform,'state','rm','aws_s3_bucket_versioning.app'],cwd=work,capture_output=True,check=True)
+    run('import','aws_s3_bucket_versioning.app',bucket)
+    assert 'No changes' in run('plan','-detailed-exitcode')
+    variables += ['-var=versioning_status=Suspended','-var=content=after suspension']
+    run('apply','-auto-approve')
+    process.kill();process.wait(timeout=15)
+    emulator(executable=binary)
+    status=s3.get_bucket_versioning(Bucket=bucket)
+    assert status['Status']=='Suspended' and status['MFADelete']=='Disabled'
+    assert s3.head_object(Bucket=bucket,Key='configuration/app.json')['VersionId']=='null'
+    original=s3.get_object(Bucket=bucket,Key='configuration/app.json',VersionId=version)['Body'].read()
+    assert json.loads(original)['message']=='Local development object'
+    assert 'No changes' in run('plan','-detailed-exitcode')
+    run('destroy','-auto-approve')
+    assert not s3.list_buckets()['Buckets']
