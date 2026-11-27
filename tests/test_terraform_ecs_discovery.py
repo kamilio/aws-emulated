@@ -5,6 +5,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+import requests
 from test_ecs import client
 from test_ecs_runtime import runtime,docker,empty
 from test_ecs_services import settled
@@ -15,16 +16,20 @@ from test_route53_dns import query,values
 pytestmark=pytest.mark.skipif(os.environ.get('AWS_MOCK_TEST_ECS')!='1',reason='Requires Docker')
 
 
-def test_terraform_ecs_cloud_map_registers_native_tasks_import_update_restart_destroy(runtime,emulator,tmp_path):
+@pytest.mark.parametrize('version', ['6.70.0', '6.74.0'])
+def test_terraform_ecs_cloud_map_registers_native_tasks_import_update_restart_destroy(runtime,emulator,tmp_path,version):
     process,endpoint,_,owner=runtime
     process.terminate();process.wait(timeout=15);process,_,_=enable_dns(emulator,endpoint)
     api,cloud=client(endpoint),discovery(endpoint)
     terraform=str(Path('.tools/terraform').resolve());work=tmp_path/'terraform'
     shutil.copytree('tests/terraform/ecs-discovery',work,ignore=shutil.ignore_patterns('.terraform','terraform.tfstate*'))
+    if version != '6.70.0':
+        main=work/'main.tf';main.write_text(main.read_text().replace('= 6.70.0','= '+version))
+        shutil.copyfile(Path('tests/terraform/provider-compatibility')/(version+'.lock.hcl'),work/'.terraform.lock.hcl')
     variables=['-var=endpoint='+endpoint]
     def run(*args,variables=variables):
         result=subprocess.run([terraform,args[0],'-input=false','-no-color',*variables,*args[1:]],cwd=work,text=True,capture_output=True,timeout=180)
-        assert result.returncode==0,result.stdout+result.stderr
+        assert result.returncode==0,(result.stdout+result.stderr)[-8000:]
         return result.stdout+result.stderr
     def output():return {k:v['value'] for k,v in json.loads(subprocess.check_output([terraform,'output','-json'],cwd=work)).items()}
     def tasks():
@@ -45,14 +50,18 @@ def test_terraform_ecs_cloud_map_registers_native_tasks_import_update_restart_de
             target=value['InstanceId']+'.app.terraform.internal'
             result=docker('exec',deployed[0]['containers'][0]['runtimeId'],'python3','-c',f"import urllib.request;print(urllib.request.urlopen('http://{target}:{port}',timeout=5).status)")
             assert result.strip()=='200'
+        response=requests.get(output()['gateway'].replace(os.environ['AWS_MOCK_TEST_ECS_HOST'],'127.0.0.1'),timeout=10)
+        assert response.status_code==200 and 'Directory listing' in response.text,response.text
         return {v['taskArn']:v['containers'][0]['runtimeId'] for v in deployed}
     run('init','-lockfile=readonly',variables=[]);run('apply','-auto-approve');first=output();check(1,8080)
     assert 'No changes' in run('plan','-detailed-exitcode')
     variables+=['-var=environment=staging','-var=desired_count=2','-var=port=9090']
     run('apply','-auto-approve');assert output()==first;native=check(2,9090)
     assert 'No changes' in run('plan','-detailed-exitcode')
-    subprocess.run([terraform,'state','rm','aws_ecs_service.app'],cwd=work,capture_output=True,check=True)
-    run('import','aws_ecs_service.app','local-discovery/app');run('apply','-auto-approve')
+    for resource,ident in [('aws_ecs_service.app','local-discovery/app'),('aws_apigatewayv2_vpc_link.app',first['vpc_link']),('aws_apigatewayv2_integration.app',first['api_id']+'/'+first['integration'])]:
+        subprocess.run([terraform,'state','rm',resource],cwd=work,capture_output=True,check=True)
+        run('import',resource,ident)
+    run('apply','-auto-approve')
     assert check(2,9090)==native
     process.kill();process.wait(timeout=15);emulator();settled(api,'app',cluster='local-discovery')
     assert check(2,9090)==native and 'No changes' in run('plan','-detailed-exitcode')

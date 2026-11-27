@@ -18,6 +18,7 @@ provider "aws" {
   skip_credentials_validation = true
   skip_metadata_api_check     = true
   endpoints {
+    apigatewayv2     = var.endpoint
     ec2              = var.endpoint
     ecs              = var.endpoint
     sts              = var.endpoint
@@ -97,3 +98,35 @@ resource "aws_ecs_service" "app" {
 }
 output "registry" { value = aws_service_discovery_service.app.id }
 output "service" { value = aws_ecs_service.app.id }
+
+resource "aws_apigatewayv2_api" "app" {
+  name          = "local-discovery"
+  protocol_type = "HTTP"
+}
+resource "aws_apigatewayv2_vpc_link" "app" {
+  name               = "local-discovery"
+  subnet_ids         = aws_subnet.app[*].id
+  security_group_ids = [aws_vpc.app.default_security_group_id]
+}
+resource "aws_apigatewayv2_integration" "app" {
+  api_id             = aws_apigatewayv2_api.app.id
+  integration_type   = "HTTP_PROXY"
+  integration_method = "ANY"
+  integration_uri    = "${aws_service_discovery_service.app.arn}?ECS_SERVICE_NAME=app"
+  connection_type    = "VPC_LINK"
+  connection_id      = aws_apigatewayv2_vpc_link.app.id
+}
+resource "aws_apigatewayv2_route" "app" {
+  api_id    = aws_apigatewayv2_api.app.id
+  route_key = "$default"
+  target    = "integrations/${aws_apigatewayv2_integration.app.id}"
+}
+resource "aws_apigatewayv2_stage" "app" {
+  api_id      = aws_apigatewayv2_api.app.id
+  name        = "$default"
+  auto_deploy = true
+}
+output "gateway" { value = aws_apigatewayv2_api.app.api_endpoint }
+output "api_id" { value = aws_apigatewayv2_api.app.id }
+output "integration" { value = aws_apigatewayv2_integration.app.id }
+output "vpc_link" { value = aws_apigatewayv2_vpc_link.app.id }
