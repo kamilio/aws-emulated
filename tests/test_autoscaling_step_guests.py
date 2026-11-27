@@ -54,10 +54,11 @@ def test_step_warmup_larger_breach_restart_and_scale_in_with_real_guests(emulato
         deadlines = private['memberWarmups']
         assert deadlines[first] - private['memberTimes'][first] == 300
         assert deadlines[second] - private['memberTimes'][second] == 600
-    down = step_policy(api, name='down', AdjustmentType='ExactCapacity', EstimatedInstanceWarmup=0, StepAdjustments=[{'MetricIntervalUpperBound': 0, 'ScalingAdjustment': 0}])
+    down = step_policy(api, name='down', EstimatedInstanceWarmup=0, StepAdjustments=[{'MetricIntervalUpperBound': 0, 'ScalingAdjustment': -1}])
+    aggressive = step_policy(api, name='aggressive', AdjustmentType='ExactCapacity', EstimatedInstanceWarmup=0, StepAdjustments=[{'MetricIntervalUpperBound': 0, 'ScalingAdjustment': 0}])
     datapoint(cw, 0, metric='Idle')
     before = len(history(api))
-    cw.put_metric_alarm(**{**request('idle', AlarmActions=[down], TreatMissingData='ignore'), 'MetricName': 'Idle', 'ComparisonOperator': 'LessThanThreshold'})
+    cw.put_metric_alarm(**{**request('idle', AlarmActions=[down, aggressive], TreatMissingData='ignore'), 'MetricName': 'Idle', 'ComparisonOperator': 'LessThanThreshold'})
     state(cw, 'ALARM', name='idle')
     wait_for(lambda: history(api), lambda rows: len(rows) > before)
     assert group(api)['DesiredCapacity'] == 2
@@ -70,9 +71,23 @@ def test_step_warmup_larger_breach_restart_and_scale_in_with_real_guests(emulato
     before = len(history(api)); repeat(database)
     wait_for(lambda: history(api), lambda rows: len(rows) > before)
     assert group(api)['DesiredCapacity'] == 2
+    api.suspend_processes(AutoScalingGroupName='first', ScalingProcesses=['Terminate'])
     # Advance only the saved warmup deadlines to exercise expiration without waiting ten minutes.
     with sqlite3.connect(database) as db:
         db.execute("UPDATE autoscaling_groups SET internal=json_set(internal,'$.memberWarmups',json(?)) WHERE name='first'", (json.dumps({first: 0, second: 0}),))
+    repeat(database)
+    wait_for(lambda: group(api), lambda g: g['DesiredCapacity'] == 1)
+    assert len(group(api)['Instances']) == 2
+    before = len(history(api)); repeat(database)
+    wait_for(lambda: history(api), lambda rows: len(rows) > before)
+    assert group(api)['DesiredCapacity'] == 1  # Pending removals count toward current capacity.
+    cw.disable_alarm_actions(AlarmNames=['idle'])
+    api.set_desired_capacity(AutoScalingGroupName='first', DesiredCapacity=2)
+    cw.put_metric_alarm(**{**request('idle', AlarmActions=[aggressive, down], TreatMissingData='ignore'), 'MetricName': 'Idle', 'ComparisonOperator': 'LessThanThreshold'})
+    repeat(database)
+    wait_for(lambda: group(api), lambda g: g['DesiredCapacity'] == 1)
+    api.resume_processes(AutoScalingGroupName='first', ScalingProcesses=['Terminate'])
+    wait_for(lambda: group(api), lambda g: g['DesiredCapacity'] == 1 and len(g['Instances']) == 1, timeout=180)
     repeat(database)
     wait_for(lambda: group(api), lambda g: g['DesiredCapacity'] == 0 and not g['Instances'], timeout=180)
     assert not ec2.describe_volumes()['Volumes'] and not ec2.describe_network_interfaces()['NetworkInterfaces']

@@ -89,8 +89,10 @@ pub fn execute(
     arn: &str,
     honor_cooldown: bool,
     breach: Option<(f64, f64)>,
-    alarm: Option<&Value>,
+    event: Option<&Value>,
+    batch: Option<&str>,
 ) -> Result<(), Error> {
+    let alarm = event.map(|e| &e["Alarm"]);
     let raw: Option<String> = db
         .query_row(
             "SELECT document FROM autoscaling_policies WHERE account=?1 AND region=?2 AND arn=?3",
@@ -137,8 +139,18 @@ pub fn execute(
             }) > clock
         })
         .count() as i64;
+    let same_delivery = step
+        && event.is_some_and(|event| {
+            internal["stepDecision"]["to"].as_i64() == Some(current)
+                && (internal["stepDecision"]["event"] == event["EventId"]
+                    || batch.is_some_and(|batch| internal["stepDecision"]["batch"] == batch))
+        });
     let base = if step {
-        member_count - warming
+        if same_delivery {
+            internal["stepDecision"]["base"].as_i64().expect("capacity")
+        } else {
+            member_count - warming
+        }
     } else {
         current
     };
@@ -208,22 +220,23 @@ pub fn execute(
         group["MinSize"].as_i64().expect("min") as i128,
         group["MaxSize"].as_i64().expect("max") as i128,
     ) as i64;
-    let skip = skip.or(
-        if step
-            && desired < base
-            && (warming > 0 || current > member_count || internal["task"]["kind"] == "launch")
-        {
-            Some("Scale-in is blocked while instances are launching or warming up")
-        } else if step
-            && ((desired >= base && desired < current) || (desired <= base && desired > current))
-        {
-            Some("Existing capacity changes already cover the requested adjustment")
-        } else if desired == current {
-            Some("Capacity is already at the requested value or group limit")
-        } else {
-            None
-        },
-    );
+    let skip = skip.or(if same_delivery && desired < current {
+        Some("Another scaling policy in this alarm delivery requests more capacity")
+    } else if step
+        && desired < base
+        && (warming > 0 || current > member_count || internal["task"]["kind"] == "launch")
+    {
+        Some("Scale-in is blocked while instances are launching or warming up")
+    } else if step
+        && !same_delivery
+        && ((desired >= base && desired < current) || (desired <= base && desired > current))
+    {
+        Some("Existing capacity changes already cover the requested adjustment")
+    } else if desired == current {
+        Some("Capacity is already at the requested value or group limit")
+    } else {
+        None
+    });
     if skip.is_none() {
         group["DesiredCapacity"] = json!(desired);
         if step {
@@ -257,6 +270,21 @@ pub fn execute(
             internal["policyUntil"] = json!(clock.saturating_add(cooldown));
         }
         internal["nextAttempt"] = json!(0);
+    }
+    let decision = step
+        && event.is_some()
+        && policy["Enabled"] != false
+        && !suspended
+        && skip != Some("No step interval matched the alarm breach");
+    if decision {
+        internal["stepDecision"] = json!({"event":event.expect("event")["EventId"],"batch":batch,"base":base,"to":group["DesiredCapacity"]});
+    } else if skip.is_none() {
+        internal
+            .as_object_mut()
+            .expect("internal")
+            .remove("stepDecision");
+    }
+    if skip.is_none() || decision {
         db.execute("UPDATE autoscaling_groups SET document=?4,internal=?5 WHERE account=?1 AND region=?2 AND name=?3",params![ctx.account,ctx.region,name,group.to_string(),internal.to_string()])?;
     }
     let id = uuid::Uuid::new_v4().to_string();

@@ -874,7 +874,7 @@ fn deliver(db: &Connection) -> Result<(), Error> {
             })?
             .collect::<Result<Vec<_>, _>>()?
     };
-    #[cfg(feature = "applicationautoscaling")]
+    #[cfg(any(feature = "applicationautoscaling", feature = "autoscaling"))]
     let batch = uuid::Uuid::new_v4().to_string();
     for (id, account, region, name, target, message, subject, attempts, previous_error) in rows {
         let ctx = Context {
@@ -897,7 +897,8 @@ fn deliver(db: &Connection) -> Result<(), Error> {
                     &target,
                     true,
                     None,
-                    Some(&event["Alarm"]),
+                    Some(&event),
+                    Some(&batch),
                 )
             }
             #[cfg(not(feature = "autoscaling"))]

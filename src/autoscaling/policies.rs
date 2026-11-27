@@ -242,6 +242,7 @@ pub(super) fn handle(
                 boolean(input, "HonorCooldown", false)?,
                 breach,
                 None,
+                None,
             )?;
         }
         return Ok(json!({}));

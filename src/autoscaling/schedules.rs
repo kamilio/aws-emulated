@@ -297,6 +297,10 @@ pub(super) fn tick(db: &Connection, endpoint: &str, clock: i64) -> Result<(), Er
                     .as_object_mut()
                     .expect("internal")
                     .remove("stepLaunches");
+                internal
+                    .as_object_mut()
+                    .expect("internal")
+                    .remove("stepDecision");
             }
             group["DesiredCapacity"] = json!(desired);
             internal["nextAttempt"] = json!(0);

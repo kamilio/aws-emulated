@@ -568,6 +568,10 @@ pub(crate) fn handle(
                     .as_object_mut()
                     .expect("internal")
                     .remove("stepLaunches");
+                internal
+                    .as_object_mut()
+                    .expect("internal")
+                    .remove("stepDecision");
             }
             save(&tx, ctx, &group, &internal)?;
             json!({})
