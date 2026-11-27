@@ -8,7 +8,7 @@ import pytest
 from test_applicationautoscaling import SCOPE, start, count
 from test_applicationautoscaling_schedule import wait
 from test_iam_service_linked import client, error
-from test_cloudwatch_alarms import request, datapoint, state
+from test_cloudwatch_alarms import request, datapoint, state, recent
 
 
 def policy(api,name='scale',**config):
@@ -98,7 +98,8 @@ def test_actual_metrics_step_boundary_cooldown_restart_and_disabled_actions(emul
     process,endpoint,database,ecs,api=start(emulator)
     api.register_scalable_target(**SCOPE,MinCapacity=0,MaxCapacity=5)
     arn=policy(api,StepAdjustments=[{'MetricIntervalLowerBound':0,'MetricIntervalUpperBound':10,'ScalingAdjustment':1},{'MetricIntervalLowerBound':10,'ScalingAdjustment':2}])
-    cw=client(endpoint,'cloudwatch');datapoint(cw,15);alarm(cw,arn)
+    timestamp=recent()
+    cw=client(endpoint,'cloudwatch');datapoint(cw,15,timestamp);alarm(cw,arn)
     state(cw,'ALARM');wait(lambda:count(ecs)==1)
     assert len(activities(api))==1
     repeat(database);wait(lambda:len(activities(api,IncludeNotScaledActivities=True))==2)
@@ -106,7 +107,8 @@ def test_actual_metrics_step_boundary_cooldown_restart_and_disabled_actions(emul
     process.kill();process.wait(timeout=10);emulator(executable=os.environ.get('AWS_MOCK_APPLICATION_SCALING_BINARY'))
     repeat(database);wait(lambda:len(activities(api,IncludeNotScaledActivities=True))==3)
     assert count(ecs)==1
-    datapoint(cw,25) # Average is 20, exactly the second interval's lower bound.
+    # Keep both values in the same observation period across a wall-clock minute change.
+    datapoint(cw,25,timestamp) # Average is 20, exactly the second interval's lower bound.
     wait(lambda:json.loads(cw.describe_alarms()['MetricAlarms'][0]['StateReasonData'])['recentDatapoints']==[20])
     repeat(database);wait(lambda:count(ecs)==2)
     assert len(activities(api))==2
