@@ -110,6 +110,14 @@ pub fn associations(db: &Connection, ctx: &Context, target: &str) -> Result<Vec<
 }
 fn target(input: &Value, group: &Value) -> Result<Value, Error> {
     let id = required(input, "Id")?;
+    if group["TargetType"] == "lambda" {
+        if input.get("Port").is_some() || input.get("AvailabilityZone").is_some() {
+            return Err(invalid(
+                "Lambda targets do not have ports or Availability Zones",
+            ));
+        }
+        return Ok(json!({"Id":id}));
+    }
     let mut value = json!({"Id":id,"Port":integer(input,"Port",group["Port"].as_i64().expect("port"),1,65535)?});
     if let Some(zone) = input.get("AvailabilityZone") {
         value["AvailabilityZone"] = zone.clone();
@@ -130,9 +138,42 @@ pub fn targets(
     let now = chrono::Utc::now().timestamp_millis();
     let mut rows = list(&private, "targets");
     let result = if action == "RegisterTargets" {
+        if group["TargetType"] == "lambda" {
+            let ids = rows
+                .iter()
+                .filter(|r| r.get("removeAt").is_none())
+                .map(|r| text(&r["Target"], "Id"))
+                .chain(selected.iter().map(|v| text(v, "Id")))
+                .collect::<BTreeSet<_>>();
+            if ids.len() > 1 {
+                return Err(Error::new(
+                    "TooManyTargets",
+                    "A Lambda target group supports one function",
+                ));
+            }
+        }
         for value in selected {
             let id = required(&value, "Id")?;
-            if group["TargetType"] == "instance" {
+            if group["TargetType"] == "lambda" {
+                if !id.starts_with(&format!(
+                    "arn:{}:lambda:{}:{}:function:",
+                    ctx.partition(),
+                    ctx.region,
+                    ctx.account
+                )) {
+                    return Err(Error::new(
+                        "InvalidTarget",
+                        "Lambda target must be a function ARN in this account and region",
+                    ));
+                }
+                #[cfg(feature = "lambda")]
+                crate::lambda::validate_event_target(db, ctx, id)
+                    .map_err(|e| Error::new("InvalidTarget", e.message))?;
+                #[cfg(not(feature = "lambda"))]
+                return Err(Error::unsupported(
+                    "Lambda targets require the Lambda module",
+                ));
+            } else if group["TargetType"] == "instance" {
                 #[cfg(not(feature = "ec2"))]
                 return Err(Error::unsupported(
                     "Instance targets require the EC2 module",
@@ -180,8 +221,11 @@ pub fn targets(
             "deregistration_delay.timeout_seconds",
         )
         .parse::<i64>()
-        .unwrap_or(300)
-            * 1000;
+        .unwrap_or(if group["TargetType"] == "lambda" {
+            0
+        } else {
+            300
+        }) * 1000;
         for row in &mut rows {
             if selected
                 .iter()
@@ -208,9 +252,9 @@ pub fn targets(
         };
         let result=selected.into_iter().map(|target|{
             let row=rows.iter().find(|r|r["Target"]["Id"]==target["Id"]&&r["Target"]["Port"]==target["Port"]&&r["removeAt"].as_i64().is_none_or(|time|time>now));
-            let health=match row{None=>json!({"State":"unused","Reason":"Target.NotRegistered","Description":"Target is not registered"}),Some(r) if r.get("removeAt").is_some()=>r["health"].clone(),Some(_) if !attached=>json!({"State":"unused","Reason":"Target.NotInUse","Description":"Target group is not attached to a load balancer"}),Some(r)=>r["health"].clone()};
+            let health=match row{None=>json!({"State":"unused","Reason":"Target.NotRegistered","Description":"Target is not registered"}),Some(r) if r.get("removeAt").is_some()=>r["health"].clone(),Some(_) if !attached=>json!({"State":"unused","Reason":"Target.NotInUse","Description":"Target group is not attached to a load balancer"}),Some(_) if group["TargetType"]=="lambda" && group["HealthCheckEnabled"]==false=>json!({"State":"unavailable","Reason":"Target.HealthCheckDisabled","Description":"Health checks are disabled"}),Some(r)=>r["health"].clone()};
             let port=if group["HealthCheckPort"]=="traffic-port"{target["Port"].to_string()}else{text(&group,"HealthCheckPort").to_owned()};
-            json!({"Target":target,"HealthCheckPort":port,"TargetHealth":health})
+            if group["TargetType"]=="lambda" {json!({"Target":target,"TargetHealth":health})} else {json!({"Target":target,"HealthCheckPort":port,"TargetHealth":health})}
         }).collect::<Vec<_>>();
         json!({"TargetHealthDescriptions":result})
     };

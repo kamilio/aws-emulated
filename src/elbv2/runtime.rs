@@ -340,7 +340,7 @@ fn matches(
         }
     })
 }
-fn hop(name: &str, headers: &HeaderMap) -> bool {
+pub(super) fn hop(name: &str, headers: &HeaderMap) -> bool {
     matches!(
         name,
         "connection"
@@ -520,37 +520,21 @@ async fn serve(
                 ));
             }
             #[cfg(feature = "cloudwatch")]
-            if let Err(error) = aws_mock::elbv2_catalog::metrics::record(
-                &app.store,
-                &endpoint.ctx,
-                required(&listener, "LoadBalancerArn")?,
-                required(&group, "TargetGroupArn")?,
-                candidates.len(),
-            ) {
+            if group["TargetType"] != "lambda"
+                && let Err(error) = aws_mock::elbv2_catalog::metrics::record(
+                    &app.store,
+                    &endpoint.ctx,
+                    required(&listener, "LoadBalancerArn")?,
+                    required(&group, "TargetGroupArn")?,
+                    candidates.len(),
+                )
+            {
                 // A metric-store failure must not prevent client traffic from reaching a target.
                 tracing::warn!(%error, "Cannot record load balancer request count");
             }
             let index =
                 endpoint.sequence.fetch_add(1, Ordering::Relaxed) as usize % candidates.len();
             let target = &candidates[index]["Target"];
-            let port = target["Port"].as_u64().expect("target port") as u16;
-            let address = address(app, &endpoint.ctx, &group, target, port)
-                .await
-                .map_err(|error| {
-                    if error.code == "EcsTargetModuleUnavailable" {
-                        failure(
-                            StatusCode::SERVICE_UNAVAILABLE,
-                            "ECS module is required to reach this target",
-                        )
-                    } else {
-                        failure(StatusCode::BAD_GATEWAY, "Target instance is unavailable")
-                    }
-                })?;
-            let target_url = format!(
-                "{}://{address}:{port}{}",
-                text(&group, "Protocol").to_lowercase(),
-                uri.path_and_query().map(|v| v.as_str()).unwrap_or("/")
-            );
             let settings = &lb_settings["attributes"];
             let mut forwarded = HeaderMap::new();
             for (name, value) in headers {
@@ -602,53 +586,95 @@ async fn serve(
                         .map_err(|_| failure(StatusCode::BAD_REQUEST, "Invalid host"))?,
                 );
             }
-            let timeout = text(settings, "idle_timeout.timeout_seconds")
-                .parse::<u64>()
-                .unwrap_or(60);
-            let mut upstream = app
-                .load_balancers
-                .client
-                .request(method, &target_url)
-                .headers(forwarded)
-                .body(body)
-                .timeout(Duration::from_secs(timeout))
-                .send()
-                .await
-                .map_err(|e| {
-                    failure(
-                        if e.is_timeout() {
-                            StatusCode::GATEWAY_TIMEOUT
-                        } else {
-                            StatusCode::BAD_GATEWAY
-                        },
-                        "Target request failed",
-                    )
-                })?;
-            let status = upstream.status();
-            let mut response_headers = upstream.headers().clone();
-            let remove = response_headers
-                .keys()
-                .filter(|n| hop(n.as_str(), &response_headers))
-                .cloned()
-                .collect::<Vec<_>>();
-            for name in remove {
-                response_headers.remove(name);
-            }
-            let mut body = Vec::new();
-            while let Some(chunk) = upstream
-                .chunk()
-                .await
-                .map_err(|_| failure(StatusCode::BAD_GATEWAY, "Target response failed"))?
-            {
-                if body.len().saturating_add(chunk.len()) > LIMIT {
+            if group["TargetType"] == "lambda" {
+                if headers.contains_key("upgrade") {
                     return Err(failure(
-                        StatusCode::BAD_GATEWAY,
-                        "Target response exceeds local size limit",
+                        StatusCode::BAD_REQUEST,
+                        "Lambda targets do not support upgrades",
                     ));
                 }
-                body.extend_from_slice(&chunk);
+                if let Some(length) = headers.get("content-length") {
+                    forwarded.insert("content-length", length.clone());
+                }
+                super::lambda::forward(
+                    app,
+                    &endpoint.ctx,
+                    &group,
+                    &private,
+                    target,
+                    &method,
+                    uri,
+                    forwarded,
+                    body,
+                )
+                .await?
+            } else {
+                let port = target["Port"].as_u64().expect("target port") as u16;
+                let address = address(app, &endpoint.ctx, &group, target, port)
+                    .await
+                    .map_err(|error| {
+                        if error.code == "EcsTargetModuleUnavailable" {
+                            failure(
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                "ECS module is required to reach this target",
+                            )
+                        } else {
+                            failure(StatusCode::BAD_GATEWAY, "Target instance is unavailable")
+                        }
+                    })?;
+                let target_url = format!(
+                    "{}://{address}:{port}{}",
+                    text(&group, "Protocol").to_lowercase(),
+                    uri.path_and_query().map(|v| v.as_str()).unwrap_or("/")
+                );
+                let timeout = text(settings, "idle_timeout.timeout_seconds")
+                    .parse::<u64>()
+                    .unwrap_or(60);
+                let mut upstream = app
+                    .load_balancers
+                    .client
+                    .request(method, &target_url)
+                    .headers(forwarded)
+                    .body(body)
+                    .timeout(Duration::from_secs(timeout))
+                    .send()
+                    .await
+                    .map_err(|e| {
+                        failure(
+                            if e.is_timeout() {
+                                StatusCode::GATEWAY_TIMEOUT
+                            } else {
+                                StatusCode::BAD_GATEWAY
+                            },
+                            "Target request failed",
+                        )
+                    })?;
+                let status = upstream.status();
+                let mut response_headers = upstream.headers().clone();
+                let remove = response_headers
+                    .keys()
+                    .filter(|n| hop(n.as_str(), &response_headers))
+                    .cloned()
+                    .collect::<Vec<_>>();
+                for name in remove {
+                    response_headers.remove(name);
+                }
+                let mut body = Vec::new();
+                while let Some(chunk) = upstream
+                    .chunk()
+                    .await
+                    .map_err(|_| failure(StatusCode::BAD_GATEWAY, "Target response failed"))?
+                {
+                    if body.len().saturating_add(chunk.len()) > LIMIT {
+                        return Err(failure(
+                            StatusCode::BAD_GATEWAY,
+                            "Target response exceeds local size limit",
+                        ));
+                    }
+                    body.extend_from_slice(&chunk);
+                }
+                (status, response_headers, body).into_response()
             }
-            (status, response_headers, body).into_response()
         }
         _ => {
             return Err(failure(
@@ -669,6 +695,7 @@ struct Probe {
     ctx: Context,
     group: Value,
     target: Value,
+    multi_value: bool,
 }
 fn probes(app: &App, limit: usize) -> Result<Vec<Probe>, Error> {
     let mut db = app.store.lock()?;
@@ -702,6 +729,7 @@ fn probes(app: &App, limit: usize) -> Result<Vec<Probe>, Error> {
         let associated =
             !super::control::associations(&tx, &ctx, required(&group, "TargetGroupArn")?)?
                 .is_empty();
+        let multi_value = private["attributes"]["lambda.multi_value_headers.enabled"] == "true";
         let targets = private["targets"]
             .as_array_mut()
             .ok_or_else(|| Error::internal("Missing target list"))?;
@@ -710,6 +738,8 @@ fn probes(app: &App, limit: usize) -> Result<Vec<Probe>, Error> {
         let mut changed = previous != targets.len();
         for target in targets.iter_mut() {
             if associated
+                && group["HealthCheckEnabled"] != false
+                && (group["TargetType"] != "lambda" || cfg!(feature = "lambda"))
                 && jobs.len() < limit
                 && target.get("removeAt").is_none()
                 && target["nextCheck"].as_i64().unwrap_or(0) <= now
@@ -721,6 +751,7 @@ fn probes(app: &App, limit: usize) -> Result<Vec<Probe>, Error> {
                     ctx: ctx.clone(),
                     group: group.clone(),
                     target: target.clone(),
+                    multi_value,
                 });
             }
         }
@@ -732,14 +763,24 @@ fn probes(app: &App, limit: usize) -> Result<Vec<Probe>, Error> {
     Ok(jobs)
 }
 async fn probe(app: &Arc<App>, job: Probe) -> Result<(), Error> {
-    let port = if job.group["HealthCheckPort"] == "traffic-port" {
-        job.target["Target"]["Port"].as_u64().expect("port") as u16
-    } else {
-        text(&job.group, "HealthCheckPort")
-            .parse::<u16>()
-            .expect("health port")
-    };
     let status = async {
+        if job.group["TargetType"] == "lambda" {
+            return super::lambda::probe(
+                app,
+                &job.ctx,
+                &job.group,
+                &job.target["Target"],
+                job.multi_value,
+            )
+            .await;
+        }
+        let port = if job.group["HealthCheckPort"] == "traffic-port" {
+            job.target["Target"]["Port"].as_u64().expect("port") as u16
+        } else {
+            text(&job.group, "HealthCheckPort")
+                .parse::<u16>()
+                .expect("health port")
+        };
         let address = address(app, &job.ctx, &job.group, &job.target["Target"], port).await?;
         if job.group["HealthCheckProtocol"] == "TCP" {
             return tokio::time::timeout(
@@ -838,7 +879,14 @@ async fn probe(app: &Arc<App>, job: Probe) -> Result<(), Error> {
         Err(e) if e.code == "TargetGroupNotFound" => return Ok(()),
         Err(e) => return Err(e),
     };
+    if group["TargetType"] == "lambda"
+        && (private["attributes"]["lambda.multi_value_headers.enabled"] == "true")
+            != job.multi_value
+    {
+        return Ok(());
+    }
     for key in [
+        "HealthCheckEnabled",
         "HealthCheckProtocol",
         "HealthCheckPort",
         "HealthCheckPath",

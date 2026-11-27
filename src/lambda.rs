@@ -1091,7 +1091,7 @@ pub(crate) fn enqueue_event(
     events::enqueue(db, ctx, &name, &version, &executed, payload)
 }
 
-#[cfg(any(feature = "s3", feature = "logs"))]
+#[cfg(any(feature = "s3", feature = "logs", feature = "elbv2", feature = "ecs"))]
 pub(crate) fn validate_event_target(
     db: &Connection,
     ctx: &Context,

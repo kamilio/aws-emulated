@@ -109,6 +109,9 @@ fn network(db: &Connection, ctx: &Context, input: &Value, lb: &mut Value) -> Res
     Ok(())
 }
 fn defaults(kind: &str, resource: &Value) -> Value {
+    if kind == "targetgroup" && resource["TargetType"] == "lambda" {
+        return json!({"lambda.multi_value_headers.enabled":"false"});
+    }
     if super::network::is_network(resource) {
         return match kind {
             "loadbalancer" => {
@@ -174,6 +177,9 @@ fn attributes(
             return Err(Error::unsupported(&format!("Attribute {key}")));
         }
         let valid = match (kind, key) {
+            ("targetgroup", "lambda.multi_value_headers.enabled") => {
+                matches!(value, "true" | "false")
+            }
             ("loadbalancer", "load_balancing.cross_zone.enabled")
                 if resource["Type"] == "network" =>
             {
@@ -224,38 +230,70 @@ fn attributes(
 }
 fn health(group: &mut Value, input: &Value, create: bool) -> Result<(), Error> {
     let network = super::network::is_network(group);
+    let lambda = group["TargetType"] == "lambda";
+    if lambda {
+        for key in ["HealthCheckProtocol", "HealthCheckPort"] {
+            if input.get(key).is_some() {
+                return Err(invalid(format!(
+                    "{key} cannot be specified for Lambda targets"
+                )));
+            }
+        }
+    }
     for (key, default) in [
         ("HealthCheckProtocol", if network { "TCP" } else { "HTTP" }),
         ("HealthCheckPort", "traffic-port"),
         ("HealthCheckPath", "/"),
     ] {
+        if lambda && key != "HealthCheckPath" {
+            continue;
+        }
         if create || group.get(key).is_none() || input.get(key).is_some() {
             group[key] = json!(input[key].as_str().unwrap_or(default));
         }
     }
-    if !matches!(text(group, "HealthCheckProtocol"), "HTTP" | "HTTPS")
+    if !lambda
+        && !matches!(text(group, "HealthCheckProtocol"), "HTTP" | "HTTPS")
         && !(network && group["HealthCheckProtocol"] == "TCP")
     {
         return Err(Error::unsupported("Health check protocol"));
     }
     let port = text(group, "HealthCheckPort");
-    if port != "traffic-port" && !port.parse::<u16>().is_ok_and(|p| p > 0) {
+    if !lambda && port != "traffic-port" && !port.parse::<u16>().is_ok_and(|p| p > 0) {
         return Err(invalid("Invalid health check port"));
     }
     if !text(group, "HealthCheckPath").starts_with('/') {
         return Err(invalid("Health check path must start with /"));
     }
-    if input.get("HealthCheckEnabled").is_some() && !boolean(input, "HealthCheckEnabled", true)? {
+    if !lambda
+        && input.get("HealthCheckEnabled").is_some()
+        && !boolean(input, "HealthCheckEnabled", true)?
+    {
         return Err(invalid(
             "Health checks cannot be disabled for instance/IP targets",
         ));
     }
-    group["HealthCheckEnabled"] = json!(true);
+    group["HealthCheckEnabled"] = json!(boolean(
+        input,
+        "HealthCheckEnabled",
+        if create {
+            !lambda
+        } else {
+            group["HealthCheckEnabled"].as_bool().unwrap_or(!lambda)
+        }
+    )?);
     for (key, default, min, max) in [
-        ("HealthCheckIntervalSeconds", 30, 5, 300),
+        (
+            "HealthCheckIntervalSeconds",
+            if lambda { 35 } else { 30 },
+            5,
+            300,
+        ),
         (
             "HealthCheckTimeoutSeconds",
-            if network {
+            if lambda {
+                30
+            } else if network {
                 if group["HealthCheckProtocol"] == "HTTP" {
                     6
                 } else {
@@ -360,7 +398,7 @@ fn actions(
                     "Target group protocol does not match the load balancer type",
                 ));
             }
-            if target["VpcId"] != lb["VpcId"] {
+            if target["TargetType"] != "lambda" && target["VpcId"] != lb["VpcId"] {
                 return Err(invalid("Target group and load balancer VPCs differ"));
             }
         }
@@ -713,12 +751,8 @@ pub(super) fn handle(
             }
             "CreateTargetGroup" => {
                 let name = name(input)?;
-                let protocol = required(input, "Protocol")?;
-                if !matches!(protocol, "HTTP" | "HTTPS" | "TCP" | "TLS") {
-                    return Err(Error::unsupported("Target protocol"));
-                }
                 let kind = input["TargetType"].as_str().unwrap_or("instance");
-                if !matches!(kind, "instance" | "ip") {
+                if !matches!(kind, "instance" | "ip" | "lambda") {
                     return Err(Error::unsupported("Target type"));
                 }
                 if input["ProtocolVersion"]
@@ -731,10 +765,35 @@ pub(super) fn handle(
                         "Target group protocol version or address type",
                     ));
                 }
-                let vpc = required(input, "VpcId")?;
-                ec2::load(&tx, ctx, "vpc", vpc)?;
                 let id = uuid::Uuid::new_v4().simple().to_string();
-                let mut group = json!({"TargetGroupArn":arn(ctx,&format!("targetgroup/{name}/{}",&id[..16])),"TargetGroupName":name,"Protocol":protocol,"ProtocolVersion":"HTTP1","Port":integer(input,"Port",0,1,65535)?,"VpcId":vpc,"TargetType":kind,"IpAddressType":"ipv4","LoadBalancerArns":[]});
+                let mut group = json!({"TargetGroupArn":arn(ctx,&format!("targetgroup/{name}/{}",&id[..16])),"TargetGroupName":name,"TargetType":kind,"LoadBalancerArns":[]});
+                if kind == "lambda" {
+                    for key in [
+                        "Protocol",
+                        "Port",
+                        "VpcId",
+                        "ProtocolVersion",
+                        "IpAddressType",
+                    ] {
+                        if input.get(key).is_some() {
+                            return Err(invalid(format!(
+                                "{key} cannot be specified for Lambda targets"
+                            )));
+                        }
+                    }
+                } else {
+                    let protocol = required(input, "Protocol")?;
+                    if !matches!(protocol, "HTTP" | "HTTPS" | "TCP" | "TLS") {
+                        return Err(Error::unsupported("Target protocol"));
+                    }
+                    let vpc = required(input, "VpcId")?;
+                    ec2::load(&tx, ctx, "vpc", vpc)?;
+                    group["Protocol"] = json!(protocol);
+                    group["ProtocolVersion"] = json!("HTTP1");
+                    group["Port"] = json!(integer(input, "Port", 0, 1, 65535)?);
+                    group["VpcId"] = json!(vpc);
+                    group["IpAddressType"] = json!("ipv4");
+                }
                 if super::network::is_network(&group) {
                     if input["ProtocolVersion"]
                         .as_str()
@@ -785,9 +844,22 @@ pub(super) fn handle(
                 json!({"TargetGroups":[group]})
             }
             "ModifyTargetGroup" => {
-                let (mut group, private) =
+                let (mut group, mut private) =
                     load(&tx, ctx, "targetgroup", required(input, "TargetGroupArn")?)?;
+                let previous = group["HealthCheckEnabled"].clone();
                 health(&mut group, input, false)?;
+                if group["TargetType"] == "lambda" && group["HealthCheckEnabled"] != previous {
+                    for target in private["targets"].as_array_mut().expect("targets") {
+                        target["generation"] = json!(uuid::Uuid::new_v4().to_string());
+                        target["nextCheck"] = json!(0);
+                        target["successes"] = json!(0);
+                        target["failures"] = json!(0);
+                        if target.get("removeAt").is_none() {
+                            target["health"] =
+                                json!({"State":"initial","Reason":"Elb.InitialHealthChecking"});
+                        }
+                    }
+                }
                 save(&tx, ctx, "targetgroup", &group, &private)?;
                 group["LoadBalancerArns"] =
                     json!(associations(&tx, ctx, required(&group, "TargetGroupArn")?)?);
