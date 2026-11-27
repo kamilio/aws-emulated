@@ -114,6 +114,7 @@ fn validate_data(db: &Connection, ctx: &Context, data: &Value) -> Result<(), Err
             field,
             "ImageId"
                 | "InstanceType"
+                | "CpuOptions"
                 | "KeyName"
                 | "UserData"
                 | "IamInstanceProfile"
@@ -132,6 +133,21 @@ fn validate_data(db: &Connection, ctx: &Context, data: &Value) -> Result<(), Err
                 "Launch template parameter {field}"
             )));
         }
+    }
+    if data
+        .as_object()
+        .expect("launch data")
+        .keys()
+        .any(|key| key.starts_with("CpuOptions."))
+    {
+        super::instances::types::options(
+            &Value::Null,
+            data,
+            "CpuOptions.",
+            data["InstanceType"]
+                .as_str()
+                .and_then(super::instances::types::get),
+        )?;
     }
     for key in data.as_object().expect("launch data").keys() {
         if key.starts_with("BlockDeviceMapping.") && key.ends_with(".VirtualName") {

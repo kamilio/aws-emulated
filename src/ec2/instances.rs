@@ -4,7 +4,7 @@ use aws_mock::ec2_catalog::{
 };
 mod images;
 mod snapshots;
-mod types;
+pub(super) mod types;
 mod volumes;
 use base64::Engine;
 use sha2::Digest;
@@ -184,6 +184,14 @@ impl Instances {
         let block = json!({"driver":"qcow2","node-name":"root","file":{"driver":"file","filename":directory.join("root.qcow2")}});
         let kind = types::get(text(instance, "instanceType"))
             .ok_or_else(|| Error::unsupported("Instance type"))?;
+        let cpu = types::options(
+            &instance["cpuOptions"],
+            &json!({}),
+            "CpuOptions.",
+            Some(kind),
+        )?;
+        let cores = cpu["coreCount"].as_u64().expect("validated cores");
+        let threads = cpu["threadsPerCore"].as_u64().expect("validated threads");
         let mut command = Command::new(&self.qemu);
         command
             .kill_on_drop(true)
@@ -198,9 +206,9 @@ impl Instances {
                 "-smp",
                 &format!(
                     "{},sockets=1,cores={},threads={}",
-                    kind.cpus,
-                    kind.cores(),
-                    kind.threads
+                    cores * threads,
+                    cores,
+                    threads
                 ),
                 "-m",
                 &kind.memory.to_string(),
@@ -373,6 +381,7 @@ pub fn handles(action: &str) -> bool {
                 | "TerminateInstances"
                 | "DescribeInstanceAttribute"
                 | "ModifyInstanceAttribute"
+                | "ModifyInstanceCpuOptions"
                 | "MonitorInstances"
                 | "UnmonitorInstances"
                 | "DescribeInstanceStatus"
@@ -399,7 +408,10 @@ pub async fn handle(
         action if snapshots::handles(action) => snapshots::handle(app, ctx, action, input).await,
         action if volumes::handles(action) => volumes::handle(app, ctx, action, input).await,
         "RunInstances" => run(app, ctx, input).await,
-        "ModifyInstanceAttribute" | "MonitorInstances" | "UnmonitorInstances" => {
+        "ModifyInstanceAttribute"
+        | "ModifyInstanceCpuOptions"
+        | "MonitorInstances"
+        | "UnmonitorInstances" => {
             let _operation = app.store.ec2_operations.lock().await;
             read_or_modify(app, ctx, action, input)
         }
@@ -454,6 +466,7 @@ async fn run(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<Value, Erro
     let kind = types::get(instance_type).ok_or_else(|| {
         Error::unsupported("Instance type; use DescribeInstanceTypes for the local catalog")
     })?;
+    let cpu = types::options(&Value::Null, input, "CpuOptions.", Some(kind))?;
     for field in ["Ipv6", "InstanceMarketOptions."] {
         if input
             .as_object()
@@ -621,7 +634,7 @@ async fn run(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<Value, Erro
             text(&interface, "networkInterfaceId"),
             &interface,
         )?;
-        let mut instance = json!({"instanceId":id,"reservationId":new_id("r"),"imageId":image,"instanceType":instance_type,"instanceState":state(0,"pending"),"launchTime":now,"architecture":"x86_64","virtualizationType":"hvm","hypervisor":"xen","rootDeviceType":"ebs","rootDeviceName":mappings[0]["deviceName"],"subnetId":interface["subnetId"],"vpcId":interface["vpcId"],"privateIpAddress":interface["privateIpAddress"],"privateDnsName":interface["privateDnsName"],"dnsName":"","sourceDestCheck":true,"ebsOptimized":false,"enaSupport":true,"placement":{"availabilityZone":subnet["availabilityZone"],"tenancy":"default"},"monitoring":{"state":if monitoring {"enabled"}else{"disabled"}},"groupSet":interface["groupSet"],"networkInterfaceSet":[interface],"blockDeviceMapping":mappings,"maintenanceOptions":{"autoRecovery":"default"},"privateDnsNameOptions":{"hostnameType":"ip-name","enableResourceNameDnsARecord":false,"enableResourceNameDnsAAAARecord":false},"cpuOptions":{"coreCount":kind.cores(),"threadsPerCore":kind.threads},"tagSet":tags(input,"instance")?});
+        let mut instance = json!({"instanceId":id,"reservationId":new_id("r"),"imageId":image,"instanceType":instance_type,"instanceState":state(0,"pending"),"launchTime":now,"architecture":"x86_64","virtualizationType":"hvm","hypervisor":"xen","rootDeviceType":"ebs","rootDeviceName":mappings[0]["deviceName"],"subnetId":interface["subnetId"],"vpcId":interface["vpcId"],"privateIpAddress":interface["privateIpAddress"],"privateDnsName":interface["privateDnsName"],"dnsName":"","sourceDestCheck":true,"ebsOptimized":false,"enaSupport":true,"placement":{"availabilityZone":subnet["availabilityZone"],"tenancy":"default"},"monitoring":{"state":if monitoring {"enabled"}else{"disabled"}},"groupSet":interface["groupSet"],"networkInterfaceSet":[interface],"blockDeviceMapping":mappings,"maintenanceOptions":{"autoRecovery":"default"},"privateDnsNameOptions":{"hostnameType":"ip-name","enableResourceNameDnsARecord":false,"enableResourceNameDnsAAAARecord":false},"cpuOptions":cpu,"tagSet":tags(input,"instance")?});
         instance["enclaveOptions"] = json!({"enabled":false});
         instance["enaSupport"] = image_settings["enaSupport"].clone();
         for field in ["bootMode", "sriovNetSupport"] {
@@ -647,7 +660,7 @@ async fn run(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<Value, Erro
             instance["ipAddress"] = json!(local_address);
             instance["dnsName"] = json!(local_address);
         }
-        let mut attrs = json!({"createdInterfaceId":if created {interface["networkInterfaceId"].clone()} else {Value::Null},"clientToken":input["ClientToken"],"request":request,"userData":user_data,"sshPublicKey":key_pair.as_ref().map(|key| key["publicKey"].clone()),"seedToken":uuid::Uuid::new_v4().simple().to_string(),"network":subnet["cidrBlock"],"gateway":std::net::Ipv4Addr::from(u32::from(cidr(text(&subnet,"cidrBlock"))?.network())+1).to_string(),"dns":std::net::Ipv4Addr::from(u32::from(cidr(text(&subnet,"cidrBlock"))?.network())+2).to_string(),"qmpPort":qmp_port,"localAddress":local_address,"ports":ports,"disableApiTermination":input["DisableApiTermination"].as_str().map(boolean).transpose()?.unwrap_or(false),"disableApiStop":input["DisableApiStop"].as_str().map(boolean).transpose()?.unwrap_or(false),"instanceInitiatedShutdownBehavior":"stop"});
+        let mut attrs = json!({"cpuOptionsSpecified":input.get("CpuOptions.CoreCount").is_some(),"createdInterfaceId":if created {interface["networkInterfaceId"].clone()} else {Value::Null},"clientToken":input["ClientToken"],"request":request,"userData":user_data,"sshPublicKey":key_pair.as_ref().map(|key| key["publicKey"].clone()),"seedToken":uuid::Uuid::new_v4().simple().to_string(),"network":subnet["cidrBlock"],"gateway":std::net::Ipv4Addr::from(u32::from(cidr(text(&subnet,"cidrBlock"))?.network())+1).to_string(),"dns":std::net::Ipv4Addr::from(u32::from(cidr(text(&subnet,"cidrBlock"))?.network())+2).to_string(),"qmpPort":qmp_port,"localAddress":local_address,"ports":ports,"disableApiTermination":input["DisableApiTermination"].as_str().map(boolean).transpose()?.unwrap_or(false),"disableApiStop":input["DisableApiStop"].as_str().map(boolean).transpose()?.unwrap_or(false),"instanceInitiatedShutdownBehavior":"stop"});
         if input
             .as_object()
             .expect("instance input")
@@ -1077,6 +1090,40 @@ fn read_or_modify(app: &App, ctx: &Context, action: &str, input: &Value) -> Resu
                 _ => return Err(Error::unsupported(field)),
             }
         }
+        "ModifyInstanceCpuOptions" => {
+            let id = required(input, "InstanceId")?;
+            let mut instance = load(&tx, ctx, "instance", id)?;
+            if instance["instanceState"]["name"] != "stopped" {
+                return Err(Error::new(
+                    "InvalidState",
+                    "The instance must be stopped before changing CPU options",
+                ));
+            }
+            if !["CoreCount", "ThreadsPerCore", "NestedVirtualization"]
+                .iter()
+                .any(|field| input.get(field).is_some())
+            {
+                return Err(invalid("Specify CPU options to change"));
+            }
+            let kind = types::get(text(&instance, "instanceType"))
+                .ok_or_else(|| Error::unsupported("Instance type"))?;
+            let cpu = types::options(&instance["cpuOptions"], input, "", Some(kind))?;
+            images::protect_instance(&tx, ctx, id)?;
+            instance["cpuOptions"] = cpu.clone();
+            let mut attrs = attributes(&tx, ctx, id)?;
+            if input.get("CoreCount").is_some() {
+                attrs["cpuOptionsSpecified"] = json!(true);
+            }
+            save(&tx, ctx, "instance", id, &instance)?;
+            save_attributes(&tx, ctx, id, &attrs)?;
+            let mut result = cpu;
+            result
+                .as_object_mut()
+                .expect("CPU options")
+                .remove("amdSevSnp");
+            result["instanceId"] = json!(id);
+            result
+        }
         "ModifyInstanceAttribute" => {
             let id = required(input, "InstanceId")?;
             let mut instance = load(&tx, ctx, "instance", id)?;
@@ -1133,9 +1180,17 @@ fn read_or_modify(app: &App, ctx: &Context, action: &str, input: &Value) -> Resu
                     )
                 })?;
                 images::protect_instance(&tx, ctx, id)?;
+                let cores = instance["cpuOptions"]["coreCount"].as_u64().unwrap_or(0);
+                let threads = instance["cpuOptions"]["threadsPerCore"]
+                    .as_u64()
+                    .unwrap_or(0);
+                // Explicit choices remain explicit even when they equal the old type's defaults.
+                if attrs["cpuOptionsSpecified"] != true || !sizing.accepts(cores, threads) {
+                    instance["cpuOptions"]["coreCount"] = json!(sizing.cores());
+                    instance["cpuOptions"]["threadsPerCore"] = json!(sizing.threads);
+                    attrs["cpuOptionsSpecified"] = json!(false);
+                }
                 instance["instanceType"] = json!(kind);
-                instance["cpuOptions"] =
-                    json!({"coreCount":sizing.cores(),"threadsPerCore":sizing.threads});
                 changed = true;
             }
             if let Some(data) = input["UserData.Value"].as_str() {
@@ -1254,7 +1309,7 @@ fn read_or_modify(app: &App, ctx: &Context, action: &str, input: &Value) -> Resu
                     continue;
                 }
                 let kind = types::get(&name).ok_or_else(|| invalid("Unknown instance type"))?;
-                types.push(json!({"instanceType":name,"currentGeneration":true,"freeTierEligible":matches!(name.as_str(),"t2.micro"|"t3.micro"),"supportedUsageClasses":["on-demand"],"supportedRootDeviceTypes":["ebs"],"supportedVirtualizationTypes":["hvm"],"burstablePerformanceSupported":name.starts_with('t'),"vCpuInfo":{"defaultVCpus":kind.cpus,"defaultCores":kind.cores(),"defaultThreadsPerCore":kind.threads},"memoryInfo":{"sizeInMiB":kind.memory},"processorInfo":{"supportedArchitectures":["x86_64"]},"ebsInfo":{"ebsOptimizedSupport":"unsupported","encryptionSupport":"unsupported","nvmeSupport":"unsupported"},"placementGroupInfo":{"supportedStrategies":[]},"networkInfo":{"maximumNetworkInterfaces":kind.interfaces,"ipv4AddressesPerInterface":kind.ipv4,"ipv6Supported":true}}));
+                types.push(json!({"instanceType":name,"currentGeneration":true,"freeTierEligible":matches!(name.as_str(),"t2.micro"|"t3.micro"),"supportedUsageClasses":["on-demand"],"supportedRootDeviceTypes":["ebs"],"supportedVirtualizationTypes":["hvm"],"burstablePerformanceSupported":name.starts_with('t'),"vCpuInfo":{"defaultVCpus":kind.cpus,"defaultCores":kind.cores(),"defaultThreadsPerCore":kind.threads,"validCores":kind.valid_cores,"validThreadsPerCore":kind.valid_threads()},"memoryInfo":{"sizeInMiB":kind.memory},"processorInfo":{"supportedArchitectures":["x86_64"]},"ebsInfo":{"ebsOptimizedSupport":"unsupported","encryptionSupport":"unsupported","nvmeSupport":"unsupported"},"placementGroupInfo":{"supportedStrategies":[]},"networkInfo":{"maximumNetworkInterfaces":kind.interfaces,"ipv4AddressesPerInterface":kind.ipv4,"ipv6Supported":true}}));
             }
             for filter in &filters {
                 let name = required(filter, "Name")?;
