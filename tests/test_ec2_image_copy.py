@@ -36,6 +36,10 @@ def test_image_copy_preserves_disks_metadata_tags_scope_and_tokens(emulator, vm_
     assert copies == [copied] * 4
     row = image_ready(west, copied)
     assert row['SourceImageId'] == source and row['SourceImageRegion'] == 'us-east-1'
+    for field, value in [('source-image-id', source), ('source-image-region', 'us-east-1')]:
+        assert [i['ImageId'] for i in west.describe_images(Filters=[{'Name': field, 'Values': [value]}])['Images']] == [copied]
+        assert not west.describe_images(Filters=[{'Name': field, 'Values': ['unrelated']}])['Images']
+    assert not west.describe_images(Filters=[{'Name': 'source-instance-id', 'Values': ['*']}])['Images']
     assert row['Description'] == '' and row['Public'] is False
     assert row['Architecture'] == 'x86_64' and row['BootMode'] == 'legacy-bios' and row['SriovNetSupport'] == 'simple' and row['EnaSupport']
     assert {t['Key']: t['Value'] for t in row['Tags']} == {'Inherited': 'yes', 'Name': 'override'}

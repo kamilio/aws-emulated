@@ -108,6 +108,9 @@ def test_capture_validation_and_mapping_overrides_are_atomic(emulator, vm_tools)
     with sqlite3.connect(database) as db: db.execute('DROP TRIGGER reject_image')
     captured = api.create_image(InstanceId=iid, Name='overridden-capture', BlockDeviceMappings=[{'DeviceName': '/dev/sda1', 'Ebs': {'DeleteOnTermination': False}}, {'DeviceName': '/dev/xvdf', 'NoDevice': ''}, {'DeviceName': '/dev/sdg', 'Ebs': {'VolumeSize': 1, 'DeleteOnTermination': True}}])['ImageId']
     row = image_ready(api, captured)
+    assert [i['ImageId'] for i in api.describe_images(Filters=[{'Name': 'source-instance-id', 'Values': [iid]}])['Images']] == [captured]
+    assert not api.describe_images(Filters=[{'Name': 'source-instance-id', 'Values': ['i-00000000000000000']}])['Images']
+    assert not api.describe_images(Filters=[{'Name': 'source-image-id', 'Values': ['*']}])['Images']
     assert len(row['BlockDeviceMappings']) == 2
     root, extra = row['BlockDeviceMappings']
     assert root['DeviceName'] == '/dev/vda' and root['Ebs']['DeleteOnTermination'] is False
@@ -135,7 +138,7 @@ def test_capture_recovers_failed_checkpoints_and_pending_deregistration(emulator
     with sqlite3.connect(database) as db:
         db.execute(f"CREATE TRIGGER fail_capture BEFORE UPDATE OF attributes ON ec2_resources WHEN NEW.kind='image' AND {condition} BEGIN SELECT RAISE(ABORT,'injected capture checkpoint'); END")
     ami = api.create_image(InstanceId=iid, Name='recoverable-capture', TagSpecifications=[{'ResourceType': 'image', 'Tags': [{'Key': 'Name', 'Value': 'pending'}]}])['ImageId']
-    wait_until(lambda: 'Image creation will retry' in (database.parent / 'server.log').read_text(), timeout=180)
+    wait_until(lambda: 'injected capture checkpoint' in (database.parent / 'server.log').read_text(), timeout=180)
     assert api.describe_images(ImageIds=[ami])['Images'][0]['State'] == 'pending'
     assert state(api, iid) == 'running'
     snapshots = api.describe_snapshots()['Snapshots']

@@ -319,6 +319,9 @@ fn describe(app: &App, db: &Connection, ctx: &Context, input: &Value) -> Result<
             "root-device-type" => "rootDeviceType",
             "root-device-name" => "rootDeviceName",
             "image-id" => "imageId",
+            "source-image-id" => "sourceImageId",
+            "source-image-region" => "sourceImageRegion",
+            "source-instance-id" => "sourceInstanceId",
             "owner-id" => "imageOwnerId",
             "is-public" => "isPublic",
             "creation-date" => "creationDate",
@@ -352,13 +355,15 @@ fn describe(app: &App, db: &Connection, ctx: &Context, input: &Value) -> Result<
                     .flatten()
                     .map(|v| text(&v["ebs"], "snapshotId").into())
                     .collect()
-            } else {
+            } else if let Some(value) = image.get(key).filter(|v| !v.is_null()) {
                 vec![
-                    image[key]
+                    value
                         .as_str()
                         .map(str::to_owned)
-                        .unwrap_or_else(|| image[key].to_string()),
+                        .unwrap_or_else(|| value.to_string()),
                 ]
+            } else {
+                Vec::new()
             };
             candidates
                 .iter()
