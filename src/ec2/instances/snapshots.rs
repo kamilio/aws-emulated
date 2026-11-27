@@ -155,6 +155,18 @@ fn create(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Strin
                 "Wait for the source volume operation to finish",
             ));
         }
+        if let Some(attachment) = volume["attachmentSet"].as_array().and_then(|v| v.first()) {
+            let instance = load(&tx, ctx, "instance", required(attachment, "instanceId")?)?;
+            if !matches!(
+                text(&instance["instanceState"], "name"),
+                "running" | "stopped"
+            ) {
+                return Err(Error::new(
+                    "IncorrectState",
+                    "Wait for the source instance transition to finish",
+                ));
+            }
+        }
         (
             volume["size"].clone(),
             id.to_owned(),
@@ -248,6 +260,7 @@ async fn complete(app: &App, ctx: &Context, id: &str) -> Result<(), Error> {
     let directory = app.instances.directory(id);
     let final_path = path(app, id);
     if operation == "delete" {
+        cancel_copy(app, id).await?;
         if snapshot["status"] == "pending"
             && let Some(volume) = attrs["sourceVolume"].as_str()
             && let Some((port, _)) = live_source(app, ctx, volume)?
@@ -266,7 +279,7 @@ async fn complete(app: &App, ctx: &Context, id: &str) -> Result<(), Error> {
     fs::create_dir_all(&directory).map_err(runtime_error)?;
     if !final_path.exists() {
         let staged = directory.join("creating.qcow2");
-        if let Some(source) = attrs["sourceSnapshot"].as_str() {
+        let copied = if let Some(source) = attrs["sourceSnapshot"].as_str() {
             let source_ctx = Context {
                 region: required(&attrs, "sourceRegion")?.into(),
                 ..ctx.clone()
@@ -277,15 +290,16 @@ async fn complete(app: &App, ctx: &Context, id: &str) -> Result<(), Error> {
             }
             copy_disk(
                 app,
+                id,
                 &path(app, source),
                 &staged,
                 snapshot["volumeSize"].as_u64().expect("snapshot size"),
             )
-            .await?;
+            .await?
         } else {
             let volume = required(&attrs, "sourceVolume")?;
             if let Some((port, node)) = live_source(app, ctx, volume)? {
-                if !live_backup(
+                live_backup(
                     app,
                     port,
                     &node,
@@ -294,9 +308,6 @@ async fn complete(app: &App, ctx: &Context, id: &str) -> Result<(), Error> {
                     snapshot["volumeSize"].as_u64().expect("snapshot size"),
                 )
                 .await?
-                {
-                    return Ok(());
-                }
             } else {
                 let source = {
                     let db = app.store.lock()?;
@@ -305,12 +316,31 @@ async fn complete(app: &App, ctx: &Context, id: &str) -> Result<(), Error> {
                 };
                 copy_disk(
                     app,
+                    id,
                     &source,
                     &staged,
                     snapshot["volumeSize"].as_u64().expect("snapshot size"),
                 )
-                .await?;
+                .await?
             }
+        };
+        match copied {
+            CopyState::Pending => return Ok(()),
+            CopyState::Failed(message) => {
+                let mut db = app.store.lock()?;
+                let tx = db.transaction()?;
+                let mut snapshot = load(&tx, ctx, "snapshot", id)?;
+                snapshot["status"] = json!("error");
+                snapshot["statusMessage"] = json!(message);
+                let mut attrs = snapshot_attributes(&tx, ctx, id)?;
+                attrs.as_object_mut().unwrap().remove("operation");
+                save(&tx, ctx, "snapshot", id, &snapshot)?;
+                save_snapshot_attributes(&tx, ctx, id, &attrs)?;
+                tx.commit()?;
+                forget_copy(app, id);
+                return Ok(());
+            }
+            CopyState::Complete => {}
         }
         publish(&staged, &final_path)?;
     }
@@ -325,6 +355,7 @@ async fn complete(app: &App, ctx: &Context, id: &str) -> Result<(), Error> {
     save(&tx, ctx, "snapshot", id, &snapshot)?;
     save_snapshot_attributes(&tx, ctx, id, &attrs)?;
     tx.commit()?;
+    forget_copy(app, id);
     Ok(())
 }
 fn live_source(app: &App, ctx: &Context, volume: &str) -> Result<Option<(u16, String)>, Error> {
@@ -356,25 +387,87 @@ fn live_source(app: &App, ctx: &Context, volume: &str) -> Result<Option<(u16, St
         },
     )))
 }
+pub(super) enum CopyState {
+    Pending,
+    Complete,
+    Failed(String),
+}
+
+pub(super) async fn cancel_copy(app: &App, id: &str) -> Result<(), Error> {
+    let child = app
+        .instances
+        .copies
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(id);
+    if let Some(mut child) = child
+        && let Err(error) = child.kill().await
+    {
+        app.instances
+            .copies
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(id.to_owned(), child);
+        return Err(runtime_error(error));
+    }
+    Ok(())
+}
+pub(super) fn forget_copy(app: &App, id: &str) {
+    app.instances
+        .copies
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(id);
+}
 pub(super) async fn copy_disk(
     app: &App,
+    id: &str,
     source: &std::path::Path,
     staged: &std::path::Path,
     size: u64,
-) -> Result<(), Error> {
-    if staged.exists() {
-        fs::remove_file(staged).map_err(runtime_error)?;
-    }
-    let output = Command::new(&app.instances.qemu_img)
-        .kill_on_drop(true)
-        .args(["convert", "-f", "qcow2", "-O", "qcow2"])
-        .arg(source)
-        .arg(staged)
-        .output()
-        .await
-        .map_err(runtime_error)?;
-    if !output.status.success() {
-        return Err(runtime_error(String::from_utf8_lossy(&output.stderr)));
+) -> Result<CopyState, Error> {
+    let log_path = staged.with_extension("log");
+    let status = {
+        let mut copies = app
+            .instances
+            .copies
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(child) = copies.get_mut(id) {
+            child.try_wait().map_err(runtime_error)?
+        } else {
+            if staged.exists() {
+                fs::remove_file(staged).map_err(runtime_error)?;
+            }
+            let log = fs::File::create(&log_path).map_err(runtime_error)?;
+            let mut command = Command::new(&app.instances.qemu_img);
+            command
+                .kill_on_drop(true)
+                .args(["convert", "-f", "qcow2", "-O", "qcow2"])
+                .arg(source)
+                .arg(staged)
+                .stdin(Stdio::null())
+                .stdout(log.try_clone().map_err(runtime_error)?)
+                .stderr(log);
+            #[cfg(target_os = "linux")]
+            terminate_with_parent(&mut command);
+            match command.spawn() {
+                Ok(child) => {
+                    copies.insert(id.to_owned(), child);
+                }
+                Err(error) => return Ok(CopyState::Failed(error.to_string())),
+            }
+            return Ok(CopyState::Pending);
+        }
+    };
+    let Some(status) = status else {
+        return Ok(CopyState::Pending);
+    };
+    if !status.success() {
+        return Ok(CopyState::Failed(format!(
+            "Disk copy exited ({status}): {}",
+            fs::read_to_string(&log_path).unwrap_or_default().trim()
+        )));
     }
     let output = Command::new(&app.instances.qemu_img)
         .kill_on_drop(true)
@@ -385,9 +478,13 @@ pub(super) async fn copy_disk(
         .await
         .map_err(runtime_error)?;
     if !output.status.success() {
-        return Err(runtime_error(String::from_utf8_lossy(&output.stderr)));
+        return Ok(CopyState::Failed(format!(
+            "Disk resize exited ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        )));
     }
-    Ok(())
+    Ok(CopyState::Complete)
 }
 pub(super) fn publish(staged: &std::path::Path, target: &std::path::Path) -> Result<(), Error> {
     fs::File::open(staged)
@@ -450,7 +547,7 @@ async fn live_backup(
     id: &str,
     staged: &std::path::Path,
     size: u64,
-) -> Result<bool, Error> {
+) -> Result<CopyState, Error> {
     let jobs = qmp(port, json!({"execute":"query-jobs"})).await?;
     if !jobs.as_array().into_iter().flatten().any(|v| v["id"] == id) {
         cleanup_job(port, id, false).await?;
@@ -463,36 +560,37 @@ async fn live_backup(
             .arg(staged)
             .arg(format!("{size}G"))
             .output()
-            .await
-            .map_err(runtime_error)?;
+            .await;
+        let output = match output {
+            Ok(output) => output,
+            Err(error) => return Ok(CopyState::Failed(error.to_string())),
+        };
         if !output.status.success() {
-            return Err(runtime_error(String::from_utf8_lossy(&output.stderr)));
+            return Ok(CopyState::Failed(format!(
+                "Snapshot target creation exited ({}): {}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            )));
         }
         qmp(port,json!({"execute":"blockdev-add","arguments":{"driver":"qcow2","node-name":id,"file":{"driver":"file","filename":staged}}})).await?;
         qmp(port,json!({"execute":"blockdev-backup","arguments":{"job-id":id,"device":node,"target":id,"sync":"full","auto-dismiss":false}})).await?;
     }
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
-    loop {
-        let jobs = qmp(port, json!({"execute":"query-jobs"})).await?;
-        let job = jobs
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|v| v["id"] == id)
-            .ok_or_else(|| Error::internal("Snapshot backup job disappeared"))?;
-        if job["status"] == "concluded" {
-            let failure = job["error"].as_str().map(str::to_owned);
-            cleanup_job(port, id, false).await?;
-            if let Some(failure) = failure {
-                return Err(runtime_error(failure));
-            }
-            return Ok(true);
-        }
-        if tokio::time::Instant::now() >= deadline {
-            return Ok(false);
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+    let jobs = qmp(port, json!({"execute":"query-jobs"})).await?;
+    let job = jobs
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|v| v["id"] == id)
+        .ok_or_else(|| Error::internal("Snapshot backup job disappeared"))?;
+    if job["status"] != "concluded" {
+        return Ok(CopyState::Pending);
     }
+    let failure = job["error"].as_str().map(str::to_owned);
+    cleanup_job(port, id, false).await?;
+    Ok(match failure {
+        Some(message) => CopyState::Failed(message),
+        None => CopyState::Complete,
+    })
 }
 pub(super) async fn reconcile(app: &App) -> Result<(), Error> {
     let rows = {

@@ -202,7 +202,13 @@ pub(super) async fn handle(
         snapshots::protect_volume(&tx, ctx, &id)?;
         let mut attrs = volume_attributes(&tx, ctx, &id)?;
         if action == "DeleteVolume" {
-            if !matches!(text(&volume, "status"), "available" | "error" | "deleting") {
+            if !matches!(
+                text(&volume, "status"),
+                "available" | "error" | "deleting" | "creating"
+            ) || volume["attachmentSet"]
+                .as_array()
+                .is_some_and(|v| !v.is_empty())
+            {
                 return Err(Error::new(
                     "VolumeInUse",
                     "The volume is attached or has a pending operation",
@@ -327,11 +333,23 @@ async fn complete(app: &App, ctx: &Context, id: &str) -> Result<(), Error> {
         "create" => {
             let directory = directory(app, id, &attrs);
             fs::create_dir_all(&directory).map_err(runtime_error)?;
+            if let Some(instance) = attrs["diskInstanceId"].as_str()
+                && text(&volume, "snapshotId").is_empty()
+            {
+                let image = {
+                    let db = app.store.lock()?;
+                    required(&load(&db, ctx, "instance", instance)?, "imageId")?.to_owned()
+                };
+                app.instances
+                    .prepare_disk(
+                        instance,
+                        &image,
+                        volume["size"].as_u64().expect("root volume size"),
+                    )
+                    .await?;
+            }
             if !path.exists() {
                 let staged = directory.join("creating.qcow2");
-                if staged.exists() {
-                    fs::remove_file(&staged).map_err(runtime_error)?;
-                }
                 let size = volume["size"]
                     .as_u64()
                     .ok_or_else(|| Error::internal("Missing volume size"))?;
@@ -341,9 +359,37 @@ async fn complete(app: &App, ctx: &Context, id: &str) -> Result<(), Error> {
                         let db = app.store.lock()?;
                         snapshots::ready(&db, ctx, snapshot)?;
                     }
-                    snapshots::copy_disk(app, &snapshots::path(app, snapshot), &staged, size)
-                        .await?;
+                    match snapshots::copy_disk(
+                        app,
+                        id,
+                        &snapshots::path(app, snapshot),
+                        &staged,
+                        size,
+                    )
+                    .await?
+                    {
+                        snapshots::CopyState::Pending => return Ok(()),
+                        snapshots::CopyState::Failed(message) => {
+                            let mut db = app.store.lock()?;
+                            let tx = db.transaction()?;
+                            let mut volume = load(&tx, ctx, "volume", id)?;
+                            volume["status"] = json!("error");
+                            let mut attrs = volume_attributes(&tx, ctx, id)?;
+                            attrs["copyError"] = json!(message);
+                            attrs.as_object_mut().unwrap().remove("operation");
+                            save(&tx, ctx, "volume", id, &volume)?;
+                            store_attributes(&tx, ctx, id, &attrs)?;
+                            tx.commit()?;
+                            snapshots::forget_copy(app, id);
+                            tracing::error!(%id,%message,"EBS volume restore failed");
+                            return Ok(());
+                        }
+                        snapshots::CopyState::Complete => {}
+                    }
                 } else {
+                    if staged.exists() {
+                        fs::remove_file(&staged).map_err(runtime_error)?;
+                    }
                     let output = Command::new(&app.instances.qemu_img)
                         .kill_on_drop(true)
                         .args(["create", "-f", "qcow2"])
@@ -360,6 +406,7 @@ async fn complete(app: &App, ctx: &Context, id: &str) -> Result<(), Error> {
             }
         }
         "delete" => {
+            snapshots::cancel_copy(app, id).await?;
             let directory = directory(app, id, &attrs);
             if directory.exists() {
                 fs::remove_dir_all(directory).map_err(runtime_error)?;
@@ -437,6 +484,7 @@ async fn complete(app: &App, ctx: &Context, id: &str) -> Result<(), Error> {
         store_attributes(&tx, ctx, id, &attributes)?;
     }
     tx.commit()?;
+    snapshots::forget_copy(app, id);
     Ok(())
 }
 
@@ -822,7 +870,11 @@ pub(super) fn terminate(
         }
         remove(db, ctx, "volume", id)?;
     } else {
-        volume["status"] = json!("available");
+        volume["status"] = json!(if attrs["operation"] == "create" {
+            "creating"
+        } else {
+            "available"
+        });
         volume["attachmentSet"] = json!([]);
         if matches!(text(&attrs, "operation"), "attach" | "detach") {
             attrs.as_object_mut().unwrap().remove("operation");
@@ -893,18 +945,14 @@ pub(super) fn launch_mappings(
         let mut volume = creation_settings(db, ctx, &options)?;
         let id = new_id("vol");
         let now = chrono::Utc::now().to_rfc3339();
-        volume.as_object_mut().unwrap().extend(json!({"volumeId":id,"availabilityZone":zone,"availabilityZoneId":zone_id(zone),"status":if root {"in-use"} else {"creating"},"createTime":now,"snapshotId":options["SnapshotId"].as_str().unwrap_or(""),"attachmentSet":[{"volumeId":id,"instanceId":instance,"device":device,"status":"attached","attachTime":now,"deleteOnTermination":delete}],"tagSet":tags(input,"volume")?}).as_object().unwrap().clone());
+        volume.as_object_mut().unwrap().extend(json!({"volumeId":id,"availabilityZone":zone,"availabilityZoneId":zone_id(zone),"status":"creating","createTime":now,"snapshotId":options["SnapshotId"].as_str().unwrap_or(""),"attachmentSet":[{"volumeId":id,"instanceId":instance,"device":device,"status":"attached","attachTime":now,"deleteOnTermination":delete}],"tagSet":tags(input,"volume")?}).as_object().unwrap().clone());
         save(db, ctx, "volume", &id, &volume)?;
         store_attributes(
             db,
             ctx,
             &id,
             &if root {
-                if options.get("SnapshotId").is_some() {
-                    json!({"diskInstanceId":instance,"operation":"create"})
-                } else {
-                    json!({"diskInstanceId":instance})
-                }
+                json!({"diskInstanceId":instance,"operation":"create"})
             } else {
                 json!({"operation":"create"})
             },
@@ -918,7 +966,8 @@ pub(super) async fn prepare_launch_disks(
     app: &App,
     ctx: &Context,
     instance: &Value,
-) -> Result<(), Error> {
+) -> Result<bool, Error> {
+    let mut ready = true;
     for mapping in instance["blockDeviceMapping"]
         .as_array()
         .into_iter()
@@ -932,6 +981,23 @@ pub(super) async fn prepare_launch_disks(
         if creating {
             complete(app, ctx, id).await?;
         }
+        let db = app.store.lock()?;
+        let attrs = volume_attributes(&db, ctx, id)?;
+        if let Some(error) = attrs["copyError"].as_str() {
+            return Err(runtime_error(error));
+        }
+        ready &= attrs["operation"] != "create";
+    }
+    Ok(ready)
+}
+
+pub(super) async fn cancel_launch_disks(app: &App, instance: &Value) -> Result<(), Error> {
+    for mapping in instance["blockDeviceMapping"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        snapshots::cancel_copy(app, required(&mapping["ebs"], "volumeId")?).await?;
     }
     Ok(())
 }

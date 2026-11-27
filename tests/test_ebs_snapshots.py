@@ -1,6 +1,8 @@
 import os
 import sqlite3
 import sys
+import time
+from pathlib import Path
 import pytest
 from botocore.exceptions import ClientError
 from test_instances import ec2_client, vm_tools
@@ -10,6 +12,34 @@ from test_sns import client
 
 def start(emulator, qemu_img):
     return emulator('--qemu-img', qemu_img, executable=os.environ.get('AWS_MOCK_EC2_BINARY'))
+
+
+def wait_until(check, timeout=15):
+    deadline = time.monotonic() + timeout
+    while not check():
+        assert time.monotonic() < deadline, 'Operation did not finish'
+        time.sleep(.05)
+
+
+def stopped(pid):
+    path = Path(f'/proc/{pid}/stat')
+    try:
+        return path.read_text().split(') ', 1)[1][0] in 'ZX'
+    except FileNotFoundError:
+        return True
+
+
+def completed(api, sid):
+    api.get_waiter('snapshot_completed').wait(SnapshotIds=[sid], WaiterConfig={'Delay': 1, 'MaxAttempts': 180})
+    return api.describe_snapshots(SnapshotIds=[sid])['Snapshots'][0]
+
+
+def snapshot(api, **options):
+    return completed(api, api.create_snapshot(**options)['SnapshotId'])
+
+
+def available(api, vid):
+    api.get_waiter('volume_available').wait(VolumeIds=[vid], WaiterConfig={'Delay': 1, 'MaxAttempts': 180})
 
 
 def test_snapshots_preserve_bytes_across_mutation_copy_restore_and_restart(emulator, vm_tools):
@@ -23,16 +53,20 @@ def test_snapshots_preserve_bytes_across_mutation_copy_restore_and_restart(emula
     disk_io(qemu_img, source, 'write -P 0x5a 4096 4096')
     snapshot = api.create_snapshot(VolumeId=volume, Description='checkpoint', TagSpecifications=[{'ResourceType': 'snapshot', 'Tags': [{'Key': 'Name', 'Value': 'original'}]}])
     sid = snapshot['SnapshotId']
+    assert snapshot['State'] == 'pending'
+    snapshot = completed(api, sid)
     assert snapshot['State'] == 'completed' and snapshot['Progress'] == '100%'
     assert snapshot['VolumeId'] == volume and snapshot['VolumeSize'] == 1 and not snapshot['Encrypted']
     assert 'backing-filename' not in image_info(qemu_img, root / sid / 'snapshot.qcow2')
     disk_io(qemu_img, source, 'write -P 0x33 4096 4096')
     api.delete_volume(VolumeId=volume)
     copied = west.copy_snapshot(SourceSnapshotId=sid, SourceRegion='us-east-1', Description='regional copy')['SnapshotId']
+    completed(west, copied)
     assert west.describe_snapshots(SnapshotIds=[copied])['Snapshots'][0]['VolumeId'] == 'vol-ffffffff'
     restored = api.create_volume(AvailabilityZone='us-east-1a', SnapshotId=sid, Size=2)['VolumeId']
     other = west.create_volume(AvailabilityZone='us-west-2a', SnapshotId=copied)['VolumeId']
     assert west.describe_volumes(VolumeIds=[other])['Volumes'][0]['Size'] == 1
+    available(api, restored); available(west, other)
     api.delete_snapshot(SnapshotId=sid)
     west.delete_snapshot(SnapshotId=copied)
     for vid, size in [(restored, 2), (other, 1)]:
@@ -54,6 +88,7 @@ def test_snapshot_selection_tags_pagination_validation_and_scope(emulator, vm_to
     api = ec2_client(endpoint)
     volume = api.create_volume(AvailabilityZone='us-east-1a', Size=2)['VolumeId']
     ids = [api.create_snapshot(VolumeId=volume, Description=f'backup-{i}')['SnapshotId'] for i in range(7)]
+    for sid in ids: completed(api, sid)
     api.create_tags(Resources=ids, Tags=[{'Key': 'Purpose', 'Value': 'local'}])
     filters = [{'Name': 'volume-id', 'Values': [volume]}, {'Name': 'volume-size', 'Values': ['2']}, {'Name': 'tag:Purpose', 'Values': ['loc*']}, {'Name': 'status', 'Values': ['completed']}, {'Name': 'encrypted', 'Values': ['false']}, {'Name': 'description', 'Values': ['backup-*']}]
     page = api.describe_snapshots(OwnerIds=['self'], Filters=filters, MaxResults=5)
@@ -93,16 +128,19 @@ def test_snapshot_filesystem_completion_survives_failed_checkpoint(emulator, vm_
     volume = api.create_volume(AvailabilityZone='us-east-1a', Size=1)['VolumeId']
     source = root / volume / 'volume.qcow2'
     disk_io(qemu_img, source, 'write -P 0x77 4096 4096')
-    sid = None if operation == 'create' else api.create_snapshot(VolumeId=volume)['SnapshotId']
+    sid = None if operation == 'create' else snapshot(api, VolumeId=volume)['SnapshotId']
     kind = 'volume' if operation == 'restore' else 'snapshot'
     with sqlite3.connect(database) as db:
         clause = "BEFORE DELETE ON ec2_resources WHEN OLD.kind='snapshot'" if operation == 'delete' else f"BEFORE UPDATE OF attributes ON ec2_resources WHEN NEW.kind='{kind}' AND json_extract(OLD.attributes,'$.operation') IS NOT NULL AND json_extract(NEW.attributes,'$.operation') IS NULL"
         db.execute(f"CREATE TRIGGER fail_checkpoint {clause} BEGIN SELECT RAISE(ABORT,'injected checkpoint failure'); END")
-    with pytest.raises(ClientError):
-        if operation == 'create': api.create_snapshot(VolumeId=volume)
-        elif operation == 'copy': api.copy_snapshot(SourceSnapshotId=sid, SourceRegion='us-east-1')
-        elif operation == 'restore': api.create_volume(AvailabilityZone='us-east-1a', SnapshotId=sid)
-        else: api.delete_snapshot(SnapshotId=sid)
+    if operation == 'create': target = api.create_snapshot(VolumeId=volume)['SnapshotId']
+    elif operation == 'copy': target = api.copy_snapshot(SourceSnapshotId=sid, SourceRegion='us-east-1')['SnapshotId']
+    elif operation == 'restore': target = api.create_volume(AvailabilityZone='us-east-1a', SnapshotId=sid)['VolumeId']
+    else:
+        target = sid
+        with pytest.raises(ClientError): api.delete_snapshot(SnapshotId=sid)
+    path = root / target / ('volume.qcow2' if operation == 'restore' else 'snapshot.qcow2')
+    if operation != 'delete': wait_until(path.exists)
     if operation == 'create':
         with pytest.raises(ClientError): api.delete_volume(VolumeId=volume)
         with pytest.raises(ClientError): api.modify_volume(VolumeId=volume, Size=2)
@@ -132,7 +170,8 @@ def test_snapshot_filesystem_completion_survives_failed_checkpoint(emulator, vm_
     assert not list(root.iterdir())
 
 
-def test_failed_copy_can_be_cancelled_without_losing_source(emulator, vm_tools, tmp_path):
+def test_failed_copy_reports_error_and_releases_source(emulator, vm_tools, tmp_path):
+    from botocore.exceptions import WaiterError
     _, qemu_img, _ = vm_tools
     wrapper = tmp_path / 'fail-convert'
     wrapper.write_text(f'#!{sys.executable}\nimport os,sys\nif "convert" in sys.argv: raise SystemExit(23)\nos.execv({qemu_img!r}, [{qemu_img!r}, *sys.argv[1:]])\n')
@@ -140,13 +179,13 @@ def test_failed_copy_can_be_cancelled_without_losing_source(emulator, vm_tools, 
     _, endpoint, database = start(emulator, str(wrapper))
     api = ec2_client(endpoint)
     volume = api.create_volume(AvailabilityZone='us-east-1a', Size=1)['VolumeId']
-    with pytest.raises(ClientError): api.create_snapshot(VolumeId=volume)
-    snapshot = api.describe_snapshots()['Snapshots'][0]
-    assert snapshot['State'] == 'pending'
-    with pytest.raises(ClientError): api.delete_volume(VolumeId=volume)
-    with pytest.raises(ClientError): api.create_volume(AvailabilityZone='us-east-1a', SnapshotId=snapshot['SnapshotId'])
-    api.delete_snapshot(SnapshotId=snapshot['SnapshotId'])
+    sid = api.create_snapshot(VolumeId=volume)['SnapshotId']
+    with pytest.raises(WaiterError): completed(api, sid)
+    failed = api.describe_snapshots(SnapshotIds=[sid])['Snapshots'][0]
+    assert failed['State'] == 'error' and '23' in failed['StateMessage']
+    with pytest.raises(ClientError): api.create_volume(AvailabilityZone='us-east-1a', SnapshotId=sid)
     api.delete_volume(VolumeId=volume)
+    api.delete_snapshot(SnapshotId=sid)
     assert not list(database.with_suffix('.ec2').iterdir())
 
 
@@ -162,7 +201,7 @@ def test_snapshot_failed_intents_leave_source_and_snapshot_untouched(emulator, v
     assert not api.describe_snapshots()['Snapshots']
     assert [p.name for p in root.iterdir()] == [volume]
     with sqlite3.connect(database) as db: db.execute('DROP TRIGGER fail_intent')
-    sid = api.create_snapshot(VolumeId=volume)['SnapshotId']
+    sid = snapshot(api, VolumeId=volume)['SnapshotId']
     with sqlite3.connect(database) as db:
         db.execute("CREATE TRIGGER fail_intent BEFORE UPDATE OF attributes ON ec2_resources WHEN NEW.kind='snapshot' BEGIN SELECT RAISE(ABORT,'injected intent failure'); END")
     with pytest.raises(ClientError): api.delete_snapshot(SnapshotId=sid)
@@ -174,42 +213,39 @@ def test_snapshot_failed_intents_leave_source_and_snapshot_untouched(emulator, v
 
 @pytest.mark.parametrize('operation', ['snapshot', 'restore'])
 def test_interrupted_disk_copy_retries_partial_file_after_process_crash(emulator, vm_tools, tmp_path, operation):
-    import time
-    from concurrent.futures import ThreadPoolExecutor
-    from botocore.exceptions import BotoCoreError
     _, qemu_img, _ = vm_tools
     wrapper, gate, started = [tmp_path / name for name in ['copy-wrapper', 'gate', 'started']]
-    wrapper.write_text(f'#!{sys.executable}\nimport os,sys,time\nfrom pathlib import Path\nif "convert" in sys.argv and Path({str(gate)!r}).exists():\n Path(sys.argv[-1]).write_bytes(b"partial image")\n Path({str(started)!r}).touch()\n while True: time.sleep(.1)\nos.execv({qemu_img!r}, [{qemu_img!r}, *sys.argv[1:]])\n')
+    wrapper.write_text(f'#!{sys.executable}\nimport os,sys,time\nfrom pathlib import Path\nif "convert" in sys.argv and Path({str(gate)!r}).exists():\n Path(sys.argv[-1]).write_bytes(b"partial image")\n Path({str(started)!r}).write_text(str(os.getpid()))\n while Path({str(gate)!r}).exists(): time.sleep(.1)\nos.execv({qemu_img!r}, [{qemu_img!r}, *sys.argv[1:]])\n')
     wrapper.chmod(0o755)
     process, endpoint, database = start(emulator, str(wrapper))
     api = ec2_client(endpoint)
     volume = api.create_volume(AvailabilityZone='us-east-1a', Size=1)['VolumeId']
     root = database.with_suffix('.ec2')
     disk_io(qemu_img, root / volume / 'volume.qcow2', 'write -P 0x47 4096 4096')
-    sid = api.create_snapshot(VolumeId=volume)['SnapshotId'] if operation == 'restore' else None
+    sid = snapshot(api, VolumeId=volume)['SnapshotId'] if operation == 'restore' else None
     gate.touch()
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        request = pool.submit(api.create_snapshot, VolumeId=volume) if operation == 'snapshot' else pool.submit(api.create_volume, AvailabilityZone='us-east-1a', SnapshotId=sid)
-        deadline = time.monotonic() + 10
-        while not started.exists():
-            assert time.monotonic() < deadline
-            time.sleep(.05)
-        process.kill(); process.wait(timeout=10)
-        # A killed parent cannot run kill_on_drop; terminate this deliberately stalled helper.
-        import subprocess
-        result = subprocess.run(['pgrep', '-f', str(wrapper)], capture_output=True, text=True)
-        for pid in result.stdout.split(): os.kill(int(pid), 9)
-        with pytest.raises((BotoCoreError, ClientError)): request.result(timeout=10)
-    gate.unlink()
+    before = time.monotonic()
+    response = api.create_snapshot(VolumeId=volume) if operation == 'snapshot' else api.create_volume(AvailabilityZone='us-east-1a', SnapshotId=sid)
+    assert response['State'] == ('pending' if operation == 'snapshot' else 'creating')
+    assert time.monotonic() - before < 5
+    target = response['SnapshotId'] if operation == 'snapshot' else response['VolumeId']
+    wait_until(started.exists)
+    pid = int(started.read_text())
+    process.kill(); process.wait(timeout=10)
+    wait_until(lambda: stopped(pid))
     start(emulator, str(wrapper))
     if operation == 'snapshot':
-        sid = api.describe_snapshots()['Snapshots'][0]['SnapshotId']
-        assert api.describe_snapshots(SnapshotIds=[sid])['Snapshots'][0]['State'] == 'completed'
+        assert api.describe_snapshots(SnapshotIds=[target])['Snapshots'][0]['State'] == 'pending'
+    else:
+        assert api.describe_volumes(VolumeIds=[target])['Volumes'][0]['State'] == 'creating'
+    gate.unlink()
+    if operation == 'snapshot':
+        sid = target
+        completed(api, sid)
         path = root / sid / 'snapshot.qcow2'
     else:
-        rows = [v for v in api.describe_volumes()['Volumes'] if v['VolumeId'] != volume]
-        assert len(rows) == 1 and rows[0]['State'] == 'available'
-        path = root / rows[0]['VolumeId'] / 'volume.qcow2'
+        available(api, target)
+        path = root / target / 'volume.qcow2'
     disk_io(qemu_img, path, 'read -P 0x47 4096 4096')
     for row in api.describe_volumes()['Volumes']: api.delete_volume(VolumeId=row['VolumeId'])
     api.delete_snapshot(SnapshotId=sid)

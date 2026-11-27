@@ -1,3 +1,4 @@
+from test_ebs_snapshots import snapshot, completed, wait_until, stopped
 import base64
 import json
 import os
@@ -94,10 +95,11 @@ def test_pending_live_snapshot_protects_instance_and_recovers_after_crash(emulat
         with pytest.raises(ClientError) as error: action(InstanceIds=[iid])
         assert error.value.response['Error']['Code'] == 'DependencyViolation'
     assert json.loads(wait_application(address, api, iid))['root_identity'] == identity
+    wait_until((database.with_suffix('.ec2') / sid / 'snapshot.qcow2').exists, timeout=180)
     process.kill(); process.wait(timeout=10)
     with sqlite3.connect(database) as db: db.execute('DROP TRIGGER fail_snapshot_checkpoint')
     emulator(executable=binary)
-    assert api.describe_snapshots(SnapshotIds=[sid])['Snapshots'][0]['State'] == 'completed'
+    assert completed(api, sid)['State'] == 'completed'
     assert json.loads(wait_application(address, api, iid))['root_identity'] == identity
     api.terminate_instances(InstanceIds=[iid]); api.delete_snapshot(SnapshotId=sid)
     api.delete_security_group(GroupId=group); api.delete_subnet(SubnetId=subnet); api.delete_vpc(VpcId=vpc)
@@ -158,7 +160,7 @@ def test_pending_snapshot_launch_recovery_and_failure_cleanup(emulator, vm_tools
     api = ec2_client(endpoint)
     vpc, subnet, group = network(api)
     volume = api.create_volume(AvailabilityZone='us-east-1a', Size=1)['VolumeId']
-    sid = api.create_snapshot(VolumeId=volume)['SnapshotId']
+    sid = snapshot(api, VolumeId=volume)['SnapshotId']
     eni = api.create_network_interface(SubnetId=subnet, Groups=[group])['NetworkInterface']['NetworkInterfaceId']
     gate.touch()
     arguments = dict(ImageId=AMI, InstanceType='t3.micro', MinCount=1, MaxCount=1, ClientToken='snapshot-launch', NetworkInterfaces=[{'DeviceIndex': 0, 'NetworkInterfaceId': eni, 'DeleteOnTermination': True}], BlockDeviceMappings=[{'DeviceName': '/dev/sdf', 'Ebs': {'SnapshotId': sid, 'DeleteOnTermination': False}}])
@@ -182,7 +184,7 @@ def test_pending_snapshot_launch_recovery_and_failure_cleanup(emulator, vm_tools
         # The blocked copy must not hold up RunInstances or its read-only waiter.
         assert api.describe_instances(InstanceIds=[iid])['Reservations'][0]['Instances'][0]['State']['Name'] == 'pending'
         process.kill(); process.wait(timeout=10)
-        os.kill(int(started.read_text()), 9)
+        wait_until(lambda: stopped(int(started.read_text())))
         emulator(executable=binary)
         assert api.describe_instances(InstanceIds=[iid])['Reservations'][0]['Instances'][0]['State']['Name'] == 'pending'
         gate.unlink()
@@ -206,7 +208,7 @@ def test_pending_launch_reuses_live_qemu_after_failed_running_checkpoint(emulato
     api = ec2_client(endpoint)
     vpc, subnet, group = network(api)
     volume = api.create_volume(AvailabilityZone='us-east-1a', Size=1)['VolumeId']
-    sid = api.create_snapshot(VolumeId=volume)['SnapshotId']
+    sid = snapshot(api, VolumeId=volume)['SnapshotId']
     with sqlite3.connect(database) as db:
         db.execute("CREATE TRIGGER fail_running BEFORE UPDATE OF document ON ec2_resources WHEN NEW.kind='instance' AND json_extract(NEW.document,'$.instanceState.name')='running' BEGIN SELECT RAISE(ABORT,'injected running checkpoint failure'); END")
     guest = launch(api, subnet, group, BlockDeviceMappings=[{'DeviceName': '/dev/sdf', 'Ebs': {'SnapshotId': sid}}])
@@ -240,7 +242,7 @@ def test_failed_launch_cleanup_checkpoint_resumes_termination(emulator, vm_tools
     api = ec2_client(endpoint)
     vpc, subnet, group = network(api)
     volume = api.create_volume(AvailabilityZone='us-east-1a', Size=1)['VolumeId']
-    sid = api.create_snapshot(VolumeId=volume)['SnapshotId']
+    sid = snapshot(api, VolumeId=volume)['SnapshotId']
     with sqlite3.connect(database) as db:
         db.execute("CREATE TRIGGER fail_cleanup BEFORE DELETE ON ec2_resources WHEN OLD.kind='volume' BEGIN SELECT RAISE(ABORT,'injected cleanup failure'); END")
     guest = launch(api, subnet, group, DisableApiTermination=True, BlockDeviceMappings=[{'DeviceName': '/dev/sdf', 'Ebs': {'SnapshotId': sid, 'DeleteOnTermination': False}}])

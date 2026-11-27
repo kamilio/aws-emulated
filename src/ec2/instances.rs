@@ -26,6 +26,7 @@ pub struct Instances {
     images: HashMap<String, PathBuf>,
     root: PathBuf,
     children: Mutex<HashMap<String, Child>>,
+    copies: Mutex<HashMap<String, Child>>,
 }
 
 impl Instances {
@@ -60,6 +61,7 @@ impl Instances {
             images: mapped,
             root: fs::canonicalize(root)?,
             children: Mutex::new(HashMap::new()),
+            copies: Mutex::new(HashMap::new()),
         })
     }
 
@@ -217,21 +219,7 @@ impl Instances {
             .stderr(log);
         volumes::add_devices(app, ctx, instance, &mut command)?;
         #[cfg(target_os = "linux")]
-        {
-            use std::os::unix::process::CommandExt;
-            let parent = nix::unistd::getpid();
-            // Only async-signal-safe syscalls execute between fork and exec.
-            unsafe {
-                command.as_std_mut().pre_exec(move || {
-                    nix::sys::prctl::set_pdeathsig(nix::sys::signal::Signal::SIGTERM)
-                        .map_err(std::io::Error::from)?;
-                    if nix::unistd::getppid() != parent {
-                        return Err(std::io::Error::from(nix::errno::Errno::ECHILD));
-                    }
-                    Ok(())
-                });
-            }
-        }
+        terminate_with_parent(&mut command);
         let mut child = command.spawn().map_err(runtime_error)?;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
         loop {
@@ -336,6 +324,23 @@ fn instance_size(kind: &str) -> Option<(u16, u64)> {
 
 fn runtime_error(error: impl std::fmt::Display) -> Error {
     Error::internal(error.to_string())
+}
+
+#[cfg(target_os = "linux")]
+fn terminate_with_parent(command: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    let parent = nix::unistd::getpid();
+    // Only async-signal-safe syscalls execute between fork and exec.
+    unsafe {
+        command.as_std_mut().pre_exec(move || {
+            nix::sys::prctl::set_pdeathsig(nix::sys::signal::Signal::SIGTERM)
+                .map_err(std::io::Error::from)?;
+            if nix::unistd::getppid() != parent {
+                return Err(std::io::Error::from(nix::errno::Errno::ECHILD));
+            }
+            Ok(())
+        });
+    }
 }
 
 pub fn handles(action: &str) -> bool {
@@ -661,13 +666,21 @@ async fn complete_launch(
             .get_mut(id)
             .is_some_and(|child| matches!(child.try_wait(), Ok(None)));
         if !running {
-            volumes::prepare_launch_disks(app, ctx, &instance).await?;
+            if !volumes::prepare_launch_disks(app, ctx, &instance).await? {
+                return Ok(false);
+            }
             app.instances.prepare_disk(id, image, size).await?;
             app.instances.start(app, ctx, &instance, attrs).await?;
         }
-        Ok::<(), Error>(())
+        Ok::<bool, Error>(true)
     }
     .await;
+    if matches!(result, Ok(false)) {
+        return Ok(instance);
+    }
+    if result.is_err() {
+        volumes::cancel_launch_disks(app, &instance).await?;
+    }
     let mut db = app.store.lock()?;
     if let Err(error) = result {
         let tx = db.transaction()?;
@@ -818,6 +831,7 @@ async fn transition(
         }
         let mut shutdowns = tokio::task::JoinSet::new();
         for (instance, attrs) in &instances {
+            volumes::cancel_launch_disks(app, instance).await?;
             if instance["instanceState"]["name"] != "terminated" {
                 let app = Arc::clone(app);
                 let id = text(instance, "instanceId").to_owned();
@@ -1426,7 +1440,7 @@ pub async fn restore(app: &Arc<App>) -> Result<(), Error> {
             endpoint: app.endpoint.clone(),
         };
         let mut instance: Value = serde_json::from_str(&document)?;
-        let attrs: Value = serde_json::from_str(&attrs)?;
+        let mut attrs: Value = serde_json::from_str(&attrs)?;
         match text(&instance["instanceState"], "name") {
             // Resume copying after the API starts serving instance waiters.
             "pending" if attrs["asyncLaunch"] == true => {}
@@ -1439,11 +1453,14 @@ pub async fn restore(app: &Arc<App>) -> Result<(), Error> {
                             .as_u64()
                             .ok_or_else(|| Error::internal("Missing root volume size"))?
                     };
-                    volumes::prepare_launch_disks(app, &ctx, &instance).await?;
+                    if !volumes::prepare_launch_disks(app, &ctx, &instance).await? {
+                        return Ok(false);
+                    }
                     app.instances
                         .prepare_disk(&id, text(&instance, "imageId"), size)
                         .await?;
-                    app.instances.start(app, &ctx, &instance, &attrs).await
+                    app.instances.start(app, &ctx, &instance, &attrs).await?;
+                    Ok::<bool, Error>(true)
                 }
                 .await;
                 if let Err(error) = result {
@@ -1451,10 +1468,14 @@ pub async fn restore(app: &Arc<App>) -> Result<(), Error> {
                     instance["instanceState"] = state(80, "stopped");
                     instance["stateReason"] =
                         json!({"code":"Client.InternalError","message":error.message});
+                } else if matches!(result, Ok(false)) {
+                    instance["instanceState"] = state(0, "pending");
+                    attrs["asyncLaunch"] = json!(true);
                 } else {
                     instance["instanceState"] = state(16, "running");
                 }
                 let db = app.store.lock()?;
+                save_attributes(&db, &ctx, &id, &attrs)?;
                 save(&db, &ctx, "instance", &id, &instance)?;
             }
             "stopping" => {

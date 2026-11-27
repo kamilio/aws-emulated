@@ -1,3 +1,4 @@
+from test_ebs_snapshots import snapshot, wait_until, stopped
 import os
 import sys
 import time
@@ -19,7 +20,7 @@ def test_autoscaling_tracks_pending_snapshot_launch_across_restart(emulator, vm_
     ec2, asg = ec2_client(endpoint), client(endpoint)
     vpc, subnet, group = network(ec2)
     volume = ec2.create_volume(AvailabilityZone='us-east-1a', Size=1)['VolumeId']
-    sid = ec2.create_snapshot(VolumeId=volume)['SnapshotId']
+    sid = snapshot(ec2, VolumeId=volume)['SnapshotId']
     tid = ec2.create_launch_template(LaunchTemplateName='snapshot-scaling', LaunchTemplateData={'ImageId': AMI, 'InstanceType': 't3.micro', 'SecurityGroupIds': [group], 'BlockDeviceMappings': [{'DeviceName': '/dev/sdf', 'Ebs': {'SnapshotId': sid}}]})['LaunchTemplate']['LaunchTemplateId']
     gate.touch()
     asg.create_auto_scaling_group(AutoScalingGroupName='snapshots', MinSize=0, MaxSize=1, DesiredCapacity=1, VPCZoneIdentifier=subnet, LaunchTemplate={'LaunchTemplateId': tid, 'Version': '1'})
@@ -34,7 +35,7 @@ def test_autoscaling_tracks_pending_snapshot_launch_across_restart(emulator, vm_
     assert asg.describe_auto_scaling_groups()['AutoScalingGroups'][0]['Instances'] == []
     activities = asg.describe_scaling_activities(AutoScalingGroupName='snapshots')['Activities']
     assert len(activities) == 1 and activities[0]['StatusCode'] == 'InProgress'
-    process.kill(); process.wait(timeout=10); os.kill(int(started.read_text()), 9)
+    process.kill(); process.wait(timeout=10); wait_until(lambda: stopped(int(started.read_text())))
     started.unlink()
     emulator(executable=binary)
     # The saved launch task must not replace this pending guest or declare it unhealthy.
