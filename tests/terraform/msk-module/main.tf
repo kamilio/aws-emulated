@@ -9,6 +9,9 @@ variable "endpoint" { type = string }
 variable "environment" { default = "development" }
 variable "auto_create_topics" { default = true }
 variable "broker_count" { default = 2 }
+variable "enable_storage_autoscaling" { default = false }
+variable "scaling_max_capacity" { default = 30 }
+variable "scaling_target_value" { default = 70 }
 variable "enable_logging" { default = false }
 variable "enable_policy" { default = false }
 variable "policy_sid" { default = "Development" }
@@ -20,10 +23,11 @@ provider "aws" {
   skip_metadata_api_check     = true
   skip_requesting_account_id  = true
   endpoints {
-    ec2            = var.endpoint
-    kafka          = var.endpoint
-    cloudwatchlogs = var.endpoint
-    sts            = var.endpoint
+    ec2                    = var.endpoint
+    kafka                  = var.endpoint
+    applicationautoscaling = var.endpoint
+    cloudwatchlogs         = var.endpoint
+    sts                    = var.endpoint
   }
   default_tags { tags = { ManagedBy = "Terraform" } }
 }
@@ -53,7 +57,9 @@ module "cluster" {
   cloudwatch_logs_enabled                = var.enable_logging
   cloudwatch_log_group_name              = var.enable_logging ? "/aws/msk/kafka-${var.environment}" : null
   cloudwatch_log_group_retention_in_days = 7
-  enable_storage_autoscaling             = false
+  enable_storage_autoscaling             = var.enable_storage_autoscaling
+  scaling_max_capacity                   = var.scaling_max_capacity
+  scaling_target_value                   = var.scaling_target_value
   create_cluster_policy                  = var.enable_policy
   cluster_policy_statements = {
     local = {
