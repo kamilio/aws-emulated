@@ -166,3 +166,24 @@ def test_missed_recurring_actions_apply_in_latest_occurrence_order(emulator):
     assert [row['Description'] for row in activity] == ['Scheduled action newer', 'Scheduled action older']
     assert all(row['StartTime'] > datetime.now(timezone.utc) for row in actions(api))
     cleanup(api, ec2, resources)
+
+
+def test_pending_schedule_is_preserved_while_only_s3_is_enabled(emulator):
+    import pytest
+    s3 = os.environ.get('AWS_MOCK_S3_BINARY')
+    if not s3: pytest.skip('Set AWS_MOCK_S3_BINARY to an S3-only executable')
+    process, endpoint, database, api, ec2, resources = setup(emulator)
+    api.put_scheduled_update_group_action(AutoScalingGroupName='first', ScheduledActionName='after-module-restore', StartTime=future(3), DesiredCapacity=1)
+    process.kill(); process.wait(timeout=10)
+    process, _, _ = emulator(executable=s3)
+    time.sleep(4)
+    with sqlite3.connect(database) as db:
+        assert db.execute("SELECT json_extract(document,'$.DesiredCapacity') FROM autoscaling_groups WHERE name='first'").fetchone()[0] == 0
+        assert db.execute('SELECT count(*) FROM autoscaling_schedules').fetchone()[0] == 1
+    process.kill(); process.wait(timeout=10)
+    emulator(executable=os.environ.get('AWS_MOCK_AUTOSCALING_ONLY_BINARY'))
+    api, ec2 = client(endpoint), ec2_client(endpoint)
+    wait_for(lambda: group(api), lambda row: row['DesiredCapacity'] == 1)
+    assert not actions(api)
+    assert len(api.describe_scaling_activities(AutoScalingGroupName='first')['Activities']) == 1
+    cleanup(api, ec2, resources)
