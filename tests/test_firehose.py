@@ -161,6 +161,11 @@ def test_control_pagination_updates_scoping_and_atomic_validation(emulator):
         assert description(api,'a')==before
     response=requests.post(endpoint,headers={'x-amz-target':'Firehose_20150804.UpdateDestination'},json={'DeliveryStreamName':'a','CurrentDeliveryStreamVersionId':'1','DestinationId':before['Destinations'][0]['DestinationId'],'ExtendedS3DestinationUpdate':{'BufferingHints':{'SizeInMBs':0}}},timeout=5)
     assert response.status_code==400 and description(api,'a')==before
+    invalid_create={'DeliveryStreamName':'invalid-type','DeliveryStreamType':False,'ExtendedS3DestinationConfiguration':{'RoleARN':ROLE,'BucketARN':'arn:aws:s3:::'+bucket}}
+    response=requests.post(endpoint,headers={'x-amz-target':'Firehose_20150804.CreateDeliveryStream'},json=invalid_create,timeout=5)
+    assert response.status_code==400 and 'invalid-type' not in api.list_delivery_streams()['DeliveryStreamNames']
+    response=requests.post(endpoint,headers={'x-amz-target':'Firehose_20150804.DeleteDeliveryStream'},json={'DeliveryStreamName':'a','AllowForceDelete':'false'},timeout=5)
+    assert response.status_code==400 and description(api,'a')==before
     # Batch validation must not acknowledge or persist a valid prefix of an invalid batch.
     response=requests.post(endpoint,headers={'x-amz-target':'Firehose_20150804.PutRecordBatch'},json={'DeliveryStreamName':'a','Records':[{'Data':base64.b64encode(b'valid').decode()},{'Data':'***'}]},timeout=5)
     assert response.status_code==400

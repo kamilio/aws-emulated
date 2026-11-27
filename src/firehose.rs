@@ -215,7 +215,12 @@ fn dispatch(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Resu
     let stream_name = required(input, "DeliveryStreamName")?;
     name(stream_name)?;
     if action == "CreateDeliveryStream" {
-        if input["DeliveryStreamType"].as_str().unwrap_or("DirectPut") != "DirectPut" {
+        let kind = input
+            .get("DeliveryStreamType")
+            .map(|_| required(input, "DeliveryStreamType"))
+            .transpose()?
+            .unwrap_or("DirectPut");
+        if kind != "DirectPut" {
             return Err(Error::unsupported("Firehose sources other than DirectPut"));
         }
         for key in [
@@ -275,6 +280,12 @@ fn dispatch(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Resu
             Ok(json!({"DeliveryStreamDescription":stream.doc}))
         }
         "DeleteDeliveryStream" => {
+            if input
+                .get("AllowForceDelete")
+                .is_some_and(|v| !v.is_boolean())
+            {
+                return Err(invalid("AllowForceDelete must be a boolean"));
+            }
             db.execute("DELETE FROM firehose_streams WHERE id=?1", [stream.id])?;
             Ok(json!({}))
         }

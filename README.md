@@ -226,7 +226,7 @@ Delivery uses the configured size or oldest-record age, whichever comes first. T
 
 Destination KMS encryption uses the existing S3 encryption path and requires `kms`; it does not encrypt Firehose's pending buffer. Buffer encryption, source connectors, Lambda/other processors, conversion, dynamic partitioning, enabled backup/logging and non-S3 destinations are explicitly unsupported. Error-output prefixes can be retained in configuration, but delivery failures remain queued rather than creating error objects.
 
-`tests/test_firehose.py` checks binary delivery, independent decompression, checksums, timing, scope, updates, failed checkpoints, module removal, KMS recovery and S3 events. The `firehose` Terraform fixture covers stream import, tags, compression/prefix updates, restart, unchanged plans and destruction using the standard AWS provider. Set `AWS_MOCK_FIREHOSE_BINARY` to select a reduced executable and `AWS_MOCK_FIREHOSE_ONLY_BINARY` to test removing the S3 module.
+`tests/test_firehose.py` checks binary delivery, independent decompression, checksums, timing, scope, updates, failed checkpoints, module removal, KMS recovery and S3 events. The `firehose` Terraform fixture covers stream import, tags, compression/prefix updates, restart, unchanged plans and destruction. Its lifecycle passed with AWS providers 5.100.0, 6.70.0 and 6.74.0; 6.74.0 also passed with only `cli,firehose,s3,iam,sts`. All five upstream Floci Python compression checks passed against that reduced build, using their original decoders. Set `AWS_MOCK_FIREHOSE_BINARY` to select a reduced executable and `AWS_MOCK_FIREHOSE_ONLY_BINARY` to test removing the S3 module.
 
 ## SES email
 
