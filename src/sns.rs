@@ -794,13 +794,13 @@ fn topic_attribute(topic: &mut Value, key: &str, value: &str) -> Result<(), Erro
             return Ok(());
         }
         "TracingConfig" if value == "PassThrough" => {}
-        "DeliveryPolicy" => http::topic_policy(value)?,
+        "DeliveryPolicy" if !value.is_empty() => http::topic_policy(value)?,
         "SignatureVersion" => {
             if !matches!(value, "1" | "2") {
                 return Err(invalid("SignatureVersion must be 1 or 2"));
             }
         }
-        "KmsMasterKeyId" if value.is_empty() => {
+        "KmsMasterKeyId" | "DeliveryPolicy" if value.is_empty() => {
             topic["Attributes"]
                 .as_object_mut()
                 .expect("attributes")
@@ -814,6 +814,13 @@ fn topic_attribute(topic: &mut Value, key: &str, value: &str) -> Result<(), Erro
 }
 fn subscription_attribute(subscription: &mut Value, key: &str, value: &str) -> Result<(), Error> {
     match key {
+        "DeliveryPolicy" if http::is_http(subscription) && value.is_empty() => {
+            subscription["Attributes"]
+                .as_object_mut()
+                .expect("attributes")
+                .remove(key);
+            return Ok(());
+        }
         "DeliveryPolicy" if http::is_http(subscription) => http::subscription_policy(value)?,
         "RawMessageDelivery" => {
             if subscription["Protocol"] == "lambda" && value == "true" {

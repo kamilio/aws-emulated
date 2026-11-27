@@ -329,6 +329,14 @@ def test_policy_inheritance_throttling_and_failed_publication_are_atomic(emulato
         assert headers['content-type'] == 'application/json'
     assert sorted(message for _, message in received) == ['0', '1', '2']
     assert received[-1][0] - received[0][0] >= .8
+    api.set_subscription_attributes(SubscriptionArn=subscription, AttributeName='DeliveryPolicy', AttributeValue='')
+    inherited = json.loads(api.get_subscription_attributes(SubscriptionArn=subscription)['Attributes']['EffectiveDeliveryPolicy'])
+    assert inherited['healthyRetryPolicy']['numRetries'] == 0
+    assert 'throttlePolicy' not in inherited
+    api.set_topic_attributes(TopicArn=topic, AttributeName='DeliveryPolicy', AttributeValue='')
+    attrs = api.get_subscription_attributes(SubscriptionArn=subscription)['Attributes']
+    assert 'DeliveryPolicy' not in attrs
+    assert json.loads(attrs['EffectiveDeliveryPolicy'])['healthyRetryPolicy']['numRetries'] == 3
     api.delete_topic(TopicArn=topic)
 
 
