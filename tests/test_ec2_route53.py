@@ -76,7 +76,7 @@ def test_guest_private_dns_scope_live_records_protocols_flags_and_recovery(emula
         sock=first.sock
         change(r53,zones[0][1],('CREATE',record('external.private.test','CNAME',('example.com.',),ttl=0)))
         assert lookup(first,'external.private.test')['addresses']
-        # Both protocols use the guest resolver. Unrelated names use QEMU's upstream.
+        # Both protocols use the guest resolver. Unrelated names use the host's upstream.
         for tcp in [False,True]:
             for server in ['169.254.169.253','10.99.0.2','fd00:ec2::253']:
                 assert values(packet(first,'api.private.test',tcp=tcp,server=server))=={'127.0.0.1'}
