@@ -41,4 +41,6 @@ class Proxy(BaseHTTPRequestHandler):
     do_POST = do_GET
     do_DELETE = do_GET
 
+# __METRICS__
+
 ThreadingHTTPServer(('169.254.169.254', 80), Proxy).serve_forever()

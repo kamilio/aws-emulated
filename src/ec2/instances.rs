@@ -8,7 +8,7 @@ mod volumes;
 use base64::Engine;
 use sha2::Digest;
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     fs,
     io::Read,
     path::PathBuf,
@@ -368,6 +368,8 @@ pub fn handles(action: &str) -> bool {
                 | "TerminateInstances"
                 | "DescribeInstanceAttribute"
                 | "ModifyInstanceAttribute"
+                | "MonitorInstances"
+                | "UnmonitorInstances"
                 | "DescribeInstanceStatus"
                 | "DescribeInstanceCreditSpecifications"
                 | "GetConsoleOutput"
@@ -392,7 +394,7 @@ pub async fn handle(
         action if snapshots::handles(action) => snapshots::handle(app, ctx, action, input).await,
         action if volumes::handles(action) => volumes::handle(app, ctx, action, input).await,
         "RunInstances" => run(app, ctx, input).await,
-        "ModifyInstanceAttribute" => {
+        "ModifyInstanceAttribute" | "MonitorInstances" | "UnmonitorInstances" => {
             let _operation = app.store.ec2_operations.lock().await;
             read_or_modify(app, ctx, action, input)
         }
@@ -476,9 +478,19 @@ async fn run(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<Value, Erro
     {
         return Err(Error::unsupported("Instance-initiated termination"));
     }
-    if input["Monitoring.Enabled"] == "true" {
-        return Err(Error::unsupported("Detailed EC2 monitoring"));
+    if input
+        .as_object()
+        .expect("instance input")
+        .keys()
+        .any(|key| key.starts_with("Monitoring.") && key != "Monitoring.Enabled")
+    {
+        return Err(Error::unsupported("EC2 metric categories"));
     }
+    let monitoring = input["Monitoring.Enabled"]
+        .as_str()
+        .map(boolean)
+        .transpose()?
+        .unwrap_or(false);
     let user_data = base64::engine::general_purpose::STANDARD
         .decode(input["UserData"].as_str().unwrap_or_default())
         .map_err(|_| invalid("Invalid base64 user data"))?;
@@ -606,7 +618,7 @@ async fn run(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<Value, Erro
             text(&interface, "networkInterfaceId"),
             &interface,
         )?;
-        let mut instance = json!({"instanceId":id,"reservationId":new_id("r"),"imageId":image,"instanceType":instance_type,"instanceState":state(0,"pending"),"launchTime":now,"architecture":"x86_64","virtualizationType":"hvm","hypervisor":"xen","rootDeviceType":"ebs","rootDeviceName":mappings[0]["deviceName"],"subnetId":interface["subnetId"],"vpcId":interface["vpcId"],"privateIpAddress":interface["privateIpAddress"],"privateDnsName":interface["privateDnsName"],"dnsName":"","sourceDestCheck":true,"ebsOptimized":false,"enaSupport":true,"placement":{"availabilityZone":subnet["availabilityZone"],"tenancy":"default"},"monitoring":{"state":"disabled"},"groupSet":interface["groupSet"],"networkInterfaceSet":[interface],"blockDeviceMapping":mappings,"maintenanceOptions":{"autoRecovery":"default"},"privateDnsNameOptions":{"hostnameType":"ip-name","enableResourceNameDnsARecord":false,"enableResourceNameDnsAAAARecord":false},"cpuOptions":{"coreCount":1,"threadsPerCore":cpus},"tagSet":tags(input,"instance")?});
+        let mut instance = json!({"instanceId":id,"reservationId":new_id("r"),"imageId":image,"instanceType":instance_type,"instanceState":state(0,"pending"),"launchTime":now,"architecture":"x86_64","virtualizationType":"hvm","hypervisor":"xen","rootDeviceType":"ebs","rootDeviceName":mappings[0]["deviceName"],"subnetId":interface["subnetId"],"vpcId":interface["vpcId"],"privateIpAddress":interface["privateIpAddress"],"privateDnsName":interface["privateDnsName"],"dnsName":"","sourceDestCheck":true,"ebsOptimized":false,"enaSupport":true,"placement":{"availabilityZone":subnet["availabilityZone"],"tenancy":"default"},"monitoring":{"state":if monitoring {"enabled"}else{"disabled"}},"groupSet":interface["groupSet"],"networkInterfaceSet":[interface],"blockDeviceMapping":mappings,"maintenanceOptions":{"autoRecovery":"default"},"privateDnsNameOptions":{"hostnameType":"ip-name","enableResourceNameDnsARecord":false,"enableResourceNameDnsAAAARecord":false},"cpuOptions":{"coreCount":1,"threadsPerCore":cpus},"tagSet":tags(input,"instance")?});
         instance["enclaveOptions"] = json!({"enabled":false});
         instance["enaSupport"] = image_settings["enaSupport"].clone();
         for field in ["bootMode", "sriovNetSupport"] {
@@ -984,6 +996,34 @@ fn read_or_modify(app: &App, ctx: &Context, action: &str, input: &Value) -> Resu
     let result = match action {
         action if super::metadata::handles(action) => {
             super::metadata::control(&tx, ctx, action, input)?
+        }
+        "MonitorInstances" | "UnmonitorInstances" => {
+            if !values(input, "MetricCategoryId").is_empty() {
+                return Err(Error::unsupported("EC2 metric categories"));
+            }
+            let ids = values(input, "InstanceId");
+            if ids.is_empty() {
+                return Err(invalid("InstanceId is required"));
+            }
+            let state = if action == "MonitorInstances" {
+                "enabled"
+            } else {
+                "disabled"
+            };
+            let mut result = Vec::new();
+            for id in ids.into_iter().collect::<BTreeSet<_>>() {
+                let mut instance = load(&tx, ctx, "instance", &id)?;
+                if !["pending", "running"].contains(&text(&instance["instanceState"], "name")) {
+                    return Err(Error::new(
+                        "InvalidState",
+                        "Instance is not in a supported state.",
+                    ));
+                }
+                instance["monitoring"] = json!({"state":state});
+                save(&tx, ctx, "instance", &id, &instance)?;
+                result.push(json!({"instanceId":id,"monitoring":instance["monitoring"]}));
+            }
+            json!({"instancesSet":result})
         }
         "DescribeInstances" => {
             let instances = selected(&tx, ctx, "instance", "InstanceId", input)?;

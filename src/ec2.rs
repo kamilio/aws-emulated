@@ -1374,6 +1374,7 @@ fn selected(
                 name
             }
             "instance-state-name" => "instanceState.name",
+            "monitoring-state" if kind == "instance" => "monitoring.state",
             "private-ip-address" => "privateIpAddress",
             "status" => "status",
             "description" => "description",
@@ -1425,6 +1426,8 @@ fn selected(
                     .collect()
             } else if key == "instanceState.name" {
                 vec![text(&row["instanceState"], "name").to_owned()]
+            } else if key == "monitoring.state" {
+                vec![text(&row["monitoring"], "state").to_owned()]
             } else if key == "groupId" && row.get("groupSet").is_some() {
                 row["groupSet"]
                     .as_array()

@@ -142,6 +142,14 @@ fn validate_data(data: &Value) -> Result<(), Error> {
     {
         super::metadata::options(&Value::Null, data, "MetadataOptions.")?;
     }
+    if data
+        .as_object()
+        .expect("launch data")
+        .keys()
+        .any(|key| key.starts_with("Monitoring.") && key != "Monitoring.Enabled")
+    {
+        return Err(Error::unsupported("EC2 metric categories"));
+    }
     for key in [
         "DisableApiStop",
         "DisableApiTermination",

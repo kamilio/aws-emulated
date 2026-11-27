@@ -252,20 +252,25 @@ pub(super) fn vendor(app: &App, instance: &Value, attrs: &Value) -> Result<Strin
         text(attrs, "seedToken")
     );
     let proxy = include_str!("imds_proxy.py").replace("__BACKEND__", &serde_json::to_string(&url)?);
+    #[cfg(feature = "cloudwatch")]
+    let proxy = proxy.replace("# __METRICS__", include_str!("metrics_guest.py"));
     let encoded = base64::engine::general_purpose::STANDARD.encode(proxy);
     let ready_url = serde_json::to_string(&url.replace("/imds", "/boot-ready"))?;
     let install = format!(
         r#"import base64, pathlib, subprocess
 root=pathlib.Path('/var/lib/aws-emulated')
 root.mkdir(mode=0o700,exist_ok=True)
-(root/'imds.py').write_bytes(base64.b64decode('{encoded}'))
+proxy=base64.b64decode('{encoded}')
+changed=not (root/'imds.py').exists() or (root/'imds.py').read_bytes()!=proxy
+(root/'imds.py').write_bytes(proxy)
 (root/'imds.py').chmod(0o600)
 pathlib.Path('/etc/systemd/system/aws-emulated-imds.service').write_text('[Unit]\nDescription=Local EC2 metadata transport\nDefaultDependencies=no\nAfter=local-fs.target\n[Service]\nExecStartPre=/usr/bin/env ip address replace 169.254.169.254/32 dev lo\nExecStart=/usr/bin/python3 /var/lib/aws-emulated/imds.py\nRestart=always\n[Install]\nWantedBy=multi-user.target\n')
 subprocess.run(['ip','route','replace','blackhole','169.254.169.254/32'],check=True)
 subprocess.run(['ip','-6','route','replace','blackhole','fd00:ec2::254/128'],check=True)
 subprocess.run(['ip','address','replace','169.254.169.254/32','dev','lo'],check=True)
 subprocess.run(['systemctl','daemon-reload'],check=True)
-subprocess.run(['systemctl','enable','--now','aws-emulated-imds.service'],check=True)
+subprocess.run(['systemctl','enable','aws-emulated-imds.service'],check=True)
+subprocess.run(['systemctl','restart' if changed else 'start','aws-emulated-imds.service'],check=True)
 # Cloned cloud images share partition IDs. Pin GRUB and fstab to the
 # primary virtio disk before allowing another retained root as a data disk.
 import re, urllib.request

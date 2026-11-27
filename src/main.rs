@@ -518,6 +518,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         })
     };
+    #[cfg(all(feature = "ec2", feature = "cloudwatch"))]
+    let ec2_metrics_monitor = {
+        let app = Arc::downgrade(&app);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                let Some(app) = app.upgrade() else { break };
+                if let Err(error) = aws_mock::ec2_metrics::publish(&app.store) {
+                    tracing::warn!(%error,"EC2 metric publication will retry");
+                }
+            }
+        })
+    };
     #[cfg(all(feature = "ecs", feature = "cloudwatch"))]
     let ecs_metrics_monitor = {
         let app = Arc::downgrade(&app);
@@ -884,6 +899,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     ttl_monitor.abort();
     #[cfg(feature = "dynamodb")]
     let _ = ttl_monitor.await;
+    #[cfg(all(feature = "ec2", feature = "cloudwatch"))]
+    {
+        ec2_metrics_monitor.abort();
+        let _ = ec2_metrics_monitor.await;
+    }
     #[cfg(all(feature = "ecs", feature = "cloudwatch"))]
     {
         ecs_metrics_monitor.abort();
@@ -1022,6 +1042,10 @@ async fn dispatch(
     }
     #[cfg(feature = "ecs")]
     if let Some(response) = app.tasks.credentials_request(&method, &uri, &headers) {
+        return response;
+    }
+    #[cfg(all(feature = "ec2", feature = "cloudwatch"))]
+    if let Some(response) = aws_mock::ec2_metrics::request(&app.store, &method, &uri, &body) {
         return response;
     }
     #[cfg(feature = "ec2")]
