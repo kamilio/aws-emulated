@@ -191,11 +191,15 @@ pub(super) async fn response(
     for name in ["content-md5", "digest", "content-digest", "repr-digest"] {
         parts.headers.remove(name);
     }
-    if let Some(etag) = parts.headers.get("etag").and_then(|v| v.to_str().ok())
-        && etag.starts_with('"')
+    if let Some(etag) = parts.headers.get("etag")
+        && etag.as_bytes().starts_with(b"\"")
     {
-        let weak = format!("W/{etag}").parse().map_err(|_| gateway())?;
-        parts.headers.insert("etag", weak);
+        let mut weak = b"W/".to_vec();
+        weak.extend_from_slice(etag.as_bytes());
+        parts.headers.insert(
+            "etag",
+            axum::http::HeaderValue::from_bytes(&weak).map_err(|_| gateway())?,
+        );
     }
     Ok(Response::from_parts(parts, compressed.into()))
 }

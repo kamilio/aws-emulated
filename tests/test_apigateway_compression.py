@@ -131,7 +131,7 @@ def compression_backend():
             if self.path == '/206': self.send_header('Content-Range','bytes 0-2/5')
             self.send_header('Content-Type','application/octet-stream')
             self.send_header('Vary','*' if self.path=='/vary-star' else 'Origin, Accept-Encoding' if self.path=='/vary-existing' else 'Origin')
-            self.send_header('ETag','"original"'); self.send_header('Content-MD5','original')
+            self.send_header('ETag','"opaque-ÿ"' if self.path=='/etag-opaque' else '"original"'); self.send_header('Content-MD5','original')
             self.send_header('Set-Cookie','one=1'); self.send_header('Set-Cookie','two=2')
             self.send_header('Content-Length',str(len(payload))); self.end_headers()
             if self.command != 'HEAD': self.wfile.write(payload)
@@ -152,6 +152,8 @@ def test_http_proxy_compression_encoded_responses_binary_headers_and_bodyless_st
     for path,expected in [('vary-star','*'),('vary-existing','Origin, Accept-Encoding')]:
         varied=wire(url+'/'+path,'gzip',payload); unpack(varied,'gzip',payload)
         assert [v for k,v in varied[1] if k.lower()=='vary'] == [expected]
+    opaque=unpack(wire(url+'/etag-opaque','gzip',payload),'gzip',payload)
+    assert opaque['etag'] == 'W/"opaque-ÿ"'
     unpack(wire(url+'/encoded','deflate',payload),'gzip',payload)
     for path,encoding in [('identity','identity'),('empty-encoding','')]:
         result=wire(url+'/'+path,'gzip',payload); headers=dict((k.lower(),v) for k,v in result[1])
