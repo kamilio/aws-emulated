@@ -53,7 +53,7 @@ fn validate(db: &Connection, ctx: &Context, arn: &str) -> Result<(), Error> {
     if let Some(_bucket) = arn.strip_prefix(&format!("arn:{}:s3:::", ctx.partition())) {
         #[cfg(feature = "s3")]
         {
-            crate::s3::lambda_destination_bucket(db, ctx, _bucket).map_err(|error| {
+            crate::s3::destination_bucket(db, ctx, _bucket).map_err(|error| {
                 if error.status.is_client_error() {
                     invalid(&error.message)
                 } else {

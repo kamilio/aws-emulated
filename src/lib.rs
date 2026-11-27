@@ -130,3 +130,6 @@ pub mod applicationautoscaling;
     feature = "scheduler"
 ))]
 mod aws_schedule;
+
+#[cfg(feature = "firehose")]
+pub mod firehose;

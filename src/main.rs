@@ -389,6 +389,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         })
     };
+    #[cfg(feature = "firehose")]
+    let firehose_worker = {
+        let app = Arc::downgrade(&app);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_millis(100));
+            loop {
+                interval.tick().await;
+                let Some(app) = app.upgrade() else { break };
+                if let Err(error) = aws_mock::firehose::tick(&app.store) {
+                    tracing::error!(%error, "Firehose delivery failed");
+                }
+            }
+        })
+    };
     #[cfg(feature = "scheduler")]
     let scheduler_worker = {
         let app = Arc::downgrade(&app);
@@ -688,6 +702,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     ("s3", cfg!(feature = "s3")),
                     ("ssm", cfg!(feature = "ssm")),
                     ("dynamodb", cfg!(feature = "dynamodb")),
+                    ("firehose", cfg!(feature = "firehose")),
                     ("kinesis", cfg!(feature = "kinesis")),
                     ("ecs", cfg!(feature = "ecs")),
                     (
@@ -821,6 +836,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     redrive_worker.abort();
     #[cfg(feature = "sqs")]
     let _ = redrive_worker.await;
+    #[cfg(feature = "firehose")]
+    {
+        firehose_worker.abort();
+        let _ = firehose_worker.await;
+    }
     #[cfg(feature = "scheduler")]
     scheduler_worker.abort();
     #[cfg(feature = "scheduler")]
@@ -1044,6 +1064,14 @@ async fn dispatch(
     #[cfg(feature = "route53")]
     if aws_mock::route53::is_request(&uri, &headers) {
         return aws_mock::route53::handle(&app.store, &context, &method, &uri, &headers, body);
+    }
+    #[cfg(feature = "firehose")]
+    if headers
+        .get("x-amz-target")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.starts_with("Firehose_20150804."))
+    {
+        return aws_mock::firehose::http(&app.store, &context, &method, &uri, &headers, body);
     }
     #[cfg(feature = "kinesis")]
     if headers

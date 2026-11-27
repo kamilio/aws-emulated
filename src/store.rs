@@ -61,6 +61,10 @@ impl Store {
             CREATE TABLE IF NOT EXISTS ecs_tasks (account TEXT NOT NULL,region TEXT NOT NULL,cluster TEXT NOT NULL,arn TEXT PRIMARY KEY,document TEXT NOT NULL,internal TEXT NOT NULL);
             CREATE INDEX IF NOT EXISTS ecs_task_scope ON ecs_tasks(account,region,cluster);
             CREATE TABLE IF NOT EXISTS ecs_requests (account TEXT NOT NULL,region TEXT NOT NULL,cluster TEXT NOT NULL,token TEXT NOT NULL,fingerprint TEXT NOT NULL,tasks TEXT NOT NULL,expires REAL NOT NULL,PRIMARY KEY(account,region,cluster,token));")?;
+        #[cfg(feature = "firehose")]
+        connection.execute_batch("CREATE TABLE IF NOT EXISTS firehose_streams(id INTEGER PRIMARY KEY AUTOINCREMENT,account TEXT NOT NULL,region TEXT NOT NULL,name TEXT NOT NULL,document TEXT NOT NULL,tags TEXT NOT NULL,retry_at REAL NOT NULL DEFAULT 0,last_error TEXT,UNIQUE(account,region,name));
+            CREATE TABLE IF NOT EXISTS firehose_records(id INTEGER PRIMARY KEY AUTOINCREMENT,stream INTEGER NOT NULL REFERENCES firehose_streams(id) ON DELETE CASCADE,data BLOB NOT NULL,arrived REAL NOT NULL);
+            CREATE INDEX IF NOT EXISTS firehose_record_stream ON firehose_records(stream,id);")?;
         #[cfg(feature = "kinesis")]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS kinesis_streams (id INTEGER PRIMARY KEY AUTOINCREMENT,account TEXT NOT NULL,region TEXT NOT NULL,name TEXT NOT NULL,document TEXT NOT NULL,tags TEXT NOT NULL,UNIQUE(account,region,name));
             CREATE TABLE IF NOT EXISTS kinesis_shards (stream INTEGER NOT NULL REFERENCES kinesis_streams(id) ON DELETE CASCADE,shard TEXT NOT NULL,document TEXT NOT NULL,PRIMARY KEY(stream,shard));

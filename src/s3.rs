@@ -690,8 +690,8 @@ fn load_object(
     .transpose()
 }
 
-#[cfg(all(feature = "lambda", feature = "kinesis"))]
-pub(crate) fn lambda_destination_bucket(
+#[cfg(any(feature = "firehose", all(feature = "lambda", feature = "kinesis")))]
+pub(crate) fn destination_bucket(
     db: &Connection,
     ctx: &Context,
     bucket: &str,
@@ -714,7 +714,7 @@ pub(crate) fn lambda_destination_bucket(
         return Err(s3_error(
             StatusCode::FORBIDDEN,
             "AccessDenied",
-            "The destination bucket must belong to the function account and region",
+            "The destination bucket must belong to the caller account and region",
         ));
     }
     Ok(serde_json::from_str(&configuration)?)
@@ -729,12 +729,65 @@ pub(crate) fn put_lambda_failure(
     key: &str,
     body: &[u8],
 ) -> Result<(), Error> {
-    let config = lambda_destination_bucket(db, ctx, bucket)?;
+    let config = destination_bucket(db, ctx, bucket)?;
     let mut headers = HeaderMap::new();
     headers.insert(
         "content-type",
         axum::http::HeaderValue::from_static("application/json"),
     );
+    object_operation(
+        db,
+        &Method::PUT,
+        bucket,
+        key,
+        &BTreeMap::new(),
+        &headers,
+        &config,
+        body,
+    )?;
+    Ok(())
+}
+
+#[cfg(feature = "firehose")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn put_firehose_object(
+    db: &Connection,
+    ctx: &Context,
+    bucket: &str,
+    key: &str,
+    body: &[u8],
+    encoding: Option<&str>,
+    kms: Option<&str>,
+) -> Result<(), Error> {
+    let config = destination_bucket(db, ctx, bucket)?;
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "content-type",
+        "application/octet-stream".parse().expect("content type"),
+    );
+    headers.insert(
+        "x-amz-checksum-algorithm",
+        "CRC32".parse().expect("algorithm"),
+    );
+    if let Some(encoding) = encoding {
+        headers.insert(
+            "content-encoding",
+            encoding
+                .parse()
+                .map_err(|_| Error::internal("Invalid compression header"))?,
+        );
+    }
+    if let Some(kms) = kms {
+        headers.insert(
+            "x-amz-server-side-encryption",
+            "aws:kms".parse().expect("algorithm"),
+        );
+        headers.insert(
+            "x-amz-server-side-encryption-aws-kms-key-id",
+            kms.parse()
+                .map_err(|_| Error::internal("Invalid KMS header"))?,
+        );
+    }
     object_operation(
         db,
         &Method::PUT,
@@ -1530,6 +1583,25 @@ fn list_buckets(
     ))
 }
 
+fn listing_checksums(headers: &str) -> Result<String, Error> {
+    let headers: BTreeMap<String, String> = serde_json::from_str(headers)?;
+    let mut output = String::new();
+    for algorithm in ["CRC32", "CRC32C", "SHA1", "SHA256", "CRC64NVME"] {
+        if headers.contains_key(&format!(
+            "x-amz-checksum-{}",
+            algorithm.to_ascii_lowercase()
+        )) {
+            output.push_str(&field("ChecksumAlgorithm", algorithm));
+        }
+    }
+    if !output.is_empty()
+        && let Some(kind) = headers.get("x-amz-checksum-type")
+    {
+        output.push_str(&field("ChecksumType", kind));
+    }
+    Ok(output)
+}
+
 fn list_objects(
     db: &Connection,
     bucket: &str,
@@ -1561,7 +1633,7 @@ fn list_objects(
             .cloned()
             .unwrap_or_default()
     };
-    let mut statement=db.prepare("SELECT key,modified,etag,COALESCE(size,length(body)) FROM s3_objects WHERE bucket=?1 AND deleted=0 AND id IN (SELECT MAX(id) FROM s3_objects WHERE bucket=?1 GROUP BY key) ORDER BY key")?;
+    let mut statement=db.prepare("SELECT key,modified,etag,COALESCE(size,length(body)),headers FROM s3_objects WHERE bucket=?1 AND deleted=0 AND id IN (SELECT MAX(id) FROM s3_objects WHERE bucket=?1 GROUP BY key) ORDER BY key")?;
     let rows = statement
         .query_map([bucket], |r| {
             Ok((
@@ -1569,6 +1641,7 @@ fn list_objects(
                 r.get::<_, i64>(1)?,
                 r.get::<_, String>(2)?,
                 r.get::<_, i64>(3)?,
+                r.get::<_, String>(4)?,
             ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -1580,7 +1653,7 @@ fn list_objects(
         }
     };
     let mut entries = BTreeMap::new();
-    for (key, modified, etag, size) in rows {
+    for (key, modified, etag, size, headers) in rows {
         let Some(suffix) = key.strip_prefix(prefix) else {
             continue;
         };
@@ -1594,7 +1667,7 @@ fn list_objects(
             continue;
         }
         if key > marker {
-            entries.insert(key, Some((modified, etag, size)));
+            entries.insert(key, Some((modified, etag, size, headers)));
         }
     }
     let truncated = limit > 0 && entries.len() > limit;
@@ -1625,14 +1698,15 @@ fn list_objects(
     let mut last = String::new();
     for (key, object) in entries.into_iter().take(limit) {
         last = key.clone();
-        if let Some((modified, etag, size)) = object {
+        if let Some((modified, etag, size, headers)) = object {
             content.push_str(&format!(
-                "<Contents>{}{}{}{}{}</Contents>",
+                "<Contents>{}{}{}{}{}{}</Contents>",
                 field("Key", &encode(&key)),
                 field("LastModified", &timestamp(modified)),
                 field("ETag", &etag),
                 field("Size", &size.to_string()),
-                field("StorageClass", "STANDARD")
+                field("StorageClass", "STANDARD"),
+                listing_checksums(&headers)?
             ));
         } else {
             content.push_str(&format!(
@@ -1693,7 +1767,7 @@ fn list_versions(
             value.to_owned()
         }
     };
-    let mut statement=db.prepare("SELECT key,version,deleted,modified,etag,COALESCE(size,length(body)) FROM s3_objects WHERE bucket=?1 ORDER BY key,id DESC")?;
+    let mut statement=db.prepare("SELECT key,version,deleted,modified,etag,COALESCE(size,length(body)),headers FROM s3_objects WHERE bucket=?1 ORDER BY key,id DESC")?;
     let rows = statement
         .query_map([bucket], |r| {
             Ok((
@@ -1703,6 +1777,7 @@ fn list_versions(
                 r.get::<_, i64>(3)?,
                 r.get::<_, String>(4)?,
                 r.get::<_, i64>(5)?,
+                r.get::<_, String>(6)?,
             ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -1717,7 +1792,7 @@ fn list_versions(
                 .iter()
                 .any(|(key, version, ..)| key == marker && version == target)
     });
-    for (key, version, deleted, modified, etag, size) in rows {
+    for (key, version, deleted, modified, etag, size, headers) in rows {
         let latest = seen.insert(key.clone());
         let Some(suffix) = key.strip_prefix(prefix) else {
             continue;
@@ -1746,7 +1821,10 @@ fn list_versions(
                 continue;
             }
         }
-        entries.push((key, Some((version, deleted, modified, etag, size, latest))));
+        entries.push((
+            key,
+            Some((version, deleted, modified, etag, size, latest, headers)),
+        ));
     }
     let truncated = max > 0 && entries.len() > max;
     let mut content = format!(
@@ -1772,7 +1850,7 @@ fn list_versions(
                 object.as_ref().map_or("", |v| v.0.as_str()),
             ));
         }
-        let Some((version, deleted, modified, etag, size, latest)) = object else {
+        let Some((version, deleted, modified, etag, size, latest, headers)) = object else {
             content.push_str(&format!(
                 "<CommonPrefixes>{}</CommonPrefixes>",
                 field("Prefix", &encode(&key))
@@ -1789,10 +1867,11 @@ fn list_versions(
         ));
         if !deleted {
             content.push_str(&format!(
-                "{}{}{}",
+                "{}{}{}{}",
                 field("ETag", &etag),
                 field("Size", &size.to_string()),
-                field("StorageClass", "STANDARD")
+                field("StorageClass", "STANDARD"),
+                listing_checksums(&headers)?
             ));
         }
         content.push_str(&format!("</{kind}>"));

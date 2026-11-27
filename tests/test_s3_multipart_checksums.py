@@ -112,3 +112,24 @@ def test_composite_completion_requires_part_checksums_and_accepts_checksum_witho
         s3.complete_multipart_upload(Bucket=name, Key='composite', UploadId=upload, MultipartUpload={'Parts': [selected]}, ChecksumSHA256=checksum + '-2')
     completed = s3.complete_multipart_upload(Bucket=name, Key='composite', UploadId=upload, MultipartUpload={'Parts': [selected]}, ChecksumSHA256=checksum)
     assert completed['ChecksumSHA256'] == checksum + '-1'
+
+
+def test_object_and_version_listings_report_each_stored_checksum(emulator, name):
+    _, endpoint, _ = emulator()
+    s3 = client(endpoint, "s3")
+    s3.create_bucket(Bucket=name)
+    s3.put_bucket_versioning(Bucket=name, VersioningConfiguration={'Status':'Enabled'})
+    full = s3.put_object(Bucket=name, Key='data', Body=b'original', ChecksumAlgorithm='CRC32')['VersionId']
+    upload = s3.create_multipart_upload(Bucket=name, Key='data', ChecksumAlgorithm='SHA256')['UploadId']
+    part = s3.upload_part(Bucket=name, Key='data', UploadId=upload, PartNumber=1, Body=b'new version', ChecksumAlgorithm='SHA256')
+    completed = s3.complete_multipart_upload(Bucket=name, Key='data', UploadId=upload, MultipartUpload={'Parts':[{'PartNumber':1,'ETag':part['ETag'],'ChecksumSHA256':part['ChecksumSHA256']}]})
+    for listing in [s3.list_objects, s3.list_objects_v2]:
+        item, = listing(Bucket=name)['Contents']
+        assert item['ChecksumAlgorithm'] == ['SHA256'] and item['ChecksumType'] == 'COMPOSITE'
+    versions = {v['VersionId']:v for v in s3.list_object_versions(Bucket=name)['Versions']}
+    assert versions[full]['ChecksumAlgorithm'] == ['CRC32'] and versions[full]['ChecksumType'] == 'FULL_OBJECT'
+    assert versions[completed['VersionId']]['ChecksumAlgorithm'] == ['SHA256']
+    assert versions[completed['VersionId']]['ChecksumType'] == 'COMPOSITE'
+    s3.delete_object(Bucket=name, Key='data')
+    marker, = s3.list_object_versions(Bucket=name)['DeleteMarkers']
+    assert 'ChecksumAlgorithm' not in marker and 'ChecksumType' not in marker
