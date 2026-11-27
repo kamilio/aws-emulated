@@ -194,3 +194,26 @@ def test_target_cookie_module_switch_and_attribute_rollback(targets, emulator, m
     with sqlite3.connect(w['database']) as db: assert db.execute('SELECT count(*) FROM elbv2_target_cookies').fetchone()[0] == 1
     process.kill(); process.wait(timeout=10); emulator(executable=elb)
     assert call(w, cookie).json()['backend'] == first.json()['backend']
+
+
+@pytest.mark.parametrize('mode', ['lb_cookie', 'app_cookie'])
+def test_group_deletion_during_response_preserves_in_flight_request(targets, mode):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    w = targets; api = w['api']; enable(w, mode=mode)
+    first = call(w)
+    if first.json()['backend'] != 'blue': first = call(w)
+    name = 'AWSALB' if mode == 'lb_cookie' else 'AWSALBAPP-0'
+    cookie = ('a=one; ' if mode == 'app_cookie' else '') + name + '=' + first.cookies[name]
+    w['blue']['entered'] = threading.Event(); w['blue']['release'] = threading.Event()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(call, w, cookie, '/slow')
+        try:
+            assert w['blue']['entered'].wait(5)
+            api.modify_listener(ListenerArn=w['listener']['ListenerArn'], DefaultActions=[{'Type': 'fixed-response', 'FixedResponseConfig': {'StatusCode': '200', 'MessageBody': 'changed'}}])
+            api.delete_target_group(TargetGroupArn=w['group'])
+        finally: w['blue']['release'].set()
+        response = pending.result(timeout=5)
+    assert response.status_code == 200 and response.json()['backend'] == 'blue'
+    assert name not in response.cookies
+    with sqlite3.connect(w['database']) as db: assert db.execute('SELECT count(*) FROM elbv2_target_cookies').fetchone()[0] == 0

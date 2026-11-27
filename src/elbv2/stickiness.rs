@@ -108,11 +108,19 @@ impl TargetCookie {
             return Ok(());
         }
         let now = chrono::Utc::now().timestamp_millis();
-        db.execute(
-            "INSERT INTO elbv2_target_cookies(token,account,region,load_balancer,target_group,target,app_cookie,refreshed,expires) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)
+        // Configuration can disappear while a backend is serving this request.
+        // Complete its response without resurrecting the deleted group's pin.
+        let saved = db.execute(
+            "INSERT INTO elbv2_target_cookies(token,account,region,load_balancer,target_group,target,app_cookie,refreshed,expires)
+             SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9
+             WHERE EXISTS(SELECT 1 FROM elbv2_resources WHERE account=?2 AND region=?3 AND kind='targetgroup' AND arn=?5)
+               AND EXISTS(SELECT 1 FROM elbv2_resources WHERE account=?2 AND region=?3 AND kind='loadbalancer' AND arn=?4)
              ON CONFLICT(token,target_group) DO UPDATE SET target=excluded.target,app_cookie=excluded.app_cookie,refreshed=excluded.refreshed,expires=excluded.expires",
             params![self.token,ctx.account,ctx.region,lb,self.group,self.target.to_string(),self.app_cookie,now,now+self.duration*1000],
         )?;
+        if saved == 0 {
+            return Ok(());
+        }
         let expires = chrono::DateTime::from_timestamp_millis(now + 604_800_000)
             .expect("cookie expiry")
             .format("%a, %d %b %Y %H:%M:%S GMT");

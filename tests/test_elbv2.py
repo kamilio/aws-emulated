@@ -38,6 +38,8 @@ def backend(label):
                 self.send_response(200 if state['healthy'] else 503);self.end_headers();return
             if self.path=='/redirect':
                 self.send_response(302);self.send_header('Location','/destination');self.end_headers();return
+            if self.path=='/slow' and 'entered' in state:
+                state['entered'].set();assert state['release'].wait(10)
             size=int(self.headers.get('Content-Length',0))
             body=self.rfile.read(size)
             data=json.dumps({'backend':label,'path':self.path,'method':self.command,'headers':dict(self.headers),'body':base64.b64encode(body).decode()}).encode()
