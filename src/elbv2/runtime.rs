@@ -493,12 +493,29 @@ async fn serve(
         "forward" => {
             let (group, private) = {
                 let db = app.store.lock()?;
-                load(
-                    &db,
-                    &endpoint.ctx,
-                    "targetgroup",
-                    required(&action, "TargetGroupArn")?,
-                )?
+                let groups = aws_mock::elbv2_catalog::forward_groups(&action);
+                let total = groups.iter().map(|(_, weight)| *weight).sum::<u64>();
+                if total == 0 {
+                    return Err(failure(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "No weighted target groups",
+                    ));
+                }
+                use rand::Rng;
+                let mut draw = rand::thread_rng().gen_range(0..total);
+                let selected = groups
+                    .iter()
+                    .find(|(_, weight)| {
+                        if draw < *weight {
+                            true
+                        } else {
+                            draw -= weight;
+                            false
+                        }
+                    })
+                    .expect("positive total weight")
+                    .0;
+                load(&db, &endpoint.ctx, "targetgroup", selected)?
             };
             let active = list(&private, "targets")
                 .into_iter()

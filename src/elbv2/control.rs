@@ -18,10 +18,20 @@ fn action_settings(actions: &Value) -> Value {
             action["Order"] = json!(1);
         }
         if action["Type"] == "forward" {
+            let mut groups = aws_mock::elbv2_catalog::forward_groups(action)
+                .into_iter()
+                .map(|(arn, weight)| json!({"TargetGroupArn":arn,"Weight":weight}))
+                .collect::<Vec<_>>();
+            groups.sort_by(|a, b| text(a, "TargetGroupArn").cmp(text(b, "TargetGroupArn")));
+            let config = action["ForwardConfig"]["TargetGroupStickinessConfig"].clone();
             action
                 .as_object_mut()
                 .expect("action")
-                .remove("ForwardConfig");
+                .remove("TargetGroupArn");
+            action["ForwardConfig"] = json!({"TargetGroups":groups});
+            if config["Enabled"] == true {
+                action["ForwardConfig"]["TargetGroupStickinessConfig"] = config;
+            }
         }
         if action["Type"] == "fixed-response" {
             let config = action["FixedResponseConfig"]
@@ -358,48 +368,59 @@ fn actions(
     match required(action, "Type")? {
         "forward" => {
             if action.get("ForwardConfig").is_some() {
-                let groups = list(&action["ForwardConfig"], "TargetGroups");
-                if groups.len() != 1
-                    || action["ForwardConfig"]["TargetGroupStickinessConfig"]["Enabled"] == "true"
-                {
-                    return Err(Error::unsupported(
-                        "Weighted or sticky target-group forwarding",
-                    ));
+                let mut groups = list(&action["ForwardConfig"], "TargetGroups");
+                if groups.is_empty() || groups.len() > 5 {
+                    return Err(invalid("Forward actions require one to five target groups"));
                 }
-                let selected = required(&groups[0], "TargetGroupArn")?;
-                if action.get("TargetGroupArn").is_some() && action["TargetGroupArn"] != selected {
+                let mut seen = BTreeSet::new();
+                for group in &mut groups {
+                    if !seen.insert(required(group, "TargetGroupArn")?.to_owned()) {
+                        return Err(invalid("Duplicate forward target group"));
+                    }
+                    group["Weight"] = json!(integer(group, "Weight", 1, 0, 999)?);
+                }
+                if action.get("TargetGroupArn").is_some()
+                    && (groups.len() != 1
+                        || action["TargetGroupArn"] != groups[0]["TargetGroupArn"])
+                {
                     return Err(invalid("Forward target group ARNs differ"));
                 }
-                action["TargetGroupArn"] = json!(selected);
-                if action["ForwardConfig"]["TargetGroups"][0]
-                    .get("Weight")
-                    .is_some()
-                {
-                    let weight = integer(&groups[0], "Weight", 1, 1, 999)?;
-                    action["ForwardConfig"]["TargetGroups"][0]["Weight"] = json!(weight);
+                if lb["Type"] == "network" && (groups.len() != 1 || groups[0]["Weight"] != 1) {
+                    return Err(Error::unsupported(
+                        "Weighted network load balancer forwarding",
+                    ));
                 }
+                if groups.len() == 1 {
+                    action["TargetGroupArn"] = groups[0]["TargetGroupArn"].clone();
+                }
+                action["ForwardConfig"]["TargetGroups"] = json!(groups);
                 if action["ForwardConfig"]
                     .get("TargetGroupStickinessConfig")
                     .is_some()
                 {
-                    action["ForwardConfig"]["TargetGroupStickinessConfig"]["Enabled"] =
-                        json!(false);
-                    let config = &action["ForwardConfig"]["TargetGroupStickinessConfig"];
-                    if config.get("DurationSeconds").is_some() {
-                        let n = integer(config, "DurationSeconds", 1, 1, 604800)?;
-                        action["ForwardConfig"]["TargetGroupStickinessConfig"]["DurationSeconds"] =
-                            json!(n);
+                    let config = &mut action["ForwardConfig"]["TargetGroupStickinessConfig"];
+                    if boolean(config, "Enabled", false)? {
+                        return Err(Error::unsupported("Sticky target-group forwarding"));
                     }
+                    if config.get("DurationSeconds").is_some() {
+                        config["DurationSeconds"] =
+                            json!(integer(config, "DurationSeconds", 1, 1, 604800)?);
+                    }
+                    config["Enabled"] = json!(false);
                 }
+            } else {
+                required(action, "TargetGroupArn")?;
             }
-            let (target, _) = load(db, ctx, "targetgroup", required(action, "TargetGroupArn")?)?;
-            if super::network::is_network(&target) != (lb["Type"] == "network") {
-                return Err(invalid(
-                    "Target group protocol does not match the load balancer type",
-                ));
-            }
-            if target["TargetType"] != "lambda" && target["VpcId"] != lb["VpcId"] {
-                return Err(invalid("Target group and load balancer VPCs differ"));
+            for (arn, _) in aws_mock::elbv2_catalog::forward_groups(action) {
+                let (target, _) = load(db, ctx, "targetgroup", arn)?;
+                if super::network::is_network(&target) != (lb["Type"] == "network") {
+                    return Err(invalid(
+                        "Target group protocol does not match the load balancer type",
+                    ));
+                }
+                if target["TargetType"] != "lambda" && target["VpcId"] != lb["VpcId"] {
+                    return Err(invalid("Target group and load balancer VPCs differ"));
+                }
             }
         }
         "fixed-response" => {

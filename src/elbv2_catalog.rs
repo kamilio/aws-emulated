@@ -87,12 +87,34 @@ pub fn save(
     db.execute("INSERT INTO elbv2_resources(account,region,kind,arn,document,internal) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(account,region,kind,arn) DO UPDATE SET document=excluded.document,internal=excluded.internal",params![ctx.account,ctx.region,kind,required(doc,key(kind))?,doc.to_string(),internal.to_string()])?;
     Ok(())
 }
+/// Groups eligible for an action, including zero-weight groups still in use.
+pub fn forward_groups(action: &Value) -> Vec<(&str, u64)> {
+    if action["Type"] != "forward" {
+        return vec![];
+    }
+    if let Some(groups) = action["ForwardConfig"]["TargetGroups"].as_array() {
+        groups
+            .iter()
+            .filter_map(|group| {
+                Some((
+                    group["TargetGroupArn"].as_str()?,
+                    group["Weight"].as_u64().unwrap_or(1),
+                ))
+            })
+            .collect()
+    } else {
+        action["TargetGroupArn"]
+            .as_str()
+            .map(|arn| vec![(arn, 1)])
+            .unwrap_or_default()
+    }
+}
 pub fn associations(db: &Connection, ctx: &Context, target: &str) -> Result<Vec<String>, Error> {
     let mut arns = BTreeSet::new();
     for (listener, _) in resources(db, ctx, "listener")? {
         if list(&listener, "DefaultActions")
             .iter()
-            .any(|a| a["TargetGroupArn"] == target)
+            .any(|a| forward_groups(a).iter().any(|(arn, _)| *arn == target))
         {
             arns.insert(required(&listener, "LoadBalancerArn")?.to_owned());
         }
@@ -100,7 +122,7 @@ pub fn associations(db: &Connection, ctx: &Context, target: &str) -> Result<Vec<
             if private["listener"] == listener["ListenerArn"]
                 && list(&rule, "Actions")
                     .iter()
-                    .any(|a| a["TargetGroupArn"] == target)
+                    .any(|a| forward_groups(a).iter().any(|(arn, _)| *arn == target))
             {
                 arns.insert(required(&listener, "LoadBalancerArn")?.to_owned());
             }

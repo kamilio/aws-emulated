@@ -47,7 +47,7 @@ pub fn publish(store: &Store) -> Result<(), Error> {
          FROM elbv2_resources r
          JOIN elbv2_resources l ON l.account=r.account AND l.region=r.region AND l.kind='listener' AND l.arn=json_extract(r.internal,'$.listener')
          JOIN elbv2_resources b ON b.account=l.account AND b.region=l.region AND b.kind='loadbalancer' AND b.arn=json_extract(l.document,'$.LoadBalancerArn')
-         JOIN elbv2_resources t ON t.account=r.account AND t.region=r.region AND t.kind='targetgroup' AND t.arn=json_extract(r.document,'$.Actions[0].TargetGroupArn')
+         JOIN elbv2_resources t ON t.account=r.account AND t.region=r.region AND t.kind='targetgroup' AND (t.arn=json_extract(r.document,'$.Actions[0].TargetGroupArn') OR EXISTS (SELECT 1 FROM json_each(r.document,'$.Actions[0].ForwardConfig.TargetGroups') g WHERE json_extract(g.value,'$.TargetGroupArn')=t.arn))
          WHERE r.kind='rule' AND json_extract(r.document,'$.Actions[0].Type')='forward' AND json_extract(b.document,'$.Type')='application' AND json_extract(t.document,'$.TargetType')!='lambda'",
         [slot],
     )?;
