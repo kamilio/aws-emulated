@@ -416,6 +416,21 @@ pub(super) fn launch(
     ctx: &Context,
     mut input: Value,
 ) -> Result<(Value, Value), Error> {
+    let requested = required(&input, "ImageId")?;
+    if requested == "resolve:ssm:" {
+        return Err(Error::new(
+            "InvalidAMIID.Malformed",
+            "An AMI parameter name is required",
+        ));
+    }
+    let resolved = super::super::templates::resolve_image(db, ctx, requested).map_err(|error| {
+        if error.code == "SsmInvalidParameter" {
+            missing("image", requested)
+        } else {
+            error
+        }
+    })?;
+    input["ImageId"] = json!(resolved);
     let image = get(app, db, ctx, required(&input, "ImageId")?)?;
     if image["imageState"] != "available" {
         return Err(Error::new(

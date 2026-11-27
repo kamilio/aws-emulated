@@ -233,7 +233,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             address.ip(),
             endpoint.host().expect("endpoint host").to_string(),
         )?,
-        store,
+        store: store.clone(),
         endpoint: endpoint.as_str().trim_end_matches('/').to_owned(),
         #[cfg(feature = "sqs")]
         messages: Notify::new(),
@@ -253,6 +253,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             args.qemu_img,
             args.ec2_image,
             args.data.with_extension("ec2"),
+            #[cfg(feature = "ssm")]
+            &store,
         )?,
         #[cfg(feature = "ec2")]
         api_address: address,

@@ -36,6 +36,7 @@ impl Instances {
         qemu_img: PathBuf,
         images: Vec<String>,
         root: PathBuf,
+        #[cfg(feature = "ssm")] store: &aws_mock::Store,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         fs::create_dir_all(&root)?;
         let mut mapped = HashMap::new();
@@ -54,6 +55,16 @@ impl Instances {
             }
             if mapped.insert(id.to_owned(), path).is_some() {
                 return Err("Duplicate EC2 image mapping".into());
+            }
+        }
+        #[cfg(feature = "ssm")]
+        {
+            // Runtime mappings are process configuration, not persistent AWS resources.
+            // Share their IDs with transactional SSM image validation.
+            let db = store.lock()?;
+            db.execute_batch("CREATE TEMP TABLE ec2_mapped_images(id TEXT PRIMARY KEY)")?;
+            for id in mapped.keys() {
+                db.execute("INSERT INTO temp.ec2_mapped_images(id) VALUES(?1)", [id])?;
             }
         }
         Ok(Self {

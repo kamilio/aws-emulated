@@ -95,7 +95,13 @@ fn merge(mut base: Value, overrides: &Value) -> Value {
     );
     base
 }
-fn validate_data(data: &Value) -> Result<(), Error> {
+fn validate_data(db: &Connection, ctx: &Context, data: &Value) -> Result<(), Error> {
+    if let Some(image) = data["ImageId"]
+        .as_str()
+        .filter(|image| image.starts_with("resolve:ssm:"))
+    {
+        resolve_image(db, ctx, image)?;
+    }
     for (key, _) in data.as_object().expect("launch data") {
         if key
             .split('.')
@@ -288,11 +294,14 @@ pub(super) fn control(
     action: &str,
     input: &Value,
 ) -> Result<Value, Error> {
-    if input["ResolveAlias"] == "true" || input.get("Operator.Principal").is_some() {
-        return Err(Error::unsupported(
-            "SSM AMI aliases and managed launch templates",
-        ));
+    if input.get("Operator.Principal").is_some() {
+        return Err(Error::unsupported("Managed launch templates"));
     }
+    let resolve_alias = input["ResolveAlias"]
+        .as_str()
+        .map(boolean)
+        .transpose()?
+        .unwrap_or(false);
     if let Some(description) = input["VersionDescription"].as_str()
         && description.len() > 255
     {
@@ -332,7 +341,7 @@ pub(super) fn control(
         }
         retry(&json!({}), action, input)?;
         let data = prefixed(input, "LaunchTemplateData.");
-        validate_data(&data)?;
+        validate_data(db, ctx, &data)?;
         let now = chrono::Utc::now().to_rfc3339();
         let caller = ctx
             .identity
@@ -361,7 +370,7 @@ pub(super) fn control(
                 json!({})
             };
             let data = merge(base, &prefixed(input, "LaunchTemplateData."));
-            validate_data(&data)?;
+            validate_data(db, ctx, &data)?;
             let n = attrs["lastVersion"].as_u64().unwrap_or(0) + 1;
             if attrs["versions"].as_object().expect("versions").len() >= 10000 {
                 return Err(Error::new(
@@ -408,14 +417,30 @@ pub(super) fn control(
                     numbers.retain(|v| if minimum { *v >= limit } else { *v <= limit });
                 }
             }
-            return page(
+            let mut result = page(
                 numbers
                     .into_iter()
                     .map(|n| describe_version(&template, &attrs, n))
                     .collect::<Result<Vec<_>, _>>()?,
                 input,
                 "launchTemplateVersionSet",
-            );
+            )?;
+            if resolve_alias {
+                for version in result["launchTemplateVersionSet"]
+                    .as_array_mut()
+                    .expect("versions")
+                {
+                    if let Some(image) = version["launchTemplateData"]["imageId"].as_str() {
+                        match resolve_image(db, ctx, image) {
+                            Ok(image) => version["launchTemplateData"]["imageId"] = json!(image),
+                            // A removed parameter does not hide the saved template or other versions.
+                            Err(error) if error.code == "SsmInvalidParameter" => {}
+                            Err(error) => return Err(error),
+                        }
+                    }
+                }
+            }
+            return Ok(result);
         }
         "DeleteLaunchTemplateVersions" => {
             let versions = values(input, "LaunchTemplateVersion");
@@ -533,4 +558,51 @@ pub(crate) fn resolve(
             json!({"launchTemplateId":template["launchTemplateId"],"launchTemplateName":template["launchTemplateName"],"version":n.to_string()}),
         ),
     ))
+}
+
+/// Resolve an AMI parameter without modifying the saved template or caller request.
+pub(super) fn resolve_image(db: &Connection, ctx: &Context, image: &str) -> Result<String, Error> {
+    let Some(name) = image.strip_prefix("resolve:ssm:") else {
+        return Ok(image.into());
+    };
+    #[cfg(feature = "ssm")]
+    {
+        let invalid_alias = || {
+            Error::new(
+                "SsmInvalidParameter",
+                format!("The following aliases are invalid: {name}"),
+            )
+        };
+        if name.starts_with("/aws/reference/secretsmanager/") {
+            return Err(invalid_alias());
+        }
+        let parameter = aws_mock::ssm::get_parameter(db, ctx, name, false).map_err(|error| {
+            if matches!(
+                error.code.as_str(),
+                "ParameterNotFound" | "ParameterVersionNotFound" | "ValidationException"
+            ) {
+                invalid_alias()
+            } else {
+                error
+            }
+        })?;
+        let public = parameter["ARN"]
+            .as_str()
+            .is_some_and(|arn| arn.contains("::parameter/aws/service/"));
+        if parameter["Type"] != "String" || (!public && parameter["DataType"] != "aws:ec2:image") {
+            return Err(invalid_alias());
+        }
+        let id = parameter["Value"].as_str().ok_or_else(invalid_alias)?;
+        if !aws_mock::ec2_catalog::image_available(db, ctx, id)? {
+            return Err(invalid_alias());
+        }
+        Ok(id.into())
+    }
+    #[cfg(not(feature = "ssm"))]
+    {
+        let _ = (db, ctx, name);
+        Err(Error::unsupported(
+            "EC2 AMI parameter resolution requires the SSM module",
+        ))
+    }
 }

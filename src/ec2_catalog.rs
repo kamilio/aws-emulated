@@ -327,6 +327,33 @@ pub fn load(db: &Connection, ctx: &Context, kind: &str, id: &str) -> Result<Valu
     let value: String=db.query_row("SELECT document FROM ec2_resources WHERE account=?1 AND region=?2 AND kind=?3 AND id=?4",params![ctx.account,ctx.region,kind,id],|r| r.get(0)).optional()?.ok_or_else(|| missing(kind,id))?;
     Ok(serde_json::from_str(&value)?)
 }
+/// Whether a configured local image or an available registered AMI exists.
+#[cfg(feature = "ssm")]
+pub fn image_available(db: &Connection, ctx: &Context, id: &str) -> Result<bool, Error> {
+    if !id.strip_prefix("ami-").is_some_and(|suffix| {
+        matches!(suffix.len(), 8 | 17) && suffix.bytes().all(|b| b.is_ascii_hexdigit())
+    }) {
+        return Ok(false);
+    }
+    let mapped: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_temp_master WHERE name='ec2_mapped_images' AND type='table')",
+        [], |row| row.get(0))?;
+    if mapped
+        && db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM temp.ec2_mapped_images WHERE id=?1)",
+            [id],
+            |row| row.get::<_, bool>(0),
+        )?
+    {
+        return Ok(true);
+    }
+    match load(db, ctx, "image", id) {
+        Ok(image) => Ok(image["imageState"] == "available"),
+        Err(error) if error.code == "InvalidAMIID.NotFound" => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 pub fn list(db: &Connection, ctx: &Context, kind: &str) -> Result<Vec<Value>, Error> {
     let mut statement = db.prepare(
         "SELECT document FROM ec2_resources WHERE account=?1 AND region=?2 AND kind=?3 ORDER BY id",

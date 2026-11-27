@@ -60,14 +60,14 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
     let result = match action {
         "PutParameter" => put(&tx, ctx, input)?,
         "GetParameter" => {
-            json!({"Parameter":get(&tx,ctx,required(input,"Name")?,input["WithDecryption"]==true)?})
+            json!({"Parameter":get_parameter(&tx,ctx,required(input,"Name")?,input["WithDecryption"]==true)?})
         }
         "GetParameters" => {
             let names = names(input, "Names", 10)?;
             let mut parameters = Vec::new();
             let mut invalid_names = Vec::new();
             for name in names {
-                match get(&tx, ctx, &name, input["WithDecryption"] == true) {
+                match get_parameter(&tx, ctx, &name, input["WithDecryption"] == true) {
                     Ok(parameter) => parameters.push(parameter),
                     Err(error)
                         if matches!(
@@ -316,7 +316,13 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
     Ok(result)
 }
 
-fn get(db: &Connection, ctx: &Context, name: &str, decrypt: bool) -> Result<Value, Error> {
+/// Read a parameter inside the caller's existing database transaction.
+pub fn get_parameter(
+    db: &Connection,
+    ctx: &Context,
+    name: &str,
+    decrypt: bool,
+) -> Result<Value, Error> {
     if let Some(secret) = name.strip_prefix(reference::PREFIX) {
         return reference::read(db, ctx, secret, decrypt);
     }
@@ -395,8 +401,34 @@ fn put(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
             "Advanced SSM parameters and Intelligent-Tiering",
         ));
     }
-    if parameter["DataType"] != "text" {
+    if !matches!(
+        parameter["DataType"].as_str(),
+        Some("text" | "aws:ec2:image")
+    ) {
         return Err(Error::unsupported("SSM parameter data type"));
+    }
+    if old
+        .as_ref()
+        .is_some_and(|old| old["DataType"] != parameter["DataType"])
+    {
+        return Err(invalid("The parameter data type cannot be changed"));
+    }
+    if parameter["DataType"] == "aws:ec2:image" {
+        if kind != "String" {
+            return Err(invalid(
+                "The aws:ec2:image data type requires a String parameter",
+            ));
+        }
+        #[cfg(feature = "ec2")]
+        if !crate::ec2_catalog::image_available(db, ctx, required(input, "Value")?)? {
+            return Err(invalid(
+                "The AMI does not exist or is not available in this account and region",
+            ));
+        }
+        #[cfg(not(feature = "ec2"))]
+        return Err(Error::unsupported(
+            "SSM aws:ec2:image validation requires the EC2 module",
+        ));
     }
     if parameter["Description"]
         .as_str()
