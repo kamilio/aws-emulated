@@ -292,6 +292,12 @@ pub(super) fn tick(db: &Connection, endpoint: &str, clock: i64) -> Result<(), Er
                 .clamp(min, max);
             group["MinSize"] = json!(min);
             group["MaxSize"] = json!(max);
+            if group["DesiredCapacity"] != desired {
+                internal
+                    .as_object_mut()
+                    .expect("internal")
+                    .remove("stepLaunches");
+            }
             group["DesiredCapacity"] = json!(desired);
             internal["nextAttempt"] = json!(0);
             save(db, &ctx, &group, &internal)?;

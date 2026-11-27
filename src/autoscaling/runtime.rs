@@ -108,8 +108,19 @@ fn prepare_launch(
         request[format!("TagSpecification.{tag_index}.Tag.{}.Value", index + 1)] =
             tag["Value"].clone();
     }
+    let slot = group["Instances"].as_array().map_or(0, Vec::len) as i64 + 1;
+    let warmup = internal["stepLaunches"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|l| {
+            l["from"].as_i64().is_some_and(|n| slot > n)
+                && l["to"].as_i64().is_some_and(|n| slot <= n)
+        })
+        .and_then(|l| l["warmup"].as_i64())
+        .or(group["DefaultInstanceWarmup"].as_i64());
     Ok(
-        json!({"kind":"launch","id":id,"request":request,"template":{"LaunchTemplateId":template["launchTemplateId"],"LaunchTemplateName":template["launchTemplateName"],"Version":template["version"]},"subnet":subnet,"protected":group["NewInstancesProtectedFromScaleIn"]}),
+        json!({"kind":"launch","id":id,"warmup":warmup,"request":request,"template":{"LaunchTemplateId":template["launchTemplateId"],"LaunchTemplateName":template["launchTemplateName"],"Version":template["version"]},"subnet":subnet,"protected":group["NewInstancesProtectedFromScaleIn"]}),
     )
 }
 fn health_start(internal: &Value, id: &str) -> i64 {
@@ -249,6 +260,9 @@ fn claim(app: &App) -> Result<Option<Job>, Error> {
             if let Some(bypass) = internal["bypassGrace"].as_object_mut() {
                 bypass.remove(id);
             }
+            if let Some(warmups) = internal["memberWarmups"].as_object_mut() {
+                warmups.remove(id);
+            }
             if let Some(starts) = internal["healthStarts"].as_object_mut() {
                 starts.remove(id);
             }
@@ -257,6 +271,9 @@ fn claim(app: &App) -> Result<Option<Job>, Error> {
             }
         }
         group["Instances"] = json!(members);
+        if let Some(launches) = internal["stepLaunches"].as_array_mut() {
+            launches.retain(|l| l["to"].as_i64().is_some_and(|to| to > members.len() as i64));
+        }
         #[cfg(feature = "elbv2")]
         targets::reconcile(&tx, &ctx, &group, &mut internal)?;
         if deleting && members.is_empty() {
@@ -430,6 +447,12 @@ async fn deliver(app: &Arc<App>, job: Job) -> Result<(), Error> {
                 ec2::save(&tx, &job.ctx, "instance", id, &persisted)?;
                 group["Instances"].as_array_mut().expect("instances").push(json!({"InstanceId":id,"InstanceType":instance["instanceType"],"AvailabilityZone":instance["placement"]["availabilityZone"],"LifecycleState":"InService","HealthStatus":if instance["instanceState"]["name"]=="running"{"Healthy"}else{"Unhealthy"},"ProtectedFromScaleIn":job.task["protected"],"LaunchTemplate":job.task["template"]}));
                 internal["memberTimes"][id] = json!(now);
+                if let Some(warmup) = job.task["warmup"].as_i64() {
+                    if !internal["memberWarmups"].is_object() {
+                        internal["memberWarmups"] = json!({});
+                    }
+                    internal["memberWarmups"][id] = json!(now.saturating_add(warmup));
+                }
                 if !internal["subnets"].is_object() {
                     internal["subnets"] = json!({});
                 }
@@ -450,6 +473,9 @@ async fn deliver(app: &Arc<App>, job: Job) -> Result<(), Error> {
                     .remove(id);
                 if let Some(bypass) = internal["bypassGrace"].as_object_mut() {
                     bypass.remove(id);
+                }
+                if let Some(warmups) = internal["memberWarmups"].as_object_mut() {
+                    warmups.remove(id);
                 }
                 if let Some(starts) = internal["healthStarts"].as_object_mut() {
                     starts.remove(id);

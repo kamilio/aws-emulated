@@ -469,6 +469,7 @@ pub(crate) fn handle(
                     "Group deletion is in progress",
                 ));
             }
+            let previous_capacity = group["DesiredCapacity"].clone();
             match action {
                 "UpdateAutoScalingGroup" => configure(&tx, ctx, &mut group, input, false)?,
                 "SetDesiredCapacity" => {
@@ -561,6 +562,12 @@ pub(crate) fn handle(
                     }
                 }
                 _ => unreachable!(),
+            }
+            if group["DesiredCapacity"] != previous_capacity {
+                internal
+                    .as_object_mut()
+                    .expect("internal")
+                    .remove("stepLaunches");
             }
             save(&tx, ctx, &group, &internal)?;
             json!({})

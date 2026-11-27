@@ -3,11 +3,92 @@ use crate::{Context, Error};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
+fn invalid(message: &str) -> Error {
+    Error::new("ValidationError", message)
+}
+
+fn step_adjustment(
+    policy: &Value,
+    breach: Option<(f64, f64)>,
+    alarm: Option<&Value>,
+) -> Result<Option<i64>, Error> {
+    let (metric, threshold) = if let Some(alarm) = alarm {
+        let data: Value = alarm["StateReasonData"]
+            .as_str()
+            .and_then(|s| serde_json::from_str(s).ok())
+            .ok_or_else(|| {
+                invalid("Step scaling requires evaluated datapoints in StateReasonData")
+            })?;
+        let points = data["recentDatapoints"]
+            .as_array()
+            .filter(|p| !p.is_empty())
+            .ok_or_else(|| invalid("Step scaling requires recentDatapoints"))?;
+        let points: Vec<f64> = points
+            .iter()
+            .map(|p| {
+                p.as_f64()
+                    .filter(|n| n.is_finite())
+                    .ok_or_else(|| invalid("Invalid recentDatapoints"))
+            })
+            .collect::<Result<_, _>>()?;
+        let metric = match policy["MetricAggregationType"]
+            .as_str()
+            .unwrap_or("Average")
+        {
+            "Minimum" => points.iter().copied().fold(f64::INFINITY, f64::min),
+            "Maximum" => points.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+            _ => points.iter().map(|v| v / points.len() as f64).sum(),
+        };
+        (
+            metric,
+            alarm["Threshold"]
+                .as_f64()
+                .ok_or_else(|| invalid("Invalid alarm threshold"))?,
+        )
+    } else {
+        breach.ok_or_else(|| invalid("Step scaling requires MetricValue and BreachThreshold"))?
+    };
+    let difference = metric - threshold;
+    if !metric.is_finite() || !threshold.is_finite() || !difference.is_finite() {
+        return Err(invalid("Invalid metric breach"));
+    }
+    let above = difference > 0.0
+        || (difference == 0.0
+            && alarm.is_none_or(|a| {
+                !a["ComparisonOperator"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .starts_with("Less")
+            }));
+    let step = policy["StepAdjustments"]
+        .as_array()
+        .expect("steps")
+        .iter()
+        .find(|s| {
+            let lower = s["MetricIntervalLowerBound"]
+                .as_f64()
+                .unwrap_or(f64::NEG_INFINITY);
+            let upper = s["MetricIntervalUpperBound"]
+                .as_f64()
+                .unwrap_or(f64::INFINITY);
+            if above {
+                difference >= lower && difference < upper
+            } else {
+                difference > lower && difference <= upper
+            }
+        });
+    if step.is_none() && alarm.is_none() {
+        return Err(invalid("No step interval matches the metric breach"));
+    }
+    Ok(step.map(|s| s["ScalingAdjustment"].as_i64().expect("adjustment")))
+}
+
 pub fn execute(
     db: &Connection,
     ctx: &Context,
     arn: &str,
     honor_cooldown: bool,
+    breach: Option<(f64, f64)>,
     alarm: Option<&Value>,
 ) -> Result<(), Error> {
     let raw: Option<String> = db
@@ -32,6 +113,35 @@ pub fn execute(
     }
     let clock = chrono::Utc::now().timestamp();
     let current = group["DesiredCapacity"].as_i64().expect("desired capacity");
+    let step = policy["PolicyType"] == "StepScaling";
+    let change = if step {
+        step_adjustment(&policy, breach, alarm)?
+    } else {
+        Some(policy["ScalingAdjustment"].as_i64().expect("adjustment"))
+    };
+    let warmup = policy["EstimatedInstanceWarmup"]
+        .as_i64()
+        .or(group["DefaultInstanceWarmup"].as_i64())
+        .unwrap_or(group["DefaultCooldown"].as_i64().unwrap_or(300));
+    let members = group["Instances"].as_array().expect("instances");
+    let member_count = members.len() as i64;
+    let warming = members
+        .iter()
+        .filter(|m| {
+            let id = m["InstanceId"].as_str().expect("instance");
+            internal["memberWarmups"][id].as_i64().unwrap_or_else(|| {
+                internal["memberTimes"][id]
+                    .as_i64()
+                    .unwrap_or(0)
+                    .saturating_add(warmup)
+            }) > clock
+        })
+        .count() as i64;
+    let base = if step {
+        member_count - warming
+    } else {
+        current
+    };
     let own_capacity = internal["policyTarget"].as_i64() == Some(current);
     let previous = if own_capacity {
         internal["policyCooldown"].as_i64()
@@ -59,7 +169,7 @@ pub fn execute(
         Some("Scaling policy is disabled")
     } else if alarm.is_some() && suspended {
         Some("AlarmNotification is suspended")
-    } else if honor_cooldown && (cooling || internal.get("task").is_some()) {
+    } else if !step && honor_cooldown && (cooling || internal.get("task").is_some()) {
         if alarm.is_none() {
             return Err(Error::new(
                 "ScalingActivityInProgress",
@@ -70,42 +180,82 @@ pub fn execute(
     } else {
         None
     };
-    let change = policy["ScalingAdjustment"].as_i64().expect("adjustment");
+    let skip = skip.or(if change.is_none() {
+        Some("No step interval matched the alarm breach")
+    } else {
+        None
+    });
+    let change = change.unwrap_or(0);
     let desired = match policy["AdjustmentType"].as_str().expect("adjustment type") {
         "ExactCapacity" => change as i128,
         "PercentChangeInCapacity" => {
-            let magnitude = (current as i128 * (change as i128).abs() / 100).max(
+            let magnitude = (base as i128 * (change as i128).abs() / 100).max(
                 policy["MinAdjustmentMagnitude"]
                     .as_i64()
                     .or(policy["MinAdjustmentStep"].as_i64())
                     .unwrap_or(1) as i128,
             );
-            current as i128
+            base as i128
                 + if change == 0 {
                     0
                 } else {
                     magnitude * change.signum() as i128
                 }
         }
-        _ => current as i128 + change as i128,
+        _ => base as i128 + change as i128,
     }
     .clamp(
         group["MinSize"].as_i64().expect("min") as i128,
         group["MaxSize"].as_i64().expect("max") as i128,
     ) as i64;
-    let skip = skip.or(if desired == current {
-        Some("Capacity is already at the requested value or group limit")
-    } else {
-        None
-    });
+    let skip = skip.or(
+        if step
+            && desired < base
+            && (warming > 0 || current > member_count || internal["task"]["kind"] == "launch")
+        {
+            Some("Scale-in is blocked while instances are launching or warming up")
+        } else if step
+            && ((desired >= base && desired < current) || (desired <= base && desired > current))
+        {
+            Some("Existing capacity changes already cover the requested adjustment")
+        } else if desired == current {
+            Some("Capacity is already at the requested value or group limit")
+        } else {
+            None
+        },
+    );
     if skip.is_none() {
         group["DesiredCapacity"] = json!(desired);
+        if step {
+            for key in ["policyCooldown", "policyTarget", "policyUntil"] {
+                internal.as_object_mut().expect("internal").remove(key);
+            }
+            if !internal["stepLaunches"].is_array() {
+                internal["stepLaunches"] = json!([]);
+            }
+            let launches = internal["stepLaunches"].as_array_mut().expect("launches");
+            for launch in launches.iter_mut() {
+                launch["to"] = json!(launch["to"].as_i64().expect("target").min(desired));
+            }
+            launches.retain(|l| l["from"].as_i64() < l["to"].as_i64());
+            let from = current.max(member_count);
+            if desired > from {
+                launches.push(json!({"from":from,"to":desired,"warmup":warmup}));
+            }
+        } else {
+            internal
+                .as_object_mut()
+                .expect("internal")
+                .remove("stepLaunches");
+        }
         let cooldown = policy["Cooldown"]
             .as_i64()
             .unwrap_or(group["DefaultCooldown"].as_i64().unwrap_or(300));
-        internal["policyCooldown"] = json!(cooldown);
-        internal["policyTarget"] = json!(desired);
-        internal["policyUntil"] = json!(clock.saturating_add(cooldown));
+        if !step {
+            internal["policyCooldown"] = json!(cooldown);
+            internal["policyTarget"] = json!(desired);
+            internal["policyUntil"] = json!(clock.saturating_add(cooldown));
+        }
         internal["nextAttempt"] = json!(0);
         db.execute("UPDATE autoscaling_groups SET document=?4,internal=?5 WHERE account=?1 AND region=?2 AND name=?3",params![ctx.account,ctx.region,name,group.to_string(),internal.to_string()])?;
     }

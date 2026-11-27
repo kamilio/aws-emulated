@@ -1,5 +1,83 @@
 use super::*;
 
+fn number(input: &Value, key: &str) -> Result<f64, Error> {
+    required(input, key)?
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite())
+        .ok_or_else(|| invalid(format!("Invalid {key}")))
+}
+fn steps(input: &Value, exact: bool) -> Result<Value, Error> {
+    let rows = members(input, "StepAdjustments");
+    if rows.is_empty() || rows.len() > 20 {
+        return Err(invalid("StepAdjustments must contain 1 to 20 entries"));
+    }
+    let mut result = Vec::new();
+    for row in rows {
+        if row.as_object().is_none_or(|v| {
+            v.keys().any(|k| {
+                ![
+                    "ScalingAdjustment",
+                    "MetricIntervalLowerBound",
+                    "MetricIntervalUpperBound",
+                ]
+                .contains(&k.as_str())
+            })
+        }) {
+            return Err(invalid("Invalid StepAdjustment"));
+        }
+        required(&row, "ScalingAdjustment")?;
+        let change = integer(
+            &row,
+            "ScalingAdjustment",
+            0,
+            if exact { 0 } else { i32::MIN as i64 },
+        )?;
+        if change > i32::MAX as i64 {
+            return Err(invalid("Invalid ScalingAdjustment"));
+        }
+        let mut step = json!({"ScalingAdjustment":change});
+        for key in ["MetricIntervalLowerBound", "MetricIntervalUpperBound"] {
+            if row.get(key).is_some() {
+                step[key] = json!(number(&row, key)?);
+            }
+        }
+        let lower = step["MetricIntervalLowerBound"]
+            .as_f64()
+            .unwrap_or(f64::NEG_INFINITY);
+        let upper = step["MetricIntervalUpperBound"]
+            .as_f64()
+            .unwrap_or(f64::INFINITY);
+        if lower >= upper || (!lower.is_finite() && !upper.is_finite()) {
+            return Err(invalid(
+                "Each step requires an ordered interval and at least one finite bound",
+            ));
+        }
+        result.push(step);
+    }
+    let lower = |s: &Value| {
+        s["MetricIntervalLowerBound"]
+            .as_f64()
+            .unwrap_or(f64::NEG_INFINITY)
+    };
+    let upper = |s: &Value| {
+        s["MetricIntervalUpperBound"]
+            .as_f64()
+            .unwrap_or(f64::INFINITY)
+    };
+    result.sort_by(|a, b| lower(a).total_cmp(&lower(b)));
+    if result.windows(2).any(|p| upper(&p[0]) != lower(&p[1]))
+        || (result.iter().any(|s| lower(s) < 0.0) && lower(&result[0]).is_finite())
+        || (result.iter().any(|s| upper(s) > 0.0)
+            && upper(result.last().expect("steps")).is_finite())
+    {
+        return Err(invalid(
+            "Step intervals must not overlap or have gaps and must extend to infinity on their applicable side",
+        ));
+    }
+    Ok(json!(result))
+}
+
 fn alarms(db: &Connection, ctx: &Context, arn: &str) -> Result<Value, Error> {
     if !db.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='cloudwatch_alarms')",
@@ -146,14 +224,23 @@ pub(super) fn handle(
         if action == "DeletePolicy" {
             remove(db, ctx, arn)?;
         } else {
-            if input.get("MetricValue").is_some() || input.get("BreachThreshold").is_some() {
-                return Err(invalid("SimpleScaling does not accept metric values"));
-            }
+            let breach = if doc["PolicyType"] == "StepScaling" {
+                Some((
+                    number(input, "MetricValue")?,
+                    number(input, "BreachThreshold")?,
+                ))
+            } else {
+                if input.get("MetricValue").is_some() || input.get("BreachThreshold").is_some() {
+                    return Err(invalid("SimpleScaling does not accept metric values"));
+                }
+                None
+            };
             aws_mock::autoscaling_policy::execute(
                 db,
                 ctx,
                 arn,
                 boolean(input, "HonorCooldown", false)?,
+                breach,
                 None,
             )?;
         }
@@ -191,18 +278,21 @@ pub(super) fn handle(
             ))
         }
     };
-    let mut doc = json!({"AutoScalingGroupName":group,"PolicyName":name,"PolicyARN":arn,"PolicyType":"SimpleScaling","Enabled":true});
-    if input["PolicyType"].as_str().unwrap_or("SimpleScaling") != "SimpleScaling" {
+    let kind = input["PolicyType"].as_str().unwrap_or("SimpleScaling");
+    let step = kind == "StepScaling";
+    let mut doc = json!({"AutoScalingGroupName":group,"PolicyName":name,"PolicyARN":arn,"PolicyType":kind,"Enabled":true});
+    if !matches!(kind, "SimpleScaling" | "StepScaling") {
         return Err(Error::unsupported("Auto Scaling policy type"));
     }
     for key in input.as_object().expect("input").keys() {
-        if key.starts_with("StepAdjustments.")
+        if (!step && key.starts_with("StepAdjustments."))
             || key.starts_with("TargetTrackingConfiguration.")
             || key.starts_with("PredictiveScalingConfiguration.")
-            || matches!(
-                key.as_str(),
-                "EstimatedInstanceWarmup" | "MetricAggregationType"
-            )
+            || (!step
+                && matches!(
+                    key.as_str(),
+                    "EstimatedInstanceWarmup" | "MetricAggregationType"
+                ))
         {
             return Err(Error::unsupported("Non-simple scaling configuration"));
         }
@@ -221,8 +311,12 @@ pub(super) fn handle(
         "Cooldown",
         "MinAdjustmentMagnitude",
         "MinAdjustmentStep",
+        "EstimatedInstanceWarmup",
     ] {
         if input.get(field).is_some() {
+            if step && matches!(field, "ScalingAdjustment" | "Cooldown") {
+                continue;
+            }
             let value = integer(
                 input,
                 field,
@@ -239,9 +333,10 @@ pub(super) fn handle(
             doc[field] = json!(value);
         }
     }
-    if doc["ScalingAdjustment"].as_i64().is_none()
-        || (doc["AdjustmentType"] == "ExactCapacity"
-            && doc["ScalingAdjustment"].as_i64().is_some_and(|v| v < 0))
+    if !step
+        && (doc["ScalingAdjustment"].as_i64().is_none()
+            || (doc["AdjustmentType"] == "ExactCapacity"
+                && doc["ScalingAdjustment"].as_i64().is_some_and(|v| v < 0)))
     {
         return Err(invalid("Invalid ScalingAdjustment"));
     }
@@ -261,6 +356,14 @@ pub(super) fn handle(
         .is_some_and(|(a, b)| a != b)
     {
         return Err(invalid("Minimum adjustment values disagree"));
+    }
+    if step {
+        doc["StepAdjustments"] = steps(input, doc["AdjustmentType"] == "ExactCapacity")?;
+        let aggregation = input["MetricAggregationType"].as_str().unwrap_or("Average");
+        if !matches!(aggregation, "Average" | "Minimum" | "Maximum") {
+            return Err(invalid("Invalid MetricAggregationType"));
+        }
+        doc["MetricAggregationType"] = json!(aggregation);
     }
     if input.get("Enabled").is_some() {
         doc["Enabled"] = json!(boolean(input, "Enabled", true)?);

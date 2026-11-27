@@ -891,7 +891,14 @@ fn deliver(db: &Connection) -> Result<(), Error> {
             #[cfg(feature = "autoscaling")]
             {
                 let event: Value = serde_json::from_str(&message)?;
-                crate::autoscaling_policy::execute(db, &ctx, &target, true, Some(&event["Alarm"]))
+                crate::autoscaling_policy::execute(
+                    db,
+                    &ctx,
+                    &target,
+                    true,
+                    None,
+                    Some(&event["Alarm"]),
+                )
             }
             #[cfg(not(feature = "autoscaling"))]
             {
