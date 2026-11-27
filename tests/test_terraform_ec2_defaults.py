@@ -5,12 +5,14 @@ from pathlib import Path
 
 import pytest
 
-from test_ec2_defaults import open_emulator
+from test_ec2_defaults import open_emulator, cleanup
 
 
 @pytest.mark.parametrize('version',['6.74.0','5.100.0','6.70.0'])
 def test_terraform_default_network_create_adopt_recreate_import_restart_destroy(emulator,tmp_path,version):
     process,endpoint,_,ec2=open_emulator(emulator)
+    # Exercise explicit recreation after the ambient default network was deleted.
+    cleanup(ec2,ec2.describe_vpcs()['Vpcs'][0]['VpcId'])
     work=tmp_path/'terraform';terraform=str(Path('.tools/terraform').resolve())
     shutil.copytree('tests/terraform/ec2-defaults',work,ignore=shutil.ignore_patterns('.terraform','terraform.tfstate*'))
     if version!='6.74.0':

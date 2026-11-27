@@ -14,6 +14,7 @@ from test_ec2_acls import client
 def test_standard_vpc_module_apply_import_update_restart_and_destroy(emulator, tmp_path, manage_default):
     process, endpoint, _ = emulator(executable=os.environ.get("AWS_MOCK_EC2_BINARY"))
     ec2 = client(endpoint, account="test")
+    ambient = ec2.describe_vpcs()["Vpcs"][0]["VpcId"]
     terraform = str(Path(".tools/terraform").resolve())
     work = tmp_path / "terraform"
     shutil.copytree("tests/terraform/vpc-module", work,
@@ -65,9 +66,8 @@ def test_standard_vpc_module_apply_import_update_restart_and_destroy(emulator, t
     emulator(executable=os.environ.get("AWS_MOCK_EC2_BINARY"))
     assert "No changes" in run("plan", "-detailed-exitcode")
     run("destroy", "-auto-approve")
-    if manage_default:
-        assert ec2.describe_vpcs()["Vpcs"][0]["VpcId"] == default
-        cleanup(ec2, default)
+    assert ec2.describe_vpcs()["Vpcs"][0]["VpcId"] == ambient
+    cleanup(ec2, ambient)
     assert not ec2.describe_vpcs()["Vpcs"]
     assert not ec2.describe_addresses()["Addresses"]
     assert not ec2.describe_network_interfaces()["NetworkInterfaces"]

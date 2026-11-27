@@ -60,4 +60,4 @@ def test_zone_data_sources_select_subnet_placement_import_update_restart_and_des
     assert "No changes" in run("plan", "-detailed-exitcode")
     assert check("us-east-1c") == after
     run("destroy", "-auto-approve")
-    assert not api.describe_subnets()["Subnets"] and not api.describe_vpcs()["Vpcs"]
+    assert not api.describe_subnets(Filters=[{'Name':'default-for-az','Values':['false']}])["Subnets"] and not api.describe_vpcs(Filters=[{'Name':'is-default','Values':['false']}])["Vpcs"]

@@ -65,5 +65,5 @@ def test_terraform_replication_group_real_traffic_failover_update_restart_destro
     assert api.describe_replication_groups()['ReplicationGroups'] == []
     assert api.describe_cache_clusters()['CacheClusters'] == []
     assert api.describe_cache_subnet_groups()['CacheSubnetGroups'] == []
-    assert client(endpoint, 'ec2').describe_subnets()['Subnets'] == []
+    assert client(endpoint, 'ec2').describe_subnets(Filters=[{'Name':'default-for-az','Values':['false']}])['Subnets'] == []
     assert list(database.with_suffix('.elasticache').iterdir()) == []

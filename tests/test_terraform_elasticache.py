@@ -52,4 +52,4 @@ def test_terraform_elasticache_real_cache_update_import_restart_destroy(emulator
     run('destroy', '-auto-approve')
     assert api.describe_cache_clusters()['CacheClusters'] == []
     assert api.describe_cache_subnet_groups()['CacheSubnetGroups'] == []
-    assert client(endpoint, 'ec2').describe_subnets()['Subnets'] == []
+    assert client(endpoint, 'ec2').describe_subnets(Filters=[{'Name':'default-for-az','Values':['false']}])['Subnets'] == []

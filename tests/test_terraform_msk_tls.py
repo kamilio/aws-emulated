@@ -92,4 +92,4 @@ def test_terraform_default_tls_cluster_tags_restart_and_destroy(emulator, tmp_pa
     assert 'No changes' in run('plan','-detailed-exitcode',*variables)
     run('destroy', '-auto-approve', *variables)
     assert api.list_clusters()['ClusterInfoList'] == []
-    assert client('ec2', endpoint).describe_subnets()['Subnets'] == []
+    assert client('ec2', endpoint).describe_subnets(Filters=[{'Name':'default-for-az','Values':['false']}])['Subnets'] == []

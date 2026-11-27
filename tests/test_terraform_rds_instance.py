@@ -56,4 +56,4 @@ def test_terraform_postgres_sql_restart_update_destroy(emulator, postgres, tmp_p
     run('destroy', '-auto-approve', *variables)
     assert api.describe_db_instances()['DBInstances'] == []
     assert api.describe_db_subnet_groups()['DBSubnetGroups'] == []
-    assert client(endpoint, 'ec2').describe_subnets()['Subnets'] == []
+    assert client(endpoint, 'ec2').describe_subnets(Filters=[{'Name':'default-for-az','Values':['false']}])['Subnets'] == []

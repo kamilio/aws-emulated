@@ -67,4 +67,4 @@ def test_published_module_broker_logs_import_update_restart_disable_destroy(emul
     assert outputs()['cluster_arn'] == arn
     run('destroy', '-auto-approve', *variables)
     assert api.list_clusters()['ClusterInfoList'] == []
-    assert client(endpoint, 'ec2').describe_subnets()['Subnets'] == []
+    assert client(endpoint, 'ec2').describe_subnets(Filters=[{'Name':'default-for-az','Values':['false']}])['Subnets'] == []

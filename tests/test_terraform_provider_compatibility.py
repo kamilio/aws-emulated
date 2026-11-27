@@ -79,4 +79,4 @@ def test_terraform_provider_major_versions_provision_application_resources(emula
     assert 'No changes' in run('plan', '-detailed-exitcode') and output() == updated
     run('destroy', '-auto-approve')
     assert not s3.list_buckets()['Buckets'] and not sqs.list_queues().get('QueueUrls')
-    assert not ec2.describe_vpcs()['Vpcs'] and not ddb.list_tables()['TableNames']
+    assert not ec2.describe_vpcs(Filters=[{'Name':'is-default','Values':['false']}])['Vpcs'] and not ddb.list_tables()['TableNames']

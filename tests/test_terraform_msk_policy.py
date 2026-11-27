@@ -150,4 +150,4 @@ def test_published_module_policy_import_update_restart_disable_and_native_kafka(
     assert "No changes" in run("plan", "-detailed-exitcode")
     run("destroy", "-auto-approve")
     assert not api.list_clusters()["ClusterInfoList"]
-    assert not client("ec2", endpoint).describe_subnets()["Subnets"]
+    assert not client("ec2", endpoint).describe_subnets(Filters=[{'Name':'default-for-az','Values':['false']}])["Subnets"]

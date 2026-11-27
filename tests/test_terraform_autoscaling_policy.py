@@ -69,4 +69,4 @@ def test_terraform_policy_alarm_import_update_restart_destroy(emulator, tmp_path
     assert 'No changes' in run('plan', '-detailed-exitcode')
     run('destroy', '-auto-approve')
     assert not policies(api) and not api.describe_auto_scaling_groups()['AutoScalingGroups'] and not cw.describe_alarms()['MetricAlarms']
-    assert not ec2_client(endpoint).describe_vpcs()['Vpcs']
+    assert not ec2_client(endpoint).describe_vpcs(Filters=[{'Name':'is-default','Values':['false']}])['Vpcs']

@@ -50,4 +50,4 @@ def test_standard_gateway_endpoint_module_lifecycle(emulator, tmp_path):
     assert "No changes" in run("plan", "-detailed-exitcode")
     run("destroy", "-auto-approve")
     assert not ec2.describe_vpc_endpoints()["VpcEndpoints"]
-    assert not ec2.describe_vpcs()["Vpcs"]
+    assert not ec2.describe_vpcs(Filters=[{'Name':'is-default','Values':['false']}])["Vpcs"]

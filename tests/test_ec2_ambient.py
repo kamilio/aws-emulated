@@ -105,7 +105,7 @@ def test_s3_only_use_does_not_initialize_ec2_and_preserves_deleted_defaults(emul
     full_binary=os.environ.get('AWS_MOCK_FULL_BINARY')
     process,endpoint,database=emulator(executable=s3_binary)
     s3=service_client(endpoint,'s3');ec2=ec2_client(endpoint)
-    assert requests.get(endpoint+'/health',timeout=5).json()['services']==['s3']
+    assert set(requests.get(endpoint+'/health',timeout=5).json()['services'])=={'s3'}
     s3.create_bucket(Bucket=name);s3.put_object(Bucket=name,Key='preserved',Body=b'module switching')
     error('NotImplemented',ec2.describe_vpcs)
     with sqlite3.connect(database) as db:

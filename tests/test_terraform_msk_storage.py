@@ -67,4 +67,4 @@ def test_terraform_msk_storage_expands_without_replacing_brokers(emulator, tmp_p
     assert 'No changes' in run('plan', '-detailed-exitcode')
     run('destroy', '-auto-approve')
     assert api.list_clusters()['ClusterInfoList'] == []
-    assert client('ec2', endpoint).describe_subnets()['Subnets'] == []
+    assert client('ec2', endpoint).describe_subnets(Filters=[{'Name':'default-for-az','Values':['false']}])['Subnets'] == []

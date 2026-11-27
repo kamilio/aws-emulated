@@ -178,5 +178,5 @@ def test_terraform_ecs_service_steady_state_update_import_restart_and_destroy(ru
         released_bridge(database,owner)
     if fixture in ('ecs-fargate', 'ecs-balancer', 'ecs-capacity', 'ecs-role'):
         assert ec2.describe_network_interfaces()['NetworkInterfaces'] == []
-        assert ec2.describe_vpcs()['Vpcs'] == []
+        assert ec2.describe_vpcs(Filters=[{'Name':'is-default','Values':['false']}])['Vpcs'] == []
         assert docker('network', 'ls', '-q', '--filter', 'label=aws-emulated.ecs.owner=' + owner).strip() == ''

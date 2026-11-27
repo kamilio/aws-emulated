@@ -49,4 +49,4 @@ def test_terraform_serverless_multi_vpc_import_tags_restart_and_destroy(emulator
     assert 'No changes' in run('plan', '-detailed-exitcode', *variables)
     run('destroy', '-auto-approve', *variables)
     assert api.list_clusters_v2()['ClusterInfoList'] == []
-    assert client('ec2', endpoint).describe_subnets()['Subnets'] == []
+    assert client('ec2', endpoint).describe_subnets(Filters=[{'Name':'default-for-az','Values':['false']}])['Subnets'] == []
