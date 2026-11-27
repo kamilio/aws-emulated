@@ -763,6 +763,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     ("sts", cfg!(feature = "sts")),
                     ("kafka", cfg!(feature = "msk")),
                     ("apigatewayv2", cfg!(feature = "apigatewayv2")),
+                    ("apigateway", cfg!(feature = "apigateway")),
                 ]
                 .into_iter()
                 .filter(|(_, enabled)| *enabled)
@@ -1058,6 +1059,21 @@ async fn dispatch(
     {
         return response;
     }
+    #[cfg(feature = "apigateway")]
+    if aws_mock::apigateway::is_invocation(&uri, &headers) {
+        return aws_mock::apigateway::invoke(
+            &app.store,
+            #[cfg(feature = "lambda")]
+            &app.functions,
+            &app.endpoint,
+            _peer,
+            &method,
+            &uri,
+            &headers,
+            body,
+        )
+        .await;
+    }
     #[cfg(feature = "apigatewayv2")]
     if uri.path().starts_with("/_aws/apigateway/") {
         return aws_mock::apigatewayv2::invoke(
@@ -1093,6 +1109,10 @@ async fn dispatch(
     #[cfg(feature = "scheduler")]
     if aws_mock::scheduler::is_request(&uri, &headers) {
         return aws_mock::scheduler::handle(&app.store, &context, &method, &uri, &headers, body);
+    }
+    #[cfg(feature = "apigateway")]
+    if aws_mock::apigateway::is_request(&uri, &headers) {
+        return aws_mock::apigateway::handle(&app.store, &context, &method, &uri, &headers, body);
     }
     #[cfg(feature = "apigatewayv2")]
     if aws_mock::apigatewayv2::is_request(&uri, &headers) {

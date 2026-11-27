@@ -1,5 +1,4 @@
 use super::*;
-use axum::http::{HeaderName, HeaderValue};
 use base64::engine::general_purpose::STANDARD;
 
 pub(super) async fn invoke(
@@ -43,7 +42,7 @@ pub(super) async fn invoke(
             tracing::warn!(%error, "API Gateway Lambda integration failed");
             gateway()
         })?;
-    response(&output["Payload"], version)
+    crate::gateway::lambda_response(&output["Payload"], version)
 }
 pub(super) fn event(request: &Request<'_>, version: &str) -> Value {
     let mut headers = BTreeMap::<String, Vec<String>>::new();
@@ -180,86 +179,4 @@ pub(super) fn event(request: &Request<'_>, version: &str) -> Value {
         event["stageVariables"] = request.stage["stageVariables"].clone();
     }
     event
-}
-fn response(value: &Value, version: &str) -> Result<Response, Error> {
-    if version == "2.0" && value.get("statusCode").is_none() {
-        let body = value
-            .as_str()
-            .map(str::to_owned)
-            .unwrap_or_else(|| value.to_string());
-        if body.len() > LIMIT {
-            return Err(gateway());
-        }
-        return Ok(([("content-type", "application/json")], body).into_response());
-    }
-    let status = value["statusCode"]
-        .as_u64()
-        .filter(|v| (200..=599).contains(v))
-        .and_then(|v| StatusCode::from_u16(v as u16).ok())
-        .ok_or_else(gateway)?;
-    let encoded = value
-        .get("isBase64Encoded")
-        .map(|v| v.as_bool().ok_or_else(gateway))
-        .transpose()?
-        .unwrap_or(false);
-    let body = match value.get("body") {
-        None | Some(Value::Null) => Vec::new(),
-        Some(Value::String(body)) if encoded => STANDARD.decode(body).map_err(|_| gateway())?,
-        Some(Value::String(body)) => body.as_bytes().to_vec(),
-        _ => return Err(gateway()),
-    };
-    if body.len() > LIMIT {
-        return Err(gateway());
-    }
-    let mut headers = HeaderMap::new();
-    if let Some(values) = value.get("headers").filter(|v| !v.is_null()) {
-        for (key, value) in values.as_object().ok_or_else(gateway)? {
-            headers.insert(
-                HeaderName::from_bytes(key.as_bytes()).map_err(|_| gateway())?,
-                HeaderValue::from_str(value.as_str().ok_or_else(gateway)?)
-                    .map_err(|_| gateway())?,
-            );
-        }
-    }
-    if version == "1.0"
-        && let Some(values) = value.get("multiValueHeaders").filter(|v| !v.is_null())
-    {
-        for (key, values) in values.as_object().ok_or_else(gateway)? {
-            let key = HeaderName::from_bytes(key.as_bytes()).map_err(|_| gateway())?;
-            headers.remove(&key);
-            for value in values.as_array().ok_or_else(gateway)? {
-                headers.append(
-                    key.clone(),
-                    HeaderValue::from_str(value.as_str().ok_or_else(gateway)?)
-                        .map_err(|_| gateway())?,
-                );
-            }
-        }
-    }
-    if version == "2.0"
-        && let Some(cookies) = value.get("cookies")
-    {
-        for cookie in cookies.as_array().ok_or_else(gateway)? {
-            headers.append(
-                "set-cookie",
-                HeaderValue::from_str(cookie.as_str().ok_or_else(gateway)?)
-                    .map_err(|_| gateway())?,
-            );
-        }
-    }
-    let remove = headers
-        .keys()
-        .filter(|k| proxy::hop_header(k.as_str(), &headers))
-        .cloned()
-        .collect::<Vec<_>>();
-    for key in remove {
-        headers.remove(key);
-    }
-    if !headers.contains_key("content-type") {
-        headers.insert(
-            "content-type",
-            "application/json".parse().expect("content type"),
-        );
-    }
-    Ok((status, headers, body).into_response())
 }

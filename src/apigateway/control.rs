@@ -1,0 +1,596 @@
+use super::*;
+
+pub(super) fn dispatch(
+    db: &Connection,
+    ctx: &Context,
+    method: &Method,
+    uri: &Uri,
+    input: &Value,
+) -> Result<(StatusCode, Value), Error> {
+    let parts = uri
+        .path()
+        .trim_matches('/')
+        .split('/')
+        .map(decode)
+        .collect::<Result<Vec<_>, _>>()?;
+    let p = parts.iter().map(String::as_str).collect::<Vec<_>>();
+    if uri.path().starts_with("/tags/") {
+        return tags(db, ctx, method, uri, input);
+    }
+    if p == ["restapis"] {
+        return match *method {
+            Method::POST => {
+                if uri.query().is_some_and(|q| {
+                    url::form_urlencoded::parse(q.as_bytes()).any(|(k, _)| k == "mode")
+                }) || input.get("swagger").is_some()
+                    || input.get("openapi").is_some()
+                {
+                    return Err(Error::unsupported("REST OpenAPI import"));
+                }
+                if input.get("cloneFrom").is_some() {
+                    return Err(Error::unsupported("REST API cloning"));
+                }
+                let aid = id();
+                let root = id();
+                let mut value = input.clone();
+                let obj = value.as_object_mut().expect("input");
+                for (k, v) in [
+                    ("apiKeySource", json!("HEADER")),
+                    ("binaryMediaTypes", json!([])),
+                    ("tags", json!({})),
+                    ("disableExecuteApiEndpoint", json!(false)),
+                    ("endpointConfiguration", json!({"types":["EDGE"]})),
+                ] {
+                    obj.entry(k).or_insert(v);
+                }
+                value["id"] = json!(aid);
+                value["createdDate"] = now();
+                value["rootResourceId"] = json!(root);
+                value["apiStatus"] = json!("AVAILABLE");
+                validation::api(&value)?;
+                db.execute(
+                    "INSERT INTO rest_gateway_apis(id,account,region,document) VALUES(?1,?2,?3,?4)",
+                    params![aid, ctx.account, ctx.region, value.to_string()],
+                )?;
+                save(
+                    db,
+                    &aid,
+                    "resources",
+                    &root,
+                    &json!({"id":root,"path":"/","resourceMethods":{}}),
+                )?;
+                Ok((StatusCode::CREATED, value))
+            }
+            Method::GET => {
+                let mut stmt=db.prepare("SELECT document FROM rest_gateway_apis WHERE account=?1 AND region=?2 ORDER BY id")?;
+                let rows = stmt
+                    .query_map(params![ctx.account, ctx.region], |r| r.get::<_, String>(0))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                let values = rows
+                    .into_iter()
+                    .map(|s| serde_json::from_str(&s).map_err(Error::from))
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok((StatusCode::OK, page(ctx, uri, values)?))
+            }
+            _ => Err(Error::unsupported("REST API operation")),
+        };
+    }
+    let aid = *p.get(1).ok_or_else(missing)?;
+    let mut definition = api(db, ctx, aid)?;
+    if p.len() == 2 {
+        return match *method {
+            Method::GET => Ok((StatusCode::OK, definition)),
+            Method::DELETE => {
+                db.execute("DELETE FROM rest_gateway_apis WHERE id=?1", [aid])?;
+                Ok((StatusCode::ACCEPTED, json!({})))
+            }
+            Method::PATCH => {
+                validation::patch(
+                    &mut definition,
+                    input,
+                    &[
+                        "name",
+                        "description",
+                        "version",
+                        "apiKeySource",
+                        "disableExecuteApiEndpoint",
+                        "policy",
+                        "minimumCompressionSize",
+                    ],
+                )?;
+                validation::api(&definition)?;
+                save_api(db, aid, &definition)?;
+                Ok((StatusCode::OK, definition))
+            }
+            _ => Err(Error::unsupported("REST API operation")),
+        };
+    }
+    match p[2] {
+        "resources" => resource_control(db, ctx, aid, method, uri, &p, input),
+        "deployments" => deployment_control(db, ctx, aid, method, uri, &p, input, &definition),
+        "stages" => stage_control(db, aid, method, uri, &p, input),
+        _ => Err(Error::unsupported(&format!("REST API {}", p[2]))),
+    }
+}
+fn resource_control(
+    db: &Connection,
+    ctx: &Context,
+    aid: &str,
+    method: &Method,
+    uri: &Uri,
+    p: &[&str],
+    input: &Value,
+) -> Result<(StatusCode, Value), Error> {
+    if p.len() == 3 && *method == Method::GET {
+        return Ok((
+            StatusCode::OK,
+            page(ctx, uri, resources(db, aid, "resources")?)?,
+        ));
+    }
+    let rid = *p.get(3).ok_or_else(missing)?;
+    let mut node = resource(db, aid, "resources", rid)?;
+    if p.len() == 4 {
+        return match *method {
+            Method::GET => Ok((StatusCode::OK, node)),
+            Method::POST => {
+                let part = required(input, "pathPart")?;
+                let variable = part.strip_prefix('{').and_then(|v| v.strip_suffix('}'));
+                if part.is_empty()
+                    || part.contains('/')
+                    || part.chars().any(char::is_whitespace)
+                    || part == "."
+                    || part == ".."
+                    || variable.is_some_and(|s| s.trim_end_matches('+').is_empty())
+                    || variable.is_none() && (part.contains('{') || part.contains('}'))
+                {
+                    return Err(invalid("Invalid resource path part"));
+                }
+                if node["pathPart"].as_str().is_some_and(|v| v.ends_with("+}")) {
+                    return Err(invalid("A greedy resource cannot have children"));
+                }
+                for sibling in resources(db, aid, "resources")? {
+                    if sibling["parentId"] == rid
+                        && (sibling["pathPart"] == part
+                            || variable.is_some()
+                                && sibling["pathPart"]
+                                    .as_str()
+                                    .is_some_and(|v| v.starts_with('{')))
+                    {
+                        return Err(conflict("A matching resource already exists"));
+                    }
+                }
+                let nid = id();
+                let path = format!(
+                    "{}/{}",
+                    required(&node, "path")?.trim_end_matches('/'),
+                    part
+                );
+                let value = json!({"id":nid,"parentId":rid,"pathPart":part,"path":path,"resourceMethods":{}});
+                save(db, aid, "resources", &nid, &value)?;
+                Ok((StatusCode::CREATED, value))
+            }
+            Method::DELETE => {
+                let path = required(&node, "path")?;
+                if path == "/" {
+                    return Err(invalid("Cannot delete the root resource"));
+                }
+                for child in resources(db, aid, "resources")? {
+                    if child["path"] == path
+                        || child["path"]
+                            .as_str()
+                            .is_some_and(|v| v.starts_with(&format!("{path}/")))
+                    {
+                        delete(db, aid, "resources", required(&child, "id")?)?;
+                    }
+                }
+                Ok((StatusCode::ACCEPTED, json!({})))
+            }
+            _ => Err(Error::unsupported("Resource operation")),
+        };
+    }
+    if p.get(4) != Some(&"methods") {
+        return Err(missing());
+    }
+    let verb = *p.get(5).ok_or_else(missing)?;
+    validation::verb(verb)?;
+    let existing = node["resourceMethods"].get(verb).cloned();
+    if p.len() == 6 {
+        let output = match *method {
+            Method::PUT => {
+                if existing.is_some() {
+                    return Err(conflict("Method already exists"));
+                }
+                let mut value = input.clone();
+                value["httpMethod"] = json!(verb);
+                value
+                    .as_object_mut()
+                    .expect("method")
+                    .entry("apiKeyRequired")
+                    .or_insert(json!(false));
+                validation::method(&value)?;
+                node["resourceMethods"][verb] = value.clone();
+                (StatusCode::CREATED, value)
+            }
+            Method::GET => return Ok((StatusCode::OK, existing.ok_or_else(missing)?)),
+            Method::PATCH => {
+                let mut value = existing.ok_or_else(missing)?;
+                validation::patch(
+                    &mut value,
+                    input,
+                    &[
+                        "authorizationType",
+                        "apiKeyRequired",
+                        "operationName",
+                        "requestParameters",
+                    ],
+                )?;
+                validation::method(&value)?;
+                node["resourceMethods"][verb] = value.clone();
+                (StatusCode::OK, value)
+            }
+            Method::DELETE => {
+                existing.ok_or_else(missing)?;
+                node["resourceMethods"]
+                    .as_object_mut()
+                    .expect("methods")
+                    .remove(verb);
+                (StatusCode::NO_CONTENT, json!({}))
+            }
+            _ => return Err(Error::unsupported("Method operation")),
+        };
+        save(db, aid, "resources", rid, &node)?;
+        return Ok(output);
+    }
+    let mut defined = existing.ok_or_else(missing)?;
+    if p.get(6) == Some(&"integration") && p.len() == 7 {
+        let output = match *method {
+            Method::PUT => {
+                let mut value = input.clone();
+                let obj = value.as_object_mut().expect("integration");
+                for (k, v) in [
+                    ("connectionType", json!("INTERNET")),
+                    ("passthroughBehavior", json!("WHEN_NO_MATCH")),
+                    ("timeoutInMillis", json!(29000)),
+                    ("cacheNamespace", json!(rid)),
+                    ("cacheKeyParameters", json!([])),
+                ] {
+                    obj.entry(k).or_insert(v);
+                }
+                validation::integration(&value, &defined)?;
+                defined["methodIntegration"] = value.clone();
+                (StatusCode::CREATED, value)
+            }
+            Method::GET => {
+                return Ok((
+                    StatusCode::OK,
+                    defined
+                        .get("methodIntegration")
+                        .cloned()
+                        .ok_or_else(missing)?,
+                ));
+            }
+            Method::PATCH => {
+                let mut value = defined
+                    .get("methodIntegration")
+                    .cloned()
+                    .ok_or_else(missing)?;
+                validation::patch(
+                    &mut value,
+                    input,
+                    &[
+                        "type",
+                        "httpMethod",
+                        "uri",
+                        "passthroughBehavior",
+                        "timeoutInMillis",
+                        "requestParameters",
+                    ],
+                )?;
+                validation::integration(&value, &defined)?;
+                defined["methodIntegration"] = value.clone();
+                (StatusCode::OK, value)
+            }
+            Method::DELETE => {
+                if defined
+                    .as_object_mut()
+                    .expect("method")
+                    .remove("methodIntegration")
+                    .is_none()
+                {
+                    return Err(missing());
+                }
+                (StatusCode::NO_CONTENT, json!({}))
+            }
+            _ => return Err(Error::unsupported("Integration operation")),
+        };
+        node["resourceMethods"][verb] = defined;
+        save(db, aid, "resources", rid, &node)?;
+        return Ok(output);
+    }
+    if p.get(6) == Some(&"responses") && p.len() == 8 {
+        let code = p[7];
+        if code
+            .parse::<u16>()
+            .ok()
+            .is_none_or(|c| !(100..=599).contains(&c))
+        {
+            return Err(invalid("Invalid response code"));
+        }
+        let current = defined["methodResponses"].get(code).cloned();
+        let output = match *method {
+            Method::PUT => {
+                let mut value = input.clone();
+                value["statusCode"] = json!(code);
+                if defined.get("methodResponses").is_none() {
+                    defined["methodResponses"] = json!({});
+                }
+                defined["methodResponses"][code] = value.clone();
+                (StatusCode::CREATED, value)
+            }
+            Method::GET => return Ok((StatusCode::OK, current.ok_or_else(missing)?)),
+            Method::DELETE => {
+                current.ok_or_else(missing)?;
+                defined["methodResponses"]
+                    .as_object_mut()
+                    .expect("responses")
+                    .remove(code);
+                (StatusCode::NO_CONTENT, json!({}))
+            }
+            _ => return Err(Error::unsupported("Method response operation")),
+        };
+        node["resourceMethods"][verb] = defined;
+        save(db, aid, "resources", rid, &node)?;
+        return Ok(output);
+    }
+    Err(Error::unsupported("REST method operation"))
+}
+#[allow(clippy::too_many_arguments)]
+fn deployment_control(
+    db: &Connection,
+    ctx: &Context,
+    aid: &str,
+    method: &Method,
+    uri: &Uri,
+    p: &[&str],
+    input: &Value,
+    definition: &Value,
+) -> Result<(StatusCode, Value), Error> {
+    if p.len() == 3 {
+        return match *method {
+            Method::GET => Ok((
+                StatusCode::OK,
+                page(ctx, uri, resources(db, aid, "deployments")?)?,
+            )),
+            Method::POST => {
+                for key in ["canarySettings", "cacheClusterEnabled"] {
+                    if input.get(key).is_some_and(|v| v != false) {
+                        return Err(Error::unsupported(key));
+                    }
+                }
+                let nodes = resources(db, aid, "resources")?;
+                let mut summary = json!({});
+                let mut count = 0;
+                for node in &nodes {
+                    for (verb, defined) in node["resourceMethods"].as_object().expect("methods") {
+                        let integration = defined
+                            .get("methodIntegration")
+                            .ok_or_else(|| invalid("No integration defined for method"))?;
+                        validation::integration(integration, defined)?;
+                        let path = required(node, "path")?;
+                        if summary.get(path).is_none() {
+                            summary[path] = json!({});
+                        }
+                        summary[path][verb] = json!({"authorizationType":defined["authorizationType"],"apiKeyRequired":defined["apiKeyRequired"]});
+                        count += 1;
+                    }
+                }
+                if count == 0 {
+                    return Err(invalid("The REST API does not contain any methods"));
+                }
+                let did = id();
+                let doc = json!({"id":did,"createdDate":now(),"description":input["description"].as_str().unwrap_or_default(),"apiSummary":summary});
+                save(db, aid, "deployments", &did, &doc)?;
+                db.execute("UPDATE rest_gateway_resources SET snapshot=?3 WHERE api=?1 AND kind='deployments' AND id=?2",params![aid,did,json!({"api":definition,"resources":nodes}).to_string()])?;
+                if let Some(name) = input["stageName"].as_str() {
+                    let existing = resource(db, aid, "stages", name).ok();
+                    let mut stage =
+                        existing.unwrap_or_else(|| stage_document(name, &did, &json!({})));
+                    stage["deploymentId"] = json!(did);
+                    stage["lastUpdatedDate"] = now();
+                    if let Some(description) = input.get("stageDescription") {
+                        stage["description"] = description.clone();
+                    }
+                    if let Some(variables) = input.get("variables") {
+                        stage["variables"] = variables.clone();
+                    }
+                    validation::stage(&stage)?;
+                    save(db, aid, "stages", name, &stage)?;
+                    publish_endpoint(db, aid)?;
+                }
+                Ok((StatusCode::CREATED, doc))
+            }
+            _ => Err(Error::unsupported("Deployment operation")),
+        };
+    }
+    if p.len() != 4 {
+        return Err(missing());
+    }
+    let did = p[3];
+    let mut doc = resource(db, aid, "deployments", did)?;
+    match *method {
+        Method::GET => Ok((StatusCode::OK, doc)),
+        Method::PATCH => {
+            validation::patch(&mut doc, input, &["description"])?;
+            save(db, aid, "deployments", did, &doc)?;
+            Ok((StatusCode::OK, doc))
+        }
+        Method::DELETE => {
+            if resources(db, aid, "stages")?
+                .iter()
+                .any(|s| s["deploymentId"] == did)
+            {
+                return Err(invalid(
+                    "Active stages pointing to this deployment must be moved or deleted",
+                ));
+            }
+            delete(db, aid, "deployments", did)?;
+            Ok((StatusCode::ACCEPTED, json!({})))
+        }
+        _ => Err(Error::unsupported("Deployment operation")),
+    }
+}
+fn stage_document(name: &str, deployment: &str, input: &Value) -> Value {
+    let mut value = input.clone();
+    let object = value.as_object_mut().expect("stage");
+    for (key, value) in [
+        ("variables", json!({})),
+        ("tags", json!({})),
+        ("cacheClusterEnabled", json!(false)),
+        ("cacheClusterSize", json!("0.5")),
+        ("tracingEnabled", json!(false)),
+        ("methodSettings", json!({})),
+    ] {
+        object.entry(key).or_insert(value);
+    }
+    value["stageName"] = json!(name);
+    value["deploymentId"] = json!(deployment);
+    value["cacheClusterStatus"] = json!("NOT_AVAILABLE");
+    value["createdDate"] = now();
+    value["lastUpdatedDate"] = now();
+    value
+}
+fn stage_control(
+    db: &Connection,
+    aid: &str,
+    method: &Method,
+    uri: &Uri,
+    p: &[&str],
+    input: &Value,
+) -> Result<(StatusCode, Value), Error> {
+    if p.len() == 3 {
+        return match *method {
+            Method::GET => {
+                let deployment =
+                    url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes())
+                        .find(|(k, _)| k == "deploymentId")
+                        .map(|(_, v)| v.into_owned());
+                let values = resources(db, aid, "stages")?
+                    .into_iter()
+                    .filter(|s| {
+                        deployment
+                            .as_ref()
+                            .is_none_or(|id| s["deploymentId"] == *id)
+                    })
+                    .collect::<Vec<_>>();
+                Ok((StatusCode::OK, json!({"item":values})))
+            }
+            Method::POST => {
+                let name = required(input, "stageName")?;
+                let deployment = required(input, "deploymentId")?;
+                resource(db, aid, "deployments", deployment)?;
+                if resources(db, aid, "stages")?
+                    .iter()
+                    .any(|v| v["stageName"] == name)
+                {
+                    return Err(conflict("Stage already exists"));
+                }
+                let value = stage_document(name, deployment, input);
+                validation::stage(&value)?;
+                save(db, aid, "stages", name, &value)?;
+                publish_endpoint(db, aid)?;
+                Ok((StatusCode::CREATED, value))
+            }
+            _ => Err(Error::unsupported("Stage operation")),
+        };
+    }
+    if p.len() != 4 {
+        return Err(missing());
+    }
+    let name = p[3];
+    let mut value = resource(db, aid, "stages", name)?;
+    match *method {
+        Method::GET => Ok((StatusCode::OK, value)),
+        Method::DELETE => {
+            delete(db, aid, "stages", name)?;
+            Ok((StatusCode::ACCEPTED, json!({})))
+        }
+        Method::PATCH => {
+            validation::patch(
+                &mut value,
+                input,
+                &[
+                    "deploymentId",
+                    "description",
+                    "variables",
+                    "cacheClusterEnabled",
+                    "cacheClusterSize",
+                    "tracingEnabled",
+                    "documentationVersion",
+                ],
+            )?;
+            validation::stage(&value)?;
+            resource(db, aid, "deployments", required(&value, "deploymentId")?)?;
+            value["lastUpdatedDate"] = now();
+            save(db, aid, "stages", name, &value)?;
+            publish_endpoint(db, aid)?;
+            Ok((StatusCode::OK, value))
+        }
+        _ => Err(Error::unsupported("Stage operation")),
+    }
+}
+fn tags(
+    db: &Connection,
+    ctx: &Context,
+    method: &Method,
+    uri: &Uri,
+    input: &Value,
+) -> Result<(StatusCode, Value), Error> {
+    let arn = decode(uri.path().strip_prefix("/tags/").expect("tag path"))?;
+    let prefix = format!(
+        "arn:{}:apigateway:{}::/restapis/",
+        ctx.partition(),
+        ctx.region
+    );
+    let path = arn.strip_prefix(&prefix).ok_or_else(missing)?;
+    let parts = path.split('/').collect::<Vec<_>>();
+    let aid = parts[0];
+    let api = api(db, ctx, aid)?;
+    let mut value = if parts.len() == 1 {
+        api
+    } else if parts.len() == 3 && parts[1] == "stages" {
+        resource(db, aid, "stages", parts[2])?
+    } else {
+        return Err(missing());
+    };
+    match *method {
+        Method::GET => return Ok((StatusCode::OK, json!({"tags":value["tags"]}))),
+        Method::PUT => {
+            validation::tags(&input["tags"])?;
+            for (key, v) in input["tags"].as_object().expect("tags") {
+                value["tags"][key] = v.clone();
+            }
+        }
+        Method::DELETE => {
+            for (_, key) in url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes())
+                .filter(|(k, _)| k == "tagKeys")
+            {
+                value["tags"]
+                    .as_object_mut()
+                    .expect("tags")
+                    .remove(key.as_ref());
+            }
+        }
+        _ => return Err(Error::unsupported("Tag operation")),
+    }
+    if parts.len() == 1 {
+        save_api(db, aid, &value)?;
+    } else {
+        save(db, aid, "stages", parts[2], &value)?;
+    }
+    Ok((StatusCode::NO_CONTENT, json!({})))
+}
+
+fn publish_endpoint(db: &Connection, aid: &str) -> Result<(), Error> {
+    db.execute("UPDATE rest_gateway_apis SET disabled=coalesce(json_extract(document,'$.disableExecuteApiEndpoint'),0) WHERE id=?1",[aid])?;
+    Ok(())
+}

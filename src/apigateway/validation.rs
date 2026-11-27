@@ -1,0 +1,321 @@
+use super::*;
+fn strings(value: &Value) -> bool {
+    value
+        .as_array()
+        .is_some_and(|a| a.iter().all(Value::is_string))
+}
+pub(super) fn tags(value: &Value) -> Result<(), Error> {
+    if value.as_object().is_none_or(|v| {
+        v.iter()
+            .any(|(k, v)| k.is_empty() || k.len() > 128 || v.as_str().is_none_or(|s| s.len() > 256))
+    }) {
+        return Err(invalid("Invalid tags"));
+    }
+    Ok(())
+}
+pub(super) fn api(value: &Value) -> Result<(), Error> {
+    if required(value, "name")?.len() > 1024 {
+        return Err(invalid("Invalid API name"));
+    }
+    if !matches!(
+        value["apiKeySource"].as_str(),
+        Some("HEADER" | "AUTHORIZER")
+    ) {
+        return Err(invalid("Invalid API key source"));
+    }
+    if !value["disableExecuteApiEndpoint"].is_boolean() || !strings(&value["binaryMediaTypes"]) {
+        return Err(invalid("Invalid API settings"));
+    }
+    let types = &value["endpointConfiguration"]["types"];
+    if !strings(types)
+        || types.as_array().is_none_or(|v| v.len() != 1)
+        || !matches!(types[0].as_str(), Some("EDGE" | "REGIONAL"))
+    {
+        return Err(Error::unsupported("Private REST API endpoints"));
+    }
+    if value["endpointConfiguration"]
+        .get("vpcEndpointIds")
+        .is_some()
+    {
+        return Err(Error::unsupported("VPC endpoint IDs"));
+    }
+    if let Some(v) = value.get("minimumCompressionSize").filter(|v| !v.is_null()) {
+        if v.as_u64().is_none_or(|v| v > 10 * 1024 * 1024) {
+            return Err(invalid("Invalid compression size"));
+        }
+        return Err(Error::unsupported("REST response compression"));
+    }
+    if let Some(v) = value.get("policy") {
+        serde_json::from_str::<Value>(v.as_str().ok_or_else(|| invalid("Invalid policy"))?)
+            .map_err(|_| invalid("Invalid policy JSON"))?;
+    }
+    tags(&value["tags"])
+}
+pub(super) fn verb(verb: &str) -> Result<(), Error> {
+    if !matches!(
+        verb,
+        "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" | "OPTIONS" | "ANY"
+    ) {
+        return Err(invalid("Invalid HTTP method"));
+    }
+    Ok(())
+}
+pub(super) fn method(value: &Value) -> Result<(), Error> {
+    verb(required(value, "httpMethod")?)?;
+    if value["authorizationType"] != "NONE" {
+        return Err(Error::unsupported("REST API method authorization"));
+    }
+    if value["apiKeyRequired"] != false {
+        return Err(Error::unsupported("REST API usage-plan keys"));
+    }
+    for key in ["authorizerId", "requestValidatorId"] {
+        if value.get(key).is_some() {
+            return Err(Error::unsupported(key));
+        }
+    }
+    if value
+        .get("authorizationScopes")
+        .is_some_and(|v| v.as_array().is_none_or(|a| !a.is_empty()))
+    {
+        return Err(Error::unsupported("REST authorization scopes"));
+    }
+    if value
+        .get("requestModels")
+        .is_some_and(|v| v.as_object().is_none_or(|a| !a.is_empty()))
+    {
+        return Err(Error::unsupported("REST request models"));
+    }
+    if let Some(v) = value.get("requestParameters") {
+        for (key, v) in v
+            .as_object()
+            .ok_or_else(|| invalid("Invalid request parameters"))?
+        {
+            if !v.is_boolean()
+                || ![
+                    "method.request.path.",
+                    "method.request.querystring.",
+                    "method.request.header.",
+                ]
+                .iter()
+                .any(|p| key.starts_with(p) && key.len() > p.len())
+            {
+                return Err(invalid("Invalid method request parameter"));
+            }
+        }
+    }
+    Ok(())
+}
+pub(super) fn lambda_arn(uri: &str) -> Result<&str, Error> {
+    let arn = uri
+        .split_once(":lambda:path/2015-03-31/functions/")
+        .and_then(|(_, v)| v.strip_suffix("/invocations"))
+        .ok_or_else(|| invalid("Expected Lambda invocation URI"))?;
+    let p = arn.split(':').collect::<Vec<_>>();
+    if !(7..=8).contains(&p.len())
+        || p[0] != "arn"
+        || p[2] != "lambda"
+        || p[5] != "function"
+        || p[6].is_empty()
+    {
+        return Err(invalid("Invalid Lambda function ARN"));
+    }
+    Ok(arn)
+}
+pub(super) fn integration(value: &Value, method: &Value) -> Result<(), Error> {
+    if !matches!(value["type"].as_str(), Some("HTTP_PROXY" | "AWS_PROXY")) {
+        return Err(Error::unsupported(
+            "REST integration type; HTTP_PROXY and Lambda AWS_PROXY are supported",
+        ));
+    }
+    verb(required(value, "httpMethod")?)?;
+    let uri = required(value, "uri")?;
+    if value["type"] == "HTTP_PROXY" {
+        let parsed = url::Url::parse(uri).map_err(|_| invalid("Invalid integration URI"))?;
+        if !matches!(parsed.scheme(), "http" | "https")
+            || parsed.host_str().is_none()
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+            || parsed.fragment().is_some()
+        {
+            return Err(invalid("Invalid integration URI"));
+        }
+    } else {
+        lambda_arn(uri)?;
+        if value["httpMethod"] != "POST" {
+            return Err(invalid("Lambda integrations require POST"));
+        }
+    }
+    if value["connectionType"] != "INTERNET" {
+        return Err(Error::unsupported("REST VPC links"));
+    }
+    if value["timeoutInMillis"]
+        .as_u64()
+        .is_none_or(|n| !(50..=29000).contains(&n))
+    {
+        return Err(invalid("Timeout must be 50–29000 milliseconds"));
+    }
+    if !matches!(
+        value["passthroughBehavior"].as_str(),
+        Some("WHEN_NO_MATCH" | "WHEN_NO_TEMPLATES" | "NEVER")
+    ) {
+        return Err(invalid("Invalid passthrough behavior"));
+    }
+    for key in [
+        "credentials",
+        "contentHandling",
+        "tlsConfig",
+        "integrationTarget",
+    ] {
+        if value.get(key).is_some() {
+            return Err(Error::unsupported(key));
+        }
+    }
+    if value
+        .get("responseTransferMode")
+        .is_some_and(|v| v != "BUFFERED")
+    {
+        return Err(Error::unsupported("Streaming REST responses"));
+    }
+    if value
+        .get("requestTemplates")
+        .is_some_and(|v| v.as_object().is_none_or(|v| !v.is_empty()))
+    {
+        return Err(Error::unsupported("REST request templates"));
+    }
+    if value
+        .get("cacheKeyParameters")
+        .is_some_and(|v| v.as_array().is_none_or(|v| !v.is_empty()))
+    {
+        return Err(Error::unsupported("REST integration caching"));
+    }
+    if let Some(parameters) = value.get("requestParameters") {
+        for (key, source) in parameters
+            .as_object()
+            .ok_or_else(|| invalid("Invalid integration request parameters"))?
+        {
+            if ![
+                "integration.request.path.",
+                "integration.request.querystring.",
+                "integration.request.header.",
+            ]
+            .iter()
+            .any(|prefix| key.starts_with(prefix) && key.len() > prefix.len())
+            {
+                return Err(invalid("Invalid integration request parameter"));
+            }
+            let source = source
+                .as_str()
+                .ok_or_else(|| invalid("Invalid parameter mapping"))?;
+            if source.starts_with("method.request.") {
+                if method["requestParameters"].get(source).is_none() {
+                    return Err(invalid("Mapped method request parameter is not declared"));
+                }
+            } else if !source.starts_with("stageVariables.")
+                && !(source.starts_with('\'') && source.ends_with('\'') && source.len() >= 2)
+            {
+                return Err(Error::unsupported(
+                    "Integration parameter mapping expression",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+pub(super) fn stage(value: &Value) -> Result<(), Error> {
+    let name = required(value, "stageName")?;
+    if name.len() > 128
+        || !name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
+    {
+        return Err(invalid("Invalid stage name"));
+    }
+    for key in ["cacheClusterEnabled", "tracingEnabled"] {
+        if value[key] != false {
+            return Err(Error::unsupported(key));
+        }
+    }
+    for key in [
+        "canarySettings",
+        "accessLogSettings",
+        "clientCertificateId",
+        "webAclArn",
+    ] {
+        if value.get(key).is_some() {
+            return Err(Error::unsupported(key));
+        }
+    }
+    if value["variables"].as_object().is_none_or(|v| {
+        v.iter().any(|(k, v)| {
+            k.is_empty()
+                || !k.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+                || !v.is_string()
+        })
+    }) {
+        return Err(invalid("Invalid stage variables"));
+    }
+    tags(&value["tags"])
+}
+// API Gateway patches carry scalar values as strings, including booleans/numbers.
+pub(super) fn patch(value: &mut Value, input: &Value, allowed: &[&str]) -> Result<(), Error> {
+    for op in input["patchOperations"]
+        .as_array()
+        .ok_or_else(|| invalid("patchOperations is required"))?
+    {
+        let path = required(op, "path")?;
+        let parts = path
+            .strip_prefix('/')
+            .ok_or_else(|| invalid("Invalid patch path"))?
+            .split('/')
+            .map(|v| v.replace("~1", "/").replace("~0", "~"))
+            .collect::<Vec<_>>();
+        if parts.len() > 2 || !allowed.contains(&parts[0].as_str()) {
+            return Err(Error::unsupported(&format!("Patch path {path}")));
+        }
+        let key = parts.last().expect("path");
+        let parent = if parts.len() == 2 {
+            if value.get(&parts[0]).is_none() {
+                value[&parts[0]] = json!({});
+            }
+            &mut value[&parts[0]]
+        } else {
+            &mut *value
+        };
+        let object = parent
+            .as_object_mut()
+            .ok_or_else(|| invalid("Invalid patch path"))?;
+        match required(op, "op")? {
+            "remove" => {
+                object.remove(key);
+            }
+            "add" | "replace" => {
+                let text = op["value"]
+                    .as_str()
+                    .ok_or_else(|| invalid("Patch value is required"))?;
+                let typed = if matches!(
+                    key.as_str(),
+                    "disableExecuteApiEndpoint"
+                        | "apiKeyRequired"
+                        | "cacheClusterEnabled"
+                        | "tracingEnabled"
+                ) || parts[0] == "requestParameters" && text.parse::<bool>().is_ok()
+                {
+                    json!(
+                        text.parse::<bool>()
+                            .map_err(|_| invalid("Invalid boolean patch value"))?
+                    )
+                } else if matches!(key.as_str(), "timeoutInMillis" | "minimumCompressionSize") {
+                    json!(
+                        text.parse::<u64>()
+                            .map_err(|_| invalid("Invalid numeric patch value"))?
+                    )
+                } else {
+                    json!(text)
+                };
+                object.insert(key.clone(), typed);
+            }
+            _ => return Err(Error::unsupported("JSON patch operation")),
+        }
+    }
+    Ok(())
+}

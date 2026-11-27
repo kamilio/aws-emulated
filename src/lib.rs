@@ -80,8 +80,12 @@ pub mod scheduler;
 #[cfg(feature = "stepfunctions")]
 pub mod stepfunctions;
 
+#[cfg(feature = "apigateway")]
+pub mod apigateway;
 #[cfg(feature = "apigatewayv2")]
 pub mod apigatewayv2;
+#[cfg(any(feature = "apigateway", feature = "apigatewayv2"))]
+mod gateway;
 
 #[cfg(feature = "acm")]
 pub mod acm;

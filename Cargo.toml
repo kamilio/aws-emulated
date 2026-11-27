@@ -19,7 +19,7 @@ name = "sqs"
 required-features = ["sqs"]
 
 [features]
-default = ["firehose", "ses", "scheduler", "cognito", "servicediscovery", "applicationautoscaling", "ecr", "ecs", "cli", "s3", "sqs", "ec2", "autoscaling", "elbv2", "acm", "route53", "elasticache", "msk", "sts", "kms", "secretsmanager", "iam", "ssm", "sns", "dynamodb", "kinesis", "lambda", "logs", "rds", "cloudwatch", "eventbridge", "stepfunctions", "apigatewayv2"]
+default = ["firehose", "ses", "scheduler", "cognito", "servicediscovery", "applicationautoscaling", "ecr", "ecs", "cli", "s3", "sqs", "ec2", "autoscaling", "elbv2", "acm", "route53", "elasticache", "msk", "sts", "kms", "secretsmanager", "iam", "ssm", "sns", "dynamodb", "kinesis", "lambda", "logs", "rds", "cloudwatch", "eventbridge", "stepfunctions", "apigatewayv2", "apigateway"]
 firehose = ["dep:prost", "dep:base64", "dep:chrono", "dep:chrono-tz", "dep:flate2", "dep:zip", "dep:snap"]
 ses = ["dep:base64", "dep:chrono", "dep:quick-xml", "dep:percent-encoding", "dep:mailparse", "dep:handlebars"]
 scheduler = ["dep:chrono", "dep:chrono-tz", "dep:croner", "dep:regex", "dep:base64", "dep:sha2", "dep:percent-encoding"]
@@ -56,6 +56,8 @@ cloudwatch = ["dep:base64", "dep:chrono", "dep:sha2", "dep:flate2", "dep:ciboriu
 eventbridge = ["dep:croner", "dep:base64", "dep:chrono", "dep:sha2", "dep:regex", "dep:ipnet", "dep:bigdecimal", "serde_json/arbitrary_precision"]
 
 stepfunctions = ["dep:base64", "dep:chrono", "dep:sha2", "dep:regex", "dep:serde_json_path"]
+
+apigateway = ["dep:base64", "dep:chrono", "dep:percent-encoding", "dep:reqwest"]
 
 apigatewayv2 = ["dep:base64", "dep:chrono", "dep:percent-encoding", "dep:reqwest", "dep:serde_yaml_ng", "dep:ring"]
 

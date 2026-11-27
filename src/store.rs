@@ -166,6 +166,18 @@ impl Store {
             FOREIGN KEY(policy) REFERENCES autoscaling_policies(arn) ON DELETE CASCADE,
             FOREIGN KEY(account,region,name) REFERENCES cloudwatch_alarms(account,region,name) ON DELETE CASCADE
         );")?;
+        #[cfg(feature = "apigateway")]
+        connection.execute_batch(
+            "CREATE TABLE IF NOT EXISTS rest_gateway_apis (
+            id TEXT PRIMARY KEY, account TEXT NOT NULL, region TEXT NOT NULL, document TEXT NOT NULL, disabled INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS rest_gateway_scope ON rest_gateway_apis(account,region,id);
+        CREATE TABLE IF NOT EXISTS rest_gateway_resources (
+            api TEXT NOT NULL REFERENCES rest_gateway_apis(id) ON DELETE CASCADE,
+            kind TEXT NOT NULL, id TEXT NOT NULL, document TEXT NOT NULL, snapshot TEXT,
+            PRIMARY KEY(api,kind,id)
+        );",
+        )?;
         #[cfg(feature = "apigatewayv2")]
         connection.execute_batch(
             "CREATE TABLE IF NOT EXISTS apigateway_apis (

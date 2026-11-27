@@ -1,0 +1,205 @@
+//! REST API Gateway control plane and deployed HTTP/Lambda proxy integrations.
+mod control;
+mod runtime;
+mod validation;
+use crate::{Context, Error, Store};
+use axum::{
+    body::Bytes,
+    http::{HeaderMap, Method, StatusCode, Uri},
+    response::{IntoResponse, Response},
+};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+pub use runtime::{invoke, is_invocation};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::{Value, json};
+
+pub fn is_request(uri: &Uri, headers: &HeaderMap) -> bool {
+    let credential = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split("Credential=").nth(1))
+        .map(str::to_owned)
+        .or_else(|| {
+            url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes())
+                .find(|(k, _)| k == "X-Amz-Credential")
+                .map(|(_, v)| v.into_owned())
+        });
+    if credential
+        .as_deref()
+        .and_then(|v| v.split('/').nth(3))
+        .is_some_and(|v| v != "apigateway")
+    {
+        return false;
+    }
+    uri.path() == "/restapis"
+        || uri.path().starts_with("/restapis/")
+        || uri.path().starts_with("/tags/")
+}
+pub fn handle(
+    store: &Store,
+    ctx: &Context,
+    method: &Method,
+    uri: &Uri,
+    headers: &HeaderMap,
+    body: Bytes,
+) -> Response {
+    let result = (|| {
+        let mut ctx = ctx.clone();
+        ctx.resolve_credentials(store, headers, uri)?;
+        let input = if body.is_empty() {
+            json!({})
+        } else {
+            serde_json::from_slice(&body).map_err(|_| invalid("Invalid JSON"))?
+        };
+        if !input.is_object() {
+            return Err(invalid("Expected a JSON object"));
+        }
+        let mut db = store.lock()?;
+        let tx = db.transaction()?;
+        let (status, output) = control::dispatch(&tx, &ctx, method, uri, &input)?;
+        tx.commit()?;
+        Ok(if status == StatusCode::NO_CONTENT {
+            status.into_response()
+        } else {
+            (status, axum::Json(output)).into_response()
+        })
+    })();
+    let mut response = result.unwrap_or_else(error_response);
+    response.headers_mut().insert(
+        "x-amzn-requestid",
+        uuid::Uuid::new_v4().to_string().parse().expect("UUID"),
+    );
+    response
+}
+fn error_response(error: Error) -> Response {
+    (
+        error.status,
+        [("x-amzn-errortype", error.code)],
+        axum::Json(json!({"message":error.message})),
+    )
+        .into_response()
+}
+fn invalid(message: impl Into<String>) -> Error {
+    Error::new("BadRequestException", message)
+}
+fn missing() -> Error {
+    let mut e = Error::new(
+        "NotFoundException",
+        "Invalid API or resource identifier specified",
+    );
+    e.status = StatusCode::NOT_FOUND;
+    e
+}
+fn conflict(message: &str) -> Error {
+    let mut e = Error::new("ConflictException", message);
+    e.status = StatusCode::CONFLICT;
+    e
+}
+fn id() -> String {
+    uuid::Uuid::new_v4().simple().to_string()[..10].into()
+}
+fn now() -> Value {
+    json!(chrono::Utc::now().timestamp_millis() as f64 / 1000.0)
+}
+fn required<'a>(v: &'a Value, key: &str) -> Result<&'a str, Error> {
+    v[key]
+        .as_str()
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| invalid(format!("{key} is required")))
+}
+fn api(db: &Connection, ctx: &Context, id: &str) -> Result<Value, Error> {
+    let raw: String = db
+        .query_row(
+            "SELECT document FROM rest_gateway_apis WHERE id=?1 AND account=?2 AND region=?3",
+            params![id, ctx.account, ctx.region],
+            |r| r.get(0),
+        )
+        .optional()?
+        .ok_or_else(missing)?;
+    Ok(serde_json::from_str(&raw)?)
+}
+fn save_api(db: &Connection, id: &str, value: &Value) -> Result<(), Error> {
+    db.execute(
+        "UPDATE rest_gateway_apis SET document=?2 WHERE id=?1",
+        params![id, value.to_string()],
+    )?;
+    Ok(())
+}
+fn resource(db: &Connection, api: &str, kind: &str, id: &str) -> Result<Value, Error> {
+    let raw: String = db
+        .query_row(
+            "SELECT document FROM rest_gateway_resources WHERE api=?1 AND kind=?2 AND id=?3",
+            params![api, kind, id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .ok_or_else(missing)?;
+    Ok(serde_json::from_str(&raw)?)
+}
+fn resources(db: &Connection, api: &str, kind: &str) -> Result<Vec<Value>, Error> {
+    let mut stmt = db.prepare(
+        "SELECT document FROM rest_gateway_resources WHERE api=?1 AND kind=?2 ORDER BY id",
+    )?;
+    let rows = stmt
+        .query_map(params![api, kind], |r| r.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    rows.into_iter()
+        .map(|s| serde_json::from_str(&s).map_err(Into::into))
+        .collect()
+}
+fn save(db: &Connection, api: &str, kind: &str, id: &str, value: &Value) -> Result<(), Error> {
+    db.execute("INSERT INTO rest_gateway_resources(api,kind,id,document) VALUES(?1,?2,?3,?4) ON CONFLICT(api,kind,id) DO UPDATE SET document=excluded.document",params![api,kind,id,value.to_string()])?;
+    Ok(())
+}
+fn delete(db: &Connection, api: &str, kind: &str, id: &str) -> Result<(), Error> {
+    db.execute(
+        "DELETE FROM rest_gateway_resources WHERE api=?1 AND kind=?2 AND id=?3",
+        params![api, kind, id],
+    )?;
+    Ok(())
+}
+fn decode(value: &str) -> Result<String, Error> {
+    percent_encoding::percent_decode_str(value)
+        .decode_utf8()
+        .map(|v| v.into_owned())
+        .map_err(|_| invalid("Invalid path encoding"))
+}
+fn page(ctx: &Context, uri: &Uri, values: Vec<Value>) -> Result<Value, Error> {
+    let query = url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes())
+        .collect::<std::collections::BTreeMap<_, _>>();
+    let limit = query
+        .get("limit")
+        .map(|v| v.parse::<usize>().map_err(|_| invalid("Invalid limit")))
+        .transpose()?
+        .unwrap_or(25);
+    if !(1..=500).contains(&limit) {
+        return Err(invalid("Limit must be between 1 and 500"));
+    }
+    let after = if let Some(token) = query.get("position") {
+        let raw = URL_SAFE_NO_PAD
+            .decode(token.as_bytes())
+            .map_err(|_| invalid("Invalid position"))?;
+        let token: Value = serde_json::from_slice(&raw).map_err(|_| invalid("Invalid position"))?;
+        if token["account"] != ctx.account
+            || token["region"] != ctx.region
+            || token["path"] != uri.path()
+        {
+            return Err(invalid("Invalid position scope"));
+        }
+        required(&token, "after")?.to_owned()
+    } else {
+        String::new()
+    };
+    let mut values = values
+        .into_iter()
+        .filter(|v| v["id"].as_str().unwrap_or_default() > after.as_str())
+        .collect::<Vec<_>>();
+    values.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+    let more = values.len() > limit;
+    values.truncate(limit);
+    let mut result = json!({"item":values});
+    if more {
+        result["position"]=json!(URL_SAFE_NO_PAD.encode(json!({"account":ctx.account,"region":ctx.region,"path":uri.path(),"after":result["item"][limit-1]["id"]}).to_string()));
+    }
+    Ok(result)
+}

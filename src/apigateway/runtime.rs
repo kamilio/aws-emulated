@@ -1,0 +1,415 @@
+use super::*;
+#[cfg(feature = "lambda")]
+use base64::engine::general_purpose::STANDARD;
+use std::{collections::BTreeMap, net::SocketAddr, time::Duration};
+const LIMIT: usize = 10 * 1024 * 1024;
+
+pub fn is_invocation(uri: &Uri, headers: &HeaderMap) -> bool {
+    uri.path().starts_with("/_aws/apigateway-rest/")
+        || uri.path().starts_with("/restapis/")
+            && uri.path().split('/').nth(4) == Some("_user_request_")
+        || execute_host(headers).is_some()
+}
+fn execute_host(headers: &HeaderMap) -> Option<(&str, &str)> {
+    let host = headers.get("host")?.to_str().ok()?.split(':').next()?;
+    let (api, rest) = host.split_once(".execute-api.")?;
+    let region = rest
+        .strip_suffix(".amazonaws.com")
+        .or_else(|| rest.strip_suffix(".amazonaws.com.cn"))?;
+    (!api.is_empty() && !region.is_empty()).then_some((api, region))
+}
+fn location<'a>(uri: &'a Uri, headers: &'a HeaderMap) -> Result<(&'a str, String, &'a str), Error> {
+    let (aid, path) = if let Some(path) = uri.path().strip_prefix("/_aws/apigateway-rest/") {
+        path.split_once('/').ok_or_else(forbidden)?
+    } else if let Some(path) = uri.path().strip_prefix("/restapis/") {
+        let (aid, path) = path.split_once('/').ok_or_else(forbidden)?;
+        let (stage, path) = path.split_once("/_user_request_").ok_or_else(forbidden)?;
+        return Ok((
+            aid,
+            decode(stage)?,
+            if path.is_empty() { "/" } else { path },
+        ));
+    } else {
+        let (aid, _) = execute_host(headers).ok_or_else(forbidden)?;
+        (aid, uri.path().trim_start_matches('/'))
+    };
+    let (stage, path) = path
+        .split_once('/')
+        .map(|(stage, _)| (stage, &path[stage.len()..]))
+        .unwrap_or((path, "/"));
+    Ok((aid, decode(stage)?, path))
+}
+fn failure(status: StatusCode, message: &str) -> Error {
+    let mut e = Error::new("GatewayException", message);
+    e.status = status;
+    e
+}
+fn forbidden() -> Error {
+    failure(StatusCode::FORBIDDEN, "Missing Authentication Token")
+}
+fn gateway() -> Error {
+    failure(StatusCode::BAD_GATEWAY, "Internal server error")
+}
+#[allow(clippy::too_many_arguments)]
+pub async fn invoke(
+    store: &Store,
+    #[cfg(feature = "lambda")] runtimes: &std::sync::Arc<crate::lambda::Runtimes>,
+    endpoint: &str,
+    peer: SocketAddr,
+    method: &Method,
+    uri: &Uri,
+    headers: &HeaderMap,
+    body: Bytes,
+) -> Response {
+    let request_id = uuid::Uuid::new_v4().to_string();
+    let result=async{
+        if body.len()>LIMIT{return Err(failure(StatusCode::PAYLOAD_TOO_LARGE,"Request exceeds 10 MiB"));}
+        let (aid,stage_name,path)=location(uri,headers)?;
+        let (ctx,stage,snapshot,disabled)={
+            let db=store.lock()?;
+            let row:(String,String,bool)=db.query_row("SELECT account,region,disabled FROM rest_gateway_apis WHERE id=?1",[aid],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?.ok_or_else(forbidden)?;
+            if execute_host(headers).is_some_and(|(_,region)|region!=row.1){return Err(forbidden());}
+            let stage=resource(&db,aid,"stages",&stage_name).map_err(|_|forbidden())?;
+            let raw:String=db.query_row("SELECT snapshot FROM rest_gateway_resources WHERE api=?1 AND kind='deployments' AND id=?2",params![aid,required(&stage,"deploymentId")?],|r|r.get(0)).optional()?.ok_or_else(forbidden)?;
+            (Context{account:row.0,region:row.1,endpoint:endpoint.into(),identity:None,access_key:String::new()},stage,serde_json::from_str::<Value>(&raw)?,row.2)
+        };
+        if disabled{return Err(failure(StatusCode::FORBIDDEN,"Forbidden"));}
+        let (node,parameters)=select(snapshot["resources"].as_array().ok_or_else(gateway)?,path)?.ok_or_else(forbidden)?;
+        let defined=node["resourceMethods"].get(method.as_str()).or_else(||node["resourceMethods"].get("ANY")).ok_or_else(forbidden)?;
+        let integration=defined.get("methodIntegration").ok_or_else(gateway)?;
+        let mut target=required(integration,"uri")?.to_owned();
+        for (key,value) in stage["variables"].as_object().expect("variables") {target=target.replace(&format!("${{stageVariables.{key}}}"),value.as_str().expect("variable"));}
+        if target.contains("${stageVariables."){return Err(gateway());}
+        let timeout=Duration::from_millis(integration["timeoutInMillis"].as_u64().unwrap_or(29000));
+        let request=Request{ctx,aid,stage:&stage,node,parameters:&parameters,path,peer,method,uri,headers,body,id:&request_id};
+        tokio::time::timeout(timeout,async{
+            match integration["type"].as_str(){
+                Some("HTTP_PROXY")=>http(&request,integration,target).await,
+                Some("AWS_PROXY")=>{
+                    #[cfg(feature="lambda")]
+                    {lambda(store,runtimes,&request,&snapshot["api"],&target).await}
+                    #[cfg(not(feature="lambda"))]
+                    {Err(failure(StatusCode::NOT_IMPLEMENTED,"Lambda module is disabled"))}
+                }
+                _=>Err(gateway()),
+            }
+        }).await.unwrap_or_else(|_|Err(failure(StatusCode::GATEWAY_TIMEOUT,"Endpoint request timed out")))
+    }.await;
+    let mut response = result.unwrap_or_else(error_response);
+    response
+        .headers_mut()
+        .insert("x-amzn-requestid", request_id.parse().expect("UUID"));
+    if *method == Method::HEAD {
+        *response.body_mut() = axum::body::Body::empty();
+    }
+    response
+}
+struct Request<'a> {
+    #[cfg_attr(not(feature = "lambda"), allow(dead_code))]
+    ctx: Context,
+    #[cfg_attr(not(feature = "lambda"), allow(dead_code))]
+    aid: &'a str,
+    stage: &'a Value,
+    #[cfg_attr(not(feature = "lambda"), allow(dead_code))]
+    node: &'a Value,
+    parameters: &'a BTreeMap<String, (String, String)>,
+    #[cfg_attr(not(feature = "lambda"), allow(dead_code))]
+    path: &'a str,
+    peer: SocketAddr,
+    method: &'a Method,
+    uri: &'a Uri,
+    headers: &'a HeaderMap,
+    body: Bytes,
+    #[cfg_attr(not(feature = "lambda"), allow(dead_code))]
+    id: &'a str,
+}
+#[allow(clippy::type_complexity)]
+fn select<'a>(
+    nodes: &'a [Value],
+    path: &str,
+) -> Result<Option<(&'a Value, BTreeMap<String, (String, String)>)>, Error> {
+    let raw = path.trim_start_matches('/').split('/').collect::<Vec<_>>();
+    let decoded = raw
+        .iter()
+        .map(|s| decode(s))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut selected = None;
+    let mut best = Vec::new();
+    for node in nodes {
+        let pattern = required(node, "path")?
+            .trim_start_matches('/')
+            .split('/')
+            .collect::<Vec<_>>();
+        let mut score = Vec::new();
+        let mut parameters = BTreeMap::new();
+        let mut matches = true;
+        let mut greedy = false;
+        for (i, part) in pattern.iter().enumerate() {
+            let Some(segment) = decoded.get(i) else {
+                matches = false;
+                break;
+            };
+            if let Some(name) = part.strip_prefix('{').and_then(|v| v.strip_suffix('}')) {
+                if let Some(name) = name.strip_suffix('+') {
+                    if segment.is_empty() && i + 1 == raw.len() {
+                        matches = false;
+                        break;
+                    }
+                    parameters.insert(name.into(), (decoded[i..].join("/"), raw[i..].join("/")));
+                    score.push(1);
+                    greedy = true;
+                    break;
+                }
+                if segment.is_empty() {
+                    matches = false;
+                    break;
+                }
+                parameters.insert(name.into(), (segment.clone(), raw[i].into()));
+                score.push(2);
+            } else if *part == segment {
+                score.push(3);
+            } else {
+                matches = false;
+                break;
+            }
+        }
+        if matches && (greedy || pattern.len() == raw.len()) && (selected.is_none() || score > best)
+        {
+            best = score;
+            selected = Some((node, parameters));
+        }
+    }
+    Ok(selected)
+}
+fn mapped(request: &Request<'_>, source: &str, raw_path: bool) -> Option<String> {
+    if let Some(name) = source.strip_prefix("method.request.path.") {
+        return request
+            .parameters
+            .get(name)
+            .map(|v| if raw_path { v.1.clone() } else { v.0.clone() });
+    }
+    if let Some(name) = source.strip_prefix("method.request.header.") {
+        return request
+            .headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+    }
+    if let Some(name) = source.strip_prefix("method.request.querystring.") {
+        return url::form_urlencoded::parse(request.uri.query().unwrap_or_default().as_bytes())
+            .filter(|(k, _)| k == name)
+            .last()
+            .map(|(_, v)| v.into_owned());
+    }
+    if let Some(name) = source.strip_prefix("stageVariables.") {
+        return request.stage["variables"][name].as_str().map(str::to_owned);
+    }
+    source
+        .strip_prefix('\'')
+        .and_then(|v| v.strip_suffix('\''))
+        .map(str::to_owned)
+}
+async fn http(
+    request: &Request<'_>,
+    integration: &Value,
+    mut target: String,
+) -> Result<Response, Error> {
+    let mut headers = HeaderMap::new();
+    for (key, value) in request.headers {
+        if key != "host" && !crate::gateway::hop_header(key.as_str(), request.headers) {
+            headers.append(key.clone(), value.clone());
+        }
+    }
+    let mut query_mappings = Vec::new();
+    for (key, source) in integration["requestParameters"]
+        .as_object()
+        .into_iter()
+        .flatten()
+    {
+        let source = source.as_str().expect("mapping");
+        if let Some(name) = key.strip_prefix("integration.request.path.") {
+            let value = mapped(request, source, true).ok_or_else(gateway)?;
+            let encoded = if source.starts_with("method.request.path.") {
+                value
+            } else {
+                percent_encoding::utf8_percent_encode(&value, percent_encoding::NON_ALPHANUMERIC)
+                    .to_string()
+            };
+            target = target.replace(&format!("{{{name}}}"), &encoded);
+        } else if let Some(name) = key.strip_prefix("integration.request.querystring.") {
+            query_mappings.push((name, mapped(request, source, false)));
+        } else if let Some(name) = key.strip_prefix("integration.request.header.") {
+            let name =
+                axum::http::HeaderName::from_bytes(name.as_bytes()).map_err(|_| gateway())?;
+            if let Some(value) = mapped(request, source, false) {
+                headers.insert(name, value.parse().map_err(|_| gateway())?);
+            } else {
+                headers.remove(name);
+            }
+        }
+    }
+    if target.contains('{') || target.contains('}') {
+        return Err(gateway());
+    }
+    let mut target = url::Url::parse(&target).map_err(|_| gateway())?;
+    if let Some(query) = request.uri.query() {
+        let query = target
+            .query()
+            .map(|base| format!("{base}&{query}"))
+            .unwrap_or_else(|| query.into());
+        target.set_query(Some(&query));
+    }
+    if !query_mappings.is_empty() {
+        let mut query = target
+            .query_pairs()
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect::<Vec<_>>();
+        for (key, value) in query_mappings {
+            query.retain(|(k, _)| k != key);
+            if let Some(value) = value {
+                query.push((key.into(), value));
+            }
+        }
+        target.query_pairs_mut().clear().extend_pairs(query);
+    }
+    let method = if integration["httpMethod"] == "ANY" {
+        request.method.clone()
+    } else {
+        Method::from_bytes(required(integration, "httpMethod")?.as_bytes())
+            .map_err(|_| gateway())?
+    };
+    headers.insert(
+        "x-forwarded-for",
+        request.peer.ip().to_string().parse().expect("IP"),
+    );
+    headers.insert("x-forwarded-proto", "http".parse().expect("protocol"));
+    headers.insert("via", "1.1 AmazonAPIGateway".parse().expect("via"));
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|_| gateway())?;
+    crate::gateway::forward(
+        client
+            .request(method, target)
+            .headers(headers)
+            .body(request.body.clone()),
+    )
+    .await
+}
+#[cfg(feature = "lambda")]
+fn binary(api: &Value, media: &str) -> bool {
+    let media = media.split(';').next().unwrap_or_default().trim();
+    api["binaryMediaTypes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .any(|pattern| {
+            pattern == "*/*"
+                || pattern.eq_ignore_ascii_case(media)
+                || pattern.strip_suffix('*').is_some_and(|prefix| {
+                    media
+                        .to_ascii_lowercase()
+                        .starts_with(&prefix.to_ascii_lowercase())
+                })
+        })
+}
+#[cfg(feature = "lambda")]
+async fn lambda(
+    store: &Store,
+    runtimes: &std::sync::Arc<crate::lambda::Runtimes>,
+    request: &Request<'_>,
+    api: &Value,
+    target: &str,
+) -> Result<Response, Error> {
+    let mut headers = BTreeMap::<String, Vec<String>>::new();
+    for name in request.headers.keys() {
+        headers.insert(
+            name.to_string(),
+            request
+                .headers
+                .get_all(name)
+                .iter()
+                .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned())
+                .collect(),
+        );
+    }
+    headers.insert(
+        "x-forwarded-for".into(),
+        vec![request.peer.ip().to_string()],
+    );
+    headers.insert("x-forwarded-proto".into(), vec!["http".into()]);
+    let mut query = BTreeMap::<String, Vec<String>>::new();
+    for (key, value) in
+        url::form_urlencoded::parse(request.uri.query().unwrap_or_default().as_bytes())
+    {
+        query
+            .entry(key.into_owned())
+            .or_default()
+            .push(value.into_owned());
+    }
+    let encoded = binary(
+        api,
+        request
+            .headers
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default(),
+    );
+    let body = if request.body.is_empty() {
+        Value::Null
+    } else if encoded {
+        json!(STANDARD.encode(&request.body))
+    } else {
+        json!(std::str::from_utf8(&request.body).map_err(|_| failure(
+            StatusCode::BAD_REQUEST,
+            "Configure binaryMediaTypes for non-UTF-8 requests"
+        ))?)
+    };
+    let now = chrono::Utc::now();
+    let path = decode(request.path)?;
+    let event = json!({"resource":request.node["path"],"path":path,"httpMethod":request.method.as_str(),"headers":headers.iter().map(|(k,v)|(k,v.last())).collect::<BTreeMap<_,_>>(),"multiValueHeaders":headers,"queryStringParameters":if query.is_empty(){Value::Null}else{json!(query.iter().map(|(k,v)|(k,v.last())).collect::<BTreeMap<_,_>>())},"multiValueQueryStringParameters":if query.is_empty(){Value::Null}else{json!(query)},"pathParameters":if request.parameters.is_empty(){Value::Null}else{json!(request.parameters.iter().map(|(k,v)|(k,&v.0)).collect::<BTreeMap<_,_>>())},"stageVariables":if request.stage["variables"].as_object().is_none_or(|v|v.is_empty()){Value::Null}else{request.stage["variables"].clone()},"body":body,"isBase64Encoded":encoded,"requestContext":{"accountId":request.ctx.account,"apiId":request.aid,"resourceId":request.node["id"],"resourcePath":request.node["path"],"stage":request.stage["stageName"],"path":format!("/{}{}",request.stage["stageName"].as_str().unwrap_or_default(),path),"httpMethod":request.method.as_str(),"protocol":"HTTP/1.1","requestId":request.id,"extendedRequestId":request.id,"requestTime":now.format("%d/%b/%Y:%H:%M:%S %z").to_string(),"requestTimeEpoch":now.timestamp_millis(),"identity":{"sourceIp":request.peer.ip().to_string(),"userAgent":request.headers.get("user-agent").and_then(|v|v.to_str().ok())}}});
+    if event.to_string().len() > 6 * 1024 * 1024 {
+        return Err(failure(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "Lambda invocation exceeds 6 MiB",
+        ));
+    }
+    let invocation = {
+        let db = store.lock()?;
+        crate::lambda::ServiceInvocation::prepare(
+            &db,
+            &request.ctx,
+            &json!({"FunctionName":validation::lambda_arn(target)?,"Payload":event}),
+            None,
+        )
+        .map_err(|error| {
+            tracing::warn!(%error,"REST API Lambda preparation failed");
+            gateway()
+        })?
+    };
+    let runtimes = runtimes.clone();
+    let id = request.id.to_owned();
+    // Let accepted functions finish and deliver logs even if the gateway times out.
+    let output = tokio::spawn(async move { invocation.invoke(&runtimes, &id).await })
+        .await
+        .map_err(|_| gateway())?
+        .map_err(|error| {
+            tracing::warn!(%error,"REST API Lambda invocation failed");
+            gateway()
+        })?;
+    let mut payload = output["Payload"].clone();
+    let accept = request
+        .headers
+        .get("accept")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .split(',')
+        .next()
+        .unwrap_or_default();
+    if payload["isBase64Encoded"] == true && !binary(api, accept) {
+        payload["isBase64Encoded"] = json!(false);
+    }
+    crate::gateway::lambda_response(&payload, "1.0")
+}

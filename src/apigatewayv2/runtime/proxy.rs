@@ -1,25 +1,6 @@
 use super::*;
-use axum::http::HeaderName;
 
-pub(super) fn hop_header(name: &str, headers: &HeaderMap) -> bool {
-    matches!(
-        name,
-        "connection"
-            | "content-length"
-            | "transfer-encoding"
-            | "keep-alive"
-            | "proxy-authenticate"
-            | "proxy-authorization"
-            | "te"
-            | "trailer"
-            | "upgrade"
-    ) || headers
-        .get_all("connection")
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|v| v.split(','))
-        .any(|v| v.trim().eq_ignore_ascii_case(name))
-}
+pub(super) use crate::gateway::hop_header;
 pub(super) async fn invoke(
     store: &Store,
     request: &Request<'_>,
@@ -122,32 +103,11 @@ pub(super) async fn invoke(
     );
     headers.insert("x-forwarded-proto", "http".parse().expect("protocol"));
     headers.insert("via", "1.1 AmazonAPIGateway".parse().expect("via"));
-    let mut upstream = client
-        .request(method, target)
-        .headers(headers)
-        .body(request.body.clone())
-        .send()
-        .await
-        .map_err(|error| {
-            tracing::warn!(%error,"API Gateway HTTP integration failed");
-            gateway()
-        })?;
-    let status = upstream.status();
-    let mut headers = upstream.headers().clone();
-    let remove = headers
-        .keys()
-        .filter(|name| hop_header(name.as_str(), &headers))
-        .cloned()
-        .collect::<Vec<HeaderName>>();
-    for name in remove {
-        headers.remove(name);
-    }
-    let mut body = Vec::new();
-    while let Some(chunk) = upstream.chunk().await.map_err(|_| gateway())? {
-        if body.len() + chunk.len() > LIMIT {
-            return Err(gateway());
-        }
-        body.extend_from_slice(&chunk);
-    }
-    Ok((status, headers, body).into_response())
+    crate::gateway::forward(
+        client
+            .request(method, target)
+            .headers(headers)
+            .body(request.body.clone()),
+    )
+    .await
 }
