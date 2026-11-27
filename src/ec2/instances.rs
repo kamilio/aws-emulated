@@ -1103,6 +1103,19 @@ fn read_or_modify(app: &App, ctx: &Context, action: &str, input: &Value) -> Resu
             json!({"instanceId":id,"timestamp":chrono::Utc::now().to_rfc3339(),"output":base64::engine::general_purpose::STANDARD.encode(content)})
         }
         "DescribeInstanceTypes" => {
+            let limit = input["MaxResults"]
+                .as_str()
+                .unwrap_or("100")
+                .parse::<usize>()
+                .map_err(|_| invalid("Invalid MaxResults"))?;
+            if !(5..=100).contains(&limit) {
+                return Err(invalid("MaxResults must be between 5 and 100"));
+            }
+            // The supported runtime catalog fits on the smallest permitted page.
+            // No continuation token can have been issued for this operation.
+            if input.get("NextToken").is_some() {
+                return Err(invalid("Invalid NextToken"));
+            }
             let mut kinds = values(input, "InstanceType");
             if kinds.is_empty() {
                 kinds = ["t2.micro", "t2.small", "t3.micro", "t3.small", "t3.medium"]
@@ -1110,11 +1123,65 @@ fn read_or_modify(app: &App, ctx: &Context, action: &str, input: &Value) -> Resu
                     .map(str::to_owned)
                     .collect();
             }
-            let mut types = vec![];
+            let mut types: Vec<Value> = vec![];
             for kind in kinds {
+                if types.iter().any(|item| item["instanceType"] == kind) {
+                    continue;
+                }
                 let (cpus, memory) =
                     instance_size(&kind).ok_or_else(|| invalid("Unknown instance type"))?;
-                types.push(json!({"instanceType":kind,"currentGeneration":true,"freeTierEligible":kind.ends_with(".micro"),"supportedUsageClasses":["on-demand"],"supportedRootDeviceTypes":["ebs"],"supportedVirtualizationTypes":["hvm"],"burstablePerformanceSupported":true,"vCpuInfo":{"defaultVCpus":cpus,"defaultCores":1,"defaultThreadsPerCore":cpus},"memoryInfo":{"sizeInMiB":memory},"processorInfo":{"supportedArchitectures":["x86_64"]},"networkInfo":{"maximumNetworkInterfaces":if kind.ends_with(".micro"){2}else{3},"ipv4AddressesPerInterface":if kind.ends_with(".micro"){2}else{4},"ipv6Supported":true}}));
+                types.push(json!({"instanceType":kind,"currentGeneration":true,"freeTierEligible":kind.ends_with(".micro"),"supportedUsageClasses":["on-demand"],"supportedRootDeviceTypes":["ebs"],"supportedVirtualizationTypes":["hvm"],"burstablePerformanceSupported":true,"vCpuInfo":{"defaultVCpus":cpus,"defaultCores":1,"defaultThreadsPerCore":cpus},"memoryInfo":{"sizeInMiB":memory},"processorInfo":{"supportedArchitectures":["x86_64"]},"ebsInfo":{"ebsOptimizedSupport":"unsupported","encryptionSupport":"unsupported","nvmeSupport":"unsupported"},"placementGroupInfo":{"supportedStrategies":[]},"networkInfo":{"maximumNetworkInterfaces":if kind.ends_with(".micro"){2}else{3},"ipv4AddressesPerInterface":if kind.ends_with(".micro"){2}else{4},"ipv6Supported":true}}));
+            }
+            for filter in indexed(input, "Filter") {
+                let name = required(&filter, "Name")?;
+                let path = match name {
+                    "instance-type" => "/instanceType",
+                    "current-generation" => "/currentGeneration",
+                    "free-tier-eligible" => "/freeTierEligible",
+                    "burstable-performance-supported" => "/burstablePerformanceSupported",
+                    "supported-usage-class" => "/supportedUsageClasses",
+                    "supported-root-device-type" => "/supportedRootDeviceTypes",
+                    "supported-virtualization-type" => "/supportedVirtualizationTypes",
+                    "processor-info.supported-architecture" => {
+                        "/processorInfo/supportedArchitectures"
+                    }
+                    "memory-info.size-in-mib" => "/memoryInfo/sizeInMiB",
+                    "ebs-info.ebs-optimized-support" => "/ebsInfo/ebsOptimizedSupport",
+                    "ebs-info.encryption-support" => "/ebsInfo/encryptionSupport",
+                    "ebs-info.nvme-support" => "/ebsInfo/nvmeSupport",
+                    "vcpu-info.default-vcpus" => "/vCpuInfo/defaultVCpus",
+                    "vcpu-info.default-cores" => "/vCpuInfo/defaultCores",
+                    "vcpu-info.default-threads-per-core" => "/vCpuInfo/defaultThreadsPerCore",
+                    "network-info.maximum-network-interfaces" => {
+                        "/networkInfo/maximumNetworkInterfaces"
+                    }
+                    "network-info.ipv4-addresses-per-interface" => {
+                        "/networkInfo/ipv4AddressesPerInterface"
+                    }
+                    "network-info.ipv6-supported" => "/networkInfo/ipv6Supported",
+                    _ => return Err(invalid(&format!("Unsupported filter {name}"))),
+                };
+                let patterns = values(&filter, "Value")
+                    .into_iter()
+                    .map(|pattern| {
+                        glob::Pattern::new(&pattern).map_err(|_| invalid("Invalid filter pattern"))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                types.retain(|item| {
+                    item.pointer(path).is_some_and(|value| {
+                        let matches = |value: &Value| {
+                            let string = value
+                                .as_str()
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| value.to_string());
+                            patterns.iter().any(|pattern| pattern.matches(&string))
+                        };
+                        match value {
+                            Value::Array(items) => items.iter().any(matches),
+                            value => matches(value),
+                        }
+                    })
+                });
             }
             json!({"instanceTypeSet":types})
         }
