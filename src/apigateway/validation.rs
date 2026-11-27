@@ -39,11 +39,10 @@ pub(super) fn api(value: &Value) -> Result<(), Error> {
     {
         return Err(Error::unsupported("VPC endpoint IDs"));
     }
-    if let Some(v) = value.get("minimumCompressionSize").filter(|v| !v.is_null()) {
-        if v.as_u64().is_none_or(|v| v > 10 * 1024 * 1024) {
-            return Err(invalid("Invalid compression size"));
-        }
-        return Err(Error::unsupported("REST response compression"));
+    if let Some(v) = value.get("minimumCompressionSize").filter(|v| !v.is_null())
+        && v.as_u64().is_none_or(|v| v > 10 * 1024 * 1024)
+    {
+        return Err(invalid("Invalid compression size"));
     }
     if let Some(v) = value.get("policy") {
         serde_json::from_str::<Value>(v.as_str().ok_or_else(|| invalid("Invalid policy"))?)
@@ -387,7 +386,7 @@ pub(super) fn patch(value: &mut Value, input: &Value, allowed: &[&str]) -> Resul
             continue;
         }
         if parts == ["minimumCompressionSize"]
-            && op.get("value").is_none()
+            && (op["value"].is_null() || op["value"] == "")
             && matches!(op["op"].as_str(), Some("replace" | "remove"))
         {
             value

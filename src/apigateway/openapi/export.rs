@@ -69,6 +69,9 @@ pub(in crate::apigateway) fn export(
         document["x-amazon-apigateway-api-key-source"] = configuration["apiKeySource"].clone();
         document["x-amazon-apigateway-endpoint-configuration"] =
             json!({"disableExecuteApiEndpoint":configuration["disableExecuteApiEndpoint"]});
+        if let Some(size) = configuration["minimumCompressionSize"].as_u64() {
+            document["x-amazon-apigateway-minimum-compression-size"] = json!(size);
+        }
         if let Some(policy) = configuration["policy"].as_str() {
             document["x-amazon-apigateway-policy"] = serde_json::from_str(policy)?;
         }

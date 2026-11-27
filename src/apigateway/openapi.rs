@@ -117,7 +117,11 @@ pub(super) fn import(
         }
     }
     for (key, value) in settings.as_object().expect("settings") {
-        definition[key] = value.clone();
+        if key == "minimumCompressionSize" && value.is_null() {
+            definition.as_object_mut().expect("API").remove(key);
+        } else {
+            definition[key] = value.clone();
+        }
     }
     validation::api(&definition)?;
     let paths = document["paths"]

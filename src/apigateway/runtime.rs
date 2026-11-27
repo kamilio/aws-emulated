@@ -4,6 +4,7 @@ mod authorizer;
 #[cfg(any(feature = "sqs", feature = "dynamodb", feature = "stepfunctions"))]
 mod aws;
 mod cognito;
+mod compression;
 #[cfg(feature = "lambda")]
 mod lambda_custom;
 mod mapping;
@@ -75,6 +76,9 @@ pub async fn invoke(
     let request_id = uuid::Uuid::new_v4().to_string();
     let result=async{
         if body.len()>LIMIT{return Err(failure(StatusCode::PAYLOAD_TOO_LARGE,"Request exceeds 10 MiB"));}
+        let mut decoded_headers = headers.clone();
+        let body = compression::request(body, &mut decoded_headers)?;
+        let headers = &decoded_headers;
         let (aid,stage_name,path)=location(uri,headers)?;
         let (ctx,stage,snapshot,disabled)={
             let db=store.lock()?;
@@ -103,7 +107,7 @@ pub async fn invoke(
         request.api_key=usage::admit(store,&request,defined,snapshot["api"]["apiKeySource"].as_str().unwrap_or("HEADER"))?;
         request_validation::validate(&request,defined,&snapshot)?;
         let integration=defined.get("methodIntegration").ok_or_else(gateway)?;
-        if integration["type"]=="MOCK" {return mapping::mock(&request,&snapshot["api"],defined,integration);}
+        let response = if integration["type"]=="MOCK" {mapping::mock(&request,&snapshot["api"],defined,integration)} else {
         let mut target=required(integration,"uri")?.to_owned();
         for (key,value) in stage["variables"].as_object().expect("variables") {target=target.replace(&format!("${{stageVariables.{key}}}"),value.as_str().expect("variable"));}
         if target.contains("${stageVariables."){return Err(gateway());}
@@ -132,6 +136,8 @@ pub async fn invoke(
                 _=>Err(gateway()),
             }
         }).await.unwrap_or_else(|_|Err(failure(StatusCode::GATEWAY_TIMEOUT,"Endpoint request timed out")))
+        }?;
+        compression::response(response, method, headers, snapshot["api"]["minimumCompressionSize"].as_u64()).await
     }.await;
     let mut response = result.unwrap_or_else(error_response);
     response

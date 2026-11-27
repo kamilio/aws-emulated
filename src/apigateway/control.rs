@@ -30,6 +30,12 @@ pub(super) fn dispatch(
                 let root = id();
                 let mut value = input.clone();
                 let obj = value.as_object_mut().expect("input");
+                if obj
+                    .get("minimumCompressionSize")
+                    .is_some_and(Value::is_null)
+                {
+                    obj.remove("minimumCompressionSize");
+                }
                 for (k, v) in [
                     ("apiKeySource", json!("HEADER")),
                     ("binaryMediaTypes", json!([])),
