@@ -390,7 +390,7 @@ fn actions(
                         "Weighted network load balancer forwarding",
                     ));
                 }
-                if groups.len() == 1 {
+                if lb["Type"] == "network" {
                     action["TargetGroupArn"] = groups[0]["TargetGroupArn"].clone();
                 }
                 action["ForwardConfig"]["TargetGroups"] = json!(groups);
@@ -399,14 +399,20 @@ fn actions(
                     .is_some()
                 {
                     let config = &mut action["ForwardConfig"]["TargetGroupStickinessConfig"];
-                    if boolean(config, "Enabled", false)? {
-                        return Err(Error::unsupported("Sticky target-group forwarding"));
+                    let enabled = boolean(config, "Enabled", false)?;
+                    if enabled && lb["Type"] == "network" {
+                        return Err(Error::unsupported("Sticky network target-group forwarding"));
+                    }
+                    if enabled && config.get("DurationSeconds").is_none() {
+                        return Err(invalid(
+                            "DurationSeconds is required when group stickiness is enabled",
+                        ));
                     }
                     if config.get("DurationSeconds").is_some() {
                         config["DurationSeconds"] =
                             json!(integer(config, "DurationSeconds", 1, 1, 604800)?);
                     }
-                    config["Enabled"] = json!(false);
+                    config["Enabled"] = json!(enabled);
                 }
             } else {
                 required(action, "TargetGroupArn")?;

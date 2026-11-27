@@ -111,7 +111,16 @@ impl Store {
         connection.execute_batch("CREATE TABLE IF NOT EXISTS elbv2_resources (
             account TEXT NOT NULL,region TEXT NOT NULL,kind TEXT NOT NULL,arn TEXT NOT NULL,document TEXT NOT NULL,internal TEXT NOT NULL,
             PRIMARY KEY(account,region,kind,arn)
-        );")?;
+        );
+        CREATE TABLE IF NOT EXISTS elbv2_group_cookies (
+            token TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,load_balancer TEXT NOT NULL,target_group TEXT NOT NULL,
+            lb_kind TEXT NOT NULL DEFAULT 'loadbalancer' CHECK(lb_kind='loadbalancer'),
+            tg_kind TEXT NOT NULL DEFAULT 'targetgroup' CHECK(tg_kind='targetgroup'),
+            refreshed INTEGER NOT NULL,expires INTEGER NOT NULL,
+            FOREIGN KEY(account,region,lb_kind,load_balancer) REFERENCES elbv2_resources(account,region,kind,arn) ON DELETE CASCADE,
+            FOREIGN KEY(account,region,tg_kind,target_group) REFERENCES elbv2_resources(account,region,kind,arn) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS elbv2_group_cookie_expiry ON elbv2_group_cookies(expires);")?;
         #[cfg(all(feature = "elbv2", feature = "cloudwatch"))]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS elbv2_request_counts (
             account TEXT NOT NULL,region TEXT NOT NULL,load_balancer TEXT NOT NULL,target_group TEXT NOT NULL,

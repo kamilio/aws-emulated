@@ -433,6 +433,7 @@ async fn serve(
         let action = rule["Actions"][0].clone();
         (listener, settings, lb_settings, action)
     };
+    let mut sticky_cookie = None;
     let mut response = match text(&action, "Type") {
         "fixed-response" => {
             let config = &action["FixedResponseConfig"];
@@ -493,29 +494,15 @@ async fn serve(
         "forward" => {
             let (group, private) = {
                 let db = app.store.lock()?;
-                let groups = aws_mock::elbv2_catalog::forward_groups(&action);
-                let total = groups.iter().map(|(_, weight)| *weight).sum::<u64>();
-                if total == 0 {
-                    return Err(failure(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "No weighted target groups",
-                    ));
-                }
-                use rand::Rng;
-                let mut draw = rand::thread_rng().gen_range(0..total);
-                let selected = groups
-                    .iter()
-                    .find(|(_, weight)| {
-                        if draw < *weight {
-                            true
-                        } else {
-                            draw -= weight;
-                            false
-                        }
-                    })
-                    .expect("positive total weight")
-                    .0;
-                load(&db, &endpoint.ctx, "targetgroup", selected)?
+                let (selected, cookie) = super::forwarding::select(
+                    &db,
+                    &endpoint.ctx,
+                    required(&listener, "LoadBalancerArn")?,
+                    &action,
+                    headers,
+                )?;
+                sticky_cookie = cookie;
+                load(&db, &endpoint.ctx, "targetgroup", &selected)?
             };
             let active = list(&private, "targets")
                 .into_iter()
@@ -700,6 +687,24 @@ async fn serve(
             ));
         }
     };
+    if let Some(cookie) = sticky_cookie {
+        response.headers_mut().append(
+            "set-cookie",
+            format!("AWSALBTG={cookie}")
+                .parse()
+                .expect("stickiness cookie"),
+        );
+        if headers.contains_key("origin")
+            || super::forwarding::cookies(headers).any(|(name, _)| name == "AWSALBTGCORS")
+        {
+            response.headers_mut().append(
+                "set-cookie",
+                format!("AWSALBTGCORS={cookie}; SameSite=None; Secure")
+                    .parse()
+                    .expect("CORS cookie"),
+            );
+        }
+    }
     if listener_settings["attributes"]["routing.http.response.server.enabled"] != "false" {
         response
             .headers_mut()
@@ -718,6 +723,7 @@ fn probes(app: &App, limit: usize) -> Result<Vec<Probe>, Error> {
     let mut db = app.store.lock()?;
     let tx = db.transaction()?;
     let now = chrono::Utc::now().timestamp_millis();
+    tx.execute("DELETE FROM elbv2_group_cookies WHERE expires<=?1", [now])?;
     let rows = {
         let mut stmt = tx.prepare(
             "SELECT account,region,document,internal FROM elbv2_resources WHERE kind='targetgroup'",
