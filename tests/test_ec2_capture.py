@@ -64,6 +64,7 @@ def test_capture_boots_independent_root_and_data_disks(emulator, vm_tools, mode)
     api.terminate_instances(InstanceIds=[iid], Force=True)
     clone = api.run_instances(ImageId=captured, InstanceType='t3.micro', MinCount=1, MaxCount=1, SubnetId=subnet, SecurityGroupIds=[group])['Instances'][0]
     cid, target = clone['InstanceId'], clone['PublicIpAddress']
+    assert not api.describe_instance_attribute(InstanceId=cid, Attribute='userData')['UserData']
     api.get_waiter('instance_running').wait(InstanceIds=[cid], WaiterConfig={'Delay': 1, 'MaxAttempts': 180})
     assert json.loads(wait_application(target, api, cid))['root_identity'] == root_identity
     copied_data = clone['BlockDeviceMappings'][1]['Ebs']['VolumeId']
@@ -95,8 +96,10 @@ def test_capture_validation_and_mapping_overrides_are_atomic(emulator, vm_tools)
         with pytest.raises(ClientError): api.create_image(InstanceId=iid, Name='invalid-capture', BlockDeviceMappings=mappings)
         assert not api.describe_snapshots()['Snapshots']
         assert len(api.describe_images()['Images']) == 1  # Only the mapped image.
-    response = requests.post(endpoint, data={'Action': 'CreateImage', 'Version': '2016-11-15', 'InstanceId': iid, 'Name': 'invalid-boolean', 'NoReboot': 'sometimes'})
-    assert response.status_code == 400 and 'InvalidParameterValue' in response.text
+    def invalid_boolean(params, **kwargs): params['body']['NoReboot'] = 'sometimes'
+    api.meta.events.register('before-call.ec2.CreateImage', invalid_boolean)
+    try: rejected('InvalidParameterValue', api.create_image, InstanceId=iid, Name='invalid-boolean', NoReboot=False)
+    finally: api.meta.events.unregister('before-call.ec2.CreateImage', invalid_boolean)
     rejected('InvalidAMIID.NotFound', api.modify_image_attribute, ImageId=AMI, Description={'Value': 'cannot edit mapped images'})
     with sqlite3.connect(database) as db:
         db.execute("CREATE TRIGGER reject_image BEFORE INSERT ON ec2_resources WHEN NEW.kind='image' BEGIN SELECT RAISE(ABORT,'injected'); END")

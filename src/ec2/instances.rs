@@ -1016,7 +1016,10 @@ fn read_or_modify(app: &App, ctx: &Context, action: &str, input: &Value) -> Resu
             let field = required(input, "Attribute")?;
             match field {
                 "userData" => {
-                    json!({"instanceId":id,"userData":{"value":base64::engine::general_purpose::STANDARD.encode(text(&attrs,"userData"))}})
+                    let data = text(&attrs, "userData");
+                    let value = (!data.is_empty())
+                        .then(|| base64::engine::general_purpose::STANDARD.encode(data));
+                    json!({"instanceId":id,"userData":{"value":value}})
                 }
                 "disableApiTermination"
                 | "disableApiStop"
