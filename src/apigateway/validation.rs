@@ -347,12 +347,13 @@ pub(super) fn patch(value: &mut Value, input: &Value, allowed: &[&str]) -> Resul
                 .remove("minimumCompressionSize");
             continue;
         }
-        // Terraform clears this optional ID with replace and no value.
-        if parts == ["requestValidatorId"] && op["op"] == "replace" && op["value"].is_null() {
-            value
-                .as_object_mut()
-                .expect("method")
-                .remove("requestValidatorId");
+        // Terraform clears these optional method fields with replace and no value.
+        if parts.len() == 1
+            && ["requestValidatorId", "operationName"].contains(&parts[0].as_str())
+            && op["op"] == "replace"
+            && op["value"].is_null()
+        {
+            value.as_object_mut().expect("method").remove(&parts[0]);
             continue;
         }
         let key = parts.last().expect("path");

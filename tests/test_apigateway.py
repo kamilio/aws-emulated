@@ -51,6 +51,10 @@ def test_rest_control_scope_pagination_tags_atomicity_and_restart(emulator, back
     error('BadRequestException', api.delete_deployment, restApiId=aid, deploymentId=did)
     error('NotImplemented', api.update_method, restApiId=aid, resourceId=resource, httpMethod='ANY', patchOperations=[{'op':'replace','path':'/authorizationType','value':'AWS_IAM'}])
     assert api.get_method(restApiId=aid, resourceId=resource, httpMethod='ANY')['authorizationType'] == 'NONE'
+    api.update_method(restApiId=aid,resourceId=resource,httpMethod='ANY',patchOperations=[{'op':'replace','path':'/operationName','value':'Orders'}])
+    cleared=api.update_method(restApiId=aid,resourceId=resource,httpMethod='ANY',patchOperations=[{'op':'replace','path':'/operationName'}])
+    assert 'operationName' not in cleared
+
     with sqlite3.connect(database) as db:
         db.execute("CREATE TRIGGER reject_rest_write BEFORE UPDATE ON rest_gateway_resources BEGIN SELECT RAISE(FAIL,'REST write failed'); END")
     error('InternalError', api.update_stage, restApiId=aid, stageName='prod', patchOperations=[{'op':'replace','path':'/variables/environment','value':'lost'}])
@@ -58,6 +62,7 @@ def test_rest_control_scope_pagination_tags_atomicity_and_restart(emulator, back
     assert api.get_stage(restApiId=aid, stageName='prod')['variables'] == {'environment':'first'}
     process.kill(); process.wait(timeout=10); start(emulator)
     assert api.get_rest_api(restApiId=aid)['tags'] == {'Environment':'updated'}
+    assert 'operationName' not in api.get_method(restApiId=aid,resourceId=resource,httpMethod='ANY')
     assert api.get_deployment(restApiId=aid, deploymentId=did)['apiSummary']['/{proxy+}']['ANY']['authorizationType'] == 'NONE'
     assert api.get_resources(restApiId=aid,position=token,limit=1)['items'] == nodes[1]['items']
     api.delete_rest_api(restApiId=aid)
