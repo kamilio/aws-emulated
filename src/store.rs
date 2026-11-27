@@ -145,6 +145,7 @@ impl Store {
                 created INTEGER NOT NULL,
                 configuration TEXT NOT NULL
             );
+            UPDATE s3_buckets SET region='eu-west-1' WHERE region='EU';
             CREATE TABLE IF NOT EXISTS s3_objects (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 bucket TEXT NOT NULL REFERENCES s3_buckets(name) ON DELETE CASCADE,

@@ -235,6 +235,11 @@ fn dispatch(
                     .unwrap_or(&ctx.region)
                     .to_owned()
             };
+            let location = if location == "EU" {
+                "eu-west-1"
+            } else {
+                &location
+            };
             let mut configuration = json!({});
             if !body.is_empty() {
                 let document = xml(body)?;
