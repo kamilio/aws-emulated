@@ -264,17 +264,36 @@ pub(super) fn vendor(app: &App, instance: &Value, attrs: &Value) -> Result<Strin
     let resolver_install = String::new();
     #[cfg(feature = "route53")]
     let resolver_install = if app.dns_address.is_some() && attrs["dnsResolver"] == true {
-        let source = include_str!("resolver_guest.py").replace(
-            "__BACKEND__",
-            &serde_json::to_string(&url.replace("/imds", "/dns"))?,
-        );
+        let mut addresses = vec!["169.254.169.253", "fd00:ec2::253"];
+        if let Some(address) = attrs["vpcDns"].as_str() {
+            addresses.push(address);
+        }
+        let source = include_str!("resolver_guest.py")
+            .replace(
+                "__BACKEND__",
+                &serde_json::to_string(&url.replace("/imds", "/dns"))?,
+            )
+            .replace("__ADDRESSES__", &serde_json::to_string(&addresses)?);
+        let commands = addresses
+            .iter()
+            .map(|address| {
+                format!(
+                    "ExecStartPre=/usr/bin/env ip {}address replace {address}/{} dev lo\n",
+                    if address.contains(':') { "-6 " } else { "" },
+                    if address.contains(':') { 128 } else { 32 },
+                )
+            })
+            .collect::<String>();
+        let unit = serde_json::to_string(&format!(
+            "[Unit]\nDescription=Local VPC DNS transport\nDefaultDependencies=no\nAfter=local-fs.target\n[Service]\n{commands}ExecStart=/usr/bin/python3 /var/lib/aws-emulated/resolver.py\nRestart=always\n[Install]\nWantedBy=multi-user.target\n"
+        ))?;
         let source = base64::engine::general_purpose::STANDARD.encode(source);
         format!(
             r#"
 resolver=root/'resolver.py'
 resolver.write_bytes(base64.b64decode('{source}'))
 resolver.chmod(0o600)
-pathlib.Path('/etc/systemd/system/aws-emulated-resolver.service').write_text('[Unit]\nDescription=Local VPC DNS transport\nDefaultDependencies=no\nAfter=local-fs.target\n[Service]\nExecStartPre=/usr/bin/env ip address replace 169.254.169.253/32 dev lo\nExecStart=/usr/bin/python3 /var/lib/aws-emulated/resolver.py\nRestart=always\n[Install]\nWantedBy=multi-user.target\n')
+pathlib.Path('/etc/systemd/system/aws-emulated-resolver.service').write_text({unit})
 subprocess.run(['systemctl','daemon-reload'],check=True)
 subprocess.run(['systemctl','enable','--now','aws-emulated-resolver.service'],check=True)
 "#

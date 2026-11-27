@@ -1,9 +1,11 @@
 # DNS transport only. The Rust backend selects zones in this instance's scope.
 import http.client
+import socket
 import socketserver
 import struct
 import threading
 from urllib.parse import urlsplit
+from contextlib import ExitStack
 
 backend = urlsplit(__BACKEND__)
 
@@ -67,6 +69,20 @@ class TCPServer(socketserver.ThreadingTCPServer):
     allow_reuse_address = True
 
 
-with UDPServer(('169.254.169.253', 53), UDPHandler) as udp, TCPServer(('169.254.169.253', 53), TCPHandler) as tcp:
-    threading.Thread(target=udp.serve_forever, daemon=True).start()
-    tcp.serve_forever()
+class UDP6Server(UDPServer):
+    address_family = socket.AF_INET6
+
+
+class TCP6Server(TCPServer):
+    address_family = socket.AF_INET6
+
+
+with ExitStack() as stack:
+    servers = []
+    for address in __ADDRESSES__:
+        udp, tcp = (UDP6Server, TCP6Server) if ':' in address else (UDPServer, TCPServer)
+        servers.extend([stack.enter_context(udp((address, 53), UDPHandler)),
+                        stack.enter_context(tcp((address, 53), TCPHandler))])
+    for server in servers[:-1]:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+    servers[-1].serve_forever()

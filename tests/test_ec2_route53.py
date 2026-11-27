@@ -33,9 +33,9 @@ def lookup(connection,name,fetch=False):
     return body
 
 
-def packet(connection,name,kind='A',tcp=False,edns=False):
+def packet(connection,name,kind='A',tcp=False,edns=False,server='169.254.169.253'):
     message=dns.message.make_query(name,kind,use_edns=edns,payload=4096)
-    connection.request('POST','/packet',json.dumps({'packet':base64.b64encode(message.to_wire()).decode(),'tcp':tcp}),{'Content-Type':'application/json'})
+    connection.request('POST','/packet',json.dumps({'packet':base64.b64encode(message.to_wire()).decode(),'tcp':tcp,'server':server}),{'Content-Type':'application/json'})
     response=connection.getresponse();body=json.loads(response.read());assert response.status==200,body
     answer=dns.message.from_wire(base64.b64decode(body['packet']))
     assert answer.id==message.id
@@ -78,7 +78,8 @@ def test_guest_private_dns_scope_live_records_protocols_flags_and_recovery(emula
         assert lookup(first,'external.private.test')['addresses']
         # Both protocols use the guest resolver. Unrelated names use QEMU's upstream.
         for tcp in [False,True]:
-            assert values(packet(first,'api.private.test',tcp=tcp))=={'127.0.0.1'}
+            for server in ['169.254.169.253','10.99.0.2','fd00:ec2::253']:
+                assert values(packet(first,'api.private.test',tcp=tcp,server=server))=={'127.0.0.1'}
             assert values(packet(first,'v6.private.test','AAAA',tcp=tcp))=={'2001:db8::1'}
             assert values(packet(first,'_db._tcp.private.test','SRV',tcp=tcp))=={'1 1 8080 api.private.test.'}
             assert packet(first,'example.com',tcp=tcp).answer

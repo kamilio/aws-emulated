@@ -704,6 +704,11 @@ async fn run(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<Value, Erro
         #[cfg(feature = "route53")]
         if app.dns_address.is_some() {
             attrs["dnsResolver"] = json!(true);
+            let vpc = load(&tx, ctx, "vpc", text(&subnet, "vpcId"))?;
+            attrs["vpcDns"] = json!(
+                std::net::Ipv4Addr::from(u32::from(cidr(text(&vpc, "cidrBlock"))?.network()) + 2)
+                    .to_string()
+            );
         }
         attrs["cpuCredits"] = match credits {
             Some(credits) => json!(credits),

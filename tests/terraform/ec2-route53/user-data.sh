@@ -49,8 +49,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
   try:
    data=json.loads(self.rfile.read(int(self.headers['Content-Length'])))
    tcp=data.get('tcp',False);packet=base64.b64decode(data['packet'])
-   with socket.socket(socket.AF_INET,socket.SOCK_STREAM if tcp else socket.SOCK_DGRAM) as stream:
-    stream.settimeout(12);stream.connect(('169.254.169.253',53))
+   server=data.get('server','169.254.169.253')
+   with socket.socket(socket.AF_INET6 if ':' in server else socket.AF_INET,socket.SOCK_STREAM if tcp else socket.SOCK_DGRAM) as stream:
+    stream.settimeout(12);stream.connect((server,53))
     if tcp:
      stream.sendall(struct.pack('!H',len(packet))+packet);reply=read_exact(stream,struct.unpack('!H',read_exact(stream,2))[0])
     else:stream.send(packet);reply=stream.recv(65535)
