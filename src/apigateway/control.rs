@@ -287,6 +287,7 @@ fn resource_control(
                         "requestParameters",
                         "requestTemplates",
                         "contentHandling",
+                        "credentials",
                     ],
                 )?;
                 validation::integration(&value, &defined)?;
@@ -313,7 +314,7 @@ fn resource_control(
     if p.get(6) == Some(&"integration") && p.get(7) == Some(&"responses") && p.len() == 9 {
         let code = p[8];
         let integration = defined.get_mut("methodIntegration").ok_or_else(missing)?;
-        if !matches!(integration["type"].as_str(), Some("MOCK" | "HTTP")) {
+        if !matches!(integration["type"].as_str(), Some("MOCK" | "HTTP" | "AWS")) {
             return Err(Error::unsupported("Proxy integration response mappings"));
         }
         let current = integration["integrationResponses"].get(code).cloned();

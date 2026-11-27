@@ -4,6 +4,8 @@ mod authorizer;
 mod cognito;
 mod mapping;
 mod request_validation;
+#[cfg(feature = "sqs")]
+mod sqs;
 mod template;
 #[cfg(feature = "lambda")]
 use base64::engine::general_purpose::STANDARD;
@@ -59,6 +61,7 @@ fn gateway() -> Error {
 #[allow(clippy::too_many_arguments)]
 pub async fn invoke(
     store: &Store,
+    #[cfg(feature = "sqs")] messages: &tokio::sync::Notify,
     #[cfg(feature = "lambda")] runtimes: &std::sync::Arc<crate::lambda::Runtimes>,
     endpoint: &str,
     peer: SocketAddr,
@@ -105,6 +108,12 @@ pub async fn invoke(
         tokio::time::timeout(timeout,async{
             match integration["type"].as_str(){
                 Some("HTTP_PROXY"|"HTTP")=>http(&request,&snapshot["api"],defined,integration,target).await,
+                Some("AWS")=>{
+                    #[cfg(feature="sqs")]
+                    {sqs::invoke(store,messages,&request,&snapshot["api"],defined,integration,&target).await}
+                    #[cfg(not(feature="sqs"))]
+                    {Err(failure(StatusCode::NOT_IMPLEMENTED,"SQS module is disabled"))}
+                }
                 Some("AWS_PROXY")=>{
                     #[cfg(feature="lambda")]
                     {lambda(store,runtimes,&request,&snapshot["api"],&target).await}
@@ -246,13 +255,12 @@ fn mapped(request: &Request<'_>, source: &str, raw_path: bool) -> Option<String>
         .and_then(|v| v.strip_suffix('\''))
         .map(str::to_owned)
 }
-async fn http(
+fn integration_request(
     request: &Request<'_>,
     api: &Value,
-    method_definition: &Value,
     integration: &Value,
     mut target: String,
-) -> Result<Response, Error> {
+) -> Result<(Method, url::Url, HeaderMap, Bytes), Error> {
     let proxy = integration["type"] == "HTTP_PROXY";
     let body = if proxy {
         request.body.clone()
@@ -337,6 +345,16 @@ async fn http(
     );
     headers.insert("x-forwarded-proto", "http".parse().expect("protocol"));
     headers.insert("via", "1.1 AmazonAPIGateway".parse().expect("via"));
+    Ok((method, target, headers, body))
+}
+async fn http(
+    request: &Request<'_>,
+    api: &Value,
+    method_definition: &Value,
+    integration: &Value,
+    target: String,
+) -> Result<Response, Error> {
+    let (method, target, headers, body) = integration_request(request, api, integration, target)?;
     let client = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
@@ -344,7 +362,7 @@ async fn http(
         .map_err(|_| gateway())?;
     let response =
         crate::gateway::forward(client.request(method, target).headers(headers).body(body)).await?;
-    if proxy {
+    if integration["type"] == "HTTP_PROXY" {
         return Ok(response);
     }
     let (parts, body) = response.into_parts();

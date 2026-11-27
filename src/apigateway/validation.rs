@@ -143,10 +143,10 @@ pub(super) fn lambda_arn(uri: &str) -> Result<&str, Error> {
 pub(super) fn integration(value: &Value, method: &Value) -> Result<(), Error> {
     if !matches!(
         value["type"].as_str(),
-        Some("HTTP" | "HTTP_PROXY" | "AWS_PROXY" | "MOCK")
+        Some("HTTP" | "HTTP_PROXY" | "AWS" | "AWS_PROXY" | "MOCK")
     ) {
         return Err(Error::unsupported(
-            "REST integration type; MOCK, HTTP, HTTP_PROXY and Lambda AWS_PROXY are supported",
+            "REST integration type; MOCK, HTTP, HTTP_PROXY, SQS AWS and Lambda AWS_PROXY are supported",
         ));
     }
     if value["type"] == "MOCK" {
@@ -168,6 +168,11 @@ pub(super) fn integration(value: &Value, method: &Value) -> Result<(), Error> {
                 || parsed.fragment().is_some()
             {
                 return Err(invalid("Invalid integration URI"));
+            }
+        } else if value["type"] == "AWS" {
+            sqs_uri(uri)?;
+            if value["httpMethod"] != "POST" {
+                return Err(invalid("SQS integrations require POST"));
             }
         } else {
             lambda_arn(uri)?;
@@ -191,10 +196,20 @@ pub(super) fn integration(value: &Value, method: &Value) -> Result<(), Error> {
     ) {
         return Err(invalid("Invalid passthrough behavior"));
     }
-    for key in ["credentials", "tlsConfig", "integrationTarget"] {
+    for key in ["tlsConfig", "integrationTarget"] {
         if value.get(key).is_some() {
             return Err(Error::unsupported(key));
         }
+    }
+    if let Some(credentials) = value.get("credentials") {
+        if value["type"] != "AWS" {
+            return Err(Error::unsupported("Integration credentials"));
+        }
+        role_account(
+            credentials
+                .as_str()
+                .ok_or_else(|| invalid("Invalid integration credentials"))?,
+        )?;
     }
     if value
         .get("responseTransferMode")
@@ -202,13 +217,13 @@ pub(super) fn integration(value: &Value, method: &Value) -> Result<(), Error> {
     {
         return Err(Error::unsupported("Streaming REST responses"));
     }
-    if matches!(value["type"].as_str(), Some("MOCK" | "HTTP")) {
+    if matches!(value["type"].as_str(), Some("MOCK" | "HTTP" | "AWS")) {
         content_handling(value)?;
     } else if value.get("contentHandling").is_some() {
         return Err(Error::unsupported("Proxy integration content handling"));
     }
     templates(value, "requestTemplates")?;
-    if !matches!(value["type"].as_str(), Some("MOCK" | "HTTP"))
+    if !matches!(value["type"].as_str(), Some("MOCK" | "HTTP" | "AWS"))
         && value["requestTemplates"]
             .as_object()
             .is_some_and(|v| !v.is_empty())
@@ -378,8 +393,13 @@ pub(super) fn patch(value: &mut Value, input: &Value, allowed: &[&str]) -> Resul
         }
         // Terraform clears these optional method fields with replace and no value.
         if parts.len() == 1
-            && ["requestValidatorId", "operationName", "contentHandling"]
-                .contains(&parts[0].as_str())
+            && [
+                "requestValidatorId",
+                "operationName",
+                "contentHandling",
+                "credentials",
+            ]
+            .contains(&parts[0].as_str())
             && op["op"] == "replace"
             && op["value"].is_null()
         {
@@ -512,4 +532,45 @@ fn content_handling(value: &Value) -> Result<(), Error> {
         return Err(invalid("Invalid content handling strategy"));
     }
     Ok(())
+}
+
+// The service field of API Gateway's integration ARN names the local service.
+// It is never treated as a URL or an outbound AWS endpoint.
+pub(super) fn sqs_uri(uri: &str) -> Result<(&str, &str, &str), Error> {
+    let p: Vec<_> = uri.splitn(6, ':').collect();
+    if p.len() != 6
+        || p[0] != "arn"
+        || !["aws", "aws-cn", "aws-us-gov"].contains(&p[1])
+        || p[2] != "apigateway"
+        || p[4] != "sqs"
+    {
+        return Err(Error::unsupported(
+            "AWS integration URI; only SQS is supported",
+        ));
+    }
+    let (mode, target) = p[5]
+        .split_once('/')
+        .ok_or_else(|| invalid("Invalid SQS integration URI"))?;
+    if !["path", "action"].contains(&mode)
+        || (mode == "action" && target.split('&').next().is_none_or(str::is_empty))
+        || target.contains('#')
+    {
+        return Err(invalid("Invalid SQS integration URI"));
+    }
+    Ok((p[3], mode, target))
+}
+pub(super) fn role_account(arn: &str) -> Result<&str, Error> {
+    let p: Vec<_> = arn.splitn(6, ':').collect();
+    if p.len() != 6
+        || p[0] != "arn"
+        || !["aws", "aws-cn", "aws-us-gov"].contains(&p[1])
+        || p[2] != "iam"
+        || !p[3].is_empty()
+        || p[4].len() != 12
+        || !p[4].bytes().all(|b| b.is_ascii_digit())
+        || !p[5].strip_prefix("role/").is_some_and(|v| !v.is_empty())
+    {
+        return Err(invalid("Integration credentials must be an IAM role ARN"));
+    }
+    Ok(p[4])
 }

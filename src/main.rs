@@ -1063,6 +1063,8 @@ async fn dispatch(
     if aws_mock::apigateway::is_invocation(&uri, &headers) {
         return aws_mock::apigateway::invoke(
             &app.store,
+            #[cfg(feature = "sqs")]
+            &app.messages,
             #[cfg(feature = "lambda")]
             &app.functions,
             &app.endpoint,
