@@ -29,7 +29,7 @@ def start(emulator, vm_tools):
 def lookup(connection,name,fetch=False):
     connection.request('GET','/lookup?'+urlencode({'name':name,'fetch':str(fetch).lower()}))
     response=connection.getresponse();body=json.loads(response.read());assert response.status==200,body
-    assert body['metadata_checks']['failures']==0,body
+    assert body['metadata_checks']['failures']==0 and 'error' not in body,body
     return body
 
 
@@ -84,7 +84,7 @@ def test_guest_private_dns_scope_live_records_protocols_flags_and_recovery(emula
             assert values(packet(first,'_db._tcp.private.test','SRV',tcp=tcp))=={'1 1 8080 api.private.test.'}
             assert packet(first,'example.com',tcp=tcp).answer
             missing=packet(first,'absent.private.test',tcp=tcp)
-            assert missing.rcode()==dns.rcode.NXDOMAIN and missing.authority[0].rdtype==dns.rdatatype.SOA
+            assert missing.rcode()==dns.rcode.NXDOMAIN and missing.authority[0].rdtype==dns.rdatatype.SOA and missing.authority[0].name.to_text()=='private.test.'
             empty=packet(first,'api.private.test','TXT',tcp=tcp)
             assert empty.rcode()==dns.rcode.NOERROR and not empty.answer and empty.authority
         large=record('large.private.test','TXT',tuple('"'+str(n)+'.'+'x'*180+'"' for n in range(16)))
@@ -93,6 +93,10 @@ def test_guest_private_dns_scope_live_records_protocols_flags_and_recovery(emula
         assert truncated.flags&dns.flags.TC and truncated.flags&dns.flags.RA and not truncated.flags&dns.flags.AA
         assert len(values(packet(first,'large.private.test','TXT',tcp=True)))==16
         assert len(values(packet(first,'large.private.test','TXT',edns=True)))==16
+        change(r53,zone,('CREATE',record('missing-alias.private.test','CNAME',('absent.private.test.',))),('CREATE',record('loop.private.test','CNAME',('loop.private.test.',))))
+        negative=packet(first,'missing-alias.private.test')
+        assert negative.rcode()==dns.rcode.NXDOMAIN and values(negative)=={'absent.private.test.'} and negative.authority[0].name.to_text()=='private.test.'
+        assert packet(first,'loop.private.test').rcode()==dns.rcode.SERVFAIL
         # Public data must not override a matching private parent, even if more specific.
         public=r53.create_hosted_zone(Name='deep.private.test',CallerReference='public-child')['HostedZone']['Id'];zones.append((r53,public))
         change(r53,public,('CREATE',record('app.deep.private.test',values=('192.0.2.9',))))
@@ -106,9 +110,9 @@ def test_guest_private_dns_scope_live_records_protocols_flags_and_recovery(emula
         assert packet(first,'app.deep.private.test').rcode()==dns.rcode.NXDOMAIN
         # A separate account's public zone must not leak into either guest scope.
         other=client(endpoint,key='222222222222')
-        hidden=other.create_hosted_zone(Name='private.test',CallerReference='other-account')['HostedZone']['Id'];zones.append((other,hidden))
-        change(other,hidden,('CREATE',record('hidden.private.test',values=('192.0.2.222',))))
-        assert packet(first,'hidden.private.test').rcode()==dns.rcode.NXDOMAIN
+        hidden=other.create_hosted_zone(Name='account-scope.invalid',CallerReference='other-account')['HostedZone']['Id'];zones.append((other,hidden))
+        change(other,hidden,('CREATE',record('hidden.account-scope.invalid',values=('192.0.2.222',))))
+        assert packet(first,'hidden.account-scope.invalid').rcode()==dns.rcode.NXDOMAIN
         # Settings are read per query. Disable private zones, then disable the resolver entirely.
         ec2.modify_vpc_attribute(VpcId=networks[0][0],EnableDnsHostnames={'Value':False})
         assert values(packet(first,'app.deep.private.test'))=={'192.0.2.9'}
@@ -116,6 +120,10 @@ def test_guest_private_dns_scope_live_records_protocols_flags_and_recovery(emula
         assert packet(first,'example.com').rcode()==dns.rcode.SERVFAIL
         ec2.modify_vpc_attribute(VpcId=networks[0][0],EnableDnsSupport={'Value':True})
         ec2.modify_vpc_attribute(VpcId=networks[0][0],EnableDnsHostnames={'Value':True})
+        private_ip=instance(ec2,guests[0])['PrivateIpAddress']
+        change(r53,zone,('UPSERT',record('api.private.test',values=(private_ip,),ttl=0)))
+        direct=lookup(first,'alias.private.test',fetch=True)
+        assert direct['addresses']==[private_ip] and direct['application']['identity']==before[0]['identity'],direct
         change(r53,zone,('UPSERT',record('api.private.test',values=('127.0.0.3',),ttl=0)))
         found=lookup(first,'alias.private.test',fetch=True)
         assert found['addresses']==['127.0.0.3'] and found['application']['identity']==before[0]['identity'],found
