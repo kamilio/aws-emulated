@@ -1,4 +1,5 @@
 import json
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -15,13 +16,18 @@ from test_route53 import client as dns_client
 from test_route53_dns import query,values
 
 
-def test_terraform_dns_tls_autoscaling_real_private_apps_restart_destroy(emulator,vm_tools,tmp_path):
+@pytest.mark.parametrize('version', ['6.70.0', '6.74.0'])
+def test_terraform_dns_tls_autoscaling_real_private_apps_restart_destroy(emulator,vm_tools,tmp_path,version):
     terraform=shutil.which('terraform') or str(Path('.tools/terraform').resolve())
     if not Path(terraform).is_file():pytest.skip('Terraform is required')
     qemu,qemu_img,image=vm_tools;dns_port=free_port();port=free_port()
-    process,endpoint,_=emulator('--qemu',qemu,'--qemu-img',qemu_img,'--ec2-image',f'{AMI}={image}','--dns-bind',f'127.0.0.1:{dns_port}')
+    binary=os.environ.get('AWS_MOCK_LOCAL_ENVIRONMENT_BINARY')
+    process,endpoint,_=emulator('--qemu',qemu,'--qemu-img',qemu_img,'--ec2-image',f'{AMI}={image}','--dns-bind',f'127.0.0.1:{dns_port}',executable=binary)
     api=elb_client(endpoint);asg=scaling_client(endpoint);ec2=ec2_client(endpoint);acm=acm_client(endpoint);route53=dns_client(endpoint)
     work=tmp_path/'terraform';shutil.copytree('tests/terraform/local-environment',work)
+    if version != '6.70.0':
+        main=work/'main.tf';main.write_text(main.read_text().replace('= 6.70.0','= '+version))
+        shutil.copyfile(Path('tests/terraform/provider-compatibility')/(version+'.lock.hcl'),work/'.terraform.lock.hcl')
     def run(*args):
         result=subprocess.run([terraform,args[0],'-input=false','-no-color',*args[1:]],cwd=work,text=True,capture_output=True,timeout=300)
         assert result.returncode==0,(result.stdout+result.stderr)[-10000:]
@@ -46,7 +52,7 @@ def test_terraform_dns_tls_autoscaling_real_private_apps_restart_destroy(emulato
     variables+=['-var=greeting=version-two','-var=capacity=2'];run('apply','-auto-approve',*variables)
     healthy(2);assert {greeting() for _ in range(4)}=={'version-one','version-two'}
     before={i['InstanceId'] for i in asg.describe_auto_scaling_groups(AutoScalingGroupNames=[first['group_name']])['AutoScalingGroups'][0]['Instances']}
-    process.kill();process.wait(timeout=10);emulator();healthy(2)
+    process.kill();process.wait(timeout=10);emulator(executable=binary);healthy(2)
     def greetings():
         try:return {greeting() for _ in range(4)}
         except (OSError,ValueError):return set()
