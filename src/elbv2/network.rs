@@ -121,7 +121,7 @@ async fn forward<I: AsyncRead + AsyncWrite + Unpin>(
     }
 }
 
-async fn copy<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+pub(super) async fn copy<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     mut reader: R,
     mut writer: W,
     activity: &Notify,

@@ -7,15 +7,15 @@ use std::{collections::BTreeMap, sync::Mutex};
 type Target = (String, String, String, u64);
 #[derive(Default)]
 pub(super) struct Requests {
-    state: Mutex<State>,
+    state: Arc<Mutex<State>>,
 }
 #[derive(Default)]
 struct State {
     active: BTreeMap<Target, usize>,
     next: BTreeMap<(String, String), u64>,
 }
-pub(super) struct InFlight<'a> {
-    requests: &'a Requests,
+pub(super) struct InFlight {
+    state: Arc<Mutex<State>>,
     target: Target,
 }
 impl Requests {
@@ -29,14 +29,14 @@ impl Requests {
             .retain(|(lb, group), _| resources.contains(lb) && resources.contains(group));
         Ok(())
     }
-    pub fn select<'a>(
-        &'a self,
+    pub fn select(
+        &self,
         lb: &str,
         group: &str,
         candidates: &[&Value],
         algorithm: &str,
         pinned: Option<usize>,
-    ) -> Result<(usize, InFlight<'a>), Error> {
+    ) -> Result<(usize, InFlight), Error> {
         let keys = candidates
             .iter()
             .map(|row| {
@@ -84,16 +84,15 @@ impl Requests {
         Ok((
             index,
             InFlight {
-                requests: self,
+                state: self.state.clone(),
                 target,
             },
         ))
     }
 }
-impl Drop for InFlight<'_> {
+impl Drop for InFlight {
     fn drop(&mut self) {
         let mut state = self
-            .requests
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);

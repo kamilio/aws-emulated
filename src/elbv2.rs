@@ -8,6 +8,7 @@ mod runtime;
 mod selection;
 mod stickiness;
 mod tls;
+mod websocket;
 pub(crate) use runtime::{Listeners, monitor, restore};
 
 use crate::{App, ec2};

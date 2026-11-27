@@ -2,7 +2,7 @@ use super::*;
 use axum::{
     Extension, Router,
     body::Bytes,
-    extract::{ConnectInfo, DefaultBodyLimit, State},
+    extract::{ConnectInfo, DefaultBodyLimit, FromRequest, State},
     http::{HeaderMap, Method, StatusCode, Uri},
     response::{IntoResponse, Response},
 };
@@ -47,10 +47,12 @@ impl Listeners {
         let id = required(listener, "ListenerArn")?.to_owned();
         let socket = tokio::net::TcpListener::from_std(socket)
             .map_err(|e| Error::internal(e.to_string()))?;
+        let (shutdown, closed) = tokio::sync::watch::channel(());
         let state = Arc::new(Endpoint {
             app: Arc::downgrade(app),
             ctx,
             listener: id.clone(),
+            closed,
             sequence: AtomicU64::new(0),
         });
         let router = Router::new()
@@ -58,6 +60,7 @@ impl Listeners {
             .layer(DefaultBodyLimit::max(LIMIT))
             .with_state(state.clone());
         let task = tokio::spawn(async move {
+            let _shutdown = shutdown;
             let mut connections = tokio::task::JoinSet::new();
             loop {
                 tokio::select! {
@@ -146,7 +149,7 @@ where
         hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new());
     let builder = if http2 { builder } else { builder.http1_only() };
     if let Err(error) = builder
-        .serve_connection(
+        .serve_connection_with_upgrades(
             hyper_util::rt::TokioIo::new(stream),
             hyper_util::service::TowerToHyperService::new(router),
         )
@@ -159,6 +162,7 @@ struct Endpoint {
     app: Weak<App>,
     ctx: Context,
     listener: String,
+    closed: tokio::sync::watch::Receiver<()>,
     sequence: AtomicU64,
 }
 pub(crate) fn restore(app: &Arc<App>) -> Result<(), Error> {
@@ -362,11 +366,25 @@ async fn invoke(
     State(endpoint): State<Arc<Endpoint>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Extension(scheme): Extension<axum::http::uri::Scheme>,
-    method: Method,
-    uri: Uri,
-    mut headers: HeaderMap,
-    body: Bytes,
+    mut request: axum::extract::Request,
 ) -> Response {
+    let websocket = match super::websocket::requested(&request) {
+        Ok(value) => value,
+        Err(error) => return (error.status, error.message).into_response(),
+    };
+    let upgrade = websocket.then(|| hyper::upgrade::on(&mut request));
+    let (method, uri, mut headers) = (
+        request.method().clone(),
+        request.uri().clone(),
+        request.headers().clone(),
+    );
+    let body = match Bytes::from_request(request, &()).await {
+        Ok(body) => body,
+        Err(rejection) => return rejection.into_response(),
+    };
+    if websocket && !body.is_empty() {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
     if let Some(authority) = uri.authority() {
         match authority.as_str().parse() {
             Ok(host) => {
@@ -385,7 +403,7 @@ async fn invoke(
         (method, scheme),
         &uri,
         &headers,
-        body,
+        (body, upgrade),
     )
     .await;
     match result {
@@ -396,7 +414,7 @@ async fn invoke(
         }
     }
 }
-fn failure(status: StatusCode, message: &str) -> Error {
+pub(super) fn failure(status: StatusCode, message: &str) -> Error {
     let mut error = Error::new("LoadBalancerError", message);
     error.status = status;
     error
@@ -408,7 +426,7 @@ async fn serve(
     (method, scheme): (Method, axum::http::uri::Scheme),
     uri: &Uri,
     headers: &HeaderMap,
-    body: Bytes,
+    (body, mut upgrade): (Bytes, Option<hyper::upgrade::OnUpgrade>),
 ) -> Result<Response, Error> {
     let (listener, listener_settings, lb_settings, action) = {
         let db = app.store.lock()?;
@@ -434,6 +452,7 @@ async fn serve(
     };
     let mut sticky_cookie = None;
     let mut target_cookie = None;
+    let mut tunnel = None;
     let mut response = match text(&action, "Type") {
         "fixed-response" => {
             let config = &action["FixedResponseConfig"];
@@ -549,7 +568,7 @@ async fn serve(
                     .iter()
                     .position(|t| t["health"]["State"] == "healthy" && cookie.matches(&t["Target"]))
             });
-            let (index, _in_flight) = app.load_balancers.requests.select(
+            let (index, in_flight) = app.load_balancers.requests.select(
                 required(&listener, "LoadBalancerArn")?,
                 required(&group, "TargetGroupArn")?,
                 &candidates,
@@ -655,26 +674,42 @@ async fn serve(
                 let timeout = text(settings, "idle_timeout.timeout_seconds")
                     .parse::<u64>()
                     .unwrap_or(60);
-                let mut upstream = app
+                let websocket = upgrade.is_some();
+                if websocket {
+                    forwarded.insert("connection", "upgrade".parse().expect("upgrade"));
+                    forwarded.insert("upgrade", "websocket".parse().expect("websocket"));
+                }
+                let mut request = app
                     .load_balancers
                     .client
                     .request(method, &target_url)
                     .headers(forwarded)
                     .body(body)
-                    .timeout(Duration::from_secs(timeout))
-                    .send()
-                    .await
-                    .map_err(|e| {
-                        failure(
-                            if e.is_timeout() {
-                                StatusCode::GATEWAY_TIMEOUT
-                            } else {
-                                StatusCode::BAD_GATEWAY
-                            },
-                            "Target request failed",
-                        )
-                    })?;
+                    .timeout(Duration::from_secs(timeout));
+                if websocket {
+                    request = request.version(axum::http::Version::HTTP_11);
+                }
+                let mut upstream = request.send().await.map_err(|e| {
+                    failure(
+                        if e.is_timeout() {
+                            StatusCode::GATEWAY_TIMEOUT
+                        } else {
+                            StatusCode::BAD_GATEWAY
+                        },
+                        "Target request failed",
+                    )
+                })?;
                 let status = upstream.status();
+                let switching = status == StatusCode::SWITCHING_PROTOCOLS;
+                if switching {
+                    if !websocket {
+                        return Err(failure(
+                            StatusCode::BAD_GATEWAY,
+                            "Unexpected target upgrade",
+                        ));
+                    }
+                    super::websocket::validate_response(headers, upstream.headers())?;
+                }
                 let mut response_headers = upstream.headers().clone();
                 let remove = response_headers
                     .keys()
@@ -684,21 +719,39 @@ async fn serve(
                 for name in remove {
                     response_headers.remove(name);
                 }
-                let mut body = Vec::new();
-                while let Some(chunk) = upstream
-                    .chunk()
-                    .await
-                    .map_err(|_| failure(StatusCode::BAD_GATEWAY, "Target response failed"))?
-                {
-                    if body.len().saturating_add(chunk.len()) > LIMIT {
-                        return Err(failure(
-                            StatusCode::BAD_GATEWAY,
-                            "Target response exceeds local size limit",
-                        ));
+                if switching {
+                    response_headers.insert("connection", "upgrade".parse().expect("upgrade"));
+                    response_headers.insert("upgrade", "websocket".parse().expect("websocket"));
+                    let outgoing = upstream
+                        .upgrade()
+                        .await
+                        .map_err(|_| failure(StatusCode::BAD_GATEWAY, "Target upgrade failed"))?;
+                    tunnel = Some((
+                        upgrade.take().expect("upgrade"),
+                        outgoing,
+                        group.clone(),
+                        target.clone(),
+                        Duration::from_secs(timeout),
+                        in_flight,
+                    ));
+                    (status, response_headers, Bytes::new()).into_response()
+                } else {
+                    let mut body = Vec::new();
+                    while let Some(chunk) = upstream
+                        .chunk()
+                        .await
+                        .map_err(|_| failure(StatusCode::BAD_GATEWAY, "Target response failed"))?
+                    {
+                        if body.len().saturating_add(chunk.len()) > LIMIT {
+                            return Err(failure(
+                                StatusCode::BAD_GATEWAY,
+                                "Target response exceeds local size limit",
+                            ));
+                        }
+                        body.extend_from_slice(&chunk);
                     }
-                    body.extend_from_slice(&chunk);
+                    (status, response_headers, body).into_response()
                 }
-                (status, response_headers, body).into_response()
             }
         }
         _ => {
@@ -739,6 +792,26 @@ async fn serve(
         response
             .headers_mut()
             .insert("server", "awselb/2.0".parse().expect("server"));
+    }
+    if let Some((incoming, outgoing, group, target, idle, in_flight)) = tunnel {
+        let app = app.clone();
+        let ctx = endpoint.ctx.clone();
+        let closed = endpoint.closed.clone();
+        tokio::spawn(async move {
+            if let Err(error) = super::websocket::relay(
+                app,
+                ctx,
+                (group, target),
+                (incoming, outgoing),
+                idle,
+                closed,
+                in_flight,
+            )
+            .await
+            {
+                tracing::debug!(%error, "WebSocket connection closed");
+            }
+        });
     }
     Ok(response)
 }
