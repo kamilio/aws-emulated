@@ -40,8 +40,8 @@ if subprocess.run(['systemctl', 'is-active', '--quiet', 'systemd-networkd']).ret
                 subprocess.run(['systemctl', 'restart', 'systemd-networkd'], check=True, timeout=20)
             else:
                 for link in pathlib.Path('/sys/class/net').glob('en*'):
-                    subprocess.run(['resolvectl', 'dns', link.name, *(dns['addresses'] or [''])], check=True, timeout=10)
-                    subprocess.run(['resolvectl', 'domain', link.name, *(dns['search'] or [''])], check=True, timeout=10)
+                    subprocess.run(['resolvectl', '--', 'dns', link.name, *(dns['addresses'] or [''])], check=True, timeout=10)
+                    subprocess.run(['resolvectl', '--', 'domain', link.name, *(dns['search'] or [''])], check=True, timeout=10)
             # Keep this marker on failure so the next timer retries even when
             # the desired configuration has already been written to disk.
             pending.unlink()

@@ -15,7 +15,7 @@ def dns(bind):
     size=packet[pos];labels.append(packet[pos+1:pos+1+size].decode());pos+=size+1
    name='.'.join(labels);queries.append([name,bind])
    kind=struct.unpack('!H',packet[pos+1:pos+3])[0]
-   address={('127.0.0.1','api.development.internal'):'203.0.113.77',('127.0.0.2','api.staging.internal'):'203.0.113.88'}.get((bind,name))
+   address={('127.0.0.1','api.development.internal'):'203.0.113.77',('127.0.0.1','api.--help'):'203.0.113.77',('127.0.0.2','api.staging.internal'):'203.0.113.88'}.get((bind,name))
    answer=b''
    if address and kind==1:answer=struct.pack('!HHHIH',0xc00c,1,1,10,4)+socket.inet_aton(address)
    response=packet[:2]+struct.pack('!HHHHH',0x8180 if address else 0x8183,1,bool(answer),0,0)+packet[12:pos+5]+answer

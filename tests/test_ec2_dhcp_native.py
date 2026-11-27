@@ -48,7 +48,7 @@ def test_guest_custom_resolver_search_domain_restart_and_reassociation(emulator,
     process,endpoint,_=start(emulator,vm_tools);ec2=ec2_client(endpoint)
     vid=ec2.describe_vpcs()['Vpcs'][0]['VpcId']
     options=[]
-    for domain,server in [('development.internal','127.0.0.1'),('staging.internal','127.0.0.2')]:
+    for domain,server in [('development.internal','127.0.0.1'),('staging.internal','127.0.0.2'),('--help','127.0.0.1')]:
         options.append(ec2.create_dhcp_options(DhcpConfigurations=configurations(domain_name=domain,domain_name_servers=server))['DhcpOptions']['DhcpOptionsId'])
     ec2.associate_dhcp_options(DhcpOptionsId=options[0],VpcId=vid)
     ec2.authorize_security_group_ingress(GroupName='default',IpPermissions=[{'IpProtocol':'tcp','FromPort':8080,'ToPort':8080,'IpRanges':[{'CidrIp':'127.0.0.0/8'}]}])
@@ -73,6 +73,9 @@ def test_guest_custom_resolver_search_domain_restart_and_reassociation(emulator,
             connection.request('POST','/allow-reload');response=connection.getresponse();response.read();assert response.status==204
             # No further association write: the timer must retry the saved settings.
             assert live_dns(connection,before,'staging.internal','203.0.113.88')['identity']==identity
+            # Domain values must reach the DNS setter without CLI option parsing.
+            ec2.associate_dhcp_options(DhcpOptionsId=options[2],VpcId=vid)
+            assert live_dns(connection,before,'--help','203.0.113.77')['identity']==identity
             ec2.associate_dhcp_options(DhcpOptionsId=options[0],VpcId=vid)
             assert live_dns(connection,before,'development.internal','203.0.113.77')['identity']==identity
         finally:connection.close()
