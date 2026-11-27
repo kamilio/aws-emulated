@@ -199,7 +199,7 @@ pub async fn handle(
                 .map(|n| queue_url(ctx, n))
                 .collect();
             let mut result = json!({"QueueUrls":urls});
-            if offset + max < names.len() {
+            if input.get("MaxResults").is_some() && offset + max < names.len() {
                 result["NextToken"] = json!(page_token(offset + max));
             }
             Ok(result)
@@ -245,7 +245,7 @@ pub async fn handle(
                         ));
                     }
                     let mut result = json!({"queueUrls":sources.iter().skip(offset).take(max).collect::<Vec<_>>()});
-                    if offset + max < sources.len() {
+                    if input.get("MaxResults").is_some() && offset + max < sources.len() {
                         result["NextToken"] = json!(page_token(offset + max));
                     }
                     Ok(result)
