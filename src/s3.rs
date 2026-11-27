@@ -187,23 +187,7 @@ fn dispatch(
         if method != Method::GET {
             return Err(Error::unsupported("S3 root operation"));
         }
-        let mut statement =
-            tx.prepare("SELECT name,created FROM s3_buckets WHERE account=?1 ORDER BY name")?;
-        let buckets = statement
-            .query_map([&ctx.account], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        let mut content = format!("<Owner>{}</Owner><Buckets>", field("ID", &ctx.account));
-        for (name, created) in buckets {
-            content.push_str(&format!(
-                "<Bucket>{}{}</Bucket>",
-                field("Name", &name),
-                field("CreationDate", &timestamp(created))
-            ));
-        }
-        content.push_str("</Buckets>");
-        xml_response(StatusCode::OK, "ListAllMyBucketsResult", &content)
+        list_buckets(&tx, ctx, &query)?
     } else if method == Method::PUT && key.is_empty() && query.keys().all(|key| auth_query(key)) {
         if !(3..=63).contains(&bucket.len())
             || bucket.parse::<std::net::Ipv4Addr>().is_ok()
@@ -1446,6 +1430,99 @@ fn delete_object(
         notifications::emit(db, bucket, key, config, removed_event, "null", None)?;
     }
     Ok(("null".into(), false))
+}
+
+fn list_buckets(
+    db: &Connection,
+    ctx: &Context,
+    query: &BTreeMap<String, String>,
+) -> Result<Response, Error> {
+    let limit = match query.get("max-buckets") {
+        None => 10_000,
+        Some(value) => value
+            .parse::<i64>()
+            .ok()
+            .filter(|n| (1..=10_000).contains(n))
+            .ok_or_else(|| invalid("max-buckets must be between 1 and 10000"))?,
+    };
+    let prefix = query.get("prefix").map(String::as_str).unwrap_or_default();
+    let region = query.get("bucket-region").map(String::as_str);
+    if region == Some("") {
+        return Err(invalid("bucket-region must not be empty"));
+    }
+    let scope = json!(["ListBuckets", ctx.account, prefix, region]);
+    let mut after = String::new();
+    if let Some(token) = query
+        .get("continuation-token")
+        .filter(|token| !token.is_empty())
+    {
+        let incorrect = || invalid("The continuation token provided is incorrect");
+        if token.len() > 1024 {
+            return Err(incorrect());
+        }
+        let bytes = URL_SAFE_NO_PAD.decode(token).map_err(|_| incorrect())?;
+        let cursor: Value = serde_json::from_slice(&bytes).map_err(|_| incorrect())?;
+        if cursor["scope"] != scope {
+            return Err(incorrect());
+        }
+        after = cursor["after"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(incorrect)?
+            .to_owned();
+    }
+    let reports_region = [
+        "max-buckets",
+        "prefix",
+        "bucket-region",
+        "continuation-token",
+    ]
+    .iter()
+    .any(|key| query.contains_key(*key));
+    let mut statement = db.prepare(
+        "SELECT name,created,region FROM s3_buckets WHERE account=?1 AND name>?2 AND substr(name,1,length(?3))=?3 AND (?4 IS NULL OR region=?4) ORDER BY name LIMIT ?5",
+    )?;
+    let mut buckets = statement
+        .query_map(
+            params![ctx.account, after, prefix, region, limit + 1],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            },
+        )?
+        .collect::<Result<Vec<_>, _>>()?;
+    let more = buckets.len() > limit as usize;
+    buckets.truncate(limit as usize);
+    let mut content = format!("<Owner>{}</Owner><Buckets>", field("ID", &ctx.account));
+    for (name, created, region) in &buckets {
+        content.push_str(&format!(
+            "<Bucket>{}{}",
+            field("Name", name),
+            field("CreationDate", &timestamp(*created))
+        ));
+        if reports_region {
+            content.push_str(&field("BucketRegion", region));
+        }
+        content.push_str("</Bucket>");
+    }
+    content.push_str("</Buckets>");
+    if query.contains_key("prefix") {
+        content.push_str(&field("Prefix", prefix));
+    }
+    if more {
+        let token = URL_SAFE_NO_PAD.encode(
+            json!({"scope":scope,"after":buckets.last().expect("nonempty page").0}).to_string(),
+        );
+        content.push_str(&field("ContinuationToken", &token));
+    }
+    Ok(xml_response(
+        StatusCode::OK,
+        "ListAllMyBucketsResult",
+        &content,
+    ))
 }
 
 fn list_objects(

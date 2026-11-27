@@ -34,6 +34,10 @@ def test_embedded_s3_router_serves_website_and_rest_without_other_services(tmp_p
         process=start();s3=setup(endpoint)
         s3.create_bucket(Bucket='embedded-lock',ObjectLockEnabledForBucket=True)
         locked=s3.put_object(Bucket='embedded-lock',Key='protected',Body=b'locked data',ObjectLockMode='GOVERNANCE',ObjectLockRetainUntilDate=future())['VersionId']
+        page=s3.list_buckets(MaxBuckets=1)
+        assert [item['Name'] for item in page['Buckets']]==['embedded-lock']
+        assert page['Buckets'][0]['BucketRegion']=='us-east-1'
+        assert [item['Name'] for item in s3.list_buckets(MaxBuckets=1,ContinuationToken=page['ContinuationToken'])['Buckets']]==['local-website']
         assert browser(endpoint).status_code==200
         assert s3.get_object(Bucket='local-website',Key='index.html')['Body'].read()==b'<h1>Local website</h1>'
         with sqlite3.connect(database) as db:
