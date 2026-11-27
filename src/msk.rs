@@ -1277,29 +1277,89 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
             tx.execute("DELETE FROM msk_configurations WHERE arn=?1", [arn])?;
             Ok(json!({"arn":arn,"state":"DELETING"}))
         }
-        "ListConfigurations" => {
-            let mut statement = tx.prepare(
-                "SELECT info FROM msk_configurations WHERE account=?1 AND region=?2 ORDER BY name",
-            )?;
-            let rows = statement
-                .query_map(params![ctx.account, ctx.region], |r| r.get::<_, String>(0))?
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(
-                json!({"configurations":rows.into_iter().map(|r| serde_json::from_str::<Value>(&r)).collect::<Result<Vec<_>,_>>()?}),
-            )
-        }
-        "ListConfigurationRevisions" => {
-            let arn = required(input, "arn")?;
-            configuration(&tx, ctx, arn)?;
-            let mut statement = tx.prepare(
-                "SELECT info FROM msk_configuration_revisions WHERE arn=?1 ORDER BY revision DESC",
-            )?;
-            let rows = statement
-                .query_map([arn], |r| r.get::<_, String>(0))?
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(
-                json!({"revisions":rows.into_iter().map(|r| serde_json::from_str::<Value>(&r)).collect::<Result<Vec<_>,_>>()?}),
-            )
+        "ListConfigurations" | "ListConfigurationRevisions" => {
+            let arn = if action == "ListConfigurationRevisions" {
+                let arn = required(input, "arn")?;
+                configuration(&tx, ctx, arn)?;
+                Some(arn)
+            } else {
+                None
+            };
+            let limit = match input.get("maxResults") {
+                None => 100,
+                Some(value) => value
+                    .as_i64()
+                    .or_else(|| value.as_str()?.parse().ok())
+                    .filter(|n| (1..=100).contains(n))
+                    .ok_or_else(|| bad("maxResults must be between 1 and 100"))?,
+            };
+            let scope = json!([ctx.account, ctx.region, action, arn]);
+            let invalid = || bad("Invalid nextToken for this configuration list");
+            let cursor = if let Some(token) = input.get("nextToken") {
+                let token = token
+                    .as_str()
+                    .filter(|s| s.len() <= 4096)
+                    .ok_or_else(invalid)?;
+                let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                    .decode(token)
+                    .map_err(|_| invalid())?;
+                let decoded: Value = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+                if decoded["scope"] != scope {
+                    return Err(invalid());
+                }
+                Some(decoded["after"].clone())
+            } else {
+                None
+            };
+            let (field, mut rows) = if let Some(arn) = arn {
+                let before = match cursor {
+                    None => i64::MAX,
+                    Some(value) => value.as_i64().filter(|n| *n > 0).ok_or_else(invalid)?,
+                };
+                let mut statement = tx.prepare(
+                    "SELECT revision,info FROM msk_configuration_revisions WHERE arn=?1 AND revision<?2 ORDER BY revision DESC LIMIT ?3",
+                )?;
+                let rows = statement
+                    .query_map(params![arn, before, limit + 1], |r| {
+                        Ok((json!(r.get::<_, i64>(0)?), r.get::<_, String>(1)?))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+                ("revisions", rows)
+            } else {
+                let after = match &cursor {
+                    None => "",
+                    Some(value) => value
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(invalid)?,
+                };
+                let mut statement = tx.prepare(
+                    "SELECT name,info FROM msk_configurations WHERE account=?1 AND region=?2 AND name>?3 ORDER BY name LIMIT ?4",
+                )?;
+                let rows = statement
+                    .query_map(params![ctx.account, ctx.region, after, limit + 1], |r| {
+                        Ok((json!(r.get::<_, String>(0)?), r.get::<_, String>(1)?))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+                ("configurations", rows)
+            };
+            let more = rows.len() > limit as usize;
+            rows.truncate(limit as usize);
+            let mut result = json!({});
+            if more {
+                result["nextToken"] = json!(
+                    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+                        json!({"scope":scope,"after":rows.last().expect("nonempty page").0})
+                            .to_string()
+                    )
+                );
+            }
+            result[field] = json!(
+                rows.into_iter()
+                    .map(|(_, info)| serde_json::from_str::<Value>(&info))
+                    .collect::<Result<Vec<_>, _>>()?
+            );
+            Ok(result)
         }
         "ListTagsForResource" | "TagResource" | "UntagResource" => {
             let arn = required(input, "resourceArn")?;
