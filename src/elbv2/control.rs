@@ -221,6 +221,27 @@ fn attributes(
             ("loadbalancer", "routing.http.xff_header_processing.mode") => {
                 matches!(value, "append" | "preserve" | "remove")
             }
+            ("targetgroup", "stickiness.enabled") if !super::network::is_network(resource) => {
+                matches!(value, "true" | "false")
+            }
+            ("targetgroup", "stickiness.type") if !super::network::is_network(resource) => {
+                matches!(value, "lb_cookie" | "app_cookie")
+            }
+            (
+                "targetgroup",
+                "stickiness.lb_cookie.duration_seconds" | "stickiness.app_cookie.duration_seconds",
+            ) if !super::network::is_network(resource) => value
+                .parse::<u64>()
+                .is_ok_and(|n| (1..=604800).contains(&n)),
+            ("targetgroup", "stickiness.app_cookie.cookie_name")
+                if !super::network::is_network(resource) =>
+            {
+                value.len() <= 256
+                    && value
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+                    && !value.starts_with("AWSALB")
+            }
             ("targetgroup", "deregistration_delay.timeout_seconds") => {
                 value.parse::<u64>().is_ok_and(|n| n <= 3600)
             }
@@ -234,9 +255,32 @@ fn attributes(
         }
         private["attributes"][key] = json!(value);
     }
+    if private["attributes"]["stickiness.enabled"] == "true"
+        && private["attributes"]["stickiness.type"] == "app_cookie"
+        && text(&private["attributes"], "stickiness.app_cookie.cookie_name").is_empty()
+    {
+        return Err(invalid("Application stickiness requires a cookie name"));
+    }
     Ok(
         json!({"Attributes":private["attributes"].as_object().expect("attributes").iter().map(|(key,value)|json!({"Key":key,"Value":value})).collect::<Vec<_>>()}),
     )
+}
+fn sticky_action(action: &Value, attributes: &Value) -> Result<(), Error> {
+    if attributes["stickiness.enabled"] == "true"
+        && aws_mock::elbv2_catalog::forward_groups(action).len() > 1
+    {
+        if attributes["stickiness.type"] == "app_cookie" {
+            return Err(invalid(
+                "Application stickiness cannot be used with weighted target groups",
+            ));
+        }
+        if action["ForwardConfig"]["TargetGroupStickinessConfig"]["Enabled"] != true {
+            return Err(invalid(
+                "Sticky targets in a weighted action require target-group stickiness",
+            ));
+        }
+    }
+    Ok(())
 }
 fn health(group: &mut Value, input: &Value, create: bool) -> Result<(), Error> {
     let network = super::network::is_network(group);
@@ -418,7 +462,8 @@ fn actions(
                 required(action, "TargetGroupArn")?;
             }
             for (arn, _) in aws_mock::elbv2_catalog::forward_groups(action) {
-                let (target, _) = load(db, ctx, "targetgroup", arn)?;
+                let (target, private) = load(db, ctx, "targetgroup", arn)?;
+                sticky_action(action, &private["attributes"])?;
                 if super::network::is_network(&target) != (lb["Type"] == "network") {
                     return Err(invalid(
                         "Target group protocol does not match the load balancer type",
@@ -1155,6 +1200,27 @@ pub(super) fn handle(
                     },
                 )?;
                 if action.starts_with("Modify") {
+                    if kind == "targetgroup" {
+                        for kind in ["listener", "rule"] {
+                            for (resource, _) in resources(&tx, ctx, kind)? {
+                                for action in list(
+                                    &resource,
+                                    if kind == "listener" {
+                                        "DefaultActions"
+                                    } else {
+                                        "Actions"
+                                    },
+                                ) {
+                                    if aws_mock::elbv2_catalog::forward_groups(&action)
+                                        .iter()
+                                        .any(|(arn, _)| *arn == text(&doc, "TargetGroupArn"))
+                                    {
+                                        sticky_action(&action, &private["attributes"])?;
+                                    }
+                                }
+                            }
+                        }
+                    }
                     save(&tx, ctx, kind, &doc, &private)?;
                 }
                 result

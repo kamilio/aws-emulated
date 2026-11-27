@@ -120,7 +120,17 @@ impl Store {
             FOREIGN KEY(account,region,lb_kind,load_balancer) REFERENCES elbv2_resources(account,region,kind,arn) ON DELETE CASCADE,
             FOREIGN KEY(account,region,tg_kind,target_group) REFERENCES elbv2_resources(account,region,kind,arn) ON DELETE CASCADE
         );
-        CREATE INDEX IF NOT EXISTS elbv2_group_cookie_expiry ON elbv2_group_cookies(expires);")?;
+        CREATE INDEX IF NOT EXISTS elbv2_group_cookie_expiry ON elbv2_group_cookies(expires);
+        CREATE TABLE IF NOT EXISTS elbv2_target_cookies (
+            token TEXT NOT NULL,account TEXT NOT NULL,region TEXT NOT NULL,load_balancer TEXT NOT NULL,target_group TEXT NOT NULL,
+            lb_kind TEXT NOT NULL DEFAULT 'loadbalancer' CHECK(lb_kind='loadbalancer'),
+            tg_kind TEXT NOT NULL DEFAULT 'targetgroup' CHECK(tg_kind='targetgroup'),
+            target TEXT NOT NULL,app_cookie TEXT NOT NULL,refreshed INTEGER NOT NULL,expires INTEGER NOT NULL,
+            PRIMARY KEY(token,target_group),
+            FOREIGN KEY(account,region,lb_kind,load_balancer) REFERENCES elbv2_resources(account,region,kind,arn) ON DELETE CASCADE,
+            FOREIGN KEY(account,region,tg_kind,target_group) REFERENCES elbv2_resources(account,region,kind,arn) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS elbv2_target_cookie_expiry ON elbv2_target_cookies(expires);")?;
         #[cfg(all(feature = "elbv2", feature = "cloudwatch"))]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS elbv2_request_counts (
             account TEXT NOT NULL,region TEXT NOT NULL,load_balancer TEXT NOT NULL,target_group TEXT NOT NULL,

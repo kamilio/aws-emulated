@@ -434,6 +434,7 @@ async fn serve(
         (listener, settings, lb_settings, action)
     };
     let mut sticky_cookie = None;
+    let mut target_cookie = None;
     let mut response = match text(&action, "Type") {
         "fixed-response" => {
             let config = &action["FixedResponseConfig"];
@@ -536,9 +537,26 @@ async fn serve(
                 // A metric-store failure must not prevent client traffic from reaching a target.
                 tracing::warn!(%error, "Cannot record load balancer request count");
             }
-            let index =
-                endpoint.sequence.fetch_add(1, Ordering::Relaxed) as usize % candidates.len();
+            target_cookie = super::stickiness::TargetCookie::read(
+                &*app.store.lock()?,
+                &endpoint.ctx,
+                required(&listener, "LoadBalancerArn")?,
+                &group,
+                &private["attributes"],
+                headers,
+            )?;
+            let pinned = target_cookie.as_ref().and_then(|cookie| {
+                candidates
+                    .iter()
+                    .position(|t| t["health"]["State"] == "healthy" && cookie.matches(&t["Target"]))
+            });
+            let index = pinned.unwrap_or_else(|| {
+                endpoint.sequence.fetch_add(1, Ordering::Relaxed) as usize % candidates.len()
+            });
             let target = &candidates[index]["Target"];
+            if let Some(cookie) = &mut target_cookie {
+                cookie.target = target.clone();
+            }
             let settings = &lb_settings["attributes"];
             let mut forwarded = HeaderMap::new();
             for (name, value) in headers {
@@ -687,6 +705,15 @@ async fn serve(
             ));
         }
     };
+    if let Some(cookie) = target_cookie {
+        cookie.finish(
+            &*app.store.lock()?,
+            &endpoint.ctx,
+            required(&listener, "LoadBalancerArn")?,
+            headers,
+            response.headers_mut(),
+        )?;
+    }
     if let Some(cookie) = sticky_cookie {
         response.headers_mut().append(
             "set-cookie",
@@ -724,6 +751,7 @@ fn probes(app: &App, limit: usize) -> Result<Vec<Probe>, Error> {
     let tx = db.transaction()?;
     let now = chrono::Utc::now().timestamp_millis();
     tx.execute("DELETE FROM elbv2_group_cookies WHERE expires<=?1", [now])?;
+    tx.execute("DELETE FROM elbv2_target_cookies WHERE expires<=?1", [now])?;
     let rows = {
         let mut stmt = tx.prepare(
             "SELECT account,region,document,internal FROM elbv2_resources WHERE kind='targetgroup'",
