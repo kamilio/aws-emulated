@@ -1056,9 +1056,7 @@ async fn dispatch(
         return response;
     }
     #[cfg(feature = "ec2")]
-    if method == Method::GET
-        && let Some(response) = ec2::instances::seed(&app, &uri)
-    {
+    if let Some(response) = ec2::instances::seed(&app, &method, &uri, &body).await {
         return response;
     }
     #[cfg(feature = "apigateway")]

@@ -1,9 +1,11 @@
 //! Authoritative UDP and TCP DNS over the same persisted Route 53 records.
 use super::*;
+mod resolver;
 use hickory_proto::{
     op::{Edns, Message, MessageType, OpCode, ResponseCode},
     rr::{DNSClass, Record, rdata::A},
 };
+pub use resolver::resolve;
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -57,6 +59,7 @@ pub(crate) async fn bind_scoped(
                 &udp_store,
                 &udp_account,
                 udp_vpc.as_ref(),
+                true,
                 &packet[..length],
                 false,
             ) {
@@ -78,7 +81,7 @@ pub(crate) async fn bind_scoped(
                                 let length=stream.read_u16().await?;let mut packet=vec![0;length as usize];stream.read_exact(&mut packet).await?;Ok::<_,std::io::Error>(packet)
                             };
                             let packet=match tokio::time::timeout(Duration::from_secs(30),read).await{Ok(Ok(packet))=>packet,_=>break};
-                            let Some(reply)=answer(&store,&account,vpc.as_ref(),&packet,true)else{break};
+                            let Some(reply)=answer(&store,&account,vpc.as_ref(),true,&packet,true)else{break};
                             let write=async{stream.write_u16(reply.len() as u16).await?;stream.write_all(&reply).await};
                             if !matches!(tokio::time::timeout(Duration::from_secs(30),write).await,Ok(Ok(()))){break}
                         }
@@ -137,6 +140,7 @@ struct Resolver<'a> {
     db: &'a Connection,
     account: &'a str,
     vpc: Option<&'a (String, String)>,
+    private_zones: bool,
 }
 impl Resolver<'_> {
     fn zone(
@@ -146,7 +150,8 @@ impl Resolver<'_> {
     ) -> Result<Option<(String, Vec<Value>)>, Error> {
         let mut zones = vec![];
         for (id, zone, doc) in visible_zones(self.db, self.account, self.vpc)? {
-            if (name == zone || name.ends_with(&format!(".{zone}")))
+            if (self.private_zones || doc["Config"]["PrivateZone"] != true)
+                && (name == zone || name.ends_with(&format!(".{zone}")))
                 && forced.is_none_or(|f| f == id)
             {
                 zones.push((id, zone, doc))
@@ -154,6 +159,7 @@ impl Resolver<'_> {
         }
         zones.sort_by_key(|(_, name, doc)| {
             (
+                std::cmp::Reverse(self.vpc.is_some() && doc["Config"]["PrivateZone"] == true),
                 std::cmp::Reverse(name.len()),
                 std::cmp::Reverse(doc["Config"]["PrivateZone"] == true),
             )
@@ -404,6 +410,7 @@ fn answer(
     store: &Store,
     account: &str,
     vpc: Option<&(String, String)>,
+    private_zones: bool,
     packet: &[u8],
     tcp: bool,
 ) -> Option<Vec<u8>> {
@@ -460,6 +467,7 @@ fn answer(
                 db: &db,
                 account,
                 vpc,
+                private_zones,
             };
             let query = &request.queries[0];
             resolver.resolve(&query.name, query.query_type, None, &mut response, 0)

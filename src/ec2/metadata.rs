@@ -261,6 +261,27 @@ pub(super) fn vendor(app: &App, instance: &Value, attrs: &Value) -> Result<Strin
         &serde_json::to_string(&url.replace("/imds", "/network-config"))?,
     );
     let dns = base64::engine::general_purpose::STANDARD.encode(dns);
+    let resolver_install = String::new();
+    #[cfg(feature = "route53")]
+    let resolver_install = if app.dns_address.is_some() && attrs["dnsResolver"] == true {
+        let source = include_str!("resolver_guest.py").replace(
+            "__BACKEND__",
+            &serde_json::to_string(&url.replace("/imds", "/dns"))?,
+        );
+        let source = base64::engine::general_purpose::STANDARD.encode(source);
+        format!(
+            r#"
+resolver=root/'resolver.py'
+resolver.write_bytes(base64.b64decode('{source}'))
+resolver.chmod(0o600)
+pathlib.Path('/etc/systemd/system/aws-emulated-resolver.service').write_text('[Unit]\nDescription=Local VPC DNS transport\nDefaultDependencies=no\nAfter=local-fs.target\n[Service]\nExecStartPre=/usr/bin/env ip address replace 169.254.169.253/32 dev lo\nExecStart=/usr/bin/python3 /var/lib/aws-emulated/resolver.py\nRestart=always\n[Install]\nWantedBy=multi-user.target\n')
+subprocess.run(['systemctl','daemon-reload'],check=True)
+subprocess.run(['systemctl','enable','--now','aws-emulated-resolver.service'],check=True)
+"#
+        )
+    } else {
+        resolver_install
+    };
     let install = format!(
         r#"import base64, pathlib, subprocess
 root=pathlib.Path('/var/lib/aws-emulated')
@@ -283,6 +304,7 @@ subprocess.run(['ip','address','replace','169.254.169.254/32','dev','lo'],check=
 subprocess.run(['systemctl','daemon-reload'],check=True)
 subprocess.run(['systemctl','enable','aws-emulated-imds.service'],check=True)
 subprocess.run(['systemctl','restart' if changed else 'start','aws-emulated-imds.service'],check=True)
+{resolver_install}
 subprocess.run(['systemctl','enable','aws-emulated-dns.timer'],check=True)
 subprocess.run(['systemctl','start','--no-block','aws-emulated-dns.timer'],check=True)
 subprocess.run(['python3',str(dns),'--boot'],check=True)

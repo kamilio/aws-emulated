@@ -252,7 +252,7 @@ pub(super) fn network_config(
     db: &Connection,
     ctx: &Context,
     instance: &Value,
-    attrs: &Value,
+    amazon_dns: &str,
 ) -> Result<Value, Error> {
     let mut network =
         json!({"version":2,"ethernets":{"primary":{"match":{"name":"en*"},"dhcp4":true}}});
@@ -289,7 +289,7 @@ pub(super) fn network_config(
             match text(configuration, "key") {
                 "domain-name-servers" => addresses.push(
                     if value == "AmazonProvidedDNS" {
-                        text(attrs, "dns")
+                        amazon_dns
                     } else {
                         value
                     }

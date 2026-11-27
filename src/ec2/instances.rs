@@ -701,6 +701,10 @@ async fn run(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<Value, Erro
             instance["dnsName"] = json!(local_address);
         }
         let mut attrs = json!({"cpuOptionsSpecified":input.get("CpuOptions.CoreCount").is_some(),"createdInterfaceId":if created {interface["networkInterfaceId"].clone()} else {Value::Null},"clientToken":input["ClientToken"],"request":request,"userData":user_data,"sshPublicKey":key_pair.as_ref().map(|key| key["publicKey"].clone()),"seedToken":uuid::Uuid::new_v4().simple().to_string(),"network":subnet["cidrBlock"],"gateway":std::net::Ipv4Addr::from(u32::from(cidr(text(&subnet,"cidrBlock"))?.network())+1).to_string(),"dns":std::net::Ipv4Addr::from(u32::from(cidr(text(&subnet,"cidrBlock"))?.network())+2).to_string(),"qmpPort":qmp_port,"localAddress":local_address,"ports":ports,"disableApiTermination":input["DisableApiTermination"].as_str().map(boolean).transpose()?.unwrap_or(false),"disableApiStop":input["DisableApiStop"].as_str().map(boolean).transpose()?.unwrap_or(false),"instanceInitiatedShutdownBehavior":"stop"});
+        #[cfg(feature = "route53")]
+        if app.dns_address.is_some() {
+            attrs["dnsResolver"] = json!(true);
+        }
         attrs["cpuCredits"] = match credits {
             Some(credits) => json!(credits),
             None => match credits::family(instance_type) {
@@ -1544,28 +1548,82 @@ fn read_or_modify(app: &App, ctx: &Context, action: &str, input: &Value) -> Resu
     Ok(result)
 }
 
-pub fn seed(app: &App, uri: &axum::http::Uri) -> Option<Response> {
+pub async fn seed(
+    app: &App,
+    method: &axum::http::Method,
+    uri: &axum::http::Uri,
+    _packet: &[u8],
+) -> Option<Response> {
     let path = uri.path().strip_prefix("/__aws_mock/ec2/")?;
     let parts = path.split('/').collect::<Vec<_>>();
-    let response = (|| -> Result<Response, Error> {
+    let response = async {
         if parts.len() != 3 {
             return Err(invalid("Invalid cloud-init path"));
         }
-        let db = app.store.lock()?;
-        let value: Option<(String, String, String, String)> = db
-            .query_row(
-                "SELECT document,attributes,account,region FROM ec2_resources WHERE kind='instance' AND id=?1",
-                [parts[0]],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-            )
-            .optional()?;
-        let (instance, attrs, account, region) =
-            value.ok_or_else(|| missing("instance", parts[0]))?;
-        let instance: Value = serde_json::from_str(&instance)?;
-        let attrs: Value = serde_json::from_str(&attrs)?;
+        let (instance, attrs, account, region) = {
+            let db = app.store.lock()?;
+            let value: Option<(String, String, String, String)> = db
+                .query_row(
+                    "SELECT document,attributes,account,region FROM ec2_resources WHERE kind='instance' AND id=?1",
+                    [parts[0]],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()?;
+            let (instance, attrs, account, region) =
+                value.ok_or_else(|| missing("instance", parts[0]))?;
+            let instance: Value = serde_json::from_str(&instance)?;
+            let attrs: Value = serde_json::from_str(&attrs)?;
+            (instance, attrs, account, region)
+        };
         if attrs["seedToken"] != parts[1] || instance["instanceState"]["name"] == "terminated" {
             return Err(invalid("Invalid cloud-init token"));
         }
+        #[cfg(feature = "route53")]
+        if parts[2] == "dns" {
+            if app.dns_address.is_none() || instance["instanceState"]["name"] != "running" {
+                return Ok(StatusCode::SERVICE_UNAVAILABLE.into_response());
+            }
+            if *method != axum::http::Method::POST {
+                return Ok(StatusCode::METHOD_NOT_ALLOWED.into_response());
+            }
+            if _packet.len() > 65535 {
+                return Ok(StatusCode::PAYLOAD_TOO_LARGE.into_response());
+            }
+            let tcp = match uri.query() {
+                None => false,
+                Some("tcp=1") => true,
+                _ => return Ok(StatusCode::BAD_REQUEST.into_response()),
+            };
+            let vpc = required(&instance, "vpcId")?;
+            let attributes: String = app.store.lock()?.query_row(
+                "SELECT attributes FROM ec2_resources WHERE account=?1 AND region=?2 AND kind='vpc' AND id=?3",
+                params![account, region, vpc], |r| r.get(0),
+            )?;
+            let attributes: Value = serde_json::from_str(&attributes)?;
+            if attributes["enableDnsSupport"] != true {
+                return Ok(StatusCode::SERVICE_UNAVAILABLE.into_response());
+            }
+            let scope = (region, vpc.to_owned());
+            return Ok(
+                match aws_mock::route53::dns::resolve(
+                    &app.store,
+                    &account,
+                    &scope,
+                    attributes["enableDnsHostnames"] == true,
+                    _packet,
+                    tcp,
+                ).await {
+                    Some(reply) => {
+                        ([("content-type", "application/dns-message")], reply).into_response()
+                    }
+                    None => StatusCode::NO_CONTENT.into_response(),
+                },
+            );
+        }
+        if *method != axum::http::Method::GET {
+            return Ok(StatusCode::METHOD_NOT_ALLOWED.into_response());
+        }
+        let db = app.store.lock()?;
         let body = match parts[2] {
             "meta-data" => {
                 let keys = attrs["sshPublicKey"]
@@ -1580,11 +1638,9 @@ pub fn seed(app: &App, uri: &axum::http::Uri) -> Option<Response> {
                 )
             }
             "boot-ready" => {
-                let mut attrs = attrs.clone();
-                attrs["rootDevicePinned"] = json!(true);
                 db.execute(
-                    "UPDATE ec2_resources SET attributes=?1 WHERE kind='instance' AND id=?2",
-                    params![attrs.to_string(), parts[0]],
+                    "UPDATE ec2_resources SET attributes=json_set(attributes,'$.rootDevicePinned',json('true')) WHERE kind='instance' AND id=?1",
+                    [parts[0]],
                 )?;
                 String::new()
             }
@@ -1598,12 +1654,19 @@ pub fn seed(app: &App, uri: &axum::http::Uri) -> Option<Response> {
                     access_key: String::new(),
                     identity: None,
                 };
-                super::dhcp::network_config(&db, &ctx, &instance, &attrs)?.to_string()
+                let amazon_dns = text(&attrs, "dns");
+                #[cfg(feature = "route53")]
+                let amazon_dns = if app.dns_address.is_some() && attrs["dnsResolver"] == true {
+                    "169.254.169.253"
+                } else {
+                    amazon_dns
+                };
+                super::dhcp::network_config(&db, &ctx, &instance, amazon_dns)?.to_string()
             }
             _ => return Err(invalid("Unknown cloud-init resource")),
         };
-        Ok(([("content-type", "text/plain")], body).into_response())
-    })();
+        Ok::<_,Error>(([("content-type", "text/plain")], body).into_response())
+    }.await;
     Some(response.unwrap_or_else(|_| (StatusCode::NOT_FOUND, "Not found").into_response()))
 }
 
