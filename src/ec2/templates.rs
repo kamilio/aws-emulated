@@ -129,12 +129,10 @@ fn validate_data(data: &Value) -> Result<(), Error> {
     }
     for key in data.as_object().expect("launch data").keys() {
         if key.starts_with("BlockDeviceMapping.")
-            && (key.ends_with(".Ebs.SnapshotId")
-                || key.ends_with(".NoDevice")
-                || key.ends_with(".VirtualName"))
+            && (key.ends_with(".NoDevice") || key.ends_with(".VirtualName"))
         {
             return Err(Error::unsupported(
-                "Snapshot-backed, suppressed and ephemeral launch-template block devices",
+                "Suppressed and ephemeral launch-template block devices",
             ));
         }
     }

@@ -2,6 +2,7 @@ use super::*;
 use aws_mock::ec2_catalog::{
     instance_attributes as attributes, qmp, save_instance_attributes as save_attributes,
 };
+mod snapshots;
 mod volumes;
 use base64::Engine;
 use sha2::Digest;
@@ -340,6 +341,7 @@ fn runtime_error(error: impl std::fmt::Display) -> Error {
 pub fn handles(action: &str) -> bool {
     super::metadata::handles(action)
         || volumes::handles(action)
+        || snapshots::handles(action)
         || matches!(
             action,
             "RunInstances"
@@ -371,6 +373,7 @@ pub async fn handle(
     input: &Value,
 ) -> Result<Value, Error> {
     match action {
+        action if snapshots::handles(action) => snapshots::handle(app, ctx, action, input).await,
         action if volumes::handles(action) => volumes::handle(app, ctx, action, input).await,
         "RunInstances" => run(app, ctx, input).await,
         "ModifyInstanceAttribute" => {
@@ -620,8 +623,8 @@ async fn run(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<Value, Erro
     };
     let id = text(&instance, "instanceId");
     let result = async {
-        app.instances.prepare_disk(id, image, size).await?;
         volumes::prepare_launch_disks(app, ctx, &instance).await?;
+        app.instances.prepare_disk(id, image, size).await?;
         app.instances.start(app, ctx, &instance, &attrs).await
     }
     .await;
@@ -698,6 +701,14 @@ async fn transition(
             .collect::<Result<Vec<_>, Error>>()?
     };
     for (instance, attrs) in &instances {
+        let db = app.store.lock()?;
+        for mapping in instance["blockDeviceMapping"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            snapshots::protect_volume(&db, ctx, required(&mapping["ebs"], "volumeId")?)?;
+        }
         if action == "TerminateInstances" && attrs["disableApiTermination"] == true {
             return Err(Error::new(
                 "OperationNotPermitted",
@@ -1330,6 +1341,7 @@ pub fn seed(app: &App, uri: &axum::http::Uri) -> Option<Response> {
 }
 
 pub async fn restore(app: &Arc<App>) -> Result<(), Error> {
+    snapshots::reconcile(app).await?;
     let rows = {
         let db = app.store.lock()?;
         let mut statement = db.prepare(
@@ -1367,10 +1379,10 @@ pub async fn restore(app: &Arc<App>) -> Result<(), Error> {
                             .as_u64()
                             .ok_or_else(|| Error::internal("Missing root volume size"))?
                     };
+                    volumes::prepare_launch_disks(app, &ctx, &instance).await?;
                     app.instances
                         .prepare_disk(&id, text(&instance, "imageId"), size)
                         .await?;
-                    volumes::prepare_launch_disks(app, &ctx, &instance).await?;
                     app.instances.start(app, &ctx, &instance, &attrs).await
                 }
                 .await;
@@ -1414,6 +1426,9 @@ pub async fn monitor(app: Weak<App>) {
             return;
         };
         let _operation = app.store.ec2_operations.lock().await;
+        if let Err(error) = snapshots::reconcile(&app).await {
+            tracing::error!(%error,"Cannot reconcile EBS snapshots");
+        }
         if let Err(error) = volumes::reconcile(&app).await {
             tracing::error!(%error,"Cannot reconcile EBS volume operations");
         }

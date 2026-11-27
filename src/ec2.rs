@@ -1355,8 +1355,13 @@ fn selected(
             "key-type" if kind == "key-pair" => "keyType",
             "volume-id" => "volumeId",
             "volume-type" if kind == "volume" => "volumeType",
-            "size" | "encrypted" if kind == "volume" => name,
-            "snapshot-id" if kind == "volume" => "snapshotId",
+            "size" if kind == "volume" => name,
+            "encrypted" if matches!(kind, "volume" | "snapshot") => name,
+            "volume-size" if kind == "snapshot" => "volumeSize",
+            "start-time" if kind == "snapshot" => "startTime",
+            "progress" if kind == "snapshot" => name,
+            "storage-tier" if kind == "snapshot" => "storageTier",
+            "snapshot-id" if matches!(kind, "volume" | "snapshot") => "snapshotId",
             "attachment.instance-id" | "attachment.device" | "attachment.status"
                 if kind == "volume" =>
             {
@@ -1595,6 +1600,7 @@ fn kind_for_id(id: &str) -> Result<&'static str, Error> {
         ("igw-", "internet-gateway"),
         ("i-", "instance"),
         ("vol-", "volume"),
+        ("snap-", "snapshot"),
         ("lt-", "launch-template"),
         ("key-", "key-pair"),
     ] {
