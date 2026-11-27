@@ -786,6 +786,8 @@ Warmup uses the policy's `EstimatedInstanceWarmup`, then the group's `DefaultIns
 
 Step-policy SDK checks cover scoped configuration, invalid intervals, atomic updates, aggregation/boundaries, pending-capacity suppression and durable alarm delivery in full and `cli,autoscaling,cloudwatch` builds. A native test verifies two real guest applications, distinct retained warmup periods, larger-breach scale-out, blocked scale-in, crash recovery and guest/disk cleanup.
 
+The `autoscaling-step` Terraform fixture verifies interval/aggregation/warmup changes, import, switching between simple and step policy types without replacing the ARN, restart, external deletion recovery, unchanged plans and destruction. It passes with AWS providers 5.100.0, 6.70.0 and 6.74.0 in the full build.
+
 The `autoscaling-policy` Terraform fixture passes with AWS providers 5.100.0, 6.70.0 and 6.74.0 in both full and `cli,autoscaling,cloudwatch` builds. It verifies policy/alarm creation, policy import, adjustment/cooldown/enablement updates, restart, optional magnitude removal, external deletion recovery, unchanged plans and destruction. Set `AWS_MOCK_AUTOSCALING_ONLY_BINARY` to select the reduced executable.
 
 AWS providers 5.100.0, 6.70.0 and 6.74.0 reject an explicit `min_adjustment_magnitude = null` when clearing a previously configured magnitude, reporting that zero is invalid before sending an update. Remove the HCL attribute entirely to clear it in place; the policy ARN stays unchanged. SDK replacement also removes an omitted magnitude.
