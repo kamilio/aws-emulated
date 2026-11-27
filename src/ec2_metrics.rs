@@ -324,8 +324,8 @@ pub fn publish(store: &Store) -> Result<(), Error> {
         .collect::<Result<Vec<_>, _>>()?
     };
     // A warmup boundary may split one instance window into several dimension
-    // sets. Merge each series before publication so Network Average/SampleCount
-    // still describe one byte total per instance and period, including old buckets.
+    // sets. Merge each series before publication to preserve byte totals and one
+    // statistic set per instance and period, including old buckets.
     let mut windows = BTreeMap::<_, BTreeMap<String, [f64; 6]>>::new();
     for (account, region, id, period, slot, raw, values) in rows {
         let series = windows
@@ -360,7 +360,16 @@ pub fn publish(store: &Store) -> Result<(), Error> {
             // count. This preserves averages across partial windows and instances.
             data.push(json!({"MetricName":"CPUUtilization","Dimensions":dimensions,"Timestamp":slot,"Unit":"Percent","StorageResolution":60,"StatisticValues":{"SampleCount":weight/20.0,"Sum":sum/20.0,"Minimum":min,"Maximum":max}}));
             for (name, value) in [("NetworkIn", bytes_in), ("NetworkOut", bytes_out)] {
-                data.push(json!({"MetricName":name,"Dimensions":dimensions,"Timestamp":slot,"Unit":"Bytes","StorageResolution":60,"Value":value}));
+                let mut point = json!({"MetricName":name,"Dimensions":dimensions,"Timestamp":slot,"Unit":"Bytes","StorageResolution":60});
+                if dimensions[0]["Name"] == "AutoScalingGroupName" {
+                    // ASG network targets are per-minute throughput. Preserve the
+                    // measured byte sum while averaging basic windows over five minutes.
+                    let count = period as f64 / 60.0;
+                    point["StatisticValues"] = json!({"SampleCount":count,"Sum":value,"Minimum":value/count,"Maximum":value/count});
+                } else {
+                    point["Value"] = json!(value);
+                }
+                data.push(point);
             }
         }
         crate::cloudwatch::put(&tx, &ctx, &json!({"Namespace":"AWS/EC2","MetricData":data}))?;
@@ -582,6 +591,9 @@ mod tests {
                 2000.0
             );
             let cpu = points(&store, &ctx, anchor, "CPUUtilization", own);
+            let network = points(&store, &ctx, anchor, "NetworkIn", shared.clone());
+            assert_eq!(network[0]["SampleCount"], if detailed { 1.0 } else { 5.0 });
+            assert_eq!(network[0]["Average"], if detailed { 1000.0 } else { 200.0 });
             let group_cpu = points(&store, &ctx, anchor, "CPUUtilization", shared);
             assert_eq!(cpu[0]["SampleCount"], 2.0);
             assert_eq!(group_cpu[0]["SampleCount"], 1.0);
