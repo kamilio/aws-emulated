@@ -1,5 +1,6 @@
 //! Persistent SNS topics, subscriptions and local SQS/Lambda deliveries.
 mod filter;
+pub mod http;
 pub mod signing;
 use crate::{Context, Error, Store};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -84,6 +85,9 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                 .into_iter()
                 .map(|row| {
                     let mut value: Value = serde_json::from_str(&row)?;
+                    if value["Attributes"]["PendingConfirmation"] == "true" {
+                        value["SubscriptionArn"] = json!("PendingConfirmation");
+                    }
                     value
                         .as_object_mut()
                         .expect("subscription")
@@ -95,11 +99,22 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
         }
         "GetSubscriptionAttributes" | "SetSubscriptionAttributes" | "Unsubscribe" => {
             let arn = required(input, "SubscriptionArn")?;
+            let link_ctx;
+            let ctx = if action == "Unsubscribe" {
+                link_ctx = http::context(ctx, arn)?;
+                &link_ctx
+            } else {
+                ctx
+            };
             let loaded = load_subscription(&tx, ctx, arn);
             if action == "Unsubscribe" {
                 match loaded {
-                    Ok(_) => {
-                        tx.execute("DELETE FROM sns_subscriptions WHERE arn=?1", [arn])?;
+                    Ok(subscription) => {
+                        if http::is_http(&subscription) {
+                            http::unsubscribe(&tx, ctx, &subscription)?;
+                        } else {
+                            tx.execute("DELETE FROM sns_subscriptions WHERE arn=?1", [arn])?;
+                        }
                     }
                     Err(error) if error.code == "NotFound" => {}
                     Err(error) => return Err(error),
@@ -118,6 +133,11 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                     ] {
                         attributes[key] = subscription[key].clone();
                     }
+                    if http::is_http(&subscription) {
+                        let topic = load_topic(&tx, ctx, required(&subscription, "TopicArn")?)?;
+                        attributes["EffectiveDeliveryPolicy"] =
+                            json!(http::effective(&topic, &subscription)?.to_string());
+                    }
                     json!({"Attributes":attributes})
                 } else {
                     subscription_attribute(
@@ -125,11 +145,16 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                         required(input, "AttributeName")?,
                         input["AttributeValue"].as_str().unwrap_or_default(),
                     )?;
+                    if http::is_http(&subscription) {
+                        let topic = load_topic(&tx, ctx, required(&subscription, "TopicArn")?)?;
+                        http::effective(&topic, &subscription)?;
+                    }
                     save_subscription(&tx, &subscription)?;
                     json!({})
                 }
             }
         }
+        "ConfirmSubscription" => http::confirm(&tx, ctx, input)?,
         "Publish" => publish(&tx, ctx, input)?,
         "PublishBatch" => {
             let arn = required(input, "TopicArn")?;
@@ -214,7 +239,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                 match action {
                     "GetTopicAttributes" => {
                         let count: i64 = tx.query_row(
-                            "SELECT COUNT(*) FROM sns_subscriptions WHERE topic=?1",
+                            "SELECT COUNT(*) FROM sns_subscriptions WHERE topic=?1 AND COALESCE(json_extract(document,'$.Attributes.PendingConfirmation'),'false')!='true'",
                             [arn],
                             |row| row.get(0),
                         )?;
@@ -222,7 +247,8 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                         attributes["TopicArn"] = json!(arn);
                         attributes["Owner"] = topic["Owner"].clone();
                         attributes["SubscriptionsConfirmed"] = json!(count.to_string());
-                        attributes["SubscriptionsPending"] = json!("0");
+                        let pending: i64 = tx.query_row("SELECT COUNT(*) FROM sns_subscriptions WHERE topic=?1 AND json_extract(document,'$.Attributes.PendingConfirmation')='true'", [arn], |row|row.get(0))?;
+                        attributes["SubscriptionsPending"] = json!(pending.to_string());
                         attributes["SubscriptionsDeleted"] = json!("0");
                         json!({"Attributes":attributes})
                     }
@@ -232,6 +258,12 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                             required(input, "AttributeName")?,
                             input["AttributeValue"].as_str().unwrap_or_default(),
                         )?;
+                        if input["AttributeName"] == "DeliveryPolicy" {
+                            let mut statement=tx.prepare("SELECT document FROM sns_subscriptions WHERE topic=?1 AND json_extract(document,'$.Protocol') IN ('http','https')")?;
+                            for row in statement.query_map([arn], |row| row.get::<_, String>(0))? {
+                                http::effective(&topic, &serde_json::from_str::<Value>(&row?)?)?;
+                            }
+                        }
                         save_topic(&tx, &topic)?;
                         json!({})
                     }
@@ -255,9 +287,16 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                                     ));
                                 }
                             }
+                            "http" | "https" => {
+                                http::validate(protocol, endpoint)?;
+                                if topic["Attributes"]["FifoTopic"] == "true" {
+                                    return Err(Error::unsupported("FIFO HTTP subscriptions"));
+                                }
+                            }
                             _ => return Err(Error::unsupported("SNS subscription protocol")),
                         }
                         let existing:Option<String>=tx.query_row("SELECT document FROM sns_subscriptions WHERE topic=?1 AND json_extract(document,'$.Protocol')=?2 AND json_extract(document,'$.Endpoint')=?3",params![arn,protocol,endpoint],|row|row.get(0)).optional()?;
+                        let new = existing.is_none();
                         let mut subscription = if let Some(value) = existing {
                             serde_json::from_str(&value)?
                         } else {
@@ -271,7 +310,17 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                             subscription_attribute(&mut subscription, &key, &value)?;
                         }
                         save_subscription(&tx, &subscription)?;
-                        json!({"SubscriptionArn":subscription["SubscriptionArn"]})
+                        if http::is_http(&subscription) {
+                            http::effective(&topic, &subscription)?;
+                            http::subscribe(&tx, ctx, &topic, &mut subscription, new)?;
+                        }
+                        match input["ReturnSubscriptionArn"].as_str() {
+                            None | Some("true" | "false") => {}
+                            _ => {
+                                return Err(invalid("ReturnSubscriptionArn must be true or false"));
+                            }
+                        }
+                        json!({"SubscriptionArn": if subscription["Attributes"]["PendingConfirmation"] == "true" && input["ReturnSubscriptionArn"] != "true" { json!("pending confirmation") } else { subscription["SubscriptionArn"].clone() }})
                     }
                     "TagResource" | "UntagResource" | "ListTagsForResource" => {
                         let mut current: BTreeMap<String, String> =
@@ -436,6 +485,9 @@ pub(crate) fn publish(db: &Connection, ctx: &Context, input: &Value) -> Result<V
         .collect::<Result<Vec<_>, _>>()?;
     for row in rows {
         let subscription: Value = serde_json::from_str(&row)?;
+        if subscription["Attributes"]["PendingConfirmation"] == "true" {
+            continue;
+        }
         let protocol = required(&subscription, "Protocol")?;
         let selected = structured.as_ref().map_or(message, |value| {
             value[protocol]
@@ -460,6 +512,16 @@ pub(crate) fn publish(db: &Connection, ctx: &Context, input: &Value) -> Result<V
             let mut envelope = json!({"Type":"Notification","MessageId":id,"TopicArn":arn,"Message":selected,"Timestamp":chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis,true)});
             if let Some(subject) = subject {
                 envelope["Subject"] = json!(subject);
+            }
+            if http::is_http(&subscription) {
+                envelope["UnsubscribeURL"] = json!(http::link(
+                    &ctx.endpoint,
+                    "Unsubscribe",
+                    &[(
+                        "SubscriptionArn",
+                        required(&subscription, "SubscriptionArn")?
+                    )]
+                ));
             }
             if protocol == "lambda" || !attributes.as_object().expect("attributes").is_empty() {
                 let mut values = serde_json::Map::new();
@@ -487,7 +549,14 @@ pub(crate) fn publish(db: &Connection, ctx: &Context, input: &Value) -> Result<V
         {
             delivery["MessageDeduplicationId"] = json!(dedup);
         }
-        db.execute("INSERT INTO sns_deliveries(subscription,endpoint,group_id,document,available) VALUES(?1,?2,?3,?4,?5)",params![required(&subscription,"SubscriptionArn")?,required(&subscription,"Endpoint")?,group,delivery.to_string(),now()])?;
+        if http::is_http(&subscription) {
+            delivery["HttpType"] = json!("Notification");
+            delivery["HttpMessageId"] = json!(id);
+            delivery["Raw"] = json!(raw);
+            http::enqueue(db, &subscription, &delivery)?;
+        } else {
+            db.execute("INSERT INTO sns_deliveries(subscription,endpoint,group_id,document,available) VALUES(?1,?2,?3,?4,?5)",params![required(&subscription,"SubscriptionArn")?,required(&subscription,"Endpoint")?,group,delivery.to_string(),now()])?;
+        }
     }
     if let Some(token) = token {
         db.execute(
@@ -725,6 +794,7 @@ fn topic_attribute(topic: &mut Value, key: &str, value: &str) -> Result<(), Erro
             return Ok(());
         }
         "TracingConfig" if value == "PassThrough" => {}
+        "DeliveryPolicy" => http::topic_policy(value)?,
         "SignatureVersion" => {
             if !matches!(value, "1" | "2") {
                 return Err(invalid("SignatureVersion must be 1 or 2"));
@@ -744,6 +814,7 @@ fn topic_attribute(topic: &mut Value, key: &str, value: &str) -> Result<(), Erro
 }
 fn subscription_attribute(subscription: &mut Value, key: &str, value: &str) -> Result<(), Error> {
     match key {
+        "DeliveryPolicy" if http::is_http(subscription) => http::subscription_policy(value)?,
         "RawMessageDelivery" => {
             if subscription["Protocol"] == "lambda" && value == "true" {
                 return Err(invalid(

@@ -572,6 +572,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         })
     };
+    #[cfg(feature = "sns")]
+    let notification_http_worker = {
+        sns::http::recover(&app.store)?;
+        tokio::spawn(sns::http::run(
+            Arc::downgrade(&app.store),
+            app.endpoint.clone(),
+            sns::http::client()?,
+        ))
+    };
     #[cfg(feature = "lambda")]
     lambda::recover_events(&app.store)?;
     #[cfg(feature = "lambda")]
@@ -775,7 +784,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(feature = "sns")]
     {
         notification_worker.abort();
+        notification_http_worker.abort();
         let _ = notification_worker.await;
+        let _ = notification_http_worker.await;
     }
     #[cfg(feature = "elbv2")]
     {

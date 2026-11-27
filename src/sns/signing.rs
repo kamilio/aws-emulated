@@ -55,16 +55,28 @@ pub(super) fn sign(
     protocol: &str,
     envelope: &mut Value,
 ) -> Result<(), Error> {
-    let fields = [
-        "Message",
-        "MessageId",
-        "Subject",
-        "Timestamp",
-        "TopicArn",
-        "Type",
-    ];
+    let fields: &[&str] = match envelope["Type"].as_str() {
+        Some("Notification") => &[
+            "Message",
+            "MessageId",
+            "Subject",
+            "Timestamp",
+            "TopicArn",
+            "Type",
+        ],
+        Some("SubscriptionConfirmation" | "UnsubscribeConfirmation") => &[
+            "Message",
+            "MessageId",
+            "SubscribeURL",
+            "Timestamp",
+            "Token",
+            "TopicArn",
+            "Type",
+        ],
+        _ => return Err(invalid("Unknown SNS message type")),
+    };
     let mut canonical = String::new();
-    for field in &fields {
+    for field in fields {
         if *field == "Subject" && envelope.get(*field).is_none_or(Value::is_null) {
             continue;
         }

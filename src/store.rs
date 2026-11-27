@@ -720,6 +720,16 @@ impl Store {
                 last_error TEXT
             );
             CREATE INDEX IF NOT EXISTS sns_delivery_order ON sns_deliveries(subscription,group_id,id);
+            CREATE TABLE IF NOT EXISTS sns_http_confirmations (
+                subscription TEXT PRIMARY KEY, topic TEXT NOT NULL REFERENCES sns_topics(arn) ON DELETE CASCADE,
+                token TEXT NOT NULL UNIQUE, expires INTEGER NOT NULL, snapshot TEXT NOT NULL, authenticated INTEGER NOT NULL, next_delivery INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS sns_http_deliveries (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                subscription TEXT NOT NULL REFERENCES sns_http_confirmations(subscription) ON DELETE CASCADE,
+                document TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, available INTEGER NOT NULL,
+                terminal INTEGER NOT NULL DEFAULT 0, lease TEXT, last_error TEXT
+            );
             CREATE TABLE IF NOT EXISTS sns_deduplication (
                 topic TEXT NOT NULL REFERENCES sns_topics(arn) ON DELETE CASCADE,
                 token TEXT NOT NULL,

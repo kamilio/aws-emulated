@@ -25,6 +25,8 @@ def verify(envelope):
     certificate = x509.load_pem_x509_certificate(response.content)
     assert url.endswith(hashlib.sha256(certificate.public_bytes(Encoding.DER)).hexdigest() + '.pem')
     fields = ['Message', 'MessageId', 'Subject', 'Timestamp', 'TopicArn', 'Type']
+    if envelope['Type'] != 'Notification':
+        fields = ['Message', 'MessageId', 'SubscribeURL', 'Timestamp', 'Token', 'TopicArn', 'Type']
     canonical = ''.join(f'{field}\n{envelope[field]}\n' for field in fields if envelope.get(field) is not None).encode()
     digest = hashes.SHA1() if envelope['SignatureVersion'] == '1' else hashes.SHA256()
     certificate.public_key().verify(base64.b64decode(envelope['Signature']), canonical, padding.PKCS1v15(), digest)
