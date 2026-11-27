@@ -100,6 +100,7 @@ pub(super) fn dispatch(
         };
     }
     match p[2] {
+        "authorizers" => authorizers::control(db, ctx, aid, method, uri, &p, input),
         "resources" => resource_control(db, ctx, aid, method, uri, &p, input),
         "deployments" => deployment_control(db, ctx, aid, method, uri, &p, input, &definition),
         "stages" => stage_control(db, aid, method, uri, &p, input),
@@ -201,7 +202,7 @@ fn resource_control(
                     .expect("method")
                     .entry("apiKeyRequired")
                     .or_insert(json!(false));
-                validation::method(&value)?;
+                authorizers::method(db, aid, &value)?;
                 node["resourceMethods"][verb] = value.clone();
                 (StatusCode::CREATED, value)
             }
@@ -213,12 +214,13 @@ fn resource_control(
                     input,
                     &[
                         "authorizationType",
+                        "authorizerId",
                         "apiKeyRequired",
                         "operationName",
                         "requestParameters",
                     ],
                 )?;
-                validation::method(&value)?;
+                authorizers::method(db, aid, &value)?;
                 node["resourceMethods"][verb] = value.clone();
                 (StatusCode::OK, value)
             }
@@ -366,6 +368,7 @@ fn deployment_control(
                 let mut count = 0;
                 for node in &nodes {
                     for (verb, defined) in node["resourceMethods"].as_object().expect("methods") {
+                        authorizers::method(db, aid, defined)?;
                         let integration = defined
                             .get("methodIntegration")
                             .ok_or_else(|| invalid("No integration defined for method"))?;
@@ -384,7 +387,7 @@ fn deployment_control(
                 let did = id();
                 let doc = json!({"id":did,"createdDate":now(),"description":input["description"].as_str().unwrap_or_default(),"apiSummary":summary});
                 save(db, aid, "deployments", &did, &doc)?;
-                db.execute("UPDATE rest_gateway_resources SET snapshot=?3 WHERE api=?1 AND kind='deployments' AND id=?2",params![aid,did,json!({"api":definition,"resources":nodes}).to_string()])?;
+                db.execute("UPDATE rest_gateway_resources SET snapshot=?3 WHERE api=?1 AND kind='deployments' AND id=?2",params![aid,did,json!({"api":definition,"resources":nodes,"authorizers":resources(db,aid,"authorizers")?}).to_string()])?;
                 if let Some(name) = input["stageName"].as_str() {
                     let existing = resource(db, aid, "stages", name).ok();
                     let mut stage =
@@ -497,6 +500,11 @@ fn stage_control(
             _ => Err(Error::unsupported("Stage operation")),
         };
     }
+    if p.len() == 6 && p[4..] == ["cache", "authorizers"] && *method == Method::DELETE {
+        resource(db, aid, "stages", p[3])?;
+        authorizers::flush(db, aid, p[3])?;
+        return Ok((StatusCode::ACCEPTED, json!({})));
+    }
     if p.len() != 4 {
         return Err(missing());
     }
@@ -506,6 +514,10 @@ fn stage_control(
         Method::GET => Ok((StatusCode::OK, value)),
         Method::DELETE => {
             delete(db, aid, "stages", name)?;
+            db.execute(
+                "DELETE FROM rest_gateway_authorizer_generations WHERE api=?1 AND stage=?2",
+                params![aid, name],
+            )?;
             Ok((StatusCode::ACCEPTED, json!({})))
         }
         Method::PATCH => {

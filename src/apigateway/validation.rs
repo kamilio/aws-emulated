@@ -62,16 +62,22 @@ pub(super) fn verb(verb: &str) -> Result<(), Error> {
 }
 pub(super) fn method(value: &Value) -> Result<(), Error> {
     verb(required(value, "httpMethod")?)?;
-    if value["authorizationType"] != "NONE" {
+    if !matches!(value["authorizationType"].as_str(), Some("NONE" | "CUSTOM")) {
         return Err(Error::unsupported("REST API method authorization"));
+    }
+    if value["authorizationType"] == "CUSTOM" {
+        required(value, "authorizerId")?;
+    } else if value["authorizerId"]
+        .as_str()
+        .is_some_and(|v| !v.is_empty())
+    {
+        return Err(invalid("authorizerId requires CUSTOM authorization"));
     }
     if value["apiKeyRequired"] != false {
         return Err(Error::unsupported("REST API usage-plan keys"));
     }
-    for key in ["authorizerId", "requestValidatorId"] {
-        if value.get(key).is_some() {
-            return Err(Error::unsupported(key));
-        }
+    if value.get("requestValidatorId").is_some() {
+        return Err(Error::unsupported("requestValidatorId"));
     }
     if value
         .get("authorizationScopes")
@@ -211,6 +217,9 @@ pub(super) fn integration(value: &Value, method: &Value) -> Result<(), Error> {
                     return Err(invalid("Mapped method request parameter is not declared"));
                 }
             } else if !source.starts_with("stageVariables.")
+                && !source
+                    .strip_prefix("context.authorizer.")
+                    .is_some_and(|v| !v.is_empty())
                 && !(source.starts_with('\'') && source.ends_with('\'') && source.len() >= 2)
             {
                 return Err(Error::unsupported(
@@ -337,7 +346,10 @@ pub(super) fn patch(value: &mut Value, input: &Value, allowed: &[&str]) -> Resul
                         text.parse::<bool>()
                             .map_err(|_| invalid("Invalid boolean patch value"))?
                     )
-                } else if matches!(key.as_str(), "timeoutInMillis" | "minimumCompressionSize") {
+                } else if matches!(
+                    key.as_str(),
+                    "timeoutInMillis" | "minimumCompressionSize" | "authorizerResultTtlInSeconds"
+                ) {
                     json!(
                         text.parse::<u64>()
                             .map_err(|_| invalid("Invalid numeric patch value"))?

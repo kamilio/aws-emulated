@@ -1,5 +1,7 @@
 use super::*;
 #[cfg(feature = "lambda")]
+mod authorizer;
+#[cfg(feature = "lambda")]
 use base64::engine::general_purpose::STANDARD;
 use std::{collections::BTreeMap, net::SocketAddr, time::Duration};
 const LIMIT: usize = 10 * 1024 * 1024;
@@ -76,12 +78,21 @@ pub async fn invoke(
         if disabled{return Err(failure(StatusCode::FORBIDDEN,"Forbidden"));}
         let (node,parameters)=select(snapshot["resources"].as_array().ok_or_else(gateway)?,path)?.ok_or_else(forbidden)?;
         let defined=node["resourceMethods"].get(method.as_str()).or_else(||node["resourceMethods"].get("ANY")).ok_or_else(forbidden)?;
+        #[cfg_attr(not(feature="lambda"),allow(unused_mut))]
+        let mut request=Request{ctx,aid,stage:&stage,node,parameters:&parameters,path,peer,method,uri,headers,body,id:&request_id,authorization:None};
+        if defined["authorizationType"] == "CUSTOM" {
+            let config=snapshot["authorizers"].as_array().and_then(|v|v.iter().find(|v|v["id"]==defined["authorizerId"]))
+                .ok_or_else(||failure(StatusCode::INTERNAL_SERVER_ERROR,"Authorizer is unavailable"))?;
+            #[cfg(feature="lambda")]
+            { request.authorization=Some(authorizer::authorize(store,runtimes,&request,config).await?); }
+            #[cfg(not(feature="lambda"))]
+            { let _=config; return Err(failure(StatusCode::INTERNAL_SERVER_ERROR,"Lambda module is disabled")); }
+        }
         let integration=defined.get("methodIntegration").ok_or_else(gateway)?;
         let mut target=required(integration,"uri")?.to_owned();
         for (key,value) in stage["variables"].as_object().expect("variables") {target=target.replace(&format!("${{stageVariables.{key}}}"),value.as_str().expect("variable"));}
         if target.contains("${stageVariables."){return Err(gateway());}
         let timeout=Duration::from_millis(integration["timeoutInMillis"].as_u64().unwrap_or(29000));
-        let request=Request{ctx,aid,stage:&stage,node,parameters:&parameters,path,peer,method,uri,headers,body,id:&request_id};
         tokio::time::timeout(timeout,async{
             match integration["type"].as_str(){
                 Some("HTTP_PROXY")=>http(&request,integration,target).await,
@@ -107,6 +118,8 @@ pub async fn invoke(
 struct Request<'a> {
     #[cfg_attr(not(feature = "lambda"), allow(dead_code))]
     ctx: Context,
+    #[cfg_attr(not(feature = "lambda"), allow(dead_code))]
+    authorization: Option<Value>,
     #[cfg_attr(not(feature = "lambda"), allow(dead_code))]
     aid: &'a str,
     stage: &'a Value,
@@ -200,6 +213,19 @@ fn mapped(request: &Request<'_>, source: &str, raw_path: bool) -> Option<String>
             .filter(|(k, _)| k == name)
             .last()
             .map(|(_, v)| v.into_owned());
+    }
+    if let Some(name) = source.strip_prefix("context.authorizer.") {
+        let authorization = request.authorization.as_ref()?;
+        let value = if name == "principalId" {
+            &authorization["principalId"]
+        } else {
+            &authorization["context"][name]
+        };
+        return match value {
+            Value::String(v) => Some(v.clone()),
+            Value::Bool(_) | Value::Number(_) => Some(value.to_string()),
+            _ => None,
+        };
     }
     if let Some(name) = source.strip_prefix("stageVariables.") {
         return request.stage["variables"][name].as_str().map(str::to_owned);
@@ -323,32 +349,7 @@ async fn lambda(
     api: &Value,
     target: &str,
 ) -> Result<Response, Error> {
-    let mut headers = BTreeMap::<String, Vec<String>>::new();
-    for name in request.headers.keys() {
-        headers.insert(
-            name.to_string(),
-            request
-                .headers
-                .get_all(name)
-                .iter()
-                .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned())
-                .collect(),
-        );
-    }
-    headers.insert(
-        "x-forwarded-for".into(),
-        vec![request.peer.ip().to_string()],
-    );
-    headers.insert("x-forwarded-proto".into(), vec!["http".into()]);
-    let mut query = BTreeMap::<String, Vec<String>>::new();
-    for (key, value) in
-        url::form_urlencoded::parse(request.uri.query().unwrap_or_default().as_bytes())
-    {
-        query
-            .entry(key.into_owned())
-            .or_default()
-            .push(value.into_owned());
-    }
+    let mut event = event(request)?;
     let encoded = binary(
         api,
         request
@@ -367,9 +368,8 @@ async fn lambda(
             "Configure binaryMediaTypes for non-UTF-8 requests"
         ))?)
     };
-    let now = chrono::Utc::now();
-    let path = decode(request.path)?;
-    let event = json!({"resource":request.node["path"],"path":path,"httpMethod":request.method.as_str(),"headers":headers.iter().map(|(k,v)|(k,v.last())).collect::<BTreeMap<_,_>>(),"multiValueHeaders":headers,"queryStringParameters":if query.is_empty(){Value::Null}else{json!(query.iter().map(|(k,v)|(k,v.last())).collect::<BTreeMap<_,_>>())},"multiValueQueryStringParameters":if query.is_empty(){Value::Null}else{json!(query)},"pathParameters":if request.parameters.is_empty(){Value::Null}else{json!(request.parameters.iter().map(|(k,v)|(k,&v.0)).collect::<BTreeMap<_,_>>())},"stageVariables":if request.stage["variables"].as_object().is_none_or(|v|v.is_empty()){Value::Null}else{request.stage["variables"].clone()},"body":body,"isBase64Encoded":encoded,"requestContext":{"accountId":request.ctx.account,"apiId":request.aid,"resourceId":request.node["id"],"resourcePath":request.node["path"],"stage":request.stage["stageName"],"path":format!("/{}{}",request.stage["stageName"].as_str().unwrap_or_default(),path),"httpMethod":request.method.as_str(),"protocol":"HTTP/1.1","requestId":request.id,"extendedRequestId":request.id,"requestTime":now.format("%d/%b/%Y:%H:%M:%S %z").to_string(),"requestTimeEpoch":now.timestamp_millis(),"identity":{"sourceIp":request.peer.ip().to_string(),"userAgent":request.headers.get("user-agent").and_then(|v|v.to_str().ok())}}});
+    event["body"] = body;
+    event["isBase64Encoded"] = json!(encoded);
     if event.to_string().len() > 6 * 1024 * 1024 {
         return Err(failure(
             StatusCode::PAYLOAD_TOO_LARGE,
@@ -412,4 +412,41 @@ async fn lambda(
         payload["isBase64Encoded"] = json!(false);
     }
     crate::gateway::lambda_response(&payload, "1.0")
+}
+#[cfg(feature = "lambda")]
+fn event(request: &Request<'_>) -> Result<Value, Error> {
+    let mut headers = BTreeMap::<String, Vec<String>>::new();
+    for name in request.headers.keys() {
+        headers.insert(
+            name.to_string(),
+            request
+                .headers
+                .get_all(name)
+                .iter()
+                .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned())
+                .collect(),
+        );
+    }
+    headers.insert(
+        "x-forwarded-for".into(),
+        vec![request.peer.ip().to_string()],
+    );
+    headers.insert("x-forwarded-proto".into(), vec!["http".into()]);
+    let mut query = BTreeMap::<String, Vec<String>>::new();
+    for (key, value) in
+        url::form_urlencoded::parse(request.uri.query().unwrap_or_default().as_bytes())
+    {
+        query
+            .entry(key.into_owned())
+            .or_default()
+            .push(value.into_owned());
+    }
+    let now = chrono::Utc::now();
+    let path = decode(request.path)?;
+    let mut event = json!({"resource":request.node["path"],"path":path,"httpMethod":request.method.as_str(),"headers":headers.iter().map(|(k,v)|(k,v.last())).collect::<BTreeMap<_,_>>(),"multiValueHeaders":headers,"queryStringParameters":if query.is_empty(){Value::Null}else{json!(query.iter().map(|(k,v)|(k,v.last())).collect::<BTreeMap<_,_>>())},"multiValueQueryStringParameters":if query.is_empty(){Value::Null}else{json!(query)},"pathParameters":if request.parameters.is_empty(){Value::Null}else{json!(request.parameters.iter().map(|(k,v)|(k,&v.0)).collect::<BTreeMap<_,_>>())},"stageVariables":if request.stage["variables"].as_object().is_none_or(|v|v.is_empty()){Value::Null}else{request.stage["variables"].clone()},"requestContext":{"accountId":request.ctx.account,"apiId":request.aid,"resourceId":request.node["id"],"resourcePath":request.node["path"],"stage":request.stage["stageName"],"path":format!("/{}{}",request.stage["stageName"].as_str().unwrap_or_default(),path),"httpMethod":request.method.as_str(),"protocol":"HTTP/1.1","requestId":request.id,"extendedRequestId":request.id,"requestTime":now.format("%d/%b/%Y:%H:%M:%S %z").to_string(),"requestTimeEpoch":now.timestamp_millis(),"identity":{"sourceIp":request.peer.ip().to_string(),"userAgent":request.headers.get("user-agent").and_then(|v|v.to_str().ok())}}});
+    if let Some(authorization) = &request.authorization {
+        event["requestContext"]["authorizer"] = authorization["context"].clone();
+        event["requestContext"]["authorizer"]["principalId"] = authorization["principalId"].clone();
+    }
+    Ok(event)
 }

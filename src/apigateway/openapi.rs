@@ -1,3 +1,4 @@
+mod authorizers;
 mod export;
 use super::*;
 pub(super) use export::export;
@@ -161,6 +162,7 @@ pub(super) fn import(
             ))
         })
         .collect::<Result<BTreeMap<_, _>, Error>>()?;
+    let mut used_authorizers = BTreeSet::new();
     for (path, item) in desired {
         let mut parent = nodes["/"].clone();
         let mut current = String::new();
@@ -210,13 +212,6 @@ pub(super) fn import(
                     "x-amazon-apigateway-auth",
                 ],
             )?;
-            if let Some(security) = operation
-                .get("security")
-                .or_else(|| document.get("security"))
-                && security.as_array().is_none_or(|s| !s.is_empty())
-            {
-                return Err(Error::unsupported("REST OpenAPI security requirements"));
-            }
             if operation
                 .get("x-amazon-apigateway-auth")
                 .is_some_and(|v| v["type"] != "NONE")
@@ -225,6 +220,14 @@ pub(super) fn import(
             }
             let mut request =
                 json!({"authorizationType":"NONE","apiKeyRequired":false,"requestParameters":{}});
+            authorizers::assign(
+                db,
+                &aid,
+                document,
+                operation,
+                &mut request,
+                &mut used_authorizers,
+            )?;
             if let Some(name) = operation.get("operationId") {
                 request["operationName"] = name.clone();
             }
@@ -361,6 +364,14 @@ pub(super) fn import(
                         &fields,
                     )?;
                 }
+            }
+        }
+    }
+    if mode == "overwrite" {
+        for authorizer in resources(db, &aid, "authorizers")? {
+            let id = required(&authorizer, "id")?;
+            if !used_authorizers.contains(id) {
+                delete(db, &aid, "authorizers", id)?;
             }
         }
     }

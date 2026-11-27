@@ -1,5 +1,9 @@
 //! Shared transport and Lambda proxy response handling for API Gateway services.
+#[cfg(feature = "lambda")]
+mod authorizer;
 use crate::Error;
+#[cfg(feature = "lambda")]
+pub(crate) use authorizer::authorizer_response;
 #[cfg(feature = "lambda")]
 use axum::http::HeaderValue;
 use axum::{

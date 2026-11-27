@@ -150,6 +150,14 @@ pub(in crate::apigateway) fn export(
                 }
                 operation["x-amazon-apigateway-integration"] = integration;
             }
+            authorizers::export(
+                &mut document,
+                &snapshot,
+                method,
+                &mut operation,
+                swagger,
+                integrations,
+            )?;
             document["paths"][path][key] = operation;
         }
     }
