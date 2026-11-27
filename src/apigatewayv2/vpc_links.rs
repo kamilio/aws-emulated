@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(feature = "servicediscovery")]
+mod discovery;
 
 pub(super) fn load(db: &Connection, ctx: &Context, id: &str) -> Result<(Value, String), Error> {
     let row: Option<(String, String)> = db.query_row(
@@ -161,8 +163,56 @@ pub(super) fn dispatch(
     }
 }
 
+fn cloud_map(integration: &Value) -> bool {
+    integration["integrationUri"]
+        .as_str()
+        .is_some_and(|uri| uri.split(':').nth(2) == Some("servicediscovery"))
+}
+pub(super) fn validate(db: &Connection, ctx: &Context, integration: &Value) -> Result<(), Error> {
+    if cloud_map(integration) {
+        #[cfg(feature = "servicediscovery")]
+        {
+            return discovery::discover(db, ctx, integration).map(|_| ());
+        }
+        #[cfg(not(feature = "servicediscovery"))]
+        {
+            return Err(Error::unsupported(
+                "Private discovery integrations require the Cloud Map module",
+            ));
+        }
+    }
+    listener(db, ctx, integration).map(|_| ())
+}
+pub(super) async fn target(
+    store: &Store,
+    #[cfg(feature = "ecs")] _tasks: &std::sync::Arc<crate::ecs::Tasks>,
+    ctx: &Context,
+    integration: &Value,
+) -> Result<String, Error> {
+    if cloud_map(integration) {
+        #[cfg(feature = "servicediscovery")]
+        {
+            return discovery::target(
+                store,
+                #[cfg(feature = "ecs")]
+                _tasks,
+                ctx,
+                integration,
+            )
+            .await;
+        }
+        #[cfg(not(feature = "servicediscovery"))]
+        {
+            return Err(Error::unsupported(
+                "Private discovery integrations require the Cloud Map module",
+            ));
+        }
+    }
+    listener(&*store.lock()?, ctx, integration)
+}
+
 // Resolve through the scoped catalog, never through caller-supplied hostnames.
-pub(super) fn target(db: &Connection, ctx: &Context, integration: &Value) -> Result<String, Error> {
+fn listener(db: &Connection, ctx: &Context, integration: &Value) -> Result<String, Error> {
     let (link, vpc) = load(db, ctx, required(integration, "connectionId")?)?;
     if link["vpcLinkStatus"] != "AVAILABLE" {
         return Err(invalid("VPC link is unavailable"));

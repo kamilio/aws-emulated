@@ -999,6 +999,8 @@ async fn dispatch(
     if uri.path().starts_with("/_aws/apigateway/") {
         return aws_mock::apigatewayv2::invoke(
             &app.store,
+            #[cfg(feature = "ecs")]
+            &app.tasks,
             #[cfg(feature = "lambda")]
             &app.functions,
             &app.endpoint,

@@ -348,7 +348,7 @@ fn relations(
 ) -> Result<(), Error> {
     validation::validate(kind, value)?;
     if kind == "integrations" && value["connectionType"] == "VPC_LINK" {
-        vpc_links::target(db, ctx, value)?;
+        vpc_links::validate(db, ctx, value)?;
     }
     if kind == "authorizers" {
         authorizers::configuration(value)?;

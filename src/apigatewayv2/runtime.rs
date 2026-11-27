@@ -33,6 +33,7 @@ struct Request<'a> {
 #[allow(clippy::too_many_arguments)]
 pub async fn invoke(
     store: &Store,
+    #[cfg(feature = "ecs")] tasks: &std::sync::Arc<crate::ecs::Tasks>,
     #[cfg(feature = "lambda")] runtimes: &std::sync::Arc<crate::lambda::Runtimes>,
     endpoint: &str,
     peer: SocketAddr,
@@ -92,7 +93,7 @@ pub async fn invoke(
             match integration["integrationType"].as_str() {
                 Some("HTTP_PROXY") => {
                     if integration["connectionType"] == "VPC_LINK" {
-                        let target = vpc_links::target(&*store.lock()?, &request.ctx, &integration).map_err(|_|gateway())?;
+                        let target = vpc_links::target(store, #[cfg(feature = "ecs")] tasks, &request.ctx, &integration).await.map_err(|_|gateway())?;
                         let path = if integration["requestParameters"]["overwrite:path"] == "$request.path" { request.route_path } else { request.raw_path };
                         integration["integrationUri"] = json!(format!("{target}{path}"));
                     }
