@@ -131,6 +131,13 @@ impl Store {
             PRIMARY KEY(account,region,group_name,name),
             FOREIGN KEY(account,region,group_name) REFERENCES autoscaling_groups(account,region,name) ON DELETE CASCADE
         );")?;
+        #[cfg(all(feature = "autoscaling", feature = "cloudwatch"))]
+        connection.execute_batch("CREATE TABLE IF NOT EXISTS autoscaling_policy_alarms (
+            account TEXT NOT NULL,region TEXT NOT NULL,name TEXT NOT NULL,policy TEXT NOT NULL,direction TEXT NOT NULL,
+            PRIMARY KEY(account,region,name),UNIQUE(policy,direction),
+            FOREIGN KEY(policy) REFERENCES autoscaling_policies(arn) ON DELETE CASCADE,
+            FOREIGN KEY(account,region,name) REFERENCES cloudwatch_alarms(account,region,name) ON DELETE CASCADE
+        );")?;
         #[cfg(feature = "apigatewayv2")]
         connection.execute_batch(
             "CREATE TABLE IF NOT EXISTS apigateway_apis (

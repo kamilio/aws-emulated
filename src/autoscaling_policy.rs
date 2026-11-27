@@ -1,4 +1,6 @@
 //! Capacity changes shared by EC2 Auto Scaling's API and CloudWatch actions.
+#[cfg(feature = "cloudwatch")]
+pub mod tracking;
 use crate::{Context, Error};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
@@ -115,8 +117,11 @@ pub fn execute(
     }
     let clock = chrono::Utc::now().timestamp();
     let current = group["DesiredCapacity"].as_i64().expect("desired capacity");
-    let step = policy["PolicyType"] == "StepScaling";
-    let change = if step {
+    let tracked = policy["PolicyType"] == "TargetTrackingScaling";
+    let dynamic = tracked || policy["PolicyType"] == "StepScaling";
+    let change = if tracked {
+        Some(0)
+    } else if dynamic {
         step_adjustment(&policy, breach, alarm)?
     } else {
         Some(policy["ScalingAdjustment"].as_i64().expect("adjustment"))
@@ -139,13 +144,13 @@ pub fn execute(
             }) > clock
         })
         .count() as i64;
-    let same_delivery = step
+    let same_delivery = dynamic
         && event.is_some_and(|event| {
             internal["stepDecision"]["to"].as_i64() == Some(current)
                 && (internal["stepDecision"]["event"] == event["EventId"]
                     || batch.is_some_and(|batch| internal["stepDecision"]["batch"] == batch))
         });
-    let base = if step {
+    let base = if dynamic {
         if same_delivery {
             internal["stepDecision"]["base"].as_i64().expect("capacity")
         } else {
@@ -181,7 +186,7 @@ pub fn execute(
         Some("Scaling policy is disabled")
     } else if alarm.is_some() && suspended {
         Some("AlarmNotification is suspended")
-    } else if !step && honor_cooldown && (cooling || internal.get("task").is_some()) {
+    } else if !dynamic && honor_cooldown && (cooling || internal.get("task").is_some()) {
         if alarm.is_none() {
             return Err(Error::new(
                 "ScalingActivityInProgress",
@@ -198,36 +203,63 @@ pub fn execute(
         None
     });
     let change = change.unwrap_or(0);
-    let desired = match policy["AdjustmentType"].as_str().expect("adjustment type") {
-        "ExactCapacity" => change as i128,
-        "PercentChangeInCapacity" => {
-            let magnitude = (base as i128 * (change as i128).abs() / 100).max(
-                policy["MinAdjustmentMagnitude"]
-                    .as_i64()
-                    .or(policy["MinAdjustmentStep"].as_i64())
-                    .unwrap_or(1) as i128,
-            );
-            base as i128
-                + if change == 0 {
-                    0
-                } else {
-                    magnitude * change.signum() as i128
-                }
+    let requested = if tracked {
+        #[cfg(feature = "cloudwatch")]
+        {
+            tracking::requested(
+                db,
+                ctx,
+                &policy,
+                alarm.ok_or_else(|| invalid("Target tracking requires a managed alarm"))?,
+                base,
+            )?
+            .map(|v| v as i128)
         }
-        _ => base as i128 + change as i128,
-    }
-    .clamp(
+        #[cfg(not(feature = "cloudwatch"))]
+        {
+            return Err(Error::unsupported("Target tracking requires CloudWatch"));
+        }
+    } else {
+        Some(
+            match policy["AdjustmentType"].as_str().expect("adjustment type") {
+                "ExactCapacity" => change as i128,
+                "PercentChangeInCapacity" => {
+                    let magnitude = (base as i128 * (change as i128).abs() / 100).max(
+                        policy["MinAdjustmentMagnitude"]
+                            .as_i64()
+                            .or(policy["MinAdjustmentStep"].as_i64())
+                            .unwrap_or(1) as i128,
+                    );
+                    base as i128
+                        + if change == 0 {
+                            0
+                        } else {
+                            magnitude * change.signum() as i128
+                        }
+                }
+                _ => base as i128 + change as i128,
+            },
+        )
+    };
+    let skip = skip.or(if requested.is_none() {
+        Some(
+            "Target tracking requires a current managed alarm breach and agreement before scale-in",
+        )
+    } else {
+        None
+    });
+    let desired = requested.unwrap_or(current as i128).clamp(
         group["MinSize"].as_i64().expect("min") as i128,
         group["MaxSize"].as_i64().expect("max") as i128,
     ) as i64;
     let skip = skip.or(if same_delivery && desired < current {
         Some("Another scaling policy in this alarm delivery requests more capacity")
-    } else if step
+    } else if dynamic
         && desired < base
         && (warming > 0 || current > member_count || internal["task"]["kind"] == "launch")
     {
         Some("Scale-in is blocked while instances are launching or warming up")
-    } else if step
+    } else if dynamic
         && !same_delivery
         && ((desired >= base && desired < current) || (desired <= base && desired > current))
     {
@@ -239,7 +271,7 @@ pub fn execute(
     });
     if skip.is_none() {
         group["DesiredCapacity"] = json!(desired);
-        if step {
+        if dynamic {
             for key in ["policyCooldown", "policyTarget", "policyUntil"] {
                 internal.as_object_mut().expect("internal").remove(key);
             }
@@ -264,17 +296,18 @@ pub fn execute(
         let cooldown = policy["Cooldown"]
             .as_i64()
             .unwrap_or(group["DefaultCooldown"].as_i64().unwrap_or(300));
-        if !step {
+        if !dynamic {
             internal["policyCooldown"] = json!(cooldown);
             internal["policyTarget"] = json!(desired);
             internal["policyUntil"] = json!(clock.saturating_add(cooldown));
         }
         internal["nextAttempt"] = json!(0);
     }
-    let decision = step
+    let decision = dynamic
         && event.is_some()
         && policy["Enabled"] != false
         && !suspended
+        && requested.is_some()
         && skip != Some("No step interval matched the alarm breach");
     if decision {
         internal["stepDecision"] = json!({"event":event.expect("event")["EventId"],"batch":batch,"base":base,"to":group["DesiredCapacity"]});

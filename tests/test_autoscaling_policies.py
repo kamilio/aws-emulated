@@ -36,7 +36,7 @@ def test_policy_lifecycle_filters_atomic_updates_scopes_and_restart(emulator):
     assert len(policies(api, PolicyTypes=['SimpleScaling'])) == 3
     assert not policies(api, PolicyTypes=['StepScaling'])
     assert not policies(client(endpoint, region='us-west-2')) and not policies(client(endpoint, key='111111111111'))
-    for changes in [dict(AdjustmentType='Other'), dict(AdjustmentType='ExactCapacity', ScalingAdjustment=-1), dict(Cooldown=-1), dict(PolicyType='TargetTrackingScaling'), dict(MinAdjustmentMagnitude=1), dict(EstimatedInstanceWarmup=1)]:
+    for changes in [dict(AdjustmentType='Other'), dict(AdjustmentType='ExactCapacity', ScalingAdjustment=-1), dict(Cooldown=-1), dict(PolicyType='PredictiveScaling'), dict(MinAdjustmentMagnitude=1), dict(EstimatedInstanceWarmup=1)]:
         args = dict(AutoScalingGroupName='first', PolicyName='scale', AdjustmentType='ChangeInCapacity', ScalingAdjustment=1, **{'Cooldown': 12})
         args.update(changes)
         error('NotImplemented' if 'PolicyType' in changes or 'EstimatedInstanceWarmup' in changes else 'ValidationError', api.put_scaling_policy, **args)

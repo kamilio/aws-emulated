@@ -1,3 +1,4 @@
+mod tracking;
 use super::*;
 
 fn number(input: &Value, key: &str) -> Result<f64, Error> {
@@ -105,7 +106,22 @@ fn alarms(db: &Connection, ctx: &Context, arn: &str) -> Result<Value, Error> {
     }
     Ok(json!(rows))
 }
+fn remove_managed_alarms(db: &Connection, ctx: &Context, arn: &str) -> Result<(), Error> {
+    if !db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='autoscaling_policy_alarms')",
+        [],
+        |r| r.get::<_, bool>(0),
+    )? {
+        return Ok(());
+    }
+    db.execute("INSERT INTO cloudwatch_alarm_history(account,region,name,timestamp,kind,summary,data) SELECT account,region,name,?4,'ConfigurationUpdate','Alarm deleted','{\"version\":\"1.0\",\"type\":\"Delete\"}' FROM autoscaling_policy_alarms WHERE account=?1 AND region=?2 AND policy=?3",params![ctx.account,ctx.region,arn,chrono::Utc::now().timestamp_millis() as f64 / 1000.0])?;
+    db.execute("DELETE FROM cloudwatch_alarm_actions WHERE account=?1 AND region=?2 AND name IN (SELECT name FROM autoscaling_policy_alarms WHERE account=?1 AND region=?2 AND policy=?3)",params![ctx.account,ctx.region,arn])?;
+    db.execute("DELETE FROM cloudwatch_alarms WHERE account=?1 AND region=?2 AND name IN (SELECT name FROM autoscaling_policy_alarms WHERE account=?1 AND region=?2 AND policy=?3)",params![ctx.account,ctx.region,arn])?;
+    Ok(())
+}
+
 fn remove(db: &Connection, ctx: &Context, arn: &str) -> Result<(), Error> {
+    remove_managed_alarms(db, ctx, arn)?;
     if db.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='cloudwatch_alarms')",
         [],
@@ -224,6 +240,9 @@ pub(super) fn handle(
         if action == "DeletePolicy" {
             remove(db, ctx, arn)?;
         } else {
+            if doc["PolicyType"] == "TargetTrackingScaling" {
+                return Err(invalid("Target tracking cannot be executed manually"));
+            }
             let breach = if doc["PolicyType"] == "StepScaling" {
                 Some((
                     number(input, "MetricValue")?,
@@ -281,30 +300,43 @@ pub(super) fn handle(
     };
     let kind = input["PolicyType"].as_str().unwrap_or("SimpleScaling");
     let step = kind == "StepScaling";
+    let tracked = kind == "TargetTrackingScaling";
     let mut doc = json!({"AutoScalingGroupName":group,"PolicyName":name,"PolicyARN":arn,"PolicyType":kind,"Enabled":true});
-    if !matches!(kind, "SimpleScaling" | "StepScaling") {
+    if !matches!(
+        kind,
+        "SimpleScaling" | "StepScaling" | "TargetTrackingScaling"
+    ) {
         return Err(Error::unsupported("Auto Scaling policy type"));
     }
     for key in input.as_object().expect("input").keys() {
         if (!step && key.starts_with("StepAdjustments."))
-            || key.starts_with("TargetTrackingConfiguration.")
+            || (!tracked && key.starts_with("TargetTrackingConfiguration."))
             || key.starts_with("PredictiveScalingConfiguration.")
-            || (!step
-                && matches!(
-                    key.as_str(),
-                    "EstimatedInstanceWarmup" | "MetricAggregationType"
-                ))
+            || (!step && !tracked && key == "EstimatedInstanceWarmup")
+            || (!step && key == "MetricAggregationType")
         {
             return Err(Error::unsupported("Non-simple scaling configuration"));
         }
     }
-    if let Some(value) = input.get("AdjustmentType") {
+    if tracked {
+        #[cfg(not(feature = "cloudwatch"))]
+        return Err(Error::unsupported(
+            "Target tracking requires the CloudWatch module",
+        ));
+        #[cfg(feature = "cloudwatch")]
+        {
+            doc["TargetTrackingConfiguration"] = tracking::configuration(input)?;
+        }
+    }
+    if !tracked && let Some(value) = input.get("AdjustmentType") {
         doc["AdjustmentType"] = value.clone();
     }
-    if !matches!(
-        required(&doc, "AdjustmentType")?,
-        "ChangeInCapacity" | "ExactCapacity" | "PercentChangeInCapacity"
-    ) {
+    if !tracked
+        && !matches!(
+            required(&doc, "AdjustmentType")?,
+            "ChangeInCapacity" | "ExactCapacity" | "PercentChangeInCapacity"
+        )
+    {
         return Err(invalid("Invalid AdjustmentType"));
     }
     for field in [
@@ -315,7 +347,9 @@ pub(super) fn handle(
         "EstimatedInstanceWarmup",
     ] {
         if input.get(field).is_some() {
-            if step && matches!(field, "ScalingAdjustment" | "Cooldown") {
+            if ((step || tracked) && matches!(field, "ScalingAdjustment" | "Cooldown"))
+                || (tracked && matches!(field, "MinAdjustmentMagnitude" | "MinAdjustmentStep"))
+            {
                 continue;
             }
             let value = integer(
@@ -335,6 +369,7 @@ pub(super) fn handle(
         }
     }
     if !step
+        && !tracked
         && (doc["ScalingAdjustment"].as_i64().is_none()
             || (doc["AdjustmentType"] == "ExactCapacity"
                 && doc["ScalingAdjustment"].as_i64().is_some_and(|v| v < 0)))
@@ -370,5 +405,11 @@ pub(super) fn handle(
         doc["Enabled"] = json!(boolean(input, "Enabled", true)?);
     }
     db.execute("INSERT INTO autoscaling_policies(account,region,group_name,name,arn,document) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(account,region,group_name,name) DO UPDATE SET document=excluded.document",params![ctx.account,ctx.region,group,name,required(&doc,"PolicyARN")?,doc.to_string()])?;
+    if tracked {
+        #[cfg(feature = "cloudwatch")]
+        aws_mock::autoscaling_policy::tracking::put_alarms(db, ctx, &doc)?;
+    } else {
+        remove_managed_alarms(db, ctx, required(&doc, "PolicyARN")?)?;
+    }
     Ok(json!({"PolicyARN":doc["PolicyARN"],"Alarms":alarms(db,ctx,required(&doc,"PolicyARN")?)?}))
 }
