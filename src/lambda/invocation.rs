@@ -3,16 +3,16 @@ use super::*;
 /// A validated service invocation prepared before releasing the database lock.
 pub(crate) struct Invocation {
     ctx: Context,
-    #[cfg(feature = "stepfunctions")]
+    #[cfg(any(feature = "stepfunctions", feature = "apigateway"))]
     name: String,
-    #[cfg(feature = "stepfunctions")]
+    #[cfg(any(feature = "stepfunctions", feature = "apigateway"))]
     qualifier: String,
     config: Value,
     code: Vec<u8>,
     payload: Bytes,
     context: Option<String>,
     logs: bool,
-    #[cfg(feature = "stepfunctions")]
+    #[cfg(any(feature = "stepfunctions", feature = "apigateway"))]
     pub asynchronous: bool,
 }
 impl Invocation {
@@ -91,24 +91,24 @@ impl Invocation {
             .transpose()?;
         Ok(Self {
             ctx: ctx.clone(),
-            #[cfg(feature = "stepfunctions")]
+            #[cfg(any(feature = "stepfunctions", feature = "apigateway"))]
             name,
-            #[cfg(feature = "stepfunctions")]
+            #[cfg(any(feature = "stepfunctions", feature = "apigateway"))]
             qualifier,
             config,
             code,
             payload: payload.into(),
             context,
             logs,
-            #[cfg(feature = "stepfunctions")]
+            #[cfg(any(feature = "stepfunctions", feature = "apigateway"))]
             asynchronous: invocation_type == "Event",
         })
     }
-    #[cfg(feature = "stepfunctions")]
+    #[cfg(any(feature = "stepfunctions", feature = "apigateway"))]
     pub fn version(&self) -> &str {
         self.config["Version"].as_str().expect("version")
     }
-    #[cfg(feature = "stepfunctions")]
+    #[cfg(any(feature = "stepfunctions", feature = "apigateway"))]
     pub fn enqueue(&self, db: &Connection, request_id: &str) -> Result<Value, Error> {
         events::enqueue(
             db,
@@ -123,6 +123,24 @@ impl Invocation {
         )
     }
     pub async fn invoke(self, runtimes: &Runtimes, request_id: &str) -> Result<Value, Error> {
+        let result = self.invoke_response(runtimes, request_id).await?;
+        if result.get("FunctionError").is_some() {
+            let payload = &result["Payload"];
+            return Err(Error::new(
+                payload["errorType"]
+                    .as_str()
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or("Lambda.Unknown"),
+                payload.to_string(),
+            ));
+        }
+        Ok(result)
+    }
+    pub async fn invoke_response(
+        self,
+        runtimes: &Runtimes,
+        request_id: &str,
+    ) -> Result<Value, Error> {
         let output = runtimes
             .invoke(
                 &self.ctx,
@@ -153,16 +171,10 @@ impl Invocation {
                 "Lambda returned invalid JSON",
             )
         })?;
-        if output.failed {
-            return Err(Error::new(
-                payload["errorType"]
-                    .as_str()
-                    .filter(|v| !v.is_empty())
-                    .unwrap_or("Lambda.Unknown"),
-                String::from_utf8_lossy(&output.body).into_owned(),
-            ));
-        }
         let mut result = json!({"StatusCode":200,"ExecutedVersion":self.config["Version"],"Payload":payload,"SdkHttpMetadata":{"HttpStatusCode":200,"HttpHeaders":{"x-amzn-requestid":request_id,"content-type":"application/json","x-amz-executed-version":self.config["Version"]}},"SdkResponseMetadata":{"RequestId":request_id}});
+        if output.failed {
+            result["FunctionError"] = json!("Unhandled");
+        }
         if self.logs {
             result["LogResult"] =
                 json!(base64::engine::general_purpose::STANDARD.encode(&output.logs));

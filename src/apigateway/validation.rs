@@ -125,9 +125,18 @@ pub(super) fn method(value: &Value) -> Result<(), Error> {
     Ok(())
 }
 pub(super) fn lambda_arn(uri: &str) -> Result<&str, Error> {
-    let arn = uri
-        .split_once(":lambda:path/2015-03-31/functions/")
-        .and_then(|(_, v)| v.strip_suffix("/invocations"))
+    let outer = uri.splitn(6, ':').collect::<Vec<_>>();
+    if outer.len() != 6
+        || outer[0] != "arn"
+        || !["aws", "aws-cn", "aws-us-gov"].contains(&outer[1])
+        || outer[2] != "apigateway"
+        || outer[4] != "lambda"
+    {
+        return Err(invalid("Expected Lambda invocation URI"));
+    }
+    let arn = outer[5]
+        .strip_prefix("path/2015-03-31/functions/")
+        .and_then(|v| v.strip_suffix("/invocations"))
         .ok_or_else(|| invalid("Expected Lambda invocation URI"))?;
     let p = arn.split(':').collect::<Vec<_>>();
     if !(7..=8).contains(&p.len())
@@ -146,7 +155,7 @@ pub(super) fn integration(value: &Value, method: &Value) -> Result<(), Error> {
         Some("HTTP" | "HTTP_PROXY" | "AWS" | "AWS_PROXY" | "MOCK")
     ) {
         return Err(Error::unsupported(
-            "REST integration type; MOCK, HTTP, HTTP_PROXY, SQS/DynamoDB/Step Functions AWS and Lambda AWS_PROXY are supported",
+            "REST integration type; MOCK, HTTP, HTTP_PROXY, SQS/DynamoDB/Step Functions/Lambda AWS and Lambda AWS_PROXY are supported",
         ));
     }
     if value["type"] == "MOCK" {
@@ -170,7 +179,11 @@ pub(super) fn integration(value: &Value, method: &Value) -> Result<(), Error> {
                 return Err(invalid("Invalid integration URI"));
             }
         } else if value["type"] == "AWS" {
-            aws_uri(uri)?;
+            if uri.split(':').nth(4) == Some("lambda") {
+                lambda_arn(uri)?;
+            } else {
+                aws_uri(uri)?;
+            }
             if value["httpMethod"] != "POST" {
                 return Err(invalid("AWS service integrations require POST"));
             }

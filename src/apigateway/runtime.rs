@@ -4,6 +4,8 @@ mod authorizer;
 #[cfg(any(feature = "sqs", feature = "dynamodb", feature = "stepfunctions"))]
 mod aws;
 mod cognito;
+#[cfg(feature = "lambda")]
+mod lambda_custom;
 mod mapping;
 mod request_validation;
 mod template;
@@ -108,6 +110,12 @@ pub async fn invoke(
         tokio::time::timeout(timeout,async{
             match integration["type"].as_str(){
                 Some("HTTP_PROXY"|"HTTP")=>http(&request,&snapshot["api"],defined,integration,target).await,
+                Some("AWS") if target.split(':').nth(4)==Some("lambda")=>{
+                    #[cfg(feature="lambda")]
+                    {lambda_custom::invoke(store,runtimes,&request,&snapshot["api"],defined,integration,&target).await}
+                    #[cfg(not(feature="lambda"))]
+                    {Err(failure(StatusCode::NOT_IMPLEMENTED,"Lambda module is disabled"))}
+                }
                 Some("AWS")=>{
                     #[cfg(any(feature="sqs",feature="dynamodb",feature="stepfunctions"))]
                     {aws::invoke(store,#[cfg(feature="sqs")] messages,&request,&snapshot["api"],defined,integration,&target).await}
