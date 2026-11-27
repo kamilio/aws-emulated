@@ -20,7 +20,7 @@ def guest_dns(ec2,iid,domain,address):
         assert body.get('resolved')==address,diagnostic
     server='127.0.0.2' if domain=='staging.internal' else '127.0.0.1'
     assert 'nameserver '+server in body['resolv'] and 'search '+domain in body['resolv'],body
-    assert body.get('metadata_status')==403,body
+    assert body.get('metadata_status')==403 and body['metadata_checks']['failures']==0,body
     assert ['api.'+domain,server] in body['queries'],body
     return body['identity']
 
@@ -35,9 +35,10 @@ def live_dns(connection,before,domain,address):
         body=json.loads(response.read())
         assert connection.sock is sock and sock is not None
         assert all(body[k]==before[k] for k in ['identity','boot_id','pid','networkd_pid']),body
-        assert body['metadata_status']==403,body
+        assert body['metadata_status']==403 and body['metadata_checks']['failures']==0,body
         if body.get('resolved')==address and not body['pending_dns'] and 'nameserver '+server in body['resolv'] and 'search '+domain in body['resolv']:
             assert ['api.'+domain,server] in body['queries'],body
+            assert body['metadata_checks']['requests']>before['metadata_checks']['requests'],body
             return body
         time.sleep(1)
     raise AssertionError(body)
@@ -65,7 +66,7 @@ def test_guest_custom_resolver_search_domain_restart_and_reassociation(emulator,
                 connection.request('GET','/');body=json.loads(connection.getresponse().read())
                 assert connection.sock is sock
                 assert all(body[k]==before[k] for k in ['identity','boot_id','pid','networkd_pid']),body
-                assert body['resolved']=='203.0.113.77' and body['metadata_status']==403,body
+                assert body['resolved']=='203.0.113.77' and body['metadata_status']==403 and body['metadata_checks']['failures']==0,body
                 if body['failed_reloads']>before['failed_reloads'] and body['pending_dns']:break
                 time.sleep(1)
             else:raise AssertionError(body)

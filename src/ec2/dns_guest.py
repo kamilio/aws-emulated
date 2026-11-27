@@ -33,11 +33,15 @@ if subprocess.run(['systemctl', 'is-active', '--quiet', 'systemd-networkd']).ret
                 staged.replace(override)
         if pending.exists():
             subprocess.run(['sync'], check=True)
-            # bootcmd runs before D-Bus. Once booted, reload only changed link
-            # settings without restarting networkd or the guest application.
-            command = (['systemctl', 'restart', 'systemd-networkd'] if '--boot' in sys.argv
-                       else ['networkctl', 'reload'])
-            subprocess.run(command, check=True, timeout=20)
+            # bootcmd runs before D-Bus. At runtime, resolvectl delegates managed
+            # links to networkd's DNS setters. Unlike networkctl reload, these
+            # preserve DHCP addresses/routes and survive lease renewals.
+            if '--boot' in sys.argv:
+                subprocess.run(['systemctl', 'restart', 'systemd-networkd'], check=True, timeout=20)
+            else:
+                for link in pathlib.Path('/sys/class/net').glob('en*'):
+                    subprocess.run(['resolvectl', 'dns', link.name, *(dns['addresses'] or [''])], check=True, timeout=10)
+                    subprocess.run(['resolvectl', 'domain', link.name, *(dns['search'] or [''])], check=True, timeout=10)
             # Keep this marker on failure so the next timer retries even when
             # the desired configuration has already been written to disk.
             pending.unlink()

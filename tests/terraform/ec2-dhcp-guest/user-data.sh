@@ -3,7 +3,7 @@ set -eu
 mkdir -p /srv/app
 cat /proc/sys/kernel/random/uuid > /srv/app/identity
 cat > /srv/app/server.py <<'PYTHON'
-import http.server,json,pathlib,socket,struct,threading,subprocess,os,urllib.request,urllib.error
+import http.server,json,pathlib,socket,struct,threading,subprocess,os,time,urllib.request,urllib.error
 queries=[]
 def dns(bind):
  server=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);server.bind((bind,53))
@@ -22,6 +22,18 @@ def dns(bind):
    server.sendto(response,peer)
   except (IndexError,UnicodeError,ValueError,struct.error):pass
 for bind in ['127.0.0.1','127.0.0.2']:threading.Thread(target=dns,args=(bind,),daemon=True).start()
+checks={'requests':0,'failures':0}
+def metadata_probe():
+ opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
+ while True:
+  try:
+   with opener.open('http://169.254.169.254/latest/meta-data/instance-id',timeout=2) as response:status=response.status
+  except urllib.error.HTTPError as error:status=error.code
+  except OSError:status=0
+  checks['requests']+=1
+  if status!=403:checks['failures']+=1
+  time.sleep(0.02)
+threading.Thread(target=metadata_probe,daemon=True).start()
 class Handler(http.server.BaseHTTPRequestHandler):
  protocol_version='HTTP/1.1'
  def do_POST(self):
@@ -40,6 +52,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
   except urllib.error.HTTPError as error:data['metadata_status']=error.code
   except OSError as error:data['metadata_error']=str(error)
   data['queries']=list(queries)
+  data['metadata_checks']=dict(checks)
   failures=pathlib.Path('/srv/app/reload-failures')
   data['failed_reloads']=len(failures.read_text().splitlines()) if failures.exists() else 0
   data['pending_dns']=pathlib.Path('/run/aws-emulated-dns-pending').exists()
@@ -63,15 +76,15 @@ WantedBy=multi-user.target
 UNIT
 # Fault injection is limited to this fixture's periodic DNS reload command.
 mkdir -p /srv/app/bin /etc/systemd/system/aws-emulated-dns.service.d
-cat > /srv/app/bin/networkctl <<'RELOAD'
+cat > /srv/app/bin/resolvectl <<'RELOAD'
 #!/bin/sh
 if [ -e /srv/app/reject-reload ]; then
   echo failed >> /srv/app/reload-failures
   exit 1
 fi
-exec /usr/bin/networkctl "$@"
+exec /usr/bin/resolvectl "$@"
 RELOAD
-chmod +x /srv/app/bin/networkctl
+chmod +x /srv/app/bin/resolvectl
 cat > /etc/systemd/system/aws-emulated-dns.service.d/test.conf <<'DNS'
 [Service]
 Environment=PATH=/srv/app/bin:/usr/sbin:/usr/bin:/sbin:/bin
