@@ -53,14 +53,15 @@ def test_links_scope_tags_pagination_validation_restart_and_resource_dependencie
     with sqlite3.connect(database) as db:assert db.execute('PRAGMA foreign_key_check').fetchall()==[]
 
 
-def test_private_alb_traffic_paths_snapshots_export_update_and_restart(emulator):
+@pytest.mark.parametrize('network_balancer', [False, True])
+def test_private_balancer_traffic_paths_snapshots_export_update_and_restart(emulator, network_balancer):
     process,endpoint,_=emulator();api=client(endpoint,'apigatewayv2');ec2=ec2_client(endpoint);elb=elb_client(endpoint)
     vpc,subnets=network(ec2);link=create_link(api,subnets);lid=link['VpcLinkId']
-    lb=elb.create_load_balancer(Name='private',Subnets=subnets,Scheme='internal')['LoadBalancers'][0]['LoadBalancerArn']
+    lb=elb.create_load_balancer(Name='private',Subnets=subnets,Scheme='internal',Type='network' if network_balancer else 'application')['LoadBalancers'][0]['LoadBalancerArn']
     with backend('vpc-link') as (port,_):
-        group=elb.create_target_group(Name='private',VpcId=vpc,TargetType='ip',Protocol='HTTP',Port=port,HealthCheckPath='/health',HealthCheckIntervalSeconds=5,HealthCheckTimeoutSeconds=2,HealthyThresholdCount=2)['TargetGroups'][0]['TargetGroupArn']
+        group=elb.create_target_group(Name='private',VpcId=vpc,TargetType='ip',Protocol='TCP' if network_balancer else 'HTTP',Port=port,HealthCheckProtocol='HTTP',HealthCheckPath='/health',HealthCheckIntervalSeconds=5,HealthCheckTimeoutSeconds=2,HealthyThresholdCount=2)['TargetGroups'][0]['TargetGroupArn']
         elb.register_targets(TargetGroupArn=group,Targets=[{'Id':'127.0.0.1','Port':port}])
-        listener=elb.create_listener(LoadBalancerArn=lb,Protocol='HTTP',Port=free_port(),DefaultActions=[{'Type':'forward','TargetGroupArn':group}])['Listeners'][0]['ListenerArn']
+        listener=elb.create_listener(LoadBalancerArn=lb,Protocol='TCP' if network_balancer else 'HTTP',Port=free_port(),DefaultActions=[{'Type':'forward','TargetGroupArn':group}])['Listeners'][0]['ListenerArn']
         wait_for(lambda:elb.describe_target_health(TargetGroupArn=group)['TargetHealthDescriptions'],lambda v:v and all(t['TargetHealth']['State']=='healthy' for t in v))
         created=api.create_api(Name='private',ProtocolType='HTTP');aid=created['ApiId'];url=created['ApiEndpoint']
         request=dict(ApiId=aid,IntegrationType='HTTP_PROXY',IntegrationMethod='ANY',IntegrationUri=listener,ConnectionType='VPC_LINK',ConnectionId=lid)
@@ -93,8 +94,14 @@ def test_private_alb_traffic_paths_snapshots_export_update_and_restart(emulator)
         clone=api.get_integrations(ApiId=cloned)['Items'][0]
         assert clone['ConnectionId']==alternate and clone['RequestParameters']=={'overwrite:path':'$request.path'}
         api.delete_api(ApiId=cloned)
-        process.kill();process.wait(timeout=15);emulator()
+        process.kill();process.wait(timeout=15);process,_,_=emulator()
         assert requests.get(url+'/prod/persistent',timeout=10).json()['path']=='/persistent'
+        if gateway_binary := os.environ.get('AWS_MOCK_APIGATEWAY_ONLY_BINARY'):
+            process.kill();process.wait(timeout=15);process,_,_=emulator(executable=gateway_binary)
+            assert api.get_integration(ApiId=aid,IntegrationId=integration)['IntegrationUri']==listener
+            assert requests.get(url+'/prod/module-disabled',timeout=5).status_code==502
+            process.kill();process.wait(timeout=15);emulator()
+            assert requests.get(url+'/prod/module-restored',timeout=10).json()['path']=='/module-restored'
         api.delete_route(ApiId=aid,RouteId=route);api.delete_integration(ApiId=aid,IntegrationId=integration)
         error('ConflictException',api.delete_vpc_link,VpcLinkId=lid)
         assert requests.get(url+'/prod/snapshot',timeout=10).json()['path']=='/snapshot'

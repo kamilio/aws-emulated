@@ -169,21 +169,24 @@ pub(super) fn target(db: &Connection, ctx: &Context, integration: &Value) -> Res
     }
     let uri = required(integration, "integrationUri")?;
     let prefix = format!(
-        "arn:{}:elasticloadbalancing:{}:{}:listener/app/",
+        "arn:{}:elasticloadbalancing:{}:{}:listener/",
         ctx.partition(),
         ctx.region,
         ctx.account
     );
-    if !uri.starts_with(&prefix) {
+    if !uri
+        .strip_prefix(&prefix)
+        .is_some_and(|suffix| suffix.starts_with("app/") || suffix.starts_with("net/"))
+    {
         return Err(invalid(
-            "Private integration requires an ALB listener in this account and region",
+            "Private integration requires an ALB or NLB listener in this account and region",
         ));
     }
     #[cfg(not(feature = "elbv2"))]
     {
         let _ = vpc;
         Err(Error::unsupported(
-            "Private ALB integrations require the ELBv2 module",
+            "Private load balancer integrations require the ELBv2 module",
         ))
     }
     #[cfg(feature = "elbv2")]
@@ -199,9 +202,9 @@ pub(super) fn target(db: &Connection, ctx: &Context, integration: &Value) -> Res
         if balancer["VpcId"] != vpc {
             return Err(invalid("Listener and VPC link must belong to the same VPC"));
         }
-        if listener["Protocol"] != "HTTP" {
+        if listener["Protocol"] != "HTTP" && listener["Protocol"] != "TCP" {
             return Err(Error::unsupported(
-                "Private integrations currently support HTTP listeners",
+                "Private integrations currently support HTTP ALB or TCP NLB listeners",
             ));
         }
         let port = listener["Port"]
