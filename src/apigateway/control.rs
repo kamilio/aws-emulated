@@ -388,7 +388,7 @@ fn deployment_control(
                 let doc = json!({"id":did,"createdDate":now(),"description":input["description"].as_str().unwrap_or_default(),"apiSummary":summary});
                 save(db, aid, "deployments", &did, &doc)?;
                 db.execute("UPDATE rest_gateway_resources SET snapshot=?3 WHERE api=?1 AND kind='deployments' AND id=?2",params![aid,did,json!({"api":definition,"resources":nodes,"authorizers":resources(db,aid,"authorizers")?}).to_string()])?;
-                if let Some(name) = input["stageName"].as_str() {
+                if let Some(name) = input["stageName"].as_str().filter(|v| !v.is_empty()) {
                     let existing = resource(db, aid, "stages", name).ok();
                     let mut stage =
                         existing.unwrap_or_else(|| stage_document(name, &did, &json!({})));

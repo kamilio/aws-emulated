@@ -42,6 +42,11 @@ def test_rest_control_scope_pagination_tags_atomicity_and_restart(emulator, back
     api.tag_resource(resourceArn=arn, tags={'Team': 'testing', 'Environment': 'updated'})
     api.untag_resource(resourceArn=arn, tagKeys=['Team'])
     assert api.get_tags(resourceArn=arn)['tags'] == {'Environment': 'updated'}
+    # Provider 5 sends an empty stageName when deployment and stage are separate resources.
+    unassigned = deploy(api, aid, stage='')
+    assert api.get_stages(restApiId=aid)['item'] == []
+    assert api.get_deployment(restApiId=aid, deploymentId=unassigned)['id'] == unassigned
+    api.delete_deployment(restApiId=aid, deploymentId=unassigned)
     did = deploy(api, aid, description='snapshot', variables={'environment':'first'})
     error('BadRequestException', api.delete_deployment, restApiId=aid, deploymentId=did)
     error('NotImplemented', api.update_method, restApiId=aid, resourceId=resource, httpMethod='ANY', patchOperations=[{'op':'replace','path':'/authorizationType','value':'AWS_IAM'}])
