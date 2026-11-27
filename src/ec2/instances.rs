@@ -530,55 +530,88 @@ async fn run(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<Value, Erro
             return Err(Error::unsupported("Multiple instance network interfaces"));
         }
         let spec = interfaces.first();
+        if spec.is_some()
+            && (input.get("SubnetId").is_some()
+                || !values(input, "SecurityGroupId").is_empty()
+                || !values(input, "SecurityGroup").is_empty())
+        {
+            return Err(Error::new(
+                "InvalidParameterCombination",
+                "Specify subnet and security groups on the network interface",
+            ));
+        }
         if spec.is_some_and(|s| text(s, "DeviceIndex") != "0") {
             return Err(invalid(
                 "Primary network interface DeviceIndex must be zero",
             ));
         }
-        let (mut interface, created) = if let Some(id) =
-            spec.and_then(|s| s["NetworkInterfaceId"].as_str())
-        {
-            if input.get("SubnetId").is_some() || !values(input, "SecurityGroupId").is_empty() {
-                return Err(invalid(
-                    "Cannot combine an existing network interface with SubnetId or SecurityGroupIds",
-                ));
-            }
-            let interface = load(&tx, ctx, "network-interface", id)?;
-            if interface["status"] != "available" {
-                return Err(Error::new(
-                    "InvalidNetworkInterface.InUse",
-                    "Network interface is already attached",
-                ));
-            }
-            (interface, false)
-        } else {
-            let mut interface_input = spec.cloned().unwrap_or_else(|| input.clone());
-            for (key, value) in input.as_object().into_iter().flatten() {
-                if key.starts_with("TagSpecification.") {
-                    interface_input[key] = value.clone();
+        let (mut interface, created) =
+            if let Some(id) = spec.and_then(|s| s["NetworkInterfaceId"].as_str()) {
+                let interface = load(&tx, ctx, "network-interface", id)?;
+                if interface["status"] != "available" {
+                    return Err(Error::new(
+                        "InvalidNetworkInterface.InUse",
+                        "Network interface is already attached",
+                    ));
                 }
-            }
-            if let Some(spec) = spec {
-                for (index, group) in values(spec, "SecurityGroupId").iter().enumerate() {
-                    interface_input[format!("SecurityGroupId.{}", index + 1)] = json!(group);
+                (interface, false)
+            } else {
+                let mut interface_input = spec.cloned().unwrap_or_else(|| input.clone());
+                for (key, value) in input.as_object().into_iter().flatten() {
+                    if key.starts_with("TagSpecification.") {
+                        interface_input[key] = value.clone();
+                    }
                 }
-            }
-            for field in [
-                "AssociatePublicIpAddress",
-                "DeviceIndex",
-                "DeleteOnTermination",
-            ] {
-                interface_input
-                    .as_object_mut()
-                    .expect("network interface request")
-                    .remove(field);
-            }
-            (create_interface(&tx, ctx, &interface_input)?, true)
-        };
+                if let Some(spec) = spec {
+                    for (index, group) in values(spec, "SecurityGroupId").iter().enumerate() {
+                        interface_input[format!("SecurityGroupId.{}", index + 1)] = json!(group);
+                    }
+                }
+                if interface_input.get("SubnetId").is_none() {
+                    interface_input["SubnetId"] =
+                        super::defaults::subnet(&tx, ctx, input)?["subnetId"].clone();
+                }
+                let names = values(input, "SecurityGroup");
+                if !names.is_empty() {
+                    if !values(input, "SecurityGroupId").is_empty() {
+                        return Err(Error::new(
+                            "InvalidParameterCombination",
+                            "Specify security group names or IDs, not both",
+                        ));
+                    }
+                    let subnet = load(&tx, ctx, "subnet", required(&interface_input, "SubnetId")?)?;
+                    let vpc = load(&tx, ctx, "vpc", text(&subnet, "vpcId"))?;
+                    if vpc["isDefault"] != true {
+                        return Err(invalid("Security group names require a default VPC"));
+                    }
+                    for (index, name) in names.iter().enumerate() {
+                        interface_input[format!("SecurityGroupId.{}", index + 1)] = json!(
+                            super::defaults::group(&tx, ctx, &json!({"GroupName":name}))?
+                        );
+                    }
+                }
+                for field in [
+                    "AssociatePublicIpAddress",
+                    "DeviceIndex",
+                    "DeleteOnTermination",
+                ] {
+                    interface_input
+                        .as_object_mut()
+                        .expect("network interface request")
+                        .remove(field);
+                }
+                (create_interface(&tx, ctx, &interface_input)?, true)
+            };
         let subnet = load(&tx, ctx, "subnet", text(&interface, "subnetId"))?;
         if input["Placement.AvailabilityZone"]
             .as_str()
             .is_some_and(|zone| !zone.is_empty() && zone != text(&subnet, "availabilityZone"))
+        {
+            return Err(invalid("Instance placement differs from its subnet"));
+        }
+        if input["Placement.AvailabilityZoneId"]
+            .as_str()
+            .is_some_and(|zone| zone != text(&subnet, "availabilityZoneId"))
         {
             return Err(invalid("Instance placement differs from its subnet"));
         }

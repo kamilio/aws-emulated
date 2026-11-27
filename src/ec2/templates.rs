@@ -126,6 +126,7 @@ fn validate_data(db: &Connection, ctx: &Context, data: &Value) -> Result<(), Err
                 | "DisableApiTermination"
                 | "InstanceInitiatedShutdownBehavior"
                 | "SecurityGroupId"
+                | "SecurityGroup"
                 | "BlockDeviceMapping"
                 | "NetworkInterface"
                 | "TagSpecification"
@@ -202,6 +203,7 @@ fn response_data(input: &Value, parent: &str) -> Value {
             "Tag" => "tagSet".into(),
             "SecurityGroupId" if parent == "NetworkInterface" => "groupSet".into(),
             "SecurityGroupId" => "securityGroupIdSet".into(),
+            "SecurityGroup" => "securityGroupSet".into(),
             "PrivateIpAddresses" => "privateIpAddressesSet".into(),
             "Ipv6Addresses" => "ipv6AddressesSet".into(),
             "Ipv4Prefix" => "ipv4PrefixSet".into(),

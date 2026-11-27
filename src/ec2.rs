@@ -6,6 +6,7 @@ use aws_mock::ec2_catalog::{
 pub(crate) use aws_mock::ec2_catalog::{list, load, save};
 mod acls;
 mod addresses;
+mod defaults;
 mod endpoints;
 pub(crate) mod instances;
 mod keypairs;
@@ -51,46 +52,9 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
         action if addresses::handles(action) => addresses::control(&tx, ctx, action, input),
         action if acls::handles(action) => acls::control(&tx, ctx, action, input),
         action if templates::handles(action) => templates::control(&tx, ctx, action, input),
-        "CreateVpc" => {
-            let network = cidr(required(input, "CidrBlock")?)?;
-            let id = new_id("vpc");
-            let vpc = json!({"vpcId":id,"state":"available","cidrBlock":network.to_string(),"isDefault":false,"instanceTenancy":input["InstanceTenancy"].as_str().unwrap_or("default"),"dhcpOptionsId":"dopt-00000000000000001","ownerId":ctx.account,"cidrBlockAssociationSet":[{"associationId":new_id("vpc-cidr-assoc"),"cidrBlock":network.to_string(),"cidrBlockState":{"state":"associated"}}],"tagSet":tags(input,"vpc")?});
-            save(&tx, ctx, "vpc", &id, &vpc)?;
-            tx.execute("UPDATE ec2_resources SET attributes=?1 WHERE account=?2 AND region=?3 AND id=?4",params![json!({"enableDnsSupport":true,"enableDnsHostnames":false,"enableNetworkAddressUsageMetrics":false}).to_string(),ctx.account,ctx.region,id])?;
-            let group = create_group(
-                &tx,
-                ctx,
-                "default",
-                "default VPC security group",
-                &id,
-                json!([]),
-            )?;
-            let ingress = json!({"securityGroupRuleId":new_id("sgr"),"groupId":group,"groupOwnerId":ctx.account,"isEgress":false,"ipProtocol":"-1","referencedGroupInfo":{"groupId":group,"userId":ctx.account}});
-            save(
-                &tx,
-                ctx,
-                "security-group-rule",
-                text(&ingress, "securityGroupRuleId"),
-                &ingress,
-            )?;
-            let table_id = new_id("rtb");
-            save(
-                &tx,
-                ctx,
-                "route-table",
-                &table_id,
-                &json!({"routeTableId":table_id,"vpcId":id,"ownerId":ctx.account,"routeSet":[{"destinationCidrBlock":network.to_string(),"gatewayId":"local","state":"active","origin":"CreateRouteTable"}],"associationSet":[{"routeTableAssociationId":new_id("rtbassoc"),"routeTableId":table_id,"main":true,"associationState":{"state":"associated"}}],"tagSet":[]}),
-            )?;
-            let acl_id = new_id("acl");
-            save(
-                &tx,
-                ctx,
-                "network-acl",
-                &acl_id,
-                &json!({"networkAclId":acl_id,"vpcId":id,"ownerId":ctx.account,"isDefault":true,"associationSet":[],"entrySet":[{"ruleNumber":100,"protocol":"-1","ruleAction":"allow","egress":false,"cidrBlock":"0.0.0.0/0"},{"ruleNumber":100,"protocol":"-1","ruleAction":"allow","egress":true,"cidrBlock":"0.0.0.0/0"}],"tagSet":[]}),
-            )?;
-            Ok(json!({"vpc":vpc}))
-        }
+        "CreateDefaultVpc" | "CreateDefaultSubnet" => defaults::control(&tx, ctx, action, input),
+        "CreateVpc" => Ok(json!({"vpc":create_vpc(&tx, ctx, input, false)?})),
+
         "DescribeVpcs" => Ok(json!({"vpcSet":selected(&tx,ctx,"vpc","VpcId",input)?})),
         "DescribeVpcAttribute" => {
             let id = required(input, "VpcId")?;
@@ -197,64 +161,8 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
             remove(&tx, ctx, "vpc", vpc)?;
             Ok(json!({"return":true}))
         }
-        "CreateSubnet" => {
-            let vpc_id = required(input, "VpcId")?;
-            let vpc = load(&tx, ctx, "vpc", vpc_id)?;
-            let range = cidr(required(input, "CidrBlock")?)?;
-            let vpc_range = cidr(text(&vpc, "cidrBlock"))?;
-            if !vpc_range.contains(&range) {
-                return Err(Error::new(
-                    "InvalidSubnet.Range",
-                    "Subnet CIDR is outside the VPC",
-                ));
-            }
-            for existing in list(&tx, ctx, "subnet")? {
-                let other = cidr(text(&existing, "cidrBlock"))?;
-                if text(&existing, "vpcId") == vpc_id
-                    && (range.contains(&other.network()) || other.contains(&range.network()))
-                {
-                    return Err(Error::new(
-                        "InvalidSubnet.Conflict",
-                        "Subnet CIDR overlaps an existing subnet",
-                    ));
-                }
-            }
-            let zones = (b'a'..=b'f')
-                .map(|letter| format!("{}{}", ctx.region, letter as char))
-                .collect::<Vec<_>>();
-            let zone = if let Some(id) = input["AvailabilityZoneId"].as_str() {
-                zones
-                    .iter()
-                    .find(|zone| zone_id(zone) == id)
-                    .cloned()
-                    .ok_or_else(|| invalid("Unknown availability zone ID"))?
-            } else {
-                input["AvailabilityZone"]
-                    .as_str()
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| zones[0].clone())
-            };
-            if !zones.contains(&zone)
-                || input["AvailabilityZone"]
-                    .as_str()
-                    .is_some_and(|name| name != zone)
-            {
-                return Err(invalid(
-                    "Availability zone is invalid or conflicts with its zone ID",
-                ));
-            }
-            let id = new_id("subnet");
-            let subnet = json!({"subnetId":id,"subnetArn":format!("arn:{}:ec2:{}:{}:subnet/{}",ctx.partition(),ctx.region,ctx.account,id),"vpcId":vpc_id,"state":"available","cidrBlock":range.to_string(),"availableIpAddressCount":(1u64<<(32-range.prefix_len()))-5,"availabilityZone":zone,"availabilityZoneId":zone_id(&zone),"ownerId":ctx.account,"defaultForAz":false,"mapPublicIpOnLaunch":false,"assignIpv6AddressOnCreation":false,"ipv6Native":false,"enableDns64":false,"tagSet":tags(input,"subnet")?,"privateDnsNameOptionsOnLaunch":{"hostnameType":"ip-name","enableResourceNameDnsARecord":false,"enableResourceNameDnsAAAARecord":false}});
-            save(&tx, ctx, "subnet", &id, &subnet)?;
-            for mut acl in list(&tx, ctx, "network-acl")? {
-                if text(&acl, "vpcId") == vpc_id && acl["isDefault"] == true {
-                    let acl_id = text(&acl, "networkAclId").to_owned();
-                    acl["associationSet"].as_array_mut().ok_or_else(|| Error::internal("Invalid network ACL state"))?.push(json!({"networkAclAssociationId":new_id("aclassoc"),"networkAclId":acl_id,"subnetId":id}));
-                    save(&tx, ctx, "network-acl", &acl_id, &acl)?;
-                }
-            }
-            Ok(json!({"subnet":subnet}))
-        }
+        "CreateSubnet" => Ok(json!({"subnet":create_subnet(&tx, ctx, input, false)?})),
+
         "DescribeSubnets" => Ok(json!({"subnetSet":selected(&tx,ctx,"subnet","SubnetId",input)?})),
         "ModifySubnetAttribute" => {
             let id = required(input, "SubnetId")?;
@@ -314,7 +222,19 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
         "CreateSecurityGroup" => {
             let name = required(input, "GroupName")?;
             let description = required(input, "GroupDescription")?;
-            let vpc = required(input, "VpcId")?;
+            let default;
+            let vpc = if let Some(id) = input["VpcId"].as_str() {
+                id
+            } else {
+                default = defaults::vpc(&tx, ctx).map_err(|error| {
+                    if error.code == "DefaultVpcDoesNotExist" {
+                        Error::new("VPCIdNotSpecified", "No default VPC for this user")
+                    } else {
+                        error
+                    }
+                })?;
+                text(&default, "vpcId")
+            };
             load(&tx, ctx, "vpc", vpc)?;
             if list(&tx, ctx, "security-group")?
                 .iter()
@@ -336,7 +256,13 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
             Ok(json!({"groupId":id,"return":true}))
         }
         "DescribeSecurityGroups" => {
-            let mut groups = selected(&tx, ctx, "security-group", "GroupId", input)?;
+            let mut request = input.clone();
+            let offset = values(input, "GroupId").len();
+            for (index, name) in values(input, "GroupName").iter().enumerate() {
+                request[format!("GroupId.{}", offset + index + 1)] =
+                    json!(defaults::group(&tx, ctx, &json!({"GroupName":name}))?);
+            }
+            let mut groups = selected(&tx, ctx, "security-group", "GroupId", &request)?;
             let rules = list(&tx, ctx, "security-group-rule")?;
             for group in &mut groups {
                 for (key, egress) in [("ipPermissions", false), ("ipPermissionsEgress", true)] {
@@ -351,7 +277,8 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
             Ok(json!({"securityGroupInfo":groups}))
         }
         "DeleteSecurityGroup" => {
-            let id = required(input, "GroupId")?;
+            let resolved = defaults::group(&tx, ctx, input)?;
+            let id = resolved.as_str();
             let group = load(&tx, ctx, "security-group", id)?;
             if text(&group, "groupName") == "default" {
                 return Err(Error::new(
@@ -380,7 +307,8 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
             Ok(json!({"return":true}))
         }
         "AuthorizeSecurityGroupIngress" | "AuthorizeSecurityGroupEgress" => {
-            let group = required(input, "GroupId")?;
+            let resolved = defaults::group(&tx, ctx, input)?;
+            let group = resolved.as_str();
             load(&tx, ctx, "security-group", group)?;
             let egress = action.ends_with("Egress");
             let mut created = vec![];
@@ -442,7 +370,8 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
             Ok(json!({"return":true,"securityGroupRuleSet":created}))
         }
         "RevokeSecurityGroupIngress" | "RevokeSecurityGroupEgress" => {
-            let group = required(input, "GroupId")?;
+            let resolved = defaults::group(&tx, ctx, input)?;
+            let group = resolved.as_str();
             load(&tx, ctx, "security-group", group)?;
             let egress = action.ends_with("Egress");
             let ids = values(input, "SecurityGroupRuleId");
@@ -1382,9 +1311,11 @@ fn selected(
             "group-id" => "groupId",
             "group-name" => "groupName",
             "cidr" | "cidr-block" => "cidrBlock",
-            "availability-zone" => "availabilityZone",
-            "availability-zone-id" => "availabilityZoneId",
-            "is-default" | "default" => "isDefault",
+            "availability-zone" | "availabilityZone" => "availabilityZone",
+            "availability-zone-id" | "availabilityZoneId" => "availabilityZoneId",
+            "is-default" | "default" | "isDefault" => "isDefault",
+            "default-for-az" | "defaultForAz" => "defaultForAz",
+            "map-public-ip-on-launch" => "mapPublicIpOnLaunch",
             "state" => "state",
             "owner-id" => "ownerId",
             "route-table-id" => "routeTableId",
@@ -1700,4 +1631,114 @@ fn check_vpc_link_dependency(
         }
     }
     Ok(())
+}
+
+fn create_vpc(
+    db: &Connection,
+    ctx: &Context,
+    input: &Value,
+    is_default: bool,
+) -> Result<Value, Error> {
+    let network = cidr(required(input, "CidrBlock")?)?;
+    let id = new_id("vpc");
+    let vpc = json!({"vpcId":id,"state":"available","cidrBlock":network.to_string(),"isDefault":is_default,"instanceTenancy":input["InstanceTenancy"].as_str().unwrap_or("default"),"dhcpOptionsId":"dopt-00000000000000001","ownerId":ctx.account,"cidrBlockAssociationSet":[{"associationId":new_id("vpc-cidr-assoc"),"cidrBlock":network.to_string(),"cidrBlockState":{"state":"associated"}}],"tagSet":tags(input,"vpc")?});
+    save(db, ctx, "vpc", &id, &vpc)?;
+    db.execute("UPDATE ec2_resources SET attributes=?1 WHERE account=?2 AND region=?3 AND id=?4",params![json!({"enableDnsSupport":true,"enableDnsHostnames":is_default,"enableNetworkAddressUsageMetrics":false}).to_string(),ctx.account,ctx.region,id])?;
+    let group = create_group(
+        db,
+        ctx,
+        "default",
+        "default VPC security group",
+        &id,
+        json!([]),
+    )?;
+    let ingress = json!({"securityGroupRuleId":new_id("sgr"),"groupId":group,"groupOwnerId":ctx.account,"isEgress":false,"ipProtocol":"-1","referencedGroupInfo":{"groupId":group,"userId":ctx.account}});
+    save(
+        db,
+        ctx,
+        "security-group-rule",
+        text(&ingress, "securityGroupRuleId"),
+        &ingress,
+    )?;
+    let table_id = new_id("rtb");
+    save(
+        db,
+        ctx,
+        "route-table",
+        &table_id,
+        &json!({"routeTableId":table_id,"vpcId":id,"ownerId":ctx.account,"routeSet":[{"destinationCidrBlock":network.to_string(),"gatewayId":"local","state":"active","origin":"CreateRouteTable"}],"associationSet":[{"routeTableAssociationId":new_id("rtbassoc"),"routeTableId":table_id,"main":true,"associationState":{"state":"associated"}}],"tagSet":[]}),
+    )?;
+    let acl_id = new_id("acl");
+    save(
+        db,
+        ctx,
+        "network-acl",
+        &acl_id,
+        &json!({"networkAclId":acl_id,"vpcId":id,"ownerId":ctx.account,"isDefault":true,"associationSet":[],"entrySet":[{"ruleNumber":100,"protocol":"-1","ruleAction":"allow","egress":false,"cidrBlock":"0.0.0.0/0"},{"ruleNumber":100,"protocol":"-1","ruleAction":"allow","egress":true,"cidrBlock":"0.0.0.0/0"}],"tagSet":[]}),
+    )?;
+    Ok(vpc)
+}
+
+fn create_subnet(
+    db: &Connection,
+    ctx: &Context,
+    input: &Value,
+    is_default: bool,
+) -> Result<Value, Error> {
+    let vpc_id = required(input, "VpcId")?;
+    let vpc = load(db, ctx, "vpc", vpc_id)?;
+    let range = cidr(required(input, "CidrBlock")?)?;
+    let vpc_range = cidr(text(&vpc, "cidrBlock"))?;
+    if !vpc_range.contains(&range) {
+        return Err(Error::new(
+            "InvalidSubnet.Range",
+            "Subnet CIDR is outside the VPC",
+        ));
+    }
+    for existing in list(db, ctx, "subnet")? {
+        let other = cidr(text(&existing, "cidrBlock"))?;
+        if text(&existing, "vpcId") == vpc_id
+            && (range.contains(&other.network()) || other.contains(&range.network()))
+        {
+            return Err(Error::new(
+                "InvalidSubnet.Conflict",
+                "Subnet CIDR overlaps an existing subnet",
+            ));
+        }
+    }
+    let zones = (b'a'..=b'f')
+        .map(|letter| format!("{}{}", ctx.region, letter as char))
+        .collect::<Vec<_>>();
+    let zone = if let Some(id) = input["AvailabilityZoneId"].as_str() {
+        zones
+            .iter()
+            .find(|zone| zone_id(zone) == id)
+            .cloned()
+            .ok_or_else(|| invalid("Unknown availability zone ID"))?
+    } else {
+        input["AvailabilityZone"]
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| zones[0].clone())
+    };
+    if !zones.contains(&zone)
+        || input["AvailabilityZone"]
+            .as_str()
+            .is_some_and(|name| name != zone)
+    {
+        return Err(invalid(
+            "Availability zone is invalid or conflicts with its zone ID",
+        ));
+    }
+    let id = new_id("subnet");
+    let subnet = json!({"subnetId":id,"subnetArn":format!("arn:{}:ec2:{}:{}:subnet/{}",ctx.partition(),ctx.region,ctx.account,id),"vpcId":vpc_id,"state":"available","cidrBlock":range.to_string(),"availableIpAddressCount":(1u64<<(32-range.prefix_len()))-5,"availabilityZone":zone,"availabilityZoneId":zone_id(&zone),"ownerId":ctx.account,"defaultForAz":is_default,"mapPublicIpOnLaunch":is_default,"assignIpv6AddressOnCreation":false,"ipv6Native":false,"enableDns64":false,"tagSet":tags(input,"subnet")?,"privateDnsNameOptionsOnLaunch":{"hostnameType":"ip-name","enableResourceNameDnsARecord":false,"enableResourceNameDnsAAAARecord":false}});
+    save(db, ctx, "subnet", &id, &subnet)?;
+    for mut acl in list(db, ctx, "network-acl")? {
+        if text(&acl, "vpcId") == vpc_id && acl["isDefault"] == true {
+            let acl_id = text(&acl, "networkAclId").to_owned();
+            acl["associationSet"].as_array_mut().ok_or_else(|| Error::internal("Invalid network ACL state"))?.push(json!({"networkAclAssociationId":new_id("aclassoc"),"networkAclId":acl_id,"subnetId":id}));
+            save(db, ctx, "network-acl", &acl_id, &acl)?;
+        }
+    }
+    Ok(subnet)
 }
