@@ -2,6 +2,10 @@ use super::*;
 use flate2::{Compression, Decompress, FlushDecompress, Status};
 use std::io::{Read, Write};
 
+// Custom response mappings can omit the backend's Content-Encoding header.
+#[derive(Clone, Copy)]
+pub(super) struct BackendEncoded;
+
 fn unsupported() -> Error {
     failure(
         StatusCode::UNSUPPORTED_MEDIA_TYPE,
@@ -140,6 +144,7 @@ pub(super) async fn response(
         || response.status().is_informational()
         || matches!(response.status().as_u16(), 204 | 205 | 206 | 304)
         || response.headers().contains_key("content-encoding")
+        || response.extensions().get::<BackendEncoded>().is_some()
         || response.headers().contains_key("content-range")
     {
         return Ok(response);

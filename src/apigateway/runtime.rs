@@ -385,7 +385,7 @@ async fn http(
     let body = axum::body::to_bytes(body, LIMIT)
         .await
         .map_err(|_| gateway())?;
-    mapping::respond(
+    let mut response = mapping::respond(
         request,
         api,
         method_definition,
@@ -393,7 +393,13 @@ async fn http(
         &body,
         &parts.headers,
         Some(parts.status.as_str()),
-    )
+    )?;
+    if parts.headers.contains_key("content-encoding") {
+        response
+            .extensions_mut()
+            .insert(compression::BackendEncoded);
+    }
+    Ok(response)
 }
 fn binary(api: &Value, media: &str) -> bool {
     let media = media.split(';').next().unwrap_or_default().trim();

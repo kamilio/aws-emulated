@@ -130,7 +130,8 @@ def compression_backend():
             if self.path == '/empty-encoding': self.send_header('Content-Encoding','')
             if self.path == '/206': self.send_header('Content-Range','bytes 0-2/5')
             self.send_header('Content-Type','application/octet-stream')
-            self.send_header('Vary','Origin'); self.send_header('ETag','"original"'); self.send_header('Content-MD5','original')
+            self.send_header('Vary','*' if self.path=='/vary-star' else 'Origin, Accept-Encoding' if self.path=='/vary-existing' else 'Origin')
+            self.send_header('ETag','"original"'); self.send_header('Content-MD5','original')
             self.send_header('Set-Cookie','one=1'); self.send_header('Set-Cookie','two=2')
             self.send_header('Content-Length',str(len(payload))); self.end_headers()
             if self.command != 'HEAD': self.wfile.write(payload)
@@ -148,6 +149,9 @@ def test_http_proxy_compression_encoded_responses_binary_headers_and_bodyless_st
     assert fields['etag'] == 'W/"original"' and 'content-md5' not in fields
     assert [v for k,v in response[1] if k.lower()=='set-cookie'] == ['one=1','two=2']
     assert [v for k,v in response[1] if k.lower()=='vary'] == ['Origin','Accept-Encoding']
+    for path,expected in [('vary-star','*'),('vary-existing','Origin, Accept-Encoding')]:
+        varied=wire(url+'/'+path,'gzip',payload); unpack(varied,'gzip',payload)
+        assert [v for k,v in varied[1] if k.lower()=='vary'] == [expected]
     unpack(wire(url+'/encoded','deflate',payload),'gzip',payload)
     for path,encoding in [('identity','identity'),('empty-encoding','')]:
         result=wire(url+'/'+path,'gzip',payload); headers=dict((k.lower(),v) for k,v in result[1])
@@ -170,6 +174,9 @@ def test_request_decompression_default_limits_validation_and_proxy_headers(emula
         _,fields,body=received[-1]
         assert body == payload and not any(k.lower() in ['content-encoding','content-md5'] for k in fields)
         assert next(v for k,v in fields.items() if k.lower()=='content-length') == str(len(payload))
+        unpack(wire(url,body=compress(b''),headers=[('Content-Encoding',encoding)]),None,b'')
+        boundary=b'x'*(10*1024*1024)
+        unpack(wire(url,body=compress(boundary),headers=[('Content-Encoding',encoding)]),None,boundary)
         count=len(received)
         for bad in [b'',b'plain',packed[:-1],packed+b'junk',packed[:-1]+bytes([packed[-1]^255])]:
             assert wire(url,body=bad,headers=[('Content-Encoding',encoding)])[0] == 415
@@ -208,3 +215,14 @@ def handler(event, context):
     try:
         unpack(wire(endpoint+f'/_aws/apigateway-rest/{aid}/prod/','deflate',gzip.compress(payload),headers=[('Content-Type','application/octet-stream'),('Accept','application/octet-stream'),('Content-Encoding','gzip')]),'deflate',payload)
     finally: functions.delete_function(FunctionName='compression')
+
+
+def test_custom_http_mapping_preserves_backend_encoding_decision(emulator,compression_backend):
+    _,endpoint,_=start(emulator); api=client(endpoint,'apigateway'); backend,_=compression_backend
+    aid,rid=setup(api,response_template='$input.body'); setting(api,aid,0)
+    for path,expected in [('echo','gzip'),('identity',None),('empty-encoding',None)]:
+        api.put_integration(restApiId=aid,resourceId=rid,httpMethod='ANY',type='HTTP',integrationHttpMethod='POST',uri=backend+'/'+path)
+        # Replacing the integration also replaces its response definitions.
+        api.put_integration_response(restApiId=aid,resourceId=rid,httpMethod='ANY',statusCode='200',responseTemplates={'application/json':'$input.body'})
+        deploy(api,aid)
+        unpack(wire(endpoint+f'/_aws/apigateway-rest/{aid}/prod/','gzip',b'plain backend body'),expected,b'plain backend body')

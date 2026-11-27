@@ -8,6 +8,10 @@ variable "origin" { default = "*" }
 variable "message" { default = "first" }
 variable "pattern" { default = "" }
 variable "convert" { default = true }
+variable "minimum_compression_size" {
+  type    = number
+  default = 0
+}
 provider "aws" {
   region                      = "us-east-1"
   access_key                  = "test"
@@ -18,8 +22,9 @@ provider "aws" {
   endpoints { apigateway = var.endpoint }
 }
 resource "aws_api_gateway_rest_api" "application" {
-  name               = "local-mock-cors"
-  binary_media_types = var.convert ? ["*/*"] : []
+  name                     = "local-mock-cors"
+  minimum_compression_size = var.minimum_compression_size
+  binary_media_types       = var.convert ? ["*/*"] : []
 }
 resource "aws_api_gateway_method" "cors" {
   rest_api_id   = aws_api_gateway_rest_api.application.id
@@ -59,7 +64,7 @@ resource "aws_api_gateway_integration_response" "cors" {
 resource "aws_api_gateway_deployment" "release" {
   rest_api_id = aws_api_gateway_rest_api.application.id
   triggers = {
-    redeployment = sha1(jsonencode([aws_api_gateway_integration.cors.request_templates, aws_api_gateway_integration_response.cors.response_parameters, aws_api_gateway_integration_response.cors.response_templates, var.pattern, var.convert]))
+    redeployment = sha1(jsonencode([aws_api_gateway_integration.cors.request_templates, aws_api_gateway_integration_response.cors.response_parameters, aws_api_gateway_integration_response.cors.response_templates, var.pattern, var.convert, var.minimum_compression_size]))
   }
   lifecycle { create_before_destroy = true }
 }
