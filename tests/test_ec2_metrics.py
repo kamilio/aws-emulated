@@ -96,6 +96,12 @@ def test_monitoring_api_batch_rollback_filter_and_private_transport(emulator, vm
         iid = instance['InstanceId']
         def state(): return ec2.describe_instances(InstanceIds=[iid])['Reservations'][0]['Instances'][0]['Monitoring']['State']
         assert state() == 'disabled'
+        error('NotImplemented', ec2.monitor_instances, InstanceIds=[iid], MetricCategoryIds=['cpu'])
+        error('NotImplemented', ec2.run_instances, ImageId=AMI, MinCount=1, MaxCount=1, SubnetId=instance['SubnetId'], Monitoring={'Enabled': True, 'MetricCategoryIds': ['cpu']})
+        error('NotImplemented', ec2.create_launch_template, LaunchTemplateName='unsupported-categories', LaunchTemplateData={'Monitoring': {'Enabled': True, 'MetricCategoryIds': ['cpu']}})
+        assert not ec2.describe_launch_templates()['LaunchTemplates']
+        assert [i['InstanceId'] for r in ec2.describe_instances()['Reservations'] for i in r['Instances']] == [iid]
+        assert state() == 'disabled'
         error('InvalidInstanceID.NotFound', ec2.monitor_instances, InstanceIds=[iid, 'i-fffffffffffffffff'])
         assert state() == 'disabled'
         with sqlite3.connect(database) as db:
