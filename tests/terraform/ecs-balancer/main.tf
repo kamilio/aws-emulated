@@ -7,6 +7,7 @@ terraform {
 variable "endpoint" { type = string }
 variable "environment" { default = "development" }
 variable "desired_count" { default = 1 }
+variable "network_balancer" { default = false }
 provider "aws" {
   region                      = "us-east-1"
   access_key                  = "test"
@@ -132,19 +133,20 @@ resource "aws_subnet" "balancer" {
   availability_zone = "us-east-1b"
 }
 resource "aws_lb" "app" {
-  name               = "local-ecs-alb"
+  name               = "local-ecs-balancer"
   internal           = true
-  load_balancer_type = "application"
+  load_balancer_type = var.network_balancer ? "network" : "application"
   subnets            = [aws_subnet.app.id, aws_subnet.balancer.id]
 }
 resource "aws_lb_target_group" "app" {
   name                 = "local-ecs-targets"
   port                 = 80
-  protocol             = "HTTP"
+  protocol             = var.network_balancer ? "TCP" : "HTTP"
   target_type          = "ip"
   vpc_id               = aws_vpc.app.id
   deregistration_delay = 2
   health_check {
+    protocol            = "HTTP"
     path                = "/"
     interval            = 5
     timeout             = 4
@@ -155,7 +157,7 @@ resource "aws_lb_target_group" "app" {
 resource "aws_lb_listener" "app" {
   load_balancer_arn = aws_lb.app.arn
   port              = 8081
-  protocol          = "HTTP"
+  protocol          = var.network_balancer ? "TCP" : "HTTP"
   default_action {
     type             = "forward"
     target_group_arn = aws_lb_target_group.app.arn

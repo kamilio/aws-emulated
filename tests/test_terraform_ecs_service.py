@@ -12,8 +12,8 @@ from test_ecs_services import settled
 pytestmark = pytest.mark.skipif(os.environ.get('AWS_MOCK_TEST_ECS') != '1', reason='Set AWS_MOCK_TEST_ECS=1 with a reachable Docker daemon')
 
 
-@pytest.mark.parametrize("fixture", ["ecs-service", "ecs-dependencies", "ecs-fargate", "ecs-balancer", "ecs-capacity", "ecs-role", "ecs-role-bridge", "ecs-secrets"])
-def test_terraform_ecs_service_steady_state_update_import_restart_and_destroy(runtime, emulator, tmp_path, fixture):
+@pytest.mark.parametrize("fixture,network_balancer", [pytest.param(name, False, id=name) for name in ["ecs-service", "ecs-dependencies", "ecs-fargate", "ecs-balancer", "ecs-capacity", "ecs-role", "ecs-role-bridge", "ecs-secrets"]] + [pytest.param("ecs-balancer", True, id="ecs-network-balancer")])
+def test_terraform_ecs_service_steady_state_update_import_restart_and_destroy(runtime, emulator, tmp_path, fixture, network_balancer):
     process, endpoint, database, owner = runtime
     if fixture in ('ecs-role', 'ecs-role-bridge'):
         if not os.environ.get('AWS_MOCK_TEST_ECS_HOST'):
@@ -36,6 +36,8 @@ def test_terraform_ecs_service_steady_state_update_import_restart_and_destroy(ru
         arns = api.list_tasks(cluster='local-service', serviceName='app')['taskArns']
         return api.describe_tasks(cluster='local-service', tasks=arns, include=['TAGS'])['tasks']
     variables = ['-var=endpoint=' + endpoint]
+    if network_balancer:
+        variables.append('-var=network_balancer=true')
     run('init', '-lockfile=readonly')
     run('apply', '-auto-approve', *variables)
     assert 'No changes' in run('plan', '-detailed-exitcode', *variables)
