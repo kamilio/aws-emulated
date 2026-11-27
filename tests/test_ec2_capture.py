@@ -135,7 +135,7 @@ def test_capture_recovers_failed_checkpoints_and_pending_deregistration(emulator
     with sqlite3.connect(database) as db:
         db.execute(f"CREATE TRIGGER fail_capture BEFORE UPDATE OF attributes ON ec2_resources WHEN NEW.kind='image' AND {condition} BEGIN SELECT RAISE(ABORT,'injected capture checkpoint'); END")
     ami = api.create_image(InstanceId=iid, Name='recoverable-capture', TagSpecifications=[{'ResourceType': 'image', 'Tags': [{'Key': 'Name', 'Value': 'pending'}]}])['ImageId']
-    wait_until(lambda: 'Image capture will retry' in (database.parent / 'server.log').read_text(), timeout=180)
+    wait_until(lambda: 'Image creation will retry' in (database.parent / 'server.log').read_text(), timeout=180)
     assert api.describe_images(ImageIds=[ami])['Images'][0]['State'] == 'pending'
     assert state(api, iid) == 'running'
     snapshots = api.describe_snapshots()['Snapshots']

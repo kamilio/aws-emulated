@@ -91,7 +91,7 @@ pub(super) async fn handle(
         let mut db = app.store.lock()?;
         let tx = db.transaction()?;
         load(&tx, ctx, "snapshot", id)?;
-        let image_busy: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM ec2_resources i, json_each(i.document,'$.blockDeviceMapping') m WHERE i.account=?1 AND i.region=?2 AND i.kind='image' AND json_extract(m.value,'$.ebs.snapshotId')=?3)",params![ctx.account,ctx.region,id],|r|r.get(0))?;
+        let image_busy: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM ec2_resources i, json_each(i.document,'$.blockDeviceMapping') m WHERE i.account=?1 AND i.region=?2 AND i.kind='image' AND (json_extract(i.document,'$.imageState')!='deregistered' OR json_extract(i.attributes,'$.operation') IS NOT NULL) AND json_extract(m.value,'$.ebs.snapshotId')=?3)",params![ctx.account,ctx.region,id],|r|r.get(0))?;
         if image_busy {
             return Err(Error::new(
                 "InvalidSnapshot.InUse",
@@ -321,7 +321,16 @@ async fn complete(app: &App, ctx: &Context, id: &str) -> Result<(), Error> {
     fs::create_dir_all(&directory).map_err(runtime_error)?;
     if !final_path.exists() {
         let staged = directory.join("creating.qcow2");
-        let copied = if let Some(source) = attrs["sourceSnapshot"].as_str() {
+        let copied = if let Some(source) = attrs["sourceFile"].as_str() {
+            copy_disk(
+                app,
+                id,
+                std::path::Path::new(source),
+                &staged,
+                snapshot["volumeSize"].as_u64().expect("snapshot size"),
+            )
+            .await?
+        } else if let Some(source) = attrs["sourceSnapshot"].as_str() {
             let source_ctx = Context {
                 region: required(&attrs, "sourceRegion")?.into(),
                 ..ctx.clone()

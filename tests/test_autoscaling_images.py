@@ -29,7 +29,7 @@ def test_capture_reboot_does_not_replace_autoscaling_member(emulator, vm_tools):
     with sqlite3.connect(database) as db:
         db.execute("CREATE TRIGGER hold_capture BEFORE UPDATE OF attributes ON ec2_resources WHEN NEW.kind='image' AND json_extract(NEW.attributes,'$.stage')='restart' BEGIN SELECT RAISE(ABORT,'injected capture checkpoint'); END")
     ami = api.create_image(InstanceId=iid, Name='asg-captured-image')['ImageId']
-    wait_until(lambda: 'Image capture will retry' in (database.parent / 'server.log').read_text(), timeout=180)
+    wait_until(lambda: 'Image creation will retry' in (database.parent / 'server.log').read_text(), timeout=180)
     process.kill(); process.wait(timeout=10); emulator(executable=binary)
     api, asg = ec2_client(endpoint), client(endpoint)
     # Let the ASG health worker run while the capture owns an offline source.

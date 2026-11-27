@@ -4,7 +4,12 @@ pub(super) fn attributes(db: &Connection, ctx: &Context, id: &str) -> Result<Val
     let raw: String = db.query_row("SELECT attributes FROM ec2_resources WHERE account=?1 AND region=?2 AND kind='image' AND id=?3", params![ctx.account,ctx.region,id], |r| r.get(0))?;
     Ok(serde_json::from_str(&raw)?)
 }
-fn save_attributes(db: &Connection, ctx: &Context, id: &str, attrs: &Value) -> Result<(), Error> {
+pub(super) fn save_attributes(
+    db: &Connection,
+    ctx: &Context,
+    id: &str,
+    attrs: &Value,
+) -> Result<(), Error> {
     db.execute("UPDATE ec2_resources SET attributes=?4 WHERE account=?1 AND region=?2 AND kind='image' AND id=?3",params![ctx.account,ctx.region,id,attrs.to_string()])?;
     Ok(())
 }
@@ -192,19 +197,26 @@ pub(super) fn create(
 
 fn finish(db: &Connection, ctx: &Context, id: &str, failure: Option<&str>) -> Result<(), Error> {
     let mut image = load(db, ctx, "image", id)?;
-    if image["imageState"] == "deregistered" {
+    let mut attrs = attributes(db, ctx, id)?;
+    if image["imageState"] == "deregistered" && !attrs["clientToken"].is_string() {
         return remove(db, ctx, "image", id);
     }
-    image["imageState"] = json!(if failure.is_some() {
-        "failed"
-    } else {
-        "available"
-    });
-    if let Some(message) = failure {
-        image["stateReason"] = json!({"code":"Client.ImageCreationFailed","message":message});
+    if image["imageState"] != "deregistered" {
+        image["imageState"] = json!(if failure.is_some() {
+            "failed"
+        } else {
+            "available"
+        });
+        if let Some(message) = failure {
+            image["stateReason"] = json!({"code":"Client.ImageCreationFailed","message":message});
+        }
     }
     save(db, ctx, "image", id, &image)?;
-    save_attributes(db, ctx, id, &json!({}))
+    attrs
+        .as_object_mut()
+        .unwrap()
+        .retain(|key, _| matches!(key.as_str(), "clientToken" | "request"));
+    save_attributes(db, ctx, id, &attrs)
 }
 
 async fn complete(app: &App, ctx: &Context, id: &str) -> Result<(), Error> {
@@ -212,8 +224,8 @@ async fn complete(app: &App, ctx: &Context, id: &str) -> Result<(), Error> {
         let db = app.store.lock()?;
         attributes(&db, ctx, id)?
     };
-    let iid = required(&attrs, "instance")?.to_owned();
     if matches!(text(&attrs, "stage"), "stop" | "stopping") {
+        let iid = required(&attrs, "instance")?.to_owned();
         let (alive, failed) = {
             let mut children = app
                 .instances
@@ -344,6 +356,7 @@ async fn complete(app: &App, ctx: &Context, id: &str) -> Result<(), Error> {
         return Ok(());
     }
     if attrs["stage"] == "restart" {
+        let iid = required(&attrs, "instance")?.to_owned();
         let (source, source_attrs) = {
             let db = app.store.lock()?;
             (
@@ -392,7 +405,7 @@ async fn complete(app: &App, ctx: &Context, id: &str) -> Result<(), Error> {
 pub(in crate::ec2::instances) async fn reconcile(app: &App) -> Result<(), Error> {
     let rows = {
         let db = app.store.lock()?;
-        let mut stmt=db.prepare("SELECT account,region,id FROM ec2_resources WHERE kind='image' AND json_extract(attributes,'$.operation')='capture'")?;
+        let mut stmt=db.prepare("SELECT account,region,id FROM ec2_resources WHERE kind='image' AND json_extract(attributes,'$.operation') IN ('capture','copy')")?;
         stmt.query_map([], |r| {
             Ok((
                 r.get::<_, String>(0)?,
@@ -411,7 +424,7 @@ pub(in crate::ec2::instances) async fn reconcile(app: &App) -> Result<(), Error>
             access_key: String::new(),
         };
         if let Err(error) = complete(app, &ctx, &id).await {
-            tracing::error!(%id,%error,"Image capture will retry");
+            tracing::error!(%id,%error,"Image creation will retry");
         }
     }
     Ok(())

@@ -1,5 +1,6 @@
 use super::*;
 mod capture;
+mod copy;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 pub(super) use capture::{defer_restore, protect_instance, reconcile};
 
@@ -8,6 +9,7 @@ pub(super) fn handles(action: &str) -> bool {
         action,
         "RegisterImage"
             | "CreateImage"
+            | "CopyImage"
             | "DeregisterImage"
             | "DescribeImages"
             | "DescribeImageAttribute"
@@ -44,6 +46,7 @@ pub(super) async fn handle(
     let result = match action {
         "RegisterImage" => register(app, &tx, ctx, input)?,
         "CreateImage" => capture::create(app, &tx, ctx, input)?,
+        "CopyImage" => copy::create(app, &tx, ctx, input)?,
         "DescribeImages" => describe(app, &tx, ctx, input)?,
         "DescribeImageAttribute" => {
             let image = get(app, &tx, ctx, required(input, "ImageId")?)?;
@@ -103,7 +106,8 @@ pub(super) async fn handle(
                     "DeregisterImage DeleteAssociatedSnapshots",
                 ));
             }
-            if capture::attributes(&tx, ctx, id)?["operation"] == "capture" {
+            let attrs = capture::attributes(&tx, ctx, id)?;
+            if attrs.get("operation").is_some() || attrs["clientToken"].is_string() {
                 image["imageState"] = json!("deregistered");
                 save(&tx, ctx, "image", id, &image)?;
             } else {
