@@ -2,6 +2,7 @@ use super::*;
 use aws_mock::ec2_catalog::{
     instance_attributes as attributes, qmp, save_instance_attributes as save_attributes,
 };
+pub(super) mod credits;
 mod images;
 mod snapshots;
 pub(super) mod types;
@@ -386,6 +387,9 @@ pub fn handles(action: &str) -> bool {
                 | "UnmonitorInstances"
                 | "DescribeInstanceStatus"
                 | "DescribeInstanceCreditSpecifications"
+                | "ModifyInstanceCreditSpecification"
+                | "GetDefaultCreditSpecification"
+                | "ModifyDefaultCreditSpecification"
                 | "GetConsoleOutput"
                 | "DescribeInstanceTypes"
                 | "DescribeInstanceTypeOfferings"
@@ -410,6 +414,8 @@ pub async fn handle(
         "RunInstances" => run(app, ctx, input).await,
         "ModifyInstanceAttribute"
         | "ModifyInstanceCpuOptions"
+        | "ModifyInstanceCreditSpecification"
+        | "ModifyDefaultCreditSpecification"
         | "MonitorInstances"
         | "UnmonitorInstances" => {
             let _operation = app.store.ec2_operations.lock().await;
@@ -467,6 +473,7 @@ async fn run(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<Value, Erro
         Error::unsupported("Instance type; use DescribeInstanceTypes for the local catalog")
     })?;
     let cpu = types::options(&Value::Null, input, "CpuOptions.", Some(kind))?;
+    let credits = credits::launch(input, Some(instance_type))?;
     for field in ["Ipv6", "InstanceMarketOptions."] {
         if input
             .as_object()
@@ -661,6 +668,13 @@ async fn run(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<Value, Erro
             instance["dnsName"] = json!(local_address);
         }
         let mut attrs = json!({"cpuOptionsSpecified":input.get("CpuOptions.CoreCount").is_some(),"createdInterfaceId":if created {interface["networkInterfaceId"].clone()} else {Value::Null},"clientToken":input["ClientToken"],"request":request,"userData":user_data,"sshPublicKey":key_pair.as_ref().map(|key| key["publicKey"].clone()),"seedToken":uuid::Uuid::new_v4().simple().to_string(),"network":subnet["cidrBlock"],"gateway":std::net::Ipv4Addr::from(u32::from(cidr(text(&subnet,"cidrBlock"))?.network())+1).to_string(),"dns":std::net::Ipv4Addr::from(u32::from(cidr(text(&subnet,"cidrBlock"))?.network())+2).to_string(),"qmpPort":qmp_port,"localAddress":local_address,"ports":ports,"disableApiTermination":input["DisableApiTermination"].as_str().map(boolean).transpose()?.unwrap_or(false),"disableApiStop":input["DisableApiStop"].as_str().map(boolean).transpose()?.unwrap_or(false),"instanceInitiatedShutdownBehavior":"stop"});
+        attrs["cpuCredits"] = match credits {
+            Some(credits) => json!(credits),
+            None => match credits::family(instance_type) {
+                Some(family) => json!(credits::default(&tx, ctx, family)?),
+                None => Value::Null,
+            },
+        };
         if input
             .as_object()
             .expect("instance input")
@@ -1190,6 +1204,13 @@ fn read_or_modify(app: &App, ctx: &Context, action: &str, input: &Value) -> Resu
                     instance["cpuOptions"]["threadsPerCore"] = json!(sizing.threads);
                     attrs["cpuOptionsSpecified"] = json!(false);
                 }
+                attrs["cpuCredits"] = match credits::stored(&instance, &attrs) {
+                    Some(credits) => json!(credits),
+                    None => match credits::family(kind) {
+                        Some(family) => json!(credits::default(&tx, ctx, family)?),
+                        None => Value::Null,
+                    },
+                };
                 instance["instanceType"] = json!(kind);
                 changed = true;
             }
@@ -1251,9 +1272,10 @@ fn read_or_modify(app: &App, ctx: &Context, action: &str, input: &Value) -> Resu
             }
             json!({"instanceStatusSet":instances.iter().map(|i|json!({"instanceId":i["instanceId"],"availabilityZone":i["placement"]["availabilityZone"],"instanceState":i["instanceState"],"instanceStatus":{"status":if i["instanceState"]["name"]=="running"{"ok"}else{"not-applicable"},"details":[]},"systemStatus":{"status":if i["instanceState"]["name"]=="running"{"ok"}else{"not-applicable"},"details":[]}})).collect::<Vec<_>>()})
         }
-        "DescribeInstanceCreditSpecifications" => {
-            json!({"instanceCreditSpecificationSet":selected(&tx,ctx,"instance","InstanceId",input)?.iter().map(|i|json!({"instanceId":i["instanceId"],"cpuCredits":"unlimited"})).collect::<Vec<_>>()})
-        }
+        "DescribeInstanceCreditSpecifications"
+        | "ModifyInstanceCreditSpecification"
+        | "GetDefaultCreditSpecification"
+        | "ModifyDefaultCreditSpecification" => credits::control(&tx, ctx, action, input)?,
         "DescribeVolumes" => json!({"volumeSet":selected(&tx,ctx,"volume","VolumeId",input)?}),
         "GetConsoleOutput" => {
             let id = required(input, "InstanceId")?;

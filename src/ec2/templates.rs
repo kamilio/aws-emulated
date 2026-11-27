@@ -115,6 +115,7 @@ fn validate_data(db: &Connection, ctx: &Context, data: &Value) -> Result<(), Err
             "ImageId"
                 | "InstanceType"
                 | "CpuOptions"
+                | "CreditSpecification"
                 | "KeyName"
                 | "UserData"
                 | "IamInstanceProfile"
@@ -149,6 +150,7 @@ fn validate_data(db: &Connection, ctx: &Context, data: &Value) -> Result<(), Err
                 .and_then(super::instances::types::get),
         )?;
     }
+    super::instances::credits::launch(data, data["InstanceType"].as_str())?;
     for key in data.as_object().expect("launch data").keys() {
         if key.starts_with("BlockDeviceMapping.") && key.ends_with(".VirtualName") {
             return Err(Error::unsupported(
