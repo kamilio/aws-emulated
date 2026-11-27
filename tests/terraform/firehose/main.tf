@@ -7,6 +7,8 @@ terraform {
 variable "endpoint" { type = string }
 variable "environment" { default = "development" }
 variable "compression" { default = "GZIP" }
+variable "kinesis_source" { default = false }
+variable "shard_count" { default = 1 }
 provider "aws" {
   region                      = "us-east-1"
   access_key                  = "test"
@@ -18,6 +20,7 @@ provider "aws" {
   endpoints {
     s3       = var.endpoint
     firehose = var.endpoint
+    kinesis  = var.endpoint
     iam      = var.endpoint
     sts      = var.endpoint
   }
@@ -41,9 +44,33 @@ resource "aws_iam_role_policy" "delivery" {
     Statement = [{ Action = ["s3:GetBucketLocation", "s3:ListBucket", "s3:PutObject"], Effect = "Allow", Resource = [aws_s3_bucket.events.arn, "${aws_s3_bucket.events.arn}/*"] }]
   })
 }
+resource "aws_kinesis_stream" "source" {
+  count       = var.kinesis_source ? 1 : 0
+  name        = "terraform-firehose-source"
+  shard_count = var.shard_count
+}
+resource "aws_iam_role_policy" "source" {
+  count = var.kinesis_source ? 1 : 0
+  role  = aws_iam_role.delivery.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Action   = ["kinesis:DescribeStream", "kinesis:GetShardIterator", "kinesis:GetRecords", "kinesis:ListShards"]
+      Effect   = "Allow"
+      Resource = aws_kinesis_stream.source[0].arn
+    }]
+  })
+}
 resource "aws_kinesis_firehose_delivery_stream" "events" {
   name        = "terraform-events"
   destination = "extended_s3"
+  dynamic "kinesis_source_configuration" {
+    for_each = aws_kinesis_stream.source
+    content {
+      kinesis_stream_arn = kinesis_source_configuration.value.arn
+      role_arn           = aws_iam_role.delivery.arn
+    }
+  }
   extended_s3_configuration {
     role_arn            = aws_iam_role.delivery.arn
     bucket_arn          = aws_s3_bucket.events.arn
@@ -58,3 +85,4 @@ resource "aws_kinesis_firehose_delivery_stream" "events" {
 output "stream" { value = aws_kinesis_firehose_delivery_stream.events.name }
 output "arn" { value = aws_kinesis_firehose_delivery_stream.events.arn }
 output "bucket" { value = aws_s3_bucket.events.bucket }
+output "source" { value = var.kinesis_source ? aws_kinesis_stream.source[0].name : null }
