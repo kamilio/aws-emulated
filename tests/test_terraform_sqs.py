@@ -37,12 +37,23 @@ def test_terraform_queue_encryption_import_redrive_updates_and_restart(emulator,
     queues = [outputs["queue_url"]["value"]]
     if kms_encryption:
         queues.append(outputs["default_kms_url"]["value"])
+    managed_policy = json.loads(sqs.get_queue_attributes(QueueUrl=queues[0], AttributeNames=["Policy"])["Attributes"]["Policy"])
+    sqs.add_permission(QueueUrl=queues[0], Label="outside-terraform", AWSAccountIds=["222222222222"], Actions=["ReceiveMessage"])
+    run("plan", "-out=policy.tfplan", *variables)
+    plan = json.loads(subprocess.check_output([terraform, "show", "-json", "policy.tfplan"], cwd=work))
+    change = next(r for r in plan["resource_changes"] if r["address"] == "aws_sqs_queue_policy.jobs")
+    assert change["change"]["actions"] == ["update"]
+    run("apply", "-auto-approve", *variables)
+    assert json.loads(sqs.get_queue_attributes(QueueUrl=queues[0], AttributeNames=["Policy"])["Attributes"]["Policy"]) == managed_policy
     subprocess.run([terraform, "state", "rm", "aws_sqs_queue.jobs"], cwd=work, capture_output=True, check=True)
     # Provider 6.70 validates the import ID locally as an HTTPS regional SQS URL.
     # Its configured SQS endpoint still sends the API requests to this emulator.
     import_url = "https://sqs.us-east-1.amazonaws.com/" + queues[0].split("/", 3)[3]
     imported = subprocess.run([terraform, "import", "-input=false", "-no-color", *variables, "aws_sqs_queue.jobs", import_url], cwd=work, capture_output=True, text=True, timeout=120)
     assert imported.returncode == 0, imported.stdout + imported.stderr
+    subprocess.run([terraform, "state", "rm", "aws_sqs_queue_policy.jobs"], cwd=work, capture_output=True, check=True)
+    imported_policy = subprocess.run([terraform, "import", "-input=false", "-no-color", *variables, "aws_sqs_queue_policy.jobs", import_url], cwd=work, capture_output=True, text=True, timeout=120)
+    assert imported_policy.returncode == 0, imported_policy.stdout + imported_policy.stderr
     run("apply", "-refresh-only", "-auto-approve", *variables)
     assert "No changes" in run("plan", "-detailed-exitcode", *variables)
     for queue in queues:

@@ -80,3 +80,17 @@ resource "aws_sqs_queue" "default_kms" {
 output "default_kms_url" {
   value = var.enable_kms ? aws_sqs_queue.default_kms[0].url : null
 }
+
+resource "aws_sqs_queue_policy" "jobs" {
+  queue_url = aws_sqs_queue.jobs.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Sid       = "TerraformWriter"
+      Effect    = "Allow"
+      Principal = { AWS = "arn:aws:iam::111111111111:root" }
+      Action    = "sqs:SendMessage"
+      Resource  = aws_sqs_queue.jobs.arn
+    }]
+  })
+}
