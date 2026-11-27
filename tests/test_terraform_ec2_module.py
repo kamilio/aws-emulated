@@ -5,12 +5,14 @@ import sqlite3
 import subprocess
 from pathlib import Path
 
+import pytest
 import requests
 from test_instances import AMI, vm_tools, ec2_client, wait_application
 from test_sns import client
 
 
-def test_published_ec2_module_real_guest_import_update_restart_destroy(emulator, vm_tools, tmp_path):
+@pytest.mark.parametrize("provider_version", ["6.70.0", "6.74.0"])
+def test_published_ec2_module_real_guest_import_update_restart_destroy(emulator, vm_tools, tmp_path, provider_version):
     qemu, qemu_img, image = vm_tools
     binary = os.environ.get('AWS_MOCK_EC2_MODULE_BINARY')
     process, endpoint, database = emulator('--qemu', qemu, '--qemu-img', qemu_img, '--ec2-image', f'{AMI}={image}', executable=binary)
@@ -21,6 +23,10 @@ def test_published_ec2_module_real_guest_import_update_restart_destroy(emulator,
     terraform = str(Path('.tools/terraform').resolve())
     work = tmp_path / 'terraform'
     shutil.copytree('tests/terraform/ec2-module', work, ignore=shutil.ignore_patterns('.terraform', 'terraform.tfstate*'))
+    if provider_version != "6.70.0":
+        main = work / "main.tf"
+        main.write_text(main.read_text().replace("= 6.70.0", "= " + provider_version))
+        shutil.copyfile(Path("tests/terraform/provider-compatibility") / (provider_version + ".lock.hcl"), work / ".terraform.lock.hcl")
     script = Path('tests/terraform/instance-profile/user-data.sh').read_text().replace('cat > /etc/systemd', 'cat /proc/sys/kernel/random/uuid >> /srv/app/index.html\ncat > /etc/systemd')
     (work / 'user-data.sh').write_text(script)
     variables = ['-var=endpoint=' + endpoint]
@@ -71,7 +77,7 @@ def test_published_ec2_module_real_guest_import_update_restart_destroy(emulator,
     run('apply', '-auto-approve', *variables)
     assert output()['instance_id'] == iid
     assert wait_application(first['public_ip'], ec2, iid) == response
-    # Provider 6.70 applies volume_tags before clearing imported root-device
+    # Providers 6.70 and 6.74 apply volume_tags before clearing imported root-device
     # tags, deleting those same tags. Verify the one remaining change, then
     # apply that saved plan and require steady state.
     run('plan', '-out=import-tags.plan', *variables)
