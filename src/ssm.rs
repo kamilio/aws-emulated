@@ -4,6 +4,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+mod reference;
 
 /// Open Parameter Store as an Axum router without other AWS services.
 pub fn router(
@@ -58,28 +59,22 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
     let result = match action {
         "PutParameter" => put(&tx, ctx, input)?,
         "GetParameter" => {
-            let (parameter, selector) = selected(&tx, ctx, required(input, "Name")?)?;
-            json!({"Parameter":read(&tx,ctx,&parameter,selector.as_deref(),input["WithDecryption"]==true,false)?})
+            json!({"Parameter":get(&tx,ctx,required(input,"Name")?,input["WithDecryption"]==true)?})
         }
         "GetParameters" => {
             let names = names(input, "Names", 10)?;
             let mut parameters = Vec::new();
             let mut invalid_names = Vec::new();
             for name in names {
-                match selected(&tx, ctx, &name) {
-                    Ok((parameter, selector)) => parameters.push(read(
-                        &tx,
-                        ctx,
-                        &parameter,
-                        selector.as_deref(),
-                        input["WithDecryption"] == true,
-                        false,
-                    )?),
+                match get(&tx, ctx, &name, input["WithDecryption"] == true) {
+                    Ok(parameter) => parameters.push(parameter),
                     Err(error)
                         if matches!(
                             error.code.as_str(),
                             "ParameterNotFound" | "ParameterVersionNotFound"
-                        ) =>
+                        ) || (name.starts_with(reference::PREFIX)
+                            && error.code == "ValidationException"
+                            && error.message != reference::DEPENDENCY_FAILURE) =>
                     {
                         invalid_names.push(name)
                     }
@@ -311,6 +306,14 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
     };
     tx.commit()?;
     Ok(result)
+}
+
+fn get(db: &Connection, ctx: &Context, name: &str, decrypt: bool) -> Result<Value, Error> {
+    if let Some(secret) = name.strip_prefix(reference::PREFIX) {
+        return reference::read(db, ctx, secret, decrypt);
+    }
+    let (parameter, selector) = selected(db, ctx, name)?;
+    read(db, ctx, &parameter, selector.as_deref(), decrypt, false)
 }
 
 fn put(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {

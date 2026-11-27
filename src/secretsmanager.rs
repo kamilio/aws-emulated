@@ -67,6 +67,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
         [now()],
     )?;
     let result = match action {
+        "GetSecretValue" => get_secret_value(&tx, ctx, input)?,
         "CreateSecret" => {
             if input.get("AddReplicaRegions").is_some() {
                 return Err(Error::unsupported("Secrets Manager replication"));
@@ -222,43 +223,6 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                         .expect("secret")
                         .remove("ResourcePolicy");
                     secret
-                }
-                "GetSecretValue" => {
-                    active(&secret)?;
-                    let versions = versions(&tx, &arn)?;
-                    let id = input["VersionId"].as_str();
-                    let stage = input["VersionStage"].as_str().or(if id.is_none() {
-                        Some("AWSCURRENT")
-                    } else {
-                        None
-                    });
-                    let (id, version) = versions
-                        .iter()
-                        .find(|(version_id, value)| {
-                            id.is_none_or(|id| id == *version_id)
-                                && stage
-                                    .is_none_or(|stage| stages(value).contains(&stage.to_owned()))
-                        })
-                        .ok_or_else(|| not_found("The requested secret version does not exist"))?;
-                    let mut result = identity(&secret);
-                    result["VersionId"] = json!(id);
-                    let value = read_value(&tx, ctx, &arn, id, version)?;
-                    for field in ["SecretString", "SecretBinary"] {
-                        if let Some(value) = value.get(field) {
-                            result[field] = value.clone();
-                        }
-                    }
-                    for field in ["VersionStages", "CreatedDate"] {
-                        result[field] = version[field].clone();
-                    }
-                    let accessed = (now() / 86400.0).floor() * 86400.0;
-                    tx.execute(
-                        "UPDATE secret_versions SET document=json_set(document,'$.LastAccessedDate',?3) WHERE arn=?1 AND id=?2",
-                        params![arn, id, accessed],
-                    )?;
-                    secret["LastAccessedDate"] = json!(accessed);
-                    save(&tx, &secret)?;
-                    result
                 }
                 "PutSecretValue" => {
                     active(&secret)?;
@@ -469,6 +433,56 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
         }
     };
     tx.commit()?;
+    Ok(result)
+}
+
+// Shared with SSM references so value reads and access metadata use one transaction.
+pub(crate) fn get_secret_value(
+    db: &Connection,
+    ctx: &Context,
+    input: &Value,
+) -> Result<Value, Error> {
+    let mut secret = load(db, ctx, required(input, "SecretId")?)?;
+    if secret["DeletedDate"]
+        .as_f64()
+        .is_some_and(|date| date <= now())
+    {
+        return Err(not_found("The requested secret does not exist"));
+    }
+    let arn = required(&secret, "ARN")?.to_owned();
+    active(&secret)?;
+    let versions = versions(db, &arn)?;
+    let id = input["VersionId"].as_str();
+    let stage = input["VersionStage"].as_str().or(if id.is_none() {
+        Some("AWSCURRENT")
+    } else {
+        None
+    });
+    let (id, version) = versions
+        .iter()
+        .find(|(version_id, value)| {
+            id.is_none_or(|id| id == *version_id)
+                && stage.is_none_or(|stage| stages(value).contains(&stage.to_owned()))
+        })
+        .ok_or_else(|| not_found("The requested secret version does not exist"))?;
+    let mut result = identity(&secret);
+    result["VersionId"] = json!(id);
+    let value = read_value(db, ctx, &arn, id, version)?;
+    for field in ["SecretString", "SecretBinary"] {
+        if let Some(value) = value.get(field) {
+            result[field] = value.clone();
+        }
+    }
+    for field in ["VersionStages", "CreatedDate"] {
+        result[field] = version[field].clone();
+    }
+    let accessed = (now() / 86400.0).floor() * 86400.0;
+    db.execute(
+        "UPDATE secret_versions SET document=json_set(document,'$.LastAccessedDate',?3) WHERE arn=?1 AND id=?2",
+        params![arn, id, accessed],
+    )?;
+    secret["LastAccessedDate"] = json!(accessed);
+    save(db, &secret)?;
     Ok(result)
 }
 

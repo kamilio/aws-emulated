@@ -28,6 +28,13 @@ pub(super) fn validate_run(container: &Value) -> Result<(), Error> {
 }
 
 fn available(reference: &str) -> Result<(), Error> {
+    if reference.starts_with("/aws/reference/secretsmanager/") && !cfg!(feature = "secretsmanager")
+    {
+        return Err(Error::new(
+            "TaskSecretModuleUnavailable",
+            "ECS SSM secret references require the secretsmanager module",
+        ));
+    }
     let service =
         if reference.starts_with("arn:") && reference.split(':').nth(2) == Some("secretsmanager") {
             "secretsmanager"
