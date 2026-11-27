@@ -156,3 +156,35 @@ def test_lambda_admission_keeps_a_verifiable_aws_event_envelope(emulator, tmp_pa
     assert 'SigningCertUrl' in envelope and 'SigningCertURL' not in envelope
     verify(envelope)
     functions.delete_function(FunctionName='signed-events'); sns.delete_topic(TopicArn=topic)
+
+
+def test_signing_material_and_pending_messages_survive_destination_module_removal(emulator):
+    only = os.environ.get('AWS_MOCK_SNS_ONLY_BINARY')
+    if not only: pytest.skip('Set AWS_MOCK_SNS_ONLY_BINARY to test removing destination modules')
+    binary = os.environ.get('AWS_MOCK_SNS_BINARY')
+    process, endpoint, database = emulator(executable=binary)
+    sns, sqs = client(endpoint, 'sns'), client(endpoint, 'sqs')
+    topic = sns.create_topic(Name='module-signatures', Attributes={'SignatureVersion': '2'})['TopicArn']
+    url, arn = queue(sqs, 'module-signatures')
+    sns.subscribe(TopicArn=topic, Protocol='sqs', Endpoint=arn)
+    sns.publish(TopicArn=topic, Message='before removal')
+    first = json.loads(messages(sqs, url)[0]['Body'])
+    certificate = verify(first)
+    process.kill(); process.wait(timeout=15)
+    process, _, _ = emulator(executable=only)
+    assert 'sqs' not in requests.get(endpoint + '/health', timeout=5).json()['services']
+    sns.publish(TopicArn=topic, Message='while SQS absent')
+    deadline = time.monotonic() + 10
+    while True:
+        with sqlite3.connect(database) as db:
+            row = db.execute('SELECT attempts,last_error FROM sns_deliveries').fetchone()
+        if row and row[1]: break
+        assert time.monotonic() < deadline
+        time.sleep(.1)
+    assert row[0] == 0 and 'ServiceDisabled' in row[1]
+    assert requests.get(first['SigningCertURL'], timeout=5).content == certificate
+    process.kill(); process.wait(timeout=15); emulator(executable=binary)
+    envelope = json.loads(messages(sqs, url)[0]['Body'])
+    assert envelope['Message'] == 'while SQS absent' and envelope['SignatureVersion'] == '2'
+    assert verify(envelope) == certificate
+    sns.delete_topic(TopicArn=topic)

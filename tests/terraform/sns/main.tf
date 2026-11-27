@@ -8,6 +8,8 @@ variable "endpoint" {
   type    = string
   default = "http://127.0.0.1:4566"
 }
+variable "signature_version" { default = 1 }
+variable "raw_delivery" { default = true }
 variable "environment" {
   type    = string
   default = "development"
@@ -27,9 +29,10 @@ provider "aws" {
   default_tags { tags = { Environment = "local" } }
 }
 resource "aws_sns_topic" "events" {
-  name         = "rust-terraform-events"
-  display_name = var.environment
-  tags         = { Team = var.environment }
+  name              = "rust-terraform-events"
+  display_name      = var.environment
+  signature_version = var.signature_version
+  tags              = { Team = var.environment }
 }
 resource "aws_sns_topic_policy" "events" {
   arn = aws_sns_topic.events.arn
@@ -64,7 +67,7 @@ resource "aws_sns_topic_subscription" "events" {
   topic_arn            = aws_sns_topic.events.arn
   protocol             = "sqs"
   endpoint             = aws_sqs_queue.events.arn
-  raw_message_delivery = true
+  raw_message_delivery = var.raw_delivery
   filter_policy        = jsonencode({ environment = [var.environment] })
   depends_on           = [aws_sqs_queue_policy.events]
 }
