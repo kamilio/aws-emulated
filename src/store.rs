@@ -698,6 +698,12 @@ impl Store {
                 document TEXT NOT NULL,
                 UNIQUE(account,region,name)
             );
+            CREATE TABLE IF NOT EXISTS sns_signing_key (
+                id INTEGER PRIMARY KEY CHECK(id=1),
+                private_key BLOB NOT NULL,
+                certificate TEXT NOT NULL,
+                fingerprint TEXT NOT NULL UNIQUE
+            );
             CREATE TABLE IF NOT EXISTS sns_subscriptions (
                 arn TEXT PRIMARY KEY,
                 topic TEXT NOT NULL REFERENCES sns_topics(arn) ON DELETE CASCADE,

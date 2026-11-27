@@ -145,6 +145,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
     let args = Args::parse();
     let store = Arc::new(Store::open(&args.data)?);
+    #[cfg(feature = "sns")]
+    {
+        let signing_store = store.clone();
+        tokio::task::spawn_blocking(move || sns::signing::initialize(&signing_store)).await??;
+    }
     let listener = tokio::net::TcpListener::bind(args.bind).await?;
     let address = listener.local_addr()?;
     let endpoint = args.endpoint.unwrap_or_else(|| {
@@ -552,11 +557,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let Some(app) = app.upgrade() else {
                     break;
                 };
-                match sns::deliver(&app.store) {
+                let worker_app = app.clone();
+                match tokio::task::spawn_blocking(move || {
+                    sns::deliver(&worker_app.store, &worker_app.endpoint)
+                })
+                .await
+                {
                     #[cfg(feature = "sqs")]
-                    Ok(count) if count > 0 => app.messages.notify_waiters(),
-                    Ok(_) => {}
-                    Err(error) => tracing::error!(%error, "SNS delivery failed"),
+                    Ok(Ok(count)) if count > 0 => app.messages.notify_waiters(),
+                    Ok(Ok(_)) => {}
+                    Ok(Err(error)) => tracing::error!(%error, "SNS delivery failed"),
+                    Err(error) => tracing::error!(%error, "SNS delivery worker failed"),
                 }
             }
         })
@@ -924,6 +935,28 @@ async fn dispatch(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    #[cfg(feature = "sns")]
+    if uri.path().starts_with(sns::signing::CERTIFICATE_PREFIX) {
+        use axum::{http::StatusCode, response::IntoResponse};
+        if method != Method::GET && method != Method::HEAD {
+            return (StatusCode::METHOD_NOT_ALLOWED, [("allow", "GET, HEAD")], "").into_response();
+        }
+        return match sns::signing::certificate(&app.store, uri.path()) {
+            Ok(certificate) => (
+                [
+                    ("content-type", "application/x-pem-file"),
+                    ("cache-control", "public, max-age=3600"),
+                ],
+                if method == Method::HEAD {
+                    String::new()
+                } else {
+                    certificate
+                },
+            )
+                .into_response(),
+            Err(error) => (error.status, error.message).into_response(),
+        };
+    }
     #[cfg(feature = "cognito")]
     if let Some(response) = aws_mock::cognito::http_request(
         app.store.clone(),

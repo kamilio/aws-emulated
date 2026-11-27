@@ -1,5 +1,6 @@
 //! Persistent SNS topics, subscriptions and local SQS/Lambda deliveries.
 mod filter;
+pub mod signing;
 use crate::{Context, Error, Store};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -474,7 +475,7 @@ pub(crate) fn publish(db: &Connection, ctx: &Context, input: &Value) -> Result<V
                 }
                 envelope["MessageAttributes"] = json!(values);
             }
-            json!({"MessageBody":envelope.to_string()})
+            json!({"MessageBody":envelope.to_string(),"SignatureVersion":topic["Attributes"].get("SignatureVersion").cloned().unwrap_or(json!("1"))})
         };
         if let Some(group) = group {
             delivery["MessageGroupId"] = json!(group);
@@ -498,7 +499,8 @@ pub(crate) fn publish(db: &Connection, ctx: &Context, input: &Value) -> Result<V
 }
 
 /// Transfer pending messages into the destination queue atomically with their acknowledgements.
-pub fn deliver(store: &Store) -> Result<usize, Error> {
+pub fn deliver(store: &Store, endpoint_url: &str) -> Result<usize, Error> {
+    signing::initialize(store)?;
     let mut db = store.lock()?;
     let tx = db.transaction()?;
     let mut statement=tx.prepare("SELECT d.id,d.endpoint,d.document,d.attempts,s.document FROM sns_deliveries d JOIN sns_subscriptions s ON d.subscription=s.arn WHERE d.available<=?1 AND (d.group_id IS NULL OR NOT EXISTS(SELECT 1 FROM sns_deliveries older WHERE older.subscription=d.subscription AND older.group_id=d.group_id AND older.id<d.id)) ORDER BY d.id LIMIT 100")?;
@@ -516,9 +518,25 @@ pub fn deliver(store: &Store) -> Result<usize, Error> {
     drop(statement);
     let mut count = 0;
     for (id, endpoint, document, attempts, subscription) in rows {
-        #[allow(unused_mut)]
         let mut input: Value = serde_json::from_str(&document)?;
         let subscription: Value = serde_json::from_str(&subscription)?;
+        if let Some(version) = input
+            .as_object_mut()
+            .expect("delivery")
+            .remove("SignatureVersion")
+        {
+            let mut envelope: Value = serde_json::from_str(required(&input, "MessageBody")?)?;
+            signing::sign(
+                &tx,
+                endpoint_url,
+                version
+                    .as_str()
+                    .ok_or_else(|| invalid("Invalid signature version"))?,
+                required(&subscription, "Protocol")?,
+                &mut envelope,
+            )?;
+            input["MessageBody"] = json!(envelope.to_string());
+        }
         tx.execute_batch("SAVEPOINT sns_delivery")?;
         let result = send(&tx, &endpoint, &input, &subscription);
         match result {
@@ -707,7 +725,11 @@ fn topic_attribute(topic: &mut Value, key: &str, value: &str) -> Result<(), Erro
             return Ok(());
         }
         "TracingConfig" if value == "PassThrough" => {}
-        "SignatureVersion" if value == "1" => {}
+        "SignatureVersion" => {
+            if !matches!(value, "1" | "2") {
+                return Err(invalid("SignatureVersion must be 1 or 2"));
+            }
+        }
         "KmsMasterKeyId" if value.is_empty() => {
             topic["Attributes"]
                 .as_object_mut()
