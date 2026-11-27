@@ -57,6 +57,14 @@ pub(super) fn request(method: &Method, uri: &Uri, body: &[u8]) -> Result<Option<
             input["clusterArn"] = json!(arn);
             "DeleteCluster"
         }
+        (method @ ("GET" | "PUT" | "DELETE"), ["v1", "clusters", arn, "policy"]) => {
+            input["clusterArn"] = json!(arn);
+            match method {
+                "GET" => "GetClusterPolicy",
+                "PUT" => "PutClusterPolicy",
+                _ => "DeleteClusterPolicy",
+            }
+        }
         ("GET", ["v1", "clusters", arn, "bootstrap-brokers"]) => {
             input["clusterArn"] = json!(arn);
             "GetBootstrapBrokers"

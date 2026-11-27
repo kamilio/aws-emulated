@@ -25,6 +25,7 @@ use tokio::process::{Child, Command};
 
 mod logging;
 mod operations;
+mod policy;
 pub mod scram;
 mod serverless;
 
@@ -1046,6 +1047,9 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
     let mut db = app.store.lock()?;
     let tx = db.transaction()?;
     let result = match action {
+        "GetClusterPolicy" | "PutClusterPolicy" | "DeleteClusterPolicy" => {
+            policy::control(&tx, ctx, action, input)
+        }
         "DescribeCluster" | "DescribeClusterV2" => {
             let info = cluster(&tx, ctx, required(input, "clusterArn")?)?;
             if action == "DescribeCluster" {

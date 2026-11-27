@@ -10,6 +10,8 @@ variable "environment" { default = "development" }
 variable "auto_create_topics" { default = true }
 variable "broker_count" { default = 2 }
 variable "enable_logging" { default = false }
+variable "enable_policy" { default = false }
+variable "policy_sid" { default = "Development" }
 provider "aws" {
   region                      = "us-east-1"
   access_key                  = "test"
@@ -52,6 +54,14 @@ module "cluster" {
   cloudwatch_log_group_name              = var.enable_logging ? "/aws/msk/kafka-${var.environment}" : null
   cloudwatch_log_group_retention_in_days = 7
   enable_storage_autoscaling             = false
+  create_cluster_policy                  = var.enable_policy
+  cluster_policy_statements = {
+    local = {
+      sid        = var.policy_sid
+      actions    = ["kafka:DescribeClusterV2", "kafka:GetBootstrapBrokers"]
+      principals = [{ type = "AWS", identifiers = ["arn:aws:iam::000000000000:root"] }]
+    }
+  }
   configuration_server_properties = {
     "auto.create.topics.enable"  = tostring(var.auto_create_topics)
     "default.replication.factor" = "1"
