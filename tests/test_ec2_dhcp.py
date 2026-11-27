@@ -1,7 +1,9 @@
 import concurrent.futures
+import os
 import sqlite3
 
 import requests
+import pytest
 
 from test_ec2_defaults import open_emulator, cleanup
 from test_ec2_acls import client
@@ -143,3 +145,24 @@ def test_default_option_initialization_is_atomic_and_concurrent(emulator):
     def discover(_):return ec2.describe_dhcp_options()['DhcpOptions'][0]['DhcpOptionsId']
     with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:ids=list(pool.map(discover,range(6)))
     assert len(set(ids))==1 and len(ec2.describe_vpcs()['Vpcs'])==1
+
+
+def test_option_sets_associations_and_deleted_default_survive_module_switches(emulator):
+    s3=os.environ.get('AWS_MOCK_S3_BINARY')
+    if not s3:pytest.skip('Set AWS_MOCK_S3_BINARY for module isolation')
+    process,endpoint,database,ec2=open_emulator(emulator)
+    vid=ec2.describe_vpcs()['Vpcs'][0]['VpcId'];default=ec2.describe_dhcp_options()['DhcpOptions'][0]['DhcpOptionsId']
+    did=ec2.create_dhcp_options(DhcpConfigurations=configurations(domain_name='retained.internal',domain_name_servers='AmazonProvidedDNS'))['DhcpOptions']['DhcpOptionsId']
+    ec2.associate_dhcp_options(DhcpOptionsId=did,VpcId=vid);ec2.delete_dhcp_options(DhcpOptionsId=default)
+    before=ec2.describe_dhcp_options()['DhcpOptions']
+    with sqlite3.connect(database) as db:snapshot=db.execute('SELECT kind,id,document FROM ec2_resources ORDER BY kind,id').fetchall()
+    process.kill();process.wait(timeout=15);process,_,_=emulator(executable=s3)
+    assert set(requests.get(endpoint+'/health',timeout=5).json()['services'])=={'s3'}
+    error('NotImplemented',ec2.describe_dhcp_options)
+    with sqlite3.connect(database) as db:assert db.execute('SELECT kind,id,document FROM ec2_resources ORDER BY kind,id').fetchall()==snapshot
+    process.terminate();process.wait(timeout=15);open_emulator(emulator)
+    assert ec2.describe_dhcp_options()['DhcpOptions']==before
+    assert ec2.describe_vpcs(VpcIds=[vid])['Vpcs'][0]['DhcpOptionsId']==did
+    new=ec2.create_vpc(CidrBlock='10.92.0.0/16')['Vpc'];assert new['DhcpOptionsId']=='default'
+    ec2.delete_vpc(VpcId=new['VpcId']);cleanup(ec2,vid);ec2.delete_dhcp_options(DhcpOptionsId=did)
+    assert not ec2.describe_dhcp_options()['DhcpOptions']
