@@ -316,6 +316,7 @@ pub fn missing(kind: &str, id: &str) -> Error {
         "launch-template" => "InvalidLaunchTemplateId.NotFound",
         "volume" => "InvalidVolume.NotFound",
         "snapshot" => "InvalidSnapshot.NotFound",
+        "image" => "InvalidAMIID.NotFound",
         "key-pair" => "InvalidKeyPair.NotFound",
         "iam-instance-profile-association" => "InvalidAssociationID.NotFound",
         _ => "InvalidID.NotFound",

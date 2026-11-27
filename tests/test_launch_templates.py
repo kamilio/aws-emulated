@@ -69,7 +69,9 @@ def test_launch_template_filters_tags_scope_and_atomic_validation(emulator):
     error('InvalidParameterCombination',ec2.modify_launch_template,LaunchTemplateId=ids[0],LaunchTemplateName='template-0',DefaultVersion='1')
     error('InvalidLaunchTemplateVersion.NotFound',ec2.modify_launch_template,LaunchTemplateId=ids[0],DefaultVersion='99')
     error('InvalidParameterValue',ec2.create_launch_template_version,LaunchTemplateId=ids[0],LaunchTemplateData={'MetadataOptions':{'HttpPutResponseHopLimit':65}})
-    error('NotImplemented',ec2.create_launch_template_version,LaunchTemplateId=ids[0],LaunchTemplateData={'BlockDeviceMappings':[{'DeviceName':'/dev/vda','Ebs':{'SnapshotId':'snap-01234567890123456'}}]})
-    assert ec2.describe_launch_templates(LaunchTemplateIds=[ids[0]])['LaunchTemplates'][0]['LatestVersionNumber']==1
+    snapshot_data={'BlockDeviceMappings':[{'DeviceName':'/dev/vda','Ebs':{'SnapshotId':'snap-01234567890123456'}},{'DeviceName':'/dev/sdf','NoDevice':''}]}
+    version=ec2.create_launch_template_version(LaunchTemplateId=ids[0],LaunchTemplateData=snapshot_data)['LaunchTemplateVersion']
+    assert version['LaunchTemplateData']==snapshot_data
+    assert ec2.describe_launch_templates(LaunchTemplateIds=[ids[0]])['LaunchTemplates'][0]['LatestVersionNumber']==2
     error('InvalidLaunchTemplateName.NotFoundException',ec2.describe_launch_templates,LaunchTemplateNames=['missing'])
     for tid in ids:ec2.delete_launch_template(LaunchTemplateId=tid)

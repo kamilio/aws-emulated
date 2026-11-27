@@ -2,6 +2,7 @@ use super::*;
 use aws_mock::ec2_catalog::{
     instance_attributes as attributes, qmp, save_instance_attributes as save_attributes,
 };
+mod images;
 mod snapshots;
 mod volumes;
 use base64::Engine;
@@ -70,18 +71,18 @@ impl Instances {
     }
 
     async fn prepare_disk(&self, id: &str, image: &str, size: u64) -> Result<(), Error> {
-        let source = self.images.get(image).ok_or_else(|| {
-            Error::new(
-                "InvalidAMIID.NotFound",
-                "Map the requested AMI to a local cloud image with --ec2-image AMI_ID=PATH",
-            )
-        })?;
         let root = self.directory(id);
         fs::create_dir_all(&root).map_err(runtime_error)?;
         let disk = root.join("root.qcow2");
         if disk.exists() {
             return Ok(());
         }
+        let source = self.images.get(image).ok_or_else(|| {
+            Error::new(
+                "InvalidAMIID.NotFound",
+                "Map the requested AMI to a local cloud image with --ec2-image AMI_ID=PATH",
+            )
+        })?;
         let info = Command::new(&self.qemu_img)
             .args(["info", "--output=json"])
             .arg(source)
@@ -356,6 +357,7 @@ pub fn handles(action: &str) -> bool {
     super::metadata::handles(action)
         || volumes::handles(action)
         || snapshots::handles(action)
+        || images::handles(action)
         || matches!(
             action,
             "RunInstances"
@@ -369,7 +371,6 @@ pub fn handles(action: &str) -> bool {
                 | "DescribeInstanceStatus"
                 | "DescribeInstanceCreditSpecifications"
                 | "GetConsoleOutput"
-                | "DescribeImages"
                 | "DescribeInstanceTypes"
                 | "DescribeInstanceTypeOfferings"
                 | "DescribeVolumes"
@@ -387,6 +388,7 @@ pub async fn handle(
     input: &Value,
 ) -> Result<Value, Error> {
     match action {
+        action if images::handles(action) => images::handle(app, ctx, action, input).await,
         action if snapshots::handles(action) => snapshots::handle(app, ctx, action, input).await,
         action if volumes::handles(action) => volumes::handle(app, ctx, action, input).await,
         "RunInstances" => run(app, ctx, input).await,
@@ -430,14 +432,12 @@ async fn run(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<Value, Erro
         }
         super::templates::resolve(&db, ctx, input)?
     };
+    let (resolved, image_settings) = {
+        let db = app.store.lock()?;
+        images::launch(app, &db, ctx, resolved)?
+    };
     let input = &resolved;
     let image = required(input, "ImageId")?;
-    if !app.instances.images.contains_key(image) {
-        return Err(Error::new(
-            "InvalidAMIID.NotFound",
-            "Map the requested AMI to a local cloud image with --ec2-image AMI_ID=PATH",
-        ));
-    }
     if input["MinCount"].as_str() != Some("1") || input["MaxCount"].as_str() != Some("1") {
         return Err(Error::unsupported(
             "Launching multiple EC2 instances in one request",
@@ -608,6 +608,7 @@ async fn run(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<Value, Erro
         )?;
         let mut instance = json!({"instanceId":id,"reservationId":new_id("r"),"imageId":image,"instanceType":instance_type,"instanceState":state(0,"pending"),"launchTime":now,"architecture":"x86_64","virtualizationType":"hvm","hypervisor":"xen","rootDeviceType":"ebs","rootDeviceName":mappings[0]["deviceName"],"subnetId":interface["subnetId"],"vpcId":interface["vpcId"],"privateIpAddress":interface["privateIpAddress"],"privateDnsName":interface["privateDnsName"],"dnsName":"","sourceDestCheck":true,"ebsOptimized":false,"enaSupport":true,"placement":{"availabilityZone":subnet["availabilityZone"],"tenancy":"default"},"monitoring":{"state":"disabled"},"groupSet":interface["groupSet"],"networkInterfaceSet":[interface],"blockDeviceMapping":mappings,"maintenanceOptions":{"autoRecovery":"default"},"privateDnsNameOptions":{"hostnameType":"ip-name","enableResourceNameDnsARecord":false,"enableResourceNameDnsAAAARecord":false},"cpuOptions":{"coreCount":1,"threadsPerCore":cpus},"tagSet":tags(input,"instance")?});
         instance["enclaveOptions"] = json!({"enabled":false});
+        instance["enaSupport"] = image_settings["enaSupport"].clone();
         if let Some(key) = &key_pair {
             instance["keyName"] = key["keyName"].clone();
         }
@@ -1321,43 +1322,6 @@ fn read_or_modify(app: &App, ctx: &Context, action: &str, input: &Value) -> Resu
                 );
             }
             result
-        }
-        "DescribeImages" => {
-            let ids = values(input, "ImageId");
-            for id in &ids {
-                if !app.instances.images.contains_key(id) {
-                    return Err(Error::new(
-                        "InvalidAMIID.NotFound",
-                        format!("AMI {id} is not mapped"),
-                    ));
-                }
-            }
-            let mut images=app.instances.images.iter().filter(|(id,_)|ids.is_empty()||ids.contains(id)).map(|(id,path)|json!({"imageId":id,"imageState":"available","name":path.file_stem().and_then(|s|s.to_str()).unwrap_or("local"),"description":"Local x86_64 cloud image","imageOwnerId":ctx.account,"isPublic":false,"architecture":"x86_64","virtualizationType":"hvm","rootDeviceType":"ebs","rootDeviceName":"/dev/vda","enaSupport":true,"imageType":"machine","creationDate":fs::metadata(path).and_then(|meta|meta.modified()).map(|modified|chrono::DateTime::<chrono::Utc>::from(modified).to_rfc3339()).unwrap_or_default(),"blockDeviceMapping":[{"deviceName":"/dev/vda","ebs":{"volumeSize":8,"volumeType":"gp3","deleteOnTermination":true,"encrypted":false}}]})).collect::<Vec<_>>();
-            let owners = values(input, "Owner");
-            if !owners.is_empty()
-                && !owners
-                    .iter()
-                    .any(|owner| owner == "self" || owner == &ctx.account)
-            {
-                images.clear();
-            }
-            for filter in indexed(input, "Filter") {
-                let field = match text(&filter, "Name") {
-                    "name" => "name",
-                    "state" => "imageState",
-                    "architecture" => "architecture",
-                    "virtualization-type" => "virtualizationType",
-                    "root-device-type" => "rootDeviceType",
-                    "image-id" => "imageId",
-                    other => return Err(Error::unsupported(other)),
-                };
-                let patterns = values(&filter, "Value")
-                    .into_iter()
-                    .map(|p| glob::Pattern::new(&p).map_err(|_| invalid("Invalid image filter")))
-                    .collect::<Result<Vec<_>, _>>()?;
-                images.retain(|image| patterns.iter().any(|p| p.matches(text(image, field))));
-            }
-            json!({"imagesSet":images})
         }
         _ => return Err(Error::unsupported(action)),
     };

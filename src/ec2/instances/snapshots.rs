@@ -79,6 +79,13 @@ pub(super) async fn handle(
         let mut db = app.store.lock()?;
         let tx = db.transaction()?;
         load(&tx, ctx, "snapshot", id)?;
+        let image_busy: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM ec2_resources i, json_each(i.document,'$.blockDeviceMapping') m WHERE i.account=?1 AND i.region=?2 AND i.kind='image' AND json_extract(m.value,'$.ebs.snapshotId')=?3)",params![ctx.account,ctx.region,id],|r|r.get(0))?;
+        if image_busy {
+            return Err(Error::new(
+                "InvalidSnapshot.InUse",
+                "A registered AMI uses this snapshot",
+            ));
+        }
         let busy:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM ec2_resources WHERE account=?1 AND ((kind='snapshot' AND json_extract(attributes,'$.operation')='create' AND json_extract(attributes,'$.sourceSnapshot')=?2 AND json_extract(attributes,'$.sourceRegion')=?3) OR (kind='volume' AND region=?3 AND json_extract(attributes,'$.operation')='create' AND json_extract(document,'$.snapshotId')=?2)))",params![ctx.account,id,ctx.region],|r|r.get(0))?;
         if busy {
             return Err(Error::new(

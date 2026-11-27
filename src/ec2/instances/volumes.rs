@@ -114,7 +114,11 @@ fn settings(input: &Value, previous: Option<&Value>) -> Result<Value, Error> {
     )
 }
 
-fn creation_settings(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
+pub(super) fn creation_settings(
+    db: &Connection,
+    ctx: &Context,
+    input: &Value,
+) -> Result<Value, Error> {
     let source = input["SnapshotId"]
         .as_str()
         .map(|id| snapshots::ready(db, ctx, id))
@@ -525,7 +529,7 @@ pub(super) async fn reconcile(app: &App) -> Result<(), Error> {
     Ok(())
 }
 
-fn device_slot(device: &str) -> Result<&str, Error> {
+pub(super) fn device_slot(device: &str) -> Result<&str, Error> {
     let slot = device.strip_prefix("/dev/sd")
         .or_else(|| device.strip_prefix("/dev/xvd"))
         .or_else(|| device.strip_prefix("/dev/vd"))
@@ -885,6 +889,13 @@ pub(super) fn terminate(
     Ok(())
 }
 
+pub(super) fn is_root(device: &str) -> bool {
+    matches!(
+        device,
+        "/dev/vda" | "/dev/vda1" | "/dev/sda" | "/dev/sda1" | "/dev/xvda" | "/dev/xvda1"
+    )
+}
+
 pub(super) fn launch_mappings(
     db: &Connection,
     ctx: &Context,
@@ -892,12 +903,6 @@ pub(super) fn launch_mappings(
     instance: &str,
     zone: &str,
 ) -> Result<Vec<Value>, Error> {
-    let is_root = |device: &str| {
-        matches!(
-            device,
-            "/dev/vda" | "/dev/vda1" | "/dev/sda" | "/dev/sda1" | "/dev/xvda" | "/dev/xvda1"
-        )
-    };
     let mut requested = indexed(input, "BlockDeviceMapping");
     if !requested
         .iter()

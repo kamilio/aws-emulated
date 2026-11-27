@@ -1601,6 +1601,7 @@ fn kind_for_id(id: &str) -> Result<&'static str, Error> {
         ("i-", "instance"),
         ("vol-", "volume"),
         ("snap-", "snapshot"),
+        ("ami-", "image"),
         ("lt-", "launch-template"),
         ("key-", "key-pair"),
     ] {
