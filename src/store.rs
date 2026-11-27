@@ -5,6 +5,8 @@ use std::{
 };
 
 pub struct Store {
+    #[cfg(feature = "ec2")]
+    pub ec2_operations: tokio::sync::Mutex<()>,
     connection: Mutex<Connection>,
     _lock: std::fs::File,
 }
@@ -974,6 +976,8 @@ impl Store {
         Ok(Self {
             connection: Mutex::new(connection),
             _lock: lock,
+            #[cfg(feature = "ec2")]
+            ec2_operations: tokio::sync::Mutex::new(()),
         })
     }
 

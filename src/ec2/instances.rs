@@ -1,4 +1,7 @@
 use super::*;
+use aws_mock::ec2_catalog::{
+    instance_attributes as attributes, qmp, save_instance_attributes as save_attributes,
+};
 mod volumes;
 use base64::Engine;
 use sha2::Digest;
@@ -12,7 +15,6 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     net::TcpStream,
     process::{Child, Command},
 };
@@ -23,7 +25,6 @@ pub struct Instances {
     images: HashMap<String, PathBuf>,
     root: PathBuf,
     children: Mutex<HashMap<String, Child>>,
-    operations: tokio::sync::Mutex<()>,
 }
 
 impl Instances {
@@ -58,7 +59,6 @@ impl Instances {
             images: mapped,
             root: fs::canonicalize(root)?,
             children: Mutex::new(HashMap::new()),
-            operations: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -337,44 +337,6 @@ fn runtime_error(error: impl std::fmt::Display) -> Error {
     Error::internal(error.to_string())
 }
 
-async fn qmp(port: u16, command: Value) -> Result<Value, Error> {
-    tokio::time::timeout(Duration::from_secs(3), async {
-        let stream = TcpStream::connect(("127.0.0.1", port)).await?;
-        let (read, mut write) = stream.into_split();
-        let mut lines = BufReader::new(read).lines();
-        lines
-            .next_line()
-            .await?
-            .ok_or_else(|| std::io::Error::other("QMP disconnected"))?;
-        for (index, operation) in [json!({"execute":"qmp_capabilities"}), command]
-            .into_iter()
-            .enumerate()
-        {
-            write.write_all(format!("{operation}\n").as_bytes()).await?;
-            loop {
-                let line = lines
-                    .next_line()
-                    .await?
-                    .ok_or_else(|| std::io::Error::other("QMP disconnected"))?;
-                let value: Value = serde_json::from_str(&line)?;
-                if value.get("error").is_some() {
-                    return Err(std::io::Error::other(value.to_string()));
-                }
-                if let Some(result) = value.get("return") {
-                    if index == 1 {
-                        return Ok(result.clone());
-                    }
-                    break;
-                }
-            }
-        }
-        Err(std::io::Error::other("QMP sent no result"))
-    })
-    .await
-    .map_err(runtime_error)?
-    .map_err(runtime_error)
-}
-
 pub fn handles(action: &str) -> bool {
     super::metadata::handles(action)
         || volumes::handles(action)
@@ -398,14 +360,6 @@ pub fn handles(action: &str) -> bool {
         )
 }
 
-fn attributes(db: &Connection, ctx: &Context, id: &str) -> Result<Value, Error> {
-    let value:String=db.query_row("SELECT attributes FROM ec2_resources WHERE account=?1 AND region=?2 AND kind='instance' AND id=?3",params![ctx.account,ctx.region,id],|r|r.get(0))?;
-    Ok(serde_json::from_str(&value)?)
-}
-fn save_attributes(db: &Connection, ctx: &Context, id: &str, attrs: &Value) -> Result<(), Error> {
-    db.execute("UPDATE ec2_resources SET attributes=?1 WHERE account=?2 AND region=?3 AND kind='instance' AND id=?4",params![attrs.to_string(),ctx.account,ctx.region,id])?;
-    Ok(())
-}
 fn state(code: u32, name: &str) -> Value {
     json!({"code":code,"name":name})
 }
@@ -420,7 +374,7 @@ pub async fn handle(
         action if volumes::handles(action) => volumes::handle(app, ctx, action, input).await,
         "RunInstances" => run(app, ctx, input).await,
         "ModifyInstanceAttribute" => {
-            let _operation = app.instances.operations.lock().await;
+            let _operation = app.store.ec2_operations.lock().await;
             read_or_modify(app, ctx, action, input)
         }
         "StartInstances" | "StopInstances" | "TerminateInstances" | "RebootInstances" => {
@@ -431,7 +385,7 @@ pub async fn handle(
 }
 
 async fn run(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<Value, Error> {
-    let _operation = app.instances.operations.lock().await;
+    let _operation = app.store.ec2_operations.lock().await;
     let request = input;
     let (resolved, template) = {
         let db = app.store.lock()?;
@@ -730,7 +684,7 @@ async fn transition(
     action: &str,
     input: &Value,
 ) -> Result<Value, Error> {
-    let _operation = app.instances.operations.lock().await;
+    let _operation = app.store.ec2_operations.lock().await;
     let mut ids = values(input, "InstanceId");
     let mut seen = std::collections::BTreeSet::new();
     ids.retain(|id| seen.insert(id.clone()));
@@ -1459,7 +1413,7 @@ pub async fn monitor(app: Weak<App>) {
         let Some(app) = app.upgrade() else {
             return;
         };
-        let _operation = app.instances.operations.lock().await;
+        let _operation = app.store.ec2_operations.lock().await;
         if let Err(error) = volumes::reconcile(&app).await {
             tracing::error!(%error,"Cannot reconcile EBS volume operations");
         }
@@ -1516,57 +1470,4 @@ pub async fn monitor(app: Weak<App>) {
             }
         }
     }
-}
-
-#[cfg(feature = "elbv2")]
-pub(crate) async fn forward_port(
-    app: &Arc<App>,
-    ctx: &Context,
-    id: &str,
-    port: u16,
-) -> Result<String, Error> {
-    let _operation = app.instances.operations.lock().await;
-    let attrs = {
-        let db = app.store.lock()?;
-        let instance = load(&db, ctx, "instance", id)?;
-        if instance["instanceState"]["name"] != "running" {
-            return Err(Error::new(
-                "InvalidInstanceState",
-                "Target instance is not running",
-            ));
-        }
-        attributes(&db, ctx, id)?
-    };
-    let address = required(&attrs, "localAddress")?.to_owned();
-    if attrs["ports"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .any(|p| p.as_u64() == Some(port as u64))
-    {
-        return Ok(address);
-    }
-    let qmp_port = attrs["qmpPort"]
-        .as_u64()
-        .ok_or_else(|| Error::internal("Missing VM control port"))? as u16;
-    let result = qmp(qmp_port, json!({"execute":"human-monitor-command","arguments":{"command-line":format!("hostfwd_add net0 tcp:{address}:{port}-:{port}")}})).await?;
-    if result.as_str().is_none_or(|v| !v.trim().is_empty()) {
-        return Err(runtime_error(format!(
-            "Cannot forward target port: {result}"
-        )));
-    }
-    let persist = (|| {
-        let db = app.store.lock()?;
-        let mut attrs = attributes(&db, ctx, id)?;
-        attrs["ports"]
-            .as_array_mut()
-            .ok_or_else(|| Error::internal("Missing VM port list"))?
-            .push(json!(port));
-        save_attributes(&db, ctx, id, &attrs)
-    })();
-    if let Err(error) = persist {
-        let _ = qmp(qmp_port, json!({"execute":"human-monitor-command","arguments":{"command-line":format!("hostfwd_remove net0 tcp:{address}:{port}")}})).await;
-        return Err(error);
-    }
-    Ok(address)
 }

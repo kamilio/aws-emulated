@@ -226,7 +226,7 @@ pub(super) async fn address(
 ) -> Result<String, Error> {
     let id = required(target, "Id")?;
     if group["TargetType"] == "instance" {
-        return ec2::instances::forward_port(app, ctx, id, port).await;
+        return aws_mock::ec2_catalog::forward_port(&app.store, ctx, id, port).await;
     }
     let instance = {
         let db = app.store.lock()?;
@@ -237,8 +237,13 @@ pub(super) async fn address(
         })
     };
     if let Some(instance) = instance {
-        return ec2::instances::forward_port(app, ctx, required(&instance, "instanceId")?, port)
-            .await;
+        return aws_mock::ec2_catalog::forward_port(
+            &app.store,
+            ctx,
+            required(&instance, "instanceId")?,
+            port,
+        )
+        .await;
     }
     #[cfg(feature = "ecs")]
     if let Some(address) = app

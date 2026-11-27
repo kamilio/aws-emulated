@@ -135,7 +135,7 @@ pub(super) async fn handle(
     action: &str,
     input: &Value,
 ) -> Result<Value, Error> {
-    let _operation = app.instances.operations.lock().await;
+    let _operation = app.store.ec2_operations.lock().await;
     if matches!(action, "AttachVolume" | "DetachVolume") {
         return attachment(app, ctx, action, input).await;
     }

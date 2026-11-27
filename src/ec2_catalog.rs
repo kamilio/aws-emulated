@@ -3,7 +3,11 @@ use crate::{Context, Error};
 use ipnet::Ipv4Net;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, time::Duration};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    net::TcpStream,
+};
 
 pub fn create_interface(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
     reject_unsupported_interface_fields(input)?;
@@ -340,4 +344,107 @@ pub fn remove(db: &Connection, ctx: &Context, kind: &str, id: &str) -> Result<()
         params![ctx.account, ctx.region, kind, id],
     )?;
     Ok(())
+}
+
+pub async fn qmp(port: u16, command: Value) -> Result<Value, Error> {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let stream = TcpStream::connect(("127.0.0.1", port)).await?;
+        let (read, mut write) = stream.into_split();
+        let mut lines = BufReader::new(read).lines();
+        lines
+            .next_line()
+            .await?
+            .ok_or_else(|| std::io::Error::other("QMP disconnected"))?;
+        for (index, operation) in [json!({"execute":"qmp_capabilities"}), command]
+            .into_iter()
+            .enumerate()
+        {
+            write.write_all(format!("{operation}\n").as_bytes()).await?;
+            loop {
+                let line = lines
+                    .next_line()
+                    .await?
+                    .ok_or_else(|| std::io::Error::other("QMP disconnected"))?;
+                let value: Value = serde_json::from_str(&line)?;
+                if value.get("error").is_some() {
+                    return Err(std::io::Error::other(value.to_string()));
+                }
+                if let Some(result) = value.get("return") {
+                    if index == 1 {
+                        return Ok(result.clone());
+                    }
+                    break;
+                }
+            }
+        }
+        Err(std::io::Error::other("QMP sent no result"))
+    })
+    .await
+    .map_err(|error| Error::internal(error.to_string()))?
+    .map_err(|error| Error::internal(error.to_string()))
+}
+
+pub fn instance_attributes(db: &Connection, ctx: &Context, id: &str) -> Result<Value, Error> {
+    let value:String=db.query_row("SELECT attributes FROM ec2_resources WHERE account=?1 AND region=?2 AND kind='instance' AND id=?3",params![ctx.account,ctx.region,id],|r|r.get(0))?;
+    Ok(serde_json::from_str(&value)?)
+}
+pub fn save_instance_attributes(
+    db: &Connection,
+    ctx: &Context,
+    id: &str,
+    attrs: &Value,
+) -> Result<(), Error> {
+    db.execute("UPDATE ec2_resources SET attributes=?1 WHERE account=?2 AND region=?3 AND kind='instance' AND id=?4",params![attrs.to_string(),ctx.account,ctx.region,id])?;
+    Ok(())
+}
+pub async fn forward_port(
+    store: &crate::Store,
+    ctx: &Context,
+    id: &str,
+    port: u16,
+) -> Result<String, Error> {
+    let _operation = store.ec2_operations.lock().await;
+    let attrs = {
+        let db = store.lock()?;
+        let instance = load(&db, ctx, "instance", id)?;
+        if instance["instanceState"]["name"] != "running" {
+            return Err(Error::new(
+                "InvalidInstanceState",
+                "Target instance is not running",
+            ));
+        }
+        instance_attributes(&db, ctx, id)?
+    };
+    let address = required(&attrs, "localAddress")?.to_owned();
+    if attrs["ports"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|p| p.as_u64() == Some(port as u64))
+    {
+        return Ok(address);
+    }
+    let qmp_port = attrs["qmpPort"]
+        .as_u64()
+        .ok_or_else(|| Error::internal("Missing VM control port"))? as u16;
+    let result = qmp(qmp_port, json!({"execute":"human-monitor-command","arguments":{"command-line":format!("hostfwd_add net0 tcp:{address}:{port}-:{port}")}})).await?;
+    if result.as_str().is_none_or(|v| !v.trim().is_empty()) {
+        return Err(Error::internal(format!(
+            "Cannot forward target port: {result}"
+        )));
+    }
+    let persist = (|| {
+        let db = store.lock()?;
+        let mut attrs = instance_attributes(&db, ctx, id)?;
+        attrs["ports"]
+            .as_array_mut()
+            .ok_or_else(|| Error::internal("Missing VM port list"))?
+            .push(json!(port));
+        save_instance_attributes(&db, ctx, id, &attrs)
+    })();
+    if let Err(error) = persist {
+        let _ = qmp(qmp_port, json!({"execute":"human-monitor-command","arguments":{"command-line":format!("hostfwd_remove net0 tcp:{address}:{port}")}})).await;
+        return Err(error);
+    }
+    Ok(address)
 }

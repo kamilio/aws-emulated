@@ -667,7 +667,7 @@ impl Tasks {
                 Err(error) => return Err(error),
             }
         }
-        if balancers::configured(&internal) && task["desiredStatus"] == "RUNNING" {
+        if forward::configured(&internal) && task["desiredStatus"] == "RUNNING" {
             match forward::prepare(self, &task, &internal).await {
                 Ok(()) => {}
                 Err(error)
@@ -1036,7 +1036,7 @@ impl Tasks {
                 }
                 logs::forget(self, name)?;
             }
-            if balancers::configured(&internal) {
+            if forward::configured(&internal) {
                 forward::cleanup(self, &task, &internal).await?;
             }
             volumes::cleanup(self, &task, &internal).await?;

@@ -33,6 +33,13 @@ fn name(internal: &Value) -> String {
         internal["names"][0].as_str().expect("container name")
     )
 }
+pub(super) fn configured(internal: &Value) -> bool {
+    balancers::configured(internal)
+        || internal["serviceRegistries"][0].get("port").is_some()
+        || internal["serviceRegistries"][0]
+            .get("containerPort")
+            .is_some()
+}
 pub(super) async fn prepare(tasks: &Tasks, task: &Value, internal: &Value) -> Result<(), Error> {
     let name = name(internal);
     let arn = required(task, "taskArn")?;
@@ -113,7 +120,7 @@ impl Tasks {
             .lock()
             .map_err(|_| Error::internal("ECS forwarders are poisoned"))?;
         let row: Option<(String, String)> = self.store.lock()?.query_row(
-            "SELECT arn,internal FROM ecs_tasks WHERE account=?1 AND region=?2 AND json_extract(internal,'$.network.vpc')=?3 AND json_extract(internal,'$.network.privateIp')=?4 AND json_extract(internal,'$.cleaned')=0 AND json_extract(document,'$.lastStatus') IN ('RUNNING','DEACTIVATING','STOPPING') AND json_array_length(internal,'$.loadBalancers')>0",
+            "SELECT arn,internal FROM ecs_tasks WHERE account=?1 AND region=?2 AND json_extract(internal,'$.network.vpc')=?3 AND json_extract(internal,'$.network.privateIp')=?4 AND json_extract(internal,'$.cleaned')=0 AND json_extract(document,'$.lastStatus') IN ('RUNNING','DEACTIVATING','STOPPING') AND (json_array_length(internal,'$.loadBalancers')>0 OR json_extract(internal,'$.serviceRegistries[0].port') IS NOT NULL OR json_extract(internal,'$.serviceRegistries[0].containerPort') IS NOT NULL)",
             params![ctx.account,ctx.region,vpc,ip], |r| Ok((r.get(0)?,r.get(1)?))).optional()?;
         let Some((arn, internal)) = row else {
             return Ok(None);
