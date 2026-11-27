@@ -3,6 +3,7 @@
 import json
 import pathlib
 import subprocess
+import sys
 import urllib.request
 
 if subprocess.run(['systemctl', 'is-active', '--quiet', 'systemd-networkd']).returncode == 0:
@@ -17,7 +18,7 @@ if subprocess.run(['systemctl', 'is-active', '--quiet', 'systemd-networkd']).ret
                    + 'DNS=' + ' '.join(dns['addresses']) + '\n'
                    + 'Domains=' + ' '.join(v.replace('\\', '\\092') for v in dns['search']) + '\n'
                    + '[DHCPv4]\nUseDNS=false\nUseDomains=false\n')
-        changed = False
+        pending = pathlib.Path('/run/aws-emulated-dns-pending')
         names = {p.name for root in ['/etc/systemd/network', '/run/systemd/network']
                  for pattern in ['10-cloud-init-*.network', '10-netplan-*.network']
                  for p in pathlib.Path(root).glob(pattern)}
@@ -26,9 +27,17 @@ if subprocess.run(['systemctl', 'is-active', '--quiet', 'systemd-networkd']).ret
             directory.mkdir(exist_ok=True)
             override = directory / '90-aws-emulated-dns.conf'
             if not override.exists() or override.read_text() != content:
-                override.write_text(content)
-                changed = True
-        if changed:
+                pending.touch()
+                staged = override.with_name(override.name + '.new')
+                staged.write_text(content)
+                staged.replace(override)
+        if pending.exists():
             subprocess.run(['sync'], check=True)
-            # bootcmd runs before D-Bus, so networkctl cannot reload yet.
-            subprocess.run(['systemctl', 'restart', 'systemd-networkd'], check=True)
+            # bootcmd runs before D-Bus. Once booted, reload only changed link
+            # settings without restarting networkd or the guest application.
+            command = (['systemctl', 'restart', 'systemd-networkd'] if '--boot' in sys.argv
+                       else ['networkctl', 'reload'])
+            subprocess.run(command, check=True, timeout=20)
+            # Keep this marker on failure so the next timer retries even when
+            # the desired configuration has already been written to disk.
+            pending.unlink()

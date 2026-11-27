@@ -270,13 +270,22 @@ changed=not (root/'imds.py').exists() or (root/'imds.py').read_bytes()!=proxy
 (root/'imds.py').write_bytes(proxy)
 (root/'imds.py').chmod(0o600)
 pathlib.Path('/etc/systemd/system/aws-emulated-imds.service').write_text('[Unit]\nDescription=Local EC2 metadata transport\nDefaultDependencies=no\nAfter=local-fs.target\n[Service]\nExecStartPre=/usr/bin/env ip address replace 169.254.169.254/32 dev lo\nExecStart=/usr/bin/python3 /var/lib/aws-emulated/imds.py\nRestart=always\n[Install]\nWantedBy=multi-user.target\n')
+dns=root/'dns.py'
+staged=dns.with_suffix('.new')
+staged.write_bytes(base64.b64decode('{dns}'))
+staged.chmod(0o600)
+staged.replace(dns)
+pathlib.Path('/etc/systemd/system/aws-emulated-dns.service').write_text('[Unit]\nDescription=Local VPC DNS settings\nWants=network-online.target\nAfter=network-online.target\n[Service]\nType=oneshot\nExecStart=/usr/bin/python3 /var/lib/aws-emulated/dns.py\nTimeoutStartSec=30\n')
+pathlib.Path('/etc/systemd/system/aws-emulated-dns.timer').write_text('[Unit]\nDescription=Refresh local VPC DNS settings\n[Timer]\nOnBootSec=30s\nOnUnitActiveSec=30s\nAccuracySec=1s\n[Install]\nWantedBy=timers.target\n')
 subprocess.run(['ip','route','replace','blackhole','169.254.169.254/32'],check=True)
 subprocess.run(['ip','-6','route','replace','blackhole','fd00:ec2::254/128'],check=True)
 subprocess.run(['ip','address','replace','169.254.169.254/32','dev','lo'],check=True)
 subprocess.run(['systemctl','daemon-reload'],check=True)
 subprocess.run(['systemctl','enable','aws-emulated-imds.service'],check=True)
 subprocess.run(['systemctl','restart' if changed else 'start','aws-emulated-imds.service'],check=True)
-exec(compile(base64.b64decode('{dns}'),'<aws-emulated-dns>','exec'))
+subprocess.run(['systemctl','enable','aws-emulated-dns.timer'],check=True)
+subprocess.run(['systemctl','start','--no-block','aws-emulated-dns.timer'],check=True)
+subprocess.run(['python3',str(dns),'--boot'],check=True)
 # Cloned cloud images share partition IDs. Pin GRUB and fstab to the
 # primary virtio disk before allowing another retained root as a data disk.
 import re, urllib.request

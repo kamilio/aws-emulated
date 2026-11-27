@@ -6,6 +6,7 @@ terraform {
 }
 variable "endpoint" { default = "http://127.0.0.1:4566" }
 variable "domain" { default = "development.internal" }
+variable "dns_server" { default = "127.0.0.1" }
 provider "aws" {
   region                      = "us-east-1"
   access_key                  = "test"
@@ -25,7 +26,7 @@ data "aws_security_group" "app" {
 }
 resource "aws_vpc_dhcp_options" "app" {
   domain_name         = var.domain
-  domain_name_servers = ["127.0.0.1"]
+  domain_name_servers = [var.dns_server]
   lifecycle { create_before_destroy = true }
 }
 resource "aws_vpc_dhcp_options_association" "app" {

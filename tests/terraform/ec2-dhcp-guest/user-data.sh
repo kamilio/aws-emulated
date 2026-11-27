@@ -3,28 +3,36 @@ set -eu
 mkdir -p /srv/app
 cat /proc/sys/kernel/random/uuid > /srv/app/identity
 cat > /srv/app/server.py <<'PYTHON'
-import http.server,json,pathlib,socket,struct,threading,subprocess,urllib.request,urllib.error
+import http.server,json,pathlib,socket,struct,threading,subprocess,os,urllib.request,urllib.error
 queries=[]
-def dns():
- server=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);server.bind(('127.0.0.1',53))
+def dns(bind):
+ server=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);server.bind((bind,53))
  while True:
   packet,peer=server.recvfrom(4096)
   try:
    pos=12;labels=[]
    while packet[pos]:
     size=packet[pos];labels.append(packet[pos+1:pos+1+size].decode());pos+=size+1
-   name='.'.join(labels);queries.append(name)
+   name='.'.join(labels);queries.append([name,bind])
    kind=struct.unpack('!H',packet[pos+1:pos+3])[0]
-   address={'api.development.internal':'203.0.113.77','api.staging.internal':'203.0.113.88'}.get(name)
+   address={('127.0.0.1','api.development.internal'):'203.0.113.77',('127.0.0.2','api.staging.internal'):'203.0.113.88'}.get((bind,name))
    answer=b''
    if address and kind==1:answer=struct.pack('!HHHIH',0xc00c,1,1,10,4)+socket.inet_aton(address)
    response=packet[:2]+struct.pack('!HHHHH',0x8180 if address else 0x8183,1,bool(answer),0,0)+packet[12:pos+5]+answer
    server.sendto(response,peer)
   except (IndexError,UnicodeError,ValueError,struct.error):pass
-threading.Thread(target=dns,daemon=True).start()
+for bind in ['127.0.0.1','127.0.0.2']:threading.Thread(target=dns,args=(bind,),daemon=True).start()
 class Handler(http.server.BaseHTTPRequestHandler):
+ protocol_version='HTTP/1.1'
+ def do_POST(self):
+  marker=pathlib.Path('/srv/app/reject-reload')
+  if self.path=='/reject-reload':marker.touch()
+  elif self.path=='/allow-reload':marker.unlink(missing_ok=True)
+  else:self.send_error(404);return
+  self.send_response(204);self.send_header('Content-Length','0');self.end_headers()
  def do_GET(self):
   data={'identity':pathlib.Path('/srv/app/identity').read_text(),'resolv':pathlib.Path('/etc/resolv.conf').read_text()}
+  data.update(boot_id=pathlib.Path('/proc/sys/kernel/random/boot_id').read_text(),pid=os.getpid(),networkd_pid=subprocess.check_output(['systemctl','show','-p','MainPID','--value','systemd-networkd'],text=True).strip())
   try:data['resolved']=socket.gethostbyname('api')
   except OSError as error:data['error']=str(error)
   try:
@@ -32,12 +40,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
   except urllib.error.HTTPError as error:data['metadata_status']=error.code
   except OSError as error:data['metadata_error']=str(error)
   data['queries']=list(queries)
+  failures=pathlib.Path('/srv/app/reload-failures')
+  data['failed_reloads']=len(failures.read_text().splitlines()) if failures.exists() else 0
+  data['pending_dns']=pathlib.Path('/run/aws-emulated-dns-pending').exists()
   if self.path=='/debug':
    data['network']={str(p):p.read_text() for root in ['/etc/systemd/network','/run/systemd/network'] for p in pathlib.Path(root).rglob('*') if p.is_file()}
    data['cloud_log']=pathlib.Path('/var/log/cloud-init-output.log').read_text()
    data['status']=subprocess.run(['networkctl','status','--no-pager'],capture_output=True,text=True).stdout
-  self.send_response(200);self.end_headers();self.wfile.write(json.dumps(data).encode())
-http.server.HTTPServer(('0.0.0.0',8080),Handler).serve_forever()
+  body=json.dumps(data).encode()
+  self.send_response(200);self.send_header('Content-Length',str(len(body)));self.end_headers();self.wfile.write(body)
+http.server.ThreadingHTTPServer(('0.0.0.0',8080),Handler).serve_forever()
 PYTHON
 cat > /etc/systemd/system/local-app.service <<'UNIT'
 [Unit]
@@ -49,6 +61,21 @@ Restart=always
 [Install]
 WantedBy=multi-user.target
 UNIT
+# Fault injection is limited to this fixture's periodic DNS reload command.
+mkdir -p /srv/app/bin /etc/systemd/system/aws-emulated-dns.service.d
+cat > /srv/app/bin/networkctl <<'RELOAD'
+#!/bin/sh
+if [ -e /srv/app/reject-reload ]; then
+  echo failed >> /srv/app/reload-failures
+  exit 1
+fi
+exec /usr/bin/networkctl "$@"
+RELOAD
+chmod +x /srv/app/bin/networkctl
+cat > /etc/systemd/system/aws-emulated-dns.service.d/test.conf <<'DNS'
+[Service]
+Environment=PATH=/srv/app/bin:/usr/sbin:/usr/bin:/sbin:/bin
+DNS
 systemctl daemon-reload
 systemctl enable local-app.service
 sync
