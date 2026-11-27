@@ -3,14 +3,31 @@ use super::*;
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn invoke(
     store: &Store,
-    messages: &tokio::sync::Notify,
+    #[cfg(feature = "sqs")] messages: &tokio::sync::Notify,
     request: &Request<'_>,
     api: &Value,
     method: &Value,
     integration: &Value,
     target: &str,
 ) -> Result<Response, Error> {
-    let (region, mode, target) = validation::sqs_uri(target)?;
+    let (region, service, mode, target) = validation::aws_uri(target)?;
+    let service = if service == "sync-states" {
+        "states"
+    } else {
+        service
+    };
+    let (enabled, prefix) = match service {
+        "sqs" => (cfg!(feature = "sqs"), "AmazonSQS"),
+        "dynamodb" => (cfg!(feature = "dynamodb"), "DynamoDB_20120810"),
+        "states" => (cfg!(feature = "stepfunctions"), "AWSStepFunctions"),
+        _ => unreachable!("validated service"),
+    };
+    if !enabled {
+        return Err(failure(
+            StatusCode::NOT_IMPLEMENTED,
+            &format!("{service} module is disabled"),
+        ));
+    }
     let (action, path, fixed) = if mode == "action" {
         let (action, fixed) = target.split_once('&').unwrap_or((target, ""));
         (Some(action), "", fixed)
@@ -26,7 +43,8 @@ pub(super) async fn invoke(
     );
     let (verb, target, mut headers, body) = integration_request(request, api, integration, target)?;
     let uri: Uri = target.as_str().parse().map_err(|_| gateway())?;
-    let json_protocol = headers.contains_key("x-amz-target")
+    let json_protocol = service != "sqs"
+        || headers.contains_key("x-amz-target")
         || headers
             .get("content-type")
             .and_then(|v| v.to_str().ok())
@@ -35,7 +53,7 @@ pub(super) async fn invoke(
         if let Some(action) = action {
             headers.insert(
                 "x-amz-target",
-                format!("AmazonSQS.{action}")
+                format!("{prefix}.{action}")
                     .parse()
                     .map_err(|_| gateway())?,
             );
@@ -62,29 +80,58 @@ pub(super) async fn invoke(
     let (action, query, result) =
         match crate::protocol::Request::parse(&verb, &uri, &headers, &body) {
             Ok(mut parsed) => {
-                if parsed.service != "sqs" {
+                if parsed.service != service {
                     return Err(failure(
                         StatusCode::INTERNAL_SERVER_ERROR,
-                        "Integration did not produce an SQS request",
+                        "Integration request targets a different AWS service",
                     ));
                 }
                 let result = if !parsed.input.is_object() {
                     Err(Error::new(
                         "InvalidParameterValue",
-                        "Expected an SQS request object",
+                        "Expected an AWS service request object",
                     ))
                 } else {
-                    if parsed.input.get("QueueUrl").is_none() && uri.path() != "/" {
+                    if service == "sqs"
+                        && parsed.input.get("QueueUrl").is_none()
+                        && uri.path() != "/"
+                    {
                         parsed.input["QueueUrl"] = json!(uri.path());
                     }
-                    crate::sqs::handle(store, messages, &context, &parsed.action, parsed.input)
-                        .await
+                    match service {
+                        #[cfg(feature = "sqs")]
+                        "sqs" => {
+                            crate::sqs::handle(
+                                store,
+                                messages,
+                                &context,
+                                &parsed.action,
+                                parsed.input,
+                            )
+                            .await
+                        }
+                        #[cfg(feature = "dynamodb")]
+                        "dynamodb" => {
+                            crate::dynamodb::handle(store, &context, &parsed.action, &parsed.input)
+                        }
+                        #[cfg(feature = "stepfunctions")]
+                        "states" => {
+                            crate::stepfunctions::dispatch(
+                                store,
+                                &context,
+                                &parsed.action,
+                                &parsed.input,
+                            )
+                            .await
+                        }
+                        _ => unreachable!("enabled service"),
+                    }
                 };
                 (parsed.action, parsed.query, result)
             }
             Err(error) => (String::new(), !json_protocol, Err(error)),
         };
-    let response = crate::protocol::respond("sqs", &action, query, result);
+    let response = crate::protocol::respond(service, &action, query, result);
     let (parts, body) = response.into_parts();
     let body = axum::body::to_bytes(body, LIMIT)
         .await

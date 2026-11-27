@@ -1,11 +1,11 @@
 use super::*;
 #[cfg(feature = "lambda")]
 mod authorizer;
+#[cfg(any(feature = "sqs", feature = "dynamodb", feature = "stepfunctions"))]
+mod aws;
 mod cognito;
 mod mapping;
 mod request_validation;
-#[cfg(feature = "sqs")]
-mod sqs;
 mod template;
 #[cfg(feature = "lambda")]
 use base64::engine::general_purpose::STANDARD;
@@ -109,10 +109,10 @@ pub async fn invoke(
             match integration["type"].as_str(){
                 Some("HTTP_PROXY"|"HTTP")=>http(&request,&snapshot["api"],defined,integration,target).await,
                 Some("AWS")=>{
-                    #[cfg(feature="sqs")]
-                    {sqs::invoke(store,messages,&request,&snapshot["api"],defined,integration,&target).await}
-                    #[cfg(not(feature="sqs"))]
-                    {Err(failure(StatusCode::NOT_IMPLEMENTED,"SQS module is disabled"))}
+                    #[cfg(any(feature="sqs",feature="dynamodb",feature="stepfunctions"))]
+                    {aws::invoke(store,#[cfg(feature="sqs")] messages,&request,&snapshot["api"],defined,integration,&target).await}
+                    #[cfg(not(any(feature="sqs",feature="dynamodb",feature="stepfunctions")))]
+                    {Err(failure(StatusCode::NOT_IMPLEMENTED,"AWS integration service module is disabled"))}
                 }
                 Some("AWS_PROXY")=>{
                     #[cfg(feature="lambda")]

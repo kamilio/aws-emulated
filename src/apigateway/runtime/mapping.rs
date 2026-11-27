@@ -218,7 +218,8 @@ pub(super) fn respond(
                 .or_else(|| v.get("application/json"))
                 .or_else(|| (v.len() == 1).then(|| v.values().next()).flatten())
         })
-        .and_then(Value::as_str);
+        .and_then(Value::as_str)
+        .filter(|source| !source.is_empty());
     // MOCK has no backend media type. Header mappings change the outgoing
     // headers, not the type of the integration payload being converted.
     let source_binary = backend_headers

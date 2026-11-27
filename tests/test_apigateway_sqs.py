@@ -110,7 +110,7 @@ def test_sqs_execution_role_region_stage_variables_and_snapshots(emulator,name):
     deploy(api,fields['restApiId'])
     assert requests.post(url,json={},timeout=5).status_code==400
     error('BadRequestException',api.update_integration,**fields,patchOperations=[{'op':'replace','path':'/credentials','value':'arn:aws:iam::*:user/*'}])
-    error('NotImplemented',api.update_integration,**fields,patchOperations=[{'op':'replace','path':'/uri','value':'arn:aws:apigateway:us-east-1:dynamodb:action/PutItem'}])
+    error('NotImplemented',api.update_integration,**fields,patchOperations=[{'op':'replace','path':'/uri','value':'arn:aws:apigateway:us-east-1:unsupported:action/PutItem'}])
     api.delete_rest_api(restApiId=fields['restApiId']);sqs.delete_queue(QueueUrl=queue)
 
 

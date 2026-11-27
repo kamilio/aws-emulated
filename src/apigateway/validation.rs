@@ -146,7 +146,7 @@ pub(super) fn integration(value: &Value, method: &Value) -> Result<(), Error> {
         Some("HTTP" | "HTTP_PROXY" | "AWS" | "AWS_PROXY" | "MOCK")
     ) {
         return Err(Error::unsupported(
-            "REST integration type; MOCK, HTTP, HTTP_PROXY, SQS AWS and Lambda AWS_PROXY are supported",
+            "REST integration type; MOCK, HTTP, HTTP_PROXY, SQS/DynamoDB/Step Functions AWS and Lambda AWS_PROXY are supported",
         ));
     }
     if value["type"] == "MOCK" {
@@ -170,9 +170,9 @@ pub(super) fn integration(value: &Value, method: &Value) -> Result<(), Error> {
                 return Err(invalid("Invalid integration URI"));
             }
         } else if value["type"] == "AWS" {
-            sqs_uri(uri)?;
+            aws_uri(uri)?;
             if value["httpMethod"] != "POST" {
-                return Err(invalid("SQS integrations require POST"));
+                return Err(invalid("AWS service integrations require POST"));
             }
         } else {
             lambda_arn(uri)?;
@@ -536,28 +536,33 @@ fn content_handling(value: &Value) -> Result<(), Error> {
 
 // The service field of API Gateway's integration ARN names the local service.
 // It is never treated as a URL or an outbound AWS endpoint.
-pub(super) fn sqs_uri(uri: &str) -> Result<(&str, &str, &str), Error> {
+pub(super) fn aws_uri(uri: &str) -> Result<(&str, &str, &str, &str), Error> {
     let p: Vec<_> = uri.splitn(6, ':').collect();
     if p.len() != 6
         || p[0] != "arn"
         || !["aws", "aws-cn", "aws-us-gov"].contains(&p[1])
         || p[2] != "apigateway"
-        || p[4] != "sqs"
+        || !["sqs", "dynamodb", "states", "sync-states"].contains(&p[4])
     {
         return Err(Error::unsupported(
-            "AWS integration URI; only SQS is supported",
+            "AWS integration URI; SQS, DynamoDB and Step Functions are supported",
         ));
     }
     let (mode, target) = p[5]
         .split_once('/')
-        .ok_or_else(|| invalid("Invalid SQS integration URI"))?;
+        .ok_or_else(|| invalid("Invalid AWS service integration URI"))?;
     if !["path", "action"].contains(&mode)
         || (mode == "action" && target.split('&').next().is_none_or(str::is_empty))
         || target.contains('#')
     {
-        return Err(invalid("Invalid SQS integration URI"));
+        return Err(invalid("Invalid AWS service integration URI"));
     }
-    Ok((p[3], mode, target))
+    if p[4] != "sqs" && mode == "path" && !target.trim_matches('/').is_empty() {
+        return Err(Error::unsupported(
+            "JSON service integrations require an action or root path URI",
+        ));
+    }
+    Ok((p[3], p[4], mode, target))
 }
 pub(super) fn role_account(arn: &str) -> Result<&str, Error> {
     let p: Vec<_> = arn.splitn(6, ':').collect();

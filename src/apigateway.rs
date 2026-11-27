@@ -1,4 +1,4 @@
-//! REST API Gateway control plane and deployed HTTP, Lambda and SQS integrations.
+//! REST API Gateway control plane and deployed HTTP, Lambda and AWS service integrations.
 mod authorizers;
 mod control;
 mod models;
