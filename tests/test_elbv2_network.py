@@ -211,18 +211,24 @@ def test_network_private_ec2_instance_target_and_recovery(emulator, vm_tools):
         HealthCheckIntervalSeconds=5, HealthyThresholdCount=2, UnhealthyThresholdCount=2)['TargetGroups'][0]
     api.register_targets(TargetGroupArn=group['TargetGroupArn'], Targets=[{'Id': instance['InstanceId']}])
     entry = listener(api, lb, group)
+    closed_group = api.create_target_group(Name='private-closed', Protocol='TCP', Port=65000, VpcId=vpc, TargetType='instance',
+        HealthCheckIntervalSeconds=5, HealthyThresholdCount=2, UnhealthyThresholdCount=2)['TargetGroups'][0]
+    api.register_targets(TargetGroupArn=closed_group['TargetGroupArn'], Targets=[{'Id': instance['InstanceId']}])
+    listener(api, lb, closed_group)
     session = requests.Session(); session.trust_env = False
     def application():
         try: return session.get(f'http://{lb["DNSName"]}:{entry["Port"]}', timeout=3).text
         except requests.RequestException: return ''
     try:
         wait_for(application, lambda body: 'Terraform launched a real Linux application' in body, timeout=150)
+        wait_for(lambda: api.describe_target_health(TargetGroupArn=closed_group['TargetGroupArn'])['TargetHealthDescriptions'][0]['TargetHealth']['State'], lambda state: state == 'unhealthy', timeout=15)
         wait_for(lambda: ec2.get_console_output(InstanceId=instance['InstanceId']).get('Output', ''), lambda output: 'AWS_MOCK_USER_DATA_COMPLETED' in output)
         process.kill(); process.wait(timeout=15); emulator(executable=binary)
         wait_for(application, lambda body: 'Terraform launched a real Linux application' in body, timeout=150)
     finally:
         api.delete_load_balancer(LoadBalancerArn=lb['LoadBalancerArn'])
         api.delete_target_group(TargetGroupArn=group['TargetGroupArn'])
+        api.delete_target_group(TargetGroupArn=closed_group['TargetGroupArn'])
         ec2.terminate_instances(InstanceIds=[instance['InstanceId']])
         for subnet in subnets: ec2.delete_subnet(SubnetId=subnet)
         ec2.delete_vpc(VpcId=vpc)

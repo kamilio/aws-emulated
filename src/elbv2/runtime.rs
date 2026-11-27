@@ -732,7 +732,30 @@ async fn probe(app: &Arc<App>, job: Probe) -> Result<(), Error> {
                         .as_u64()
                         .unwrap_or(10),
                 ),
-                tokio::net::TcpStream::connect((address.as_str(), port)),
+                async {
+                    let stream = tokio::net::TcpStream::connect((address.as_str(), port)).await?;
+                    if address != text(&job.target["Target"], "Id") {
+                        // QEMU/Docker forwards accept locally before dialing the actual target.
+                        // A successful local handshake alone can hide a refused guest port.
+                        let mut byte = [0];
+                        match tokio::time::timeout(
+                            Duration::from_millis(250),
+                            stream.peek(&mut byte),
+                        )
+                        .await
+                        {
+                            Ok(Ok(0)) => {
+                                return Err(std::io::Error::new(
+                                    std::io::ErrorKind::ConnectionRefused,
+                                    "Forwarded target closed the connection",
+                                ));
+                            }
+                            Ok(Err(error)) => return Err(error),
+                            _ => {}
+                        }
+                    }
+                    Ok::<_, std::io::Error>(())
+                },
             )
             .await
             .map_err(|_| Error::new("Target.Timeout", "TCP health check timed out"))?
