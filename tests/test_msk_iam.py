@@ -280,11 +280,14 @@ def test_real_kafka_client_refreshes_short_lived_iam_tokens(cluster, monkeypatch
     from confluent_kafka import Producer, Consumer, TopicPartition
     from confluent_kafka.admin import NewTopic
     _, _, state, _, _, endpoints = cluster
-    monkeypatch.setattr(MSKAuthTokenProvider, 'DEFAULT_TOKEN_EXPIRY_SECONDS', 6)
     config = oauth_config(endpoints, state)
     topic = 'renewing-iam-credentials'
     admin = AdminClient(config)
     admin.create_topics([NewTopic(topic, num_partitions=1, replication_factor=2)], request_timeout=20)[topic].result(timeout=25)
+    del admin
+    # Initial leader elections can outlast six-second credentials. Shorten tokens
+    # after topology setup so this test measures producer/consumer renewal.
+    monkeypatch.setattr(MSKAuthTokenProvider, 'DEFAULT_TOKEN_EXPIRY_SECONDS', 6)
     renewals = []
     signer = config['oauth_cb']
     def token(context):
