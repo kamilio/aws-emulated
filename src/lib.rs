@@ -11,7 +11,7 @@ mod store;
 pub use context::{Context, Error};
 pub use store::Store;
 
-#[cfg(any(feature = "cli", feature = "sqs"))]
+#[cfg(any(feature = "cli", feature = "sqs", feature = "apigateway"))]
 pub mod protocol;
 
 #[cfg(feature = "ses")]
