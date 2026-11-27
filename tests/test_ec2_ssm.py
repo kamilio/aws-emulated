@@ -166,9 +166,18 @@ def test_alias_state_preserved_when_ssm_or_ec2_modules_are_removed(emulator,vm_t
     process.kill();process.wait(timeout=10)
     process,_,_=emulator(executable=s3_only)
     assert set(requests.get(endpoint+'/health',timeout=5).json()['services'])=={'s3'}
-    process.kill();process.wait(timeout=10);start(emulator,vm_tools)
+    process.kill();process.wait(timeout=10);process,_,_=start(emulator,vm_tools)
     assert versions(ec2,tid,ResolveAlias=True)[0]['LaunchTemplateData']['ImageId']==AMI
     parameter(ssm,value=SECOND,Overwrite=True)
+    assert versions(ec2,tid,ResolveAlias=True)[0]['LaunchTemplateData']['ImageId']==SECOND
+    process.kill();process.wait(timeout=10)
+    qemu,qemu_img,image=vm_tools
+    process,_,_=emulator('--qemu',qemu,'--qemu-img',qemu_img,'--ec2-image',f'{AMI}={image}',executable=os.environ.get('AWS_MOCK_AMI_SSM_BINARY'))
+    assert ssm.get_parameter(Name='/app/image')['Parameter']['Value']==SECOND
+    assert versions(ec2,tid,ResolveAlias=True)[0]['LaunchTemplateData']['ImageId']=='resolve:ssm:/app/image'
+    error('ValidationException',parameter,ssm,value=SECOND,Overwrite=True)
+    error('InvalidAMIID.NotFound',ec2.run_instances,LaunchTemplate={'LaunchTemplateId':tid},MinCount=1,MaxCount=1)
+    process.kill();process.wait(timeout=10);start(emulator,vm_tools)
     assert versions(ec2,tid,ResolveAlias=True)[0]['LaunchTemplateData']['ImageId']==SECOND
     with sqlite3.connect(database) as db:
         assert not db.execute("SELECT name FROM sqlite_master WHERE name='ec2_mapped_images'").fetchall()
