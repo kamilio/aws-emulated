@@ -88,7 +88,7 @@ def test_public_batches_paths_filters_pages_and_readonly_operations(emulator):
         assert db.execute('SELECT COUNT(*) FROM ssm_parameters').fetchone()[0] == 0
 
 
-def test_public_catalog_survives_service_removal_without_s3_tables_leaking(emulator):
+def test_public_catalog_survives_service_removal_and_preserves_private_values(emulator):
     binary = os.environ.get('AWS_MOCK_S3_BINARY')
     if not binary:pytest.skip('Set AWS_MOCK_S3_BINARY to check module isolation')
     process,endpoint,database = start(emulator);ssm = client(endpoint)
@@ -96,7 +96,7 @@ def test_public_catalog_survives_service_removal_without_s3_tables_leaking(emula
     public = ssm.get_parameter(Name=DEFAULT)['Parameter']
     process.kill();process.wait(timeout=10)
     process,_,_ = emulator(executable=binary)
-    assert requests.get(endpoint+'/health',timeout=5).json()['services'] == ['s3']
+    assert set(requests.get(endpoint+'/health',timeout=5).json()['services']) == {'s3'}
     error('NotImplemented',ssm.get_parameter,Name=DEFAULT)
     process.kill();process.wait(timeout=10);start(emulator)
     assert ssm.get_parameter(Name=DEFAULT)['Parameter'] == public
