@@ -221,6 +221,14 @@ fn attributes(
             ("loadbalancer", "routing.http.xff_header_processing.mode") => {
                 matches!(value, "append" | "preserve" | "remove")
             }
+            ("targetgroup", "load_balancing.algorithm.type")
+                if !super::network::is_network(resource) =>
+            {
+                matches!(
+                    value,
+                    "round_robin" | "least_outstanding_requests" | "weighted_random"
+                )
+            }
             ("targetgroup", "stickiness.enabled") if !super::network::is_network(resource) => {
                 matches!(value, "true" | "false")
             }
@@ -254,6 +262,13 @@ fn attributes(
             return Err(Error::unsupported(&format!("Attribute {key}={value}")));
         }
         private["attributes"][key] = json!(value);
+    }
+    if private["attributes"]["load_balancing.algorithm.type"] == "weighted_random"
+        && private["attributes"]["stickiness.enabled"] == "true"
+    {
+        return Err(invalid(
+            "Weighted random routing cannot be used with target stickiness",
+        ));
     }
     if private["attributes"]["stickiness.enabled"] == "true"
         && private["attributes"]["stickiness.type"] == "app_cookie"

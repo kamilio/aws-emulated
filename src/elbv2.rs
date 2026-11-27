@@ -5,6 +5,7 @@ pub(crate) use aws_mock::elbv2_catalog::targets as update_targets;
 mod lambda;
 mod network;
 mod runtime;
+mod selection;
 mod stickiness;
 mod tls;
 pub(crate) use runtime::{Listeners, monitor, restore};

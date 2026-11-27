@@ -39,12 +39,18 @@ def backend(label):
             if self.path=='/redirect':
                 self.send_response(302);self.send_header('Location','/destination');self.end_headers();return
             if self.path=='/slow' and 'entered' in state:
-                state['entered'].set();assert state['release'].wait(10)
+                state['entered'].set()
+                if 'started' in state:state['started'].put(label)
+                assert state['release'].wait(10)
             size=int(self.headers.get('Content-Length',0))
             body=self.rfile.read(size)
             data=json.dumps({'backend':label,'path':self.path,'method':self.command,'headers':dict(self.headers),'body':base64.b64encode(body).decode()}).encode()
             self.send_response(200);self.send_header('Content-Type','application/json');self.send_header('Content-Length',str(len(data)))
-            self.send_header('Set-Cookie','a=one');self.send_header('Set-Cookie','b=two');self.send_header('Connection','x-private');self.send_header('x-private','secret');self.end_headers();self.wfile.write(data)
+            self.send_header('Set-Cookie','a=one');self.send_header('Set-Cookie','b=two');self.send_header('Connection','x-private');self.send_header('x-private','secret');self.end_headers()
+            if self.path=='/slow-body' and 'headers_done' in state:
+                state['headers_done'].set();assert state['body_release'].wait(10)
+            try:self.wfile.write(data)
+            except (BrokenPipeError,ConnectionResetError):pass
         do_POST=do_GET
         def log_message(self,*args):pass
     server=ThreadingHTTPServer(('127.0.0.1',0),Handler)

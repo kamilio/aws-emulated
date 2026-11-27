@@ -9,10 +9,7 @@ use axum::{
 use std::{
     collections::BTreeMap,
     net::SocketAddr,
-    sync::{
-        Mutex, Weak,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Mutex, Weak, atomic::AtomicU64},
     time::Duration,
 };
 use tokio::task::JoinHandle;
@@ -22,6 +19,7 @@ pub(crate) struct Listeners {
     pub(super) operations: Mutex<()>,
     tasks: Mutex<BTreeMap<String, JoinHandle<()>>>,
     client: reqwest::Client,
+    requests: super::selection::Requests,
 }
 impl Listeners {
     pub(crate) fn new() -> Result<Self, Error> {
@@ -36,6 +34,7 @@ impl Listeners {
             operations: Mutex::new(()),
             tasks: Mutex::new(BTreeMap::new()),
             client,
+            requests: super::selection::Requests::default(),
         })
     }
     pub(super) fn start(
@@ -550,9 +549,13 @@ async fn serve(
                     .iter()
                     .position(|t| t["health"]["State"] == "healthy" && cookie.matches(&t["Target"]))
             });
-            let index = pinned.unwrap_or_else(|| {
-                endpoint.sequence.fetch_add(1, Ordering::Relaxed) as usize % candidates.len()
-            });
+            let (index, _in_flight) = app.load_balancers.requests.select(
+                required(&listener, "LoadBalancerArn")?,
+                required(&group, "TargetGroupArn")?,
+                &candidates,
+                text(&private["attributes"], "load_balancing.algorithm.type"),
+                pinned,
+            )?;
             let target = &candidates[index]["Target"];
             if let Some(cookie) = &mut target_cookie {
                 cookie.target = target.clone();
@@ -752,6 +755,11 @@ fn probes(app: &App, limit: usize) -> Result<Vec<Probe>, Error> {
     let now = chrono::Utc::now().timestamp_millis();
     tx.execute("DELETE FROM elbv2_group_cookies WHERE expires<=?1", [now])?;
     tx.execute("DELETE FROM elbv2_target_cookies WHERE expires<=?1", [now])?;
+    let live = tx
+        .prepare("SELECT arn FROM elbv2_resources WHERE kind IN ('loadbalancer','targetgroup')")?
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<Result<BTreeSet<_>, _>>()?;
+    app.load_balancers.requests.retain_resources(&live)?;
     let rows = {
         let mut stmt = tx.prepare(
             "SELECT account,region,document,internal FROM elbv2_resources WHERE kind='targetgroup'",

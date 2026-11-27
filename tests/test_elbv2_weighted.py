@@ -28,10 +28,10 @@ def weighted(emulator):
     args = dict(LoadBalancerArn=lb['LoadBalancerArn'], Protocol='HTTP', Port=free_port(), DefaultActions=action(groups, [1, 3, 0]))
     listener = api.create_listener(**args)['Listeners'][0]
     session = requests.Session(); session.trust_env = False
-    with backend('blue') as (blue, state), backend('green') as (green, _):
+    with backend('blue') as (blue, state), backend('green') as (green, green_state):
         for group, port in zip(groups, [blue, green]):
             api.register_targets(TargetGroupArn=group, Targets=[{'Id': '127.0.0.1', 'Port': port}])
-        yield dict(process=process, endpoint=endpoint, database=database, api=api, ec2=ec2, vpc=vpc, subnets=subnets, lb=lb, groups=groups, args=args, listener=listener, session=session, url=f'http://{lb["DNSName"]}:{args["Port"]}', blue=state)
+        yield dict(process=process, endpoint=endpoint, database=database, api=api, ec2=ec2, vpc=vpc, subnets=subnets, lb=lb, groups=groups, args=args, listener=listener, session=session, url=f'http://{lb["DNSName"]}:{args["Port"]}', blue=state, green=green_state)
     session.close()
 
 
