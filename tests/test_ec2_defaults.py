@@ -2,6 +2,8 @@ import concurrent.futures
 import os
 import sqlite3
 
+import requests
+
 from test_ec2_acls import client
 from test_instances import ec2_client, vm_tools, AMI
 from test_ec2_cpu_options import start, instance
@@ -123,6 +125,9 @@ def test_default_security_group_names_are_scoped_and_support_rule_updates(emulat
     assert not ec2.describe_security_groups(GroupNames=['app'])['SecurityGroups'][0]['IpPermissions']
     error('InvalidParameterCombination',ec2.delete_security_group,GroupId=gid,GroupName='app')
     error('CannotDelete',ec2.delete_security_group,GroupName='default')
+    for action in ['AuthorizeSecurityGroupEgress','RevokeSecurityGroupEgress']:
+        response=requests.post(endpoint,headers={'Authorization':'AWS4-HMAC-SHA256 Credential=test/20261127/us-east-1/ec2/aws4_request'},data={'Action':action,'Version':'2016-11-15','GroupName':'app'},timeout=10)
+        assert response.status_code==400 and '<Code>MissingParameter</Code>' in response.text
     ec2.delete_security_group(GroupName='app');ec2.delete_security_group(GroupId=unrelated)
     ec2.delete_vpc(VpcId=other);cleanup(ec2,vid)
 

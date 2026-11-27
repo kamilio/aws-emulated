@@ -307,7 +307,11 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
             Ok(json!({"return":true}))
         }
         "AuthorizeSecurityGroupIngress" | "AuthorizeSecurityGroupEgress" => {
-            let resolved = defaults::group(&tx, ctx, input)?;
+            let resolved = if action.ends_with("Egress") {
+                required(input, "GroupId")?.to_owned()
+            } else {
+                defaults::group(&tx, ctx, input)?
+            };
             let group = resolved.as_str();
             load(&tx, ctx, "security-group", group)?;
             let egress = action.ends_with("Egress");
@@ -370,7 +374,11 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
             Ok(json!({"return":true,"securityGroupRuleSet":created}))
         }
         "RevokeSecurityGroupIngress" | "RevokeSecurityGroupEgress" => {
-            let resolved = defaults::group(&tx, ctx, input)?;
+            let resolved = if action.ends_with("Egress") {
+                required(input, "GroupId")?.to_owned()
+            } else {
+                defaults::group(&tx, ctx, input)?
+            };
             let group = resolved.as_str();
             load(&tx, ctx, "security-group", group)?;
             let egress = action.ends_with("Egress");

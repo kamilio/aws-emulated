@@ -4,16 +4,23 @@ import shutil
 import subprocess
 from pathlib import Path
 
+import pytest
+from test_ec2_defaults import cleanup
+
 from test_ec2_acls import client
 
 
-def test_standard_vpc_module_apply_import_update_restart_and_destroy(emulator, tmp_path):
+@pytest.mark.parametrize("manage_default", [False, True], ids=["custom_only", "with_default"])
+def test_standard_vpc_module_apply_import_update_restart_and_destroy(emulator, tmp_path, manage_default):
     process, endpoint, _ = emulator(executable=os.environ.get("AWS_MOCK_EC2_BINARY"))
     ec2 = client(endpoint, account="test")
     terraform = str(Path(".tools/terraform").resolve())
     work = tmp_path / "terraform"
     shutil.copytree("tests/terraform/vpc-module", work,
                     ignore=shutil.ignore_patterns(".terraform", "terraform.tfstate*"))
+    if manage_default:
+        main = work / "main.tf"
+        main.write_text(main.read_text().replace('module "vpc" {', 'module "vpc" {\n  manage_default_vpc = true\n  default_vpc_enable_dns_hostnames = true'))
     variables = ["-var=endpoint=" + endpoint]
 
     def run(*args, variables=variables):
@@ -33,11 +40,17 @@ def test_standard_vpc_module_apply_import_update_restart_and_destroy(emulator, t
     run("apply", "-auto-approve")
     first = outputs()
     assert len(first["nat_gateways"]) == len(first["nat_addresses"]) == 1
+    if manage_default:
+        default = ec2.describe_vpcs(Filters=[{"Name": "is-default", "Values": ["true"]}])["Vpcs"][0]["VpcId"]
+        assert default != first["vpc"]
+        assert len(ec2.describe_subnets(Filters=[{"Name": "vpc-id", "Values": [default]}])["Subnets"]) == 6
+        assert ec2.describe_vpc_attribute(VpcId=default, Attribute="enableDnsHostnames")["EnableDnsHostnames"]["Value"]
     assert "No changes" in run("plan", "-detailed-exitcode")
     for resource, identifier in [
         ("module.vpc.aws_nat_gateway.this[0]", first["nat_gateways"][0]),
         ("module.vpc.aws_eip.nat[0]", first["nat_allocations"][0]),
         ("module.vpc.aws_default_network_acl.this[0]", first["default_acl"]),
+        *([("module.vpc.aws_default_vpc.this[0]", default)] if manage_default else []),
     ]:
         subprocess.run([terraform, "state", "rm", resource], cwd=work, check=True, capture_output=True)
         run("import", resource, identifier)
@@ -52,6 +65,9 @@ def test_standard_vpc_module_apply_import_update_restart_and_destroy(emulator, t
     emulator(executable=os.environ.get("AWS_MOCK_EC2_BINARY"))
     assert "No changes" in run("plan", "-detailed-exitcode")
     run("destroy", "-auto-approve")
+    if manage_default:
+        assert ec2.describe_vpcs()["Vpcs"][0]["VpcId"] == default
+        cleanup(ec2, default)
     assert not ec2.describe_vpcs()["Vpcs"]
     assert not ec2.describe_addresses()["Addresses"]
     assert not ec2.describe_network_interfaces()["NetworkInterfaces"]
