@@ -286,6 +286,15 @@ impl Instances {
     }
 
     pub async fn stop_all(&self) {
+        let copies = std::mem::take(
+            &mut *self
+                .copies
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        for (_, mut child) in copies {
+            let _ = child.kill().await;
+        }
         let children = std::mem::take(
             &mut *self
                 .children
@@ -1413,7 +1422,6 @@ pub fn seed(app: &App, uri: &axum::http::Uri) -> Option<Response> {
 }
 
 pub async fn restore(app: &Arc<App>) -> Result<(), Error> {
-    snapshots::reconcile(app).await?;
     let rows = {
         let db = app.store.lock()?;
         let mut statement = db.prepare(
@@ -1495,6 +1503,9 @@ pub async fn restore(app: &Arc<App>) -> Result<(), Error> {
             _ => {}
         }
     }
+    // Recreate running sources before snapshot work so recovery uses their live
+    // QMP backup path instead of racing an offline converter for the same disk.
+    snapshots::reconcile(app).await?;
     volumes::reconcile(app).await?;
     Ok(())
 }

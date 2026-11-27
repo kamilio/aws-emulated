@@ -10,7 +10,7 @@ import requests
 from botocore.exceptions import ClientError
 from test_instances import AMI, ec2_client, vm_tools, wait_application
 from test_ebs_attachments import network, launch, qmp, guest_disks, guest_request
-from test_ebs_volumes import image_info
+from test_ebs_volumes import image_info, disk_io
 
 
 @pytest.mark.parametrize('template', [False, True], ids=['direct', 'template'])
@@ -173,7 +173,8 @@ def test_pending_snapshot_launch_recovery_and_failure_cleanup(emulator, vm_tools
         assert time.monotonic() < deadline
         time.sleep(.05)
     if failure:
-        api.get_waiter('instance_terminated').wait(InstanceIds=[iid], WaiterConfig={'Delay': 1, 'MaxAttempts': 15})
+        # The SDK termination waiter rejects pending launches instead of waiting.
+        wait_until(lambda: api.describe_instances(InstanceIds=[iid])['Reservations'][0]['Instances'][0]['State']['Name'] == 'terminated')
         read = api.describe_instances(InstanceIds=[iid])['Reservations'][0]['Instances'][0]
         assert read['StateReason']['Code'] == 'Server.InternalError'
         assert not read.get('BlockDeviceMappings')
@@ -260,5 +261,53 @@ def test_failed_launch_cleanup_checkpoint_resumes_termination(emulator, vm_tools
     assert api.describe_instances(InstanceIds=[iid])['Reservations'][0]['Instances'][0]['State']['Name'] == 'terminated'
     assert [v['VolumeId'] for v in api.describe_volumes()['Volumes']] == [volume]
     api.delete_snapshot(SnapshotId=sid); api.delete_volume(VolumeId=volume)
+    api.delete_security_group(GroupId=group); api.delete_subnet(SubnetId=subnet); api.delete_vpc(VpcId=vpc)
+    assert not list(database.with_suffix('.ec2').iterdir())
+
+
+@pytest.mark.parametrize('device', ['/dev/vda', '/dev/sdf'], ids=['root', 'data'])
+def test_interrupted_live_snapshot_restarts_guest_before_retrying_backup(emulator, vm_tools, tmp_path, device):
+    import subprocess
+    import sys
+    qemu_bin, qemu_img, image = vm_tools
+    wrapper, offline = tmp_path / 'copy-wrapper', tmp_path / 'offline-copy'
+    # A running source must use QMP after restart, even if offline conversion is unavailable.
+    wrapper.write_text(f'#!{sys.executable}\nimport os,sys\nfrom pathlib import Path\nif "convert" in sys.argv:\n Path({str(offline)!r}).touch()\n raise SystemExit(35)\nos.execv({qemu_img!r}, [{qemu_img!r}, *sys.argv[1:]])\n')
+    wrapper.chmod(0o755)
+    binary = os.environ.get('AWS_MOCK_EC2_BINARY')
+    process, endpoint, database = emulator('--qemu', qemu_bin, '--qemu-img', str(wrapper), '--ec2-image', f'{AMI}={image}', executable=binary)
+    api = ec2_client(endpoint)
+    vpc, subnet, group = network(api)
+    guest = launch(api, subnet, group)
+    iid = guest['InstanceId']
+    volume = guest['BlockDeviceMappings'][0]['Ebs']['VolumeId']
+    if device == '/dev/sdf':
+        volume = api.create_volume(AvailabilityZone='us-east-1a', Size=1)['VolumeId']
+        disk_io(qemu_img, database.with_suffix('.ec2') / volume / 'volume.qcow2', 'write -P 0x67 4096 4096')
+        api.attach_volume(VolumeId=volume, InstanceId=iid, Device=device)
+    size = 8 if device == '/dev/vda' else 1
+    sid = 'snap-00000000000000001'
+    directory = database.with_suffix('.ec2') / sid
+    directory.mkdir()
+    staged = directory / 'creating.qcow2'
+    subprocess.run([qemu_img, 'create', '-f', 'qcow2', str(staged), f'{size}G'], check=True, capture_output=True)
+    qmp(database, iid, {'execute': 'blockdev-add', 'arguments': {'driver': 'qcow2', 'node-name': sid, 'file': {'driver': 'file', 'filename': str(staged)}}})
+    qmp(database, iid, {'execute': 'blockdev-backup', 'arguments': {'job-id': sid, 'device': 'root' if device == '/dev/vda' else volume, 'target': sid, 'sync': 'full', 'speed': 1, 'auto-dismiss': False}})
+    with sqlite3.connect(database) as db:
+        db.execute("INSERT INTO ec2_resources(account,region,kind,id,document,attributes) VALUES('000000000000','us-east-1','snapshot',?,?,?)", (sid, json.dumps({'snapshotId': sid, 'volumeId': volume, 'volumeSize': size, 'status': 'pending'}), json.dumps({'sourceVolume': volume, 'operation': 'create'})))
+    assert any(job['id'] == sid and job['status'] != 'concluded' for job in qmp(database, iid, {'execute': 'query-jobs'}))
+    assert not (directory / 'snapshot.qcow2').exists()
+    process.kill(); process.wait(timeout=10)
+    emulator(executable=binary)
+    assert api.describe_instances(InstanceIds=[iid])['Reservations'][0]['Instances'][0]['State']['Name'] == 'running'
+    assert completed(api, sid)['State'] == 'completed'
+    assert not offline.exists()
+    assert 'backing-filename' not in image_info(qemu_img, directory / 'snapshot.qcow2')
+    if device == '/dev/sdf':
+        disk_io(qemu_img, directory / 'snapshot.qcow2', 'read -P 0x67 4096 4096')
+    assert not qmp(database, iid, {'execute': 'query-jobs'})
+    api.terminate_instances(InstanceIds=[iid], Force=True)
+    if device == '/dev/sdf': api.delete_volume(VolumeId=volume)
+    api.delete_snapshot(SnapshotId=sid)
     api.delete_security_group(GroupId=group); api.delete_subnet(SubnetId=subnet); api.delete_vpc(VpcId=vpc)
     assert not list(database.with_suffix('.ec2').iterdir())

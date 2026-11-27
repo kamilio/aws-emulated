@@ -212,7 +212,8 @@ def test_snapshot_failed_intents_leave_source_and_snapshot_untouched(emulator, v
 
 
 @pytest.mark.parametrize('operation', ['snapshot', 'restore'])
-def test_interrupted_disk_copy_retries_partial_file_after_process_crash(emulator, vm_tools, tmp_path, operation):
+@pytest.mark.parametrize('graceful', [False, True], ids=['crash', 'shutdown'])
+def test_interrupted_disk_copy_retries_partial_file_after_restart(emulator, vm_tools, tmp_path, operation, graceful):
     _, qemu_img, _ = vm_tools
     wrapper, gate, started = [tmp_path / name for name in ['copy-wrapper', 'gate', 'started']]
     wrapper.write_text(f'#!{sys.executable}\nimport os,sys,time\nfrom pathlib import Path\nif "convert" in sys.argv and Path({str(gate)!r}).exists():\n Path(sys.argv[-1]).write_bytes(b"partial image")\n Path({str(started)!r}).write_text(str(os.getpid()))\n while Path({str(gate)!r}).exists(): time.sleep(.1)\nos.execv({qemu_img!r}, [{qemu_img!r}, *sys.argv[1:]])\n')
@@ -231,7 +232,10 @@ def test_interrupted_disk_copy_retries_partial_file_after_process_crash(emulator
     target = response['SnapshotId'] if operation == 'snapshot' else response['VolumeId']
     wait_until(started.exists)
     pid = int(started.read_text())
-    process.kill(); process.wait(timeout=10)
+    if graceful: process.terminate()
+    else: process.kill()
+    process.wait(timeout=10)
+    if graceful: assert process.returncode == 0
     wait_until(lambda: stopped(pid))
     start(emulator, str(wrapper))
     if operation == 'snapshot':
