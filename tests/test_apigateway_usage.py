@@ -167,6 +167,12 @@ def test_usage_openapi_security_roundtrip_and_combined_authorizer(emulator):
         assert call(clone_url).status_code==403
         key,plan=key_plan(api,cloned);assert call(clone_url,key).json()=={'key':key['value'],'id':key['id']}
         api.delete_rest_api(restApiId=cloned);api.delete_usage_plan(usagePlanId=plan['id']);api.delete_api_key(apiKey=key['id'])
+    # An explicit anonymous requirement overrides a document-wide API key.
+    doc['security']=[{'api_key':[]}]
+    doc['paths']['/']['x-amazon-apigateway-any-method']['security']=[{}]
+    public=api.import_rest_api(body=json.dumps(doc),failOnWarnings=True)['id'];deploy(api,public)
+    assert call(endpoint+f'/_aws/apigateway-rest/{public}/prod/').status_code==200
+    api.delete_rest_api(restApiId=public)
     auth=configure(api,aid,'arn:aws:lambda:us-east-1:000000000000:function:authorizer');protect(api,aid,rid,auth);deploy(api,aid)
     exported=api.get_export(restApiId=aid,stageName='prod',exportType='oas30',parameters={'extensions':'integrations'})['body'].read()
     assert set(json.loads(exported)['paths']['/']['x-amazon-apigateway-any-method']['security'][0])=={'api_key',auth}
@@ -207,3 +213,47 @@ def test_usage_throttle_concurrency_and_invalid_patch_rollback(emulator):
     ]:
         error('BadRequestException',api.update_usage_plan,usagePlanId=plan['id'],patchOperations=patches)
         after=api.get_usage_plan(usagePlanId=plan['id']);after.pop('ResponseMetadata');assert before==after
+
+
+def test_usage_legacy_values_keep_bindings_and_meters_isolated_between_accounts(emulator):
+    _,endpoint,_=start(emulator);apis=[client(endpoint,'apigateway'),client(endpoint,'apigateway',account='111111111111')]
+    groups=[]
+    for api in apis:
+        aid,_,url=protected(api,endpoint)
+        key=api.create_api_key(value='legacySharedValue1234567890',generateDistinctId=False,enabled=True)
+        plan=api.create_usage_plan(name='isolated',apiStages=[{'apiId':aid,'stage':'prod'}],quota={'limit':2,'period':'DAY'})
+        api.create_usage_plan_key(usagePlanId=plan['id'],keyId=key['id'],keyType='API_KEY')
+        groups.append((key,plan,url))
+    key,plan,url=groups[0];assert [call(url,key).status_code for _ in range(3)]==[200,200,429]
+    other_key,other_plan,other_url=groups[1];assert usage(apis[1],other_plan,other_key)==[0,2]
+    assert call(other_url,other_key).status_code==200
+    apis[0].delete_api_key(apiKey=key['id'])
+    assert usage(apis[1],other_plan,other_key)==[1,1] and call(other_url,other_key).status_code==200
+    assert call(url,key).status_code==403 and call(other_url,other_key).status_code==429
+
+
+def test_usage_module_removal_preserves_keys_bindings_and_counters(emulator):
+    import os
+    import pytest
+    minimal=os.environ.get('AWS_MOCK_NO_APIGATEWAY_BINARY')
+    if not minimal:pytest.skip('Set a binary without the REST API Gateway module')
+    process,endpoint,_=start(emulator);api=client(endpoint,'apigateway');aid,_,url=protected(api,endpoint)
+    key,plan=key_plan(api,aid,quota={'limit':2,'period':'DAY'})
+    assert call(url,key).status_code==200
+    process.kill();process.wait(timeout=10)
+    process,_,_=emulator(executable=minimal)
+    error('404',api.get_api_key,apiKey=key['id'])
+    process.kill();process.wait(timeout=10);start(emulator)
+    assert usage(api,plan,key)==[1,1]
+    assert [call(url,key).status_code for _ in range(2)]==[200,429]
+
+
+def test_usage_partial_throttles_default_missing_fields_to_zero(emulator):
+    _,endpoint,_=start(emulator);api=client(endpoint,'apigateway');aid,_,url=protected(api,endpoint)
+    key=api.create_api_key(enabled=True)
+    plan=api.create_usage_plan(name='partial',apiStages=[{'apiId':aid,'stage':'prod','throttle':{'//GET':{'burstLimit':1}}}],throttle={'burstLimit':2})
+    assert plan['throttle']=={'burstLimit':2,'rateLimit':0.0}
+    assert plan['apiStages'][0]['throttle']['//GET']=={'burstLimit':1,'rateLimit':0.0}
+    api.create_usage_plan_key(usagePlanId=plan['id'],keyId=key['id'],keyType='API_KEY')
+    assert [call(url,key).status_code for _ in range(2)]==[200,429]
+    assert call(url,key,method='POST').status_code==200

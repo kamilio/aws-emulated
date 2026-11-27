@@ -135,6 +135,12 @@ pub(in crate::apigateway) fn dispatch(
 }
 fn create_key(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
     let mut value = input.clone();
+    if input
+        .get("generateDistinctId")
+        .is_some_and(|v| !v.is_boolean())
+    {
+        return Err(invalid("generateDistinctId must be a boolean"));
+    }
     for key in ["name", "description", "customerId"] {
         if value.get(key).is_some_and(|v| !v.is_string()) {
             return Err(invalid(format!("Invalid {key}")));
@@ -260,6 +266,19 @@ fn create_plan(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, E
     Ok(value)
 }
 fn normalize(value: &mut Value) {
+    for stage in value["apiStages"].as_array_mut().into_iter().flatten() {
+        for settings in stage
+            .get_mut("throttle")
+            .and_then(Value::as_object_mut)
+            .into_iter()
+            .flat_map(|v| v.values_mut())
+        {
+            if let Some(fields) = settings.as_object_mut() {
+                fields.entry("rateLimit").or_insert(json!(0));
+                fields.entry("burstLimit").or_insert(json!(0));
+            }
+        }
+    }
     if let Some(q) = value.get_mut("quota").and_then(Value::as_object_mut) {
         q.entry("offset").or_insert(json!(0));
     }

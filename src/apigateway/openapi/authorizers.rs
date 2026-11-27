@@ -25,7 +25,7 @@ pub(super) fn assign(
     }
     let requirement = security[0]
         .as_object()
-        .filter(|v| !v.is_empty() && v.len() <= 2)
+        .filter(|v| v.len() <= 2)
         .ok_or_else(|| Error::unsupported("Multiple security requirements"))?;
     for (name, scopes) in requirement {
         let scopes = scopes
