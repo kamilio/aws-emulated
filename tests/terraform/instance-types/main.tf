@@ -45,3 +45,30 @@ output "memory" { value = data.aws_ec2_instance_type.selected.memory_size }
 output "cpus" { value = data.aws_ec2_instance_type.selected.default_vcpus }
 output "ebs_encryption" { value = data.aws_ec2_instance_type.selected.ebs_encryption_support }
 output "placement" { value = data.aws_ec2_instance_type.selected.supported_placement_strategies }
+data "aws_ec2_instance_type_offerings" "zones" {
+  location_type = "availability-zone"
+  filter {
+    name   = "instance-type"
+    values = data.aws_ec2_instance_types.selected.instance_types
+  }
+  filter {
+    name   = "location"
+    values = ["us-east-1b", "us-east-1c"]
+  }
+}
+data "aws_ec2_instance_type_offering" "preferred" {
+  location_type            = "availability-zone"
+  preferred_instance_types = data.aws_ec2_instance_types.selected.instance_types
+  filter {
+    name   = "instance-type"
+    values = ["t3.*"]
+  }
+  filter {
+    name   = "location"
+    values = ["us-east-1b"]
+  }
+}
+output "offering_types" { value = data.aws_ec2_instance_type_offerings.zones.instance_types }
+output "offering_zones" { value = data.aws_ec2_instance_type_offerings.zones.locations }
+output "preferred_type" { value = data.aws_ec2_instance_type_offering.preferred.instance_type }
+output "preferred_zone" { value = data.aws_ec2_instance_type_offering.preferred.location }

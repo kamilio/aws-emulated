@@ -1,6 +1,7 @@
 use super::*;
 mod volumes;
 use base64::Engine;
+use sha2::Digest;
 use std::{
     collections::HashMap,
     fs,
@@ -319,6 +320,8 @@ impl Instances {
     }
 }
 
+const INSTANCE_TYPES: [&str; 5] = ["t2.micro", "t2.small", "t3.micro", "t3.small", "t3.medium"];
+
 fn instance_size(kind: &str) -> Option<(u16, u64)> {
     match kind {
         "t2.micro" => Some((1, 1024)),
@@ -390,6 +393,7 @@ pub fn handles(action: &str) -> bool {
                 | "GetConsoleOutput"
                 | "DescribeImages"
                 | "DescribeInstanceTypes"
+                | "DescribeInstanceTypeOfferings"
                 | "DescribeVolumes"
         )
 }
@@ -1118,10 +1122,7 @@ fn read_or_modify(app: &App, ctx: &Context, action: &str, input: &Value) -> Resu
             }
             let mut kinds = values(input, "InstanceType");
             if kinds.is_empty() {
-                kinds = ["t2.micro", "t2.small", "t3.micro", "t3.small", "t3.medium"]
-                    .into_iter()
-                    .map(str::to_owned)
-                    .collect();
+                kinds = INSTANCE_TYPES.into_iter().map(str::to_owned).collect();
             }
             let mut types: Vec<Value> = vec![];
             for kind in kinds {
@@ -1184,6 +1185,96 @@ fn read_or_modify(app: &App, ctx: &Context, action: &str, input: &Value) -> Resu
                 });
             }
             json!({"instanceTypeSet":types})
+        }
+        "DescribeInstanceTypeOfferings" => {
+            let location_type = input["LocationType"].as_str().unwrap_or("region");
+            let locations = match location_type {
+                "region" => vec![ctx.region.clone()],
+                "availability-zone" | "availability-zone-id" => (b'a'..=b'f')
+                    .map(|letter| {
+                        let name = format!("{}{}", ctx.region, letter as char);
+                        if location_type == "availability-zone-id" {
+                            super::zone_id(&name)
+                        } else {
+                            name
+                        }
+                    })
+                    .collect(),
+                "outpost" => vec![],
+                _ => return Err(invalid("Invalid LocationType")),
+            };
+            let filters = indexed(input, "Filter");
+            let scope = format!(
+                "{:x}",
+                sha2::Sha256::digest(
+                    json!([ctx.account, ctx.region, action, location_type, filters]).to_string()
+                )
+            );
+            let mut offerings = locations
+                .iter()
+                .flat_map(|location| {
+                    INSTANCE_TYPES.iter().map(move |kind| {
+                json!({"instanceType":kind,"location":location,"locationType":location_type})
+            })
+                })
+                .collect::<Vec<_>>();
+            for filter in &filters {
+                let name = required(filter, "Name")?;
+                let field = match name {
+                    "instance-type" => "instanceType",
+                    "location" => "location",
+                    _ => return Err(invalid(&format!("Unsupported filter {name}"))),
+                };
+                let patterns = values(filter, "Value")
+                    .into_iter()
+                    .map(|pattern| {
+                        glob::Pattern::new(&pattern).map_err(|_| invalid("Invalid filter pattern"))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                offerings.retain(|offering| {
+                    patterns
+                        .iter()
+                        .any(|pattern| pattern.matches(text(offering, field)))
+                });
+            }
+            let limit = input["MaxResults"]
+                .as_str()
+                .unwrap_or("1000")
+                .parse::<usize>()
+                .map_err(|_| invalid("Invalid MaxResults"))?;
+            if !(5..=1000).contains(&limit) {
+                return Err(invalid("MaxResults must be between 5 and 1000"));
+            }
+            let offset = if let Some(token) = input.get("NextToken") {
+                let bad = || invalid("Invalid NextToken for these instance offerings");
+                let token = token
+                    .as_str()
+                    .filter(|token| token.len() <= 4096)
+                    .ok_or_else(bad)?;
+                let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                    .decode(token)
+                    .map_err(|_| bad())?;
+                let cursor: Value = serde_json::from_slice(&bytes).map_err(|_| bad())?;
+                let offset = cursor["offset"]
+                    .as_u64()
+                    .and_then(|offset| usize::try_from(offset).ok())
+                    .ok_or_else(bad)?;
+                if cursor["scope"] != scope || offset == 0 || offset >= offerings.len() {
+                    return Err(bad());
+                }
+                offset
+            } else {
+                0
+            };
+            let end = (offset + limit).min(offerings.len());
+            let mut result = json!({"instanceTypeOfferingSet":offerings[offset..end]});
+            if end < offerings.len() {
+                result["nextToken"] = json!(
+                    base64::engine::general_purpose::URL_SAFE_NO_PAD
+                        .encode(json!({"scope":scope,"offset":end}).to_string())
+                );
+            }
+            result
         }
         "DescribeImages" => {
             let ids = values(input, "ImageId");

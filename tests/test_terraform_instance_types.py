@@ -19,6 +19,10 @@ def test_instance_type_data_sources_filters_updates_and_restart(emulator, tmp_pa
         main = work / "main.tf"
         main.write_text(main.read_text().replace("= 6.70.0", "= " + version))
         shutil.copyfile(Path("tests/terraform/provider-compatibility") / (version + ".lock.hcl"), work / ".terraform.lock.hcl")
+    if version == "5.100.0":
+        # This provider exposes the selected type, but not its location, on the singular data source.
+        main = work / "main.tf"
+        main.write_text(main.read_text().replace('output "preferred_zone" { value = data.aws_ec2_instance_type_offering.preferred.location }\n', ''))
     variables = ["-var=endpoint=" + endpoint]
 
     def run(*args, configured=True):
@@ -30,7 +34,11 @@ def test_instance_type_data_sources_filters_updates_and_restart(emulator, tmp_pa
 
     def check(kind, memory):
         out = {k: v["value"] for k, v in json.loads(subprocess.check_output([terraform, "output", "-json"], cwd=work)).items()}
-        assert out == {"types": [kind], "arm": [], "memory": memory, "cpus": 2, "ebs_encryption": "unsupported", "placement": []}
+        if version != "5.100.0":
+            assert out.pop("preferred_zone") == "us-east-1b"
+        assert out == {"types": [kind], "arm": [], "memory": memory, "cpus": 2, "ebs_encryption": "unsupported", "placement": [],
+                       "offering_types": [kind, kind], "offering_zones": ["us-east-1b", "us-east-1c"],
+                       "preferred_type": kind}
 
     run("init", "-lockfile=readonly", configured=False)
     run("apply", "-auto-approve")
