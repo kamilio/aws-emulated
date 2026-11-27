@@ -1,4 +1,7 @@
 //! Persistent load-balancer targets shared by service schedulers and the ELB API.
+#[cfg(all(feature = "elbv2", feature = "cloudwatch"))]
+pub mod metrics;
+
 use crate::{Context, Error};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};

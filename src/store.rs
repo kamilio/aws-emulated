@@ -112,6 +112,16 @@ impl Store {
             account TEXT NOT NULL,region TEXT NOT NULL,kind TEXT NOT NULL,arn TEXT NOT NULL,document TEXT NOT NULL,internal TEXT NOT NULL,
             PRIMARY KEY(account,region,kind,arn)
         );")?;
+        #[cfg(all(feature = "elbv2", feature = "cloudwatch"))]
+        connection.execute_batch("CREATE TABLE IF NOT EXISTS elbv2_request_counts (
+            account TEXT NOT NULL,region TEXT NOT NULL,load_balancer TEXT NOT NULL,target_group TEXT NOT NULL,
+            lb_kind TEXT NOT NULL DEFAULT 'loadbalancer' CHECK(lb_kind='loadbalancer'),
+            tg_kind TEXT NOT NULL DEFAULT 'targetgroup' CHECK(tg_kind='targetgroup'),
+            slot INTEGER NOT NULL,value REAL NOT NULL,
+            PRIMARY KEY(account,region,load_balancer,target_group,slot),
+            FOREIGN KEY(account,region,lb_kind,load_balancer) REFERENCES elbv2_resources(account,region,kind,arn) ON DELETE CASCADE,
+            FOREIGN KEY(account,region,tg_kind,target_group) REFERENCES elbv2_resources(account,region,kind,arn) ON DELETE CASCADE
+        );")?;
         #[cfg(feature = "autoscaling")]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS autoscaling_groups (
             account TEXT NOT NULL,region TEXT NOT NULL,name TEXT NOT NULL,document TEXT NOT NULL,internal TEXT NOT NULL,
