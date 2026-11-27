@@ -1117,6 +1117,23 @@ fn read_or_modify(app: &App, ctx: &Context, action: &str, input: &Value) -> Resu
                 }
                 changed = true;
             }
+            if let Some(kind) = input["InstanceType.Value"].as_str() {
+                if instance["instanceState"]["name"] != "stopped" {
+                    return Err(Error::new(
+                        "IncorrectInstanceState",
+                        "Stop the instance before changing its type",
+                    ));
+                }
+                let (cpus, _) = instance_size(kind).ok_or_else(|| {
+                    Error::unsupported(
+                        "This VM runtime currently supports t2.micro/small and t3.micro/small/medium",
+                    )
+                })?;
+                images::protect_instance(&tx, ctx, id)?;
+                instance["instanceType"] = json!(kind);
+                instance["cpuOptions"] = json!({"coreCount":1,"threadsPerCore":cpus});
+                changed = true;
+            }
             if let Some(data) = input["UserData.Value"].as_str() {
                 if instance["instanceState"]["name"] != "stopped" {
                     return Err(Error::new(

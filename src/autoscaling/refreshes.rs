@@ -175,9 +175,16 @@ pub(super) fn handle(
     if desired.get("LaunchTemplate").is_some() {
         selected["LaunchTemplate"] = desired["LaunchTemplate"].clone();
     }
-    let (_, template) = template_parameters(db, ctx, &selected)?;
+    let (request, template) = template_parameters(db, ctx, &selected)?;
     let template = json!({"LaunchTemplateId":template["launchTemplateId"],"LaunchTemplateName":template["launchTemplateName"],"Version":template["version"]});
-    let queue = members_to_replace(&group, &template, prefs["SkipMatching"] == true);
+    let queue = members_to_replace(
+        db,
+        ctx,
+        &group,
+        &template,
+        &request,
+        prefs["SkipMatching"] == true,
+    )?;
     let id = uuid::Uuid::new_v4().to_string();
     let mut doc = json!({"InstanceRefreshId":id,"AutoScalingGroupName":name,"Status":"Pending","StatusReason":"Waiting to begin instance replacement","StartTime":chrono::Utc::now().to_rfc3339(),"PercentageComplete":0,"InstancesToUpdate":queue.len(),"Preferences":prefs,"Strategy":"Rolling"});
     if desired.get("LaunchTemplate").is_some() {
@@ -187,18 +194,36 @@ pub(super) fn handle(
     save(db, ctx, &doc, &state)?;
     Ok(json!({"InstanceRefreshId":id}))
 }
-fn members_to_replace(group: &Value, template: &Value, skip_matching: bool) -> Vec<Value> {
-    group["Instances"]
-        .as_array()
-        .expect("instances")
-        .iter()
-        .filter(|m| {
-            !skip_matching
-                || m["LaunchTemplate"]["LaunchTemplateId"] != template["LaunchTemplateId"]
-                || m["LaunchTemplate"]["Version"] != template["Version"]
-        })
-        .map(|m| m["InstanceId"].clone())
-        .collect()
+fn members_to_replace(
+    db: &Connection,
+    ctx: &Context,
+    group: &Value,
+    template: &Value,
+    request: &Value,
+    skip_matching: bool,
+) -> Result<Vec<Value>, Error> {
+    let mut queue = Vec::new();
+    for member in group["Instances"].as_array().expect("instances") {
+        let matching_type = if skip_matching {
+            match ec2::load(db, ctx, "instance", required(member, "InstanceId")?) {
+                Ok(instance) => {
+                    instance["instanceType"]
+                        == request["InstanceType"].as_str().unwrap_or("t3.micro")
+                }
+                Err(error) if error.code == "InvalidInstanceID.NotFound" => false,
+                Err(error) => return Err(error),
+            }
+        } else {
+            false
+        };
+        if !matching_type
+            || member["LaunchTemplate"]["LaunchTemplateId"] != template["LaunchTemplateId"]
+            || member["LaunchTemplate"]["Version"] != template["Version"]
+        {
+            queue.push(member["InstanceId"].clone());
+        }
+    }
+    Ok(queue)
 }
 fn ready(
     db: &Connection,
@@ -287,7 +312,7 @@ pub(super) fn plan(
     {
         let mut selected = group.clone();
         selected["LaunchTemplate"] = configuration;
-        let (_, template) = match template_parameters(db, ctx, &selected) {
+        let (request, template) = match template_parameters(db, ctx, &selected) {
             Ok(value) => value,
             Err(error) => {
                 terminal(&mut doc, "Failed", &error.message);
@@ -300,7 +325,7 @@ pub(super) fn plan(
             // A symbolic desired version is a moving target. Finish any accepted
             // replacement first, then revisit every member that is now outdated,
             // including replacements completed before the pointer changed.
-            let pending = members_to_replace(group, &template, true);
+            let pending = members_to_replace(db, ctx, group, &template, &request, true)?;
             state["total"] = json!(pending.len());
             state["done"] = json!(0);
             state["pending"] = json!(pending);

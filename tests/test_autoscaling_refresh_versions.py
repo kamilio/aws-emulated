@@ -151,3 +151,22 @@ def test_deleted_symbolic_desired_template_fails_without_changing_group(emulator
     api.delete_auto_scaling_group(AutoScalingGroupName='workers')
     wait_for(lambda: api.describe_auto_scaling_groups()['AutoScalingGroups'], lambda rows: not rows)
     ec2.delete_launch_template(LaunchTemplateId=template); ec2.delete_subnet(SubnetId=subnet); ec2.delete_vpc(VpcId=vpc)
+
+
+def test_skip_matching_replaces_member_whose_instance_type_was_changed(guests):
+    _, ec2, api, _, _, _, application = guests
+    def group(): return api.describe_auto_scaling_groups()['AutoScalingGroups'][0]
+    original = group()['Instances'][0]['InstanceId']
+    api.suspend_processes(AutoScalingGroupName='workers', ScalingProcesses=['ReplaceUnhealthy'])
+    ec2.stop_instances(InstanceIds=[original], Force=True)
+    ec2.modify_instance_attribute(InstanceId=original, InstanceType={'Value': 't2.small'})
+    wait_for(lambda: group()['Instances'][0]['InstanceType'], lambda kind: kind == 't2.small')
+    ec2.start_instances(InstanceIds=[original])
+    assert application(original) == 'original'
+    api.set_instance_health(InstanceId=original, HealthStatus='Healthy', ShouldRespectGracePeriod=False)
+    rid = refresh(api, Preferences={'SkipMatching': True, 'MinHealthyPercentage': 100})
+    wait_for(lambda: record(api, rid), lambda r: r['Status'] == 'Successful', timeout=180)
+    member = group()['Instances'][0]
+    assert member['InstanceId'] != original and member['InstanceType'] == 't3.micro'
+    assert member['LaunchTemplate']['Version'] == group()['LaunchTemplate']['Version']
+    assert application(member['InstanceId']) == 'original'

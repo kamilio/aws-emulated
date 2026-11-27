@@ -11,6 +11,7 @@ variable "endpoint" {
 }
 
 variable "root_size" { default = 8 }
+variable "instance_type" { default = "t3.micro" }
 
 provider "aws" {
   region                      = "us-east-1"
@@ -53,7 +54,7 @@ resource "aws_vpc_security_group_ingress_rule" "app" {
 
 resource "aws_instance" "app" {
   ami                         = "ami-00000000000000001"
-  instance_type               = "t3.micro"
+  instance_type               = var.instance_type
   subnet_id                   = aws_subnet.app.id
   vpc_security_group_ids      = [aws_security_group.app.id]
   associate_public_ip_address = true

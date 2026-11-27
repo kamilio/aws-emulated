@@ -61,7 +61,8 @@ def test_terraform_running_root_volume_growth_keeps_guest(emulator, vm_tools, tm
     if not Path(terraform).is_file():
         pytest.skip("Terraform is required")
     qemu, qemu_img, image = vm_tools
-    process, endpoint, database = emulator("--qemu", qemu, "--qemu-img", qemu_img, "--ec2-image", f"{AMI}={image}")
+    binary = os.environ.get("AWS_MOCK_EC2_BINARY")
+    process, endpoint, database = emulator("--qemu", qemu, "--qemu-img", qemu_img, "--ec2-image", f"{AMI}={image}", executable=binary)
     api = ec2_client(endpoint)
     work = tmp_path / "terraform"
     shutil.copytree("tests/terraform/instance", work, ignore=shutil.ignore_patterns(".terraform", "terraform.tfstate*"))
@@ -86,9 +87,16 @@ def test_terraform_running_root_volume_growth_keeps_guest(emulator, vm_tools, tm
     assert api.describe_volumes(VolumeIds=[first["volume_id"]])["Volumes"][0]["Size"] == 9
     assert wait_application(first["public_ip"], api, first["instance_id"]) == application
     assert "No changes" in run("plan", "-detailed-exitcode")
+    variables += ["-var=instance_type=t2.small"]
+    run("apply", "-auto-approve")
+    assert outputs() == first
+    changed = api.describe_instances(InstanceIds=[first["instance_id"]])["Reservations"][0]["Instances"][0]
+    assert changed["InstanceType"] == "t2.small" and changed["CpuOptions"] == {"CoreCount": 1, "ThreadsPerCore": 1}
+    assert wait_application(first["public_ip"], api, first["instance_id"]) == application
+    assert "No changes" in run("plan", "-detailed-exitcode")
     process.kill()
     process.wait(timeout=10)
-    emulator()
+    emulator(executable=binary)
     assert wait_application(first["public_ip"], api, first["instance_id"]) == application
     assert "No changes" in run("plan", "-detailed-exitcode")
     run("destroy", "-auto-approve")

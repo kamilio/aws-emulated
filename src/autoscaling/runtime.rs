@@ -244,6 +244,7 @@ fn claim(app: &App) -> Result<Option<Job>, Error> {
                     if instance["instanceState"]["name"] == "stopped" || target_unhealthy {
                         member["HealthStatus"] = json!("Unhealthy");
                     }
+                    member["InstanceType"] = instance["instanceType"].clone();
                 }
                 Err(e) if e.code == "InvalidInstanceID.NotFound" => {
                     removed.insert(id.to_owned());
