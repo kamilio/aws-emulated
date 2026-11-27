@@ -87,7 +87,7 @@ pub async fn invoke(
         if disabled{return Err(failure(StatusCode::FORBIDDEN,"Forbidden"));}
         let (node,parameters)=select(snapshot["resources"].as_array().ok_or_else(gateway)?,path)?.ok_or_else(forbidden)?;
         let defined=node["resourceMethods"].get(method.as_str()).or_else(||node["resourceMethods"].get("ANY")).ok_or_else(forbidden)?;
-        let mut request=Request{ctx,aid,stage:&stage,node,parameters:&parameters,path,peer,method,uri,headers,body,id:&request_id,authorization:None};
+        let mut request=Request{ctx,aid,stage:&stage,node,parameters:&parameters,path,peer,method,uri,headers,body,id:&request_id,authorization:None,api_key:None};
         if matches!(defined["authorizationType"].as_str(),Some("CUSTOM"|"COGNITO_USER_POOLS")) {
             let config=snapshot["authorizers"].as_array().and_then(|v|v.iter().find(|v|v["id"]==defined["authorizerId"]))
                 .ok_or_else(||failure(StatusCode::INTERNAL_SERVER_ERROR,"Authorizer is unavailable"))?;
@@ -100,6 +100,7 @@ pub async fn invoke(
                 { return Err(failure(StatusCode::INTERNAL_SERVER_ERROR,"Lambda module is disabled")); }
             }
         }
+        request.api_key=usage::admit(store,&request,defined,snapshot["api"]["apiKeySource"].as_str().unwrap_or("HEADER"))?;
         request_validation::validate(&request,defined,&snapshot)?;
         let integration=defined.get("methodIntegration").ok_or_else(gateway)?;
         if integration["type"]=="MOCK" {return mapping::mock(&request,&snapshot["api"],defined,integration);}
@@ -141,23 +142,24 @@ pub async fn invoke(
     }
     response
 }
-struct Request<'a> {
+pub(super) struct Request<'a> {
+    api_key: Option<Value>,
     #[cfg_attr(not(feature = "lambda"), allow(dead_code))]
-    ctx: Context,
+    pub(super) ctx: Context,
     #[cfg_attr(not(feature = "lambda"), allow(dead_code))]
-    authorization: Option<Value>,
+    pub(super) authorization: Option<Value>,
     #[cfg_attr(not(feature = "lambda"), allow(dead_code))]
-    aid: &'a str,
-    stage: &'a Value,
+    pub(super) aid: &'a str,
+    pub(super) stage: &'a Value,
     #[cfg_attr(not(feature = "lambda"), allow(dead_code))]
-    node: &'a Value,
+    pub(super) node: &'a Value,
     parameters: &'a BTreeMap<String, (String, String)>,
     #[cfg_attr(not(feature = "lambda"), allow(dead_code))]
     path: &'a str,
     peer: SocketAddr,
-    method: &'a Method,
+    pub(super) method: &'a Method,
     uri: &'a Uri,
-    headers: &'a HeaderMap,
+    pub(super) headers: &'a HeaderMap,
     body: Bytes,
     #[cfg_attr(not(feature = "lambda"), allow(dead_code))]
     id: &'a str,
@@ -507,6 +509,11 @@ fn event(request: &Request<'_>) -> Result<Value, Error> {
     let now = chrono::Utc::now();
     let path = decode(request.path)?;
     let mut event = json!({"resource":request.node["path"],"path":path,"httpMethod":request.method.as_str(),"headers":headers.iter().map(|(k,v)|(k,v.last())).collect::<BTreeMap<_,_>>(),"multiValueHeaders":headers,"queryStringParameters":if query.is_empty(){Value::Null}else{json!(query.iter().map(|(k,v)|(k,v.last())).collect::<BTreeMap<_,_>>())},"multiValueQueryStringParameters":if query.is_empty(){Value::Null}else{json!(query)},"pathParameters":if request.parameters.is_empty(){Value::Null}else{json!(request.parameters.iter().map(|(k,v)|(k,&v.0)).collect::<BTreeMap<_,_>>())},"stageVariables":if request.stage["variables"].as_object().is_none_or(|v|v.is_empty()){Value::Null}else{request.stage["variables"].clone()},"requestContext":{"accountId":request.ctx.account,"apiId":request.aid,"resourceId":request.node["id"],"resourcePath":request.node["path"],"stage":request.stage["stageName"],"path":format!("/{}{}",request.stage["stageName"].as_str().unwrap_or_default(),path),"httpMethod":request.method.as_str(),"protocol":"HTTP/1.1","requestId":request.id,"extendedRequestId":request.id,"requestTime":now.format("%d/%b/%Y:%H:%M:%S %z").to_string(),"requestTimeEpoch":now.timestamp_millis(),"identity":{"sourceIp":request.peer.ip().to_string(),"userAgent":request.headers.get("user-agent").and_then(|v|v.to_str().ok())}}});
+    if let Some(key) = &request.api_key {
+        for (name, value) in key.as_object().expect("identity") {
+            event["requestContext"]["identity"][name] = value.clone();
+        }
+    }
     if let Some(authorization) = &request.authorization {
         event["requestContext"]["authorizer"] = authorization["context"].clone();
         if let Some(principal) = authorization.get("principalId") {

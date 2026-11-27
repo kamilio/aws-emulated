@@ -235,6 +235,11 @@ pub(super) fn render(request: &Request<'_>, body: &str, source: &str) -> Result<
     context.put("util", JValue::Object(Arc::new(Util)));
     context.put("stageVariables", value(&request.stage["variables"]));
     let mut document = json!({"apiId":request.aid,"accountId":request.ctx.account,"resourceId":request.node["id"],"resourcePath":request.node["path"],"path":format!("/{}{}",request.stage["stageName"].as_str().unwrap_or_default(),request.path),"httpMethod":request.method.as_str(),"stage":request.stage["stageName"],"requestId":request.id,"extendedRequestId":request.id,"requestTimeEpoch":chrono::Utc::now().timestamp_millis(),"identity":{"sourceIp":request.peer.ip().to_string(),"userAgent":request.headers.get("user-agent").and_then(|v|v.to_str().ok())}});
+    if let Some(key) = &request.api_key {
+        for (name, value) in key.as_object().expect("identity") {
+            document["identity"][name] = value.clone();
+        }
+    }
     if let Some(auth) = request.authorization.as_ref() {
         document["authorizer"] = auth["context"].clone();
         if let Some(principal) = auth.get("principalId") {

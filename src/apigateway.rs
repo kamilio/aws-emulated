@@ -4,6 +4,7 @@ mod control;
 mod models;
 mod openapi;
 mod runtime;
+mod usage;
 mod validation;
 use crate::{Context, Error, Store};
 use axum::{
@@ -34,7 +35,11 @@ pub fn is_request(uri: &Uri, headers: &HeaderMap) -> bool {
     {
         return false;
     }
-    uri.path() == "/restapis"
+    uri.path() == "/apikeys"
+        || uri.path().starts_with("/apikeys/")
+        || uri.path() == "/usageplans"
+        || uri.path().starts_with("/usageplans/")
+        || uri.path() == "/restapis"
         || uri.path().starts_with("/restapis/")
         || uri.path().starts_with("/tags/")
 }
@@ -192,6 +197,12 @@ fn page(ctx: &Context, uri: &Uri, values: Vec<Value>) -> Result<Value, Error> {
     if !(1..=500).contains(&limit) {
         return Err(invalid("Limit must be between 1 and 500"));
     }
+    let scope = json!(
+        query
+            .iter()
+            .filter(|(key, _)| !matches!(key.as_ref(), "position" | "limit"))
+            .collect::<std::collections::BTreeMap<_, _>>()
+    );
     let after = if let Some(token) = query.get("position") {
         let raw = URL_SAFE_NO_PAD
             .decode(token.as_bytes())
@@ -200,6 +211,11 @@ fn page(ctx: &Context, uri: &Uri, values: Vec<Value>) -> Result<Value, Error> {
         if token["account"] != ctx.account
             || token["region"] != ctx.region
             || token["path"] != uri.path()
+            || token
+                .get("query")
+                .map_or(!scope.as_object().expect("query").is_empty(), |v| {
+                    v != &scope
+                })
         {
             return Err(invalid("Invalid position scope"));
         }
@@ -216,7 +232,7 @@ fn page(ctx: &Context, uri: &Uri, values: Vec<Value>) -> Result<Value, Error> {
     values.truncate(limit);
     let mut result = json!({"item":values});
     if more {
-        result["position"]=json!(URL_SAFE_NO_PAD.encode(json!({"account":ctx.account,"region":ctx.region,"path":uri.path(),"after":result["item"][limit-1]["id"]}).to_string()));
+        result["position"]=json!(URL_SAFE_NO_PAD.encode(json!({"account":ctx.account,"region":ctx.region,"path":uri.path(),"query":scope,"after":result["item"][limit-1]["id"]}).to_string()));
     }
     Ok(result)
 }

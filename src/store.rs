@@ -191,6 +191,25 @@ impl Store {
             id TEXT PRIMARY KEY, account TEXT NOT NULL, region TEXT NOT NULL, document TEXT NOT NULL, disabled INTEGER NOT NULL DEFAULT 0
         );
         CREATE INDEX IF NOT EXISTS rest_gateway_scope ON rest_gateway_apis(account,region,id);
+        CREATE TABLE IF NOT EXISTS rest_gateway_usage_resources (
+            id TEXT NOT NULL, account TEXT NOT NULL, region TEXT NOT NULL, kind TEXT NOT NULL, document TEXT NOT NULL, created_day TEXT NOT NULL DEFAULT (date('now')), PRIMARY KEY(account,region,id)
+        );
+        CREATE INDEX IF NOT EXISTS rest_gateway_usage_scope ON rest_gateway_usage_resources(account,region,kind,id);
+        CREATE UNIQUE INDEX IF NOT EXISTS rest_gateway_key_values ON rest_gateway_usage_resources(account,region,json_extract(document,'$.value')) WHERE kind='apikeys';
+        CREATE TABLE IF NOT EXISTS rest_gateway_plan_keys (
+            account TEXT NOT NULL,region TEXT NOT NULL,plan TEXT NOT NULL,key TEXT NOT NULL,
+            PRIMARY KEY(account,region,plan,key),
+            FOREIGN KEY(account,region,plan) REFERENCES rest_gateway_usage_resources(account,region,id) ON DELETE CASCADE,
+            FOREIGN KEY(account,region,key) REFERENCES rest_gateway_usage_resources(account,region,id) ON DELETE CASCADE
+        );
+        CREATE TABLE IF NOT EXISTS rest_gateway_usage (
+            account TEXT NOT NULL,region TEXT NOT NULL,plan TEXT NOT NULL,key TEXT NOT NULL,day TEXT NOT NULL,used INTEGER NOT NULL,credit INTEGER NOT NULL,
+            PRIMARY KEY(account,region,plan,key,day), FOREIGN KEY(account,region,plan,key) REFERENCES rest_gateway_plan_keys(account,region,plan,key) ON DELETE CASCADE
+        );
+        CREATE TABLE IF NOT EXISTS rest_gateway_throttle (
+            account TEXT NOT NULL,region TEXT NOT NULL,plan TEXT NOT NULL,key TEXT NOT NULL,scope TEXT NOT NULL,tokens REAL NOT NULL,updated INTEGER NOT NULL,
+            PRIMARY KEY(account,region,plan,key,scope), FOREIGN KEY(account,region,plan,key) REFERENCES rest_gateway_plan_keys(account,region,plan,key) ON DELETE CASCADE
+        );
         CREATE TABLE IF NOT EXISTS rest_gateway_jwks (issuer TEXT PRIMARY KEY,document TEXT NOT NULL,expires INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS rest_gateway_authorizer_generations (
             api TEXT NOT NULL REFERENCES rest_gateway_apis(id) ON DELETE CASCADE,

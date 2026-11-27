@@ -17,6 +17,9 @@ pub(super) fn dispatch(
     if uri.path().starts_with("/tags/") {
         return tags(db, ctx, method, uri, input);
     }
+    if matches!(p.first(), Some(&"apikeys" | &"usageplans")) {
+        return usage::dispatch(db, ctx, method, uri, &p, input);
+    }
     if p == ["restapis"] {
         return match *method {
             Method::POST => {
@@ -75,6 +78,7 @@ pub(super) fn dispatch(
         return match *method {
             Method::GET => Ok((StatusCode::OK, definition)),
             Method::DELETE => {
+                usage::remove_stage(db, ctx, aid, None)?;
                 db.execute("DELETE FROM rest_gateway_apis WHERE id=?1", [aid])?;
                 Ok((StatusCode::ACCEPTED, json!({})))
             }
@@ -105,7 +109,7 @@ pub(super) fn dispatch(
         "authorizers" => authorizers::control(db, ctx, aid, method, uri, &p, input),
         "resources" => resource_control(db, ctx, aid, method, uri, &p, input),
         "deployments" => deployment_control(db, ctx, aid, method, uri, &p, input, &definition),
-        "stages" => stage_control(db, aid, method, uri, &p, input),
+        "stages" => stage_control(db, ctx, aid, method, uri, &p, input),
         _ => Err(Error::unsupported(&format!("REST API {}", p[2]))),
     }
 }
@@ -524,6 +528,7 @@ fn stage_document(name: &str, deployment: &str, input: &Value) -> Value {
 }
 fn stage_control(
     db: &Connection,
+    ctx: &Context,
     aid: &str,
     method: &Method,
     uri: &Uri,
@@ -579,6 +584,7 @@ fn stage_control(
     match *method {
         Method::GET => Ok((StatusCode::OK, value)),
         Method::DELETE => {
+            usage::remove_stage(db, ctx, aid, Some(name))?;
             delete(db, aid, "stages", name)?;
             db.execute(
                 "DELETE FROM rest_gateway_authorizer_generations WHERE api=?1 AND stage=?2",
@@ -618,6 +624,13 @@ fn tags(
     input: &Value,
 ) -> Result<(StatusCode, Value), Error> {
     let arn = decode(uri.path().strip_prefix("/tags/").expect("tag path"))?;
+    let root = format!("arn:{}:apigateway:{}::/", ctx.partition(), ctx.region);
+    if let Some(path) = arn.strip_prefix(&root)
+        && let Some((kind, id)) = path.split_once('/')
+        && matches!(kind, "apikeys" | "usageplans")
+    {
+        return usage::tags(db, ctx, method, uri, input, kind, id);
+    }
     let prefix = format!(
         "arn:{}:apigateway:{}::/restapis/",
         ctx.partition(),

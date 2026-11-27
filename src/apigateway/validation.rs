@@ -81,8 +81,8 @@ pub(super) fn method(value: &Value) -> Result<(), Error> {
             "authorizerId requires CUSTOM or COGNITO_USER_POOLS authorization",
         ));
     }
-    if value["apiKeyRequired"] != false {
-        return Err(Error::unsupported("REST API usage-plan keys"));
+    if !value["apiKeyRequired"].is_boolean() {
+        return Err(invalid("apiKeyRequired must be a boolean"));
     }
     if value
         .get("requestValidatorId")

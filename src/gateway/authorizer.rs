@@ -87,7 +87,14 @@ pub(crate) fn authorizer_response(
     if deny || !allow {
         return Err(denied());
     }
-    Ok(json!({"context":context,"principalId":principal}))
+    let mut output = json!({"context":context,"principalId":principal});
+    if scalar_context && let Some(key) = value.get("usageIdentifierKey") {
+        if !key.is_string() {
+            return Err(invalid_response());
+        }
+        output["usageIdentifierKey"] = key.clone();
+    }
+    Ok(output)
 }
 fn strings(value: &Value) -> Result<Vec<&str>, Error> {
     match value {
