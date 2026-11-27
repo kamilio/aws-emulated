@@ -20,13 +20,6 @@ pub(super) fn dispatch(
     if p == ["restapis"] {
         return match *method {
             Method::POST => {
-                if uri.query().is_some_and(|q| {
-                    url::form_urlencoded::parse(q.as_bytes()).any(|(k, _)| k == "mode")
-                }) || input.get("swagger").is_some()
-                    || input.get("openapi").is_some()
-                {
-                    return Err(Error::unsupported("REST OpenAPI import"));
-                }
                 if input.get("cloneFrom").is_some() {
                     return Err(Error::unsupported("REST API cloning"));
                 }
@@ -96,6 +89,7 @@ pub(super) fn dispatch(
                         "disableExecuteApiEndpoint",
                         "policy",
                         "minimumCompressionSize",
+                        "binaryMediaTypes",
                     ],
                 )?;
                 validation::api(&definition)?;

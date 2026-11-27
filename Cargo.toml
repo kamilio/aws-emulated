@@ -57,7 +57,7 @@ eventbridge = ["dep:croner", "dep:base64", "dep:chrono", "dep:sha2", "dep:regex"
 
 stepfunctions = ["dep:base64", "dep:chrono", "dep:sha2", "dep:regex", "dep:serde_json_path"]
 
-apigateway = ["dep:base64", "dep:chrono", "dep:percent-encoding", "dep:reqwest"]
+apigateway = ["dep:base64", "dep:chrono", "dep:percent-encoding", "dep:reqwest", "dep:serde_yaml_ng"]
 
 apigatewayv2 = ["dep:base64", "dep:chrono", "dep:percent-encoding", "dep:reqwest", "dep:serde_yaml_ng", "dep:ring"]
 

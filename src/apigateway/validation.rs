@@ -272,6 +272,39 @@ pub(super) fn patch(value: &mut Value, input: &Value, allowed: &[&str]) -> Resul
         if parts.len() > 2 || !allowed.contains(&parts[0].as_str()) {
             return Err(Error::unsupported(&format!("Patch path {path}")));
         }
+        if parts[0] == "binaryMediaTypes" && parts.len() == 2 {
+            let values = value["binaryMediaTypes"]
+                .as_array_mut()
+                .ok_or_else(|| invalid("Invalid binary media types"))?;
+            match required(op, "op")? {
+                "add" => {
+                    if !values.iter().any(|v| v == &parts[1]) {
+                        values.push(json!(parts[1]));
+                    }
+                }
+                "remove" => values.retain(|v| v != &parts[1]),
+                "replace" => {
+                    let replacement = required(op, "value")?;
+                    let old = values
+                        .iter_mut()
+                        .find(|v| *v == &parts[1])
+                        .ok_or_else(|| invalid("Binary media type does not exist"))?;
+                    *old = json!(replacement);
+                }
+                _ => return Err(Error::unsupported("Binary media patch operation")),
+            }
+            continue;
+        }
+        if parts == ["minimumCompressionSize"]
+            && op.get("value").is_none()
+            && matches!(op["op"].as_str(), Some("replace" | "remove"))
+        {
+            value
+                .as_object_mut()
+                .expect("API")
+                .remove("minimumCompressionSize");
+            continue;
+        }
         let key = parts.last().expect("path");
         let parent = if parts.len() == 2 {
             if value.get(&parts[0]).is_none() {

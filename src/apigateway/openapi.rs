@@ -1,0 +1,506 @@
+mod export;
+use super::*;
+pub(super) use export::export;
+use std::collections::{BTreeMap, BTreeSet};
+
+pub(super) fn is_import(method: &Method, uri: &Uri) -> bool {
+    (*method == Method::POST
+        && uri.path() == "/restapis"
+        && url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes())
+            .any(|(k, v)| k == "mode" && v == "import"))
+        || (*method == Method::PUT
+            && uri.path().starts_with("/restapis/")
+            && uri.path().trim_matches('/').split('/').count() == 2)
+}
+
+pub(super) fn import(
+    db: &Connection,
+    ctx: &Context,
+    method: &Method,
+    uri: &Uri,
+    document: &Value,
+) -> Result<(StatusCode, Value), Error> {
+    if document["swagger"] != "2.0"
+        && !document["openapi"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("3.0."))
+    {
+        return Err(invalid("Expected Swagger 2.0 or OpenAPI 3.0"));
+    }
+    let query = url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes())
+        .collect::<BTreeMap<_, _>>();
+    let creating = *method == Method::POST;
+    let mode = query.get("mode").map(|v| v.as_ref()).unwrap_or("merge");
+    if !creating && !["merge", "overwrite"].contains(&mode) {
+        return Err(invalid("mode must be merge or overwrite"));
+    }
+    let fail = match query
+        .get("failonwarnings")
+        .map(|v| v.as_ref())
+        .unwrap_or("false")
+    {
+        "true" => true,
+        "false" => false,
+        _ => return Err(invalid("Invalid failonwarnings")),
+    };
+    let prefix = basepath(
+        document,
+        query
+            .get("basepath")
+            .map(|v| v.as_ref())
+            .unwrap_or("ignore"),
+    )?;
+    let mut warnings = Vec::new();
+    extensions(
+        document,
+        &[
+            "x-amazon-apigateway-importexport-version",
+            "x-amazon-apigateway-binary-media-types",
+            "x-amazon-apigateway-endpoint-configuration",
+            "x-amazon-apigateway-api-key-source",
+            "x-amazon-apigateway-policy",
+            "x-amazon-apigateway-minimum-compression-size",
+            "x-amazon-apigateway-documentation",
+        ],
+    )?;
+    if document.get("definitions").is_some() || document["components"].get("schemas").is_some() {
+        warnings.push("Schemas are not imported as API Gateway models".to_owned());
+    }
+    let info = document
+        .get("info")
+        .ok_or_else(|| invalid("info is required"))?;
+    let title = required(info, "title")?;
+    required(info, "version")?;
+    let settings = settings(document)?;
+    let mut definition = if creating {
+        let mut input = settings.clone();
+        input["name"] = json!(title);
+        if let Some(endpoint) = query.get("endpointConfigurationTypes") {
+            input["endpointConfiguration"] = json!({"types":[endpoint]});
+        }
+        control::dispatch(
+            db,
+            ctx,
+            &Method::POST,
+            &Uri::from_static("/restapis"),
+            &input,
+        )?
+        .1
+    } else {
+        api(
+            db,
+            ctx,
+            &decode(
+                uri.path()
+                    .trim_matches('/')
+                    .split('/')
+                    .nth(1)
+                    .ok_or_else(missing)?,
+            )?,
+        )?
+    };
+    let aid = required(&definition, "id")?.to_owned();
+    if mode == "overwrite" {
+        for key in ["description", "version", "policy", "minimumCompressionSize"] {
+            definition.as_object_mut().expect("API").remove(key);
+        }
+        definition["binaryMediaTypes"] = json!([]);
+        definition["apiKeySource"] = json!("HEADER");
+        definition["disableExecuteApiEndpoint"] = json!(false);
+    }
+    definition["name"] = json!(title);
+    for key in ["description", "version"] {
+        if let Some(value) = info.get(key) {
+            definition[key] = value.clone();
+        }
+    }
+    for (key, value) in settings.as_object().expect("settings") {
+        definition[key] = value.clone();
+    }
+    validation::api(&definition)?;
+    let paths = document["paths"]
+        .as_object()
+        .ok_or_else(|| invalid("paths must be an object"))?;
+    let mut desired = BTreeMap::new();
+    let mut retained = BTreeSet::from(["/".to_owned()]);
+    for (path, item) in paths {
+        if !path.starts_with('/') || path != "/" && path.ends_with('/') || path.contains("//") {
+            return Err(invalid("Invalid OpenAPI path"));
+        }
+        let path = if path == "/" && !prefix.is_empty() {
+            prefix.clone()
+        } else {
+            format!("{prefix}{path}")
+        };
+        let mut parent = String::new();
+        for part in path.split('/').filter(|v| !v.is_empty()) {
+            parent.push('/');
+            parent.push_str(part);
+            retained.insert(parent.clone());
+        }
+        desired.insert(path, resolve(document, item)?);
+    }
+    // Keep IDs for retained resources. Stages and immutable deployment rows are never replaced.
+    if mode == "overwrite" {
+        for mut node in resources(db, &aid, "resources")? {
+            let rid = required(&node, "id")?.to_owned();
+            if retained.contains(required(&node, "path")?) {
+                node["resourceMethods"] = json!({});
+                save(db, &aid, "resources", &rid, &node)?;
+            } else {
+                delete(db, &aid, "resources", &rid)?;
+            }
+        }
+    }
+    let mut nodes = resources(db, &aid, "resources")?
+        .into_iter()
+        .map(|v| {
+            Ok((
+                required(&v, "path")?.to_owned(),
+                required(&v, "id")?.to_owned(),
+            ))
+        })
+        .collect::<Result<BTreeMap<_, _>, Error>>()?;
+    for (path, item) in desired {
+        let mut parent = nodes["/"].clone();
+        let mut current = String::new();
+        for part in path.split('/').filter(|v| !v.is_empty()) {
+            current.push('/');
+            current.push_str(part);
+            parent = if let Some(id) = nodes.get(&current) {
+                id.clone()
+            } else {
+                let node = call(
+                    db,
+                    ctx,
+                    &Method::POST,
+                    &format!("/restapis/{aid}/resources/{parent}"),
+                    &json!({"pathPart":part}),
+                )?;
+                let id = required(&node, "id")?.to_owned();
+                nodes.insert(current.clone(), id.clone());
+                id
+            };
+        }
+        let object = item
+            .as_object()
+            .ok_or_else(|| invalid("Path item must be an object"))?;
+        extensions(item, &["x-amazon-apigateway-any-method"])?;
+        for (key, operation) in object {
+            if ["parameters", "summary", "description", "$ref"].contains(&key.as_str()) {
+                continue;
+            }
+            let verb = if key == "x-amazon-apigateway-any-method" {
+                "ANY".to_owned()
+            } else {
+                key.to_ascii_uppercase()
+            };
+            if validation::verb(&verb).is_err() {
+                warnings.push(format!("Ignoring unsupported path field {key} at {path}"));
+                continue;
+            }
+            let operation = resolve(document, operation)?;
+            if !operation.is_object() {
+                return Err(invalid("Operation must be an object"));
+            }
+            extensions(
+                operation,
+                &[
+                    "x-amazon-apigateway-integration",
+                    "x-amazon-apigateway-auth",
+                ],
+            )?;
+            if let Some(security) = operation
+                .get("security")
+                .or_else(|| document.get("security"))
+                && security.as_array().is_none_or(|s| !s.is_empty())
+            {
+                return Err(Error::unsupported("REST OpenAPI security requirements"));
+            }
+            if operation
+                .get("x-amazon-apigateway-auth")
+                .is_some_and(|v| v["type"] != "NONE")
+            {
+                return Err(Error::unsupported("REST OpenAPI authorization"));
+            }
+            let mut request =
+                json!({"authorizationType":"NONE","apiKeyRequired":false,"requestParameters":{}});
+            if let Some(name) = operation.get("operationId") {
+                request["operationName"] = name.clone();
+            }
+            let mut parameters = BTreeMap::new();
+            for owner in [item, operation] {
+                if let Some(list) = owner.get("parameters") {
+                    for parameter in list
+                        .as_array()
+                        .ok_or_else(|| invalid("parameters must be an array"))?
+                    {
+                        let parameter = resolve(document, parameter)?;
+                        parameters.insert(
+                            (required(parameter, "in")?, required(parameter, "name")?),
+                            parameter,
+                        );
+                    }
+                }
+            }
+            for ((location, name), parameter) in parameters {
+                let kind = match location {
+                    "path" => "path",
+                    "query" => "querystring",
+                    "header" => "header",
+                    "body" => {
+                        warnings.push(format!("Request body schema is not imported at {path}"));
+                        continue;
+                    }
+                    _ => {
+                        return Err(Error::unsupported(&format!(
+                            "OpenAPI parameter location {location}"
+                        )));
+                    }
+                };
+                let required = parameter.get("required").cloned().unwrap_or(json!(false));
+                if !required.is_boolean() || location == "path" && required != true {
+                    return Err(invalid("Invalid parameter required flag"));
+                }
+                request["requestParameters"][format!("method.request.{kind}.{name}")] = required;
+            }
+            if operation.get("requestBody").is_some() {
+                warnings.push(format!("Request body schema is not imported at {path}"));
+            }
+            let target = format!("/restapis/{aid}/resources/{parent}/methods/{verb}");
+            if resource(db, &aid, "resources", &parent)?["resourceMethods"]
+                .get(&verb)
+                .is_some()
+            {
+                call(db, ctx, &Method::DELETE, &target, &json!({}))?;
+            }
+            call(db, ctx, &Method::PUT, &target, &request)?;
+            if let Some(value) = operation.get("x-amazon-apigateway-integration") {
+                let mut integration = resolve(document, value)?.clone();
+                let fields = integration
+                    .as_object_mut()
+                    .ok_or_else(|| invalid("Invalid integration"))?;
+                for key in fields.keys() {
+                    if ![
+                        "type",
+                        "httpMethod",
+                        "uri",
+                        "connectionType",
+                        "connectionId",
+                        "passthroughBehavior",
+                        "timeoutInMillis",
+                        "cacheNamespace",
+                        "cacheKeyParameters",
+                        "requestParameters",
+                        "requestTemplates",
+                        "credentials",
+                        "contentHandling",
+                        "tlsConfig",
+                        "responses",
+                    ]
+                    .contains(&key.as_str())
+                    {
+                        return Err(Error::unsupported(&format!("OpenAPI integration {key}")));
+                    }
+                }
+                if let Some(responses) = fields.remove("responses")
+                    && responses.as_object().is_none_or(|v| !v.is_empty())
+                {
+                    return Err(Error::unsupported("Proxy integration response mappings"));
+                }
+                for key in [
+                    "type",
+                    "httpMethod",
+                    "connectionType",
+                    "passthroughBehavior",
+                ] {
+                    if let Some(value) = integration.get_mut(key) {
+                        *value = json!(
+                            value
+                                .as_str()
+                                .ok_or_else(|| invalid("Invalid integration field"))?
+                                .to_ascii_uppercase()
+                        );
+                    }
+                }
+                call(
+                    db,
+                    ctx,
+                    &Method::PUT,
+                    &format!("{target}/integration"),
+                    &integration,
+                )?;
+            }
+            if let Some(responses) = operation.get("responses") {
+                for (code, response) in responses
+                    .as_object()
+                    .ok_or_else(|| invalid("Invalid responses"))?
+                {
+                    if code == "default" {
+                        continue;
+                    }
+                    let response = resolve(document, response)?;
+                    if response.get("schema").is_some() || response.get("content").is_some() {
+                        warnings.push(format!("Response schema is not imported at {path} {code}"));
+                    }
+                    let mut fields = json!({"responseParameters":{}});
+                    if let Some(headers) = response.get("headers") {
+                        for (name, _) in headers
+                            .as_object()
+                            .ok_or_else(|| invalid("Invalid response headers"))?
+                        {
+                            fields["responseParameters"]
+                                [format!("method.response.header.{name}")] = json!(false);
+                        }
+                    }
+                    call(
+                        db,
+                        ctx,
+                        &Method::PUT,
+                        &format!("{target}/responses/{code}"),
+                        &fields,
+                    )?;
+                }
+            }
+        }
+    }
+    warnings.sort();
+    warnings.dedup();
+    if fail && !warnings.is_empty() {
+        return Err(invalid(warnings.join("; ")));
+    }
+    save_api(db, &aid, &definition)?;
+    if !warnings.is_empty() {
+        definition["warnings"] = json!(warnings);
+    }
+    Ok((
+        if creating {
+            StatusCode::CREATED
+        } else {
+            StatusCode::OK
+        },
+        definition,
+    ))
+}
+fn call(
+    db: &Connection,
+    ctx: &Context,
+    method: &Method,
+    path: &str,
+    input: &Value,
+) -> Result<Value, Error> {
+    let uri = path
+        .parse::<Uri>()
+        .map_err(|_| invalid("Invalid API path"))?;
+    Ok(control::dispatch(db, ctx, method, &uri, input)?.1)
+}
+fn extensions(value: &Value, allowed: &[&str]) -> Result<(), Error> {
+    for key in value
+        .as_object()
+        .ok_or_else(|| invalid("Expected an object"))?
+        .keys()
+    {
+        if key.starts_with("x-amazon-apigateway-") && !allowed.contains(&key.as_str()) {
+            return Err(Error::unsupported(key));
+        }
+    }
+    Ok(())
+}
+fn settings(document: &Value) -> Result<Value, Error> {
+    let mut settings = json!({});
+    for (extension, field) in [
+        ("binary-media-types", "binaryMediaTypes"),
+        ("api-key-source", "apiKeySource"),
+        ("minimum-compression-size", "minimumCompressionSize"),
+    ] {
+        if let Some(v) = document.get(format!("x-amazon-apigateway-{extension}")) {
+            settings[field] = v.clone();
+        }
+    }
+    if let Some(policy) = document.get("x-amazon-apigateway-policy") {
+        settings["policy"] = json!(policy.to_string());
+    }
+    if let Some(config) = document.get("x-amazon-apigateway-endpoint-configuration") {
+        for (key, value) in config
+            .as_object()
+            .ok_or_else(|| invalid("Invalid endpoint configuration"))?
+        {
+            if key != "disableExecuteApiEndpoint" {
+                return Err(Error::unsupported(&format!("OpenAPI endpoint {key}")));
+            }
+            settings[key] = value.clone();
+        }
+    }
+    Ok(settings)
+}
+fn resolve<'a>(document: &'a Value, mut value: &'a Value) -> Result<&'a Value, Error> {
+    let mut seen = BTreeSet::new();
+    while let Some(reference) = value.get("$ref") {
+        let reference = reference
+            .as_str()
+            .ok_or_else(|| invalid("Invalid OpenAPI reference"))?;
+        if !seen.insert(reference) || seen.len() > 64 {
+            return Err(invalid("Cyclic OpenAPI reference"));
+        }
+        let pointer = reference
+            .strip_prefix('#')
+            .ok_or_else(|| Error::unsupported("External OpenAPI references"))?;
+        value = document
+            .pointer(&decode(pointer)?)
+            .ok_or_else(|| invalid("Unresolved OpenAPI reference"))?;
+    }
+    Ok(value)
+}
+fn basepath(document: &Value, mode: &str) -> Result<String, Error> {
+    if !["ignore", "prepend", "split"].contains(&mode) {
+        return Err(invalid("Invalid basepath mode"));
+    }
+    if mode == "ignore" {
+        return Ok(String::new());
+    }
+    let path = if document["swagger"] == "2.0" {
+        document["basePath"].as_str().unwrap_or("/").to_owned()
+    } else if let Some(servers) = document.get("servers") {
+        let servers = servers
+            .as_array()
+            .ok_or_else(|| invalid("Invalid servers"))?;
+        if let Some(variable) = servers.iter().find_map(|s| s["variables"].get("basePath")) {
+            required(variable, "default")?.to_owned()
+        } else if let Some(server) = servers.first() {
+            let mut url = required(server, "url")?.to_owned();
+            if let Some(variables) = server.get("variables") {
+                for (key, value) in variables
+                    .as_object()
+                    .ok_or_else(|| invalid("Invalid server variables"))?
+                {
+                    url = url.replace(&format!("{{{key}}}"), required(value, "default")?);
+                }
+            }
+            if url.contains(['{', '}']) {
+                return Err(invalid("Unresolved server variable"));
+            }
+            if url.starts_with('/') {
+                url
+            } else {
+                url::Url::parse(&url)
+                    .map_err(|_| invalid("Invalid server URL"))?
+                    .path()
+                    .to_owned()
+            }
+        } else {
+            String::new()
+        }
+    } else {
+        String::new()
+    };
+    let mut segments = path.split('/').filter(|v| !v.is_empty());
+    if mode == "split" {
+        segments.next();
+    }
+    let path = segments.collect::<Vec<_>>().join("/");
+    Ok(if path.is_empty() {
+        String::new()
+    } else {
+        format!("/{path}")
+    })
+}

@@ -1,5 +1,6 @@
 //! REST API Gateway control plane and deployed HTTP/Lambda proxy integrations.
 mod control;
+mod openapi;
 mod runtime;
 mod validation;
 use crate::{Context, Error, Store};
@@ -46,7 +47,14 @@ pub fn handle(
     let result = (|| {
         let mut ctx = ctx.clone();
         ctx.resolve_credentials(store, headers, uri)?;
-        let input = if body.is_empty() {
+        let definition = openapi::is_import(method, uri);
+        let input = if definition {
+            if body.len() > 6 * 1024 * 1024 {
+                return Err(invalid("API definitions must not exceed 6 MiB"));
+            }
+            serde_yaml_ng::from_slice(&body)
+                .map_err(|_| invalid("Invalid JSON or YAML API definition"))?
+        } else if body.is_empty() {
             json!({})
         } else {
             serde_json::from_slice(&body).map_err(|_| invalid("Invalid JSON"))?
@@ -56,7 +64,14 @@ pub fn handle(
         }
         let mut db = store.lock()?;
         let tx = db.transaction()?;
-        let (status, output) = control::dispatch(&tx, &ctx, method, uri, &input)?;
+        if *method == Method::GET && uri.path().contains("/exports/") {
+            return openapi::export(&tx, &ctx, uri, headers);
+        }
+        let (status, output) = if definition {
+            openapi::import(&tx, &ctx, method, uri, &input)?
+        } else {
+            control::dispatch(&tx, &ctx, method, uri, &input)?
+        };
         tx.commit()?;
         Ok(if status == StatusCode::NO_CONTENT {
             status.into_response()
