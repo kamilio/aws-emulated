@@ -2,6 +2,7 @@ use super::*;
 #[cfg(feature = "lambda")]
 mod authorizer;
 mod cognito;
+mod request_validation;
 #[cfg(feature = "lambda")]
 use base64::engine::general_purpose::STANDARD;
 use std::{collections::BTreeMap, net::SocketAddr, time::Duration};
@@ -92,6 +93,7 @@ pub async fn invoke(
                 { return Err(failure(StatusCode::INTERNAL_SERVER_ERROR,"Lambda module is disabled")); }
             }
         }
+        request_validation::validate(&request,defined,&snapshot)?;
         let integration=defined.get("methodIntegration").ok_or_else(gateway)?;
         let mut target=required(integration,"uri")?.to_owned();
         for (key,value) in stage["variables"].as_object().expect("variables") {target=target.replace(&format!("${{stageVariables.{key}}}"),value.as_str().expect("variable"));}

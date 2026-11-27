@@ -1,6 +1,7 @@
 //! REST API Gateway control plane and deployed HTTP/Lambda proxy integrations.
 mod authorizers;
 mod control;
+mod models;
 mod openapi;
 mod runtime;
 mod validation;

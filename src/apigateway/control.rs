@@ -52,6 +52,7 @@ pub(super) fn dispatch(
                     &root,
                     &json!({"id":root,"path":"/","resourceMethods":{}}),
                 )?;
+                models::defaults(db, &aid)?;
                 Ok((StatusCode::CREATED, value))
             }
             Method::GET => {
@@ -100,6 +101,7 @@ pub(super) fn dispatch(
         };
     }
     match p[2] {
+        "models" | "requestvalidators" => models::control(db, ctx, aid, method, uri, &p, input),
         "authorizers" => authorizers::control(db, ctx, aid, method, uri, &p, input),
         "resources" => resource_control(db, ctx, aid, method, uri, &p, input),
         "deployments" => deployment_control(db, ctx, aid, method, uri, &p, input, &definition),
@@ -219,6 +221,8 @@ fn resource_control(
                         "apiKeyRequired",
                         "operationName",
                         "requestParameters",
+                        "requestModels",
+                        "requestValidatorId",
                     ],
                 )?;
                 authorizers::method(db, aid, &value)?;
@@ -318,6 +322,7 @@ fn resource_control(
             Method::PUT => {
                 let mut value = input.clone();
                 value["statusCode"] = json!(code);
+                models::mappings(db, aid, value.get("responseModels"))?;
                 if defined.get("methodResponses").is_none() {
                     defined["methodResponses"] = json!({});
                 }
@@ -325,6 +330,13 @@ fn resource_control(
                 (StatusCode::CREATED, value)
             }
             Method::GET => return Ok((StatusCode::OK, current.ok_or_else(missing)?)),
+            Method::PATCH => {
+                let mut value = current.ok_or_else(missing)?;
+                validation::patch(&mut value, input, &["responseModels", "responseParameters"])?;
+                models::mappings(db, aid, value.get("responseModels"))?;
+                defined["methodResponses"][code] = value.clone();
+                (StatusCode::OK, value)
+            }
             Method::DELETE => {
                 current.ok_or_else(missing)?;
                 defined["methodResponses"]
@@ -388,7 +400,7 @@ fn deployment_control(
                 let did = id();
                 let doc = json!({"id":did,"createdDate":now(),"description":input["description"].as_str().unwrap_or_default(),"apiSummary":summary});
                 save(db, aid, "deployments", &did, &doc)?;
-                db.execute("UPDATE rest_gateway_resources SET snapshot=?3 WHERE api=?1 AND kind='deployments' AND id=?2",params![aid,did,json!({"api":definition,"resources":nodes,"authorizers":resources(db,aid,"authorizers")?}).to_string()])?;
+                db.execute("UPDATE rest_gateway_resources SET snapshot=?3 WHERE api=?1 AND kind='deployments' AND id=?2",params![aid,did,json!({"api":definition,"resources":nodes,"authorizers":resources(db,aid,"authorizers")?,"models":resources(db,aid,"models")?,"requestValidators":resources(db,aid,"requestvalidators")?}).to_string()])?;
                 if let Some(name) = input["stageName"].as_str().filter(|v| !v.is_empty()) {
                     let existing = resource(db, aid, "stages", name).ok();
                     let mut stage =

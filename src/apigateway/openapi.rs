@@ -1,5 +1,6 @@
 mod authorizers;
 mod export;
+mod models;
 use super::*;
 pub(super) use export::export;
 use std::collections::{BTreeMap, BTreeSet};
@@ -62,11 +63,11 @@ pub(super) fn import(
             "x-amazon-apigateway-policy",
             "x-amazon-apigateway-minimum-compression-size",
             "x-amazon-apigateway-documentation",
+            "x-amazon-apigateway-request-validators",
+            "x-amazon-apigateway-request-validator",
         ],
     )?;
-    if document.get("definitions").is_some() || document["components"].get("schemas").is_some() {
-        warnings.push("Schemas are not imported as API Gateway models".to_owned());
-    }
+
     let info = document
         .get("info")
         .ok_or_else(|| invalid("info is required"))?;
@@ -163,6 +164,7 @@ pub(super) fn import(
         })
         .collect::<Result<BTreeMap<_, _>, Error>>()?;
     let mut used_authorizers = BTreeSet::new();
+    let (mut used_models, used_validators) = models::definitions(db, ctx, &aid, document)?;
     for (path, item) in desired {
         let mut parent = nodes["/"].clone();
         let mut current = String::new();
@@ -210,6 +212,7 @@ pub(super) fn import(
                 &[
                     "x-amazon-apigateway-integration",
                     "x-amazon-apigateway-auth",
+                    "x-amazon-apigateway-request-validator",
                 ],
             )?;
             if operation
@@ -228,6 +231,7 @@ pub(super) fn import(
                 &mut request,
                 &mut used_authorizers,
             )?;
+            models::assign_validator(db, &aid, document, operation, &mut request)?;
             if let Some(name) = operation.get("operationId") {
                 request["operationName"] = name.clone();
             }
@@ -252,7 +256,20 @@ pub(super) fn import(
                     "query" => "querystring",
                     "header" => "header",
                     "body" => {
-                        warnings.push(format!("Request body schema is not imported at {path}"));
+                        let schema = parameter
+                            .get("schema")
+                            .ok_or_else(|| invalid("Missing body schema"))?;
+                        models::swagger_body(
+                            db,
+                            &aid,
+                            document,
+                            operation,
+                            schema,
+                            &format!("{path}:{verb}:request"),
+                            &mut used_models,
+                            "requestModels",
+                            &mut request,
+                        )?;
                         continue;
                     }
                     _ => {
@@ -267,9 +284,15 @@ pub(super) fn import(
                 }
                 request["requestParameters"][format!("method.request.{kind}.{name}")] = required;
             }
-            if operation.get("requestBody").is_some() {
-                warnings.push(format!("Request body schema is not imported at {path}"));
-            }
+            models::body(
+                db,
+                &aid,
+                document,
+                operation,
+                &format!("{path}:{verb}:request"),
+                &mut used_models,
+                &mut request,
+            )?;
             let target = format!("/restapis/{aid}/resources/{parent}/methods/{verb}");
             if resource(db, &aid, "resources", &parent)?["resourceMethods"]
                 .get(&verb)
@@ -343,10 +366,40 @@ pub(super) fn import(
                         continue;
                     }
                     let response = resolve(document, response)?;
-                    if response.get("schema").is_some() || response.get("content").is_some() {
-                        warnings.push(format!("Response schema is not imported at {path} {code}"));
-                    }
+
                     let mut fields = json!({"responseParameters":{}});
+                    if let Some(schema) = response.get("schema") {
+                        models::swagger_body(
+                            db,
+                            &aid,
+                            document,
+                            operation,
+                            schema,
+                            &format!("{path}:{verb}:response:{code}"),
+                            &mut used_models,
+                            "responseModels",
+                            &mut fields,
+                        )?;
+                    }
+                    if let Some(content) = response.get("content") {
+                        for (media, value) in content
+                            .as_object()
+                            .ok_or_else(|| invalid("Invalid response content"))?
+                        {
+                            if let Some(schema) = value.get("schema") {
+                                if fields.get("responseModels").is_none() {
+                                    fields["responseModels"] = json!({});
+                                }
+                                fields["responseModels"][media] = models::mapping(
+                                    db,
+                                    &aid,
+                                    schema,
+                                    &format!("{path}:{verb}:response:{code}:{media}"),
+                                    &mut used_models,
+                                )?;
+                            }
+                        }
+                    }
                     if let Some(headers) = response.get("headers") {
                         for (name, _) in headers
                             .as_object()
@@ -373,6 +426,29 @@ pub(super) fn import(
             if !used_authorizers.contains(id) {
                 delete(db, &aid, "authorizers", id)?;
             }
+        }
+    }
+    if mode == "overwrite" {
+        for model in resources(db, &aid, "models")? {
+            let name = required(&model, "name")?;
+            if !used_models.contains(name) && !["Empty", "Error"].contains(&name) {
+                delete(db, &aid, "models", name)?;
+            }
+        }
+        for validator in resources(db, &aid, "requestvalidators")? {
+            let id = required(&validator, "id")?;
+            if !used_validators.contains(id) {
+                delete(db, &aid, "requestvalidators", id)?;
+            }
+        }
+    }
+    for node in resources(db, &aid, "resources")? {
+        for method in node["resourceMethods"]
+            .as_object()
+            .into_iter()
+            .flat_map(|v| v.values())
+        {
+            crate::apigateway::authorizers::method(db, &aid, method)?;
         }
     }
     warnings.sort();

@@ -57,11 +57,12 @@ eventbridge = ["dep:croner", "dep:base64", "dep:chrono", "dep:sha2", "dep:regex"
 
 stepfunctions = ["dep:base64", "dep:chrono", "dep:sha2", "dep:regex", "dep:serde_json_path"]
 
-apigateway = ["dep:base64", "dep:chrono", "dep:percent-encoding", "dep:reqwest", "dep:serde_yaml_ng", "dep:regex", "dep:ring"]
+apigateway = ["dep:jsonschema", "dep:base64", "dep:chrono", "dep:percent-encoding", "dep:reqwest", "dep:serde_yaml_ng", "dep:regex", "dep:ring"]
 
 apigatewayv2 = ["dep:base64", "dep:chrono", "dep:percent-encoding", "dep:reqwest", "dep:serde_yaml_ng", "dep:ring"]
 
 [dependencies]
+jsonschema = { version = "0.63.2", default-features = false, optional = true }
 prost = { version = "0.14", optional = true }
 mailparse = { version = "0.16", optional = true }
 handlebars = { version = "6", default-features = false, optional = true }

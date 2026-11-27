@@ -117,6 +117,7 @@ pub(super) fn expression(pattern: &str) -> Result<regex::Regex, Error> {
 }
 pub(super) fn method(db: &Connection, aid: &str, value: &Value) -> Result<(), Error> {
     validation::method(value)?;
+    models::attachments(db, aid, value)?;
     if matches!(
         value["authorizationType"].as_str(),
         Some("CUSTOM" | "COGNITO_USER_POOLS")

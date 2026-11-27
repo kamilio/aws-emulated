@@ -84,8 +84,11 @@ pub(super) fn method(value: &Value) -> Result<(), Error> {
     if value["apiKeyRequired"] != false {
         return Err(Error::unsupported("REST API usage-plan keys"));
     }
-    if value.get("requestValidatorId").is_some() {
-        return Err(Error::unsupported("requestValidatorId"));
+    if value
+        .get("requestValidatorId")
+        .is_some_and(|v| v.as_str().is_none_or(str::is_empty))
+    {
+        return Err(invalid("Invalid request validator identifier"));
     }
     if let Some(scopes) = value.get("authorizationScopes") {
         let scopes = scopes
@@ -100,12 +103,6 @@ pub(super) fn method(value: &Value) -> Result<(), Error> {
         }) {
             return Err(invalid("Invalid authorization scope"));
         }
-    }
-    if value
-        .get("requestModels")
-        .is_some_and(|v| v.as_object().is_none_or(|a| !a.is_empty()))
-    {
-        return Err(Error::unsupported("REST request models"));
     }
     if let Some(v) = value.get("requestParameters") {
         for (key, v) in v
@@ -350,6 +347,14 @@ pub(super) fn patch(value: &mut Value, input: &Value, allowed: &[&str]) -> Resul
                 .remove("minimumCompressionSize");
             continue;
         }
+        // Terraform clears this optional ID with replace and no value.
+        if parts == ["requestValidatorId"] && op["op"] == "replace" && op["value"].is_null() {
+            value
+                .as_object_mut()
+                .expect("method")
+                .remove("requestValidatorId");
+            continue;
+        }
         let key = parts.last().expect("path");
         let parent = if parts.len() == 2 {
             if value.get(&parts[0]).is_none() {
@@ -376,7 +381,11 @@ pub(super) fn patch(value: &mut Value, input: &Value, allowed: &[&str]) -> Resul
                         | "apiKeyRequired"
                         | "cacheClusterEnabled"
                         | "tracingEnabled"
-                ) || parts[0] == "requestParameters" && text.parse::<bool>().is_ok()
+                        | "validateRequestBody"
+                        | "validateRequestParameters"
+                ) || ["requestParameters", "responseParameters"]
+                    .contains(&parts[0].as_str())
+                    && text.parse::<bool>().is_ok()
                 {
                     json!(
                         text.parse::<bool>()

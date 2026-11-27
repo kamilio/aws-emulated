@@ -124,7 +124,7 @@ def test_rest_import_warnings_references_security_and_provider_patches(emulator,
     secure['paths']['/{proxy+}']['x-amazon-apigateway-any-method']['security']=[]
     public=api.import_rest_api(body=json.dumps(secure))['id'];api.delete_rest_api(restApiId=public)
     secure['paths']['/{proxy+}']['x-amazon-apigateway-any-method']['x-amazon-apigateway-request-validator']='validate'
-    error('NotImplemented',api.put_rest_api,restApiId=aid,body=json.dumps(secure),mode='overwrite')
+    error('BadRequestException',api.put_rest_api,restApiId=aid,body=json.dumps(secure),mode='overwrite')
     assert nodes(api,aid)==saved
     for other in [client(endpoint,'apigateway',region='eu-west-1'),client(endpoint,'apigateway',account='111111111111')]:
         error('NotFoundException',other.put_rest_api,restApiId=aid,body=json.dumps(doc))

@@ -73,6 +73,7 @@ pub(in crate::apigateway) fn export(
             document["x-amazon-apigateway-policy"] = serde_json::from_str(policy)?;
         }
     }
+    models::export_definitions(&mut document, &snapshot, aid, swagger)?;
     for node in snapshot["resources"]
         .as_array()
         .ok_or_else(|| Error::internal("Invalid deployment resources"))?
@@ -150,6 +151,7 @@ pub(in crate::apigateway) fn export(
                 }
                 operation["x-amazon-apigateway-integration"] = integration;
             }
+            models::export_method(&mut document, &snapshot, method, &mut operation, swagger)?;
             authorizers::export(
                 &mut document,
                 &snapshot,
