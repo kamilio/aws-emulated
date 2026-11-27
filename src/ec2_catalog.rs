@@ -305,6 +305,7 @@ pub fn missing(kind: &str, id: &str) -> Error {
         "natgateway" => "NatGatewayNotFound",
         "elastic-ip" => "InvalidAllocationID.NotFound",
         "vpc" => "InvalidVpcID.NotFound",
+        "dhcp-options" => "InvalidDhcpOptionID.NotFound",
         "subnet" => "InvalidSubnetID.NotFound",
         "security-group" => "InvalidGroup.NotFound",
         "security-group-rule" => "InvalidSecurityGroupRuleId.NotFound",

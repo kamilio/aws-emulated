@@ -25,7 +25,7 @@ def test_initialization_is_atomic_and_concurrent_reads_share_one_network(emulato
     with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:ids=list(pool.map(describe,range(6)))
     assert len(set(ids))==1 and len(ec2.describe_subnets()['Subnets'])==6
     error('DefaultVpcAlreadyExists',ec2.create_default_vpc)
-    with sqlite3.connect(database) as db:assert db.execute("SELECT count(*) FROM ec2_resources WHERE kind='region-state'").fetchone()[0]==1
+    with sqlite3.connect(database) as db:assert db.execute("SELECT count(*) FROM ec2_resources WHERE kind='region-state' AND id='default-network'").fetchone()[0]==1
     cleanup(ec2,ids[0])
     assert not ec2.describe_vpcs()['Vpcs']
 
@@ -61,7 +61,7 @@ def test_upgrade_preserves_legacy_custom_and_partial_default_networks(emulator):
     custom=ec2.create_vpc(CidrBlock='10.67.0.0/16')['Vpc']['VpcId']
     before=ec2.describe_vpcs()['Vpcs']
     process.terminate();process.wait(timeout=15)
-    with sqlite3.connect(database) as db:db.execute("DELETE FROM ec2_resources WHERE kind='region-state'")
+    with sqlite3.connect(database) as db:db.execute("DELETE FROM ec2_resources WHERE kind='region-state' AND id='default-network'")
     process,_,_,_=open_emulator(emulator)
     assert ec2.describe_vpcs()['Vpcs']==before and not ec2.describe_subnets()['Subnets']
     ec2.delete_vpc(VpcId=custom)
@@ -71,7 +71,7 @@ def test_upgrade_preserves_legacy_custom_and_partial_default_networks(emulator):
     ec2.create_tags(Resources=[default],Tags=[{'Key':'Name','Value':'legacy-default'}])
     before=ec2.describe_vpcs()['Vpcs']
     process.terminate();process.wait(timeout=15)
-    with sqlite3.connect(database) as db:db.execute("DELETE FROM ec2_resources WHERE kind='region-state'")
+    with sqlite3.connect(database) as db:db.execute("DELETE FROM ec2_resources WHERE kind='region-state' AND id='default-network'")
     process,_,_,_=open_emulator(emulator)
     assert ec2.describe_vpcs()['Vpcs']==before and len(ec2.describe_subnets()['Subnets'])==5
     cleanup(ec2,default)
@@ -115,11 +115,12 @@ def test_s3_only_use_does_not_initialize_ec2_and_preserves_deleted_defaults(emul
     assert s3.get_object(Bucket=name,Key='preserved')['Body'].read()==b'module switching'
     with sqlite3.connect(database) as db:assert db.execute('SELECT count(*) FROM ec2_resources').fetchone()[0]==0
     default=ec2.describe_vpcs()['Vpcs'][0]['VpcId'];cleanup(ec2,default)
+    with sqlite3.connect(database) as db:before=db.execute('SELECT kind,id,document FROM ec2_resources ORDER BY kind,id').fetchall()
     process.terminate();process.wait(timeout=15)
     process,_,_=emulator(executable=s3_binary)
     assert s3.get_object(Bucket=name,Key='preserved')['Body'].read()==b'module switching'
     with sqlite3.connect(database) as db:
-        assert db.execute('SELECT kind,id FROM ec2_resources').fetchall()==[('region-state','default-network')]
+        assert db.execute('SELECT kind,id,document FROM ec2_resources ORDER BY kind,id').fetchall()==before
     process.terminate();process.wait(timeout=15)
     process,_,_=emulator(executable=ec2_binary)
     assert not ec2.describe_vpcs()['Vpcs'] and not ec2.describe_subnets()['Subnets']

@@ -20,6 +20,7 @@ pub fn initialize(app: &App, ctx: &Context) -> Result<(), Error> {
         }
         save(&tx, ctx, "region-state", "default-network", &json!({}))?;
     }
+    super::dhcp::initialize(&tx, ctx)?;
     tx.commit()?;
     Ok(())
 }

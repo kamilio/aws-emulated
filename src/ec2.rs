@@ -7,6 +7,7 @@ pub(crate) use aws_mock::ec2_catalog::{list, load, save};
 mod acls;
 mod addresses;
 mod defaults;
+mod dhcp;
 mod endpoints;
 pub(crate) mod instances;
 mod keypairs;
@@ -48,6 +49,7 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
     let mut db = app.store.lock()?;
     let tx = db.transaction()?;
     let result = match action {
+        action if dhcp::handles(action) => dhcp::control(&tx, ctx, action, input),
         action if endpoints::handles(action) => endpoints::control(&tx, ctx, action, input),
         action if nat::handles(action) => nat::control(&tx, ctx, action, input),
         action if addresses::handles(action) => addresses::control(&tx, ctx, action, input),
@@ -1285,6 +1287,8 @@ fn selected(
             "service-region" if kind == "vpc-endpoint" => "serviceRegion",
             "ip-address-type" if kind == "vpc-endpoint" => "ipAddressType",
             "service-name" if kind == "vpc-endpoint" => "serviceName",
+            "dhcp-options-id" => "dhcpOptionsId",
+            "key" | "value" | "tag-value" if kind == "dhcp-options" => name,
             "vpc-id" => "vpcId",
             "subnet-id" => "subnetId",
             "network-interface-id" => "networkInterfaceId",
@@ -1356,6 +1360,31 @@ fn selected(
                     .flatten()
                     .filter(|t| text(t, "key") == tag)
                     .map(|t| text(t, "value").into())
+                    .collect()
+            } else if matches!(key, "key" | "value") && kind == "dhcp-options" {
+                row["dhcpConfigurationSet"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .flat_map(|entry| {
+                        if key == "key" {
+                            vec![text(entry, "key").to_owned()]
+                        } else {
+                            entry["valueSet"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .map(|v| text(v, "value").to_owned())
+                                .collect()
+                        }
+                    })
+                    .collect()
+            } else if key == "tag-value" {
+                row["tagSet"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|t| text(t, "value").to_owned())
                     .collect()
             } else if key == "tag-key" {
                 row["tagSet"]
@@ -1540,6 +1569,7 @@ fn kind_for_id(id: &str) -> Result<&'static str, Error> {
         ("nat-", "natgateway"),
         ("eipalloc-", "elastic-ip"),
         ("vpc-", "vpc"),
+        ("dopt-", "dhcp-options"),
         ("subnet-", "subnet"),
         ("sg-", "security-group"),
         ("sgr-", "security-group-rule"),
@@ -1650,7 +1680,7 @@ fn create_vpc(
 ) -> Result<Value, Error> {
     let network = cidr(required(input, "CidrBlock")?)?;
     let id = new_id("vpc");
-    let vpc = json!({"vpcId":id,"state":"available","cidrBlock":network.to_string(),"isDefault":is_default,"instanceTenancy":input["InstanceTenancy"].as_str().unwrap_or("default"),"dhcpOptionsId":"dopt-00000000000000001","ownerId":ctx.account,"cidrBlockAssociationSet":[{"associationId":new_id("vpc-cidr-assoc"),"cidrBlock":network.to_string(),"cidrBlockState":{"state":"associated"}}],"tagSet":tags(input,"vpc")?});
+    let vpc = json!({"vpcId":id,"state":"available","cidrBlock":network.to_string(),"isDefault":is_default,"instanceTenancy":input["InstanceTenancy"].as_str().unwrap_or("default"),"dhcpOptionsId":dhcp::initialize(db,ctx)?,"ownerId":ctx.account,"cidrBlockAssociationSet":[{"associationId":new_id("vpc-cidr-assoc"),"cidrBlock":network.to_string(),"cidrBlockState":{"state":"associated"}}],"tagSet":tags(input,"vpc")?});
     save(db, ctx, "vpc", &id, &vpc)?;
     db.execute("UPDATE ec2_resources SET attributes=?1 WHERE account=?2 AND region=?3 AND id=?4",params![json!({"enableDnsSupport":true,"enableDnsHostnames":is_default,"enableNetworkAddressUsageMetrics":false}).to_string(),ctx.account,ctx.region,id])?;
     let group = create_group(
