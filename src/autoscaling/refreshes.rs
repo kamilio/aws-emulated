@@ -177,17 +177,7 @@ pub(super) fn handle(
     }
     let (_, template) = template_parameters(db, ctx, &selected)?;
     let template = json!({"LaunchTemplateId":template["launchTemplateId"],"LaunchTemplateName":template["launchTemplateName"],"Version":template["version"]});
-    let queue = group["Instances"]
-        .as_array()
-        .expect("instances")
-        .iter()
-        .filter(|m| {
-            prefs["SkipMatching"] != true
-                || m["LaunchTemplate"]["LaunchTemplateId"] != template["LaunchTemplateId"]
-                || m["LaunchTemplate"]["Version"] != template["Version"]
-        })
-        .map(|m| m["InstanceId"].clone())
-        .collect::<Vec<_>>();
+    let queue = members_to_replace(&group, &template, prefs["SkipMatching"] == true);
     let id = uuid::Uuid::new_v4().to_string();
     let mut doc = json!({"InstanceRefreshId":id,"AutoScalingGroupName":name,"Status":"Pending","StatusReason":"Waiting to begin instance replacement","StartTime":chrono::Utc::now().to_rfc3339(),"PercentageComplete":0,"InstancesToUpdate":queue.len(),"Preferences":prefs,"Strategy":"Rolling"});
     if desired.get("LaunchTemplate").is_some() {
@@ -196,6 +186,19 @@ pub(super) fn handle(
     let state = json!({"total":queue.len(),"done":0,"pending":queue,"template":template,"explicitMaximum":input.get("Preferences.MaxHealthyPercentage").is_some()});
     save(db, ctx, &doc, &state)?;
     Ok(json!({"InstanceRefreshId":id}))
+}
+fn members_to_replace(group: &Value, template: &Value, skip_matching: bool) -> Vec<Value> {
+    group["Instances"]
+        .as_array()
+        .expect("instances")
+        .iter()
+        .filter(|m| {
+            !skip_matching
+                || m["LaunchTemplate"]["LaunchTemplateId"] != template["LaunchTemplateId"]
+                || m["LaunchTemplate"]["Version"] != template["Version"]
+        })
+        .map(|m| m["InstanceId"].clone())
+        .collect()
 }
 fn ready(
     db: &Connection,
@@ -273,6 +276,41 @@ pub(super) fn plan(
     }
     if doc["Status"] == "Pending" {
         doc["Status"] = json!("InProgress");
+    }
+    let configuration = doc["DesiredConfiguration"]["LaunchTemplate"].clone();
+    if state.get("current").is_none()
+        && configuration.is_object()
+        && matches!(
+            configuration["Version"].as_str().unwrap_or("$Default"),
+            "$Latest" | "$Default"
+        )
+    {
+        let mut selected = group.clone();
+        selected["LaunchTemplate"] = configuration;
+        let (_, template) = match template_parameters(db, ctx, &selected) {
+            Ok(value) => value,
+            Err(error) => {
+                terminal(&mut doc, "Failed", &error.message);
+                save(db, ctx, &doc, &state)?;
+                return Ok(Some(intent));
+            }
+        };
+        let template = json!({"LaunchTemplateId":template["launchTemplateId"],"LaunchTemplateName":template["launchTemplateName"],"Version":template["version"]});
+        if template != state["template"] {
+            // A symbolic desired version is a moving target. Finish any accepted
+            // replacement first, then revisit every member that is now outdated,
+            // including replacements completed before the pointer changed.
+            let pending = members_to_replace(group, &template, true);
+            state["total"] = json!(pending.len());
+            state["done"] = json!(0);
+            state["pending"] = json!(pending);
+            state["template"] = template;
+            state.as_object_mut().expect("state").remove("bakeUntil");
+            state.as_object_mut().expect("state").remove("blockedSince");
+            doc["Status"] = json!("InProgress");
+            doc["StatusReason"] =
+                json!("The desired launch-template version changed; replacing outdated members");
+        }
     }
     // Restore unhealthy capacity first rather than waiting behind a healthy
     // queued member whose replacement would violate the group's healthy floor.
