@@ -23,6 +23,10 @@ def backend(label, ssl=None):
     state = {'healthy': True}
     def before(connection, request):
         if request.path == '/health': return connection.respond(200 if state['healthy'] else 503, 'health')
+        if request.path == '/unsolicited':
+            response = connection.respond(101, '')
+            response.headers['Connection'] = 'Upgrade'; response.headers['Upgrade'] = 'websocket'
+            return response
         if request.headers.get('Upgrade', '').lower() != 'websocket': return connection.respond(200, json.dumps({'backend': label}))
         if request.path.startswith('/reject'):
             response = connection.respond(403, 'upgrade refused')
@@ -122,6 +126,7 @@ def test_websocket_refusals_malformed_handshakes_and_recovery(balanced):
         assert rejected.value.response.status_code == 502
     with requests.Session() as session:
         session.trust_env = False
+        assert session.get(w['url'] + '/unsolicited', timeout=5).status_code == 502
         for headers in [{'Upgrade': 'websocket', 'Connection': 'Upgrade'}, {'Upgrade': 'h2c', 'Connection': 'Upgrade'}]:
             assert session.get(w['url'], headers=headers, timeout=5).status_code == 400
     with ws(w['url']) as connection:
@@ -230,7 +235,8 @@ def test_websocket_raw_handshake_validation_and_early_frame(balanced):
         stream = socket.create_connection((w['lb']['DNSName'], w['port']), timeout=5)
         stream.sendall((f'{method} /socket HTTP/1.1\r\nHost: local\r\n' + '\r\n'.join(lines) + '\r\n\r\n').encode() + body + early)
         response = b''
-        while b'\r\n\r\n' not in response: response += stream.recv(65536)
+        while b'\r\n\r\n' not in response:
+            chunk = stream.recv(65536); assert chunk, response; response += chunk
         return stream, response
     malformed = [headers + [headers[-1]], headers + [headers[0]], headers[:-1] + ['Sec-WebSocket-Key: invalid'], [h.replace('Version: 13', 'Version: 12') for h in headers], [h for h in headers if not h.startswith('Connection:')]]
     for lines in malformed:
@@ -246,7 +252,8 @@ def test_websocket_raw_handshake_validation_and_early_frame(balanced):
     stream, response = raw(headers, early=Frame(Opcode.TEXT, message).serialize(mask=True))
     with stream:
         assert response.startswith(b'HTTP/1.1 101')
-        while message not in response: response += stream.recv(65536)
+        while message not in response:
+            chunk = stream.recv(65536); assert chunk, response; response += chunk
         assert b'backend' in response
     assert {http(w).json()['backend'] for _ in range(6)} == {'blue', 'green'}
 
