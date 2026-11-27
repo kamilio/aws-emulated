@@ -90,7 +90,11 @@ def test_terraform_actual_alb_requests_scale_guests_import_restart_destroy(emula
         members = wait_for(group, lambda g: len(g['Instances']) == 2 and all(i['LifecycleState'] == 'InService' for i in g['Instances']), timeout=180)['Instances']
         ids = {i['InstanceId'] for i in members}
         assert all('PublicIpAddress' not in i for r in ec2.describe_instances(InstanceIds=list(ids))['Reservations'] for i in r['Instances'])
-        assert pair(cw, arn)['high']['StateValue'] == 'ALARM'
+        # Idle zeroes may already have returned the high alarm to OK while the
+        # second guest boots. Its recorded transition proves the request breach.
+        high = pair(cw, arn)['high']['AlarmName']
+        history = cw.describe_alarm_history(AlarmName=high, HistoryItemType='StateUpdate')['AlarmHistoryItems']
+        assert any(json.loads(row['HistoryData'])['newState']['stateValue'] == 'ALARM' for row in history)
         assert 'No changes' in run('plan', '-detailed-exitcode')
         # Raising the target prepares a low-load decision while preserving capacity and policy identity.
         variables += ['-var=target=100', '-var=warmup=0', '-var=enabled=false']
