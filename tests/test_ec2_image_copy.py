@@ -175,14 +175,17 @@ def test_mapped_and_registered_image_copies_boot_without_their_sources(emulator,
     west.modify_subnet_attribute(SubnetId=subnet, MapPublicIpOnLaunch={'Value': True})
     group = west.create_security_group(GroupName='copied-image', Description='Copied guest', VpcId=vpc)['GroupId']
     west.authorize_security_group_ingress(GroupId=group, IpPermissions=[{'IpProtocol': 'tcp', 'FromPort': 8080, 'ToPort': 8080, 'IpRanges': [{'CidrIp': '127.0.0.0/8'}]}])
-    guest = west.run_instances(ImageId=second, InstanceType='t3.micro', MinCount=1, MaxCount=1, SubnetId=subnet, SecurityGroupIds=[group], UserData=Path('tests/terraform/instance/user-data.sh').read_text())['Instances'][0]
+    # Readiness follows a flush of application files; a hard crash loses dirty guest memory.
+    script = Path('tests/terraform/ebs-attachment/user-data.sh').read_text().replace('systemctl enable --now ebs-app.service', 'systemctl enable ebs-app.service\nsync\nsystemctl start ebs-app.service')
+    guest = west.run_instances(ImageId=second, InstanceType='t3.micro', MinCount=1, MaxCount=1, SubnetId=subnet, SecurityGroupIds=[group], UserData=script)['Instances'][0]
     iid, address = guest['InstanceId'], guest['PublicIpAddress']
     west.get_waiter('instance_running').wait(InstanceIds=[iid], WaiterConfig={'Delay': 1, 'MaxAttempts': 180})
-    assert wait_application(address, west, iid).startswith('Terraform launched a real Linux application')
+    identity = json.loads(wait_application(address, west, iid))['root_identity']
+    assert len(identity) == 36
     west.deregister_image(ImageId=second); west.delete_snapshot(SnapshotId=second_snapshot)
     process.kill(); process.wait(timeout=10); emulator(executable=binary)
     east, west = ec2_client(endpoint), client(endpoint, 'ec2', region='us-west-2')
-    assert wait_application(address, west, iid).startswith('Terraform launched a real Linux application')
+    assert json.loads(wait_application(address, west, iid))['root_identity'] == identity
     west.terminate_instances(InstanceIds=[iid], Force=True)
     west.delete_security_group(GroupId=group); west.delete_subnet(SubnetId=subnet); west.delete_vpc(VpcId=vpc)
     assert not west.describe_images()['Images'] and not east.describe_images()['Images']
