@@ -72,7 +72,7 @@ resource "aws_launch_template" "app" {
 }
 resource "aws_autoscaling_group" "app" {
   name                      = "terraform-local-asg"
-  min_size                  = 1
+  min_size                  = 0
   max_size                  = 2
   desired_capacity          = 1
   health_check_grace_period = 0

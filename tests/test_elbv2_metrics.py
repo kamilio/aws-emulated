@@ -51,14 +51,15 @@ def total(cw, dims):
 
 
 def pending(database):
+    # Idle zero buckets are checked separately.
     with sqlite3.connect(database) as db:
-        return db.execute('SELECT slot,value FROM elbv2_request_counts ORDER BY slot').fetchall()
+        return db.execute('SELECT slot,value FROM elbv2_request_counts WHERE value>0 ORDER BY slot').fetchall()
 
 
 def close_minute(database):
     # Move real request counts to a closed minute, without inventing measurements.
     with sqlite3.connect(database) as db:
-        db.execute('UPDATE elbv2_request_counts SET slot=slot-600 WHERE slot>=?', (int(time.time() // 60) * 60,))
+        db.execute('UPDATE elbv2_request_counts SET slot=slot-600 WHERE value>0 AND slot>=?', (int(time.time() // 60) * 60,))
 
 
 def health(api, tg, states):
@@ -75,7 +76,7 @@ def test_routed_counts_healthy_fail_open_rules_scope_and_real_minute(emulator):
         api.create_rule(ListenerArn=listener, Priority=2, Conditions=[{'Field': 'path-pattern', 'Values': ['/redirect']}], Actions=[{'Type': 'redirect', 'RedirectConfig': {'StatusCode': 'HTTP_302', 'Path': '/fixed'}}])
         assert session.get(url + '/fixed', timeout=5).status_code == 200
         assert session.get(url + '/redirect', allow_redirects=False, timeout=5).status_code == 302
-        assert not pending(database) and not samples(cw, dims)
+        assert not pending(database) and total(cw, dims) == 0
         api.register_targets(TargetGroupArn=tg, Targets=targets)
         health(api, tg, ['healthy', 'healthy'])
         assert not pending(database)  # Actual health checks are excluded.
@@ -105,7 +106,7 @@ def test_routed_counts_healthy_fail_open_rules_scope_and_real_minute(emulator):
         wait_for(lambda: total(cw, dims), lambda value: value == 8)
         previous = samples(cw, dims)
         time.sleep(2)
-        assert samples(cw, dims) == previous and not pending(database)
+        assert total(cw, dims) == sum(row['Sum'] for row in previous) and not pending(database)
         # Deleting a target group clears unpublished counts but keeps published metrics.
         assert session.get(url, timeout=5).status_code == 502
         api.delete_listener(ListenerArn=listener)
@@ -123,11 +124,11 @@ def test_publication_rollback_crash_replay_and_record_failure_preserve_traffic(e
         for _ in range(3): assert session.get(url, timeout=5).status_code == 200
         close_minute(database)
         wait_for(lambda: database.with_name('server.log').read_text(), lambda log: 'metric acknowledgement failed' in log)
-        assert not samples(cw, dims) and sum(v for _, v in pending(database)) == 3
+        assert total(cw, dims) == 0 and sum(v for _, v in pending(database)) == 3
         process.kill(); process.wait(timeout=10)
         process, _, _ = emulator(executable=binary())
         wait_for(lambda: database.with_name('server.log').read_text(), lambda log: 'metric acknowledgement failed' in log)
-        assert not samples(cw, dims) and sum(v for _, v in pending(database)) == 3
+        assert total(cw, dims) == 0 and sum(v for _, v in pending(database)) == 3
         with sqlite3.connect(database) as db: db.execute('DROP TRIGGER fail_metric_ack')
         wait_for(lambda: total(cw, dims), lambda value: value == 3)
         assert total(cw, dims[:1]) == 3 and not pending(database)
@@ -195,3 +196,30 @@ def test_concurrent_requests_and_expired_pending_counts(emulator):
         close_minute(database)
         wait_for(lambda: total(cw, dims), lambda value: value == pytest.approx(12 + 1 / 3))
         assert not pending(database)
+
+
+def test_idle_zeroes_restart_detachment_and_no_downtime_backfill(emulator):
+    with infrastructure(emulator) as (process, endpoint, database, api, lb, tg, listener, _, _):
+        cw = cloudwatch(endpoint); dims = dimensions(lb, tg)
+        # Even an empty attached target group has a genuine zero request count.
+        first = wait_for(lambda: samples(cw, dims), bool, timeout=65)
+        assert all(row['Sum'] == 0 and row['SampleCount'] == 1 for row in first)
+        assert not pending(database)
+        process.kill(); process.wait(timeout=10)
+        # Simulate collector downtime by moving its one staged bucket back ten minutes.
+        with sqlite3.connect(database) as db:
+            db.execute('UPDATE elbv2_request_counts SET slot=slot-600')
+        process, _, _ = emulator(executable=binary())
+        wait_for(lambda: samples(cw, dims), lambda rows: len(rows) > len(first))
+        actual = samples(cw, dims)
+        assert all(row['Sum'] == 0 and row['SampleCount'] == 1 for row in actual)
+        assert len(actual) <= len(first) + 2  # No invented samples for the intervening gap.
+        # A listener that no longer forwards must stop staging idle request metrics.
+        api.modify_listener(ListenerArn=listener, DefaultActions=[{'Type': 'fixed-response', 'FixedResponseConfig': {'StatusCode': '200'}}])
+        with sqlite3.connect(database) as db:
+            db.execute('UPDATE elbv2_request_counts SET slot=slot-600')
+        def row_count():
+            with sqlite3.connect(database) as db: return db.execute('SELECT COUNT(*) FROM elbv2_request_counts').fetchone()[0]
+        wait_for(row_count, lambda count: count == 0)
+        time.sleep(2)
+        assert row_count() == 0

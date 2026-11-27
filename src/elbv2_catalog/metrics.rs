@@ -33,12 +33,24 @@ pub fn record(
 }
 
 /// Publication and removal of pending counts commit together, so retries and
-/// process crashes cannot duplicate samples. Idle minutes have no samples.
+/// process crashes cannot duplicate samples. Active attachments record idle zeroes.
 pub fn publish(store: &Store) -> Result<(), Error> {
     let now = chrono::Utc::now().timestamp();
     let slot = now.div_euclid(60) * 60;
     let mut db = store.lock()?;
     let tx = db.transaction()?;
+    // Stage this minute while the collector is running, including idle zeroes.
+    // Never fill downtime: only an observed current minute gets a new bucket.
+    tx.execute(
+        "INSERT OR IGNORE INTO elbv2_request_counts(account,region,load_balancer,target_group,slot,value)
+         SELECT DISTINCT r.account,r.region,b.arn,t.arn,?1,0
+         FROM elbv2_resources r
+         JOIN elbv2_resources l ON l.account=r.account AND l.region=r.region AND l.kind='listener' AND l.arn=json_extract(r.internal,'$.listener')
+         JOIN elbv2_resources b ON b.account=l.account AND b.region=l.region AND b.kind='loadbalancer' AND b.arn=json_extract(l.document,'$.LoadBalancerArn')
+         JOIN elbv2_resources t ON t.account=r.account AND t.region=r.region AND t.kind='targetgroup' AND t.arn=json_extract(r.document,'$.Actions[0].TargetGroupArn')
+         WHERE r.kind='rule' AND json_extract(r.document,'$.Actions[0].Type')='forward' AND json_extract(b.document,'$.Type')='application'",
+        [slot],
+    )?;
     // CloudWatch's ingestion window is two weeks; older counts cannot be replayed.
     tx.execute(
         "DELETE FROM elbv2_request_counts WHERE slot<=?1",

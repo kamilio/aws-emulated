@@ -11,15 +11,15 @@ import requests
 
 from test_autoscaling import client as scaling, wait_for
 from test_elbv2 import client, free_port
-from test_elbv2_metrics import dimensions, samples
+from test_elbv2_metrics import dimensions, total
 from test_instances import AMI, ec2_client, vm_tools
 from test_cloudwatch_metrics import client as cloudwatch
 from test_applicationautoscaling_tracking import pair
 from test_applicationautoscaling_policy import repeat
 
 
-@pytest.mark.parametrize('version', ['5.100.0', '6.70.0', '6.74.0'])
-def test_terraform_actual_alb_requests_scale_guests_import_restart_destroy(emulator, vm_tools, tmp_path, version):
+@pytest.mark.parametrize('version,idle', [('5.100.0', False), ('6.70.0', False), ('6.74.0', False), ('6.74.0', True)])
+def test_terraform_actual_alb_requests_scale_guests_import_restart_destroy(emulator, vm_tools, tmp_path, version, idle):
     binary = os.environ.get('AWS_MOCK_ELBV2_CLOUDWATCH_BINARY')
     qemu, qemu_img, image = vm_tools
     process, endpoint, database = emulator('--qemu', qemu, '--qemu-img', qemu_img, '--ec2-image', f'{AMI}={image}', executable=binary)
@@ -49,7 +49,7 @@ def test_terraform_actual_alb_requests_scale_guests_import_restart_destroy(emula
     # as below for scaled-out guests, instead of waiting ten minutes in each run.
     with sqlite3.connect(database) as db:
         db.execute("UPDATE autoscaling_groups SET internal=json_set(internal,'$.memberWarmups',json(?)) WHERE name=?", (json.dumps({i['InstanceId']: 0 for i in group()['Instances']}), group_name))
-    assert not samples(cw, dims)  # Guest readiness probes are excluded.
+    assert total(cw, dims) == 0  # Guest readiness probes are excluded.
     assert 'No changes' in run('plan', '-detailed-exitcode')
     subprocess.run([terraform, 'state', 'rm', 'aws_autoscaling_policy.requests'], cwd=work, check=True, capture_output=True)
     run('import', 'aws_autoscaling_policy.requests', group_name + '/' + values['policy_name'])
@@ -65,47 +65,66 @@ def test_terraform_actual_alb_requests_scale_guests_import_restart_destroy(emula
                 assert response.status_code == 200 and response.text.strip() == 'version-one'
             with sqlite3.connect(database) as db:
                 db.execute('UPDATE elbv2_request_counts SET slot=? WHERE target_group=? AND slot>=?', (anchor - period * 60, tg, anchor))
-    traffic(3, 8)
-    wait_for(group, lambda g: g['DesiredCapacity'] == 2)
-    ready(2)
-    members = wait_for(group, lambda g: len(g['Instances']) == 2 and all(i['LifecycleState'] == 'InService' for i in g['Instances']), timeout=180)['Instances']
-    ids = {i['InstanceId'] for i in members}
-    assert all('PublicIpAddress' not in i for r in ec2.describe_instances(InstanceIds=list(ids))['Reservations'] for i in r['Instances'])
-    assert pair(cw, arn)['high']['StateValue'] == 'ALARM'
-    assert 'No changes' in run('plan', '-detailed-exitcode')
-    # Raising the target prepares a low-load decision while preserving capacity and policy identity.
-    variables += ['-var=target=100', '-var=warmup=0', '-var=enabled=false']
-    run('apply', '-auto-approve')
-    assert output() == values and group()['DesiredCapacity'] == 2
-    process.kill(); process.wait(timeout=10)
-    emulator(executable=binary)
-    ready(2)
-    assert {i['InstanceId'] for i in group()['Instances']} == ids
-    assert 'No changes' in run('plan', '-detailed-exitcode')
-    # Saved health can briefly precede restored guest networking. Wait for real
-    # responses, as in the ordinary ASG/ALB restart fixture; retries also count.
-    def serving():
-        try:
-            if all(session.get(url, timeout=3).status_code == 200 for _ in range(4)):
-                return True
-        except requests.RequestException:
-            pass
-        time.sleep(1)
-        return False
-    wait_for(serving, bool, timeout=150)
-    ready(2)
-    traffic(15, 1)
-    wait_for(lambda: pair(cw, arn)['low']['StateValue'], lambda state: state == 'ALARM')
-    # Existing warmups persist across policy changes and restart; advance their deadlines.
-    with sqlite3.connect(database) as db:
-        db.execute("UPDATE autoscaling_groups SET internal=json_set(internal,'$.memberWarmups',json(?)) WHERE name=?", (json.dumps({iid: 0 for iid in ids}), group_name))
-    variables[-1] = '-var=enabled=true'
-    run('apply', '-auto-approve')
-    repeat(database)
-    wait_for(group, lambda g: g['DesiredCapacity'] == 1 and len(g['Instances']) == 1, timeout=180)
-    ready(1)
-    assert 'No changes' in run('plan', '-detailed-exitcode')
-    assert session.get(url, timeout=10).text.strip() == 'version-one'
+    if idle:
+        # Every bucket was staged by the running collector with no client traffic.
+        # Compress fifteen idle minutes without inserting CloudWatch measurements.
+        anchor = int(time.time() // 60) * 60
+        def staged():
+            with sqlite3.connect(database) as db:
+                return db.execute('SELECT COUNT(*) FROM elbv2_request_counts WHERE target_group=? AND slot>=?', (tg, anchor)).fetchone()[0]
+        for period in range(15, 0, -1):
+            wait_for(staged, bool)
+            with sqlite3.connect(database) as db:
+                db.execute('UPDATE elbv2_request_counts SET slot=? WHERE target_group=? AND slot>=?', (anchor - period * 60, tg, anchor))
+        wait_for(group, lambda g: g['DesiredCapacity'] == 0 and not g['Instances'], timeout=180)
+        assert pair(cw, arn)['low']['StateValue'] == 'ALARM'
+        assert total(cw, dims) == 0
+        assert 'No changes' in run('plan', '-detailed-exitcode')
+        process.kill(); process.wait(timeout=10); emulator(executable=binary)
+        assert group()['DesiredCapacity'] == 0 and not group()['Instances']
+        assert 'No changes' in run('plan', '-detailed-exitcode')
+    else:
+        traffic(3, 8)
+        wait_for(group, lambda g: g['DesiredCapacity'] == 2)
+        ready(2)
+        members = wait_for(group, lambda g: len(g['Instances']) == 2 and all(i['LifecycleState'] == 'InService' for i in g['Instances']), timeout=180)['Instances']
+        ids = {i['InstanceId'] for i in members}
+        assert all('PublicIpAddress' not in i for r in ec2.describe_instances(InstanceIds=list(ids))['Reservations'] for i in r['Instances'])
+        assert pair(cw, arn)['high']['StateValue'] == 'ALARM'
+        assert 'No changes' in run('plan', '-detailed-exitcode')
+        # Raising the target prepares a low-load decision while preserving capacity and policy identity.
+        variables += ['-var=target=100', '-var=warmup=0', '-var=enabled=false']
+        run('apply', '-auto-approve')
+        assert output() == values and group()['DesiredCapacity'] == 2
+        process.kill(); process.wait(timeout=10)
+        emulator(executable=binary)
+        ready(2)
+        assert {i['InstanceId'] for i in group()['Instances']} == ids
+        assert 'No changes' in run('plan', '-detailed-exitcode')
+        # Saved health can briefly precede restored guest networking. Wait for real
+        # responses, as in the ordinary ASG/ALB restart fixture; retries also count.
+        def serving():
+            try:
+                if all(session.get(url, timeout=3).status_code == 200 for _ in range(4)):
+                    return True
+            except requests.RequestException:
+                pass
+            time.sleep(1)
+            return False
+        wait_for(serving, bool, timeout=150)
+        ready(2)
+        traffic(15, 1)
+        wait_for(lambda: pair(cw, arn)['low']['StateValue'], lambda state: state == 'ALARM')
+        # Existing warmups persist across policy changes and restart; advance their deadlines.
+        with sqlite3.connect(database) as db:
+            db.execute("UPDATE autoscaling_groups SET internal=json_set(internal,'$.memberWarmups',json(?)) WHERE name=?", (json.dumps({iid: 0 for iid in ids}), group_name))
+        variables[-1] = '-var=enabled=true'
+        run('apply', '-auto-approve')
+        repeat(database)
+        wait_for(group, lambda g: g['DesiredCapacity'] == 1 and len(g['Instances']) == 1, timeout=180)
+        ready(1)
+        assert 'No changes' in run('plan', '-detailed-exitcode')
+        assert session.get(url, timeout=10).text.strip() == 'version-one'
     run('destroy', '-auto-approve')
     assert not asg.describe_auto_scaling_groups()['AutoScalingGroups']
     assert not cw.describe_alarms()['MetricAlarms']
