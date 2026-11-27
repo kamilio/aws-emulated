@@ -1041,7 +1041,52 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
             Ok(json!({"return":true}))
         }
         "DescribeAvailabilityZones" => {
-            let zones=(b'a'..=b'f').map(|letter| { let name=format!("{}{}",ctx.region,letter as char); json!({"zoneName":name,"zoneId":zone_id(&name),"zoneType":"availability-zone","regionName":ctx.region,"state":"available","optInStatus":"opt-in-not-required","groupName":ctx.region,"networkBorderGroup":ctx.region}) }).collect::<Vec<_>>();
+            let mut zones=(b'a'..=b'f').map(|letter| { let name=format!("{}{}",ctx.region,letter as char); json!({"zoneName":name,"zoneId":zone_id(&name),"zoneType":"availability-zone","regionName":ctx.region,"state":"available","optInStatus":"opt-in-not-required","groupName":ctx.region,"networkBorderGroup":ctx.region}) }).collect::<Vec<_>>();
+            let names = values(input, "ZoneName");
+            let ids = values(input, "ZoneId");
+            for (field, requested) in [("zoneName", &names), ("zoneId", &ids)] {
+                for value in requested {
+                    if !zones.iter().any(|zone| zone[field] == *value) {
+                        return Err(invalid(&format!(
+                            "Unknown availability zone {value} in {}",
+                            ctx.region
+                        )));
+                    }
+                }
+            }
+            zones.retain(|zone| {
+                (names.is_empty() || names.iter().any(|name| zone["zoneName"] == *name))
+                    && (ids.is_empty() || ids.iter().any(|id| zone["zoneId"] == *id))
+            });
+            for filter in indexed(input, "Filter") {
+                let name = required(&filter, "Name")?;
+                let field = match name {
+                    "zone-name" => "zoneName",
+                    "zone-id" => "zoneId",
+                    "region-name" => "regionName",
+                    "zone-type" => "zoneType",
+                    "state" => "state",
+                    "opt-in-status" => "optInStatus",
+                    "group-name" => "groupName",
+                    "network-border-group" => "networkBorderGroup",
+                    "group-long-name" => "groupLongName",
+                    "parent-zone-id" => "parentZoneId",
+                    "parent-zone-name" => "parentZoneName",
+                    "message" => "message",
+                    _ => return Err(invalid(&format!("Unsupported filter {name}"))),
+                };
+                let patterns = values(&filter, "Value")
+                    .into_iter()
+                    .map(|pattern| {
+                        glob::Pattern::new(&pattern).map_err(|_| invalid("Invalid filter pattern"))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                zones.retain(|zone| {
+                    zone[field]
+                        .as_str()
+                        .is_some_and(|value| patterns.iter().any(|pattern| pattern.matches(value)))
+                });
+            }
             Ok(json!({"availabilityZoneInfo":zones}))
         }
         _ => Err(Error::unsupported(action)),
