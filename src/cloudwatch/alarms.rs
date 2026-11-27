@@ -711,6 +711,7 @@ fn evaluate(
     let mut statement=db.prepare("SELECT CAST((timestamp-?1)/?2 AS INTEGER),unit,SUM(sample_count),SUM(sum),MIN(minimum),MAX(maximum) FROM cloudwatch_samples WHERE metric=?3 AND timestamp>=?1 AND timestamp<?4 AND (?5 IS NULL OR unit=?5) AND (resolution=1 OR ?2>=60) GROUP BY 1,2 ORDER BY 1 DESC,2")?;
     let mut units = HashSet::new();
     let mut points = Vec::new();
+    let mut oldest_age = 0;
     let statistic = required(alarm, "Statistic")?;
     for row in statement.query_map(
         params![start, period, id, end, alarm["Unit"].as_str()],
@@ -734,6 +735,9 @@ fn evaluate(
             "Minimum" => min,
             _ => max,
         };
+        if points.len() < n as usize {
+            oldest_age = n + 2 - bucket;
+        }
         points.push(json!({"timestamp":iso((start+bucket*period) as f64),"sampleCount":count,"value":value}));
     }
     if units.len() > 1 {
@@ -762,6 +766,15 @@ fn evaluate(
         })
         .count() as i64;
     let absent = n - points.len() as i64;
+    let not_breaching = points.len() as i64 - breaching;
+    // Sparse metrics can breach without M real samples once the oldest breach
+    // is M periods old and all newer observations also breach (or are missing).
+    // A new isolated breach must first age; ignore/notBreaching do not use this rule.
+    let aged_breach = alarm["TreatMissingData"] == "missing"
+        && absent > 0
+        && breaching > 0
+        && not_breaching == 0
+        && oldest_age >= m;
     let state = if breaching >= m {
         "ALARM"
     } else if n - absent - breaching > n - m {
@@ -776,13 +789,21 @@ fn evaluate(
                 }
             }
             "notBreaching" => "OK",
+            "missing" | "ignore" if not_breaching > 0 => "OK",
+            "missing" if aged_breach => "ALARM",
             "ignore" => return Ok(()),
             _ => "INSUFFICIENT_DATA",
         }
     };
-    let reason = format!(
-        "{breaching} of {n} evaluated datapoints breached threshold {threshold}; {absent} datapoints were missing (required: {m})"
-    );
+    let reason = if aged_breach {
+        format!(
+            "The oldest breach is {oldest_age} periods old (required: {m}); all newer datapoints breached or were missing; {breaching} real breaches and {absent} missing datapoints"
+        )
+    } else {
+        format!(
+            "{breaching} of {n} evaluated datapoints breached threshold {threshold}; {absent} datapoints were missing (required: {m})"
+        )
+    };
     let data=json!({"version":"1.0","queryDate":iso(now()),"startDate":iso(start as f64),"statistic":statistic,"period":period,"threshold":threshold,"recentDatapoints":points.iter().map(|p|p["value"].clone()).collect::<Vec<_>>(),"evaluatedDatapoints":points}).to_string();
     transition(db, ctx, alarm, state, &reason, Some(data))
 }
@@ -976,4 +997,82 @@ fn deliver(db: &Connection) -> Result<(), Error> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn documented_sparse_data_decisions_and_breach_age() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(".work/cloudwatch-missing-units")
+            .join(uuid::Uuid::new_v4().to_string());
+        let store = Store::open(&root.join("state.sqlite")).unwrap();
+        let ctx = Context {
+            account: "000000000000".into(),
+            region: "us-east-1".into(),
+            endpoint: String::new(),
+            identity: None,
+            access_key: String::new(),
+        };
+        let end = chrono::Utc::now().timestamp() / 300 * 300;
+        // AWS's missing-data tables: oldest to newest, X breaches, 0 does not,
+        // '-' is absent. Retained state starts ALARM to distinguish it from OK.
+        // https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/alarms-and-missing-data.html
+        let cases = [
+            (3, "0-X-X", ["OK", "OK", "OK", "OK"]),
+            (3, "0----", ["OK", "OK", "OK", "OK"]),
+            (3, "-----", ["INSUFFICIENT_DATA", "ALARM", "ALARM", "OK"]),
+            (3, "0XX-X", ["ALARM", "ALARM", "ALARM", "ALARM"]),
+            (3, "--X--", ["ALARM", "ALARM", "ALARM", "OK"]),
+            (2, "0-X-X", ["ALARM", "ALARM", "ALARM", "ALARM"]),
+            (2, "00X0X", ["ALARM", "ALARM", "ALARM", "ALARM"]),
+            (2, "0-X--", ["OK", "OK", "ALARM", "OK"]),
+            (2, "----0", ["OK", "OK", "ALARM", "OK"]),
+            (2, "---X-", ["ALARM", "ALARM", "ALARM", "OK"]),
+            (3, "----X", ["INSUFFICIENT_DATA", "ALARM", "ALARM", "OK"]),
+            (3, "---X-", ["INSUFFICIENT_DATA", "ALARM", "ALARM", "OK"]),
+            (3, "-X---", ["ALARM", "ALARM", "ALARM", "OK"]),
+            (3, "X----", ["ALARM", "ALARM", "ALARM", "OK"]),
+        ];
+        let mut failures = Vec::new();
+        for (index, (m, pattern, states)) in cases.into_iter().enumerate() {
+            for (missing, expected) in ["missing", "ignore", "breaching", "notBreaching"]
+                .into_iter()
+                .zip(states)
+            {
+                let name = format!("case-{index}-{missing}");
+                let mut data = Vec::new();
+                for (slot, kind) in pattern.chars().enumerate() {
+                    if kind != '-' {
+                        data.push(json!({"MetricName":name,"Timestamp":end-(5-slot as i64)*300+1,"Value":if kind=='X' {10} else {0}}));
+                    }
+                }
+                let db = store.lock().unwrap();
+                if !data.is_empty() {
+                    crate::cloudwatch::put(
+                        &db,
+                        &ctx,
+                        &json!({"Namespace":"SparseAlarms","MetricData":data}),
+                    )
+                    .unwrap();
+                }
+                handle(&db, &ctx, "PutMetricAlarm", &json!({"AlarmName":name,"Namespace":"SparseAlarms","MetricName":name,"Statistic":"Average","Period":300,"EvaluationPeriods":3,"DatapointsToAlarm":m,"Threshold":5,"ComparisonOperator":"GreaterThanThreshold","TreatMissingData":missing})).unwrap();
+                let mut alarm = load(&db, &ctx, &name).unwrap();
+                alarm["StateValue"] = json!("ALARM");
+                let (id, _) = metric(&db, &ctx, &alarm).unwrap();
+                evaluate(&db, &ctx, &mut alarm, id, end).unwrap();
+                if alarm["StateValue"] != expected {
+                    failures.push(format!(
+                        "M={m}, {pattern}, {missing}: expected {expected}, got {}",
+                        alarm["StateValue"]
+                    ));
+                }
+            }
+        }
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
 }

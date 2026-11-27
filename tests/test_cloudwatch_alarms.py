@@ -244,3 +244,28 @@ def test_cloudwatch_only_evaluates_and_preserves_pending_notifications(emulator)
     emulator()
     notification(sqs, url, 'ALARM')
     assert messages(sqs, url, wait=1) == []
+
+
+def test_sparse_breach_sends_once_survives_restart_and_recovers_on_real_good_data(emulator):
+    process, endpoint, _ = emulator()
+    api, sns, sqs = client(endpoint), service(endpoint, 'sns'), service(endpoint, 'sqs')
+    topic = sns.create_topic(Name='sparse-alarm')['TopicArn']
+    url, arn = queue(sqs, 'sparse-alarm')
+    sns.subscribe(TopicArn=topic, Protocol='sqs', Endpoint=arn)
+    datapoint(api, 10, recent(3))
+    api.put_metric_alarm(**dict(request(AlarmActions=[topic], TreatMissingData='missing'), EvaluationPeriods=3))
+    alarm = state(api, 'ALARM')
+    details = json.loads(alarm['StateReasonData'])
+    assert details['recentDatapoints'] == [10]
+    assert len(details['evaluatedDatapoints']) == 1  # No invented observations for missing minutes.
+    assert 'oldest breach' in alarm['StateReason']
+    notification(sqs, url, 'ALARM')
+    process.kill(); process.wait(timeout=10); emulator()
+    assert state(api, 'ALARM')['StateReasonData']
+    assert not messages(sqs, url, wait=1)
+    datapoint(api, 0, recent(1))
+    state(api, 'OK')
+    assert not messages(sqs, url, wait=1)
+    api.delete_alarms(AlarmNames=['requests'])
+    sns.delete_topic(TopicArn=topic)
+    sqs.delete_queue(QueueUrl=url)
