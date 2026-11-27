@@ -249,6 +249,19 @@ fn expression(source: &str, depth: usize) -> Result<Expr, Error> {
         return Ok(Expr::Call(name.into(), fields));
     }
     if let Some(value) = source.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')) {
+        let mut escaped = false;
+        for character in value.chars() {
+            if escaped {
+                escaped = false;
+            } else if character == '\\' {
+                escaped = true;
+            } else if character == '\'' {
+                return Err(runtime("Unescaped quote in intrinsic string literal"));
+            }
+        }
+        if escaped {
+            return Err(runtime("Unclosed intrinsic escape"));
+        }
         return Ok(Expr::Literal(json!(
             value.replace("\\'", "'").replace("\\\\", "\\")
         )));
