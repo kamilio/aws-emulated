@@ -8,6 +8,7 @@ variable "endpoint" { type = string }
 variable "fifo" { default = false }
 variable "environment" { default = "development" }
 variable "visibility" { default = 30 }
+variable "delay" { default = 0 }
 provider "aws" {
   region                      = "us-east-1"
   access_key                  = "test"
@@ -31,6 +32,7 @@ module "queue" {
   create_dlq                  = true
   redrive_policy              = { maxReceiveCount = 2 }
   visibility_timeout_seconds  = var.visibility
+  delay_seconds               = var.delay
   tags                        = { Environment = var.environment }
 }
 output "queue" { value = module.queue.queue_url }

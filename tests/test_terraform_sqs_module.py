@@ -11,13 +11,18 @@ import requests
 from test_sqs_redrive import wait_task
 
 
+@pytest.mark.parametrize("version", ["6.70.0", "6.74.0"])
 @pytest.mark.parametrize("fifo", [False, True], ids=["standard", "fifo"])
-def test_standard_sqs_module_apply_import_update_restart_redrive_and_destroy(emulator, tmp_path, fifo):
+def test_standard_sqs_module_apply_import_update_restart_redrive_and_destroy(emulator, tmp_path, fifo, version):
     binary = os.environ.get("AWS_MOCK_SQS_STS_BINARY")
     process, endpoint, database = emulator(executable=binary)
     terraform = str(Path(".tools/terraform").resolve())
     work = tmp_path / "terraform"
     shutil.copytree("tests/terraform/sqs-module", work, ignore=shutil.ignore_patterns(".terraform", "terraform.tfstate*"))
+    if version != "6.70.0":
+        main = work / "main.tf"
+        main.write_text(main.read_text().replace("= 6.70.0", "= " + version))
+        shutil.copyfile(Path("tests/terraform/provider-compatibility") / (version + ".lock.hcl"), work / ".terraform.lock.hcl")
     variables = ["-var=endpoint=" + endpoint, "-var=fifo=" + str(fifo).lower()]
     sqs = boto3.client("sqs", endpoint_url=endpoint, region_name="us-east-1", aws_access_key_id="test", aws_secret_access_key="test")
 
@@ -47,7 +52,7 @@ def test_standard_sqs_module_apply_import_update_restart_redrive_and_destroy(emu
     with sqlite3.connect(database) as db:
         rows = db.execute("SELECT body,encryption FROM messages").fetchall()
         assert len(rows) == 1 and rows[0][0] != "persisted module message" and rows[0][1]
-    variables += ["-var=environment=staging", "-var=visibility=45"]
+    variables += ["-var=environment=staging", "-var=visibility=45", "-var=delay=900"]
     run("apply", "-auto-approve")
     process.kill()
     process.wait(timeout=15)
@@ -55,8 +60,14 @@ def test_standard_sqs_module_apply_import_update_restart_redrive_and_destroy(emu
     assert "No changes" in run("plan", "-detailed-exitcode")
     attrs = sqs.get_queue_attributes(QueueUrl=queue, AttributeNames=["All"])["Attributes"]
     assert attrs["VisibilityTimeout"] == "45" and attrs["SqsManagedSseEnabled"] == "true"
+    assert attrs["DelaySeconds"] == "900"
+    assert attrs["ApproximateNumberOfMessagesDelayed"] == str(int(fifo))
+    assert attrs["ApproximateNumberOfMessages"] == str(int(not fifo))
     assert json.loads(attrs["RedrivePolicy"]) == {"deadLetterTargetArn": dead_arn, "maxReceiveCount": 2}
     assert sqs.list_queue_tags(QueueUrl=queue)["Tags"] == {"ManagedBy": "Terraform", "Environment": "staging"}
+    variables += ["-var=delay=0"]
+    run("apply", "-auto-approve")
+    assert "No changes" in run("plan", "-detailed-exitcode")
     for count in [1, 2]:
         message = sqs.receive_message(QueueUrl=queue, VisibilityTimeout=0, MessageSystemAttributeNames=["All"])["Messages"][0]
         assert message["Body"] == "persisted module message"
