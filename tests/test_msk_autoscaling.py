@@ -107,6 +107,11 @@ def test_targets_policies_validation_scope_tags_and_atomic_updates(emulator):
     assert api.describe_scaling_policies(**scope(arn))['ScalingPolicies'] == original
     assert tracking(api, arn, TargetValue=20)['PolicyARN'] == policy['PolicyARN']
     assert cw.describe_alarms()['MetricAlarms'][0]['Threshold'] == 20
+    api.register_scalable_target(**scope(arn), MinCapacity=12)
+    assert volume(kafka, arn) == 12
+    points(cw)
+    wait(lambda: any('six-hour' in a.get('StatusMessage', '') for a in activities(api, arn, True)))
+    assert volume(kafka, arn) == 12
     api.deregister_scalable_target(**scope(arn))
     assert cw.describe_alarms()['MetricAlarms'] == []
     assert api.describe_scaling_policies(**scope(arn))['ScalingPolicies'] == []
@@ -235,3 +240,73 @@ def test_disk_metrics_rollback_checkpoint_and_restart_without_duplicates(emulato
         assert db.execute('SELECT count(*) FROM cloudwatch_samples').fetchone()[0] > 0
         assert db.execute('SELECT count(*) FROM (SELECT timestamp FROM cloudwatch_samples GROUP BY timestamp HAVING count(*)>1)').fetchone()[0] == 0
     kafka.delete_cluster(ClusterArn=arn)
+
+
+@pytest.mark.parametrize('omitted,variable', [
+    ('cloudwatch', 'AWS_MOCK_MSK_SCALING_NO_CLOUDWATCH_BINARY'),
+    ('application-autoscaling', 'AWS_MOCK_MSK_ONLY_BINARY'),
+])
+def test_module_removal_retains_brokers_state_and_policy_cleanup(emulator, omitted, variable):
+    reduced = os.environ.get(variable)
+    if not reduced: pytest.skip('Set ' + variable + ' for module removal checks')
+    from test_msk_configuration_updates import send
+    process, endpoint, database, kafka, arn, api, cw = start(emulator)
+    api.register_scalable_target(**scope(arn), MinCapacity=1, MaxCapacity=30)
+    policy = tracking(api, arn)['PolicyARN']
+    original = api.describe_scaling_policies(**scope(arn))['ScalingPolicies']
+    config = {'bootstrap.servers': kafka.get_bootstrap_brokers(ClusterArn=arn)['BootstrapBrokerString']}
+    admin = AdminClient(config)
+    admin.create_topics([NewTopic('module-persistence', num_partitions=1, replication_factor=1)])['module-persistence'].result(15)
+    producer = send(config, 'module-persistence', b'before removal')
+    before = broker_state(database)
+    process.kill(); process.wait(timeout=15)
+    process, _, _ = emulator(executable=reduced)
+    wait_active(kafka, arn)
+    assert broker_state(database)[0] == before[0]
+    send(config, 'module-persistence', b'while module absent', producer=producer)
+    if omitted == 'cloudwatch':
+        with pytest.raises(ClientError): cw.describe_alarms()
+        assert api.describe_scaling_policies(**scope(arn))['ScalingPolicies'] == original
+        with pytest.raises(ClientError): tracking(api, arn, TargetValue=20)
+        assert api.describe_scaling_policies(**scope(arn))['ScalingPolicies'] == original
+        api.delete_scaling_policy(**scope(arn), PolicyName='storage')
+    else:
+        with pytest.raises(ClientError): api.describe_scaling_policies(**scope(arn))
+    assert volume(kafka, arn) == 1
+    process.kill(); process.wait(timeout=15)
+    emulator(executable=os.environ.get('AWS_MOCK_MSK_SCALING_BINARY'))
+    wait_active(kafka, arn)
+    assert broker_state(database)[0] == before[0]
+    send(config, 'module-persistence', b'after restoration', producer=producer)
+    consumer = Consumer(dict(config, **{'group.id': 'module-persistence', 'enable.auto.commit': False}))
+    try:
+        consumer.assign([TopicPartition('module-persistence', 0, 0)])
+        message = consumer.poll(15)
+        assert message is not None and not message.error() and message.value() == b'before removal'
+    finally: consumer.close()
+    if omitted == 'cloudwatch':
+        assert api.describe_scaling_policies(**scope(arn))['ScalingPolicies'] == []
+        assert cw.describe_alarms()['MetricAlarms'] == []
+        assert tracking(api, arn)['PolicyARN'] != policy
+    else:
+        assert api.describe_scaling_policies(**scope(arn))['ScalingPolicies'] == original
+    points(cw)
+    wait(lambda: volume(kafka, arn) == 11)
+    api.deregister_scalable_target(**scope(arn)); kafka.delete_cluster(ClusterArn=arn)
+
+
+def test_serverless_and_missing_clusters_cannot_register_storage_targets(emulator):
+    from test_msk_serverless import active, create, network
+    _, endpoint, _ = emulator(executable=os.environ.get('AWS_MOCK_MSK_SCALING_BINARY'))
+    ec2, vpc, subnets, group = network(endpoint)
+    kafka, api = client(endpoint, 'kafka'), client(endpoint, 'application-autoscaling')
+    arn = create(kafka, [{'SubnetIds': subnets, 'SecurityGroupIds': [group]}])
+    active(kafka, arn)
+    error('ValidationException', api.register_scalable_target, **scope(arn), MinCapacity=1, MaxCapacity=30)
+    error('ValidationException', api.register_scalable_target,
+          **scope('arn:aws:kafka:us-east-1:000000000000:cluster/missing/123-1'), MinCapacity=1, MaxCapacity=30)
+    assert api.describe_scalable_targets(ServiceNamespace='kafka')['ScalableTargets'] == []
+    kafka.delete_cluster(ClusterArn=arn)
+    ec2.delete_security_group(GroupId=group)
+    for subnet in subnets: ec2.delete_subnet(SubnetId=subnet)
+    ec2.delete_vpc(VpcId=vpc)
