@@ -1,6 +1,7 @@
 //! Shared transport and Lambda proxy response handling for API Gateway services.
 #[cfg(feature = "lambda")]
 mod authorizer;
+pub(crate) mod jwt;
 use crate::Error;
 #[cfg(feature = "lambda")]
 pub(crate) use authorizer::authorizer_response;

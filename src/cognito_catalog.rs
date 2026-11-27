@@ -1,9 +1,9 @@
 //! Public Cognito issuer keys shared with JWT consumers, including reduced builds.
-#[cfg(any(feature = "apigatewayv2", feature = "sts"))]
+#[cfg(any(feature = "apigatewayv2", feature = "apigateway", feature = "sts"))]
 use crate::{Error, Store};
-#[cfg(any(feature = "apigatewayv2", feature = "sts"))]
+#[cfg(any(feature = "apigatewayv2", feature = "apigateway", feature = "sts"))]
 use rusqlite::{OptionalExtension, params};
-#[cfg(any(feature = "apigatewayv2", feature = "sts"))]
+#[cfg(any(feature = "apigatewayv2", feature = "apigateway", feature = "sts"))]
 use serde_json::{Value, json};
 
 pub(crate) fn issuer(region: &str, pool: &str) -> String {
@@ -13,7 +13,7 @@ pub(crate) fn issuer(region: &str, pool: &str) -> String {
     )
 }
 
-#[cfg(any(feature = "apigatewayv2", feature = "sts"))]
+#[cfg(any(feature = "apigatewayv2", feature = "apigateway", feature = "sts"))]
 pub(crate) fn keys(store: &Store, issuer_url: &str) -> Result<Option<Value>, Error> {
     let db = store.lock()?;
     let exists: bool = db.query_row(

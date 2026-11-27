@@ -31,7 +31,7 @@ def public_key(key, kid='first'):
 @pytest.fixture
 def issuer():
     key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    state = SimpleNamespace(key=key, keys=[public_key(key)], available=True, requests=[], discovery_issuer=None)
+    state = SimpleNamespace(key=key, keys=[public_key(key)], available=True, requests=[], discovery_issuer=None, delay=0)
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args): pass
         def do_GET(self):
@@ -39,7 +39,9 @@ def issuer():
             if not state.available: self.send_response(503); self.end_headers(); return
             if self.path == '/issuer/.well-known/openid-configuration':
                 value = {'issuer':state.discovery_issuer or state.url, 'jwks_uri':state.origin + '/jwks'}
-            elif self.path == '/jwks': value = {'keys':state.keys}
+            elif self.path == '/jwks':
+                time.sleep(state.delay)
+                value = {'keys':state.keys}
             else: self.send_response(404); self.end_headers(); return
             body = json.dumps(value).encode()
             self.send_response(200); self.send_header('Content-Type', 'application/json'); self.send_header('Content-Length', str(len(body))); self.end_headers(); self.wfile.write(body)
@@ -84,7 +86,7 @@ def test_jwt_signature_audience_time_and_scope_enforcement(emulator, backend, is
         issuer.token({'aud':'wrong','client_id':'application'}), issuer.token({'aud':['wrong']}),
         issuer.token({'exp':int(time.time()) - 1}), issuer.token({'exp':None}), issuer.token({'nbf':int(time.time()) + 300}),
         issuer.token({'iat':int(time.time()) + 300}), issuer.token({'nbf':'invalid'}), issuer.token(header={'alg':'none'}),
-        issuer.token(header={'alg':'HS256'}), issuer.token(header={'kid':'unknown'}), issuer.token(header={'crit':['unknown']}),
+        issuer.token(header={'alg':'HS256'}), issuer.token(header={'b64':False}), issuer.token(header={'kid':'unknown'}), issuer.token(header={'crit':['unknown']}),
         'invalid.token', issuer.token() + '.extra',
     ]
     for token in rejected:
@@ -210,3 +212,15 @@ def test_verified_claims_reach_lambda_in_both_payload_formats(emulator, issuer):
     response = requests.get(url + '/request', headers={'Authorization':token}, timeout=30)
     assert response.status_code == 200
     assert response.json()['requestContext']['authorizer'] == context
+
+
+
+def test_jwt_expiring_during_key_fetch_is_rejected(emulator,backend,issuer):
+    _,endpoint,_=emulator();api=client(endpoint,'apigatewayv2')
+    created,_,_,_=protected(api,backend,issuer)
+    issuer.delay=2
+    token=issuer.token({'exp':time.time()+1})
+    response=requests.get(created['ApiEndpoint']+'/request',headers={'Authorization':token},timeout=10)
+    assert issuer.requests==['/issuer/.well-known/openid-configuration','/jwks']
+    assert response.status_code==401
+    assert requests.get(created['ApiEndpoint']+'/request',headers={'Authorization':issuer.token()},timeout=5).status_code==201

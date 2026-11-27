@@ -4,16 +4,37 @@ pub(super) fn configuration(value: &Value) -> Result<(), Error> {
     if required(value, "name")?.len() > 128 {
         return Err(invalid("Invalid authorizer name"));
     }
+    let cognito = value["type"] == "COGNITO_USER_POOLS";
     let token = match required(value, "type")? {
-        "TOKEN" => true,
+        "TOKEN" | "COGNITO_USER_POOLS" => true,
         "REQUEST" => false,
         _ => {
             return Err(Error::unsupported(
-                "REST authorizer type; TOKEN and REQUEST are supported",
+                "REST authorizer type; TOKEN, REQUEST and COGNITO_USER_POOLS are supported",
             ));
         }
     };
-    validation::lambda_arn(required(value, "authorizerUri")?)?;
+    if cognito {
+        let providers = value["providerARNs"]
+            .as_array()
+            .filter(|v| !v.is_empty() && v.len() <= 1000)
+            .ok_or_else(|| invalid("providerARNs must contain 1–1000 user pools"))?;
+        for provider in providers {
+            pool(
+                provider
+                    .as_str()
+                    .ok_or_else(|| invalid("Invalid user pool ARN"))?,
+            )?;
+        }
+        if value
+            .get("authorizerUri")
+            .is_some_and(|v| !v.is_null() && v != "")
+        {
+            return Err(invalid("Cognito authorizers do not invoke Lambda"));
+        }
+    } else {
+        validation::lambda_arn(required(value, "authorizerUri")?)?;
+    }
     let ttl = value["authorizerResultTtlInSeconds"]
         .as_u64()
         .filter(|v| *v <= 3600)
@@ -24,7 +45,7 @@ pub(super) fn configuration(value: &Value) -> Result<(), Error> {
     }
     if token && (sources.len() != 1 || !sources[0].starts_with("method.request.header.")) {
         return Err(invalid(
-            "TOKEN authorizers require a single header identity source",
+            "Token authorizers require a single header identity source",
         ));
     }
     for source in sources {
@@ -74,9 +95,9 @@ pub(super) fn configuration(value: &Value) -> Result<(), Error> {
         }
     }
     for key in ["providerARNs", "jwtConfiguration"] {
-        if value.get(key).is_some() {
+        if value.get(key).is_some() && !(cognito && key == "providerARNs") {
             return Err(invalid(format!(
-                "{key} does not apply to Lambda authorizers"
+                "{key} does not apply to this authorizer type"
             )));
         }
     }
@@ -96,8 +117,16 @@ pub(super) fn expression(pattern: &str) -> Result<regex::Regex, Error> {
 }
 pub(super) fn method(db: &Connection, aid: &str, value: &Value) -> Result<(), Error> {
     validation::method(value)?;
-    if value["authorizationType"] == "CUSTOM" {
-        resource(db, aid, "authorizers", required(value, "authorizerId")?)?;
+    if matches!(
+        value["authorizationType"].as_str(),
+        Some("CUSTOM" | "COGNITO_USER_POOLS")
+    ) {
+        let authorizer = resource(db, aid, "authorizers", required(value, "authorizerId")?)?;
+        if (value["authorizationType"] == "COGNITO_USER_POOLS")
+            != (authorizer["type"] == "COGNITO_USER_POOLS")
+        {
+            return Err(invalid("Method and authorizer types must match"));
+        }
     }
     Ok(())
 }
@@ -151,9 +180,20 @@ pub(super) fn control(
                     "identitySource",
                     "identityValidationExpression",
                     "authorizerResultTtlInSeconds",
+                    "providerARNs",
                 ],
             )?;
             configuration(&value)?;
+            for node in resources(db, aid, "resources")? {
+                for (_, method) in node["resourceMethods"].as_object().into_iter().flatten() {
+                    if method["authorizerId"] == id
+                        && (method["authorizationType"] == "COGNITO_USER_POOLS")
+                            != (value["type"] == "COGNITO_USER_POOLS")
+                    {
+                        return Err(invalid("Method and authorizer types must match"));
+                    }
+                }
+            }
             save(db, aid, "authorizers", id, &value)?;
             Ok((StatusCode::OK, value))
         }
@@ -163,7 +203,13 @@ pub(super) fn control(
                     .as_object()
                     .into_iter()
                     .flatten()
-                    .any(|(_, v)| v["authorizerId"] == id && v["authorizationType"] == "CUSTOM")
+                    .any(|(_, v)| {
+                        v["authorizerId"] == id
+                            && matches!(
+                                v["authorizationType"].as_str(),
+                                Some("CUSTOM" | "COGNITO_USER_POOLS")
+                            )
+                    })
                 {
                     return Err(conflict("Authorizer is referenced by a method"));
                 }
@@ -181,4 +227,45 @@ pub(super) fn flush(db: &Connection, aid: &str, stage: &str) -> Result<(), Error
         params![aid, stage],
     )?;
     Ok(())
+}
+
+pub(super) fn pool(arn: &str) -> Result<(&str, &str, &str), Error> {
+    let parts = arn.split(':').collect::<Vec<_>>();
+    if parts.len() != 6
+        || parts[0] != "arn"
+        || !["aws", "aws-cn", "aws-us-gov"].contains(&parts[1])
+        || parts[2] != "cognito-idp"
+        || parts[3].is_empty()
+        || parts[4].len() != 12
+        || !parts[4].bytes().all(|v| v.is_ascii_digit())
+    {
+        return Err(invalid("Invalid user pool ARN"));
+    }
+    let pool = parts[5]
+        .strip_prefix("userpool/")
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| invalid("Invalid user pool ARN"))?;
+    let variable = pool
+        .strip_prefix("${stageVariables.")
+        .and_then(|v| v.strip_suffix('}'));
+    let valid = if let Some(variable) = variable {
+        !variable.is_empty()
+            && variable
+                .bytes()
+                .all(|v| v.is_ascii_alphanumeric() || v == b'_')
+    } else {
+        pool.strip_prefix(&format!("{}_", parts[3]))
+            .is_some_and(|v| !v.is_empty() && v.bytes().all(|v| v.is_ascii_alphanumeric()))
+    };
+    let partition = if parts[3].starts_with("cn-") {
+        "aws-cn"
+    } else if parts[3].starts_with("us-gov-") {
+        "aws-us-gov"
+    } else {
+        "aws"
+    };
+    if !valid || parts[1] != partition {
+        return Err(invalid("Invalid user pool ARN"));
+    }
+    Ok((parts[3], parts[4], pool))
 }

@@ -172,6 +172,7 @@ impl Store {
             id TEXT PRIMARY KEY, account TEXT NOT NULL, region TEXT NOT NULL, document TEXT NOT NULL, disabled INTEGER NOT NULL DEFAULT 0
         );
         CREATE INDEX IF NOT EXISTS rest_gateway_scope ON rest_gateway_apis(account,region,id);
+        CREATE TABLE IF NOT EXISTS rest_gateway_jwks (issuer TEXT PRIMARY KEY,document TEXT NOT NULL,expires INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS rest_gateway_authorizer_generations (
             api TEXT NOT NULL REFERENCES rest_gateway_apis(id) ON DELETE CASCADE,
             stage TEXT NOT NULL, generation TEXT NOT NULL, PRIMARY KEY(api,stage)

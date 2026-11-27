@@ -1,6 +1,7 @@
 use super::*;
 #[cfg(feature = "lambda")]
 mod authorizer;
+mod cognito;
 #[cfg(feature = "lambda")]
 use base64::engine::general_purpose::STANDARD;
 use std::{collections::BTreeMap, net::SocketAddr, time::Duration};
@@ -78,15 +79,18 @@ pub async fn invoke(
         if disabled{return Err(failure(StatusCode::FORBIDDEN,"Forbidden"));}
         let (node,parameters)=select(snapshot["resources"].as_array().ok_or_else(gateway)?,path)?.ok_or_else(forbidden)?;
         let defined=node["resourceMethods"].get(method.as_str()).or_else(||node["resourceMethods"].get("ANY")).ok_or_else(forbidden)?;
-        #[cfg_attr(not(feature="lambda"),allow(unused_mut))]
         let mut request=Request{ctx,aid,stage:&stage,node,parameters:&parameters,path,peer,method,uri,headers,body,id:&request_id,authorization:None};
-        if defined["authorizationType"] == "CUSTOM" {
+        if matches!(defined["authorizationType"].as_str(),Some("CUSTOM"|"COGNITO_USER_POOLS")) {
             let config=snapshot["authorizers"].as_array().and_then(|v|v.iter().find(|v|v["id"]==defined["authorizerId"]))
                 .ok_or_else(||failure(StatusCode::INTERNAL_SERVER_ERROR,"Authorizer is unavailable"))?;
-            #[cfg(feature="lambda")]
-            { request.authorization=Some(authorizer::authorize(store,runtimes,&request,config).await?); }
-            #[cfg(not(feature="lambda"))]
-            { let _=config; return Err(failure(StatusCode::INTERNAL_SERVER_ERROR,"Lambda module is disabled")); }
+            if defined["authorizationType"]=="COGNITO_USER_POOLS" {
+                request.authorization=Some(cognito::authorize(store,&request,config,defined).await?);
+            } else {
+                #[cfg(feature="lambda")]
+                { request.authorization=Some(authorizer::authorize(store,runtimes,&request,config).await?); }
+                #[cfg(not(feature="lambda"))]
+                { return Err(failure(StatusCode::INTERNAL_SERVER_ERROR,"Lambda module is disabled")); }
+            }
         }
         let integration=defined.get("methodIntegration").ok_or_else(gateway)?;
         let mut target=required(integration,"uri")?.to_owned();
@@ -216,7 +220,9 @@ fn mapped(request: &Request<'_>, source: &str, raw_path: bool) -> Option<String>
     }
     if let Some(name) = source.strip_prefix("context.authorizer.") {
         let authorization = request.authorization.as_ref()?;
-        let value = if name == "principalId" {
+        let value = if let Some(claim) = name.strip_prefix("claims.") {
+            &authorization["context"]["claims"][claim]
+        } else if name == "principalId" {
             &authorization["principalId"]
         } else {
             &authorization["context"][name]
@@ -446,7 +452,9 @@ fn event(request: &Request<'_>) -> Result<Value, Error> {
     let mut event = json!({"resource":request.node["path"],"path":path,"httpMethod":request.method.as_str(),"headers":headers.iter().map(|(k,v)|(k,v.last())).collect::<BTreeMap<_,_>>(),"multiValueHeaders":headers,"queryStringParameters":if query.is_empty(){Value::Null}else{json!(query.iter().map(|(k,v)|(k,v.last())).collect::<BTreeMap<_,_>>())},"multiValueQueryStringParameters":if query.is_empty(){Value::Null}else{json!(query)},"pathParameters":if request.parameters.is_empty(){Value::Null}else{json!(request.parameters.iter().map(|(k,v)|(k,&v.0)).collect::<BTreeMap<_,_>>())},"stageVariables":if request.stage["variables"].as_object().is_none_or(|v|v.is_empty()){Value::Null}else{request.stage["variables"].clone()},"requestContext":{"accountId":request.ctx.account,"apiId":request.aid,"resourceId":request.node["id"],"resourcePath":request.node["path"],"stage":request.stage["stageName"],"path":format!("/{}{}",request.stage["stageName"].as_str().unwrap_or_default(),path),"httpMethod":request.method.as_str(),"protocol":"HTTP/1.1","requestId":request.id,"extendedRequestId":request.id,"requestTime":now.format("%d/%b/%Y:%H:%M:%S %z").to_string(),"requestTimeEpoch":now.timestamp_millis(),"identity":{"sourceIp":request.peer.ip().to_string(),"userAgent":request.headers.get("user-agent").and_then(|v|v.to_str().ok())}}});
     if let Some(authorization) = &request.authorization {
         event["requestContext"]["authorizer"] = authorization["context"].clone();
-        event["requestContext"]["authorizer"]["principalId"] = authorization["principalId"].clone();
+        if let Some(principal) = authorization.get("principalId") {
+            event["requestContext"]["authorizer"]["principalId"] = principal.clone();
+        }
     }
     Ok(event)
 }

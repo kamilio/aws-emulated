@@ -62,16 +62,24 @@ pub(super) fn verb(verb: &str) -> Result<(), Error> {
 }
 pub(super) fn method(value: &Value) -> Result<(), Error> {
     verb(required(value, "httpMethod")?)?;
-    if !matches!(value["authorizationType"].as_str(), Some("NONE" | "CUSTOM")) {
+    if !matches!(
+        value["authorizationType"].as_str(),
+        Some("NONE" | "CUSTOM" | "COGNITO_USER_POOLS")
+    ) {
         return Err(Error::unsupported("REST API method authorization"));
     }
-    if value["authorizationType"] == "CUSTOM" {
+    if matches!(
+        value["authorizationType"].as_str(),
+        Some("CUSTOM" | "COGNITO_USER_POOLS")
+    ) {
         required(value, "authorizerId")?;
     } else if value["authorizerId"]
         .as_str()
         .is_some_and(|v| !v.is_empty())
     {
-        return Err(invalid("authorizerId requires CUSTOM authorization"));
+        return Err(invalid(
+            "authorizerId requires CUSTOM or COGNITO_USER_POOLS authorization",
+        ));
     }
     if value["apiKeyRequired"] != false {
         return Err(Error::unsupported("REST API usage-plan keys"));
@@ -79,11 +87,19 @@ pub(super) fn method(value: &Value) -> Result<(), Error> {
     if value.get("requestValidatorId").is_some() {
         return Err(Error::unsupported("requestValidatorId"));
     }
-    if value
-        .get("authorizationScopes")
-        .is_some_and(|v| v.as_array().is_none_or(|a| !a.is_empty()))
-    {
-        return Err(Error::unsupported("REST authorization scopes"));
+    if let Some(scopes) = value.get("authorizationScopes") {
+        let scopes = scopes
+            .as_array()
+            .ok_or_else(|| invalid("Invalid authorization scopes"))?;
+        if !scopes.is_empty() && value["authorizationType"] != "COGNITO_USER_POOLS" {
+            return Err(Error::unsupported("Scopes require a Cognito authorizer"));
+        }
+        if scopes.iter().any(|v| {
+            v.as_str()
+                .is_none_or(|v| v.is_empty() || v.chars().any(char::is_whitespace))
+        }) {
+            return Err(invalid("Invalid authorization scope"));
+        }
     }
     if value
         .get("requestModels")
@@ -280,6 +296,26 @@ pub(super) fn patch(value: &mut Value, input: &Value, allowed: &[&str]) -> Resul
             .collect::<Vec<_>>();
         if parts.len() > 2 || !allowed.contains(&parts[0].as_str()) {
             return Err(Error::unsupported(&format!("Patch path {path}")));
+        }
+        if parts.len() == 1 && ["providerARNs", "authorizationScopes"].contains(&parts[0].as_str())
+        {
+            let item = required(op, "value")?;
+            if value.get(&parts[0]).is_none() {
+                value[&parts[0]] = json!([]);
+            }
+            let values = value[&parts[0]]
+                .as_array_mut()
+                .ok_or_else(|| invalid("Invalid list patch"))?;
+            match required(op, "op")? {
+                "add" => {
+                    if !values.iter().any(|v| v == item) {
+                        values.push(json!(item));
+                    }
+                }
+                "remove" => values.retain(|v| v != item),
+                _ => return Err(Error::unsupported("List patch operation")),
+            }
+            continue;
         }
         if parts[0] == "binaryMediaTypes" && parts.len() == 2 {
             let values = value["binaryMediaTypes"]

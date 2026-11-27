@@ -28,9 +28,9 @@ pub(super) fn assign(
         .filter(|v| v.len() == 1)
         .ok_or_else(|| Error::unsupported("Multiple security requirements"))?;
     let (name, scopes) = requirement.iter().next().expect("one scheme");
-    if scopes.as_array().is_none_or(|v| !v.is_empty()) {
-        return Err(Error::unsupported("Lambda authorizer scopes"));
-    }
+    let scopes = scopes
+        .as_array()
+        .ok_or_else(|| invalid("Invalid security scopes"))?;
     let schemes = if document["swagger"] == "2.0" {
         &document["securityDefinitions"]
     } else {
@@ -65,6 +65,7 @@ pub(super) fn assign(
             "identitySource",
             "identityValidationExpression",
             "authorizerResultTtlInSeconds",
+            "providerARNs",
         ]
         .contains(&key.as_str())
         {
@@ -81,10 +82,14 @@ pub(super) fn assign(
             value.clone()
         };
     }
-    if config["type"] == "TOKEN" && config.get("identitySource").is_none() {
+    if matches!(
+        config["type"].as_str(),
+        Some("TOKEN" | "COGNITO_USER_POOLS")
+    ) && config.get("identitySource").is_none()
+    {
         if scheme["in"] != "header" {
             return Err(invalid(
-                "TOKEN authorizer requires a header security scheme",
+                "Token authorizer requires a header security scheme",
             ));
         }
         config["identitySource"] = json!(format!(
@@ -96,6 +101,9 @@ pub(super) fn assign(
         config["authType"] = auth_type.clone();
     }
     crate::apigateway::authorizers::configuration(&config)?;
+    if !scopes.is_empty() && config["type"] != "COGNITO_USER_POOLS" {
+        return Err(Error::unsupported("Lambda authorizer scopes"));
+    }
     let matching = resources(db, aid, "authorizers")?
         .into_iter()
         .filter(|v| v["name"] == *name)
@@ -111,7 +119,14 @@ pub(super) fn assign(
     config["id"] = json!(identifier);
     save(db, aid, "authorizers", &identifier, &config)?;
     used.insert(identifier.clone());
-    method["authorizationType"] = json!("CUSTOM");
+    method["authorizationType"] = json!(if config["type"] == "COGNITO_USER_POOLS" {
+        "COGNITO_USER_POOLS"
+    } else {
+        "CUSTOM"
+    });
+    if !scopes.is_empty() {
+        method["authorizationScopes"] = json!(scopes);
+    }
     method["authorizerId"] = json!(identifier);
     Ok(())
 }
@@ -124,7 +139,10 @@ pub(super) fn export(
     swagger: bool,
     extensions: bool,
 ) -> Result<(), Error> {
-    if method["authorizationType"] != "CUSTOM" {
+    if !matches!(
+        method["authorizationType"].as_str(),
+        Some("CUSTOM" | "COGNITO_USER_POOLS")
+    ) {
         return Ok(());
     }
     let identifier = required(method, "authorizerId")?;
@@ -146,7 +164,13 @@ pub(super) fn export(
         value["type"] = json!(required(config, "type")?.to_ascii_lowercase());
         scheme["x-amazon-apigateway-authorizer"] = value;
         scheme["x-amazon-apigateway-authtype"] =
-            config.get("authType").cloned().unwrap_or(json!("custom"));
+            config.get("authType").cloned().unwrap_or_else(|| {
+                json!(if config["type"] == "COGNITO_USER_POOLS" {
+                    "cognito_user_pools"
+                } else {
+                    "custom"
+                })
+            });
     }
     if swagger {
         if document.get("securityDefinitions").is_none() {
@@ -159,6 +183,7 @@ pub(super) fn export(
         }
         document["components"]["securitySchemes"][identifier] = scheme;
     }
-    operation["security"] = json!([{identifier:[]}]);
+    operation["security"] =
+        json!([{identifier:method.get("authorizationScopes").cloned().unwrap_or(json!([]))}]);
     Ok(())
 }

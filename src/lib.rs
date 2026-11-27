@@ -20,7 +20,12 @@ pub mod ses;
 #[cfg(feature = "cognito")]
 pub mod cognito;
 
-#[cfg(any(feature = "cognito", feature = "apigatewayv2", feature = "sts"))]
+#[cfg(any(
+    feature = "cognito",
+    feature = "apigatewayv2",
+    feature = "apigateway",
+    feature = "sts"
+))]
 mod cognito_catalog;
 
 #[cfg(feature = "s3")]

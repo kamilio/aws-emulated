@@ -215,6 +215,7 @@ fn resource_control(
                     &[
                         "authorizationType",
                         "authorizerId",
+                        "authorizationScopes",
                         "apiKeyRequired",
                         "operationName",
                         "requestParameters",
