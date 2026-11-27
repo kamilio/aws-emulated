@@ -4,6 +4,7 @@ use aws_mock::ec2_catalog::{
 };
 mod images;
 mod snapshots;
+mod types;
 mod volumes;
 use base64::Engine;
 use sha2::Digest;
@@ -181,7 +182,7 @@ impl Instances {
         };
         let seed_address = std::net::SocketAddr::new(seed_host, api_address.port());
         let block = json!({"driver":"qcow2","node-name":"root","file":{"driver":"file","filename":directory.join("root.qcow2")}});
-        let (cpus, memory) = instance_size(text(instance, "instanceType"))
+        let kind = types::get(text(instance, "instanceType"))
             .ok_or_else(|| Error::unsupported("Instance type"))?;
         let mut command = Command::new(&self.qemu);
         command
@@ -192,11 +193,17 @@ impl Instances {
                 "-machine",
                 "q35",
                 "-cpu",
-                "max",
+                // TCG cannot expose AMD topoext; Intel topology leaves describe SMT.
+                "max,vendor=GenuineIntel",
                 "-smp",
-                &cpus.to_string(),
+                &format!(
+                    "{},sockets=1,cores={},threads={}",
+                    kind.cpus,
+                    kind.cores(),
+                    kind.threads
+                ),
                 "-m",
-                &memory.to_string(),
+                &kind.memory.to_string(),
                 "-display",
                 "none",
                 "-vga",
@@ -330,19 +337,6 @@ impl Instances {
     }
 }
 
-const INSTANCE_TYPES: [&str; 5] = ["t2.micro", "t2.small", "t3.micro", "t3.small", "t3.medium"];
-
-fn instance_size(kind: &str) -> Option<(u16, u64)> {
-    match kind {
-        "t2.micro" => Some((1, 1024)),
-        "t2.small" => Some((1, 2048)),
-        "t3.micro" => Some((2, 1024)),
-        "t3.small" => Some((2, 2048)),
-        "t3.medium" => Some((2, 4096)),
-        _ => None,
-    }
-}
-
 fn runtime_error(error: impl std::fmt::Display) -> Error {
     Error::internal(error.to_string())
 }
@@ -457,10 +451,8 @@ async fn run(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<Value, Erro
         ));
     }
     let instance_type = input["InstanceType"].as_str().unwrap_or("t3.micro");
-    let (cpus, _) = instance_size(instance_type).ok_or_else(|| {
-        Error::unsupported(
-            "This VM runtime currently supports t2.micro/small and t3.micro/small/medium",
-        )
+    let kind = types::get(instance_type).ok_or_else(|| {
+        Error::unsupported("Instance type; use DescribeInstanceTypes for the local catalog")
     })?;
     for field in ["Ipv6", "InstanceMarketOptions."] {
         if input
@@ -629,7 +621,7 @@ async fn run(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<Value, Erro
             text(&interface, "networkInterfaceId"),
             &interface,
         )?;
-        let mut instance = json!({"instanceId":id,"reservationId":new_id("r"),"imageId":image,"instanceType":instance_type,"instanceState":state(0,"pending"),"launchTime":now,"architecture":"x86_64","virtualizationType":"hvm","hypervisor":"xen","rootDeviceType":"ebs","rootDeviceName":mappings[0]["deviceName"],"subnetId":interface["subnetId"],"vpcId":interface["vpcId"],"privateIpAddress":interface["privateIpAddress"],"privateDnsName":interface["privateDnsName"],"dnsName":"","sourceDestCheck":true,"ebsOptimized":false,"enaSupport":true,"placement":{"availabilityZone":subnet["availabilityZone"],"tenancy":"default"},"monitoring":{"state":if monitoring {"enabled"}else{"disabled"}},"groupSet":interface["groupSet"],"networkInterfaceSet":[interface],"blockDeviceMapping":mappings,"maintenanceOptions":{"autoRecovery":"default"},"privateDnsNameOptions":{"hostnameType":"ip-name","enableResourceNameDnsARecord":false,"enableResourceNameDnsAAAARecord":false},"cpuOptions":{"coreCount":1,"threadsPerCore":cpus},"tagSet":tags(input,"instance")?});
+        let mut instance = json!({"instanceId":id,"reservationId":new_id("r"),"imageId":image,"instanceType":instance_type,"instanceState":state(0,"pending"),"launchTime":now,"architecture":"x86_64","virtualizationType":"hvm","hypervisor":"xen","rootDeviceType":"ebs","rootDeviceName":mappings[0]["deviceName"],"subnetId":interface["subnetId"],"vpcId":interface["vpcId"],"privateIpAddress":interface["privateIpAddress"],"privateDnsName":interface["privateDnsName"],"dnsName":"","sourceDestCheck":true,"ebsOptimized":false,"enaSupport":true,"placement":{"availabilityZone":subnet["availabilityZone"],"tenancy":"default"},"monitoring":{"state":if monitoring {"enabled"}else{"disabled"}},"groupSet":interface["groupSet"],"networkInterfaceSet":[interface],"blockDeviceMapping":mappings,"maintenanceOptions":{"autoRecovery":"default"},"privateDnsNameOptions":{"hostnameType":"ip-name","enableResourceNameDnsARecord":false,"enableResourceNameDnsAAAARecord":false},"cpuOptions":{"coreCount":kind.cores(),"threadsPerCore":kind.threads},"tagSet":tags(input,"instance")?});
         instance["enclaveOptions"] = json!({"enabled":false});
         instance["enaSupport"] = image_settings["enaSupport"].clone();
         for field in ["bootMode", "sriovNetSupport"] {
@@ -1135,14 +1127,15 @@ fn read_or_modify(app: &App, ctx: &Context, action: &str, input: &Value) -> Resu
                         "Stop the instance before changing its type",
                     ));
                 }
-                let (cpus, _) = instance_size(kind).ok_or_else(|| {
+                let sizing = types::get(kind).ok_or_else(|| {
                     Error::unsupported(
-                        "This VM runtime currently supports t2.micro/small and t3.micro/small/medium",
+                        "Instance type; use DescribeInstanceTypes for the local catalog",
                     )
                 })?;
                 images::protect_instance(&tx, ctx, id)?;
                 instance["instanceType"] = json!(kind);
-                instance["cpuOptions"] = json!({"coreCount":1,"threadsPerCore":cpus});
+                instance["cpuOptions"] =
+                    json!({"coreCount":sizing.cores(),"threadsPerCore":sizing.threads});
                 changed = true;
             }
             if let Some(data) = input["UserData.Value"].as_str() {
@@ -1239,26 +1232,32 @@ fn read_or_modify(app: &App, ctx: &Context, action: &str, input: &Value) -> Resu
             if !(5..=100).contains(&limit) {
                 return Err(invalid("MaxResults must be between 5 and 100"));
             }
-            // The supported runtime catalog fits on the smallest permitted page.
-            // No continuation token can have been issued for this operation.
-            if input.get("NextToken").is_some() {
-                return Err(invalid("Invalid NextToken"));
-            }
-            let mut kinds = values(input, "InstanceType");
-            if kinds.is_empty() {
-                kinds = INSTANCE_TYPES.into_iter().map(str::to_owned).collect();
-            }
+            let requested = values(input, "InstanceType");
+            let filters = indexed(input, "Filter");
+            let scope = format!(
+                "{:x}",
+                sha2::Sha256::digest(
+                    json!([ctx.account, ctx.region, action, requested, filters]).to_string()
+                )
+            );
+            let kinds = if requested.is_empty() {
+                types::TYPES
+                    .iter()
+                    .map(|kind| kind.name.to_owned())
+                    .collect()
+            } else {
+                requested
+            };
             let mut types: Vec<Value> = vec![];
-            for kind in kinds {
-                if types.iter().any(|item| item["instanceType"] == kind) {
+            for name in kinds {
+                if types.iter().any(|item| item["instanceType"] == name) {
                     continue;
                 }
-                let (cpus, memory) =
-                    instance_size(&kind).ok_or_else(|| invalid("Unknown instance type"))?;
-                types.push(json!({"instanceType":kind,"currentGeneration":true,"freeTierEligible":kind.ends_with(".micro"),"supportedUsageClasses":["on-demand"],"supportedRootDeviceTypes":["ebs"],"supportedVirtualizationTypes":["hvm"],"burstablePerformanceSupported":true,"vCpuInfo":{"defaultVCpus":cpus,"defaultCores":1,"defaultThreadsPerCore":cpus},"memoryInfo":{"sizeInMiB":memory},"processorInfo":{"supportedArchitectures":["x86_64"]},"ebsInfo":{"ebsOptimizedSupport":"unsupported","encryptionSupport":"unsupported","nvmeSupport":"unsupported"},"placementGroupInfo":{"supportedStrategies":[]},"networkInfo":{"maximumNetworkInterfaces":if kind.ends_with(".micro"){2}else{3},"ipv4AddressesPerInterface":if kind.ends_with(".micro"){2}else{4},"ipv6Supported":true}}));
+                let kind = types::get(&name).ok_or_else(|| invalid("Unknown instance type"))?;
+                types.push(json!({"instanceType":name,"currentGeneration":true,"freeTierEligible":matches!(name.as_str(),"t2.micro"|"t3.micro"),"supportedUsageClasses":["on-demand"],"supportedRootDeviceTypes":["ebs"],"supportedVirtualizationTypes":["hvm"],"burstablePerformanceSupported":name.starts_with('t'),"vCpuInfo":{"defaultVCpus":kind.cpus,"defaultCores":kind.cores(),"defaultThreadsPerCore":kind.threads},"memoryInfo":{"sizeInMiB":kind.memory},"processorInfo":{"supportedArchitectures":["x86_64"]},"ebsInfo":{"ebsOptimizedSupport":"unsupported","encryptionSupport":"unsupported","nvmeSupport":"unsupported"},"placementGroupInfo":{"supportedStrategies":[]},"networkInfo":{"maximumNetworkInterfaces":kind.interfaces,"ipv4AddressesPerInterface":kind.ipv4,"ipv6Supported":true}}));
             }
-            for filter in indexed(input, "Filter") {
-                let name = required(&filter, "Name")?;
+            for filter in &filters {
+                let name = required(filter, "Name")?;
                 let path = match name {
                     "instance-type" => "/instanceType",
                     "current-generation" => "/currentGeneration",
@@ -1286,7 +1285,7 @@ fn read_or_modify(app: &App, ctx: &Context, action: &str, input: &Value) -> Resu
                     "network-info.ipv6-supported" => "/networkInfo/ipv6Supported",
                     _ => return Err(invalid(&format!("Unsupported filter {name}"))),
                 };
-                let patterns = values(&filter, "Value")
+                let patterns = values(filter, "Value")
                     .into_iter()
                     .map(|pattern| {
                         glob::Pattern::new(&pattern).map_err(|_| invalid("Invalid filter pattern"))
@@ -1308,7 +1307,36 @@ fn read_or_modify(app: &App, ctx: &Context, action: &str, input: &Value) -> Resu
                     })
                 });
             }
-            json!({"instanceTypeSet":types})
+            let offset = if let Some(token) = input.get("NextToken") {
+                let bad = || invalid("Invalid NextToken for these instance types");
+                let token = token
+                    .as_str()
+                    .filter(|token| token.len() <= 4096)
+                    .ok_or_else(bad)?;
+                let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                    .decode(token)
+                    .map_err(|_| bad())?;
+                let cursor: Value = serde_json::from_slice(&bytes).map_err(|_| bad())?;
+                let offset = cursor["offset"]
+                    .as_u64()
+                    .and_then(|offset| usize::try_from(offset).ok())
+                    .ok_or_else(bad)?;
+                if cursor["scope"] != scope || offset == 0 || offset >= types.len() {
+                    return Err(bad());
+                }
+                offset
+            } else {
+                0
+            };
+            let end = (offset + limit).min(types.len());
+            let mut result = json!({"instanceTypeSet":types[offset..end]});
+            if end < types.len() {
+                result["nextToken"] = json!(
+                    base64::engine::general_purpose::URL_SAFE_NO_PAD
+                        .encode(json!({"scope":scope,"offset":end}).to_string())
+                );
+            }
+            result
         }
         "DescribeInstanceTypeOfferings" => {
             let location_type = input["LocationType"].as_str().unwrap_or("region");
@@ -1337,8 +1365,8 @@ fn read_or_modify(app: &App, ctx: &Context, action: &str, input: &Value) -> Resu
             let mut offerings = locations
                 .iter()
                 .flat_map(|location| {
-                    INSTANCE_TYPES.iter().map(move |kind| {
-                json!({"instanceType":kind,"location":location,"locationType":location_type})
+                    types::TYPES.iter().map(move |kind| {
+                json!({"instanceType":kind.name,"location":location,"locationType":location_type})
             })
                 })
                 .collect::<Vec<_>>();

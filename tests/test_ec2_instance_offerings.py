@@ -12,7 +12,7 @@ def test_offerings_match_runtime_types_and_zones_with_restart_pagination(emulato
     binary = os.environ.get("AWS_MOCK_EC2_BINARY")
     process, endpoint, _ = emulator(executable=binary)
     api = client(endpoint)
-    kinds = {item["InstanceType"] for item in api.describe_instance_types()["InstanceTypes"]}
+    kinds = {item["InstanceType"] for item in [item for page in api.get_paginator("describe_instance_types").paginate() for item in page["InstanceTypes"]]}
     zones = api.describe_availability_zones()["AvailabilityZones"]
     regional = api.describe_instance_type_offerings()["InstanceTypeOfferings"]
     assert {item["InstanceType"] for item in regional} == kinds
@@ -20,7 +20,7 @@ def test_offerings_match_runtime_types_and_zones_with_restart_pagination(emulato
     for location_type, field in [("availability-zone", "ZoneName"), ("availability-zone-id", "ZoneId")]:
         pages = list(api.get_paginator("describe_instance_type_offerings").paginate(
             LocationType=location_type, PaginationConfig={"PageSize": 5}))
-        assert len(pages) == len(zones)
+        assert len(pages) == (len(kinds) * len(zones) + 4) // 5
         rows = [row for page in pages for row in page["InstanceTypeOfferings"]]
         assert {(row["InstanceType"], row["Location"]) for row in rows} == {(kind, zone[field]) for kind in kinds for zone in zones}
         assert len(rows) == len(kinds) * len(zones)
