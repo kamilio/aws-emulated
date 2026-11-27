@@ -923,7 +923,7 @@ fn send(db: &Connection, ctx: &Context, queue: &Queue, input: &Value) -> Result<
             "Message exceeds MaximumMessageSize",
         ));
     }
-    let delay = integer(
+    let mut delay = integer(
         input,
         "DelaySeconds",
         attr_int(queue, "DelaySeconds"),
@@ -942,12 +942,14 @@ fn send(db: &Connection, ctx: &Context, queue: &Queue, input: &Value) -> Result<
                 "MessageGroupId is required for FIFO queues",
             ));
         }
-        if input.get("DelaySeconds").is_some() {
+        if input.get("DelaySeconds").is_some() && delay > 0 {
             return Err(Error::new(
                 "InvalidParameterValue",
                 "Per-message delay is not supported on FIFO queues",
             ));
         }
+        // A zero value is accepted, but FIFO timers remain a queue-level setting.
+        delay = attr_int(queue, "DelaySeconds");
         if dedup.is_none()
             && queue
                 .attributes
@@ -1097,6 +1099,25 @@ fn batch(
                 "BatchEntryIdsNotDistinct",
                 "Batch entry IDs must be unique",
             ));
+        }
+    }
+    if action == "SendMessageBatch" {
+        for entry in entries {
+            let delay = entry["DelaySeconds"]
+                .as_i64()
+                .or_else(|| entry["DelaySeconds"].as_str()?.parse().ok());
+            if fifo(queue) && delay.is_some_and(|delay| delay > 0) {
+                return Err(Error::new(
+                    "InvalidParameterValue",
+                    "Per-message delay is not supported on FIFO queues",
+                ));
+            }
+            if !fifo(queue) && entry.get("MessageDeduplicationId").is_some() {
+                return Err(Error::new(
+                    "InvalidParameterValue",
+                    "MessageDeduplicationId requires a FIFO queue",
+                ));
+            }
         }
     }
     if action == "SendMessageBatch" && entries.iter().map(message_size).sum::<usize>() > 1048576 {
