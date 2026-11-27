@@ -54,6 +54,13 @@ pub fn handle(
     let result = (|| {
         let mut ctx = ctx.clone();
         ctx.resolve_credentials(store, headers, uri)?;
+        if usage::is_import(method, uri) {
+            return Ok((
+                StatusCode::CREATED,
+                axum::Json(usage::import(store, &ctx, uri, &body)?),
+            )
+                .into_response());
+        }
         let definition = openapi::is_import(method, uri);
         let input = if definition {
             if body.len() > 6 * 1024 * 1024 {

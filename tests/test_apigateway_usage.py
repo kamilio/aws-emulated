@@ -66,9 +66,11 @@ def test_api_keys_scope_values_filters_tags_pagination_atomic_updates_and_restar
     assert api.get_tags(resourceArn=arn)['tags'] == {'Team':'updated'}
     error('BadRequestException',api.update_api_key,apiKey=first['id'],patchOperations=[{'op':'replace','path':'/name','value':'lost'},{'op':'replace','path':'/value','value':'b'*24}])
     assert api.get_api_key(apiKey=first['id'])['name']=='team-alpha'
+    expected_page=api.get_api_keys(nameQuery='team-',includeValues=False,position=pages[0]['position'],limit=1)['items']
+    assert [v['id'] for v in expected_page]==[v['id'] for v in pages[1]['items']]
     process.kill();process.wait(timeout=10);start(emulator)
     assert api.get_api_key(apiKey=second['id'],includeValue=True)['value']==second['value']
-    assert api.get_api_keys(nameQuery='team-',includeValues=False,position=pages[0]['position'],limit=1)['items']==pages[1]['items']
+    assert api.get_api_keys(nameQuery='team-',includeValues=False,position=pages[0]['position'],limit=1)['items']==expected_page
     for key in [first,second,third]:api.delete_api_key(apiKey=key['id'])
     assert api.get_api_keys()['items']==[]
 

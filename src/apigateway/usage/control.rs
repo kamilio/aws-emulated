@@ -133,7 +133,7 @@ pub(in crate::apigateway) fn dispatch(
         _ => Err(Error::unsupported("Usage plan key operation")),
     }
 }
-fn create_key(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
+pub(super) fn create_key(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
     let mut value = input.clone();
     if input
         .get("generateDistinctId")
@@ -146,7 +146,10 @@ fn create_key(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Er
             return Err(invalid(format!("Invalid {key}")));
         }
     }
-    if value["name"].as_str().is_some_and(|s| s.len() > 1024) {
+    if value["name"]
+        .as_str()
+        .is_some_and(|s| s.chars().count() > 1024)
+    {
         return Err(invalid("API key name exceeds 1024 characters"));
     }
     if value.get("value").is_none() {
@@ -241,7 +244,10 @@ fn patch_key(
             _ => return Err(invalid("Invalid API key patch path")),
         }
     }
-    if value["name"].as_str().is_some_and(|s| s.len() > 1024) {
+    if value["name"]
+        .as_str()
+        .is_some_and(|s| s.chars().count() > 1024)
+    {
         return Err(invalid("API key name exceeds 1024 characters"));
     }
     value["lastUpdatedDate"] = now();
