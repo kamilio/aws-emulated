@@ -172,3 +172,26 @@ def test_pending_counts_survive_cloudwatch_module_removal_and_deletion(emulator)
         with sqlite3.connect(database) as db: db.execute('DROP TRIGGER hold_counts')
         api.delete_load_balancer(LoadBalancerArn=lb['LoadBalancerArn'])
         assert not pending(database)  # FK cleanup also works without CloudWatch compiled in.
+
+
+def test_concurrent_requests_and_expired_pending_counts(emulator):
+    from concurrent.futures import ThreadPoolExecutor
+    with infrastructure(emulator) as (_, endpoint, database, api, lb, tg, _, session, url), backend('one') as (one, _), backend('two') as (two, _), backend('three') as (three, _):
+        cw = cloudwatch(endpoint); dims = dimensions(lb, tg)
+        api.register_targets(TargetGroupArn=tg, Targets=[{'Id': '127.0.0.1', 'Port': port} for port in [one, two, three]])
+        health(api, tg, ['healthy'] * 3)
+        with ThreadPoolExecutor(max_workers=12) as pool:
+            responses = list(pool.map(lambda _: session.get(url, timeout=10), range(36)))
+        assert all(response.status_code == 200 for response in responses)
+        assert {response.json()['backend'] for response in responses} == {'one', 'two', 'three'}
+        close_minute(database)
+        wait_for(lambda: total(cw, dims), lambda value: value == pytest.approx(12))
+        assert total(cw, dims[:1]) == pytest.approx(12)
+        # Counts too old for CloudWatch must not block publication of recent traffic.
+        assert session.get(url, timeout=5).status_code == 200
+        with sqlite3.connect(database) as db:
+            db.execute('UPDATE elbv2_request_counts SET slot=?', (int(time.time() // 60) * 60 - 15 * 86400,))
+        assert session.get(url, timeout=5).status_code == 200
+        close_minute(database)
+        wait_for(lambda: total(cw, dims), lambda value: value == pytest.approx(12 + 1 / 3))
+        assert not pending(database)
