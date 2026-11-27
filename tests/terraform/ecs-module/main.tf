@@ -14,11 +14,13 @@ provider "aws" {
   skip_credentials_validation = true
   skip_metadata_api_check     = true
   endpoints {
-    ec2            = var.endpoint
-    ecs            = var.endpoint
-    iam            = var.endpoint
-    sts            = var.endpoint
-    cloudwatchlogs = var.endpoint
+    ec2                    = var.endpoint
+    ecs                    = var.endpoint
+    iam                    = var.endpoint
+    sts                    = var.endpoint
+    cloudwatchlogs         = var.endpoint
+    cloudwatch             = var.endpoint
+    applicationautoscaling = var.endpoint
   }
   default_tags { tags = { ManagedBy = "Terraform" } }
 }
@@ -45,7 +47,7 @@ module "service" {
   cpu                           = 256
   memory                        = 512
   desired_count                 = 1
-  enable_autoscaling            = false
+  autoscaling_max_capacity      = 2
   wait_for_steady_state         = true
   availability_zone_rebalancing = "DISABLED"
   propagate_tags                = "SERVICE"
