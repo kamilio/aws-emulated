@@ -11,13 +11,22 @@ from test_rds_instances import postgres, sql
 pytestmark = pytest.mark.skipif(os.environ.get('AWS_MOCK_TEST_RDS') != '1', reason='Set AWS_MOCK_TEST_RDS=1 for native PostgreSQL integration')
 
 
+@pytest.mark.parametrize('version', ['6.70.0', '6.74.0'])
 @pytest.mark.parametrize('managed', [False, True], ids=['write-only', 'managed'])
-def test_published_rds_module_sql_password_import_update_restart_destroy(emulator, postgres, tmp_path, managed):
-    process, endpoint, state = emulator('--postgres-bin', str(postgres))
+def test_published_rds_module_sql_password_import_update_restart_destroy(emulator, postgres, tmp_path, managed, version):
+    binary = os.environ.get('AWS_MOCK_RDS_MODULE_BINARY')
+    process, endpoint, state = emulator('--postgres-bin', str(postgres), executable=binary)
     api = client(endpoint)
     terraform = str(Path('.tools/terraform').resolve())
     work = tmp_path / 'terraform'
     shutil.copytree('tests/terraform/rds-module', work, ignore=shutil.ignore_patterns('.terraform', 'terraform.tfstate*'))
+    if version != '6.70.0':
+        main = work / 'main.tf'
+        main.write_text(main.read_text().replace('= 6.70.0', '= ' + version))
+        lock = work / '.terraform.lock.hcl'
+        original = lock.read_text()
+        lock.write_text((Path('tests/terraform/provider-compatibility') / (version + '.lock.hcl')).read_text() + '\n' +
+                        original[original.index('provider "registry.terraform.io/hashicorp/random"'):])
     variables = ['-var=endpoint=' + endpoint, '-var=manage_password=' + str(managed).lower()]
     password = 'local-module-password'
     def run(*args):
@@ -61,7 +70,7 @@ def test_published_rds_module_sql_password_import_update_restart_destroy(emulato
         assert 'password authentication failed' in sql(postgres, database, state, 'SELECT 1;', password=old_password, success=False)
         assert 'No changes' in run('plan', '-detailed-exitcode', *variables)
     assert password not in (work / 'terraform.tfstate').read_text()
-    process.kill(); process.wait(timeout=15); emulator()
+    process.kill(); process.wait(timeout=15); emulator(executable=binary)
     assert 'No changes' in run('plan', '-detailed-exitcode', *variables)
     assert sql(postgres, database, state, 'SELECT name FROM items;', password=password) == 'module data'
     address = 'module.database.module.db_instance.aws_db_instance.this[0]'
@@ -77,7 +86,7 @@ def test_published_rds_module_sql_password_import_update_restart_destroy(emulato
         variables += ['-var=manage_password=true']
         run('apply', '-auto-approve', *variables)
         managed_arn = instance()['MasterUserSecret']['SecretArn']
-        # Provider 6.70 keeps the old computed block while planning this update.
+        # Both tested provider versions keep the old computed block while planning this update.
         # The resource state is current, but root outputs need a refresh-only apply.
         assert not outputs().get('secret_arn')
         output_plan = run('plan', *variables)
@@ -106,7 +115,7 @@ def test_published_rds_module_sql_password_import_update_restart_destroy(emulato
     assert 'password authentication failed' in sql(postgres, database, state, 'SELECT 1;', password=previous, success=False)
     assert password not in (work / 'terraform.tfstate').read_text()
     assert 'No changes' in run('plan', '-detailed-exitcode', *variables)
-    emulator.stop(); emulator()
+    emulator.stop(); emulator(executable=binary)
     assert 'No changes' in run('plan', '-detailed-exitcode', *variables)
     assert sql(postgres, database, state, 'SELECT name FROM items;', password=password) == 'module data'
     run('destroy', '-auto-approve', *variables)
