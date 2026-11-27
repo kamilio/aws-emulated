@@ -359,10 +359,11 @@ fn resource_control(
     }
     if p.get(6) == Some(&"responses") && p.len() == 8 {
         let code = p[7];
-        if code
-            .parse::<u16>()
-            .ok()
-            .is_none_or(|c| !(100..=599).contains(&c))
+        if code.len() != 3
+            || code
+                .parse::<u16>()
+                .ok()
+                .is_none_or(|c| !(100..=599).contains(&c))
         {
             return Err(invalid("Invalid response code"));
         }

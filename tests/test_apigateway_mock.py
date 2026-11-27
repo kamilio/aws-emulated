@@ -114,6 +114,12 @@ def test_mock_openapi_roundtrip_and_response_control_atomicity(emulator,export_t
     response=requests.options(endpoint+f'/_aws/apigateway-rest/{copied}/prod/',timeout=5)
     assert response.status_code==200 and response.json()=={'ok':True} and response.headers['access-control-allow-origin']=='*'
     before=api.get_integration_response(**fields)
+    method_fields=dict(restApiId=aid,resourceId=rid,httpMethod='ANY')
+    for code in ['0200','+200','99','600']:
+        error('BadRequestException',api.put_integration_response,**method_fields,statusCode=code)
+        error('BadRequestException',api.put_method_response,**method_fields,statusCode=code)
+    error('BadRequestException',api.put_integration_response,**fields,responseTemplates={'application/json':'x'*(300*1024+1)})
+    error('NotImplemented',api.put_integration_response,**fields,contentHandling='CONVERT_TO_TEXT')
     for other in [client(endpoint,'apigateway',region='eu-west-1'),client(endpoint,'apigateway',account='111111111111')]:
         error('NotFoundException',other.get_integration_response,**fields)
     error('BadRequestException',api.update_integration_response,**fields,patchOperations=[{'op':'replace','path':'/selectionPattern','value':'['}])

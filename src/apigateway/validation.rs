@@ -446,10 +446,12 @@ pub(super) fn templates(value: &Value, field: &str) -> Result<(), Error> {
     Ok(())
 }
 pub(super) fn integration_response(value: &Value) -> Result<(), Error> {
-    if required(value, "statusCode")?
-        .parse::<u16>()
-        .ok()
-        .is_none_or(|v| !(100..=599).contains(&v))
+    let code = required(value, "statusCode")?;
+    if code.len() != 3
+        || code
+            .parse::<u16>()
+            .ok()
+            .is_none_or(|v| !(100..=599).contains(&v))
     {
         return Err(invalid("Invalid response status code"));
     }
