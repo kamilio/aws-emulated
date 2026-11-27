@@ -978,6 +978,9 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
             let mut found = vec![];
             for (kind, id, document) in rows {
                 let document: Value = serde_json::from_str(&document)?;
+                if kind == "image" && document["imageState"] == "deregistered" {
+                    continue;
+                }
                 for tag in document["tagSet"].as_array().into_iter().flatten() {
                     found.push(json!({"resourceId":id,"resourceType":kind,"key":tag["key"],"value":tag["value"]}));
                 }
@@ -1014,6 +1017,9 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
             for id in resources {
                 let kind = kind_for_id(&id)?;
                 let mut resource = load(&tx, ctx, kind, &id)?;
+                if kind == "image" && resource["imageState"] == "deregistered" {
+                    return Err(missing(kind, &id));
+                }
                 let mut tags = resource["tagSet"].as_array().cloned().unwrap_or_default();
                 for change in &changes {
                     let key = required(change, "Key")?;

@@ -553,6 +553,7 @@ async fn attachment(app: &App, ctx: &Context, action: &str, input: &Value) -> Re
             .cloned();
         if attach {
             let instance_id = required(input, "InstanceId")?;
+            images::protect_instance(&tx, ctx, instance_id)?;
             let device = required(input, "Device")?;
             let slot = device_slot(device)?;
             let mut instance = load(&tx, ctx, "instance", instance_id)?;

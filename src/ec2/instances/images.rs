@@ -1,10 +1,13 @@
 use super::*;
+mod capture;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+pub(super) use capture::{defer_restore, protect_instance, reconcile};
 
 pub(super) fn handles(action: &str) -> bool {
     matches!(
         action,
         "RegisterImage"
+            | "CreateImage"
             | "DeregisterImage"
             | "DescribeImages"
             | "DescribeImageAttribute"
@@ -16,9 +19,13 @@ fn mapped(app: &App, ctx: &Context, id: &str) -> Option<Value> {
     app.instances.images.get(id).map(|path| json!({"imageId":id,"imageState":"available","name":path.file_stem().and_then(|s|s.to_str()).unwrap_or("local"),"description":"Local x86_64 cloud image","imageOwnerId":ctx.account,"isPublic":false,"architecture":"x86_64","virtualizationType":"hvm","hypervisor":"xen","rootDeviceType":"ebs","rootDeviceName":"/dev/vda","enaSupport":true,"imageType":"machine","creationDate":fs::metadata(path).and_then(|meta|meta.modified()).map(|modified|chrono::DateTime::<chrono::Utc>::from(modified).to_rfc3339()).unwrap_or_default(),"blockDeviceMapping":[{"deviceName":"/dev/vda","ebs":{"volumeSize":8,"volumeType":"gp3","deleteOnTermination":true,"encrypted":false}}]}))
 }
 pub(super) fn get(app: &App, db: &Connection, ctx: &Context, id: &str) -> Result<Value, Error> {
-    mapped(app, ctx, id)
+    let image = mapped(app, ctx, id)
         .map(Ok)
-        .unwrap_or_else(|| load(db, ctx, "image", id))
+        .unwrap_or_else(|| load(db, ctx, "image", id))?;
+    if image["imageState"] == "deregistered" {
+        return Err(missing("image", id));
+    }
+    Ok(image)
 }
 
 pub(super) async fn handle(
@@ -36,6 +43,7 @@ pub(super) async fn handle(
     let tx = db.transaction()?;
     let result = match action {
         "RegisterImage" => register(app, &tx, ctx, input)?,
+        "CreateImage" => capture::create(app, &tx, ctx, input)?,
         "DescribeImages" => describe(app, &tx, ctx, input)?,
         "DescribeImageAttribute" => {
             let image = get(app, &tx, ctx, required(input, "ImageId")?)?;
@@ -51,6 +59,9 @@ pub(super) async fn handle(
         "ModifyImageAttribute" => {
             let id = required(input, "ImageId")?;
             let mut image = load(&tx, ctx, "image", id)?;
+            if image["imageState"] == "deregistered" {
+                return Err(missing("image", id));
+            }
             for key in input.as_object().unwrap().keys() {
                 if !matches!(
                     key.as_str(),
@@ -78,7 +89,10 @@ pub(super) async fn handle(
         }
         "DeregisterImage" => {
             let id = required(input, "ImageId")?;
-            load(&tx, ctx, "image", id)?;
+            let mut image = load(&tx, ctx, "image", id)?;
+            if image["imageState"] == "deregistered" {
+                return Err(missing("image", id));
+            }
             if input["DeleteAssociatedSnapshots"]
                 .as_str()
                 .map(boolean)
@@ -89,7 +103,12 @@ pub(super) async fn handle(
                     "DeregisterImage DeleteAssociatedSnapshots",
                 ));
             }
-            remove(&tx, ctx, "image", id)?;
+            if capture::attributes(&tx, ctx, id)?["operation"] == "capture" {
+                image["imageState"] = json!("deregistered");
+                save(&tx, ctx, "image", id, &image)?;
+            } else {
+                remove(&tx, ctx, "image", id)?;
+            }
             json!({"return":true})
         }
         _ => unreachable!(),
@@ -103,7 +122,12 @@ fn validate_description(value: &str) -> Result<(), Error> {
     }
     Ok(())
 }
-fn register(app: &App, db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
+fn validate_name<'a>(
+    app: &App,
+    db: &Connection,
+    ctx: &Context,
+    input: &'a Value,
+) -> Result<&'a str, Error> {
     let name = required(input, "Name")?;
     if !(3..=128).contains(&name.len())
         || !name
@@ -112,6 +136,26 @@ fn register(app: &App, db: &Connection, ctx: &Context, input: &Value) -> Result<
     {
         return Err(Error::new("InvalidAMIName.Malformed", "Invalid AMI name"));
     }
+    if list(db, ctx, "image")?
+        .iter()
+        .any(|v| v["name"] == name && v["imageState"] != "deregistered")
+        || app
+            .instances
+            .images
+            .keys()
+            .filter_map(|id| mapped(app, ctx, id))
+            .any(|v| v["name"] == name && v["imageState"] != "deregistered")
+    {
+        return Err(Error::new(
+            "InvalidAMIName.Duplicate",
+            "The AMI name is already in use",
+        ));
+    }
+    Ok(name)
+}
+
+fn register(app: &App, db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
+    let name = validate_name(app, db, ctx, input)?;
     for key in [
         "ImageLocation",
         "KernelId",
@@ -168,42 +212,7 @@ fn register(app: &App, db: &Connection, ctx: &Context, input: &Value) -> Result<
         if !seen.insert(slot.to_owned()) {
             return Err(invalid("Duplicate image block device or alias"));
         }
-        if mapping.get("NoDevice").is_some() || mapping.get("VirtualName").is_some() {
-            return Err(Error::unsupported(
-                "Suppressed or ephemeral image block devices",
-            ));
-        }
-        let mut options = json!({});
-        for (key, value) in mapping.as_object().unwrap() {
-            if let Some(field) = key.strip_prefix("Ebs.") {
-                if !matches!(
-                    field,
-                    "SnapshotId"
-                        | "VolumeSize"
-                        | "VolumeType"
-                        | "DeleteOnTermination"
-                        | "Iops"
-                        | "Throughput"
-                        | "Encrypted"
-                ) {
-                    return Err(Error::unsupported(&format!("Image EBS {field}")));
-                }
-                options[if field == "VolumeSize" { "Size" } else { field }] = value.clone();
-            }
-        }
-        if options.get("SnapshotId").is_some() && options.get("Encrypted").is_some() {
-            return Err(invalid("Do not specify Encrypted with an image snapshot"));
-        }
-        let settings = volumes::creation_settings(db, ctx, &options)?;
-        let mut ebs = json!({"volumeSize":settings["size"],"volumeType":settings["volumeType"],"encrypted":settings["encrypted"],"deleteOnTermination":options["DeleteOnTermination"].as_str().map(boolean).transpose()?.unwrap_or(true)});
-        if let Some(snapshot) = options["SnapshotId"].as_str() {
-            ebs["snapshotId"] = json!(snapshot);
-        }
-        if settings["volumeType"] == "gp3" {
-            ebs["iops"] = settings["iops"].clone();
-            ebs["throughput"] = settings["throughput"].clone();
-        }
-        devices.push(json!({"deviceName":device,"ebs":ebs}));
+        devices.push(block_device(db, ctx, &mapping)?);
     }
     if !devices
         .iter()
@@ -211,19 +220,6 @@ fn register(app: &App, db: &Connection, ctx: &Context, input: &Value) -> Result<
     {
         return Err(invalid(
             "The root device must reference a completed snapshot",
-        ));
-    }
-    if list(db, ctx, "image")?.iter().any(|v| v["name"] == name)
-        || app
-            .instances
-            .images
-            .keys()
-            .filter_map(|id| mapped(app, ctx, id))
-            .any(|v| v["name"] == name)
-    {
-        return Err(Error::new(
-            "InvalidAMIName.Duplicate",
-            "The AMI name is already in use",
         ));
     }
     for spec in indexed(input, "TagSpecification") {
@@ -243,6 +239,46 @@ fn register(app: &App, db: &Connection, ctx: &Context, input: &Value) -> Result<
     Ok(json!({"imageId":id}))
 }
 
+fn block_device(db: &Connection, ctx: &Context, mapping: &Value) -> Result<Value, Error> {
+    let device = required(mapping, "DeviceName")?;
+    if mapping.get("NoDevice").is_some() || mapping.get("VirtualName").is_some() {
+        return Err(Error::unsupported(
+            "Suppressed or ephemeral image block devices",
+        ));
+    }
+    let mut options = json!({});
+    for (key, value) in mapping.as_object().unwrap() {
+        if let Some(field) = key.strip_prefix("Ebs.") {
+            if !matches!(
+                field,
+                "SnapshotId"
+                    | "VolumeSize"
+                    | "VolumeType"
+                    | "DeleteOnTermination"
+                    | "Iops"
+                    | "Throughput"
+                    | "Encrypted"
+            ) {
+                return Err(Error::unsupported(&format!("Image EBS {field}")));
+            }
+            options[if field == "VolumeSize" { "Size" } else { field }] = value.clone();
+        }
+    }
+    if options.get("SnapshotId").is_some() && options.get("Encrypted").is_some() {
+        return Err(invalid("Do not specify Encrypted with an image snapshot"));
+    }
+    let settings = volumes::creation_settings(db, ctx, &options)?;
+    let mut ebs = json!({"volumeSize":settings["size"],"volumeType":settings["volumeType"],"encrypted":settings["encrypted"],"deleteOnTermination":options["DeleteOnTermination"].as_str().map(boolean).transpose()?.unwrap_or(true)});
+    if let Some(snapshot) = options["SnapshotId"].as_str() {
+        ebs["snapshotId"] = json!(snapshot);
+    }
+    if settings["volumeType"] == "gp3" {
+        ebs["iops"] = settings["iops"].clone();
+        ebs["throughput"] = settings["throughput"].clone();
+    }
+    Ok(json!({"deviceName":device,"ebs":ebs}))
+}
+
 fn describe(app: &App, db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
     let ids = values(input, "ImageId");
     let mut images = if ids.is_empty() {
@@ -259,6 +295,7 @@ fn describe(app: &App, db: &Connection, ctx: &Context, input: &Value) -> Result<
             .map(|id| get(app, db, ctx, id))
             .collect::<Result<Vec<_>, _>>()?
     };
+    images.retain(|image| image["imageState"] != "deregistered");
     for key in ["Owner", "ExecutableBy"] {
         let owners = values(input, key);
         if !owners.is_empty() && !owners.iter().any(|v| v == "self" || v == &ctx.account) {
@@ -371,6 +408,12 @@ pub(super) fn launch(
     mut input: Value,
 ) -> Result<(Value, Value), Error> {
     let image = get(app, db, ctx, required(&input, "ImageId")?)?;
+    if image["imageState"] != "available" {
+        return Err(Error::new(
+            "InvalidAMIID.Unavailable",
+            "The image is not available",
+        ));
+    }
     if image["architecture"] != "x86_64" || image["virtualizationType"] != "hvm" {
         return Err(Error::unsupported(
             "The VM runtime requires an x86_64 HVM image",

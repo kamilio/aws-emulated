@@ -609,6 +609,11 @@ async fn run(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<Value, Erro
         let mut instance = json!({"instanceId":id,"reservationId":new_id("r"),"imageId":image,"instanceType":instance_type,"instanceState":state(0,"pending"),"launchTime":now,"architecture":"x86_64","virtualizationType":"hvm","hypervisor":"xen","rootDeviceType":"ebs","rootDeviceName":mappings[0]["deviceName"],"subnetId":interface["subnetId"],"vpcId":interface["vpcId"],"privateIpAddress":interface["privateIpAddress"],"privateDnsName":interface["privateDnsName"],"dnsName":"","sourceDestCheck":true,"ebsOptimized":false,"enaSupport":true,"placement":{"availabilityZone":subnet["availabilityZone"],"tenancy":"default"},"monitoring":{"state":"disabled"},"groupSet":interface["groupSet"],"networkInterfaceSet":[interface],"blockDeviceMapping":mappings,"maintenanceOptions":{"autoRecovery":"default"},"privateDnsNameOptions":{"hostnameType":"ip-name","enableResourceNameDnsARecord":false,"enableResourceNameDnsAAAARecord":false},"cpuOptions":{"coreCount":1,"threadsPerCore":cpus},"tagSet":tags(input,"instance")?});
         instance["enclaveOptions"] = json!({"enabled":false});
         instance["enaSupport"] = image_settings["enaSupport"].clone();
+        for field in ["bootMode", "sriovNetSupport"] {
+            if let Some(value) = image_settings.get(field) {
+                instance[field] = value.clone();
+            }
+        }
         if let Some(key) = &key_pair {
             instance["keyName"] = key["keyName"].clone();
         }
@@ -783,6 +788,7 @@ async fn transition(
             ));
         }
         let db = app.store.lock()?;
+        images::protect_instance(&db, ctx, required(instance, "instanceId")?)?;
         for mapping in instance["blockDeviceMapping"]
             .as_array()
             .into_iter()
@@ -1413,6 +1419,12 @@ pub async fn restore(app: &Arc<App>) -> Result<(), Error> {
         };
         let mut instance: Value = serde_json::from_str(&document)?;
         let mut attrs: Value = serde_json::from_str(&attrs)?;
+        {
+            let db = app.store.lock()?;
+            if images::defer_restore(&db, &ctx, &id)? {
+                continue;
+            }
+        }
         match text(&instance["instanceState"], "name") {
             // Resume copying after the API starts serving instance waiters.
             "pending" if attrs["asyncLaunch"] == true => {}
@@ -1471,6 +1483,7 @@ pub async fn restore(app: &Arc<App>) -> Result<(), Error> {
     // QMP backup path instead of racing an offline converter for the same disk.
     snapshots::reconcile(app).await?;
     volumes::reconcile(app).await?;
+    images::reconcile(app).await?;
     Ok(())
 }
 
@@ -1514,6 +1527,9 @@ pub async fn monitor(app: Weak<App>) {
             return;
         };
         let _operation = app.store.ec2_operations.lock().await;
+        if let Err(error) = images::reconcile(&app).await {
+            tracing::error!(%error,"Cannot reconcile image captures");
+        }
         if let Err(error) = snapshots::reconcile(&app).await {
             tracing::error!(%error,"Cannot reconcile EBS snapshots");
         }
@@ -1524,6 +1540,17 @@ pub async fn monitor(app: Weak<App>) {
             tracing::error!(%error,"Cannot reconcile EBS volume operations");
         }
         let exited = {
+            // Keep clean-shutdown exit statuses until the capture checkpoint commits.
+            let captures = (|| -> Result<std::collections::BTreeSet<String>, Error> {
+                let db = app.store.lock()?;
+                let mut stmt = db.prepare("SELECT json_extract(attributes,'$.instance') FROM ec2_resources WHERE kind='image' AND json_extract(attributes,'$.operation')='capture' AND json_extract(attributes,'$.stage') IN ('stop','stopping')")?;
+                Ok(stmt
+                    .query_map([], |r| r.get(0))?
+                    .collect::<Result<_, _>>()?)
+            })();
+            let Ok(captures) = captures else {
+                continue;
+            };
             let mut children = app
                 .instances
                 .children
@@ -1531,6 +1558,7 @@ pub async fn monitor(app: Weak<App>) {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let ids = children
                 .iter_mut()
+                .filter(|(id, _)| !captures.contains(*id))
                 .filter_map(|(id, child)| {
                     child
                         .try_wait()

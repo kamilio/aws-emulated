@@ -11,11 +11,15 @@ pub(super) fn handles(action: &str) -> bool {
             | "DescribeSnapshotAttribute"
     )
 }
-fn snapshot_attributes(db: &Connection, ctx: &Context, id: &str) -> Result<Value, Error> {
+pub(super) fn snapshot_attributes(
+    db: &Connection,
+    ctx: &Context,
+    id: &str,
+) -> Result<Value, Error> {
     let raw:String=db.query_row("SELECT attributes FROM ec2_resources WHERE account=?1 AND region=?2 AND kind='snapshot' AND id=?3",params![ctx.account,ctx.region,id],|r|r.get(0)).optional()?.ok_or_else(||missing("snapshot",id))?;
     Ok(serde_json::from_str(&raw)?)
 }
-fn save_snapshot_attributes(
+pub(super) fn save_snapshot_attributes(
     db: &Connection,
     ctx: &Context,
     id: &str,
@@ -41,6 +45,14 @@ pub(super) fn path(app: &App, id: &str) -> PathBuf {
 }
 
 pub(super) fn protect_volume(db: &Connection, ctx: &Context, id: &str) -> Result<(), Error> {
+    let volume = load(db, ctx, "volume", id)?;
+    if let Some(instance) = volume["attachmentSet"]
+        .as_array()
+        .and_then(|v| v.first())
+        .and_then(|v| v["instanceId"].as_str())
+    {
+        images::protect_instance(db, ctx, instance)?;
+    }
     let busy:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM ec2_resources WHERE account=?1 AND region=?2 AND kind='snapshot' AND json_extract(document,'$.status')='pending' AND json_extract(attributes,'$.operation') IS NOT NULL AND json_extract(attributes,'$.sourceVolume')=?3)",params![ctx.account,ctx.region,id],|r|r.get(0))?;
     if busy {
         return Err(Error::new(
@@ -163,7 +175,9 @@ fn create(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Strin
             ));
         }
         if let Some(attachment) = volume["attachmentSet"].as_array().and_then(|v| v.first()) {
-            let instance = load(&tx, ctx, "instance", required(attachment, "instanceId")?)?;
+            let instance_id = required(attachment, "instanceId")?;
+            images::protect_instance(&tx, ctx, instance_id)?;
+            let instance = load(&tx, ctx, "instance", instance_id)?;
             if !matches!(
                 text(&instance["instanceState"], "name"),
                 "running" | "stopped"
@@ -196,12 +210,33 @@ fn create(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Strin
             json!({"sourceSnapshot":id,"sourceRegion":region}),
         )
     };
+    attrs["operation"] = json!("create");
+    let id = insert(
+        &tx,
+        ctx,
+        size.as_u64().expect("snapshot size"),
+        &volume,
+        description,
+        tags,
+        attrs,
+    )?;
+    tx.commit()?;
+    Ok(id)
+}
+
+pub(super) fn insert(
+    db: &Connection,
+    ctx: &Context,
+    size: u64,
+    volume: &str,
+    description: &str,
+    tags: Value,
+    attrs: Value,
+) -> Result<String, Error> {
     let id = new_id("snap");
     let snapshot = json!({"snapshotId":id,"volumeId":volume,"volumeSize":size,"status":"pending","progress":"0%","startTime":chrono::Utc::now().to_rfc3339(),"description":description,"ownerId":ctx.account,"encrypted":false,"storageTier":"standard","tagSet":tags});
-    attrs["operation"] = json!("create");
-    save(&tx, ctx, "snapshot", &id, &snapshot)?;
-    save_snapshot_attributes(&tx, ctx, &id, &attrs)?;
-    tx.commit()?;
+    save(db, ctx, "snapshot", &id, &snapshot)?;
+    save_snapshot_attributes(db, ctx, &id, &attrs)?;
     Ok(id)
 }
 fn describe(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
@@ -261,7 +296,7 @@ async fn complete(app: &App, ctx: &Context, id: &str) -> Result<(), Error> {
         )
     };
     let operation = text(&attrs, "operation");
-    if operation.is_empty() {
+    if operation.is_empty() || operation == "capture" {
         return Ok(());
     }
     let directory = app.instances.directory(id);
