@@ -85,6 +85,14 @@ pub(super) fn request(method: &Method, uri: &Uri, body: &[u8]) -> Result<Option<
             input["clusterArn"] = json!(arn);
             "ListScramSecrets"
         }
+        ("PUT", ["v1", "clusters", arn, "nodes", "storage"]) => {
+            input["clusterArn"] = json!(arn);
+            "UpdateBrokerStorage"
+        }
+        ("PUT", ["v1", "clusters", arn, "storage"]) => {
+            input["clusterArn"] = json!(arn);
+            "UpdateStorage"
+        }
         ("PUT", ["v1", "clusters", arn, "nodes", "count"]) => {
             input["clusterArn"] = json!(arn);
             "UpdateBrokerCount"

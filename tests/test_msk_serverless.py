@@ -81,6 +81,8 @@ def test_serverless_real_kafka_multiple_vpcs_restart_and_dependencies(emulator):
     for operation, args in [
         (api.describe_cluster, {}), (api.list_nodes, {}), (api.list_scram_secrets, {}),
         (api.update_broker_count, {'CurrentVersion': info['CurrentVersion'], 'TargetNumberOfBrokerNodes': 6}),
+        (api.update_storage, {'CurrentVersion': info['CurrentVersion'], 'VolumeSizeGB': 1200}),
+        (api.update_broker_storage, {'CurrentVersion': info['CurrentVersion'], 'TargetBrokerEBSVolumeInfo': [{'KafkaBrokerNodeId': 'All', 'VolumeSizeGB': 1200}]}),
         (api.update_cluster_configuration, {'CurrentVersion': info['CurrentVersion'], 'ConfigurationInfo': {'Arn': 'missing', 'Revision': 1}}),
     ]:
         with pytest.raises(ClientError) as error: operation(ClusterArn=arn, **args)

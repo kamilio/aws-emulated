@@ -28,6 +28,7 @@ mod operations;
 mod policy;
 pub mod scram;
 mod serverless;
+mod storage;
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Broker {
@@ -605,6 +606,7 @@ pub async fn handle(
         "ListScramSecrets" => scram::list(app, ctx, &input),
         "UpdateClusterConfiguration" => operations::update(app, ctx, &input),
         "UpdateBrokerCount" => operations::scale(app, ctx, &input),
+        "UpdateBrokerStorage" | "UpdateStorage" => storage::update(app, ctx, action, &input),
         "UpdateMonitoring" => logging::update(app, ctx, &input),
         "DeleteCluster" => {
             let arn = required(&input, "clusterArn")?;
@@ -710,6 +712,7 @@ async fn create_cluster(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<
                 .map(Vec::as_slice)
                 .unwrap_or_default();
             validate_network(&tx, ctx, subnets, groups)?;
+            storage::initialize(&mut info)?;
         }
         let properties = configuration_properties(&tx, ctx, input.get("configurationInfo"))?;
         let mut listeners = Vec::new();
