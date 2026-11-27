@@ -1,3 +1,4 @@
+mod policies;
 mod runtime;
 mod schedules;
 #[cfg(feature = "elbv2")]
@@ -387,6 +388,12 @@ pub(crate) fn handle(
     let mut db = app.store.lock()?;
     let tx = db.transaction()?;
     let result = match action {
+        "PutScalingPolicy" | "DescribePolicies" | "DeletePolicy" | "ExecutePolicy" => {
+            policies::handle(&tx, ctx, action, input)?
+        }
+        "DescribeAdjustmentTypes" => {
+            json!({"AdjustmentTypes":[{"AdjustmentType":"ChangeInCapacity"},{"AdjustmentType":"ExactCapacity"},{"AdjustmentType":"PercentChangeInCapacity"}]})
+        }
         "PutScheduledUpdateGroupAction" | "DeleteScheduledAction" | "DescribeScheduledActions" => {
             schedules::handle(&tx, ctx, action, input)?
         }
@@ -490,6 +497,7 @@ pub(crate) fn handle(
                             "Group still has instances or a scaling activity",
                         ));
                     }
+                    policies::delete_for_group(&tx, ctx, name)?;
                     internal["deleting"] = json!(true);
                     group["Status"] = json!("Delete in progress");
                     group["DesiredCapacity"] = json!(0);
@@ -503,12 +511,17 @@ pub(crate) fn handle(
                             "Terminate".into(),
                             "ReplaceUnhealthy".into(),
                             "ScheduledActions".into(),
+                            "AlarmNotification".into(),
                         ];
                     }
                     if processes.iter().any(|p| {
                         !matches!(
                             p.as_str(),
-                            "Launch" | "Terminate" | "ReplaceUnhealthy" | "ScheduledActions"
+                            "Launch"
+                                | "Terminate"
+                                | "ReplaceUnhealthy"
+                                | "ScheduledActions"
+                                | "AlarmNotification"
                         )
                     }) {
                         return Err(Error::unsupported("Scaling process"));
@@ -682,7 +695,7 @@ pub(crate) fn handle(
             json!({})
         }
         "DescribeScalingProcessTypes" => {
-            json!({"Processes":[{"ProcessName":"Launch"},{"ProcessName":"Terminate"},{"ProcessName":"ReplaceUnhealthy"},{"ProcessName":"ScheduledActions"}]})
+            json!({"Processes":[{"ProcessName":"Launch"},{"ProcessName":"Terminate"},{"ProcessName":"ReplaceUnhealthy"},{"ProcessName":"ScheduledActions"},{"ProcessName":"AlarmNotification"}]})
         }
         "DescribeTerminationPolicyTypes" => {
             json!({"TerminationPolicyTypes":["Default","OldestInstance","NewestInstance"]})

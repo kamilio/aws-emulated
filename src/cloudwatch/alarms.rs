@@ -192,11 +192,13 @@ fn put(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
                 ctx.account
             );
             let scaling = arn.starts_with(&scaling_prefix)
-                && (arn.contains(":resource/ecs/service/") || arn.contains(":resource/kafka/arn:"))
-                && arn.contains("/policyName/");
+                && ((arn.contains(":resource/ecs/service/")
+                    || arn.contains(":resource/kafka/arn:"))
+                    && arn.contains("/policyName/")
+                    || arn.contains(":autoScalingGroupName/") && arn.contains(":policyName/"));
             if !(arn.starts_with(&prefix) && arn.len() > prefix.len()) && !scaling {
                 return Err(Error::unsupported(
-                    "Only SNS and ECS/MSK Application Auto Scaling actions in the alarm's account and region are supported",
+                    "Only SNS, EC2 Auto Scaling and ECS/MSK Application Auto Scaling actions in the alarm's account and region are supported",
                 ));
             }
         }
@@ -837,12 +839,20 @@ pub fn tick(store: &Store) -> Result<(), Error> {
             }
         }
     }
-    #[cfg(any(feature = "sns", feature = "applicationautoscaling"))]
+    #[cfg(any(
+        feature = "sns",
+        feature = "applicationautoscaling",
+        feature = "autoscaling"
+    ))]
     deliver(&tx)?;
     tx.commit()?;
     Ok(())
 }
-#[cfg(any(feature = "sns", feature = "applicationautoscaling"))]
+#[cfg(any(
+    feature = "sns",
+    feature = "applicationautoscaling",
+    feature = "autoscaling"
+))]
 fn deliver(db: &Connection) -> Result<(), Error> {
     #[cfg(feature = "sns")]
     use sha2::{Digest, Sha256};
@@ -875,7 +885,22 @@ fn deliver(db: &Connection) -> Result<(), Error> {
             access_key: String::new(),
         };
         db.execute_batch("SAVEPOINT cloudwatch_action")?;
-        let result = if target.split(':').nth(2) == Some("autoscaling") {
+        let result = if target.split(':').nth(2) == Some("autoscaling")
+            && target.contains(":autoScalingGroupName/")
+        {
+            #[cfg(feature = "autoscaling")]
+            {
+                let event: Value = serde_json::from_str(&message)?;
+                crate::autoscaling_policy::execute(db, &ctx, &target, true, Some(&event["Alarm"]))
+            }
+            #[cfg(not(feature = "autoscaling"))]
+            {
+                Err(Error::new(
+                    "ServiceDisabled",
+                    "EC2 Auto Scaling is not enabled",
+                ))
+            }
+        } else if target.split(':').nth(2) == Some("autoscaling") {
             #[cfg(feature = "applicationautoscaling")]
             {
                 crate::applicationautoscaling::execute_policy(

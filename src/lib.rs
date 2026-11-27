@@ -65,6 +65,9 @@ pub mod tls;
 #[cfg(feature = "msk")]
 pub mod msk_storage;
 
+#[cfg(feature = "autoscaling")]
+pub mod autoscaling_policy;
+
 #[cfg(feature = "cloudwatch")]
 pub mod cloudwatch;
 
