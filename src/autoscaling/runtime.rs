@@ -9,7 +9,7 @@ struct Job {
     name: String,
     task: Value,
 }
-fn suspended(group: &Value, process: &str) -> bool {
+pub(super) fn suspended(group: &Value, process: &str) -> bool {
     group["SuspendedProcesses"]
         .as_array()
         .into_iter()
@@ -316,7 +316,38 @@ fn claim(app: &App) -> Result<Option<Job>, Error> {
             None
         };
         let id = uuid::Uuid::new_v4().to_string();
-        let task = if let Some(member) = terminate {
+        let refresh = refreshes::plan(&tx, &ctx, &mut group, &internal, now)?;
+        let task = if let Some(intent) = refresh {
+            match text(&intent, "kind") {
+                "launch" => {
+                    let mut selected = group.clone();
+                    selected["LaunchTemplate"] = intent["template"].clone();
+                    match prepare_launch(&tx, &ctx, &selected, &internal, &id, now) {
+                        Ok(mut task) => {
+                            task["refresh"] = intent["refresh"].clone();
+                            task["warmup"] = intent["warmup"].clone();
+                            Some(task)
+                        }
+                        Err(error) => {
+                            refreshes::delivered(&tx, &ctx, &intent, None, Some(&error.message))?;
+                            None
+                        }
+                    }
+                }
+                "terminate" => {
+                    let iid = required(&intent, "instance")?;
+                    for member in group["Instances"].as_array_mut().expect("instances") {
+                        if member["InstanceId"] == iid {
+                            member["LifecycleState"] = json!("Terminating");
+                        }
+                    }
+                    Some(
+                        json!({"kind":"terminate","id":id,"instance":iid,"request":{"InstanceId.1":iid},"refresh":intent["refresh"]}),
+                    )
+                }
+                _ => None,
+            }
+        } else if let Some(member) = terminate {
             let iid = required(member, "InstanceId")?;
             for member in group["Instances"].as_array_mut().expect("instances") {
                 if member["InstanceId"] == iid {
@@ -460,6 +491,7 @@ async fn deliver(app: &Arc<App>, job: Job) -> Result<(), Error> {
                 if let Some(failures) = internal["failedSubnets"].as_object_mut() {
                     failures.remove(text(&job.task, "subnet"));
                 }
+                refreshes::delivered(&tx, &job.ctx, &job.task, Some(id), None)?;
                 doc["Description"] = json!(format!("Launching a new EC2 instance: {id}"));
             } else {
                 let id = required(&job.task, "instance")?;
@@ -490,6 +522,13 @@ async fn deliver(app: &Arc<App>, job: Job) -> Result<(), Error> {
             doc["Progress"] = json!(100);
         }
         Err(error) => {
+            refreshes::delivered(
+                &tx,
+                &job.ctx,
+                &job.task,
+                None,
+                Some(&format!("{}: {}", error.code, error.message)),
+            )?;
             if job.task["kind"] == "launch" {
                 if !internal["failedSubnets"].is_object() {
                     internal["failedSubnets"] = json!({});

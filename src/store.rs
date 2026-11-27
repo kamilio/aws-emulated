@@ -140,6 +140,11 @@ impl Store {
             account TEXT NOT NULL,region TEXT NOT NULL,name TEXT NOT NULL,document TEXT NOT NULL,internal TEXT NOT NULL,
             PRIMARY KEY(account,region,name)
         );
+        CREATE TABLE IF NOT EXISTS autoscaling_refreshes (
+            id TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,group_name TEXT NOT NULL,document TEXT NOT NULL,internal TEXT NOT NULL,
+            FOREIGN KEY(account,region,group_name) REFERENCES autoscaling_groups(account,region,name) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS autoscaling_refresh_scope ON autoscaling_refreshes(account,region,group_name);
         CREATE TABLE IF NOT EXISTS autoscaling_activities (
             id TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,group_name TEXT NOT NULL,document TEXT NOT NULL
         );

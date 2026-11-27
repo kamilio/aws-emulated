@@ -1,4 +1,5 @@
 mod policies;
+mod refreshes;
 mod runtime;
 mod schedules;
 #[cfg(feature = "elbv2")]
@@ -388,6 +389,9 @@ pub(crate) fn handle(
     let mut db = app.store.lock()?;
     let tx = db.transaction()?;
     let result = match action {
+        "StartInstanceRefresh" | "DescribeInstanceRefreshes" | "CancelInstanceRefresh" => {
+            refreshes::handle(&tx, ctx, action, input)?
+        }
         "PutScalingPolicy" | "DescribePolicies" | "DeletePolicy" | "ExecutePolicy" => {
             policies::handle(&tx, ctx, action, input)?
         }
@@ -471,7 +475,10 @@ pub(crate) fn handle(
             }
             let previous_capacity = group["DesiredCapacity"].clone();
             match action {
-                "UpdateAutoScalingGroup" => configure(&tx, ctx, &mut group, input, false)?,
+                "UpdateAutoScalingGroup" => {
+                    refreshes::validate_update(&tx, ctx, name, input)?;
+                    configure(&tx, ctx, &mut group, input, false)?;
+                }
                 "SetDesiredCapacity" => {
                     required(input, "DesiredCapacity")?;
                     let desired = integer(input, "DesiredCapacity", 0, 0)?;
@@ -511,6 +518,7 @@ pub(crate) fn handle(
                             "Launch".into(),
                             "Terminate".into(),
                             "ReplaceUnhealthy".into(),
+                            "InstanceRefresh".into(),
                             "ScheduledActions".into(),
                             "AlarmNotification".into(),
                         ];
@@ -521,6 +529,7 @@ pub(crate) fn handle(
                             "Launch"
                                 | "Terminate"
                                 | "ReplaceUnhealthy"
+                                | "InstanceRefresh"
                                 | "ScheduledActions"
                                 | "AlarmNotification"
                         )
@@ -706,7 +715,7 @@ pub(crate) fn handle(
             json!({})
         }
         "DescribeScalingProcessTypes" => {
-            json!({"Processes":[{"ProcessName":"Launch"},{"ProcessName":"Terminate"},{"ProcessName":"ReplaceUnhealthy"},{"ProcessName":"ScheduledActions"},{"ProcessName":"AlarmNotification"}]})
+            json!({"Processes":[{"ProcessName":"Launch"},{"ProcessName":"Terminate"},{"ProcessName":"ReplaceUnhealthy"},{"ProcessName":"InstanceRefresh"},{"ProcessName":"ScheduledActions"},{"ProcessName":"AlarmNotification"}]})
         }
         "DescribeTerminationPolicyTypes" => {
             json!({"TerminationPolicyTypes":["Default","OldestInstance","NewestInstance"]})

@@ -171,6 +171,29 @@ pub(super) fn termination_deadline(
     }
     Ok(deadline)
 }
+pub(super) fn ready(
+    db: &Connection,
+    ctx: &Context,
+    group: &Value,
+    id: &str,
+) -> Result<bool, Error> {
+    for arn in ids(&group["TargetGroupARNs"]) {
+        let (_, private) = elbv2::load(db, ctx, "targetgroup", &arn)?;
+        if !private["targets"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|t| {
+                t["Target"]["Id"] == id
+                    && t.get("removeAt").is_none()
+                    && t["health"]["State"] == "healthy"
+            })
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
 pub(super) fn unhealthy(
     db: &Connection,
     ctx: &Context,
