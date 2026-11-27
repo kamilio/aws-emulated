@@ -36,6 +36,8 @@ def test_terraform_mock_cors_import_update_restart_destroy(emulator,tmp_path,pro
     assert call().json()=='updated' and call().headers['Access-Control-Allow-Origin']=='https://local.example'
     assert 'No changes' in run('plan','-detailed-exitcode')
     variables[-1]='-var=pattern=';run('apply','-auto-approve')
+    variables+=['-var=convert=false'];run('apply','-auto-approve')
+    assert 'No changes' in run('plan','-detailed-exitcode')
     process.kill();process.wait(timeout=10);start(emulator)
     assert call().status_code==200 and call().json()=='updated'
     assert 'No changes' in run('plan','-detailed-exitcode')

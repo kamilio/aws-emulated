@@ -119,7 +119,7 @@ def test_mock_openapi_roundtrip_and_response_control_atomicity(emulator,export_t
         error('BadRequestException',api.put_integration_response,**method_fields,statusCode=code)
         error('BadRequestException',api.put_method_response,**method_fields,statusCode=code)
     error('BadRequestException',api.put_integration_response,**fields,responseTemplates={'application/json':'x'*(300*1024+1)})
-    error('NotImplemented',api.put_integration_response,**fields,contentHandling='CONVERT_TO_TEXT')
+    error('BadRequestException',api.put_integration_response,**fields,contentHandling='UNKNOWN')
     for other in [client(endpoint,'apigateway',region='eu-west-1'),client(endpoint,'apigateway',account='111111111111')]:
         error('NotFoundException',other.get_integration_response,**fields)
     error('BadRequestException',api.update_integration_response,**fields,patchOperations=[{'op':'replace','path':'/selectionPattern','value':'['}])

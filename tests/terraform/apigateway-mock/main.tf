@@ -7,6 +7,7 @@ variable "endpoint" { type = string }
 variable "origin" { default = "*" }
 variable "message" { default = "first" }
 variable "pattern" { default = "" }
+variable "convert" { default = true }
 provider "aws" {
   region                      = "us-east-1"
   access_key                  = "test"
@@ -17,7 +18,8 @@ provider "aws" {
   endpoints { apigateway = var.endpoint }
 }
 resource "aws_api_gateway_rest_api" "application" {
-  name = "local-mock-cors"
+  name               = "local-mock-cors"
+  binary_media_types = var.convert ? ["*/*"] : []
 }
 resource "aws_api_gateway_method" "cors" {
   rest_api_id   = aws_api_gateway_rest_api.application.id
@@ -30,6 +32,7 @@ resource "aws_api_gateway_integration" "cors" {
   resource_id          = aws_api_gateway_rest_api.application.root_resource_id
   http_method          = aws_api_gateway_method.cors.http_method
   type                 = "MOCK"
+  content_handling     = var.convert ? "CONVERT_TO_TEXT" : null
   passthrough_behavior = "NEVER"
   request_templates    = { "application/json" = jsonencode({ statusCode = 200, message = var.message }) }
 }
@@ -46,6 +49,7 @@ resource "aws_api_gateway_integration_response" "cors" {
   http_method       = aws_api_gateway_method.cors.http_method
   status_code       = aws_api_gateway_method_response.cors.status_code
   selection_pattern = var.pattern
+  content_handling  = var.convert ? "CONVERT_TO_TEXT" : null
   response_parameters = {
     "method.response.header.Access-Control-Allow-Origin" = "'${var.origin}'"
   }
@@ -55,7 +59,7 @@ resource "aws_api_gateway_integration_response" "cors" {
 resource "aws_api_gateway_deployment" "release" {
   rest_api_id = aws_api_gateway_rest_api.application.id
   triggers = {
-    redeployment = sha1(jsonencode([aws_api_gateway_integration.cors.request_templates, aws_api_gateway_integration_response.cors.response_parameters, aws_api_gateway_integration_response.cors.response_templates, var.pattern]))
+    redeployment = sha1(jsonencode([aws_api_gateway_integration.cors.request_templates, aws_api_gateway_integration_response.cors.response_parameters, aws_api_gateway_integration_response.cors.response_templates, var.pattern, var.convert]))
   }
   lifecycle { create_before_destroy = true }
 }

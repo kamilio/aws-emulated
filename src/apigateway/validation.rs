@@ -143,10 +143,10 @@ pub(super) fn lambda_arn(uri: &str) -> Result<&str, Error> {
 pub(super) fn integration(value: &Value, method: &Value) -> Result<(), Error> {
     if !matches!(
         value["type"].as_str(),
-        Some("HTTP_PROXY" | "AWS_PROXY" | "MOCK")
+        Some("HTTP" | "HTTP_PROXY" | "AWS_PROXY" | "MOCK")
     ) {
         return Err(Error::unsupported(
-            "REST integration type; MOCK, HTTP_PROXY and Lambda AWS_PROXY are supported",
+            "REST integration type; MOCK, HTTP, HTTP_PROXY and Lambda AWS_PROXY are supported",
         ));
     }
     if value["type"] == "MOCK" {
@@ -159,7 +159,7 @@ pub(super) fn integration(value: &Value, method: &Value) -> Result<(), Error> {
     } else {
         verb(required(value, "httpMethod")?)?;
         let uri = required(value, "uri")?;
-        if value["type"] == "HTTP_PROXY" {
+        if matches!(value["type"].as_str(), Some("HTTP" | "HTTP_PROXY")) {
             let parsed = url::Url::parse(uri).map_err(|_| invalid("Invalid integration URI"))?;
             if !matches!(parsed.scheme(), "http" | "https")
                 || parsed.host_str().is_none()
@@ -191,12 +191,7 @@ pub(super) fn integration(value: &Value, method: &Value) -> Result<(), Error> {
     ) {
         return Err(invalid("Invalid passthrough behavior"));
     }
-    for key in [
-        "credentials",
-        "contentHandling",
-        "tlsConfig",
-        "integrationTarget",
-    ] {
+    for key in ["credentials", "tlsConfig", "integrationTarget"] {
         if value.get(key).is_some() {
             return Err(Error::unsupported(key));
         }
@@ -207,8 +202,13 @@ pub(super) fn integration(value: &Value, method: &Value) -> Result<(), Error> {
     {
         return Err(Error::unsupported("Streaming REST responses"));
     }
+    if matches!(value["type"].as_str(), Some("MOCK" | "HTTP")) {
+        content_handling(value)?;
+    } else if value.get("contentHandling").is_some() {
+        return Err(Error::unsupported("Proxy integration content handling"));
+    }
     templates(value, "requestTemplates")?;
-    if value["type"] != "MOCK"
+    if !matches!(value["type"].as_str(), Some("MOCK" | "HTTP"))
         && value["requestTemplates"]
             .as_object()
             .is_some_and(|v| !v.is_empty())
@@ -368,9 +368,18 @@ pub(super) fn patch(value: &mut Value, input: &Value, allowed: &[&str]) -> Resul
                 .remove("minimumCompressionSize");
             continue;
         }
+        // Terraform uses an empty string when removing integration contentHandling.
+        if parts == ["contentHandling"] && op["op"] == "replace" && op["value"] == "" {
+            value
+                .as_object_mut()
+                .expect("integration")
+                .remove("contentHandling");
+            continue;
+        }
         // Terraform clears these optional method fields with replace and no value.
         if parts.len() == 1
-            && ["requestValidatorId", "operationName"].contains(&parts[0].as_str())
+            && ["requestValidatorId", "operationName", "contentHandling"]
+                .contains(&parts[0].as_str())
             && op["op"] == "replace"
             && op["value"].is_null()
         {
@@ -463,9 +472,7 @@ pub(super) fn integration_response(value: &Value) -> Result<(), Error> {
             return Err(invalid("Unsupported or invalid selection pattern"));
         }
     }
-    if value.get("contentHandling").is_some() {
-        return Err(Error::unsupported("Integration response content handling"));
-    }
+    content_handling(value)?;
     templates(value, "responseTemplates")?;
     if let Some(parameters) = value.get("responseParameters") {
         for (target, source) in parameters
@@ -493,6 +500,16 @@ pub(super) fn integration_response(value: &Value) -> Result<(), Error> {
                 return Err(Error::unsupported("Response parameter expression"));
             }
         }
+    }
+    Ok(())
+}
+
+fn content_handling(value: &Value) -> Result<(), Error> {
+    if value
+        .get("contentHandling")
+        .is_some_and(|v| !matches!(v.as_str(), Some("CONVERT_TO_BINARY" | "CONVERT_TO_TEXT")))
+    {
+        return Err(invalid("Invalid content handling strategy"));
     }
     Ok(())
 }

@@ -176,7 +176,7 @@ impl JObject for AssignOnce {
     }
 }
 pub(super) struct Rendered {
-    pub body: String,
+    pub body: Vec<u8>,
     pub status: Option<u16>,
     pub headers: HeaderMap,
 }
@@ -291,7 +291,7 @@ pub(super) fn render(request: &Request<'_>, body: &str, source: &str) -> Result<
         }
     }
     Ok(Rendered {
-        body,
+        body: body.into_bytes(),
         status,
         headers,
     })

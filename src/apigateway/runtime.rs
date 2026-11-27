@@ -2,7 +2,7 @@ use super::*;
 #[cfg(feature = "lambda")]
 mod authorizer;
 mod cognito;
-mod mock;
+mod mapping;
 mod request_validation;
 mod template;
 #[cfg(feature = "lambda")]
@@ -97,14 +97,14 @@ pub async fn invoke(
         }
         request_validation::validate(&request,defined,&snapshot)?;
         let integration=defined.get("methodIntegration").ok_or_else(gateway)?;
-        if integration["type"]=="MOCK" {return mock::invoke(&request,defined,integration);}
+        if integration["type"]=="MOCK" {return mapping::mock(&request,&snapshot["api"],defined,integration);}
         let mut target=required(integration,"uri")?.to_owned();
         for (key,value) in stage["variables"].as_object().expect("variables") {target=target.replace(&format!("${{stageVariables.{key}}}"),value.as_str().expect("variable"));}
         if target.contains("${stageVariables."){return Err(gateway());}
         let timeout=Duration::from_millis(integration["timeoutInMillis"].as_u64().unwrap_or(29000));
         tokio::time::timeout(timeout,async{
             match integration["type"].as_str(){
-                Some("HTTP_PROXY")=>http(&request,integration,target).await,
+                Some("HTTP_PROXY"|"HTTP")=>http(&request,&snapshot["api"],defined,integration,target).await,
                 Some("AWS_PROXY")=>{
                     #[cfg(feature="lambda")]
                     {lambda(store,runtimes,&request,&snapshot["api"],&target).await}
@@ -248,14 +248,30 @@ fn mapped(request: &Request<'_>, source: &str, raw_path: bool) -> Option<String>
 }
 async fn http(
     request: &Request<'_>,
+    api: &Value,
+    method_definition: &Value,
     integration: &Value,
     mut target: String,
 ) -> Result<Response, Error> {
+    let proxy = integration["type"] == "HTTP_PROXY";
+    let body = if proxy {
+        request.body.clone()
+    } else {
+        Bytes::from(mapping::request_body(request, api, integration)?)
+    };
     let mut headers = HeaderMap::new();
     for (key, value) in request.headers {
-        if key != "host" && !crate::gateway::hop_header(key.as_str(), request.headers) {
+        if (proxy || key == "content-type")
+            && key != "host"
+            && !crate::gateway::hop_header(key.as_str(), request.headers)
+        {
             headers.append(key.clone(), value.clone());
         }
+    }
+    if !proxy {
+        headers
+            .entry("content-type")
+            .or_insert("application/json".parse().expect("content type"));
     }
     let mut query_mappings = Vec::new();
     for (key, source) in integration["requestParameters"]
@@ -289,7 +305,7 @@ async fn http(
         return Err(gateway());
     }
     let mut target = url::Url::parse(&target).map_err(|_| gateway())?;
-    if let Some(query) = request.uri.query() {
+    if proxy && let Some(query) = request.uri.query() {
         let query = target
             .query()
             .map(|base| format!("{base}&{query}"))
@@ -326,15 +342,25 @@ async fn http(
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|_| gateway())?;
-    crate::gateway::forward(
-        client
-            .request(method, target)
-            .headers(headers)
-            .body(request.body.clone()),
+    let response =
+        crate::gateway::forward(client.request(method, target).headers(headers).body(body)).await?;
+    if proxy {
+        return Ok(response);
+    }
+    let (parts, body) = response.into_parts();
+    let body = axum::body::to_bytes(body, LIMIT)
+        .await
+        .map_err(|_| gateway())?;
+    mapping::respond(
+        request,
+        api,
+        method_definition,
+        integration,
+        &body,
+        &parts.headers,
+        Some(parts.status.as_str()),
     )
-    .await
 }
-#[cfg(feature = "lambda")]
 fn binary(api: &Value, media: &str) -> bool {
     let media = media.split(';').next().unwrap_or_default().trim();
     api["binaryMediaTypes"]
