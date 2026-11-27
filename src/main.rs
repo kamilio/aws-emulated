@@ -389,6 +389,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         })
     };
+    #[cfg(feature = "logs")]
+    let log_subscriptions = {
+        let app = Arc::downgrade(&app);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_millis(100));
+            loop {
+                interval.tick().await;
+                let Some(app) = app.upgrade() else { break };
+                if let Err(error) = aws_mock::logs::deliver_subscriptions(&app.store) {
+                    tracing::error!(%error, "Log subscription delivery failed");
+                }
+            }
+        })
+    };
     #[cfg(feature = "firehose")]
     let firehose_worker = {
         let app = Arc::downgrade(&app);
@@ -836,6 +850,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     redrive_worker.abort();
     #[cfg(feature = "sqs")]
     let _ = redrive_worker.await;
+    #[cfg(feature = "logs")]
+    {
+        log_subscriptions.abort();
+        let _ = log_subscriptions.await;
+    }
     #[cfg(feature = "firehose")]
     {
         firehose_worker.abort();

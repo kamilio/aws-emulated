@@ -255,6 +255,18 @@ impl Store {
                 message TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS logs_event_order ON logs_events(stream_id,timestamp,ingested,id);
+            CREATE TABLE IF NOT EXISTS logs_subscription_filters (
+                group_id TEXT NOT NULL REFERENCES logs_groups(id) ON DELETE CASCADE,
+                name TEXT NOT NULL,document TEXT NOT NULL,disabled_until INTEGER NOT NULL DEFAULT 0,last_error TEXT,
+                PRIMARY KEY(group_id,name)
+            );
+            CREATE TABLE IF NOT EXISTS logs_subscription_pending (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,group_id TEXT NOT NULL,name TEXT NOT NULL,
+                destination TEXT NOT NULL,partition_key TEXT NOT NULL,payload BLOB NOT NULL,
+                created INTEGER NOT NULL,available INTEGER NOT NULL,attempts INTEGER NOT NULL DEFAULT 0,last_error TEXT,
+                FOREIGN KEY(group_id,name) REFERENCES logs_subscription_filters(group_id,name) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS logs_subscription_order ON logs_subscription_pending(group_id,name,partition_key,id);
             CREATE TABLE IF NOT EXISTS logs_metric_filters (
                 group_id TEXT NOT NULL REFERENCES logs_groups(id) ON DELETE CASCADE,
                 name TEXT NOT NULL,

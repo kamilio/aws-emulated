@@ -1,0 +1,302 @@
+use super::*;
+mod delivery;
+pub use delivery::tick;
+
+fn target<'a>(ctx: &Context, arn: &'a str) -> Result<(&'a str, &'a str), Error> {
+    let parts: Vec<_> = arn.splitn(6, ':').collect();
+    if parts.len() != 6
+        || parts[0] != "arn"
+        || parts[1] != ctx.partition()
+        || parts[3] != ctx.region
+        || parts[4] != ctx.account
+    {
+        return Err(invalid(
+            "Subscription destinations must belong to this account and region",
+        ));
+    }
+    let prefix = match parts[2] {
+        "kinesis" => "stream/",
+        "firehose" => "deliverystream/",
+        "lambda" => "function:",
+        _ => return Err(Error::unsupported("Logs subscription destination type")),
+    };
+    let name = parts[5]
+        .strip_prefix(prefix)
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| invalid("Invalid destination ARN"))?;
+    Ok((parts[2], name))
+}
+fn validate_destination(_db: &Connection, ctx: &Context, arn: &str) -> Result<(), Error> {
+    match target(ctx, arn)? {
+        #[cfg(feature = "kinesis")]
+        ("kinesis", name) => {
+            let exists:bool=_db.query_row("SELECT EXISTS(SELECT 1 FROM kinesis_streams WHERE account=?1 AND region=?2 AND name=?3 AND json_extract(document,'$.StreamStatus')='ACTIVE')",params![ctx.account,ctx.region,name],|r|r.get(0))?;
+            if !exists {
+                return Err(invalid("Create an active Kinesis destination first"));
+            }
+            Ok(())
+        }
+        #[cfg(feature = "firehose")]
+        ("firehose", name) => {
+            let exists:bool=_db.query_row("SELECT EXISTS(SELECT 1 FROM firehose_streams WHERE account=?1 AND region=?2 AND name=?3 AND json_extract(document,'$.DeliveryStreamType')='DirectPut')",params![ctx.account,ctx.region,name],|r|r.get(0))?;
+            if !exists {
+                return Err(invalid("Create a DirectPut Firehose destination first"));
+            }
+            Ok(())
+        }
+        #[cfg(feature = "lambda")]
+        ("lambda", _) => crate::lambda::validate_event_target(_db, ctx, arn),
+        (kind, _) => Err(Error::unsupported(&format!(
+            "Logs subscription requires the {kind} module"
+        ))),
+    }
+}
+
+pub(super) fn handle(
+    db: &Connection,
+    ctx: &Context,
+    action: &str,
+    input: &Value,
+) -> Result<Value, Error> {
+    let (group_id, _) = group(db, ctx, required(input, "logGroupName")?)?;
+    if action == "DescribeSubscriptionFilters" {
+        let prefix = optional(input, "filterNamePrefix")?.unwrap_or("");
+        let mut stmt = db.prepare(
+            "SELECT name,document FROM logs_subscription_filters WHERE group_id=?1 ORDER BY name",
+        )?;
+        let mut values = Vec::new();
+        for row in stmt.query_map([&group_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })? {
+            let (name, raw) = row?;
+            if name.starts_with(prefix) {
+                values.push((name, serde_json::from_str(&raw)?));
+            }
+        }
+        return page(
+            ctx,
+            action,
+            input,
+            &group_id,
+            values,
+            "subscriptionFilters",
+            false,
+        );
+    }
+    let name = required(input, "filterName")?;
+    if name.chars().count() > 512 || name.contains([':', '*']) {
+        return Err(invalid("Invalid filterName"));
+    }
+    if action == "DeleteSubscriptionFilter" {
+        if db.execute(
+            "DELETE FROM logs_subscription_filters WHERE group_id=?1 AND name=?2",
+            params![group_id, name],
+        )? == 0
+        {
+            return Err(not_found());
+        }
+        return Ok(json!({}));
+    }
+    let pattern =
+        optional(input, "filterPattern")?.ok_or_else(|| invalid("filterPattern is required"))?;
+    filter::Pattern::parse(pattern)?;
+    if boolean(input, "applyOnTransformedLogs", false)? {
+        return Err(Error::unsupported("Log transformers"));
+    }
+    for key in ["emitSystemFields", "fieldSelectionCriteria"] {
+        if input.get(key).is_some() {
+            return Err(Error::unsupported(&format!("Subscription {key}")));
+        }
+    }
+    let arn = required(input, "destinationArn")?;
+    let (kind, _) = target(ctx, arn)?;
+    let distribution = optional(input, "distribution")?.unwrap_or("ByLogStream");
+    if !["ByLogStream", "Random"].contains(&distribution) {
+        return Err(invalid("Invalid distribution"));
+    }
+    if kind != "kinesis" && distribution != "ByLogStream" {
+        return Err(invalid(
+            "Random distribution requires a Kinesis destination",
+        ));
+    }
+    let role = optional(input, "roleArn")?;
+    let role_prefix = format!("arn:{}:iam::{}:role/", ctx.partition(), ctx.account);
+    if role.is_some_and(|v| !v.starts_with(&role_prefix) || v.len() <= role_prefix.len())
+        || (kind != "lambda" && role.is_none())
+    {
+        return Err(invalid(
+            "A local account roleArn is required for stream destinations",
+        ));
+    }
+    validate_destination(db, ctx, arn)?;
+    let old: Option<String> = db
+        .query_row(
+            "SELECT document FROM logs_subscription_filters WHERE group_id=?1 AND name=?2",
+            params![group_id, name],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if old.is_none()
+        && db.query_row(
+            "SELECT count(*) FROM logs_subscription_filters WHERE group_id=?1",
+            [&group_id],
+            |r| r.get::<_, i64>(0),
+        )? >= 5
+    {
+        return Err(Error::new(
+            "LimitExceededException",
+            "At most five subscription filters per log group",
+        ));
+    }
+    if pattern.contains('%') {
+        let count:i64=db.query_row("SELECT (SELECT count(*) FROM logs_subscription_filters WHERE group_id=?1 AND name<>?2 AND instr(json_extract(document,'$.filterPattern'),'%')>0)+(SELECT count(*) FROM logs_metric_filters WHERE group_id=?1 AND instr(json_extract(document,'$.filterPattern'),'%')>0)",params![group_id,name],|r|r.get(0))?;
+        if count >= 5 {
+            return Err(Error::new(
+                "LimitExceededException",
+                "At most five regex filters per log group",
+            ));
+        }
+    }
+    let creation = old
+        .as_ref()
+        .map(|v| serde_json::from_str::<Value>(v))
+        .transpose()?
+        .and_then(|v| v["creationTime"].as_i64())
+        .unwrap_or_else(now);
+    let mut doc = json!({"filterName":name,"logGroupName":required(input,"logGroupName")?,"filterPattern":pattern,"destinationArn":arn,"distribution":distribution,"creationTime":creation});
+    if let Some(role) = role {
+        doc["roleArn"] = json!(role);
+    }
+    if input.get("applyOnTransformedLogs").is_some() {
+        doc["applyOnTransformedLogs"] = json!(false);
+    }
+    db.execute("INSERT INTO logs_subscription_filters(group_id,name,document) VALUES(?1,?2,?3) ON CONFLICT(group_id,name) DO UPDATE SET document=excluded.document,disabled_until=0,last_error=NULL",params![group_id,name,doc.to_string()])?;
+    Ok(json!({}))
+}
+
+pub(super) fn ingest(
+    db: &Connection,
+    ctx: &Context,
+    group_id: &str,
+    group_name: &str,
+    stream: &str,
+    events: &[Value],
+) -> Result<(), Error> {
+    if events.is_empty() {
+        return Ok(());
+    }
+    let mut stmt=db.prepare("SELECT document FROM logs_subscription_filters WHERE group_id=?1 AND disabled_until<=?2 ORDER BY name")?;
+    let configs = stmt
+        .query_map(params![group_id, now()], |r| r.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    for raw in configs {
+        let config: Value = serde_json::from_str(&raw)?;
+        #[cfg(feature = "lambda")]
+        if own_lambda_output(
+            db,
+            ctx,
+            required(&config, "destinationArn")?,
+            group_name,
+            stream,
+        )? {
+            continue;
+        }
+
+        let pattern = filter::Pattern::parse(
+            optional(&config, "filterPattern")?.ok_or_else(|| invalid("Missing filterPattern"))?,
+        )?;
+        let matched = events
+            .iter()
+            .filter(|v| pattern.matches(v["message"].as_str().expect("log message")))
+            .cloned()
+            .collect::<Vec<_>>();
+        if matched.is_empty() {
+            continue;
+        }
+        let name = required(&config, "filterName")?;
+        let partition = if config["distribution"] == "Random" {
+            uuid::Uuid::new_v4().to_string()
+        } else {
+            // Log stream names can exceed Kinesis's partition-key limit.
+            use sha2::{Digest, Sha256};
+            format!("{:x}", Sha256::digest(format!("{group_id}\0{stream}")))
+        };
+        let envelope = json!({"owner":ctx.account,"logGroup":group_name,"logStream":stream,"subscriptionFilters":[name],"messageType":"DATA_MESSAGE","logEvents":[]});
+        queue(
+            db,
+            group_id,
+            name,
+            required(&config, "destinationArn")?,
+            &partition,
+            &envelope,
+            &matched,
+        )?;
+    }
+    Ok(())
+}
+// Bound compressed envelopes for Kinesis/Firehose and base64-wrapped async Lambda calls.
+fn queue(
+    db: &Connection,
+    group: &str,
+    name: &str,
+    destination: &str,
+    partition: &str,
+    envelope: &Value,
+    events: &[Value],
+) -> Result<(), Error> {
+    use std::io::Write;
+    let mut message = envelope.clone();
+    message["logEvents"] = json!(events);
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder
+        .write_all(&serde_json::to_vec(&message)?)
+        .map_err(|_| Error::internal("Log subscription compression failed"))?;
+    let bytes = encoder
+        .finish()
+        .map_err(|_| Error::internal("Log subscription compression failed"))?;
+    if bytes.len() > 750 * 1024 && events.len() > 1 {
+        let middle = events.len() / 2;
+        queue(
+            db,
+            group,
+            name,
+            destination,
+            partition,
+            envelope,
+            &events[..middle],
+        )?;
+        return queue(
+            db,
+            group,
+            name,
+            destination,
+            partition,
+            envelope,
+            &events[middle..],
+        );
+    }
+    db.execute("INSERT INTO logs_subscription_pending(group_id,name,destination,partition_key,payload,created,available) VALUES(?1,?2,?3,?4,?5,?6,?6)",params![group,name,destination,partition,bytes,now()])?;
+    Ok(())
+}
+
+#[cfg(feature = "lambda")]
+fn own_lambda_output(
+    db: &Connection,
+    ctx: &Context,
+    arn: &str,
+    group: &str,
+    stream: &str,
+) -> Result<bool, Error> {
+    let (kind, resource) = target(ctx, arn)?;
+    if kind != "lambda" {
+        return Ok(false);
+    }
+    let function = resource.split(':').next().expect("function name");
+    let tail = stream.rsplit('/').next().unwrap_or(stream);
+    if !(group == format!("/aws/lambda/{function}") && tail.starts_with('['))
+        && !tail.starts_with(&format!("{function}["))
+    {
+        return Ok(false);
+    }
+    Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM lambda_log_sources WHERE account=?1 AND region=?2 AND log_group=?3 AND log_stream=?4)",params![ctx.account,ctx.region,group,stream],|r|r.get(0))?)
+}

@@ -1064,7 +1064,8 @@ fn precondition(message: &str) -> Error {
     feature = "eventbridge",
     feature = "scheduler",
     feature = "s3",
-    feature = "sns"
+    feature = "sns",
+    feature = "logs"
 ))]
 pub(crate) fn enqueue_event(
     db: &Connection,
@@ -1082,7 +1083,7 @@ pub(crate) fn enqueue_event(
     events::enqueue(db, ctx, &name, &version, &executed, payload)
 }
 
-#[cfg(feature = "s3")]
+#[cfg(any(feature = "s3", feature = "logs"))]
 pub(crate) fn validate_event_target(
     db: &Connection,
     ctx: &Context,

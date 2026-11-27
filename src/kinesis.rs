@@ -222,7 +222,7 @@ fn stream_mode(input: &Value) -> Result<&str, Error> {
 }
 
 /// Insert a record in the caller's transaction, together with its delivery acknowledgement.
-#[cfg(any(feature = "eventbridge", feature = "scheduler"))]
+#[cfg(any(feature = "eventbridge", feature = "scheduler", feature = "logs"))]
 pub(crate) fn put_record(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
     records::put(db, &load(db, ctx, input)?, "PutRecord", input)
 }

@@ -56,12 +56,24 @@ pub(super) fn put(db: &Connection, ctx: &Context, input: &Value) -> Result<Value
     {
         return Err(invalid("Valid log events cannot span more than 24 hours"));
     }
+    let mut subscription_events = Vec::with_capacity(accepted.len());
     for (time, message) in &accepted {
         db.execute(
             "INSERT INTO logs_events(stream_id,timestamp,ingested,message) VALUES(?1,?2,?3,?4)",
             params![id, time, now, message],
         )?;
+        subscription_events.push(
+            json!({"id":db.last_insert_rowid().to_string(),"timestamp":time,"message":message}),
+        );
     }
+    super::subscriptions::ingest(
+        db,
+        ctx,
+        &group_id,
+        required(&group, "logGroupName")?,
+        required(input, "logStreamName")?,
+        &subscription_events,
+    )?;
     if let (Some(first), Some(last)) = (accepted.first(), accepted.last()) {
         metadata["firstEventTimestamp"] = json!(
             metadata["firstEventTimestamp"]

@@ -6,6 +6,8 @@ use serde_json::{Value, json};
 mod events;
 mod filter;
 mod metrics;
+mod subscriptions;
+pub use subscriptions::tick as deliver_subscriptions;
 
 /// Open CloudWatch Logs without enabling other service modules.
 pub fn router(
@@ -258,6 +260,9 @@ pub fn dispatch(
         "TestMetricFilter" => filter::test(input)?,
         "PutMetricFilter" | "DescribeMetricFilters" | "DeleteMetricFilter" => {
             metrics::handle(db, ctx, action, input)?
+        }
+        "PutSubscriptionFilter" | "DescribeSubscriptionFilters" | "DeleteSubscriptionFilter" => {
+            subscriptions::handle(db, ctx, action, input)?
         }
         "GetLogEvents" | "FilterLogEvents" => events::read(db, ctx, action, input)?,
         _ => return Err(Error::unsupported(action)),

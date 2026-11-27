@@ -176,7 +176,12 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
     tx.commit()?;
     Ok(output)
 }
-fn dispatch(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
+pub(crate) fn dispatch(
+    db: &Connection,
+    ctx: &Context,
+    action: &str,
+    input: &Value,
+) -> Result<Value, Error> {
     if action == "ListDeliveryStreams" {
         let limit = number(input, "Limit", 10, 1, 10000)? as usize;
         if input.get("DeliveryStreamType").is_some_and(|v| {

@@ -185,11 +185,11 @@ pub(super) fn handle(
         optional(input, "filterPattern")?.ok_or_else(|| invalid("filterPattern is required"))?;
     let pattern = filter::Pattern::parse(source)?;
     if source.contains('%') {
-        let count: i64 = db.query_row("SELECT count(*) FROM logs_metric_filters WHERE group_id=?1 AND name<>?2 AND instr(json_extract(document,'$.filterPattern'),'%')>0",params![id,name],|r|r.get(0))?;
+        let count: i64 = db.query_row("SELECT (SELECT count(*) FROM logs_metric_filters WHERE group_id=?1 AND name<>?2 AND instr(json_extract(document,'$.filterPattern'),'%')>0)+(SELECT count(*) FROM logs_subscription_filters WHERE group_id=?1 AND instr(json_extract(document,'$.filterPattern'),'%')>0)",params![id,name],|r|r.get(0))?;
         if count >= 5 {
             return Err(Error::new(
                 "LimitExceededException",
-                "At most five regex metric filters per group",
+                "At most five regex filters per log group",
             ));
         }
     }
