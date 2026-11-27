@@ -16,6 +16,10 @@ fn service(name: &str) -> Result<(&'static str, &'static str), Error> {
             "AWSServiceRoleForApplicationAutoScaling_ECSService",
             "AWSApplicationAutoscalingECSServicePolicy",
         )),
+        "kafka.application-autoscaling.amazonaws.com" => Ok((
+            "AWSServiceRoleForApplicationAutoScaling_KafkaCluster",
+            "AWSApplicationAutoscalingKafkaClusterPolicy",
+        )),
         "ecs.amazonaws.com" => Ok(("AWSServiceRoleForECS", "AmazonECSServiceRolePolicy")),
         "elasticloadbalancing.amazonaws.com" => Ok((
             "AWSServiceRoleForElasticLoadBalancing",
@@ -216,7 +220,8 @@ fn usage(db: &Connection, ctx: &Context, role: &Value) -> Result<Vec<Value>, Err
             "SELECT region,document FROM autoscaling_groups WHERE account=?1",
             "AutoScalingGroupARN",
         ),
-        "ecs.application-autoscaling.amazonaws.com" => (
+        "ecs.application-autoscaling.amazonaws.com"
+        | "kafka.application-autoscaling.amazonaws.com" => (
             "application_scaling_targets",
             "SELECT region,document FROM application_scaling_targets WHERE account=?1",
             "ScalableTargetARN",
@@ -273,6 +278,9 @@ fn usage(db: &Connection, ctx: &Context, role: &Value) -> Result<Vec<Value>, Err
         }
         let document: Value = serde_json::from_str(&document)?;
         if table == "autoscaling_groups" && document["ServiceLinkedRoleARN"] != role["Arn"] {
+            continue;
+        }
+        if table == "application_scaling_targets" && document["RoleARN"] != role["Arn"] {
             continue;
         }
         regions

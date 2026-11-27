@@ -152,6 +152,11 @@ pub(super) fn handle(
     input: &Value,
 ) -> Result<Value, Error> {
     scope(input, action != "DescribeScheduledActions")?;
+    if input["ServiceNamespace"] == "kafka" {
+        return Err(invalid(
+            "MSK supports target tracking, not scheduled scaling",
+        ));
+    }
     if action == "DescribeScheduledActions" {
         let resource = input
             .get("ResourceId")

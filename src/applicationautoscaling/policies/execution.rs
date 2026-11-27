@@ -39,6 +39,9 @@ pub(crate) fn execute_policy(
     let movement: Value = serde_json::from_str(&movement)?;
     let resource = required(&policy, "ResourceId")?;
     let target = load(db, ctx, resource)?;
+    if policy["ServiceNamespace"] == "kafka" {
+        return kafka_policy(db, ctx, &policy, &target, event, batch);
+    }
     let current = service(db, ctx, resource)?;
     let tracking = policy["PolicyType"] == "TargetTrackingScaling";
     let configuration = &policy[if tracking {
@@ -208,6 +211,75 @@ pub(crate) fn execute_policy(
         db.execute("UPDATE application_scaling_policies SET movement='{}' WHERE account=?1 AND region=?2 AND resource=?3 AND json_extract(movement,'$.from')>json_extract(movement,'$.to')",params![ctx.account,ctx.region,resource])?;
     }
     db.execute("UPDATE application_scaling_policies SET movement=?4 WHERE account=?1 AND region=?2 AND arn=?3",params![ctx.account,ctx.region,arn,decision.to_string()])?;
+    db.execute("INSERT INTO application_scaling_decisions(account,region,resource,document) VALUES(?1,?2,?3,?4) ON CONFLICT(account,region,resource) DO UPDATE SET document=excluded.document",params![ctx.account,ctx.region,resource,decision.to_string()])?;
+    Ok(())
+}
+
+fn kafka_policy(
+    db: &Connection,
+    ctx: &Context,
+    policy: &Value,
+    target: &Value,
+    event: &Value,
+    batch: &str,
+) -> Result<(), Error> {
+    let resource = required(policy, "ResourceId")?;
+    let current = kafka::capacity(db, ctx, resource)?;
+    let min = capacity(target, "MinCapacity")?;
+    let max = capacity(target, "MaxCapacity")?;
+    let cause = format!(
+        "CloudWatch alarm {} invoked policy {}",
+        required(&event["Alarm"], "AlarmName")?,
+        required(policy, "PolicyName")?
+    );
+    let skip = |message: &str, code: &str| {
+        activity(
+            db,
+            ctx,
+            resource,
+            json!({"Description":cause,"Cause":cause,"StatusCode":"Unfulfilled","StatusMessage":message,
+        "NotScaledReasons":[{"Code":code,"CurrentCapacity":current,"MinCapacity":min,"MaxCapacity":max}]}),
+        )
+    };
+    if target["SuspendedState"]["DynamicScalingOutSuspended"] == true {
+        return skip(
+            "Dynamic scaling is suspended",
+            "TargetServicePutResourceAsUnscalable",
+        );
+    }
+    let Some(requested) = tracking::requested(db, ctx, policy, &event["Alarm"], current)? else {
+        return skip(
+            "The managed storage alarm is not breached",
+            "AlreadyAtDesiredCapacity",
+        );
+    };
+    let requested = requested.clamp(min, max);
+    if requested <= current {
+        return skip(
+            "MSK storage is already at its maximum capacity",
+            "AlreadyAtMaxCapacity",
+        );
+    }
+    let last: Option<String> = db.query_row("SELECT json_extract(info,'$.endTime') FROM msk_operations WHERE account=?1 AND region=?2 AND cluster_arn=?3 AND json_extract(info,'$.operationState')='UPDATE_COMPLETE' AND json_extract(info,'$.operationType') IN ('UPDATE_BROKER_STORAGE','UPDATE_STORAGE') AND json_extract(info,'$.targetClusterInfo.brokerEBSVolumeInfo[0].volumeSizeGB')>json_extract(info,'$.sourceClusterInfo.brokerEBSVolumeInfo[0].volumeSizeGB') ORDER BY rowid DESC LIMIT 1",
+        params![ctx.account,ctx.region,resource],|row| row.get(0)).optional()?;
+    let cooldown = policy["TargetTrackingScalingPolicyConfiguration"]["ScaleOutCooldown"]
+        .as_f64()
+        .unwrap_or(300.0)
+        .max(21600.0);
+    if let Some(last) = last {
+        let last = chrono::DateTime::parse_from_rfc3339(&last)
+            .map_err(|e| Error::internal(e.to_string()))?
+            .timestamp_millis() as f64
+            / 1000.0;
+        if last + cooldown > now() {
+            return skip(
+                "MSK storage expansion is in its six-hour minimum cooldown",
+                "AutoScalingAnticipatedFlapping",
+            );
+        }
+    }
+    kafka::resize(db, ctx, resource, requested, &cause)?;
+    let decision = json!({"policy":policy["PolicyARN"],"from":current,"to":requested,"until":now()+cooldown,"event":event["EventId"],"batch":batch});
     db.execute("INSERT INTO application_scaling_decisions(account,region,resource,document) VALUES(?1,?2,?3,?4) ON CONFLICT(account,region,resource) DO UPDATE SET document=excluded.document",params![ctx.account,ctx.region,resource,decision.to_string()])?;
     Ok(())
 }

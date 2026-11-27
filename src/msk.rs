@@ -24,11 +24,12 @@ use std::{
 use tokio::process::{Child, Command};
 
 mod logging;
+#[cfg(feature = "cloudwatch")]
+mod metrics;
 mod operations;
 mod policy;
 pub mod scram;
 mod serverless;
-mod storage;
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Broker {
@@ -606,7 +607,6 @@ pub async fn handle(
         "ListScramSecrets" => scram::list(app, ctx, &input),
         "UpdateClusterConfiguration" => operations::update(app, ctx, &input),
         "UpdateBrokerCount" => operations::scale(app, ctx, &input),
-        "UpdateBrokerStorage" | "UpdateStorage" => storage::update(app, ctx, action, &input),
         "UpdateMonitoring" => logging::update(app, ctx, &input),
         "DeleteCluster" => {
             let arn = required(&input, "clusterArn")?;
@@ -712,7 +712,7 @@ async fn create_cluster(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<
                 .map(Vec::as_slice)
                 .unwrap_or_default();
             validate_network(&tx, ctx, subnets, groups)?;
-            storage::initialize(&mut info)?;
+            aws_mock::msk_storage::initialize(&mut info)?;
         }
         let properties = configuration_properties(&tx, ctx, input.get("configurationInfo"))?;
         let mut listeners = Vec::new();
@@ -1476,6 +1476,9 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
                 json!({})
             })
         }
+        "UpdateBrokerStorage" | "UpdateStorage" => {
+            aws_mock::msk_storage::update(&tx, ctx, action, input)
+        }
         "ListKafkaVersions" => {
             if let Some(value) = input.get("maxResults") {
                 value
@@ -1688,6 +1691,10 @@ pub async fn monitor(app: std::sync::Weak<App>) {
         #[cfg(feature = "logs")]
         if let Err(error) = logging::tick(&app) {
             tracing::warn!(%error,"Cannot collect MSK broker logs");
+        }
+        #[cfg(feature = "cloudwatch")]
+        if let Err(error) = metrics::tick(&app) {
+            tracing::warn!(%error,"Cannot collect MSK disk utilization");
         }
     }
 }

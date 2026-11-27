@@ -1,4 +1,5 @@
-//! Persistent Application Auto Scaling targets for local ECS services.
+//! Persistent Application Auto Scaling for ECS services and MSK broker storage.
+mod kafka;
 mod policies;
 #[cfg(feature = "cloudwatch")]
 pub(crate) use policies::execute_policy;
@@ -29,15 +30,36 @@ fn required<'a>(input: &'a Value, field: &str) -> Result<&'a str, Error> {
         .ok_or_else(|| invalid(format!("{field} is required")))
 }
 fn scope(input: &Value, dimension_required: bool) -> Result<(), Error> {
-    if required(input, "ServiceNamespace")? != "ecs" {
-        return Err(invalid("Only the ecs service namespace is supported"));
-    }
+    let dimension = match required(input, "ServiceNamespace")? {
+        "ecs" => DIMENSION,
+        "kafka" => kafka::DIMENSION,
+        _ => {
+            return Err(invalid(
+                "Only ecs and kafka service namespaces are supported",
+            ));
+        }
+    };
     if (dimension_required || input.get("ScalableDimension").is_some())
-        && input["ScalableDimension"] != DIMENSION
+        && input["ScalableDimension"] != dimension
     {
-        return Err(invalid("Only ecs:service:DesiredCount is supported"));
+        return Err(invalid("ScalableDimension does not match ServiceNamespace"));
     }
     Ok(())
+}
+fn validate_resource(namespace: &str, resource: &str) -> Result<(), Error> {
+    if namespace == "kafka" {
+        kafka::name(resource)?;
+    } else {
+        parts(resource)?;
+    }
+    Ok(())
+}
+fn resource_scope(resource: &str) -> (&'static str, &'static str) {
+    if resource.starts_with("arn:") {
+        ("kafka", kafka::DIMENSION)
+    } else {
+        ("ecs", DIMENSION)
+    }
 }
 fn parts(resource: &str) -> Result<(&str, &str), Error> {
     let fields: Vec<_> = resource.split('/').collect();
@@ -57,6 +79,7 @@ fn parts(resource: &str) -> Result<(&str, &str), Error> {
     }
     Ok((fields[1], fields[2]))
 }
+#[cfg(feature = "ecs")]
 fn service(db: &Connection, ctx: &Context, resource: &str) -> Result<Value, Error> {
     let (cluster, name) = parts(resource)?;
     let cluster = format!(
@@ -76,6 +99,10 @@ fn service(db: &Connection, ctx: &Context, resource: &str) -> Result<Value, Erro
         return Err(invalid("ECS service is not active"));
     }
     Ok(document)
+}
+#[cfg(not(feature = "ecs"))]
+fn service(_db: &Connection, _ctx: &Context, _resource: &str) -> Result<Value, Error> {
+    Err(Error::unsupported("ECS scaling requires the ECS module"))
 }
 fn load(db: &Connection, ctx: &Context, resource: &str) -> Result<Value, Error> {
     let value:Option<String>=db.query_row("SELECT document FROM application_scaling_targets WHERE account=?1 AND region=?2 AND resource=?3",params![ctx.account,ctx.region,resource],|r|r.get(0)).optional()?;
@@ -97,10 +124,15 @@ fn tags(value: &Value) -> Result<Value, Error> {
     Ok(value.clone())
 }
 fn capacity(value: &Value, field: &str) -> Result<u64, Error> {
+    let (min, max) = if value["ServiceNamespace"] == "kafka" {
+        (1, 16384)
+    } else {
+        (0, 10000)
+    };
     value[field]
         .as_u64()
-        .filter(|v| *v <= 10000)
-        .ok_or_else(|| invalid(format!("{field} must be between zero and 10000")))
+        .filter(|v| (min..=max).contains(v))
+        .ok_or_else(|| invalid(format!("{field} must be between {min} and {max}")))
 }
 fn page(
     ctx: &Context,
@@ -165,11 +197,25 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
         "RegisterScalableTarget" => {
             scope(input, true)?;
             let resource = required(input, "ResourceId")?;
-            let current = service(&tx, ctx, resource)?;
+            let namespace = required(input, "ServiceNamespace")?;
+            validate_resource(namespace, resource)?;
+            let is_kafka = namespace == "kafka";
+            let desired = if is_kafka {
+                kafka::capacity(&tx, ctx, resource)?
+            } else {
+                service(&tx, ctx, resource)?["desiredCount"]
+                    .as_u64()
+                    .expect("service capacity")
+            };
+            let (principal, role_name) = if is_kafka {
+                (kafka::PRINCIPAL, kafka::ROLE)
+            } else {
+                (PRINCIPAL, ROLE)
+            };
             let previous:Option<(String,String)>=tx.query_row("SELECT document,tags FROM application_scaling_targets WHERE account=?1 AND region=?2 AND resource=?3",params![ctx.account,ctx.region,resource],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
             let exists = previous.is_some();
             let role = format!(
-                "arn:{}:iam::{}:role/aws-service-role/{PRINCIPAL}/{ROLE}",
+                "arn:{}:iam::{}:role/aws-service-role/{principal}/{role_name}",
                 ctx.partition(),
                 ctx.account
             );
@@ -179,7 +225,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                     serde_json::from_str::<Value>(&tags)?,
                 ),
                 None => (
-                    json!({"ServiceNamespace":"ecs","ResourceId":resource,"ScalableDimension":DIMENSION,"RoleARN":role,"CreationTime":now(),"ScalableTargetARN":format!("arn:{}:application-autoscaling:{}:{}:scalable-target/{}",ctx.partition(),ctx.region,ctx.account,uuid::Uuid::new_v4().simple()),"SuspendedState":{"DynamicScalingInSuspended":false,"DynamicScalingOutSuspended":false,"ScheduledScalingSuspended":false}}),
+                    json!({"ServiceNamespace":namespace,"ResourceId":resource,"ScalableDimension":input["ScalableDimension"],"RoleARN":role,"CreationTime":now(),"ScalableTargetARN":format!("arn:{}:application-autoscaling:{}:{}:scalable-target/{}",ctx.partition(),ctx.region,ctx.account,uuid::Uuid::new_v4().simple()),"SuspendedState":{"DynamicScalingInSuspended":false,"DynamicScalingOutSuspended":false,"ScheduledScalingSuspended":false}}),
                     json!({}),
                 ),
             };
@@ -195,7 +241,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
             }
             if input.get("RoleARN").is_some_and(|v| v != &role) {
                 return Err(invalid(
-                    "ECS scaling uses its Application Auto Scaling service-linked role",
+                    "Scaling uses its Application Auto Scaling service-linked role",
                 ));
             }
             if let Some(state) = input.get("SuspendedState") {
@@ -221,17 +267,20 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                 }
             }
             #[cfg(feature = "iam")]
-            crate::iam::ensure_service_linked_role(&tx, ctx, PRINCIPAL, None)?;
-            let desired = current["desiredCount"].as_u64().expect("service capacity");
+            crate::iam::ensure_service_linked_role(&tx, ctx, principal, None)?;
+            if is_kafka && max < desired {
+                return Err(invalid(
+                    "MaxCapacity cannot be smaller than the current MSK storage size",
+                ));
+            }
             let bounded = desired.clamp(min, max);
             if desired != bounded {
-                scale(
-                    &tx,
-                    ctx,
-                    resource,
-                    bounded,
-                    "RegisterScalableTarget adjusted the service to its capacity bounds",
-                )?;
+                let cause = "RegisterScalableTarget adjusted the service to its capacity bounds";
+                if is_kafka {
+                    kafka::resize(&tx, ctx, resource, bounded, cause)?;
+                } else {
+                    scale(&tx, ctx, resource, bounded, cause)?;
+                }
             }
             tx.execute("INSERT INTO application_scaling_targets(account,region,resource,arn,document,tags) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(account,region,resource) DO UPDATE SET document=excluded.document,tags=excluded.tags",params![ctx.account,ctx.region,resource,required(&document,"ScalableTargetARN")?,document.to_string(),saved_tags.to_string()])?;
             json!({"ScalableTargetARN":document["ScalableTargetARN"]})
@@ -239,6 +288,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
         "DeregisterScalableTarget" => {
             scope(input, true)?;
             let resource = required(input, "ResourceId")?;
+            validate_resource(required(input, "ServiceNamespace")?, resource)?;
             load(&tx, ctx, resource)?;
             policies::remove_target_actions(&tx, ctx, resource)?;
             tx.execute("DELETE FROM application_scaling_targets WHERE account=?1 AND region=?2 AND resource=?3",params![ctx.account,ctx.region,resource])?;
@@ -256,7 +306,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                     let id = value
                         .as_str()
                         .ok_or_else(|| invalid("Invalid ResourceId"))?;
-                    parts(id)?;
+                    validate_resource(required(input, "ServiceNamespace")?, id)?;
                     ids.push(id);
                 }
             }
@@ -264,7 +314,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                 let id = value
                     .as_str()
                     .ok_or_else(|| invalid("Invalid ResourceId"))?;
-                parts(id)?;
+                validate_resource(required(input, "ServiceNamespace")?, id)?;
                 ids.push(id);
             }
             if input
@@ -287,6 +337,9 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                 let (resource, document) = row?;
                 if ids.is_empty() || ids.contains(&resource.as_str()) {
                     let document: Value = serde_json::from_str(&document)?;
+                    if document["ServiceNamespace"] != input["ServiceNamespace"] {
+                        continue;
+                    }
                     if targets
                         || input["IncludeNotScaledActivities"] == true
                         || document.get("NotScaledReasons").is_none()
@@ -342,6 +395,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
     Ok(result)
 }
 
+#[cfg(feature = "ecs")]
 fn scale(
     db: &Connection,
     ctx: &Context,
@@ -364,6 +418,17 @@ fn scale(
     )
 }
 
+#[cfg(not(feature = "ecs"))]
+fn scale(
+    _db: &Connection,
+    _ctx: &Context,
+    _resource: &str,
+    _desired: u64,
+    _cause: &str,
+) -> Result<(), Error> {
+    Err(Error::unsupported("ECS scaling requires the ECS module"))
+}
+
 fn activity(
     db: &Connection,
     ctx: &Context,
@@ -372,7 +437,8 @@ fn activity(
 ) -> Result<(), Error> {
     let id = uuid::Uuid::new_v4().to_string();
     let time = now();
-    document.as_object_mut().expect("activity").extend(json!({"ActivityId":id,"ServiceNamespace":"ecs","ResourceId":resource,"ScalableDimension":DIMENSION,"StartTime":time,"EndTime":time}).as_object().expect("fields").clone());
+    let (namespace, dimension) = resource_scope(resource);
+    document.as_object_mut().expect("activity").extend(json!({"ActivityId":id,"ServiceNamespace":namespace,"ResourceId":resource,"ScalableDimension":dimension,"StartTime":time,"EndTime":time}).as_object().expect("fields").clone());
     db.execute("INSERT INTO application_scaling_activities(id,account,region,resource,document) VALUES(?1,?2,?3,?4,?5)",params![id,ctx.account,ctx.region,resource,document.to_string()])?;
     Ok(())
 }

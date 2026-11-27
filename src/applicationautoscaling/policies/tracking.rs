@@ -68,6 +68,26 @@ pub(super) fn configuration(
 }
 
 pub(super) fn metric(resource: &str, configuration: &Value) -> Result<Value, Error> {
+    if resource_scope(resource).0 == "kafka" {
+        let specification = &configuration["PredefinedMetricSpecification"];
+        if specification["PredefinedMetricType"] != "KafkaBrokerStorageUtilization"
+            || specification
+                .as_object()
+                .is_none_or(|fields| fields.len() != 1)
+            || configuration["TargetValue"]
+                .as_f64()
+                .is_none_or(|value| !(10.0..=80.0).contains(&value))
+        {
+            return Err(invalid(
+                "MSK requires KafkaBrokerStorageUtilization with a target between 10 and 80 percent",
+            ));
+        }
+        return Ok(
+            json!({"Namespace":"AWS/Kafka","MetricName":"KafkaDataLogsDiskUsed","Statistic":"Average",
+            "Dimensions":[{"Name":"Cluster Name","Value":kafka::name(resource)?}]}),
+        );
+    }
+
     if let Some(specification) = configuration.get("PredefinedMetricSpecification") {
         if specification
             .as_object()
@@ -164,7 +184,9 @@ pub(super) fn put_alarms(db: &Connection, ctx: &Context, policy: &Value) -> Resu
             .take(255 - suffix.len())
             .collect();
         let name = format!("{prefix}{suffix}");
-        if direction == "Low" && configuration["DisableScaleIn"] == true {
+        if direction == "Low"
+            && (configuration["DisableScaleIn"] == true || policy["ServiceNamespace"] == "kafka")
+        {
             let owned:bool = db.query_row("SELECT EXISTS(SELECT 1 FROM application_scaling_alarms WHERE account=?1 AND region=?2 AND name=?3 AND policy=?4)",params![ctx.account,ctx.region,name,arn],|r|r.get(0))?;
             if owned {
                 crate::cloudwatch::alarms::handle(
@@ -182,8 +204,10 @@ pub(super) fn put_alarms(db: &Connection, ctx: &Context, policy: &Value) -> Resu
                 "A user alarm already uses the target tracking alarm name",
             ));
         }
+        let kafka = policy["ServiceNamespace"] == "kafka";
+        let periods = if kafka { 1 } else { periods };
         let mut alarm = metric.clone();
-        alarm.as_object_mut().expect("metric").extend(json!({"AlarmName":name,"AlarmDescription":format!("DO NOT EDIT OR DELETE. For TargetTrackingScaling policy {} of scalable target {resource}.",required(policy,"PolicyName")?),"Period":60,"EvaluationPeriods":periods,"Threshold":configuration["TargetValue"].as_f64().expect("target")*buffer,"ComparisonOperator":if direction=="High" {"GreaterThanThreshold"} else {"LessThanThreshold"},"TreatMissingData":"missing","AlarmActions":[arn]}).as_object().expect("alarm").clone());
+        alarm.as_object_mut().expect("metric").extend(json!({"AlarmName":name,"AlarmDescription":format!("DO NOT EDIT OR DELETE. For TargetTrackingScaling policy {} of scalable target {resource}.",required(policy,"PolicyName")?),"Period":60,"EvaluationPeriods":periods,"Threshold":configuration["TargetValue"].as_f64().expect("target")*buffer,"ComparisonOperator":if kafka {"GreaterThanOrEqualToThreshold"} else if direction=="High" {"GreaterThanThreshold"} else {"LessThanThreshold"},"TreatMissingData":"missing","AlarmActions":[arn]}).as_object().expect("alarm").clone());
         crate::cloudwatch::alarms::handle(db, ctx, "PutMetricAlarm", &alarm)?;
         db.execute("INSERT INTO application_scaling_alarms(account,region,name,policy,direction) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(account,region,name) DO UPDATE SET policy=excluded.policy,direction=excluded.direction",params![ctx.account,ctx.region,name,arn,direction])?;
     }
@@ -228,19 +252,29 @@ fn alarm(
     let alarm: Value = serde_json::from_str(&saved)?;
     let configuration = &policy["TargetTrackingScalingPolicyConfiguration"];
     let expected = metric(required(policy, "ResourceId")?, configuration)?;
+    let kafka = policy["ServiceNamespace"] == "kafka";
     if alarm["StateValue"] != "ALARM"
         || alarm["ActionsEnabled"] != true
         || !alarm["AlarmActions"]
             .as_array()
             .is_some_and(|actions| actions.contains(&policy["PolicyARN"]))
         || alarm["Period"] != 60
-        || alarm["EvaluationPeriods"] != if direction == "High" { 3 } else { 15 }
+        || alarm["EvaluationPeriods"]
+            != if kafka {
+                1
+            } else if direction == "High" {
+                3
+            } else {
+                15
+            }
         || alarm["Threshold"].as_f64()
             != configuration["TargetValue"]
                 .as_f64()
                 .map(|v| v * if direction == "High" { 1.0 } else { 0.9 })
         || alarm["ComparisonOperator"]
-            != if direction == "High" {
+            != if kafka {
+                "GreaterThanOrEqualToThreshold"
+            } else if direction == "High" {
                 "GreaterThanThreshold"
             } else {
                 "LessThanThreshold"
@@ -273,6 +307,10 @@ pub(super) fn requested(
     };
     let configuration = &policy["TargetTrackingScalingPolicyConfiguration"];
     let target = configuration["TargetValue"].as_f64().expect("target");
+    if policy["ServiceNamespace"] == "kafka" {
+        return Ok((direction == "High" && measured >= target)
+            .then(|| base.saturating_add(base.div_ceil(10).max(10))));
+    }
     if direction == "High" {
         return Ok((measured > target).then(|| proposed(base, measured, target)));
     }

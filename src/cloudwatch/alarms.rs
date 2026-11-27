@@ -192,11 +192,11 @@ fn put(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
                 ctx.account
             );
             let scaling = arn.starts_with(&scaling_prefix)
-                && arn.contains(":resource/ecs/service/")
+                && (arn.contains(":resource/ecs/service/") || arn.contains(":resource/kafka/arn:"))
                 && arn.contains("/policyName/");
             if !(arn.starts_with(&prefix) && arn.len() > prefix.len()) && !scaling {
                 return Err(Error::unsupported(
-                    "Only SNS and ECS Application Auto Scaling actions in the alarm's account and region are supported",
+                    "Only SNS and ECS/MSK Application Auto Scaling actions in the alarm's account and region are supported",
                 ));
             }
         }

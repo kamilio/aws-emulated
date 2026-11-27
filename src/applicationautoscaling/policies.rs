@@ -152,7 +152,7 @@ pub(super) fn handle(
             .map(|v| v.as_str().ok_or_else(|| invalid("Invalid ResourceId")))
             .transpose()?;
         if let Some(id) = resource {
-            parts(id)?;
+            validate_resource(required(input, "ServiceNamespace")?, id)?;
         }
         if input.get("ScalableDimension").is_some() && resource.is_none() {
             return Err(invalid("ResourceId is required with ScalableDimension"));
@@ -185,6 +185,9 @@ pub(super) fn handle(
                 && (names.is_empty() || names.contains(&name.as_str()))
             {
                 let mut document: Value = serde_json::from_str(&document)?;
+                if document["ServiceNamespace"] != input["ServiceNamespace"] {
+                    continue;
+                }
                 document["Alarms"] = alarms(db, ctx, required(&document, "PolicyARN")?)?;
                 values.push(document);
             }
@@ -192,7 +195,8 @@ pub(super) fn handle(
         return page(ctx, action, input, "ScalingPolicies", values);
     }
     let resource = required(input, "ResourceId")?;
-    parts(resource)?;
+    let namespace = required(input, "ServiceNamespace")?;
+    validate_resource(namespace, resource)?;
     let policy_name = required(input, "PolicyName")?;
     name(policy_name)?;
     load(db, ctx, resource)?;
@@ -215,7 +219,7 @@ pub(super) fn handle(
     let mut document: Value = match previous {
         Some(previous) => serde_json::from_str(&previous)?,
         None => {
-            json!({"PolicyName":policy_name,"PolicyARN":format!("arn:{}:autoscaling:{}:{}:scalingPolicy:{}:resource/ecs/service/{}/policyName/{policy_name}",ctx.partition(),ctx.region,ctx.account,uuid::Uuid::new_v4(),resource.strip_prefix("service/").expect("resource")),"ServiceNamespace":"ecs","ScalableDimension":DIMENSION,"ResourceId":resource,"PolicyType":"StepScaling","CreationTime":now()})
+            json!({"PolicyName":policy_name,"PolicyARN":format!("arn:{}:autoscaling:{}:{}:scalingPolicy:{}:resource/{namespace}/{resource}/policyName/{policy_name}",ctx.partition(),ctx.region,ctx.account,uuid::Uuid::new_v4()),"ServiceNamespace":namespace,"ScalableDimension":input["ScalableDimension"],"ResourceId":resource,"PolicyType":"StepScaling","CreationTime":now()})
         }
     };
     let policy_type = input
@@ -238,6 +242,9 @@ pub(super) fn handle(
         return Err(invalid(
             "An existing scaling policy cannot change its PolicyType",
         ));
+    }
+    if namespace == "kafka" && policy_type != "TargetTrackingScaling" {
+        return Err(invalid("MSK storage supports only TargetTrackingScaling"));
     }
     document["PolicyType"] = json!(policy_type);
     if policy_type == "StepScaling" {

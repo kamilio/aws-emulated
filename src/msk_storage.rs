@@ -1,6 +1,42 @@
-use super::{App, Context, Error, bad, cluster, required, save_cluster, timestamp};
-use rusqlite::params;
+//! Persistent MSK storage settings shared by the API and Application Auto Scaling.
+use crate::{Context, Error};
+use axum::http::StatusCode;
+use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
+
+fn bad(message: impl Into<String>) -> Error {
+    Error::new("BadRequestException", message)
+}
+fn required<'a>(input: &'a Value, key: &str) -> Result<&'a str, Error> {
+    input[key]
+        .as_str()
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| bad(format!("{key} is required")))
+}
+fn timestamp() -> String {
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+pub(crate) fn cluster(db: &Connection, ctx: &Context, arn: &str) -> Result<Value, Error> {
+    let saved: Option<String> = db
+        .query_row(
+            "SELECT info FROM msk_clusters WHERE account=?1 AND region=?2 AND arn=?3",
+            params![ctx.account, ctx.region, arn],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let saved = saved.ok_or_else(|| Error {
+        code: "NotFoundException".into(),
+        message: "The specified resource does not exist".into(),
+        status: StatusCode::NOT_FOUND,
+        details: serde_json::Map::new(),
+    })?;
+    Ok(serde_json::from_str(&saved)?)
+}
+pub(crate) fn volume(info: &Value) -> Result<u64, Error> {
+    info["brokerNodeGroupInfo"]["storageInfo"]["ebsStorageInfo"]
+        .get("volumeSize")
+        .map_or(Ok(1000), size)
+}
 
 fn size(value: &Value) -> Result<u64, Error> {
     value
@@ -28,7 +64,7 @@ fn throughput(value: &Value) -> Result<(), Error> {
     }
 }
 
-pub(super) fn initialize(info: &mut Value) -> Result<(), Error> {
+pub fn initialize(info: &mut Value) -> Result<(), Error> {
     if let Some(mode) = info.get("storageMode")
         && mode != "LOCAL"
     {
@@ -61,17 +97,12 @@ pub(super) fn initialize(info: &mut Value) -> Result<(), Error> {
     Ok(())
 }
 
-pub(super) fn update(
-    app: &App,
-    ctx: &Context,
-    action: &str,
-    input: &Value,
-) -> Result<Value, Error> {
+pub fn update(tx: &Connection, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
     let arn = required(input, "clusterArn")?;
-    let mut db = app.store.lock()?;
-    let tx = db.transaction()?;
-    let mut info = cluster(&tx, ctx, arn)?;
-    super::serverless::provisioned(&info)?;
+    let mut info = cluster(tx, ctx, arn)?;
+    if info["clusterType"] == "SERVERLESS" {
+        return Err(bad("This operation requires a provisioned cluster"));
+    }
     if info["state"] != "ACTIVE" {
         return Err(bad("The cluster must be ACTIVE before updating storage"));
     }
@@ -98,9 +129,7 @@ pub(super) fn update(
         input
     };
     // Older databases can omit storageInfo; AWS's default is 1000 GiB per broker.
-    let current = info["brokerNodeGroupInfo"]["storageInfo"]["ebsStorageInfo"]
-        .get("volumeSize")
-        .map_or(Ok(1000), size)?;
+    let current = volume(&info)?;
     let next = requested.get("volumeSizeGB").map_or(Ok(current), size)?;
     if next < current {
         return Err(bad("MSK storage volume size cannot decrease"));
@@ -151,7 +180,54 @@ pub(super) fn update(
         ],
     )?;
     info["currentVersion"] = json!(uuid::Uuid::new_v4().simple().to_string());
-    save_cluster(&tx, arn, &info)?;
-    tx.commit()?;
+    tx.execute(
+        "UPDATE msk_clusters SET info=?1 WHERE arn=?2",
+        params![info.to_string(), arn],
+    )?;
     Ok(json!({"clusterArn":arn,"clusterOperationArn":operation}))
+}
+
+/// Commit one minute's physical broker-disk utilization with its replay checkpoint.
+#[cfg(feature = "cloudwatch")]
+pub fn publish_utilization(
+    store: &crate::Store,
+    ctx: &Context,
+    arn: &str,
+    version: &str,
+    slot: i64,
+    used_bytes: &[u64],
+) -> Result<(), Error> {
+    let mut db = store.lock()?;
+    let tx = db.transaction()?;
+    let info = cluster(&tx, ctx, arn)?;
+    let previous: Option<i64> = tx
+        .query_row(
+            "SELECT slot FROM msk_metric_checkpoints WHERE cluster=?1",
+            [arn],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if info["state"] != "ACTIVE"
+        || info["clusterType"] == "SERVERLESS"
+        || info["currentVersion"] != version
+        || previous.is_some_and(|previous| previous >= slot)
+        || used_bytes.is_empty()
+        || info["numberOfBrokerNodes"].as_u64() != Some(used_bytes.len() as u64)
+    {
+        return Ok(());
+    }
+    let capacity = volume(&info)? as f64 * 1024.0 * 1024.0 * 1024.0;
+    let maximum = used_bytes.iter().copied().max().expect("brokers") as f64 / capacity * 100.0;
+    let name = required(&info, "clusterName")?;
+    crate::cloudwatch::put(
+        &tx,
+        ctx,
+        &json!({"Namespace":"AWS/Kafka","MetricData":[{
+            "MetricName":"KafkaDataLogsDiskUsed","Dimensions":[{"Name":"Cluster Name","Value":name}],
+            "Unit":"Percent","Timestamp":slot,"StorageResolution":60,"Value":maximum
+        }]}),
+    )?;
+    tx.execute("INSERT INTO msk_metric_checkpoints(cluster,slot) VALUES(?1,?2) ON CONFLICT(cluster) DO UPDATE SET slot=excluded.slot",params![arn,slot])?;
+    tx.commit()?;
+    Ok(())
 }

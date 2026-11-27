@@ -47,6 +47,8 @@ impl Store {
             CREATE TABLE IF NOT EXISTS application_scaling_decisions (account TEXT NOT NULL,region TEXT NOT NULL,resource TEXT NOT NULL,document TEXT NOT NULL,PRIMARY KEY(account,region,resource),FOREIGN KEY(account,region,resource) REFERENCES application_scaling_targets(account,region,resource) ON DELETE CASCADE);")?;
         #[cfg(all(feature = "applicationautoscaling", feature = "cloudwatch"))]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS application_scaling_alarms(account TEXT NOT NULL,region TEXT NOT NULL,name TEXT NOT NULL,policy TEXT NOT NULL,direction TEXT NOT NULL,PRIMARY KEY(account,region,name),UNIQUE(policy,direction),FOREIGN KEY(policy) REFERENCES application_scaling_policies(arn) ON DELETE CASCADE,FOREIGN KEY(account,region,name) REFERENCES cloudwatch_alarms(account,region,name) ON DELETE CASCADE);")?;
+        #[cfg(all(feature = "msk", feature = "cloudwatch"))]
+        connection.execute_batch("CREATE TABLE IF NOT EXISTS msk_metric_checkpoints(cluster TEXT PRIMARY KEY REFERENCES msk_clusters(arn) ON DELETE CASCADE,slot INTEGER NOT NULL);")?;
         #[cfg(all(feature = "ecs", feature = "cloudwatch"))]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS ecs_metric_checkpoints(account TEXT NOT NULL,region TEXT NOT NULL,service TEXT NOT NULL,slot INTEGER NOT NULL,PRIMARY KEY(account,region,service));")?;
         #[cfg(feature = "ecs")]
