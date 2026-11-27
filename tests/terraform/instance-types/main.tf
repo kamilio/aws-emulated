@@ -5,6 +5,7 @@ terraform {
 }
 variable "endpoint" { type = string }
 variable "memory" { default = "2048" }
+variable "family" { default = "t3.*" }
 provider "aws" {
   region                      = "us-east-1"
   access_key                  = "test"
@@ -17,7 +18,7 @@ provider "aws" {
 data "aws_ec2_instance_types" "selected" {
   filter {
     name   = "instance-type"
-    values = ["t3.*"]
+    values = [var.family]
   }
   filter {
     name   = "memory-info.size-in-mib"
@@ -61,7 +62,7 @@ data "aws_ec2_instance_type_offering" "preferred" {
   preferred_instance_types = data.aws_ec2_instance_types.selected.instance_types
   filter {
     name   = "instance-type"
-    values = ["t3.*"]
+    values = [var.family]
   }
   filter {
     name   = "location"

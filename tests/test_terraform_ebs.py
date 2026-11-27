@@ -56,7 +56,12 @@ def test_terraform_ebs_import_growth_restart_destroy(emulator, vm_tools, tmp_pat
     assert not disk.parent.exists()
 
 
-def test_terraform_running_root_volume_growth_keeps_guest(emulator, vm_tools, tmp_path):
+@pytest.mark.parametrize('version,initial,target', [
+    ('6.70.0','t3.micro','t2.small'),
+    ('6.74.0','c5.large','m6i.xlarge'),
+    ('5.100.0','t3a.small','c6a.large'),
+])
+def test_terraform_running_root_volume_growth_keeps_guest(emulator, vm_tools, tmp_path, version, initial, target):
     terraform = shutil.which("terraform") or str(Path(".tools/terraform").resolve())
     if not Path(terraform).is_file():
         pytest.skip("Terraform is required")
@@ -66,7 +71,10 @@ def test_terraform_running_root_volume_growth_keeps_guest(emulator, vm_tools, tm
     api = ec2_client(endpoint)
     work = tmp_path / "terraform"
     shutil.copytree("tests/terraform/instance", work, ignore=shutil.ignore_patterns(".terraform", "terraform.tfstate*"))
-    variables = ["-var=endpoint=" + endpoint]
+    if version != '6.70.0':
+        main=work/'main.tf';main.write_text(main.read_text().replace('= 6.70.0','= '+version))
+        shutil.copyfile(Path('tests/terraform/provider-compatibility')/(version+'.lock.hcl'),work/'.terraform.lock.hcl')
+    variables = ["-var=endpoint=" + endpoint, "-var=instance_type=" + initial]
 
     def run(*args, variable=True):
         result = subprocess.run([terraform, *args, "-input=false", "-no-color", *(variables if variable else [])], cwd=work, text=True, capture_output=True, timeout=240)
@@ -87,11 +95,12 @@ def test_terraform_running_root_volume_growth_keeps_guest(emulator, vm_tools, tm
     assert api.describe_volumes(VolumeIds=[first["volume_id"]])["Volumes"][0]["Size"] == 9
     assert wait_application(first["public_ip"], api, first["instance_id"]) == application
     assert "No changes" in run("plan", "-detailed-exitcode")
-    variables += ["-var=instance_type=t2.small"]
+    variables += ["-var=instance_type=" + target]
     run("apply", "-auto-approve")
     assert outputs() == first
     changed = api.describe_instances(InstanceIds=[first["instance_id"]])["Reservations"][0]["Instances"][0]
-    assert changed["InstanceType"] == "t2.small" and changed["CpuOptions"] == {"CoreCount": 1, "ThreadsPerCore": 1}
+    sizing=api.describe_instance_types(InstanceTypes=[target])['InstanceTypes'][0]['VCpuInfo']
+    assert changed["InstanceType"] == target and changed["CpuOptions"] == {"CoreCount": sizing['DefaultCores'], "ThreadsPerCore": sizing['DefaultThreadsPerCore']}
     assert wait_application(first["public_ip"], api, first["instance_id"]) == application
     assert "No changes" in run("plan", "-detailed-exitcode")
     process.kill()

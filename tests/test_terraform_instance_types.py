@@ -32,11 +32,11 @@ def test_instance_type_data_sources_filters_updates_and_restart(emulator, tmp_pa
         assert result.returncode == 0, result.stdout + result.stderr
         return result.stdout
 
-    def check(kind, memory):
+    def check(kind, memory, cpus=2):
         out = {k: v["value"] for k, v in json.loads(subprocess.check_output([terraform, "output", "-json"], cwd=work)).items()}
         if version != "5.100.0":
             assert out.pop("preferred_zone") == "us-east-1b"
-        assert out == {"types": [kind], "arm": [], "memory": memory, "cpus": 2, "ebs_encryption": "unsupported", "placement": [],
+        assert out == {"types": [kind], "arm": [], "memory": memory, "cpus": cpus, "ebs_encryption": "unsupported", "placement": [],
                        "offering_types": [kind, kind], "offering_zones": ["us-east-1b", "us-east-1c"],
                        "preferred_type": kind}
 
@@ -53,4 +53,8 @@ def test_instance_type_data_sources_filters_updates_and_restart(emulator, tmp_pa
     emulator(executable=binary)
     assert "No changes" in run("plan", "-detailed-exitcode")
     check("t3.medium", 4096)
+    variables += ['-var=family=c6i.*', '-var=memory=8192']
+    run("apply", "-auto-approve")
+    check("c6i.xlarge", 8192, 4)
+    assert "No changes" in run("plan", "-detailed-exitcode")
     run("destroy", "-auto-approve")
