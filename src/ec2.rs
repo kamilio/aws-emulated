@@ -1040,6 +1040,97 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
             }
             Ok(json!({"return":true}))
         }
+        "DescribeRegions" => {
+            if let Some(value) = input["AllRegions"].as_str() {
+                boolean(value)?;
+            }
+            let defaults = [
+                "ap-northeast-1",
+                "ap-northeast-2",
+                "ap-northeast-3",
+                "ap-south-1",
+                "ap-southeast-1",
+                "ap-southeast-2",
+                "ca-central-1",
+                "eu-central-1",
+                "eu-north-1",
+                "eu-west-1",
+                "eu-west-2",
+                "eu-west-3",
+                "sa-east-1",
+                "us-east-1",
+                "us-east-2",
+                "us-west-1",
+                "us-west-2",
+            ];
+            let partition = ctx.partition();
+            let (mut names, suffix) = match partition {
+                "aws-cn" => (vec!["cn-north-1", "cn-northwest-1"], "amazonaws.com.cn"),
+                "aws-us-gov" => (vec!["us-gov-east-1", "us-gov-west-1"], "amazonaws.com"),
+                _ => {
+                    let mut names = defaults.to_vec();
+                    names.extend([
+                        "af-south-1",
+                        "ap-east-1",
+                        "ap-east-2",
+                        "ap-south-2",
+                        "ap-southeast-3",
+                        "ap-southeast-4",
+                        "ap-southeast-5",
+                        "ap-southeast-6",
+                        "ap-southeast-7",
+                        "ca-west-1",
+                        "eu-central-2",
+                        "eu-south-1",
+                        "eu-south-2",
+                        "il-central-1",
+                        "me-central-1",
+                        "me-south-1",
+                        "mx-central-1",
+                    ]);
+                    (names, "amazonaws.com")
+                }
+            };
+            names.sort_unstable();
+            let selected = values(input, "RegionName");
+            for name in &selected {
+                if !names.contains(&name.as_str()) {
+                    return Err(invalid(&format!(
+                        "Unknown region {name} in partition {partition}"
+                    )));
+                }
+            }
+            // All catalog regions are enabled locally; there is no account opt-in state.
+            let mut regions = names.into_iter()
+                .filter(|name| selected.is_empty() || selected.iter().any(|selected| selected == name))
+                .map(|name| json!({
+                    "regionName": name,
+                    "regionEndpoint": format!("ec2.{name}.{suffix}"),
+                    "optInStatus": if partition != "aws" || defaults.contains(&name) { "opt-in-not-required" } else { "opted-in" },
+                }))
+                .collect::<Vec<_>>();
+            for filter in indexed(input, "Filter") {
+                let name = required(&filter, "Name")?;
+                let field = match name {
+                    "region-name" => "regionName",
+                    "endpoint" => "regionEndpoint",
+                    "opt-in-status" => "optInStatus",
+                    _ => return Err(invalid(&format!("Unsupported filter {name}"))),
+                };
+                let patterns = values(&filter, "Value")
+                    .into_iter()
+                    .map(|pattern| {
+                        glob::Pattern::new(&pattern).map_err(|_| invalid("Invalid filter pattern"))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                regions.retain(|region| {
+                    patterns
+                        .iter()
+                        .any(|pattern| pattern.matches(text(region, field)))
+                });
+            }
+            Ok(json!({"regionInfo":regions}))
+        }
         "DescribeAvailabilityZones" => {
             let mut zones=(b'a'..=b'f').map(|letter| { let name=format!("{}{}",ctx.region,letter as char); json!({"zoneName":name,"zoneId":zone_id(&name),"zoneType":"availability-zone","regionName":ctx.region,"state":"available","optInStatus":"opt-in-not-required","groupName":ctx.region,"networkBorderGroup":ctx.region}) }).collect::<Vec<_>>();
             let names = values(input, "ZoneName");
