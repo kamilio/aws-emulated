@@ -223,6 +223,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "ipnet",
+ "java-compat-rs",
  "jsonschema",
  "k256",
  "kafka-protocol",
@@ -260,6 +261,7 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "uuid",
+ "velocity-rs",
  "x509-parser",
  "zip",
  "zstd",
@@ -1000,6 +1002,17 @@ checksum = "7360491ce676a36bf9bb3c56c1aa791658183a54d2744120f27285738d90465a"
 
 [[package]]
 name = "fancy-regex"
+version = "0.19.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d301f5bf187b3c295fce6468d3875037a0bccc5f6b151c63cac2f85babf21912"
+dependencies = [
+ "bit-set",
+ "regex-automata",
+ "regex-syntax",
+]
+
+[[package]]
+name = "fancy-regex"
 version = "0.20.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0a2e16b9a584b602f1e0e5e22c30ca0906786088c27500653e432d086def8b53"
@@ -1628,6 +1641,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
+name = "java-compat-rs"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b108ccd0a29aab8dc52e0b1c61e494a80f6dd618c12656468ce1672d6cfa4b01"
+dependencies = [
+ "chrono",
+ "chrono-tz",
+ "fancy-regex 0.19.2",
+ "num-bigint",
+ "num-traits",
+ "parking_lot",
+]
+
+[[package]]
 name = "jiff"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1742,7 +1769,7 @@ dependencies = [
  "bytecount",
  "data-encoding",
  "email_address",
- "fancy-regex",
+ "fancy-regex 0.20.2",
  "fraction",
  "getrandom 0.3.4",
  "itoa",
@@ -3780,6 +3807,20 @@ name = "vcpkg"
 version = "0.2.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
+
+[[package]]
+name = "velocity-rs"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2ebfad50a95a48dd08dbc2be098f57fe2a79ba770c2d351de50352563534f802"
+dependencies = [
+ "encoding_rs",
+ "java-compat-rs",
+ "num-bigint",
+ "num-integer",
+ "num-traits",
+ "parking_lot",
+]
 
 [[package]]
 name = "version_check"

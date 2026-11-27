@@ -285,6 +285,7 @@ fn resource_control(
                         "passthroughBehavior",
                         "timeoutInMillis",
                         "requestParameters",
+                        "requestTemplates",
                     ],
                 )?;
                 validation::integration(&value, &defined)?;
@@ -303,6 +304,54 @@ fn resource_control(
                 (StatusCode::NO_CONTENT, json!({}))
             }
             _ => return Err(Error::unsupported("Integration operation")),
+        };
+        node["resourceMethods"][verb] = defined;
+        save(db, aid, "resources", rid, &node)?;
+        return Ok(output);
+    }
+    if p.get(6) == Some(&"integration") && p.get(7) == Some(&"responses") && p.len() == 9 {
+        let code = p[8];
+        let integration = defined.get_mut("methodIntegration").ok_or_else(missing)?;
+        if integration["type"] != "MOCK" {
+            return Err(Error::unsupported("Proxy integration response mappings"));
+        }
+        let current = integration["integrationResponses"].get(code).cloned();
+        let output = match *method {
+            Method::PUT => {
+                let mut value = input.clone();
+                value["statusCode"] = json!(code);
+                validation::integration_response(&value)?;
+                if integration.get("integrationResponses").is_none() {
+                    integration["integrationResponses"] = json!({});
+                }
+                integration["integrationResponses"][code] = value.clone();
+                (StatusCode::CREATED, value)
+            }
+            Method::GET => return Ok((StatusCode::OK, current.ok_or_else(missing)?)),
+            Method::PATCH => {
+                let mut value = current.ok_or_else(missing)?;
+                validation::patch(
+                    &mut value,
+                    input,
+                    &[
+                        "selectionPattern",
+                        "responseTemplates",
+                        "responseParameters",
+                    ],
+                )?;
+                validation::integration_response(&value)?;
+                integration["integrationResponses"][code] = value.clone();
+                (StatusCode::OK, value)
+            }
+            Method::DELETE => {
+                current.ok_or_else(missing)?;
+                integration["integrationResponses"]
+                    .as_object_mut()
+                    .expect("responses")
+                    .remove(code);
+                (StatusCode::NO_CONTENT, json!({}))
+            }
+            _ => return Err(Error::unsupported("Integration response operation")),
         };
         node["resourceMethods"][verb] = defined;
         save(db, aid, "resources", rid, &node)?;

@@ -144,6 +144,30 @@ pub(in crate::apigateway) fn export(
             }
             if integrations && let Some(integration) = method.get("methodIntegration") {
                 let mut integration = integration.clone();
+                if let Some(responses) = integration
+                    .as_object_mut()
+                    .expect("integration")
+                    .remove("integrationResponses")
+                {
+                    let mut mapped = json!({});
+                    for response in responses.as_object().into_iter().flat_map(|v| v.values()) {
+                        let mut response = response.clone();
+                        let pattern = response
+                            .as_object_mut()
+                            .expect("response")
+                            .remove("selectionPattern")
+                            .and_then(|v| v.as_str().map(str::to_owned))
+                            .filter(|v| !v.is_empty())
+                            .unwrap_or_else(|| "default".into());
+                        if mapped.get(&pattern).is_some() {
+                            return Err(Error::unsupported(
+                                "Exporting duplicate integration response patterns",
+                            ));
+                        }
+                        mapped[pattern] = response;
+                    }
+                    integration["responses"] = mapped;
+                }
                 for key in ["type", "passthroughBehavior"] {
                     if let Some(value) = integration.get_mut(key) {
                         *value = json!(value.as_str().unwrap_or_default().to_ascii_lowercase());

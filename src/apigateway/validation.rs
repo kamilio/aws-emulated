@@ -141,27 +141,39 @@ pub(super) fn lambda_arn(uri: &str) -> Result<&str, Error> {
     Ok(arn)
 }
 pub(super) fn integration(value: &Value, method: &Value) -> Result<(), Error> {
-    if !matches!(value["type"].as_str(), Some("HTTP_PROXY" | "AWS_PROXY")) {
+    if !matches!(
+        value["type"].as_str(),
+        Some("HTTP_PROXY" | "AWS_PROXY" | "MOCK")
+    ) {
         return Err(Error::unsupported(
-            "REST integration type; HTTP_PROXY and Lambda AWS_PROXY are supported",
+            "REST integration type; MOCK, HTTP_PROXY and Lambda AWS_PROXY are supported",
         ));
     }
-    verb(required(value, "httpMethod")?)?;
-    let uri = required(value, "uri")?;
-    if value["type"] == "HTTP_PROXY" {
-        let parsed = url::Url::parse(uri).map_err(|_| invalid("Invalid integration URI"))?;
-        if !matches!(parsed.scheme(), "http" | "https")
-            || parsed.host_str().is_none()
-            || !parsed.username().is_empty()
-            || parsed.password().is_some()
-            || parsed.fragment().is_some()
-        {
-            return Err(invalid("Invalid integration URI"));
+    if value["type"] == "MOCK" {
+        if let Some(verb_name) = value["httpMethod"].as_str() {
+            verb(verb_name)?;
+        }
+        if value["uri"].as_str().is_some_and(|v| !v.is_empty()) {
+            return Err(invalid("MOCK integrations do not have a URI"));
         }
     } else {
-        lambda_arn(uri)?;
-        if value["httpMethod"] != "POST" {
-            return Err(invalid("Lambda integrations require POST"));
+        verb(required(value, "httpMethod")?)?;
+        let uri = required(value, "uri")?;
+        if value["type"] == "HTTP_PROXY" {
+            let parsed = url::Url::parse(uri).map_err(|_| invalid("Invalid integration URI"))?;
+            if !matches!(parsed.scheme(), "http" | "https")
+                || parsed.host_str().is_none()
+                || !parsed.username().is_empty()
+                || parsed.password().is_some()
+                || parsed.fragment().is_some()
+            {
+                return Err(invalid("Invalid integration URI"));
+            }
+        } else {
+            lambda_arn(uri)?;
+            if value["httpMethod"] != "POST" {
+                return Err(invalid("Lambda integrations require POST"));
+            }
         }
     }
     if value["connectionType"] != "INTERNET" {
@@ -195,11 +207,20 @@ pub(super) fn integration(value: &Value, method: &Value) -> Result<(), Error> {
     {
         return Err(Error::unsupported("Streaming REST responses"));
     }
-    if value
-        .get("requestTemplates")
-        .is_some_and(|v| v.as_object().is_none_or(|v| !v.is_empty()))
+    templates(value, "requestTemplates")?;
+    if value["type"] != "MOCK"
+        && value["requestTemplates"]
+            .as_object()
+            .is_some_and(|v| !v.is_empty())
     {
-        return Err(Error::unsupported("REST request templates"));
+        return Err(Error::unsupported("Proxy integration request templates"));
+    }
+    for response in value["integrationResponses"]
+        .as_object()
+        .into_iter()
+        .flat_map(|v| v.values())
+    {
+        integration_response(response)?;
     }
     if value
         .get("cacheKeyParameters")
@@ -406,6 +427,69 @@ pub(super) fn patch(value: &mut Value, input: &Value, allowed: &[&str]) -> Resul
                 object.insert(key.clone(), typed);
             }
             _ => return Err(Error::unsupported("JSON patch operation")),
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn templates(value: &Value, field: &str) -> Result<(), Error> {
+    if let Some(templates) = value.get(field) {
+        for (media, source) in templates
+            .as_object()
+            .ok_or_else(|| invalid("Invalid mapping templates"))?
+        {
+            if media.is_empty() || source.as_str().is_none_or(|v| v.len() > 300 * 1024) {
+                return Err(invalid("Invalid mapping template; maximum size is 300 KiB"));
+            }
+        }
+    }
+    Ok(())
+}
+pub(super) fn integration_response(value: &Value) -> Result<(), Error> {
+    if required(value, "statusCode")?
+        .parse::<u16>()
+        .ok()
+        .is_none_or(|v| !(100..=599).contains(&v))
+    {
+        return Err(invalid("Invalid response status code"));
+    }
+    if let Some(pattern) = value.get("selectionPattern") {
+        let pattern = pattern
+            .as_str()
+            .ok_or_else(|| invalid("Invalid selection pattern"))?;
+        if pattern.len() > 1024 || regex::Regex::new(&format!("^(?:{pattern})$")).is_err() {
+            return Err(invalid("Unsupported or invalid selection pattern"));
+        }
+    }
+    if value.get("contentHandling").is_some() {
+        return Err(Error::unsupported("Integration response content handling"));
+    }
+    templates(value, "responseTemplates")?;
+    if let Some(parameters) = value.get("responseParameters") {
+        for (target, source) in parameters
+            .as_object()
+            .ok_or_else(|| invalid("Invalid response parameters"))?
+        {
+            let name = target
+                .strip_prefix("method.response.header.")
+                .ok_or_else(|| invalid("Invalid response header mapping"))?;
+            axum::http::HeaderName::from_bytes(name.as_bytes())
+                .map_err(|_| invalid("Invalid response header name"))?;
+            let source = source
+                .as_str()
+                .ok_or_else(|| invalid("Invalid response mapping"))?;
+            if !(source.len() >= 2 && source.starts_with('\'') && source.ends_with('\''))
+                && ![
+                    "integration.response.header.",
+                    "integration.response.body.",
+                    "context.authorizer.",
+                    "stageVariables.",
+                ]
+                .iter()
+                .any(|prefix| source.starts_with(prefix) && source.len() > prefix.len())
+            {
+                return Err(Error::unsupported("Response parameter expression"));
+            }
         }
     }
     Ok(())

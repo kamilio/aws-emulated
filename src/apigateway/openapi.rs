@@ -329,11 +329,7 @@ pub(super) fn import(
                         return Err(Error::unsupported(&format!("OpenAPI integration {key}")));
                     }
                 }
-                if let Some(responses) = fields.remove("responses")
-                    && responses.as_object().is_none_or(|v| !v.is_empty())
-                {
-                    return Err(Error::unsupported("Proxy integration response mappings"));
-                }
+                let responses = fields.remove("responses");
                 for key in [
                     "type",
                     "httpMethod",
@@ -356,6 +352,31 @@ pub(super) fn import(
                     &format!("{target}/integration"),
                     &integration,
                 )?;
+                if let Some(responses) = responses {
+                    let mut codes = BTreeSet::new();
+                    for (pattern, response) in responses
+                        .as_object()
+                        .ok_or_else(|| invalid("Invalid integration responses"))?
+                    {
+                        let mut response = response.clone();
+                        let code = required(&response, "statusCode")?.to_owned();
+                        if !codes.insert(code.clone()) {
+                            return Err(invalid(
+                                "Multiple integration responses target the same status",
+                            ));
+                        }
+                        if pattern != "default" {
+                            response["selectionPattern"] = json!(pattern);
+                        }
+                        call(
+                            db,
+                            ctx,
+                            &Method::PUT,
+                            &format!("{target}/integration/responses/{code}"),
+                            &response,
+                        )?;
+                    }
+                }
             }
             if let Some(responses) = operation.get("responses") {
                 for (code, response) in responses

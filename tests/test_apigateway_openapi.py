@@ -58,7 +58,7 @@ def test_rest_import_merge_overwrite_snapshots_and_atomicity(emulator, backend):
     before = nodes(api,aid); before_api = api.get_rest_api(restApiId=aid)
     changed = copy.deepcopy(document); changed['info']['title']='failed'; changed['paths'].pop('/extra')
     changed['paths']['/{proxy+}']['get']['responses'] = {'202': {'description':'new'}}
-    changed['paths']['/{proxy+}']['get']['x-amazon-apigateway-integration']['type']='mock'
+    changed['paths']['/{proxy+}']['get']['x-amazon-apigateway-integration']['type']='http'
     error('NotImplemented',api.put_rest_api,restApiId=aid,body=json.dumps(changed),mode='overwrite')
     assert nodes(api,aid) == before and api.get_rest_api(restApiId=aid)['name'] == before_api['name']
     with sqlite3.connect(database) as db:
