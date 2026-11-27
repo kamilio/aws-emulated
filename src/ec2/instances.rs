@@ -611,7 +611,7 @@ async fn run(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<Value, Erro
         }
         if input["Placement.AvailabilityZoneId"]
             .as_str()
-            .is_some_and(|zone| zone != text(&subnet, "availabilityZoneId"))
+            .is_some_and(|zone| !zone.is_empty() && zone != text(&subnet, "availabilityZoneId"))
         {
             return Err(invalid("Instance placement differs from its subnet"));
         }

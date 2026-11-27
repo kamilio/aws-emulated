@@ -34,6 +34,7 @@ pub async fn handle(
     action: &str,
     input: &Value,
 ) -> Result<Value, Error> {
+    defaults::initialize(app, ctx)?;
     if keypairs::handles(action) {
         return keypairs::handle(app, ctx, action, input).await;
     }

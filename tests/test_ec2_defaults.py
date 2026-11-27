@@ -26,7 +26,7 @@ def cleanup(ec2, vpc):
 
 def test_default_network_components_scope_restart_and_deletion(emulator):
     process,endpoint,_,ec2=open_emulator(emulator)
-    vpc=ec2.create_default_vpc()['Vpc'];vid=vpc['VpcId']
+    vpc=ec2.describe_vpcs()['Vpcs'][0];vid=vpc['VpcId']
     assert vpc['IsDefault'] and vpc['CidrBlock']=='172.31.0.0/16' and vpc['InstanceTenancy']=='default'
     assert ec2.describe_vpcs(Filters=[{'Name':'is-default','Values':['true']}])['Vpcs']==[vpc]
     for name,key in [('enableDnsSupport','EnableDnsSupport'),('enableDnsHostnames','EnableDnsHostnames')]:
@@ -49,8 +49,8 @@ def test_default_network_components_scope_restart_and_deletion(emulator):
     error('DefaultVpcAlreadyExists',ec2.create_default_vpc)
     error('DependencyViolation',ec2.delete_vpc,VpcId=vid)
     for other in [client(endpoint,region='eu-west-1',account='test'),client(endpoint,account='999999999999')]:
-        assert not other.describe_vpcs()['Vpcs']
-        own=other.create_default_vpc()['Vpc'];assert own['VpcId']!=vid
+        own=other.describe_vpcs()['Vpcs'][0];assert own['VpcId']!=vid
+        error('DefaultVpcAlreadyExists',other.create_default_vpc)
         error('InvalidVpcID.NotFound',other.describe_vpcs,VpcIds=[vid])
         cleanup(other,own['VpcId'])
     target=subnets[0]['SubnetId'];ec2.modify_subnet_attribute(SubnetId=target,MapPublicIpOnLaunch={'Value':False})
@@ -68,10 +68,11 @@ def test_default_creation_is_atomic_and_concurrent_calls_cannot_duplicate(emulat
     _,_,database,ec2=open_emulator(emulator)
     with sqlite3.connect(database) as db:
         db.execute("CREATE TRIGGER reject_default_subnet BEFORE INSERT ON ec2_resources WHEN NEW.kind='subnet' AND json_extract(NEW.document,'$.availabilityZone')='us-east-1c' BEGIN SELECT RAISE(FAIL,'subnet write failed'); END")
-    error('InternalError',ec2.create_default_vpc)
+    error('InternalError',ec2.describe_vpcs)
     with sqlite3.connect(database) as db:
         assert db.execute('SELECT count(*) FROM ec2_resources').fetchone()[0]==0
         db.execute('DROP TRIGGER reject_default_subnet')
+    cleanup(ec2,ec2.describe_vpcs()['Vpcs'][0]['VpcId'])
     def create(_):
         from botocore.exceptions import ClientError
         try:return ec2.create_default_vpc()['Vpc']['VpcId']
@@ -85,6 +86,7 @@ def test_default_creation_is_atomic_and_concurrent_calls_cannot_duplicate(emulat
 
 def test_default_subnet_recreation_validation_exhaustion_and_atomicity(emulator):
     _,_,database,ec2=open_emulator(emulator)
+    cleanup(ec2,ec2.describe_vpcs()['Vpcs'][0]['VpcId'])
     error('DefaultVpcDoesNotExist',ec2.create_default_subnet,AvailabilityZone='us-east-1a')
     vid=ec2.create_default_vpc()['Vpc']['VpcId']
     subnets=ec2.describe_subnets()['Subnets'];target=next(s for s in subnets if s['AvailabilityZone']=='us-east-1a')
@@ -110,6 +112,7 @@ def test_default_subnet_recreation_validation_exhaustion_and_atomicity(emulator)
 
 def test_default_security_group_names_are_scoped_and_support_rule_updates(emulator):
     _,endpoint,_,ec2=open_emulator(emulator)
+    cleanup(ec2,ec2.describe_vpcs()['Vpcs'][0]['VpcId'])
     error('VPCIdNotSpecified',ec2.create_security_group,GroupName='app',Description='app')
     vid=ec2.create_default_vpc()['Vpc']['VpcId']
     other=ec2.create_vpc(CidrBlock='10.91.0.0/16')['Vpc']['VpcId']
@@ -135,6 +138,7 @@ def test_default_security_group_names_are_scoped_and_support_rule_updates(emulat
 def test_instance_default_subnet_selection_names_templates_and_failures(emulator,vm_tools):
     _,endpoint,_=start(emulator,vm_tools);ec2=ec2_client(endpoint)
     request=dict(ImageId=AMI,InstanceType='t3.micro',MinCount=1,MaxCount=1)
+    cleanup(ec2,ec2.describe_vpcs()['Vpcs'][0]['VpcId'])
     error('DefaultVpcDoesNotExist',ec2.run_instances,**request)
     assert not ec2.describe_network_interfaces()['NetworkInterfaces']
     vid=ec2.create_default_vpc()['Vpc']['VpcId'];gid=ec2.create_security_group(GroupName='app',Description='app')['GroupId']

@@ -1,5 +1,29 @@
 use super::*;
 
+/// Materialize the account's ambient network once, without recreating deleted defaults.
+/// Saved scopes from before this marker existed keep their existing topology.
+pub fn initialize(app: &App, ctx: &Context) -> Result<(), Error> {
+    let mut db = app.store.lock()?;
+    let tx = db.transaction()?;
+    let initialized: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM ec2_resources WHERE account=?1 AND region=?2 AND kind='region-state' AND id='default-network')",
+        params![ctx.account,ctx.region], |row| row.get(0),
+    )?;
+    if !initialized {
+        let existing: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM ec2_resources WHERE account=?1 AND region=?2)",
+            params![ctx.account, ctx.region],
+            |row| row.get(0),
+        )?;
+        if !existing {
+            control(&tx, ctx, "CreateDefaultVpc", &json!({}))?;
+        }
+        save(&tx, ctx, "region-state", "default-network", &json!({}))?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 pub fn vpc(db: &Connection, ctx: &Context) -> Result<Value, Error> {
     list(db, ctx, "vpc")?
         .into_iter()
@@ -47,10 +71,10 @@ pub fn subnet(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Er
             && subnet["defaultForAz"] == true
             && input["Placement.AvailabilityZone"]
                 .as_str()
-                .is_none_or(|zone| subnet["availabilityZone"] == zone)
+                .is_none_or(|zone| zone.is_empty() || subnet["availabilityZone"] == zone)
             && input["Placement.AvailabilityZoneId"]
                 .as_str()
-                .is_none_or(|zone| subnet["availabilityZoneId"] == zone)
+                .is_none_or(|zone| zone.is_empty() || subnet["availabilityZoneId"] == zone)
     });
     subnets.sort_by(|a, b| text(a, "availabilityZone").cmp(text(b, "availabilityZone")));
     subnets.into_iter().next().ok_or_else(|| {

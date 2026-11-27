@@ -22,7 +22,7 @@ def test_acl_rules_associations_restart_and_scope(emulator):
     ec2 = client(endpoint)
     vpc = ec2.create_vpc(CidrBlock="10.230.0.0/16")["Vpc"]["VpcId"]
     subnet = ec2.create_subnet(VpcId=vpc, CidrBlock="10.230.1.0/24")["Subnet"]["SubnetId"]
-    default = ec2.describe_network_acls(Filters=[{"Name": "default", "Values": ["true"]}])["NetworkAcls"][0]
+    default = ec2.describe_network_acls(Filters=[{"Name": "default", "Values": ["true"]}, {"Name": "vpc-id", "Values": [vpc]}])["NetworkAcls"][0]
     assert default["IsDefault"] is True
     assert len([r for r in default["Entries"] if r["RuleNumber"] == 32767]) == 4
     acl = ec2.create_network_acl(VpcId=vpc, TagSpecifications=[{"ResourceType": "network-acl", "Tags": [{"Key": "Name", "Value": "custom"}]}])["NetworkAcl"]
