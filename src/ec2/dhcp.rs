@@ -247,3 +247,61 @@ pub(super) fn control(
         _ => Err(Error::unsupported(action)),
     }
 }
+
+pub(super) fn network_config(
+    db: &Connection,
+    ctx: &Context,
+    instance: &Value,
+    attrs: &Value,
+) -> Result<Value, Error> {
+    let mut network =
+        json!({"version":2,"ethernets":{"primary":{"match":{"name":"en*"},"dhcp4":true}}});
+    let vpc = load(db, ctx, "vpc", required(instance, "vpcId")?)?;
+    let id = required(&vpc, "dhcpOptionsId")?;
+    let configurations = if id == "default" {
+        // All supported families except T2 use Nitro, which supplies Amazon DNS
+        // even when the VPC has no DHCP option set associated.
+        if text(instance, "instanceType").starts_with("t2.") {
+            json!([])
+        } else {
+            json!([{"key":"domain-name-servers","valueSet":[{"value":"AmazonProvidedDNS"}]}])
+        }
+    } else {
+        let options: Option<String> = db.query_row(
+            "SELECT document FROM ec2_resources WHERE account=?1 AND region=?2 AND kind=?3 AND id=?4",
+            params![ctx.account,ctx.region,KIND,id], |row| row.get(0),
+        ).optional()?;
+        let Some(options) = options else {
+            // A saved VM may boot before an EC2 API request materializes its
+            // legacy placeholder. Keep its previous DHCP setup in that case.
+            if id == LEGACY_ID {
+                return Ok(network);
+            }
+            return Err(missing(KIND, id));
+        };
+        serde_json::from_str::<Value>(&options)?["dhcpConfigurationSet"].clone()
+    };
+    let mut addresses = Vec::new();
+    let mut search = Vec::new();
+    for configuration in configurations.as_array().into_iter().flatten() {
+        for value in configuration["valueSet"].as_array().into_iter().flatten() {
+            let value = text(value, "value");
+            match text(configuration, "key") {
+                "domain-name-servers" => addresses.push(
+                    if value == "AmazonProvidedDNS" {
+                        text(attrs, "dns")
+                    } else {
+                        value
+                    }
+                    .to_owned(),
+                ),
+                "domain-name" => search.extend(value.split_whitespace().map(str::to_owned)),
+                _ => (),
+            }
+        }
+    }
+    network["ethernets"]["primary"]["dhcp4-overrides"] =
+        json!({"use-dns":false,"use-domains":false});
+    network["ethernets"]["primary"]["nameservers"] = json!({"addresses":addresses,"search":search});
+    Ok(network)
+}

@@ -1552,14 +1552,15 @@ pub fn seed(app: &App, uri: &axum::http::Uri) -> Option<Response> {
             return Err(invalid("Invalid cloud-init path"));
         }
         let db = app.store.lock()?;
-        let value: Option<(String, String)> = db
+        let value: Option<(String, String, String, String)> = db
             .query_row(
-                "SELECT document,attributes FROM ec2_resources WHERE kind='instance' AND id=?1",
+                "SELECT document,attributes,account,region FROM ec2_resources WHERE kind='instance' AND id=?1",
                 [parts[0]],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()?;
-        let (instance, attrs) = value.ok_or_else(|| missing("instance", parts[0]))?;
+        let (instance, attrs, account, region) =
+            value.ok_or_else(|| missing("instance", parts[0]))?;
         let instance: Value = serde_json::from_str(&instance)?;
         let attrs: Value = serde_json::from_str(&attrs)?;
         if attrs["seedToken"] != parts[1] || instance["instanceState"]["name"] == "terminated" {
@@ -1590,8 +1591,14 @@ pub fn seed(app: &App, uri: &axum::http::Uri) -> Option<Response> {
             "user-data" => text(&attrs, "userData").to_owned(),
             "vendor-data" => super::metadata::vendor(app, &instance, &attrs)?,
             "network-config" => {
-                "version: 2\nethernets:\n  primary:\n    match:\n      name: en*\n    dhcp4: true\n"
-                    .into()
+                let ctx = Context {
+                    account,
+                    region,
+                    endpoint: app.endpoint.clone(),
+                    access_key: String::new(),
+                    identity: None,
+                };
+                super::dhcp::network_config(&db, &ctx, &instance, &attrs)?.to_string()
             }
             _ => return Err(invalid("Unknown cloud-init resource")),
         };

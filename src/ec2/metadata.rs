@@ -256,6 +256,11 @@ pub(super) fn vendor(app: &App, instance: &Value, attrs: &Value) -> Result<Strin
     let proxy = proxy.replace("# __METRICS__", include_str!("metrics_guest.py"));
     let encoded = base64::engine::general_purpose::STANDARD.encode(proxy);
     let ready_url = serde_json::to_string(&url.replace("/imds", "/boot-ready"))?;
+    let dns = include_str!("dns_guest.py").replace(
+        "__NETWORK_CONFIG__",
+        &serde_json::to_string(&url.replace("/imds", "/network-config"))?,
+    );
+    let dns = base64::engine::general_purpose::STANDARD.encode(dns);
     let install = format!(
         r#"import base64, pathlib, subprocess
 root=pathlib.Path('/var/lib/aws-emulated')
@@ -271,6 +276,7 @@ subprocess.run(['ip','address','replace','169.254.169.254/32','dev','lo'],check=
 subprocess.run(['systemctl','daemon-reload'],check=True)
 subprocess.run(['systemctl','enable','aws-emulated-imds.service'],check=True)
 subprocess.run(['systemctl','restart' if changed else 'start','aws-emulated-imds.service'],check=True)
+exec(compile(base64.b64decode('{dns}'),'<aws-emulated-dns>','exec'))
 # Cloned cloud images share partition IDs. Pin GRUB and fstab to the
 # primary virtio disk before allowing another retained root as a data disk.
 import re, urllib.request
