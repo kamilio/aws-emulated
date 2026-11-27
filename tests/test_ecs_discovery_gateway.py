@@ -40,7 +40,13 @@ def test_gateway_discovers_private_ecs_targets_tracks_health_and_recovers(runtim
     assert {traffic() for _ in range(5)} == {labels[second['taskArn']]}
     docker('exec', identities[first['taskArn']], 'rm', '/unhealthy')
     until(lambda: cloud.get_instances_health_status(ServiceId=registry['Id'])['Status'][first_id] == 'HEALTHY', timeout=30)
-    process.kill(); process.wait(timeout=15); emulator()
+    process.kill(); process.wait(timeout=15)
+    if reduced := os.environ.get('AWS_MOCK_GATEWAY_DISCOVERY_NO_EC2_BINARY'):
+        process, _, _ = emulator(executable=reduced)
+        assert requests.get(url, timeout=5).status_code == 502
+        assert all(docker('inspect', '--format', '{{.State.Running}}', native).strip() == 'true' for native in identities.values())
+        process.kill(); process.wait(timeout=15)
+    emulator(executable=os.environ.get('AWS_MOCK_ECS_BINARY'))
     settled(api)
     assert {t['taskArn']:t['containers'][0]['runtimeId'] for t in tasks(api)} == identities
     assert {traffic() for _ in range(5)} <= set(labels.values())
