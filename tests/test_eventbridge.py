@@ -104,6 +104,41 @@ def test_pattern_operators_arrays_dotted_fields_and_validation(emulator):
         with pytest.raises(ClientError,match='InvalidEventPatternException'):api.test_event_pattern(EventPattern=pattern,Event='{}')
 
 
+@pytest.mark.parametrize('operand,expected', [
+    ({'prefix': ''}, {'empty', 'text', 'blank', 'upper'}),
+    ({'suffix': ''}, {'empty', 'text', 'blank', 'upper'}),
+    ({'prefix': {'equals-ignore-case': ''}}, {'empty', 'text', 'blank', 'upper'}),
+    ({'suffix': {'equals-ignore-case': ''}}, {'empty', 'text', 'blank', 'upper'}),
+    ({'equals-ignore-case': ''}, {'empty'}),
+    ({'wildcard': ''}, {'empty'}),
+])
+def test_empty_string_operands_match_the_same_events_in_preview_and_sqs_delivery(emulator, operand, expected):
+    _, endpoint, _ = emulator()
+    api, sqs = client(endpoint), service(endpoint, 'sqs')
+    api.create_event_bus(Name='empty-operands')
+    pattern = {'source': ['application'], 'detail': {'value': [operand]}}
+    rule(api, bus='empty-operands', pattern=pattern)
+    url, arn = queue(sqs, 'matched')
+    api.put_targets(Rule='orders', EventBusName='empty-operands', Targets=[{'Id': 'queue', 'Arn': arn}])
+    control_url, control_arn = queue(sqs, 'control')
+    rule(api, name='control', bus='empty-operands')
+    api.put_targets(Rule='control', EventBusName='empty-operands', Targets=[{'Id': 'queue', 'Arn': control_arn}])
+    values = {'empty': '', 'text': 'word', 'blank': ' ', 'upper': 'WORD', 'number': 1, 'null': None, 'boolean': True}
+    details = [{'case': name, 'value': value} for name, value in values.items()] + [{'case': 'absent'}]
+    for detail in details:
+        preview = api.test_event_pattern(EventPattern=json.dumps(pattern), Event=json.dumps({'source': 'application', 'detail': detail}))
+        assert preview['Result'] == (detail['case'] in expected), detail
+    response = api.put_events(Entries=[{'Source': 'application', 'DetailType': 'EmptyOperands',
+        'Detail': json.dumps(detail), 'EventBusName': 'empty-operands'} for detail in details])
+    assert response['FailedEntryCount'] == 0
+    control = messages(sqs, control_url, count=len(details), wait=5)
+    assert {json.loads(message['Body'])['detail']['case'] for message in control} == set(values) | {'absent'}
+    received = messages(sqs, url, count=len(expected), wait=5)
+    assert {json.loads(message['Body'])['detail']['case'] for message in received} == expected
+    assert len(received) == len(expected)
+    assert not messages(sqs, url, wait=1)
+
+
 @pytest.mark.parametrize('fifo',[False,True])
 def test_real_sqs_delivery_event_shape_target_changes_and_fifo(emulator,fifo):
     process,endpoint,_=emulator();api,sqs=client(endpoint),service(endpoint,'sqs')
