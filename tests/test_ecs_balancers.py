@@ -37,16 +37,16 @@ def app(api, label='first', **kwargs):
     return definition(api, networkMode='awsvpc', cpu='256', memory='512', requiresCompatibilities=['FARGATE'], containerDefinitions=[container('web', SERVER, memory=128, environment=[{'name': 'LABEL', 'value': label}], portMappings=[{'containerPort': 8080}], **kwargs)])
 
 
-def setup(endpoint, count=1, drain=2, grace=0, launch='FARGATE', **kwargs):
+def setup(endpoint, count=1, drain=2, grace=0, launch='FARGATE', network_balancer=False, **kwargs):
     api, ec2, elb = client(endpoint), ec2_client(endpoint), elb_client(endpoint)
     vpc = ec2.create_vpc(CidrBlock='10.241.0.0/16')['Vpc']['VpcId']
     subnets = [ec2.create_subnet(VpcId=vpc, CidrBlock=f'10.241.{i}.0/24', AvailabilityZone='us-east-1' + zone)['Subnet']['SubnetId'] for i, zone in enumerate(['a','b'], 1)]
     sg = ec2.create_security_group(VpcId=vpc, GroupName='tasks', Description='tasks')['GroupId']
-    lb = elb.create_load_balancer(Name='tasks', Subnets=subnets)['LoadBalancers'][0]
-    group = elb.create_target_group(Name='tasks', Protocol='HTTP', Port=80, VpcId=vpc, TargetType='ip', HealthCheckPath='/health', HealthCheckIntervalSeconds=5, HealthCheckTimeoutSeconds=4, HealthyThresholdCount=2, UnhealthyThresholdCount=2)['TargetGroups'][0]['TargetGroupArn']
+    lb = elb.create_load_balancer(Name='tasks', Subnets=subnets, Type='network' if network_balancer else 'application')['LoadBalancers'][0]
+    group = elb.create_target_group(Name='tasks', Protocol='TCP' if network_balancer else 'HTTP', Port=80, VpcId=vpc, TargetType='ip', HealthCheckProtocol='HTTP', HealthCheckPath='/health', HealthCheckIntervalSeconds=5, HealthCheckTimeoutSeconds=4, HealthyThresholdCount=2, UnhealthyThresholdCount=2)['TargetGroups'][0]['TargetGroupArn']
     elb.modify_target_group_attributes(TargetGroupArn=group, Attributes=[{'Key':'deregistration_delay.timeout_seconds','Value':str(drain)}])
     port = free_port()
-    listener = elb.create_listener(LoadBalancerArn=lb['LoadBalancerArn'], Protocol='HTTP', Port=port, DefaultActions=[{'Type':'forward','TargetGroupArn':group}])['Listeners'][0]['ListenerArn']
+    listener = elb.create_listener(LoadBalancerArn=lb['LoadBalancerArn'], Protocol='TCP' if network_balancer else 'HTTP', Port=port, DefaultActions=[{'Type':'forward','TargetGroupArn':group}])['Listeners'][0]['ListenerArn']
     api.create_cluster(clusterName='app'); app(api, **kwargs)
     bindings = [{'targetGroupArn':group,'containerName':'web','containerPort':8080}]
     service(api, desiredCount=count, launchType=launch, networkConfiguration=configuration(subnets[0], sg), loadBalancers=bindings, healthCheckGracePeriodSeconds=grace)
@@ -74,9 +74,10 @@ def cleanup(state, owner):
     ec2.delete_vpc(VpcId=vpc); session.close()
 
 
-def test_service_registers_real_private_targets_routes_binary_traffic_and_adopts_after_crash(runtime, emulator):
+@pytest.mark.parametrize('network_balancer', [False, True])
+def test_service_registers_real_private_targets_routes_binary_traffic_and_adopts_after_crash(runtime, emulator, network_balancer):
     process, endpoint, _, owner = runtime
-    state = setup(endpoint, count=2)
+    state = setup(endpoint, count=2, network_balancer=network_balancer)
     api, _, elb, _, _, _, _, group, _, url, session = state
     settled(api)
     original = tasks(api); assert len(original) == 2
@@ -88,7 +89,8 @@ def test_service_registers_real_private_targets_routes_binary_traffic_and_adopts
     assert response.status_code == 200, response.text
     result = response.json(); assert result['label'] == 'first' and base64.b64decode(result['body']) == payload
     headers = {k.lower():v for k,v in result['headers'].items()}
-    assert headers['x-test'] == 'native' and headers['x-forwarded-proto'] == 'http'
+    assert headers['x-test'] == 'native'
+    assert headers.get('x-forwarded-proto') == (None if network_balancer else 'http')
     ids = {t['taskArn']: t['containers'][0]['runtimeId'] for t in original}
     process.kill(); process.wait(timeout=15); start(emulator)
     settled(api)

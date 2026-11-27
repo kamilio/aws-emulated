@@ -1,6 +1,7 @@
 mod control;
 #[cfg(feature = "autoscaling")]
 pub(crate) use aws_mock::elbv2_catalog::targets as update_targets;
+mod network;
 mod runtime;
 mod tls;
 pub(crate) use runtime::{Listeners, monitor, restore};

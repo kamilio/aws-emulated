@@ -81,10 +81,17 @@ impl Listeners {
                                 let (listener, _) = load(&db, &state.ctx, "listener", &state.listener)?;
                                 let (_, lb) = load(&db, &state.ctx, "loadbalancer", required(&listener,"LoadBalancerArn")?)?;
                                 let http2 = lb["attributes"]["routing.http2.enabled"] != "false";
-                                let tls = if listener["Protocol"] == "HTTPS" {Some(super::tls::configuration(&db,&state.ctx,&listener,http2)?)} else {None};
-                                Ok::<_,Error>((tls,http2))
+                                let tls = if matches!(listener["Protocol"].as_str(),Some("HTTPS"|"TLS")) {Some(super::tls::configuration(&db,&state.ctx,&listener,http2)?)} else {None};
+                                Ok::<_,Error>((tls,http2,super::network::is_network(&listener)))
                             })();
-                            let (tls,http2) = match config {Ok(config)=>config,Err(error)=>{tracing::debug!(%error,"Listener configuration failed");return}};
+                            let (tls,http2,network) = match config {Ok(config)=>config,Err(error)=>{tracing::debug!(%error,"Listener configuration failed");return}};
+                            if network {
+                                if let Some(app)=state.app.upgrade()
+                                    && let Err(error)=super::network::serve(&app,&state.ctx,&state.listener,&state.sequence,stream,tls).await {
+                                    tracing::debug!(%error,"Network load balancer connection closed");
+                                }
+                                return;
+                            }
                             let scheme = if tls.is_some() {axum::http::uri::Scheme::HTTPS} else {axum::http::uri::Scheme::HTTP};
                             let router = router.layer(Extension(ConnectInfo(peer))).layer(Extension(scheme));
                             if let Some(config) = tls {
@@ -193,7 +200,7 @@ pub(crate) fn restore(app: &Arc<App>) -> Result<(), Error> {
     }
     Ok(())
 }
-pub(super) fn status_match(matcher: &str, status: u16) -> Result<bool, Error> {
+pub(super) fn status_match(matcher: &str, status: u16, network: bool) -> Result<bool, Error> {
     let mut matched = false;
     for range in matcher.split(',') {
         let (from, to) = range.split_once('-').unwrap_or((range, range));
@@ -203,14 +210,14 @@ pub(super) fn status_match(matcher: &str, status: u16) -> Result<bool, Error> {
         let to = to
             .parse::<u16>()
             .map_err(|_| invalid("Invalid health status matcher"))?;
-        if from < 200 || to > 499 || from > to {
+        if from < 200 || to > (if network { 599 } else { 499 }) || from > to {
             return Err(invalid("Invalid health status matcher"));
         }
         matched |= (from..=to).contains(&status);
     }
     Ok(matched)
 }
-async fn address(
+pub(super) async fn address(
     app: &Arc<App>,
     ctx: &Context,
     group: &Value,
@@ -718,6 +725,20 @@ async fn probe(app: &Arc<App>, job: Probe) -> Result<(), Error> {
     };
     let status = async {
         let address = address(app, &job.ctx, &job.group, &job.target["Target"], port).await?;
+        if job.group["HealthCheckProtocol"] == "TCP" {
+            return tokio::time::timeout(
+                Duration::from_secs(
+                    job.group["HealthCheckTimeoutSeconds"]
+                        .as_u64()
+                        .unwrap_or(10),
+                ),
+                tokio::net::TcpStream::connect((address.as_str(), port)),
+            )
+            .await
+            .map_err(|_| Error::new("Target.Timeout", "TCP health check timed out"))?
+            .map(|_| ())
+            .map_err(|e| Error::new("Target.FailedHealthChecks", e.to_string()));
+        }
         let endpoint = format!(
             "{}://{address}:{port}{}",
             text(&job.group, "HealthCheckProtocol").to_lowercase(),
@@ -746,6 +767,7 @@ async fn probe(app: &Arc<App>, job: Probe) -> Result<(), Error> {
         if status_match(
             required(&job.group["Matcher"], "HttpCode")?,
             response.status().as_u16(),
+            super::network::is_network(&job.group),
         )? {
             Ok(())
         } else {

@@ -76,7 +76,7 @@ fn network(db: &Connection, ctx: &Context, input: &Value, lb: &mut Value) -> Res
             vpc = Some(subnet["vpcId"].clone());
             placements.push(json!({"ZoneName":subnet["availabilityZone"],"SubnetId":id,"LoadBalancerAddresses":[]}));
         }
-        if zones.len() < 2 {
+        if zones.len() < 2 && lb["Type"] != "network" {
             return Err(invalid(
                 "An application load balancer requires at least two Availability Zones",
             ));
@@ -89,6 +89,9 @@ fn network(db: &Connection, ctx: &Context, input: &Value, lb: &mut Value) -> Res
     }
     if input.get("SecurityGroups").is_some() {
         lb["SecurityGroups"] = input["SecurityGroups"].clone();
+    }
+    if !lb["SecurityGroups"].is_array() && lb["Type"] == "network" {
+        lb["SecurityGroups"] = json!([]);
     }
     if !lb["SecurityGroups"].is_array() {
         let group = ec2::list(db, ctx, "security-group")?
@@ -105,7 +108,26 @@ fn network(db: &Connection, ctx: &Context, input: &Value, lb: &mut Value) -> Res
     }
     Ok(())
 }
-fn defaults(kind: &str) -> Value {
+fn defaults(kind: &str, resource: &Value) -> Value {
+    if super::network::is_network(resource) {
+        return match kind {
+            "loadbalancer" => {
+                json!({"deletion_protection.enabled":"false","load_balancing.cross_zone.enabled":"false",
+                "access_logs.s3.enabled":"false","access_logs.s3.bucket":"","access_logs.s3.prefix":"",
+                "dns_record.client_routing_policy":"any_availability_zone","zonal_shift.config.enabled":"false","secondary_ips.auto_assigned.per_subnet":"0"})
+            }
+            "targetgroup" => {
+                json!({"deregistration_delay.timeout_seconds":"300","deregistration_delay.connection_termination.enabled":"false",
+                "proxy_protocol_v2.enabled":"false","preserve_client_ip.enabled":if resource["TargetType"]=="instance" {"true"} else {"false"},
+                "stickiness.enabled":"false","stickiness.type":"source_ip","load_balancing.cross_zone.enabled":"use_load_balancer_configuration",
+                "target_health_state.unhealthy.connection_termination.enabled":"true","target_health_state.unhealthy.draining_interval_seconds":"0",
+                "target_group_health.dns_failover.minimum_healthy_targets.count":"1","target_group_health.dns_failover.minimum_healthy_targets.percentage":"off",
+                "target_group_health.unhealthy_state_routing.minimum_healthy_targets.count":"1","target_group_health.unhealthy_state_routing.minimum_healthy_targets.percentage":"off"})
+            }
+            _ if resource["Protocol"] == "TCP" => json!({"tcp.idle_timeout.seconds":"350"}),
+            _ => json!({}),
+        };
+    }
     match kind {
         "loadbalancer" => json!({
             "deletion_protection.enabled":"false","load_balancing.cross_zone.enabled":"true","zonal_shift.config.enabled":"false",
@@ -129,8 +151,13 @@ fn defaults(kind: &str) -> Value {
         _ => json!({"routing.http.response.server.enabled":"true"}),
     }
 }
-fn attributes(kind: &str, private: &mut Value, input: &Value) -> Result<Value, Error> {
-    let default = defaults(kind);
+fn attributes(
+    kind: &str,
+    resource: &Value,
+    private: &mut Value,
+    input: &Value,
+) -> Result<Value, Error> {
+    let default = defaults(kind, resource);
     if !private["attributes"].is_object() {
         private["attributes"] = default.clone();
     }
@@ -143,7 +170,28 @@ fn attributes(kind: &str, private: &mut Value, input: &Value) -> Result<Value, E
                 Err(error)
             }
         })?;
+        if default.get(key).is_none() {
+            return Err(Error::unsupported(&format!("Attribute {key}")));
+        }
         let valid = match (kind, key) {
+            ("loadbalancer", "load_balancing.cross_zone.enabled")
+                if resource["Type"] == "network" =>
+            {
+                matches!(value, "true" | "false")
+            }
+            (
+                "targetgroup",
+                "deregistration_delay.connection_termination.enabled"
+                | "target_health_state.unhealthy.connection_termination.enabled",
+            ) if super::network::is_network(resource) => matches!(value, "true" | "false"),
+            ("targetgroup", "preserve_client_ip.enabled")
+                if super::network::is_network(resource) =>
+            {
+                value == "false" || default[key] == value
+            }
+            ("listener", "tcp.idle_timeout.seconds") if resource["Protocol"] == "TCP" => {
+                value.parse::<u64>().is_ok_and(|n| (60..=6000).contains(&n))
+            }
             (
                 "loadbalancer",
                 "deletion_protection.enabled"
@@ -175,16 +223,19 @@ fn attributes(kind: &str, private: &mut Value, input: &Value) -> Result<Value, E
     )
 }
 fn health(group: &mut Value, input: &Value, create: bool) -> Result<(), Error> {
+    let network = super::network::is_network(group);
     for (key, default) in [
-        ("HealthCheckProtocol", "HTTP"),
+        ("HealthCheckProtocol", if network { "TCP" } else { "HTTP" }),
         ("HealthCheckPort", "traffic-port"),
         ("HealthCheckPath", "/"),
     ] {
-        if create || input.get(key).is_some() {
+        if create || group.get(key).is_none() || input.get(key).is_some() {
             group[key] = json!(input[key].as_str().unwrap_or(default));
         }
     }
-    if !matches!(text(group, "HealthCheckProtocol"), "HTTP" | "HTTPS") {
+    if !matches!(text(group, "HealthCheckProtocol"), "HTTP" | "HTTPS")
+        && !(network && group["HealthCheckProtocol"] == "TCP")
+    {
         return Err(Error::unsupported("Health check protocol"));
     }
     let port = text(group, "HealthCheckPort");
@@ -202,7 +253,20 @@ fn health(group: &mut Value, input: &Value, create: bool) -> Result<(), Error> {
     group["HealthCheckEnabled"] = json!(true);
     for (key, default, min, max) in [
         ("HealthCheckIntervalSeconds", 30, 5, 300),
-        ("HealthCheckTimeoutSeconds", 5, 2, 120),
+        (
+            "HealthCheckTimeoutSeconds",
+            if network {
+                if group["HealthCheckProtocol"] == "HTTP" {
+                    6
+                } else {
+                    10
+                }
+            } else {
+                5
+            },
+            2,
+            120,
+        ),
         ("HealthyThresholdCount", 5, 2, 10),
         ("UnhealthyThresholdCount", 2, 2, 10),
     ] {
@@ -210,16 +274,27 @@ fn health(group: &mut Value, input: &Value, create: bool) -> Result<(), Error> {
             group[key] = json!(integer(input, key, default, min, max)?);
         }
     }
-    if create || input.get("Matcher").is_some() {
+    if group["HealthCheckProtocol"] == "TCP" {
+        if input.get("HealthCheckPath").is_some() || input.get("Matcher").is_some() {
+            return Err(invalid(
+                "TCP health checks do not use paths or HTTP matchers",
+            ));
+        }
+        let fields = group.as_object_mut().expect("group");
+        fields.remove("HealthCheckPath");
+        fields.remove("Matcher");
+        return Ok(());
+    }
+    if create || group.get("Matcher").is_none() || input.get("Matcher").is_some() {
         group["Matcher"] = input
             .get("Matcher")
             .cloned()
-            .unwrap_or(json!({"HttpCode":"200"}));
+            .unwrap_or(json!({"HttpCode":if network {"200-399"} else {"200"}}));
     }
     if group["Matcher"].get("GrpcCode").is_some() {
         return Err(Error::unsupported("gRPC health checks"));
     }
-    runtime::status_match(required(&group["Matcher"], "HttpCode")?, 200)?;
+    runtime::status_match(required(&group["Matcher"], "HttpCode")?, 200, network)?;
     Ok(())
 }
 fn actions(
@@ -238,6 +313,9 @@ fn actions(
     let action = &mut actions[0];
     if action.get("Order").is_some() {
         action["Order"] = json!(integer(action, "Order", 1, 1, 50000)?);
+    }
+    if lb["Type"] == "network" && action["Type"] != "forward" {
+        return Err(invalid("Network load balancers require a forward action"));
     }
     match required(action, "Type")? {
         "forward" => {
@@ -277,6 +355,11 @@ fn actions(
                 }
             }
             let (target, _) = load(db, ctx, "targetgroup", required(action, "TargetGroupArn")?)?;
+            if super::network::is_network(&target) != (lb["Type"] == "network") {
+                return Err(invalid(
+                    "Target group protocol does not match the load balancer type",
+                ));
+            }
             if target["VpcId"] != lb["VpcId"] {
                 return Err(invalid("Target group and load balancer VPCs differ"));
             }
@@ -405,11 +488,13 @@ pub(super) fn handle(
         let result = match action {
             "CreateLoadBalancer" => {
                 let name = name(input)?;
-                if input["Type"].as_str().is_some_and(|v| v != "application")
+                if input["Type"]
+                    .as_str()
+                    .is_some_and(|v| !matches!(v, "application" | "network"))
                     || input["IpAddressType"].as_str().is_some_and(|v| v != "ipv4")
                 {
                     return Err(Error::unsupported(
-                        "Only IPv4 application load balancers are supported",
+                        "Only IPv4 application and network load balancers are supported",
                     ));
                 }
                 for k in [
@@ -433,7 +518,9 @@ pub(super) fn handle(
                     bytes[1],
                     1 + bytes[2] % 254
                 );
-                let mut lb = json!({"LoadBalancerArn":arn(ctx,&format!("loadbalancer/app/{name}/{}",&id[..16])),"LoadBalancerName":name,"DNSName":address,"CanonicalHostedZoneId":"Z35SXDOTRQ7X7K","CreatedTime":chrono::Utc::now().to_rfc3339(),"Scheme":scheme,"Type":"application","IpAddressType":"ipv4","State":{"Code":"active"}});
+                let kind = input["Type"].as_str().unwrap_or("application");
+                let prefix = if kind == "network" { "net" } else { "app" };
+                let mut lb = json!({"LoadBalancerArn":arn(ctx,&format!("loadbalancer/{prefix}/{name}/{}",&id[..16])),"LoadBalancerName":name,"DNSName":address,"CanonicalHostedZoneId":"Z35SXDOTRQ7X7K","CreatedTime":chrono::Utc::now().to_rfc3339(),"Scheme":scheme,"Type":kind,"IpAddressType":"ipv4","State":{"Code":"active"}});
                 network(&tx, ctx, input, &mut lb)?;
                 let requested_tags = tags(input)?;
                 if let Some((existing, private)) = resources(&tx, ctx, "loadbalancer")?
@@ -483,7 +570,7 @@ pub(super) fn handle(
                     ctx,
                     "loadbalancer",
                     &lb,
-                    &json!({"tags":requested_tags,"attributes":defaults("loadbalancer")}),
+                    &json!({"tags":requested_tags,"attributes":defaults("loadbalancer", &lb)}),
                 )?;
                 json!({"LoadBalancers":[lb]})
             }
@@ -522,7 +609,10 @@ pub(super) fn handle(
                     load(&tx, ctx, "loadbalancer", lb)?;
                 }
                 if let Some(listener) = input["ListenerArn"].as_str() {
-                    load(&tx, ctx, "listener", listener)?;
+                    let (row, _) = load(&tx, ctx, "listener", listener)?;
+                    if action == "DescribeRules" && super::network::is_network(&row) {
+                        return Err(invalid("Network listeners do not support routing rules"));
+                    }
                 }
                 rows.retain(|(v, p)| {
                     (selected.is_empty() || selected.iter().any(|a| v[key(kind)] == *a))
@@ -587,6 +677,16 @@ pub(super) fn handle(
                     "loadbalancer",
                     required(input, "LoadBalancerArn")?,
                 )?;
+                if action == "SetSecurityGroups" && lb["Type"] == "network" {
+                    let had_groups = !strings(&lb, "SecurityGroups").is_empty();
+                    let has_groups = !strings(input, "SecurityGroups").is_empty();
+                    if had_groups != has_groups {
+                        return Err(Error::new(
+                            "InvalidConfigurationRequest",
+                            "Network load balancers must retain their initial use of security groups",
+                        ));
+                    }
+                }
                 if action == "SetIpAddressType" {
                     if required(input, "IpAddressType")? != "ipv4" {
                         return Err(Error::unsupported("IPv6 load balancing"));
@@ -614,7 +714,7 @@ pub(super) fn handle(
             "CreateTargetGroup" => {
                 let name = name(input)?;
                 let protocol = required(input, "Protocol")?;
-                if !matches!(protocol, "HTTP" | "HTTPS") {
+                if !matches!(protocol, "HTTP" | "HTTPS" | "TCP" | "TLS") {
                     return Err(Error::unsupported("Target protocol"));
                 }
                 let kind = input["TargetType"].as_str().unwrap_or("instance");
@@ -635,6 +735,18 @@ pub(super) fn handle(
                 ec2::load(&tx, ctx, "vpc", vpc)?;
                 let id = uuid::Uuid::new_v4().simple().to_string();
                 let mut group = json!({"TargetGroupArn":arn(ctx,&format!("targetgroup/{name}/{}",&id[..16])),"TargetGroupName":name,"Protocol":protocol,"ProtocolVersion":"HTTP1","Port":integer(input,"Port",0,1,65535)?,"VpcId":vpc,"TargetType":kind,"IpAddressType":"ipv4","LoadBalancerArns":[]});
+                if super::network::is_network(&group) {
+                    if input["ProtocolVersion"]
+                        .as_str()
+                        .is_some_and(|v| !v.is_empty())
+                    {
+                        return Err(invalid("Network target groups do not use ProtocolVersion"));
+                    }
+                    group
+                        .as_object_mut()
+                        .expect("group")
+                        .remove("ProtocolVersion");
+                }
                 health(&mut group, input, true)?;
                 let requested_tags = tags(input)?;
                 if let Some((mut existing, private)) = resources(&tx, ctx, "targetgroup")?
@@ -668,7 +780,7 @@ pub(super) fn handle(
                     ctx,
                     "targetgroup",
                     &group,
-                    &json!({"tags":requested_tags,"attributes":defaults("targetgroup"),"targets":[]}),
+                    &json!({"tags":requested_tags,"attributes":defaults("targetgroup", &group),"targets":[]}),
                 )?;
                 json!({"TargetGroups":[group]})
             }
@@ -699,30 +811,36 @@ pub(super) fn handle(
             }
             "CreateListener" | "ModifyListener" => {
                 let creating = action == "CreateListener";
-                let (mut listener, private) = if creating {
+                let (mut listener, mut private) = if creating {
                     (
                         json!({"LoadBalancerArn":required(input,"LoadBalancerArn")?}),
-                        json!({"tags":tags(input)?,"attributes":defaults("listener")}),
+                        json!({"tags":tags(input)?,"attributes":{}}),
                     )
                 } else {
                     load(&tx, ctx, "listener", required(input, "ListenerArn")?)?
                 };
                 let old_port = listener["Port"].clone();
+                let old_protocol = listener["Protocol"].clone();
                 let lb_id = required(&listener, "LoadBalancerArn")?;
                 let (lb, _) = load(&tx, ctx, "loadbalancer", lb_id)?;
-                for key in ["AlpnPolicy", "MutualAuthentication"] {
-                    if input.get(key).is_some() {
-                        return Err(Error::unsupported(key));
-                    }
+                if input.get("MutualAuthentication").is_some() {
+                    return Err(Error::unsupported("MutualAuthentication"));
                 }
                 if creating || input.get("Protocol").is_some() {
                     let protocol = required(input, "Protocol")?;
-                    if !["HTTP", "HTTPS"].contains(&protocol) {
+                    if !(if lb["Type"] == "network" {
+                        matches!(protocol, "TCP" | "TLS")
+                    } else {
+                        matches!(protocol, "HTTP" | "HTTPS")
+                    }) {
                         return Err(Error::unsupported(
-                            "Only HTTP and HTTPS listeners are supported",
+                            "Listener protocol for this load balancer type",
                         ));
                     }
                     listener["Protocol"] = json!(protocol);
+                }
+                if creating || (lb["Type"] == "network" && old_protocol != listener["Protocol"]) {
+                    private["attributes"] = defaults("listener", &listener);
                 }
                 super::tls::validate(&tx, ctx, &mut listener, input)?;
                 if creating || input.get("Port").is_some() {
@@ -730,6 +848,17 @@ pub(super) fn handle(
                 }
                 if creating || input.get("DefaultActions").is_some() {
                     listener["DefaultActions"] = actions(&tx, ctx, &lb, input, "DefaultActions")?;
+                }
+                if lb["Type"] == "network" {
+                    let (target, _) = load(
+                        &tx,
+                        ctx,
+                        "targetgroup",
+                        required(&listener["DefaultActions"][0], "TargetGroupArn")?,
+                    )?;
+                    if listener["Protocol"] == "TCP" && target["Protocol"] != "TCP" {
+                        return Err(invalid("TCP listeners require TCP target groups"));
+                    }
                 }
                 if creating {
                     listener["ListenerArn"] = json!(arn(
@@ -768,19 +897,21 @@ pub(super) fn handle(
                     start = Some((listener.clone(), bind(&lb, &listener)?));
                 }
                 save(&tx, ctx, "listener", &listener, &private)?;
-                let rule_arn = required(&listener, "ListenerArn")?.replacen(
-                    ":listener/",
-                    ":listener-rule/",
-                    1,
-                ) + "/default";
-                let rule = json!({"RuleArn":rule_arn,"Priority":"default","Conditions":[],"Actions":listener["DefaultActions"],"IsDefault":true});
-                save(
-                    &tx,
-                    ctx,
-                    "rule",
-                    &rule,
-                    &json!({"listener":listener["ListenerArn"],"tags":[]}),
-                )?;
+                if lb["Type"] != "network" {
+                    let rule_arn = required(&listener, "ListenerArn")?.replacen(
+                        ":listener/",
+                        ":listener-rule/",
+                        1,
+                    ) + "/default";
+                    let rule = json!({"RuleArn":rule_arn,"Priority":"default","Conditions":[],"Actions":listener["DefaultActions"],"IsDefault":true});
+                    save(
+                        &tx,
+                        ctx,
+                        "rule",
+                        &rule,
+                        &json!({"listener":listener["ListenerArn"],"tags":[]}),
+                    )?;
+                }
                 json!({"Listeners":[super::tls::public_listener(listener)]})
             }
             "DeleteListener" => {
@@ -816,6 +947,9 @@ pub(super) fn handle(
                     "loadbalancer",
                     required(&listener, "LoadBalancerArn")?,
                 )?;
+                if lb["Type"] == "network" {
+                    return Err(invalid("Network listeners do not support routing rules"));
+                }
                 if creating {
                     let priority = integer(input, "Priority", 0, 1, 50000)?.to_string();
                     if resources(&tx, ctx, "rule")?
@@ -913,6 +1047,7 @@ pub(super) fn handle(
                 let (doc, mut private) = load(&tx, ctx, kind, required(input, key(kind))?)?;
                 let result = attributes(
                     kind,
+                    &doc,
                     &mut private,
                     if action.starts_with("Modify") {
                         input

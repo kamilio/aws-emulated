@@ -72,7 +72,7 @@ pub(super) fn policies(ctx: &Context, input: &Value) -> Result<Value, Error> {
     let rows=POLICIES.iter().filter(|name|names.is_empty() || names.iter().any(|n|n==**name)).map(|name|{
         let protocols=versions(name)?.iter().map(|v|if v.version==rustls::ProtocolVersion::TLSv1_3{"TLSv1.3"}else{"TLSv1.2"}).collect::<Vec<_>>();
         let ciphers=suites(name)?.iter().enumerate().map(|(i,s)|json!({"Name":cipher_name(*s),"Priority":i+1})).collect::<Vec<_>>();
-        Ok(json!({"Name":name,"SslProtocols":protocols,"Ciphers":ciphers,"SupportedLoadBalancerTypes":["application"]}))
+        Ok(json!({"Name":name,"SslProtocols":protocols,"Ciphers":ciphers,"SupportedLoadBalancerTypes":["application","network"]}))
     }).collect::<Result<Vec<_>,Error>>()?;
     page(ctx, "DescribeSSLPolicies", input, "SslPolicies", rows)
 }
@@ -92,10 +92,34 @@ pub(super) fn validate(
     listener: &mut Value,
     input: &Value,
 ) -> Result<(), Error> {
-    if listener["Protocol"] == "HTTP" {
+    if listener["Protocol"] != "TLS" && input.get("AlpnPolicy").is_some() {
+        return Err(invalid("ALPN policies require a TLS listener"));
+    }
+    if listener["Protocol"] == "TLS" {
+        if let Some(policy) = input.get("AlpnPolicy") {
+            if policy.as_array().is_none_or(|a| {
+                a.len() != 1
+                    || !matches!(
+                        a[0].as_str(),
+                        Some(
+                            "None" | "HTTP1Only" | "HTTP2Only" | "HTTP2Optional" | "HTTP2Preferred"
+                        )
+                    )
+            }) {
+                return Err(invalid("Invalid ALPN policy"));
+            }
+            listener["AlpnPolicy"] = policy.clone();
+        }
+    } else {
+        listener
+            .as_object_mut()
+            .expect("listener")
+            .remove("AlpnPolicy");
+    }
+    if matches!(listener["Protocol"].as_str(), Some("HTTP" | "TCP")) {
         if input.get("Certificates").is_some() || input.get("SslPolicy").is_some() {
             return Err(invalid(
-                "HTTP listeners cannot specify certificates or TLS policies",
+                "Plaintext listeners cannot specify certificates or TLS policies",
             ));
         }
         for key in ["Certificates", "SslPolicy"] {
@@ -117,7 +141,7 @@ pub(super) fn validate(
         listener["Certificates"] = json!(updated);
     }
     if list(listener, "Certificates").is_empty() {
-        return Err(invalid("An HTTPS listener requires a default certificate"));
+        return Err(invalid("A TLS listener requires a default certificate"));
     }
     if let Some(policy) = input.get("SslPolicy") {
         listener["SslPolicy"] = policy.clone()
@@ -138,7 +162,7 @@ pub(super) fn update_certificates(
     input: &Value,
 ) -> Result<Value, Error> {
     let (mut listener, private) = load(db, ctx, "listener", required(input, "ListenerArn")?)?;
-    if listener["Protocol"] != "HTTPS" {
+    if !matches!(listener["Protocol"].as_str(), Some("HTTPS" | "TLS")) {
         return Err(Error::new(
             "InvalidConfigurationRequest",
             "Listener does not use TLS",
@@ -260,7 +284,15 @@ pub(super) fn configuration(
         .map_err(|e| Error::internal(e.to_string()))?
         .with_no_client_auth()
         .with_cert_resolver(Arc::new(Certificates { entries, suites }));
-    config.alpn_protocols = if http2 {
+    config.alpn_protocols = if listener["Protocol"] == "TLS" {
+        match listener["AlpnPolicy"][0].as_str().unwrap_or("None") {
+            "HTTP1Only" => vec![b"http/1.1".to_vec(), b"http/1.0".to_vec()],
+            "HTTP2Only" => vec![b"h2".to_vec()],
+            "HTTP2Optional" => vec![b"http/1.1".to_vec(), b"http/1.0".to_vec(), b"h2".to_vec()],
+            "HTTP2Preferred" => vec![b"h2".to_vec(), b"http/1.1".to_vec(), b"http/1.0".to_vec()],
+            _ => vec![],
+        }
+    } else if http2 {
         vec![b"h2".to_vec(), b"http/1.1".to_vec()]
     } else {
         vec![b"http/1.1".to_vec()]
@@ -269,7 +301,10 @@ pub(super) fn configuration(
 }
 
 pub(super) fn public_listener(mut listener: Value) -> Value {
-    if let Some(certs) = listener["Certificates"].as_array_mut() {
+    if let Some(certs) = listener
+        .get_mut("Certificates")
+        .and_then(Value::as_array_mut)
+    {
         certs.truncate(1);
     }
     listener
