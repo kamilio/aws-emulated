@@ -8,6 +8,7 @@ variable "endpoint" { type = string }
 variable "environment" { default = "development" }
 variable "auto_create_topics" { default = true }
 variable "broker_count" { default = 2 }
+variable "volume_size" { default = 10 }
 provider "aws" {
   region                      = "us-east-1"
   access_key                  = "test"
@@ -47,7 +48,7 @@ resource "aws_msk_cluster" "app" {
     client_subnets  = aws_subnet.app[*].id
     security_groups = [aws_security_group.kafka.id]
     storage_info {
-      ebs_storage_info { volume_size = 10 }
+      ebs_storage_info { volume_size = var.volume_size }
     }
   }
   configuration_info {
