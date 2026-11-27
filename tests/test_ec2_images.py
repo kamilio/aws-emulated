@@ -108,3 +108,36 @@ def test_invalid_image_registration_does_not_publish_partial_resources(emulator,
     assert not api.describe_instances()['Reservations']
     assert len(api.describe_volumes()['Volumes']) == 1
     api.deregister_image(ImageId=iid); api.delete_snapshot(SnapshotId=sid); api.delete_volume(VolumeId=volume)
+
+
+def test_deregistering_image_preserves_pending_launch_dependencies(emulator, vm_tools, tmp_path):
+    import sys
+    from test_ebs_attachments import network
+    from test_ebs_snapshots import wait_until, stopped
+    _, qemu_img, _ = vm_tools
+    wrapper, gate, started = [tmp_path / name for name in ['copy-wrapper', 'gate', 'started']]
+    wrapper.write_text(f'#!{sys.executable}\nimport os,sys,time\nfrom pathlib import Path\nif "convert" in sys.argv and Path({str(gate)!r}).exists():\n Path({str(started)!r}).write_text(str(os.getpid()))\n while True: time.sleep(.1)\nos.execv({qemu_img!r}, [{qemu_img!r}, *sys.argv[1:]])\n')
+    wrapper.chmod(0o755)
+    _, endpoint, database = start(emulator, str(wrapper))
+    api = ec2_client(endpoint)
+    vpc, subnet, group = network(api)
+    volume = api.create_volume(AvailabilityZone='us-east-1a', Size=1)['VolumeId']
+    sid = snapshot(api, VolumeId=volume)['SnapshotId']
+    ami = api.register_image(**registration(sid))['ImageId']
+    gate.touch()
+    arguments = dict(ImageId=ami, InstanceType='t3.micro', MinCount=1, MaxCount=1, SubnetId=subnet, SecurityGroupIds=[group], ClientToken='pending-image')
+    guest = api.run_instances(**arguments)['Instances'][0]
+    assert guest['State']['Name'] == 'pending'
+    wait_until(started.exists)
+    pid = int(started.read_text())
+    rejected('NotImplemented', api.deregister_image, ImageId=ami, DeleteAssociatedSnapshots=True)
+    assert api.describe_images(ImageIds=[ami])['Images'][0]['State'] == 'available'
+    api.deregister_image(ImageId=ami)
+    rejected('InvalidSnapshot.InUse', api.delete_snapshot, SnapshotId=sid)
+    assert api.run_instances(**arguments)['Instances'][0]['InstanceId'] == guest['InstanceId']
+    rejected('InvalidAMIID.NotFound', api.run_instances, **{**arguments, 'ClientToken': 'new-launch'})
+    api.terminate_instances(InstanceIds=[guest['InstanceId']], Force=True)
+    wait_until(lambda: stopped(pid))
+    api.delete_snapshot(SnapshotId=sid); api.delete_volume(VolumeId=volume)
+    api.delete_security_group(GroupId=group); api.delete_subnet(SubnetId=subnet); api.delete_vpc(VpcId=vpc)
+    assert not list(database.with_suffix('.ec2').iterdir())
