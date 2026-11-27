@@ -1651,6 +1651,14 @@ pub async fn seed(
             }
             "user-data" => text(&attrs, "userData").to_owned(),
             "vendor-data" => super::metadata::vendor(app, &instance, &attrs)?,
+            "resolver-config" => {
+                let addresses: Vec<&str> = vec![];
+                #[cfg(feature = "route53")]
+                let addresses = if app.dns_address.is_some() && attrs["dnsResolver"] == true {
+                    super::metadata::resolver_addresses(&attrs)
+                } else { addresses };
+                json!({"addresses":addresses}).to_string()
+            }
             "network-config" => {
                 let ctx = Context {
                     account,

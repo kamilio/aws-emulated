@@ -8,8 +8,32 @@ import urllib.request
 
 if subprocess.run(['systemctl', 'is-active', '--quiet', 'systemd-networkd']).returncode == 0:
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    with opener.open(__NETWORK_CONFIG__, timeout=10) as response:
+    network_url = __NETWORK_CONFIG__
+    with opener.open(network_url, timeout=10) as response:
         primary = json.load(response)['ethernets']['primary']
+    with opener.open(network_url.replace('/network-config', '/resolver-config'), timeout=10) as response:
+        addresses = json.load(response)['addresses']
+    saved = pathlib.Path('/var/lib/aws-emulated/resolver-addresses.json')
+    previous = json.loads(saved.read_text()) if saved.exists() else []
+    unit = pathlib.Path('/etc/systemd/system/aws-emulated-resolver.service')
+    if addresses != previous or '--boot' in sys.argv:
+        if unit.exists():
+            subprocess.run(['systemctl', 'stop', 'aws-emulated-resolver.service'], check=True, timeout=10)
+        for address in set(previous) - set(addresses):
+            family, prefix = (['-6'], '128') if ':' in address else ([], '32')
+            # Addresses disappear at reboot; deletion of an already absent alias is harmless.
+            subprocess.run(['ip', *family, 'address', 'del', address + '/' + prefix, 'dev', 'lo'],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        for address in addresses:
+            family, prefix = (['-6'], '128') if ':' in address else ([], '32')
+            subprocess.run(['ip', *family, 'address', 'replace', address + '/' + prefix, 'dev', 'lo'], check=True)
+        staged = saved.with_suffix('.new')
+        staged.write_text(json.dumps(addresses))
+        staged.replace(saved)
+    if addresses:
+        subprocess.run(['systemctl', 'start', 'aws-emulated-resolver.service'], check=True, timeout=10)
+    elif unit.exists():
+        subprocess.run(['systemctl', 'disable', '--now', 'aws-emulated-resolver.service'], check=True, timeout=10)
     if 'nameservers' in primary:
         dns = primary['nameservers']
         # DNS directives accept unquoted DNS presentation strings. Escape a
