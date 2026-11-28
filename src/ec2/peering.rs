@@ -15,6 +15,8 @@ pub(super) fn handles(action: &str) -> bool {
             | "DeleteVpcPeeringConnection"
             | "DescribeVpcPeeringConnections"
             | "ModifyVpcPeeringConnectionOptions"
+            | "DescribeStaleSecurityGroups"
+            | "DescribeSecurityGroupReferences"
     )
 }
 fn owner(ctx: &Context, info: &Value) -> bool {
@@ -41,6 +43,121 @@ pub(super) fn remote<'a>(
         }
     }
     Err(invalid("VPC is not an endpoint of this peering connection"))
+}
+fn active_connection(
+    db: &Connection,
+    ctx: &Context,
+    vpc: &str,
+    account: &str,
+    peer_vpc: &str,
+) -> Result<Option<Value>, Error> {
+    Ok(list(db, ctx, KIND)?.into_iter().find(|connection| {
+        connection["status"]["code"] == "active"
+            && remote(ctx, connection, vpc).is_ok_and(|info| {
+                info["ownerId"] == account
+                    && info["region"] == ctx.region
+                    && info["vpcId"] == peer_vpc
+            })
+    }))
+}
+fn optional_group(db: &Connection, ctx: &Context, id: &str) -> Result<Option<Value>, Error> {
+    match load(db, ctx, "security-group", id) {
+        Ok(group) => Ok(Some(group)),
+        Err(error) if error.code == "InvalidGroup.NotFound" => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+// Authorize supplies the account explicitly. ModifySecurityGroupRules only has
+// a group ID, so it may resolve that ID in an actively peered account.
+pub(super) fn group(
+    db: &Connection,
+    ctx: &Context,
+    vpc: &str,
+    reference: &Value,
+) -> Result<Value, Error> {
+    let id = required(reference, "groupId")?;
+    let owner = reference["userId"].as_str();
+    if owner.is_none_or(|owner| owner == ctx.account)
+        && let Some(group) = optional_group(db, ctx, id)?
+        && group["vpcId"] == vpc
+    {
+        return Ok(json!({"groupId":id,"userId":ctx.account,"vpcId":vpc}));
+    }
+    for connection in list(db, ctx, KIND)? {
+        if connection["status"]["code"] != "active" {
+            continue;
+        }
+        let Ok(info) = remote(ctx, &connection, vpc) else {
+            continue;
+        };
+        if info["region"] != ctx.region || owner.is_some_and(|owner| info["ownerId"] != owner) {
+            continue;
+        }
+        let scope = context(ctx, info);
+        if let Some(group) = optional_group(db, &scope, id)?
+            && group["vpcId"] == info["vpcId"]
+        {
+            return Ok(
+                json!({"groupId":id,"userId":scope.account,"vpcId":info["vpcId"],"vpcPeeringConnectionId":connection["vpcPeeringConnectionId"],"peeringStatus":"active"}),
+            );
+        }
+    }
+    Err(missing("security-group", id))
+}
+// A reference follows the VPC pair, not the lifetime of one connection. Reads
+// overlay the current peering, while retaining stale rules for explicit revoke.
+pub(super) fn refresh_reference(
+    db: &Connection,
+    ctx: &Context,
+    vpc: &str,
+    reference: &mut Value,
+) -> Result<bool, Error> {
+    let scope = Context {
+        account: reference["userId"].as_str().unwrap_or(&ctx.account).into(),
+        ..ctx.clone()
+    };
+    let group = optional_group(db, &scope, text(reference, "groupId"))?;
+    let peer_vpc = reference["vpcId"].as_str().unwrap_or(vpc);
+    if scope.account == ctx.account && peer_vpc == vpc {
+        return Ok(group.is_some_and(|group| group["vpcId"] == vpc));
+    }
+    if let Some(connection) = active_connection(db, ctx, vpc, &scope.account, peer_vpc)? {
+        let exists = group.is_some_and(|group| group["vpcId"] == peer_vpc);
+        reference["vpcPeeringConnectionId"] = connection["vpcPeeringConnectionId"].clone();
+        reference["peeringStatus"] = json!("active");
+        return Ok(exists);
+    }
+    let status = if let Some(id) = reference["vpcPeeringConnectionId"].as_str() {
+        match load(db, ctx, KIND, id) {
+            Ok(connection) => connection["status"]["code"].clone(),
+            Err(error) if error.code == "InvalidVpcPeeringConnectionID.NotFound" => {
+                json!("deleted")
+            }
+            Err(error) => return Err(error),
+        }
+    } else {
+        json!("deleted")
+    };
+    reference["peeringStatus"] = status;
+    Ok(false)
+}
+pub(super) fn refresh_rules(
+    db: &Connection,
+    ctx: &Context,
+    rules: &mut [Value],
+) -> Result<(), Error> {
+    for rule in rules {
+        if rule["referencedGroupInfo"].is_object() {
+            let group = load(db, ctx, "security-group", text(rule, "groupId"))?;
+            refresh_reference(
+                db,
+                ctx,
+                text(&group, "vpcId"),
+                &mut rule["referencedGroupInfo"],
+            )?;
+        }
+    }
+    Ok(())
 }
 fn status(connection: &mut Value, code: &str) {
     connection["status"] = json!({"code":code,"message":match code {
@@ -94,6 +211,108 @@ pub(super) fn control(
             status(&mut connection, "expired");
             sync(db, ctx, &connection)?;
         }
+    }
+    if action == "DescribeStaleSecurityGroups" {
+        let vpc = required(input, "VpcId")?;
+        load(db, ctx, "vpc", vpc)?;
+        let rules = list(db, ctx, "security-group-rule")?;
+        let mut found = vec![];
+        for group in list(db, ctx, "security-group")?
+            .into_iter()
+            .filter(|group| group["vpcId"] == vpc)
+        {
+            let mut row = json!({"groupId":group["groupId"],"groupName":group["groupName"],"description":group["groupDescription"],"vpcId":vpc,"staleIpPermissions":[],"staleIpPermissionsEgress":[]});
+            for mut rule in rules
+                .iter()
+                .filter(|rule| {
+                    rule["groupId"] == group["groupId"] && rule["referencedGroupInfo"].is_object()
+                })
+                .cloned()
+            {
+                if !refresh_reference(db, ctx, vpc, &mut rule["referencedGroupInfo"])? {
+                    let key = if rule["isEgress"] == true {
+                        "staleIpPermissionsEgress"
+                    } else {
+                        "staleIpPermissions"
+                    };
+                    row[key]
+                        .as_array_mut()
+                        .expect("permissions")
+                        .push(permission(&rule));
+                }
+            }
+            if !row["staleIpPermissions"]
+                .as_array()
+                .expect("permissions")
+                .is_empty()
+                || !row["staleIpPermissionsEgress"]
+                    .as_array()
+                    .expect("permissions")
+                    .is_empty()
+            {
+                found.push(row);
+            }
+        }
+        let offset = input["NextToken"]
+            .as_str()
+            .unwrap_or("0")
+            .parse::<usize>()
+            .map_err(|_| invalid("Invalid NextToken"))?;
+        let size = input["MaxResults"]
+            .as_str()
+            .unwrap_or("255")
+            .parse::<usize>()
+            .map_err(|_| invalid("Invalid MaxResults"))?;
+        if !(5..=255).contains(&size) || offset > found.len() {
+            return Err(invalid("Invalid pagination"));
+        }
+        let end = offset.saturating_add(size).min(found.len());
+        let mut result = json!({"staleSecurityGroupSet":found[offset..end]});
+        if end < found.len() {
+            result["nextToken"] = json!(end.to_string());
+        }
+        return Ok(result);
+    }
+    if action == "DescribeSecurityGroupReferences" {
+        let ids = values(input, "GroupId");
+        if ids.is_empty() {
+            return Err(invalid("GroupId is required"));
+        }
+        let connections = list(db, ctx, KIND)?;
+        let mut found = vec![];
+        let mut seen = std::collections::HashSet::new();
+        for id in ids {
+            let group = load(db, ctx, "security-group", &id)?;
+            for connection in connections
+                .iter()
+                .filter(|connection| connection["status"]["code"] == "active")
+            {
+                let Ok(info) = remote(ctx, connection, text(&group, "vpcId")) else {
+                    continue;
+                };
+                if info["region"] != ctx.region {
+                    continue;
+                }
+                let scope = context(ctx, info);
+                for rule in list(db, &scope, "security-group-rule")? {
+                    if rule["referencedGroupInfo"]["groupId"] == id
+                        && rule["referencedGroupInfo"]["userId"] == ctx.account
+                    {
+                        let referencing =
+                            load(db, &scope, "security-group", text(&rule, "groupId"))?;
+                        if referencing["vpcId"] == info["vpcId"]
+                            && seen.insert((
+                                id.clone(),
+                                text(connection, "vpcPeeringConnectionId").to_owned(),
+                            ))
+                        {
+                            found.push(json!({"groupId":id,"referencingVpcId":info["vpcId"],"vpcPeeringConnectionId":connection["vpcPeeringConnectionId"]}));
+                        }
+                    }
+                }
+            }
+        }
+        return Ok(json!({"securityGroupReferenceSet":found}));
     }
     if action == "CreateVpcPeeringConnection" {
         let vpc = load(db, ctx, "vpc", required(input, "VpcId")?)?;

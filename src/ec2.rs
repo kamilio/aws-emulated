@@ -271,7 +271,8 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
                     json!(defaults::group(&tx, ctx, &json!({"GroupName":name}))?);
             }
             let mut groups = selected(&tx, ctx, "security-group", "GroupId", &request)?;
-            let rules = list(&tx, ctx, "security-group-rule")?;
+            let mut rules = list(&tx, ctx, "security-group-rule")?;
+            peering::refresh_rules(&tx, ctx, &mut rules)?;
             for group in &mut groups {
                 for (key, egress) in [("ipPermissions", false), ("ipPermissionsEgress", true)] {
                     let mut permissions: Vec<Value> = vec![];
@@ -343,7 +344,7 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
                 defaults::group(&tx, ctx, input)?
             };
             let group = resolved.as_str();
-            load(&tx, ctx, "security-group", group)?;
+            let group_info = load(&tx, ctx, "security-group", group)?;
             let egress = action.ends_with("Egress");
             if egress && input.get("IpProtocol").is_some() {
                 return Err(invalid("Egress rules require IpPermissions"));
@@ -355,16 +356,11 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
                 rule["groupOwnerId"] = json!(ctx.account);
                 rule["isEgress"] = json!(egress);
                 rule["tagSet"] = tags(input, "security-group-rule")?;
-                if let Some(reference) = rule.get("referencedGroupInfo") {
-                    if reference["userId"]
-                        .as_str()
-                        .is_some_and(|owner| owner != ctx.account)
-                    {
-                        return Err(missing("security-group", text(reference, "groupId")));
+                if let Some(reference) = rule.get_mut("referencedGroupInfo") {
+                    if reference.get("userId").is_none() {
+                        reference["userId"] = json!(ctx.account);
                     }
-                    let referenced =
-                        load(&tx, ctx, "security-group", required(reference, "groupId")?)?;
-                    rule["referencedGroupInfo"] = json!({"groupId":referenced["groupId"],"userId":ctx.account,"vpcId":referenced["vpcId"]});
+                    *reference = peering::group(&tx, ctx, text(&group_info, "vpcId"), reference)?;
                 }
                 if let Some(id) = rule.get("prefixListId") {
                     endpoints::control(
@@ -521,7 +517,7 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
         }
         "ModifySecurityGroupRules" => {
             let group = required(input, "GroupId")?;
-            load(&tx, ctx, "security-group", group)?;
+            let group_info = load(&tx, ctx, "security-group", group)?;
             let updates = indexed(input, "SecurityGroupRule");
             if updates.is_empty() {
                 return Err(invalid("SecurityGroupRules is required"));
@@ -560,13 +556,12 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
                     return Err(invalid("Cannot change the security group rule target type"));
                 }
                 rule[*key] = if *key == "referencedGroupInfo" {
-                    let referenced = load(
-                        &tx,
-                        ctx,
-                        "security-group",
-                        value.as_str().unwrap_or_default(),
-                    )?;
-                    json!({"groupId":value,"userId":ctx.account,"vpcId":referenced["vpcId"]})
+                    let value = value.as_str().unwrap_or_default();
+                    let reference = match value.split_once('/') {
+                        Some((owner, id)) => json!({"groupId":id,"userId":owner}),
+                        None => json!({"groupId":value}),
+                    };
+                    peering::group(&tx, ctx, text(&group_info, "vpcId"), &reference)?
                 } else {
                     (*value).clone()
                 };
@@ -740,9 +735,17 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
         "DescribeNetworkInterfaces" => Ok(
             json!({"networkInterfaceSet":selected(&tx,ctx,"network-interface","NetworkInterfaceId",input)?}),
         ),
-        "DescribeSecurityGroupRules" => Ok(
-            json!({"securityGroupRuleSet":selected(&tx,ctx,"security-group-rule","SecurityGroupRuleId",input)?}),
-        ),
+        "DescribeSecurityGroupRules" => {
+            let mut rules = selected(
+                &tx,
+                ctx,
+                "security-group-rule",
+                "SecurityGroupRuleId",
+                input,
+            )?;
+            peering::refresh_rules(&tx, ctx, &mut rules)?;
+            Ok(json!({"securityGroupRuleSet":rules}))
+        }
         "CreateInternetGateway" => {
             let id = new_id("igw");
             let gateway = json!({"internetGatewayId":id,"ownerId":ctx.account,"attachmentSet":[],"tagSet":tags(input,"internet-gateway")?});
@@ -1695,7 +1698,15 @@ fn create_group(
 }
 fn delete_group(db: &Connection, ctx: &Context, id: &str) -> Result<(), Error> {
     for rule in list(db, ctx, "security-group-rule")? {
-        if text(&rule, "groupId") != id && text(&rule["referencedGroupInfo"], "groupId") == id {
+        if text(&rule, "groupId") != id
+            && text(&rule["referencedGroupInfo"], "groupId") == id
+            && rule["referencedGroupInfo"]
+                .get("vpcPeeringConnectionId")
+                .is_none()
+            && rule["referencedGroupInfo"]["userId"]
+                .as_str()
+                .is_none_or(|owner| owner == ctx.account)
+        {
             return Err(Error::new(
                 "DependencyViolation",
                 "Another security group references this group",
