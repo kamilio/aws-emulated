@@ -141,7 +141,7 @@ def test_elasticache_network_dependencies_and_rejected_creation(emulator):
     subnet = ec2.create_subnet(VpcId=vpc, CidrBlock='10.80.0.0/24', AvailabilityZone='us-east-1b')['Subnet']['SubnetId']
     group = ec2.create_security_group(VpcId=vpc, GroupName='cache', Description='Cache')['GroupId']
     api.create_cache_subnet_group(CacheSubnetGroupName='network', CacheSubnetGroupDescription='Cache network', SubnetIds=[subnet])
-    for values in [{'TransitEncryptionEnabled': True}, {'EngineVersion': '8.0'}, {'SnapshotRetentionLimit': 1}, {'NumCacheNodes': 2}, {'AuthToken': 'not-supported-yet'}]:
+    for values in [{'TransitEncryptionEnabled': True, 'AuthToken': 'short'}, {'EngineVersion': '8.0'}, {'SnapshotRetentionLimit': 1}, {'NumCacheNodes': 2}, {'AuthToken': 'requires-tls-1234'}]:
         request = dict(CacheClusterId='invalid', CacheNodeType='cache.t3.micro', Engine='redis', NumCacheNodes=1, SnapshotRetentionLimit=0)
         request.update(values)
         with pytest.raises(ClientError):

@@ -69,7 +69,7 @@ pub mod logs;
 #[cfg(feature = "rds")]
 pub mod rds;
 
-#[cfg(any(feature = "rds", feature = "msk"))]
+#[cfg(any(feature = "rds", feature = "msk", feature = "elasticache"))]
 pub mod tls;
 
 #[cfg(feature = "msk")]

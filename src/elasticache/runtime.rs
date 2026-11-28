@@ -9,7 +9,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    net::TcpStream,
+    net::UnixStream,
     process::{Child, Command},
     sync::Mutex,
 };
@@ -96,7 +96,34 @@ impl Caches {
             json!(directory.to_string_lossy()),
             json!(directory.join("redis.pid").to_string_lossy())
         );
-        config.push_str("repl-diskless-sync-delay 0\nshutdown-on-sigterm force now\n");
+        config.push_str("repl-diskless-sync-delay 0\nshutdown-on-sigterm force now\nunixsocket admin.sock\nunixsocketperm 700\n");
+        if doc["TransitEncryptionEnabled"] == true {
+            let mut hosts = vec![required(&node["Endpoint"], "Address")?.to_owned()];
+            if let Some(replication) = text(doc, "ReplicationGroupId") {
+                let topology = load(&*store.lock()?, &ctx, "replicationgroup", replication)?;
+                for key in ["PrimaryEndpoint", "ReaderEndpoint"] {
+                    hosts.push(required(&topology["NodeGroups"][0][key], "Address")?.to_owned());
+                }
+            }
+            let authority = self.root.join("tls");
+            private_directory(&authority).map_err(runtime_error)?;
+            crate::tls::ensure_certificate_for_hosts(
+                &authority,
+                &directory,
+                &hosts.iter().map(String::as_str).collect::<Vec<_>>(),
+            )
+            .await?;
+            config.push_str(&format!("port 0\ntls-port {}\ntls-cert-file {}\ntls-key-file {}\ntls-ca-cert-file {}\ntls-auth-clients no\ntls-replication yes\n",
+                node["Endpoint"]["Port"], json!(directory.join("server.crt").to_string_lossy()),
+                json!(directory.join("server.key").to_string_lossy()), json!(authority.join("ca.crt").to_string_lossy())));
+        }
+        if let Some(token) = text(&doc["Local"], "AuthToken") {
+            config.push_str(&format!(
+                "requirepass {}\nmasterauth {}\n",
+                json!(token),
+                json!(token)
+            ));
+        }
         if let Some(replication) = text(doc, "ReplicationGroupId") {
             let topology = load(&*store.lock()?, &ctx, "replicationgroup", replication)?;
             let primary = required(&topology["Local"], "Primary")?;
@@ -150,7 +177,7 @@ impl Caches {
                     "Redis exited during startup; inspect redis.log",
                 ));
             }
-            if let Ok(info) = command(doc, &["INFO".into(), "server".into()]).await
+            if let Ok(info) = command(self, doc, &["INFO".into(), "server".into()]).await
                 && String::from_utf8_lossy(&info)
                     .lines()
                     .any(|line| line == format!("process_id:{pid}"))
@@ -256,7 +283,7 @@ impl Caches {
                 for (k, v) in settings(&group) {
                     args.extend([k, v]);
                 }
-                if let Err(error) = command(&doc, &args).await {
+                if let Err(error) = command(self, &doc, &args).await {
                     tracing::warn!(%error,cluster=%doc["CacheClusterId"],"Cache parameter application remains pending");
                     continue;
                 }
@@ -350,24 +377,42 @@ pub(super) fn available(doc: &mut Value) {
     doc["CacheParameterGroup"]["ParameterApplyStatus"] = json!("in-sync");
     doc["CacheNodes"][0]["CacheNodeStatus"] = json!("available");
 }
-pub(super) async fn command(doc: &Value, args: &[String]) -> Result<Vec<u8>, Error> {
+pub(super) async fn command(
+    caches: &Caches,
+    doc: &Value,
+    args: &[String],
+) -> Result<Vec<u8>, Error> {
     tokio::time::timeout(Duration::from_secs(2), async {
-        let endpoint = &doc["CacheNodes"][0]["Endpoint"];
-        let address = required(endpoint, "Address")?;
-        let port = endpoint["Port"]
-            .as_u64()
-            .ok_or_else(|| runtime_error("Invalid saved port"))? as u16;
-        let mut socket = TcpStream::connect((address, port))
+        use std::os::fd::AsRawFd;
+        // /proc keeps the Unix socket address short even for long data paths.
+        let directory = fs::File::open(caches.directory(doc)?).map_err(runtime_error)?;
+        let socket = UnixStream::connect(format!(
+            "/proc/self/fd/{}/admin.sock",
+            directory.as_raw_fd()
+        ))
+        .await
+        .map_err(runtime_error)?;
+        let mut reader = BufReader::new(socket);
+        if let Some(token) = text(&doc["Local"], "AuthToken") {
+            reader
+                .get_mut()
+                .write_all(&request(&["AUTH".into(), token.into()]))
+                .await
+                .map_err(runtime_error)?;
+            let mut response = String::new();
+            reader
+                .read_line(&mut response)
+                .await
+                .map_err(runtime_error)?;
+            if response != "+OK\r\n" {
+                return Err(runtime_error("Redis control authentication failed"));
+            }
+        }
+        reader
+            .get_mut()
+            .write_all(&request(args))
             .await
             .map_err(runtime_error)?;
-        let mut data = format!("*{}\r\n", args.len()).into_bytes();
-        for arg in args {
-            data.extend(format!("${}\r\n", arg.len()).bytes());
-            data.extend(arg.as_bytes());
-            data.extend(b"\r\n");
-        }
-        socket.write_all(&data).await.map_err(runtime_error)?;
-        let mut reader = BufReader::new(socket);
         let mut line = String::new();
         reader.read_line(&mut line).await.map_err(runtime_error)?;
         if let Some(value) = line.strip_prefix('+') {
@@ -395,6 +440,16 @@ pub(super) async fn command(doc: &Value, args: &[String]) -> Result<Vec<u8>, Err
     })
     .await
     .map_err(|_| runtime_error("Redis command timed out"))?
+}
+
+fn request(args: &[String]) -> Vec<u8> {
+    let mut data = format!("*{}\r\n", args.len()).into_bytes();
+    for arg in args {
+        data.extend(format!("${}\r\n", arg.len()).bytes());
+        data.extend(arg.as_bytes());
+        data.extend(b"\r\n");
+    }
+    data
 }
 
 /// Handle native cluster operations and configuration changes.
@@ -618,7 +673,7 @@ pub(super) fn create(db: &Connection, ctx: &Context, input: &Value) -> Result<Va
             "NumCacheNodes" if value == "1" => {}
             "AZMode" if value == "single-az" => {}
             "NetworkType" | "IpDiscovery" if value == "ipv4" => {}
-            "TransitEncryptionEnabled" if value == "false" => {}
+            "TransitEncryptionEnabled" | "TransitEncryptionMode" | "AuthToken" => {}
             "SnapshotRetentionLimit" if value == "0" => {}
             _ if key.starts_with("Tags.Tag.")
                 || key.starts_with("SecurityGroupIds.SecurityGroupId.") => {}
@@ -627,6 +682,33 @@ pub(super) fn create(db: &Connection, ctx: &Context, input: &Value) -> Result<Va
                     "ElastiCache CreateCacheCluster {key}"
                 )));
             }
+        }
+    }
+    let encrypted = boolean(input, "TransitEncryptionEnabled", false)?;
+    if let Some(mode) = text(input, "TransitEncryptionMode") {
+        if !encrypted {
+            return Err(invalid(
+                "TransitEncryptionMode requires TransitEncryptionEnabled=true",
+            ));
+        }
+        if mode != "required" {
+            return Err(Error::unsupported("Preferred-mode TLS migration"));
+        }
+    }
+    let token = input
+        .get("AuthToken")
+        .map(|_| required(input, "AuthToken"))
+        .transpose()?;
+    if let Some(token) = token {
+        if !encrypted
+            || !(16..=128).contains(&token.len())
+            || !token
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"!&#$^<>-".contains(&c))
+        {
+            return Err(invalid(
+                "AuthToken requires TLS and 16 to 128 alphanumeric or !&#$^<>- characters",
+            ));
         }
     }
     let group = text(input, "CacheParameterGroupName")
@@ -648,6 +730,14 @@ pub(super) fn create(db: &Connection, ctx: &Context, input: &Value) -> Result<Va
     let snapshot = text(input, "SnapshotWindow").unwrap_or("00:00-01:00");
     window(snapshot, false)?;
     let mut doc = json!({"CacheClusterId":name,"ARN":arn(ctx,"cluster",&name),"CacheNodeType":class,"Engine":"redis","EngineVersion":"7.0.15","CacheClusterStatus":"creating","NumCacheNodes":1,"PreferredAvailabilityZone":text(input,"PreferredAvailabilityZone").map(str::to_owned).unwrap_or_else(||format!("{}a",ctx.region)),"CacheClusterCreateTime":chrono::Utc::now().to_rfc3339(),"PreferredMaintenanceWindow":maintenance,"PendingModifiedValues":{},"CacheSecurityGroups":[],"CacheParameterGroup":{"CacheParameterGroupName":group,"ParameterApplyStatus":"in-sync","CacheNodeIdsToReboot":[]},"CacheNodes":[{"CacheNodeId":"0001","CacheNodeStatus":"creating","CacheNodeCreateTime":chrono::Utc::now().to_rfc3339(),"Endpoint":{"Address":address,"Port":port},"ParameterGroupStatus":"in-sync"}],"AutoMinorVersionUpgrade":boolean(input,"AutoMinorVersionUpgrade",true)?,"SecurityGroups":[],"SnapshotRetentionLimit":0,"SnapshotWindow":snapshot,"AuthTokenEnabled":false,"TransitEncryptionEnabled":false,"AtRestEncryptionEnabled":false,"ReplicationGroupLogDeliveryEnabled":false,"LogDeliveryConfigurations":[],"NetworkType":"ipv4","IpDiscovery":"ipv4","Tags":tags(input)?,"Local":{"Id":uuid::Uuid::new_v4().to_string(),"Initialized":false,"SubnetIds":[]}});
+    doc["TransitEncryptionEnabled"] = json!(encrypted);
+    if encrypted {
+        doc["TransitEncryptionMode"] = json!("required");
+    }
+    if let Some(token) = token {
+        doc["AuthTokenEnabled"] = json!(true);
+        doc["Local"]["AuthToken"] = json!(token);
+    }
     let mut vpc = None;
     if let Some(subnet_group) = text(input, "CacheSubnetGroupName") {
         let subnet_group = subnet_group.to_lowercase();

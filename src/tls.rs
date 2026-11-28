@@ -13,11 +13,26 @@ use tokio::process::Command;
 /// Preserve a runtime's CA and issue a server certificate covering its advertised host.
 /// The caller chooses the CA directory and certificate directory independently.
 pub async fn ensure_certificate(root: &Path, directory: &Path, host: &str) -> Result<(), Error> {
-    let host = host.trim_matches(['[', ']']);
-    if host.is_empty()
-        || host
-            .chars()
-            .any(|c| c.is_control() || c.is_whitespace() || c == ',')
+    ensure_certificate_for_hosts(root, directory, &[host]).await
+}
+
+/// Issue one runtime identity covering every advertised address of its endpoints.
+pub async fn ensure_certificate_for_hosts(
+    root: &Path,
+    directory: &Path,
+    hosts: &[&str],
+) -> Result<(), Error> {
+    let hosts = hosts
+        .iter()
+        .map(|host| host.trim_matches(['[', ']']))
+        .collect::<Vec<_>>();
+    if hosts.is_empty()
+        || hosts.iter().any(|host| {
+            host.is_empty()
+                || host
+                    .chars()
+                    .any(|c| c.is_control() || c.is_whitespace() || c == ',')
+        })
     {
         return Err(failure("Invalid certificate hostname"));
     }
@@ -88,27 +103,34 @@ pub async fn ensure_certificate(root: &Path, directory: &Path, host: &str) -> Re
     }
     if directory.join("server.identity.pem").exists() {
         export_identity(directory, "server")?;
-        let mut verify = Command::new("openssl");
-        verify
-            .kill_on_drop(true)
-            .args(["verify", "-CAfile"])
-            .arg(&ca)
-            .arg(if host.parse::<IpAddr>().is_ok() {
-                "-verify_ip"
-            } else {
-                "-verify_hostname"
-            })
-            .arg(host)
-            .arg(&certificate)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        if tokio::time::timeout(Duration::from_secs(30), verify.status())
-            .await
-            .map_err(|_| failure("OpenSSL verification timed out"))?
-            .map_err(failure)?
-            .success()
-        {
+        let mut valid = true;
+        for host in &hosts {
+            let mut verify = Command::new("openssl");
+            verify
+                .kill_on_drop(true)
+                .args(["verify", "-CAfile"])
+                .arg(&ca)
+                .arg(if host.parse::<IpAddr>().is_ok() {
+                    "-verify_ip"
+                } else {
+                    "-verify_hostname"
+                })
+                .arg(host)
+                .arg(&certificate)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            if !tokio::time::timeout(Duration::from_secs(30), verify.status())
+                .await
+                .map_err(|_| failure("OpenSSL verification timed out"))?
+                .map_err(failure)?
+                .success()
+            {
+                valid = false;
+                break;
+            }
+        }
+        if valid {
             return Ok(());
         }
         // Preserve client trust when the advertised host changes or a leaf expires.
@@ -131,11 +153,17 @@ pub async fn ensure_certificate(root: &Path, directory: &Path, host: &str) -> Re
         .arg("-out")
         .arg(directory.join("server.csr")))
     .await?;
-    let san = if host.parse::<IpAddr>().is_ok() {
-        format!("IP:{host}")
-    } else {
-        format!("DNS:{host}")
-    };
+    let san = hosts
+        .iter()
+        .map(|host| {
+            if host.parse::<IpAddr>().is_ok() {
+                format!("IP:{host}")
+            } else {
+                format!("DNS:{host}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(",");
     let extensions = directory.join("server.ext");
     let mut options = OpenOptions::new();
     options.create(true).truncate(true).write(true);

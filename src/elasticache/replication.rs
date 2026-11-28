@@ -31,8 +31,8 @@ pub(super) fn cluster_names(group: &Value) -> Result<Vec<String>, Error> {
         })
         .collect()
 }
-async fn info(doc: &Value) -> Result<BTreeMap<String, String>, Error> {
-    let data = command(doc, &["INFO".into(), "replication".into()]).await?;
+async fn info(caches: &Caches, doc: &Value) -> Result<BTreeMap<String, String>, Error> {
+    let data = command(caches, doc, &["INFO".into(), "replication".into()]).await?;
     Ok(String::from_utf8_lossy(&data)
         .lines()
         .filter_map(|line| {
@@ -41,8 +41,8 @@ async fn info(doc: &Value) -> Result<BTreeMap<String, String>, Error> {
         })
         .collect())
 }
-async fn persisted(doc: &Value) -> Result<bool, Error> {
-    let bytes = command(doc, &["INFO".into(), "persistence".into()]).await?;
+async fn persisted(caches: &Caches, doc: &Value) -> Result<bool, Error> {
+    let bytes = command(caches, doc, &["INFO".into(), "persistence".into()]).await?;
     let text = String::from_utf8_lossy(&bytes);
     let values: BTreeMap<_, _> = text
         .lines()
@@ -87,7 +87,7 @@ async fn select_primary(
     let current = required(&group["Local"], "Primary")?.to_owned();
     let primary = load(&*store.lock()?, &ctx, "cluster", &current)?;
     let offset = if planned {
-        info(&primary)
+        info(caches, &primary)
             .await?
             .get("master_repl_offset")
             .and_then(|v| v.parse::<u64>().ok())
@@ -104,7 +104,7 @@ async fn select_primary(
         if doc["CacheClusterStatus"] != "available" {
             continue;
         }
-        if let Ok(observed) = info(&doc).await {
+        if let Ok(observed) = info(caches, &doc).await {
             let complete = observed.get("role").is_some_and(|v| v == "slave")
                 && observed
                     .get("master_sync_in_progress")
@@ -119,7 +119,7 @@ async fn select_primary(
             if complete
                 && progress >= offset
                 && (!planned || synced(&observed))
-                && persisted(&doc).await?
+                && persisted(caches, &doc).await?
             {
                 candidates.push((progress, name));
             }
@@ -296,9 +296,14 @@ async fn reconcile_group(
         available(&mut primary);
         save_cluster(store, &primary)?;
     }
-    let observed = info(&primary).await?;
+    let observed = info(caches, &primary).await?;
     if observed.get("role").is_none_or(|v| v != "master") {
-        command(&primary, &["REPLICAOF".into(), "NO".into(), "ONE".into()]).await?;
+        command(
+            caches,
+            &primary,
+            &["REPLICAOF".into(), "NO".into(), "ONE".into()],
+        )
+        .await?;
     }
     let address = &primary["CacheNodes"][0]["Endpoint"];
     let primary_target = super::endpoints::address(address)?;
@@ -314,13 +319,14 @@ async fn reconcile_group(
                 available(&mut replica);
                 save_cluster(store, &replica)?;
             }
-            let mut observed = info(&replica).await?;
+            let mut observed = info(caches, &replica).await?;
             if observed.get("role").is_none_or(|v| v != "slave")
                 || observed.get("master_host").map(String::as_str) != address["Address"].as_str()
                 || observed.get("master_port").map(String::as_str)
                     != Some(address["Port"].to_string().as_str())
             {
                 command(
+                    caches,
                     &replica,
                     &[
                         "REPLICAOF".into(),
@@ -329,9 +335,9 @@ async fn reconcile_group(
                     ],
                 )
                 .await?;
-                observed = info(&replica).await?;
+                observed = info(caches, &replica).await?;
             }
-            if synced(&observed) && persisted(&replica).await? {
+            if synced(&observed) && persisted(caches, &replica).await? {
                 Ok(Some(super::endpoints::address(
                     &replica["CacheNodes"][0]["Endpoint"],
                 )?))
@@ -582,7 +588,9 @@ fn create(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error>
             | "SnapshotWindow"
             | "NetworkType"
             | "IpDiscovery"
-            | "TransitEncryptionEnabled" => {
+            | "TransitEncryptionEnabled"
+            | "TransitEncryptionMode"
+            | "AuthToken" => {
                 base[key] = value.clone();
             }
             _ if key.starts_with("Tags.Tag.")
@@ -653,7 +661,7 @@ fn create(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error>
     let primary = json!({"Address":allocate_address(port)?,"Port":port});
     let reader = json!({"Address":allocate_address(port)?,"Port":port});
     Ok(
-        json!({"ReplicationGroupId":id,"Description":description,"ARN":arn(ctx,"replicationgroup",&id),"Status":"creating","PendingModifiedValues":{},"MemberClusters":clusters,"NodeGroups":[{"NodeGroupId":"0001","Status":"creating","PrimaryEndpoint":primary,"ReaderEndpoint":reader,"NodeGroupMembers":nodes}],"SnapshottingClusterId":clusters[0],"AutomaticFailover":if failover{"enabled"}else{"disabled"},"MultiAZ":if multi{"enabled"}else{"disabled"},"SnapshotRetentionLimit":0,"SnapshotWindow":first["SnapshotWindow"],"ClusterEnabled":false,"CacheNodeType":first["CacheNodeType"],"AuthTokenEnabled":false,"TransitEncryptionEnabled":false,"AtRestEncryptionEnabled":false,"MemberClustersOutpostArns":[],"UserGroupIds":[],"LogDeliveryConfigurations":[],"ReplicationGroupCreateTime":chrono::Utc::now().to_rfc3339(),"DataTiering":"disabled","AutoMinorVersionUpgrade":first["AutoMinorVersionUpgrade"],"NetworkType":"ipv4","IpDiscovery":"ipv4","ClusterMode":"disabled","Engine":"redis","Tags":tags(input)?,"Local":{"Primary":clusters[0]}}),
+        json!({"ReplicationGroupId":id,"Description":description,"ARN":arn(ctx,"replicationgroup",&id),"Status":"creating","PendingModifiedValues":{},"MemberClusters":clusters,"NodeGroups":[{"NodeGroupId":"0001","Status":"creating","PrimaryEndpoint":primary,"ReaderEndpoint":reader,"NodeGroupMembers":nodes}],"SnapshottingClusterId":clusters[0],"AutomaticFailover":if failover{"enabled"}else{"disabled"},"MultiAZ":if multi{"enabled"}else{"disabled"},"SnapshotRetentionLimit":0,"SnapshotWindow":first["SnapshotWindow"],"ClusterEnabled":false,"CacheNodeType":first["CacheNodeType"],"AuthTokenEnabled":first["AuthTokenEnabled"],"TransitEncryptionEnabled":first["TransitEncryptionEnabled"],"TransitEncryptionMode":first["TransitEncryptionMode"],"AtRestEncryptionEnabled":false,"MemberClustersOutpostArns":[],"UserGroupIds":[],"LogDeliveryConfigurations":[],"ReplicationGroupCreateTime":chrono::Utc::now().to_rfc3339(),"DataTiering":"disabled","AutoMinorVersionUpgrade":first["AutoMinorVersionUpgrade"],"NetworkType":"ipv4","IpDiscovery":"ipv4","ClusterMode":"disabled","Engine":"redis","Tags":tags(input)?,"Local":{"Primary":clusters[0]}}),
     )
 }
 fn modify(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
