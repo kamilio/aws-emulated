@@ -4,11 +4,95 @@ use hickory_proto::{
     op::{Edns, Message, MessageType, OpCode, ResponseCode},
     rr::{DNSClass, RData, RecordType},
 };
-use std::time::Duration;
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpStream, UdpSocket},
+    net::{TcpListener, TcpStream, UdpSocket},
+    task::JoinHandle,
 };
+
+/// Owns the bound DNS sockets and stops their workers when dropped.
+pub struct Server {
+    pub address: SocketAddr,
+    tasks: Vec<JoinHandle<()>>,
+}
+impl Drop for Server {
+    fn drop(&mut self) {
+        for task in &self.tasks {
+            task.abort();
+        }
+    }
+}
+/// Bind authoritative DNS for one account; no recursive upstream requests are made.
+pub async fn bind(
+    store: Arc<Store>,
+    address: SocketAddr,
+    account: String,
+) -> Result<Server, Box<dyn std::error::Error>> {
+    bind_scoped(store, address, account, None).await
+}
+pub(crate) async fn bind_scoped(
+    store: Arc<Store>,
+    address: SocketAddr,
+    account: String,
+    vpc: Option<(String, String)>,
+) -> Result<Server, Box<dyn std::error::Error>> {
+    let tcp = TcpListener::bind(address).await?;
+    let address = tcp.local_addr()?;
+    let udp = UdpSocket::bind(address).await?;
+    let udp_store = store.clone();
+    let udp_account = account.clone();
+    let udp_vpc = vpc.clone();
+    let udp_task = tokio::spawn(async move {
+        let mut packet = vec![0; 65535];
+        loop {
+            let (length, peer) = match udp.recv_from(&mut packet).await {
+                Ok(value) => value,
+                Err(error) => {
+                    tracing::error!(%error,"DNS receive failed");
+                    break;
+                }
+            };
+            if let Some(reply) = answer(
+                &udp_store,
+                &udp_account,
+                udp_vpc.as_ref(),
+                true,
+                &packet[..length],
+                false,
+            ) {
+                let _ = udp.send_to(&reply, peer).await;
+            }
+        }
+    });
+    let tcp_task = tokio::spawn(async move {
+        let mut connections = tokio::task::JoinSet::new();
+        loop {
+            tokio::select! {
+                _=connections.join_next(),if !connections.is_empty()=>{},
+                accepted=tcp.accept()=>{
+                    let (mut stream,_)=match accepted{Ok(value)=>value,Err(error)=>{tracing::error!(%error,"DNS accept failed");tokio::time::sleep(Duration::from_millis(100)).await;continue}};
+                    let store=store.clone();let account=account.clone();let vpc=vpc.clone();
+                    connections.spawn(async move{
+                        loop{
+                            let read=async{
+                                let length=stream.read_u16().await?;let mut packet=vec![0;length as usize];stream.read_exact(&mut packet).await?;Ok::<_,std::io::Error>(packet)
+                            };
+                            let packet=match tokio::time::timeout(Duration::from_secs(30),read).await{Ok(Ok(packet))=>packet,_=>break};
+                            let Some(reply)=answer(&store,&account,vpc.as_ref(),true,&packet,true)else{break};
+                            let write=async{stream.write_u16(reply.len() as u16).await?;stream.write_all(&reply).await};
+                            if !matches!(tokio::time::timeout(Duration::from_secs(30),write).await,Ok(Ok(()))){break}
+                        }
+                    });
+                }
+            }
+        }
+    });
+    Ok(Server {
+        address,
+        tasks: vec![udp_task, tcp_task],
+    })
+}
 
 async fn upstream(request: &Message) -> Option<Message> {
     let packet = request.to_vec().ok()?;
@@ -236,6 +320,15 @@ pub(crate) fn answer(
             response.metadata.response_code = ResponseCode::Refused;
             Ok(())
         };
+        #[cfg(feature = "ec2")]
+        let result = result.and_then(|()| {
+            if response.metadata.response_code == ResponseCode::Refused
+                && let Some(answer) = crate::ec2_dns::lookup(store, account, vpc, &request)?
+            {
+                response = answer;
+            }
+            Ok(())
+        });
         if let Err(error) = result {
             tracing::debug!(%error,"DNS lookup failed");
             response.answers.clear();

@@ -394,7 +394,8 @@ pub(crate) fn request(
             access_key: String::new(),
             identity: None,
         };
-        let instance: Value = serde_json::from_str(&row.2)?;
+        let mut instance: Value = serde_json::from_str(&row.2)?;
+        aws_mock::ec2_catalog::refresh_dns(&tx, &ctx, "instance", &mut instance)?;
         let mut attrs: Value = serde_json::from_str(&row.3)?;
         if attrs["seedToken"] != parts[1] {
             return Err(missing());

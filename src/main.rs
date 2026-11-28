@@ -58,11 +58,11 @@ struct Args {
     #[arg(long, env = "AWS_MOCK_ENDPOINT")]
     endpoint: Option<String>,
     /// Serve authoritative DNS on this UDP and TCP address.
-    #[cfg(feature = "route53")]
+    #[cfg(any(feature = "ec2", feature = "route53"))]
     #[arg(long, env = "AWS_MOCK_DNS_BIND")]
     dns_bind: Option<SocketAddr>,
     /// Account whose Route 53 zones are visible through the DNS listener.
-    #[cfg(feature = "route53")]
+    #[cfg(any(feature = "ec2", feature = "route53"))]
     #[arg(long, env = "AWS_MOCK_DNS_ACCOUNT", default_value = "000000000000")]
     dns_account: String,
     #[cfg(feature = "elasticache")]
@@ -98,7 +98,7 @@ struct Args {
 }
 
 struct App {
-    #[cfg(feature = "route53")]
+    #[cfg(any(feature = "ec2", feature = "route53"))]
     dns_address: Option<SocketAddr>,
     #[cfg(feature = "elbv2")]
     load_balancers: elbv2::Listeners,
@@ -177,12 +177,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         args.lambda_runtime_host,
         store.clone(),
     )?);
-    #[cfg(feature = "route53")]
+    #[cfg(any(feature = "ec2", feature = "route53"))]
     let dns_server = if let Some(bind) = args.dns_bind {
         if args.dns_account.len() != 12 || !args.dns_account.bytes().all(|b| b.is_ascii_digit()) {
             return Err("--dns-account must be a 12-digit account ID".into());
         }
-        Some(aws_mock::route53::dns::bind(store.clone(), bind, args.dns_account).await?)
+        Some(aws_mock::dns::bind(store.clone(), bind, args.dns_account).await?)
     } else {
         None
     };
@@ -211,7 +211,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let app = Arc::new(App {
         #[cfg(feature = "ecs")]
         tasks,
-        #[cfg(feature = "route53")]
+        #[cfg(any(feature = "ec2", feature = "route53"))]
         dns_address: dns_server.as_ref().map(|server| server.address),
         #[cfg(feature = "elbv2")]
         load_balancers: elbv2::Listeners::new()?,
@@ -771,7 +771,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .map(|(name, _)| (name, "running"))
                 .collect::<std::collections::BTreeMap<_, _>>();
                 let response = serde_json::json!({"status":"running", "services":services});
-                #[cfg(feature = "route53")]
+                #[cfg(any(feature = "ec2", feature = "route53"))]
                 let response = if let Some(address) = _app.dns_address {
                     let mut response = response;
                     response["dns_address"] = serde_json::json!(address.to_string());
@@ -802,7 +802,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     )
     .with_graceful_shutdown(shutdown())
     .await;
-    #[cfg(feature = "route53")]
+    #[cfg(any(feature = "ec2", feature = "route53"))]
     drop(dns_server);
     #[cfg(all(
         feature = "lambda",

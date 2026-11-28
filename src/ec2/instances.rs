@@ -475,6 +475,7 @@ async fn run(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<Value, Erro
                 }
                 let mut instance: Value = serde_json::from_str(&document)?;
                 instance["enclaveOptions"] = json!({"enabled":false});
+                aws_mock::ec2_catalog::refresh_dns(&db, ctx, "instance", &mut instance)?;
                 return Ok(
                     json!({"reservationId":instance["reservationId"],"ownerId":ctx.account,"instancesSet":[instance]}),
                 );
@@ -702,7 +703,9 @@ async fn run(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<Value, Erro
         interface["status"] = json!("in-use");
         interface["attachment"] = json!({"attachmentId":new_id("eni-attach"),"instanceId":id,"instanceOwnerId":ctx.account,"deviceIndex":0,"networkCardIndex":0,"status":"attached","attachTime":now,"deleteOnTermination":spec.and_then(|s|s["DeleteOnTermination"].as_str()).map(boolean).transpose()?.unwrap_or(created)});
         if public {
-            interface["association"] = json!({"publicIp":local_address,"publicDnsName":local_address,"ipOwnerId":ctx.account});
+            interface["association"] =
+                json!({"publicIp":local_address,"publicDnsName":"","ipOwnerId":ctx.account});
+            aws_mock::ec2_catalog::refresh_dns(&tx, ctx, "network-interface", &mut interface)?;
         }
         save(
             &tx,
@@ -735,7 +738,7 @@ async fn run(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<Value, Erro
         super::metadata::attach(&tx, ctx, &mut instance, input)?;
         if public {
             instance["ipAddress"] = json!(local_address);
-            instance["dnsName"] = json!(local_address);
+            aws_mock::ec2_catalog::refresh_dns(&tx, ctx, "instance", &mut instance)?;
         }
         let mut attrs = json!({"cpuOptionsSpecified":input.get("CpuOptions.CoreCount").is_some(),"createdInterfaceId":if created {interface["networkInterfaceId"].clone()} else {Value::Null},"clientToken":input["ClientToken"],"request":request,"userData":user_data,"sshPublicKey":key_pair.as_ref().map(|key| key["publicKey"].clone()),"seedToken":uuid::Uuid::new_v4().simple().to_string(),"network":subnet["cidrBlock"],"gateway":std::net::Ipv4Addr::from(u32::from(cidr(text(&subnet,"cidrBlock"))?.network())+1).to_string(),"dns":std::net::Ipv4Addr::from(u32::from(cidr(text(&subnet,"cidrBlock"))?.network())+2).to_string(),"qmpPort":qmp_port,"localAddress":local_address,"ports":ports,"disableApiTermination":input["DisableApiTermination"].as_str().map(boolean).transpose()?.unwrap_or(false),"disableApiStop":input["DisableApiStop"].as_str().map(boolean).transpose()?.unwrap_or(false),"instanceInitiatedShutdownBehavior":"stop"});
         attrs["dnsResolver"] = json!(true);
@@ -1147,6 +1150,7 @@ fn read_or_modify(app: &App, ctx: &Context, action: &str, input: &Value) -> Resu
                         "network-interface",
                         text(interface, "networkInterfaceId"),
                     )?;
+                    aws_mock::ec2_catalog::refresh_dns(&tx, ctx, "network-interface", interface)?;
                 }
                 if let Some(check) = instance["networkInterfaceSet"]
                     .as_array()

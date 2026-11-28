@@ -148,6 +148,74 @@ pub fn private_dns(ip: &str, region: &str) -> String {
     )
 }
 
+pub fn public_dns(ip: &str, region: &str) -> String {
+    if ip.parse::<std::net::Ipv4Addr>().is_err() {
+        return String::new();
+    }
+    let suffix = if region == "us-east-1" {
+        "compute-1.amazonaws.com".to_owned()
+    } else {
+        format!(
+            "{region}.compute.amazonaws.com{}",
+            if region.starts_with("cn-") { ".cn" } else { "" }
+        )
+    };
+    format!("ec2-{}.{}", ip.replace('.', "-"), suffix)
+}
+
+pub(crate) fn dns_enabled(
+    db: &Connection,
+    account: &str,
+    region: &str,
+    vpc: &str,
+) -> Result<bool, Error> {
+    let attrs: Option<String> = db.query_row(
+        "SELECT attributes FROM ec2_resources WHERE account=?1 AND region=?2 AND kind='vpc' AND id=?3",
+        params![account, region, vpc], |r| r.get(0),
+    ).optional()?;
+    let attrs: Value = attrs
+        .map(|s| serde_json::from_str(&s))
+        .transpose()?
+        .unwrap_or(Value::Null);
+    Ok(attrs["enableDnsSupport"] == true && attrs["enableDnsHostnames"] == true)
+}
+
+// Read current VPC flags so existing instances change without being recreated.
+pub fn refresh_dns(
+    db: &Connection,
+    ctx: &Context,
+    kind: &str,
+    value: &mut Value,
+) -> Result<(), Error> {
+    if !matches!(kind, "instance" | "network-interface") {
+        return Ok(());
+    }
+    let enabled = dns_enabled(db, &ctx.account, &ctx.region, text(value, "vpcId"))?;
+    if kind == "instance" {
+        value["dnsName"] = json!(
+            if enabled && value["instanceState"]["name"] != "terminated" {
+                public_dns(text(value, "ipAddress"), &ctx.region)
+            } else {
+                String::new()
+            }
+        );
+        for interface in value["networkInterfaceSet"]
+            .as_array_mut()
+            .into_iter()
+            .flatten()
+        {
+            refresh_dns(db, ctx, "network-interface", interface)?;
+        }
+    } else if value["association"].is_object() {
+        value["association"]["publicDnsName"] = json!(if enabled {
+            public_dns(text(&value["association"], "publicIp"), &ctx.region)
+        } else {
+            String::new()
+        });
+    }
+    Ok(())
+}
+
 pub fn interface_groups(
     db: &Connection,
     ctx: &Context,

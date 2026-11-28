@@ -1451,6 +1451,9 @@ fn selected(
             .map(|id| load(db, ctx, kind, id))
             .collect::<Result<Vec<_>, _>>()?
     };
+    for row in &mut rows {
+        aws_mock::ec2_catalog::refresh_dns(db, ctx, kind, row)?;
+    }
     if kind == "instance" {
         for row in &mut rows {
             if let Some(interface) = row["networkInterfaceSet"]
@@ -1550,6 +1553,12 @@ fn selected(
             "instance-state-name" => "instanceState.name",
             "monitoring-state" if kind == "instance" => "monitoring.state",
             "private-ip-address" => "privateIpAddress",
+            "dns-name" if kind == "instance" => "dnsName",
+            "private-dns-name" => "privateDnsName",
+            "ip-address" if kind == "instance" => "ipAddress",
+            "association.public-dns-name" if kind == "network-interface" => {
+                "association.publicDnsName"
+            }
             "status" => "status",
             "description" => "description",
             "interface-type" => "interfaceType",
@@ -1633,6 +1642,8 @@ fn selected(
             } else if kind == "vpc-peering-connection" && key.contains('.') {
                 let (side, field) = key.split_once('.').expect("peering filter");
                 vec![text(&row[side], field).to_owned()]
+            } else if key == "association.publicDnsName" {
+                vec![text(&row["association"], "publicDnsName").to_owned()]
             } else if key == "instanceState.name" {
                 vec![text(&row["instanceState"], "name").to_owned()]
             } else if key == "monitoring.state" {
