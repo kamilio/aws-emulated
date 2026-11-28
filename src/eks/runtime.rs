@@ -590,7 +590,23 @@ impl Clusters {
                     tracing::warn!(%error,%name,"EKS cleanup will retry");
                     continue;
                 }
-                self.store.lock()?.execute("DELETE FROM eks_clusters WHERE account=?1 AND region=?2 AND name=?3 AND json_extract(internal,'$.id')=?4 AND json_extract(document,'$.status')='DELETING'",params![account,region,name,internal["id"].as_str()])?;
+                let mut db = self.store.lock()?;
+                let tx = db.transaction()?;
+                let ctx = Context {
+                    account: account.clone(),
+                    region: region.clone(),
+                    endpoint: String::new(),
+                    identity: None,
+                    access_key: account.clone(),
+                };
+                if let Err(error) = super::security::remove(&tx, &ctx, &doc, &internal) {
+                    tracing::warn!(%error,%name,"EKS security group cleanup will retry");
+                    tx.rollback()?;
+                    db.execute("UPDATE eks_clusters SET document=json_set(document,'$.health.issues',json(?1)) WHERE account=?2 AND region=?3 AND name=?4 AND json_extract(internal,'$.id')=?5",params![json!([{"code":"SecurityGroupDeletionFailure","message":error.message}]).to_string(),account,region,name,internal["id"].as_str()])?;
+                    continue;
+                }
+                tx.execute("DELETE FROM eks_clusters WHERE account=?1 AND region=?2 AND name=?3 AND json_extract(internal,'$.id')=?4 AND json_extract(document,'$.status')='DELETING'",params![account,region,name,internal["id"].as_str()])?;
+                tx.commit()?;
                 continue;
             }
             match self.prepare(&doc, &mut internal).await {

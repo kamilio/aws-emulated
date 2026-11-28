@@ -11,6 +11,7 @@ mod compute;
 mod nodegroups;
 mod oidc;
 mod runtime;
+pub(crate) mod security;
 mod wire;
 pub use runtime::Clusters;
 pub use wire::{http, is_request};
@@ -434,6 +435,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
             }
             let creator = auth::principal(&tx, ctx)?;
             let internal = json!({"id":uuid,"address":address,"token":input["clientRequestToken"],"request":request,"deadline":now()+600.0,"authSecret":uuid::Uuid::new_v4().simple().to_string(),"creator":{"arn":creator["arn"],"id":creator["id"]}});
+            security::ensure(&tx, ctx, &mut doc, &internal)?;
             tx.execute("INSERT INTO eks_clusters(account,region,name,document,internal) VALUES(?1,?2,?3,?4,?5)",params![ctx.account,ctx.region,id,doc.to_string(),internal.to_string()])?;
             access::bootstrap(&tx, ctx, &doc, &internal)?;
             json!({"cluster":doc})
@@ -593,6 +595,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                 }
                 parameters.push(json!({"type":"AuthenticationMode","value":mode}));
             }
+            security::ensure(&tx, ctx, &mut doc, &internal)?;
             save(&tx, ctx, &doc)?;
             let update = json!({"id":uuid::Uuid::new_v4().to_string(),"status":"Successful","type":if input.get("accessConfig").is_some() {"AccessConfigUpdate"} else {"DeletionProtectionUpdate"},"createdAt":now(),"params":parameters,"errors":[]});
             tx.execute("INSERT INTO eks_updates(account,region,cluster,id,token,request,document) VALUES(?1,?2,?3,?4,?5,?6,?7)",params![ctx.account,ctx.region,doc["name"].as_str(),update["id"].as_str(),token,input.to_string(),update.to_string()])?;

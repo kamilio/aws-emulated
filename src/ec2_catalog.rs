@@ -416,6 +416,73 @@ pub fn tags(input: &Value, kind: &str) -> Result<Value, Error> {
     }
     Ok(json!(tags))
 }
+pub fn create_group(
+    db: &Connection,
+    ctx: &Context,
+    name: &str,
+    description: &str,
+    vpc: &str,
+    tags: Value,
+) -> Result<String, Error> {
+    let id = new_id("sg");
+    save(
+        db,
+        ctx,
+        "security-group",
+        &id,
+        &json!({"groupId":id,"groupName":name,"groupDescription":description,"vpcId":vpc,"ownerId":ctx.account,"tagSet":tags}),
+    )?;
+    let rule = json!({"securityGroupRuleId":new_id("sgr"),"groupId":id,"groupOwnerId":ctx.account,"isEgress":true,"ipProtocol":"-1","cidrIpv4":"0.0.0.0/0","tagSet":[]});
+    save(
+        db,
+        ctx,
+        "security-group-rule",
+        text(&rule, "securityGroupRuleId"),
+        &rule,
+    )?;
+    Ok(id)
+}
+pub fn delete_group(db: &Connection, ctx: &Context, id: &str) -> Result<(), Error> {
+    if list(db, ctx, "network-interface")?.iter().any(|eni| {
+        eni["groupSet"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|group| group["groupId"] == id)
+    }) {
+        return Err(Error::new(
+            "DependencyViolation",
+            "Security group is attached to a network interface",
+        ));
+    }
+    for rule in list(db, ctx, "security-group-rule")? {
+        if text(&rule, "groupId") != id
+            && text(&rule["referencedGroupInfo"], "groupId") == id
+            && rule["referencedGroupInfo"]
+                .get("vpcPeeringConnectionId")
+                .is_none()
+            && rule["referencedGroupInfo"]["userId"]
+                .as_str()
+                .is_none_or(|owner| owner == ctx.account)
+        {
+            return Err(Error::new(
+                "DependencyViolation",
+                "Another security group references this group",
+            ));
+        }
+    }
+    for rule in list(db, ctx, "security-group-rule")? {
+        if text(&rule, "groupId") == id {
+            remove(
+                db,
+                ctx,
+                "security-group-rule",
+                text(&rule, "securityGroupRuleId"),
+            )?;
+        }
+    }
+    remove(db, ctx, "security-group", id)
+}
 pub fn save(
     db: &Connection,
     ctx: &Context,

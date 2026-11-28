@@ -1,8 +1,8 @@
 use aws_mock::ec2_catalog::{
-    allocate_ips, boolean, cidr, connection_tracking, create_interface, indexed, interface_groups,
-    invalid, missing, new_id, normalize_security_group_rule, private_dns,
-    reject_unsupported_interface_fields, remove, required, security_group_protocol, tags, text,
-    update_subnet_capacity, values,
+    allocate_ips, boolean, cidr, connection_tracking, create_group, create_interface, delete_group,
+    indexed, interface_groups, invalid, missing, new_id, normalize_security_group_rule,
+    private_dns, reject_unsupported_interface_fields, remove, required, security_group_protocol,
+    tags, text, update_subnet_capacity, values,
 };
 pub(crate) use aws_mock::ec2_catalog::{list, load, save};
 mod acls;
@@ -377,23 +377,12 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
                 ));
             }
             check_eks_dependency(&tx, ctx, "securityGroupIds", id)?;
+            check_eks_dependency(&tx, ctx, "clusterSecurityGroupId", id)?;
             check_msk_dependency(&tx, ctx, "securityGroups", id)?;
             check_vpc_link_dependency(&tx, ctx, "$.securityGroupIds", id)?;
             check_elbv2_dependency(&tx, ctx, "$.SecurityGroups", "$", id)?;
             check_rds_dependency(&tx, ctx, "$.VpcSecurityGroups", "VpcSecurityGroupId", id)?;
             check_elasticache_dependency(&tx, ctx, "$.SecurityGroups", "$.SecurityGroupId", id)?;
-            if list(&tx, ctx, "network-interface")?.iter().any(|eni| {
-                eni["groupSet"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .any(|group| group["groupId"] == id)
-            }) {
-                return Err(Error::new(
-                    "DependencyViolation",
-                    "Security group is attached to a network interface",
-                ));
-            }
             delete_group(&tx, ctx, id)?;
             Ok(json!({"return":true}))
         }
@@ -1771,61 +1760,6 @@ fn selected(
         });
     }
     Ok(rows)
-}
-fn create_group(
-    db: &Connection,
-    ctx: &Context,
-    name: &str,
-    description: &str,
-    vpc: &str,
-    tags: Value,
-) -> Result<String, Error> {
-    let id = new_id("sg");
-    save(
-        db,
-        ctx,
-        "security-group",
-        &id,
-        &json!({"groupId":id,"groupName":name,"groupDescription":description,"vpcId":vpc,"ownerId":ctx.account,"tagSet":tags}),
-    )?;
-    let rule = json!({"securityGroupRuleId":new_id("sgr"),"groupId":id,"groupOwnerId":ctx.account,"isEgress":true,"ipProtocol":"-1","cidrIpv4":"0.0.0.0/0","tagSet":[]});
-    save(
-        db,
-        ctx,
-        "security-group-rule",
-        text(&rule, "securityGroupRuleId"),
-        &rule,
-    )?;
-    Ok(id)
-}
-fn delete_group(db: &Connection, ctx: &Context, id: &str) -> Result<(), Error> {
-    for rule in list(db, ctx, "security-group-rule")? {
-        if text(&rule, "groupId") != id
-            && text(&rule["referencedGroupInfo"], "groupId") == id
-            && rule["referencedGroupInfo"]
-                .get("vpcPeeringConnectionId")
-                .is_none()
-            && rule["referencedGroupInfo"]["userId"]
-                .as_str()
-                .is_none_or(|owner| owner == ctx.account)
-        {
-            return Err(Error::new(
-                "DependencyViolation",
-                "Another security group references this group",
-            ));
-        }
-    }
-    for rule in list(db, ctx, "security-group-rule")? {
-        if text(&rule, "groupId") == id {
-            remove(
-                db,
-                ctx,
-                "security-group-rule",
-                text(&rule, "securityGroupRuleId"),
-            )?;
-        }
-    }
-    remove(db, ctx, "security-group", id)
 }
 fn permission(rule: &Value) -> Value {
     let mut result = json!({"ipProtocol":rule["ipProtocol"],"ipRanges":[],"ipv6Ranges":[],"groups":[],"prefixListIds":[]});

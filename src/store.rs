@@ -1102,6 +1102,8 @@ impl Store {
                 connection.execute("ALTER TABLE stepfunctions_callbacks ADD COLUMN timeout_seconds INTEGER NOT NULL DEFAULT 31536000", [])?;
             }
         }
+        #[cfg(feature = "eks")]
+        crate::eks::security::migrate(&connection)?;
         Ok(Self {
             connection: Mutex::new(connection),
             _lock: lock,
