@@ -72,3 +72,12 @@ def test_oidc_validation_atomicity_and_module_removal(emulator):
             assert json.loads(db.execute('SELECT document FROM iam_oidc_providers WHERE arn=?',[arn]).fetchone()[0])['ClientIDList'] == ['app']
         reduced.kill(); reduced.wait(timeout=10); emulator()
         assert iam.get_open_id_connect_provider(OpenIDConnectProviderArn=arn)['ClientIDList'] == ['app']
+
+
+@pytest.mark.parametrize('url',['https://127.0.0.1:6443','http://127.0.0.1:18080/identity','https://[::1]:6443/identity'])
+def test_local_oidc_url_preserves_scheme_for_terraform_import(emulator,url):
+    process,endpoint,_=emulator();iam=client('iam',endpoint)
+    arn=iam.create_open_id_connect_provider(Url=url,ClientIDList=['app'])['OpenIDConnectProviderArn']
+    assert arn.endswith('oidc-provider/'+url.split('://',1)[1])
+    process.kill();process.wait(timeout=10);emulator()
+    assert iam.get_open_id_connect_provider(OpenIDConnectProviderArn=arn)['Url']==url

@@ -74,6 +74,17 @@ pub(super) fn handle(
     })?;
     match action {
         "GetOpenIDConnectProvider" => {
+            // Local ports/IPv6 are allowed here, but a scheme-less authority with
+            // colons cannot round-trip through Terraform's URL parser on import.
+            if doc["Url"]
+                .as_str()
+                .unwrap_or_default()
+                .split('/')
+                .next()
+                .is_some_and(|host| host.contains(':'))
+            {
+                doc["Url"] = doc["Issuer"].clone();
+            }
             doc.as_object_mut().expect("provider").remove("Issuer");
             return Ok(doc);
         }
