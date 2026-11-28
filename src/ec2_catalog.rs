@@ -344,6 +344,7 @@ pub fn save(
 }
 pub fn missing(kind: &str, id: &str) -> Error {
     let code = match kind {
+        "vpc-peering-connection" => "InvalidVpcPeeringConnectionID.NotFound",
         "vpc-endpoint" => "InvalidVpcEndpointId.NotFound",
         "natgateway" => "NatGatewayNotFound",
         "elastic-ip" => "InvalidAllocationID.NotFound",

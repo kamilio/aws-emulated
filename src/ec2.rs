@@ -15,6 +15,7 @@ mod keypairs;
 mod metadata;
 mod nat;
 mod network;
+mod peering;
 pub(crate) mod templates;
 pub(crate) use metadata::request as metadata_request;
 
@@ -53,6 +54,7 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
     let result = match action {
         action if dhcp::handles(action) => dhcp::control(&tx, ctx, action, input),
         action if endpoints::handles(action) => endpoints::control(&tx, ctx, action, input),
+        action if peering::handles(action) => peering::control(&tx, ctx, action, input),
         action if nat::handles(action) => nat::control(&tx, ctx, action, input),
         action if addresses::handles(action) => addresses::control(&tx, ctx, action, input),
         action if acls::handles(action) => acls::control(&tx, ctx, action, input),
@@ -163,6 +165,7 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
                     }
                 }
             }
+            peering::delete_vpc(&tx, ctx, vpc)?;
             remove(&tx, ctx, "vpc", vpc)?;
             Ok(json!({"return":true}))
         }
@@ -1051,6 +1054,11 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
                         }
                         "gatewayId"
                     }
+                    "VpcPeeringConnectionId" => {
+                        let connection = load(&tx, ctx, "vpc-peering-connection", target)?;
+                        peering::remote(ctx, &connection, text(&table, "vpcId"))?;
+                        "vpcPeeringConnectionId"
+                    }
                     "NatGatewayId" => {
                         let gateway = load(&tx, ctx, "natgateway", target)?;
                         if gateway["vpcId"] != table["vpcId"] || gateway["state"] != "available" {
@@ -1088,7 +1096,17 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
             for table in &mut tables {
                 let vpc = table["vpcId"].clone();
                 for route in table["routeSet"].as_array_mut().expect("table routes") {
-                    let active = if let Some(id) = route["natGatewayId"].as_str() {
+                    let active = if let Some(id) = route["vpcPeeringConnectionId"].as_str() {
+                        load(&tx, ctx, "vpc-peering-connection", id).is_ok_and(|connection| {
+                            connection["status"]["code"] == "active"
+                                && peering::remote(
+                                    ctx,
+                                    &connection,
+                                    vpc.as_str().unwrap_or_default(),
+                                )
+                                .is_ok()
+                        })
+                    } else if let Some(id) = route["natGatewayId"].as_str() {
                         load(&tx, ctx, "natgateway", id).is_ok_and(|g| g["state"] == "available")
                     } else if let Some(id) = route["networkInterfaceId"].as_str() {
                         load(&tx, ctx, "network-interface", id).is_ok()
@@ -1200,54 +1218,8 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
             if let Some(value) = input["AllRegions"].as_str() {
                 boolean(value)?;
             }
-            let defaults = [
-                "ap-northeast-1",
-                "ap-northeast-2",
-                "ap-northeast-3",
-                "ap-south-1",
-                "ap-southeast-1",
-                "ap-southeast-2",
-                "ca-central-1",
-                "eu-central-1",
-                "eu-north-1",
-                "eu-west-1",
-                "eu-west-2",
-                "eu-west-3",
-                "sa-east-1",
-                "us-east-1",
-                "us-east-2",
-                "us-west-1",
-                "us-west-2",
-            ];
             let partition = ctx.partition();
-            let (mut names, suffix) = match partition {
-                "aws-cn" => (vec!["cn-north-1", "cn-northwest-1"], "amazonaws.com.cn"),
-                "aws-us-gov" => (vec!["us-gov-east-1", "us-gov-west-1"], "amazonaws.com"),
-                _ => {
-                    let mut names = defaults.to_vec();
-                    names.extend([
-                        "af-south-1",
-                        "ap-east-1",
-                        "ap-east-2",
-                        "ap-south-2",
-                        "ap-southeast-3",
-                        "ap-southeast-4",
-                        "ap-southeast-5",
-                        "ap-southeast-6",
-                        "ap-southeast-7",
-                        "ca-west-1",
-                        "eu-central-2",
-                        "eu-south-1",
-                        "eu-south-2",
-                        "il-central-1",
-                        "me-central-1",
-                        "me-south-1",
-                        "mx-central-1",
-                    ]);
-                    (names, "amazonaws.com")
-                }
-            };
-            names.sort_unstable();
+            let (names, suffix) = regions(ctx);
             let selected = values(input, "RegionName");
             for name in &selected {
                 if !names.contains(&name.as_str()) {
@@ -1262,7 +1234,7 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
                 .map(|name| json!({
                     "regionName": name,
                     "regionEndpoint": format!("ec2.{name}.{suffix}"),
-                    "optInStatus": if partition != "aws" || defaults.contains(&name) { "opt-in-not-required" } else { "opted-in" },
+                    "optInStatus": if partition != "aws" || DEFAULT_REGIONS.contains(&name) { "opt-in-not-required" } else { "opted-in" },
                 }))
                 .collect::<Vec<_>>();
             for filter in indexed(input, "Filter") {
@@ -1483,6 +1455,37 @@ fn selected(
             .map(|v| glob::Pattern::new(&v).map_err(|_| invalid("Invalid filter pattern")))
             .collect::<Result<Vec<_>, _>>()?;
         let key = match name {
+            "vpc-peering-connection-id" if kind == "vpc-peering-connection" => {
+                "vpcPeeringConnectionId"
+            }
+            "status-code" if kind == "vpc-peering-connection" => "status.code",
+            "status-message" if kind == "vpc-peering-connection" => "status.message",
+            "expiration-time" if kind == "vpc-peering-connection" => "expirationTime",
+            "accepter-vpc-info.cidr-block" if kind == "vpc-peering-connection" => {
+                "accepterVpcInfo.cidrBlock"
+            }
+            "accepter-vpc-info.owner-id" if kind == "vpc-peering-connection" => {
+                "accepterVpcInfo.ownerId"
+            }
+            "accepter-vpc-info.vpc-id" if kind == "vpc-peering-connection" => {
+                "accepterVpcInfo.vpcId"
+            }
+            "accepter-vpc-info.region" if kind == "vpc-peering-connection" => {
+                "accepterVpcInfo.region"
+            }
+            "requester-vpc-info.cidr-block" if kind == "vpc-peering-connection" => {
+                "requesterVpcInfo.cidrBlock"
+            }
+            "requester-vpc-info.owner-id" if kind == "vpc-peering-connection" => {
+                "requesterVpcInfo.ownerId"
+            }
+            "requester-vpc-info.vpc-id" if kind == "vpc-peering-connection" => {
+                "requesterVpcInfo.vpcId"
+            }
+            "requester-vpc-info.region" if kind == "vpc-peering-connection" => {
+                "requesterVpcInfo.region"
+            }
+
             "allocation-id" if kind == "elastic-ip" => "allocationId",
             "association-id" if kind == "elastic-ip" => "associationId",
             "public-ip" if kind == "elastic-ip" => "publicIp",
@@ -1606,6 +1609,9 @@ fn selected(
                     .flatten()
                     .map(|t| text(t, "key").into())
                     .collect()
+            } else if kind == "vpc-peering-connection" && key.contains('.') {
+                let (side, field) = key.split_once('.').expect("peering filter");
+                vec![text(&row[side], field).to_owned()]
             } else if key == "instanceState.name" {
                 vec![text(&row["instanceState"], "name").to_owned()]
             } else if key == "monitoring.state" {
@@ -1866,8 +1872,63 @@ fn validate_rule(rule: &mut Value) -> Result<(), Error> {
     Ok(())
 }
 
+const DEFAULT_REGIONS: &[&str] = &[
+    "ap-northeast-1",
+    "ap-northeast-2",
+    "ap-northeast-3",
+    "ap-south-1",
+    "ap-southeast-1",
+    "ap-southeast-2",
+    "ca-central-1",
+    "eu-central-1",
+    "eu-north-1",
+    "eu-west-1",
+    "eu-west-2",
+    "eu-west-3",
+    "sa-east-1",
+    "us-east-1",
+    "us-east-2",
+    "us-west-1",
+    "us-west-2",
+];
+
+fn regions(ctx: &Context) -> (Vec<&'static str>, &'static str) {
+    let partition = ctx.partition();
+    let (mut names, suffix) = match partition {
+        "aws-cn" => (vec!["cn-north-1", "cn-northwest-1"], "amazonaws.com.cn"),
+        "aws-us-gov" => (vec!["us-gov-east-1", "us-gov-west-1"], "amazonaws.com"),
+        _ => {
+            let mut names = DEFAULT_REGIONS.to_vec();
+            names.extend([
+                "af-south-1",
+                "ap-east-1",
+                "ap-east-2",
+                "ap-south-2",
+                "ap-southeast-3",
+                "ap-southeast-4",
+                "ap-southeast-5",
+                "ap-southeast-6",
+                "ap-southeast-7",
+                "ca-west-1",
+                "eu-central-2",
+                "eu-south-1",
+                "eu-south-2",
+                "il-central-1",
+                "me-central-1",
+                "me-south-1",
+                "mx-central-1",
+            ]);
+            (names, "amazonaws.com")
+        }
+    };
+    names.sort_unstable();
+
+    (names, suffix)
+}
+
 fn kind_for_id(id: &str) -> Result<&'static str, Error> {
     for (prefix, kind) in [
+        ("pcx-", "vpc-peering-connection"),
         ("vpce-", "vpc-endpoint"),
         ("nat-", "natgateway"),
         ("eipalloc-", "elastic-ip"),
