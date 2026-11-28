@@ -36,7 +36,9 @@ def test_interface_associations_reassignment_atomicity_scope_and_legacy(emulator
         failure('InvalidParameterCombination', ec2.associate_address, AllocationId=ids[0], NetworkInterfaceId=eni[0], InstanceId='i-00000000000000000')
         failure('InvalidParameterValue', ec2.associate_address, AllocationId=ids[0], NetworkInterfaceId=eni[0], PrivateIpAddress='10.75.0.99')
         ec2.assign_private_ip_addresses(NetworkInterfaceId=eni[0], PrivateIpAddresses=['10.75.0.99'])
-        failure('NotImplemented', ec2.associate_address, AllocationId=ids[0], NetworkInterfaceId=eni[0], PrivateIpAddress='10.75.0.99')
+        secondary = ec2.associate_address(AllocationId=ids[0], NetworkInterfaceId=eni[0], PrivateIpAddress='10.75.0.99')['AssociationId']
+        assert 'Association' not in interface(0)
+        ec2.disassociate_address(AssociationId=secondary)
         association = ec2.associate_address(AllocationId=ids[0], NetworkInterfaceId=eni[0])['AssociationId']
         assert ec2.associate_address(AllocationId=ids[0], NetworkInterfaceId=eni[0], AllowReassociation=False)['AssociationId'] == association
         assert read(0)['NetworkInterfaceOwnerId'] == '123456789012'
@@ -242,7 +244,8 @@ def test_guest_elastic_ip_movement_stop_restart_conflict_and_termination(emulato
 
 
 @pytest.mark.parametrize('delete', [False, True])
-def test_failed_launch_releases_elastic_ip_instance_binding(emulator, vm_tools, delete):
+@pytest.mark.parametrize('secondary', [False, True])
+def test_failed_launch_releases_elastic_ip_instance_binding(emulator, vm_tools, delete, secondary):
     _, qemu_img, image = vm_tools
     _, endpoint, database = emulator('--qemu', '/usr/bin/false', '--qemu-img', qemu_img, '--ec2-image', f'{AMI}={image}', executable=os.environ.get('AWS_MOCK_EC2_BINARY'))
     ec2 = client(endpoint)
@@ -252,7 +255,9 @@ def test_failed_launch_releases_elastic_ip_instance_binding(emulator, vm_tools, 
     ec2.attach_internet_gateway(InternetGatewayId=igw, VpcId=vpc)
     interface = ec2.create_network_interface(SubnetId=subnet)['NetworkInterface']['NetworkInterfaceId']
     allocation = ec2.allocate_address()['AllocationId']
-    ec2.associate_address(AllocationId=allocation, NetworkInterfaceId=interface)
+    if secondary:
+        ec2.assign_private_ip_addresses(NetworkInterfaceId=interface, PrivateIpAddresses=['10.78.0.99'])
+    ec2.associate_address(AllocationId=allocation, NetworkInterfaceId=interface, **({'PrivateIpAddress':'10.78.0.99'} if secondary else {}))
     with pytest.raises(ClientError):
         ec2.run_instances(ImageId=AMI, InstanceType='t3.micro', MinCount=1, MaxCount=1, NetworkInterfaces=[{'NetworkInterfaceId': interface, 'DeviceIndex': 0, 'DeleteOnTermination': delete}])
     address = ec2.describe_addresses(AllocationIds=[allocation])['Addresses'][0]

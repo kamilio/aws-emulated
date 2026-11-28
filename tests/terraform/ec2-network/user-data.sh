@@ -34,6 +34,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
     with opener.open('http://169.254.169.254/latest/meta-data/'+path,timeout=3) as response:return response.read().decode()
    mac=metadata('mac');prefix='network/interfaces/macs/'+mac+'/'
    data.update(primary=metadata('local-ipv4'),assigned=metadata(prefix+'local-ipv4s').splitlines(),interface=metadata(prefix+'interface-id'))
+   try:public=metadata(prefix+'public-ipv4s').splitlines()
+   except urllib.error.HTTPError as error:
+    if error.code!=404:raise
+    public=[]
+   data['public']={address:metadata(prefix+'ipv4-associations/'+address) for address in public}
    device=next(n['ifname'] for n in json.loads(subprocess.check_output(['ip','-j','address'])) if n.get('address')==mac)
    for address in data['assigned'] if 'sync' in query else query.get('add',[]):
     if address!=data['primary']:subprocess.check_call(['ip','address','replace',address+'/32','dev',device])

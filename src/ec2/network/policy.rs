@@ -69,6 +69,7 @@ struct State {
     active: HashSet<Uuid>,
     flows: HashMap<Key, Flow>,
     backend: HashMap<Key, (String, Instant)>,
+    host: HashMap<Key, (Option<String>, u32, Instant)>,
     fragments: HashMap<FragmentKey, Fragments>,
     swept: Instant,
 }
@@ -78,6 +79,7 @@ impl State {
             active: HashSet::new(),
             flows: HashMap::new(),
             backend: HashMap::new(),
+            host: HashMap::new(),
             fragments: HashMap::new(),
             swept: Instant::now(),
         }
@@ -86,6 +88,7 @@ impl State {
         if now.saturating_duration_since(self.swept) >= Duration::from_secs(1) {
             self.flows.retain(|_, flow| flow.expires > now);
             self.backend.retain(|_, (_, expires)| *expires > now);
+            self.host.retain(|_, (_, _, expires)| *expires > now);
             self.fragments.retain(|_, parts| parts.expires > now);
             self.swept = now;
         }
@@ -215,6 +218,7 @@ impl Policy {
         state
             .backend
             .retain(|key, _| key.local != connection && !key.endpoints.contains(&Some(connection)));
+        state.host.retain(|key, _| key.local != connection);
         state.fragments.retain(|key, _| {
             key.source != connection
                 && key.target != connection
@@ -246,6 +250,90 @@ impl Policy {
             }
         }
         Ok(result)
+    }
+    pub fn host_address_allowed(
+        &self,
+        peer: &Peer,
+        ip: &Ipv4<'_>,
+        egress: bool,
+    ) -> Result<bool, Error> {
+        let ctx = Context {
+            account: peer.scope.0.clone(),
+            region: peer.scope.1.clone(),
+            endpoint: String::new(),
+            access_key: String::new(),
+            identity: None,
+        };
+        let db = self.store.lock()?;
+        let interface = load(&db, &ctx, "network-interface", &peer.interface)?;
+        let local = if egress { ip.source } else { ip.destination };
+        if !assigned(&interface, peer).contains(&local) {
+            return Ok(interface["sourceDestCheck"] == false);
+        }
+        if ip.protocol != 6 || ip.offset != 0 {
+            return Ok(true);
+        }
+        let Some(transport) =
+            Transport::parse(ip.protocol, ip.body).filter(|_| ip.body.len() >= 20)
+        else {
+            return Ok(false);
+        };
+        let local_ip = local.to_string();
+        let binding = interface["privateIpAddressesSet"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|address| address["privateIpAddress"].as_str() == Some(local_ip.as_str()))
+            .and_then(|address| address["association"]["associationId"].as_str())
+            .map(str::to_owned);
+        let key = Key {
+            local: peer.connection,
+            endpoints: [Some(peer.connection), None],
+            addresses: if egress {
+                [ip.source, ip.destination]
+            } else {
+                [ip.destination, ip.source]
+            },
+            transport: if egress {
+                transport
+            } else {
+                transport.reverse()
+            },
+        };
+        let now = Instant::now();
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.sweep(now);
+        if !state.active.contains(&peer.connection) {
+            return Ok(false);
+        }
+        let sequence = u32::from_be_bytes(ip.body[4..8].try_into().expect("TCP sequence"));
+        if ip.body[13] & 0x12 == 0x02
+            && state
+                .host
+                .get(&key)
+                .is_none_or(|(_, initial, _)| *initial != sequence)
+        {
+            // Guest-originated AWS/metadata connections do not need a public IP.
+            // Host forwards retain the exact EIP association that admitted SYN.
+            if !egress && binding.is_none() {
+                return Ok(false);
+            }
+            state.host.insert(
+                key,
+                (if egress { None } else { binding.clone() }, sequence, now),
+            );
+        }
+        let Some((original, _, expires)) = state.host.get_mut(&key) else {
+            return Ok(false);
+        };
+        if original.is_some() && *original != binding {
+            return Ok(false);
+        }
+        *expires = now + Duration::from_secs(if ip.body[13] & 0x05 != 0 { 60 } else { 432000 });
+        Ok(true)
     }
     pub fn target(
         &self,
@@ -355,18 +443,24 @@ impl Policy {
             return Ok(None);
         };
         if internet(&json!({"gatewayId":id})) {
-            // A public address on the primary IP does not give secondary IPs
-            // an internet-gateway translation. They can use a public NAT route.
+            // Internet-gateway translation belongs to this exact private IP.
             let local = if egress {
                 packet.ip.source
             } else {
                 packet.ip.destination
             };
-            if local != source.address {
-                return Ok(None);
-            }
             let interface = load(&db, &ctx, "network-interface", &source.interface)?;
-            return Ok(interface["association"]["publicIp"].as_str().map(|_| id));
+            let local_ip = local.to_string();
+            let associated = interface["privateIpAddressesSet"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|ip| {
+                    ip["privateIpAddress"].as_str() == Some(local_ip.as_str())
+                        && ip["association"]["publicIp"].is_string()
+                })
+                || (local == source.address && interface["association"]["publicIp"].is_string());
+            return Ok(associated.then_some(id));
         }
         let nat = list(&db, &ctx, "natgateway")?
             .into_iter()
@@ -1910,6 +2004,82 @@ mod tests {
         let state = policy.state.lock().unwrap();
         assert!(state.flows.is_empty() && state.fragments.is_empty());
         drop(state);
+        drop(policy);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn secondary_host_connections_retain_their_original_elastic_ip_binding() {
+        use super::super::{packet::tests::tcp, tests::policy};
+        let peer = &peers()[0];
+        let (policy, root) = policy(&[peer]);
+        let ctx = Context {
+            account: peer.scope.0.clone(),
+            region: peer.scope.1.clone(),
+            endpoint: String::new(),
+            access_key: String::new(),
+            identity: None,
+        };
+        let local: Ipv4Addr = "10.96.0.99".parse().unwrap();
+        let mut interface = json!({"privateIpAddressesSet":[{"privateIpAddress":peer.address.to_string()},{"privateIpAddress":local.to_string(),"association":{"associationId":"first"}}]});
+        let save = |interface: &Value| {
+            crate::ec2::save(
+                &policy.store.lock().unwrap(),
+                &ctx,
+                "network-interface",
+                &peer.interface,
+                interface,
+            )
+            .unwrap()
+        };
+        let allow = |frame: &[u8], egress| {
+            policy
+                .host_address_allowed(peer, &Ipv4::parse(frame).unwrap(), egress)
+                .unwrap()
+        };
+        let syn = tcp(peer.gateway, local, [40000, 8080], 10, 0x02);
+        let data = tcp(peer.gateway, local, [40000, 8080], 11, 0x18);
+        let reply = tcp(local, peer.gateway, [8080, 40000], 100, 0x12);
+        save(&interface);
+        assert!(!allow(&data, false));
+        assert!(allow(&syn, false));
+        assert!(allow(&reply, true));
+        assert!(allow(&data, false));
+        interface["privateIpAddressesSet"][1]["association"]["associationId"] =
+            json!("replacement");
+        save(&interface);
+        assert!(!allow(&syn, false)); // A retransmission cannot adopt the new binding.
+        assert!(!allow(&data, false));
+        assert!(!allow(&reply, true));
+        assert!(allow(
+            &tcp(peer.gateway, local, [40000, 8080], 200, 0x02),
+            false
+        ));
+        assert!(allow(&data, false));
+        interface["privateIpAddressesSet"][1]
+            .as_object_mut()
+            .unwrap()
+            .remove("association");
+        save(&interface);
+        assert!(!allow(&data, false));
+        assert!(!allow(
+            &tcp(peer.gateway, local, [40001, 8080], 200, 0x02),
+            false
+        ));
+        // SDK/metadata TCP initiated inside the guest remains available without EIPs.
+        assert!(allow(
+            &tcp(local, peer.gateway, [45000, 4566], 20, 0x02),
+            true
+        ));
+        assert!(allow(
+            &tcp(peer.gateway, local, [4566, 45000], 30, 0x12),
+            false
+        ));
+        policy.remove(peer.connection);
+        assert!(policy.state.lock().unwrap().host.is_empty());
+        assert!(!allow(
+            &tcp(local, peer.gateway, [45000, 4566], 40, 0x02),
+            true
+        ));
         drop(policy);
         std::fs::remove_dir_all(root).unwrap();
     }

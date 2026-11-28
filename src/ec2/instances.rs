@@ -181,6 +181,14 @@ impl Instances {
                 text(attrs, "localAddress")
             ));
         }
+        for rule in attrs["secondaryForwards"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+        {
+            net.push_str(&format!(",hostfwd={rule}"));
+        }
         // QEMU's virtual gateway aliases host loopback. With an explicit host
         // interface, fetch cloud-init from that interface instead.
         let seed_host = if api_address.ip().is_loopback() || api_address.ip().is_unspecified() {
@@ -796,11 +804,9 @@ async fn run(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<Value, Erro
         }
         let mut attrs = json!({"cpuOptionsSpecified":input.get("CpuOptions.CoreCount").is_some(),"createdInterfaceId":if created {interface["networkInterfaceId"].clone()} else {Value::Null},"clientToken":input["ClientToken"],"request":request,"userData":user_data,"sshPublicKey":key_pair.as_ref().map(|key| key["publicKey"].clone()),"seedToken":uuid::Uuid::new_v4().simple().to_string(),"network":subnet["cidrBlock"],"gateway":std::net::Ipv4Addr::from(u32::from(cidr(text(&subnet,"cidrBlock"))?.network())+1).to_string(),"dns":std::net::Ipv4Addr::from(u32::from(cidr(text(&subnet,"cidrBlock"))?.network())+2).to_string(),"qmpPort":qmp_port,"localAddress":local_address,"ports":ports,"disableApiTermination":input["DisableApiTermination"].as_str().map(boolean).transpose()?.unwrap_or(false),"disableApiStop":input["DisableApiStop"].as_str().map(boolean).transpose()?.unwrap_or(false),"instanceInitiatedShutdownBehavior":"stop"});
         attrs["autoPublicIp"] = json!(public);
-        if let Some(allocation) = elastic {
-            let mut eip = load(&tx, ctx, "elastic-ip", &allocation)?;
-            eip["instanceId"] = json!(id);
-            save(&tx, ctx, "elastic-ip", &allocation, &eip)?;
-        }
+        super::addresses::bind_instance(&tx, ctx, &interface)?;
+        attrs["secondaryForwards"] =
+            json!(super::addresses::secondary_forwards(&tx, ctx, &interface)?);
         attrs["dnsResolver"] = json!(true);
         let vpc = load(&tx, ctx, "vpc", text(&subnet, "vpcId"))?;
         attrs["vpcDns"] = json!(
@@ -1185,16 +1191,15 @@ fn finish_termination(
                 .as_object_mut()
                 .expect("interface")
                 .remove("attachment");
-            if let Some(allocation) = interface["association"]["allocationId"].as_str() {
-                let mut eip = load(db, ctx, "elastic-ip", allocation)?;
-                eip.as_object_mut().expect("address").remove("instanceId");
-                save(db, ctx, "elastic-ip", allocation, &eip)?;
-            } else if interface["association"]["publicIp"] == instance["ipAddress"] {
+            if !interface["association"]["allocationId"].is_string()
+                && interface["association"]["publicIp"] == instance["ipAddress"]
+            {
                 interface
                     .as_object_mut()
                     .expect("interface")
                     .remove("association");
             }
+            super::addresses::bind_instance(db, ctx, &interface)?;
             save(
                 db,
                 ctx,

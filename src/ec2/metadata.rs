@@ -527,6 +527,31 @@ fn content(
             .collect::<Vec<_>>()
             .join("\n");
         entries.insert(format!("{prefix}local-ipv4s"), ips);
+        let mut public = BTreeMap::new();
+        if let Some(address) = interface["association"]["publicIp"].as_str() {
+            public.insert(address, text(&interface, "privateIpAddress"));
+        }
+        for ip in interface["privateIpAddressesSet"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            if let Some(address) = ip["association"]["publicIp"].as_str() {
+                public.insert(address, text(ip, "privateIpAddress"));
+            }
+        }
+        if !public.is_empty() {
+            entries.insert(
+                format!("{prefix}public-ipv4s"),
+                public.keys().copied().collect::<Vec<_>>().join("\n"),
+            );
+            for (address, private) in public {
+                entries.insert(
+                    format!("{prefix}ipv4-associations/{address}"),
+                    private.to_owned(),
+                );
+            }
+        }
         entries.insert(
             format!("{prefix}interface-id"),
             required(&interface, "networkInterfaceId")?.to_owned(),

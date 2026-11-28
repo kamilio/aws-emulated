@@ -255,6 +255,20 @@ fn backend_frames(
         || remote == Ipv4Addr::new(169, 254, 169, 254)
         || (ip.protocol == 17 && ip.destination.is_broadcast())
     {
+        // Removing a hostfwd listener does not close QEMU's established sockets.
+        // A moved address must stop reaching its previous guest even on those
+        // sockets, while DHCP bootstrap and appliance forwarding remain usable.
+        let local = if egress { ip.source } else { ip.destination };
+        if local != source.address && !local.is_unspecified() && !local.is_broadcast() {
+            match policy.host_address_allowed(source, &ip, egress) {
+                Ok(true) => {}
+                Ok(false) => return vec![],
+                Err(error) => {
+                    tracing::error!(%error, "Cannot read EC2 guest address ownership");
+                    return vec![];
+                }
+            }
+        }
         return vec![frame.to_vec()];
     }
     let peers = peers
@@ -549,6 +563,64 @@ mod tests {
         oversized_header[14] = 0x4f;
         assert!(forward(&peers, &policy, &source, &oversized_header));
         assert!(received.try_recv().is_err());
+        drop(policy);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn host_traffic_requires_live_secondary_ownership_in_both_directions() {
+        let (source, _) = peer("10.96.0.4", [2, 0, 0, 0, 0, 1]);
+        let (policy, root) = policy(&[&source]);
+        let peers = Mutex::new(HashMap::new());
+        let mut secondary = source.clone();
+        secondary.address = "10.96.0.99".parse().unwrap();
+        let mut gateway = source.clone();
+        gateway.address = source.gateway;
+        let outgoing = ipv4(&secondary, source.gateway);
+        let incoming = ipv4(&gateway, secondary.address);
+        let ctx = Context {
+            account: source.scope.0.clone(),
+            region: source.scope.1.clone(),
+            endpoint: String::new(),
+            access_key: String::new(),
+            identity: None,
+        };
+        let mut interface = json!({"privateIpAddressesSet":[{"privateIpAddress":source.address.to_string()}],"sourceDestCheck":true});
+        let db = rusqlite::Connection::open(root.join("state.sqlite")).unwrap();
+        let save = |interface: &Value| {
+            super::super::save(&db, &ctx, "network-interface", &source.interface, interface)
+                .unwrap()
+        };
+        save(&interface);
+        for (frame, egress) in [(&outgoing, true), (&incoming, false)] {
+            assert!(backend_frames(&peers, &policy, &source, frame, egress).is_empty());
+        }
+        interface["privateIpAddressesSet"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"privateIpAddress":secondary.address.to_string()}));
+        save(&interface);
+        assert_eq!(
+            backend_frames(&peers, &policy, &source, &outgoing, true),
+            vec![outgoing.clone()]
+        );
+        assert_eq!(
+            backend_frames(&peers, &policy, &source, &incoming, false),
+            vec![incoming.clone()]
+        );
+        interface["privateIpAddressesSet"]
+            .as_array_mut()
+            .unwrap()
+            .pop();
+        save(&interface);
+        assert!(backend_frames(&peers, &policy, &source, &outgoing, true).is_empty());
+        assert!(backend_frames(&peers, &policy, &source, &incoming, false).is_empty());
+        interface["sourceDestCheck"] = json!(false);
+        save(&interface);
+        assert_eq!(
+            backend_frames(&peers, &policy, &source, &outgoing, true),
+            vec![outgoing]
+        );
+        drop(db);
         drop(policy);
         std::fs::remove_dir_all(root).unwrap();
     }

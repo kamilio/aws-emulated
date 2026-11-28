@@ -1,6 +1,8 @@
 use super::*;
 mod associations;
-pub(super) use associations::{handle, release_interface};
+pub(super) use associations::{
+    bind_instance, handle, release_interface, secondary_forwards, sync_interface,
+};
 
 pub(super) fn handles(action: &str) -> bool {
     matches!(
