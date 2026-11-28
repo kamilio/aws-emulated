@@ -4,6 +4,7 @@ terraform {
   }
 }
 variable "endpoint" { type = string }
+variable "peer_region" { default = "us-west-2" }
 variable "dns" { default = false }
 variable "label" { default = "initial" }
 provider "aws" {
@@ -19,7 +20,7 @@ provider "aws" {
 }
 provider "aws" {
   alias                       = "peer"
-  region                      = "us-west-2"
+  region                      = var.peer_region
   access_key                  = "234567890123"
   secret_key                  = "test"
   skip_credentials_validation = true
@@ -38,7 +39,7 @@ resource "aws_vpc_peering_connection" "app" {
   vpc_id        = aws_vpc.requester.id
   peer_vpc_id   = aws_vpc.accepter.id
   peer_owner_id = "234567890123"
-  peer_region   = "us-west-2"
+  peer_region   = var.peer_region
   tags          = { Name = "requester-${var.label}" }
 }
 resource "aws_vpc_peering_connection_accepter" "app" {
