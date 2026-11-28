@@ -926,18 +926,19 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
             {
                 return Err(Error::unsupported("IPv6 and prefix-list routes"));
             }
-            let destination = required(input, "DestinationCidrBlock")?
+            let network = required(input, "DestinationCidrBlock")?
                 .parse::<Ipv4Net>()
                 .map_err(|_| invalid("Invalid route destination CIDR"))?
-                .trunc()
-                .to_string();
+                .trunc();
+            let destination = network.to_string();
             let existing = table["routeSet"]
                 .as_array()
                 .into_iter()
                 .flatten()
                 .find(|r| r["destinationCidrBlock"] == destination);
-            if existing.is_some_and(|r| r["origin"] == "CreateRouteTable") {
-                return Err(invalid("Cannot change the VPC local route"));
+            let local = existing.is_some_and(|r| r["origin"] == "CreateRouteTable");
+            if local && action == "DeleteRoute" {
+                return Err(invalid("cannot remove local route"));
             }
             if action == "CreateRoute" && existing.is_some() {
                 return Err(Error::new(
@@ -968,12 +969,57 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
                 .into_iter()
                 .filter(|field| input.get(*field).is_some())
                 .collect::<Vec<_>>();
-                if supplied.len() != 1 {
+                let restore = input["LocalTarget"]
+                    .as_str()
+                    .map(boolean)
+                    .transpose()?
+                    .unwrap_or(false);
+                if supplied.len() + usize::from(restore) != 1 {
                     return Err(invalid("Exactly one route target is required"));
                 }
-                let field = supplied[0];
-                let target = required(input, field)?;
+                if restore && (action != "ReplaceRoute" || !local) {
+                    return Err(invalid(
+                        "LocalTarget can only restore an existing VPC local route",
+                    ));
+                }
+                let field = if restore { "LocalTarget" } else { supplied[0] };
+                let target = if restore {
+                    "local"
+                } else {
+                    required(input, field)?
+                };
+                let vpc = load(&tx, ctx, "vpc", text(&table, "vpcId"))?;
+                let vpc_network = cidr(required(&vpc, "cidrBlock")?)?;
+                if network.prefix_len() >= 22
+                    && Ipv4Net::new(std::net::Ipv4Addr::new(169, 254, 168, 0), 22)
+                        .expect("reserved CIDR")
+                        .contains(&network.network())
+                {
+                    return Err(invalid("Route destination is reserved for AWS services"));
+                }
+                let more_specific = network.prefix_len() > vpc_network.prefix_len()
+                    && vpc_network.contains(&network.network());
+                if more_specific
+                    && !list(&tx, ctx, "subnet")?.iter().any(|subnet| {
+                        subnet["vpcId"] == table["vpcId"] && subnet["cidrBlock"] == destination
+                    })
+                {
+                    return Err(invalid(
+                        "A route more specific than the VPC local route must match an entire subnet",
+                    ));
+                }
+                if (local || more_specific)
+                    && !matches!(
+                        field,
+                        "LocalTarget" | "NetworkInterfaceId" | "NatGatewayId" | "VpcEndpointId"
+                    )
+                {
+                    return Err(invalid(
+                        "VPC appliance routes require a network interface, NAT gateway or Gateway Load Balancer endpoint",
+                    ));
+                }
                 let key = match field {
+                    "LocalTarget" => "gatewayId",
                     "GatewayId" => {
                         let gateway = load(&tx, ctx, "internet-gateway", target)?;
                         if !gateway["attachmentSet"]
@@ -1009,7 +1055,7 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
                     _ => return Err(Error::unsupported(field)),
                 };
                 Some(
-                    json!({"destinationCidrBlock":destination,key:target,"state":"active","origin":"CreateRoute"}),
+                    json!({"destinationCidrBlock":destination,key:target,"state":"active","origin":if local {"CreateRouteTable"} else {"CreateRoute"}}),
                 )
             };
             let routes = table["routeSet"].as_array_mut().expect("table routes");
