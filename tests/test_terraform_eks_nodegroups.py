@@ -1,0 +1,63 @@
+import json
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+from test_eks import runtime, start, kubernetes, client
+from test_eks_nodegroups import nodes, group_wait, eventually
+
+
+@pytest.mark.parametrize('version', ['6.74.0','5.100.0'])
+def test_terraform_managed_workers_lifecycle(runtime, emulator, tmp_path, version):
+    process, endpoint, _, _ = runtime
+    work = tmp_path/'terraform'
+    shutil.copytree('tests/terraform/eks-nodegroups',work,ignore=shutil.ignore_patterns('.terraform','terraform.tfstate*'))
+    if version == '5.100.0':
+        config = work/'main.tf'; config.write_text(config.read_text().replace('= 6.74.0','= '+version))
+        lock = work/'.terraform.lock.hcl'
+        kubernetes_lock = lock.read_text().split('provider "registry.terraform.io/hashicorp/kubernetes"',1)[1]
+        lock.write_text(Path('tests/terraform/provider-compatibility/5.100.0.lock.hcl').read_text()+'\nprovider "registry.terraform.io/hashicorp/kubernetes"'+kubernetes_lock)
+    terraform = str(Path('.tools/terraform').resolve())
+    variables = ['-var=endpoint='+endpoint]
+    def run(*args):
+        result = subprocess.run([terraform,args[0],'-input=false','-no-color',*(variables if args[0]!='init' else []),*args[1:]],cwd=work,text=True,capture_output=True,timeout=600)
+        assert result.returncode == 0,result.stdout+result.stderr
+        return result.stdout
+    def outputs():
+        return {k:v['value'] for k,v in json.loads(subprocess.check_output([terraform,'output','-json'],cwd=work)).items()}
+    run('init','-lockfile=readonly'); run('apply','-auto-approve')
+    before = outputs()
+    assert before['nodegroups'] == ['workers']
+    api = client(endpoint); admin, server = kubernetes(endpoint,tmp_path)
+    def workload():
+        items = admin.get(server+'/api/v1/namespaces/default/pods',params={'labelSelector':'app=workload'},timeout=15).json()['items']
+        return next((p for p in items if p['status']['phase']=='Running' and not p['metadata'].get('deletionTimestamp')),None)
+    deployed = eventually(workload)
+    assert deployed['spec']['nodeName'] == nodes(admin,server,'workers')[0]['metadata']['name']
+    assert admin.get(server+'/api/v1/namespaces/default/pods/'+deployed['metadata']['name']+'/log',timeout=20).text == 'terraform-workers\n'
+    assert 'No changes' in run('plan','-detailed-exitcode')
+    subprocess.check_call([terraform,'state','rm','aws_eks_node_group.workers'],cwd=work,stdout=subprocess.DEVNULL)
+    run('import','aws_eks_node_group.workers','app:workers')
+    assert 'No changes' in run('plan','-detailed-exitcode')
+    variables += ['-var=label=updated','-var=desired=2']
+    run('apply','-auto-approve')
+    current = nodes(admin,server,'workers')
+    assert len(current) == 2
+    assert all(n['metadata']['labels']['stage']=='updated' for n in current)
+    assert all({'key':'dedicated','value':'updated','effect':'NoSchedule'} in n['spec']['taints'] for n in current)
+    assert outputs() == before
+    # Repair control-plane drift and verify the change reaches native workers.
+    api.update_nodegroup_config(clusterName='app',nodegroupName='workers',labels={'addOrUpdateLabels':{'stage':'drift'}},scalingConfig={'desiredSize':1})
+    group_wait(api)
+    api.untag_resource(resourceArn=before['nodegroup_arn'],tagKeys=['stage'])
+    run('apply','-auto-approve')
+    assert len(nodes(admin,server,'workers')) == 2
+    assert all(n['metadata']['labels']['stage']=='updated' for n in nodes(admin,server,'workers'))
+    assert 'No changes' in run('plan','-detailed-exitcode')
+    uid = eventually(workload)['metadata']['uid']
+    process.kill(); process.wait(timeout=15); start(emulator)
+    assert 'No changes' in run('plan','-detailed-exitcode')
+    assert eventually(workload)['metadata']['uid'] == uid
+    run('destroy','-auto-approve')
+    assert api.list_clusters()['clusters'] == []
