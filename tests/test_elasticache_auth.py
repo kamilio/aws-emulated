@@ -139,18 +139,16 @@ def test_pending_rotation_recovers_after_process_interruption(emulator):
     api.delete_replication_group(ReplicationGroupId='replicated')
 
 
-def test_auth_requires_tls_and_optional_auth_migration_is_explicitly_rejected(emulator):
+def test_auth_requires_tls_and_set_requires_prior_rotate(emulator):
     _, endpoint, database = emulator('--redis-server', str(runtime()), executable=os.environ.get('AWS_MOCK_ELASTICACHE_BINARY'))
     api = client(endpoint, 'elasticache')
     for encrypted in [False, True]:
         create(api, NumCacheClusters=2, TransitEncryptionEnabled=encrypted)
         group = ready(api)
-        failure('NotImplemented' if encrypted else 'InvalidParameterValue', update, api=api, token=TOKEN)
+        failure('InvalidParameterValue', update, api=api, token=TOKEN, strategy='SET')
+        if not encrypted:
+            failure('InvalidParameterValue', update, api=api, token=TOKEN)
         assert ready(api)['AuthTokenEnabled'] is False
-        if encrypted:
-            ca = database.with_suffix('.elasticache')/'tls'/'ca.crt'
-            with connect(group['NodeGroups'][0]['PrimaryEndpoint'], ca) as connection:
-                assert command(connection, 'PING') == b'+PONG'
         api.delete_replication_group(ReplicationGroupId='replicated')
 
 

@@ -10,6 +10,7 @@ use tokio::{
 
 pub(super) struct Listener {
     plaintext: watch::Sender<bool>,
+    auth_alias: watch::Sender<bool>,
     task: JoinHandle<()>,
 }
 impl Drop for Listener {
@@ -70,10 +71,14 @@ pub(super) async fn bind(caches: &Caches, doc: &Value) -> Result<(), Error> {
     }
     let id = required(&doc["Local"], "Id")?;
     let preferred = doc["TransitEncryptionMode"] == "preferred";
+    let alias = super::client::aliases_default(doc);
     let mut listeners = caches.transports.lock().await;
     if let Some(listener) = listeners.get(id) {
         if *listener.plaintext.borrow() != preferred {
             listener.plaintext.send_replace(preferred);
+        }
+        if *listener.auth_alias.borrow() != alias {
+            listener.auth_alias.send_replace(alias);
         }
         return Ok(());
     }
@@ -84,6 +89,8 @@ pub(super) async fn bind(caches: &Caches, doc: &Value) -> Result<(), Error> {
         .expect("validated port") as u16;
     let tls = SocketAddr::new(endpoint.ip(), tls_port);
     let plain = SocketAddr::new(endpoint.ip(), plain_port);
+    let frontend = super::client::Tls::load(caches, doc)?;
+    let (auth_alias, access) = watch::channel(alias);
     let socket = TcpListener::bind(endpoint).await.map_err(runtime_error)?;
     let (plaintext, selected) = watch::channel(preferred);
     let task = tokio::spawn(async move {
@@ -94,6 +101,8 @@ pub(super) async fn bind(caches: &Caches, doc: &Value) -> Result<(), Error> {
                 accepted = socket.accept() => {
                     let Ok((mut client, _)) = accepted else { break };
                     let mut selected = selected.clone();
+                    let frontend = frontend.clone();
+                    let access = access.clone();
                     connections.spawn(async move {
                         let mut first = [0u8];
                         if !matches!(client.peek(&mut first).await, Ok(1)) {
@@ -108,7 +117,7 @@ pub(super) async fn bind(caches: &Caches, doc: &Value) -> Result<(), Error> {
                             Duration::from_secs(2), TcpStream::connect(target)
                         ).await else { return };
                         if encrypted {
-                            let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+                            let _ = frontend.serve(client, upstream, access).await;
                         } else {
                             tokio::select! {
                                 _ = tokio::io::copy_bidirectional(&mut client, &mut upstream) => {},
@@ -124,7 +133,14 @@ pub(super) async fn bind(caches: &Caches, doc: &Value) -> Result<(), Error> {
             }
         }
     });
-    listeners.insert(id.into(), Listener { plaintext, task });
+    listeners.insert(
+        id.into(),
+        Listener {
+            plaintext,
+            auth_alias,
+            task,
+        },
+    );
     Ok(())
 }
 
@@ -226,7 +242,7 @@ pub(super) async fn reconcile(
                     .as_u64()
                     .expect("port") as u16,
             ];
-            if doc["Local"]["LegacyPlaintext"] == true {
+            if doc["Local"]["LegacyPlaintext"] == true || doc["Local"]["LegacyTls"] == true {
                 closed.push(endpoint.port());
             }
             for port in closed {
@@ -248,6 +264,10 @@ pub(super) async fn reconcile(
                 .as_object_mut()
                 .expect("local state")
                 .remove("LegacyPlaintext");
+            doc["Local"]
+                .as_object_mut()
+                .expect("local state")
+                .remove("LegacyTls");
         }
     }
     let primary = docs

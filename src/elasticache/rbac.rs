@@ -206,7 +206,7 @@ fn prepare_user(
         if username
             .chars()
             .any(|c| c.is_whitespace() || c.is_control())
-            || matches!(username, CONTROL | REPLICATION)
+            || matches!(username, CONTROL | REPLICATION | super::client::TOKEN_USER)
         {
             return Err(invalid("Invalid or reserved UserName"));
         }
@@ -500,10 +500,34 @@ pub(super) fn rules(user: &Value) -> Result<Vec<String>, Error> {
     Ok(result)
 }
 
-fn desired_users(db: &Connection, ctx: &Context, group: &Value) -> Result<Vec<Value>, Error> {
+fn desired_users(
+    db: &Connection,
+    ctx: &Context,
+    group: &Value,
+    doc: &Value,
+) -> Result<Vec<Value>, Error> {
     let groups = strings(group, "UserGroupIds");
     if groups.is_empty() {
-        return Ok(vec![default_user(ctx)]);
+        let mut default = default_user(ctx);
+        if doc["AuthTokenEnabled"] != true {
+            return Ok(vec![default]);
+        }
+        let mut authenticated = default.clone();
+        authenticated["UserId"] = json!(super::client::TOKEN_USER);
+        authenticated["UserName"] = json!(super::client::TOKEN_USER);
+        authenticated["Authentication"] = json!({"Type":"password"});
+        authenticated["Local"]["PasswordHashes"] = json!(
+            super::auth::tokens(doc)
+                .iter()
+                .map(|token| format!("{:x}", Sha256::digest(token.as_bytes())))
+                .collect::<Vec<_>>()
+        );
+        if doc["Local"]["AuthOptional"] != true {
+            default["UserId"] = json!("__aws_mock_required");
+            default["Authentication"] = authenticated["Authentication"].clone();
+            default["Local"] = authenticated["Local"].clone();
+        }
+        return Ok(vec![default, authenticated]);
     }
     let users = load(db, ctx, "usergroup", &groups[0])?;
     strings(&users, "UserIds")
@@ -556,7 +580,7 @@ pub(super) fn config(store: &Store, doc: &Value) -> Result<String, Error> {
             format!(">{replication}"),
         ],
     ));
-    for user in desired_users(&db, &ctx, &group)? {
+    for user in desired_users(&db, &ctx, &group, doc)? {
         config.push_str(&acl_line(required(&user, "UserName")?, &rules(&user)?));
     }
     config.push_str(&format!(
@@ -565,7 +589,7 @@ pub(super) fn config(store: &Store, doc: &Value) -> Result<String, Error> {
     ));
     Ok(config)
 }
-fn prepare_nodes(group: &mut Value, clusters: &mut [Value]) {
+pub(super) fn prepare_nodes(group: &mut Value, clusters: &mut [Value]) {
     let password = clusters
         .first()
         .and_then(|doc| text(&doc["Local"]["Rbac"], "ReplicationPassword"))
@@ -694,7 +718,6 @@ pub(super) async fn reconcile(
         return Ok(());
     }
     let ctx = context(group)?;
-    let users = desired_users(&*store.lock()?, &ctx, group)?;
     let mut docs = super::replication::cluster_names(group)?
         .iter()
         .map(|name| load(&*store.lock()?, &ctx, "cluster", name))
@@ -759,6 +782,7 @@ pub(super) async fn reconcile(
         .await?;
     }
     for doc in &mut docs {
+        let users = desired_users(&*store.lock()?, &ctx, group, doc)?;
         let mut applied: BTreeMap<String, String> =
             serde_json::from_value(doc["Local"]["Rbac"]["AppliedUsers"].clone())?;
         let desired = users
@@ -770,6 +794,7 @@ pub(super) async fn reconcile(
                 ))
             })
             .collect::<Result<BTreeMap<_, _>, Error>>()?;
+        let mut close_default = false;
         for username in acl_users(caches, doc).await? {
             if matches!(username.as_str(), CONTROL | REPLICATION) {
                 continue;
@@ -777,12 +802,7 @@ pub(super) async fn reconcile(
             if !desired.contains_key(&username) || applied.get(&username) != desired.get(&username)
             {
                 if username == "default" {
-                    command(
-                        caches,
-                        doc,
-                        &["CLIENT".into(), "KILL".into(), "USER".into(), username],
-                    )
-                    .await?;
+                    close_default = true;
                 } else {
                     command(caches, doc, &["ACL".into(), "DELUSER".into(), username]).await?;
                 }
@@ -797,11 +817,39 @@ pub(super) async fn reconcile(
             args.extend(rules(user)?);
             command(caches, doc, &args).await?;
         }
+        // Set the new default ACL before closing old sessions so a connection
+        // cannot acquire anonymous permissions between those two operations.
+        if close_default {
+            command(
+                caches,
+                doc,
+                &[
+                    "CLIENT".into(),
+                    "KILL".into(),
+                    "USER".into(),
+                    "default".into(),
+                ],
+            )
+            .await?;
+        }
         applied = desired;
         doc["Local"]["Rbac"]["AppliedUsers"] = json!(applied);
-        for key in ["AuthToken", "AuthTokens", "PreviousAuthTokens"] {
-            doc["Local"].as_object_mut().expect("local").remove(key);
+        let had_auth_update = doc["Local"].get("PreviousAuthTokens").is_some();
+        doc["Local"]
+            .as_object_mut()
+            .expect("local")
+            .remove("PreviousAuthTokens");
+        if doc["AuthTokenEnabled"] != true {
+            for key in ["AuthToken", "AuthTokens", "AuthOptional"] {
+                doc["Local"].as_object_mut().expect("local").remove(key);
+            }
+        } else if had_auth_update {
+            doc["AuthTokenLastModifiedDate"] = json!(chrono::Utc::now().to_rfc3339());
         }
+        if doc["AuthTokenEnabled"] == true && !doc["AuthTokenLastModifiedDate"].is_null() {
+            group["AuthTokenLastModifiedDate"] = doc["AuthTokenLastModifiedDate"].clone();
+        }
+        super::transport::bind(caches, doc).await?;
         save_cluster(store, doc)?;
     }
     // Force legacy default-user replication links to reconnect using the new

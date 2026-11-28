@@ -56,19 +56,14 @@ pub(super) fn modify(
         return Ok(());
     }
     let strategy = text(input, "AuthTokenUpdateStrategy").unwrap_or("ROTATE");
-    if clusters
-        .first()
-        .is_some_and(|doc| doc["Local"].get("Rbac").is_some())
+    if group["UserGroupIds"]
+        .as_array()
+        .is_some_and(|v| !v.is_empty())
     {
-        if strategy == "DELETE"
-            && group["UserGroupIds"]
-                .as_array()
-                .is_some_and(|v| !v.is_empty())
-            && input.get("AuthToken").is_none()
-        {
+        if strategy == "DELETE" && input.get("AuthToken").is_none() {
             return Ok(());
         }
-        return Err(Error::unsupported("AUTH tokens on RBAC-managed groups"));
+        return Err(invalid("Remove user groups before enabling AUTH tokens"));
     }
     if strategy == "DELETE" {
         return Err(Error::unsupported(
@@ -90,30 +85,45 @@ pub(super) fn modify(
         .first()
         .ok_or_else(|| Error::internal("Missing replication group members"))?;
     let old = tokens(first);
-    let current = text(&first["Local"], "AuthToken").ok_or_else(|| {
-        Error::unsupported("Enabling optional AUTH on an unauthenticated replication group")
-    })?;
+    let current = text(&first["Local"], "AuthToken");
+    let optional = strategy != "SET" && (old.is_empty() || first["Local"]["AuthOptional"] == true);
     let desired = if strategy == "SET" {
-        if token != current {
+        if Some(token) != current {
             return Err(invalid(
                 "SET requires the latest token from a previous ROTATE",
             ));
         }
         vec![token.to_owned()]
-    } else if token == current {
+    } else if Some(token) == current {
         old.clone()
     } else {
-        vec![token.to_owned(), current.to_owned()]
+        std::iter::once(token.to_owned())
+            .chain(current.map(str::to_owned))
+            .collect()
     };
-    if desired == old {
+    if desired == old && optional == (first["Local"]["AuthOptional"] == true) {
         return Ok(());
+    }
+    let managed = old.is_empty() || first["Local"].get("Rbac").is_some();
+    if managed {
+        super::rbac::prepare_nodes(group, clusters);
     }
     for doc in clusters {
         doc["Local"]["PreviousAuthTokens"] = json!(tokens(doc));
         doc["Local"]["AuthToken"] = json!(token);
         doc["Local"]["AuthTokens"] = json!(desired);
+        doc["Local"]["AuthOptional"] = json!(optional);
+        doc["AuthTokenEnabled"] = json!(true);
+        if managed && doc["Local"].get("Transport").is_none() {
+            super::transport::prepare(doc)?;
+            doc["Local"]["LegacyTls"] = json!(true);
+            group["Local"]["TransportUpdating"] = json!(true);
+        }
     }
-    group["Local"]["AuthUpdating"] = json!(true);
+    group["AuthTokenEnabled"] = json!(true);
+    if !managed {
+        group["Local"]["AuthUpdating"] = json!(true);
+    }
     group["Status"] = json!("modifying");
     group["NodeGroups"][0]["Status"] = json!("modifying");
     Ok(())

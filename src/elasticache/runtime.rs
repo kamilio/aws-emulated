@@ -476,7 +476,10 @@ async fn connection(caches: &Caches, doc: &Value) -> Result<BufReader<UnixStream
         ]);
     }
     let tokens = super::auth::control_tokens(doc);
-    let required_auth = !tokens.is_empty();
+    let required_auth = !tokens.is_empty()
+        && doc["Local"]["PreviousAuthTokens"]
+            .as_array()
+            .is_none_or(|v| !v.is_empty());
     credentials.extend(tokens.into_iter().map(|token| vec!["AUTH".into(), token]));
     if !credentials.is_empty() {
         let mut authenticated = false;
@@ -884,9 +887,7 @@ pub(super) fn create(db: &Connection, ctx: &Context, input: &Value) -> Result<Va
     if encrypted {
         doc["TransitEncryptionMode"] =
             json!(text(input, "TransitEncryptionMode").unwrap_or("required"));
-        if doc["TransitEncryptionMode"] == "preferred" {
-            super::transport::prepare(&mut doc)?;
-        }
+        super::transport::prepare(&mut doc)?;
     }
     if let Some(token) = token {
         doc["AuthTokenEnabled"] = json!(true);
