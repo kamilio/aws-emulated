@@ -1,0 +1,354 @@
+//! Private guest Ethernet forwarding, without host bridges or guest agents.
+use super::*;
+use std::{
+    collections::HashMap,
+    net::Ipv4Addr,
+    sync::{Arc, Mutex},
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    process::Command,
+    sync::mpsc,
+    task::JoinHandle,
+};
+
+#[derive(Clone)]
+struct Peer {
+    scope: (String, String, String),
+    address: Ipv4Addr,
+    mac: [u8; 6],
+    range: Ipv4Net,
+    gateway: Ipv4Addr,
+    dns: Ipv4Addr,
+    incoming: mpsc::Sender<Vec<u8>>,
+}
+
+#[derive(Default)]
+pub(super) struct Network {
+    peers: Arc<Mutex<HashMap<String, Peer>>>,
+}
+
+pub(super) struct Link {
+    peers: Arc<Mutex<HashMap<String, Peer>>>,
+    id: String,
+    incoming: mpsc::Sender<Vec<u8>>,
+    worker: JoinHandle<()>,
+}
+impl Drop for Link {
+    fn drop(&mut self) {
+        self.worker.abort();
+        let mut peers = self
+            .peers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if peers
+            .get(&self.id)
+            .is_some_and(|peer| peer.incoming.same_channel(&self.incoming))
+        {
+            peers.remove(&self.id);
+        }
+    }
+}
+
+impl Network {
+    pub async fn connect(
+        &self,
+        ctx: &Context,
+        instance: &Value,
+        attrs: &Value,
+        vpc: &Value,
+        command: &mut Command,
+    ) -> Result<Link, Error> {
+        // QEMU uses separate character devices for capture, backend reinjection,
+        // and delivery to the NIC. Its framing is a big-endian u32 byte length.
+        let capture = TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .map_err(io_error)?;
+        let upstream = TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .map_err(io_error)?;
+        let incoming = TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .map_err(io_error)?;
+        for (id, listener) in [
+            ("vpc-capture", &capture),
+            ("vpc-upstream", &upstream),
+            ("vpc-incoming", &incoming),
+        ] {
+            command.arg("-chardev").arg(format!(
+                "socket,id={id},host=127.0.0.1,port={}",
+                listener.local_addr().map_err(io_error)?.port()
+            ));
+        }
+        command.args([
+            "-chardev",
+            "null,id=vpc-drop",
+            // RX walks the filter list backwards. Capture runs first; if its
+            // connection fails, the null sink prevents leaking private packets
+            // into the host network. Backend reinjection starts after that sink.
+            "-object",
+            "filter-redirector,id=vpc-upstream,netdev=net0,queue=rx,indev=vpc-upstream",
+            "-object",
+            "filter-redirector,id=vpc-drop,netdev=net0,queue=rx,outdev=vpc-drop",
+            "-object",
+            "filter-redirector,id=vpc-capture,netdev=net0,queue=rx,outdev=vpc-capture",
+            "-object",
+            "filter-redirector,id=vpc-incoming,netdev=net0,queue=tx,indev=vpc-incoming",
+        ]);
+        let (sender, mut receiver) = mpsc::channel::<Vec<u8>>(256);
+        let mac = text(&instance["networkInterfaceSet"][0], "macAddress")
+            .split(':')
+            .map(|byte| u8::from_str_radix(byte, 16))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(io_error)?;
+        let source = Peer {
+            scope: (
+                ctx.account.clone(),
+                ctx.region.clone(),
+                required(instance, "vpcId")?.to_owned(),
+            ),
+            address: required(instance, "privateIpAddress")?
+                .parse()
+                .map_err(io_error)?,
+            mac: mac
+                .try_into()
+                .map_err(|_| Error::internal("Invalid guest MAC address"))?,
+            range: cidr(required(vpc, "cidrBlock")?)?,
+            gateway: required(attrs, "gateway")?.parse().map_err(io_error)?,
+            dns: required(attrs, "dns")?.parse().map_err(io_error)?,
+            incoming: sender.clone(),
+        };
+        let id = required(instance, "instanceId")?.to_owned();
+        self.peers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(id.clone(), source.clone());
+        let peers = self.peers.clone();
+        let worker_id = id.clone();
+        let worker = tokio::spawn(async move {
+            let run = async {
+                let (mut capture, _) = capture.accept().await?;
+                let (mut upstream, _) = upstream.accept().await?;
+                let (mut incoming, _) = incoming.accept().await?;
+                // A separate reader keeps partial TCP frames intact when a
+                // packet arrives for the NIC while capture is still reading.
+                let reader = async {
+                    loop {
+                        let length = capture.read_u32().await? as usize;
+                        if !(14..=65550).contains(&length) {
+                            return Err(std::io::Error::other(
+                                "Invalid QEMU Ethernet frame length",
+                            ));
+                        }
+                        let mut packet = vec![0; length];
+                        capture.read_exact(&mut packet).await?;
+                        if !forward(&peers, &source, &packet) {
+                            send(&mut upstream, &packet).await?;
+                        }
+                    }
+                };
+                let writer = async {
+                    while let Some(packet) = receiver.recv().await {
+                        send(&mut incoming, &packet).await?;
+                    }
+                    Ok::<(), std::io::Error>(())
+                };
+                tokio::select! { result = reader => result, result = writer => result }
+            }
+            .await;
+            if let Err(error) = run
+                && error.kind() != std::io::ErrorKind::UnexpectedEof
+            {
+                tracing::error!(id=%worker_id,%error,"EC2 guest network stopped");
+            }
+        });
+        Ok(Link {
+            peers: self.peers.clone(),
+            id,
+            incoming: sender,
+            worker,
+        })
+    }
+}
+
+fn io_error(error: impl std::fmt::Display) -> Error {
+    Error::internal(format!("EC2 network: {error}"))
+}
+async fn send(stream: &mut TcpStream, packet: &[u8]) -> std::io::Result<()> {
+    stream.write_u32(packet.len() as u32).await?;
+    stream.write_all(packet).await
+}
+fn ip(bytes: &[u8]) -> Ipv4Addr {
+    Ipv4Addr::new(bytes[0], bytes[1], bytes[2], bytes[3])
+}
+
+// Return false only for traffic that still belongs to QEMU's userspace backend.
+// Internal destinations with no running peer are dropped, never sent to the host.
+fn forward(peers: &Mutex<HashMap<String, Peer>>, source: &Peer, packet: &[u8]) -> bool {
+    if packet.len() < 14 || packet[6..12] != source.mac {
+        return true;
+    }
+    let (destination, arp) = match &packet[12..14] {
+        [0x08, 0x06] => {
+            if packet.len() < 42 || packet[14..22] != [0, 1, 8, 0, 6, 4, 0, 1] {
+                return false;
+            }
+            let sender = ip(&packet[28..32]);
+            if sender != source.address && !sender.is_unspecified() {
+                return true;
+            }
+            (ip(&packet[38..42]), true)
+        }
+        [0x08, 0x00] => {
+            if packet.len() < 34 || packet[14] >> 4 != 4 {
+                return true;
+            }
+            let header = (packet[14] & 15) as usize * 4;
+            let length = u16::from_be_bytes([packet[16], packet[17]]) as usize;
+            if header < 20 || length < header || packet.len() < 14 + length {
+                return true;
+            }
+            (ip(&packet[30..34]), false)
+        }
+        _ => return false,
+    };
+    if destination == source.gateway
+        || destination == source.dns
+        || !source.range.contains(&destination)
+    {
+        return false;
+    }
+    if !arp && ip(&packet[26..30]) != source.address {
+        return true;
+    }
+    let peers = peers
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(target) = peers
+        .values()
+        .find(|peer| peer.scope == source.scope && peer.address == destination)
+    else {
+        return true;
+    };
+    if arp {
+        let mut reply = packet[..42].to_vec();
+        reply[..6].copy_from_slice(&source.mac);
+        reply[6..12].copy_from_slice(&target.mac);
+        reply[21] = 2;
+        reply[22..28].copy_from_slice(&target.mac);
+        reply[28..32].copy_from_slice(&destination.octets());
+        reply[32..38].copy_from_slice(&source.mac);
+        reply[38..42].copy_from_slice(&packet[28..32]);
+        let _ = source.incoming.try_send(reply);
+    } else {
+        let mut packet = packet.to_vec();
+        packet[..6].copy_from_slice(&target.mac);
+        let _ = target.incoming.try_send(packet);
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn peer(address: &str, mac: [u8; 6]) -> (Peer, mpsc::Receiver<Vec<u8>>) {
+        let (incoming, receiver) = mpsc::channel(4);
+        (
+            Peer {
+                scope: ("123456789012".into(), "us-east-1".into(), "vpc-one".into()),
+                address: address.parse().unwrap(),
+                mac,
+                range: "10.96.0.0/16".parse().unwrap(),
+                gateway: "10.96.0.1".parse().unwrap(),
+                dns: "10.96.0.2".parse().unwrap(),
+                incoming,
+            },
+            receiver,
+        )
+    }
+    fn ipv4(source: &Peer, destination: Ipv4Addr) -> Vec<u8> {
+        // A complete IPv4/UDP datagram; zero UDP checksum is legal for IPv4.
+        let mut packet = vec![0; 42];
+        packet[..6].copy_from_slice(&[0x52, 0x55, 10, 96, 0, 1]);
+        packet[6..12].copy_from_slice(&source.mac);
+        packet[12..14].copy_from_slice(&[8, 0]);
+        packet[14] = 0x45;
+        packet[17] = 28;
+        packet[22] = 64;
+        packet[23] = 17;
+        packet[26..30].copy_from_slice(&source.address.octets());
+        packet[30..34].copy_from_slice(&destination.octets());
+        packet[34..42].copy_from_slice(&[0xc0, 0x00, 0x1f, 0x91, 0, 8, 0, 0]);
+        packet
+    }
+
+    #[test]
+    fn forwards_without_nat_and_drops_unknown_or_cross_scope_destinations() {
+        let (source, _) = peer("10.96.0.4", [2, 0, 0, 0, 0, 1]);
+        let (target, mut received) = peer("10.96.1.4", [2, 0, 0, 0, 0, 2]);
+        let packet = ipv4(&source, target.address);
+        let peers = Mutex::new(HashMap::from([("target".to_owned(), target.clone())]));
+        assert!(forward(&peers, &source, &packet));
+        let forwarded = received.try_recv().unwrap();
+        assert_eq!(forwarded[..6], target.mac);
+        assert_eq!(forwarded[6..], packet[6..]);
+        for scope in [
+            ("222222222222", "us-east-1", "vpc-one"),
+            ("123456789012", "us-west-2", "vpc-one"),
+            ("123456789012", "us-east-1", "vpc-two"),
+        ] {
+            peers.lock().unwrap().get_mut("target").unwrap().scope =
+                (scope.0.into(), scope.1.into(), scope.2.into());
+            assert!(forward(&peers, &source, &packet));
+            assert!(received.try_recv().is_err());
+        }
+        peers.lock().unwrap().clear();
+        assert!(forward(&peers, &source, &packet));
+        for address in ["10.96.0.1", "10.96.0.2", "255.255.255.255", "192.0.2.10"] {
+            assert!(!forward(
+                &peers,
+                &source,
+                &ipv4(&source, address.parse().unwrap())
+            ));
+        }
+    }
+
+    #[test]
+    fn answers_arp_and_rejects_spoofed_or_truncated_packets() {
+        let (source, mut replies) = peer("10.96.0.4", [2, 0, 0, 0, 0, 1]);
+        let (target, mut received) = peer("10.96.0.5", [2, 0, 0, 0, 0, 2]);
+        let peers = Mutex::new(HashMap::from([("target".to_owned(), target.clone())]));
+        let mut request = vec![0; 42];
+        request[..6].fill(255);
+        request[6..12].copy_from_slice(&source.mac);
+        request[12..22].copy_from_slice(&[8, 6, 0, 1, 8, 0, 6, 4, 0, 1]);
+        request[22..28].copy_from_slice(&source.mac);
+        request[28..32].copy_from_slice(&source.address.octets());
+        request[38..42].copy_from_slice(&target.address.octets());
+        assert!(forward(&peers, &source, &request));
+        let reply = replies.try_recv().unwrap();
+        assert_eq!(&reply[..12], &[2, 0, 0, 0, 0, 1, 2, 0, 0, 0, 0, 2]);
+        assert_eq!(reply[21], 2);
+        assert_eq!(reply[22..28], target.mac);
+        assert_eq!(reply[28..32], target.address.octets());
+        assert_eq!(reply[32..38], source.mac);
+        assert_eq!(reply[38..42], source.address.octets());
+        let packet = ipv4(&source, target.address);
+        for offset in [6, 26] {
+            let mut spoof = packet.clone();
+            spoof[offset] ^= 1;
+            assert!(forward(&peers, &source, &spoof));
+            assert!(received.try_recv().is_err());
+        }
+        for length in 0..packet.len() {
+            assert!(forward(&peers, &source, &packet[..length]));
+            assert!(received.try_recv().is_err());
+        }
+        let mut oversized_header = packet;
+        oversized_header[14] = 0x4f;
+        assert!(forward(&peers, &source, &oversized_header));
+        assert!(received.try_recv().is_err());
+    }
+}

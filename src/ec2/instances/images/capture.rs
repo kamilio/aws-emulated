@@ -233,7 +233,7 @@ async fn complete(app: &App, ctx: &Context, id: &str) -> Result<(), Error> {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             match children.get_mut(&iid) {
-                Some(child) => match child.try_wait().map_err(runtime_error)? {
+                Some(vm) => match vm.child.try_wait().map_err(runtime_error)? {
                     None => (true, false),
                     Some(status) => (false, !status.success()),
                 },
@@ -370,7 +370,7 @@ async fn complete(app: &App, ctx: &Context, id: &str) -> Result<(), Error> {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get_mut(&iid)
-            .is_some_and(|child| matches!(child.try_wait(), Ok(None)));
+            .is_some_and(|vm| matches!(vm.child.try_wait(), Ok(None)));
         let started = if running {
             Ok(())
         } else {

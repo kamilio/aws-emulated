@@ -28,8 +28,14 @@ pub struct Instances {
     qemu_img: PathBuf,
     images: HashMap<String, PathBuf>,
     root: PathBuf,
-    children: Mutex<HashMap<String, Child>>,
+    children: Mutex<HashMap<String, Vm>>,
+    network: super::network::Network,
     copies: Mutex<HashMap<String, Child>>,
+}
+
+struct Vm {
+    child: Child,
+    _network: super::network::Link,
 }
 
 impl Instances {
@@ -75,6 +81,7 @@ impl Instances {
             images: mapped,
             root: fs::canonicalize(root)?,
             children: Mutex::new(HashMap::new()),
+            network: super::network::Network::default(),
             copies: Mutex::new(HashMap::new()),
         })
     }
@@ -248,6 +255,16 @@ impl Instances {
         volumes::add_devices(app, ctx, instance, &mut command)?;
         #[cfg(target_os = "linux")]
         terminate_with_parent(&mut command);
+        let vpc = load(
+            &*app.store.lock()?,
+            ctx,
+            "vpc",
+            required(instance, "vpcId")?,
+        )?;
+        let network = self
+            .network
+            .connect(ctx, instance, attrs, &vpc, &mut command)
+            .await?;
         let mut child = command.spawn().map_err(runtime_error)?;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
         loop {
@@ -274,7 +291,13 @@ impl Instances {
         self.children
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(id.to_owned(), child);
+            .insert(
+                id.to_owned(),
+                Vm {
+                    child,
+                    _network: network,
+                },
+            );
         Ok(())
     }
 
@@ -284,7 +307,8 @@ impl Instances {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(id);
-        if let Some(mut child) = child {
+        if let Some(mut vm) = child {
+            let child = &mut vm.child;
             if graceful {
                 let _ = qmp(
                     attrs["qmpPort"].as_u64().unwrap_or(0) as u16,
@@ -329,7 +353,8 @@ impl Instances {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         );
-        for (_, mut child) in children {
+        for (_, mut vm) in children {
+            let child = &mut vm.child;
             if let Some(pid) = child.id() {
                 let _ = nix::sys::signal::kill(
                     nix::unistd::Pid::from_raw(pid as i32),
@@ -763,7 +788,7 @@ async fn complete_launch(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get_mut(id)
-            .is_some_and(|child| matches!(child.try_wait(), Ok(None)));
+            .is_some_and(|vm| matches!(vm.child.try_wait(), Ok(None)));
         if !running {
             if !volumes::prepare_launch_disks(app, ctx, &instance).await? {
                 return Ok(false);
@@ -1853,6 +1878,7 @@ pub async fn monitor(app: Weak<App>) {
                 .filter(|(id, _)| !captures.contains(*id))
                 .filter_map(|(id, child)| {
                     child
+                        .child
                         .try_wait()
                         .ok()
                         .flatten()

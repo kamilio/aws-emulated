@@ -13,6 +13,7 @@ pub(crate) mod instances;
 mod keypairs;
 mod metadata;
 mod nat;
+mod network;
 pub(crate) mod templates;
 pub(crate) use metadata::request as metadata_request;
 

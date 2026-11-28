@@ -1,0 +1,77 @@
+#!/bin/sh
+set -eu
+mkdir -p /srv/app
+cat /proc/sys/kernel/random/uuid > /srv/app/identity
+cat > /srv/app/server.py <<'PY'
+import hashlib,http.client,http.server,json,pathlib,socket,struct,threading,urllib.parse,urllib.request
+identity=pathlib.Path('/srv/app/identity').read_text().strip()
+payload=bytes(range(256))*234
+blob=bytes(range(256))*4096
+def udp():
+ with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as server:
+  server.bind(('0.0.0.0',8081))
+  while True:
+   data,peer=server.recvfrom(65535)
+   server.sendto(identity.encode()+b'|'+peer[0].encode()+b'|'+data,peer)
+threading.Thread(target=udp,daemon=True).start()
+def checksum(packet):
+ if len(packet)%2:packet+=b'\0'
+ value=sum(struct.unpack('!'+str(len(packet)//2)+'H',packet))
+ while value>>16:value=(value&65535)+(value>>16)
+ return ~value&65535
+class Handler(http.server.BaseHTTPRequestHandler):
+ protocol_version='HTTP/1.1'
+ def log_message(self,*args):pass
+ def do_GET(self):
+  query=urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+  data={'identity':identity,'peer':self.client_address[0]}
+  if self.path.startswith('/probe'):
+   try:
+    target=query['ip'][0];transport=query.get('transport',['tcp'])[0]
+    if transport=='udp':
+     with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as stream:
+      stream.settimeout(3);stream.sendto(payload,(target,8081));reply,peer=stream.recvfrom(65535)
+     remote,address,echo=reply.split(b'|',2)
+     data.update(remote=remote.decode(),source=address.decode(),received=len(echo),correct=echo==payload,peer=peer[0])
+    elif transport=='icmp':
+     with socket.socket(socket.AF_INET,socket.SOCK_RAW,socket.IPPROTO_ICMP) as stream:
+      stream.settimeout(3)
+      packet=struct.pack('!BBHHH',8,0,0,1974,1)+payload[:32]
+      packet=packet[:2]+struct.pack('!H',checksum(packet))+packet[4:]
+      stream.sendto(packet,(target,0));reply,peer=stream.recvfrom(65535)
+     offset=(reply[0]&15)*4
+     data.update(correct=reply[offset:offset+2]==b'\0\0' and reply[offset+4:]==packet[4:],peer=peer[0])
+    else:
+     connection=http.client.HTTPConnection(target,8080,timeout=3)
+     try:
+      connection.request('GET','/identity');remote=json.loads(connection.getresponse().read())
+      connection.request('GET','/blob');body=connection.getresponse().read()
+      data.update(remote=remote['identity'],source=remote['peer'],received=len(body),correct=body==blob)
+     finally:connection.close()
+   except OSError as error:data['error']=str(error)
+  elif self.path.startswith('/external'):
+   try:data['addresses']=sorted({v[4][0] for v in socket.getaddrinfo('example.com',443)})
+   except OSError as error:data['error']=str(error)
+  elif self.path.startswith('/metadata'):
+   try:
+    opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open('http://169.254.169.254/latest/meta-data/instance-id',timeout=3) as response:data['instance_id']=response.read().decode()
+   except OSError as error:data['error']=str(error)
+  body=blob if self.path.startswith('/blob') else json.dumps(data).encode()
+  self.send_response(200);self.send_header('Content-Length',str(len(body)));self.end_headers();self.wfile.write(body)
+http.server.ThreadingHTTPServer(('0.0.0.0',8080),Handler).serve_forever()
+PY
+cat > /etc/systemd/system/app.service <<'UNIT'
+[Unit]
+Wants=network-online.target
+After=network-online.target
+[Service]
+ExecStart=/usr/bin/python3 /srv/app/server.py
+Restart=always
+[Install]
+WantedBy=multi-user.target
+UNIT
+systemctl daemon-reload
+systemctl enable app.service
+sync
+systemctl start app.service
