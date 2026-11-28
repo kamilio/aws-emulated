@@ -5,6 +5,11 @@ terraform {
 }
 variable "endpoint" { type = string }
 variable "replicated" { type = bool }
+variable "snapshot_retention_limit" { default = 0 }
+variable "snapshot_window" {
+  type    = string
+  default = null
+}
 variable "snapshot_name" {
   type    = string
   default = null
@@ -31,7 +36,8 @@ resource "aws_elasticache_cluster" "cache" {
   num_cache_nodes           = 1
   snapshot_name             = var.snapshot_name
   final_snapshot_identifier = var.final_snapshot_identifier
-  snapshot_retention_limit  = 0
+  snapshot_retention_limit  = var.snapshot_retention_limit
+  snapshot_window           = var.snapshot_window
   apply_immediately         = true
 }
 resource "aws_elasticache_replication_group" "cache" {
@@ -46,6 +52,7 @@ resource "aws_elasticache_replication_group" "cache" {
   at_rest_encryption_enabled = false
   snapshot_name              = var.snapshot_name
   final_snapshot_identifier  = var.final_snapshot_identifier
-  snapshot_retention_limit   = 0
+  snapshot_retention_limit   = var.snapshot_retention_limit
+  snapshot_window            = var.snapshot_window
   apply_immediately          = true
 }
