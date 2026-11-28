@@ -6,7 +6,7 @@ use crate::ec2::{endpoints, list, load};
 use aws_mock::{Context, Error, Store};
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     net::Ipv4Addr,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -29,6 +29,7 @@ struct Flow {
     udp: [u8; 2],
 }
 struct State {
+    active: HashSet<Uuid>,
     flows: HashMap<Key, Flow>,
     fragments: HashMap<(Uuid, Uuid, u8, u16), Fragments>,
     swept: Instant,
@@ -36,6 +37,7 @@ struct State {
 impl State {
     fn new() -> Self {
         Self {
+            active: HashSet::new(),
             flows: HashMap::new(),
             fragments: HashMap::new(),
             swept: Instant::now(),
@@ -154,11 +156,19 @@ impl Policy {
             state: Mutex::new(State::new()),
         }
     }
+    pub fn add(&self, connection: Uuid) {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .active
+            .insert(connection);
+    }
     pub fn remove(&self, connection: Uuid) {
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.active.remove(&connection);
         state
             .flows
             .retain(|key, _| key.local != connection && key.remote != connection);
@@ -176,6 +186,11 @@ impl Policy {
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !state.active.contains(&source.connection)
+                || !state.active.contains(&target.connection)
+            {
+                return vec![];
+            }
             state.sweep(now);
             let key = (source.connection, target.connection, ip.protocol, ip.id);
             if state.fragments.len() >= 256 && !state.fragments.contains_key(&key) {
@@ -219,6 +234,11 @@ impl Policy {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // A peer cloned before link teardown must not recreate the old state.
+        if !state.active.contains(&source.connection) || !state.active.contains(&target.connection)
+        {
+            return vec![];
+        }
         state.sweep(now);
         // Each ENI observes only packets that reach it. An outgoing packet can
         // be tracked at its source even when an ACL or destination group drops it.
@@ -726,6 +746,8 @@ mod tests {
             let _db = policy.store.lock().unwrap();
             policy.remove(peers[0].connection);
         }
+        assert!(policy.frames(&peers[0], &peers[1], &bytes).is_empty());
+        assert!(policy.frames(&peers[0], &peers[1], &first).is_empty());
         let state = policy.state.lock().unwrap();
         assert!(state.flows.is_empty() && state.fragments.is_empty());
         drop(state);

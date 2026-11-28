@@ -144,6 +144,7 @@ impl Network {
             incoming: sender.clone(),
         };
         let id = required(instance, "instanceId")?.to_owned();
+        self.policy.add(connection);
         self.peers
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -339,7 +340,11 @@ mod tests {
                 super::super::save(&db,&ctx,"security-group-rule",id,&json!({"groupId":"sg-all","ipProtocol":"-1","cidrIpv4":"0.0.0.0/0","isEgress":egress})).unwrap();
             }
         }
-        (Policy::new(store), root)
+        let policy = Policy::new(store);
+        for peer in peers {
+            policy.add(peer.connection);
+        }
+        (policy, root)
     }
     fn ipv4(source: &Peer, destination: Ipv4Addr) -> Vec<u8> {
         // A complete IPv4/UDP datagram; zero UDP checksum is legal for IPv4.
