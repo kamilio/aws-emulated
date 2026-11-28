@@ -186,3 +186,36 @@ def test_auth_rejects_preferred_tls_without_changing_live_cache(emulator):
     assert current['Description'] == group['Description']
     assert current['AuthTokenEnabled'] is False and current['TransitEncryptionMode'] == 'preferred'
     api.delete_replication_group(ReplicationGroupId='replicated')
+
+
+def test_preferred_auth_state_from_older_build_can_be_repaired(emulator):
+    from test_elasticache_transport import assert_plaintext_closed
+    binary = os.environ.get('AWS_MOCK_ELASTICACHE_BINARY')
+    process, endpoint, database = emulator('--redis-server', str(runtime()), executable=binary)
+    api = client(endpoint, 'elasticache')
+    create(api, NumCacheClusters=2, TransitEncryptionEnabled=True, TransitEncryptionMode='preferred')
+    ready(api)
+    process.kill(); process.wait(timeout=15)
+    # Older releases accepted AUTH with preferred mode. Reproduce their durable
+    # representation, including the transport ports allocated above.
+    with sqlite3.connect(database) as db:
+        for kind, name, value in db.execute("SELECT kind,name,document FROM elasticache_resources WHERE kind IN ('cluster','replicationgroup')").fetchall():
+            doc = json.loads(value)
+            doc['AuthTokenEnabled'] = True
+            if kind == 'cluster': doc['Local']['AuthToken'] = TOKEN
+            db.execute('UPDATE elasticache_resources SET document=? WHERE kind=? AND name=?', [json.dumps(doc), kind, name])
+    emulator(executable=binary)
+    group = ready(api)
+    ca = database.with_suffix('.elasticache')/'tls'/'ca.crt'
+    with connect(group['NodeGroups'][0]['PrimaryEndpoint'], ca) as connection:
+        assert command(connection, 'AUTH', TOKEN) == b'+OK'
+        assert command(connection, 'SET', 'durable', 'preserved') == b'+OK'
+        assert command(connection, 'WAIT', '1', '5000') == b':1'
+        failure('InvalidParameterValue', update, api=api, token=NEW_TOKEN)
+        update(api, NEW_TOKEN, TransitEncryptionMode='required')
+        group = ready(api)
+        assert group['TransitEncryptionMode'] == 'required'
+        assert command(connection, 'GET', 'durable') == b'preserved'
+        check(group, ca, [TOKEN, NEW_TOKEN])
+        assert_plaintext_closed(group['NodeGroups'][0]['PrimaryEndpoint'])
+    api.delete_replication_group(ReplicationGroupId='replicated')

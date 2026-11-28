@@ -10,6 +10,7 @@ variable "auth_token" {
   sensitive = true
 }
 variable "auth_strategy" { default = "ROTATE" }
+variable "tls_mode" { default = "required" }
 provider "aws" {
   region                      = "us-east-1"
   access_key                  = "test"
@@ -38,7 +39,7 @@ resource "aws_elasticache_replication_group" "cache" {
   multi_az_enabled           = true
   at_rest_encryption_enabled = false
   transit_encryption_enabled = true
-  transit_encryption_mode    = "required"
+  transit_encryption_mode    = var.tls_mode
   auth_token                 = var.auth_token
   auth_token_update_strategy = var.auth_strategy
   parameter_group_name       = aws_elasticache_parameter_group.cache.name

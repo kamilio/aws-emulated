@@ -24,13 +24,13 @@ def test_terraform_tls_auth_import_rotation_scaling_restart_and_destroy(emulator
         path = work/'main.tf'; path.write_text(path.read_text().replace('= 6.74.0', '= '+version))
         shutil.copyfile('tests/terraform/provider-compatibility/'+version+'.lock.hcl', work/'.terraform.lock.hcl')
     variables = {'auth_token': TOKEN}
-    def run(*args):
+    def run(*args, expected=0):
         (work/'settings.auto.tfvars.json').write_text(json.dumps(variables))
         result = subprocess.run([terraform, args[0], '-input=false', '-no-color',
             *(['-var=endpoint='+endpoint] if args[0]!='init' else []), *args[1:]],
             cwd=work, text=True, capture_output=True, timeout=180)
-        assert result.returncode == 0, result.stdout+result.stderr
-        return result.stdout
+        assert result.returncode == expected, result.stdout+result.stderr
+        return result.stdout+result.stderr
     def output(name): return json.loads(subprocess.check_output([terraform, 'output', '-json', name], cwd=work))
     run('init', '-lockfile=readonly'); run('apply', '-auto-approve')
     assert 'No changes' in run('plan', '-detailed-exitcode')
@@ -48,6 +48,13 @@ def test_terraform_tls_auth_import_rotation_scaling_restart_and_destroy(emulator
     run('apply', '-auto-approve')
     assert 'No changes' in run('plan', '-detailed-exitcode')
     check(ready(api, name), ca, [TOKEN])
+    variables.update(tls_mode='preferred', auth_token=NEW_TOKEN)
+    assert 'InvalidParameterValue' in run('apply', '-auto-approve', expected=1)
+    assert ready(api, name)['TransitEncryptionMode'] == 'required'
+    check(ready(api, name), ca, [TOKEN], [NEW_TOKEN])
+    variables.update(tls_mode='required', auth_token=TOKEN)
+    run('apply', '-auto-approve')
+    assert 'No changes' in run('plan', '-detailed-exitcode')
     variables.update(auth_token=NEW_TOKEN)
     run('apply', '-auto-approve')
     check(ready(api, name), ca, [TOKEN, NEW_TOKEN])
