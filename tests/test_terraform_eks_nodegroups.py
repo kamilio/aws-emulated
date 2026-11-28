@@ -41,6 +41,15 @@ def test_terraform_managed_workers_lifecycle(runtime, emulator, tmp_path, versio
         instance = ec2.describe_instances(InstanceIds=[iid])['Reservations'][0]['Instances'][0]
         return {t['Key']:t['Value'] for t in instance.get('Tags',[])}.get('worker-purpose')
     group_tag('initial')
+    cluster_group=before['cluster_security_group']
+    def worker_groups(ids):
+        reservations=ec2.describe_instances(InstanceIds=ids)['Reservations']
+        assert all([g['GroupId'] for g in i['SecurityGroups']]==[cluster_group] for r in reservations for i in r['Instances'])
+    worker_groups(before['worker_instance_ids'])
+    assert {'Key':'application','Value':'initial'} in ec2.describe_security_groups(GroupIds=[cluster_group])['SecurityGroups'][0]['Tags']
+    subprocess.check_call([terraform,'state','rm','aws_vpc_security_group_ingress_rule.cluster','aws_ec2_tag.cluster'],cwd=work,stdout=subprocess.DEVNULL)
+    run('import','aws_vpc_security_group_ingress_rule.cluster',before['cluster_security_rule'])
+    run('import','aws_ec2_tag.cluster',cluster_group+',application')
     # The tag is created after the node group becomes active. Existing instances keep their tags.
     assert instance_tag(before['worker_instance_ids'][0]) is None
     def workload():
@@ -73,6 +82,8 @@ def test_terraform_managed_workers_lifecycle(runtime, emulator, tmp_path, versio
     assert all({'key':'dedicated','value':'updated','effect':'NoSchedule'} in n['spec']['taints'] for n in current)
     after = outputs()
     assert len(after['worker_instance_ids']) == 2
+    worker_groups(after['worker_instance_ids'])
+    assert {'Key':'application','Value':'updated'} in ec2.describe_security_groups(GroupIds=[cluster_group])['SecurityGroups'][0]['Tags']
     added = set(after['worker_instance_ids']) - set(before['worker_instance_ids'])
     assert len(added) == 1 and all(instance_tag(iid)=='initial' for iid in added)
     variables += ['-var=worker_tag=updated']
@@ -102,3 +113,4 @@ def test_terraform_managed_workers_lifecycle(runtime, emulator, tmp_path, versio
     run('destroy','-auto-approve')
     assert api.list_clusters()['clusters'] == []
     assert asg.describe_tags(Filters=filters)['Tags'] == []
+    assert not ec2.describe_security_groups(Filters=[{'Name':'group-id','Values':[cluster_group]}])['SecurityGroups']

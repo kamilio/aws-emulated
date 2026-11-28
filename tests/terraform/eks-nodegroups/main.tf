@@ -183,3 +183,22 @@ resource "kubernetes_service_account_v1" "workload" {
     annotations = { "eks.amazonaws.com/role-arn" = aws_iam_role.workload.arn }
   }
 }
+
+data "aws_security_group" "cluster" {
+  id = aws_eks_cluster.app.vpc_config[0].cluster_security_group_id
+}
+resource "aws_vpc_security_group_ingress_rule" "cluster" {
+  security_group_id = data.aws_security_group.cluster.id
+  cidr_ipv4         = "10.90.0.0/16"
+  ip_protocol       = "tcp"
+  from_port         = 443
+  to_port           = 443
+  description       = "Local application clients"
+}
+resource "aws_ec2_tag" "cluster" {
+  resource_id = data.aws_security_group.cluster.id
+  key         = "application"
+  value       = var.label
+}
+output "cluster_security_group" { value = data.aws_security_group.cluster.id }
+output "cluster_security_rule" { value = aws_vpc_security_group_ingress_rule.cluster.security_group_rule_id }
