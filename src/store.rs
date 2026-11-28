@@ -637,6 +637,15 @@ impl Store {
                 dedup_id TEXT
             );
             CREATE INDEX IF NOT EXISTS messages_queue ON messages(queue, sequence);
+            CREATE TABLE IF NOT EXISTS sqs_receive_attempts (
+                queue INTEGER NOT NULL REFERENCES queues(id) ON DELETE CASCADE,
+                token TEXT NOT NULL,
+                messages TEXT NOT NULL,
+                expires INTEGER NOT NULL,
+                invalid INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY(queue, token)
+            );
+            CREATE INDEX IF NOT EXISTS sqs_receive_attempts_expiry ON sqs_receive_attempts(expires);
             CREATE TABLE IF NOT EXISTS sqs_move_tasks (
                 handle TEXT PRIMARY KEY, account TEXT NOT NULL, region TEXT NOT NULL,
                 source INTEGER REFERENCES queues(id) ON DELETE SET NULL,

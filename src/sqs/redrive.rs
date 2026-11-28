@@ -140,6 +140,7 @@ fn compatible(source: &Queue, target: &Queue) -> Result<(), Error> {
 pub fn tick(store: &Store) -> Result<usize, Error> {
     let mut db = store.lock()?;
     let time = now();
+    db.execute("DELETE FROM sqs_receive_attempts WHERE expires<=?1", [time])?;
     let handles = {
         let mut stmt=db.prepare("SELECT handle FROM sqs_move_tasks WHERE json_extract(document,'$.Status')='RUNNING' AND next<=?1 ORDER BY next LIMIT 100")?;
         stmt.query_map([time], |r| r.get::<_, String>(0))?

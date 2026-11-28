@@ -81,7 +81,7 @@ def test_embedded_sqs_json_query_long_poll_and_crash_persistence(embedded_sqs):
     assert response.status_code >= 400
     with sqlite3.connect(database) as db:
         tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        assert tables == {'queues', 'messages', 'deduplication', 'sqs_keys', 'sqs_move_tasks', 'sqlite_sequence'}, tables
+        assert tables == {'queues', 'messages', 'deduplication', 'sqs_keys', 'sqs_move_tasks', 'sqs_receive_attempts', 'sqlite_sequence'}, tables
 
 
 def test_embedded_redrive_runs_without_http_traffic_and_resumes_after_crash(embedded_sqs):
@@ -119,3 +119,17 @@ def test_embedded_sqs_supports_terraform_encryption_import_update_restart_destro
 def test_embedded_permissions(embedded_sqs, check):
     import test_sqs_permissions
     getattr(test_sqs_permissions, check)(embedded_sqs)
+
+
+@pytest.mark.parametrize('check', [
+    'test_fifo_receive_retry_preserves_receipts_counts_and_resets_visibility',
+    'test_identical_concurrent_attempts_and_long_poll_receive_one_batch',
+    'test_attempt_window_expires_without_sliding_and_visibility_expiry_allows_retry',
+    'test_attempt_and_visibility_checkpoint_failures_roll_back',
+    'test_query_and_json_share_attempts_and_modification_errors',
+    'test_empty_receives_do_not_claim_attempts_and_tokens_are_scoped',
+    'test_retry_does_not_advance_dead_letter_count_and_move_invalidates_attempt',
+])
+def test_embedded_receive_attempts(embedded_sqs, check):
+    import test_sqs_receive_attempts
+    getattr(test_sqs_receive_attempts, check)(embedded_sqs)

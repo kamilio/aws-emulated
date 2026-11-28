@@ -1061,6 +1061,12 @@ fn visibility(db: &Connection, queue: &Queue, input: &Value) -> Result<Value, Er
             "The receipt handle is invalid or the message is not in flight",
         ));
     }
+    // Even a change to the same timeout invalidates this receive attempt. Keep
+    // the token until expiry so its next use cannot silently receive a new batch.
+    db.execute(
+        "UPDATE sqs_receive_attempts SET invalid=1 WHERE queue=?1 AND invalid=0 AND EXISTS(SELECT 1 FROM json_each(messages) WHERE value=?2)",
+        params![queue.id, receipt],
+    )?;
     Ok(json!({}))
 }
 
@@ -1174,11 +1180,36 @@ pub(crate) fn receive_matching(
         43200,
     )?;
     let time = now();
+    let token = input.get("ReceiveRequestAttemptId").map(|value| {
+        value.as_str().filter(|token| !token.is_empty() && token.len() <= 128 && token.bytes().all(|b| b.is_ascii_graphic()))
+            .ok_or_else(|| Error::new("InvalidParameterValue", "ReceiveRequestAttemptId must contain 1 to 128 ASCII alphanumeric or punctuation characters"))
+    }).transpose()?.filter(|_| fifo(&queue));
+    let modified = || {
+        Error::new(
+            "InvalidParameterValue",
+            "ReceiveRequestAttemptId cannot be retried after its messages have been modified",
+        )
+    };
+    // Retain only identifiers, never decrypted message bodies. Retries decrypt
+    // and project current message attributes through the ordinary receive path.
+    let replay: Option<BTreeMap<i64, String>> = if let Some(token) = token {
+        let attempt: Option<(String, bool)> = tx.query_row(
+            "SELECT messages,invalid FROM sqs_receive_attempts WHERE queue=?1 AND token=?2 AND expires>?3",
+            params![queue.id, token, time], |r| Ok((r.get(0)?, r.get(1)?)),
+        ).optional()?;
+        match attempt {
+            Some((_, true)) => return Err(modified()),
+            Some((messages, false)) => Some(serde_json::from_str(&messages)?),
+            None => None,
+        }
+    } else {
+        None
+    };
     tx.execute(
         "DELETE FROM messages WHERE queue=?1 AND expires<=?2",
         params![queue.id, time],
     )?;
-    let mut statement = tx.prepare("SELECT sequence,id,body,attributes,sent,available,receives,first_received,group_id,dedup_id,encryption,dead_letter_source,queue_receives FROM messages WHERE queue=?1 ORDER BY sequence")?;
+    let mut statement = tx.prepare("SELECT sequence,id,body,attributes,sent,available,receives,first_received,group_id,dedup_id,encryption,dead_letter_source,queue_receives,receipt FROM messages WHERE queue=?1 ORDER BY sequence")?;
     let rows = statement
         .query_map([queue.id], |r| {
             Ok((
@@ -1195,11 +1226,26 @@ pub(crate) fn receive_matching(
                 r.get::<_, Option<String>>(10)?,
                 r.get::<_, Option<String>>(11)?,
                 r.get::<_, i64>(12)?,
+                r.get::<_, Option<String>>(13)?,
             ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
     drop(statement);
+    if let Some(replay) = &replay {
+        let unchanged = rows
+            .iter()
+            .filter(|row| {
+                replay
+                    .get(&row.0)
+                    .is_some_and(|receipt| row.13.as_ref() == Some(receipt))
+            })
+            .count();
+        if unchanged != replay.len() {
+            return Err(modified());
+        }
+    }
     let mut messages = vec![];
+    let mut delivered = BTreeMap::new();
     let mut blocked = HashSet::new();
     let system_names = array_strings(input, "MessageSystemAttributeNames").and_then(|v| {
         if v.is_empty() {
@@ -1223,55 +1269,62 @@ pub(crate) fn receive_matching(
         encryption,
         dead_letter_source,
         queue_receives,
+        _,
     ) in rows
     {
-        if messages.len() == max {
-            break;
-        }
-        if fifo(&queue) && blocked.contains(&group) {
-            continue;
-        }
-        if available > time {
-            if fifo(&queue) {
-                blocked.insert(group);
+        if let Some(replay) = &replay {
+            if !replay.contains_key(&sequence) {
+                continue;
             }
-            continue;
-        }
-        if let Some(policy) = queue
-            .attributes
-            .get("RedrivePolicy")
-            .filter(|v| !v.is_empty())
-        {
-            let policy: Value = serde_json::from_str(policy)?;
-            let limit = policy["maxReceiveCount"]
-                .as_i64()
-                .or_else(|| {
-                    policy["maxReceiveCount"]
-                        .as_str()
-                        .and_then(|s| s.parse().ok())
-                })
-                .unwrap_or(0);
-            if queue_receives >= limit {
-                let target = required(&policy, "deadLetterTargetArn")?
-                    .rsplit(':')
-                    .next()
-                    .unwrap_or_default();
-                let dlq = match queue_by_name(&tx, ctx, target) {
-                    Ok(queue) => Some(queue),
-                    Err(error) if error.code == "QueueDoesNotExist" => None,
-                    Err(error) => return Err(error),
-                };
-                if let Some(dlq) = dlq
-                    && redrive_allowed(&dlq, &queue_arn(ctx, &queue.name))?
-                {
-                    // Standard DLQs retain the original enqueue age; FIFO retention starts
-                    // at the move. SentTimestamp and delivery history stay with the message.
-                    let retention = if fifo(&dlq) { time } else { sent };
-                    tx.execute("DELETE FROM messages WHERE sequence=?1", [sequence])?;
-                    // Reinsertion gives the arrival a new FIFO ordering position while keeping
-                    // its message ID and original encrypted payload/key context intact.
-                    tx.execute("INSERT INTO messages(id,queue,body,encryption,attributes,sent,available,expires,receives,first_received,group_id,dedup_id,dead_letter_source) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",params![id,dlq.id,body,encryption,attributes,sent,time,retention+attr_int(&dlq,"MessageRetentionPeriod")*1000,receives,first_received,group,if fifo(&dlq){Some(&id)}else{dedup.as_ref()},queue_arn(ctx,&queue.name)])?;
-                    continue;
+        } else {
+            if messages.len() == max {
+                break;
+            }
+            if fifo(&queue) && blocked.contains(&group) {
+                continue;
+            }
+            if available > time {
+                if fifo(&queue) {
+                    blocked.insert(group);
+                }
+                continue;
+            }
+            if let Some(policy) = queue
+                .attributes
+                .get("RedrivePolicy")
+                .filter(|v| !v.is_empty())
+            {
+                let policy: Value = serde_json::from_str(policy)?;
+                let limit = policy["maxReceiveCount"]
+                    .as_i64()
+                    .or_else(|| {
+                        policy["maxReceiveCount"]
+                            .as_str()
+                            .and_then(|s| s.parse().ok())
+                    })
+                    .unwrap_or(0);
+                if queue_receives >= limit {
+                    let target = required(&policy, "deadLetterTargetArn")?
+                        .rsplit(':')
+                        .next()
+                        .unwrap_or_default();
+                    let dlq = match queue_by_name(&tx, ctx, target) {
+                        Ok(queue) => Some(queue),
+                        Err(error) if error.code == "QueueDoesNotExist" => None,
+                        Err(error) => return Err(error),
+                    };
+                    if let Some(dlq) = dlq
+                        && redrive_allowed(&dlq, &queue_arn(ctx, &queue.name))?
+                    {
+                        // Standard DLQs retain the original enqueue age; FIFO retention starts
+                        // at the move. SentTimestamp and delivery history stay with the message.
+                        let retention = if fifo(&dlq) { time } else { sent };
+                        tx.execute("DELETE FROM messages WHERE sequence=?1", [sequence])?;
+                        // Reinsertion gives the arrival a new FIFO ordering position while keeping
+                        // its message ID and original encrypted payload/key context intact.
+                        tx.execute("INSERT INTO messages(id,queue,body,encryption,attributes,sent,available,expires,receives,first_received,group_id,dedup_id,dead_letter_source) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",params![id,dlq.id,body,encryption,attributes,sent,time,retention+attr_int(&dlq,"MessageRetentionPeriod")*1000,receives,first_received,group,if fifo(&dlq){Some(&id)}else{dedup.as_ref()},queue_arn(ctx,&queue.name)])?;
+                        continue;
+                    }
                 }
             }
         }
@@ -1279,10 +1332,14 @@ pub(crate) fn receive_matching(
             .map(|value| serde_json::from_str(&value))
             .transpose()?;
         let body = encryption::decrypt(&tx, ctx, &id, &body, encryption.as_ref())?;
-        let receipt = uuid::Uuid::new_v4().to_string();
+        let receipt = replay
+            .as_ref()
+            .and_then(|replay| replay.get(&sequence))
+            .cloned()
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
 
         let mut message = json!({"MessageId":id,"ReceiptHandle":receipt,"Body":body,"MD5OfBody":format!("{:x}",Md5::digest(body.as_bytes()))});
-        let mut system = json!({"SenderId":ctx.account,"SentTimestamp":sent.to_string(),"ApproximateReceiveCount":(receives+1).to_string(),"ApproximateFirstReceiveTimestamp":first_received.unwrap_or(time).to_string()});
+        let mut system = json!({"SenderId":ctx.account,"SentTimestamp":sent.to_string(),"ApproximateReceiveCount":(receives+i64::from(replay.is_none())).to_string(),"ApproximateFirstReceiveTimestamp":first_received.unwrap_or(time).to_string()});
         system["SqsManagedSseEnabled"] = json!(
             encryption
                 .as_ref()
@@ -1335,8 +1392,19 @@ pub(crate) fn receive_matching(
         if !accept(&message) {
             break;
         }
-        tx.execute("UPDATE messages SET available=?1,receipt=?2,receives=receives+1,queue_receives=queue_receives+1,first_received=COALESCE(first_received,?3) WHERE sequence=?4",params![time+visibility*1000,receipt,time,sequence])?;
+        if replay.is_some() {
+            tx.execute(
+                "UPDATE messages SET available=?1 WHERE sequence=?2",
+                params![time + visibility * 1000, sequence],
+            )?;
+        } else {
+            tx.execute("UPDATE messages SET available=?1,receipt=?2,receives=receives+1,queue_receives=queue_receives+1,first_received=COALESCE(first_received,?3) WHERE sequence=?4",params![time+visibility*1000,receipt,time,sequence])?;
+        }
+        delivered.insert(sequence, receipt);
         messages.push(message);
+    }
+    if let Some(token) = token.filter(|_| replay.is_none() && !delivered.is_empty()) {
+        tx.execute("INSERT INTO sqs_receive_attempts(queue,token,messages,expires) VALUES(?1,?2,?3,?4) ON CONFLICT(queue,token) DO UPDATE SET messages=excluded.messages,expires=excluded.expires,invalid=0", params![queue.id,token,serde_json::to_string(&delivered)?,time+300000])?;
     }
     encryption::cleanup(&tx)?;
     tx.commit()?;
