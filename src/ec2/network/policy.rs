@@ -2,7 +2,7 @@ use super::{
     Peer,
     packet::{Fragments, Ipv4, Packet, Transport},
 };
-use crate::ec2::{endpoints, list, load};
+use crate::ec2::{endpoints, list, load, peering};
 use aws_mock::{Context, Error, Store};
 use serde_json::{Value, json};
 use std::{
@@ -227,7 +227,9 @@ impl Policy {
         peers: &[Peer],
         destination: Ipv4Addr,
     ) -> Result<Option<Peer>, Error> {
-        let direct = peers.iter().find(|peer| peer.address == destination);
+        let direct = peers
+            .iter()
+            .find(|peer| peer.scope == source.scope && peer.address == destination);
         // AWS does not route traffic within a subnet through an appliance.
         if direct.is_some_and(|peer| peer.subnet == source.subnet) {
             return Ok(direct.cloned());
@@ -243,9 +245,29 @@ impl Policy {
         let route = route(&db, &ctx, &source.scope.2, &source.subnet, destination)?;
         let target = match route.as_ref() {
             Some(route) if route["state"] != "blackhole" && route["gatewayId"] == "local" => direct,
-            Some(route) if route["state"] != "blackhole" => peers
-                .iter()
-                .find(|peer| route["networkInterfaceId"] == peer.interface),
+            Some(route)
+                if route["state"] != "blackhole" && route["vpcPeeringConnectionId"].is_string() =>
+            {
+                let connection = load(
+                    &db,
+                    &ctx,
+                    "vpc-peering-connection",
+                    route["vpcPeeringConnectionId"]
+                        .as_str()
+                        .expect("peering ID"),
+                )?;
+                let remote = peering::remote(&ctx, &connection, &source.scope.2)?;
+                peers.iter().find(|peer| {
+                    connection["status"]["code"] == "active"
+                        && peer.address == destination
+                        && remote["ownerId"] == peer.scope.0
+                        && remote["region"] == peer.scope.1
+                        && remote["vpcId"] == peer.scope.2
+                })
+            }
+            Some(route) if route["state"] != "blackhole" => peers.iter().find(|peer| {
+                peer.scope == source.scope && route["networkInterfaceId"] == peer.interface
+            }),
             _ => None,
         };
         Ok(target
@@ -433,6 +455,14 @@ impl Policy {
                 return vec![];
             }
         };
+        // Peering cannot transit a third VPC or carry traffic to its gateways.
+        if target.is_some_and(|target| {
+            target.scope != source.scope
+                && (!source.range.contains(&packet.ip.source)
+                    || packet.ip.destination != target.address)
+        }) {
+            return vec![];
+        }
         if (live.checks[0]
             && if egress {
                 packet.ip.source != source.address
@@ -569,7 +599,7 @@ fn route(
 }
 
 struct Live {
-    rules: Vec<Value>,
+    rules: [Vec<Value>; 2],
     groups: [Vec<String>; 2],
     acl: [Option<Value>; 2],
     same_subnet: bool,
@@ -577,9 +607,8 @@ struct Live {
     checks: [bool; 2],
     tracking: [Value; 2],
     endpoints: [Option<Uuid>; 2],
-    prefixes: Vec<Value>,
-    account: String,
-    vpc: String,
+    prefixes: [Vec<Value>; 2],
+    scopes: [(String, String, String); 2],
 }
 impl Live {
     fn load(
@@ -588,18 +617,23 @@ impl Live {
         target: Option<&Peer>,
         endpoints: [Option<Uuid>; 2],
     ) -> Result<Self, Error> {
-        let ctx = Context {
-            account: source.scope.0.clone(),
-            region: source.scope.1.clone(),
-            endpoint: String::new(),
-            access_key: String::new(),
-            identity: None,
-        };
         let db = store.lock()?;
         let mut groups = [vec![], vec![]];
         let mut checks = [true; 2];
         let mut tracking = [Value::Null, Value::Null];
+        let mut rules = [vec![], vec![]];
+        let mut prefixes = [vec![], vec![]];
+        let mut acl = [None, None];
+        let same_subnet = target
+            .is_some_and(|target| source.scope == target.scope && source.subnet == target.subnet);
         for (index, peer) in std::iter::once(source).chain(target).enumerate() {
+            let ctx = Context {
+                account: peer.scope.0.clone(),
+                region: peer.scope.1.clone(),
+                endpoint: String::new(),
+                access_key: String::new(),
+                identity: None,
+            };
             let interface = load(&db, &ctx, "network-interface", &peer.interface)?;
             checks[index] = interface["sourceDestCheck"] != false;
             tracking[index] = interface["connectionTrackingConfiguration"].clone();
@@ -609,35 +643,29 @@ impl Live {
                 .flatten()
                 .filter_map(|group| group["groupId"].as_str().map(str::to_owned))
                 .collect();
-        }
-        let rules = list(&db, &ctx, "security-group-rule")?
-            .into_iter()
-            .filter(|rule| groups.iter().flatten().any(|id| rule["groupId"] == *id))
-            .collect::<Vec<_>>();
-        let prefixes = if rules.iter().any(|rule| rule.get("prefixListId").is_some()) {
-            endpoints::control(&db, &ctx, "DescribePrefixLists", &json!({}))?["prefixListSet"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default()
-        } else {
-            vec![]
-        };
-        let mut acl = [None, None];
-        let same_subnet = target.is_some_and(|target| source.subnet == target.subnet);
-        if !same_subnet {
-            let rows = list(&db, &ctx, "network-acl")?;
-            for (index, peer) in std::iter::once(source).chain(target).enumerate() {
-                acl[index] = rows
-                    .iter()
-                    .find(|acl| {
-                        acl["vpcId"] == source.scope.2
-                            && acl["associationSet"]
-                                .as_array()
-                                .into_iter()
-                                .flatten()
-                                .any(|association| association["subnetId"] == peer.subnet)
-                    })
-                    .cloned();
+            rules[index] = list(&db, &ctx, "security-group-rule")?
+                .into_iter()
+                .filter(|rule| groups[index].iter().any(|id| rule["groupId"] == *id))
+                .collect();
+            if rules[index]
+                .iter()
+                .any(|rule| rule.get("prefixListId").is_some())
+            {
+                prefixes[index] = endpoints::control(&db, &ctx, "DescribePrefixLists", &json!({}))?
+                    ["prefixListSet"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
+            }
+            if !same_subnet {
+                acl[index] = list(&db, &ctx, "network-acl")?.into_iter().find(|acl| {
+                    acl["vpcId"] == peer.scope.2
+                        && acl["associationSet"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .any(|association| association["subnetId"] == peer.subnet)
+                });
             }
         }
         Ok(Self {
@@ -653,8 +681,7 @@ impl Live {
             tracking,
             endpoints,
             prefixes,
-            account: ctx.account,
-            vpc: source.scope.2.clone(),
+            scopes: [source.scope.clone(), target.unwrap_or(source).scope.clone()],
         })
     }
     fn sg(&self, index: usize, egress: bool, packet: &Packet<'_>) -> bool {
@@ -663,23 +690,24 @@ impl Live {
         } else {
             packet.ip.source
         };
-        self.rules.iter().any(|rule| {
+        self.rules[index].iter().any(|rule| {
             self.groups[index].iter().any(|id| rule["groupId"] == *id)
                 && rule["isEgress"] == egress
                 && transport_rule(rule, "ipProtocol", packet)
                 && (contains(&rule["cidrIpv4"], address)
                     || ([packet.ip.source, packet.ip.destination] == self.addresses
+                        && self.scopes[0] == self.scopes[1]
                         && rule["referencedGroupInfo"].is_object()
                         && rule["referencedGroupInfo"]["userId"]
                             .as_str()
-                            .is_none_or(|id| id == self.account)
+                            .is_none_or(|id| id == self.scopes[1 - index].0)
                         && rule["referencedGroupInfo"]["vpcId"]
                             .as_str()
-                            .is_none_or(|id| id == self.vpc)
+                            .is_none_or(|id| id == self.scopes[1 - index].2)
                         && self.groups[1 - index]
                             .iter()
                             .any(|id| rule["referencedGroupInfo"]["groupId"] == *id))
-                    || self.prefixes.iter().any(|prefix| {
+                    || self.prefixes[index].iter().any(|prefix| {
                         prefix["prefixListId"] == rule["prefixListId"]
                             && prefix["cidrSet"]
                                 .as_array()
@@ -694,7 +722,7 @@ impl Live {
             return false;
         }
         let world = |direction, all_ports| {
-            self.rules.iter().any(|rule| {
+            self.rules[index].iter().any(|rule| {
                 self.groups[index].iter().any(|id| rule["groupId"] == *id)
                     && rule["isEgress"] == direction
                     && rule["cidrIpv4"]
@@ -809,11 +837,136 @@ mod tests {
             peer("10.96.1.4", [2, 0, 0, 0, 0, 2]).0,
         ]
     }
+    #[test]
+    fn peering_routes_select_the_remote_scope_and_enforce_its_policy() {
+        use super::super::{
+            forward,
+            tests::{ipv4, peer, policy},
+        };
+        use crate::ec2::{remove, save};
+        let (source, _) = peer("10.96.0.4", [2, 0, 0, 0, 0, 1]);
+        let (mut target, mut received) = peer("10.97.0.4", [2, 0, 0, 0, 0, 2]);
+        target.scope = ("234567890123".into(), "us-west-2".into(), "vpc-two".into());
+        target.range = "10.97.0.0/16".parse().unwrap();
+        target.subnet = "subnet-other".into();
+        let (mut outsider, mut leaked) = peer("10.97.0.4", [2, 0, 0, 0, 0, 3]);
+        outsider.scope.2 = "vpc-unrelated".into();
+        let (policy, root) = policy(&[&source]);
+        policy.add(target.connection);
+        // An inactive, unrelated endpoint with the same address must not enter
+        // the tracked tuple or prevent delivery to the selected peering scope.
+        let peers = Mutex::new(HashMap::from([
+            ("source".into(), source.clone()),
+            ("target".into(), target.clone()),
+            ("unrelated".into(), outsider),
+        ]));
+        let ctx = |peer: &Peer| Context {
+            account: peer.scope.0.clone(),
+            region: peer.scope.1.clone(),
+            endpoint: String::new(),
+            access_key: String::new(),
+            identity: None,
+        };
+        let a = ctx(&source);
+        let b = ctx(&target);
+        let mut connection = json!({"status":{"code":"pending-acceptance"},"requesterVpcInfo":{"ownerId":source.scope.0,"region":source.scope.1,"vpcId":source.scope.2},"accepterVpcInfo":{"ownerId":target.scope.0,"region":target.scope.1,"vpcId":target.scope.2}});
+        {
+            let db = policy.store.lock().unwrap();
+            save(
+                &db,
+                &b,
+                "network-interface",
+                &target.interface,
+                &json!({"groupSet":[{"groupId":"sg-all"}]}),
+            )
+            .unwrap();
+            save(&db,&b,"security-group-rule","in",&json!({"groupId":"sg-all","ipProtocol":"-1","cidrIpv4":"0.0.0.0/0","isEgress":false})).unwrap();
+            save(&db,&b,"security-group-rule","out",&json!({"groupId":"sg-all","ipProtocol":"-1","cidrIpv4":"0.0.0.0/0","isEgress":true})).unwrap();
+            for (scope, peer) in [(&a, &source), (&b, &target)] {
+                save(&db,scope,"network-acl","acl-all",&json!({"vpcId":peer.scope.2,"associationSet":[{"subnetId":peer.subnet}],"entrySet":[{"ruleNumber":100,"protocol":"-1","ruleAction":"allow","egress":true,"cidrBlock":"0.0.0.0/0"},{"ruleNumber":100,"protocol":"-1","ruleAction":"allow","egress":false,"cidrBlock":"0.0.0.0/0"}]})).unwrap();
+            }
+            save(&db,&a,"route-table","rtb-peer",&json!({"vpcId":source.scope.2,"associationSet":[{"main":true}],"routeSet":[{"destinationCidrBlock":"10.97.0.0/16","vpcPeeringConnectionId":"pcx-test","state":"active"}]})).unwrap();
+            save(&db, &a, "vpc-peering-connection", "pcx-test", &connection).unwrap();
+        }
+        let packet = ipv4(&source, target.address);
+        forward(&peers, &policy, &source, &packet);
+        assert!(received.try_recv().is_err());
+        connection["status"]["code"] = json!("active");
+        save(
+            &policy.store.lock().unwrap(),
+            &a,
+            "vpc-peering-connection",
+            "pcx-test",
+            &connection,
+        )
+        .unwrap();
+        assert!(forward(&peers, &policy, &source, &packet));
+        assert_eq!(received.try_recv().unwrap()[14..], packet[14..]);
+        assert!(leaked.try_recv().is_err());
+        // Identically named groups in the source scope cannot grant ingress.
+        remove(
+            &policy.store.lock().unwrap(),
+            &b,
+            "security-group-rule",
+            "in",
+        )
+        .unwrap();
+        assert!(forward(&peers, &policy, &source, &packet));
+        assert!(received.try_recv().is_err());
+        save(
+            &policy.store.lock().unwrap(),
+            &b,
+            "security-group-rule",
+            "in",
+            &json!({"groupId":"sg-all","ipProtocol":"-1","cidrIpv4":"0.0.0.0/0","isEgress":false}),
+        )
+        .unwrap();
+        // A disabled source/destination check does not authorize transit peering.
+        save(
+            &policy.store.lock().unwrap(),
+            &a,
+            "network-interface",
+            &source.interface,
+            &json!({"sourceDestCheck":false,"groupSet":[{"groupId":"sg-all"}]}),
+        )
+        .unwrap();
+        let mut transit = source.clone();
+        transit.address = "10.98.0.4".parse().unwrap();
+        assert!(forward(
+            &peers,
+            &policy,
+            &source,
+            &ipv4(&transit, target.address)
+        ));
+        assert!(received.try_recv().is_err());
+        // The remote ACL is loaded from its owner, even if its ID is reused.
+        save(&policy.store.lock().unwrap(),&b,"network-acl","acl-all",&json!({"vpcId":target.scope.2,"associationSet":[{"subnetId":target.subnet}],"entrySet":[]})).unwrap();
+        assert!(forward(&peers, &policy, &source, &packet));
+        assert!(received.try_recv().is_err());
+        connection["status"]["code"] = json!("deleted");
+        save(
+            &policy.store.lock().unwrap(),
+            &a,
+            "vpc-peering-connection",
+            "pcx-test",
+            &connection,
+        )
+        .unwrap();
+        forward(&peers, &policy, &source, &packet);
+        assert!(received.try_recv().is_err() && leaked.try_recv().is_err());
+        drop(policy);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     fn live() -> Live {
         Live {
-            rules: vec![
-                json!({"groupId":"sg-source", "isEgress":true, "ipProtocol":"-1", "cidrIpv4":"0.0.0.0/0"}),
-                json!({"groupId":"sg-target", "isEgress":false, "ipProtocol":"17", "fromPort":8081, "toPort":8081, "cidrIpv4":"10.96.0.0/24"}),
+            rules: [
+                vec![
+                    json!({"groupId":"sg-source", "isEgress":true, "ipProtocol":"-1", "cidrIpv4":"0.0.0.0/0"}),
+                ],
+                vec![
+                    json!({"groupId":"sg-target", "isEgress":false, "ipProtocol":"17", "fromPort":8081, "toPort":8081, "cidrIpv4":"10.96.0.0/24"}),
+                ],
             ],
             groups: [vec!["sg-source".into()], vec!["sg-target".into()]],
             acl: [None, None],
@@ -822,9 +975,10 @@ mod tests {
             checks: [true; 2],
             tracking: [Value::Null, Value::Null],
             endpoints: [None; 2],
-            prefixes: vec![],
-            account: "123456789012".into(),
-            vpc: "vpc-one".into(),
+            prefixes: [vec![], vec![]],
+            scopes: std::array::from_fn(|_| {
+                ("123456789012".into(), "us-east-1".into(), "vpc-one".into())
+            }),
         }
     }
     fn request(peers: &[Peer; 2], port: u16) -> Vec<u8> {
@@ -841,7 +995,7 @@ mod tests {
         let packet = Packet::parse(&bytes).unwrap();
         assert!(state.admit(pair, true, &packet, &live, 0, now));
         assert!(state.admit(pair, false, &packet, &live, 1, now));
-        live.rules.clear();
+        live.rules.iter_mut().for_each(Vec::clear);
         let bytes = frame(peers[1].address, peers[0].address, 17, &udp(8081, 40000, 8));
         let reply = Packet::parse(&bytes).unwrap();
         assert!(!live.sg(1, true, &reply));
@@ -865,14 +1019,14 @@ mod tests {
         let now = Instant::now();
         let mut state = State::new();
         let mut live = live();
-        live.rules[1]["cidrIpv4"] = json!("0.0.0.0/0");
-        live.rules.push(json!({"groupId":"sg-target","isEgress":true,"ipProtocol":"udp","fromPort":0,"toPort":65535,"cidrIpv4":"0.0.0.0/0"}));
+        live.rules[1][0]["cidrIpv4"] = json!("0.0.0.0/0");
+        live.rules[1].push(json!({"groupId":"sg-target","isEgress":true,"ipProtocol":"udp","fromPort":0,"toPort":65535,"cidrIpv4":"0.0.0.0/0"}));
         let bytes = request(&peers, 40000);
         let packet = Packet::parse(&bytes).unwrap();
         assert!(state.admit(pair, true, &packet, &live, 0, now));
         assert!(state.admit(pair, false, &packet, &live, 1, now));
         assert!(state.flows.values().any(|flow| !flow.tracked));
-        live.rules.remove(1);
+        live.rules[1].remove(0);
         assert!(state.admit(pair, true, &packet, &live, 0, now));
         assert!(!state.admit(pair, false, &packet, &live, 1, now));
     }
@@ -886,7 +1040,7 @@ mod tests {
         let bytes = request(&peers, 40000);
         let packet = Packet::parse(&bytes).unwrap();
         state.admit(pair, true, &packet, &live, 0, now);
-        live.rules.clear();
+        live.rules.iter_mut().for_each(Vec::clear);
         assert!(!state.admit(pair, true, &packet, &live, 0, now + Duration::from_secs(31)));
         let mut live = self::live();
         let bytes = frame(peers[1].address, peers[0].address, 17, &udp(8081, 40000, 8));
@@ -895,7 +1049,7 @@ mod tests {
             assert!(state.admit(pair, true, &packet, &live, 0, now));
             assert!(state.admit(pair, false, &reply, &live, 0, now));
         }
-        live.rules.clear();
+        live.rules.iter_mut().for_each(Vec::clear);
         state.sweep(now + Duration::from_secs(31));
         assert_eq!(state.flows.len(), 1);
         assert!(state.admit(pair, true, &packet, &live, 0, now + Duration::from_secs(31)));
@@ -943,7 +1097,7 @@ mod tests {
                     assert!(state.admit(pair, index == 1, &reply, &live, index, now));
                 }
             }
-            live.rules.clear();
+            live.rules.iter_mut().for_each(Vec::clear);
             let deadline = now + Duration::from_secs(if exchanges == 1 { 30 } else { 60 });
             assert!(!state.admit(pair, true, &packet, &live, 0, deadline));
             assert!(state.admit(pair, false, &packet, &live, 1, deadline));
@@ -963,7 +1117,7 @@ mod tests {
         let bytes = tcp(peers[0].address, peers[1].address, [40000, 8080], 10, 2);
         let syn = Packet::parse(&bytes).unwrap();
         assert!(state.admit(pair, true, &syn, &live, 0, now));
-        live.rules.clear();
+        live.rules.iter_mut().for_each(Vec::clear);
         let bytes = tcp(peers[0].address, peers[1].address, [40000, 8080], 11, 16);
         let ack = Packet::parse(&bytes).unwrap();
         // Incomplete TCP still uses its fixed 120-second timeout.
@@ -990,23 +1144,22 @@ mod tests {
         let packet = Packet::parse(&bytes).unwrap();
         let mut live = live();
         assert!(live.sg(1, false, &packet));
-        live.rules[1]["fromPort"] = json!(8082);
+        live.rules[1][0]["fromPort"] = json!(8082);
         assert!(!live.sg(1, false, &packet));
-        live.rules[1]["fromPort"] = json!(8081);
-        live.rules[1]["cidrIpv4"] = json!("10.97.0.0/16");
+        live.rules[1][0]["fromPort"] = json!(8081);
+        live.rules[1][0]["cidrIpv4"] = json!("10.97.0.0/16");
         assert!(!live.sg(1, false, &packet));
-        live.rules[1]["referencedGroupInfo"] =
-            json!({"groupId":"sg-source","userId":live.account,"vpcId":live.vpc});
+        live.rules[1][0]["referencedGroupInfo"] =
+            json!({"groupId":"sg-source","userId":live.scopes[0].0,"vpcId":live.scopes[0].2});
         assert!(live.sg(1, false, &packet));
         live.groups[0] = vec!["sg-other".into()];
         assert!(!live.sg(1, false, &packet));
-        live.rules[1]["prefixListId"] = json!("pl-one");
-        live.prefixes
-            .push(json!({"prefixListId":"pl-one","cidrSet":["10.96.0.0/24"]}));
+        live.rules[1][0]["prefixListId"] = json!("pl-one");
+        live.prefixes[1].push(json!({"prefixListId":"pl-one","cidrSet":["10.96.0.0/24"]}));
         assert!(live.sg(1, false, &packet));
-        live.rules[1]["ipProtocol"] = json!("tcp");
+        live.rules[1][0]["ipProtocol"] = json!("tcp");
         assert!(!live.sg(1, false, &packet));
-        live.rules[1]["ipProtocol"] = json!("udp");
+        live.rules[1][0]["ipProtocol"] = json!("udp");
         assert!(live.sg(1, false, &packet));
     }
     #[test]
@@ -1049,7 +1202,7 @@ mod tests {
         let syn = tcp(peers[0].address, peers[1].address, [40000, 8080], 10, 2);
         let syn = Packet::parse(&syn).unwrap();
         assert!(state.admit(pair, true, &syn, &live, 0, now));
-        live.rules.clear();
+        live.rules.iter_mut().for_each(Vec::clear);
         assert!(state.admit(pair, true, &syn, &live, 0, now));
         let ack = tcp(peers[0].address, peers[1].address, [40000, 8080], 11, 16);
         let ack = Packet::parse(&ack).unwrap();
@@ -1082,7 +1235,7 @@ mod tests {
         let bytes = icmp(peers[0].address, peers[1].address, 8, 0, b"echo");
         let echo = Packet::parse(&bytes).unwrap();
         assert!(state.admit(pair, true, &echo, &live, 0, now));
-        live.rules.clear();
+        live.rules.iter_mut().for_each(Vec::clear);
         let bytes = icmp(peers[1].address, peers[0].address, 0, 0, b"echo");
         assert!(state.admit(pair, false, &Packet::parse(&bytes).unwrap(), &live, 0, now));
         let original = request(&peers, 40000);
@@ -1514,7 +1667,7 @@ mod tests {
         let bytes = request(&peers, 40000);
         let packet = Packet::parse(&bytes).unwrap();
         assert!(state.admit([&peers[0], &peers[1]], true, &packet, &live, 0, now));
-        live.rules.clear();
+        live.rules.iter_mut().for_each(Vec::clear);
         assert!(state.admit([&peers[0], &appliance], true, &packet, &live, 0, now));
         let different = frame(
             peers[0].address,

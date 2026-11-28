@@ -319,13 +319,12 @@ fn forward(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .values()
-        .filter(|peer| peer.scope == source.scope)
         .cloned()
         .collect::<Vec<_>>();
     let target = if arp {
         peers
             .iter()
-            .find(|peer| peer.address == destination)
+            .find(|peer| peer.scope == source.scope && peer.address == destination)
             .cloned()
     } else {
         match policy.target(source, &peers, destination) {
@@ -350,6 +349,12 @@ fn forward(
         reply[38..42].copy_from_slice(&packet[28..32]);
         let _ = source.incoming.try_send(reply);
     } else {
+        // Only the selected VPCs can identify the original flow endpoints.
+        // Unrelated VPCs may legitimately reuse either private address.
+        let peers = peers
+            .into_iter()
+            .filter(|peer| peer.scope == source.scope || peer.scope == target.scope)
+            .collect::<Vec<_>>();
         for mut packet in policy.frames(source, Some(&target), true, packet, &peers) {
             packet[..6].copy_from_slice(&target.mac);
             let _ = target.incoming.try_send(packet);
@@ -415,7 +420,7 @@ mod tests {
         }
         (policy, root)
     }
-    fn ipv4(source: &Peer, destination: Ipv4Addr) -> Vec<u8> {
+    pub(super) fn ipv4(source: &Peer, destination: Ipv4Addr) -> Vec<u8> {
         // A complete IPv4/UDP datagram; zero UDP checksum is legal for IPv4.
         let mut packet = vec![0; 42];
         packet[..6].copy_from_slice(&[0x52, 0x55, 10, 96, 0, 1]);
