@@ -6,6 +6,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 mod auth;
+mod automatic;
 mod client;
 mod endpoints;
 mod rbac;

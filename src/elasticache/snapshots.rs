@@ -41,7 +41,7 @@ fn validate_fields(input: &Value, allowed: &[&str]) -> Result<(), Error> {
     }
     Ok(())
 }
-fn create(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
+pub(super) fn create(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
     validate_fields(
         input,
         &["SnapshotName", "CacheClusterId", "ReplicationGroupId"],
@@ -273,6 +273,27 @@ pub(super) async fn finish_final(
     }
     Ok(())
 }
+pub(super) fn guard_delete(db: &Connection, ctx: &Context, doc: &Value) -> Result<(), Error> {
+    if list(db, ctx, "snapshot")?.iter().any(|s| {
+        s["SnapshotStatus"] == "creating"
+            && s["Local"]["CopySourceId"] == doc["Local"]["Id"]
+    }) || list(db, ctx, "cluster")?.iter().any(|c| {
+        c["Local"]["Initialized"] != true
+            && c["Local"]["RestoreSnapshotId"] == doc["Local"]["Id"]
+    }) {
+        return Err(state("A pending copy or restore still uses this snapshot"));
+    }
+    for kind in ["cluster", "replicationgroup"] {
+        if list(db, ctx, kind)?.iter().any(|resource| {
+            resource["Local"]["FinalSnapshot"]["Id"] == doc["Local"]["Id"]
+        }) {
+            return Err(state(
+                "A pending cache deletion still needs this final snapshot",
+            ));
+        }
+    }
+    Ok(())
+}
 pub(super) async fn dispatch(
     store: &Store,
     caches: &Caches,
@@ -314,24 +335,7 @@ pub(super) async fn dispatch(
                 let name = required(input, "SnapshotName")?.to_lowercase();
                 let mut doc = load(&tx, ctx, "snapshot", &name)?;
                 ready(&doc)?;
-                if list(&tx, ctx, "snapshot")?.iter().any(|s| {
-                    s["SnapshotStatus"] == "creating"
-                        && s["Local"]["CopySourceId"] == doc["Local"]["Id"]
-                }) || list(&tx, ctx, "cluster")?.iter().any(|c| {
-                    c["Local"]["Initialized"] != true
-                        && c["Local"]["RestoreSnapshotId"] == doc["Local"]["Id"]
-                }) {
-                    return Err(state("A pending copy or restore still uses this snapshot"));
-                }
-                for kind in ["cluster", "replicationgroup"] {
-                    if list(&tx, ctx, kind)?.iter().any(|resource| {
-                        resource["Local"]["FinalSnapshot"]["Id"] == doc["Local"]["Id"]
-                    }) {
-                        return Err(state(
-                            "A pending cache deletion still needs this final snapshot",
-                        ));
-                    }
-                }
+                guard_delete(&tx, ctx, &doc)?;
                 doc["SnapshotStatus"] = json!("deleting");
                 save(&tx, ctx, "snapshot", &name, &doc)?;
                 doc
@@ -438,6 +442,7 @@ async fn reconcile_one(store: &Store, caches: &Caches, doc: &mut Value) -> Resul
     Ok(())
 }
 pub(super) async fn reconcile(store: &Store, caches: &Caches) -> Result<(), Error> {
+    super::automatic::schedule(store, chrono::Utc::now())?;
     let docs = {
         let db = store.lock()?;
         let mut stmt =

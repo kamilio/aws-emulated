@@ -809,7 +809,9 @@ pub async fn dispatch(
                     "AutoMinorVersionUpgrade" => {
                         doc[key] = json!(boolean(input, key, true)?);
                     }
-                    "SnapshotRetentionLimit" if value == "0" => {}
+                    "SnapshotRetentionLimit" => {
+                        doc[key] = json!(super::automatic::retention(input, &doc)?);
+                    }
                     "NumCacheNodes" if value == "1" => {}
                     "EngineVersion" if value == "7.0" || value == "7.0.15" => {}
                     "Engine" if value == "redis" => {}
@@ -875,7 +877,7 @@ pub(super) fn create(db: &Connection, ctx: &Context, input: &Value) -> Result<Va
             "AZMode" if value == "single-az" => {}
             "NetworkType" | "IpDiscovery" if value == "ipv4" => {}
             "TransitEncryptionEnabled" | "TransitEncryptionMode" | "AuthToken" => {}
-            "SnapshotRetentionLimit" if value == "0" => {}
+            "SnapshotRetentionLimit" => {}
             "SecurityGroupIds" if value == "" => {}
             _ if key.starts_with("Tags.Tag.")
                 || key.starts_with("SecurityGroupIds.SecurityGroupId.") => {}
@@ -929,6 +931,7 @@ pub(super) fn create(db: &Connection, ctx: &Context, input: &Value) -> Result<Va
     let snapshot = text(input, "SnapshotWindow").unwrap_or("00:00-01:00");
     window(snapshot, false)?;
     let mut doc = json!({"CacheClusterId":name,"ARN":arn(ctx,"cluster",&name),"CacheNodeType":class,"Engine":"redis","EngineVersion":"7.0.15","CacheClusterStatus":"creating","NumCacheNodes":1,"PreferredAvailabilityZone":text(input,"PreferredAvailabilityZone").map(str::to_owned).unwrap_or_else(||format!("{}a",ctx.region)),"CacheClusterCreateTime":chrono::Utc::now().to_rfc3339(),"PreferredMaintenanceWindow":maintenance,"PendingModifiedValues":{},"CacheSecurityGroups":[],"CacheParameterGroup":{"CacheParameterGroupName":group,"ParameterApplyStatus":"in-sync","CacheNodeIdsToReboot":[]},"CacheNodes":[{"CacheNodeId":"0001","CacheNodeStatus":"creating","CacheNodeCreateTime":chrono::Utc::now().to_rfc3339(),"Endpoint":{"Address":address,"Port":port},"ParameterGroupStatus":"in-sync"}],"AutoMinorVersionUpgrade":boolean(input,"AutoMinorVersionUpgrade",true)?,"SecurityGroups":[],"SnapshotRetentionLimit":0,"SnapshotWindow":snapshot,"AuthTokenEnabled":false,"TransitEncryptionEnabled":false,"AtRestEncryptionEnabled":false,"ReplicationGroupLogDeliveryEnabled":false,"LogDeliveryConfigurations":[],"NetworkType":"ipv4","IpDiscovery":"ipv4","Tags":tags(input)?,"Local":{"Id":uuid::Uuid::new_v4().to_string(),"Initialized":false,"SubnetIds":[]}});
+    doc["SnapshotRetentionLimit"] = json!(super::automatic::retention(input, &doc)?);
     doc["TransitEncryptionEnabled"] = json!(encrypted);
     if encrypted {
         doc["TransitEncryptionMode"] =
@@ -1013,6 +1016,16 @@ pub(super) fn window(value: &str, weekly: bool) -> Result<(), Error> {
             if fields[index].len() != 2 || !fields[index].parse::<u8>().is_ok_and(|v| v <= max) {
                 return Err(invalid("Invalid window time"));
             }
+        }
+    }
+    if !weekly {
+        let minutes = |s: &str| -> u16 {
+            let (hour, minute) = s.split_once(':').expect("validated time");
+            hour.parse::<u16>().expect("hour") * 60 + minute.parse::<u16>().expect("minute")
+        };
+        let (start, end) = value.split_once('-').expect("validated window");
+        if (minutes(end) + 1440 - minutes(start)) % 1440 < 60 {
+            return Err(invalid("SnapshotWindow must be at least 60 minutes"));
         }
     }
     Ok(())

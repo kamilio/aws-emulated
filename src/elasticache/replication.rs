@@ -697,7 +697,7 @@ fn create(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error>
     let primary = json!({"Address":allocate_address(port)?,"Port":port});
     let reader = json!({"Address":allocate_address(port)?,"Port":port});
     Ok(
-        json!({"ReplicationGroupId":id,"Description":description,"ARN":arn(ctx,"replicationgroup",&id),"Status":"creating","PendingModifiedValues":{},"MemberClusters":clusters,"NodeGroups":[{"NodeGroupId":"0001","Status":"creating","PrimaryEndpoint":primary,"ReaderEndpoint":reader,"NodeGroupMembers":nodes}],"SnapshottingClusterId":clusters[0],"AutomaticFailover":if failover{"enabled"}else{"disabled"},"MultiAZ":if multi{"enabled"}else{"disabled"},"SnapshotRetentionLimit":0,"SnapshotWindow":first["SnapshotWindow"],"ClusterEnabled":false,"CacheNodeType":first["CacheNodeType"],"AuthTokenEnabled":first["AuthTokenEnabled"],"TransitEncryptionEnabled":first["TransitEncryptionEnabled"],"TransitEncryptionMode":first["TransitEncryptionMode"],"AtRestEncryptionEnabled":false,"MemberClustersOutpostArns":[],"UserGroupIds":[],"LogDeliveryConfigurations":[],"ReplicationGroupCreateTime":chrono::Utc::now().to_rfc3339(),"DataTiering":"disabled","AutoMinorVersionUpgrade":first["AutoMinorVersionUpgrade"],"NetworkType":"ipv4","IpDiscovery":"ipv4","ClusterMode":"disabled","Engine":"redis","Tags":tags(input)?,"Local":{"Primary":clusters[0]}}),
+        json!({"ReplicationGroupId":id,"Description":description,"ARN":arn(ctx,"replicationgroup",&id),"Status":"creating","PendingModifiedValues":{},"MemberClusters":clusters,"NodeGroups":[{"NodeGroupId":"0001","Status":"creating","PrimaryEndpoint":primary,"ReaderEndpoint":reader,"NodeGroupMembers":nodes}],"SnapshottingClusterId":clusters[0],"AutomaticFailover":if failover{"enabled"}else{"disabled"},"MultiAZ":if multi{"enabled"}else{"disabled"},"SnapshotRetentionLimit":first["SnapshotRetentionLimit"],"SnapshotWindow":first["SnapshotWindow"],"ClusterEnabled":false,"CacheNodeType":first["CacheNodeType"],"AuthTokenEnabled":first["AuthTokenEnabled"],"TransitEncryptionEnabled":first["TransitEncryptionEnabled"],"TransitEncryptionMode":first["TransitEncryptionMode"],"AtRestEncryptionEnabled":false,"MemberClustersOutpostArns":[],"UserGroupIds":[],"LogDeliveryConfigurations":[],"ReplicationGroupCreateTime":chrono::Utc::now().to_rfc3339(),"DataTiering":"disabled","AutoMinorVersionUpgrade":first["AutoMinorVersionUpgrade"],"NetworkType":"ipv4","IpDiscovery":"ipv4","ClusterMode":"disabled","Engine":"redis","Tags":tags(input)?,"Local":{"Primary":clusters[0]}}),
     )
 }
 fn modify(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
@@ -775,7 +775,13 @@ fn modify(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error>
             "Engine" if value == "redis" => {}
             "EngineVersion" if value == "7.0" || value == "7.0.15" => {}
             "CacheNodeType" if value == &group["CacheNodeType"] => {}
-            "SnapshotRetentionLimit" if value == "0" => {}
+            "SnapshotRetentionLimit" => {
+                let days = super::automatic::retention(input, &group)?;
+                group[key] = json!(days);
+                for doc in &mut clusters {
+                    doc[key] = json!(days);
+                }
+            }
             "ClusterMode" if value == "disabled" => {}
             _ => {
                 return Err(Error::unsupported(&format!(
