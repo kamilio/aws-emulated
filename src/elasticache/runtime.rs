@@ -876,6 +876,7 @@ pub(super) fn create(db: &Connection, ctx: &Context, input: &Value) -> Result<Va
             "NetworkType" | "IpDiscovery" if value == "ipv4" => {}
             "TransitEncryptionEnabled" | "TransitEncryptionMode" | "AuthToken" => {}
             "SnapshotRetentionLimit" if value == "0" => {}
+            "SecurityGroupIds" if value == "" => {}
             _ if key.starts_with("Tags.Tag.")
                 || key.starts_with("SecurityGroupIds.SecurityGroupId.") => {}
             _ => {

@@ -627,6 +627,7 @@ fn create(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error>
             | "AuthToken" => {
                 base[key] = value.clone();
             }
+            "SecurityGroupIds" if value == "" => {}
             _ if key.starts_with("Tags.Tag.")
                 || key.starts_with("SecurityGroupIds.SecurityGroupId.") =>
             {
