@@ -392,6 +392,11 @@ impl Brokers {
             "log_retention_ms",
             "retention_bytes",
             "kafka_batch_max_bytes",
+            "log_cleanup_policy",
+            "log_segment_size",
+            "compacted_log_segment_size",
+            "tombstone_retention_ms",
+            "min_cleanable_dirty_ratio",
         ]
         .into_iter()
         .filter(|name| properties.get(*name).is_none())
@@ -878,7 +883,10 @@ fn configuration_properties(
     ctx: &Context,
     config: Option<&Value>,
 ) -> Result<Value, Error> {
-    let mut properties = json!({"enable_metrics_reporter":false,"group_initial_rebalance_delay":0});
+    // Kafka defaults tombstone retention to one day. Redpanda's null default
+    // permanently disables retention on topics created while it is null, so
+    // initialize this before admitting topics rather than materializing overrides.
+    let mut properties = json!({"enable_metrics_reporter":false,"group_initial_rebalance_delay":0,"tombstone_retention_ms":86400000});
     if let Some(config) = config {
         let arn = required(config, "arn")?;
         configuration(db, ctx, arn)?;
@@ -933,6 +941,63 @@ fn configuration_properties(
                         "kafka_batch_max_bytes"
                     };
                     properties[property] = json!(number);
+                }
+                "log.cleanup.policy" => {
+                    let policies: Vec<_> = value.split(',').map(str::trim).collect();
+                    if policies
+                        .iter()
+                        .any(|policy| !matches!(*policy, "compact" | "delete"))
+                    {
+                        return Err(bad("Invalid log.cleanup.policy"));
+                    }
+                    properties["log_cleanup_policy"] = json!(if policies.contains(&"compact") {
+                        if policies.contains(&"delete") {
+                            "compact,delete"
+                        } else {
+                            "compact"
+                        }
+                    } else {
+                        "delete"
+                    });
+                }
+                "log.segment.bytes" => {
+                    let size = value
+                        .trim()
+                        .parse::<i32>()
+                        .ok()
+                        .filter(|size| *size >= 14)
+                        .ok_or_else(|| bad("Invalid log.segment.bytes"))?;
+                    if size < 1_048_576 {
+                        return Err(Error::unsupported(
+                            "log.segment.bytes below 1048576 with the native broker",
+                        ));
+                    }
+                    // Kafka has one default for compacted and delete-only logs.
+                    properties["log_segment_size"] = json!(size);
+                    properties["compacted_log_segment_size"] = json!(size);
+                }
+                "log.cleaner.delete.retention.ms" => {
+                    let millis = value
+                        .trim()
+                        .parse::<i64>()
+                        .ok()
+                        .filter(|millis| *millis >= 0)
+                        .ok_or_else(|| bad("Invalid log.cleaner.delete.retention.ms"))?;
+                    if !(1..=9_223_372_036_854).contains(&millis) {
+                        return Err(Error::unsupported(
+                            "log.cleaner.delete.retention.ms outside 1..9223372036854 with the native broker",
+                        ));
+                    }
+                    properties["tombstone_retention_ms"] = json!(millis);
+                }
+                "log.cleaner.min.cleanable.ratio" => {
+                    let ratio = value
+                        .trim()
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|ratio| (0.0..=1.0).contains(ratio))
+                        .ok_or_else(|| bad("Invalid log.cleaner.min.cleanable.ratio"))?;
+                    properties["min_cleanable_dirty_ratio"] = json!(ratio);
                 }
                 "log.retention.bytes" => {
                     let number = value
