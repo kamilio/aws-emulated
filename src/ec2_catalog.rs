@@ -324,9 +324,61 @@ pub fn missing(kind: &str, id: &str) -> Error {
     };
     Error::new(code, format!("The {kind} '{id}' does not exist"))
 }
+pub fn security_group_protocol(value: &str) -> Option<i16> {
+    match value {
+        "tcp" => Some(6),
+        "udp" => Some(17),
+        "icmp" => Some(1),
+        "icmpv6" => Some(58),
+        value => value.parse().ok().filter(|v| (-1..=255).contains(v)),
+    }
+}
+
+// Older databases may contain host bits in CIDRs or numeric protocol aliases.
+// Normalize reads too, so duplicate detection and revocation retain their IDs.
+pub fn normalize_security_group_rule(rule: &mut Value) {
+    if let Some(number) = rule["ipProtocol"]
+        .as_str()
+        .and_then(security_group_protocol)
+    {
+        rule["ipProtocol"] = json!(match number {
+            6 => "tcp".into(),
+            17 => "udp".into(),
+            1 => "icmp".into(),
+            58 => "icmpv6".into(),
+            value => value.to_string(),
+        });
+        if !matches!(number, 6 | 17 | 1 | 58) {
+            if let Some(fields) = rule.as_object_mut() {
+                fields.remove("fromPort");
+                fields.remove("toPort");
+            }
+        } else if number == 58 && rule.get("fromPort").is_none() && rule.get("toPort").is_none() {
+            rule["fromPort"] = json!(-1);
+            rule["toPort"] = json!(-1);
+        }
+    }
+    if let Some(range) = rule["cidrIpv4"]
+        .as_str()
+        .and_then(|v| v.parse::<Ipv4Net>().ok())
+    {
+        rule["cidrIpv4"] = json!(range.trunc().to_string());
+    }
+    if let Some(range) = rule["cidrIpv6"]
+        .as_str()
+        .and_then(|v| v.parse::<ipnet::Ipv6Net>().ok())
+    {
+        rule["cidrIpv6"] = json!(range.trunc().to_string());
+    }
+}
+
 pub fn load(db: &Connection, ctx: &Context, kind: &str, id: &str) -> Result<Value, Error> {
     let value: String=db.query_row("SELECT document FROM ec2_resources WHERE account=?1 AND region=?2 AND kind=?3 AND id=?4",params![ctx.account,ctx.region,kind,id],|r| r.get(0)).optional()?.ok_or_else(|| missing(kind,id))?;
-    Ok(serde_json::from_str(&value)?)
+    let mut value = serde_json::from_str(&value)?;
+    if kind == "security-group-rule" {
+        normalize_security_group_rule(&mut value);
+    }
+    Ok(value)
 }
 /// Whether a configured local image or an available registered AMI exists.
 #[cfg(feature = "ssm")]
@@ -365,7 +417,13 @@ pub fn list(db: &Connection, ctx: &Context, kind: &str) -> Result<Vec<Value>, Er
         })?
         .collect::<Result<Vec<_>, _>>()?;
     rows.into_iter()
-        .map(|v| serde_json::from_str(&v).map_err(Into::into))
+        .map(|v| {
+            let mut value = serde_json::from_str(&v)?;
+            if kind == "security-group-rule" {
+                normalize_security_group_rule(&mut value);
+            }
+            Ok(value)
+        })
         .collect()
 }
 pub fn remove(db: &Connection, ctx: &Context, kind: &str, id: &str) -> Result<(), Error> {

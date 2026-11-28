@@ -397,13 +397,9 @@ fn contains(value: &Value, address: Ipv4Addr) -> bool {
         .is_some_and(|range| range.contains(&address))
 }
 fn protocol(value: &Value) -> Option<i16> {
-    match value.as_str()? {
-        "tcp" => Some(6),
-        "udp" => Some(17),
-        "icmp" => Some(1),
-        "icmpv6" => Some(58),
-        value => value.parse().ok(),
-    }
+    value
+        .as_str()
+        .and_then(aws_mock::ec2_catalog::security_group_protocol)
 }
 fn ports(from: &Value, to: &Value, port: u16) -> bool {
     matches!((from.as_u64(),to.as_u64()),(Some(from),Some(to)) if from <= port as u64 && port as u64 <= to)

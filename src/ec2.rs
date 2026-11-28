@@ -1,7 +1,7 @@
 use aws_mock::ec2_catalog::{
     allocate_ips, boolean, cidr, create_interface, indexed, interface_groups, invalid, missing,
-    new_id, private_dns, reject_unsupported_interface_fields, remove, required, tags, text,
-    update_subnet_capacity, values,
+    new_id, normalize_security_group_rule, private_dns, reject_unsupported_interface_fields,
+    remove, required, security_group_protocol, tags, text, update_subnet_capacity, values,
 };
 pub(crate) use aws_mock::ec2_catalog::{list, load, save};
 mod acls;
@@ -319,61 +319,52 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
             let group = resolved.as_str();
             load(&tx, ctx, "security-group", group)?;
             let egress = action.ends_with("Egress");
-            let mut created = vec![];
-            for permission in indexed(input, "IpPermissions") {
-                let protocol = required(&permission, "IpProtocol")?;
-                for (range, field, out_field) in [
-                    ("IpRanges", "CidrIp", "cidrIpv4"),
-                    ("Ipv6Ranges", "CidrIpv6", "cidrIpv6"),
-                    ("Groups", "GroupId", "referencedGroupInfo"),
-                    ("PrefixListIds", "PrefixListId", "prefixListId"),
-                ] {
-                    for target in indexed(&permission, range) {
-                        let value = required(&target, field)?;
-                        let mut rule = json!({"securityGroupRuleId":new_id("sgr"),"groupId":group,"groupOwnerId":ctx.account,"isEgress":egress,"ipProtocol":protocol,"tagSet":tags(input,"security-group-rule")?});
-                        if out_field == "referencedGroupInfo" {
-                            let referenced = load(&tx, ctx, "security-group", value)?;
-                            rule[out_field] = json!({"groupId":value,"userId":ctx.account,"vpcId":referenced["vpcId"]});
-                        } else {
-                            rule[out_field] = json!(value);
-                        }
-                        if protocol != "-1" {
-                            for (source, dest) in [("FromPort", "fromPort"), ("ToPort", "toPort")] {
-                                if let Some(v) = permission.get(source) {
-                                    rule[dest] = json!(
-                                        v.as_str()
-                                            .unwrap_or_default()
-                                            .parse::<i64>()
-                                            .map_err(|_| invalid("Invalid port"))?
-                                    );
-                                }
-                            }
-                        }
-                        if let Some(description) = target.get("Description") {
-                            rule["description"] = description.clone();
-                        }
-                        if list(&tx, ctx, "security-group-rule")?
-                            .iter()
-                            .any(|r| same_rule(r, &rule))
-                        {
-                            return Err(Error::new(
-                                "InvalidPermission.Duplicate",
-                                "Security group rule already exists",
-                            ));
-                        }
-                        save(
-                            &tx,
-                            ctx,
-                            "security-group-rule",
-                            text(&rule, "securityGroupRuleId"),
-                            &rule,
-                        )?;
-                        created.push(rule);
-                    }
-                }
+            if egress && input.get("IpProtocol").is_some() {
+                return Err(invalid("Egress rules require IpPermissions"));
             }
-            if created.is_empty() {
-                return Err(invalid("At least one IP permission is required"));
+            let mut created = vec![];
+            for mut rule in rule_requests(input)? {
+                rule["securityGroupRuleId"] = json!(new_id("sgr"));
+                rule["groupId"] = json!(group);
+                rule["groupOwnerId"] = json!(ctx.account);
+                rule["isEgress"] = json!(egress);
+                rule["tagSet"] = tags(input, "security-group-rule")?;
+                if let Some(reference) = rule.get("referencedGroupInfo") {
+                    if reference["userId"]
+                        .as_str()
+                        .is_some_and(|owner| owner != ctx.account)
+                    {
+                        return Err(missing("security-group", text(reference, "groupId")));
+                    }
+                    let referenced =
+                        load(&tx, ctx, "security-group", required(reference, "groupId")?)?;
+                    rule["referencedGroupInfo"] = json!({"groupId":referenced["groupId"],"userId":ctx.account,"vpcId":referenced["vpcId"]});
+                }
+                if let Some(id) = rule.get("prefixListId") {
+                    endpoints::control(
+                        &tx,
+                        ctx,
+                        "DescribePrefixLists",
+                        &json!({"PrefixListId.1":id}),
+                    )?;
+                }
+                if list(&tx, ctx, "security-group-rule")?
+                    .iter()
+                    .any(|existing| same_rule(existing, &rule))
+                {
+                    return Err(Error::new(
+                        "InvalidPermission.Duplicate",
+                        "Security group rule already exists",
+                    ));
+                }
+                save(
+                    &tx,
+                    ctx,
+                    "security-group-rule",
+                    text(&rule, "securityGroupRuleId"),
+                    &rule,
+                )?;
+                created.push(rule);
             }
             Ok(json!({"return":true,"securityGroupRuleSet":created}))
         }
@@ -384,36 +375,62 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
                 defaults::group(&tx, ctx, input)?
             };
             let group = resolved.as_str();
-            load(&tx, ctx, "security-group", group)?;
+            let group_info = load(&tx, ctx, "security-group", group)?;
             let egress = action.ends_with("Egress");
+            if egress && input.get("IpProtocol").is_some() {
+                return Err(invalid("Egress rules require IpPermissions"));
+            }
             let ids = values(input, "SecurityGroupRuleId");
-            let permissions = indexed(input, "IpPermissions");
-            let mut removed = 0;
-            for rule in list(&tx, ctx, "security-group-rule")? {
-                if text(&rule, "groupId") != group || rule["isEgress"] != egress {
-                    continue;
-                }
-                if ids
-                    .iter()
-                    .any(|id| id == text(&rule, "securityGroupRuleId"))
-                    || permissions.iter().any(|p| matches_permission(&rule, p))
+            let rules = list(&tx, ctx, "security-group-rule")?
+                .into_iter()
+                .filter(|rule| rule["groupId"] == group && rule["isEgress"] == egress)
+                .collect::<Vec<_>>();
+            let mut revoked = BTreeMap::new();
+            let mut unknown = vec![];
+            if !ids.is_empty() {
+                if !indexed(input, "IpPermissions").is_empty()
+                    || ["IpProtocol", "FromPort", "ToPort", "CidrIp"]
+                        .iter()
+                        .any(|key| input.get(*key).is_some())
                 {
-                    remove(
-                        &tx,
-                        ctx,
-                        "security-group-rule",
-                        text(&rule, "securityGroupRuleId"),
-                    )?;
-                    removed += 1;
+                    return Err(invalid("Specify rule IDs or permissions, not both"));
+                }
+                for id in ids {
+                    let rule = rules
+                        .iter()
+                        .find(|rule| rule["securityGroupRuleId"] == id)
+                        .ok_or_else(|| missing("security-group-rule", &id))?;
+                    revoked.insert(id, rule.clone());
+                }
+            } else {
+                let is_default =
+                    load(&tx, ctx, "vpc", required(&group_info, "vpcId")?)?["isDefault"] == true;
+                for mut requested in rule_requests(input)? {
+                    requested["groupId"] = json!(group);
+                    requested["isEgress"] = json!(egress);
+                    if requested.get("referencedGroupInfo").is_some()
+                        && requested["referencedGroupInfo"].get("userId").is_none()
+                    {
+                        requested["referencedGroupInfo"]["userId"] = json!(ctx.account);
+                    }
+                    if let Some(rule) = rules.iter().find(|rule| same_rule(rule, &requested)) {
+                        revoked.insert(text(rule, "securityGroupRuleId").to_owned(), rule.clone());
+                    } else if is_default {
+                        unknown.push(permission(&requested));
+                    } else {
+                        return Err(Error::new(
+                            "InvalidPermission.NotFound",
+                            "Security group rule not found",
+                        ));
+                    }
                 }
             }
-            if removed == 0 {
-                return Err(Error::new(
-                    "InvalidPermission.NotFound",
-                    "Security group rule not found",
-                ));
+            for id in revoked.keys() {
+                remove(&tx, ctx, "security-group-rule", id)?;
             }
-            Ok(json!({"return":true}))
+            Ok(
+                json!({"return":true,"unknownIpPermissionSet":unknown,"revokedSecurityGroupRuleSet":revoked.into_values().collect::<Vec<_>>()}),
+            )
         }
         "ModifySecurityGroupRules" => {
             let group = required(input, "GroupId")?;
@@ -468,10 +485,18 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
                         let port = value
                             .as_str()
                             .and_then(|v| v.parse::<i64>().ok())
-                            .filter(|p| (-1..=65535).contains(p))
                             .ok_or_else(|| invalid("Invalid port"))?;
                         rule[key] = json!(port);
                     }
+                }
+                validate_rule(&mut rule)?;
+                if let Some(id) = rule.get("prefixListId") {
+                    endpoints::control(
+                        &tx,
+                        ctx,
+                        "DescribePrefixLists",
+                        &json!({"PrefixListId.1":id}),
+                    )?;
                 }
                 if list(&tx, ctx, "security-group-rule")?
                     .iter()
@@ -1555,6 +1580,10 @@ fn permission(rule: &Value) -> Value {
         }
     }
     if let Some(group) = rule.get("referencedGroupInfo") {
+        let mut group = group.clone();
+        if let Some(description) = rule.get("description") {
+            group["description"] = description.clone();
+        }
         result["groups"] = json!([group]);
     }
     result
@@ -1573,35 +1602,101 @@ fn same_rule(left: &Value, right: &Value) -> bool {
     .iter()
     .all(|k| left[k] == right[k])
         && left["referencedGroupInfo"]["groupId"] == right["referencedGroupInfo"]["groupId"]
+        && left["referencedGroupInfo"]["userId"] == right["referencedGroupInfo"]["userId"]
 }
-fn matches_permission(rule: &Value, permission: &Value) -> bool {
-    if text(rule, "ipProtocol") != text(permission, "IpProtocol") {
-        return false;
-    }
-    for (field, key) in [("FromPort", "fromPort"), ("ToPort", "toPort")] {
-        if text(rule, "ipProtocol") != "-1"
-            && let Some(port) = permission.get(field)
-            && port.as_str().and_then(|v| v.parse::<i64>().ok()) != rule[key].as_i64()
-        {
-            return false;
-        }
-    }
-    for (prefix, key, stored) in [
-        ("IpRanges", "CidrIp", "cidrIpv4"),
-        ("Ipv6Ranges", "CidrIpv6", "cidrIpv6"),
-        ("PrefixListIds", "PrefixListId", "prefixListId"),
-    ] {
-        if indexed(permission, prefix)
+fn rule_requests(input: &Value) -> Result<Vec<Value>, Error> {
+    let mut permissions = indexed(input, "IpPermissions");
+    if !permissions.is_empty()
+        && ["IpProtocol", "FromPort", "ToPort", "CidrIp"]
             .iter()
-            .any(|p| p[key] == rule[stored])
-        {
-            return true;
+            .any(|key| input.get(*key).is_some())
+    {
+        return Err(invalid("Specify IpPermissions or a flat rule, not both"));
+    }
+    if permissions.is_empty() && input.get("IpProtocol").is_some() {
+        let mut permission = input.clone();
+        permission["IpRanges.1.CidrIp"] = json!(required(input, "CidrIp")?);
+        permissions.push(permission);
+    }
+    let mut rules = vec![];
+    for permission in permissions {
+        let mut ports = json!({"ipProtocol":required(&permission, "IpProtocol")?});
+        for (field, key) in [("FromPort", "fromPort"), ("ToPort", "toPort")] {
+            if let Some(value) = permission.get(field) {
+                ports[key] = json!(
+                    value
+                        .as_str()
+                        .and_then(|v| v.parse::<i64>().ok())
+                        .ok_or_else(|| invalid("Invalid port"))?
+                );
+            }
+        }
+        let before = rules.len();
+        for (prefix, field, key) in [
+            ("IpRanges", "CidrIp", "cidrIpv4"),
+            ("Ipv6Ranges", "CidrIpv6", "cidrIpv6"),
+            ("Groups", "GroupId", "referencedGroupInfo"),
+            ("PrefixListIds", "PrefixListId", "prefixListId"),
+        ] {
+            for target in indexed(&permission, prefix) {
+                let value = required(&target, field)?;
+                let mut rule = ports.clone();
+                rule[key] = if key == "referencedGroupInfo" {
+                    let mut reference = json!({"groupId":value});
+                    if let Some(owner) = target.get("UserId") {
+                        reference["userId"] = owner.clone();
+                    }
+                    reference
+                } else {
+                    json!(value)
+                };
+                if let Some(description) = target.get("Description") {
+                    rule["description"] = description.clone();
+                }
+                validate_rule(&mut rule)?;
+                rules.push(rule);
+            }
+        }
+        if rules.len() == before {
+            return Err(invalid("Each permission must specify a target"));
         }
     }
-    indexed(permission, "Groups")
-        .iter()
-        .any(|p| p["GroupId"] == rule["referencedGroupInfo"]["groupId"])
+    if rules.is_empty() {
+        return Err(invalid("At least one IP permission is required"));
+    }
+    Ok(rules)
 }
+
+fn validate_rule(rule: &mut Value) -> Result<(), Error> {
+    let protocol = security_group_protocol(required(rule, "ipProtocol")?)
+        .ok_or_else(|| invalid("Invalid IP protocol"))?;
+    for (field, ipv4) in [("cidrIpv4", true), ("cidrIpv6", false)] {
+        if let Some(value) = rule.get(field) {
+            let range = value
+                .as_str()
+                .and_then(|v| v.parse::<ipnet::IpNet>().ok())
+                .filter(|range| matches!(range, ipnet::IpNet::V4(_)) == ipv4)
+                .ok_or_else(|| invalid("Invalid security group CIDR"))?;
+            rule[field] = json!(range.trunc().to_string());
+        }
+    }
+    normalize_security_group_rule(rule);
+    if matches!(protocol, 6 | 17 | 1 | 58) {
+        let (Some(from), Some(to)) = (rule["fromPort"].as_i64(), rule["toPort"].as_i64()) else {
+            return Err(invalid("Both FromPort and ToPort are required"));
+        };
+        let valid = if matches!(protocol, 6 | 17) {
+            0 <= from && from <= to && to <= 65535
+        } else {
+            (-1..=255).contains(&from) && (-1..=255).contains(&to) && (from != -1 || to == -1)
+        };
+        if !valid {
+            return Err(invalid("Invalid port range or ICMP type/code"));
+        }
+    }
+    Ok(())
+}
+
 fn kind_for_id(id: &str) -> Result<&'static str, Error> {
     for (prefix, kind) in [
         ("vpce-", "vpc-endpoint"),
