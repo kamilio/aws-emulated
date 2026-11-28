@@ -270,11 +270,33 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
             let rules = list(&tx, ctx, "security-group-rule")?;
             for group in &mut groups {
                 for (key, egress) in [("ipPermissions", false), ("ipPermissionsEgress", true)] {
-                    let permissions = rules
+                    let mut permissions: Vec<Value> = vec![];
+                    for rule in rules
                         .iter()
                         .filter(|r| r["groupId"] == group["groupId"] && r["isEgress"] == egress)
-                        .map(permission)
-                        .collect::<Vec<_>>();
+                    {
+                        let next = permission(rule);
+                        if let Some(current) = permissions.iter_mut().find(|current| {
+                            ["ipProtocol", "fromPort", "toPort"]
+                                .iter()
+                                .all(|key| current[*key] == next[*key])
+                        }) {
+                            for field in ["ipRanges", "ipv6Ranges", "groups", "prefixListIds"] {
+                                current[field]
+                                    .as_array_mut()
+                                    .expect("permission peers")
+                                    .extend(
+                                        next[field]
+                                            .as_array()
+                                            .expect("permission peers")
+                                            .iter()
+                                            .cloned(),
+                                    );
+                            }
+                        } else {
+                            permissions.push(next);
+                        }
+                    }
                     group[key] = json!(permissions);
                 }
             }
@@ -432,6 +454,67 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
                 json!({"return":true,"unknownIpPermissionSet":unknown,"revokedSecurityGroupRuleSet":revoked.into_values().collect::<Vec<_>>()}),
             )
         }
+        "UpdateSecurityGroupRuleDescriptionsIngress"
+        | "UpdateSecurityGroupRuleDescriptionsEgress" => {
+            let group = defaults::group(&tx, ctx, input)?;
+            load(&tx, ctx, "security-group", &group)?;
+            let egress = action.ends_with("Egress");
+            let descriptions = indexed(input, "SecurityGroupRuleDescription");
+            let permissions = indexed(input, "IpPermissions");
+            if descriptions.is_empty() == permissions.is_empty() {
+                return Err(invalid("Specify rule descriptions or IpPermissions"));
+            }
+            if !descriptions.is_empty() {
+                for description in descriptions {
+                    let id = required(&description, "SecurityGroupRuleId")?;
+                    let mut rule = load(&tx, ctx, "security-group-rule", id)?;
+                    if rule["groupId"] != group || rule["isEgress"] != egress {
+                        return Err(missing("security-group-rule", id));
+                    }
+                    if let Some(value) = description.get("Description") {
+                        rule["description"] = value.clone();
+                    } else {
+                        rule.as_object_mut().expect("rule").remove("description");
+                    }
+                    validate_rule_description(&rule)?;
+                    save(&tx, ctx, "security-group-rule", id, &rule)?;
+                }
+            } else {
+                let rules = list(&tx, ctx, "security-group-rule")?;
+                for mut request in rule_requests(input)? {
+                    request["groupId"] = json!(group);
+                    request["isEgress"] = json!(egress);
+                    if request.get("referencedGroupInfo").is_some()
+                        && request["referencedGroupInfo"].get("userId").is_none()
+                    {
+                        request["referencedGroupInfo"]["userId"] = json!(ctx.account);
+                    }
+                    let mut rule = rules
+                        .iter()
+                        .find(|rule| same_rule(rule, &request))
+                        .cloned()
+                        .ok_or_else(|| {
+                            Error::new(
+                                "InvalidPermission.NotFound",
+                                "Security group rule not found",
+                            )
+                        })?;
+                    if let Some(description) = request.get("description") {
+                        rule["description"] = description.clone();
+                    } else {
+                        rule.as_object_mut().expect("rule").remove("description");
+                    }
+                    save(
+                        &tx,
+                        ctx,
+                        "security-group-rule",
+                        text(&rule, "securityGroupRuleId"),
+                        &rule,
+                    )?;
+                }
+            }
+            Ok(json!({"return":true}))
+        }
         "ModifySecurityGroupRules" => {
             let group = required(input, "GroupId")?;
             load(&tx, ctx, "security-group", group)?;
@@ -445,10 +528,13 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
                 if text(&rule, "groupId") != group {
                     return Err(missing("security-group-rule", id));
                 }
-                for (field, key) in [("IpProtocol", "ipProtocol"), ("Description", "description")] {
-                    if let Some(value) = update.get(format!("SecurityGroupRule.{field}")) {
-                        rule[key] = value.clone();
-                    }
+                if let Some(value) = update.get("SecurityGroupRule.IpProtocol") {
+                    rule["ipProtocol"] = value.clone();
+                }
+                if let Some(value) = update.get("SecurityGroupRule.Description") {
+                    rule["description"] = value.clone();
+                } else {
+                    rule.as_object_mut().expect("rule").remove("description");
                 }
                 let targets = [
                     ("CidrIpv4", "cidrIpv4"),
@@ -1667,7 +1753,27 @@ fn rule_requests(input: &Value) -> Result<Vec<Value>, Error> {
     Ok(rules)
 }
 
+fn validate_rule_description(rule: &Value) -> Result<(), Error> {
+    if let Some(value) = rule.get("description") {
+        let description = value
+            .as_str()
+            .ok_or_else(|| invalid("Invalid rule description"))?;
+        let address_range = rule.get("cidrIpv4").is_some() || rule.get("cidrIpv6").is_some();
+        if description.len() > 255
+            || !description.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric()
+                    || b" ._-:/()#,@[]+=;{}!$*".contains(&byte)
+                    || (address_range && byte == b'&')
+            })
+        {
+            return Err(invalid("Invalid security group rule description"));
+        }
+    }
+    Ok(())
+}
+
 fn validate_rule(rule: &mut Value) -> Result<(), Error> {
+    validate_rule_description(rule)?;
     let protocol = security_group_protocol(required(rule, "ipProtocol")?)
         .ok_or_else(|| invalid("Invalid IP protocol"))?;
     for (field, ipv4) in [("cidrIpv4", true), ("cidrIpv6", false)] {
