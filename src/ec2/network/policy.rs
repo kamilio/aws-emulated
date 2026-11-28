@@ -302,14 +302,9 @@ impl Policy {
         } else if let Some(previous) = previous {
             previous.to_owned()
         } else {
-            // An unsolicited public packet enters through the attached IGW, not
-            // through the instance subnet's outbound default route.
-            gateways
-                .iter()
-                .filter(attached)
-                .find_map(|gateway| gateway["internetGatewayId"].as_str())
-                .unwrap_or_default()
-                .to_owned()
+            // The backend only supplies return traffic here. Locally published
+            // ports and virtual host services are handled before this path.
+            return Ok(None);
         };
         if internet(&json!({"gatewayId":id})) {
             let interface = load(&db, &ctx, "network-interface", &source.interface)?;
@@ -1263,6 +1258,8 @@ mod tests {
         assert_eq!(send(&outgoing, true), vec![outgoing.clone()]);
         assert_eq!(send(&incoming, false), vec![incoming.clone()]);
         // A response requires its original NAT mapping, even when SG tracking lives longer.
+        interface["association"] = json!({"publicIp":"127.64.0.1"});
+        save("network-interface", &source.interface, &interface);
         let key = Key::packet(
             source.connection,
             [Some(source.connection), None],
