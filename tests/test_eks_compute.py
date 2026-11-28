@@ -63,7 +63,7 @@ def test_managed_compute_lifecycle_and_ownership(runtime, emulator, tmp_path):
     assert instance(first) == original
     # Tags propagate only to future workers; changes do not overwrite existing tags.
     scaling.create_or_update_tags(Tags=[dict(ResourceId=asg_name,ResourceType='auto-scaling-group',Key='application',Value='local',PropagateAtLaunch=True)])
-    pod(admin, server, 'app', 'workers', 'echo worker-running; sleep 86400')
+    pod(admin, server, 'app', 'workers', 'echo worker-running; sleep 86400', restart='Always')
     pod_wait(admin,server,'app')
     # Stop, persisted restart, and reboot affect the real worker container.
     scaling.suspend_processes(AutoScalingGroupName=asg_name,ScalingProcesses=['ReplaceUnhealthy'])
@@ -88,6 +88,7 @@ def test_managed_compute_lifecycle_and_ownership(runtime, emulator, tmp_path):
     with sqlite3.connect(database) as db: db.execute('DROP TRIGGER fail_worker_reboot')
     group_wait(api)
     assert nodes(admin,server,'workers')[0]['metadata']['uid'] == node['metadata']['uid']
+    pod_wait(admin,server,'app')
     scaling.resume_processes(AutoScalingGroupName=asg_name,ScalingProcesses=['ReplaceUnhealthy'])
     # Capacity and launch suspension are read from the actual ASG.
     scaling.suspend_processes(AutoScalingGroupName=asg_name,ScalingProcesses=['Launch'])

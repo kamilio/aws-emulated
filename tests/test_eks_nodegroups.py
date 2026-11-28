@@ -54,8 +54,8 @@ def nodes(admin, server, group=None):
     return response.json()['items']
 
 
-def pod(admin, server, name, group, command, tolerations=None):
-    value = {'apiVersion':'v1', 'kind':'Pod', 'metadata':{'name':name, 'labels':{'app':name}}, 'spec':{'nodeSelector':{'eks.amazonaws.com/nodegroup':group}, 'terminationGracePeriodSeconds':1, 'restartPolicy':'Never', 'containers':[{'name':'app', 'image':'public.ecr.aws/docker/library/busybox:1.37', 'command':['sh','-c',command]}]}}
+def pod(admin, server, name, group, command, tolerations=None, restart="Never"):
+    value = {'apiVersion':'v1', 'kind':'Pod', 'metadata':{'name':name, 'labels':{'app':name}}, 'spec':{'nodeSelector':{'eks.amazonaws.com/nodegroup':group}, 'terminationGracePeriodSeconds':1, 'restartPolicy':restart, 'containers':[{'name':'app', 'image':'public.ecr.aws/docker/library/busybox:1.37', 'command':['sh','-c',command]}]}}
     if tolerations:
         value['spec']['tolerations'] = tolerations
     response = admin.post(server+'/api/v1/namespaces/default/pods', json=value, timeout=20)
@@ -100,7 +100,7 @@ def test_workers_placement_network_scaling_and_restart(runtime, emulator, tmp_pa
     assert worker['metadata']['name'] != batch['metadata']['name']
     assert batch['metadata']['labels']['eks.amazonaws.com/capacityType'] == 'SPOT'
     assert {'key':'dedicated','value':'batch','effect':'NoSchedule'} in batch['spec']['taints']
-    pod(admin, server, 'web', 'workers', 'mkdir -p /www; echo managed-workers > /www/index.html; httpd -f -p 8080 -h /www')
+    pod(admin, server, 'web', 'workers', 'mkdir -p /www; echo managed-workers > /www/index.html; httpd -f -p 8080 -h /www', restart='Always')
     web = pod_wait(admin, server, 'web')
     assert web['spec']['nodeName'] == worker['metadata']['name']
     service = {'apiVersion':'v1','kind':'Service','metadata':{'name':'web'},'spec':{'selector':{'app':'web'},'ports':[{'port':80,'targetPort':8080}]}}
