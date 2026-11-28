@@ -180,3 +180,40 @@ def test_upgrade_attaches_group_without_replacing_native_workers(runtime,emulato
     assert ec2.describe_launch_template_versions(LaunchTemplateId=template,Versions=['1'])['LaunchTemplateVersions'][0]['LaunchTemplateData']['SecurityGroupIds']==[identity]
     api.delete_nodegroup(clusterName='app',nodegroupName='workers');group_wait(api,status='DELETED')
     api.delete_cluster(name='app');wait(api,'DELETED')
+
+
+def test_cluster_cleanup_preserves_groups_used_by_another_cluster(emulator):
+    # Exercise catalog cleanup without starting Kubernetes containers.
+    _,endpoint,_=start(emulator,'--docker','/usr/bin/true')
+    api=client(endpoint);ec2=client(endpoint,'ec2');request=network(endpoint)
+    cluster=api.create_cluster(**request)['cluster'];identity=defaults(ec2,cluster)
+    api.create_cluster(**dict(request,name='dependent',resourcesVpcConfig=dict(request['resourcesVpcConfig'],securityGroupIds=[identity])))
+    api.delete_cluster(name='app')
+    eventually(lambda:any(x['code']=='ConfigurationConflict' and x['resourceIds']==[identity] for x in api.describe_cluster(name='app')['cluster']['health']['issues']))
+    defaults(ec2,cluster)
+    api.delete_cluster(name='dependent');wait(api,'DELETED',name='dependent')
+    wait(api,'DELETED')
+    rejects(ec2.describe_security_groups,'InvalidGroup.NotFound',GroupIds=[identity])
+    assert rules(ec2,identity)==[]
+
+
+def test_cluster_cleanup_preserves_vpc_link_and_omitted_service(emulator):
+    process,endpoint,_=start(emulator,'--docker','/usr/bin/true')
+    api=client(endpoint);ec2=client(endpoint,'ec2');gateway=client(endpoint,'apigatewayv2');request=network(endpoint)
+    cluster=api.create_cluster(**request)['cluster'];identity=defaults(ec2,cluster)
+    link=gateway.create_vpc_link(Name='dependent',SubnetIds=request['resourcesVpcConfig']['subnetIds'],SecurityGroupIds=[identity])['VpcLinkId']
+    def pending():
+        return any(x['code']=='ConfigurationConflict' and x['resourceIds']==[identity] and 'VPC link' in x['message'] for x in api.describe_cluster(name='app')['cluster']['health']['issues'])
+    reduced=os.environ.get('AWS_MOCK_EKS_REDUCED_BINARY')
+    if reduced:
+        process.kill();process.wait(timeout=15);process,_,_=emulator(executable=reduced)
+    api.delete_cluster(name='app')
+    eventually(pending)
+    defaults(ec2,cluster)
+    process.kill();process.wait(timeout=15);start(emulator)
+    eventually(pending)
+    assert gateway.get_vpc_link(VpcLinkId=link)['SecurityGroupIds']==[identity]
+    gateway.delete_vpc_link(VpcLinkId=link)
+    wait(api,'DELETED')
+    rejects(ec2.describe_security_groups,'InvalidGroup.NotFound',GroupIds=[identity])
+    assert rules(ec2,identity)==[]

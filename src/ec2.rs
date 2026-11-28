@@ -1,8 +1,10 @@
 use aws_mock::ec2_catalog::{
-    allocate_ips, boolean, cidr, connection_tracking, create_group, create_interface, delete_group,
-    indexed, interface_groups, invalid, missing, new_id, normalize_security_group_rule,
-    private_dns, reject_unsupported_interface_fields, remove, required, security_group_protocol,
-    tags, text, update_subnet_capacity, values,
+    allocate_ips, boolean, check_eks_dependency, check_elasticache_dependency,
+    check_elbv2_dependency, check_msk_dependency, check_rds_dependency, check_vpc_link_dependency,
+    cidr, connection_tracking, create_group, create_interface, delete_group, indexed,
+    interface_groups, invalid, missing, new_id, normalize_security_group_rule, private_dns,
+    reject_unsupported_interface_fields, remove, required, security_group_protocol, tags, text,
+    update_subnet_capacity, values,
 };
 pub(crate) use aws_mock::ec2_catalog::{list, load, save};
 mod acls;
@@ -376,13 +378,7 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
                     "Default security groups cannot be deleted",
                 ));
             }
-            check_eks_dependency(&tx, ctx, "securityGroupIds", id)?;
             check_eks_dependency(&tx, ctx, "clusterSecurityGroupId", id)?;
-            check_msk_dependency(&tx, ctx, "securityGroups", id)?;
-            check_vpc_link_dependency(&tx, ctx, "$.securityGroupIds", id)?;
-            check_elbv2_dependency(&tx, ctx, "$.SecurityGroups", "$", id)?;
-            check_rds_dependency(&tx, ctx, "$.VpcSecurityGroups", "VpcSecurityGroupId", id)?;
-            check_elasticache_dependency(&tx, ctx, "$.SecurityGroups", "$.SecurityGroupId", id)?;
             delete_group(&tx, ctx, id)?;
             Ok(json!({"return":true}))
         }
@@ -1375,110 +1371,6 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
     Ok(result)
 }
 
-fn check_elbv2_dependency(
-    db: &Connection,
-    ctx: &Context,
-    path: &str,
-    field: &str,
-    id: &str,
-) -> Result<(), Error> {
-    let table: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='elbv2_resources')",
-        [],
-        |r| r.get(0),
-    )?;
-    if !table {
-        return Ok(());
-    }
-    let used: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM elbv2_resources, json_each(json_extract(document,?3)) WHERE account=?1 AND region=?2 AND kind='loadbalancer' AND CASE WHEN ?4='$' THEN json_each.value ELSE json_extract(json_each.value,?4) END = ?5)",params![ctx.account,ctx.region,path,field,id],|r|r.get(0))?;
-    if used {
-        return Err(Error::new(
-            "DependencyViolation",
-            "Resource is in use by a load balancer",
-        ));
-    }
-    Ok(())
-}
-
-fn check_elasticache_dependency(
-    db: &Connection,
-    ctx: &Context,
-    path: &str,
-    field: &str,
-    id: &str,
-) -> Result<(), Error> {
-    let table: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='elasticache_resources')",
-        [],
-        |r| r.get(0),
-    )?;
-    if !table {
-        return Ok(());
-    }
-    let used: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM elasticache_resources, json_each(json_extract(document,?3)) WHERE account=?1 AND region=?2 AND kind='cluster' AND CASE WHEN ?4='$' THEN json_each.value ELSE json_extract(json_each.value,?4) END = ?5)",params![ctx.account,ctx.region,path,field,id],|r|r.get(0))?;
-    if used {
-        return Err(Error::new(
-            "DependencyViolation",
-            "Resource is in use by a cache cluster",
-        ));
-    }
-    Ok(())
-}
-
-fn check_rds_dependency(
-    db: &Connection,
-    ctx: &Context,
-    path: &str,
-    field: &str,
-    id: &str,
-) -> Result<(), Error> {
-    let catalog: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='rds_resources')",
-        [],
-        |r| r.get(0),
-    )?;
-    if !catalog {
-        return Ok(());
-    }
-    let exists:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM rds_resources, json_each(json_extract(document,?3)) WHERE account=?1 AND region=?2 AND kind='db' AND json_extract(json_each.value,?4)=?5)",params![ctx.account,ctx.region,path,format!("$.{field}"),id],|r|r.get(0))?;
-    if exists {
-        return Err(Error::new(
-            "DependencyViolation",
-            "An RDS instance uses this resource",
-        ));
-    }
-    Ok(())
-}
-
-fn check_msk_dependency(
-    db: &Connection,
-    ctx: &Context,
-    field: &str,
-    id: &str,
-) -> Result<(), Error> {
-    let catalog: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='msk_clusters')",
-        [],
-        |row| row.get(0),
-    )?;
-    if !catalog {
-        return Ok(());
-    }
-    let serverless_field = if field == "clientSubnets" {
-        "subnetIds"
-    } else {
-        "securityGroupIds"
-    };
-    let exists: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM msk_clusters, json_each(json_extract(info, ?3)) WHERE account=?1 AND region=?2 AND json_each.value=?4) OR EXISTS(SELECT 1 FROM msk_clusters, json_each(json_extract(info,'$.serverless.vpcConfigs')) AS configs, json_each(json_extract(configs.value,?5)) AS ids WHERE account=?1 AND region=?2 AND ids.value=?4)", params![ctx.account,ctx.region,format!("$.brokerNodeGroupInfo.{field}"),id,format!("$.{serverless_field}")], |row| row.get(0))?;
-    if exists {
-        return Err(Error::new(
-            "DependencyViolation",
-            "An MSK cluster uses this resource",
-        ));
-    }
-    Ok(())
-}
-
 fn zone_id(zone: &str) -> String {
     let region = zone.trim_end_matches(|c: char| c.is_ascii_alphabetic());
     let parts: Vec<_> = region.split('-').collect();
@@ -2064,25 +1956,6 @@ fn xml(output: &mut String, name: &str, value: &Value) {
     output.push_str(&format!("</{name}>"));
 }
 
-fn check_vpc_link_dependency(
-    db: &Connection,
-    ctx: &Context,
-    path: &str,
-    id: &str,
-) -> Result<(), Error> {
-    let exists: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='apigateway_vpc_links' AND type='table')", [], |r| r.get(0))?;
-    if exists {
-        let used: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM apigateway_vpc_links l,json_each(l.document,?3) WHERE l.account=?1 AND l.region=?2 AND json_each.value=?4)",params![ctx.account,ctx.region,path,id],|r|r.get(0))?;
-        if used {
-            return Err(Error::new(
-                "DependencyViolation",
-                "Resource is in use by an API Gateway VPC link",
-            ));
-        }
-    }
-    Ok(())
-}
-
 fn create_vpc(
     db: &Connection,
     ctx: &Context,
@@ -2191,27 +2064,4 @@ fn create_subnet(
         }
     }
     Ok(subnet)
-}
-
-fn check_eks_dependency(
-    db: &Connection,
-    ctx: &Context,
-    field: &str,
-    id: &str,
-) -> Result<(), Error> {
-    let exists: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='eks_clusters')",
-        [],
-        |r| r.get(0),
-    )?;
-    if exists && db.query_row("SELECT EXISTS(SELECT 1 FROM eks_clusters,json_each(document,?3) WHERE account=?1 AND region=?2 AND json_each.value=?4)",params![ctx.account,ctx.region,format!("$.resourcesVpcConfig.{field}"),id],|r| r.get::<_,bool>(0))? {
-        return Err(Error::new("DependencyViolation","An EKS cluster uses this resource"));
-    }
-    if field == "subnetIds" {
-        let exists:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='eks_nodegroups')",[],|r|r.get(0))?;
-        if exists && db.query_row("SELECT EXISTS(SELECT 1 FROM eks_nodegroups,json_each(document,'$.subnets') WHERE account=?1 AND region=?2 AND json_each.value=?3)",params![ctx.account,ctx.region,id],|r|r.get::<_,bool>(0))? {
-            return Err(Error::new("DependencyViolation","An EKS node group uses this subnet"));
-        }
-    }
-    Ok(())
 }
