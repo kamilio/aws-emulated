@@ -724,9 +724,6 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
         }
         "AssignPrivateIpAddresses" | "UnassignPrivateIpAddresses" => {
             reject_unsupported_interface_fields(input)?;
-            if input["AllowReassignment"] == "true" {
-                return Err(Error::unsupported("AllowReassignment"));
-            }
             let id = required(input, "NetworkInterfaceId")?;
             let mut interface = load(&tx, ctx, "network-interface", id)?;
             if interface["requesterManaged"] == true {
@@ -747,14 +744,84 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
                 if (requested.is_empty() && count == 0) || (!requested.is_empty() && count != 0) {
                     return Err(invalid("Specify addresses or a secondary address count"));
                 }
-                let ips = allocate_ips(&tx, ctx, &subnet, &requested, count)?;
+                let allow_reassignment =
+                    boolean(input["AllowReassignment"].as_str().unwrap_or("false"))?;
+                let mut seen = std::collections::HashSet::new();
+                if requested.iter().any(|ip| !seen.insert(ip)) {
+                    return Err(Error::new(
+                        "InvalidIPAddress.InUse",
+                        "Duplicate private IP address",
+                    ));
+                }
+                let new_addresses: Vec<_> = requested
+                    .iter()
+                    .filter(|ip| {
+                        !interface["privateIpAddressesSet"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .any(|address| address["privateIpAddress"] == **ip)
+                    })
+                    .cloned()
+                    .collect();
+                if allow_reassignment && !new_addresses.is_empty() {
+                    for mut owner in list(&tx, ctx, "network-interface")? {
+                        if owner["subnetId"] != subnet_id || owner["networkInterfaceId"] == id {
+                            continue;
+                        }
+                        let moving: Vec<_> = owner["privateIpAddressesSet"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter(|address| {
+                                new_addresses
+                                    .iter()
+                                    .any(|ip| address["privateIpAddress"] == *ip)
+                            })
+                            .collect();
+                        if moving.is_empty() {
+                            continue;
+                        }
+                        if moving.iter().any(|address| address["primary"] == true) {
+                            return Err(Error::new(
+                                "InvalidIPAddress.InUse",
+                                "Cannot reassign a primary private IP address",
+                            ));
+                        }
+                        let owner_id = text(&owner, "networkInterfaceId").to_owned();
+                        let eks_managed: bool = tx.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM ec2_resources WHERE account=?1 AND region=?2 AND kind='network-interface' AND id=?3 AND json_extract(attributes,'$.runtime')='eks')",
+                            params![ctx.account, ctx.region, owner_id], |row| row.get(0))?;
+                        if owner["requesterManaged"] == true || eks_managed {
+                            return Err(Error::new(
+                                "OperationNotPermitted",
+                                "The source network interface is managed by its requesting service",
+                            ));
+                        }
+                        owner["privateIpAddressesSet"]
+                            .as_array_mut()
+                            .expect("interface addresses")
+                            .retain(|address| {
+                                !new_addresses
+                                    .iter()
+                                    .any(|ip| address["privateIpAddress"] == *ip)
+                            });
+                        save(&tx, ctx, "network-interface", &owner_id, &owner)?;
+                    }
+                }
+                let ips = allocate_ips(&tx, ctx, &subnet, &new_addresses, count)?;
                 let addresses = interface["privateIpAddressesSet"]
                     .as_array_mut()
                     .expect("interface addresses");
                 for ip in &ips {
                     addresses.push(json!({"privateIpAddress":ip,"privateDnsName":private_dns(ip,&ctx.region),"primary":false}));
                 }
-                json!({"networkInterfaceId":id,"assignedPrivateIpAddressesSet":ips.iter().map(|ip| json!({"privateIpAddress":ip})).collect::<Vec<_>>()})
+                let assigned = if requested.is_empty() {
+                    &ips
+                } else {
+                    &requested
+                };
+                json!({"networkInterfaceId":id,"assignedPrivateIpAddressesSet":assigned.iter().map(|ip| json!({"privateIpAddress":ip})).collect::<Vec<_>>()})
             } else {
                 if requested.is_empty() {
                     return Err(invalid("PrivateIpAddress is required"));
