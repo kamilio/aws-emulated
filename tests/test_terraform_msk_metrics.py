@@ -52,7 +52,7 @@ def test_terraform_enhanced_monitoring_and_native_alarm(emulator,tmp_path,versio
     assert 'No changes' in run('plan','-detailed-exitcode')
     variables[1]='-var=enhanced_monitoring=PER_TOPIC_PER_BROKER';run('apply','-auto-approve')
     send(config,'terraform-measured',b'after monitoring change');sample(database)
-    assert metrics(cw,'MessagesInPerSec',{'Cluster Name':'kafka-tls','Broker ID':'0','Topic':'terraform-measured'})
+    assert max((p['Maximum'] for broker in range(2) for p in metrics(cw,'MessagesInPerSec',{'Cluster Name':'kafka-tls','Broker ID':str(broker),'Topic':'terraform-measured'})),default=0)>0
     assert broker_state(database)==original
     assert 'No changes' in run('plan','-detailed-exitcode')
     process.kill();process.wait(timeout=15);emulator(executable=binary);active(api,arn)

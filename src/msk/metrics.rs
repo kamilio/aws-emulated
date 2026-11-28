@@ -197,10 +197,14 @@ fn broker_metrics(
         ),
     ] {
         let mut topics: BTreeMap<&str, f64> = BTreeMap::new();
+        let mut active_topics = BTreeSet::new();
         for sample in samples
             .iter()
             .filter(|s| s.name == source && label(s, "namespace") == "kafka")
         {
+            if sample.value > 0.0 {
+                active_topics.insert(label(sample, "topic"));
+            }
             if let Some(value) = delta(sample) {
                 *topics.entry(label(sample, "topic")).or_default() += value / seconds;
             }
@@ -211,6 +215,9 @@ fn broker_metrics(
         // AWS exposes per-topic byte rates at DEFAULT, and per-topic message rates at PER_TOPIC_PER_BROKER.
         if target != "MessagesInPerSec" || level == "PER_TOPIC_PER_BROKER" {
             for (topic, value) in topics {
+                if target == "MessagesInPerSec" && !active_topics.contains(topic) {
+                    continue;
+                }
                 let mut scoped = dimensions.clone();
                 scoped
                     .as_array_mut()

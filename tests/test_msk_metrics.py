@@ -7,11 +7,11 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from confluent_kafka import Consumer, Producer, TopicPartition
-from confluent_kafka.admin import AdminClient
+from confluent_kafka.admin import AdminClient, NewTopic
 from test_rds import client, error
 from test_msk_logging import create, update
 from test_msk_tls import active, settings, kafka_roundtrip
-from test_msk_configuration_updates import broker_state, complete
+from test_msk_configuration_updates import broker_state, complete, send
 
 
 def wait(check, timeout=80):
@@ -104,8 +104,15 @@ def test_native_metrics_levels_rates_updates_scopes_and_restart(emulator):
 
 def test_enhanced_metrics_creation_and_atomic_update(emulator):
     _,endpoint,database=emulator(executable=os.environ.get('AWS_MOCK_MSK_BINARY'))
-    api,arn=create(endpoint,EnhancedMonitoring='PER_TOPIC_PER_BROKER');_,original=active(api,arn)
+    api,arn=create(endpoint,EnhancedMonitoring='PER_TOPIC_PER_BROKER');endpoints,original=active(api,arn)
     assert original['EnhancedMonitoring']=='PER_TOPIC_PER_BROKER'
+    cw=client(endpoint,'cloudwatch');config=settings(endpoints['BootstrapBrokerStringTls'],database.with_suffix('.msk')/'ca.crt')
+    admin=AdminClient(config)
+    admin.create_topics([NewTopic('initially-empty',num_partitions=1,replication_factor=2)],request_timeout=20,operation_timeout=15)['initially-empty'].result(timeout=25)
+    wait(lambda:checkpoint(database));sample(database);sample(database)
+    assert not cw.list_metrics(Namespace='AWS/Kafka',MetricName='MessagesInPerSec',Dimensions=[{'Name':'Topic','Value':'initially-empty'}])['Metrics']
+    send(config,'initially-empty',b'first production');sample(database)
+    assert max((p['Maximum'] for broker in range(2) for p in metrics(cw,'MessagesInPerSec',{'Cluster Name':'logged','Broker ID':str(broker),'Topic':'initially-empty'})),default=0)>0
     with sqlite3.connect(database) as db:
         db.execute("CREATE TRIGGER fail_monitoring BEFORE INSERT ON msk_operations BEGIN SELECT RAISE(ABORT,'injected monitoring write'); END")
     error('InternalError',update,api=api,arn=arn,EnhancedMonitoring='PER_BROKER')
