@@ -31,6 +31,7 @@ def test_terraform_secondary_ip_traffic_import_update_drift_restart_destroy(emul
     def output():
         return json.loads(subprocess.check_output([terraform, 'output', '-json'], cwd=work))['guests']['value']
 
+    standby = None
     run('init', '-lockfile=readonly')
     try:
         run('apply', '-auto-approve')
@@ -66,6 +67,21 @@ def test_terraform_secondary_ip_traffic_import_update_drift_restart_destroy(emul
             ec2.unassign_private_ip_addresses(NetworkInterfaceId=info['interface'], PrivateIpAddresses=[guests[0]['secondary']])
             run('apply', '-auto-approve')
             traffic()
+            owner = ec2.describe_network_interfaces(NetworkInterfaceIds=[info['interface']])['NetworkInterfaces'][0]
+            standby = ec2.create_network_interface(SubnetId=owner['SubnetId'])['NetworkInterface']['NetworkInterfaceId']
+            ec2.assign_private_ip_addresses(NetworkInterfaceId=standby, PrivateIpAddresses=[guests[0]['secondary']], AllowReassignment=True)
+            # The provider does not set AllowReassignment. It must report a real
+            # ownership conflict rather than silently stealing the address back.
+            conflict = subprocess.run([terraform, 'apply', '-input=false', '-no-color', '-auto-approve', *variables], cwd=work, capture_output=True, text=True, timeout=300)
+            assert conflict.returncode == 1 and 'InvalidIPAddress.InUse' in conflict.stdout + conflict.stderr
+            assert addresses(session, guests[0])['assigned'] == [guests[0]['PrivateIpAddress']]
+            probe(session, guests[1], guests[0]['secondary'], allowed=False)
+            ec2.delete_network_interface(NetworkInterfaceId=standby)
+            standby = None
+            run('apply', '-auto-approve')
+            assert [g['InstanceId'] for g in output()] == [g['InstanceId'] for g in guests]
+            assert addresses(session, guests[0])['interface'] == info['interface']
+            traffic()
             process.kill(); process.wait(timeout=15); start(emulator, vm_tools)
             for g, identity in zip(guests, identities):
                 assert json.loads(wait_application(g['PublicIpAddress'], ec2, g['InstanceId']))['identity'] == identity
@@ -76,6 +92,8 @@ def test_terraform_secondary_ip_traffic_import_update_drift_restart_destroy(emul
         assert not ec2.describe_volumes()['Volumes']
         assert not list(database.with_suffix('.ec2').iterdir())
     finally:
+        if standby:
+            ec2.delete_network_interface(NetworkInterfaceId=standby)
         # Stop any native guests if an assertion interrupts Terraform teardown.
         instances = [i['InstanceId'] for r in ec2.describe_instances()['Reservations'] for i in r['Instances'] if i['State']['Name'] != 'terminated']
         if instances:
