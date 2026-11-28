@@ -426,6 +426,33 @@ fn state(code: u32, name: &str) -> Value {
     json!({"code":code,"name":name})
 }
 
+// Called inside the launch transaction: saving the instance reserves its address.
+// Host forwards share one namespace across accounts, regions and private guests.
+fn allocate_local_address(db: &Connection, start: u32) -> Result<String, Error> {
+    let mut statement = db.prepare("SELECT json_extract(attributes,'$.localAddress') FROM ec2_resources WHERE kind='instance' AND json_extract(document,'$.instanceState.name') IS NOT 'terminated' AND json_type(attributes,'$.localAddress')='text'")?;
+    let used = statement
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<Result<std::collections::HashSet<_>, _>>()?;
+    const CAPACITY: u32 = 64 * 256 * 254;
+    let start = start % CAPACITY;
+    for offset in 0..CAPACITY {
+        let index = (start + offset) % CAPACITY;
+        let address = format!(
+            "127.{}.{}.{}",
+            64 + index / (256 * 254),
+            index / 254 % 256,
+            1 + index % 254
+        );
+        if !used.contains(&address) {
+            return Ok(address);
+        }
+    }
+    Err(Error::new(
+        "InsufficientAddressCapacity",
+        "The local instance address pool is exhausted",
+    ))
+}
+
 pub async fn handle(
     app: &Arc<App>,
     ctx: &Context,
@@ -654,13 +681,7 @@ async fn run(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<Value, Erro
             return Err(invalid("Instance placement differs from its subnet"));
         }
         let id = new_id("i");
-        let bytes = uuid::Uuid::new_v4().into_bytes();
-        let local_address = format!(
-            "127.{}.{}.{}",
-            64 + bytes[0] % 64,
-            bytes[1],
-            1 + bytes[2] % 254
-        );
+        let local_address = allocate_local_address(&tx, rand::random())?;
         if !created && spec.is_some_and(|s| s["AssociatePublicIpAddress"] == "true") {
             return Err(invalid(
                 "Cannot automatically assign a public address to an existing interface",
@@ -1960,5 +1981,117 @@ pub async fn monitor(app: Weak<App>) {
                 tracing::error!(%id,%error,"Cannot record VM exit");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_address_reservations_cover_scopes_states_restart_and_rollback() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join(".work/ec2-address-units")
+            .join(uuid::Uuid::new_v4().to_string());
+        let path = root.join("state.sqlite");
+        let store = aws_mock::Store::open(&path).unwrap();
+        let ctx = Context {
+            account: "123456789012".into(),
+            region: "us-east-1".into(),
+            endpoint: String::new(),
+            access_key: String::new(),
+            identity: None,
+        };
+        {
+            let mut db = store.lock().unwrap();
+            assert_eq!(allocate_local_address(&db, 0).unwrap(), "127.64.0.1");
+            // Even stopped and private instances retain host-forward addresses.
+            for (index, name) in [
+                "pending",
+                "running",
+                "stopping",
+                "stopped",
+                "shutting-down",
+                "terminated",
+            ]
+            .iter()
+            .enumerate()
+            {
+                let scope = Context {
+                    account: format!("{:012}", index),
+                    region: if index % 2 == 0 {
+                        "us-west-2"
+                    } else {
+                        "us-east-1"
+                    }
+                    .into(),
+                    ..ctx.clone()
+                };
+                save(
+                    &db,
+                    &scope,
+                    "instance",
+                    "i-same-id",
+                    &json!({"instanceState":{"name":name}}),
+                )
+                .unwrap();
+                save_attributes(
+                    &db,
+                    &scope,
+                    "i-same-id",
+                    &json!({"localAddress":format!("127.64.0.{}", index + 1)}),
+                )
+                .unwrap();
+            }
+            assert_eq!(allocate_local_address(&db, 0).unwrap(), "127.64.0.6");
+            // Allocation wraps within the instance pool and skips live reservations.
+            let last = 64 * 256 * 254 - 1;
+            assert_eq!(
+                allocate_local_address(&db, last).unwrap(),
+                "127.127.255.254"
+            );
+            save(
+                &db,
+                &ctx,
+                "instance",
+                "i-last",
+                &json!({"instanceState":{"name":"running"}}),
+            )
+            .unwrap();
+            save_attributes(
+                &db,
+                &ctx,
+                "i-last",
+                &json!({"localAddress":"127.127.255.254"}),
+            )
+            .unwrap();
+            assert_eq!(allocate_local_address(&db, last).unwrap(), "127.64.0.6");
+            let tx = db.transaction().unwrap();
+            let address = allocate_local_address(&tx, 0).unwrap();
+            save(
+                &tx,
+                &ctx,
+                "instance",
+                "i-rollback",
+                &json!({"instanceState":{"name":"pending"}}),
+            )
+            .unwrap();
+            save_attributes(&tx, &ctx, "i-rollback", &json!({"localAddress":address})).unwrap();
+            assert_eq!(allocate_local_address(&tx, 0).unwrap(), "127.64.0.7");
+            tx.rollback().unwrap();
+            assert_eq!(allocate_local_address(&db, 0).unwrap(), "127.64.0.6");
+        }
+        drop(store);
+        let store = aws_mock::Store::open(&path).unwrap();
+        {
+            let db = store.lock().unwrap();
+            assert_eq!(allocate_local_address(&db, 0).unwrap(), "127.64.0.6");
+            db.execute("UPDATE ec2_resources SET document=json_set(document,'$.instanceState.name','terminated') WHERE account='000000000000'", []).unwrap();
+            assert_eq!(allocate_local_address(&db, 0).unwrap(), "127.64.0.1");
+            db.execute("DROP TABLE ec2_resources", []).unwrap();
+            assert!(allocate_local_address(&db, 0).is_err());
+        }
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
     }
 }
