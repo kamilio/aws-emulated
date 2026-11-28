@@ -74,6 +74,11 @@ def test_live_scale_out_keeps_brokers_connections_data_and_offsets(emulator):
     assert all(set(partition.replicas)=={0,1,2,3} for partition in metadata.topics['four-replicas'].partitions.values())
     send(config,'durable',b'after-growth',producer=producer)
     send(config,'four-replicas',b'all-four')
+    # Added brokers also participate in the AWS topic-management control path.
+    api.create_topic(ClusterArn=arn,TopicName='managed-four',PartitionCount=4,ReplicationFactor=4)
+    assert api.describe_topic(ClusterArn=arn,TopicName='managed-four')['ReplicationFactor']==4
+    send(config,'managed-four',b'created through AWS after growth')
+    api.delete_topic(ClusterArn=arn,TopicName='managed-four')
     del producer,producer2,admin
     process.kill();process.wait(timeout=15);emulator(executable=os.environ.get('AWS_MOCK_MSK_BINARY'))
     restored=active(api,arn)

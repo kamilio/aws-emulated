@@ -144,7 +144,7 @@ def test_authenticated_lag_monitor_listener_and_restart(emulator,transport):
     assert value(cw,'SumOffsetLag',cluster=transport)==3
     before=broker_state(database)[0]
     advertised={broker.port for broker in admin.list_topics(timeout=10).brokers.values()}
-    assert not advertised.intersection(broker['monitor'] for broker in before)
+    assert not advertised.intersection(broker['control'] for broker in before)
     baseline=checkpoint(database)[1]['lag']
     process.kill();process.wait(timeout=15);emulator(executable=binary);restored,_=active(api,arn)
     assert {k:v for k,v in restored.items() if k!='ResponseMetadata'}=={k:v for k,v in endpoints.items() if k!='ResponseMetadata'}

@@ -136,12 +136,12 @@ def test_metric_schema_upgrade_and_cloudwatch_module_removal(emulator):
     kafka_roundtrip(config,'module-metrics',b'without CloudWatch')
     from test_msk_lag import commit, value
     commit(config,'reader','module-metrics',[0,0])
-    assert all(broker.get('monitor') is None for broker in broker_state(database)[0])
+    assert all(broker.get('control') is not None for broker in broker_state(database)[0])
     process.kill();process.wait(timeout=15);process,_,_=emulator(executable=binary);active(api,arn)
     initial=wait(lambda:checkpoint(database));assert initial[1]['brokers']
     sample(database)
     assert value(client(endpoint,'cloudwatch'),'SumOffsetLag',topic='module-metrics')==1
-    monitored=broker_state(database)[0];assert all(broker['monitor'] for broker in monitored)
+    monitored=broker_state(database)[0];assert all(broker['control'] for broker in monitored)
     assert api.get_bootstrap_brokers(ClusterArn=arn)['BootstrapBrokerStringTls']==endpoints['BootstrapBrokerStringTls']
     # Reopen the preceding schema. Its minute checkpoint must survive the new rate-baseline column.
     process.kill();process.wait(timeout=15)
@@ -164,7 +164,7 @@ def test_metric_schema_upgrade_and_cloudwatch_module_removal(emulator):
     import socket
     for broker in monitored:
         with socket.socket() as connection:
-            assert connection.connect_ex(('127.0.0.1',broker['monitor']))!=0
+            assert connection.connect_ex(('127.0.0.1',broker['control']))==0
     complete(api,update(api,arn,EnhancedMonitoring='PER_BROKER'))
     kafka_roundtrip(config,'omitted-metrics',b'Kafka still runs without CloudWatch')
     with sqlite3.connect(database) as db:assert db.execute('SELECT count(*) FROM cloudwatch_samples').fetchone()[0]==preserved

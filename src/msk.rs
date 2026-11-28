@@ -30,6 +30,8 @@ mod operations;
 mod policy;
 pub mod scram;
 mod serverless;
+mod topics;
+mod wire;
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Broker {
@@ -43,8 +45,8 @@ struct Broker {
     backend_iam: Option<u16>,
     rpc: u16,
     admin: u16,
-    #[serde(default)]
-    monitor: Option<u16>,
+    #[serde(default, alias = "monitor")]
+    control: Option<u16>,
 }
 
 struct BrokerProxies {
@@ -193,14 +195,12 @@ impl Brokers {
                 }
             }
             // This control listener is loopback-only and is never returned to AWS clients.
-            if cfg!(feature = "cloudwatch")
-                && let Some(port) = broker.monitor
-            {
-                config["redpanda"]["kafka_api"].as_array_mut().expect("listeners").push(json!({"name":"monitor","address":"127.0.0.1","port":port,"authentication_method":"none"}));
+            if let Some(port) = broker.control {
+                config["redpanda"]["kafka_api"].as_array_mut().expect("listeners").push(json!({"name":"control","address":"127.0.0.1","port":port,"authentication_method":"none"}));
                 config["redpanda"]["advertised_kafka_api"]
                     .as_array_mut()
                     .expect("listeners")
-                    .push(json!({"name":"monitor","address":"127.0.0.1","port":port}));
+                    .push(json!({"name":"control","address":"127.0.0.1","port":port}));
             }
             if cluster_tls {
                 config["redpanda"]["rpc_server_tls"] = json!({"enabled":true,"require_client_auth":true,"key_file":root.join("server.key"),"cert_file":root.join("server.crt"),"truststore_file":self.root.join("ca.crt")});
@@ -620,6 +620,9 @@ pub async fn handle(
         "UpdateClusterConfiguration" => operations::update(app, ctx, &input),
         "UpdateBrokerCount" => operations::scale(app, ctx, &input),
         "UpdateMonitoring" => logging::update(app, ctx, &input),
+        "CreateTopic" | "DescribeTopic" | "ListTopics" | "UpdateTopic" | "DeleteTopic" => {
+            topics::handle(app, ctx, action, &input).await
+        }
         "DeleteCluster" => {
             let arn = required(&input, "clusterArn")?;
             {
@@ -755,9 +758,7 @@ async fn create_cluster(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<
                 backend_iam: iam.then(|| allocate(loopback)).transpose()?,
                 rpc: allocate(loopback)?,
                 admin: allocate(loopback)?,
-                monitor: (cfg!(feature = "cloudwatch") && !serverless)
-                    .then(|| allocate(loopback))
-                    .transpose()?,
+                control: (!serverless).then(|| allocate(loopback)).transpose()?,
             });
         }
         info["clusterArn"] = json!(arn);
@@ -1579,16 +1580,16 @@ pub async fn restore(app: &App) -> Result<(), Error> {
                 pending,
             )
         };
+        let legacy_listener = brokers.contains("\"monitor\"");
         let mut brokers: Vec<Broker> = serde_json::from_str(&brokers)?;
-        if cfg!(feature = "cloudwatch")
-            && info["clusterType"] != "SERVERLESS"
-            && brokers.iter().any(|broker| broker.monitor.is_none())
+        if info["clusterType"] != "SERVERLESS"
+            && (legacy_listener || brokers.iter().any(|broker| broker.control.is_none()))
         {
             let mut reservations = Vec::new();
             for broker in &mut brokers {
-                if broker.monitor.is_none() {
+                if broker.control.is_none() {
                     let listener = TcpListener::bind(("127.0.0.1", 0)).map_err(runtime_error)?;
-                    broker.monitor = Some(listener.local_addr().map_err(runtime_error)?.port());
+                    broker.control = Some(listener.local_addr().map_err(runtime_error)?.port());
                     reservations.push(listener);
                 }
             }

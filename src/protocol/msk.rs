@@ -69,6 +69,23 @@ pub(super) fn request(method: &Method, uri: &Uri, body: &[u8]) -> Result<Option<
             input["clusterArn"] = json!(arn);
             "GetBootstrapBrokers"
         }
+        (method @ ("GET" | "POST"), ["v1", "clusters", arn, "topics"]) => {
+            input["clusterArn"] = json!(arn);
+            if method == "GET" {
+                "ListTopics"
+            } else {
+                "CreateTopic"
+            }
+        }
+        (method @ ("GET" | "PUT" | "DELETE"), ["v1", "clusters", arn, "topics", name]) => {
+            input["clusterArn"] = json!(arn);
+            input["topicName"] = json!(name);
+            match method {
+                "GET" => "DescribeTopic",
+                "PUT" => "UpdateTopic",
+                _ => "DeleteTopic",
+            }
+        }
         ("GET", ["v1", "clusters", arn, "nodes"]) => {
             input["clusterArn"] = json!(arn);
             "ListNodes"

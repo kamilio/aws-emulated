@@ -1,29 +1,7 @@
 //! Consumer offsets and group state read from the native Kafka control listener.
+use super::super::wire::request;
 use super::*;
-use kafka_protocol::{messages::*, protocol::Request};
-use std::time::Duration;
-use tokio::net::TcpStream;
-
-async fn request<Q: Request>(
-    brokers: &[Broker],
-    node: usize,
-    version: i16,
-    value: Q,
-) -> Result<Q::Response, Error> {
-    let port = brokers
-        .get(node)
-        .and_then(|broker| broker.monitor)
-        .ok_or_else(|| runtime_error("Missing broker monitoring listener"))?;
-    tokio::time::timeout(Duration::from_secs(5), async {
-        let mut socket = TcpStream::connect(("127.0.0.1", port))
-            .await
-            .map_err(runtime_error)?;
-        aws_mock::kafka_wire::exchange(&mut socket, "aws-emulated-msk-monitor", version, value)
-            .await
-    })
-    .await
-    .map_err(runtime_error)?
-}
+use kafka_protocol::messages::*;
 
 fn eligible(name: &str) -> bool {
     !name.is_empty()
