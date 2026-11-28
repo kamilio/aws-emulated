@@ -69,6 +69,11 @@ def test_snapshot_keeps_real_sql_roles_and_databases_after_source_deletion(emula
     # Store data in another database as well as the default application database.
     env = dict(os.environ, PGPASSWORD="local'pass\\word1", PGSSLMODE='verify-full', PGSSLROOTCERT=str(state.with_suffix('.rds')/'ca.crt'))
     subprocess.run([str(postgres/'psql'), '-X', '-v', 'ON_ERROR_STOP=1', '-h', instance['Endpoint']['Address'], '-p', str(instance['Endpoint']['Port']), '-U', 'developer', '-d', 'other', '-c', "CREATE TABLE second (value text); INSERT INTO second VALUES ('second database');"], env=env, check=True, capture_output=True)
+    for username in ['developer', 'rdsadmin']:
+        denied = tmp_path/('denied-'+username)
+        result = subprocess.run([str(postgres/'pg_basebackup'), '--host='+instance['Endpoint']['Address'], '--port='+str(instance['Endpoint']['Port']), '--username='+username, '--no-password', '--pgdata='+str(denied)], env=env, text=True, capture_output=True, timeout=10)
+        assert result.returncode != 0 and 'no pg_hba.conf entry for replication connection' in result.stderr, result.stderr
+        assert not (denied/'PG_VERSION').exists()
     doc = api.create_db_snapshot(DBSnapshotIdentifier='Checkpoint', DBInstanceIdentifier='APPLICATION')['DBSnapshot']
     assert doc['DBSnapshotIdentifier'] == 'checkpoint' and doc['Status'] == 'available'
     assert doc['PercentProgress'] == 100 and doc['SnapshotType'] == 'manual'
