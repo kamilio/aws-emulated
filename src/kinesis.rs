@@ -78,6 +78,37 @@ pub fn http(
     })
 }
 
+/// Acquire a consumer/shard for a network subscription or a local service reader.
+/// The caller validates the consumer and shard and commits ownership with its read state.
+pub(crate) fn claim_subscription(
+    db: &Connection,
+    consumer: &str,
+    stream: i64,
+    shard: &str,
+    token: &str,
+) -> Result<(), Error> {
+    let previous: Option<(String, f64)> = db
+        .query_row(
+            "SELECT token,created FROM kinesis_subscriptions WHERE consumer=?1 AND shard=?2",
+            params![consumer, shard],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    if let Some((owner, created)) = previous {
+        if owner == token {
+            return Ok(());
+        }
+        if now() - created < 5.0 {
+            return Err(Error::new(
+                "ResourceInUseException",
+                "This consumer already has a subscription to this shard; retry after five seconds",
+            ));
+        }
+    }
+    db.execute("INSERT INTO kinesis_subscriptions(consumer,stream,shard,token,created) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(consumer,shard) DO UPDATE SET token=excluded.token,created=excluded.created",params![consumer,stream,shard,token,now()])?;
+    Ok(())
+}
+
 /// End active shard subscriptions and refuse new ones before shutting down the HTTP server.
 /// Opening a new Store resets this process-local shutdown state.
 pub fn shutdown_subscriptions(store: &Store) {

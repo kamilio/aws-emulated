@@ -131,7 +131,7 @@ pub(super) fn record(
         "KinesisBatchInfo"
     };
     let width = if dynamodb { 21 } else { 56 };
-    json!({"version":"1.0","timestamp":chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis,true),"requestContext":{"requestId":uuid::Uuid::new_v4().to_string(),"functionArn":job.document["FunctionArn"],"condition":condition,"approximateInvokeCount":attempts},(batch_info):{"streamArn":job.document["EventSourceArn"],"shardId":shard,"startSequenceNumber":format!("{:0width$}",first.0),"endSequenceNumber":format!("{:0width$}",last.0),"approximateArrivalOfFirstRecord":timestamp(first.1),"approximateArrivalOfLastRecord":timestamp(last.1),"batchSize":records.len()}})
+    json!({"version":"1.0","timestamp":chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis,true),"requestContext":{"requestId":uuid::Uuid::new_v4().to_string(),"functionArn":job.document["FunctionArn"],"condition":condition,"approximateInvokeCount":attempts},(batch_info):{"streamArn":job.document["EventSourceArn"].as_str().unwrap_or_default().split("/consumer/").next().unwrap_or_default(),"shardId":shard,"startSequenceNumber":format!("{:0width$}",first.0),"endSequenceNumber":format!("{:0width$}",last.0),"approximateArrivalOfFirstRecord":timestamp(first.1),"approximateArrivalOfLastRecord":timestamp(last.1),"batchSize":records.len()}})
 }
 pub(super) fn save(
     db: &Connection,

@@ -385,6 +385,11 @@ fn ids(messages: &[Value]) -> HashSet<String> {
         .collect()
 }
 fn release_pending(_db: &Connection, _id: &str, document: &Value) -> Result<(), Error> {
+    #[cfg(feature = "kinesis")]
+    _db.execute(
+        "DELETE FROM kinesis_subscriptions WHERE token=?1",
+        [format!("lambda:{_id}")],
+    )?;
     if document["EventSourceArn"].as_str().is_some_and(|v| {
         v.contains(":kinesis:") || v.contains(":dynamodb:") || v.contains(":kafka:")
     }) {

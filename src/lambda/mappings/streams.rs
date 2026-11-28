@@ -378,6 +378,28 @@ pub(super) async fn run(job: &Mapping, store: &Store, runtimes: &Runtimes) -> Re
                     }
                 }
             }
+            #[cfg(feature = "kinesis")]
+            if !blocked
+                && let Some(consumer) = job.document["EventSourceArn"]
+                    .as_str()
+                    .filter(|v| v.contains(":kinesis:") && v.contains("/consumer/"))
+            {
+                match crate::kinesis::claim_subscription(
+                    &tx,
+                    consumer,
+                    stream,
+                    &candidate.0,
+                    &format!("lambda:{}", job.id),
+                ) {
+                    Ok(()) => {}
+                    Err(error) if error.code == "ResourceInUseException" => {
+                        tx.execute("UPDATE lambda_stream_shards SET next_poll=?3 WHERE mapping=?1 AND shard=?2",params![job.id,candidate.0,now()+1.0])?;
+                        tx.execute("UPDATE lambda_mappings SET document=json_set(document,'$.LastProcessingResult',?2) WHERE id=?1",params![job.id,format!("PROBLEM: {}",error.message)])?;
+                        blocked = true;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
             if !blocked {
                 selected = Some(candidate);
                 break;
@@ -425,6 +447,13 @@ pub(super) async fn run(job: &Mapping, store: &Store, runtimes: &Runtimes) -> Re
                 pending.clear();
             }
             let end = pending.pop();
+            #[cfg(feature = "kinesis")]
+            if closed && !remaining {
+                tx.execute(
+                    "DELETE FROM kinesis_subscriptions WHERE token=?1 AND shard=?2",
+                    params![format!("lambda:{}", job.id), shard],
+                )?;
+            }
             tx.execute("UPDATE lambda_stream_shards SET checkpoint=?3,done=?4,window_started=NULL,batch_end=?6,failures=0,next_poll=?5,pending=?7 WHERE mapping=?1 AND shard=?2",params![job.id,shard,checkpoint,closed&&!remaining,now()+0.2,end,serde_json::to_string(&pending)?])?;
             tx.execute(
                 "UPDATE lambda_mappings SET claimed=0,next_poll=?2 WHERE id=?1",

@@ -73,20 +73,7 @@ pub(super) fn subscribe(
         let tx = db.transaction()?;
         let consumer = consumers::load_consumer(&tx, ctx, &json!({"ConsumerARN":consumer_arn}))?;
         let after = records::starting_position(&tx, &consumer.stream, &iterator)?;
-        let created: Option<f64> = tx
-            .query_row(
-                "SELECT created FROM kinesis_subscriptions WHERE consumer=?1 AND shard=?2",
-                params![consumer.arn, shard],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if created.is_some_and(|at| now() - at < 5.0) {
-            return Err(Error::new(
-                "ResourceInUseException",
-                "This consumer already has a subscription to this shard; retry after five seconds",
-            ));
-        }
-        tx.execute("INSERT INTO kinesis_subscriptions(consumer,stream,shard,token,created) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(consumer,shard) DO UPDATE SET token=excluded.token,created=excluded.created",params![consumer.arn,consumer.stream.id,shard,token,now()])?;
+        claim_subscription(&tx, &consumer.arn, consumer.stream.id, &shard, &token)?;
         tx.commit()?;
         after
     };

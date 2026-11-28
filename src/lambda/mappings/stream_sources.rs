@@ -30,9 +30,14 @@ impl Source {
             let name = resource
                 .strip_prefix("stream/")
                 .ok_or_else(|| invalid("Invalid Kinesis stream ARN"))?;
-            db.query_row("SELECT id,document FROM kinesis_streams WHERE account=?1 AND region=?2 AND name=?3",params![ctx.account,ctx.region,name],|r|Ok((r.get(0)?,r.get(1)?))).optional()?
+            if let Some((name, _)) = name.split_once("/consumer/") {
+                db.query_row("SELECT s.id,s.document FROM kinesis_streams s JOIN kinesis_consumers c ON c.stream=s.id WHERE s.account=?1 AND s.region=?2 AND s.name=?3 AND c.arn=?4 AND json_extract(c.document,'$.ConsumerStatus')='ACTIVE'",params![ctx.account,ctx.region,name,arn],|r|Ok((r.get(0)?,r.get(1)?))).optional()?
+            } else {
+                db.query_row("SELECT id,document FROM kinesis_streams WHERE account=?1 AND region=?2 AND name=?3",params![ctx.account,ctx.region,name],|r|Ok((r.get(0)?,r.get(1)?))).optional()?
+            }
         };
-        let (id, doc) = row.ok_or_else(|| invalid("Source stream does not exist"))?;
+        let (id, doc) =
+            row.ok_or_else(|| invalid("Source stream or registered consumer does not exist"))?;
         Ok((
             if dynamodb {
                 Self::DynamoDb(id)
@@ -158,7 +163,7 @@ impl Source {
                 let key = row.get::<_, String>(2)?;
                 let data = row.get::<_, Vec<u8>>(3)?;
                 Ok(
-                    json!({"kinesis":{"kinesisSchemaVersion":"1.0","partitionKey":key,"sequenceNumber":format!("{seq:056}"),"data":base64::engine::general_purpose::STANDARD.encode(data),"approximateArrivalTimestamp":arrival},"eventSource":"aws:kinesis","eventVersion":"1.0","eventID":format!("{shard}:{seq:056}"),"eventName":"aws:kinesis:record","invokeIdentityArn":role,"awsRegion":job.ctx.region,"eventSourceARN":job.document["EventSourceArn"]}),
+                    json!({"kinesis":{"kinesisSchemaVersion":"1.0","partitionKey":key,"sequenceNumber":format!("{seq:056}"),"data":base64::engine::general_purpose::STANDARD.encode(data),"approximateArrivalTimestamp":arrival},"eventSource":"aws:kinesis","eventVersion":"1.0","eventID":format!("{shard}:{seq:056}"),"eventName":"aws:kinesis:record","invokeIdentityArn":role,"awsRegion":job.ctx.region,"eventSourceARN":required(&job.document,"EventSourceArn")?.split("/consumer/").next().expect("source")}),
                 )
             }
         }
