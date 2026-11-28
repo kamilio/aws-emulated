@@ -456,55 +456,93 @@ pub(super) fn available(doc: &mut Value) {
     doc["CacheParameterGroup"]["ParameterApplyStatus"] = json!("in-sync");
     doc["CacheNodes"][0]["CacheNodeStatus"] = json!("available");
 }
+async fn connection(caches: &Caches, doc: &Value) -> Result<BufReader<UnixStream>, Error> {
+    use std::os::fd::AsRawFd;
+    // /proc keeps the Unix socket address short even for long data paths.
+    let directory = fs::File::open(caches.directory(doc)?).map_err(runtime_error)?;
+    let socket = UnixStream::connect(format!(
+        "/proc/self/fd/{}/admin.sock",
+        directory.as_raw_fd()
+    ))
+    .await
+    .map_err(runtime_error)?;
+    let mut reader = BufReader::new(socket);
+    let mut credentials = vec![];
+    if let Some(password) = text(&doc["Local"]["Rbac"], "ControlPassword") {
+        credentials.push(vec![
+            "AUTH".into(),
+            super::rbac::CONTROL.into(),
+            password.into(),
+        ]);
+    }
+    let tokens = super::auth::control_tokens(doc);
+    let required_auth = !tokens.is_empty();
+    credentials.extend(tokens.into_iter().map(|token| vec!["AUTH".into(), token]));
+    if !credentials.is_empty() {
+        let mut authenticated = false;
+        for request_args in credentials {
+            reader
+                .get_mut()
+                .write_all(&request(&request_args))
+                .await
+                .map_err(runtime_error)?;
+            let mut response = String::new();
+            reader
+                .read_line(&mut response)
+                .await
+                .map_err(runtime_error)?;
+            if response == "+OK\r\n" {
+                authenticated = true;
+                break;
+            }
+        }
+        if !authenticated && required_auth {
+            return Err(runtime_error("Redis control authentication failed"));
+        }
+    }
+    Ok(reader)
+}
+pub(super) async fn acl_users(caches: &Caches, doc: &Value) -> Result<Vec<String>, Error> {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        let mut reader = connection(caches, doc).await?;
+        reader
+            .get_mut()
+            .write_all(&request(&["ACL".into(), "USERS".into()]))
+            .await
+            .map_err(runtime_error)?;
+        let mut line = String::new();
+        reader.read_line(&mut line).await.map_err(runtime_error)?;
+        let count = line
+            .strip_prefix('*')
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .filter(|n| *n <= 100_000)
+            .ok_or_else(|| runtime_error("Invalid Redis user list"))?;
+        let mut users = Vec::with_capacity(count);
+        for _ in 0..count {
+            line.clear();
+            reader.read_line(&mut line).await.map_err(runtime_error)?;
+            let length = line
+                .strip_prefix('$')
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                .filter(|n| *n < 65536)
+                .ok_or_else(|| runtime_error("Invalid Redis username length"))?;
+            let mut bytes = vec![0; length + 2];
+            reader.read_exact(&mut bytes).await.map_err(runtime_error)?;
+            bytes.truncate(length);
+            users.push(String::from_utf8(bytes).map_err(runtime_error)?);
+        }
+        Ok(users)
+    })
+    .await
+    .map_err(|_| runtime_error("Redis user list timed out"))?
+}
 pub(super) async fn command(
     caches: &Caches,
     doc: &Value,
     args: &[String],
 ) -> Result<Vec<u8>, Error> {
     tokio::time::timeout(Duration::from_secs(2), async {
-        use std::os::fd::AsRawFd;
-        // /proc keeps the Unix socket address short even for long data paths.
-        let directory = fs::File::open(caches.directory(doc)?).map_err(runtime_error)?;
-        let socket = UnixStream::connect(format!(
-            "/proc/self/fd/{}/admin.sock",
-            directory.as_raw_fd()
-        ))
-        .await
-        .map_err(runtime_error)?;
-        let mut reader = BufReader::new(socket);
-        let mut credentials = vec![];
-        if let Some(password) = text(&doc["Local"]["Rbac"], "ControlPassword") {
-            credentials.push(vec![
-                "AUTH".into(),
-                super::rbac::CONTROL.into(),
-                password.into(),
-            ]);
-        }
-        let tokens = super::auth::control_tokens(doc);
-        let required_auth = !tokens.is_empty();
-        credentials.extend(tokens.into_iter().map(|token| vec!["AUTH".into(), token]));
-        if !credentials.is_empty() {
-            let mut authenticated = false;
-            for request_args in credentials {
-                reader
-                    .get_mut()
-                    .write_all(&request(&request_args))
-                    .await
-                    .map_err(runtime_error)?;
-                let mut response = String::new();
-                reader
-                    .read_line(&mut response)
-                    .await
-                    .map_err(runtime_error)?;
-                if response == "+OK\r\n" {
-                    authenticated = true;
-                    break;
-                }
-            }
-            if !authenticated && required_auth {
-                return Err(runtime_error("Redis control authentication failed"));
-            }
-        }
+        let mut reader = connection(caches, doc).await?;
         reader
             .get_mut()
             .write_all(&request(args))

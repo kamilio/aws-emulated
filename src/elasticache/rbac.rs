@@ -11,7 +11,7 @@ const REPLICATION: &str = "__aws_mock_replication";
 const RESTRICTED: &str = "-acl|setuser -acl|deluser -acl|load -acl|save -config -debug -module -replconf -replicaof -slaveof -psync -sync -shutdown -save -bgsave -bgrewriteaof -migrate -cluster";
 
 pub(super) fn default_user(ctx: &Context) -> Value {
-    json!({"UserId":"default","UserName":"default","Engine":"redis","Status":"active","MinimumEngineVersion":"6.0","AccessString":"on ~* +@all","Authentication":{"Type":"no-password"},"ARN":arn(ctx,"user","default"),"Tags":{},"Local":{"PasswordHashes":[]}})
+    json!({"UserId":"default","UserName":"default","Engine":"redis","Status":"active","MinimumEngineVersion":"6.0","AccessString":"on ~* &* +@all","Authentication":{"Type":"no-password"},"ARN":arn(ctx,"user","default"),"Tags":{},"Local":{"PasswordHashes":[]}})
 }
 fn ids(input: &Value, key: &str) -> Result<Vec<String>, Error> {
     members(input, key)?
@@ -279,12 +279,35 @@ pub(super) fn handle(
                 }
                 values
             };
-            if members(input, "Filters")?.len() > 0 {
-                return Err(Error::unsupported("ElastiCache RBAC filters"));
-            }
             if let Some(engine) = text(input, "Engine") {
                 values
                     .retain(|v| text(v, "Engine").is_some_and(|v| v.eq_ignore_ascii_case(engine)));
+            }
+            let mut values = values
+                .into_iter()
+                .map(|v| project(db, ctx, kind, v))
+                .collect::<Result<Vec<_>, _>>()?;
+            for filter in members(input, "Filters")?.into_values() {
+                let property = required(&filter, "Name")?;
+                if kind != "user"
+                    || !matches!(
+                        property,
+                        "UserId"
+                            | "UserName"
+                            | "Engine"
+                            | "Status"
+                            | "AccessString"
+                            | "MinimumEngineVersion"
+                            | "ARN"
+                    )
+                {
+                    return Err(invalid("Invalid user filter name"));
+                }
+                let wanted = ids_raw(&filter, "Values")?;
+                if wanted.is_empty() || wanted.iter().any(|v| v.trim().is_empty()) {
+                    return Err(invalid("Filters require nonempty values"));
+                }
+                values.retain(|v| text(v, property).is_some_and(|s| wanted.iter().any(|v| v == s)));
             }
             values.sort_by_key(|v| {
                 v[format!("{key}Id")]
@@ -292,16 +315,7 @@ pub(super) fn handle(
                     .unwrap_or_default()
                     .to_owned()
             });
-            page(
-                ctx,
-                action,
-                input,
-                &format!("{key}s"),
-                values
-                    .into_iter()
-                    .map(|v| project(db, ctx, kind, v))
-                    .collect::<Result<Vec<_>, _>>()?,
-            )
+            page(ctx, action, input, &format!("{key}s"), values)
         }
         "CreateUserGroup" | "ModifyUserGroup" | "DeleteUserGroup" => {
             let id = identifier(input, "UserGroupId")?;
@@ -433,9 +447,6 @@ pub(super) async fn dispatch(
 // layer only protects password fields and applies managed-command restrictions.
 pub(super) fn rules(user: &Value) -> Result<Vec<String>, Error> {
     let access = required(user, "AccessString")?;
-    if access.len() > 16384 {
-        return Err(invalid("AccessString is too long"));
-    }
     let mut result = vec!["reset".into()];
     let mut selector = String::new();
     for part in access.split_ascii_whitespace() {
@@ -684,6 +695,21 @@ pub(super) async fn reconcile(
             available(doc);
             save_cluster(store, doc)?;
         }
+        if doc["Local"]["Rbac"]["Initialized"] != true {
+            // Unmanaged caches previously exposed ACL administration. Remove
+            // sessions that might have used either reserved identity before
+            // these private credentials were installed.
+            for name in [CONTROL, REPLICATION] {
+                if acl_users(caches, doc).await?.iter().any(|v| v == name) {
+                    command(
+                        caches,
+                        doc,
+                        &["CLIENT".into(), "KILL".into(), "USER".into(), name.into()],
+                    )
+                    .await?;
+                }
+            }
+        }
         for (name, password, permissions) in [
             (CONTROL, "ControlPassword", vec!["~*", "&*", "+@all"]),
             (
@@ -703,6 +729,8 @@ pub(super) async fn reconcile(
             args.extend(permissions.into_iter().map(str::to_owned));
             command(caches, doc, &args).await?;
         }
+        doc["Local"]["Rbac"]["Initialized"] = json!(true);
+        save_cluster(store, doc)?;
     }
     for doc in &docs {
         command(
@@ -731,27 +759,21 @@ pub(super) async fn reconcile(
                 ))
             })
             .collect::<Result<BTreeMap<_, _>, Error>>()?;
-        for (username, id) in &applied {
-            if desired.get(username) != Some(id) {
+        for username in acl_users(caches, doc).await? {
+            if matches!(username.as_str(), CONTROL | REPLICATION) {
+                continue;
+            }
+            if !desired.contains_key(&username) || applied.get(&username) != desired.get(&username)
+            {
                 if username == "default" {
                     command(
                         caches,
                         doc,
-                        &[
-                            "CLIENT".into(),
-                            "KILL".into(),
-                            "USER".into(),
-                            username.into(),
-                        ],
+                        &["CLIENT".into(), "KILL".into(), "USER".into(), username],
                     )
                     .await?;
                 } else {
-                    command(
-                        caches,
-                        doc,
-                        &["ACL".into(), "DELUSER".into(), username.into()],
-                    )
-                    .await?;
+                    command(caches, doc, &["ACL".into(), "DELUSER".into(), username]).await?;
                 }
             }
         }

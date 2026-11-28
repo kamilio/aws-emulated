@@ -288,7 +288,6 @@ async fn reconcile_group(
     bind_endpoints(caches, &group).await?;
     super::transport::reconcile(store, caches, live, &mut group).await?;
     super::auth::reconcile(store, caches, live, &mut group).await?;
-    super::rbac::reconcile(store, caches, live, &mut group).await?;
     let current = required(&group["Local"], "Primary")?.to_owned();
     let primary = load(&*store.lock()?, &ctx, "cluster", &current)?;
     if names.len() > 1
@@ -389,6 +388,7 @@ async fn reconcile_group(
     if let Some(endpoints) = caches.endpoints.lock().await.get(required(&group, "ARN")?) {
         endpoints.update(vec![primary_target], readers);
     }
+    super::rbac::reconcile(store, caches, live, &mut group).await?;
     remove_clusters(store, caches, live, &ctx, removing(&group)).await?;
     group["Local"]
         .as_object_mut()

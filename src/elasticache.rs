@@ -546,8 +546,8 @@ fn tags(input: &Value) -> Result<BTreeMap<String, String>, Error> {
 fn members(input: &Value, prefix: &str) -> Result<BTreeMap<usize, Value>, Error> {
     let member = match prefix {
         "Tags" => "Tag",
-        "Filters" => "Filter",
-        "Values" => "Value",
+        "Filters" => "member",
+        "Values" => "member",
         "ParameterNameValues" => "ParameterNameValue",
         "SubnetIds" => "SubnetIdentifier",
         "SecurityGroupIds" => "SecurityGroupId",

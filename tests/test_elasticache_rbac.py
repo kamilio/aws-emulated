@@ -6,7 +6,6 @@ import time
 
 import pytest
 from test_elasticache import runtime
-from test_elasticache_auth import NEW_TOKEN
 from test_elasticache_replication import create, ready, primary
 from test_elasticache_tls import TOKEN, connect, command
 from test_elasticache_transport import pids
@@ -140,22 +139,32 @@ def test_native_permissions_rotation_scaling_failover_and_restart(emulator):
     api.delete_user(UserId='app');api.delete_user(UserId='disabled')
 
 
-def test_attach_auth_group_delete_user_and_detach(emulator):
+@pytest.mark.parametrize("legacy_auth", [False, True])
+def test_attach_auth_group_delete_user_and_detach(emulator, legacy_auth):
     _, endpoint, database = emulator('--redis-server', str(runtime()), executable=os.environ.get('AWS_MOCK_ELASTICACHE_BINARY'))
     api=client(endpoint,'elasticache');users(api)
-    create(api,NumCacheClusters=2,TransitEncryptionEnabled=True,AuthToken=TOKEN)
+    create(api,NumCacheClusters=2,TransitEncryptionEnabled=True,**({'AuthToken':TOKEN} if legacy_auth else {}))
     group=ready(api);writer=group['NodeGroups'][0]['PrimaryEndpoint']
     ca=database.with_suffix('.elasticache')/'tls'/'ca.crt'
     with connect(writer,ca) as legacy:
-        assert command(legacy,'AUTH',TOKEN) == b'+OK'
+        if legacy_auth: assert command(legacy,'AUTH',TOKEN) == b'+OK'
+        assert command(legacy,'ACL','SETUSER','unmanaged','on','>'+TOKEN,'~*','+@all') == b'+OK'
+        assert command(legacy,'ACL','SETUSER','__aws_mock_control','on','>'+TOKEN,'~*','+@all') == b'+OK'
+        foreign_control=login(writer,ca,username='__aws_mock_control',password=TOKEN)
         assert command(legacy,'SET','app:key','migrated') == b'+OK'
         assert command(legacy,'WAIT','1','5000') == b':1'
-        failure('InvalidParameterCombination',api.modify_replication_group,ReplicationGroupId='replicated',UserGroupIdsToAdd=['applications'],ApplyImmediately=True)
-        api.modify_replication_group(ReplicationGroupId='replicated',UserGroupIdsToAdd=['applications'],AuthTokenUpdateStrategy='DELETE',ApplyImmediately=True)
+        if legacy_auth:
+            failure('InvalidParameterCombination',api.modify_replication_group,ReplicationGroupId='replicated',UserGroupIdsToAdd=['applications'],ApplyImmediately=True)
+        api.modify_replication_group(ReplicationGroupId='replicated',UserGroupIdsToAdd=['applications'],ApplyImmediately=True,**({'AuthTokenUpdateStrategy':'DELETE'} if legacy_auth else {}))
         group=ready(api)
         assert not group['AuthTokenEnabled']
+        try: assert command(foreign_control,'PING') != b'+PONG'
+        except (OSError,ConnectionError):pass
+        finally:foreign_control.close()
         try: assert command(legacy,'PING') != b'+PONG'
         except (OSError,ConnectionError): pass
+    with connect(writer,ca) as unmanaged:
+        assert command(unmanaged,'AUTH','unmanaged',TOKEN).startswith(b'-WRONGPASS')
     with login(writer,ca) as connection:
         assert command(connection,'GET','app:key') == b'migrated'
         api.delete_user(UserId='app');ready(api)
@@ -185,6 +194,7 @@ def test_selectors_membership_and_default_replacement_revoke_connections(emulato
         assert command(application,'CONFIG','GET','*').startswith(b'-NOPERM')
         assert command(application,'ACL','SETUSER','intruder','on','nopass').startswith(b'-NOPERM')
         assert command(default,'GET','app:key') == b'selectors'
+        assert command(default,'PUBLISH','arbitrary-channel','message') == b':0'
         user(api,'disabled',UserName='default',AccessString='off -@all',NoPasswordRequired=True)
         api.modify_user_group(UserGroupId='applications',UserIdsToRemove=['default'],UserIdsToAdd=['disabled'])
         ready(api)
@@ -236,6 +246,74 @@ def test_permission_update_resumes_after_interrupted_replica(emulator):
             assert command(connection,'SET','app:key','denied').startswith(b'-NOPERM')
         with connect(member['ReadEndpoint'],ca) as bad:
             assert command(bad,'AUTH','app',PASSWORD).startswith(b'-WRONGPASS')
+    api.delete_replication_group(ReplicationGroupId='replicated')
+    api.delete_user_group(UserGroupId='applications')
+    api.delete_user(UserId='app');api.delete_user(UserId='disabled')
+
+
+def test_user_filters_pagination_identifiers_and_password_boundaries(emulator):
+    _,endpoint,database=emulator('--redis-server',str(runtime()),executable=os.environ.get('AWS_MOCK_ELASTICACHE_BINARY'))
+    api=client(endpoint,'elasticache')
+    for index in range(21):
+        doc=user(api,f'Paged-{index:02}',UserName='shared-name',AccessString='off -@all',NoPasswordRequired=True)
+        assert doc['UserId']==f'paged-{index:02}'
+    doc=user(api,'Trailing-',AccessString='off -@all',NoPasswordRequired=True)
+    assert doc['UserId']=='trailing-'
+    for id in ['1bad','a--b','a'*41,'naïve']:
+        failure('InvalidParameterValue',user,api=api,name=id)
+    first=api.describe_users(MaxRecords=20)
+    second=api.describe_users(MaxRecords=20,Marker=first['Marker'])
+    assert len(first['Users'])==20 and len(second['Users'])==3 and 'Marker' not in second
+    assert len({u['UserId'] for u in first['Users']+second['Users']})==23
+    filters=[{'Name':'UserName','Values':['shared-name']},{'Name':'UserId','Values':['paged-01','paged-20']}]
+    assert [u['UserId'] for u in api.describe_users(Filters=filters)['Users']]==['paged-01','paged-20']
+    assert not api.describe_users(Filters=[{'Name':'Status','Values':['modifying']}])['Users']
+    failure('InvalidParameterValue',api.describe_users,Filters=[{'Name':'unknown','Values':['x']}])
+    failure('InvalidParameterValue',api.describe_users,Marker=first['Marker'],MaxRecords=20,Filters=filters)
+    assert [u['UserId'] for u in client(endpoint,'elasticache',account='222222222222').describe_users()['Users']]==['default']
+    for doc in first['Users']+second['Users']:
+        if doc['UserId']!='default':api.delete_user(UserId=doc['UserId'])
+    users(api)
+    create(api,NumCacheClusters=2,TransitEncryptionEnabled=True,UserGroupIds=['applications'])
+    group=ready(api);writer=group['NodeGroups'][0]['PrimaryEndpoint']
+    ca=database.with_suffix('.elasticache')/'tls'/'ca.crt'
+    for password in ['a'*16,'z'*128,'Readable password-123!']:
+        api.modify_user(UserId='app',Passwords=[password]);active(api)
+        with login(writer,ca,password=password) as connection:
+            assert command(connection,'SET','app:key','boundaries')==b'+OK'
+            assert command(connection,'WAIT','1','5000')==b':1'
+    api.delete_replication_group(ReplicationGroupId='replicated')
+    api.delete_user_group(UserGroupId='applications')
+    api.delete_user(UserId='app');api.delete_user(UserId='disabled')
+
+
+def test_permission_update_does_not_block_pending_native_failover(emulator):
+    process,endpoint,database=emulator('--redis-server',str(runtime()),executable=os.environ.get('AWS_MOCK_ELASTICACHE_BINARY'))
+    api=client(endpoint,'elasticache');users(api)
+    create(api,NumCacheClusters=2,TransitEncryptionEnabled=True,UserGroupIds=['applications'])
+    group=ready(api);writer=group['NodeGroups'][0]['PrimaryEndpoint']
+    ca=database.with_suffix('.elasticache')/'tls'/'ca.crt'
+    with login(writer,ca) as connection:
+        assert command(connection,'SET','app:key','promotion')==b'+OK'
+        assert command(connection,'WAIT','1','5000')==b':1'
+    previous=primary(group);selected=next(name for name in group['MemberClusters'] if name!=previous)
+    # Permission and failover intent can both be durable while native nodes
+    # still have the old roles. Keep Redis running to reproduce that checkpoint.
+    os.kill(process.pid,signal.SIGSTOP)
+    try:
+        with sqlite3.connect(database) as db:
+            doc=json.loads(db.execute("SELECT document FROM elasticache_resources WHERE kind='replicationgroup'").fetchone()[0])
+            doc['Local'].update(Primary=selected,PreviousPrimary=previous,RbacUpdating=True)
+            doc['Status']='modifying'
+            db.execute("UPDATE elasticache_resources SET document=? WHERE kind='replicationgroup'",[json.dumps(doc)])
+            db.execute("UPDATE elasticache_resources SET document=json_set(document,'$.AccessString','on ~app:* -@all +get') WHERE kind='user' AND name='app'")
+    finally:os.kill(process.pid,signal.SIGCONT)
+    group=ready(api,previous=previous)
+    assert primary(group)==selected
+    for member in group['NodeGroups'][0]['NodeGroupMembers']:
+        with login(member['ReadEndpoint'],ca) as connection:
+            assert command(connection,'GET','app:key')==b'promotion'
+            assert command(connection,'SET','app:key','denied').startswith(b'-NOPERM')
     api.delete_replication_group(ReplicationGroupId='replicated')
     api.delete_user_group(UserGroupId='applications')
     api.delete_user(UserId='app');api.delete_user(UserId='disabled')
