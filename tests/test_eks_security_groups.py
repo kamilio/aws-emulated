@@ -124,12 +124,14 @@ def test_native_workers_and_dependency_safe_cleanup(runtime,emulator,tmp_path):
     defaults(ec2,cluster)
     with sqlite3.connect(database) as db:db.execute("UPDATE ec2_resources SET attributes=json_set(attributes,'$.eksCluster',?) WHERE id=?",[owner,identity])
     eventually(lambda:any('network interface' in x['message'] for x in api.describe_cluster(name='app')['cluster']['health']['issues']))
+    issue=api.describe_cluster(name='app')['cluster']['health']['issues'][0]
+    assert issue['code']=='ConfigurationConflict' and issue['resourceIds']==[identity]
     defaults(ec2,cluster)
     assert ec2.describe_network_interfaces(NetworkInterfaceIds=[external])['NetworkInterfaces']
     with sqlite3.connect(database) as db:
         db.execute("CREATE TRIGGER fail_group_delete BEFORE DELETE ON ec2_resources WHEN OLD.kind='security-group' BEGIN SELECT RAISE(FAIL,'injected group deletion failure'); END")
     ec2.delete_network_interface(NetworkInterfaceId=external)
-    eventually(lambda:any(x['message']=='Database operation failed' for x in api.describe_cluster(name='app')['cluster']['health']['issues']) and 'injected group deletion failure' in (tmp_path/'server.log').read_text())
+    eventually(lambda:any(x['code']=='InternalFailure' and x['resourceIds']==[identity] and x['message']=='Database operation failed' for x in api.describe_cluster(name='app')['cluster']['health']['issues']) and 'injected group deletion failure' in (tmp_path/'server.log').read_text())
     defaults(ec2,cluster)
     # A checkpoint failure after group deletion must roll its rules back as well.
     with sqlite3.connect(database) as db:
@@ -171,5 +173,10 @@ def test_upgrade_attaches_group_without_replacing_native_workers(runtime,emulato
     instance=ec2.describe_instances(InstanceIds=[iid])['Reservations'][0]['Instances'][0]
     assert [g['GroupId'] for g in instance['SecurityGroups']]==[identity]
     assert [g['GroupId'] for g in instance['NetworkInterfaces'][0]['Groups']]==[identity]
+    eni=ec2.describe_network_interfaces(NetworkInterfaceIds=[instance['NetworkInterfaces'][0]['NetworkInterfaceId']])['NetworkInterfaces'][0]
+    assert [g['GroupId'] for g in eni['Groups']]==[identity]
+    asg=api.describe_nodegroup(clusterName='app',nodegroupName='workers')['nodegroup']['resources']['autoScalingGroups'][0]['name']
+    template=client(endpoint,'autoscaling').describe_auto_scaling_groups(AutoScalingGroupNames=[asg])['AutoScalingGroups'][0]['LaunchTemplate']['LaunchTemplateId']
+    assert ec2.describe_launch_template_versions(LaunchTemplateId=template,Versions=['1'])['LaunchTemplateVersions'][0]['LaunchTemplateData']['SecurityGroupIds']==[identity]
     api.delete_nodegroup(clusterName='app',nodegroupName='workers');group_wait(api,status='DELETED')
     api.delete_cluster(name='app');wait(api,'DELETED')
