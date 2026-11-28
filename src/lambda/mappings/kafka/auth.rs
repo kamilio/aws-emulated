@@ -115,6 +115,7 @@ fn mac(key: &[u8], data: &[u8]) -> Vec<u8> {
 async fn exchange(socket: &mut TcpStream, message: String) -> Result<String, Error> {
     let response = wire::exchange(
         socket,
+        "aws-emulated-lambda",
         1,
         SaslAuthenticateRequest::default().with_auth_bytes(message.into_bytes().into()),
     )
@@ -139,6 +140,7 @@ pub(super) async fn authenticate(
 ) -> Result<(), Error> {
     let response = wire::exchange(
         socket,
+        "aws-emulated-lambda",
         1,
         SaslHandshakeRequest::default().with_mechanism("SCRAM-SHA-512".into()),
     )

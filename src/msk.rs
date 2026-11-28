@@ -43,6 +43,8 @@ struct Broker {
     backend_iam: Option<u16>,
     rpc: u16,
     admin: u16,
+    #[serde(default)]
+    monitor: Option<u16>,
 }
 
 struct BrokerProxies {
@@ -189,6 +191,16 @@ impl Brokers {
                         .push(json!({"name":name,"address":"127.0.0.1","port":backend,"authentication_method":if name=="scram" {"sasl"} else {"none"}}));
                     config["redpanda"]["advertised_kafka_api"].as_array_mut().expect("listeners").push(json!({"name":name,"address":self.host.trim_matches(['[',']']),"port":port}));
                 }
+            }
+            // This control listener is loopback-only and is never returned to AWS clients.
+            if cfg!(feature = "cloudwatch")
+                && let Some(port) = broker.monitor
+            {
+                config["redpanda"]["kafka_api"].as_array_mut().expect("listeners").push(json!({"name":"monitor","address":"127.0.0.1","port":port,"authentication_method":"none"}));
+                config["redpanda"]["advertised_kafka_api"]
+                    .as_array_mut()
+                    .expect("listeners")
+                    .push(json!({"name":"monitor","address":"127.0.0.1","port":port}));
             }
             if cluster_tls {
                 config["redpanda"]["rpc_server_tls"] = json!({"enabled":true,"require_client_auth":true,"key_file":root.join("server.key"),"cert_file":root.join("server.crt"),"truststore_file":self.root.join("ca.crt")});
@@ -743,6 +755,9 @@ async fn create_cluster(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<
                 backend_iam: iam.then(|| allocate(loopback)).transpose()?,
                 rpc: allocate(loopback)?,
                 admin: allocate(loopback)?,
+                monitor: (cfg!(feature = "cloudwatch") && !serverless)
+                    .then(|| allocate(loopback))
+                    .transpose()?,
             });
         }
         info["clusterArn"] = json!(arn);
@@ -1564,7 +1579,24 @@ pub async fn restore(app: &App) -> Result<(), Error> {
                 pending,
             )
         };
-        let brokers: Vec<Broker> = serde_json::from_str(&brokers)?;
+        let mut brokers: Vec<Broker> = serde_json::from_str(&brokers)?;
+        if cfg!(feature = "cloudwatch")
+            && info["clusterType"] != "SERVERLESS"
+            && brokers.iter().any(|broker| broker.monitor.is_none())
+        {
+            let mut reservations = Vec::new();
+            for broker in &mut brokers {
+                if broker.monitor.is_none() {
+                    let listener = TcpListener::bind(("127.0.0.1", 0)).map_err(runtime_error)?;
+                    broker.monitor = Some(listener.local_addr().map_err(runtime_error)?.port());
+                    reservations.push(listener);
+                }
+            }
+            app.store.lock()?.execute(
+                "UPDATE msk_clusters SET brokers=?1 WHERE arn=?2",
+                params![serde_json::to_string(&brokers)?, arn],
+            )?;
+        }
         let result = app
             .brokers
             .start(&app.store, &arn, &brokers, &properties, &info, 0)

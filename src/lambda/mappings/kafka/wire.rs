@@ -1,14 +1,8 @@
 use super::super::*;
-use bytes::{Buf, BytesMut};
-use kafka_protocol::{
-    messages::*,
-    protocol::{Decodable, Encodable, HeaderVersion, Request},
-};
+pub(super) use crate::kafka_wire::exchange;
+use kafka_protocol::{messages::*, protocol::Request};
 use std::time::Duration;
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpStream,
-};
+use tokio::net::TcpStream;
 
 pub(super) struct Client<'a> {
     pub brokers: &'a [Value],
@@ -58,7 +52,7 @@ impl Client<'_> {
             if let Some((username, password)) = &self.credentials {
                 super::auth::authenticate(&mut socket, username, password).await?;
             }
-            exchange(&mut socket, version, value).await
+            exchange(&mut socket, "aws-emulated-lambda", version, value).await
         })
         .await
         .map_err(|_| failure("Request timed out"))?
@@ -254,42 +248,4 @@ impl Client<'_> {
             .ok_or_else(|| failure("Partition missing from commit response"))?;
         check(result.error_code)
     }
-}
-
-pub(super) async fn exchange<Q: Request>(
-    socket: &mut TcpStream,
-    version: i16,
-    value: Q,
-) -> Result<Q::Response, Error> {
-    let mut bytes = BytesMut::new();
-    RequestHeader::default()
-        .with_request_api_key(Q::KEY)
-        .with_request_api_version(version)
-        .with_correlation_id(1)
-        .with_client_id(Some("aws-emulated-lambda".into()))
-        .encode(&mut bytes, Q::header_version(version))
-        .map_err(failure)?;
-    value.encode(&mut bytes, version).map_err(failure)?;
-    socket
-        .write_i32(i32::try_from(bytes.len()).map_err(failure)?)
-        .await
-        .map_err(failure)?;
-    socket.write_all(&bytes).await.map_err(failure)?;
-    let length = socket.read_i32().await.map_err(failure)?;
-    if !(4..=128 * 1024 * 1024).contains(&length) {
-        return Err(failure("Invalid response size"));
-    }
-    let mut response = vec![0; length as usize];
-    socket.read_exact(&mut response).await.map_err(failure)?;
-    let mut response = bytes::Bytes::from(response);
-    let header = ResponseHeader::decode(&mut response, Q::Response::header_version(version))
-        .map_err(failure)?;
-    if header.correlation_id != 1 {
-        return Err(failure("Response correlation mismatch"));
-    }
-    let value = Q::Response::decode(&mut response, version).map_err(failure)?;
-    if response.has_remaining() {
-        return Err(failure("Unexpected response bytes"));
-    }
-    Ok(value)
 }

@@ -248,7 +248,7 @@ pub fn publish_metrics(
             &json!({"Namespace":"AWS/Kafka","MetricData":batch}),
         )?;
     }
-    tx.execute("INSERT INTO msk_metric_checkpoints(cluster,slot,sample) VALUES(?1,?2,?3) ON CONFLICT(cluster) DO UPDATE SET slot=excluded.slot,sample=excluded.sample",params![arn,slot,json!({"brokers":sample["brokers"]}).to_string()])?;
+    tx.execute("INSERT INTO msk_metric_checkpoints(cluster,slot,sample) VALUES(?1,?2,?3) ON CONFLICT(cluster) DO UPDATE SET slot=excluded.slot,sample=excluded.sample",params![arn,slot,json!({"brokers":sample["brokers"],"lag":sample["lag"]}).to_string()])?;
     tx.commit()?;
     Ok(())
 }

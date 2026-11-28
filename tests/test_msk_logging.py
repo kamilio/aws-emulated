@@ -168,7 +168,7 @@ def test_invalid_logging_and_failed_monitoring_updates_leave_state_unchanged(emu
     api, arn = create(endpoint); _, first = active(api, arn)
     for request, code in [({'LoggingInfo': logging('missing')}, 'BadRequestException'),
             ({'LoggingInfo': {'BrokerLogs': {'S3': {'Enabled': True, 'Bucket': 'unsupported'}}}}, 'NotImplemented'),
-            ({'EnhancedMonitoring': 'PER_TOPIC_PER_PARTITION'}, 'NotImplemented'),
+            ({'EnhancedMonitoring': 'UNKNOWN'}, 'BadRequestException'),
             ({'OpenMonitoring': {'Prometheus': {'NodeExporter': {'EnabledInBroker': True}}}}, 'NotImplemented')]:
         error(code, update, api=api, arn=arn, **request)
     assert api.describe_cluster(ClusterArn=arn)['ClusterInfo']['CurrentVersion'] == first['CurrentVersion']

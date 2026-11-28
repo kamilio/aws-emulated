@@ -203,6 +203,9 @@ pub(super) fn scale(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<Valu
                     .transpose()?,
                 rpc: allocate(loopback)?,
                 admin: allocate(loopback)?,
+                monitor: cfg!(feature = "cloudwatch")
+                    .then(|| allocate(loopback))
+                    .transpose()?,
             });
         }
         let properties = configuration_properties(&tx, ctx, info.get("configurationInfo"))?;

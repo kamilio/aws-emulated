@@ -73,6 +73,8 @@ pub mod rds;
 pub mod tls;
 
 #[cfg(feature = "msk")]
+pub mod kafka_wire;
+#[cfg(feature = "msk")]
 pub mod msk_storage;
 
 #[cfg(feature = "autoscaling")]

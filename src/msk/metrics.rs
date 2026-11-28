@@ -1,4 +1,5 @@
 use super::{App, Broker, Context, Error, runtime_error};
+mod lag;
 use rusqlite::params;
 use serde_json::{Value, json};
 use std::{
@@ -213,7 +214,9 @@ fn broker_metrics(
             result.push(datum(target, unit, topics.values().sum(), dimensions));
         }
         // AWS exposes per-topic byte rates at DEFAULT, and per-topic message rates at PER_TOPIC_PER_BROKER.
-        if target != "MessagesInPerSec" || level == "PER_TOPIC_PER_BROKER" {
+        if target != "MessagesInPerSec"
+            || matches!(level, "PER_TOPIC_PER_BROKER" | "PER_TOPIC_PER_PARTITION")
+        {
             for (topic, value) in topics {
                 if target == "MessagesInPerSec" && !active_topics.contains(topic) {
                     continue;
@@ -344,8 +347,12 @@ pub(super) async fn tick(app: &App) -> Result<(), Error> {
             data.push(datum("ActiveControllerCount","Count",controllers,&cluster_dimensions));
             data.push(datum("GlobalTopicCount","Count",topics.len() as f64,&cluster_dimensions));
             data.push(datum("GlobalPartitionCount","Count",partitions.len() as f64,&cluster_dimensions));
+            let lag = match lag::collect(&brokers,super::required(&info,"clusterName")?,level,&previous["lag"]).await {
+                Ok((mut samples,checkpoint)) => {data.append(&mut samples);checkpoint},
+                Err(error) => {tracing::warn!(%arn,%error,"Cannot sample MSK consumer lag");json!({})},
+            };
             let ctx = Context { account,region,endpoint:app.endpoint.clone(),identity:None,access_key:String::new() };
-            aws_mock::msk_storage::publish_metrics(&app.store,&ctx,&arn,super::required(&info,"currentVersion")?,slot,&json!({"bytes":bytes,"data":data,"brokers":checkpoints}))
+            aws_mock::msk_storage::publish_metrics(&app.store,&ctx,&arn,super::required(&info,"currentVersion")?,slot,&json!({"bytes":bytes,"data":data,"brokers":checkpoints,"lag":lag}))
         }.await;
         if let Err(error) = result {
             tracing::warn!(%arn,%error,"Cannot sample MSK broker metrics");
