@@ -784,11 +784,9 @@ pub async fn dispatch(
                     "Cache must be available",
                 ));
             }
-            if !boolean(input, "ApplyImmediately", false)? {
-                return Err(Error::unsupported(
-                    "Deferred cache updates; set ApplyImmediately=true",
-                ));
-            }
+            // Supported settings are immediate; engine/node-type changes are
+            // still rejected below. Keep validating the caller's boolean.
+            boolean(input, "ApplyImmediately", false)?;
             for (key, value) in input.as_object().expect("query") {
                 match key.as_str() {
                     "Action" | "Version" | "CacheClusterId" | "ApplyImmediately" => {}

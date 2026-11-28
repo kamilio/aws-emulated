@@ -726,9 +726,16 @@ fn modify(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error>
             "Group must be available",
         ));
     }
-    if !boolean(input, "ApplyImmediately", false)? {
+    if !boolean(input, "ApplyImmediately", false)?
+        && input.as_object().expect("query").keys().any(|key| {
+            matches!(key.as_str(), "AutomaticFailoverEnabled" | "AuthToken" | "AuthTokenUpdateStrategy"
+                | "RemoveUserGroups" | "TransitEncryptionEnabled" | "TransitEncryptionMode")
+                || key.starts_with("UserGroupIdsToAdd.member.")
+                || key.starts_with("UserGroupIdsToRemove.member.")
+        })
+    {
         return Err(Error::unsupported(
-            "Deferred replication updates; set ApplyImmediately=true",
+            "Deferred replication authentication, transport or failover updates; set ApplyImmediately=true",
         ));
     }
     let mut clusters = cluster_names(&group)?
