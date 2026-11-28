@@ -104,7 +104,7 @@ def test_elasticache_real_replication_stable_endpoints_and_failover(emulator):
 def test_elasticache_replication_validation_is_atomic_and_scoped(emulator):
     _, endpoint, _ = emulator('--redis-server', str(runtime()))
     api = client(endpoint, 'elasticache')
-    for values in [{'NumCacheClusters': 1}, {'MultiAZEnabled': True, 'AutomaticFailoverEnabled': False}, {'ClusterMode': 'enabled'}, {'TransitEncryptionEnabled': True, 'TransitEncryptionMode': 'preferred'}, {'NumCacheClusters': 7}, {'PreferredCacheClusterAZs': ['us-east-1a']}, {'PreferredCacheClusterAZs': ['us-east-1a'] * 3}]:
+    for values in [{'NumCacheClusters': 1}, {'MultiAZEnabled': True, 'AutomaticFailoverEnabled': False}, {'ClusterMode': 'enabled'}, {'TransitEncryptionEnabled': True, 'TransitEncryptionMode': 'unknown'}, {'NumCacheClusters': 7}, {'PreferredCacheClusterAZs': ['us-east-1a']}, {'PreferredCacheClusterAZs': ['us-east-1a'] * 3}]:
         with pytest.raises(ClientError):
             create(api, **values)
         assert api.describe_replication_groups()['ReplicationGroups'] == []

@@ -61,6 +61,20 @@ fn synced(info: &BTreeMap<String, String>) -> bool {
             .get("master_sync_in_progress")
             .is_some_and(|v| v == "0")
 }
+pub(super) async fn wait_synced(caches: &Caches, doc: &Value) -> Result<(), Error> {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if synced(&info(caches, doc).await?) && persisted(caches, doc).await? {
+            return Ok(());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(runtime_error(
+                "Redis replica is still synchronizing after TLS migration",
+            ));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
 async fn bind_endpoints(caches: &Caches, group: &Value) -> Result<(), Error> {
     let arn = required(group, "ARN")?;
     let mut endpoints = caches.endpoints.lock().await;
@@ -192,6 +206,11 @@ async fn remove_clusters(
             Err(e) if e.status == StatusCode::NOT_FOUND => continue,
             Err(e) => return Err(e),
         };
+        caches
+            .transports
+            .lock()
+            .await
+            .remove(required(&doc["Local"], "Id")?);
         if let Some(mut child) = live.remove(required(&doc["Local"], "Id")?) {
             stop_child(&mut child).await;
         }
@@ -251,6 +270,11 @@ async fn reconcile_group(
             .remove(required(&group, "ARN")?);
         for name in names {
             let mut doc = load(&*store.lock()?, &ctx, "cluster", &name)?;
+            caches
+                .transports
+                .lock()
+                .await
+                .remove(required(&doc["Local"], "Id")?);
             if let Some(mut child) = live.remove(required(&doc["Local"], "Id")?) {
                 stop_child(&mut child).await;
             }
@@ -262,6 +286,7 @@ async fn reconcile_group(
         return Ok(());
     }
     bind_endpoints(caches, &group).await?;
+    super::transport::reconcile(store, caches, live, &mut group).await?;
     super::auth::reconcile(store, caches, live, &mut group).await?;
     let current = required(&group["Local"], "Primary")?.to_owned();
     let primary = load(&*store.lock()?, &ctx, "cluster", &current)?;
@@ -695,7 +720,9 @@ fn modify(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error>
             | "ReplicationGroupId"
             | "ApplyImmediately"
             | "AuthToken"
-            | "AuthTokenUpdateStrategy" => {}
+            | "AuthTokenUpdateStrategy"
+            | "TransitEncryptionEnabled"
+            | "TransitEncryptionMode" => {}
             "ReplicationGroupDescription" => {
                 group["Description"] = json!(description(input, key)?);
             }
@@ -763,6 +790,7 @@ fn modify(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error>
             "Automatic failover requires replicas; Multi-AZ requires enabled failover and multiple availability zones",
         ));
     }
+    super::transport::modify(&mut group, &mut clusters, input)?;
     super::auth::modify(&mut group, &mut clusters, input)?;
     for doc in clusters {
         save(db, ctx, "cluster", required(&doc, "CacheClusterId")?, &doc)?;

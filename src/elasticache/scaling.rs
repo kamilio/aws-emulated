@@ -177,6 +177,13 @@ pub(super) fn change(
                 .as_u64()
                 .expect("port") as u16;
             doc["CacheNodes"][0]["Endpoint"]["Address"] = json!(allocate_address(port)?);
+            if doc["Local"].get("Transport").is_some() {
+                doc["Local"]
+                    .as_object_mut()
+                    .expect("local state")
+                    .remove("Transport");
+                super::transport::prepare(&mut doc)?;
+            }
             save(db, ctx, "cluster", &name, &doc)?;
             group["NodeGroups"][0]["NodeGroupMembers"].as_array_mut().expect("members").push(json!({
                 "CacheClusterId":name,"CacheNodeId":"0001","ReadEndpoint":doc["CacheNodes"][0]["Endpoint"],

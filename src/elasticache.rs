@@ -10,6 +10,7 @@ mod endpoints;
 mod replication;
 mod runtime;
 mod scaling;
+mod transport;
 pub use runtime::{Caches, dispatch};
 mod protocol;
 pub use protocol::{respond, router};

@@ -19,6 +19,7 @@ pub struct Caches {
     executable: PathBuf,
     root: PathBuf,
     pub(super) children: Mutex<HashMap<String, Child>>,
+    pub(super) transports: Mutex<HashMap<String, super::transport::Listener>>,
     pub(super) endpoints: Mutex<HashMap<String, super::endpoints::Endpoints>>,
 }
 impl Caches {
@@ -35,6 +36,7 @@ impl Caches {
             root: fs::canonicalize(root)?,
             children: Mutex::new(HashMap::new()),
             endpoints: Mutex::new(HashMap::new()),
+            transports: Mutex::new(HashMap::new()),
         })
     }
     pub(super) fn directory(&self, doc: &Value) -> Result<PathBuf, Error> {
@@ -92,30 +94,15 @@ impl Caches {
         let mut config = format!(
             "daemonize no\nsupervised no\nbind {}\nport {}\nprotected-mode yes\ndir {}\npidfile {}\nlogfile \"\"\nappendonly yes\nappendfsync always\nsave \"\"\nmaxmemory 134217728\n",
             required(&node["Endpoint"], "Address")?,
-            node["Endpoint"]["Port"],
+            super::transport::ports(doc)?.0,
             json!(directory.to_string_lossy()),
             json!(directory.join("redis.pid").to_string_lossy())
         );
         config.push_str("repl-diskless-sync-delay 0\nshutdown-on-sigterm force now\nunixsocket admin.sock\nunixsocketperm 700\n");
         if doc["TransitEncryptionEnabled"] == true {
-            let mut hosts = vec![required(&node["Endpoint"], "Address")?.to_owned()];
-            if let Some(replication) = text(doc, "ReplicationGroupId") {
-                let topology = load(&*store.lock()?, &ctx, "replicationgroup", replication)?;
-                for key in ["PrimaryEndpoint", "ReaderEndpoint"] {
-                    hosts.push(required(&topology["NodeGroups"][0][key], "Address")?.to_owned());
-                }
+            for (key, value) in self.tls_settings(store, doc).await? {
+                config.push_str(&format!("{key} {}\n", json!(value)));
             }
-            let authority = self.root.join("tls");
-            private_directory(&authority).map_err(runtime_error)?;
-            crate::tls::ensure_certificate_for_hosts(
-                &authority,
-                &directory,
-                &hosts.iter().map(String::as_str).collect::<Vec<_>>(),
-            )
-            .await?;
-            config.push_str(&format!("port 0\ntls-port {}\ntls-cert-file {}\ntls-key-file {}\ntls-ca-cert-file {}\ntls-auth-clients no\ntls-replication yes\n",
-                node["Endpoint"]["Port"], json!(directory.join("server.crt").to_string_lossy()),
-                json!(directory.join("server.key").to_string_lossy()), json!(authority.join("ca.crt").to_string_lossy())));
         }
         if let Some(token) = text(&doc["Local"], "AuthToken") {
             config.push_str("user default on ~* &* +@all");
@@ -183,6 +170,7 @@ impl Caches {
                     .any(|line| line == format!("process_id:{pid}"))
                 && manifest.exists()
             {
+                super::transport::bind(self, doc).await?;
                 live.insert(id.into(), child);
                 return Ok(true);
             }
@@ -190,6 +178,54 @@ impl Caches {
         }
         stop_child(&mut child).await;
         Err(runtime_error("Redis did not become ready"))
+    }
+    pub(super) async fn tls_settings(
+        &self,
+        store: &Store,
+        doc: &Value,
+    ) -> Result<Vec<(String, String)>, Error> {
+        let directory = self.directory(doc)?;
+        let mut hosts = vec![required(&doc["CacheNodes"][0]["Endpoint"], "Address")?.to_owned()];
+        if let Some(replication) = text(doc, "ReplicationGroupId") {
+            let topology = load(
+                &*store.lock()?,
+                &context(doc)?,
+                "replicationgroup",
+                replication,
+            )?;
+            for key in ["PrimaryEndpoint", "ReaderEndpoint"] {
+                hosts.push(required(&topology["NodeGroups"][0][key], "Address")?.to_owned());
+            }
+        }
+        let authority = self.root.join("tls");
+        private_directory(&authority).map_err(runtime_error)?;
+        crate::tls::ensure_certificate_for_hosts(
+            &authority,
+            &directory,
+            &hosts.iter().map(String::as_str).collect::<Vec<_>>(),
+        )
+        .await
+        .map_err(runtime_error)?;
+        Ok(vec![
+            (
+                "tls-cert-file".into(),
+                directory.join("server.crt").to_string_lossy().into_owned(),
+            ),
+            (
+                "tls-key-file".into(),
+                directory.join("server.key").to_string_lossy().into_owned(),
+            ),
+            (
+                "tls-ca-cert-file".into(),
+                authority.join("ca.crt").to_string_lossy().into_owned(),
+            ),
+            ("tls-auth-clients".into(), "no".into()),
+            ("tls-replication".into(), "yes".into()),
+            (
+                "tls-port".into(),
+                super::transport::ports(doc)?.1.to_string(),
+            ),
+        ])
     }
     pub async fn recover(&self, store: &Store) -> Result<(), Error> {
         let mut live = self.children.lock().await;
@@ -228,9 +264,16 @@ impl Caches {
             if let Err(error) = self.start(store, &mut live, &doc).await {
                 if error.code == "CacheRuntimeError"
                     && doc.get("ReplicationGroupId").is_some()
-                    && doc["CacheClusterStatus"] == "creating"
+                    && (doc["CacheClusterStatus"] == "creating"
+                        || load(
+                            &*store.lock()?,
+                            &ctx,
+                            "replicationgroup",
+                            required(&doc, "ReplicationGroupId")?,
+                        )?["Local"]["TransportUpdating"]
+                            == true)
                 {
-                    tracing::warn!(%error,cluster=%doc["CacheClusterId"],"New replica startup will retry");
+                    tracing::warn!(%error,cluster=%doc["CacheClusterId"],"Pending cache startup will retry");
                     continue;
                 }
                 for (_, mut child) in live.drain() {
@@ -295,6 +338,7 @@ impl Caches {
     }
     pub async fn stop_all(&self) {
         self.endpoints.lock().await.clear();
+        self.transports.lock().await.clear();
         for (_, mut child) in self.children.lock().await.drain() {
             stop_child(&mut child).await;
         }
@@ -423,7 +467,7 @@ pub(super) async fn command(
             .map_err(runtime_error)?;
         let mut line = String::new();
         reader.read_line(&mut line).await.map_err(runtime_error)?;
-        if let Some(value) = line.strip_prefix('+') {
+        if let Some(value) = line.strip_prefix('+').or_else(|| line.strip_prefix(':')) {
             return Ok(value.trim_end_matches("\r\n").as_bytes().to_vec());
         }
         if let Some(value) = line.strip_prefix('$') {
@@ -543,6 +587,11 @@ pub async fn dispatch(
             }
             doc["CacheClusterStatus"] = json!("deleting");
             save_cluster(store, &doc)?;
+            caches
+                .transports
+                .lock()
+                .await
+                .remove(required(&doc["Local"], "Id")?);
             if let Some(mut child) = live.remove(required(&doc["Local"], "Id")?) {
                 stop_child(&mut child).await;
             }
@@ -699,8 +748,10 @@ pub(super) fn create(db: &Connection, ctx: &Context, input: &Value) -> Result<Va
                 "TransitEncryptionMode requires TransitEncryptionEnabled=true",
             ));
         }
-        if mode != "required" {
-            return Err(Error::unsupported("Preferred-mode TLS migration"));
+        if !matches!(mode, "preferred" | "required") {
+            return Err(invalid(
+                "TransitEncryptionMode must be preferred or required",
+            ));
         }
     }
     let token = input
@@ -731,7 +782,11 @@ pub(super) fn create(db: &Connection, ctx: &Context, input: &Value) -> Result<Va
     let mut doc = json!({"CacheClusterId":name,"ARN":arn(ctx,"cluster",&name),"CacheNodeType":class,"Engine":"redis","EngineVersion":"7.0.15","CacheClusterStatus":"creating","NumCacheNodes":1,"PreferredAvailabilityZone":text(input,"PreferredAvailabilityZone").map(str::to_owned).unwrap_or_else(||format!("{}a",ctx.region)),"CacheClusterCreateTime":chrono::Utc::now().to_rfc3339(),"PreferredMaintenanceWindow":maintenance,"PendingModifiedValues":{},"CacheSecurityGroups":[],"CacheParameterGroup":{"CacheParameterGroupName":group,"ParameterApplyStatus":"in-sync","CacheNodeIdsToReboot":[]},"CacheNodes":[{"CacheNodeId":"0001","CacheNodeStatus":"creating","CacheNodeCreateTime":chrono::Utc::now().to_rfc3339(),"Endpoint":{"Address":address,"Port":port},"ParameterGroupStatus":"in-sync"}],"AutoMinorVersionUpgrade":boolean(input,"AutoMinorVersionUpgrade",true)?,"SecurityGroups":[],"SnapshotRetentionLimit":0,"SnapshotWindow":snapshot,"AuthTokenEnabled":false,"TransitEncryptionEnabled":false,"AtRestEncryptionEnabled":false,"ReplicationGroupLogDeliveryEnabled":false,"LogDeliveryConfigurations":[],"NetworkType":"ipv4","IpDiscovery":"ipv4","Tags":tags(input)?,"Local":{"Id":uuid::Uuid::new_v4().to_string(),"Initialized":false,"SubnetIds":[]}});
     doc["TransitEncryptionEnabled"] = json!(encrypted);
     if encrypted {
-        doc["TransitEncryptionMode"] = json!("required");
+        doc["TransitEncryptionMode"] =
+            json!(text(input, "TransitEncryptionMode").unwrap_or("required"));
+        if doc["TransitEncryptionMode"] == "preferred" {
+            super::transport::prepare(&mut doc)?;
+        }
     }
     if let Some(token) = token {
         doc["AuthTokenEnabled"] = json!(true);
