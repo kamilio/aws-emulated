@@ -638,7 +638,7 @@ pub async fn handle(
             }
             let _scram = app.brokers.scram_changes.lock().await;
             app.brokers.stop(arn).await;
-            #[cfg(feature = "logs")]
+            #[cfg(any(feature = "logs", feature = "s3", feature = "firehose"))]
             logging::flush(app, arn);
             let directory = app.brokers.directory(arn);
             if directory.exists() {
@@ -1539,7 +1539,7 @@ pub async fn restore(app: &App) -> Result<(), Error> {
             for index in 0..brokers.len() {
                 wait_for_broker_shutdown(&directory.join(index.to_string())).await?;
             }
-            #[cfg(feature = "logs")]
+            #[cfg(any(feature = "logs", feature = "s3", feature = "firehose"))]
             logging::flush(app, &arn);
             if directory.exists() {
                 fs::remove_dir_all(directory).map_err(runtime_error)?;
@@ -1720,7 +1720,7 @@ pub async fn monitor(app: std::sync::Weak<App>) {
                 Err(error) => tracing::error!(%arn, %error, "Cannot record Kafka broker failure"),
             }
         }
-        #[cfg(feature = "logs")]
+        #[cfg(any(feature = "logs", feature = "s3", feature = "firehose"))]
         if let Err(error) = logging::tick(&app) {
             tracing::warn!(%error,"Cannot collect MSK broker logs");
         }

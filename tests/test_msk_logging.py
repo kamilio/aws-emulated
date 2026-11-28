@@ -167,7 +167,7 @@ def test_invalid_logging_and_failed_monitoring_updates_leave_state_unchanged(emu
         assert db.execute('SELECT count(*) FROM msk_clusters').fetchone()[0] == 0
     api, arn = create(endpoint); _, first = active(api, arn)
     for request, code in [({'LoggingInfo': logging('missing')}, 'BadRequestException'),
-            ({'LoggingInfo': {'BrokerLogs': {'S3': {'Enabled': True, 'Bucket': 'unsupported'}}}}, 'NotImplemented'),
+            ({'LoggingInfo': {'BrokerLogs': {'S3': {'Enabled': True, 'Bucket': 'missing'}}}}, 'BadRequestException'),
             ({'EnhancedMonitoring': 'UNKNOWN'}, 'BadRequestException'),
             ({'OpenMonitoring': {'Prometheus': {'NodeExporter': {'EnabledInBroker': True}}}}, 'NotImplemented')]:
         error(code, update, api=api, arn=arn, **request)

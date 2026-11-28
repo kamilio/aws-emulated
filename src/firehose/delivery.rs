@@ -101,7 +101,7 @@ fn deliver(
         .rsplit(':')
         .next()
         .expect("bucket ARN");
-    crate::s3::put_firehose_object(
+    crate::s3::put_delivery_object(
         db,
         ctx,
         bucket,

@@ -690,7 +690,11 @@ fn load_object(
     .transpose()
 }
 
-#[cfg(any(feature = "firehose", all(feature = "lambda", feature = "kinesis")))]
+#[cfg(any(
+    feature = "msk",
+    feature = "firehose",
+    all(feature = "lambda", feature = "kinesis")
+))]
 pub(crate) fn destination_bucket(
     db: &Connection,
     ctx: &Context,
@@ -748,9 +752,9 @@ pub(crate) fn put_lambda_failure(
     Ok(())
 }
 
-#[cfg(feature = "firehose")]
+#[cfg(any(feature = "firehose", feature = "msk"))]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn put_firehose_object(
+pub(crate) fn put_delivery_object(
     db: &Connection,
     ctx: &Context,
     bucket: &str,
@@ -799,6 +803,25 @@ pub(crate) fn put_firehose_object(
         body,
     )?;
     Ok(())
+}
+
+/// Write native MSK broker output in the caller's log-checkpoint transaction.
+#[cfg(feature = "msk")]
+pub fn put_msk_logs(
+    db: &Connection,
+    ctx: &Context,
+    bucket: &str,
+    key: &str,
+    body: &[u8],
+) -> Result<(), Error> {
+    use std::io::Write;
+    let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    gzip.write_all(body)
+        .map_err(|error| Error::internal(error.to_string()))?;
+    let compressed = gzip
+        .finish()
+        .map_err(|error| Error::internal(error.to_string()))?;
+    put_delivery_object(db, ctx, bucket, key, &compressed, Some("gzip"), None)
 }
 
 // Lambda copies the selected object into its own deployment storage. Reuse the

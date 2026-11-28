@@ -464,3 +464,30 @@ pub(crate) fn dispatch(
         _ => Err(Error::unsupported(action)),
     }
 }
+
+/// MSK broker logs use only an explicitly opted-in DirectPut stream.
+#[cfg(feature = "msk")]
+pub fn validate_msk_logs(db: &Connection, ctx: &Context, name: &str) -> Result<(), Error> {
+    let stream = load(db, ctx, name)?;
+    if stream.doc["DeliveryStreamType"] != "DirectPut"
+        || stream.tags.get("LogDeliveryEnabled").map(String::as_str) != Some("true")
+    {
+        return Err(invalid(
+            "MSK logging requires a DirectPut stream tagged LogDeliveryEnabled=true",
+        ));
+    }
+    Ok(())
+}
+
+/// Buffer broker output atomically with its source checkpoint.
+#[cfg(feature = "msk")]
+pub fn put_msk_logs(db: &Connection, ctx: &Context, name: &str, body: &[u8]) -> Result<(), Error> {
+    validate_msk_logs(db, ctx, name)?;
+    dispatch(
+        db,
+        ctx,
+        "PutRecord",
+        &json!({"DeliveryStreamName":name,"Record":{"Data":STANDARD.encode(body)}}),
+    )?;
+    Ok(())
+}

@@ -720,10 +720,11 @@ impl Store {
             CREATE TABLE IF NOT EXISTS msk_log_sources (
                 cluster_arn TEXT NOT NULL REFERENCES msk_clusters(arn) ON DELETE CASCADE,
                 broker INTEGER NOT NULL,
-                log_group TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                destination TEXT NOT NULL,
                 file_identity TEXT NOT NULL,
                 offset INTEGER NOT NULL,
-                PRIMARY KEY(cluster_arn, broker)
+                PRIMARY KEY(cluster_arn, broker, kind)
             );
             CREATE TABLE IF NOT EXISTS msk_scram (
                 cluster_arn TEXT NOT NULL REFERENCES msk_clusters(arn) ON DELETE CASCADE,
@@ -754,6 +755,23 @@ impl Store {
                 PRIMARY KEY(arn, revision)
             );",
         )?;
+        #[cfg(feature = "msk")]
+        if !connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('msk_log_sources') WHERE name='kind')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )? {
+            connection.execute_batch("BEGIN IMMEDIATE;
+                CREATE TABLE msk_log_sources_new (
+                    cluster_arn TEXT NOT NULL REFERENCES msk_clusters(arn) ON DELETE CASCADE,
+                    broker INTEGER NOT NULL,kind TEXT NOT NULL,destination TEXT NOT NULL,
+                    file_identity TEXT NOT NULL,offset INTEGER NOT NULL,
+                    PRIMARY KEY(cluster_arn,broker,kind));
+                INSERT INTO msk_log_sources_new SELECT cluster_arn,broker,'cloudWatchLogs',log_group,file_identity,offset FROM msk_log_sources;
+                DROP TABLE msk_log_sources;
+                ALTER TABLE msk_log_sources_new RENAME TO msk_log_sources;
+                COMMIT;")?;
+        }
         #[cfg(feature = "ec2")]
         connection.execute_batch(
             "CREATE TABLE IF NOT EXISTS ec2_resources (

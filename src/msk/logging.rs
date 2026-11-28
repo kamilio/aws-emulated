@@ -3,11 +3,31 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::os::unix::fs::MetadataExt;
 
-fn destination(info: &Value) -> Option<&str> {
-    let logs = &info["loggingInfo"]["brokerLogs"]["cloudWatchLogs"];
-    (logs["enabled"] == true)
-        .then(|| logs["logGroup"].as_str())
-        .flatten()
+const KINDS: &[&str] = &["cloudWatchLogs", "s3", "firehose"];
+
+fn destination(info: &Value, kind: &str) -> Option<String> {
+    let value = &info["loggingInfo"]["brokerLogs"][kind];
+    if value["enabled"] != true {
+        return None;
+    }
+    match kind {
+        "cloudWatchLogs" => value["logGroup"].as_str().map(str::to_owned),
+        "firehose" => value["deliveryStream"].as_str().map(str::to_owned),
+        "s3" => value["bucket"]
+            .as_str()
+            .map(|bucket| json!([bucket, value["prefix"].as_str().unwrap_or("")]).to_string()),
+        _ => None,
+    }
+}
+
+#[cfg(any(feature = "logs", feature = "s3", feature = "firehose"))]
+fn available(kind: &str) -> bool {
+    match kind {
+        "cloudWatchLogs" => cfg!(feature = "logs"),
+        "s3" => cfg!(feature = "s3"),
+        "firehose" => cfg!(feature = "firehose"),
+        _ => false,
+    }
 }
 
 pub(super) fn validate(_db: &Connection, _ctx: &Context, input: &Value) -> Result<(), Error> {
@@ -43,25 +63,45 @@ pub(super) fn validate(_db: &Connection, _ctx: &Context, input: &Value) -> Resul
         if !enabled {
             continue;
         }
-        if kind != "cloudWatchLogs" {
-            return Err(Error::unsupported("MSK broker logs to S3 or Firehose"));
-        }
-        let group = required(value, "logGroup")?;
-        #[cfg(not(feature = "logs"))]
-        {
-            let _ = group;
-            return Err(Error::unsupported(
-                "MSK broker logging requires the Logs module",
-            ));
-        }
-        #[cfg(feature = "logs")]
-        {
-            let exists: bool = _db.query_row("SELECT EXISTS(SELECT 1 FROM logs_groups WHERE account=?1 AND region=?2 AND name=?3)",params![_ctx.account,_ctx.region,group],|r|r.get(0))?;
-            if !exists {
-                return Err(bad(
-                    "The CloudWatch log group does not exist in this account and Region",
-                ));
+        match kind.as_str() {
+            #[cfg(feature = "logs")]
+            "cloudWatchLogs" => {
+                let group = required(value, "logGroup")?;
+                let exists: bool = _db.query_row("SELECT EXISTS(SELECT 1 FROM logs_groups WHERE account=?1 AND region=?2 AND name=?3)",params![_ctx.account,_ctx.region,group],|r|r.get(0))?;
+                if !exists {
+                    return Err(bad(
+                        "The CloudWatch log group does not exist in this account and Region",
+                    ));
+                }
             }
+            #[cfg(feature = "s3")]
+            "s3" => {
+                let bucket = required(value, "bucket")?;
+                if value.get("prefix").is_some_and(|value| !value.is_string()) {
+                    return Err(bad("S3 prefix must be a string"));
+                }
+                let exists: bool = _db.query_row("SELECT EXISTS(SELECT 1 FROM s3_buckets WHERE account=?1 AND region=?2 AND name=?3)",params![_ctx.account,_ctx.region,bucket],|r|r.get(0))?;
+                if !exists {
+                    return Err(bad(
+                        "The S3 bucket does not exist in this account and Region",
+                    ));
+                }
+            }
+            #[cfg(feature = "firehose")]
+            "firehose" => {
+                aws_mock::firehose::validate_msk_logs(
+                    _db,
+                    _ctx,
+                    required(value, "deliveryStream")?,
+                )
+                .map_err(|error| bad(error.message))?;
+            }
+            kind if KINDS.contains(&kind) => {
+                return Err(Error::unsupported(&format!(
+                    "MSK broker logging requires the {kind} module"
+                )));
+            }
+            _ => return Err(bad("Unknown broker log destination")),
         }
     }
     Ok(())
@@ -82,7 +122,7 @@ pub(super) fn update(app: &App, ctx: &Context, input: &Value) -> Result<Value, E
         ));
     }
     validate(&tx, ctx, input)?;
-    let previous = destination(&info).map(str::to_owned);
+    let previous = info.clone();
     let mut source = json!({});
     let mut target = json!({});
     for field in ["enhancedMonitoring", "openMonitoring", "loggingInfo"] {
@@ -97,9 +137,14 @@ pub(super) fn update(app: &App, ctx: &Context, input: &Value) -> Result<Value, E
     if target.as_object().expect("monitoring").is_empty() {
         return Err(bad("Supply a monitoring or logging setting"));
     }
-    if destination(&info) != previous.as_deref()
-        && let Some(group) = destination(&info)
-    {
+    for &kind in KINDS {
+        let previous = destination(&previous, kind);
+        let Some(target) = destination(&info, kind) else {
+            continue;
+        };
+        if Some(&target) == previous.as_ref() {
+            continue;
+        }
         let brokers: String = tx.query_row(
             "SELECT brokers FROM msk_clusters WHERE arn=?1",
             [arn],
@@ -123,7 +168,7 @@ pub(super) fn update(app: &App, ctx: &Context, input: &Value) -> Result<Value, E
             if let Some(previous) = &previous {
                 // Retarget output that has not yet committed to the old destination.
                 // Enabling a previously disabled destination instead starts at EOF.
-                let saved: Option<(String,i64)> = tx.query_row("SELECT file_identity,offset FROM msk_log_sources WHERE cluster_arn=?1 AND broker=?2 AND log_group=?3",params![arn,broker as i64,previous],|row|Ok((row.get(0)?,row.get(1)?))).optional()?;
+                let saved: Option<(String,i64)> = tx.query_row("SELECT file_identity,offset FROM msk_log_sources WHERE cluster_arn=?1 AND broker=?2 AND destination=?3 AND kind=?4",params![arn,broker as i64,previous,kind],|row|Ok((row.get(0)?,row.get(1)?))).optional()?;
                 offset = saved
                     .filter(|(old, position)| {
                         old == &identity && *position >= 0 && *position <= offset
@@ -131,7 +176,7 @@ pub(super) fn update(app: &App, ctx: &Context, input: &Value) -> Result<Value, E
                     .map(|(_, position)| position)
                     .unwrap_or(0);
             }
-            tx.execute("INSERT INTO msk_log_sources(cluster_arn,broker,log_group,file_identity,offset) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(cluster_arn,broker) DO UPDATE SET log_group=excluded.log_group,file_identity=excluded.file_identity,offset=excluded.offset",params![arn,broker as i64,group,identity,offset])?;
+            tx.execute("INSERT INTO msk_log_sources(cluster_arn,broker,kind,destination,file_identity,offset) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(cluster_arn,broker,kind) DO UPDATE SET destination=excluded.destination,file_identity=excluded.file_identity,offset=excluded.offset",params![arn,broker as i64,kind,target,identity,offset])?;
         }
     }
     let operation_arn = format!(
@@ -156,39 +201,43 @@ pub(super) fn update(app: &App, ctx: &Context, input: &Value) -> Result<Value, E
     Ok(json!({"clusterArn":arn,"clusterOperationArn":operation_arn}))
 }
 
-#[cfg(feature = "logs")]
+#[cfg(any(feature = "logs", feature = "s3", feature = "firehose"))]
 pub(super) fn tick(app: &App) -> Result<(), Error> {
     let arns = {
         let db = app.store.lock()?;
-        let mut statement = db.prepare("SELECT arn FROM msk_clusters WHERE json_extract(info,'$.state')!='DELETING' AND json_extract(info,'$.loggingInfo.brokerLogs.cloudWatchLogs.enabled')=1")?;
+        let mut statement = db.prepare("SELECT arn FROM msk_clusters WHERE json_extract(info,'$.state')!='DELETING' AND json_extract(info,'$.loggingInfo.brokerLogs') IS NOT NULL")?;
         statement
             .query_map([], |r| r.get::<_, String>(0))?
             .collect::<Result<Vec<_>, _>>()?
     };
     for arn in arns {
-        if let Err(error) = sync(app, &arn, false) {
-            tracing::warn!(%arn,%error,"MSK broker log delivery will retry");
+        for &kind in KINDS.iter().filter(|kind| available(kind)) {
+            if let Err(error) = sync(app, &arn, kind, false) {
+                tracing::warn!(%arn,%kind,%error,"MSK broker log delivery will retry");
+            }
         }
     }
     Ok(())
 }
 
-#[cfg(feature = "logs")]
+#[cfg(any(feature = "logs", feature = "s3", feature = "firehose"))]
 pub(super) fn flush(app: &App, arn: &str) {
-    loop {
-        match sync(app, arn, true) {
-            Ok(true) => {}
-            Ok(false) => break,
-            Err(error) => {
-                tracing::warn!(%arn,%error,"Final MSK broker logs could not be delivered");
-                break;
+    for &kind in KINDS.iter().filter(|kind| available(kind)) {
+        loop {
+            match sync(app, arn, kind, true) {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(error) => {
+                    tracing::warn!(%arn,%kind,%error,"Final MSK broker logs could not be delivered");
+                    break;
+                }
             }
         }
     }
 }
 
-#[cfg(feature = "logs")]
-fn sync(app: &App, arn: &str, finalize: bool) -> Result<bool, Error> {
+#[cfg(any(feature = "logs", feature = "s3", feature = "firehose"))]
+fn sync(app: &App, arn: &str, kind: &str, finalize: bool) -> Result<bool, Error> {
     use std::io::{Read, Seek, SeekFrom};
     const LIMIT: usize = 256 * 1024;
     let mut db = app.store.lock()?;
@@ -204,7 +253,7 @@ fn sync(app: &App, arn: &str, finalize: bool) -> Result<bool, Error> {
         return Ok(false);
     };
     let info: Value = serde_json::from_str(&info)?;
-    let Some(group) = destination(&info) else {
+    let Some(target) = destination(&info, kind) else {
         return Ok(false);
     };
     let brokers: Vec<Broker> = serde_json::from_str(&brokers)?;
@@ -230,10 +279,10 @@ fn sync(app: &App, arn: &str, finalize: bool) -> Result<bool, Error> {
         };
         let metadata = file.metadata().map_err(super::runtime_error)?;
         let identity = format!("{}:{}", metadata.dev(), metadata.ino());
-        let saved: Option<(String,String,i64)> = tx.query_row("SELECT log_group,file_identity,offset FROM msk_log_sources WHERE cluster_arn=?1 AND broker=?2",params![arn,broker as i64],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
+        let saved: Option<(String,String,i64)> = tx.query_row("SELECT destination,file_identity,offset FROM msk_log_sources WHERE cluster_arn=?1 AND broker=?2 AND kind=?3",params![arn,broker as i64,kind],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
         let offset = saved
-            .filter(|(old_group, old_identity, offset)| {
-                old_group == group
+            .filter(|(old_target, old_identity, offset)| {
+                old_target == &target
                     && old_identity == &identity
                     && *offset >= 0
                     && *offset as u64 <= metadata.len()
@@ -285,31 +334,71 @@ fn sync(app: &App, arn: &str, finalize: bool) -> Result<bool, Error> {
             continue;
         }
         changed = true;
-        let stream = format!(
-            "{}/broker-{broker}",
-            arn.split(":cluster/")
-                .nth(1)
-                .ok_or_else(|| bad("Invalid cluster ARN"))?
-        );
-        if !events.is_empty() {
-            match aws_mock::logs::dispatch(
-                &tx,
-                &ctx,
-                "CreateLogStream",
-                &json!({"logGroupName":group,"logStreamName":stream}),
-            ) {
-                Ok(_) => {}
-                Err(error) if error.code == "ResourceAlreadyExistsException" => {}
-                Err(error) => return Err(error),
+        if kind != "cloudWatchLogs" || !events.is_empty() {
+            match kind {
+                #[cfg(feature = "logs")]
+                "cloudWatchLogs" => {
+                    let stream = format!(
+                        "{}/broker-{broker}",
+                        arn.split(":cluster/")
+                            .nth(1)
+                            .ok_or_else(|| bad("Invalid cluster ARN"))?
+                    );
+                    match aws_mock::logs::dispatch(
+                        &tx,
+                        &ctx,
+                        "CreateLogStream",
+                        &json!({"logGroupName":target,"logStreamName":stream}),
+                    ) {
+                        Ok(_) => {}
+                        Err(error) if error.code == "ResourceAlreadyExistsException" => {}
+                        Err(error) => return Err(error),
+                    }
+                    aws_mock::logs::dispatch(
+                        &tx,
+                        &ctx,
+                        "PutLogEvents",
+                        &json!({"logGroupName":target,"logStreamName":stream,"logEvents":events}),
+                    )?;
+                }
+                #[cfg(feature = "s3")]
+                "s3" => {
+                    let config = &info["loggingInfo"]["brokerLogs"][kind];
+                    let prefix = config["prefix"].as_str().unwrap_or("");
+                    let prefix = if prefix.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{}/", prefix.trim_end_matches('/'))
+                    };
+                    let cluster = arn
+                        .split(":cluster/")
+                        .nth(1)
+                        .ok_or_else(|| bad("Invalid cluster ARN"))?
+                        .replace('/', "-");
+                    let key = format!(
+                        "{prefix}AWSLogs/{}/KafkaBrokerLogs/{}/{}/{}-broker-{broker}-{}.log.gz",
+                        ctx.account,
+                        ctx.region,
+                        cluster,
+                        chrono::Utc::now().format("%Y-%m-%d-%H-%M-%S"),
+                        uuid::Uuid::new_v4()
+                    );
+                    aws_mock::s3::put_msk_logs(
+                        &tx,
+                        &ctx,
+                        required(config, "bucket")?,
+                        &key,
+                        &bytes[..consumed],
+                    )?;
+                }
+                #[cfg(feature = "firehose")]
+                "firehose" => {
+                    aws_mock::firehose::put_msk_logs(&tx, &ctx, &target, &bytes[..consumed])?
+                }
+                _ => return Ok(false),
             }
-            aws_mock::logs::dispatch(
-                &tx,
-                &ctx,
-                "PutLogEvents",
-                &json!({"logGroupName":group,"logStreamName":stream,"logEvents":events}),
-            )?;
         }
-        tx.execute("INSERT INTO msk_log_sources(cluster_arn,broker,log_group,file_identity,offset) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(cluster_arn,broker) DO UPDATE SET log_group=excluded.log_group,file_identity=excluded.file_identity,offset=excluded.offset",params![arn,broker as i64,group,identity,offset+consumed as i64])?;
+        tx.execute("INSERT INTO msk_log_sources(cluster_arn,broker,kind,destination,file_identity,offset) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(cluster_arn,broker,kind) DO UPDATE SET destination=excluded.destination,file_identity=excluded.file_identity,offset=excluded.offset",params![arn,broker as i64,kind,target,identity,offset+consumed as i64])?;
     }
     tx.commit()?;
     Ok(changed)
