@@ -490,6 +490,7 @@ pub(super) async fn dispatch(
                 group["Status"] = json!("deleting");
                 for name in cluster_names(&group)? {
                     if let Ok(mut doc) = load(&tx, ctx, "cluster", &name) {
+                        super::snapshots::guard_source(&tx, ctx, &doc)?;
                         doc["CacheClusterStatus"] = json!("deleting");
                         save(&tx, ctx, "cluster", &name, &doc)?;
                     }
@@ -617,6 +618,7 @@ fn create(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error>
             | "Port"
             | "PreferredMaintenanceWindow"
             | "AutoMinorVersionUpgrade"
+            | "SnapshotName"
             | "SnapshotRetentionLimit"
             | "SnapshotWindow"
             | "NetworkType"

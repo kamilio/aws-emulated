@@ -1,0 +1,388 @@
+//! Durable native Redis RDB snapshots and first-start restoration.
+use super::{runtime::*, *};
+use std::{fs, path::Path};
+
+fn state(message: &str) -> Error {
+    Error::new("InvalidSnapshotState", message)
+}
+fn ready(doc: &Value) -> Result<(), Error> {
+    if doc["SnapshotStatus"] != "available" {
+        return Err(state("Snapshot must be available"));
+    }
+    Ok(())
+}
+fn name(input: &Value, key: &str) -> Result<String, Error> {
+    let value = required(input, key)?.to_ascii_lowercase();
+    if value.len() > 255
+        || !value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return Err(invalid(format!(
+            "{key} must contain 1 to 255 alphanumeric characters or hyphens"
+        )));
+    }
+    Ok(value)
+}
+fn validate_fields(input: &Value, allowed: &[&str]) -> Result<(), Error> {
+    for key in input
+        .as_object()
+        .ok_or_else(|| invalid("Expected Query fields"))?
+        .keys()
+    {
+        if !matches!(key.as_str(), "Action" | "Version")
+            && !allowed.contains(&key.as_str())
+            && !key.starts_with("Tags.Tag.")
+        {
+            return Err(Error::unsupported(&format!("ElastiCache snapshot {key}")));
+        }
+    }
+    Ok(())
+}
+fn create(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
+    validate_fields(
+        input,
+        &["SnapshotName", "CacheClusterId", "ReplicationGroupId"],
+    )?;
+    let name = name(input, "SnapshotName")?;
+    absent(db, ctx, "snapshot", &name)?;
+    let (cluster, group) = match (
+        text(input, "CacheClusterId"),
+        text(input, "ReplicationGroupId"),
+    ) {
+        (Some(id), None) => (load(db, ctx, "cluster", &id.to_lowercase())?, None),
+        (None, Some(id)) => {
+            let group = load(db, ctx, "replicationgroup", &id.to_lowercase())?;
+            if group["Status"] != "available" {
+                return Err(Error::new(
+                    "InvalidReplicationGroupState",
+                    "Group must be available",
+                ));
+            }
+            (
+                load(db, ctx, "cluster", required(&group["Local"], "Primary")?)?,
+                Some(group),
+            )
+        }
+        _ => {
+            return Err(Error::new(
+                "InvalidParameterCombination",
+                "Specify exactly one of CacheClusterId and ReplicationGroupId",
+            ));
+        }
+    };
+    if cluster["CacheClusterStatus"] != "available" {
+        return Err(Error::new(
+            "InvalidCacheClusterState",
+            "Cluster must be available",
+        ));
+    }
+    if cluster["CacheNodeType"] == "cache.t1.micro" {
+        return Err(Error::new(
+            "SnapshotFeatureNotSupportedFault",
+            "Snapshots do not support cache.t1.micro",
+        ));
+    }
+    let mut doc = json!({"SnapshotName":name,"SnapshotStatus":"creating","SnapshotSource":"manual","ARN":arn(ctx,"snapshot",&name),"Tags":tags(input)?,"Local":{"Id":uuid::Uuid::new_v4().to_string(),"SourceId":cluster["Local"]["Id"],"SourceCluster":cluster["CacheClusterId"]}});
+    for key in [
+        "ReplicationGroupId",
+        "Engine",
+        "EngineVersion",
+        "CacheNodeType",
+        "CacheClusterCreateTime",
+        "PreferredAvailabilityZone",
+        "PreferredMaintenanceWindow",
+        "AutoMinorVersionUpgrade",
+        "SnapshotRetentionLimit",
+        "SnapshotWindow",
+        "CacheSubnetGroupName",
+        "VpcId",
+    ] {
+        if let Some(value) = cluster.get(key) {
+            doc[key] = value.clone();
+        }
+    }
+    doc["CacheParameterGroupName"] =
+        cluster["CacheParameterGroup"]["CacheParameterGroupName"].clone();
+    doc["Port"] = cluster["CacheNodes"][0]["Endpoint"]["Port"].clone();
+    doc["NumCacheNodes"] = json!(1);
+    let mut node = json!({"CacheClusterId":cluster["CacheClusterId"],"CacheNodeId":"0001","CacheNodeCreateTime":cluster["CacheNodes"][0]["CacheNodeCreateTime"]});
+    if let Some(group) = group {
+        doc["ReplicationGroupId"] = group["ReplicationGroupId"].clone();
+        doc["ReplicationGroupDescription"] = group["Description"].clone();
+        doc["NumNodeGroups"] = json!(1);
+        doc["AutomaticFailover"] = group["AutomaticFailover"].clone();
+        node["NodeGroupId"] = json!("0001");
+        node["NodeGroupConfiguration"] = json!({"NodeGroupId":"0001","PrimaryAvailabilityZone":cluster["PreferredAvailabilityZone"],"ReplicaCount":group["MemberClusters"].as_array().expect("members").len()-1});
+    } else {
+        doc["CacheClusterId"] = cluster["CacheClusterId"].clone();
+    }
+    doc["NodeSnapshots"] = json!([node]);
+    save(db, ctx, "snapshot", &name, &doc)?;
+    Ok(doc)
+}
+pub(super) fn describe(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
+    validate_fields(
+        input,
+        &[
+            "SnapshotName",
+            "CacheClusterId",
+            "ReplicationGroupId",
+            "SnapshotSource",
+            "ShowNodeGroupConfig",
+            "MaxRecords",
+            "Marker",
+        ],
+    )?;
+    if input.get("CacheClusterId").is_some() && input.get("ReplicationGroupId").is_some() {
+        return Err(Error::new(
+            "InvalidParameterCombination",
+            "Cannot specify both ReplicationGroupId and CacheClusterId",
+        ));
+    }
+    let config = boolean(input, "ShowNodeGroupConfig", false)?;
+    if text(input, "SnapshotSource").is_some_and(|v| !matches!(v, "manual" | "automated")) {
+        return Err(invalid("SnapshotSource must be manual or automated"));
+    }
+    let limit = text(input, "MaxRecords")
+        .unwrap_or("50")
+        .parse::<u64>()
+        .ok()
+        .filter(|v| (20..=50).contains(v))
+        .ok_or_else(|| invalid("MaxRecords must be 20 to 50"))?;
+    let docs = if let Some(name) = text(input, "SnapshotName") {
+        vec![load(db, ctx, "snapshot", &name.to_lowercase())?]
+    } else {
+        list(db, ctx, "snapshot")?
+    };
+    let docs = docs
+        .into_iter()
+        .filter(|d| {
+            ["CacheClusterId", "ReplicationGroupId", "SnapshotSource"]
+                .iter()
+                .all(|key| text(input, key).is_none_or(|v| d[*key] == v.to_lowercase()))
+        })
+        .map(|mut d| {
+            if !config {
+                for node in d["NodeSnapshots"].as_array_mut().expect("nodes") {
+                    node.as_object_mut()
+                        .expect("node")
+                        .remove("NodeGroupConfiguration");
+                }
+            }
+            public(d)
+        })
+        .collect();
+    let mut input = input.clone();
+    input["MaxRecords"] = json!(limit.to_string());
+    page(ctx, "DescribeSnapshots", &input, "Snapshots", docs)
+}
+// A source cannot disappear while an accepted capture or copy still needs it.
+pub(super) fn guard_source(db: &Connection, ctx: &Context, doc: &Value) -> Result<(), Error> {
+    if list(db, ctx, "snapshot")?
+        .iter()
+        .any(|s| s["SnapshotStatus"] == "creating" && s["Local"]["SourceId"] == doc["Local"]["Id"])
+    {
+        return Err(Error::new(
+            "InvalidCacheClusterState",
+            "A snapshot is still capturing this node",
+        ));
+    }
+    Ok(())
+}
+pub(super) async fn dispatch(
+    store: &Store,
+    caches: &Caches,
+    ctx: &Context,
+    action: &str,
+    input: &Value,
+) -> Result<Value, Error> {
+    if action == "DescribeSnapshots" {
+        return describe(&*store.lock()?, ctx, input);
+    }
+    let mut doc = {
+        let mut db = store.lock()?;
+        let tx = db.transaction()?;
+        let doc = match action {
+            "CreateSnapshot" => create(&tx, ctx, input)?,
+            "CopySnapshot" => {
+                validate_fields(input, &["SourceSnapshotName", "TargetSnapshotName"])?;
+                let name = name(input, "TargetSnapshotName")?;
+                absent(&tx, ctx, "snapshot", &name)?;
+                let source = load(
+                    &tx,
+                    ctx,
+                    "snapshot",
+                    &required(input, "SourceSnapshotName")?.to_lowercase(),
+                )?;
+                ready(&source)?;
+                let mut doc = source.clone();
+                doc["SnapshotName"] = json!(name);
+                doc["ARN"] = json!(arn(ctx, "snapshot", &name));
+                doc["SnapshotSource"] = json!("manual");
+                doc["SnapshotStatus"] = json!("creating");
+                doc["Tags"] = json!(tags(input)?);
+                doc["Local"] = json!({"Id":uuid::Uuid::new_v4().to_string(),"CopySourceId":source["Local"]["Id"]});
+                save(&tx, ctx, "snapshot", &name, &doc)?;
+                doc
+            }
+            "DeleteSnapshot" => {
+                validate_fields(input, &["SnapshotName"])?;
+                let name = required(input, "SnapshotName")?.to_lowercase();
+                let mut doc = load(&tx, ctx, "snapshot", &name)?;
+                ready(&doc)?;
+                if list(&tx, ctx, "snapshot")?.iter().any(|s| {
+                    s["SnapshotStatus"] == "creating"
+                        && s["Local"]["CopySourceId"] == doc["Local"]["Id"]
+                }) || list(&tx, ctx, "cluster")?.iter().any(|c| {
+                    c["Local"]["Initialized"] != true
+                        && c["Local"]["RestoreSnapshotId"] == doc["Local"]["Id"]
+                }) {
+                    return Err(state("A pending copy or restore still uses this snapshot"));
+                }
+                doc["SnapshotStatus"] = json!("deleting");
+                save(&tx, ctx, "snapshot", &name, &doc)?;
+                doc
+            }
+            _ => return Err(Error::unsupported(action)),
+        };
+        tx.commit()?;
+        doc
+    };
+    if let Err(error) = reconcile_one(store, caches, &mut doc).await {
+        if error.code != "CacheRuntimeError" {
+            return Err(error);
+        }
+        tracing::warn!(%error, "Snapshot operation remains pending");
+    }
+    Ok(json!({"Snapshot":public(doc)}))
+}
+fn copy_file(source: &Path, target: &Path) -> Result<(), Error> {
+    let parent = target
+        .parent()
+        .ok_or_else(|| runtime_error("Missing snapshot directory"))?;
+    private_directory(parent).map_err(runtime_error)?;
+    let pending = target.with_extension("pending");
+    fs::copy(source, &pending).map_err(runtime_error)?;
+    fs::File::open(&pending)
+        .and_then(|f| f.sync_all())
+        .map_err(runtime_error)?;
+    fs::rename(pending, target).map_err(runtime_error)?;
+    fs::File::open(parent)
+        .and_then(|f| f.sync_all())
+        .map_err(runtime_error)?;
+    Ok(())
+}
+async fn reconcile_one(store: &Store, caches: &Caches, doc: &mut Value) -> Result<(), Error> {
+    let ctx = context(doc)?;
+    let directory = caches.directory(doc)?;
+    if doc["SnapshotStatus"] == "deleting" {
+        if directory.exists() {
+            fs::remove_dir_all(directory).map_err(runtime_error)?;
+        }
+        remove(
+            &*store.lock()?,
+            &ctx,
+            "snapshot",
+            required(doc, "SnapshotName")?,
+        )?;
+    } else if doc["SnapshotStatus"] == "creating" {
+        let archive = directory.join("snapshot.rdb");
+        if !archive.exists() {
+            if let Some(id) = text(&doc["Local"], "CopySourceId") {
+                let source = caches.directory(&json!({"Local":{"Id":id}}))?;
+                copy_file(&source.join("snapshot.rdb"), &archive)?;
+            } else {
+                let source = load(
+                    &*store.lock()?,
+                    &ctx,
+                    "cluster",
+                    required(&doc["Local"], "SourceCluster")?,
+                )?;
+                if source["Local"]["Id"] != doc["Local"]["SourceId"] {
+                    return Err(runtime_error("Snapshot source node was replaced"));
+                }
+                // SAVE gives an acknowledged, consistent checkpoint including all
+                // Redis databases, TTLs, streams and native data types.
+                command(caches, &source, &["SAVE".into()]).await?;
+                copy_file(&caches.directory(&source)?.join("dump.rdb"), &archive)?;
+            }
+        }
+        if doc["Local"].get("CopySourceId").is_none() {
+            let captured = fs::metadata(&archive)
+                .and_then(|v| v.modified())
+                .map_err(runtime_error)?;
+            doc["NodeSnapshots"][0]["SnapshotCreateTime"] =
+                json!(chrono::DateTime::<chrono::Utc>::from(captured).to_rfc3339());
+        }
+        doc["SnapshotStatus"] = json!("available");
+        save(
+            &*store.lock()?,
+            &ctx,
+            "snapshot",
+            required(doc, "SnapshotName")?,
+            doc,
+        )?;
+    }
+    Ok(())
+}
+pub(super) async fn reconcile(store: &Store, caches: &Caches) -> Result<(), Error> {
+    let docs = {
+        let db = store.lock()?;
+        let mut stmt =
+            db.prepare("SELECT document FROM elasticache_resources WHERE kind='snapshot'")?;
+        stmt.query_map([], |r| r.get::<_, String>(0))?
+            .map(|r| Ok(serde_json::from_str::<Value>(&r?)?))
+            .collect::<Result<Vec<_>, Error>>()?
+    };
+    for mut doc in docs {
+        if let Err(error) = reconcile_one(store, caches, &mut doc).await {
+            if error.code != "CacheRuntimeError" {
+                return Err(error);
+            }
+            tracing::warn!(%error, "Snapshot operation remains pending");
+        }
+    }
+    Ok(())
+}
+pub(super) fn restore(
+    db: &Connection,
+    ctx: &Context,
+    doc: &mut Value,
+    name: &str,
+) -> Result<(), Error> {
+    let snapshot = load(db, ctx, "snapshot", &name.to_lowercase())?;
+    ready(&snapshot)?;
+    doc["Local"]["RestoreSnapshotId"] = snapshot["Local"]["Id"].clone();
+    Ok(())
+}
+pub(super) fn seed(caches: &Caches, doc: &Value) -> Result<(), Error> {
+    if doc["Local"]["Initialized"] == true {
+        return Ok(());
+    }
+    let Some(id) = text(&doc["Local"], "RestoreSnapshotId") else {
+        return Ok(());
+    };
+    let directory = caches.directory(doc)?.join("appendonlydir");
+    let manifest = directory.join("appendonly.aof.manifest");
+    // A published manifest is a completed seed, or a previous native startup.
+    // Never overwrite it on a retry with an older snapshot.
+    if manifest.exists() {
+        return Ok(());
+    }
+    let source = caches.directory(&json!({"Local":{"Id":id}}))?;
+    copy_file(
+        &source.join("snapshot.rdb"),
+        &directory.join("appendonly.aof.1.base.rdb"),
+    )?;
+    let pending = manifest.with_extension("pending");
+    fs::write(&pending, b"file appendonly.aof.1.base.rdb seq 1 type b\n").map_err(runtime_error)?;
+    fs::File::open(&pending)
+        .and_then(|f| f.sync_all())
+        .map_err(runtime_error)?;
+    fs::rename(pending, manifest).map_err(runtime_error)?;
+    fs::File::open(directory)
+        .and_then(|f| f.sync_all())
+        .map_err(runtime_error)?;
+    Ok(())
+}

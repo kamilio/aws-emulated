@@ -237,6 +237,7 @@ pub(super) fn change(
         }
         for name in &removed {
             let mut doc = load(db, ctx, "cluster", name)?;
+            super::snapshots::guard_source(db, ctx, &doc)?;
             doc["CacheClusterStatus"] = json!("deleting");
             save(db, ctx, "cluster", name, &doc)?;
         }

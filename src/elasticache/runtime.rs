@@ -131,6 +131,7 @@ impl Caches {
             ));
         }
         wait_previous(&directory).await?;
+        super::snapshots::seed(self, doc)?;
         private_directory(&directory).map_err(runtime_error)?;
         let ctx = context(doc)?;
         let group = load(
@@ -320,13 +321,14 @@ impl Caches {
             save_cluster(store, &doc)?;
         }
         super::replication::reconcile(store, self, &mut live).await?;
-        Ok(())
+        super::snapshots::reconcile(store, self).await
     }
     /// Detect exited children and apply durable parameter updates.
     pub async fn tick(&self, store: &Store) -> Result<(), Error> {
         let mut live = self.children.lock().await;
         self.refresh(store, &mut live).await?;
-        super::replication::reconcile(store, self, &mut live).await
+        super::replication::reconcile(store, self, &mut live).await?;
+        super::snapshots::reconcile(store, self).await
     }
     pub(super) async fn refresh(
         &self,
@@ -410,7 +412,7 @@ pub(super) async fn wait_previous(directory: &Path) -> Result<(), Error> {
         "Previous Redis process still owns this cache directory",
     ))
 }
-fn private_directory(path: &Path) -> std::io::Result<()> {
+pub(super) fn private_directory(path: &Path) -> std::io::Result<()> {
     fs::create_dir_all(path)?;
     #[cfg(unix)]
     {
@@ -453,6 +455,10 @@ pub(super) fn save_cluster(store: &Store, doc: &Value) -> Result<(), Error> {
 pub(super) fn available(doc: &mut Value) {
     doc["CacheClusterStatus"] = json!("available");
     doc["Local"]["Initialized"] = json!(true);
+    doc["Local"]
+        .as_object_mut()
+        .expect("local")
+        .remove("RestoreSnapshotId");
     doc["CacheParameterGroup"]["ParameterApplyStatus"] = json!("in-sync");
     doc["CacheNodes"][0]["CacheNodeStatus"] = json!("available");
 }
@@ -607,6 +613,12 @@ pub async fn dispatch(
     }
     if matches!(
         action,
+        "CreateSnapshot" | "DescribeSnapshots" | "CopySnapshot" | "DeleteSnapshot"
+    ) {
+        return super::snapshots::dispatch(store, caches, ctx, action, input).await;
+    }
+    if matches!(
+        action,
         "CreateReplicationGroup"
             | "DescribeReplicationGroups"
             | "ModifyReplicationGroup"
@@ -684,6 +696,7 @@ pub async fn dispatch(
                     "Delete the replication group that owns this cluster",
                 ));
             }
+            super::snapshots::guard_source(&*store.lock()?, ctx, &doc)?;
             doc["CacheClusterStatus"] = json!("deleting");
             save_cluster(store, &doc)?;
             caches
@@ -824,7 +837,8 @@ pub(super) fn create(db: &Connection, ctx: &Context, input: &Value) -> Result<Va
             | "PreferredAvailabilityZone"
             | "AutoMinorVersionUpgrade"
             | "PreferredMaintenanceWindow"
-            | "SnapshotWindow" => {}
+            | "SnapshotWindow"
+            | "SnapshotName" => {}
             "EngineVersion" if value == "7.0" || value == "7.0.15" => {}
             "NumCacheNodes" if value == "1" => {}
             "AZMode" if value == "single-az" => {}
@@ -892,6 +906,9 @@ pub(super) fn create(db: &Connection, ctx: &Context, input: &Value) -> Result<Va
     if let Some(token) = token {
         doc["AuthTokenEnabled"] = json!(true);
         doc["Local"]["AuthToken"] = json!(token);
+    }
+    if let Some(name) = text(input, "SnapshotName") {
+        super::snapshots::restore(db, ctx, &mut doc, name)?;
     }
     let mut vpc = None;
     if let Some(subnet_group) = text(input, "CacheSubnetGroupName") {

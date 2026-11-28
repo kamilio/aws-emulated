@@ -12,6 +12,7 @@ mod rbac;
 mod replication;
 mod runtime;
 mod scaling;
+mod snapshots;
 mod transport;
 pub use runtime::{Caches, dispatch};
 mod protocol;
@@ -22,6 +23,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
     let mut db = store.lock()?;
     let tx = db.transaction()?;
     let result = match action {
+        "DescribeSnapshots" => snapshots::describe(&tx, ctx, input)?,
         "CreateCacheSubnetGroup" | "ModifyCacheSubnetGroup" => {
             let name = name(input, "CacheSubnetGroupName")?;
             let mut doc = if action.starts_with("Create") {
@@ -375,6 +377,7 @@ fn load(db: &Connection, ctx: &Context, kind: &str, name: &str) -> Result<Value,
     let doc = doc.ok_or_else(|| {
         let mut error = Error::new(
             match kind {
+                "snapshot" => "SnapshotNotFoundFault",
                 "user" => "UserNotFound",
                 "usergroup" => "UserGroupNotFound",
                 "cluster" => "CacheClusterNotFound",
@@ -393,6 +396,7 @@ fn absent(db: &Connection, ctx: &Context, kind: &str, name: &str) -> Result<(), 
     match load(db, ctx, kind, name) {
         Ok(_) => Err(Error::new(
             match kind {
+                "snapshot" => "SnapshotAlreadyExistsFault",
                 "user" => "UserAlreadyExists",
                 "usergroup" => "UserGroupAlreadyExists",
                 "cluster" => "CacheClusterAlreadyExists",
@@ -452,7 +456,13 @@ fn resource<'a>(ctx: &Context, value: &'a str) -> Result<(&'a str, &'a str), Err
         .ok_or_else(|| invalid("ARN must belong to this account and region"))?;
     if !matches!(
         kind,
-        "cluster" | "subnetgroup" | "parametergroup" | "replicationgroup" | "user" | "usergroup"
+        "cluster"
+            | "subnetgroup"
+            | "parametergroup"
+            | "replicationgroup"
+            | "user"
+            | "usergroup"
+            | "snapshot"
     ) || name.is_empty()
     {
         return Err(invalid("Invalid ElastiCache ARN"));

@@ -86,6 +86,8 @@ fn write(out: &mut String, key: &str, value: &Value) {
     match value {
         Value::Array(values) => {
             let item = match key {
+                "Snapshots" => "Snapshot",
+                "NodeSnapshots" => "NodeSnapshot",
                 "CacheClusters" => "CacheCluster",
                 "ReplicationGroups" if values.iter().any(Value::is_object) => "ReplicationGroup",
                 "NodeGroups" => "NodeGroup",
