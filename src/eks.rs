@@ -13,6 +13,11 @@ pub use wire::{http, is_request};
 fn invalid(message: impl Into<String>) -> Error {
     Error::new("InvalidParameterException", message)
 }
+fn in_use(message: &str) -> Error {
+    let mut error = Error::new("ResourceInUseException", message);
+    error.status = axum::http::StatusCode::CONFLICT;
+    error
+}
 fn missing() -> Error {
     let mut error = Error::new(
         "ResourceNotFoundException",
@@ -228,10 +233,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
             }
             match cluster(&tx, ctx, id) {
                 Ok(_) => {
-                    return Err(Error::new(
-                        "ResourceInUseException",
-                        "Cluster already exists",
-                    ));
+                    return Err(in_use("Cluster already exists"));
                 }
                 Err(e) if e.code == "ResourceNotFoundException" => {}
                 Err(e) => return Err(e),
@@ -457,7 +459,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                 json!({"tags":doc["tags"]})
             } else {
                 if doc["status"] == "DELETING" {
-                    return Err(Error::new("ResourceInUseException", "Cluster is deleting"));
+                    return Err(in_use("Cluster is deleting"));
                 }
                 if action == "TagResource" {
                     let added = tags(&input["tags"])?;
@@ -483,10 +485,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
             }
             let protection = boolean(input, "deletionProtection", false)?;
             if doc["status"] != "ACTIVE" && !(doc["status"] == "FAILED" && !protection) {
-                return Err(Error::new(
-                    "ResourceInUseException",
-                    "Cluster is not active",
-                ));
+                return Err(in_use("Cluster is not active"));
             }
             let token = input
                 .get("clientRequestToken")

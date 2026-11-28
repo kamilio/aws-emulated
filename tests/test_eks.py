@@ -44,6 +44,7 @@ def wait(api, status, name='app', timeout=180):
 def rejects(action, code='InvalidParameterException', **kwargs):
     with pytest.raises(ClientError) as error: action(**kwargs)
     assert error.value.response['Error']['Code'] == code, error.value
+    if code == 'ResourceInUseException': assert error.value.response['ResponseMetadata']['HTTPStatusCode'] == 409
 
 
 def test_validation_isolation_pagination_failure_and_restart(emulator):
@@ -159,12 +160,28 @@ def test_real_cluster_pod_restart_adoption_update_and_cleanup(runtime, emulator,
     else: raise AssertionError(current)
     assert session.get(server+'/api/v1/namespaces/default/pods/workload/log',timeout=20).text == 'rust-eks-workload\n'
     pod_uid = current['metadata']['uid']
+    names = docker('ps','--filter','label=aws-emulated.eks.owner='+owner,'--format','{{.Names}}').split()
+    server_name = next(name for name in names if not name.endswith('-forward'))
+    docker('pause', server_name)
+    try:
+        deadline = time.monotonic()+30
+        while time.monotonic() < deadline:
+            health = api.describe_cluster(name='app')['cluster']['health']['issues']
+            if health and health[0]['code'] == 'ClusterUnreachable': break
+            time.sleep(.2)
+        else: raise AssertionError('A stalled Kubernetes API was reported healthy')
+    finally: docker('unpause', server_name)
+    deadline = time.monotonic()+30
+    while time.monotonic() < deadline:
+        if not api.describe_cluster(name='app')['cluster']['health']['issues']: break
+        time.sleep(.2)
+    else: raise AssertionError('Cluster health did not recover')
     update = api.update_cluster_config(name='app', deletionProtection=True, clientRequestToken='protect')['update']
     assert api.update_cluster_config(name='app', deletionProtection=True, clientRequestToken='protect')['update'] == update
     assert api.describe_update(name='app', updateId=update['id'])['update']['status'] == 'Successful'
     rejects(api.update_cluster_config, name='app', deletionProtection=False, clientRequestToken='protect')
     rejects(api.delete_cluster, name='app')
-    process.kill(); process.wait(timeout=15); start(emulator)
+    process.kill(); process.wait(timeout=15); process, _, _ = start(emulator)
     deadline = time.monotonic()+60
     while time.monotonic() < deadline:
         try:
@@ -189,7 +206,19 @@ def test_real_cluster_pod_restart_adoption_update_and_cleanup(runtime, emulator,
     else: raise AssertionError('Kubernetes endpoint did not recover after server restart')
     assert wait(api,'ACTIVE')['certificateAuthority'] == cluster['certificateAuthority']
     api.update_cluster_config(name='app', deletionProtection=False)
-    api.delete_cluster(name='app'); wait(api,'DELETED')
+    with sqlite3.connect(database) as db:
+        db.execute("CREATE TRIGGER fail_eks_delete BEFORE DELETE ON eks_clusters BEGIN SELECT RAISE(FAIL,'injected EKS delete failure'); END")
+    api.delete_cluster(name='app')
+    deadline = time.monotonic()+30
+    while time.monotonic() < deadline:
+        if 'injected EKS delete failure' in database.with_name('server.log').read_text(): break
+        time.sleep(.1)
+    else: raise AssertionError('Cleanup did not reach the injected checkpoint failure')
+    assert not docker('ps','-aq','--filter','label=aws-emulated.eks.owner='+owner).split()
+    assert not docker('volume','ls','-q','--filter','label=aws-emulated.eks.owner='+owner).split()
+    process.kill(); process.wait(timeout=15)
+    with sqlite3.connect(database) as db: db.execute('DROP TRIGGER fail_eks_delete')
+    start(emulator); wait(api,'DELETED')
     assert not docker('ps','-aq','--filter','label=aws-emulated.eks.owner='+owner).split()
     assert not docker('volume','ls','-q','--filter','label=aws-emulated.eks.owner='+owner).split()
     ec2 = client(endpoint, 'ec2')

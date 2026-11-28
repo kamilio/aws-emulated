@@ -423,7 +423,9 @@ impl Clusters {
                     // Merge only runtime fields, preserving concurrent tags, deletion and updates.
                     self.store.lock()?.execute("UPDATE eks_clusters SET document=json_set(document,'$.status','ACTIVE','$.endpoint',?1,'$.certificateAuthority',json(?2),'$.health.issues',json('[]')),internal=json_set(internal,'$.kubeconfig',json(?3)) WHERE account=?4 AND region=?5 AND name=?6 AND json_extract(internal,'$.id')=?7 AND json_extract(document,'$.status') IN ('CREATING','ACTIVE')",params![config["clusters"][0]["cluster"]["server"].as_str(),json!({"data":config["clusters"][0]["cluster"]["certificate-authority-data"]}).to_string(),config.to_string(),account,region,name,internal["id"].as_str()])?;
                 }
-                Ok(None) => {}
+                Ok(None) => {
+                    self.store.lock()?.execute("UPDATE eks_clusters SET document=json_set(document,'$.health.issues',json(?1)) WHERE account=?2 AND region=?3 AND name=?4 AND json_extract(internal,'$.id')=?5 AND json_extract(document,'$.status')='ACTIVE'",params![json!([{"code":"ClusterUnreachable","message":"Kubernetes API or controllers are not ready"}]).to_string(),account,region,name,internal["id"].as_str()])?;
+                }
                 Err(error) => {
                     tracing::warn!(%error,%name,"EKS runtime reconciliation failed");
                     self.store.lock()?.execute("UPDATE eks_clusters SET document=json_set(document,'$.status',CASE WHEN json_extract(document,'$.status')='CREATING' THEN 'FAILED' ELSE 'ACTIVE' END,'$.health.issues',json(?1)) WHERE account=?2 AND region=?3 AND name=?4 AND json_extract(internal,'$.id')=?5 AND json_extract(document,'$.status') IN ('CREATING','ACTIVE')",params![json!([{"code":"InternalFailure","message":error.message}]).to_string(),account,region,name,internal["id"].as_str()])?;
@@ -436,10 +438,7 @@ impl Clusters {
     pub fn kubeconfig(&self, ctx: &Context, name: &str) -> Result<Value, Error> {
         let (doc, internal) = cluster(&*self.store.lock()?, ctx, name)?;
         if doc["status"] != "ACTIVE" {
-            return Err(Error::new(
-                "ResourceInUseException",
-                "Cluster is not active",
-            ));
+            return Err(in_use("Cluster is not active"));
         }
         Ok(internal["kubeconfig"].clone())
     }
