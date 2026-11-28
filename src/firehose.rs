@@ -452,18 +452,12 @@ pub(crate) fn dispatch(
                 let data = STANDARD
                     .decode(encoded)
                     .map_err(|_| invalid("Invalid base64 record"))?;
-                if data.len() > 1_024_000 {
-                    return Err(invalid("Record exceeds 1000 KiB"));
-                }
                 size += data.len();
                 if size > 4 * 1024 * 1024 {
                     return Err(invalid("Batch exceeds 4 MiB"));
                 }
                 let id = uuid::Uuid::new_v4().to_string();
-                db.execute(
-                    "INSERT INTO firehose_records(stream,data,arrived) VALUES(?1,?2,?3)",
-                    params![stream.id, data, now()],
-                )?;
+                buffer_record(db, &stream, &data)?;
                 responses.push(json!({"RecordId":id}));
             }
             if action == "PutRecord" {
@@ -477,6 +471,43 @@ pub(crate) fn dispatch(
         }
         _ => Err(Error::unsupported(action)),
     }
+}
+
+fn buffer_record(db: &Connection, stream: &Stream, body: &[u8]) -> Result<(), Error> {
+    if stream.doc["DeliveryStreamType"] != "DirectPut" {
+        return Err(invalid(
+            "PutRecord and PutRecordBatch require a DirectPut delivery stream",
+        ));
+    }
+    if body.len() > 1_024_000 {
+        return Err(invalid("Record exceeds 1000 KiB"));
+    }
+    db.execute(
+        "INSERT INTO firehose_records(stream,data,arrived) VALUES(?1,?2,?3)",
+        params![stream.id, body, now()],
+    )?;
+    Ok(())
+}
+
+/// Append service-originated bytes in the caller's delivery/acknowledgement transaction.
+#[cfg(any(feature = "sns", feature = "eventbridge"))]
+pub(crate) fn put_to_arn(
+    db: &Connection,
+    ctx: &Context,
+    arn: &str,
+    body: &[u8],
+) -> Result<(), Error> {
+    let prefix = format!(
+        "arn:{}:firehose:{}:{}:deliverystream/",
+        ctx.partition(),
+        ctx.region,
+        ctx.account
+    );
+    let stream_name = arn
+        .strip_prefix(&prefix)
+        .ok_or_else(|| invalid("Firehose target must belong to this account and region"))?;
+    name(stream_name)?;
+    buffer_record(db, &load(db, ctx, stream_name)?, body)
 }
 
 /// MSK broker logs use only an explicitly opted-in DirectPut stream.

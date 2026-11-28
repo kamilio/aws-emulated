@@ -1,4 +1,4 @@
-//! Persistent SNS topics, subscriptions and local SQS/Lambda deliveries.
+//! Persistent SNS topics, subscriptions and local SQS/Lambda/Firehose deliveries.
 mod filter;
 pub mod http;
 pub mod signing;
@@ -279,6 +279,14 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                                     return Err(invalid("FIFO queues require a FIFO topic"));
                                 }
                             }
+                            "firehose" => {
+                                validate_firehose_arn(endpoint, ctx)?;
+                                if topic["Attributes"]["FifoTopic"] == "true" {
+                                    return Err(invalid(
+                                        "Firehose subscriptions require a standard topic",
+                                    ));
+                                }
+                            }
                             "lambda" => {
                                 validate_lambda_arn(endpoint, ctx)?;
                                 if topic["Attributes"]["FifoTopic"] == "true" {
@@ -308,6 +316,14 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                         }
                         for (key, value) in attributes {
                             subscription_attribute(&mut subscription, &key, &value)?;
+                        }
+                        if protocol == "firehose" {
+                            required(&subscription["Attributes"], "SubscriptionRoleArn")?;
+                            if new && tx.query_row("SELECT count(*) FROM sns_subscriptions WHERE topic=?1 AND json_extract(document,'$.Protocol')='firehose'",[arn],|r| r.get::<_,i64>(0))? >= 5 {
+                                let mut error=Error::new("SubscriptionLimitExceeded", "At most five Firehose subscriptions are allowed per topic");
+                                error.status=axum::http::StatusCode::FORBIDDEN;
+                                return Err(error);
+                            }
                         }
                         save_subscription(&tx, &subscription)?;
                         if http::is_http(&subscription) {
@@ -680,6 +696,27 @@ fn send(
             crate::sqs::send_to_arn(_db, _endpoint, _input)?;
             Ok(())
         }
+        #[cfg(feature = "firehose")]
+        "firehose" => {
+            let topic = required(subscription, "TopicArn")?;
+            let parts: Vec<_> = topic.split(':').collect();
+            let ctx = Context {
+                account: parts[4].into(),
+                region: parts[3].into(),
+                endpoint: String::new(),
+                identity: None,
+                access_key: String::new(),
+            };
+            crate::firehose::put_to_arn(
+                _db,
+                &ctx,
+                _endpoint,
+                _input["MessageBody"]
+                    .as_str()
+                    .ok_or_else(|| invalid("Invalid Firehose message body"))?
+                    .as_bytes(),
+            )
+        }
         #[cfg(feature = "lambda")]
         "lambda" => {
             let parts: Vec<_> = _endpoint.split(':').collect();
@@ -814,6 +851,21 @@ fn topic_attribute(topic: &mut Value, key: &str, value: &str) -> Result<(), Erro
 }
 fn subscription_attribute(subscription: &mut Value, key: &str, value: &str) -> Result<(), Error> {
     match key {
+        "SubscriptionRoleArn" if subscription["Protocol"] == "firehose" => {
+            let topic = required(subscription, "TopicArn")?;
+            let parts: Vec<_> = topic.split(':').collect();
+            let prefix = format!("arn:{}:iam::{}:role/", parts[1], parts[4]);
+            if value
+                .strip_prefix(&prefix)
+                .is_none_or(|v| v.is_empty() || v.ends_with('/'))
+                || value.len() > 1600
+                || value.chars().any(char::is_whitespace)
+            {
+                return Err(invalid(
+                    "SubscriptionRoleArn must identify a role in this account",
+                ));
+            }
+        }
         "DeliveryPolicy" if http::is_http(subscription) && value.is_empty() => {
             subscription["Attributes"]
                 .as_object_mut()
@@ -881,6 +933,26 @@ fn subscription_attribute(subscription: &mut Value, key: &str, value: &str) -> R
         }
     }
     subscription["Attributes"][key] = json!(value);
+    Ok(())
+}
+fn validate_firehose_arn(arn: &str, ctx: &Context) -> Result<(), Error> {
+    let prefix = format!(
+        "arn:{}:firehose:{}:{}:deliverystream/",
+        ctx.partition(),
+        ctx.region,
+        ctx.account
+    );
+    let name = arn
+        .strip_prefix(&prefix)
+        .ok_or_else(|| invalid("Firehose endpoint must belong to this account and region"))?;
+    if name.is_empty()
+        || name.len() > 64
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+    {
+        return Err(invalid("Invalid Firehose delivery stream ARN"));
+    }
     Ok(())
 }
 fn validate_lambda_arn(arn: &str, ctx: &Context) -> Result<(), Error> {

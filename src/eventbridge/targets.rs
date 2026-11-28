@@ -44,7 +44,7 @@ fn service<'a>(ctx: &Context, resource: &'a str) -> Result<&'a str, Error> {
     }
     if parts[3] != ctx.region || parts[4] != ctx.account {
         return Err(invalid(
-            "SQS, SNS, Lambda, Kinesis and Step Functions targets must belong to this account and region",
+            "SQS, SNS, Lambda, Kinesis, Firehose and Step Functions targets must belong to this account and region",
         ));
     }
     match parts[2] {
@@ -55,6 +55,15 @@ fn service<'a>(ctx: &Context, resource: &'a str) -> Result<&'a str, Error> {
                 && parts.get(7).is_none_or(|value| !value.is_empty()) =>
         {
             Ok("states")
+        }
+        "firehose" if parts.len() == 6 => {
+            name(
+                parts[5]
+                    .strip_prefix("deliverystream/")
+                    .ok_or_else(|| invalid("Invalid Firehose stream ARN"))?,
+                64,
+            )?;
+            Ok("firehose")
         }
         "kinesis" if parts.len() == 6 => {
             name(
@@ -75,7 +84,7 @@ fn service<'a>(ctx: &Context, resource: &'a str) -> Result<&'a str, Error> {
             Ok("lambda")
         }
         _ => Err(Error::unsupported(
-            "EventBridge target type; supported targets are event buses, SQS, standard SNS, Lambda, Kinesis and Step Functions",
+            "EventBridge target type; supported targets are event buses, SQS, standard SNS, Lambda, Kinesis, Firehose and Step Functions",
         )),
     }
 }
@@ -100,8 +109,10 @@ fn validate(ctx: &Context, target: &Value) -> Result<(), Error> {
             "Cross-account bus targets do not support input transformations",
         ));
     }
-    if kind == "states" && target.get("RoleArn").is_none() {
-        return Err(invalid("Step Functions targets require RoleArn"));
+    if matches!(kind, "states" | "firehose") && target.get("RoleArn").is_none() {
+        return Err(invalid(
+            "Step Functions and Firehose targets require RoleArn",
+        ));
     }
     if let Some(v) = target.get("RoleArn") {
         role(ctx, v)?;
@@ -349,6 +360,10 @@ fn send(
                 &json!({"stateMachineArn":target["Arn"],"input":_payload}),
             )?;
             Ok(())
+        }
+        #[cfg(feature = "firehose")]
+        "firehose" => {
+            crate::firehose::put_to_arn(_db, ctx, required(target, "Arn")?, _payload.as_bytes())
         }
         #[cfg(feature = "kinesis")]
         "kinesis" => {
