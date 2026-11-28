@@ -25,7 +25,7 @@ def test_terraform_automatic_backup_updates_restart_and_destroy(emulator,tmp_pat
         shutil.copyfile('tests/terraform/provider-compatibility/'+version+'.lock.hcl',work/'.terraform.lock.hcl')
     terraform=str(Path('.tools/terraform').resolve())
     environment={**os.environ,'TMPDIR':str(Path('.work').resolve())}
-    variables={'replicated':kind=='group','snapshot_retention_limit':2,'snapshot_window':window(False)}
+    variables={'apply_immediately':False,'replicated':kind=='group','snapshot_retention_limit':2,'snapshot_window':window(False)}
     def run(*args):
         (work/'settings.auto.tfvars.json').write_text(json.dumps(variables))
         result=subprocess.run([terraform,args[0],'-input=false','-no-color',*(['-var=endpoint='+endpoint] if args[0]!='init' else []),*args[1:]],cwd=work,env=environment,text=True,capture_output=True,timeout=180)
