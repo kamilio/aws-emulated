@@ -1,0 +1,102 @@
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+
+import pytest
+from test_rds import client
+from test_msk_tls import active, kafka_roundtrip, settings
+from test_msk_configuration_updates import broker_state
+from test_msk_log_destinations import append, wait_s3
+
+
+@pytest.mark.parametrize('version',['5.100.0','6.74.0'])
+def test_terraform_s3_firehose_logging_import_update_restart_and_destroy(emulator,tmp_path,version):
+    binary=os.environ.get('AWS_MOCK_MSK_BINARY')
+    process,endpoint,database=emulator(executable=binary)
+    api=client(endpoint,'kafka');s3=client(endpoint,'s3')
+    terraform=str(Path('.tools/terraform').resolve());work=tmp_path/'terraform'
+    shutil.copytree('tests/terraform/msk-tls',work,ignore=shutil.ignore_patterns('.terraform','terraform.tfstate*'))
+    main=work/'main.tf';source=main.read_text().replace('= 6.70.0','= '+version)
+    source=source.replace('    sts   = var.endpoint','    sts   = var.endpoint\n    s3 = var.endpoint\n    firehose = var.endpoint\n    iam = var.endpoint')
+    source=source.replace('  skip_requesting_account_id  = true','  skip_requesting_account_id  = true\n  s3_use_path_style = true')
+    source=source.replace('  tags = { Environment = var.environment }','''  logging_info {
+    broker_logs {
+      s3 {
+        enabled = var.logging_enabled
+        bucket = aws_s3_bucket.direct.id
+        prefix = var.log_prefix
+      }
+      firehose {
+        enabled = var.logging_enabled
+        delivery_stream = aws_kinesis_firehose_delivery_stream.logs.name
+      }
+    }
+  }
+  tags = { Environment = var.environment }''')
+    main.write_text(source)
+    shutil.copyfile(Path('tests/terraform/provider-compatibility')/(version+'.lock.hcl'),work/'.terraform.lock.hcl')
+    (work/'logging.tf').write_text('''variable "log_prefix" { default = "initial" }
+variable "logging_enabled" { default = true }
+resource "aws_s3_bucket" "direct" {
+  bucket = "broker-direct"
+  force_destroy = true
+}
+resource "aws_s3_bucket" "forwarded" {
+  bucket = "broker-firehose"
+  force_destroy = true
+}
+resource "aws_iam_role" "delivery" {
+  name = "msk-firehose"
+  assume_role_policy = jsonencode({ Version = "2012-10-17", Statement = [{ Action = "sts:AssumeRole", Effect = "Allow", Principal = { Service = "firehose.amazonaws.com" } }] })
+}
+resource "aws_iam_role_policy" "delivery" {
+  role = aws_iam_role.delivery.id
+  policy = jsonencode({ Version = "2012-10-17", Statement = [{ Action = ["s3:GetBucketLocation", "s3:ListBucket", "s3:PutObject"], Effect = "Allow", Resource = [aws_s3_bucket.forwarded.arn, "${aws_s3_bucket.forwarded.arn}/*"] }] })
+}
+resource "aws_kinesis_firehose_delivery_stream" "logs" {
+  name = "terraform-broker-logs"
+  destination = "extended_s3"
+  extended_s3_configuration {
+    role_arn = aws_iam_role.delivery.arn
+    bucket_arn = aws_s3_bucket.forwarded.arn
+    buffering_size = 1
+    buffering_interval = 1
+    prefix = "forwarded/"
+  }
+  tags = { LogDeliveryEnabled = "true" }
+}
+''')
+    variables=['-var=endpoint='+endpoint,'-var=log_prefix=initial','-var=logging_enabled=true']
+    def run(*args):
+        result=subprocess.run([terraform,args[0],'-input=false','-no-color',*(variables if args[0]!='init' else []),*args[1:]],cwd=work,text=True,capture_output=True,timeout=240)
+        assert result.returncode==0,result.stdout+result.stderr
+        return result.stdout
+    run('init','-lockfile=readonly');run('apply','-auto-approve')
+    output=json.loads(subprocess.check_output([terraform,'output','-json'],cwd=work));arn=output['cluster_arn']['value']
+    endpoints,info=active(api,arn)
+    assert info['LoggingInfo']['BrokerLogs']['S3']['Prefix']=='initial'
+    config=settings(endpoints['BootstrapBrokerStringTls'],database.with_suffix('.msk')/'ca.crt')
+    kafka_roundtrip(config,'logged-terraform',b'Terraform native logging')
+    original=broker_state(database)
+    append(database,arn,b'from Terraform logging\n')
+    for bucket in ['broker-direct','broker-firehose']:wait_s3(s3,bucket,b'from Terraform logging\n')
+    subprocess.check_call([terraform,'state','rm','aws_msk_cluster.app'],cwd=work,stdout=subprocess.DEVNULL)
+    run('import','aws_msk_cluster.app',arn)
+    assert 'No changes' in run('plan','-detailed-exitcode')
+    variables[1]='-var=log_prefix=changed';run('apply','-auto-approve')
+    assert broker_state(database)==original
+    append(database,arn,b'new Terraform prefix\n');wait_s3(s3,'broker-direct',b'new Terraform prefix\n',prefix='changed/')
+    assert 'No changes' in run('plan','-detailed-exitcode')
+    process.kill();process.wait(timeout=15);emulator(executable=binary);active(api,arn)
+    assert 'No changes' in run('plan','-detailed-exitcode')
+    append(database,arn,b'after Terraform restart\n')
+    for bucket in ['broker-direct','broker-firehose']:wait_s3(s3,bucket,b'after Terraform restart\n')
+    variables[2]='-var=logging_enabled=false';run('apply','-auto-approve')
+    assert 'No changes' in run('plan','-detailed-exitcode')
+    assert not api.describe_cluster(ClusterArn=arn)['ClusterInfo']['LoggingInfo']['BrokerLogs']['S3']['Enabled']
+    run('destroy','-auto-approve')
+    assert not api.list_clusters()['ClusterInfoList']
+    assert not s3.list_buckets()['Buckets']
+    assert not client(endpoint,'firehose').list_delivery_streams()['DeliveryStreamNames']
