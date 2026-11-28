@@ -23,7 +23,8 @@ impl Drop for Server {
         }
     }
 }
-/// Bind authoritative DNS for one account; no recursive upstream requests are made.
+/// Bind authoritative DNS; Route 53 zones use the selected account.
+/// No recursive upstream requests are made.
 pub async fn bind(
     store: Arc<Store>,
     address: SocketAddr,

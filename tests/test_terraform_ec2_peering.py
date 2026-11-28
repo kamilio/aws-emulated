@@ -34,7 +34,7 @@ def test_terraform_peering_cross_scope_import_update_restart_destroy(emulator,tm
         return result.stdout
     def outputs():return {k:v['value'] for k,v in json.loads(subprocess.check_output([terraform,'output','-json'],cwd=work)).items()}
     run('init','-lockfile=readonly');run('apply','-auto-approve');before=outputs();identifier=before['peering']
-    def traffic():
+    def traffic(public=False):
         if not native:return
         import requests
         from test_ec2_network import request as guest_request
@@ -44,10 +44,13 @@ def test_terraform_peering_cross_scope_import_update_restart_destroy(emulator,tm
         with requests.Session() as session:
             session.trust_env=False
             for i in range(2):
-                for protocol in ['tcp','udp','icmp']:
-                    reply=guest_request(session,guests[i],'/probe?ip='+guests[1-i]['PrivateIpAddress']+'&transport='+protocol)
-                    assert 'error' not in reply and reply['correct'],reply
-                    if protocol!='icmp':assert reply['remote']==identities[1-i] and reply['source']==guests[i]['PrivateIpAddress'],reply
+                targets = [(guests[1-i]['PrivateIpAddress'], ['tcp','udp','icmp']), (guests[1-i]['PrivateDnsName'], ['tcp','udp'])]
+                if public: targets.append((guests[1-i]['PublicDnsName'], ['tcp','udp']))
+                for target, protocols in targets:
+                    for protocol in protocols:
+                        reply=guest_request(session,guests[i],'/probe?ip='+target+'&transport='+protocol)
+                        assert 'error' not in reply and reply['correct'],reply
+                        if protocol!='icmp':assert reply['remote']==identities[1-i] and reply['source']==guests[i]['PrivateIpAddress'],reply
         return identities
     identities=traffic()
     assert 'No changes' in run('plan','-detailed-exitcode')
@@ -68,9 +71,16 @@ def test_terraform_peering_cross_scope_import_update_restart_destroy(emulator,tm
         assert state['RequesterVpcInfo']['PeeringOptions']['AllowDnsResolutionFromRemoteVpc']
         assert state['AccepterVpcInfo']['PeeringOptions']['AllowDnsResolutionFromRemoteVpc']
     assert outputs()==before
-    assert traffic()==identities
+    assert traffic(public=True)==identities
+    if native:
+        b.modify_vpc_peering_connection_options(VpcPeeringConnectionId=identifier, AccepterPeeringConnectionOptions={'AllowDnsResolutionFromRemoteVpc':False})
+        assert not read(b,identifier)['AccepterVpcInfo']['PeeringOptions']['AllowDnsResolutionFromRemoteVpc']
+        run('apply','-auto-approve')
+        assert read(b,identifier)['AccepterVpcInfo']['PeeringOptions']['AllowDnsResolutionFromRemoteVpc']
+        assert outputs()==before and traffic(public=True)==identities
+        assert 'No changes' in run('plan','-detailed-exitcode')
     process.kill();process.wait(timeout=15);emulator(executable=binary)
-    assert traffic()==identities
+    assert traffic(public=True)==identities
     assert 'No changes' in run('plan','-detailed-exitcode')
     run('destroy','-auto-approve')
     for ec2 in [a,b]:assert read(ec2,identifier)['Status']['Code']=='deleted'

@@ -74,5 +74,7 @@ output "guests" {
     InstanceId       = guest.id
     PrivateIpAddress = guest.private_ip
     PublicIpAddress  = guest.public_ip
+    PublicDnsName    = guest.public_dns
+    PrivateDnsName   = guest.private_dns
   }]
 }

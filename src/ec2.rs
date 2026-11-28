@@ -1554,7 +1554,9 @@ fn selected(
             "monitoring-state" if kind == "instance" => "monitoring.state",
             "private-ip-address" => "privateIpAddress",
             "dns-name" if kind == "instance" => "dnsName",
-            "private-dns-name" => "privateDnsName",
+            "private-dns-name" if matches!(kind, "instance" | "network-interface") => {
+                "privateDnsName"
+            }
             "ip-address" if kind == "instance" => "ipAddress",
             "association.public-dns-name" if kind == "network-interface" => {
                 "association.publicDnsName"
