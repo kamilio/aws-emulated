@@ -140,24 +140,34 @@ fn compatible(source: &Queue, target: &Queue) -> Result<(), Error> {
 pub fn tick(store: &Store) -> Result<usize, Error> {
     let mut db = store.lock()?;
     let time = now();
-    db.execute("DELETE FROM sqs_receive_attempts WHERE expires<=?1", [time])?;
+    let tx = db.transaction()?;
+    tx.execute("DELETE FROM sqs_receive_attempts WHERE expires<=?1", [time])?;
     let handles = {
-        let mut stmt=db.prepare("SELECT handle FROM sqs_move_tasks WHERE json_extract(document,'$.Status')='RUNNING' AND next<=?1 ORDER BY next LIMIT 100")?;
+        let mut stmt=tx.prepare("SELECT handle FROM sqs_move_tasks WHERE json_extract(document,'$.Status')='RUNNING' AND next<=?1 ORDER BY next LIMIT 100")?;
         stmt.query_map([time], |r| r.get::<_, String>(0))?
             .collect::<Result<Vec<_>, _>>()?
     };
     let mut delivered = 0;
     for handle in handles {
-        match advance(&mut db, &handle, time) {
-            Ok(count) => delivered += count,
-            Err(error) => tracing::error!(%handle, %error, "SQS message move transaction failed"),
+        // One durable commit per scheduler pass, with each task isolated from
+        // other tasks' statement failures. A failed commit rolls the whole pass back.
+        tx.execute_batch("SAVEPOINT sqs_redrive_task")?;
+        match advance(&tx, &handle, time) {
+            Ok(count) => {
+                tx.execute_batch("RELEASE sqs_redrive_task")?;
+                delivered += count;
+            }
+            Err(error) => {
+                tx.execute_batch("ROLLBACK TO sqs_redrive_task; RELEASE sqs_redrive_task")?;
+                tracing::error!(%handle, %error, "SQS message move transaction failed");
+            }
         }
     }
+    tx.commit()?;
     Ok(delivered)
 }
 
-fn advance(db: &mut Connection, handle: &str, time: i64) -> Result<usize, Error> {
-    let tx = db.transaction()?;
+fn advance(tx: &Connection, handle: &str, time: i64) -> Result<usize, Error> {
     let (account,region,source,destination,document,next): (String,String,Option<i64>,Option<i64>,String,i64)=tx.query_row("SELECT account,region,source,destination,document,next FROM sqs_move_tasks WHERE handle=?1",[&handle],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?)))?;
     let mut task: Value = serde_json::from_str(&document)?;
     let ctx = Context {
@@ -176,7 +186,7 @@ fn advance(db: &mut Connection, handle: &str, time: i64) -> Result<usize, Error>
     }
     while task["Status"] == "RUNNING" && next <= time && moved < 50 {
         tx.execute_batch("SAVEPOINT sqs_redrive_message")?;
-        match move_one(&tx, &ctx, source, destination, &task, time) {
+        match move_one(tx, &ctx, source, destination, &task, time) {
             Ok(Some(true)) => {
                 tx.execute_batch("RELEASE sqs_redrive_message")?;
                 moved += 1;
@@ -216,9 +226,8 @@ fn advance(db: &mut Connection, handle: &str, time: i64) -> Result<usize, Error>
         params![task.to_string(), next, handle],
     )?;
     if moved > 0 {
-        encryption::cleanup(&tx)?;
+        encryption::cleanup(tx)?;
     }
-    tx.commit()?;
     Ok(moved)
 }
 

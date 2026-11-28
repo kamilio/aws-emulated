@@ -133,3 +133,8 @@ def test_embedded_permissions(embedded_sqs, check):
 def test_embedded_receive_attempts(embedded_sqs, check):
     import test_sqs_receive_attempts
     getattr(test_sqs_receive_attempts, check)(embedded_sqs)
+
+
+def test_embedded_redrive_commit_failure(embedded_sqs, name):
+    from test_sqs_redrive import test_redrive_commit_failure_preserves_all_messages_and_progress
+    test_redrive_commit_failure_preserves_all_messages_and_progress(embedded_sqs, name)

@@ -322,3 +322,44 @@ def test_redrive_sqs_only_build_has_no_other_service_state(emulator,name):
         tables={r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         assert 'sqs_move_tasks' in tables
         assert not {'s3_objects','lambda_functions','dynamodb_tables','msk_clusters','kms_keys'}&tables
+
+
+def test_redrive_commit_failure_preserves_all_messages_and_progress(emulator, name):
+    _, endpoint, database = emulator()
+    api = client(endpoint, 'sqs')
+    pairs = [queues(api, name + suffix)[:2] for suffix in ['-first', '-second']]
+    original = []
+    for source, dlq in pairs:
+        original.extend(poison(api, source))
+    # Both tasks are admitted while their messages are unavailable. A deferred
+    # constraint fails COMMIT after transfer and checkpoint statements succeeded.
+    with sqlite3.connect(database) as db:
+        db.execute('UPDATE messages SET available=?', [int(time.time() * 1000) + 60000])
+    for source, dlq in pairs:
+        api.start_message_move_task(SourceArn=arn(api, dlq), DestinationArn=arn(api, source))
+    with sqlite3.connect(database) as db:
+        db.execute('CREATE TABLE redrive_commit_failure (task TEXT, queue INTEGER REFERENCES queues(id) DEFERRABLE INITIALLY DEFERRED)')
+        db.execute("""CREATE TRIGGER reject_redrive_commit AFTER UPDATE ON sqs_move_tasks
+            WHEN json_extract(NEW.document,'$.ApproximateNumberOfMessagesMoved')>0
+            BEGIN INSERT INTO redrive_commit_failure VALUES(NEW.handle,-1); END""")
+        db.execute('UPDATE messages SET available=0')
+        db.execute('UPDATE sqs_move_tasks SET next=0')
+    # SQS requests advance due tasks before reading their state. Drive the failed
+    # commit synchronously; the embedded router need not install a log subscriber.
+    for _, dlq in pairs:
+        task = api.list_message_move_tasks(SourceArn=arn(api, dlq))['Results'][0]
+        assert task['Status'] == 'RUNNING' and task['ApproximateNumberOfMessagesMoved'] == 0
+    with sqlite3.connect(database) as db:
+        assert {row[0] for row in db.execute('SELECT id FROM messages')} == set(original)
+        assert db.execute("SELECT count(*) FROM messages m JOIN queues q ON q.id=m.queue WHERE q.name LIKE '%-source'").fetchone()[0] == 0
+        assert db.execute("SELECT json_extract(document,'$.ApproximateNumberOfMessagesMoved') FROM sqs_move_tasks").fetchall() == [(0,), (0,)]
+        assert db.execute('SELECT count(*) FROM redrive_commit_failure').fetchone()[0] == 0
+        db.execute('DROP TRIGGER reject_redrive_commit')
+        db.execute('DROP TABLE redrive_commit_failure')
+    for source, dlq in pairs:
+        assert wait_task(api, arn(api, dlq))['ApproximateNumberOfMessagesMoved'] == 1
+        delivered = receive(api, source)
+        assert len(delivered) == 1 and delivered[0]['Body'] == 'message-0'
+        assert delivered[0]['MessageId'] not in original
+    with sqlite3.connect(database) as db:
+        assert db.execute('SELECT count(*) FROM messages').fetchone()[0] == 2
