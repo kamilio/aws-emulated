@@ -7,15 +7,22 @@ from pathlib import Path
 import pytest
 from test_ec2_acls import client
 from test_ec2_peering import read
+from test_instances import vm_tools
 
 
+@pytest.mark.parametrize('native',[False,True],ids=['api','guests'])
 @pytest.mark.parametrize('version',['6.74.0','5.100.0','6.70.0'])
-def test_terraform_peering_cross_scope_import_update_restart_destroy(emulator,tmp_path,version):
+def test_terraform_peering_cross_scope_import_update_restart_destroy(emulator,tmp_path,version,request,native):
     binary=os.environ.get('AWS_MOCK_EC2_BINARY')
-    process,endpoint,_=emulator(executable=binary)
+    arguments=[]
+    if native:
+        from test_instances import AMI, wait_application
+        qemu,qemu_img,image=request.getfixturevalue('vm_tools')
+        arguments=['--qemu',qemu,'--qemu-img',qemu_img,'--ec2-image',f'{AMI}={image}']
+    process,endpoint,database=emulator(*arguments,executable=binary)
     a=client(endpoint);b=client(endpoint,account='234567890123',region='us-west-2')
     work=tmp_path/'terraform';terraform=str(Path('.tools/terraform').resolve())
-    shutil.copytree('tests/terraform/ec2-peering',work,ignore=shutil.ignore_patterns('.terraform','terraform.tfstate*'))
+    shutil.copytree('tests/terraform/ec2-peering'+('-traffic' if native else ''),work,ignore=shutil.ignore_patterns('.terraform','terraform.tfstate*'))
     if version!='6.74.0':
         path=work/'main.tf';path.write_text(path.read_text().replace('= 6.74.0','= '+version))
         lock='.terraform.lock.hcl' if version=='6.70.0' else version+'.lock.hcl'
@@ -27,6 +34,22 @@ def test_terraform_peering_cross_scope_import_update_restart_destroy(emulator,tm
         return result.stdout
     def outputs():return {k:v['value'] for k,v in json.loads(subprocess.check_output([terraform,'output','-json'],cwd=work)).items()}
     run('init','-lockfile=readonly');run('apply','-auto-approve');before=outputs();identifier=before['peering']
+    def traffic():
+        if not native:return
+        import requests
+        from test_ec2_network import request as guest_request
+        guests=before['guests']
+        identities=[]
+        for ec2,guest in zip([a,b],guests):identities.append(json.loads(wait_application(guest['PublicIpAddress'],ec2,guest['InstanceId']))['identity'])
+        with requests.Session() as session:
+            session.trust_env=False
+            for i in range(2):
+                for protocol in ['tcp','udp','icmp']:
+                    reply=guest_request(session,guests[i],'/probe?ip='+guests[1-i]['PrivateIpAddress']+'&transport='+protocol)
+                    assert 'error' not in reply and reply['correct'],reply
+                    if protocol!='icmp':assert reply['remote']==identities[1-i] and reply['source']==guests[i]['PrivateIpAddress'],reply
+        return identities
+    identities=traffic()
     assert 'No changes' in run('plan','-detailed-exitcode')
     for address,value in [('aws_vpc_peering_connection.app',identifier),('aws_vpc_peering_connection_accepter.app',identifier),('aws_vpc_peering_connection_options.requester',identifier),('aws_vpc_peering_connection_options.accepter',identifier),('aws_route.requester',before['tables'][0]+'_10.62.0.0/16'),('aws_route.accepter',before['tables'][1]+'_10.61.0.0/16')]:
         subprocess.check_call([terraform,'state','rm',address],cwd=work,stdout=subprocess.DEVNULL)
@@ -45,7 +68,14 @@ def test_terraform_peering_cross_scope_import_update_restart_destroy(emulator,tm
         assert state['RequesterVpcInfo']['PeeringOptions']['AllowDnsResolutionFromRemoteVpc']
         assert state['AccepterVpcInfo']['PeeringOptions']['AllowDnsResolutionFromRemoteVpc']
     assert outputs()==before
+    assert traffic()==identities
     process.kill();process.wait(timeout=15);emulator(executable=binary)
+    assert traffic()==identities
     assert 'No changes' in run('plan','-detailed-exitcode')
     run('destroy','-auto-approve')
     for ec2 in [a,b]:assert read(ec2,identifier)['Status']['Code']=='deleted'
+    if native:
+        for ec2 in [a,b]:
+            assert not ec2.describe_network_interfaces()['NetworkInterfaces']
+            assert not ec2.describe_volumes()['Volumes']
+        assert not list(database.with_suffix('.ec2').iterdir())
