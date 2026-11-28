@@ -82,7 +82,7 @@ def test_network_interface_addresses_attributes_and_dependencies(aws, network, n
         with pytest.raises(ClientError):
             ec2.unassign_private_ip_addresses(NetworkInterfaceId=interface, PrivateIpAddresses=["10.88.0.10"])
         with pytest.raises(ClientError):
-            ec2.assign_private_ip_addresses(NetworkInterfaceId=interface, PrivateIpAddresses=["10.88.0.21", "10.88.0.10"])
+            ec2.assign_private_ip_addresses(NetworkInterfaceId=interface, PrivateIpAddresses=["10.88.0.21", "10.88.0.21"])
         addresses = ec2.describe_network_interfaces(NetworkInterfaceIds=[interface])["NetworkInterfaces"][0]["PrivateIpAddresses"]
         assert len(addresses) == 3
         assert "10.88.0.21" not in {a["PrivateIpAddress"] for a in addresses}
