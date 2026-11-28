@@ -428,17 +428,41 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
                 if text(&rule, "groupId") != group {
                     return Err(missing("security-group-rule", id));
                 }
-                for (field, key) in [
-                    ("IpProtocol", "ipProtocol"),
-                    ("Description", "description"),
-                    ("CidrIpv4", "cidrIpv4"),
-                    ("CidrIpv6", "cidrIpv6"),
-                    ("PrefixListId", "prefixListId"),
-                ] {
+                for (field, key) in [("IpProtocol", "ipProtocol"), ("Description", "description")] {
                     if let Some(value) = update.get(format!("SecurityGroupRule.{field}")) {
                         rule[key] = value.clone();
                     }
                 }
+                let targets = [
+                    ("CidrIpv4", "cidrIpv4"),
+                    ("CidrIpv6", "cidrIpv6"),
+                    ("PrefixListId", "prefixListId"),
+                    ("ReferencedGroupId", "referencedGroupInfo"),
+                ]
+                .into_iter()
+                .filter_map(|(field, key)| {
+                    update
+                        .get(format!("SecurityGroupRule.{field}"))
+                        .map(|value| (key, value))
+                })
+                .collect::<Vec<_>>();
+                let [(key, value)] = targets.as_slice() else {
+                    return Err(invalid("Specify exactly one security group rule target"));
+                };
+                if rule.get(*key).is_none() {
+                    return Err(invalid("Cannot change the security group rule target type"));
+                }
+                rule[*key] = if *key == "referencedGroupInfo" {
+                    let referenced = load(
+                        &tx,
+                        ctx,
+                        "security-group",
+                        value.as_str().unwrap_or_default(),
+                    )?;
+                    json!({"groupId":value,"userId":ctx.account,"vpcId":referenced["vpcId"]})
+                } else {
+                    (*value).clone()
+                };
                 for (field, key) in [("FromPort", "fromPort"), ("ToPort", "toPort")] {
                     if let Some(value) = update.get(format!("SecurityGroupRule.{field}")) {
                         let port = value
@@ -448,6 +472,17 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
                             .ok_or_else(|| invalid("Invalid port"))?;
                         rule[key] = json!(port);
                     }
+                }
+                if list(&tx, ctx, "security-group-rule")?
+                    .iter()
+                    .any(|existing| {
+                        text(existing, "securityGroupRuleId") != id && same_rule(existing, &rule)
+                    })
+                {
+                    return Err(Error::new(
+                        "InvalidPermission.Duplicate",
+                        "Security group rule already exists",
+                    ));
                 }
                 save(&tx, ctx, "security-group-rule", id, &rule)?;
             }
