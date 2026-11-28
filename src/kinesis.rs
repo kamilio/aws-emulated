@@ -78,6 +78,14 @@ pub fn http(
     })
 }
 
+/// End active shard subscriptions and refuse new ones before shutting down the HTTP server.
+/// Opening a new Store resets this process-local shutdown state.
+pub fn shutdown_subscriptions(store: &Store) {
+    store
+        .kinesis_shutting_down
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 pub fn respond(result: Result<Value, Error>) -> axum::response::Response {
     use axum::response::IntoResponse;
     let (status, value) = match result {

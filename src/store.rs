@@ -5,6 +5,8 @@ use std::{
 };
 
 pub struct Store {
+    #[cfg(feature = "kinesis")]
+    pub(crate) kinesis_shutting_down: std::sync::atomic::AtomicBool,
     #[cfg(feature = "ec2")]
     pub ec2_operations: tokio::sync::Mutex<()>,
     connection: Mutex<Connection>,
@@ -1132,6 +1134,8 @@ impl Store {
         #[cfg(feature = "eks")]
         crate::eks::security::migrate(&connection)?;
         Ok(Self {
+            #[cfg(feature = "kinesis")]
+            kinesis_shutting_down: std::sync::atomic::AtomicBool::new(false),
             connection: Mutex::new(connection),
             _lock: lock,
             #[cfg(feature = "ec2")]

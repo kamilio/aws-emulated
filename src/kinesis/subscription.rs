@@ -38,6 +38,15 @@ pub(super) fn subscribe(
     input: &Value,
     binary: bool,
 ) -> Result<Response, Error> {
+    if store
+        .kinesis_shutting_down
+        .load(std::sync::atomic::Ordering::Relaxed)
+    {
+        return Err(Error::new(
+            "ResourceInUseException",
+            "Kinesis is shutting down",
+        ));
+    }
     for field in ["DryRun", "StreamId"] {
         if input.get(field).is_some() {
             return Err(Error::unsupported(&format!("Kinesis {field}")));
@@ -138,6 +147,16 @@ pub(super) fn subscribe(
 
 impl Subscription {
     fn read(&mut self) -> Result<Value, Error> {
+        if self
+            .store
+            .kinesis_shutting_down
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return Err(Error::new(
+                "ResourceInUseException",
+                "Kinesis is shutting down",
+            ));
+        }
         let mut db = self.store.lock()?;
         let tx = db.transaction()?;
         let consumer =

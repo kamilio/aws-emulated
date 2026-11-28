@@ -244,3 +244,30 @@ def test_consumer_state_survives_removing_and_restoring_kinesis(emulator):
     process.kill();process.wait(timeout=10);start(emulator)
     stream,reader=subscription(api,consumer,record['ShardId']);assert data(reader)['Records'][0]['Data']==b'persisted'
     stream.close()
+
+
+def test_graceful_shutdown_closes_active_subscription_promptly(emulator):
+    process,endpoint,_=start(emulator);api=client(endpoint,'kinesis');arn=create(api,'events',count=1)['StreamARN'];consumer=register(api,arn)
+    shard=api.list_shards(StreamARN=arn)['Shards'][0]['ShardId'];stream,reader=subscription(api,consumer,shard)
+    assert event(reader)['Records']==[]
+    process.terminate()
+    try:assert process.wait(timeout=8)==0
+    finally:stream.close()
+    start(emulator);stream,reader=subscription(api,consumer,shard);assert event(reader)["Records"]==[];stream.close()
+
+
+def test_shutdown_is_bounded_when_http2_consumer_stops_reading(emulator):
+    import h2.settings
+    process,endpoint,_=start(emulator);api=client(endpoint,'kinesis');arn=create(api,'events',count=1)['StreamARN'];consumer=register(api,arn)
+    shard=api.list_shards(StreamARN=arn)['Shards'][0]['ShardId'];url=urlsplit(endpoint)
+    connection=h2.connection.H2Connection();connection.initiate_connection()
+    connection.update_settings({h2.settings.SettingCodes.INITIAL_WINDOW_SIZE:0})
+    connection.send_headers(1,[(':method','POST'),(':scheme','http'),(':authority',url.netloc),(':path','/'),('content-type','application/x-amz-json-1.1'),('x-amz-target','Kinesis_20131202.SubscribeToShard')])
+    connection.send_data(1,json.dumps({'ConsumerARN':consumer['ConsumerARN'],'ShardId':shard,'StartingPosition':{'Type':'LATEST'}}).encode(),end_stream=True)
+    with socket.create_connection((url.hostname,url.port),timeout=10) as transport:
+        transport.sendall(connection.data_to_send())
+        while True:
+            events=connection.receive_data(transport.recv(65536));transport.sendall(connection.data_to_send())
+            if any(isinstance(e,h2.events.ResponseReceived) for e in events):break
+        process.terminate();assert process.wait(timeout=8)==0
+    start(emulator);stream,reader=subscription(api,consumer,shard);assert event(reader)["Records"]==[];stream.close()

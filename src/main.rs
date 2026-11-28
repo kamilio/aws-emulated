@@ -853,12 +853,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         s3_website,
     ));
     tracing::info!(%address, "AWS endpoint listening");
-    let result = axum::serve(
+    #[cfg(feature = "kinesis")]
+    let subscription_store = app.store.clone();
+    let (shutdown_started, shutdown_notice) = tokio::sync::oneshot::channel();
+    let serving = axum::serve(
         listener,
         router.into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown())
-    .await;
+    .with_graceful_shutdown(async move {
+        shutdown().await;
+        #[cfg(feature = "kinesis")]
+        aws_mock::kinesis::shutdown_subscriptions(&subscription_store);
+        let _ = shutdown_started.send(());
+    });
+    let result = tokio::select! {
+        result = std::future::IntoFuture::into_future(serving) => result,
+        _ = async {
+            let _ = shutdown_notice.await;
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        } => {
+            tracing::warn!("HTTP shutdown drain exceeded five seconds; closing remaining connections");
+            Ok(())
+        }
+    };
     #[cfg(any(feature = "ec2", feature = "route53"))]
     drop(dns_server);
     #[cfg(all(
