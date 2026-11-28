@@ -104,6 +104,10 @@ impl Store {
                 UPDATE kinesis_shards SET created=(SELECT json_extract(document,'$.StreamCreationTimestamp') FROM kinesis_streams WHERE id=stream);
                 COMMIT;")?;
         }
+        #[cfg(feature="kinesis")]
+        if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('kinesis_records') WHERE name='kms_key')",[],|r|r.get::<_,bool>(0))? {
+            connection.execute_batch("ALTER TABLE kinesis_records ADD COLUMN kms_key TEXT;")?;
+        }
         #[cfg(feature = "route53")]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS route53_zones (id TEXT PRIMARY KEY,account TEXT NOT NULL,name TEXT NOT NULL,reference TEXT NOT NULL,document TEXT NOT NULL,internal TEXT NOT NULL,UNIQUE(account,reference));
             CREATE TABLE IF NOT EXISTS route53_records (zone TEXT NOT NULL REFERENCES route53_zones(id) ON DELETE CASCADE,name TEXT NOT NULL,kind TEXT NOT NULL,document TEXT NOT NULL,PRIMARY KEY(zone,name,kind));

@@ -197,7 +197,7 @@ fn expired_payload(
     let mut records = Vec::new();
     let mut size = 14;
     while let Some(row) = rows.next()? {
-        let value = source.record(row, shard, job, &role)?;
+        let value = source.record(db, row, shard, job, &role)?;
         size += serde_json::to_vec(&value)?.len() + 1;
         // Even a single record too large for invocation can be retained in S3.
         if size > 6 * 1024 * 1024 && !records.is_empty() {
@@ -254,7 +254,7 @@ fn screen(
     ])?;
     let mut bytes = 0;
     while let Some(row) = rows.next()? {
-        let record = source.record(row, shard, job, &Value::Null)?;
+        let record = source.record(db, row, shard, job, &Value::Null)?;
         through = row.get(0)?;
         // Age limits apply before filtering, without consuming an invocation attempt.
         if !(age >= 0 && row.get::<_, f64>(1)? < cutoff) && !filters::stream(&patterns, &record) {
@@ -535,7 +535,7 @@ pub(super) async fn run(job: &Mapping, store: &Store, runtimes: &Runtimes) -> Re
                 break;
             }
             let seq: i64 = row.get(0)?;
-            let record = source.record(row, &shard, job, &function["Role"])?;
+            let record = source.record(&tx, row, &shard, job, &function["Role"])?;
             size += serde_json::to_vec(&record)?.len() + 1;
             if size > 6 * 1024 * 1024 {
                 full = true;

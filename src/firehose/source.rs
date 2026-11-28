@@ -90,13 +90,34 @@ fn ingest(db: &Connection, id: i64) -> Result<(), Error> {
             "Kinesis source was deleted or replaced",
         )
     })?;
-    let mut stmt=db.prepare("SELECT seq,data,arrival FROM kinesis_records WHERE stream=?1 AND seq>?2 AND arrival>=?3 ORDER BY seq LIMIT 1000")?;
+    let mut stmt=db.prepare("SELECT seq,data,arrival,shard,partition_key,kms_key FROM kinesis_records WHERE stream=?1 AND seq>?2 AND arrival>=?3 ORDER BY seq LIMIT 1000")?;
     let mut rows = stmt.query(params![source, after, now() - retention * 3600.0])?;
+    let ctx = Context {
+        account,
+        region,
+        endpoint: String::new(),
+        identity: None,
+        access_key: String::new(),
+    };
+    let arn: String = db.query_row(
+        "SELECT json_extract(document,'$.StreamARN') FROM kinesis_streams WHERE id=?1",
+        [source],
+        |r| r.get(0),
+    )?;
     let mut size = 0;
     let mut position = after;
     while let Some(row) = rows.next()? {
         let seq: i64 = row.get(0)?;
-        let data: Vec<u8> = row.get(1)?;
+        let data = crate::kinesis::decrypt_record(
+            db,
+            &ctx,
+            &arn,
+            &row.get::<_, String>(3)?,
+            seq,
+            &row.get::<_, String>(4)?,
+            row.get(1)?,
+            row.get::<_, Option<String>>(5)?.as_deref(),
+        )?;
         let arrival: f64 = row.get(2)?;
         if size > 0 && size + data.len() > 10 * 1024 * 1024 {
             break;

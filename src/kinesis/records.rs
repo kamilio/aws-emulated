@@ -15,6 +15,7 @@ fn parse_sequence(value: &str) -> Result<i64, Error> {
 }
 pub(super) fn put(
     db: &Connection,
+    ctx: &Context,
     stream: &Stream,
     action: &str,
     input: &Value,
@@ -104,17 +105,43 @@ pub(super) fn put(
             "PutRecords exceeds 10 MiB including partition keys",
         ));
     }
+    let kms_key = encryption::key(db, ctx, stream)?;
     let mut result = vec![];
     for (key, data, shard) in entries {
-        db.execute("INSERT INTO kinesis_records(stream,shard,partition_key,data,arrival) VALUES(?1,?2,?3,?4,?5)",params![stream.id,shard,key,data,now()])?;
-        result.push(json!({"ShardId":shard,"SequenceNumber":sequence(db.last_insert_rowid())}));
+        // Reserve the sequence without ever writing plaintext for an encrypted record.
+        let stored = if kms_key.is_some() {
+            &[][..]
+        } else {
+            data.as_slice()
+        };
+        db.execute("INSERT INTO kinesis_records(stream,shard,partition_key,data,arrival,kms_key) VALUES(?1,?2,?3,?4,?5,?6)",params![stream.id,shard,key,stored,now(),kms_key])?;
+        let seq = db.last_insert_rowid();
+        if let Some(kms_key) = &kms_key {
+            let encrypted = encryption::encrypt(
+                db,
+                ctx,
+                required(&stream.doc, "StreamARN")?,
+                &shard,
+                seq,
+                &key,
+                &data,
+                kms_key,
+            )?;
+            db.execute(
+                "UPDATE kinesis_records SET data=?1 WHERE seq=?2",
+                params![encrypted, seq],
+            )?;
+        }
+        result.push(json!({"ShardId":shard,"SequenceNumber":sequence(seq)}));
     }
     if action == "PutRecord" {
         let mut value = result.remove(0);
-        value["EncryptionType"] = json!("NONE");
+        value["EncryptionType"] = stream.doc["EncryptionType"].clone();
         Ok(value)
     } else {
-        Ok(json!({"Records":result,"FailedRecordCount":0,"EncryptionType":"NONE"}))
+        Ok(
+            json!({"Records":result,"FailedRecordCount":0,"EncryptionType":stream.doc["EncryptionType"]}),
+        )
     }
 }
 pub(super) fn iterator(
@@ -209,7 +236,7 @@ pub(super) fn get(db: &Connection, ctx: &Context, input: &Value) -> Result<Value
         .as_i64()
         .ok_or_else(|| Error::internal("Invalid saved iterator"))?;
     let shard = required(&saved, "shard")?.to_owned();
-    let (mut result, position) = read(db, &stream, &shard, after, limit, 10 * 1024 * 1024)?;
+    let (mut result, position) = read(db, ctx, &stream, &shard, after, limit, 10 * 1024 * 1024)?;
     saved["after"] = json!(position);
     result["NextShardIterator"] = if result.get("ChildShards").is_some() {
         Value::Null
@@ -221,6 +248,7 @@ pub(super) fn get(db: &Connection, ctx: &Context, input: &Value) -> Result<Value
 
 pub(super) fn read(
     db: &Connection,
+    ctx: &Context,
     stream: &Stream,
     shard: &str,
     after: i64,
@@ -232,7 +260,7 @@ pub(super) fn read(
         "DELETE FROM kinesis_records WHERE stream=?1 AND arrival<?2",
         params![stream.id, cutoff],
     )?;
-    let mut stmt=db.prepare("SELECT seq,partition_key,data,arrival FROM kinesis_records WHERE stream=?1 AND shard=?2 AND seq>?3 ORDER BY seq LIMIT ?4")?;
+    let mut stmt=db.prepare("SELECT seq,partition_key,data,arrival,kms_key FROM kinesis_records WHERE stream=?1 AND shard=?2 AND seq>?3 ORDER BY seq LIMIT ?4")?;
     let mut rows = stmt.query(params![stream.id, shard, after, limit as i64])?;
     let mut size = 0;
     let mut records = vec![];
@@ -241,13 +269,24 @@ pub(super) fn read(
     while let Some(row) = rows.next()? {
         let data: Vec<u8> = row.get(2)?;
         let key: String = row.get(1)?;
+        let kms_key: Option<String> = row.get(4)?;
+        let data = decrypt_record(
+            db,
+            ctx,
+            required(&stream.doc, "StreamARN")?,
+            shard,
+            row.get(0)?,
+            &key,
+            data,
+            kms_key.as_deref(),
+        )?;
         size += data.len() + key.len();
         if size > max_bytes && !records.is_empty() {
             break;
         }
         position = row.get(0)?;
         arrival = row.get(3)?;
-        records.push(json!({"SequenceNumber":sequence(position),"PartitionKey":key,"Data":STANDARD.encode(data),"ApproximateArrivalTimestamp":arrival,"EncryptionType":"NONE"}));
+        records.push(json!({"SequenceNumber":sequence(position),"PartitionKey":key,"Data":STANDARD.encode(data),"ApproximateArrivalTimestamp":arrival,"EncryptionType":if kms_key.is_some(){"KMS"}else{"NONE"}}));
     }
     let latest: f64 = db.query_row(
         "SELECT COALESCE(max(arrival),?3) FROM kinesis_records WHERE stream=?1 AND shard=?2",

@@ -113,7 +113,6 @@ def test_kinesis_control_pagination_tags_modes_and_scope(emulator):
     with pytest.raises(ClientError):api.increase_stream_retention_period(StreamName='a',RetentionPeriodHours=23)
     api.update_stream_mode(StreamARN=first['StreamARN'],StreamModeDetails={'StreamMode':'ON_DEMAND'})
     assert api.describe_stream_summary(StreamName='a')['StreamDescriptionSummary']['StreamModeDetails']['StreamMode']=='ON_DEMAND'
-    with pytest.raises(ClientError):api.start_stream_encryption(StreamName='a',EncryptionType='KMS',KeyId='alias/aws/kinesis')
     assert api.describe_stream_summary(StreamName='a')['StreamDescriptionSummary']['EncryptionType']=='NONE'
 
 

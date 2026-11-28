@@ -133,7 +133,7 @@ impl Source {
     pub(super) fn records_sql(&self) -> &'static str {
         match self {
             Self::Kinesis(_) => {
-                "SELECT r.seq,r.arrival,r.partition_key,r.data FROM kinesis_records r WHERE r.stream=?1 AND r.shard=?2 AND r.seq>?3 AND (?4 IS NULL OR r.seq<=?4) AND (?6 IS NULL OR NOT EXISTS(SELECT 1 FROM lambda_stream_filtered f WHERE f.mapping=?6 AND f.shard=?2 AND f.seq=r.seq)) ORDER BY r.seq LIMIT ?5"
+                "SELECT r.seq,r.arrival,r.partition_key,r.data,r.kms_key FROM kinesis_records r WHERE r.stream=?1 AND r.shard=?2 AND r.seq>?3 AND (?4 IS NULL OR r.seq<=?4) AND (?6 IS NULL OR NOT EXISTS(SELECT 1 FROM lambda_stream_filtered f WHERE f.mapping=?6 AND f.shard=?2 AND f.seq=r.seq)) ORDER BY r.seq LIMIT ?5"
             }
             Self::DynamoDb(_) => {
                 "SELECT r.seq,r.created,r.document FROM dynamodb_stream_records r WHERE r.stream=?1 AND ?2 IS NOT NULL AND r.seq>?3 AND (?4 IS NULL OR r.seq<=?4) AND (?6 IS NULL OR NOT EXISTS(SELECT 1 FROM lambda_stream_filtered f WHERE f.mapping=?6 AND f.shard=?2 AND f.seq=r.seq)) ORDER BY r.seq LIMIT ?5"
@@ -142,6 +142,7 @@ impl Source {
     }
     pub(super) fn record(
         &self,
+        db: &Connection,
         row: &rusqlite::Row<'_>,
         shard: &str,
         job: &Mapping,
@@ -162,6 +163,22 @@ impl Source {
                 let arrival = row.get::<_, f64>(1)?;
                 let key = row.get::<_, String>(2)?;
                 let data = row.get::<_, Vec<u8>>(3)?;
+                #[cfg(feature = "kinesis")]
+                let data = crate::kinesis::decrypt_record(
+                    db,
+                    &job.ctx,
+                    required(&job.document, "EventSourceArn")?
+                        .split("/consumer/")
+                        .next()
+                        .expect("source"),
+                    shard,
+                    seq,
+                    &key,
+                    data,
+                    row.get::<_, Option<String>>(4)?.as_deref(),
+                )?;
+                #[cfg(not(feature = "kinesis"))]
+                let _ = db;
                 Ok(
                     json!({"kinesis":{"kinesisSchemaVersion":"1.0","partitionKey":key,"sequenceNumber":format!("{seq:056}"),"data":base64::engine::general_purpose::STANDARD.encode(data),"approximateArrivalTimestamp":arrival},"eventSource":"aws:kinesis","eventVersion":"1.0","eventID":format!("{shard}:{seq:056}"),"eventName":"aws:kinesis:record","invokeIdentityArn":role,"awsRegion":job.ctx.region,"eventSourceARN":required(&job.document,"EventSourceArn")?.split("/consumer/").next().expect("source")}),
                 )

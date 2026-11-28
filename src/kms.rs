@@ -745,7 +745,8 @@ fn page(field: &str, values: Vec<Value>, input: &Value, max: i64) -> Result<Valu
     feature = "s3",
     feature = "secretsmanager",
     feature = "ssm",
-    feature = "sqs"
+    feature = "sqs",
+    feature = "kinesis"
 ))]
 pub(crate) fn key_arn(db: &Connection, ctx: &Context, id: &str) -> Result<String, Error> {
     let key = load(db, ctx, id)?;
@@ -758,7 +759,8 @@ pub(crate) fn key_arn(db: &Connection, ctx: &Context, id: &str) -> Result<String
     feature = "s3",
     feature = "secretsmanager",
     feature = "ssm",
-    feature = "sqs"
+    feature = "sqs",
+    feature = "kinesis"
 ))]
 pub(crate) fn encrypt_data(
     db: &Connection,
@@ -774,7 +776,8 @@ pub(crate) fn encrypt_data(
     feature = "s3",
     feature = "secretsmanager",
     feature = "ssm",
-    feature = "sqs"
+    feature = "sqs",
+    feature = "kinesis"
 ))]
 pub(crate) fn decrypt_data(
     db: &Connection,
@@ -786,11 +789,20 @@ pub(crate) fn decrypt_data(
     decrypt(db, ctx, body, Some(id), Some(context)).map(|(_, body)| body)
 }
 
+#[cfg(feature = "kinesis")]
+pub(crate) fn existing_key_arn(db: &Connection, ctx: &Context, id: &str) -> Result<String, Error> {
+    Ok(load(db, ctx, id)?.metadata["Arn"]
+        .as_str()
+        .expect("key ARN")
+        .to_owned())
+}
+
 /// Resolve or create a persistent AWS-managed local service key.
 #[cfg(any(
     feature = "ssm",
     feature = "sqs",
     feature = "s3",
+    feature = "kinesis",
     all(feature = "rds", feature = "secretsmanager")
 ))]
 pub(crate) fn default_service_key(
@@ -800,6 +812,7 @@ pub(crate) fn default_service_key(
 ) -> Result<String, Error> {
     let description = match service {
         "ssm" => "SSM parameters",
+        "kinesis" => "Kinesis records",
         "sqs" => "SQS messages",
         "s3" => "S3 objects",
         "secretsmanager" => "Secrets Manager secrets",

@@ -163,6 +163,7 @@ impl Subscription {
         }
         let (mut event, after) = records::read(
             &tx,
+            &self.ctx,
             &consumer.stream,
             &self.shard,
             self.after,
