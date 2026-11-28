@@ -5,6 +5,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
+mod auth;
 mod runtime;
 mod wire;
 pub use runtime::Clusters;
@@ -329,7 +330,6 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
             if access
                 .get("authenticationMode")
                 .is_some_and(|v| v != "CONFIG_MAP")
-                || !boolean(&access, "bootstrapClusterCreatorAdminPermissions", true)?
             {
                 return Err(Error::unsupported("EKS access configuration"));
             }
@@ -384,13 +384,14 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                 ctx.region,
                 ctx.account
             );
-            let mut doc = json!({"name":id,"arn":arn,"createdAt":now(),"version":version,"roleArn":role,"status":"CREATING","platformVersion":"eks.1","resourcesVpcConfig":vpc,"kubernetesNetworkConfig":kube,"accessConfig":{"authenticationMode":"CONFIG_MAP","bootstrapClusterCreatorAdminPermissions":true},"logging":logging,"upgradePolicy":upgrade,"deletionProtection":boolean(input,"deletionProtection",false)?,"tags":tags(&input.get("tags").cloned().unwrap_or(json!({})))?,"health":{"issues":[]}});
+            let mut doc = json!({"name":id,"arn":arn,"createdAt":now(),"version":version,"roleArn":role,"status":"CREATING","platformVersion":"eks.1","resourcesVpcConfig":vpc,"kubernetesNetworkConfig":kube,"accessConfig":{"authenticationMode":"CONFIG_MAP","bootstrapClusterCreatorAdminPermissions":boolean(&access,"bootstrapClusterCreatorAdminPermissions",true)?},"logging":logging,"upgradePolicy":upgrade,"deletionProtection":boolean(input,"deletionProtection",false)?,"tags":tags(&input.get("tags").cloned().unwrap_or(json!({})))?,"health":{"issues":[]}});
             for key in ["computeConfig", "storageConfig"] {
                 if let Some(value) = input.get(key) {
                     doc[key] = value.clone();
                 }
             }
-            let internal = json!({"id":uuid,"address":address,"token":input["clientRequestToken"],"request":request,"deadline":now()+600.0});
+            let creator = auth::principal(&tx, ctx)?;
+            let internal = json!({"id":uuid,"address":address,"token":input["clientRequestToken"],"request":request,"deadline":now()+600.0,"authSecret":uuid::Uuid::new_v4().simple().to_string(),"creator":{"arn":creator["arn"],"id":creator["id"]}});
             tx.execute("INSERT INTO eks_clusters(account,region,name,document,internal) VALUES(?1,?2,?3,?4,?5)",params![ctx.account,ctx.region,id,doc.to_string(),internal.to_string()])?;
             json!({"cluster":doc})
         }

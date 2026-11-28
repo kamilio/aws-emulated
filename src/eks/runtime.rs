@@ -23,6 +23,7 @@ pub struct Clusters {
     pub(super) store: Arc<Store>,
     docker: PathBuf,
     owner: String,
+    callback: String,
     forwarders: Mutex<BTreeMap<String, JoinHandle<()>>>,
     tick: tokio::sync::Mutex<()>,
 }
@@ -42,11 +43,13 @@ impl Clusters {
         store: Arc<Store>,
         docker: PathBuf,
         database: &Path,
+        callback: String,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let path = std::fs::canonicalize(database)?;
         Ok(Self {
             store,
             docker,
+            callback,
             owner: format!("{:x}", Sha256::digest(path.as_os_str().as_encoded_bytes())),
             forwarders: Mutex::new(BTreeMap::new()),
             tick: tokio::sync::Mutex::new(()),
@@ -80,6 +83,64 @@ impl Clusters {
             )));
         }
         Ok(output.stdout)
+    }
+    async fn copy_auth(&self, name: &str, config: &Value) -> Result<(), Error> {
+        use tokio::io::AsyncWriteExt;
+        let mut archive = tar::Builder::new(Vec::new());
+        for path in ["rancher", "rancher/k3s"] {
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Directory);
+            header.set_size(0);
+            header.set_mode(0o755);
+            header.set_cksum();
+            archive
+                .append_data(&mut header, path, std::io::empty())
+                .map_err(|e| Error::internal(e.to_string()))?;
+        }
+        let data = config.to_string().into_bytes();
+        let mut header = tar::Header::new_gnu();
+        header.set_size(data.len() as u64);
+        header.set_mode(0o600);
+        header.set_cksum();
+        archive
+            .append_data(
+                &mut header,
+                "rancher/k3s/aws-emulated-auth.yaml",
+                data.as_slice(),
+            )
+            .map_err(|e| Error::internal(e.to_string()))?;
+        let data = archive
+            .into_inner()
+            .map_err(|e| Error::internal(e.to_string()))?;
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let mut child = Command::new(&self.docker)
+                .args(["cp", "-", &format!("{name}:/etc")])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .map_err(|e| Error::internal(e.to_string()))?;
+            let mut stdin = child.stdin.take().expect("stdin");
+            stdin
+                .write_all(&data)
+                .await
+                .map_err(|e| Error::internal(e.to_string()))?;
+            drop(stdin);
+            let output = child
+                .wait_with_output()
+                .await
+                .map_err(|e| Error::internal(e.to_string()))?;
+            if !output.status.success() {
+                return Err(Error::internal(format!(
+                    "Cannot install EKS auth webhook: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                )));
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| Error::internal("Copying EKS webhook timed out"))?
     }
     async fn inspect(&self, kind: &str, name: &str, id: &str) -> Result<Option<Value>, Error> {
         // List first to distinguish a missing object from an unavailable daemon.
@@ -135,6 +196,13 @@ impl Clusters {
         let forward = format!("{name}-forward");
         let id = required(internal, "id")?;
         let labels = self.labels(id);
+        let callback = format!(
+            "{}/_aws/eks/auth/{id}/{}",
+            self.callback.trim_end_matches('/'),
+            required(internal, "authSecret")?
+        );
+        let config = json!({"apiVersion":"v1","kind":"Config","clusters":[{"name":"local","cluster":{"server":callback}}],"users":[],"contexts":[{"name":"local","context":{"cluster":"local"}}],"current-context":"local"});
+        let revision = format!("{:x}", Sha256::digest(config.to_string().as_bytes()));
         if self.inspect("volume", &volume, id).await?.is_none() {
             if doc["status"] != "CREATING" {
                 return Err(Error::internal(
@@ -145,6 +213,16 @@ impl Clusters {
                 "volume", "create", "--label", &labels[0], "--label", &labels[1], &volume,
             ])
             .await?;
+        }
+        if let Some(server) = self.inspect("container", &name, id).await?
+            && server["Config"]["Labels"]["aws-emulated.eks.auth"] != revision
+        {
+            // Updating the callback address or upgrading a pre-auth runtime
+            // recreates only owned containers, retaining Kubernetes's volume.
+            if self.inspect("container", &forward, id).await?.is_some() {
+                self.command(&["rm", "-fv", &forward]).await?;
+            }
+            self.command(&["rm", "-fv", &name]).await?;
         }
         if self.inspect("container", &name, id).await?.is_none() {
             if self.inspect("container", &forward, id).await?.is_some() {
@@ -162,6 +240,10 @@ impl Clusters {
                 "--hostname",
                 &format!("eks-{}", &id[..12]),
                 "--privileged",
+                "--add-host",
+                "host.docker.internal:host-gateway",
+                "--label",
+                &format!("aws-emulated.eks.auth={revision}"),
                 "--label",
                 &labels[0],
                 "--label",
@@ -170,6 +252,12 @@ impl Clusters {
                 &format!("type=volume,src={volume},dst=/var/lib/rancher/k3s"),
                 IMAGE,
                 "server",
+                "--kube-apiserver-arg",
+                "authentication-token-webhook-config-file=/etc/rancher/k3s/aws-emulated-auth.yaml",
+                "--kube-apiserver-arg",
+                "authentication-token-webhook-version=v1",
+                "--kube-apiserver-arg",
+                "authentication-token-webhook-cache-ttl=0s",
                 "--disable",
                 "traefik",
                 "--disable",
@@ -191,6 +279,7 @@ impl Clusters {
             .await?
             .is_some_and(|v| v["State"]["Running"] != true)
         {
+            self.copy_auth(&name, &config).await?;
             self.command(&["start", &name]).await?;
             // A restarted server has a new network namespace. Recreate the
             // owned helper so it joins that namespace, including after a crash.
@@ -267,31 +356,7 @@ impl Clusters {
             .map_err(|_| Error::internal("Invalid k3s kubeconfig"))?;
         let endpoint = format!("https://{}", required(internal, "address")?);
         config["clusters"][0]["cluster"]["server"] = json!(endpoint);
-        let pem = |key: &str| -> Result<Vec<u8>, Error> {
-            STANDARD
-                .decode(required(&config["users"][0]["user"], key)?)
-                .map_err(|_| Error::internal("Invalid k3s client certificate"))
-        };
-        let mut identity = pem("client-certificate-data")?;
-        identity.extend(pem("client-key-data")?);
-        let ca = STANDARD
-            .decode(required(
-                &config["clusters"][0]["cluster"],
-                "certificate-authority-data",
-            )?)
-            .map_err(|_| Error::internal("Invalid k3s CA"))?;
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .timeout(Duration::from_secs(5))
-            .add_root_certificate(
-                reqwest::Certificate::from_pem(&ca).map_err(|e| Error::internal(e.to_string()))?,
-            )
-            .identity(
-                reqwest::Identity::from_pem(&identity)
-                    .map_err(|e| Error::internal(e.to_string()))?,
-            )
-            .build()
-            .map_err(|e| Error::internal(e.to_string()))?;
+        let client = client(&config)?;
         match client.get(format!("{endpoint}/readyz")).send().await {
             Ok(response) if response.status().is_success() => {
                 // /readyz can become green before controllers create the default
@@ -406,7 +471,19 @@ impl Clusters {
         };
         for (account, region, name, doc, internal) in rows {
             let doc: Value = serde_json::from_str(&doc)?;
-            let internal: Value = serde_json::from_str(&internal)?;
+            let mut internal: Value = serde_json::from_str(&internal)?;
+            if internal.get("authSecret").is_none() {
+                internal["authSecret"] = json!(uuid::Uuid::new_v4().simple().to_string());
+                let ctx = Context {
+                    account: account.clone(),
+                    region: region.clone(),
+                    endpoint: String::new(),
+                    identity: None,
+                    access_key: account.clone(),
+                };
+                internal["creator"] = json!({"arn":format!("arn:{}:iam::{account}:root",ctx.partition()),"id":account});
+                self.store.lock()?.execute("UPDATE eks_clusters SET internal=json_set(internal,'$.authSecret',?1,'$.creator',json(?2)) WHERE account=?3 AND region=?4 AND name=?5 AND json_extract(internal,'$.id')=?6",params![internal["authSecret"].as_str(),internal["creator"].to_string(),account,region,name,internal["id"].as_str()])?;
+            }
             if doc["status"] == "FAILED" {
                 continue;
             }
@@ -442,4 +519,31 @@ impl Clusters {
         }
         Ok(internal["kubeconfig"].clone())
     }
+}
+
+pub(super) fn client(config: &Value) -> Result<reqwest::Client, Error> {
+    let pem = |key: &str| -> Result<Vec<u8>, Error> {
+        STANDARD
+            .decode(required(&config["users"][0]["user"], key)?)
+            .map_err(|_| Error::internal("Invalid k3s client certificate"))
+    };
+    let mut identity = pem("client-certificate-data")?;
+    identity.extend(pem("client-key-data")?);
+    let ca = STANDARD
+        .decode(required(
+            &config["clusters"][0]["cluster"],
+            "certificate-authority-data",
+        )?)
+        .map_err(|_| Error::internal("Invalid k3s CA"))?;
+    reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .add_root_certificate(
+            reqwest::Certificate::from_pem(&ca).map_err(|e| Error::internal(e.to_string()))?,
+        )
+        .identity(
+            reqwest::Identity::from_pem(&identity).map_err(|e| Error::internal(e.to_string()))?,
+        )
+        .build()
+        .map_err(|e| Error::internal(e.to_string()))
 }

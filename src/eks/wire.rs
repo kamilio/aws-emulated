@@ -12,14 +12,34 @@ pub fn is_request(uri: &Uri, headers: &HeaderMap) -> bool {
             .and_then(|h| h.to_str().ok())
             .is_some_and(|s| s.contains("/eks/aws4_request"))
 }
-pub fn http(
+pub async fn http(
     runtime: &Clusters,
     ctx: &Context,
     method: &Method,
     uri: &Uri,
+    headers: &HeaderMap,
     body: Bytes,
 ) -> Response {
-    match request(runtime, ctx, method, uri, &body) {
+    if method == Method::POST
+        && let Some((id, secret)) = uri
+            .path()
+            .strip_prefix("/_aws/eks/auth/")
+            .and_then(|s| s.split_once('/'))
+    {
+        let result = match serde_json::from_slice::<Value>(&body) {
+            Ok(input) => auth::review(runtime, &ctx.endpoint, id, secret, &input).await,
+            Err(_) => Err(invalid("Invalid JSON TokenReview")),
+        };
+        return match result {
+            Ok(value) => axum::Json(value).into_response(),
+            Err(error) => error.json_response(),
+        };
+    }
+    let mut ctx = ctx.clone();
+    if let Err(error) = ctx.resolve_credentials(&runtime.store, headers, uri) {
+        return error.json_response();
+    }
+    match request(runtime, &ctx, method, uri, &body) {
         Ok(value) => axum::Json(value).into_response(),
         Err(error) => error.json_response(),
     }

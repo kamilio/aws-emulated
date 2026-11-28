@@ -83,6 +83,14 @@ struct Args {
     #[cfg(any(feature = "lambda", feature = "ecs", feature = "eks"))]
     #[arg(long, env = "AWS_MOCK_DOCKER", default_value = "docker")]
     docker: PathBuf,
+    /// Address of this process reachable from the Docker network running EKS.
+    #[cfg(feature = "eks")]
+    #[arg(
+        long,
+        env = "AWS_MOCK_EKS_RUNTIME_HOST",
+        default_value = "host.docker.internal"
+    )]
+    eks_runtime_host: String,
     /// Address of this process as seen from Lambda containers on the Docker host network.
     #[cfg(feature = "lambda")]
     #[arg(
@@ -211,10 +219,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         })
     };
     #[cfg(feature = "eks")]
+    let eks_callback = {
+        let mut callback = url::Url::parse("http://localhost/")?;
+        callback
+            .set_host(Some(&args.eks_runtime_host))
+            .map_err(|_| "Invalid EKS runtime host")?;
+        callback
+            .set_port(Some(address.port()))
+            .map_err(|_| "Invalid EKS callback port")?;
+        callback.to_string()
+    };
+    #[cfg(feature = "eks")]
     let clusters = Arc::new(aws_mock::eks::Clusters::new(
         store.clone(),
         args.docker.clone(),
         &args.data,
+        eks_callback,
     )?);
     #[cfg(feature = "eks")]
     let eks_worker = {
@@ -1137,7 +1157,7 @@ async fn dispatch(
     }
     #[cfg(feature = "eks")]
     if aws_mock::eks::is_request(&uri, &headers) {
-        return aws_mock::eks::http(&app.clusters, &context, &method, &uri, body);
+        return aws_mock::eks::http(&app.clusters, &context, &method, &uri, &headers, body).await;
     }
     #[cfg(feature = "scheduler")]
     if aws_mock::scheduler::is_request(&uri, &headers) {
