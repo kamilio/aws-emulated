@@ -9,6 +9,7 @@ variable "environment" { default = "development" }
 variable "auto_create_topics" { default = true }
 variable "broker_count" { default = 2 }
 variable "volume_size" { default = 10 }
+variable "enhanced_monitoring" { default = "DEFAULT" }
 provider "aws" {
   region                      = "us-east-1"
   access_key                  = "test"
@@ -43,6 +44,7 @@ resource "aws_msk_cluster" "app" {
   cluster_name           = "kafka-tls"
   kafka_version          = "3.9.x"
   number_of_broker_nodes = var.broker_count
+  enhanced_monitoring    = var.enhanced_monitoring
   broker_node_group_info {
     instance_type   = "kafka.t3.small"
     client_subnets  = aws_subnet.app[*].id
