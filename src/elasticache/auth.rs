@@ -3,15 +3,16 @@ use super::{runtime::*, *};
 use std::collections::HashMap;
 use tokio::process::Child;
 
-pub(super) fn validate(token: &str, encrypted: bool) -> Result<(), Error> {
+pub(super) fn validate(token: &str, encrypted: bool, mode: &str) -> Result<(), Error> {
     if !encrypted
+        || mode != "required"
         || !(16..=128).contains(&token.len())
         || !token
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || b"!&#$^<>-".contains(&c))
     {
         return Err(invalid(
-            "AuthToken requires TLS and 16 to 128 alphanumeric or !&#$^<>- characters",
+            "AuthToken requires TLS mode required and 16 to 128 alphanumeric or !&#$^<>- characters",
         ));
     }
     Ok(())
@@ -66,7 +67,11 @@ pub(super) fn modify(
         ));
     }
     let token = required(input, "AuthToken")?;
-    validate(token, group["TransitEncryptionEnabled"] == true)?;
+    validate(
+        token,
+        group["TransitEncryptionEnabled"] == true,
+        text(group, "TransitEncryptionMode").unwrap_or("required"),
+    )?;
     let first = clusters
         .first()
         .ok_or_else(|| Error::internal("Missing replication group members"))?;

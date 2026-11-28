@@ -152,3 +152,37 @@ def test_auth_requires_tls_and_optional_auth_migration_is_explicitly_rejected(em
             with connect(group['NodeGroups'][0]['PrimaryEndpoint'], ca) as connection:
                 assert command(connection, 'PING') == b'+PONG'
         api.delete_replication_group(ReplicationGroupId='replicated')
+
+
+def test_auth_rejects_preferred_tls_without_changing_live_cache(emulator):
+    from test_elasticache_transport import change, pids, assert_plaintext_closed
+    _, endpoint, database = emulator('--redis-server', str(runtime()), executable=os.environ.get('AWS_MOCK_ELASTICACHE_BINARY'))
+    api = client(endpoint, 'elasticache')
+    create(api, NumCacheClusters=2, TransitEncryptionEnabled=True, AuthToken=TOKEN)
+    group = ready(api)
+    ca = database.with_suffix('.elasticache')/'tls'/'ca.crt'
+    writer = group['NodeGroups'][0]['PrimaryEndpoint']
+    original_pids = pids(database)
+    with connect(writer, ca) as connection:
+        assert command(connection, 'AUTH', TOKEN) == b'+OK'
+        assert command(connection, 'SET', 'durable', 'preserved') == b'+OK'
+        assert command(connection, 'WAIT', '1', '5000') == b':1'
+        for values in [{}, dict(AuthToken=NEW_TOKEN, AuthTokenUpdateStrategy='ROTATE')]:
+            failure('InvalidParameterValue', change, api=api, TransitEncryptionMode='preferred',
+                    ReplicationGroupDescription='must roll back', **values)
+            current = ready(api)
+            assert current['Description'] == group['Description']
+            assert current['TransitEncryptionMode'] == 'required'
+            assert pids(database) == original_pids
+            assert command(connection, 'GET', 'durable') == b'preserved'
+            check(current, ca, [TOKEN], [NEW_TOKEN])
+            assert_plaintext_closed(writer)
+    api.delete_replication_group(ReplicationGroupId='replicated')
+    create(api, NumCacheClusters=2, TransitEncryptionEnabled=True, TransitEncryptionMode='preferred')
+    group = ready(api)
+    failure('InvalidParameterValue', update, api=api, token=TOKEN,
+            ReplicationGroupDescription='must roll back')
+    current = ready(api)
+    assert current['Description'] == group['Description']
+    assert current['AuthTokenEnabled'] is False and current['TransitEncryptionMode'] == 'preferred'
+    api.delete_replication_group(ReplicationGroupId='replicated')

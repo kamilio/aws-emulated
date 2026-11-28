@@ -115,6 +115,7 @@ def test_invalid_auth_and_tls_creation_are_atomic(emulator):
     _, endpoint, _ = emulator('--redis-server', str(runtime()), executable=os.environ.get('AWS_MOCK_ELASTICACHE_BINARY'))
     api = client(endpoint, 'elasticache')
     for fields in [dict(TransitEncryptionEnabled=False, AuthToken=TOKEN),
+                   dict(TransitEncryptionEnabled=True, TransitEncryptionMode='preferred', AuthToken=TOKEN),
                    dict(TransitEncryptionEnabled=False, TransitEncryptionMode='required'),
                    *[dict(TransitEncryptionEnabled=True, AuthToken=token) for token in ['', 'short', 'x'*129, 'x'*16+'@', 'x'*16+'é', 'x'*16+' ']]]:
         failure('InvalidParameterValue', create, api=api, NumCacheClusters=2, **fields)

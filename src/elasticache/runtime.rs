@@ -759,7 +759,11 @@ pub(super) fn create(db: &Connection, ctx: &Context, input: &Value) -> Result<Va
         .map(|_| required(input, "AuthToken"))
         .transpose()?;
     if let Some(token) = token {
-        super::auth::validate(token, encrypted)?;
+        super::auth::validate(
+            token,
+            encrypted,
+            text(input, "TransitEncryptionMode").unwrap_or("required"),
+        )?;
     }
     let group = text(input, "CacheParameterGroupName")
         .unwrap_or("default.redis7")

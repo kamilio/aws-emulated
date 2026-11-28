@@ -176,23 +176,19 @@ def test_interrupted_migration_resumes_after_restart(emulator, mode):
 
 
 def test_existing_required_tls_connections_survive_both_mode_changes(emulator):
-    from test_elasticache_tls import TOKEN
     _, endpoint, database = emulator('--redis-server', str(runtime()), executable=os.environ.get('AWS_MOCK_ELASTICACHE_BINARY'))
     api = client(endpoint, 'elasticache')
-    create(api, NumCacheClusters=2, TransitEncryptionEnabled=True, AuthToken=TOKEN)
+    create(api, NumCacheClusters=2, TransitEncryptionEnabled=True)
     group = ready(api)
     writer = group['NodeGroups'][0]['PrimaryEndpoint']
     ca = database.with_suffix('.elasticache')/'tls'/'ca.crt'
     original = pids(database)
     with connect(writer, ca) as encrypted:
-        assert command(encrypted, 'AUTH', TOKEN) == b'+OK'
         change(api, TransitEncryptionMode='preferred')
         ready(api)
         assert command(encrypted, 'SET', 'durable', 'unchanged-connection') == b'+OK'
         assert command(encrypted, 'WAIT', '1', '5000') == b':1'
         with socket.create_connection((writer['Address'], writer['Port']), timeout=5) as plain:
-            assert command(plain, 'GET', 'durable').startswith(b'-NOAUTH')
-            assert command(plain, 'AUTH', TOKEN) == b'+OK'
             assert command(plain, 'GET', 'durable') == b'unchanged-connection'
             change(api, TransitEncryptionMode='required')
             ready(api)

@@ -161,6 +161,9 @@ pub(super) fn modify(
             "Enabling TLS requires TransitEncryptionMode=preferred in the same request",
         ));
     }
+    if group["AuthTokenEnabled"] == true && mode != "required" {
+        return Err(invalid("AuthToken requires TransitEncryptionMode=required"));
+    }
     if !enabled || (before && group["TransitEncryptionMode"] == mode) {
         return Ok(());
     }
