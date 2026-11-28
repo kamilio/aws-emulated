@@ -155,3 +155,51 @@ def test_upgrade_pre_auth_cluster_retains_kubernetes_data(runtime, emulator, tmp
     assert api.describe_cluster(name='app')['cluster']['certificateAuthority'] == before['certificateAuthority']
     assert admin.get(path,timeout=15).json()['data'] == {'message':'preserved'}
     api.delete_cluster(name='app'); wait(api,'DELETED')
+
+
+def test_role_creator_identity_cannot_be_inherited_by_recreated_role(runtime, tmp_path):
+    _, endpoint, _, _ = runtime
+    iam = client(endpoint,'iam'); sts = client(endpoint,'sts')
+    trust = json.dumps({'Version':'2012-10-17','Statement':[{'Effect':'Allow','Principal':{'AWS':'arn:aws:iam::000000000000:root'},'Action':'sts:AssumeRole'}]})
+    role = iam.create_role(RoleName='cluster-creator',Path='/platform/',AssumeRolePolicyDocument=trust)['Role']
+    credentials = sts.assume_role(RoleArn=role['Arn'],RoleSessionName='creator')['Credentials']
+    session_client(endpoint,'eks',credentials).create_cluster(**network(endpoint))
+    api = client(endpoint); wait(api,'ACTIVE')
+    admin, server = kubernetes(endpoint,tmp_path)
+    bearer = requests.Session(); bearer.trust_env = False; bearer.verify = admin.verify
+    path = server+'/api/v1/namespaces/default/configmaps'
+    response = bearer.get(path,headers={'Authorization':'Bearer '+token(credentials=credentials)},timeout=15)
+    assert response.status_code == 200,response.text
+    assert bearer.get(path,headers={'Authorization':'Bearer '+token()},timeout=15).status_code == 401
+    iam.delete_role(RoleName='cluster-creator')
+    replacement = iam.create_role(RoleName='cluster-creator',Path='/platform/',AssumeRolePolicyDocument=trust)['Role']
+    assert replacement['Arn'] == role['Arn'] and replacement['RoleId'] != role['RoleId']
+    credentials = sts.assume_role(RoleArn=replacement['Arn'],RoleSessionName='creator')['Credentials']
+    assert bearer.get(path,headers={'Authorization':'Bearer '+token(credentials=credentials)},timeout=15).status_code == 401
+    api.delete_cluster(name='app'); wait(api,'DELETED')
+
+
+def test_bootstrap_disabled_and_account_mapping_preserve_rbac(runtime, tmp_path):
+    _, endpoint, _, _ = runtime
+    api = client(endpoint)
+    api.create_cluster(**network(endpoint),accessConfig={'authenticationMode':'CONFIG_MAP','bootstrapClusterCreatorAdminPermissions':False})
+    wait(api,'ACTIVE'); admin, server = kubernetes(endpoint,tmp_path)
+    bearer = requests.Session(); bearer.trust_env = False; bearer.verify = admin.verify
+    path = server+'/api/v1/namespaces/default/configmaps'
+    assert bearer.get(path,headers={'Authorization':'Bearer '+token()},timeout=15).status_code == 401
+    foreign = token(credentials={'AccessKeyId':'111111111111','SecretAccessKey':'test'})
+    mapping = {'apiVersion':'v1','kind':'ConfigMap','metadata':{'name':'aws-auth','namespace':'kube-system'},'data':{'mapAccounts':json.dumps(['111111111111'])}}
+    admin.post(server+'/api/v1/namespaces/kube-system/configmaps',json=mapping,timeout=15).raise_for_status()
+    bearer.headers['Authorization'] = 'Bearer '+foreign
+    assert bearer.get(path,timeout=15).status_code == 403
+    binding = {'apiVersion':'rbac.authorization.k8s.io/v1','kind':'RoleBinding','metadata':{'name':'account-reader','namespace':'default'},'roleRef':{'apiGroup':'rbac.authorization.k8s.io','kind':'ClusterRole','name':'view'},'subjects':[{'kind':'User','apiGroup':'rbac.authorization.k8s.io','name':'arn:aws:iam::111111111111:root'}]}
+    admin.post(server+'/apis/rbac.authorization.k8s.io/v1/namespaces/default/rolebindings',json=binding,timeout=15).raise_for_status()
+    deadline = time.monotonic()+20
+    while time.monotonic() < deadline:
+        response = bearer.get(path,timeout=15)
+        if response.status_code == 200: break
+        time.sleep(.2)
+    assert response.status_code == 200,response.text
+    assert bearer.get(server+'/api/v1/namespaces/kube-system/configmaps',timeout=15).status_code == 403
+    assert bearer.get(path,headers={'Authorization':'Bearer '+token()},timeout=15).status_code == 401
+    api.delete_cluster(name='app'); wait(api,'DELETED')
