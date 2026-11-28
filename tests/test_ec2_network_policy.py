@@ -42,8 +42,12 @@ def test_live_groups_tracking_acls_and_restart(emulator, vm_tools, same_subnet):
             ec2.revoke_security_group_ingress(GroupId=groups[1], SecurityGroupRuleIds=[ingress])
             assert stream() == first
             probe(False)
-            ec2.authorize_security_group_ingress(GroupId=groups[1], IpPermissions=[private])
+            restored = ec2.authorize_security_group_ingress(GroupId=groups[1], IpPermissions=[private])['SecurityGroupRules'][0]['SecurityGroupRuleId']
             probe(True)
+            for port, allowed in [(8082, False), (8080, True)]:
+                ec2.modify_security_group_rules(GroupId=groups[1], SecurityGroupRules=[{'SecurityGroupRuleId':restored,'SecurityGroupRule':{'IpProtocol':'6','FromPort':port,'ToPort':port,'ReferencedGroupId':groups[0]}}])
+                assert stream() == first
+                probe(allowed)
             # Changing the source ENI's groups is read live at the destination.
             interface = guests[0]['NetworkInterfaces'][0]['NetworkInterfaceId']
             ec2.modify_network_interface_attribute(NetworkInterfaceId=interface, Groups=[groups[1]])
