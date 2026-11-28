@@ -18,6 +18,7 @@ mod metadata;
 mod nat;
 mod network;
 mod peering;
+mod prefix_lists;
 pub(crate) mod templates;
 pub(crate) use metadata::request as metadata_request;
 
@@ -114,10 +115,52 @@ fn protect_managed(app: &App, ctx: &Context, action: &str, input: &Value) -> Res
     Ok(())
 }
 
+fn validate_route_network(
+    db: &Connection,
+    ctx: &Context,
+    table: &Value,
+    network: Ipv4Net,
+    field: &str,
+    local: bool,
+) -> Result<(), Error> {
+    let vpc = load(db, ctx, "vpc", text(table, "vpcId"))?;
+    let vpc_network = cidr(required(&vpc, "cidrBlock")?)?;
+    if network.prefix_len() >= 22
+        && Ipv4Net::new(std::net::Ipv4Addr::new(169, 254, 168, 0), 22)
+            .expect("reserved CIDR")
+            .contains(&network.network())
+    {
+        return Err(invalid("Route destination is reserved for AWS services"));
+    }
+    let more_specific =
+        network.prefix_len() > vpc_network.prefix_len() && vpc_network.contains(&network.network());
+    if more_specific
+        && !list(db, ctx, "subnet")?.iter().any(|subnet| {
+            subnet["vpcId"] == table["vpcId"] && subnet["cidrBlock"] == network.to_string()
+        })
+    {
+        return Err(invalid(
+            "A route more specific than the VPC local route must match an entire subnet",
+        ));
+    }
+    if (local || more_specific)
+        && !matches!(
+            field,
+            "LocalTarget" | "NetworkInterfaceId" | "NatGatewayId" | "VpcEndpointId"
+        )
+    {
+        return Err(invalid(
+            "VPC appliance routes require a network interface, NAT gateway or Gateway Load Balancer endpoint",
+        ));
+    }
+    Ok(())
+}
+
 fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
     let mut db = app.store.lock()?;
     let tx = db.transaction()?;
     let result = match action {
+        action if prefix_lists::handles(action) => prefix_lists::control(&tx, ctx, action, input),
         action if dhcp::handles(action) => dhcp::control(&tx, ctx, action, input),
         action if endpoints::handles(action) => endpoints::control(&tx, ctx, action, input),
         action if peering::handles(action) => peering::control(&tx, ctx, action, input),
@@ -414,11 +457,11 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
                     *reference = peering::group(&tx, ctx, text(&group_info, "vpcId"), reference)?;
                 }
                 if let Some(id) = rule.get("prefixListId") {
-                    endpoints::control(
+                    prefix_lists::get(
                         &tx,
                         ctx,
-                        "DescribePrefixLists",
-                        &json!({"PrefixListId.1":id}),
+                        id.as_str()
+                            .ok_or_else(|| invalid("Invalid prefix list ID"))?,
                     )?;
                 }
                 if list(&tx, ctx, "security-group-rule")?
@@ -627,11 +670,11 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
                 }
                 validate_rule(&mut rule)?;
                 if let Some(id) = rule.get("prefixListId") {
-                    endpoints::control(
+                    prefix_lists::get(
                         &tx,
                         ctx,
-                        "DescribePrefixLists",
-                        &json!({"PrefixListId.1":id}),
+                        id.as_str()
+                            .ok_or_else(|| invalid("Invalid prefix list ID"))?,
                     )?;
                 }
                 if list(&tx, ctx, "security-group-rule")?
@@ -954,21 +997,55 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
         "CreateRoute" | "ReplaceRoute" | "DeleteRoute" => {
             let id = required(input, "RouteTableId")?;
             let mut table = load(&tx, ctx, "route-table", id)?;
-            if input.get("DestinationIpv6CidrBlock").is_some()
-                || input.get("DestinationPrefixListId").is_some()
+            if [
+                "DestinationCidrBlock",
+                "DestinationIpv6CidrBlock",
+                "DestinationPrefixListId",
+            ]
+            .iter()
+            .filter(|key| input.get(**key).is_some())
+            .count()
+                != 1
             {
-                return Err(Error::unsupported("IPv6 and prefix-list routes"));
+                return Err(invalid("Exactly one route destination is required"));
             }
-            let network = required(input, "DestinationCidrBlock")?
-                .parse::<Ipv4Net>()
-                .map_err(|_| invalid("Invalid route destination CIDR"))?
-                .trunc();
-            let destination = network.to_string();
+            if input.get("DestinationIpv6CidrBlock").is_some() {
+                return Err(Error::unsupported("IPv6 routes"));
+            }
+            let (destination_key, destination, networks) =
+                if let Some(prefix) = input["DestinationPrefixListId"].as_str() {
+                    if prefix_lists::get(&tx, ctx, prefix)?["addressFamily"] != "IPv4" {
+                        return Err(Error::unsupported("IPv6 prefix-list routes"));
+                    }
+                    let networks = prefix_lists::cidrs(&tx, ctx, prefix)?
+                        .iter()
+                        .map(|value| {
+                            value
+                                .as_str()
+                                .unwrap_or_default()
+                                .parse::<Ipv4Net>()
+                                .map_err(|_| invalid("Invalid prefix list CIDR"))
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                    ("destinationPrefixListId", prefix.to_owned(), networks)
+                } else {
+                    let network = required(input, "DestinationCidrBlock")?
+                        .parse::<Ipv4Net>()
+                        .map_err(|_| invalid("Invalid route destination CIDR"))?
+                        .trunc();
+                    ("destinationCidrBlock", network.to_string(), vec![network])
+                };
             let existing = table["routeSet"]
                 .as_array()
                 .into_iter()
                 .flatten()
-                .find(|r| r["destinationCidrBlock"] == destination);
+                .find(|r| r[destination_key] == destination);
+            if existing.is_some_and(|r| text(r, "gatewayId").starts_with("vpce-")) {
+                return Err(Error::new(
+                    "OperationNotPermitted",
+                    "Change gateway endpoint routes through the endpoint association APIs",
+                ));
+            }
             let local = existing.is_some_and(|r| r["origin"] == "CreateRouteTable");
             if local && action == "DeleteRoute" {
                 return Err(invalid("cannot remove local route"));
@@ -1021,35 +1098,8 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
                 } else {
                     required(input, field)?
                 };
-                let vpc = load(&tx, ctx, "vpc", text(&table, "vpcId"))?;
-                let vpc_network = cidr(required(&vpc, "cidrBlock")?)?;
-                if network.prefix_len() >= 22
-                    && Ipv4Net::new(std::net::Ipv4Addr::new(169, 254, 168, 0), 22)
-                        .expect("reserved CIDR")
-                        .contains(&network.network())
-                {
-                    return Err(invalid("Route destination is reserved for AWS services"));
-                }
-                let more_specific = network.prefix_len() > vpc_network.prefix_len()
-                    && vpc_network.contains(&network.network());
-                if more_specific
-                    && !list(&tx, ctx, "subnet")?.iter().any(|subnet| {
-                        subnet["vpcId"] == table["vpcId"] && subnet["cidrBlock"] == destination
-                    })
-                {
-                    return Err(invalid(
-                        "A route more specific than the VPC local route must match an entire subnet",
-                    ));
-                }
-                if (local || more_specific)
-                    && !matches!(
-                        field,
-                        "LocalTarget" | "NetworkInterfaceId" | "NatGatewayId" | "VpcEndpointId"
-                    )
-                {
-                    return Err(invalid(
-                        "VPC appliance routes require a network interface, NAT gateway or Gateway Load Balancer endpoint",
-                    ));
+                for network in networks {
+                    validate_route_network(&tx, ctx, &table, network, field, local)?;
                 }
                 let key = match field {
                     "LocalTarget" => "gatewayId",
@@ -1093,11 +1143,11 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
                     _ => return Err(Error::unsupported(field)),
                 };
                 Some(
-                    json!({"destinationCidrBlock":destination,key:target,"state":"active","origin":if local {"CreateRouteTable"} else {"CreateRoute"}}),
+                    json!({destination_key:destination,key:target,"state":"active","origin":if local {"CreateRouteTable"} else {"CreateRoute"}}),
                 )
             };
             let routes = table["routeSet"].as_array_mut().expect("table routes");
-            routes.retain(|r| r["destinationCidrBlock"] != destination);
+            routes.retain(|r| r[destination_key] != destination);
             if let Some(route) = route {
                 routes.push(route);
             }
@@ -1823,6 +1873,7 @@ fn regions(ctx: &Context) -> (Vec<&'static str>, &'static str) {
 
 fn kind_for_id(id: &str) -> Result<&'static str, Error> {
     for (prefix, kind) in [
+        ("pl-", "prefix-list"),
         ("pcx-", "vpc-peering-connection"),
         ("vpce-", "vpc-endpoint"),
         ("nat-", "natgateway"),

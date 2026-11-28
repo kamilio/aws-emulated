@@ -316,7 +316,7 @@ fn filter(rows: &mut Vec<Value>, input: &Value, keys: &[(&str, &str)]) -> Result
     }
     Ok(())
 }
-fn page(rows: Vec<Value>, input: &Value, key: &str) -> Result<Value, Error> {
+pub(super) fn page(rows: Vec<Value>, input: &Value, key: &str) -> Result<Value, Error> {
     let offset = input["NextToken"]
         .as_str()
         .unwrap_or("0")

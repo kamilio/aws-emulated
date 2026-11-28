@@ -2,7 +2,7 @@ use super::{
     Peer,
     packet::{Fragments, Ipv4, Packet, Transport},
 };
-use crate::ec2::{endpoints, list, load, peering};
+use crate::ec2::{list, load, peering};
 use aws_mock::{Context, Error, Store};
 use serde_json::{Value, json};
 use std::{
@@ -753,21 +753,41 @@ fn route(
         .iter()
         .find(|table| associated(table, false))
         .or_else(|| tables.iter().find(|table| associated(table, true)));
-    let route = table
+    let mut selected = None;
+    let mut priority = None;
+    for route in table
         .into_iter()
         .flat_map(|table| table["routeSet"].as_array().into_iter().flatten())
-        .filter_map(|route| {
-            let network = route["destinationCidrBlock"]
-                .as_str()?
-                .parse::<ipnet::Ipv4Net>()
-                .ok()?;
-            network
-                .contains(&destination)
-                .then_some((network.prefix_len(), route))
-        })
-        .max_by_key(|(prefix, _)| *prefix)
-        .map(|(_, route)| route);
-    Ok(route.cloned())
+    {
+        let explicit = route["destinationCidrBlock"].as_str();
+        let prefix = route["destinationPrefixListId"]
+            .as_str()
+            .unwrap_or_default();
+        let cidrs = if let Some(cidr) = explicit {
+            vec![Value::String(cidr.to_owned())]
+        } else if !prefix.is_empty() {
+            super::super::prefix_lists::cidrs(db, ctx, prefix)?
+        } else {
+            continue;
+        };
+        for cidr in cidrs {
+            let Some(network) = cidr
+                .as_str()
+                .and_then(|cidr| cidr.parse::<ipnet::Ipv4Net>().ok())
+            else {
+                continue;
+            };
+            // Equal-length explicit routes win; prefix IDs keep overlapping list choices stable.
+            let candidate = (network.prefix_len(), explicit.is_some(), prefix);
+            if network.contains(&destination)
+                && priority.is_none_or(|previous| candidate > previous)
+            {
+                priority = Some(candidate);
+                selected = Some(route.clone());
+            }
+        }
+    }
+    Ok(selected)
 }
 
 fn assigned(interface: &Value, peer: &Peer) -> Vec<Ipv4Addr> {
@@ -849,11 +869,13 @@ impl Live {
                 .iter()
                 .any(|rule| rule.get("prefixListId").is_some())
             {
-                prefixes[index] = endpoints::control(&db, &ctx, "DescribePrefixLists", &json!({}))?
-                    ["prefixListSet"]
-                    .as_array()
-                    .cloned()
-                    .unwrap_or_default();
+                let ids = rules[index]
+                    .iter()
+                    .filter_map(|rule| rule["prefixListId"].as_str())
+                    .collect::<std::collections::BTreeSet<_>>();
+                for id in ids {
+                    prefixes[index].push(json!({"prefixListId":id,"cidrSet":super::super::prefix_lists::cidrs(&db, &ctx, id)?}));
+                }
             }
             if !same_subnet {
                 acl[index] = list(&db, &ctx, "network-acl")?.into_iter().find(|acl| {
