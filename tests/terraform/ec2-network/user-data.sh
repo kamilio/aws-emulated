@@ -7,6 +7,8 @@ import hashlib,http.client,http.server,json,pathlib,socket,struct,threading,urll
 identity=pathlib.Path('/srv/app/identity').read_text().strip()
 payload=bytes(range(256))*234
 blob=bytes(range(256))*4096
+connections={}
+connection_lock=threading.Lock()
 def udp():
  with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as server:
   server.bind(('0.0.0.0',8081))
@@ -25,7 +27,26 @@ class Handler(http.server.BaseHTTPRequestHandler):
  def do_GET(self):
   query=urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
   data={'identity':identity,'peer':self.client_address[0]}
-  if self.path.startswith('/probe'):
+  if self.path.startswith('/stream'):
+   with connection_lock:
+    name=query.get('name',['default'])[0]
+    if 'close' in query:
+     connection=connections.pop(name,None)
+     if connection:connection.close()
+     data['closed']=True
+    else:
+     try:
+      connection=connections.get(name)
+      if connection is None:
+       connection=http.client.HTTPConnection(query['ip'][0],8080,timeout=3)
+       connections[name]=connection
+      connection.request('GET','/identity');remote=json.loads(connection.getresponse().read())
+      data.update(remote=remote['identity'],source=remote['peer'],port=connection.sock.getsockname()[1])
+     except (OSError,http.client.HTTPException) as error:
+      data['error']=str(error)
+      connection=connections.pop(name,None)
+      if connection:connection.close()
+  elif self.path.startswith('/probe'):
    try:
     target=query['ip'][0];transport=query.get('transport',['tcp'])[0]
     if transport=='udp':

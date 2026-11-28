@@ -1,5 +1,8 @@
 //! Private guest Ethernet forwarding, without host bridges or guest agents.
 use super::*;
+mod packet;
+mod policy;
+use policy::Policy;
 use std::{
     collections::HashMap,
     net::Ipv4Addr,
@@ -15,6 +18,9 @@ use tokio::{
 
 #[derive(Clone)]
 struct Peer {
+    connection: uuid::Uuid,
+    interface: String,
+    subnet: String,
     scope: (String, String, String),
     address: Ipv4Addr,
     mac: [u8; 6],
@@ -25,12 +31,14 @@ struct Peer {
     incoming: mpsc::Sender<Vec<u8>>,
 }
 
-#[derive(Default)]
 pub(super) struct Network {
+    policy: Arc<Policy>,
     peers: Arc<Mutex<HashMap<String, Peer>>>,
 }
 
 pub(super) struct Link {
+    policy: Arc<Policy>,
+    connection: uuid::Uuid,
     peers: Arc<Mutex<HashMap<String, Peer>>>,
     id: String,
     incoming: mpsc::Sender<Vec<u8>>,
@@ -49,10 +57,18 @@ impl Drop for Link {
         {
             peers.remove(&self.id);
         }
+        drop(peers);
+        self.policy.remove(self.connection);
     }
 }
 
 impl Network {
+    pub fn new(store: Arc<aws_mock::Store>) -> Self {
+        Self {
+            policy: Arc::new(Policy::new(store)),
+            peers: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
     pub async fn connect(
         &self,
         ctx: &Context,
@@ -104,7 +120,12 @@ impl Network {
             .map(|byte| u8::from_str_radix(byte, 16))
             .collect::<Result<Vec<_>, _>>()
             .map_err(io_error)?;
+        let connection = uuid::Uuid::new_v4();
         let source = Peer {
+            connection,
+            interface: required(&instance["networkInterfaceSet"][0], "networkInterfaceId")?
+                .to_owned(),
+            subnet: required(instance, "subnetId")?.to_owned(),
             scope: (
                 ctx.account.clone(),
                 ctx.region.clone(),
@@ -128,6 +149,7 @@ impl Network {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(id.clone(), source.clone());
         let peers = self.peers.clone();
+        let policy = self.policy.clone();
         let worker_id = id.clone();
         let worker = tokio::spawn(async move {
             let run = async {
@@ -147,7 +169,7 @@ impl Network {
                         }
                         let mut packet = vec![0; length];
                         captured.read_exact(&mut packet).await?;
-                        if !forward(&peers, &source, &packet) {
+                        if !forward(&peers, &policy, &source, &packet) {
                             send(&mut backend, &packet).await?;
                         }
                     }
@@ -168,6 +190,8 @@ impl Network {
             }
         });
         Ok(Link {
+            policy: self.policy.clone(),
+            connection,
             peers: self.peers.clone(),
             id,
             incoming: sender,
@@ -189,7 +213,12 @@ fn ip(bytes: &[u8]) -> Ipv4Addr {
 
 // Return false only for traffic that still belongs to QEMU's userspace backend.
 // Internal destinations with no running peer are dropped, never sent to the host.
-fn forward(peers: &Mutex<HashMap<String, Peer>>, source: &Peer, packet: &[u8]) -> bool {
+fn forward(
+    peers: &Mutex<HashMap<String, Peer>>,
+    policy: &Policy,
+    source: &Peer,
+    packet: &[u8],
+) -> bool {
     if packet.len() < 14 || packet[6..12] != source.mac {
         return true;
     }
@@ -235,9 +264,11 @@ fn forward(peers: &Mutex<HashMap<String, Peer>>, source: &Peer, packet: &[u8]) -
     let Some(target) = peers
         .values()
         .find(|peer| peer.scope == source.scope && peer.address == destination)
+        .cloned()
     else {
         return true;
     };
+    drop(peers);
     if arp {
         let mut reply = packet[..42].to_vec();
         reply[..6].copy_from_slice(&source.mac);
@@ -249,9 +280,10 @@ fn forward(peers: &Mutex<HashMap<String, Peer>>, source: &Peer, packet: &[u8]) -
         reply[38..42].copy_from_slice(&packet[28..32]);
         let _ = source.incoming.try_send(reply);
     } else {
-        let mut packet = packet.to_vec();
-        packet[..6].copy_from_slice(&target.mac);
-        let _ = target.incoming.try_send(packet);
+        for mut packet in policy.frames(source, &target, packet) {
+            packet[..6].copy_from_slice(&target.mac);
+            let _ = target.incoming.try_send(packet);
+        }
     }
     true
 }
@@ -260,10 +292,13 @@ fn forward(peers: &Mutex<HashMap<String, Peer>>, source: &Peer, packet: &[u8]) -
 mod tests {
     use super::*;
 
-    fn peer(address: &str, mac: [u8; 6]) -> (Peer, mpsc::Receiver<Vec<u8>>) {
+    pub(super) fn peer(address: &str, mac: [u8; 6]) -> (Peer, mpsc::Receiver<Vec<u8>>) {
         let (incoming, receiver) = mpsc::channel(4);
         (
             Peer {
+                connection: uuid::Uuid::new_v4(),
+                interface: address.into(),
+                subnet: "subnet-test".into(),
                 scope: ("123456789012".into(), "us-east-1".into(), "vpc-one".into()),
                 address: address.parse().unwrap(),
                 mac,
@@ -275,6 +310,36 @@ mod tests {
             },
             receiver,
         )
+    }
+    pub(super) fn policy(peers: &[&Peer]) -> (Policy, std::path::PathBuf) {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(".work/ec2-policy-units")
+            .join(uuid::Uuid::new_v4().to_string());
+        let store = Arc::new(aws_mock::Store::open(&root.join("state.sqlite")).unwrap());
+        {
+            let db = store.lock().unwrap();
+            let ctx = Context {
+                account: peers[0].scope.0.clone(),
+                region: peers[0].scope.1.clone(),
+                endpoint: String::new(),
+                access_key: String::new(),
+                identity: None,
+            };
+            for peer in peers {
+                super::super::save(
+                    &db,
+                    &ctx,
+                    "network-interface",
+                    &peer.interface,
+                    &json!({"groupSet":[{"groupId":"sg-all"}]}),
+                )
+                .unwrap();
+            }
+            for (id, egress) in [("in", false), ("out", true)] {
+                super::super::save(&db,&ctx,"security-group-rule",id,&json!({"groupId":"sg-all","ipProtocol":"-1","cidrIpv4":"0.0.0.0/0","isEgress":egress})).unwrap();
+            }
+        }
+        (Policy::new(store), root)
     }
     fn ipv4(source: &Peer, destination: Ipv4Addr) -> Vec<u8> {
         // A complete IPv4/UDP datagram; zero UDP checksum is legal for IPv4.
@@ -306,9 +371,10 @@ mod tests {
     fn forwards_without_nat_and_drops_unknown_or_cross_scope_destinations() {
         let (source, _) = peer("10.96.0.4", [2, 0, 0, 0, 0, 1]);
         let (target, mut received) = peer("10.96.1.4", [2, 0, 0, 0, 0, 2]);
+        let (policy, root) = policy(&[&source, &target]);
         let packet = ipv4(&source, target.address);
         let peers = Mutex::new(HashMap::from([("target".to_owned(), target.clone())]));
-        assert!(forward(&peers, &source, &packet));
+        assert!(forward(&peers, &policy, &source, &packet));
         let forwarded = received.try_recv().unwrap();
         assert_eq!(forwarded[..6], target.mac);
         assert_eq!(forwarded[6..], packet[6..]);
@@ -319,11 +385,11 @@ mod tests {
         ] {
             peers.lock().unwrap().get_mut("target").unwrap().scope =
                 (scope.0.into(), scope.1.into(), scope.2.into());
-            assert!(forward(&peers, &source, &packet));
+            assert!(forward(&peers, &policy, &source, &packet));
             assert!(received.try_recv().is_err());
         }
         peers.lock().unwrap().clear();
-        assert!(forward(&peers, &source, &packet));
+        assert!(forward(&peers, &policy, &source, &packet));
         for address in [
             "10.96.0.1",
             "10.96.0.2",
@@ -333,16 +399,20 @@ mod tests {
         ] {
             assert!(!forward(
                 &peers,
+                &policy,
                 &source,
                 &ipv4(&source, address.parse().unwrap())
             ));
         }
+        drop(policy);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn answers_arp_and_rejects_spoofed_or_truncated_packets() {
         let (source, mut replies) = peer("10.96.0.4", [2, 0, 0, 0, 0, 1]);
         let (target, mut received) = peer("10.96.0.5", [2, 0, 0, 0, 0, 2]);
+        let (policy, root) = policy(&[&source, &target]);
         let peers = Mutex::new(HashMap::from([("target".to_owned(), target.clone())]));
         let mut request = vec![0; 42];
         request[..6].fill(255);
@@ -351,7 +421,7 @@ mod tests {
         request[22..28].copy_from_slice(&source.mac);
         request[28..32].copy_from_slice(&source.address.octets());
         request[38..42].copy_from_slice(&target.address.octets());
-        assert!(forward(&peers, &source, &request));
+        assert!(forward(&peers, &policy, &source, &request));
         let reply = replies.try_recv().unwrap();
         assert_eq!(&reply[..12], &[2, 0, 0, 0, 0, 1, 2, 0, 0, 0, 0, 2]);
         assert_eq!(reply[21], 2);
@@ -363,16 +433,18 @@ mod tests {
         for offset in [6, 26] {
             let mut spoof = packet.clone();
             spoof[offset] ^= 1;
-            assert!(forward(&peers, &source, &spoof));
+            assert!(forward(&peers, &policy, &source, &spoof));
             assert!(received.try_recv().is_err());
         }
         for length in 0..packet.len() {
-            assert!(forward(&peers, &source, &packet[..length]));
+            assert!(forward(&peers, &policy, &source, &packet[..length]));
             assert!(received.try_recv().is_err());
         }
         let mut oversized_header = packet;
         oversized_header[14] = 0x4f;
-        assert!(forward(&peers, &source, &oversized_header));
+        assert!(forward(&peers, &policy, &source, &oversized_header));
         assert!(received.try_recv().is_err());
+        drop(policy);
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

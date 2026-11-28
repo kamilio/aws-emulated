@@ -44,7 +44,7 @@ impl Instances {
         qemu_img: PathBuf,
         images: Vec<String>,
         root: PathBuf,
-        #[cfg(feature = "ssm")] store: &aws_mock::Store,
+        store: Arc<aws_mock::Store>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         fs::create_dir_all(&root)?;
         let mut mapped = HashMap::new();
@@ -81,7 +81,7 @@ impl Instances {
             images: mapped,
             root: fs::canonicalize(root)?,
             children: Mutex::new(HashMap::new()),
-            network: super::network::Network::default(),
+            network: super::network::Network::new(store),
             copies: Mutex::new(HashMap::new()),
         })
     }

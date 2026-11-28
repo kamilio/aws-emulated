@@ -253,8 +253,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             args.qemu_img,
             args.ec2_image,
             args.data.with_extension("ec2"),
-            #[cfg(feature = "ssm")]
-            &store,
+            store.clone(),
         )?,
         #[cfg(feature = "ec2")]
         api_address: address,
