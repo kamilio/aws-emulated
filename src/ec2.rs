@@ -1371,6 +1371,9 @@ fn selected(
             "network-acl-id" => "networkAclId",
             "is-egress" => "isEgress",
             "security-group-rule-id" => "securityGroupRuleId",
+            "association.association-id" if kind == "network-acl" => {
+                "association.network-acl-association-id"
+            }
             "association.main"
             | "association.subnet-id"
             | "association.network-acl-association-id"

@@ -42,6 +42,8 @@ def test_acl_rules_associations_restart_and_scope(emulator):
     old = default["Associations"][0]["NetworkAclAssociationId"]
     new = ec2.replace_network_acl_association(AssociationId=old, NetworkAclId=acl_id)["NewAssociationId"]
     assert new != old
+    assert not ec2.describe_network_acls(Filters=[{"Name":"association.association-id","Values":[old]}])["NetworkAcls"]
+    assert [row["NetworkAclId"] for row in ec2.describe_network_acls(Filters=[{"Name":"association.association-id","Values":[new]}])["NetworkAcls"]] == [acl_id]
     failure("InvalidAssociationID.NotFound", ec2.replace_network_acl_association, AssociationId=old, NetworkAclId=acl_id)
     failure("DependencyViolation", ec2.delete_network_acl, NetworkAclId=acl_id)
     failure("CannotDelete", ec2.delete_network_acl, NetworkAclId=default["NetworkAclId"])
