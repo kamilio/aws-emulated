@@ -191,7 +191,7 @@ pub(super) async fn reconcile(
             tracing::warn!(%error,%id,"Redis replication reconciliation will retry");
         }
     }
-    Ok(())
+    super::rbac::finish_deletions(store)
 }
 async fn remove_clusters(
     store: &Store,

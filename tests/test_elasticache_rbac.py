@@ -317,3 +317,32 @@ def test_permission_update_does_not_block_pending_native_failover(emulator):
     api.delete_replication_group(ReplicationGroupId='replicated')
     api.delete_user_group(UserGroupId='applications')
     api.delete_user(UserId='app');api.delete_user(UserId='disabled')
+
+
+def test_deleting_user_remains_visible_until_stalled_replica_revokes_access(emulator):
+    binary=os.environ.get('AWS_MOCK_ELASTICACHE_BINARY')
+    process,endpoint,database=emulator('--redis-server',str(runtime()),executable=binary)
+    api=client(endpoint,'elasticache');users(api)
+    create(api,NumCacheClusters=2,TransitEncryptionEnabled=True,UserGroupIds=['applications'])
+    group=ready(api);writer=group['NodeGroups'][0]['PrimaryEndpoint']
+    ca=database.with_suffix('.elasticache')/'tls'/'ca.crt'
+    with login(writer,ca) as connection:
+        assert command(connection,'SET','app:key','deletion')==b'+OK'
+        assert command(connection,'WAIT','1','5000')==b':1'
+    pid=next(pid for name,pid in pids(database).items() if name!=primary(group))
+    os.kill(pid,signal.SIGSTOP)
+    try:
+        assert api.delete_user(UserId='app')['Status']=='deleting'
+        assert api.describe_users(UserId='app')['Users'][0]['Status']=='deleting'
+        failure('UserAlreadyExists',user,api=api)
+        process.kill();process.wait(timeout=15)
+    finally:
+        try:os.kill(pid,signal.SIGCONT)
+        except ProcessLookupError:pass
+    emulator(executable=binary);group=ready(api)
+    failure('UserNotFound',api.describe_users,UserId='app')
+    for member in group['NodeGroups'][0]['NodeGroupMembers']:
+        with connect(member['ReadEndpoint'],ca) as revoked:
+            assert command(revoked,'AUTH','app',PASSWORD).startswith(b'-WRONGPASS')
+    api.delete_replication_group(ReplicationGroupId='replicated')
+    api.delete_user_group(UserGroupId='applications');api.delete_user(UserId='disabled')

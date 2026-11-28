@@ -75,7 +75,10 @@ pub(super) fn project(
     mut doc: Value,
 ) -> Result<Value, Error> {
     let groups = if kind == "user" {
-        let groups = user_groups(db, ctx, required(&doc, "UserId")?)?;
+        let mut groups = user_groups(db, ctx, required(&doc, "UserId")?)?;
+        groups.extend(strings(&doc["Local"], "DeletingGroups"));
+        groups.sort();
+        groups.dedup();
         doc["UserGroupIds"] = json!(groups);
         groups
     } else {
@@ -89,7 +92,7 @@ pub(super) fn project(
             pending |= group["Local"]["RbacUpdating"] == true;
         }
     }
-    if pending {
+    if pending && doc["Status"] != "deleting" {
         doc["Status"] = json!("modifying");
     }
     if kind == "usergroup" {
@@ -387,8 +390,12 @@ pub(super) fn handle(
                     "Replace the default user before deleting it",
                 ));
             }
+            doc["Local"]["DeletingGroups"] = json!(groups);
+            let mut pending = false;
             for name in groups {
-                if !native && !related(db, ctx, &name)?.is_empty() {
+                let attached = !related(db, ctx, &name)?.is_empty();
+                pending |= attached;
+                if !native && attached {
                     return Err(Error::unsupported("In-use users require native dispatch"));
                 }
                 let mut group = load(db, ctx, "usergroup", &name)?;
@@ -398,8 +405,12 @@ pub(super) fn handle(
                 save(db, ctx, "usergroup", &name, &group)?;
                 mark(db, ctx, &name)?;
             }
-            remove(db, ctx, "user", &id)?;
             doc["Status"] = json!("deleting");
+            if pending {
+                save(db, ctx, "user", &id, &doc)?;
+            } else {
+                remove(db, ctx, "user", &id)?;
+            }
             project(db, ctx, "user", doc)
         }
         _ => Err(Error::unsupported(action)),
@@ -839,5 +850,33 @@ pub(super) async fn reconcile(
         required(group, "ReplicationGroupId")?,
         group,
     )?;
+    Ok(())
+}
+
+// Do not report a user as deleted while a stalled native node can still accept
+// its credentials. A restart applies group membership before clearing tombstones.
+pub(super) fn finish_deletions(store: &Store) -> Result<(), Error> {
+    let mut db = store.lock()?;
+    let docs = {
+        let mut statement=db.prepare("SELECT document FROM elasticache_resources WHERE kind='user' AND json_extract(document,'$.Status')='deleting'")?;
+        statement
+            .query_map([], |row| row.get::<_, String>(0))?
+            .map(|row| Ok(serde_json::from_str::<Value>(&row?)?))
+            .collect::<Result<Vec<_>, Error>>()?
+    };
+    let tx = db.transaction()?;
+    for doc in docs {
+        let ctx = context(&doc)?;
+        let mut pending = false;
+        for id in strings(&doc["Local"], "DeletingGroups") {
+            pending |= related(&tx, &ctx, &id)?
+                .iter()
+                .any(|g| g["Local"]["RbacUpdating"] == true);
+        }
+        if !pending {
+            remove(&tx, &ctx, "user", required(&doc, "UserId")?)?;
+        }
+    }
+    tx.commit()?;
     Ok(())
 }
