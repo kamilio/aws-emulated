@@ -126,3 +126,17 @@ def test_invalid_auth_and_tls_creation_are_atomic(emulator):
     assert TOKEN not in json.dumps(api.describe_replication_groups(), default=str)
     assert TOKEN not in json.dumps(api.describe_cache_clusters(ShowCacheNodeInfo=True), default=str)
     api.delete_replication_group(ReplicationGroupId=group['ReplicationGroupId'])
+
+
+@pytest.mark.parametrize('token', ['a'*16, 'z'*128, 'RedisToken!&#$^<>-123'])
+def test_auth_token_boundaries_and_allowed_symbols_reach_native_redis(emulator, token):
+    from test_elasticache import create as cluster
+    _, endpoint, database = emulator('--redis-server', str(runtime()), executable=os.environ.get('AWS_MOCK_ELASTICACHE_BINARY'))
+    api = client(endpoint, 'elasticache')
+    cache = cluster(api, 'token-boundaries', TransitEncryptionEnabled=True, AuthToken=token)
+    ca = database.with_suffix('.elasticache')/'tls'/'ca.crt'
+    with connect(cache['CacheNodes'][0]['Endpoint'], ca) as connection:
+        assert command(connection, 'PING').startswith(b'-NOAUTH')
+        assert command(connection, 'AUTH', token) == b'+OK'
+        assert command(connection, 'PING') == b'+PONG'
+    api.delete_cache_cluster(CacheClusterId='token-boundaries')
