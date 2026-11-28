@@ -202,11 +202,12 @@ def test_oversized_record_preserves_offset_and_other_partitions_continue(emulato
     from test_msk_topics import encode
     _,endpoint,database,kafka,arn,config=setup(emulator)
     kafka.update_topic(ClusterArn=arn,TopicName='records',Configs=encode({'max.message.bytes':str(16*1024*1024)}))
+    producer=Producer(dict(config,**{'message.max.bytes':16*1024*1024,'batch.size':16*1024*1024,'compression.type':'zstd','linger.ms':500}))
+    for value in [b'valid prefix\n',b'x'*(10*1024*1024+1)]:producer.produce('records',partition=0,value=value)
+    producer.produce('records',partition=1,value=b'healthy partition\n');assert producer.flush(15)==0
     api=client(endpoint,'firehose');sourced(api,arn,timestamp=0);ready(api)
-    produce(config,b'x'*(10*1024*1024+1),partition=0,**{'message.max.bytes':16*1024*1024,'compression.type':'zstd'})
-    produce(config,b'healthy partition\n',partition=1)
     wait_sql(database,"SELECT last_error LIKE '%10 MiB limit%' FROM firehose_msk_sources",1)
-    wait(lambda:queued(database)==[b'healthy partition\n'])
+    wait(lambda:collections.Counter(queued(database))==collections.Counter([b'valid prefix\n',b'healthy partition\n']))
     with sqlite3.connect(database) as db:
-        assert dict(db.execute('SELECT partition,checkpoint FROM firehose_msk_partitions'))=={0:0,1:1}
+        assert dict(db.execute('SELECT partition,checkpoint FROM firehose_msk_partitions'))=={0:1,1:1}
     api.delete_delivery_stream(DeliveryStreamName='events');kafka.delete_cluster(ClusterArn=arn)

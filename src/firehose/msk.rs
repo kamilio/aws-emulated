@@ -338,6 +338,11 @@ fn records(
             }
             if !discarded && let Some(value) = record.value {
                 if value.len() > 10 * 1024 * 1024 {
+                    // Deliver valid records preceding the oversized value before
+                    // retrying at that value's offset on the next poll.
+                    if !output.is_empty() {
+                        return Ok((output, next));
+                    }
                     return Err(invalid("MSK record exceeds the Firehose 10 MiB limit"));
                 }
                 if !output.is_empty()
