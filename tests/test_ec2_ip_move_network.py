@@ -72,6 +72,13 @@ def test_live_secondary_reassignment_changes_owner_and_permissions(emulator, vm_
                 if protocol != 'icmp':
                     assert reply['remote'] == new['identity']
                 probe(session, new, observer['PrivateIpAddress'], protocol, source_ip=floating)
+            # Returning the address to the original owner must not resurrect
+            # the UDP permission retained before that owner's rule was revoked.
+            ec2.assign_private_ip_addresses(NetworkInterfaceId=old['eni'], PrivateIpAddresses=[floating], AllowReassignment=True)
+            assert 'error' in request(session, observer, datagram)
+            probe(session, new, observer['PrivateIpAddress'], source_ip=floating, allowed=False)
+            ec2.assign_private_ip_addresses(NetworkInterfaceId=new['eni'], PrivateIpAddresses=[floating], AllowReassignment=True)
+            assert request(session, observer, datagram)['remote'] == new['identity']
             process.kill(); process.wait(timeout=15); start(emulator, vm_tools)
             for guest in guests:
                 assert json.loads(wait_application(guest['PublicIpAddress'], ec2, guest['InstanceId']))['identity'] == guest['identity']

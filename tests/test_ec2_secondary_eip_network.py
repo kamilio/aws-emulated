@@ -31,6 +31,8 @@ def test_secondary_eip_guest_traffic_atomic_moves_egress_restart_and_termination
     ec2.associate_address(AllocationId=allocations[2]['AllocationId'], NetworkInterfaceId=retained)
     ec2.associate_address(AllocationId=allocations[1]['AllocationId'], NetworkInterfaceId=retained, PrivateIpAddress='10.96.0.100')
     guests = []
+    dormant = requests.Session()
+    dormant.trust_env = False
     extra = None
     floating = '10.96.0.99'
     try:
@@ -83,6 +85,7 @@ def test_secondary_eip_guest_traffic_atomic_moves_egress_restart_and_termination
                 public(0, old, floating); public(1, old, '10.96.0.100')
                 assert floating in addresses(session, old)['assigned'] and floating not in addresses(session, new)['assigned']
                 assert ec2.describe_addresses(AllocationIds=[allocations[0]['AllocationId']])['Addresses'][0]['InstanceId'] == old['InstanceId']
+            assert dormant.get('http://'+allocations[0]['PublicIp']+':8080/', timeout=5).json()['identity'] == old['identity']
             ec2.assign_private_ip_addresses(**move)
             # The session still holds a TCP connection to the former owner.
             with pytest.raises(requests.RequestException):
@@ -94,6 +97,17 @@ def test_secondary_eip_guest_traffic_atomic_moves_egress_restart_and_termination
             assert allocations[0]['PublicIp'] not in addresses(session, old)['public']
             assert addresses(session, new)['public'][allocations[0]['PublicIp']] == floating
             egress(old, False); egress(new, True)
+            # No packets use this old connection while ownership is elsewhere.
+            # Moving back must not revive it even though the EIP association ID
+            # and the Linux socket at the original guest have both survived.
+            ec2.assign_private_ip_addresses(NetworkInterfaceId=old['eni'], PrivateIpAddresses=[floating], AllowReassignment=True)
+            with pytest.raises(requests.RequestException):
+                dormant.get('http://'+allocations[0]['PublicIp']+':8080/', timeout=3)
+            session.close()
+            public(0, old, floating)
+            ec2.assign_private_ip_addresses(**move)
+            session.close()
+            public(0, new, floating)
             ec2.disassociate_address(AssociationId=association)
             with socket.socket() as sock:
                 sock.settimeout(1)
@@ -133,6 +147,7 @@ def test_secondary_eip_guest_traffic_atomic_moves_egress_restart_and_termination
         assert all('AssociationId' not in a for a in ec2.describe_addresses()['Addresses'])
         assert not list(database.with_suffix('.ec2').iterdir())
     finally:
+        dormant.close()
         if guests:
             ec2.terminate_instances(InstanceIds=[g['InstanceId'] for g in guests], Force=True)
         if extra:
