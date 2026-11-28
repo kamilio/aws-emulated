@@ -12,10 +12,10 @@ provider "aws" {
   secret_key                  = "test"
   skip_credentials_validation = true
   skip_metadata_api_check     = true
-  skip_requesting_account_id  = true
   endpoints {
     ec2     = var.endpoint
     route53 = var.endpoint
+    sts     = var.endpoint
   }
 }
 resource "aws_vpc" "app" {
@@ -41,9 +41,10 @@ resource "aws_vpc_security_group_ingress_rule" "host" {
   cidr_ipv4         = "127.0.0.0/8"
 }
 resource "aws_vpc_security_group_ingress_rule" "private" {
-  security_group_id = aws_security_group.app.id
-  ip_protocol       = "-1"
-  cidr_ipv4         = aws_vpc.app.cidr_block
+  count                        = var.private_access ? 1 : 0
+  security_group_id            = aws_security_group.app.id
+  ip_protocol                  = "-1"
+  referenced_security_group_id = var.private_reference ? aws_security_group.app.id : aws_vpc.app.default_security_group_id
 }
 resource "aws_vpc_security_group_egress_rule" "app" {
   security_group_id = aws_security_group.app.id
@@ -83,3 +84,5 @@ output "nodes" {
   } }
 }
 output "zone_id" { value = aws_route53_zone.app.zone_id }
+
+output "private_rule_id" { value = try(aws_vpc_security_group_ingress_rule.private[0].id, null) }

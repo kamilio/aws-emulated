@@ -48,6 +48,40 @@ def test_terraform_private_guest_network_dns_import_and_recovery(emulator,vm_too
     variables+=['-var=deployment=updated'];run('apply','-auto-approve')
     assert outputs()==before
     probes();assert 'No changes' in run('plan','-detailed-exitcode')
+    # Import the actual group rule and ACL before changing live traffic policy.
+    for address, identifier in [('aws_vpc_security_group_ingress_rule.private[0]',before['private_rule_id']),('aws_network_acl.app',before['network_acl_id'])]:
+        subprocess.check_call([terraform,'state','rm',address],cwd=work,stdout=subprocess.DEVNULL)
+        run('import',address,identifier)
+    assert 'No changes' in run('plan','-detailed-exitcode')
+    with requests.Session() as session:
+        session.trust_env=False
+        source,target=guests
+        def stream():return request(session,source,'/stream?ip='+target['PrivateIpAddress'])
+        def probe(allowed,transport='tcp'):
+            result=request(session,source,'/probe?ip='+target['PrivateIpAddress']+'&transport='+transport)
+            assert ('error' not in result)==allowed,result
+            if allowed:assert result['correct'],result
+        first=stream();assert first['remote']==target['identity'],first
+        run('apply','-auto-approve','-var=private_reference=false')
+        assert stream()==first
+        probe(False)
+        assert outputs()['private_rule_id']==before['private_rule_id']
+        assert 'No changes' in run('plan','-detailed-exitcode','-var=private_reference=false')
+        run('apply','-auto-approve')
+        probe(True)
+        run('apply','-auto-approve','-var=private_access=false')
+        assert stream()==first
+        probe(False)
+        assert 'No changes' in run('plan','-detailed-exitcode','-var=private_access=false')
+        run('apply','-auto-approve')
+        probe(True)
+        run('apply','-auto-approve','-var=block_private_tcp=true')
+        assert 'error' in stream()
+        probe(False);probe(True,'udp');probe(True,'icmp')
+        assert 'No changes' in run('plan','-detailed-exitcode','-var=block_private_tcp=true')
+        run('apply','-auto-approve')
+        probe(True)
+    assert outputs()['nodes']==before['nodes']
     process.kill();process.wait(timeout=15);start()
     for guest in guests:assert json.loads(wait_application(guest['PublicIpAddress'],ec2,guest['InstanceId']))['identity']==guest['identity']
     probes();assert 'No changes' in run('plan','-detailed-exitcode')
