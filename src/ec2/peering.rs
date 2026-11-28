@@ -184,6 +184,36 @@ fn sync(db: &Connection, ctx: &Context, connection: &Value) -> Result<(), Error>
         value["tagSet"] = old["tagSet"].clone();
         save(db, &scope, KIND, id, &value)?;
     }
+    if connection["status"]["code"] == "active" {
+        // Recreated peering restores references between the same VPCs. Persist
+        // the new connection ID so a later deletion reports the correct one.
+        for (_, side) in SIDES {
+            let scope = context(ctx, &connection[side]);
+            let vpc = text(&connection[side], "vpcId");
+            let other = remote(&scope, connection, vpc)?;
+            if other["region"] != scope.region {
+                continue;
+            }
+            for mut rule in list(db, &scope, "security-group-rule")? {
+                let reference = &rule["referencedGroupInfo"];
+                if reference["userId"] == other["ownerId"]
+                    && reference["vpcId"] == other["vpcId"]
+                    && reference["vpcPeeringConnectionId"] != id
+                    && load(db, &scope, "security-group", text(&rule, "groupId"))?["vpcId"] == vpc
+                {
+                    rule["referencedGroupInfo"]["vpcPeeringConnectionId"] = json!(id);
+                    rule["referencedGroupInfo"]["peeringStatus"] = json!("active");
+                    save(
+                        db,
+                        &scope,
+                        "security-group-rule",
+                        text(&rule, "securityGroupRuleId"),
+                        &rule,
+                    )?;
+                }
+            }
+        }
+    }
     Ok(())
 }
 pub(super) fn delete_vpc(db: &Connection, ctx: &Context, vpc: &str) -> Result<(), Error> {

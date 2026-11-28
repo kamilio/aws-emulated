@@ -1,4 +1,5 @@
 import os
+import sqlite3
 
 import pytest
 from test_ec2_acls import client, failure
@@ -11,7 +12,7 @@ def permission(group, owner, port=8080):
 
 @pytest.mark.parametrize('account',['123456789012','234567890123'])
 def test_peer_group_rules_ownership_updates_staleness_recreation_and_restart(emulator,account):
-    binary=os.environ.get('AWS_MOCK_EC2_BINARY');process,endpoint,_=emulator(executable=binary)
+    binary=os.environ.get('AWS_MOCK_EC2_BINARY');process,endpoint,database=emulator(executable=binary)
     a=client(endpoint);b=client(endpoint,account=account)
     va=a.create_vpc(CidrBlock='10.61.0.0/16')['Vpc']['VpcId'];vb=b.create_vpc(CidrBlock='10.62.0.0/16')['Vpc']['VpcId']
     ga=a.create_security_group(VpcId=va,GroupName='requester',Description='Requester')['GroupId']
@@ -60,10 +61,19 @@ def test_peer_group_rules_ownership_updates_staleness_recreation_and_restart(emu
     assert not b.describe_security_group_references(GroupId=[gb])['SecurityGroupReferenceSet']
     identifier=create(a,va,vb,PeerOwnerId=account)['VpcPeeringConnectionId']
     assert a.describe_stale_security_groups(VpcId=va)['StaleSecurityGroupSet']
+    with sqlite3.connect(database) as db:
+        db.execute("CREATE TRIGGER fail_rebind BEFORE INSERT ON ec2_resources WHEN NEW.kind='security-group-rule' BEGIN SELECT RAISE(ABORT,'injected'); END")
+    failure('InternalError',b.accept_vpc_peering_connection,VpcPeeringConnectionId=identifier)
+    assert b.describe_vpc_peering_connections(VpcPeeringConnectionIds=[identifier])['VpcPeeringConnections'][0]['Status']['Code']=='pending-acceptance'
+    assert read()['ReferencedGroupInfo']['PeeringStatus']=='deleted'
+    with sqlite3.connect(database) as db:db.execute('DROP TRIGGER fail_rebind')
     b.accept_vpc_peering_connection(VpcPeeringConnectionId=identifier)
     assert not a.describe_stale_security_groups(VpcId=va)['StaleSecurityGroupSet']
     assert read()['ReferencedGroupInfo']==dict(expected,VpcPeeringConnectionId=identifier)
     failure('InvalidPermission.Duplicate',authorize)
+    b.delete_vpc_peering_connection(VpcPeeringConnectionId=identifier)
+    assert read()['ReferencedGroupInfo']==dict(expected,VpcPeeringConnectionId=identifier,PeeringStatus='deleted')
+    identifier=create(a,va,vb,PeerOwnerId=account)['VpcPeeringConnectionId'];b.accept_vpc_peering_connection(VpcPeeringConnectionId=identifier)
     # A peer may delete a referenced group; its owner need not delete our rules.
     b.delete_security_group(GroupId=gb)
     assert a.describe_stale_security_groups(VpcId=va)['StaleSecurityGroupSet'][0]['GroupId']==ga
