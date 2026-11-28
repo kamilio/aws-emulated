@@ -61,6 +61,24 @@ def test_terraform_replication_group_real_traffic_failover_update_restart_destro
     group = ready(api, name)
     assert group['Description'] == 'Application staging'
     assert {t['Key']: t['Value'] for t in api.list_tags_for_resource(ResourceName=group['ARN'])['TagList']} == {'ManagedBy': 'Terraform', 'Environment': 'staging'}
+    # Out-of-band replica growth inherits the subnet/security/parameter settings.
+    # Terraform then removes the extra member while keeping the promoted primary.
+    baseline = api.describe_cache_clusters(CacheClusterId=primary(group))['CacheClusters'][0]
+    api.increase_replica_count(ReplicationGroupId=name, NewReplicaCount=3, ApplyImmediately=True)
+    expanded = ready(api, name)
+    assert len(expanded['MemberClusters']) == 4
+    for member in expanded['NodeGroups'][0]['NodeGroupMembers']:
+        cache = api.describe_cache_clusters(CacheClusterId=member['CacheClusterId'])['CacheClusters'][0]
+        assert cache['CacheSubnetGroupName'] == baseline['CacheSubnetGroupName']
+        assert cache['SecurityGroups'] == baseline['SecurityGroups']
+        assert cache['PreferredAvailabilityZone'] in ['us-east-1a', 'us-east-1b']
+        assert redis(member['ReadEndpoint'], 'CONFIG', 'GET', 'timeout') == b'timeout\n45'
+    write_and_replicate(writer, 'expanded-vpc', replicas=3)
+    run('apply', '-auto-approve')
+    group = ready(api, name)
+    assert len(group['MemberClusters']) == 3 and primary(group) == current_primary
+    assert 'No changes' in run('plan', '-detailed-exitcode')
+    write_and_replicate(writer, 'restored-vpc', replicas=2)
     run('destroy', '-auto-approve')
     assert api.describe_replication_groups()['ReplicationGroups'] == []
     assert api.describe_cache_clusters()['CacheClusters'] == []
