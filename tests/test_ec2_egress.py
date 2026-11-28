@@ -48,7 +48,8 @@ def external_servers():
         server.shutdown();server.server_close();thread.join(2)
 
 
-def test_private_nat_and_public_internet_routes_filter_live_tcp_udp_and_replies(emulator,vm_tools,external_servers):
+@pytest.mark.parametrize('secondary',[False,True],ids=['primary','secondary'])
+def test_private_nat_and_public_internet_routes_filter_live_tcp_udp_and_replies(emulator,vm_tools,external_servers,secondary):
     host,server,udp_port=external_servers
     process,endpoint,database=start(emulator,vm_tools);ec2=ec2_client(endpoint)
     vpc=ec2.create_vpc(CidrBlock='10.93.0.0/16')['Vpc']['VpcId']
@@ -85,6 +86,15 @@ def test_private_nat_and_public_internet_routes_filter_live_tcp_udp_and_replies(
                     time.sleep(1)
             tcp=f'/stream?ip={host}&port={server.server_port}'
             udp=f'/datagram?ip={host}&port={udp_port}'
+            primary_tcp=tcp
+            source=''
+            if secondary:
+                for i,guest in enumerate(guests):
+                    guest['secondary']=f'10.93.{i}.99'
+                    ec2.assign_private_ip_addresses(NetworkInterfaceId=guest['NetworkInterfaces'][0]['NetworkInterfaceId'],PrivateIpAddresses=[guest['secondary']])
+                request(session,guests[0],'/addresses?sync=1');private('/addresses?sync=1')
+                source='&source='+guests[1]['secondary']
+                tcp+=source;udp+=source
             def check(allowed):
                 for path in [tcp,udp]:
                     result=private(path)
@@ -95,11 +105,12 @@ def test_private_nat_and_public_internet_routes_filter_live_tcp_udp_and_replies(
             ec2.create_route(**route,GatewayId=gateway);check(False)  # No public address on this ENI.
             public_route={'RouteTableId':tables[0],'DestinationCidrBlock':'0.0.0.0/0'}
             ec2.create_route(**public_route,GatewayId=gateway)
-            assert 'error' not in request(session,guests[0],tcp)
+            assert 'error' not in request(session,guests[0],primary_tcp)
+            if secondary:assert 'error' in request(session,guests[0],primary_tcp+'&name=secondary-igw&source='+guests[0]['secondary'])
             check(False)
             nat=ec2.create_nat_gateway(SubnetId=subnets[0],AllocationId=allocation)['NatGateway']['NatGatewayId']
             ec2.replace_route(**route,NatGatewayId=nat);check(True)
-            result=private(f'/probe?transport=udp&ip={host}&port={udp_port}')
+            result=private(f'/probe?transport=udp&ip={host}&port={udp_port}'+source)
             assert result['correct'] and result['received']==59904,result
             ec2.delete_route(**public_route);check(False)
             ec2.create_route(**public_route,GatewayId=gateway);check(True)
@@ -151,6 +162,7 @@ def test_private_nat_and_public_internet_routes_filter_live_tcp_udp_and_replies(
                 except AssertionError:
                     assert time.monotonic()<deadline
                     time.sleep(1)
+            if secondary:private('/addresses?sync=1')
             check(True)
     finally:
         if server.gate:server.gate.set()

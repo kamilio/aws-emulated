@@ -9,8 +9,8 @@ from test_ec2_network import request, start
 from test_instances import AMI, vm_tools, wait_application
 
 
-@pytest.mark.parametrize('account,region',[('123456789012','us-east-1'),('234567890123','us-west-2')])
-def test_real_peered_guests_routes_groups_acls_deletion_and_recovery(emulator,vm_tools,account,region):
+@pytest.mark.parametrize('account,region,secondary',[('123456789012','us-east-1',False),('234567890123','us-west-2',False),('234567890123','us-west-2',True)],ids=['same-scope','cross-scope','secondary-cross-scope'])
+def test_real_peered_guests_routes_groups_acls_deletion_and_recovery(emulator,vm_tools,account,region,secondary):
     process,endpoint,_=start(emulator,vm_tools)
     clients=[client(endpoint),client(endpoint,account=account,region=region)]
     vpcs=[];subnets=[];groups=[];guests=[];tables=[];identifier=None
@@ -30,16 +30,23 @@ def test_real_peered_guests_routes_groups_acls_deletion_and_recovery(emulator,vm
         for ec2,args in zip(clients,routes):ec2.create_route(**args,VpcPeeringConnectionId=identifier)
         with requests.Session() as session:
             session.trust_env=False
+            def address(guest):return guest.get('secondary',guest['PrivateIpAddress'])
+            if secondary:
+                for i,(ec2,guest) in enumerate(zip(clients,guests)):
+                    guest['secondary']=f'10.{61+i}.0.99'
+                    eni=guest['NetworkInterfaces'][0]['NetworkInterfaceId']
+                    ec2.assign_private_ip_addresses(NetworkInterfaceId=eni,PrivateIpAddresses=[guest['secondary']])
+                    request(session,guest,'/addresses?sync=1')
             def probe(allowed,protocol='tcp',source=0):
                 a,b=guests[source],guests[1-source]
-                reply=request(session,a,'/probe?ip='+b['PrivateIpAddress']+'&transport='+protocol)
+                reply=request(session,a,'/probe?ip='+address(b)+'&transport='+protocol+'&source='+address(a))
                 assert ('error' not in reply)==allowed,reply
                 if allowed:
                     assert reply['correct'],reply
                     if protocol!='icmp':
-                        assert reply['remote']==b['identity'] and reply['source']==a['PrivateIpAddress'],reply
+                        assert reply['remote']==b['identity'] and reply['source']==address(a),reply
                         assert reply['received']==(1048576 if protocol=='tcp' else 59904),reply
-            def stream():return request(session,guests[0],'/stream?ip='+guests[1]['PrivateIpAddress'])
+            def stream():return request(session,guests[0],'/stream?ip='+address(guests[1])+'&source='+address(guests[0]))
             probe(False)
             clients[1].accept_vpc_peering_connection(VpcPeeringConnectionId=identifier)
             for side in range(2):
@@ -67,6 +74,8 @@ def test_real_peered_guests_routes_groups_acls_deletion_and_recovery(emulator,vm
             probe(True)
             process.kill();process.wait(timeout=15);start(emulator,vm_tools)
             for ec2,guest in zip(clients,guests):assert json.loads(wait_application(guest['PublicIpAddress'],ec2,guest['InstanceId']))['identity']==guest['identity']
+            if secondary:
+                for guest in guests:request(session,guest,'/addresses?sync=1')
             for side in range(2):
                 for protocol in ['tcp','udp','icmp']:probe(True,protocol,side)
     finally:
