@@ -95,3 +95,38 @@ def test_eventbridge_service_writes_are_encrypted(emulator):
     with sqlite3.connect(database) as db:
         encrypted, key = db.execute('SELECT data,kms_key FROM kinesis_records').fetchone()
         assert b'secret-from-eventbridge' not in encrypted and key
+
+
+def test_expired_encrypted_lambda_records_keep_failure_payloads(emulator, name):
+    import time
+    from test_lambda_kinesis_s3 import bucket, objects, read
+    _, endpoint, database = start(emulator)
+    api, kinesis, sqs, arn, audit = setup(endpoint, name)
+    kms = client(endpoint, 'kms')
+    key = kms.create_key()['KeyMetadata']['Arn']
+    configure(kinesis, key, name=name)
+    s3, destination = bucket(endpoint, name)
+    payload = b'\x00expired-secret\xff'
+    written = put(kinesis, payload, name=name)
+    with sqlite3.connect(database) as db:
+        db.execute('UPDATE kinesis_records SET arrival=?', [time.time() - 61])
+    kms.disable_key(KeyId=key)
+    mapping = api.create_event_source_mapping(
+        FunctionName=name, EventSourceArn=arn, StartingPosition='TRIM_HORIZON',
+        MaximumRecordAgeInSeconds=60, DestinationConfig={'OnFailure':{'Destination':destination}},
+    )['UUID']
+    wait(lambda: 'disabled' in api.get_event_source_mapping(UUID=mapping)['LastProcessingResult'].lower())
+    assert s3.list_objects_v2(Bucket=name).get('Contents', []) == []
+    with sqlite3.connect(database) as db:
+        assert db.execute('SELECT checkpoint FROM lambda_stream_shards WHERE mapping=?', [mapping]).fetchone()[0] == 0
+    kms.enable_key(KeyId=key)
+    saved, _ = read(s3, name, objects(s3, name)[0])
+    assert saved['requestContext']['condition'] == 'MaximumRecordAgeExceeded'
+    assert saved['requestContext']['approximateInvokeCount'] == 0
+    record = json.loads(saved['payload'])['Records'][0]
+    assert base64.b64decode(record['kinesis']['data']) == payload
+    assert record['kinesis']['sequenceNumber'] == written['SequenceNumber']
+    assert sqs.receive_message(QueueUrl=audit).get('Messages', []) == []
+    settled(database, mapping, written['SequenceNumber'])
+    api.delete_event_source_mapping(UUID=mapping)
+    api.delete_function(FunctionName=name)

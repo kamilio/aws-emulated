@@ -224,3 +224,21 @@ def test_removing_and_restoring_kms_module_preserves_encrypted_records(emulator)
         assert db.execute('SELECT count(*) FROM kinesis_records WHERE kms_key IS NOT NULL').fetchone()[0] == 1
     process.terminate(); process.wait(timeout=10); start(emulator)
     assert api.get_records(ShardIterator=saved)['Records'][0]['Data'] == b'sensitive\x00\xff'
+
+
+def test_encryption_overhead_does_not_change_record_or_page_byte_limits(emulator):
+    _, endpoint, _ = start(emulator)
+    api = client(endpoint, 'kinesis')
+    create(api, count=1)
+    configure(api, 'alias/aws/kinesis')
+    # The default limit includes the one-byte partition key, not KMS envelope bytes.
+    payload = b'x' * (1024 * 1024 - 1)
+    written = api.put_records(StreamName='events', Records=[{'PartitionKey':'p', 'Data':payload}] * 10)
+    tail = put(api, b'tail')
+    with pytest.raises(ClientError, match='InvalidArgumentException'):
+        put(api, payload + b'x')
+    page = api.get_records(ShardIterator=iterator(api, tail['ShardId']))
+    assert len(page['Records']) == 10 and written['FailedRecordCount'] == 0
+    assert all(r['Data'] == payload and r['EncryptionType'] == 'KMS' for r in page['Records'])
+    page = api.get_records(ShardIterator=page['NextShardIterator'])
+    assert [r['Data'] for r in page['Records']] == [b'tail']
