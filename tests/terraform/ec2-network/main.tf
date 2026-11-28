@@ -1,0 +1,85 @@
+terraform {
+  required_version = ">= 1.15.8"
+  required_providers {
+    aws = { source = "hashicorp/aws", version = "= 6.74.0" }
+  }
+}
+variable "endpoint" { default = "http://127.0.0.1:4566" }
+variable "deployment" { default = "initial" }
+provider "aws" {
+  region                      = "us-east-1"
+  access_key                  = "test"
+  secret_key                  = "test"
+  skip_credentials_validation = true
+  skip_metadata_api_check     = true
+  skip_requesting_account_id  = true
+  endpoints {
+    ec2     = var.endpoint
+    route53 = var.endpoint
+  }
+}
+resource "aws_vpc" "app" {
+  cidr_block           = "10.96.0.0/16"
+  enable_dns_support   = true
+  enable_dns_hostnames = true
+}
+resource "aws_subnet" "app" {
+  for_each                = { one = "10.96.0.0/24", two = "10.96.1.0/24" }
+  vpc_id                  = aws_vpc.app.id
+  cidr_block              = each.value
+  map_public_ip_on_launch = true
+}
+resource "aws_security_group" "app" {
+  name   = "private-network"
+  vpc_id = aws_vpc.app.id
+}
+resource "aws_vpc_security_group_ingress_rule" "host" {
+  security_group_id = aws_security_group.app.id
+  ip_protocol       = "tcp"
+  from_port         = 8080
+  to_port           = 8080
+  cidr_ipv4         = "127.0.0.0/8"
+}
+resource "aws_vpc_security_group_ingress_rule" "private" {
+  security_group_id = aws_security_group.app.id
+  ip_protocol       = "-1"
+  cidr_ipv4         = aws_vpc.app.cidr_block
+}
+resource "aws_vpc_security_group_egress_rule" "app" {
+  security_group_id = aws_security_group.app.id
+  ip_protocol       = "-1"
+  cidr_ipv4         = "0.0.0.0/0"
+}
+resource "aws_route53_zone" "app" {
+  name = "network.internal"
+  vpc { vpc_id = aws_vpc.app.id }
+}
+resource "aws_instance" "app" {
+  for_each               = aws_subnet.app
+  ami                    = "ami-00000000000000001"
+  instance_type          = "t3.micro"
+  subnet_id              = each.value.id
+  vpc_security_group_ids = [aws_security_group.app.id]
+  user_data              = file("${path.module}/user-data.sh")
+  root_block_device { volume_size = 25 }
+  tags       = { Deployment = var.deployment }
+  depends_on = [aws_vpc_security_group_ingress_rule.host, aws_vpc_security_group_ingress_rule.private]
+}
+resource "aws_route53_record" "app" {
+  for_each = aws_instance.app
+  zone_id  = aws_route53_zone.app.zone_id
+  name     = "${each.key}.network.internal"
+  type     = "A"
+  ttl      = 0
+  records  = [each.value.private_ip]
+}
+output "nodes" {
+  value = { for name, instance in aws_instance.app : name => {
+    InstanceId       = instance.id
+    PrivateIpAddress = instance.private_ip
+    PublicIpAddress  = instance.public_ip
+    VolumeId         = instance.root_block_device[0].volume_id
+    hostname         = aws_route53_record.app[name].fqdn
+  } }
+}
+output "zone_id" { value = aws_route53_zone.app.zone_id }
