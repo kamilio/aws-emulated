@@ -1,6 +1,8 @@
 //! Durable native Redis RDB snapshots and first-start restoration.
 use super::{runtime::*, *};
-use std::{fs, path::Path};
+use sha2::{Digest, Sha256};
+use std::{collections::HashMap, fs, io::Read, path::Path};
+use tokio::process::Child;
 
 fn state(message: &str) -> Error {
     Error::new("InvalidSnapshotState", message)
@@ -190,6 +192,87 @@ pub(super) fn guard_source(db: &Connection, ctx: &Context, doc: &Value) -> Resul
     }
     Ok(())
 }
+// Reserve the final archive and the deletion's dependency in the same SQLite
+// transaction. A retry may keep this intent, but must never replace or omit it.
+pub(super) fn prepare_final(
+    db: &Connection,
+    ctx: &Context,
+    doc: &mut Value,
+    input: &Value,
+) -> Result<(), Error> {
+    let requested = input
+        .get("FinalSnapshotIdentifier")
+        .map(|_| name(input, "FinalSnapshotIdentifier"))
+        .transpose()?;
+    if let Some(existing) = doc["Local"].get("FinalSnapshot") {
+        if requested.as_ref().is_some_and(|v| existing["Name"] != *v) {
+            return Err(invalid(
+                "The final snapshot of a pending deletion cannot be changed",
+            ));
+        }
+        return Ok(());
+    }
+    let Some(name) = requested else {
+        return Ok(());
+    };
+    let key = if doc.get("CacheClusterId").is_some() {
+        "CacheClusterId"
+    } else {
+        "ReplicationGroupId"
+    };
+    let snapshot = create(db, ctx, &json!({"SnapshotName":name,key:doc[key]}))?;
+    doc["Local"]["FinalSnapshot"] = json!({"Name":name,"Id":snapshot["Local"]["Id"]});
+    Ok(())
+}
+// This barrier also runs on restart, before recovering any deletion's file
+// removal. An already-published snapshot is immutable even if the cache later
+// accepted writes or some of its nodes have already been removed.
+pub(super) async fn finish_final(
+    store: &Store,
+    caches: &Caches,
+    live: &mut HashMap<String, Child>,
+    doc: &Value,
+) -> Result<(), Error> {
+    let Some(final_snapshot) = doc["Local"].get("FinalSnapshot") else {
+        return Ok(());
+    };
+    let ctx = context(doc)?;
+    let mut snapshot = load(
+        &*store.lock()?,
+        &ctx,
+        "snapshot",
+        required(final_snapshot, "Name")?,
+    )
+    .map_err(runtime_error)?;
+    if snapshot["Local"]["Id"] != final_snapshot["Id"] {
+        return Err(runtime_error(
+            "The final snapshot was replaced; refusing to delete cache data",
+        ));
+    }
+    if snapshot["SnapshotStatus"] == "creating" {
+        let source = load(
+            &*store.lock()?,
+            &ctx,
+            "cluster",
+            required(&snapshot["Local"], "SourceCluster")?,
+        )
+        .map_err(runtime_error)?;
+        if source["Local"]["Id"] != snapshot["Local"]["SourceId"] {
+            return Err(runtime_error("The final snapshot source was replaced"));
+        }
+        caches.version().await?;
+        caches.start(store, live, &source).await?;
+        reconcile_one(store, caches, &mut snapshot).await?;
+    }
+    ready(&snapshot).map_err(runtime_error)?;
+    let archive = caches.directory(&snapshot)?.join("snapshot.rdb");
+    if snapshot["Local"]["ArchiveSHA256"] != archive_digest(&archive)? {
+        return Err(runtime_error(
+            "Final snapshot archive changed; refusing to delete cache data",
+        ));
+    }
+    Ok(())
+}
 pub(super) async fn dispatch(
     store: &Store,
     caches: &Caches,
@@ -240,6 +323,15 @@ pub(super) async fn dispatch(
                 }) {
                     return Err(state("A pending copy or restore still uses this snapshot"));
                 }
+                for kind in ["cluster", "replicationgroup"] {
+                    if list(&tx, ctx, kind)?.iter().any(|resource| {
+                        resource["Local"]["FinalSnapshot"]["Id"] == doc["Local"]["Id"]
+                    }) {
+                        return Err(state(
+                            "A pending cache deletion still needs this final snapshot",
+                        ));
+                    }
+                }
                 doc["SnapshotStatus"] = json!("deleting");
                 save(&tx, ctx, "snapshot", &name, &doc)?;
                 doc
@@ -257,6 +349,19 @@ pub(super) async fn dispatch(
     }
     Ok(json!({"Snapshot":public(doc)}))
 }
+fn archive_digest(path: &Path) -> Result<String, Error> {
+    let mut file = fs::File::open(path).map_err(runtime_error)?;
+    let mut hash = Sha256::new();
+    let mut buffer = [0; 65536];
+    loop {
+        let count = file.read(&mut buffer).map_err(runtime_error)?;
+        if count == 0 {
+            break;
+        }
+        hash.update(&buffer[..count]);
+    }
+    Ok(format!("{:x}", hash.finalize()))
+}
 fn copy_file(source: &Path, target: &Path) -> Result<(), Error> {
     let parent = target
         .parent()
@@ -271,6 +376,11 @@ fn copy_file(source: &Path, target: &Path) -> Result<(), Error> {
     fs::File::open(parent)
         .and_then(|f| f.sync_all())
         .map_err(runtime_error)?;
+    if let Some(ancestor) = parent.parent() {
+        fs::File::open(ancestor)
+            .and_then(|f| f.sync_all())
+            .map_err(runtime_error)?;
+    }
     Ok(())
 }
 async fn reconcile_one(store: &Store, caches: &Caches, doc: &mut Value) -> Result<(), Error> {
@@ -315,6 +425,7 @@ async fn reconcile_one(store: &Store, caches: &Caches, doc: &mut Value) -> Resul
             doc["NodeSnapshots"][0]["SnapshotCreateTime"] =
                 json!(chrono::DateTime::<chrono::Utc>::from(captured).to_rfc3339());
         }
+        doc["Local"]["ArchiveSHA256"] = json!(archive_digest(&archive)?);
         doc["SnapshotStatus"] = json!("available");
         save(
             &*store.lock()?,

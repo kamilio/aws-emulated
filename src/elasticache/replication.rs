@@ -1,6 +1,6 @@
 //! Native Redis replication groups, stable endpoints, and recoverable role changes.
 use super::{runtime::*, *};
-use std::{collections::HashMap, fs};
+use std::collections::HashMap;
 use tokio::process::Child;
 
 fn all_groups(store: &Store) -> Result<Vec<Value>, Error> {
@@ -206,20 +206,7 @@ async fn remove_clusters(
             Err(e) if e.status == StatusCode::NOT_FOUND => continue,
             Err(e) => return Err(e),
         };
-        caches
-            .transports
-            .lock()
-            .await
-            .remove(required(&doc["Local"], "Id")?);
-        if let Some(mut child) = live.remove(required(&doc["Local"], "Id")?) {
-            stop_child(&mut child).await;
-        }
-        let dir = caches.directory(&doc)?;
-        wait_previous(&dir).await?;
-        if dir.exists() {
-            fs::remove_dir_all(dir).map_err(runtime_error)?;
-        }
-        remove(&*store.lock()?, ctx, "cluster", &name)?;
+        caches.delete_cluster(store, live, &doc).await?;
     }
     Ok(())
 }
@@ -241,6 +228,7 @@ async fn reconcile_group(
     let ctx = context(&group)?;
     let names = cluster_names(&group)?;
     if group["Status"] == "deleting" {
+        super::snapshots::finish_final(store, caches, live, &group).await?;
         caches
             .endpoints
             .lock()
@@ -471,14 +459,12 @@ pub(super) async fn dispatch(
             )
         }
         "DeleteReplicationGroup" => {
-            if input.get("FinalSnapshotIdentifier").is_some()
-                || boolean(input, "RetainPrimaryCluster", false)?
-            {
+            if boolean(input, "RetainPrimaryCluster", false)? {
                 return Err(Error::unsupported(
-                    "Replication group snapshots or retained primary deletion",
+                    "Replication group retained primary deletion",
                 ));
             }
-            let mut group = {
+            let group = {
                 let mut db = store.lock()?;
                 let tx = db.transaction()?;
                 let mut group = load(
@@ -487,10 +473,19 @@ pub(super) async fn dispatch(
                     "replicationgroup",
                     &required(input, "ReplicationGroupId")?.to_lowercase(),
                 )?;
+                let already_deleting = group["Status"] == "deleting";
+                for name in cluster_names(&group)? {
+                    if let Ok(doc) = load(&tx, ctx, "cluster", &name) {
+                        if !already_deleting {
+                            super::snapshots::guard_source(&tx, ctx, &doc)?;
+                        }
+                    }
+                }
+                super::snapshots::prepare_final(&tx, ctx, &mut group, input)?;
                 group["Status"] = json!("deleting");
+                group["NodeGroups"][0]["Status"] = json!("deleting");
                 for name in cluster_names(&group)? {
                     if let Ok(mut doc) = load(&tx, ctx, "cluster", &name) {
-                        super::snapshots::guard_source(&tx, ctx, &doc)?;
                         doc["CacheClusterStatus"] = json!("deleting");
                         save(&tx, ctx, "cluster", &name, &doc)?;
                     }
@@ -506,8 +501,12 @@ pub(super) async fn dispatch(
                 group
             };
             close_connections(caches, &group).await?;
-            reconcile_group(store, caches, live, group.clone()).await?;
-            group["NodeGroups"][0]["Status"] = json!("deleting");
+            if let Err(error) = reconcile_group(store, caches, live, group.clone()).await {
+                if error.code != "CacheRuntimeError" {
+                    return Err(error);
+                }
+                tracing::warn!(%error,"Accepted group deletion will retry");
+            }
             Ok(json!({"ReplicationGroup":public(group)}))
         }
         "TestFailover" => {

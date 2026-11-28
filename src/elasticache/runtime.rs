@@ -275,17 +275,16 @@ impl Caches {
         for mut doc in clusters {
             let ctx = context(&doc)?;
             if doc["CacheClusterStatus"] == "deleting" {
-                let dir = self.directory(&doc)?;
-                wait_previous(&dir).await?;
-                if dir.exists() {
-                    fs::remove_dir_all(dir).map_err(runtime_error)?;
+                // Group reconciliation owns group members, including its final
+                // snapshot barrier. Never remove those files ahead of it.
+                if doc.get("ReplicationGroupId").is_none() {
+                    if let Err(error) = self.delete_cluster(store, &mut live, &doc).await {
+                        if error.code != "CacheRuntimeError" {
+                            return Err(error);
+                        }
+                        tracing::warn!(%error,"Cache deletion remains pending");
+                    }
                 }
-                remove(
-                    &*store.lock()?,
-                    &ctx,
-                    "cluster",
-                    required(&doc, "CacheClusterId")?,
-                )?;
                 continue;
             }
             if let Some(name) = text(&doc, "ReplicationGroupId")
@@ -323,6 +322,31 @@ impl Caches {
         super::replication::reconcile(store, self, &mut live).await?;
         super::snapshots::reconcile(store, self).await
     }
+    pub(super) async fn delete_cluster(
+        &self,
+        store: &Store,
+        live: &mut HashMap<String, Child>,
+        doc: &Value,
+    ) -> Result<(), Error> {
+        super::snapshots::finish_final(store, self, live, doc).await?;
+        let id = required(&doc["Local"], "Id")?;
+        self.transports.lock().await.remove(id);
+        if let Some(mut child) = live.remove(id) {
+            stop_child(&mut child).await;
+        }
+        let directory = self.directory(doc)?;
+        wait_previous(&directory).await?;
+        if directory.exists() {
+            fs::remove_dir_all(directory).map_err(runtime_error)?;
+        }
+        remove(
+            &*store.lock()?,
+            &context(doc)?,
+            "cluster",
+            required(doc, "CacheClusterId")?,
+        )?;
+        Ok(())
+    }
     /// Detect exited children and apply durable parameter updates.
     pub async fn tick(&self, store: &Store) -> Result<(), Error> {
         let mut live = self.children.lock().await;
@@ -336,6 +360,15 @@ impl Caches {
         live: &mut HashMap<String, Child>,
     ) -> Result<(), Error> {
         for mut doc in all_clusters(store)? {
+            if doc["CacheClusterStatus"] == "deleting" && doc.get("ReplicationGroupId").is_none() {
+                if let Err(error) = self.delete_cluster(store, live, &doc).await {
+                    if error.code != "CacheRuntimeError" {
+                        return Err(error);
+                    }
+                    tracing::warn!(%error,"Cache deletion remains pending");
+                }
+                continue;
+            }
             if doc["CacheClusterStatus"] != "available" {
                 continue;
             }
@@ -685,34 +718,32 @@ pub async fn dispatch(
             page(ctx, action, input, "CacheClusters", docs)
         }
         "DeleteCacheCluster" => {
-            if input.get("FinalSnapshotIdentifier").is_some() {
-                return Err(Error::unsupported("ElastiCache snapshots"));
-            }
             let name = required(input, "CacheClusterId")?.to_lowercase();
-            let mut doc = load(&*store.lock()?, ctx, "cluster", &name)?;
-            if doc.get("ReplicationGroupId").is_some() {
-                return Err(Error::new(
-                    "InvalidCacheClusterState",
-                    "Delete the replication group that owns this cluster",
-                ));
+            let doc = {
+                let mut db = store.lock()?;
+                let tx = db.transaction()?;
+                let mut doc = load(&tx, ctx, "cluster", &name)?;
+                if doc.get("ReplicationGroupId").is_some() {
+                    return Err(Error::new(
+                        "InvalidCacheClusterState",
+                        "Delete the replication group that owns this cluster",
+                    ));
+                }
+                if doc["CacheClusterStatus"] != "deleting" {
+                    super::snapshots::guard_source(&tx, ctx, &doc)?;
+                }
+                super::snapshots::prepare_final(&tx, ctx, &mut doc, input)?;
+                doc["CacheClusterStatus"] = json!("deleting");
+                save(&tx, ctx, "cluster", &name, &doc)?;
+                tx.commit()?;
+                doc
+            };
+            if let Err(error) = caches.delete_cluster(store, &mut live, &doc).await {
+                if error.code != "CacheRuntimeError" {
+                    return Err(error);
+                }
+                tracing::warn!(%error,"Accepted cache deletion will retry");
             }
-            super::snapshots::guard_source(&*store.lock()?, ctx, &doc)?;
-            doc["CacheClusterStatus"] = json!("deleting");
-            save_cluster(store, &doc)?;
-            caches
-                .transports
-                .lock()
-                .await
-                .remove(required(&doc["Local"], "Id")?);
-            if let Some(mut child) = live.remove(required(&doc["Local"], "Id")?) {
-                stop_child(&mut child).await;
-            }
-            let dir = caches.directory(&doc)?;
-            wait_previous(&dir).await?;
-            if dir.exists() {
-                fs::remove_dir_all(dir).map_err(runtime_error)?;
-            }
-            remove(&*store.lock()?, ctx, "cluster", &name)?;
             Ok(json!({"CacheCluster":public(doc)}))
         }
         "RebootCacheCluster" => {
