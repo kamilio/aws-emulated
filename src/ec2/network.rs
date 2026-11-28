@@ -21,6 +21,7 @@ struct Peer {
     range: Ipv4Net,
     gateway: Ipv4Addr,
     dns: Ipv4Addr,
+    host: std::net::IpAddr,
     incoming: mpsc::Sender<Vec<u8>>,
 }
 
@@ -58,6 +59,7 @@ impl Network {
         instance: &Value,
         attrs: &Value,
         vpc: &Value,
+        host: std::net::IpAddr,
         command: &mut Command,
     ) -> Result<Link, Error> {
         // QEMU uses separate character devices for capture, backend reinjection,
@@ -117,6 +119,7 @@ impl Network {
             range: cidr(required(vpc, "cidrBlock")?)?,
             gateway: required(attrs, "gateway")?.parse().map_err(io_error)?,
             dns: required(attrs, "dns")?.parse().map_err(io_error)?,
+            host,
             incoming: sender.clone(),
         };
         let id = required(instance, "instanceId")?.to_owned();
@@ -213,8 +216,11 @@ fn forward(peers: &Mutex<HashMap<String, Peer>>, source: &Peer, packet: &[u8]) -
         }
         _ => return false,
     };
+    // The explicitly bound host interface still serves bootstrap and AWS APIs,
+    // even when it lies inside the VPC range but outside the guest subnet.
     if destination == source.gateway
         || destination == source.dns
+        || std::net::IpAddr::V4(destination) == source.host
         || !source.range.contains(&destination)
     {
         return false;
@@ -263,6 +269,7 @@ mod tests {
                 range: "10.96.0.0/16".parse().unwrap(),
                 gateway: "10.96.0.1".parse().unwrap(),
                 dns: "10.96.0.2".parse().unwrap(),
+                host: "10.96.200.1".parse().unwrap(),
                 incoming,
             },
             receiver,
@@ -306,7 +313,13 @@ mod tests {
         }
         peers.lock().unwrap().clear();
         assert!(forward(&peers, &source, &packet));
-        for address in ["10.96.0.1", "10.96.0.2", "255.255.255.255", "192.0.2.10"] {
+        for address in [
+            "10.96.0.1",
+            "10.96.0.2",
+            "10.96.200.1",
+            "255.255.255.255",
+            "192.0.2.10",
+        ] {
             assert!(!forward(
                 &peers,
                 &source,

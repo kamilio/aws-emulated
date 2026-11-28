@@ -263,7 +263,7 @@ impl Instances {
         )?;
         let network = self
             .network
-            .connect(ctx, instance, attrs, &vpc, &mut command)
+            .connect(ctx, instance, attrs, &vpc, seed_host, &mut command)
             .await?;
         let mut child = command.spawn().map_err(runtime_error)?;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
