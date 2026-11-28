@@ -708,6 +708,50 @@ pub(crate) fn handle(
                 json!({})
             }
         }
+        "DescribeTags" => {
+            let mut filters = Vec::new();
+            for filter in members(input, "Filters") {
+                let field = match required(&filter, "Name")? {
+                    "auto-scaling-group" => "ResourceId",
+                    "key" => "Key",
+                    "value" => "Value",
+                    "propagate-at-launch" => "PropagateAtLaunch",
+                    _ => return Err(invalid("Invalid tag filter name")),
+                };
+                let values = strings(&filter, "Values");
+                if values.is_empty() {
+                    return Err(invalid("Tag filters require at least one value"));
+                }
+                if field == "PropagateAtLaunch"
+                    && values
+                        .iter()
+                        .any(|value| !matches!(value.as_str(), "true" | "false"))
+                {
+                    return Err(invalid("Boolean parameter can only be true or false"));
+                }
+                filters.push((field, values));
+            }
+            let mut tags = Vec::new();
+            for group in groups(&tx, ctx)? {
+                for tag in group["Tags"].as_array().into_iter().flatten() {
+                    if filters.iter().all(|(field, values)| {
+                        let value = if *field == "PropagateAtLaunch" {
+                            if tag[*field] == true { "true" } else { "false" }
+                        } else {
+                            text(tag, field)
+                        };
+                        values.iter().any(|candidate| candidate == value)
+                    }) {
+                        tags.push(tag.clone());
+                    }
+                }
+            }
+            tags.sort_by(|a, b| {
+                (text(a, "ResourceId"), text(a, "Key"))
+                    .cmp(&(text(b, "ResourceId"), text(b, "Key")))
+            });
+            paginate(ctx, action, input, "Tags", tags)?
+        }
         "CreateOrUpdateTags" | "DeleteTags" => {
             for change in members(input, "Tags") {
                 if change["ResourceType"] != "auto-scaling-group" {

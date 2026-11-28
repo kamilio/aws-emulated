@@ -151,3 +151,48 @@ def test_deleted_subnet_does_not_stall_other_groups_and_can_be_repaired(emulator
             api.delete_auto_scaling_group(AutoScalingGroupName=name,ForceDelete=True)
         wait_for(lambda:api.describe_auto_scaling_groups()['AutoScalingGroups'],lambda rows:not rows)
         ec2.delete_launch_template(LaunchTemplateId=template);ec2.delete_subnet(SubnetId=other);ec2.delete_vpc(VpcId=vpc)
+
+
+def test_describe_tags_filters_pagination_isolation_and_restart(emulator):
+    process,endpoint,_=emulator();ec2=ec2_client(endpoint);api=client(endpoint)
+    vpc,subnet,template=network(ec2)
+    for name in ['first-group','second-group']:
+        api.create_auto_scaling_group(AutoScalingGroupName=name,MinSize=0,MaxSize=0,DesiredCapacity=0,VPCZoneIdentifier=subnet,LaunchTemplate={'LaunchTemplateId':template},Tags=[{'Key':'Environment','Value':'local','PropagateAtLaunch':True},{'Key':'Owner','Value':name,'PropagateAtLaunch':False}])
+    tags=api.describe_tags()['Tags']
+    assert len(tags)==4
+    assert all(t['ResourceType']=='auto-scaling-group' for t in tags)
+    filters=[{'Name':'auto-scaling-group','Values':['first-group']},{'Name':'key','Values':['Environment','Owner']},{'Name':'propagate-at-launch','Values':['false']}]
+    assert api.describe_tags(Filters=filters)['Tags']==[{'ResourceId':'first-group','ResourceType':'auto-scaling-group','Key':'Owner','Value':'first-group','PropagateAtLaunch':False}]
+    assert len(api.describe_tags(Filters=[{'Name':'value','Values':['local']}])['Tags'])==2
+    assert api.describe_tags(Filters=[{'Name':'key','Values':['environment']}])['Tags']==[]
+    assert api.describe_tags(Filters=[{'Name':'auto-scaling-group','Values':['missing']}])['Tags']==[]
+    assert client(endpoint,region='eu-west-1').describe_tags()['Tags']==[]
+    assert client(endpoint,key='111122223333').describe_tags()['Tags']==[]
+    # The same Query action must still route to EC2 when signed for EC2.
+    ec2.create_tags(Resources=[vpc],Tags=[{'Key':'EC2-only','Value':'network'}])
+    assert ec2.describe_tags(Filters=[{'Name':'resource-id','Values':[vpc]}])['Tags']==[{'Key':'EC2-only','ResourceId':vpc,'ResourceType':'vpc','Value':'network'}]
+    first=api.describe_tags(MaxRecords=1)
+    assert first['Tags']==tags[:1]
+    token=first['NextToken']
+    for kwargs in [{'Filters':filters},{'NextToken':'bad'},{'MaxRecords':101}]:
+        error('ValidationError',api.describe_tags,**({'NextToken':token}|kwargs))
+    error('ValidationError',client(endpoint,key='111122223333').describe_tags,NextToken=token)
+    error('ValidationError',client(endpoint,region='eu-west-1').describe_tags,NextToken=token)
+    error('ValidationError',api.describe_auto_scaling_groups,NextToken=token)
+    for filters in [[{'Name':'tag:Environment','Values':['local']}],[{'Name':'key','Values':[]}],[{'Name':'propagate-at-launch','Values':['True']}]]:
+        error('ValidationError',api.describe_tags,Filters=filters)
+    process.kill();process.wait(timeout=10);emulator()
+    collected=first['Tags']
+    while token:
+        page=api.describe_tags(MaxRecords=1,NextToken=token)
+        collected+=page['Tags'];token=page.get('NextToken')
+    assert collected==tags
+    api.create_or_update_tags(Tags=[{'ResourceId':'first-group','ResourceType':'auto-scaling-group','Key':'Environment','Value':'updated','PropagateAtLaunch':False}])
+    assert api.describe_tags(Filters=[{'Name':'value','Values':['updated']}])['Tags'][0]['PropagateAtLaunch'] is False
+    api.delete_tags(Tags=[{'ResourceId':'first-group','ResourceType':'auto-scaling-group','Key':'Environment'}])
+    assert api.describe_tags(Filters=[{'Name':'value','Values':['updated']}])['Tags']==[]
+    for name in ['first-group','second-group']:
+        api.delete_auto_scaling_group(AutoScalingGroupName=name,ForceDelete=True)
+    wait_for(lambda:api.describe_auto_scaling_groups()['AutoScalingGroups'],lambda rows:not rows)
+    assert api.describe_tags()['Tags']==[]
+    ec2.delete_launch_template(LaunchTemplateId=template);ec2.delete_subnet(SubnetId=subnet);ec2.delete_vpc(VpcId=vpc)
