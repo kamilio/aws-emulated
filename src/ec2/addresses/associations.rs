@@ -83,19 +83,41 @@ pub(crate) async fn handle(
     let mut undo = Vec::new();
     for (adding, rules) in [(false, &remove), (true, &add)] {
         for (port, rule) in rules {
+            // QEMU may apply the command and disconnect before acknowledging it.
+            // Include this command in recovery even when its response is lost.
+            undo.push((*port, rule.clone(), !adding));
             if let Err(error) = forward(*port, rule, adding).await {
                 rollback(&undo).await?;
                 return Err(error);
             }
-            undo.push((*port, rule.clone(), !adding));
         }
     }
     let persist = (|| -> Result<(), Error> {
         let mut db = app.store.lock()?;
         let tx = db.transaction()?;
         for (before, after) in &changes {
+            let mut expected = before.attributes.clone();
+            let mut attributes = after.attributes.clone();
+            if before.kind == "instance" {
+                // IMDS can issue tokens while QEMU is being updated. Preserve
+                // those credentials and compare only the runtime fields we own.
+                expected = tx.query_row("SELECT attributes FROM ec2_resources WHERE account=?1 AND region=?2 AND kind='instance' AND id=?3", params![ctx.account, ctx.region, before.id], |row| row.get(0))?;
+                let old: Value = serde_json::from_str(&before.attributes)?;
+                let new: Value = serde_json::from_str(&after.attributes)?;
+                let mut current: Value = serde_json::from_str(&expected)?;
+                for field in ["localAddress", "ports", "autoPublicIp", "qmpPort"] {
+                    if current[field] != old[field] {
+                        return Err(Error::new(
+                            "IncorrectState",
+                            "Instance forwarding changed during the operation; retry the request",
+                        ));
+                    }
+                    current[field] = new[field].clone();
+                }
+                attributes = current.to_string();
+            }
             let count = tx.execute("UPDATE ec2_resources SET document=?1,attributes=?2 WHERE account=?3 AND region=?4 AND kind=?5 AND id=?6 AND document=?7 AND attributes=?8",
-                params![after.document, after.attributes, ctx.account, ctx.region, before.kind, before.id, before.document, before.attributes])?;
+                params![after.document, attributes, ctx.account, ctx.region, before.kind, before.id, before.document, expected])?;
             if count != 1 {
                 return Err(Error::new(
                     "IncorrectState",
@@ -132,7 +154,10 @@ async fn forward(port: u16, rule: &str, add: bool) -> Result<(), Error> {
     } else {
         format!("host forwarding rule for {rule} removed")
     };
-    if result.as_str().is_none_or(|v| v.trim() != expected) {
+    if result.as_str().is_none_or(|v| {
+        v.trim() != expected
+            && (add || v.trim() != format!("host forwarding rule for {rule} not found"))
+    }) {
         return Err(Error::internal(format!(
             "Cannot change Elastic IP forwarding: {result}"
         )));
@@ -143,6 +168,11 @@ async fn forward(port: u16, rule: &str, add: bool) -> Result<(), Error> {
 async fn rollback(undo: &[(u16, String, bool)]) -> Result<(), Error> {
     let mut failed = None;
     for (port, rule, add) in undo.iter().rev() {
+        if *add {
+            // The failed removal may not have taken effect. Normalize to absent
+            // before restoring the old listener; the final add verifies recovery.
+            let _ = forward(*port, rule, false).await;
+        }
         if let Err(error) = forward(*port, rule, *add).await {
             failed = Some(error);
         }

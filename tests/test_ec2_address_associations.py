@@ -96,10 +96,11 @@ def test_interface_associations_reassignment_atomicity_scope_and_legacy(emulator
 
 
 @contextmanager
-def fail_checkpoint_after_forwarding(database, instance):
+def intercept_forwarding(database, instance, fault, endpoint):
     with sqlite3.connect(database) as db:
-        original = db.execute("SELECT json_extract(attributes,'$.qmpPort') FROM ec2_resources WHERE kind='instance' AND id=?", (instance,)).fetchone()[0]
+        original, seed = db.execute("SELECT json_extract(attributes,'$.qmpPort'),json_extract(attributes,'$.seedToken') FROM ec2_resources WHERE kind='instance' AND id=?", (instance,)).fetchone()
     injected = threading.Event()
+    tokens = []
     class Proxy(socketserver.BaseRequestHandler):
         def handle(self):
             with socket.create_connection(('127.0.0.1', original), timeout=10) as upstream:
@@ -110,17 +111,25 @@ def fail_checkpoint_after_forwarding(database, instance):
                     source.write(line); source.flush()
                     while reply := source.readline():
                         value = json.loads(reply)
-                        if ('return' in value and command.get('arguments', {}).get('command-line', '').startswith('hostfwd_add') and not injected.is_set()):
-                            with sqlite3.connect(database) as db:
-                                db.execute("CREATE TRIGGER fail_eip_commit BEFORE UPDATE ON ec2_resources WHEN NEW.kind='elastic-ip' BEGIN SELECT RAISE(FAIL,'injected post-forwarding checkpoint failure'); END")
+                        operation = 'hostfwd_remove' if fault == 'remove-response' else 'hostfwd_add'
+                        if ('return' in value and command.get('arguments', {}).get('command-line', '').startswith(operation) and not injected.is_set()):
                             injected.set()
+                            if fault == 'metadata':
+                                with requests.Session() as session:
+                                    session.trust_env = False
+                                    response = session.put(f'{endpoint}/__aws_mock/ec2/{instance}/{seed}/imds/latest/api/token', headers={'X-aws-ec2-metadata-token-ttl-seconds': '21600'}, timeout=5)
+                                    response.raise_for_status(); tokens.append(response.text)
+                            elif fault == 'checkpoint':
+                                with sqlite3.connect(database) as db:
+                                    db.execute("CREATE TRIGGER fail_eip_commit BEFORE UPDATE ON ec2_resources WHEN NEW.kind='elastic-ip' BEGIN SELECT RAISE(FAIL,'injected post-forwarding checkpoint failure'); END")
+                            else: return
                         target.write(reply); target.flush()
                         if 'return' in value or 'error' in value: break
     with socketserver.ThreadingTCPServer(('127.0.0.1', 0), Proxy) as server:
         thread = threading.Thread(target=server.serve_forever, daemon=True); thread.start()
         with sqlite3.connect(database) as db:
             db.execute("UPDATE ec2_resources SET attributes=json_set(attributes,'$.qmpPort',?) WHERE kind='instance' AND id=?", (server.server_address[1], instance))
-        try: yield injected
+        try: yield injected, tokens
         finally:
             with sqlite3.connect(database) as db:
                 db.execute('DROP TRIGGER IF EXISTS fail_eip_commit')
@@ -167,20 +176,29 @@ def test_guest_elastic_ip_movement_stop_restart_conflict_and_termination(emulato
             assert 'Could not set up host forwarding rule' in conflict.value.response['Error']['Message']
         assert describe(0)['PublicIpAddress'] == auto and identity(0) == before[0]
         assert 'AssociationId' not in ec2.describe_addresses(AllocationIds=[addresses[0]['AllocationId']])['Addresses'][0]
-        # Inject the write failure only after QEMU accepted the new forwarding.
-        with fail_checkpoint_after_forwarding(database, guests[0]) as injected:
-            with pytest.raises(ClientError) as checkpoint: ec2.associate_address(**request)
-            assert injected.is_set() and checkpoint.value.response['Error']['Code'] == 'InternalError'
-        assert describe(0)['PublicIpAddress'] == auto and identity(0) == before[0]
-        assert 'AssociationId' not in ec2.describe_addresses(AllocationIds=[addresses[0]['AllocationId']])['Addresses'][0]
-        association = ec2.associate_address(**request)['AssociationId']
+        # Fail the checkpoint or lose QMP replies after commands take effect.
+        for fault in ['checkpoint', 'add-response', 'remove-response']:
+            with intercept_forwarding(database, guests[0], fault, endpoint) as (injected, _):
+                with pytest.raises(ClientError) as checkpoint: ec2.associate_address(**request)
+                assert injected.is_set() and checkpoint.value.response['Error']['Code'] == 'InternalError'
+            assert describe(0)['PublicIpAddress'] == auto and identity(0) == before[0]
+            assert 'AssociationId' not in ec2.describe_addresses(AllocationIds=[addresses[0]['AllocationId']])['Addresses'][0]
+        with intercept_forwarding(database, guests[0], 'metadata', endpoint) as (injected, tokens):
+            association = ec2.associate_address(**request)['AssociationId']
+            assert injected.is_set() and len(tokens) == 1
+        with sqlite3.connect(database) as db:
+            seed = db.execute("SELECT json_extract(attributes,'$.seedToken') FROM ec2_resources WHERE kind='instance' AND id=?", (guests[0],)).fetchone()[0]
+        with requests.Session() as session:
+            session.trust_env = False
+            response = session.get(f'{endpoint}/__aws_mock/ec2/{guests[0]}/{seed}/imds/latest/meta-data/public-ipv4', headers={'X-aws-ec2-metadata-token': tokens[0]}, timeout=5)
+            assert response.status_code == 200 and response.text == addresses[0]['PublicIp']
         assert identity(0) == before[0]
         unused(auto)
         assert ec2.associate_address(**request)['AssociationId'] == association
         failure('Resource.AlreadyAssociated', ec2.associate_address, AllocationId=addresses[0]['AllocationId'], InstanceId=guests[1], AllowReassociation=False)
         moved = ec2.associate_address(AllocationId=addresses[0]['AllocationId'], InstanceId=guests[1])['AssociationId']
         assert moved != association and [identity(i) for i in range(2)] == before
-        assert describe(0)['PublicIpAddress'] not in [auto, addresses[0]['PublicIp']]
+        assert describe(0)['PublicIpAddress'] != addresses[0]['PublicIp']
         assert describe(1)['PublicIpAddress'] == addresses[0]['PublicIp']
         unused(addresses[1]['PublicIp'])
         assert 'AssociationId' not in ec2.describe_addresses(AllocationIds=[addresses[1]['AllocationId']])['Addresses'][0]
@@ -189,6 +207,9 @@ def test_guest_elastic_ip_movement_stop_restart_conflict_and_termination(emulato
             assert session.get(f'http://{addresses[0]["PublicIp"]}:8080/metadata', timeout=10).json()['instance_id'] == addresses[0]['PublicIp']
         ec2.stop_instances(InstanceIds=[guests[1]])
         assert describe(1)['PublicIpAddress'] == addresses[0]['PublicIp']
+        ec2.disassociate_address(AssociationId=moved)
+        assert 'PublicIpAddress' not in describe(1)
+        moved = ec2.associate_address(AllocationId=addresses[0]['AllocationId'], InstanceId=guests[1])['AssociationId']
         ec2.start_instances(InstanceIds=[guests[1]])
         assert identity(1) == before[1]
         process.kill(); process.wait(timeout=15); emulator(executable=binary)
@@ -204,6 +225,11 @@ def test_guest_elastic_ip_movement_stop_restart_conflict_and_termination(emulato
         assert retained['NetworkInterfaceId'] == eni and 'InstanceId' not in retained
         ec2.delete_network_interface(NetworkInterfaceId=eni); eni = None
         assert 'AssociationId' not in ec2.describe_addresses(AllocationIds=[addresses[0]['AllocationId']])['Addresses'][0]
+        ec2.associate_address(AllocationId=addresses[0]['AllocationId'], InstanceId=guests[0])
+        assert identity(0) == before[0]
+        ec2.terminate_instances(InstanceIds=[guests[0]])
+        assert 'AssociationId' not in ec2.describe_addresses(AllocationIds=[addresses[0]['AllocationId']])['Addresses'][0]
+        assert 'PublicIpAddress' not in describe(0)
     finally:
         if guests: ec2.terminate_instances(InstanceIds=guests)
         if eni: ec2.delete_network_interface(NetworkInterfaceId=eni)
