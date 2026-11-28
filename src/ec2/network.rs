@@ -290,8 +290,10 @@ mod tests {
         packet[30..34].copy_from_slice(&destination.octets());
         packet[34..42].copy_from_slice(&[0xc0, 0x00, 0x1f, 0x91, 0, 8, 0, 0]);
         let mut sum = packet[14..34]
-            .chunks_exact(2)
-            .map(|word| u16::from_be_bytes([word[0], word[1]]) as u32)
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|word| u16::from_be_bytes(*word) as u32)
             .sum::<u32>();
         while sum >> 16 != 0 {
             sum = (sum & 0xffff) + (sum >> 16);
