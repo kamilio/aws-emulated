@@ -29,6 +29,7 @@ mod metrics;
 mod operations;
 mod policy;
 pub mod scram;
+mod security;
 mod serverless;
 mod topics;
 mod wire;
@@ -461,6 +462,10 @@ impl Brokers {
             task.abort();
             let _ = task.await;
         }
+        self.stop_runtime(arn).await;
+    }
+
+    async fn stop_runtime(&self, arn: &str) {
         self.proxies
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -625,6 +630,7 @@ pub async fn handle(
         "UpdateClusterConfiguration" => operations::update(app, ctx, &input),
         "UpdateBrokerCount" => operations::scale(app, ctx, &input),
         "UpdateMonitoring" => logging::update(app, ctx, &input),
+        "UpdateSecurity" => security::update(app, ctx, &input),
         "CreateTopic" | "DescribeTopic" | "ListTopics" | "UpdateTopic" | "DeleteTopic" => {
             topics::handle(app, ctx, action, &input).await
         }
@@ -1663,16 +1669,29 @@ pub async fn restore(app: &App) -> Result<(), Error> {
                 params![serde_json::to_string(&brokers)?, arn],
             )?;
         }
+        let mut runtime_info = info.clone();
+        if let Some(operation) = &pending
+            && operation["operationType"] == "UPDATE_SECURITY"
+        {
+            for field in ["clientAuthentication", "encryptionInfo"] {
+                if let Some(value) = operation["targetClusterInfo"].get(field) {
+                    runtime_info[field] = value.clone();
+                }
+            }
+        }
         let result = app
             .brokers
-            .start(&app.store, &arn, &brokers, &properties, &info, 0)
+            .start(&app.store, &arn, &brokers, &properties, &runtime_info, 0)
             .await;
-        // A partial scale-out can already have joined the Raft group. Keep its
-        // durable intent if recovery fails; never discard added broker data.
-        if pending
-            .as_ref()
-            .is_some_and(|op| op["operationType"] == "UPDATE_BROKER_COUNT")
-            && result.is_err()
+        // Keep durable runtime intent if recovery fails. New replicas may hold
+        // data, and security updates must not restart with old authentication
+        // metadata paired with the target listener identities.
+        if pending.as_ref().is_some_and(|op| {
+            matches!(
+                op["operationType"].as_str(),
+                Some("UPDATE_BROKER_COUNT" | "UPDATE_SECURITY")
+            )
+        }) && result.is_err()
         {
             return result;
         }

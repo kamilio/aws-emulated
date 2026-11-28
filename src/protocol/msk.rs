@@ -114,6 +114,10 @@ pub(super) fn request(method: &Method, uri: &Uri, body: &[u8]) -> Result<Option<
             input["clusterArn"] = json!(arn);
             "UpdateBrokerCount"
         }
+        ("PATCH", ["v1", "clusters", arn, "security"]) => {
+            input["clusterArn"] = json!(arn);
+            "UpdateSecurity"
+        }
         ("PUT", ["v1", "clusters", arn, "monitoring"]) => {
             input["clusterArn"] = json!(arn);
             "UpdateMonitoring"

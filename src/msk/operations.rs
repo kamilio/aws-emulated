@@ -311,6 +311,12 @@ pub(super) fn finish(
             if operation["operationType"] == "UPDATE_BROKER_COUNT" {
                 info["numberOfBrokerNodes"] =
                     operation["targetClusterInfo"]["numberOfBrokerNodes"].clone();
+            } else if operation["operationType"] == "UPDATE_SECURITY" {
+                for field in ["clientAuthentication", "encryptionInfo"] {
+                    if let Some(value) = operation["targetClusterInfo"].get(field) {
+                        info[field] = value.clone();
+                    }
+                }
             } else {
                 let target = &operation["targetClusterInfo"]["configurationInfo"];
                 info["configurationInfo"] = target.clone();
@@ -328,8 +334,7 @@ pub(super) fn finish(
             operation["errorInfo"] = json!({"errorCode":error.code,"errorString":error.message});
             info["state"] = json!(if usable { "ACTIVE" } else { "FAILED" });
             if !usable {
-                info["stateInfo"] =
-                    json!({"code":"CONFIGURATION_UPDATE_FAILED","message":error.message});
+                info["stateInfo"] = json!({"code":if operation["operationType"] == "UPDATE_SECURITY" {"SECURITY_UPDATE_FAILED"} else {"CONFIGURATION_UPDATE_FAILED"},"message":error.message});
             }
         }
     }
