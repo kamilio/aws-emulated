@@ -65,8 +65,12 @@ Creation requires existing subnets in two availability zones of one VPC and secu
 The fixture in `tests/terraform/eks` passes with AWS provider 6.74.0: creation, import, tag and deletion-protection updates, drift repair, restart, no-change plans and destruction. Native tests also run a real pod and preserve its UID across emulator and server-container restarts, recover after injected creation and deletion checkpoint failures, and refuse foreign Docker volumes. A stalled Kubernetes API appears in cluster health until readiness recovers. Native tests require `AWS_MOCK_TEST_EKS=1`, reachable Docker and image-download access:
 
 ```sh
-AWS_MOCK_TEST_EKS=1 .venv/bin/pytest --basetemp=.work/eks-tests tests/test_eks.py tests/test_eks_auth.py tests/test_terraform_eks.py
+AWS_MOCK_TEST_EKS=1 .venv/bin/pytest --basetemp=.work/eks-tests tests/test_eks.py tests/test_eks_auth.py tests/test_terraform_eks.py tests/test_terraform_eks_auth.py
 ```
+
+The combined fixture `tests/terraform/eks-auth` uses AWS provider 6.74.0, Kubernetes provider 3.6.0 and `aws_eks_cluster_auth` to authenticate real Kubernetes namespaces and ConfigMaps. It verifies creation, import, application updates, drift repair, restart with the same namespace UID, no-change plans and destruction in full and `cli,eks` builds.
+
+A token data source that depends on a cluster with pending changes can become unknown during Terraform refresh. In the tested configuration, changing cluster tags then makes the Kubernetes provider refresh without credentials and return `Unauthorized`; the test preserves that failure. Using a known cluster name in `aws_eks_cluster_auth`, independent of the cluster resource, allows the tested tag update and subsequent no-change plan to succeed. The test exercises both configurations. Application updates that leave the cluster unchanged do not have this deferred-token problem.
 
 AWS provider 5.100.0 also passes creation, tag updates, drift repair, restart and destruction, but has an EKS import limitation: it records the configuration-only `bootstrap_self_managed_addons` flag as false, then plans to replace a cluster configured with its default true value. Its [read implementation](https://github.com/hashicorp/terraform-provider-aws/blob/v5.100.0/internal/service/eks/cluster.go) does not obtain that flag from the AWS response. The test retains that replacement plan as an explicit negative regression; it does not apply the replacement. Provider 6.74.0 imports the tested configuration without changes.
 
