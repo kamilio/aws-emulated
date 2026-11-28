@@ -50,6 +50,15 @@ def test_terraform_managed_workers_lifecycle(runtime, emulator, tmp_path, versio
     assert nodes(admin,server,'workers')[0]['spec']['providerID'].endswith('/'+before['worker_instance_ids'][0])
     assert deployed['spec']['nodeName'] == nodes(admin,server,'workers')[0]['metadata']['name']
     assert admin.get(server+'/api/v1/namespaces/default/pods/'+deployed['metadata']['name']+'/log',timeout=20).text == 'terraform-workers\n'
+    def workload_identity(pod):
+        response=admin.get(server+'/api/v1/namespaces/default/pods/'+pod['metadata']['name']+'/log',params={'container':'identity'},timeout=20)
+        response.raise_for_status();value=response.json()
+        assert value['method']=='assume-role-with-web-identity'
+        assert value['arn'].startswith('arn:aws:sts::000000000000:assumed-role/workload/')
+    workload_identity(deployed)
+    subprocess.check_call([terraform,'state','rm','kubernetes_service_account_v1.workload'],cwd=work,stdout=subprocess.DEVNULL)
+    run('import','kubernetes_service_account_v1.workload','default/workload')
+
     assert 'No changes' in run('plan','-detailed-exitcode')
     subprocess.check_call([terraform,'state','rm','aws_eks_node_group.workers'],cwd=work,stdout=subprocess.DEVNULL)
     run('import','aws_eks_node_group.workers','app:workers')
@@ -84,6 +93,7 @@ def test_terraform_managed_workers_lifecycle(runtime, emulator, tmp_path, versio
     run('apply','-auto-approve'); group_tag('updated')
     assert all(n['metadata']['labels']['stage']=='updated' for n in nodes(admin,server,'workers'))
     assert 'No changes' in run('plan','-detailed-exitcode')
+    workload_identity(eventually(workload))
     uid = eventually(workload)['metadata']['uid']
     process.kill(); process.wait(timeout=15); start(emulator)
     assert 'No changes' in run('plan','-detailed-exitcode')

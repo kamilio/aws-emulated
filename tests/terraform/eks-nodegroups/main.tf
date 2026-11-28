@@ -106,6 +106,7 @@ resource "kubernetes_deployment_v1" "app" {
     template {
       metadata { labels = { app = "workload" } }
       spec {
+        service_account_name             = kubernetes_service_account_v1.workload.metadata[0].name
         node_selector                    = { "eks.amazonaws.com/nodegroup" = aws_eks_node_group.workers.node_group_name }
         termination_grace_period_seconds = 1
         toleration {
@@ -113,6 +114,11 @@ resource "kubernetes_deployment_v1" "app" {
           operator = "Equal"
           value    = var.label
           effect   = "NoSchedule"
+        }
+        init_container {
+          name    = "identity"
+          image   = "public.ecr.aws/lambda/python:3.11"
+          command = ["/var/lang/bin/python3.11", "-c", "import boto3,json; s=boto3.Session(); print(json.dumps({'arn':s.client('sts').get_caller_identity()['Arn'],'method':s.get_credentials().method}),flush=True)"]
         }
         container {
           name    = "app"
@@ -149,5 +155,31 @@ resource "aws_autoscaling_group_tag" "workers" {
     key                 = "worker-purpose"
     value               = var.worker_tag
     propagate_at_launch = true
+  }
+}
+
+resource "aws_iam_openid_connect_provider" "cluster" {
+  url            = aws_eks_cluster.app.identity[0].oidc[0].issuer
+  client_id_list = ["sts.amazonaws.com"]
+}
+resource "aws_iam_role" "workload" {
+  name = "workload"
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect    = "Allow"
+      Principal = { Federated = aws_iam_openid_connect_provider.cluster.arn }
+      Action    = "sts:AssumeRoleWithWebIdentity"
+      Condition = { StringEquals = {
+        "${replace(aws_eks_cluster.app.identity[0].oidc[0].issuer, "https://", "")}:aud" = "sts.amazonaws.com"
+        "${replace(aws_eks_cluster.app.identity[0].oidc[0].issuer, "https://", "")}:sub" = "system:serviceaccount:default:workload"
+      } }
+    }]
+  })
+}
+resource "kubernetes_service_account_v1" "workload" {
+  metadata {
+    name        = "workload"
+    annotations = { "eks.amazonaws.com/role-arn" = aws_iam_role.workload.arn }
   }
 }
