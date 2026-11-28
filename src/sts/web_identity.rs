@@ -229,10 +229,11 @@ fn valid_time(claims: &Value) -> Result<(), Error> {
             "The web identity token has expired",
         ));
     }
+    // Issuers may run on another host; expiration remains strict above.
     for field in ["nbf", "iat"] {
         if claims
             .get(field)
-            .is_some_and(|v| v.as_f64().is_none_or(|v| !v.is_finite() || v > now))
+            .is_some_and(|v| v.as_f64().is_none_or(|v| !v.is_finite() || v > now + 5.0))
         {
             return Err(bad_token("Token is not yet valid"));
         }
@@ -340,6 +341,9 @@ fn verify(header: &Value, keys: &Value, message: &[u8], signature: &[u8]) -> Res
 }
 async fn keys(store: &Store, issuer: &str) -> Result<Value, Error> {
     if let Some(keys) = crate::cognito_catalog::keys(store, issuer)? {
+        return Ok(keys);
+    }
+    if let Some(keys) = crate::eks_catalog::keys(store, issuer)? {
         return Ok(keys);
     }
     let client = reqwest::Client::builder()

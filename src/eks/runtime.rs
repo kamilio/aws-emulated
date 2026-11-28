@@ -188,7 +188,11 @@ impl Clusters {
             format!("aws-emulated.eks.id={id}"),
         ]
     }
-    async fn prepare(&self, doc: &Value, internal: &Value) -> Result<Option<Value>, Error> {
+    async fn prepare(
+        &self,
+        doc: &Value,
+        internal: &Value,
+    ) -> Result<Option<(Value, Value)>, Error> {
         let name = self.container(internal);
         let volume = format!("{name}-data");
         let forward = format!("{name}-forward");
@@ -202,7 +206,7 @@ impl Clusters {
         let config = json!({"apiVersion":"v1","kind":"Config","clusters":[{"name":"local","cluster":{"server":callback}}],"users":[],"contexts":[{"name":"local","context":{"cluster":"local"}}],"current-context":"local"});
         let revision = format!(
             "{:x}",
-            Sha256::digest(format!("worker-network-v1:{config}").as_bytes())
+            Sha256::digest(format!("oidc-v1:{config}").as_bytes())
         );
         let network = format!("{name}-network");
         self.ensure_network(&network, id).await?;
@@ -260,6 +264,18 @@ impl Clusters {
                 IMAGE,
                 "server",
                 "--kube-apiserver-arg",
+                &format!(
+                    "service-account-issuer-=https://{}",
+                    required(internal, "address")?
+                ),
+                "--kube-apiserver-arg",
+                &format!(
+                    "service-account-jwks-uri=https://{}/openid/v1/jwks",
+                    required(internal, "address")?
+                ),
+                "--kube-apiserver-arg",
+                "authentication-config=/etc/rancher/k3s/aws-emulated-oidc.yaml",
+                "--kube-apiserver-arg",
                 "authentication-token-webhook-config-file=/etc/rancher/k3s/aws-emulated-auth.yaml",
                 "--kube-apiserver-arg",
                 "authentication-token-webhook-version=v1",
@@ -300,6 +316,11 @@ impl Clusters {
         {
             self.copy_config(&name, "rancher/k3s/aws-emulated-auth.yaml", &config)
                 .await?;
+            self.copy_config(&name, "rancher/k3s/aws-emulated-oidc.yaml", &json!({
+                "apiVersion":"apiserver.config.k8s.io/v1beta1",
+                "kind":"AuthenticationConfiguration",
+                "anonymous":{"enabled":true,"conditions":[{"path":"/.well-known/openid-configuration"},{"path":"/openid/v1/jwks"}]}
+            })).await?;
             self.command(&["start", &name]).await?;
             // A restarted server has a new network namespace. Recreate the
             // owned helper so it joins that namespace, including after a crash.
@@ -388,7 +409,10 @@ impl Clusters {
                     .send()
                     .await
                 {
-                    Ok(response) if response.status().is_success() => Ok(Some(config)),
+                    Ok(response) if response.status().is_success() => {
+                        let keys = super::oidc::publish(&client, &endpoint).await?;
+                        Ok(Some((config, keys)))
+                    }
                     _ if now() < internal["deadline"].as_f64().unwrap_or_default()
                         || doc["status"] == "ACTIVE" =>
                     {
@@ -546,7 +570,7 @@ impl Clusters {
                 continue;
             }
             match self.prepare(&doc, &internal).await {
-                Ok(Some(config)) => {
+                Ok(Some((config, keys))) => {
                     let ctx = Context {
                         account: account.clone(),
                         region: region.clone(),
@@ -558,7 +582,7 @@ impl Clusters {
                         tracing::warn!(%error,%name,"EKS node groups will retry");
                     }
                     // Merge only runtime fields, preserving concurrent tags, deletion and updates.
-                    self.store.lock()?.execute("UPDATE eks_clusters SET document=json_set(document,'$.status','ACTIVE','$.endpoint',?1,'$.certificateAuthority',json(?2),'$.health.issues',json('[]')),internal=json_set(internal,'$.kubeconfig',json(?3)) WHERE account=?4 AND region=?5 AND name=?6 AND json_extract(internal,'$.id')=?7 AND json_extract(document,'$.status') IN ('CREATING','ACTIVE')",params![config["clusters"][0]["cluster"]["server"].as_str(),json!({"data":config["clusters"][0]["cluster"]["certificate-authority-data"]}).to_string(),config.to_string(),account,region,name,internal["id"].as_str()])?;
+                    self.store.lock()?.execute("UPDATE eks_clusters SET document=json_set(document,'$.status','ACTIVE','$.endpoint',?1,'$.certificateAuthority',json(?2),'$.health.issues',json('[]'),'$.identity.oidc.issuer',?1),internal=json_set(internal,'$.kubeconfig',json(?3),'$.oidcKeys',json(?8)) WHERE account=?4 AND region=?5 AND name=?6 AND json_extract(internal,'$.id')=?7 AND json_extract(document,'$.status') IN ('CREATING','ACTIVE')",params![config["clusters"][0]["cluster"]["server"].as_str(),json!({"data":config["clusters"][0]["cluster"]["certificate-authority-data"]}).to_string(),config.to_string(),account,region,name,internal["id"].as_str(),keys.to_string()])?;
                 }
                 Ok(None) => {
                     self.store.lock()?.execute("UPDATE eks_clusters SET document=json_set(document,'$.health.issues',json(?1)) WHERE account=?2 AND region=?3 AND name=?4 AND json_extract(internal,'$.id')=?5 AND json_extract(document,'$.status')='ACTIVE'",params![json!([{"code":"ClusterUnreachable","message":"Kubernetes API or controllers are not ready"}]).to_string(),account,region,name,internal["id"].as_str()])?;

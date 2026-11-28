@@ -30,6 +30,9 @@ pub mod cognito;
 ))]
 mod cognito_catalog;
 
+#[cfg(feature = "sts")]
+mod eks_catalog;
+
 #[cfg(feature = "s3")]
 pub mod s3;
 

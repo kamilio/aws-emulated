@@ -196,3 +196,11 @@ def test_unsigned_web_identity_uses_role_partition_and_scopes_issued_credentials
     assert regional('sts',credentials).get_caller_identity()['Arn']==f'arn:{partition}:sts::111222333444:assumed-role/partition-role/developer-session'
     with pytest.raises(ClientError) as error: regional('sts',credentials,region='us-east-1').get_caller_identity()
     assert error.value.response['Error']['Code']=='InvalidClientTokenId'
+
+
+def test_web_identity_small_issuer_clock_skew_does_not_extend_expiration(emulator,issuer):
+    _,endpoint,_=emulator();_,_,role,_=setup(endpoint,issuer.url)
+    assert assume(endpoint,role,issuer.token({'iat':time.time()+2,'nbf':time.time()+2}))['Audience']=='application'
+    for field in ['iat','nbf']:
+        rejected(endpoint,role,issuer.token({field:time.time()+60}))
+    rejected(endpoint,role,issuer.token({'exp':time.time()-1}),code='ExpiredToken')

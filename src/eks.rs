@@ -9,6 +9,7 @@ mod access;
 mod auth;
 mod compute;
 mod nodegroups;
+mod oidc;
 mod runtime;
 mod wire;
 pub use runtime::Clusters;
