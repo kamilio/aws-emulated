@@ -54,7 +54,7 @@ def test_nat_gateway_ownership_routes_idempotency_restart_and_cleanup(emulator):
     ec2.delete_nat_gateway(NatGatewayId=nat)
     assert ec2.create_nat_gateway(**request)["NatGateway"]["State"] == "deleted"
     assert route()["State"] == "blackhole"
-    failure("InvalidAssociationID.NotFound", ec2.disassociate_address, AssociationId=address["AssociationId"])
+    ec2.disassociate_address(AssociationId=address["AssociationId"])
     assert "AssociationId" not in ec2.describe_addresses(AllocationIds=[eip])["Addresses"][0]
     failure("InvalidNetworkInterfaceID.NotFound", ec2.describe_network_interfaces, NetworkInterfaceIds=[eni])
     assert ec2.describe_subnets(SubnetIds=[subnet])["Subnets"][0]["AvailableIpAddressCount"] == 251

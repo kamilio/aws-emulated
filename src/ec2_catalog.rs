@@ -206,12 +206,27 @@ pub fn refresh_dns(
         {
             refresh_dns(db, ctx, "network-interface", interface)?;
         }
-    } else if value["association"].is_object() {
-        value["association"]["publicDnsName"] = json!(if enabled {
-            public_dns(text(&value["association"], "publicIp"), &ctx.region)
-        } else {
-            String::new()
-        });
+    } else {
+        if value["association"].is_object() {
+            value["association"]["publicDnsName"] = json!(if enabled {
+                public_dns(text(&value["association"], "publicIp"), &ctx.region)
+            } else {
+                String::new()
+            });
+        }
+        for ip in value["privateIpAddressesSet"]
+            .as_array_mut()
+            .into_iter()
+            .flatten()
+        {
+            if ip["association"].is_object() {
+                ip["association"]["publicDnsName"] = json!(if enabled {
+                    public_dns(text(&ip["association"], "publicIp"), &ctx.region)
+                } else {
+                    String::new()
+                });
+            }
+        }
     }
     Ok(())
 }

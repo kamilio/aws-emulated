@@ -13,7 +13,7 @@ def test_elastic_ip_allocation_tags_restart_and_scope(emulator):
     assert first["Domain"] == "vpc" and first["PublicIpv4Pool"] == "amazon"
     assert first["NetworkBorderGroup"] == "us-east-1"
     assert first["PublicIp"] != second["PublicIp"]
-    assert ipaddress.ip_address(first["PublicIp"]) in ipaddress.ip_network("203.0.113.0/24")
+    assert ipaddress.ip_address(first["PublicIp"]) in ipaddress.ip_network("127.32.0.0/11")
     assert ec2.describe_addresses(PublicIps=[first["PublicIp"]])["Addresses"][0]["AllocationId"] == allocation
     filtered = ec2.describe_addresses(Filters=[{"Name": "tag:Name", "Values": ["nat"]}])["Addresses"]
     assert [a["AllocationId"] for a in filtered] == [allocation]

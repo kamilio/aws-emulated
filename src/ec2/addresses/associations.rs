@@ -1,0 +1,451 @@
+use super::*;
+use aws_mock::ec2_catalog::{instance_attributes, qmp, save_instance_attributes};
+use std::{collections::BTreeSet, sync::Arc};
+
+#[derive(PartialEq)]
+struct Resource {
+    kind: String,
+    id: String,
+    document: String,
+    attributes: String,
+}
+
+fn snapshot(db: &Connection, ctx: &Context) -> Result<Vec<Resource>, Error> {
+    let mut stmt = db.prepare("SELECT kind,id,document,attributes FROM ec2_resources WHERE account=?1 AND region=?2 AND kind IN ('instance','network-interface','elastic-ip') ORDER BY kind,id")?;
+    Ok(stmt
+        .query_map(params![ctx.account, ctx.region], |row| {
+            Ok(Resource {
+                kind: row.get(0)?,
+                id: row.get(1)?,
+                document: row.get(2)?,
+                attributes: row.get(3)?,
+            })
+        })?
+        .collect::<Result<_, _>>()?)
+}
+
+pub(crate) async fn handle(
+    app: &Arc<App>,
+    ctx: &Context,
+    action: &str,
+    input: &Value,
+) -> Result<Value, Error> {
+    let _operation = app.store.ec2_operations.lock().await;
+    // Plan the database changes transactionally, then release its mutex before
+    // talking to QEMU. A crash restores either the old or committed bindings.
+    let (changes, result) = {
+        let mut db = app.store.lock()?;
+        let tx = db.transaction()?;
+        let before = snapshot(&tx, ctx)?;
+        let result = if action == "AssociateAddress" {
+            associate(&tx, ctx, input)?
+        } else {
+            disassociate(&tx, ctx, input)?
+        };
+        let after = snapshot(&tx, ctx)?;
+        let changes = before
+            .into_iter()
+            .zip(after)
+            .filter(|(a, b)| a != b)
+            .collect::<Vec<_>>();
+        tx.rollback()?;
+        (changes, result)
+    };
+    let mut remove = Vec::new();
+    let mut add = Vec::new();
+    for (before, after) in &changes {
+        if before.kind != "instance" {
+            continue;
+        }
+        let instance: Value = serde_json::from_str(&before.document)?;
+        if instance["instanceState"]["name"] != "running" {
+            continue;
+        }
+        let old: Value = serde_json::from_str(&before.attributes)?;
+        let new: Value = serde_json::from_str(&after.attributes)?;
+        let port = old["qmpPort"]
+            .as_u64()
+            .ok_or_else(|| Error::internal("Missing VM control port"))? as u16;
+        let forwards = |attrs: &Value| -> BTreeSet<String> {
+            attrs["ports"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_u64)
+                .map(|p| format!("tcp:{}:{p}", text(attrs, "localAddress")))
+                .collect()
+        };
+        let old = forwards(&old);
+        let new = forwards(&new);
+        remove.extend(old.difference(&new).cloned().map(|rule| (port, rule)));
+        add.extend(new.difference(&old).cloned().map(|rule| (port, rule)));
+    }
+    let mut undo = Vec::new();
+    for (adding, rules) in [(false, &remove), (true, &add)] {
+        for (port, rule) in rules {
+            if let Err(error) = forward(*port, rule, adding).await {
+                rollback(&undo).await?;
+                return Err(error);
+            }
+            undo.push((*port, rule.clone(), !adding));
+        }
+    }
+    let persist = (|| -> Result<(), Error> {
+        let mut db = app.store.lock()?;
+        let tx = db.transaction()?;
+        for (before, after) in &changes {
+            let count = tx.execute("UPDATE ec2_resources SET document=?1,attributes=?2 WHERE account=?3 AND region=?4 AND kind=?5 AND id=?6 AND document=?7 AND attributes=?8",
+                params![after.document, after.attributes, ctx.account, ctx.region, before.kind, before.id, before.document, before.attributes])?;
+            if count != 1 {
+                return Err(Error::new(
+                    "IncorrectState",
+                    "Address binding changed during the operation; retry the request",
+                ));
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    })();
+    if let Err(error) = persist {
+        rollback(&undo).await?;
+        return Err(error);
+    }
+    Ok(result)
+}
+
+async fn forward(port: u16, rule: &str, add: bool) -> Result<(), Error> {
+    let command = if add {
+        format!(
+            "hostfwd_add net0 {rule}-:{}",
+            rule.rsplit(':').next().expect("port")
+        )
+    } else {
+        format!("hostfwd_remove net0 {rule}")
+    };
+    let result = qmp(
+        port,
+        json!({"execute":"human-monitor-command","arguments":{"command-line":command}}),
+    )
+    .await?;
+    let expected = if add {
+        String::new()
+    } else {
+        format!("host forwarding rule for {rule} removed")
+    };
+    if result.as_str().is_none_or(|v| v.trim() != expected) {
+        return Err(Error::internal(format!(
+            "Cannot change Elastic IP forwarding: {result}"
+        )));
+    }
+    Ok(())
+}
+
+async fn rollback(undo: &[(u16, String, bool)]) -> Result<(), Error> {
+    let mut failed = None;
+    for (port, rule, add) in undo.iter().rev() {
+        if let Err(error) = forward(*port, rule, *add).await {
+            failed = Some(error);
+        }
+    }
+    match failed {
+        Some(error) => Err(Error::internal(format!(
+            "Cannot restore Elastic IP forwarding; restart the emulator to restore saved bindings: {}",
+            error.message
+        ))),
+        None => Ok(()),
+    }
+}
+
+fn clear(address: &mut Value) {
+    for key in [
+        "associationId",
+        "networkInterfaceId",
+        "networkInterfaceOwnerId",
+        "privateIpAddress",
+        "instanceId",
+    ] {
+        address.as_object_mut().expect("address").remove(key);
+    }
+}
+
+pub(crate) fn release_interface(
+    db: &Connection,
+    ctx: &Context,
+    interface: &Value,
+) -> Result<(), Error> {
+    if let Some(id) = interface["association"]["allocationId"].as_str() {
+        let mut address = load(db, ctx, "elastic-ip", id)?;
+        clear(&mut address);
+        save(db, ctx, "elastic-ip", id, &address)?;
+    }
+    Ok(())
+}
+
+fn instance(
+    db: &Connection,
+    ctx: &Context,
+    interface: &Value,
+) -> Result<Option<(Value, Value)>, Error> {
+    if interface["requesterManaged"] == true {
+        return Err(Error::new(
+            "OperationNotPermitted",
+            "The network interface is managed by its requesting service",
+        ));
+    }
+    let Some(id) = interface["attachment"]["instanceId"].as_str() else {
+        return Ok(None);
+    };
+    let instance = load(db, ctx, "instance", id)?;
+    if !matches!(
+        text(&instance["instanceState"], "name"),
+        "running" | "stopped"
+    ) {
+        return Err(Error::new(
+            "IncorrectInstanceState",
+            "Instance must be running or stopped to change its Elastic IP address",
+        ));
+    }
+    Ok(Some((instance, instance_attributes(db, ctx, id)?)))
+}
+
+fn update_instance(
+    db: &Connection,
+    ctx: &Context,
+    interface: &mut Value,
+    public: Option<&str>,
+) -> Result<(), Error> {
+    if let Some((mut instance, mut attrs)) = instance(db, ctx, interface)? {
+        let id = required(&instance, "instanceId")?.to_owned();
+        // Preserve the launch choice for old databases before replacing the auto IP.
+        if attrs.get("autoPublicIp").is_none() {
+            attrs["autoPublicIp"] = json!(instance["ipAddress"].is_string());
+        }
+        let address = match public {
+            Some(address) => address.to_owned(),
+            None => instances::allocate_local_address(db, rand::random())?,
+        };
+        attrs["localAddress"] = json!(address);
+        if public.is_some() {
+            let mut ports = instances::public_ports(db, ctx, interface)?;
+            ports.extend(
+                attrs["ports"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_u64),
+            );
+            attrs["ports"] = json!(ports);
+        }
+        if public.is_some() || attrs["autoPublicIp"] == true {
+            instance["ipAddress"] = json!(address);
+            if public.is_none() {
+                interface["association"] = json!({"publicIp":address,"ipOwnerId":ctx.account});
+            }
+        } else {
+            instance
+                .as_object_mut()
+                .expect("instance")
+                .remove("ipAddress");
+        }
+        aws_mock::ec2_catalog::refresh_dns(db, ctx, "network-interface", interface)?;
+        instance["networkInterfaceSet"] = json!([interface]);
+        aws_mock::ec2_catalog::refresh_dns(db, ctx, "instance", &mut instance)?;
+        save(db, ctx, "instance", &id, &instance)?;
+        save_instance_attributes(db, ctx, &id, &attrs)?;
+    }
+    Ok(())
+}
+
+fn detach(db: &Connection, ctx: &Context, address: &mut Value) -> Result<(), Error> {
+    let Some(id) = address["networkInterfaceId"].as_str().map(str::to_owned) else {
+        return Ok(());
+    };
+    let mut interface = load(db, ctx, "network-interface", &id)?;
+    instance(db, ctx, &interface)?;
+    interface
+        .as_object_mut()
+        .expect("interface")
+        .remove("association");
+    for ip in interface["privateIpAddressesSet"]
+        .as_array_mut()
+        .into_iter()
+        .flatten()
+    {
+        ip.as_object_mut()
+            .expect("private IP")
+            .remove("association");
+    }
+    update_instance(db, ctx, &mut interface, None)?;
+    save(db, ctx, "network-interface", &id, &interface)?;
+    clear(address);
+    save(
+        db,
+        ctx,
+        "elastic-ip",
+        text(address, "allocationId"),
+        address,
+    )
+}
+
+fn associate(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
+    let mut address = if let Some(id) = input["AllocationId"].as_str() {
+        load(db, ctx, "elastic-ip", id)?
+    } else if let Some(ip) = input["PublicIp"].as_str() {
+        list(db, ctx, "elastic-ip")?
+            .into_iter()
+            .find(|a| a["publicIp"] == ip)
+            .ok_or_else(|| {
+                Error::new(
+                    "InvalidAddress.NotFound",
+                    "Elastic IP address does not exist",
+                )
+            })?
+    } else {
+        return Err(Error::new("MissingParameter", "AllocationId is required"));
+    };
+    if input["PublicIp"]
+        .as_str()
+        .is_some_and(|ip| address["publicIp"] != ip)
+    {
+        return Err(invalid("PublicIp does not match AllocationId"));
+    }
+    let public = required(&address, "publicIp")?.to_owned();
+    if !public
+        .parse::<std::net::Ipv4Addr>()
+        .is_ok_and(|ip| ip.is_loopback())
+    {
+        return Err(Error::unsupported(
+            "Associating legacy documentation-range Elastic IPs; allocate a new local Elastic IP",
+        ));
+    }
+    let interface_id = match (
+        input["InstanceId"].as_str(),
+        input["NetworkInterfaceId"].as_str(),
+    ) {
+        (Some(id), None) => {
+            let instance = load(db, ctx, "instance", id)?;
+            if !matches!(
+                text(&instance["instanceState"], "name"),
+                "running" | "stopped"
+            ) {
+                return Err(Error::new(
+                    "IncorrectInstanceState",
+                    "Instance must be running or stopped to change its Elastic IP address",
+                ));
+            }
+            required(&instance["networkInterfaceSet"][0], "networkInterfaceId")?.to_owned()
+        }
+        (None, Some(id)) => id.to_owned(),
+        (Some(_), Some(_)) => {
+            return Err(Error::new(
+                "InvalidParameterCombination",
+                "Specify InstanceId or NetworkInterfaceId, not both",
+            ));
+        }
+        (None, None) => {
+            return Err(Error::new(
+                "MissingParameter",
+                "InstanceId or NetworkInterfaceId is required",
+            ));
+        }
+    };
+    let interface = load(db, ctx, "network-interface", &interface_id)?;
+    instance(db, ctx, &interface)?;
+    if let Some(ip) = input["PrivateIpAddress"].as_str()
+        && !interface["privateIpAddressesSet"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|a| a["privateIpAddress"] == ip)
+    {
+        return Err(invalid(
+            "Private IP address is not assigned to the network interface",
+        ));
+    }
+    if input["PrivateIpAddress"]
+        .as_str()
+        .is_some_and(|ip| interface["privateIpAddress"] != ip)
+    {
+        return Err(Error::unsupported(
+            "Elastic IP routing to secondary private addresses",
+        ));
+    }
+    if address["networkBorderGroup"] != ctx.region {
+        return Err(invalid(
+            "Address network border group does not match the interface",
+        ));
+    }
+    if !list(db, ctx, "internet-gateway")?.iter().any(|g| {
+        g["attachmentSet"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|a| a["vpcId"] == interface["vpcId"])
+    }) {
+        return Err(Error::new(
+            "Gateway.NotAttached",
+            "The VPC has no attached internet gateway",
+        ));
+    }
+    let allow = input["AllowReassociation"]
+        .as_str()
+        .map(boolean)
+        .transpose()?
+        .unwrap_or(true);
+    if address["networkInterfaceId"] == interface_id {
+        return Ok(json!({"associationId":address["associationId"]}));
+    }
+    if address.get("associationId").is_some() && !allow {
+        return Err(Error::new(
+            "Resource.AlreadyAssociated",
+            "Elastic IP address is already associated",
+        ));
+    }
+    detach(db, ctx, &mut address)?;
+    if let Some(other) = interface["association"]["allocationId"].as_str() {
+        let mut other = load(db, ctx, "elastic-ip", other)?;
+        detach(db, ctx, &mut other)?;
+    }
+    let mut interface = load(db, ctx, "network-interface", &interface_id)?;
+    let association = new_id("eipassoc");
+    address["associationId"] = json!(association);
+    address["networkInterfaceId"] = json!(interface_id);
+    address["networkInterfaceOwnerId"] = json!(ctx.account);
+    address["privateIpAddress"] = interface["privateIpAddress"].clone();
+    if let Some(id) = interface["attachment"]["instanceId"].as_str() {
+        address["instanceId"] = json!(id);
+    }
+    let binding = json!({"allocationId":address["allocationId"],"associationId":association,"publicIp":public,"ipOwnerId":ctx.account});
+    interface["association"] = binding.clone();
+    for ip in interface["privateIpAddressesSet"]
+        .as_array_mut()
+        .into_iter()
+        .flatten()
+    {
+        if ip["primary"] == true {
+            ip["association"] = binding.clone();
+        }
+    }
+    update_instance(db, ctx, &mut interface, Some(&public))?;
+    aws_mock::ec2_catalog::refresh_dns(db, ctx, "network-interface", &mut interface)?;
+    save(db, ctx, "network-interface", &interface_id, &interface)?;
+    save(
+        db,
+        ctx,
+        "elastic-ip",
+        text(&address, "allocationId"),
+        &address,
+    )?;
+    Ok(json!({"associationId":association}))
+}
+
+fn disassociate(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
+    let id = required(input, "AssociationId")?;
+    if let Some(mut address) = list(db, ctx, "elastic-ip")?
+        .into_iter()
+        .find(|a| a["associationId"] == id)
+    {
+        detach(db, ctx, &mut address)?;
+    }
+    Ok(json!({"return":true}))
+}

@@ -42,9 +42,17 @@ pub async fn handle(
     if keypairs::handles(action) {
         return keypairs::handle(app, ctx, action, input).await;
     }
+    if matches!(action, "AssociateAddress" | "DisassociateAddress") {
+        return addresses::handle(app, ctx, action, input).await;
+    }
     if instances::handles(action) {
         return instances::handle(app, ctx, action, input).await;
     }
+    let _operation = if action.starts_with("Describe") || action.starts_with("Get") {
+        None
+    } else {
+        Some(app.store.ec2_operations.lock().await)
+    };
     control(app, ctx, action, input)
 }
 
@@ -672,6 +680,7 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
                     "Network interface is in use",
                 ));
             }
+            addresses::release_interface(&tx, ctx, &interface)?;
             remove(&tx, ctx, "network-interface", id)?;
             update_subnet_capacity(&tx, ctx, text(&interface, "subnetId"))?;
             Ok(json!({"return":true}))
@@ -798,6 +807,14 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
                     return Err(Error::new(
                         "DependencyViolation",
                         "VPC has a public NAT gateway",
+                    ));
+                }
+                if list(&tx, ctx, "network-interface")?.iter().any(|eni| {
+                    eni["vpcId"] == vpc && eni["association"]["allocationId"].is_string()
+                }) {
+                    return Err(Error::new(
+                        "DependencyViolation",
+                        "VPC has associated Elastic IP addresses",
                     ));
                 }
                 gateway["attachmentSet"] = json!([]);
@@ -1514,6 +1531,8 @@ fn selected(
             "domain" if kind == "elastic-ip" => "domain",
             "network-border-group" if kind == "elastic-ip" => "networkBorderGroup",
             "public-ipv4-pool" if kind == "elastic-ip" => "publicIpv4Pool",
+            "private-ip-address" if kind == "elastic-ip" => "privateIpAddress",
+            "network-interface-owner-id" if kind == "elastic-ip" => "networkInterfaceOwnerId",
             "nat-gateway-id" if kind == "natgateway" => "natGatewayId",
             "connectivity-type" if kind == "natgateway" => "connectivityType",
             "vpc-endpoint-id" if kind == "vpc-endpoint" => "vpcEndpointId",

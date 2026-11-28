@@ -1,13 +1,11 @@
 use super::*;
+mod associations;
+pub(super) use associations::{handle, release_interface};
 
 pub(super) fn handles(action: &str) -> bool {
     matches!(
         action,
-        "AllocateAddress"
-            | "DescribeAddresses"
-            | "DescribeAddressesAttribute"
-            | "DisassociateAddress"
-            | "ReleaseAddress"
+        "AllocateAddress" | "DescribeAddresses" | "DescribeAddressesAttribute" | "ReleaseAddress"
     )
 }
 
@@ -39,15 +37,28 @@ pub(super) fn control(
             {
                 return Err(Error::unsupported("Non-regional network border groups"));
             }
-            // These are documentation addresses, never claims on real public IPs.
-            let existing = list(db, ctx, "elastic-ip")?;
-            let address = (1..=254)
-                .map(|n| format!("203.0.113.{n}"))
-                .find(|ip| !existing.iter().any(|a| a["publicIp"] == *ip))
+            // A separate host loopback pool supports actual local EIP traffic.
+            let mut stmt = db.prepare("SELECT json_extract(document,'$.publicIp') FROM ec2_resources WHERE kind='elastic-ip'")?;
+            let used = stmt
+                .query_map([], |r| r.get::<_, String>(0))?
+                .collect::<Result<std::collections::HashSet<_>, _>>()?;
+            const CAPACITY: u32 = 32 * 256 * 254;
+            let start = rand::random::<u32>() % CAPACITY;
+            let address = (0..CAPACITY)
+                .map(|offset| {
+                    let n = (start + offset) % CAPACITY;
+                    format!(
+                        "127.{}.{}.{}",
+                        32 + n / (256 * 254),
+                        n / 254 % 256,
+                        1 + n % 254
+                    )
+                })
+                .find(|ip| !used.contains(ip))
                 .ok_or_else(|| {
                     Error::new(
                         "AddressLimitExceeded",
-                        "The local documentation address pool is exhausted",
+                        "The local Elastic IP address pool is exhausted",
                     )
                 })?;
             let id = new_id("eipalloc");
@@ -58,33 +69,6 @@ pub(super) fn control(
                 .expect("address")
                 .remove("tagSet");
             Ok(allocation)
-        }
-        "DisassociateAddress" => {
-            let association = required(input, "AssociationId")?;
-            let address = list(db, ctx, "elastic-ip")?
-                .into_iter()
-                .find(|a| a["associationId"] == association)
-                .ok_or_else(|| {
-                    Error::new(
-                        "InvalidAssociationID.NotFound",
-                        "Elastic IP association does not exist",
-                    )
-                })?;
-            let interface = load(
-                db,
-                ctx,
-                "network-interface",
-                text(&address, "networkInterfaceId"),
-            )?;
-            if interface["requesterManaged"] == true {
-                return Err(Error::new(
-                    "OperationNotPermitted",
-                    "The address is managed by its requesting service",
-                ));
-            }
-            Err(Error::unsupported(
-                "Disassociating unmanaged Elastic IP addresses",
-            ))
         }
         "DescribeAddressesAttribute" => {
             if input["Attribute"]

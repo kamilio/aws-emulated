@@ -428,7 +428,7 @@ fn state(code: u32, name: &str) -> Value {
 
 // Called inside the launch transaction: saving the instance reserves its address.
 // Host forwards share one namespace across accounts, regions and private guests.
-fn allocate_local_address(db: &Connection, start: u32) -> Result<String, Error> {
+pub(super) fn allocate_local_address(db: &Connection, start: u32) -> Result<String, Error> {
     let mut statement = db.prepare("SELECT json_extract(attributes,'$.localAddress') FROM ec2_resources WHERE kind='instance' AND json_extract(document,'$.instanceState.name') IS NOT 'terminated' AND json_type(attributes,'$.localAddress')='text'")?;
     let used = statement
         .query_map([], |row| row.get::<_, String>(0))?
@@ -451,6 +451,35 @@ fn allocate_local_address(db: &Connection, start: u32) -> Result<String, Error> 
         "InsufficientAddressCapacity",
         "The local instance address pool is exhausted",
     ))
+}
+
+pub(super) fn public_ports(
+    db: &Connection,
+    ctx: &Context,
+    interface: &Value,
+) -> Result<BTreeSet<u64>, Error> {
+    let mut ports = BTreeSet::new();
+    for rule in list(db, ctx, "security-group-rule")? {
+        if rule["isEgress"] != false
+            || !interface["groupSet"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|g| g["groupId"] == rule["groupId"])
+            || !matches!(text(&rule, "ipProtocol"), "tcp" | "6")
+        {
+            continue;
+        }
+        if let (Some(from), Some(to)) = (rule["fromPort"].as_u64(), rule["toPort"].as_u64()) {
+            if from == 0 || to < from || to > 65535 || to - from > 127 {
+                return Err(Error::unsupported(
+                    "Publishing TCP port ranges larger than 128 ports",
+                ));
+            }
+            ports.extend(from..=to);
+        }
+    }
+    Ok(ports)
 }
 
 pub async fn handle(
@@ -692,30 +721,19 @@ async fn run(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<Value, Erro
             .map(boolean)
             .transpose()?
             .unwrap_or(created && subnet["mapPublicIpOnLaunch"] == true);
-        let mut ports = std::collections::BTreeSet::new();
-        if public {
-            for rule in list(&tx, ctx, "security-group-rule")? {
-                if rule["isEgress"] != false
-                    || !interface["groupSet"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .any(|g| g["groupId"] == rule["groupId"])
-                    || !matches!(text(&rule, "ipProtocol"), "tcp" | "6")
-                {
-                    continue;
-                }
-                if let (Some(from), Some(to)) = (rule["fromPort"].as_u64(), rule["toPort"].as_u64())
-                {
-                    if from == 0 || to < from || to > 65535 || to - from > 127 {
-                        return Err(Error::unsupported(
-                            "Publishing TCP port ranges larger than 128 ports",
-                        ));
-                    }
-                    ports.extend(from..=to);
-                }
-            }
-        }
+        let elastic = interface["association"]["allocationId"]
+            .as_str()
+            .map(str::to_owned);
+        let local_address = if elastic.is_some() {
+            required(&interface["association"], "publicIp")?.to_owned()
+        } else {
+            local_address
+        };
+        let ports = if public || elastic.is_some() {
+            public_ports(&tx, ctx, &interface)?
+        } else {
+            BTreeSet::new()
+        };
         let listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(runtime_error)?;
         let qmp_port = listener.local_addr().map_err(runtime_error)?.port();
         let now = chrono::Utc::now().to_rfc3339();
@@ -723,7 +741,7 @@ async fn run(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<Value, Erro
             volumes::launch_mappings(&tx, ctx, input, &id, text(&subnet, "availabilityZone"))?;
         interface["status"] = json!("in-use");
         interface["attachment"] = json!({"attachmentId":new_id("eni-attach"),"instanceId":id,"instanceOwnerId":ctx.account,"deviceIndex":0,"networkCardIndex":0,"status":"attached","attachTime":now,"deleteOnTermination":spec.and_then(|s|s["DeleteOnTermination"].as_str()).map(boolean).transpose()?.unwrap_or(created)});
-        if public {
+        if public && elastic.is_none() {
             interface["association"] =
                 json!({"publicIp":local_address,"publicDnsName":"","ipOwnerId":ctx.account});
             aws_mock::ec2_catalog::refresh_dns(&tx, ctx, "network-interface", &mut interface)?;
@@ -757,11 +775,17 @@ async fn run(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<Value, Erro
             super::metadata::options(&Value::Null, input, "MetadataOptions.")?;
         super::metadata::validate_tags(&instance)?;
         super::metadata::attach(&tx, ctx, &mut instance, input)?;
-        if public {
+        if public || elastic.is_some() {
             instance["ipAddress"] = json!(local_address);
             aws_mock::ec2_catalog::refresh_dns(&tx, ctx, "instance", &mut instance)?;
         }
         let mut attrs = json!({"cpuOptionsSpecified":input.get("CpuOptions.CoreCount").is_some(),"createdInterfaceId":if created {interface["networkInterfaceId"].clone()} else {Value::Null},"clientToken":input["ClientToken"],"request":request,"userData":user_data,"sshPublicKey":key_pair.as_ref().map(|key| key["publicKey"].clone()),"seedToken":uuid::Uuid::new_v4().simple().to_string(),"network":subnet["cidrBlock"],"gateway":std::net::Ipv4Addr::from(u32::from(cidr(text(&subnet,"cidrBlock"))?.network())+1).to_string(),"dns":std::net::Ipv4Addr::from(u32::from(cidr(text(&subnet,"cidrBlock"))?.network())+2).to_string(),"qmpPort":qmp_port,"localAddress":local_address,"ports":ports,"disableApiTermination":input["DisableApiTermination"].as_str().map(boolean).transpose()?.unwrap_or(false),"disableApiStop":input["DisableApiStop"].as_str().map(boolean).transpose()?.unwrap_or(false),"instanceInitiatedShutdownBehavior":"stop"});
+        attrs["autoPublicIp"] = json!(public);
+        if let Some(allocation) = elastic {
+            let mut eip = load(&tx, ctx, "elastic-ip", &allocation)?;
+            eip["instanceId"] = json!(id);
+            save(&tx, ctx, "elastic-ip", &allocation, &eip)?;
+        }
         attrs["dnsResolver"] = json!(true);
         let vpc = load(&tx, ctx, "vpc", text(&subnet, "vpcId"))?;
         attrs["vpcDns"] = json!(
@@ -1078,6 +1102,7 @@ fn finish_termination(
             text(interface, "networkInterfaceId"),
         )?;
         if interface["attachment"]["deleteOnTermination"] == true {
+            super::addresses::release_interface(db, ctx, &interface)?;
             remove(
                 db,
                 ctx,
@@ -1091,7 +1116,11 @@ fn finish_termination(
                 .as_object_mut()
                 .expect("interface")
                 .remove("attachment");
-            if interface["association"]["publicIp"] == instance["ipAddress"] {
+            if let Some(allocation) = interface["association"]["allocationId"].as_str() {
+                let mut eip = load(db, ctx, "elastic-ip", allocation)?;
+                eip.as_object_mut().expect("address").remove("instanceId");
+                save(db, ctx, "elastic-ip", allocation, &eip)?;
+            } else if interface["association"]["publicIp"] == instance["ipAddress"] {
                 interface
                     .as_object_mut()
                     .expect("interface")
@@ -1116,6 +1145,11 @@ fn finish_termination(
     instance["networkInterfaceSet"] = json!([]);
     instance["blockDeviceMapping"] = json!([]);
     instance["instanceState"] = state(48, "terminated");
+    instance
+        .as_object_mut()
+        .expect("instance")
+        .remove("ipAddress");
+    instance["dnsName"] = json!("");
     save(db, ctx, "instance", id, instance)?;
     Ok(())
 }
