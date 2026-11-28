@@ -7,11 +7,16 @@ import pytest
 from test_eks import client, runtime, start, kubernetes
 
 
-def test_terraform_real_eks_lifecycle(runtime, emulator, tmp_path):
+@pytest.mark.parametrize("version", ["6.74.0", "5.100.0"])
+def test_terraform_real_eks_lifecycle(runtime, emulator, tmp_path, version):
     process, endpoint, database, owner = runtime
     api = client(endpoint)
     work = tmp_path/'terraform'
     shutil.copytree('tests/terraform/eks',work,ignore=shutil.ignore_patterns('.terraform','terraform.tfstate*'))
+    if version == '5.100.0':
+        path = work/'main.tf'
+        path.write_text(path.read_text().replace('= 6.74.0', '= '+version).replace('  deletion_protection = var.protect\n', ''))
+        shutil.copyfile('tests/terraform/provider-compatibility/5.100.0.lock.hcl', work/'.terraform.lock.hcl')
     terraform = str(Path('.tools/terraform').resolve())
     variables = ['-var=endpoint='+endpoint]
     def run(*args):
@@ -26,12 +31,13 @@ def test_terraform_real_eks_lifecycle(runtime, emulator, tmp_path):
     assert response.status_code == 201, response.text
     identity = response.json()['metadata']['uid']
     assert 'No changes' in run('plan','-detailed-exitcode')
-    subprocess.check_call([terraform,'state','rm','aws_eks_cluster.app'],cwd=work,stdout=subprocess.DEVNULL)
-    run('import','aws_eks_cluster.app','app')
-    assert 'No changes' in run('plan','-detailed-exitcode')
+    if version != '5.100.0':
+        subprocess.check_call([terraform,'state','rm','aws_eks_cluster.app'],cwd=work,stdout=subprocess.DEVNULL)
+        run('import','aws_eks_cluster.app','app')
+        assert 'No changes' in run('plan','-detailed-exitcode')
     variables += ['-var=label=updated','-var=protect=true']
     run('apply','-auto-approve')
-    assert api.describe_cluster(name='app')['cluster']['deletionProtection']
+    assert api.describe_cluster(name='app')['cluster']['deletionProtection'] == (version != '5.100.0')
     assert 'No changes' in run('plan','-detailed-exitcode')
     api.tag_resource(resourceArn=before['arn'],tags={'stage':'drift'})
     run('apply','-auto-approve')
@@ -41,5 +47,21 @@ def test_terraform_real_eks_lifecycle(runtime, emulator, tmp_path):
     assert outputs() == before
     assert session.get(server+'/api/v1/namespaces/default/configmaps/persist',timeout=20).json()['metadata']['uid'] == identity
     variables[-1] = '-var=protect=false'
-    run('apply','-auto-approve'); run('destroy','-auto-approve')
+    run('apply','-auto-approve')
+    if version == '5.100.0':
+        # This provider imports its configuration-only bootstrap flag as false,
+        # and then forces replacement against the default true configuration.
+        # Keep that incompatibility explicit without applying the replacement.
+        subprocess.check_call([terraform,'state','rm','aws_eks_cluster.app'],cwd=work,stdout=subprocess.DEVNULL)
+        run('import','aws_eks_cluster.app','app')
+        result = subprocess.run([terraform,'plan','-input=false','-no-color',*variables,'-detailed-exitcode','-out=import.tfplan'],cwd=work,text=True,capture_output=True,timeout=120)
+        assert result.returncode == 2, result.stdout+result.stderr
+        plan = json.loads(subprocess.check_output([terraform,'show','-json','import.tfplan'],cwd=work))
+        change = next(r['change'] for r in plan['resource_changes'] if r['address'] == 'aws_eks_cluster.app')
+        assert change['actions'] == ['delete','create']
+        assert change['replace_paths'] == [['bootstrap_self_managed_addons']]
+        assert change['before']['bootstrap_self_managed_addons'] is False
+        assert change['after']['bootstrap_self_managed_addons'] is True
+        assert session.get(server+'/api/v1/namespaces/default/configmaps/persist',timeout=20).json()['metadata']['uid'] == identity
+    run('destroy','-auto-approve')
     assert not api.list_clusters()['clusters']
