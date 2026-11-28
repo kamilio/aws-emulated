@@ -1400,7 +1400,9 @@ pub(crate) fn receive_matching(
         } else {
             tx.execute("UPDATE messages SET available=?1,receipt=?2,receives=receives+1,queue_receives=queue_receives+1,first_received=COALESCE(first_received,?3) WHERE sequence=?4",params![time+visibility*1000,receipt,time,sequence])?;
         }
-        delivered.insert(sequence, receipt);
+        if token.is_some() && replay.is_none() {
+            delivered.insert(sequence, receipt);
+        }
         messages.push(message);
     }
     if let Some(token) = token.filter(|_| replay.is_none() && !delivered.is_empty()) {

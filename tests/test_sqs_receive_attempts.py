@@ -219,7 +219,7 @@ def test_attempt_and_visibility_checkpoint_failures_roll_back(emulator):
 
 
 def test_retry_respects_kms_key_state_without_plaintext_cache(emulator):
-    _, endpoint, database = start(emulator)
+    process, endpoint, database = start(emulator)
     if 'kms' not in requests.get(endpoint + '/health', timeout=5).json()['services']:
         pytest.skip('KMS feature is required')
     api, kms = client(endpoint, 'sqs'), client(endpoint, 'kms')
@@ -232,11 +232,19 @@ def test_retry_respects_kms_key_state_without_plaintext_cache(emulator):
         before = db.execute('SELECT available,receipt,receives FROM messages').fetchall()
         assert 'secret retry payload' not in str(db.execute('SELECT * FROM sqs_receive_attempts').fetchall())
     kms.disable_key(KeyId=key)
-    error('KmsDisabled', api.receive_message, QueueUrl=url, ReceiveRequestAttemptId='kms')
+    failure = error('KMS.DisabledException', api.receive_message, QueueUrl=url, ReceiveRequestAttemptId='kms')
+    assert failure['Error']['QueryErrorCode'] == 'KmsDisabled'
     with sqlite3.connect(database) as db:
         assert db.execute('SELECT available,receipt,receives FROM messages').fetchall() == before
     kms.enable_key(KeyId=key)
     assert receive(api, url, ReceiveRequestAttemptId='kms') == first
+    reduced = os.environ.get('AWS_MOCK_SQS_NO_KMS_BINARY')
+    if reduced:
+        process.kill(); process.wait(timeout=10)
+        process, _, _ = emulator(executable=reduced)
+        error('NotImplemented', api.receive_message, QueueUrl=url, ReceiveRequestAttemptId='kms')
+        process.kill(); process.wait(timeout=10); start(emulator)
+        assert receive(api, url, ReceiveRequestAttemptId='kms') == first
 
 
 def test_query_and_json_share_attempts_and_modification_errors(emulator):

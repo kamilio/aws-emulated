@@ -69,9 +69,12 @@ def test_standard_sqs_module_apply_import_update_restart_redrive_and_destroy(emu
     run("apply", "-auto-approve")
     assert "No changes" in run("plan", "-detailed-exitcode")
     for count in [1, 2]:
-        message = sqs.receive_message(QueueUrl=queue, VisibilityTimeout=0, MessageSystemAttributeNames=["All"])["Messages"][0]
+        attempt = {"ReceiveRequestAttemptId": f"module-{count}"} if fifo else {}
+        message = sqs.receive_message(QueueUrl=queue, VisibilityTimeout=0, MessageSystemAttributeNames=["All"], **attempt)["Messages"][0]
         assert message["Body"] == "persisted module message"
         assert message["Attributes"]["ApproximateReceiveCount"] == str(count)
+        if fifo:
+            assert sqs.receive_message(QueueUrl=queue, VisibilityTimeout=0, MessageSystemAttributeNames=["All"], **attempt)["Messages"] == [message]
     assert not sqs.receive_message(QueueUrl=queue).get("Messages")
     sqs.start_message_move_task(SourceArn=dead_arn)
     assert wait_task(sqs, dead_arn)["ApproximateNumberOfMessagesMoved"] == 1
