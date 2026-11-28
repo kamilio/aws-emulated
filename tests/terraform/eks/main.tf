@@ -17,6 +17,7 @@ provider "aws" {
   endpoints {
     ec2 = var.endpoint
     eks = var.endpoint
+    iam = var.endpoint
     sts = var.endpoint
   }
 }
@@ -46,3 +47,26 @@ data "aws_eks_cluster" "app" { name = aws_eks_cluster.app.name }
 output "endpoint" { value = data.aws_eks_cluster.app.endpoint }
 output "ca" { value = data.aws_eks_cluster.app.certificate_authority[0].data }
 output "arn" { value = aws_eks_cluster.app.arn }
+
+resource "aws_iam_openid_connect_provider" "cluster" {
+  url            = aws_eks_cluster.app.identity[0].oidc[0].issuer
+  client_id_list = ["sts.amazonaws.com"]
+}
+resource "aws_iam_role" "pod" {
+  name = "eks-pod"
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect    = "Allow"
+      Principal = { Federated = aws_iam_openid_connect_provider.cluster.arn }
+      Action    = "sts:AssumeRoleWithWebIdentity"
+      Condition = { StringEquals = {
+        "${replace(aws_eks_cluster.app.identity[0].oidc[0].issuer, "https://", "")}:aud" = "sts.amazonaws.com"
+        "${replace(aws_eks_cluster.app.identity[0].oidc[0].issuer, "https://", "")}:sub" = "system:serviceaccount:default:app"
+      } }
+    }]
+  })
+}
+output "oidc_issuer" { value = aws_eks_cluster.app.identity[0].oidc[0].issuer }
+output "oidc_provider" { value = aws_iam_openid_connect_provider.cluster.arn }
+output "pod_role" { value = aws_iam_role.pod.arn }

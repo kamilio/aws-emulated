@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 from test_eks import client, runtime, start, kubernetes
+from test_eks_oidc import create_account, projected_token, assume
 
 
 @pytest.mark.parametrize("version", ["6.74.0", "5.100.0"])
@@ -26,7 +27,13 @@ def test_terraform_real_eks_lifecycle(runtime, emulator, tmp_path, version):
     def outputs(): return {k:v['value'] for k,v in json.loads(subprocess.check_output([terraform,'output','-json'],cwd=work)).items()}
     run('init','-lockfile=readonly'); run('apply','-auto-approve')
     before = outputs(); session, server = kubernetes(endpoint,tmp_path)
-    assert before['endpoint'] == server
+    assert before['endpoint'] == server == before['oidc_issuer']
+    create_account(session,server,'app')
+    jwt=projected_token(session,server)
+    assert assume(endpoint,before['pod_role'],jwt)['SubjectFromWebIdentityToken']=='system:serviceaccount:default:app'
+    subprocess.check_call([terraform,'state','rm','aws_iam_openid_connect_provider.cluster','aws_iam_role.pod'],cwd=work,stdout=subprocess.DEVNULL)
+    run('import','aws_iam_openid_connect_provider.cluster',before['oidc_provider'])
+    run('import','aws_iam_role.pod','eks-pod')
     response = session.post(server+'/api/v1/namespaces/default/configmaps',json={'apiVersion':'v1','kind':'ConfigMap','metadata':{'name':'persist'},'data':{'message':'terraform-created-real-cluster'}},timeout=20)
     assert response.status_code == 201, response.text
     identity = response.json()['metadata']['uid']
@@ -45,6 +52,7 @@ def test_terraform_real_eks_lifecycle(runtime, emulator, tmp_path, version):
     process.kill(); process.wait(timeout=15); start(emulator)
     assert 'No changes' in run('plan','-detailed-exitcode')
     assert outputs() == before
+    assert assume(endpoint,before['pod_role'],jwt)['Provider']==server
     assert session.get(server+'/api/v1/namespaces/default/configmaps/persist',timeout=20).json()['metadata']['uid'] == identity
     variables[-1] = '-var=protect=false'
     run('apply','-auto-approve')
