@@ -946,6 +946,11 @@ async fn transition(
     input: &Value,
 ) -> Result<Value, Error> {
     let _operation = app.store.ec2_operations.lock().await;
+    if input["Hibernate"] == "true" || input["SkipOsShutdown"] == "true" {
+        return Err(Error::unsupported(
+            "Hibernation and bypassing guest shutdown",
+        ));
+    }
     let mut ids = values(input, "InstanceId");
     let mut seen = std::collections::BTreeSet::new();
     ids.retain(|id| seen.insert(id.clone()));

@@ -73,6 +73,17 @@ def test_real_guest_lifecycle_and_crash_recovery(emulator, vm_tools):
         assert first.startswith("Terraform launched a real Linux application\n")
         assert len(first.splitlines()[1]) == 36
         assert instance["PrivateIpAddress"] in first.splitlines()[2].split()
+        # Unsupported shutdown modes must not silently stop or destroy a guest.
+        for action, options in [
+            (ec2.stop_instances, {"Hibernate": True}),
+            (ec2.stop_instances, {"SkipOsShutdown": True}),
+            (ec2.terminate_instances, {"SkipOsShutdown": True}),
+        ]:
+            with pytest.raises(ClientError) as rejected:
+                action(InstanceIds=[id], **options)
+            assert rejected.value.response["Error"]["Code"] == "NotImplemented"
+            assert ec2.describe_instances(InstanceIds=[id])["Reservations"][0]["Instances"][0]["State"]["Name"] == "running"
+        assert wait_application(ip, ec2, id) == first
         assert "AWS_MOCK_USER_DATA_COMPLETED" in ec2.get_console_output(InstanceId=id)["Output"]
         assert ec2.describe_volumes(VolumeIds=[volume])["Volumes"][0]["Size"] == 8
         modification = ec2.modify_volume(VolumeId=volume, Size=9)["VolumeModification"]
