@@ -118,11 +118,11 @@ impl Caches {
                 json!(directory.join("server.key").to_string_lossy()), json!(authority.join("ca.crt").to_string_lossy())));
         }
         if let Some(token) = text(&doc["Local"], "AuthToken") {
-            config.push_str(&format!(
-                "requirepass {}\nmasterauth {}\n",
-                json!(token),
-                json!(token)
-            ));
+            config.push_str("user default on ~* &* +@all");
+            for accepted in super::auth::tokens(doc) {
+                config.push_str(&format!(" >{accepted}"));
+            }
+            config.push_str(&format!("\nmasterauth {}\n", json!(token)));
         }
         if let Some(replication) = text(doc, "ReplicationGroupId") {
             let topology = load(&*store.lock()?, &ctx, "replicationgroup", replication)?;
@@ -393,18 +393,26 @@ pub(super) async fn command(
         .await
         .map_err(runtime_error)?;
         let mut reader = BufReader::new(socket);
-        if let Some(token) = text(&doc["Local"], "AuthToken") {
-            reader
-                .get_mut()
-                .write_all(&request(&["AUTH".into(), token.into()]))
-                .await
-                .map_err(runtime_error)?;
-            let mut response = String::new();
-            reader
-                .read_line(&mut response)
-                .await
-                .map_err(runtime_error)?;
-            if response != "+OK\r\n" {
+        let tokens = super::auth::control_tokens(doc);
+        if !tokens.is_empty() {
+            let mut authenticated = false;
+            for token in tokens {
+                reader
+                    .get_mut()
+                    .write_all(&request(&["AUTH".into(), token]))
+                    .await
+                    .map_err(runtime_error)?;
+                let mut response = String::new();
+                reader
+                    .read_line(&mut response)
+                    .await
+                    .map_err(runtime_error)?;
+                if response == "+OK\r\n" {
+                    authenticated = true;
+                    break;
+                }
+            }
+            if !authenticated {
                 return Err(runtime_error("Redis control authentication failed"));
             }
         }
@@ -700,16 +708,7 @@ pub(super) fn create(db: &Connection, ctx: &Context, input: &Value) -> Result<Va
         .map(|_| required(input, "AuthToken"))
         .transpose()?;
     if let Some(token) = token {
-        if !encrypted
-            || !(16..=128).contains(&token.len())
-            || !token
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || b"!&#$^<>-".contains(&c))
-        {
-            return Err(invalid(
-                "AuthToken requires TLS and 16 to 128 alphanumeric or !&#$^<>- characters",
-            ));
-        }
+        super::auth::validate(token, encrypted)?;
     }
     let group = text(input, "CacheParameterGroupName")
         .unwrap_or("default.redis7")

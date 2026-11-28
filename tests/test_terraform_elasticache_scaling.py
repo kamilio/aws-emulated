@@ -44,7 +44,7 @@ def test_terraform_replica_increase_decrease_import_drift_and_restart(emulator, 
     if version == '5.100.0':
         # v5 defaults ROTATE after import even without an auth token, and sends
         # an empty AuthToken. v6 removes that default and validates the combination.
-        run('apply', '-auto-approve', error='ModifyReplicationGroup AuthToken')
+        run('apply', '-auto-approve', error='AuthToken')
         assert ready(api, name)['AuthTokenEnabled'] is False
         assert redis(writer, 'GET', 'durable') == b'initial'
         path = work/'main.tf'

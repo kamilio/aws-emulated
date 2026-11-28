@@ -262,6 +262,7 @@ async fn reconcile_group(
         return Ok(());
     }
     bind_endpoints(caches, &group).await?;
+    super::auth::reconcile(store, caches, live, &mut group).await?;
     let current = required(&group["Local"], "Primary")?.to_owned();
     let primary = load(&*store.lock()?, &ctx, "cluster", &current)?;
     if names.len() > 1
@@ -533,7 +534,12 @@ pub(super) async fn dispatch(
                 group
             };
             caches.refresh(store, live).await?;
-            reconcile_group(store, caches, live, group.clone()).await?;
+            if let Err(error) = reconcile_group(store, caches, live, group.clone()).await {
+                if error.code != "CacheRuntimeError" {
+                    return Err(error);
+                }
+                tracing::warn!(%error, "Accepted replication group update will retry");
+            }
             Ok(
                 json!({"ReplicationGroup":public(load(&*store.lock()?,ctx,"replicationgroup",required(&group,"ReplicationGroupId")?)?)}),
             )
@@ -684,7 +690,12 @@ fn modify(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error>
         .collect::<Result<Vec<_>, _>>()?;
     for (key, value) in input.as_object().expect("query") {
         match key.as_str() {
-            "Action" | "Version" | "ReplicationGroupId" | "ApplyImmediately" => {}
+            "Action"
+            | "Version"
+            | "ReplicationGroupId"
+            | "ApplyImmediately"
+            | "AuthToken"
+            | "AuthTokenUpdateStrategy" => {}
             "ReplicationGroupDescription" => {
                 group["Description"] = json!(description(input, key)?);
             }
@@ -752,6 +763,7 @@ fn modify(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error>
             "Automatic failover requires replicas; Multi-AZ requires enabled failover and multiple availability zones",
         ));
     }
+    super::auth::modify(&mut group, &mut clusters, input)?;
     for doc in clusters {
         save(db, ctx, "cluster", required(&doc, "CacheClusterId")?, &doc)?;
     }
