@@ -79,7 +79,7 @@ fn request(
                         .map_err(|_| invalid("Invalid maxResults"))?
                 )
             }
-            "nextToken" | "associatedPolicyArn" => input[k.as_ref()] = json!(v),
+            "nextToken" | "associatedPolicyArn" | "nodegroupName" => input[k.as_ref()] = json!(v),
             "tagKeys" | "include" => {
                 if input.get(k.as_ref()).is_none() {
                     input[k.as_ref()] = json!([]);
@@ -135,6 +135,45 @@ fn request(
             input["principalArn"] = json!(arn);
             input["policyArn"] = json!(policy);
             "DisassociateAccessPolicy"
+        }
+        ("GET" | "POST", ["clusters", name, "node-groups"]) => {
+            input["clusterName"] = json!(name);
+            if method == Method::GET {
+                "ListNodegroups"
+            } else {
+                "CreateNodegroup"
+            }
+        }
+        ("GET" | "DELETE", ["clusters", name, "node-groups", group]) => {
+            input["clusterName"] = json!(name);
+            input["nodegroupName"] = json!(group);
+            if method == Method::GET {
+                "DescribeNodegroup"
+            } else {
+                "DeleteNodegroup"
+            }
+        }
+        (
+            "POST",
+            [
+                "clusters",
+                name,
+                "node-groups",
+                group,
+                "update-config" | "update-version",
+            ],
+        ) => {
+            input["clusterName"] = json!(name);
+            input["nodegroupName"] = json!(group);
+            if path.last() == Some(&"update-config") {
+                "UpdateNodegroupConfig"
+            } else {
+                "UpdateNodegroupVersion"
+            }
+        }
+        ("GET", ["clusters", name, "updates"]) => {
+            input["name"] = json!(name);
+            "ListUpdates"
         }
         ("POST", ["clusters"]) => "CreateCluster",
         ("GET", ["clusters"]) => "ListClusters",

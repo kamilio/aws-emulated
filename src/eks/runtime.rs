@@ -14,7 +14,9 @@ use tokio::{
     task::{JoinHandle, JoinSet},
 };
 
-const IMAGE: &str =
+mod nodes;
+
+pub(super) const IMAGE: &str =
     "rancher/k3s@sha256:10464930d9bad0c06aef9830e84cd4019c24ed44d5eab594efb7416119097248";
 const SOCAT: &str =
     "alpine/socat@sha256:beb4a68d9e4fe6b0f21ea774a0fde6c31f580dde6368939ed70100c5385b015e";
@@ -84,7 +86,7 @@ impl Clusters {
         }
         Ok(output.stdout)
     }
-    async fn copy_auth(&self, name: &str, config: &Value) -> Result<(), Error> {
+    async fn copy_config(&self, name: &str, path: &str, config: &Value) -> Result<(), Error> {
         use tokio::io::AsyncWriteExt;
         let mut archive = tar::Builder::new(Vec::new());
         for path in ["rancher", "rancher/k3s"] {
@@ -103,11 +105,7 @@ impl Clusters {
         header.set_mode(0o600);
         header.set_cksum();
         archive
-            .append_data(
-                &mut header,
-                "rancher/k3s/aws-emulated-auth.yaml",
-                data.as_slice(),
-            )
+            .append_data(&mut header, path, data.as_slice())
             .map_err(|e| Error::internal(e.to_string()))?;
         let data = archive
             .into_inner()
@@ -133,20 +131,20 @@ impl Clusters {
                 .map_err(|e| Error::internal(e.to_string()))?;
             if !output.status.success() {
                 return Err(Error::internal(format!(
-                    "Cannot install EKS auth webhook: {}",
+                    "Cannot install EKS configuration: {}",
                     String::from_utf8_lossy(&output.stderr)
                 )));
             }
             Ok(())
         })
         .await
-        .map_err(|_| Error::internal("Copying EKS webhook timed out"))?
+        .map_err(|_| Error::internal("Copying EKS configuration timed out"))?
     }
     async fn inspect(&self, kind: &str, name: &str, id: &str) -> Result<Option<Value>, Error> {
         // List first to distinguish a missing object from an unavailable daemon.
-        let bytes = if kind == "volume" {
+        let bytes = if kind != "container" {
             self.command(&[
-                "volume",
+                kind,
                 "ls",
                 "--filter",
                 &format!("name={name}"),
@@ -171,10 +169,10 @@ impl Clusters {
         let raw = self.command(&[kind, "inspect", name]).await?;
         let value: Value = serde_json::from_slice(&raw)?;
         let value = value[0].clone();
-        let labels = if kind == "volume" {
-            &value["Labels"]
-        } else {
+        let labels = if kind == "container" {
             &value["Config"]["Labels"]
+        } else {
+            &value["Labels"]
         };
         if labels["aws-emulated.eks.owner"] != self.owner || labels["aws-emulated.eks.id"] != id {
             return Err(Error::new(
@@ -204,8 +202,10 @@ impl Clusters {
         let config = json!({"apiVersion":"v1","kind":"Config","clusters":[{"name":"local","cluster":{"server":callback}}],"users":[],"contexts":[{"name":"local","context":{"cluster":"local"}}],"current-context":"local"});
         let revision = format!(
             "{:x}",
-            Sha256::digest(format!("authorization-v1:{config}").as_bytes())
+            Sha256::digest(format!("worker-network-v1:{config}").as_bytes())
         );
+        let network = format!("{name}-network");
+        self.ensure_network(&network, id).await?;
         if self.inspect("volume", &volume, id).await?.is_none() {
             if doc["status"] != "CREATING" {
                 return Err(Error::internal(
@@ -243,6 +243,10 @@ impl Clusters {
                 "--hostname",
                 &format!("eks-{}", &id[..12]),
                 "--privileged",
+                "--network",
+                &network,
+                "--network-alias",
+                "control-plane",
                 "--add-host",
                 "host.docker.internal:host-gateway",
                 "--label",
@@ -280,6 +284,8 @@ impl Clusters {
                 "--cluster-dns",
                 &dns,
                 "--tls-san",
+                "control-plane",
+                "--tls-san",
                 required(internal, "address")?
                     .split(':')
                     .next()
@@ -292,7 +298,8 @@ impl Clusters {
             .await?
             .is_some_and(|v| v["State"]["Running"] != true)
         {
-            self.copy_auth(&name, &config).await?;
+            self.copy_config(&name, "rancher/k3s/aws-emulated-auth.yaml", &config)
+                .await?;
             self.command(&["start", &name]).await?;
             // A restarted server has a new network namespace. Recreate the
             // owned helper so it joins that namespace, including after a crash.
@@ -441,6 +448,32 @@ impl Clusters {
         }));
         Ok(())
     }
+    async fn ensure_network(&self, name: &str, id: &str) -> Result<(), Error> {
+        if self.inspect("network", name, id).await?.is_some() {
+            return Ok(());
+        }
+        // A dedicated transport network avoids overlapping the private Kubernetes
+        // service/pod networks. Docker remains authoritative for subnet ownership.
+        let seed = uuid::Uuid::parse_str(id).map_err(|_| Error::internal("Invalid cluster ID"))?;
+        let start = u16::from_be_bytes([seed.as_bytes()[0], seed.as_bytes()[1]]) as usize;
+        let labels = self.labels(id);
+        for offset in 0..512 {
+            let slot = (start + offset) % 512;
+            let subnet = format!("198.{}.{}.0/24", 18 + slot / 256, slot % 256);
+            match self
+                .command(&[
+                    "network", "create", "--subnet", &subnet, "--label", &labels[0], "--label",
+                    &labels[1], name,
+                ])
+                .await
+            {
+                Ok(_) => return Ok(()),
+                Err(e) if e.message.contains("Pool overlaps") => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(Error::internal("No free EKS transport subnet"))
+    }
     async fn cleanup(&self, internal: &Value) -> Result<(), Error> {
         let id = required(internal, "id")?;
         if let Some(task) = self
@@ -460,6 +493,10 @@ impl Clusters {
         let volume = format!("{name}-data");
         if self.inspect("volume", &volume, id).await?.is_some() {
             self.command(&["volume", "rm", &volume]).await?;
+        }
+        let network = format!("{name}-network");
+        if self.inspect("network", &network, id).await?.is_some() {
+            self.command(&["network", "rm", &network]).await?;
         }
         Ok(())
     }
@@ -510,6 +547,16 @@ impl Clusters {
             }
             match self.prepare(&doc, &internal).await {
                 Ok(Some(config)) => {
+                    let ctx = Context {
+                        account: account.clone(),
+                        region: region.clone(),
+                        endpoint: String::new(),
+                        identity: None,
+                        access_key: account.clone(),
+                    };
+                    if let Err(error) = self.reconcile_nodegroups(&ctx, &internal, &config).await {
+                        tracing::warn!(%error,%name,"EKS node groups will retry");
+                    }
                     // Merge only runtime fields, preserving concurrent tags, deletion and updates.
                     self.store.lock()?.execute("UPDATE eks_clusters SET document=json_set(document,'$.status','ACTIVE','$.endpoint',?1,'$.certificateAuthority',json(?2),'$.health.issues',json('[]')),internal=json_set(internal,'$.kubeconfig',json(?3)) WHERE account=?4 AND region=?5 AND name=?6 AND json_extract(internal,'$.id')=?7 AND json_extract(document,'$.status') IN ('CREATING','ACTIVE')",params![config["clusters"][0]["cluster"]["server"].as_str(),json!({"data":config["clusters"][0]["cluster"]["certificate-authority-data"]}).to_string(),config.to_string(),account,region,name,internal["id"].as_str()])?;
                 }

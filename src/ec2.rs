@@ -2223,5 +2223,11 @@ fn check_eks_dependency(
     if exists && db.query_row("SELECT EXISTS(SELECT 1 FROM eks_clusters,json_each(document,?3) WHERE account=?1 AND region=?2 AND json_each.value=?4)",params![ctx.account,ctx.region,format!("$.resourcesVpcConfig.{field}"),id],|r| r.get::<_,bool>(0))? {
         return Err(Error::new("DependencyViolation","An EKS cluster uses this resource"));
     }
+    if field == "subnetIds" {
+        let exists:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='eks_nodegroups')",[],|r|r.get(0))?;
+        if exists && db.query_row("SELECT EXISTS(SELECT 1 FROM eks_nodegroups,json_each(document,'$.subnets') WHERE account=?1 AND region=?2 AND json_each.value=?3)",params![ctx.account,ctx.region,id],|r|r.get::<_,bool>(0))? {
+            return Err(Error::new("DependencyViolation","An EKS node group uses this subnet"));
+        }
+    }
     Ok(())
 }

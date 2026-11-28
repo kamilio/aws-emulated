@@ -39,7 +39,7 @@ fn policy<'a>(ctx: &Context, arn: &'a str) -> Result<&'a str, Error> {
     }
     Ok(name)
 }
-fn identity(db: &Connection, ctx: &Context, arn: &str) -> Result<String, Error> {
+pub(super) fn identity(db: &Connection, ctx: &Context, arn: &str) -> Result<String, Error> {
     let parts: Vec<_> = arn.splitn(6, ':').collect();
     if parts.len() != 6
         || parts[0] != "arn"
@@ -165,7 +165,7 @@ pub(super) fn bootstrap(
     saved["policies"][&arn] = json!({"policyArn":arn,"accessScope":{"type":"cluster"},"associatedAt":now(),"modifiedAt":now()});
     save(db, ctx, &entry, &saved)
 }
-fn page(
+pub(super) fn page(
     input: &Value,
     scope: Value,
     mut values: Vec<Value>,

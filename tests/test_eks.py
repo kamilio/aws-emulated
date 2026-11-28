@@ -111,6 +111,8 @@ def runtime(emulator):
         if ids: docker('rm','-fv',*ids)
         volumes = docker('volume','ls','-q','--filter','label=aws-emulated.eks.owner='+owner).split()
         if volumes: docker('volume','rm',*volumes)
+        networks = docker('network','ls','-q','--filter','label=aws-emulated.eks.owner='+owner).split()
+        if networks: docker('network','rm',*networks)
 
 
 def kubernetes(endpoint, tmp_path):

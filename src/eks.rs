@@ -7,6 +7,7 @@ use std::collections::BTreeSet;
 
 mod access;
 mod auth;
+mod nodegroups;
 mod runtime;
 mod wire;
 pub use runtime::Clusters;
@@ -190,6 +191,35 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
     let mut db = store.lock()?;
     let tx = db.transaction()?;
     let result = match action {
+        "CreateNodegroup"
+        | "DescribeNodegroup"
+        | "ListNodegroups"
+        | "UpdateNodegroupConfig"
+        | "UpdateNodegroupVersion"
+        | "DeleteNodegroup" => nodegroups::handle(&tx, ctx, action, input)?,
+        "DescribeUpdate" | "ListUpdates" if input.get("nodegroupName").is_some() => {
+            nodegroups::handle(&tx, ctx, action, input)?
+        }
+        "ListUpdates" => {
+            let id = required(input, "name")?;
+            let (_, internal) = cluster(&tx, ctx, id)?;
+            let mut statement = tx.prepare(
+                "SELECT id FROM eks_updates WHERE account=?1 AND region=?2 AND cluster=?3",
+            )?;
+            let values = statement
+                .query_map(params![ctx.account, ctx.region, id], |r| {
+                    r.get::<_, String>(0)
+                })?
+                .map(|v| v.map(|s| json!(s)))
+                .collect::<Result<Vec<_>, _>>()?;
+            access::page(
+                input,
+                json!([ctx.account, ctx.region, internal["id"], action]),
+                values,
+                None,
+                "updateIds",
+            )?
+        }
         "CreateAccessEntry"
         | "DescribeAccessEntry"
         | "UpdateAccessEntry"
@@ -412,6 +442,10 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
             if doc["deletionProtection"] == true {
                 return Err(invalid("Cluster deletion protection is enabled"));
             }
+            let groups:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM eks_nodegroups WHERE account=?1 AND region=?2 AND cluster=?3)",params![ctx.account,ctx.region,doc["name"].as_str()],|r|r.get(0))?;
+            if groups {
+                return Err(in_use("Delete the cluster's node groups first"));
+            }
             doc["status"] = json!("DELETING");
             save(&tx, ctx, &doc)?;
             json!({"cluster":doc})
@@ -457,7 +491,9 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
             result
         }
         "TagResource" | "UntagResource" | "ListTagsForResource" => {
-            if required(input, "resourceArn")?.contains(":access-entry/") {
+            if required(input, "resourceArn")?.contains(":nodegroup/") {
+                nodegroups::tag(&tx, ctx, action, input)?
+            } else if required(input, "resourceArn")?.contains(":access-entry/") {
                 access::tag(&tx, ctx, action, input)?
             } else {
                 let prefix = format!(
