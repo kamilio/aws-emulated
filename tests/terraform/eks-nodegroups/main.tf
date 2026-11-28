@@ -7,6 +7,7 @@ terraform {
 variable "endpoint" { type = string }
 variable "label" { default = "initial" }
 variable "desired" { default = 1 }
+variable "worker_tag" { default = "initial" }
 provider "aws" {
   region                      = "us-east-1"
   access_key                  = "000000000000"
@@ -141,3 +142,12 @@ data "aws_instances" "workers" {
 output "worker_instance_ids" { value = data.aws_instances.workers.ids }
 output "worker_asg" { value = data.aws_autoscaling_group.workers.name }
 output "worker_template" { value = data.aws_autoscaling_group.workers.launch_template[0].id }
+
+resource "aws_autoscaling_group_tag" "workers" {
+  autoscaling_group_name = aws_eks_node_group.workers.resources[0].autoscaling_groups[0].name
+  tag {
+    key                 = "worker-purpose"
+    value               = var.worker_tag
+    propagate_at_launch = true
+  }
+}

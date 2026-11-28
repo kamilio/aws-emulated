@@ -82,6 +82,8 @@ Managed-worker work source-reviewed Floci `12a10d5319df40c6d34cd70855fdb09d4667e
 
 `tests/terraform/eks-nodegroups` verifies AWS provider 6.74.0 in the full build and AWS provider 5.100.0 in a reduced `cli,eks,iam,sts` build, with Kubernetes provider 3.6.0: a managed worker group, a real deployment, node-group import, label/taint/scaling updates, drift repair, restart with the same pod UID, no-change plans and destruction. Run it with `AWS_MOCK_TEST_EKS=1` through `tests/test_terraform_eks_nodegroups.py`, using the same Docker settings as the SDK tests.
 
+The fixture also creates, imports, updates and deletes an `aws_autoscaling_group_tag` on the managed group, repairs external tag deletion, and verifies that new real workers inherit the current tag while existing workers retain their launch-time values.
+
 The fixture also reads the managed ASG, launch template and running instance IDs. These data sources declare `depends_on = [aws_eks_node_group.workers]` to read after indirect capacity changes. Without that dependency, the tested provider 6.74.0 apply retained the pre-update instance IDs even after two real workers became ready.
 
 Creation requires existing subnets in two availability zones of one VPC and security groups in that VPC. Those references prevent EC2 deletion until the cluster is removed. Kubernetes version `1.35`, public endpoint access and unrestricted `publicAccessCidrs` are the current supported settings. Unsupported options return errors. Tags, deletion protection and the supported authentication-mode transitions can be changed after creation. The cluster role ARN is checked for account/partition and syntax; IAM role existence and permission policies are not enforced.

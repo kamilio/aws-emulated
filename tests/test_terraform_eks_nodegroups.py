@@ -33,6 +33,16 @@ def test_terraform_managed_workers_lifecycle(runtime, emulator, tmp_path, versio
     assert before['worker_asg'].startswith('eks-workers-')
     assert before['worker_template'].startswith('lt-')
     api = client(endpoint); admin, server = kubernetes(endpoint,tmp_path)
+    asg = client(endpoint,'autoscaling'); ec2 = client(endpoint,'ec2')
+    filters = [{'Name':'auto-scaling-group','Values':[before['worker_asg']]},{'Name':'key','Values':['worker-purpose']}]
+    def group_tag(value):
+        assert asg.describe_tags(Filters=filters)['Tags'] == [{'ResourceId':before['worker_asg'],'ResourceType':'auto-scaling-group','Key':'worker-purpose','Value':value,'PropagateAtLaunch':True}]
+    def instance_tag(iid):
+        instance = ec2.describe_instances(InstanceIds=[iid])['Reservations'][0]['Instances'][0]
+        return {t['Key']:t['Value'] for t in instance.get('Tags',[])}.get('worker-purpose')
+    group_tag('initial')
+    # The tag is created after the node group becomes active. Existing instances keep their tags.
+    assert instance_tag(before['worker_instance_ids'][0]) is None
     def workload():
         items = admin.get(server+'/api/v1/namespaces/default/pods',params={'labelSelector':'app=workload'},timeout=15).json()['items']
         return next((p for p in items if p['status']['phase']=='Running' and not p['metadata'].get('deletionTimestamp')),None)
@@ -43,6 +53,8 @@ def test_terraform_managed_workers_lifecycle(runtime, emulator, tmp_path, versio
     assert 'No changes' in run('plan','-detailed-exitcode')
     subprocess.check_call([terraform,'state','rm','aws_eks_node_group.workers'],cwd=work,stdout=subprocess.DEVNULL)
     run('import','aws_eks_node_group.workers','app:workers')
+    subprocess.check_call([terraform,'state','rm','aws_autoscaling_group_tag.workers'],cwd=work,stdout=subprocess.DEVNULL)
+    run('import','aws_autoscaling_group_tag.workers',before['worker_asg']+',worker-purpose')
     assert 'No changes' in run('plan','-detailed-exitcode')
     variables += ['-var=label=updated','-var=desired=2']
     run('apply','-auto-approve')
@@ -52,18 +64,31 @@ def test_terraform_managed_workers_lifecycle(runtime, emulator, tmp_path, versio
     assert all({'key':'dedicated','value':'updated','effect':'NoSchedule'} in n['spec']['taints'] for n in current)
     after = outputs()
     assert len(after['worker_instance_ids']) == 2
+    added = set(after['worker_instance_ids']) - set(before['worker_instance_ids'])
+    assert len(added) == 1 and all(instance_tag(iid)=='initial' for iid in added)
+    variables += ['-var=worker_tag=updated']
+    run('apply','-auto-approve'); group_tag('updated')
+    assert all(instance_tag(iid)=='initial' for iid in added)
     assert {k:v for k,v in after.items() if k!='worker_instance_ids'} == {k:v for k,v in before.items() if k!='worker_instance_ids'}
     # Repair control-plane drift and verify the change reaches native workers.
     api.update_nodegroup_config(clusterName='app',nodegroupName='workers',labels={'addOrUpdateLabels':{'stage':'drift'}},scalingConfig={'desiredSize':1})
     group_wait(api)
+    remaining = {i['InstanceId'] for i in asg.describe_auto_scaling_groups(AutoScalingGroupNames=[before['worker_asg']])['AutoScalingGroups'][0]['Instances']}
     api.untag_resource(resourceArn=before['nodegroup_arn'],tagKeys=['stage'])
     run('apply','-auto-approve')
     assert len(nodes(admin,server,'workers')) == 2
+    replaced = set(outputs()['worker_instance_ids']) - remaining
+    assert len(replaced) == 1 and all(instance_tag(iid)=='updated' for iid in replaced)
+    asg.delete_tags(Tags=[{'ResourceId':before['worker_asg'],'ResourceType':'auto-scaling-group','Key':'worker-purpose'}])
+    assert asg.describe_tags(Filters=filters)['Tags'] == []
+    run('apply','-auto-approve'); group_tag('updated')
     assert all(n['metadata']['labels']['stage']=='updated' for n in nodes(admin,server,'workers'))
     assert 'No changes' in run('plan','-detailed-exitcode')
     uid = eventually(workload)['metadata']['uid']
     process.kill(); process.wait(timeout=15); start(emulator)
     assert 'No changes' in run('plan','-detailed-exitcode')
     assert eventually(workload)['metadata']['uid'] == uid
+    group_tag('updated')
     run('destroy','-auto-approve')
     assert api.list_clusters()['clusters'] == []
+    assert asg.describe_tags(Filters=filters)['Tags'] == []
