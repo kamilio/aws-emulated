@@ -79,7 +79,7 @@ fn request(
                         .map_err(|_| invalid("Invalid maxResults"))?
                 )
             }
-            "nextToken" => input["nextToken"] = json!(v),
+            "nextToken" | "associatedPolicyArn" => input[k.as_ref()] = json!(v),
             "tagKeys" | "include" => {
                 if input.get(k.as_ref()).is_none() {
                     input[k.as_ref()] = json!([]);
@@ -93,6 +93,49 @@ fn request(
         }
     }
     let action = match (method.as_str(), path.as_slice()) {
+        ("GET", ["access-policies"]) => "ListAccessPolicies",
+        ("GET" | "POST", ["clusters", name, "access-entries"]) => {
+            input["clusterName"] = json!(name);
+            if method == Method::GET {
+                "ListAccessEntries"
+            } else {
+                "CreateAccessEntry"
+            }
+        }
+        ("GET" | "POST" | "DELETE", ["clusters", name, "access-entries", arn]) => {
+            input["clusterName"] = json!(name);
+            input["principalArn"] = json!(arn);
+            match method.as_str() {
+                "GET" => "DescribeAccessEntry",
+                "POST" => "UpdateAccessEntry",
+                _ => "DeleteAccessEntry",
+            }
+        }
+        ("GET" | "POST", ["clusters", name, "access-entries", arn, "access-policies"]) => {
+            input["clusterName"] = json!(name);
+            input["principalArn"] = json!(arn);
+            if method == Method::GET {
+                "ListAssociatedAccessPolicies"
+            } else {
+                "AssociateAccessPolicy"
+            }
+        }
+        (
+            "DELETE",
+            [
+                "clusters",
+                name,
+                "access-entries",
+                arn,
+                "access-policies",
+                policy,
+            ],
+        ) => {
+            input["clusterName"] = json!(name);
+            input["principalArn"] = json!(arn);
+            input["policyArn"] = json!(policy);
+            "DisassociateAccessPolicy"
+        }
         ("POST", ["clusters"]) => "CreateCluster",
         ("GET", ["clusters"]) => "ListClusters",
         ("GET", ["clusters", name]) => {

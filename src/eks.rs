@@ -5,6 +5,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
+mod access;
 mod auth;
 mod runtime;
 mod wire;
@@ -22,7 +23,7 @@ fn in_use(message: &str) -> Error {
 fn missing() -> Error {
     let mut error = Error::new(
         "ResourceNotFoundException",
-        "Cluster or update not found in this account and region",
+        "EKS resource not found in this account and region",
     );
     error.status = axum::http::StatusCode::NOT_FOUND;
     error
@@ -189,6 +190,15 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
     let mut db = store.lock()?;
     let tx = db.transaction()?;
     let result = match action {
+        "CreateAccessEntry"
+        | "DescribeAccessEntry"
+        | "UpdateAccessEntry"
+        | "DeleteAccessEntry"
+        | "ListAccessEntries"
+        | "AssociateAccessPolicy"
+        | "DisassociateAccessPolicy"
+        | "ListAssociatedAccessPolicies"
+        | "ListAccessPolicies" => access::handle(&tx, ctx, action, input)?,
         "CreateCluster" => {
             fields(
                 input,
@@ -327,12 +337,12 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                     "bootstrapClusterCreatorAdminPermissions",
                 ],
             )?;
-            if access
+            let authentication_mode = access
                 .get("authenticationMode")
-                .is_some_and(|v| v != "CONFIG_MAP")
-            {
-                return Err(Error::unsupported("EKS access configuration"));
-            }
+                .map_or(Ok("CONFIG_MAP"), |_| {
+                    required(&access, "authenticationMode")
+                })?;
+            access::validate_mode(authentication_mode)?;
             if !boolean(input, "bootstrapSelfManagedAddons", true)? {
                 return Err(Error::unsupported("EKS disabling bootstrap addons"));
             }
@@ -384,7 +394,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                 ctx.region,
                 ctx.account
             );
-            let mut doc = json!({"name":id,"arn":arn,"createdAt":now(),"version":version,"roleArn":role,"status":"CREATING","platformVersion":"eks.1","resourcesVpcConfig":vpc,"kubernetesNetworkConfig":kube,"accessConfig":{"authenticationMode":"CONFIG_MAP","bootstrapClusterCreatorAdminPermissions":boolean(&access,"bootstrapClusterCreatorAdminPermissions",true)?},"logging":logging,"upgradePolicy":upgrade,"deletionProtection":boolean(input,"deletionProtection",false)?,"tags":tags(&input.get("tags").cloned().unwrap_or(json!({})))?,"health":{"issues":[]}});
+            let mut doc = json!({"name":id,"arn":arn,"createdAt":now(),"version":version,"roleArn":role,"status":"CREATING","platformVersion":"eks.1","resourcesVpcConfig":vpc,"kubernetesNetworkConfig":kube,"accessConfig":{"authenticationMode":authentication_mode,"bootstrapClusterCreatorAdminPermissions":boolean(&access,"bootstrapClusterCreatorAdminPermissions",true)?},"logging":logging,"upgradePolicy":upgrade,"deletionProtection":boolean(input,"deletionProtection",false)?,"tags":tags(&input.get("tags").cloned().unwrap_or(json!({})))?,"health":{"issues":[]}});
             for key in ["computeConfig", "storageConfig"] {
                 if let Some(value) = input.get(key) {
                     doc[key] = value.clone();
@@ -393,6 +403,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
             let creator = auth::principal(&tx, ctx)?;
             let internal = json!({"id":uuid,"address":address,"token":input["clientRequestToken"],"request":request,"deadline":now()+600.0,"authSecret":uuid::Uuid::new_v4().simple().to_string(),"creator":{"arn":creator["arn"],"id":creator["id"]}});
             tx.execute("INSERT INTO eks_clusters(account,region,name,document,internal) VALUES(?1,?2,?3,?4,?5)",params![ctx.account,ctx.region,id,doc.to_string(),internal.to_string()])?;
+            access::bootstrap(&tx, ctx, &doc, &internal)?;
             json!({"cluster":doc})
         }
         "DescribeCluster" => json!({"cluster":cluster(&tx,ctx,required(input,"name")?)?.0}),
@@ -446,46 +457,62 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
             result
         }
         "TagResource" | "UntagResource" | "ListTagsForResource" => {
-            let prefix = format!(
-                "arn:{}:eks:{}:{}:cluster/",
-                ctx.partition(),
-                ctx.region,
-                ctx.account
-            );
-            let id = required(input, "resourceArn")?
-                .strip_prefix(&prefix)
-                .ok_or_else(missing)?;
-            let (mut doc, _) = cluster(&tx, ctx, id)?;
-            if action == "ListTagsForResource" {
-                json!({"tags":doc["tags"]})
+            if required(input, "resourceArn")?.contains(":access-entry/") {
+                access::tag(&tx, ctx, action, input)?
             } else {
-                if doc["status"] == "DELETING" {
-                    return Err(in_use("Cluster is deleting"));
-                }
-                if action == "TagResource" {
-                    let added = tags(&input["tags"])?;
-                    doc["tags"]
-                        .as_object_mut()
-                        .expect("tags")
-                        .extend(added.as_object().expect("tags").clone());
-                    tags(&doc["tags"])?;
+                let prefix = format!(
+                    "arn:{}:eks:{}:{}:cluster/",
+                    ctx.partition(),
+                    ctx.region,
+                    ctx.account
+                );
+                let id = required(input, "resourceArn")?
+                    .strip_prefix(&prefix)
+                    .ok_or_else(missing)?;
+                let (mut doc, _) = cluster(&tx, ctx, id)?;
+                if action == "ListTagsForResource" {
+                    json!({"tags":doc["tags"]})
                 } else {
-                    for key in strings(&input["tagKeys"], 1, 50)? {
-                        doc["tags"].as_object_mut().expect("tags").remove(key);
+                    if doc["status"] == "DELETING" {
+                        return Err(in_use("Cluster is deleting"));
                     }
+                    if action == "TagResource" {
+                        let added = tags(&input["tags"])?;
+                        doc["tags"]
+                            .as_object_mut()
+                            .expect("tags")
+                            .extend(added.as_object().expect("tags").clone());
+                        tags(&doc["tags"])?;
+                    } else {
+                        for key in strings(&input["tagKeys"], 1, 50)? {
+                            doc["tags"].as_object_mut().expect("tags").remove(key);
+                        }
+                    }
+                    save(&tx, ctx, &doc)?;
+                    json!({})
                 }
-                save(&tx, ctx, &doc)?;
-                json!({})
             }
         }
         "UpdateClusterConfig" => {
-            fields(input, &["name", "clientRequestToken", "deletionProtection"])?;
-            let (mut doc, _) = cluster(&tx, ctx, required(input, "name")?)?;
-            if input.get("deletionProtection").is_none() {
+            fields(
+                input,
+                &[
+                    "name",
+                    "clientRequestToken",
+                    "deletionProtection",
+                    "accessConfig",
+                ],
+            )?;
+            let (mut doc, internal) = cluster(&tx, ctx, required(input, "name")?)?;
+            if input.get("deletionProtection").is_none() && input.get("accessConfig").is_none() {
                 return Err(invalid("No configuration update supplied"));
             }
             let protection = boolean(input, "deletionProtection", false)?;
-            if doc["status"] != "ACTIVE" && !(doc["status"] == "FAILED" && !protection) {
+            if doc["status"] != "ACTIVE"
+                && !(doc["status"] == "FAILED"
+                    && !protection
+                    && input.get("accessConfig").is_none())
+            {
                 return Err(in_use("Cluster is not active"));
             }
             let token = input
@@ -503,9 +530,33 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                     return Ok(json!({"update":serde_json::from_str::<Value>(&old)?}));
                 }
             }
-            doc["deletionProtection"] = json!(protection);
+            let mut parameters = vec![];
+            if input.get("deletionProtection").is_some() {
+                doc["deletionProtection"] = json!(protection);
+                parameters
+                    .push(json!({"type":"DeletionProtection","value":protection.to_string()}));
+            }
+            if let Some(config) = input.get("accessConfig") {
+                fields(config, &["authenticationMode"])?;
+                let mode = required(config, "authenticationMode")?;
+                access::validate_mode(mode)?;
+                let rank = |mode: &str| match mode {
+                    "CONFIG_MAP" => 0,
+                    "API_AND_CONFIG_MAP" => 1,
+                    _ => 2,
+                };
+                let previous = access::mode(&doc).to_owned();
+                if rank(mode) < rank(&previous) {
+                    return Err(invalid("Authentication mode cannot be reverted"));
+                }
+                doc["accessConfig"]["authenticationMode"] = json!(mode);
+                if previous == "CONFIG_MAP" && mode != "CONFIG_MAP" {
+                    access::bootstrap(&tx, ctx, &doc, &internal)?;
+                }
+                parameters.push(json!({"type":"AuthenticationMode","value":mode}));
+            }
             save(&tx, ctx, &doc)?;
-            let update = json!({"id":uuid::Uuid::new_v4().to_string(),"status":"Successful","type":"DeletionProtectionUpdate","createdAt":now(),"params":[{"type":"DeletionProtection","value":protection.to_string()}],"errors":[]});
+            let update = json!({"id":uuid::Uuid::new_v4().to_string(),"status":"Successful","type":if input.get("accessConfig").is_some() {"AccessConfigUpdate"} else {"DeletionProtectionUpdate"},"createdAt":now(),"params":parameters,"errors":[]});
             tx.execute("INSERT INTO eks_updates(account,region,cluster,id,token,request,document) VALUES(?1,?2,?3,?4,?5,?6,?7)",params![ctx.account,ctx.region,doc["name"].as_str(),update["id"].as_str(),token,input.to_string(),update.to_string()])?;
             json!({"update":update})
         }

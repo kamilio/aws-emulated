@@ -234,8 +234,12 @@ pub(super) async fn review(
     secret: &str,
     input: &Value,
 ) -> Result<Value, Error> {
-    if input["kind"] != "TokenReview" || input["apiVersion"] != "authentication.k8s.io/v1" {
-        return Err(invalid("Expected authentication.k8s.io/v1 TokenReview"));
+    let authorization =
+        input["kind"] == "SubjectAccessReview" && input["apiVersion"] == "authorization.k8s.io/v1";
+    if !authorization
+        && (input["kind"] != "TokenReview" || input["apiVersion"] != "authentication.k8s.io/v1")
+    {
+        return Err(invalid("Expected v1 TokenReview or SubjectAccessReview"));
     }
     let row:Option<(String,String,String,String)> = runtime.store.lock()?.query_row("SELECT account,region,document,internal FROM eks_clusters WHERE json_extract(internal,'$.id')=?1",[id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
     let (account, region, doc, internal) = row.ok_or_else(missing)?;
@@ -244,7 +248,11 @@ pub(super) async fn review(
     if required(&internal, "authSecret")? != secret {
         return Err(denied());
     }
-    let mut result = json!({"apiVersion":"authentication.k8s.io/v1","kind":"TokenReview","status":{"authenticated":false}});
+    let mut result = if authorization {
+        json!({"apiVersion":"authorization.k8s.io/v1","kind":"SubjectAccessReview","status":{"allowed":false}})
+    } else {
+        json!({"apiVersion":"authentication.k8s.io/v1","kind":"TokenReview","status":{"authenticated":false}})
+    };
     if !matches!(doc["status"].as_str(), Some("ACTIVE" | "CREATING")) {
         return Ok(result);
     }
@@ -255,6 +263,15 @@ pub(super) async fn review(
         identity: None,
         access_key: String::new(),
     };
+    if authorization {
+        result["status"]["allowed"] = json!(access::authorize(
+            &*runtime.store.lock()?,
+            &ctx,
+            &doc,
+            input
+        )?);
+        return Ok(result);
+    }
     let identity = match verify(
         &runtime.store,
         &ctx,
@@ -264,17 +281,32 @@ pub(super) async fn review(
         Ok(value) => value,
         Err(_) => return Ok(result),
     };
-    let user = if internal["creator"]["arn"] == identity["arn"]
+    let api_user = if access::mode(&doc) != "CONFIG_MAP" {
+        access::user(
+            &*runtime.store.lock()?,
+            &ctx,
+            required(&doc, "name")?,
+            &identity,
+        )?
+    } else {
+        None
+    };
+    let user = if let Some(user) = api_user {
+        Some(user)
+    } else if access::mode(&doc) == "CONFIG_MAP"
+        && internal["creator"]["arn"] == identity["arn"]
         && internal["creator"]["id"] == identity["id"]
         && doc["accessConfig"]["bootstrapClusterCreatorAdminPermissions"] == true
     {
         Some(
             json!({"username":identity["userArn"],"uid":identity["id"],"groups":["system:masters"]}),
         )
-    } else {
+    } else if access::mode(&doc) != "API" {
         mapping(&internal, &identity).await?
+    } else {
+        None
     };
-    if let Some(user) = user {
+    if let Some(user) = user.filter(|v| !v.is_null()) {
         result["status"] = json!({"authenticated":true,"user":user});
         if let Some(audiences) = input["spec"].get("audiences") {
             strings(audiences, 0, 100)?;

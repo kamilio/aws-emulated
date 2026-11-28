@@ -30,7 +30,8 @@ impl Store {
         connection.busy_timeout(std::time::Duration::from_secs(5))?;
         #[cfg(feature = "eks")]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS eks_clusters(account TEXT NOT NULL,region TEXT NOT NULL,name TEXT NOT NULL,document TEXT NOT NULL,internal TEXT NOT NULL,PRIMARY KEY(account,region,name));
-            CREATE TABLE IF NOT EXISTS eks_updates(account TEXT NOT NULL,region TEXT NOT NULL,cluster TEXT NOT NULL,id TEXT NOT NULL,token TEXT,request TEXT NOT NULL,document TEXT NOT NULL,PRIMARY KEY(account,region,cluster,id),UNIQUE(account,region,cluster,token),FOREIGN KEY(account,region,cluster) REFERENCES eks_clusters(account,region,name) ON DELETE CASCADE);")?;
+            CREATE TABLE IF NOT EXISTS eks_updates(account TEXT NOT NULL,region TEXT NOT NULL,cluster TEXT NOT NULL,id TEXT NOT NULL,token TEXT,request TEXT NOT NULL,document TEXT NOT NULL,PRIMARY KEY(account,region,cluster,id),UNIQUE(account,region,cluster,token),FOREIGN KEY(account,region,cluster) REFERENCES eks_clusters(account,region,name) ON DELETE CASCADE);
+            CREATE TABLE IF NOT EXISTS eks_access_entries(account TEXT NOT NULL,region TEXT NOT NULL,cluster TEXT NOT NULL,principal TEXT NOT NULL,document TEXT NOT NULL,internal TEXT NOT NULL,PRIMARY KEY(account,region,cluster,principal),FOREIGN KEY(account,region,cluster) REFERENCES eks_clusters(account,region,name) ON DELETE CASCADE);")?;
         #[cfg(feature = "ecr")]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS ecr_repositories (
             id INTEGER PRIMARY KEY AUTOINCREMENT,account TEXT NOT NULL,region TEXT NOT NULL,name TEXT NOT NULL,

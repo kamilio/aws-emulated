@@ -202,7 +202,10 @@ impl Clusters {
             required(internal, "authSecret")?
         );
         let config = json!({"apiVersion":"v1","kind":"Config","clusters":[{"name":"local","cluster":{"server":callback}}],"users":[],"contexts":[{"name":"local","context":{"cluster":"local"}}],"current-context":"local"});
-        let revision = format!("{:x}", Sha256::digest(config.to_string().as_bytes()));
+        let revision = format!(
+            "{:x}",
+            Sha256::digest(format!("authorization-v1:{config}").as_bytes())
+        );
         if self.inspect("volume", &volume, id).await?.is_none() {
             if doc["status"] != "CREATING" {
                 return Err(Error::internal(
@@ -217,7 +220,7 @@ impl Clusters {
         if let Some(server) = self.inspect("container", &name, id).await?
             && server["Config"]["Labels"]["aws-emulated.eks.auth"] != revision
         {
-            // Updating the callback address or upgrading a pre-auth runtime
+            // Updating webhook configuration or upgrading an older runtime
             // recreates only owned containers, retaining Kubernetes's volume.
             if self.inspect("container", &forward, id).await?.is_some() {
                 self.command(&["rm", "-fv", &forward]).await?;
@@ -258,6 +261,16 @@ impl Clusters {
                 "authentication-token-webhook-version=v1",
                 "--kube-apiserver-arg",
                 "authentication-token-webhook-cache-ttl=0s",
+                "--kube-apiserver-arg",
+                "authorization-mode=Node,RBAC,Webhook",
+                "--kube-apiserver-arg",
+                "authorization-webhook-config-file=/etc/rancher/k3s/aws-emulated-auth.yaml",
+                "--kube-apiserver-arg",
+                "authorization-webhook-version=v1",
+                "--kube-apiserver-arg",
+                "authorization-webhook-cache-authorized-ttl=0s",
+                "--kube-apiserver-arg",
+                "authorization-webhook-cache-unauthorized-ttl=0s",
                 "--disable",
                 "traefik",
                 "--disable",
