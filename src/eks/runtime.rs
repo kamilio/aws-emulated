@@ -14,6 +14,7 @@ use tokio::{
     task::{JoinHandle, JoinSet},
 };
 
+mod admission;
 mod nodes;
 
 pub(super) const IMAGE: &str =
@@ -27,10 +28,18 @@ pub struct Clusters {
     owner: String,
     callback: String,
     forwarders: Mutex<BTreeMap<String, JoinHandle<()>>>,
+    admissions: Mutex<BTreeMap<String, JoinHandle<()>>>,
     tick: tokio::sync::Mutex<()>,
 }
 impl Drop for Clusters {
     fn drop(&mut self) {
+        for (_, task) in std::mem::take(
+            self.admissions
+                .get_mut()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        ) {
+            task.abort();
+        }
         for (_, task) in std::mem::take(
             self.forwarders
                 .get_mut()
@@ -54,6 +63,7 @@ impl Clusters {
             callback,
             owner: format!("{:x}", Sha256::digest(path.as_os_str().as_encoded_bytes())),
             forwarders: Mutex::new(BTreeMap::new()),
+            admissions: Mutex::new(BTreeMap::new()),
             tick: tokio::sync::Mutex::new(()),
         })
     }
@@ -191,8 +201,9 @@ impl Clusters {
     async fn prepare(
         &self,
         doc: &Value,
-        internal: &Value,
+        internal: &mut Value,
     ) -> Result<Option<(Value, Value)>, Error> {
+        let admission = self.admission(internal).await?;
         let name = self.container(internal);
         let volume = format!("{name}-data");
         let forward = format!("{name}-forward");
@@ -411,6 +422,11 @@ impl Clusters {
                 {
                     Ok(response) if response.status().is_success() => {
                         let keys = super::oidc::publish(&client, &endpoint).await?;
+                        // The callback needs authenticated Kubernetes access before registration.
+                        self.store.lock()?.execute("UPDATE eks_clusters SET internal=json_set(internal,'$.kubeconfig',json(?1)) WHERE json_extract(internal,'$.id')=?2 AND json_extract(document,'$.status') IN ('CREATING','ACTIVE')",params![config.to_string(),id])?;
+                        if !admission::register(&client, &endpoint, &admission, id).await? {
+                            return Ok(None);
+                        }
                         Ok(Some((config, keys)))
                     }
                     _ if now() < internal["deadline"].as_f64().unwrap_or_default()
@@ -501,6 +517,14 @@ impl Clusters {
     async fn cleanup(&self, internal: &Value) -> Result<(), Error> {
         let id = required(internal, "id")?;
         if let Some(task) = self
+            .admissions
+            .lock()
+            .map_err(|_| Error::internal("EKS admission listeners poisoned"))?
+            .remove(id)
+        {
+            task.abort();
+        }
+        if let Some(task) = self
             .forwarders
             .lock()
             .map_err(|_| Error::internal("EKS forwarders poisoned"))?
@@ -569,7 +593,7 @@ impl Clusters {
                 self.store.lock()?.execute("DELETE FROM eks_clusters WHERE account=?1 AND region=?2 AND name=?3 AND json_extract(internal,'$.id')=?4 AND json_extract(document,'$.status')='DELETING'",params![account,region,name,internal["id"].as_str()])?;
                 continue;
             }
-            match self.prepare(&doc, &internal).await {
+            match self.prepare(&doc, &mut internal).await {
                 Ok(Some((config, keys))) => {
                     let ctx = Context {
                         account: account.clone(),
