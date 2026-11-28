@@ -53,9 +53,24 @@ pub(in crate::lambda::mappings) async fn run(
         }
         cluster(&db, &job.ctx, source)?
     };
+    let credentials = auth::credentials(store, &job.ctx, &job.document)?;
+    let fields: &[&str] = if credentials.is_some() {
+        &["backend_scram"]
+    } else {
+        &["backend", "backend_tls", "backend_iam"]
+    };
+    let ports = brokers
+        .iter()
+        .map(|broker| {
+            fields
+                .iter()
+                .find_map(|field| broker[field].as_u64().and_then(|v| u16::try_from(v).ok()))
+                .ok_or_else(|| invalid("Cluster has no listener for the mapping authentication"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     let client = wire::Client {
-        brokers: &brokers,
-        credentials: auth::credentials(store, &job.ctx, &job.document)?,
+        ports: &ports,
+        credentials,
     };
     let metadata = client.metadata(topic).await?;
     let (partition, mut checkpoint, mut pending, window) = {

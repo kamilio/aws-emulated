@@ -1,8 +1,7 @@
 use super::*;
 mod auth;
-mod codec;
+use crate::kafka_wire::{client as wire, codec};
 mod records;
-mod wire;
 mod worker;
 pub(super) use worker::run;
 

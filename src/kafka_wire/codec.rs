@@ -52,7 +52,7 @@ fn snappy_block(block: &[u8], output: &mut Vec<u8>, limit: usize) -> io::Result<
         .map_err(invalid)?;
     Ok(())
 }
-pub(super) fn expand(mut input: Bytes, codec: Compression, limit: usize) -> io::Result<Bytes> {
+pub(crate) fn expand(mut input: Bytes, codec: Compression, limit: usize) -> io::Result<Bytes> {
     match codec {
         Compression::None => {
             if input.len() > limit {

@@ -1,4 +1,10 @@
-//! Kafka request framing shared by native MSK consumers and monitoring.
+//! Kafka requests and native consumers shared by MSK, Lambda and Firehose.
+#[cfg(any(feature = "lambda", feature = "firehose"))]
+pub(crate) mod client;
+#[cfg(any(feature = "lambda", feature = "firehose"))]
+pub(crate) mod codec;
+#[cfg(any(feature = "lambda", feature = "firehose"))]
+mod scram;
 use crate::Error;
 use bytes::{Buf, BytesMut};
 use kafka_protocol::{

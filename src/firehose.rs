@@ -1,7 +1,9 @@
 //! Persistent Firehose streams and buffered delivery to local S3.
 mod delivery;
 mod destination;
+mod msk;
 mod source;
+pub use msk::poll as poll_msk;
 
 use crate::{Context, Error, Store};
 use axum::{
@@ -226,10 +228,12 @@ pub(crate) fn dispatch(
             .map(|_| required(input, "DeliveryStreamType"))
             .transpose()?
             .unwrap_or("DirectPut");
-        if !["DirectPut", "KinesisStreamAsSource"].contains(&kind) {
+        if !["DirectPut", "KinesisStreamAsSource", "MSKAsSource"].contains(&kind) {
             return Err(Error::unsupported("Firehose source type"));
         }
-        if kind == "DirectPut" && input.get("KinesisStreamSourceConfiguration").is_some() {
+        if kind != "KinesisStreamAsSource"
+            && input.get("KinesisStreamSourceConfiguration").is_some()
+        {
             return Err(invalid(
                 "Kinesis source configuration requires KinesisStreamAsSource",
             ));
@@ -238,9 +242,14 @@ pub(crate) fn dispatch(
         {
             return Err(invalid("KinesisStreamSourceConfiguration is required"));
         }
+        if kind != "MSKAsSource" && input.get("MSKSourceConfiguration").is_some() {
+            return Err(invalid("MSK source configuration requires MSKAsSource"));
+        }
+        if kind == "MSKAsSource" && !input["MSKSourceConfiguration"].is_object() {
+            return Err(invalid("MSKSourceConfiguration is required"));
+        }
         for key in [
             "DirectPutSourceConfiguration",
-            "MSKSourceConfiguration",
             "DatabaseSourceConfiguration",
             "DeliveryStreamEncryptionConfigurationInput",
         ] {
@@ -277,15 +286,20 @@ pub(crate) fn dispatch(
         let mut doc = json!({"DeliveryStreamName":stream_name,"DeliveryStreamARN":arn,"DeliveryStreamStatus":"ACTIVE","DeliveryStreamType":kind,"VersionId":"1","CreateTimestamp":now(),"DeliveryStreamEncryptionConfiguration":{"Status":"DISABLED"},"HasMoreDestinations":false});
         set_destination(&mut doc, config);
         db.execute("INSERT INTO firehose_streams(account,region,name,document,tags) VALUES(?1,?2,?3,?4,?5)",params![ctx.account,ctx.region,stream_name,doc.to_string(),serde_json::to_string(&tag_map)?])?;
-        if kind == "KinesisStreamAsSource" {
+        if kind == "KinesisStreamAsSource" || kind == "MSKAsSource" {
             let id = db.last_insert_rowid();
-            doc["Source"] = source::configure(
-                db,
-                ctx,
-                id,
-                &input["KinesisStreamSourceConfiguration"],
-                doc["CreateTimestamp"].as_f64().expect("timestamp"),
-            )?;
+            doc["Source"] = if kind == "MSKAsSource" {
+                doc["DeliveryStreamStatus"] = json!("CREATING");
+                msk::configure(db, ctx, id, &input["MSKSourceConfiguration"])?
+            } else {
+                source::configure(
+                    db,
+                    ctx,
+                    id,
+                    &input["KinesisStreamSourceConfiguration"],
+                    doc["CreateTimestamp"].as_f64().expect("timestamp"),
+                )?
+            };
             db.execute(
                 "UPDATE firehose_streams SET document=?2 WHERE id=?1",
                 params![id, doc.to_string()],
@@ -416,7 +430,7 @@ pub(crate) fn dispatch(
         "PutRecord" | "PutRecordBatch" => {
             if stream.doc["DeliveryStreamType"] != "DirectPut" {
                 return Err(invalid(
-                    "Use Kinesis PutRecord or PutRecords for a Kinesis source",
+                    "PutRecord and PutRecordBatch require a DirectPut delivery stream",
                 ));
             }
             let single = [input["Record"].clone()];

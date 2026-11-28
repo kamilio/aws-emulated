@@ -20,7 +20,7 @@ required-features = ["sqs"]
 
 [features]
 default = ["eks", "firehose", "ses", "scheduler", "cognito", "servicediscovery", "applicationautoscaling", "ecr", "ecs", "cli", "s3", "sqs", "ec2", "autoscaling", "elbv2", "acm", "route53", "elasticache", "msk", "sts", "kms", "secretsmanager", "iam", "ssm", "sns", "dynamodb", "kinesis", "lambda", "logs", "rds", "cloudwatch", "eventbridge", "stepfunctions", "apigatewayv2", "apigateway"]
-firehose = ["dep:prost", "dep:base64", "dep:chrono", "dep:chrono-tz", "dep:flate2", "dep:zip", "dep:snap"]
+firehose = ["kafka-protocol?/gzip", "kafka-protocol?/snappy", "kafka-protocol?/lz4", "kafka-protocol?/zstd", "dep:prost", "dep:base64", "dep:chrono", "dep:chrono-tz", "dep:flate2", "dep:zip", "dep:snap"]
 ses = ["dep:base64", "dep:chrono", "dep:quick-xml", "dep:percent-encoding", "dep:mailparse", "dep:handlebars"]
 scheduler = ["dep:chrono", "dep:chrono-tz", "dep:croner", "dep:regex", "dep:base64", "dep:sha2", "dep:percent-encoding"]
 cognito = ["dep:chrono", "dep:bigdecimal", "dep:base64", "dep:ring", "dep:rsa", "dep:rand"]

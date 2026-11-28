@@ -1,11 +1,11 @@
-use super::super::*;
-pub(super) use crate::kafka_wire::exchange;
+use super::exchange;
+use crate::Error;
 use kafka_protocol::{messages::*, protocol::Request};
 use std::time::Duration;
 use tokio::net::TcpStream;
 
-pub(super) struct Client<'a> {
-    pub brokers: &'a [Value],
+pub(crate) struct Client<'a> {
+    pub ports: &'a [u16],
     pub credentials: Option<(String, String)>,
 }
 
@@ -24,19 +24,10 @@ fn check(code: i16) -> Result<(), Error> {
 }
 impl Client<'_> {
     fn port(&self, node: BrokerId) -> Result<u16, Error> {
-        let broker = usize::try_from(node.0)
+        usize::try_from(node.0)
             .ok()
-            .and_then(|v| self.brokers.get(v))
-            .ok_or_else(|| failure("Unknown broker ID"))?;
-        let fields: &[&str] = if self.credentials.is_some() {
-            &["backend_scram"]
-        } else {
-            &["backend", "backend_tls", "backend_iam"]
-        };
-        fields
-            .iter()
-            .find_map(|field| broker[field].as_u64().and_then(|v| u16::try_from(v).ok()))
-            .ok_or_else(|| failure("Cluster has no listener for the mapping authentication"))
+            .and_then(|index| self.ports.get(index).copied())
+            .ok_or_else(|| failure("Unknown broker ID"))
     }
     async fn request<Q: Request>(
         &self,
@@ -50,20 +41,20 @@ impl Client<'_> {
                 .await
                 .map_err(failure)?;
             if let Some((username, password)) = &self.credentials {
-                super::auth::authenticate(&mut socket, username, password).await?;
+                super::scram::authenticate(&mut socket, username, password).await?;
             }
-            exchange(&mut socket, "aws-emulated-lambda", version, value).await
+            exchange(&mut socket, "aws-emulated", version, value).await
         })
         .await
         .map_err(|_| failure("Request timed out"))?
     }
 
-    pub(super) async fn metadata(
+    pub(crate) async fn metadata(
         &self,
         topic: &str,
     ) -> Result<metadata_response::MetadataResponseTopic, Error> {
         let mut last = None;
-        for (index, _) in self.brokers.iter().enumerate() {
+        for (index, _) in self.ports.iter().enumerate() {
             let value = MetadataRequest::default()
                 .with_topics(Some(vec![
                     metadata_request::MetadataRequestTopic::default()
@@ -93,7 +84,7 @@ impl Client<'_> {
     }
     async fn coordinator(&self, group: &str) -> Result<BrokerId, Error> {
         let mut last = None;
-        for (index, _) in self.brokers.iter().enumerate() {
+        for (index, _) in self.ports.iter().enumerate() {
             match self
                 .request(
                     BrokerId(index as i32),
@@ -113,7 +104,8 @@ impl Client<'_> {
         }
         Err(last.unwrap_or_else(|| failure("No group coordinator available")))
     }
-    pub(super) async fn committed(
+    #[cfg(feature = "lambda")]
+    pub(crate) async fn committed(
         &self,
         group: &str,
         topic: &str,
@@ -142,7 +134,7 @@ impl Client<'_> {
         check(partition.error_code)?;
         Ok(partition.committed_offset)
     }
-    pub(super) async fn offset(
+    pub(crate) async fn offset(
         &self,
         topic: &str,
         partition: &metadata_response::MetadataResponsePartition,
@@ -175,7 +167,7 @@ impl Client<'_> {
         check(result.error_code)?;
         Ok(result.offset)
     }
-    pub(super) async fn fetch(
+    pub(crate) async fn fetch(
         &self,
         topic: &str,
         partition: &metadata_response::MetadataResponsePartition,
@@ -215,7 +207,7 @@ impl Client<'_> {
         check(result.error_code)?;
         Ok(result)
     }
-    pub(super) async fn commit(
+    pub(crate) async fn commit(
         &self,
         group: &str,
         topic: &str,

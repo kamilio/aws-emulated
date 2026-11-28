@@ -447,6 +447,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         })
     };
     #[cfg(feature = "firehose")]
+    let firehose_msk_worker = {
+        let app = Arc::downgrade(&app);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_millis(100));
+            loop {
+                interval.tick().await;
+                let Some(app) = app.upgrade() else { break };
+                if let Err(error) = aws_mock::firehose::poll_msk(&app.store).await {
+                    tracing::error!(%error, "Firehose MSK ingestion failed");
+                }
+            }
+        })
+    };
+    #[cfg(feature = "firehose")]
     let firehose_worker = {
         let app = Arc::downgrade(&app);
         tokio::spawn(async move {
@@ -922,6 +936,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     #[cfg(feature = "firehose")]
     {
+        firehose_msk_worker.abort();
+        let _ = firehose_msk_worker.await;
         firehose_worker.abort();
         let _ = firehose_worker.await;
     }
