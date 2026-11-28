@@ -69,7 +69,7 @@ struct State {
     active: HashSet<Uuid>,
     flows: HashMap<Key, Flow>,
     backend: HashMap<Key, (String, Instant)>,
-    host: HashMap<Key, (Option<String>, u32, Instant)>,
+    host: HashMap<Key, (Option<String>, u32, bool, Instant)>,
     fragments: HashMap<FragmentKey, Fragments>,
     swept: Instant,
 }
@@ -88,7 +88,7 @@ impl State {
         if now.saturating_duration_since(self.swept) >= Duration::from_secs(1) {
             self.flows.retain(|_, flow| flow.expires > now);
             self.backend.retain(|_, (_, expires)| *expires > now);
-            self.host.retain(|_, (_, _, expires)| *expires > now);
+            self.host.retain(|_, (_, _, _, expires)| *expires > now);
             self.fragments.retain(|_, parts| parts.expires > now);
             self.swept = now;
         }
@@ -314,7 +314,7 @@ impl Policy {
             && state
                 .host
                 .get(&key)
-                .is_none_or(|(_, initial, _)| *initial != sequence)
+                .is_none_or(|(_, initial, _, _)| *initial != sequence)
         {
             // Guest-originated AWS/metadata connections do not need a public IP.
             // Host forwards retain the exact EIP association that admitted SYN.
@@ -323,16 +323,22 @@ impl Policy {
             }
             state.host.insert(
                 key,
-                (if egress { None } else { binding.clone() }, sequence, now),
+                (
+                    if egress { None } else { binding.clone() },
+                    sequence,
+                    false,
+                    now,
+                ),
             );
         }
-        let Some((original, _, expires)) = state.host.get_mut(&key) else {
+        let Some((original, _, closing, expires)) = state.host.get_mut(&key) else {
             return Ok(false);
         };
         if original.is_some() && *original != binding {
             return Ok(false);
         }
-        *expires = now + Duration::from_secs(if ip.body[13] & 0x05 != 0 { 60 } else { 432000 });
+        *closing |= ip.body[13] & 0x05 != 0;
+        *expires = now + Duration::from_secs(if *closing { 60 } else { 432000 });
         Ok(true)
     }
     pub fn target(
@@ -2044,6 +2050,24 @@ mod tests {
         assert!(allow(&syn, false));
         assert!(allow(&reply, true));
         assert!(allow(&data, false));
+        assert!(allow(
+            &tcp(peer.gateway, local, [40000, 8080], 12, 0x11),
+            false
+        ));
+        assert!(allow(
+            &tcp(local, peer.gateway, [8080, 40000], 101, 0x10),
+            true
+        ));
+        assert!(
+            policy
+                .state
+                .lock()
+                .unwrap()
+                .host
+                .values()
+                .all(|(_, _, closing, expiry)| *closing
+                    && *expiry <= Instant::now() + Duration::from_secs(60))
+        );
         interface["privateIpAddressesSet"][1]["association"]["associationId"] =
             json!("replacement");
         save(&interface);
