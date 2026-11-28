@@ -71,6 +71,8 @@ def test_live_private_routes_through_linux_appliance(emulator, vm_tools):
             ec2.authorize_security_group_ingress(GroupId=group, IpPermissions=[tcp]); probe(True)
             # Live source/destination checks apply even to existing tracked traffic.
             ec2.modify_network_interface_attribute(NetworkInterfaceId=interface, SourceDestCheck={'Value':True}); probe(False)
+            assert ec2.describe_instance_attribute(InstanceId=appliance['InstanceId'], Attribute='sourceDestCheck')['SourceDestCheck']['Value'] is True
+            assert ec2.describe_instances(InstanceIds=[appliance['InstanceId']])['Reservations'][0]['Instances'][0]['SourceDestCheck'] is True
             ec2.modify_network_interface_attribute(NetworkInterfaceId=interface, SourceDestCheck={'Value':False}); probe(True)
             ec2.stop_instances(InstanceIds=[appliance['InstanceId']], Force=True); probe(False)
             ec2.start_instances(InstanceIds=[appliance['InstanceId']])
@@ -89,3 +91,33 @@ def test_live_private_routes_through_linux_appliance(emulator, vm_tools):
         for subnet in subnets:ec2.delete_subnet(SubnetId=subnet)
         ec2.delete_vpc(VpcId=vpc)
     assert not list(database.with_suffix('.ec2').iterdir())
+
+
+def test_instance_source_dest_check_reads_primary_interface_and_survives_restart(emulator, vm_tools):
+    process, endpoint, _ = start(emulator, vm_tools)
+    ec2 = ec2_client(endpoint)
+    vpc = ec2.create_vpc(CidrBlock='10.95.0.0/16')['Vpc']['VpcId']
+    subnet = ec2.create_subnet(VpcId=vpc, CidrBlock='10.95.0.0/24')['Subnet']['SubnetId']
+    interface = ec2.create_network_interface(SubnetId=subnet)['NetworkInterface']['NetworkInterfaceId']
+    ec2.modify_network_interface_attribute(NetworkInterfaceId=interface, SourceDestCheck={'Value':False})
+    instance = None
+    try:
+        instance = ec2.run_instances(ImageId=AMI, InstanceType='t3.micro', MinCount=1, MaxCount=1, NetworkInterfaces=[{'DeviceIndex':0,'NetworkInterfaceId':interface,'DeleteOnTermination':False}])['Instances'][0]
+        assert instance['SourceDestCheck'] is False
+        identifier = instance['InstanceId']
+        ec2.stop_instances(InstanceIds=[identifier], Force=True)
+        for value in [True, False]:
+            ec2.modify_network_interface_attribute(NetworkInterfaceId=interface, SourceDestCheck={'Value':value})
+            assert ec2.describe_instance_attribute(InstanceId=identifier, Attribute='sourceDestCheck')['SourceDestCheck']['Value'] is value
+            assert ec2.describe_instances(InstanceIds=[identifier])['Reservations'][0]['Instances'][0]['SourceDestCheck'] is value
+        ec2.modify_instance_attribute(InstanceId=identifier, SourceDestCheck={'Value':True})
+        assert ec2.describe_network_interface_attribute(NetworkInterfaceId=interface, Attribute='sourceDestCheck')['SourceDestCheck']['Value'] is True
+        ec2.modify_network_interface_attribute(NetworkInterfaceId=interface, SourceDestCheck={'Value':False})
+        process.kill(); process.wait(timeout=15); start(emulator, vm_tools)
+        assert ec2.describe_instance_attribute(InstanceId=identifier, Attribute='sourceDestCheck')['SourceDestCheck']['Value'] is False
+        assert ec2.describe_instances(InstanceIds=[identifier])['Reservations'][0]['Instances'][0]['SourceDestCheck'] is False
+    finally:
+        if instance:ec2.terminate_instances(InstanceIds=[instance['InstanceId']], Force=True)
+        ec2.delete_network_interface(NetworkInterfaceId=interface)
+        ec2.delete_subnet(SubnetId=subnet)
+        ec2.delete_vpc(VpcId=vpc)

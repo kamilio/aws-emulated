@@ -699,7 +699,7 @@ async fn run(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<Value, Erro
             text(&interface, "networkInterfaceId"),
             &interface,
         )?;
-        let mut instance = json!({"instanceId":id,"reservationId":new_id("r"),"imageId":image,"instanceType":instance_type,"instanceState":state(0,"pending"),"launchTime":now,"architecture":"x86_64","virtualizationType":"hvm","hypervisor":"xen","rootDeviceType":"ebs","rootDeviceName":mappings[0]["deviceName"],"subnetId":interface["subnetId"],"vpcId":interface["vpcId"],"privateIpAddress":interface["privateIpAddress"],"privateDnsName":interface["privateDnsName"],"dnsName":"","sourceDestCheck":true,"ebsOptimized":false,"enaSupport":true,"placement":{"availabilityZone":subnet["availabilityZone"],"tenancy":"default"},"monitoring":{"state":if monitoring {"enabled"}else{"disabled"}},"groupSet":interface["groupSet"],"networkInterfaceSet":[interface],"blockDeviceMapping":mappings,"maintenanceOptions":{"autoRecovery":"default"},"privateDnsNameOptions":{"hostnameType":"ip-name","enableResourceNameDnsARecord":false,"enableResourceNameDnsAAAARecord":false},"cpuOptions":cpu,"tagSet":tags(input,"instance")?});
+        let mut instance = json!({"instanceId":id,"reservationId":new_id("r"),"imageId":image,"instanceType":instance_type,"instanceState":state(0,"pending"),"launchTime":now,"architecture":"x86_64","virtualizationType":"hvm","hypervisor":"xen","rootDeviceType":"ebs","rootDeviceName":mappings[0]["deviceName"],"subnetId":interface["subnetId"],"vpcId":interface["vpcId"],"privateIpAddress":interface["privateIpAddress"],"privateDnsName":interface["privateDnsName"],"dnsName":"","sourceDestCheck":interface["sourceDestCheck"],"ebsOptimized":false,"enaSupport":true,"placement":{"availabilityZone":subnet["availabilityZone"],"tenancy":"default"},"monitoring":{"state":if monitoring {"enabled"}else{"disabled"}},"groupSet":interface["groupSet"],"networkInterfaceSet":[interface],"blockDeviceMapping":mappings,"maintenanceOptions":{"autoRecovery":"default"},"privateDnsNameOptions":{"hostnameType":"ip-name","enableResourceNameDnsARecord":false,"enableResourceNameDnsAAAARecord":false},"cpuOptions":cpu,"tagSet":tags(input,"instance")?});
         instance["enclaveOptions"] = json!({"enabled":false});
         instance["enaSupport"] = image_settings["enaSupport"].clone();
         for field in ["bootMode", "sriovNetSupport"] {
@@ -1139,6 +1139,14 @@ fn read_or_modify(app: &App, ctx: &Context, action: &str, input: &Value) -> Resu
                         text(interface, "networkInterfaceId"),
                     )?;
                 }
+                if let Some(check) = instance["networkInterfaceSet"]
+                    .as_array()
+                    .and_then(|interfaces| interfaces.first())
+                    .and_then(|interface| interface.get("sourceDestCheck"))
+                    .cloned()
+                {
+                    instance["sourceDestCheck"] = check;
+                }
                 reservations
                     .entry(text(&instance, "reservationId").to_owned())
                     .or_default()
@@ -1163,8 +1171,27 @@ fn read_or_modify(app: &App, ctx: &Context, action: &str, input: &Value) -> Resu
                 | "instanceInitiatedShutdownBehavior" => {
                     json!({"instanceId":id,field:{"value":attrs[field]}})
                 }
-                "sourceDestCheck" | "instanceType" | "rootDeviceName" | "ebsOptimized"
-                | "enaSupport" => json!({"instanceId":id,field:{"value":instance[field]}}),
+                "sourceDestCheck" => {
+                    let interface = instance["networkInterfaceSet"]
+                        .as_array()
+                        .and_then(|interfaces| interfaces.first())
+                        .map(|interface| {
+                            load(
+                                &tx,
+                                ctx,
+                                "network-interface",
+                                text(interface, "networkInterfaceId"),
+                            )
+                        })
+                        .transpose()?;
+                    let check = interface
+                        .as_ref()
+                        .map_or(&instance[field], |interface| &interface[field]);
+                    json!({"instanceId":id,field:{"value":check}})
+                }
+                "instanceType" | "rootDeviceName" | "ebsOptimized" | "enaSupport" => {
+                    json!({"instanceId":id,field:{"value":instance[field]}})
+                }
                 "groupSet" | "blockDeviceMapping" => {
                     json!({"instanceId":id,field:instance[field]})
                 }
