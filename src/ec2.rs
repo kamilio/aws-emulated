@@ -628,7 +628,7 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
                     "The network interface is managed by its requesting service",
                 ));
             }
-            let mut changed = false;
+            let mut changes = 0;
             if input
                 .as_object()
                 .into_iter()
@@ -637,24 +637,30 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
             {
                 interface["connectionTrackingConfiguration"] =
                     connection_tracking(&interface["connectionTrackingConfiguration"], input)?;
-                changed = true;
+                changes += 1;
             }
             if let Some(description) = input.get("Description.Value") {
                 interface["description"] = description.clone();
-                changed = true;
+                changes += 1;
             }
             if let Some(check) = input["SourceDestCheck.Value"].as_str() {
                 interface["sourceDestCheck"] = json!(boolean(check)?);
-                changed = true;
+                changes += 1;
             }
             let groups = values(input, "SecurityGroupId");
             if !groups.is_empty() {
                 interface["groupSet"] =
                     interface_groups(&tx, ctx, text(&interface, "vpcId"), groups)?;
-                changed = true;
+                changes += 1;
             }
-            if !changed {
+            if changes == 0 {
                 return Err(invalid("No supported network interface attribute supplied"));
+            }
+            if changes > 1 {
+                return Err(Error::new(
+                    "InvalidParameterCombination",
+                    "Specify only one network interface attribute at a time",
+                ));
             }
             save(&tx, ctx, "network-interface", id, &interface)?;
             Ok(json!({"return":true}))

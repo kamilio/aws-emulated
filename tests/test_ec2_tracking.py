@@ -1,4 +1,5 @@
 import json
+from itertools import combinations
 import sqlite3
 
 import pytest
@@ -27,11 +28,23 @@ def test_interface_tracking_defaults_updates_validation_scope_and_restart(emulat
             for value in values:
                 before = read()
                 with pytest.raises(ClientError) as error:
-                    ec2.modify_network_interface_attribute(NetworkInterfaceId=identifier, Description={'Value':'must roll back'}, ConnectionTrackingSpecification={field:value})
+                    ec2.modify_network_interface_attribute(NetworkInterfaceId=identifier, ConnectionTrackingSpecification={**{'TcpEstablishedTimeout':90,'UdpTimeout':45,'UdpStreamTimeout':90},field:value})
                 assert error.value.response['Error']['Code'] == 'InvalidParameterValue'
                 assert read() == before
                 with pytest.raises(ClientError):ec2.create_network_interface(SubnetId=subnet, ConnectionTrackingSpecification={field:value})
                 assert len(ec2.describe_network_interfaces()['NetworkInterfaces']) == 1
+        attributes = [
+            {'Description':{'Value':'must roll back'}},
+            {'SourceDestCheck':{'Value':False}},
+            {'Groups':[interface['Groups'][0]['GroupId']]},
+            {'ConnectionTrackingSpecification':{'TcpEstablishedTimeout':120}},
+        ]
+        for first, second in combinations(attributes, 2):
+            before = read()
+            with pytest.raises(ClientError) as error:
+                ec2.modify_network_interface_attribute(NetworkInterfaceId=identifier, **first, **second)
+            assert error.value.response['Error']['Code'] == 'InvalidParameterCombination'
+            assert read() == before
         for foreign in [client(endpoint, region='us-west-2', account='000000000000'),client(endpoint, account='123456789012')]:
             with pytest.raises(ClientError):foreign.modify_network_interface_attribute(NetworkInterfaceId=identifier, ConnectionTrackingSpecification={'UdpTimeout':30})
         process.kill(); process.wait(timeout=15); emulator()
