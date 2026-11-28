@@ -35,7 +35,7 @@ def check_pair(guests):
 @pytest.mark.parametrize('separate_subnets',[True,False],ids=['across-subnets','same-subnet'])
 def test_private_guest_tcp_udp_icmp_and_recovery(emulator,vm_tools,separate_subnets):
     process,endpoint,database=start(emulator,vm_tools);ec2=ec2_client(endpoint)
-    vpc=ec2.create_vpc(CidrBlock='10.96.0.0/16')['Vpc']['VpcId'];subnets=[];guests=[]
+    vpc=ec2.create_vpc(CidrBlock='10.96.0.0/16')['Vpc']['VpcId'];subnets=[];guests=[];unused=None
     group=ec2.create_security_group(VpcId=vpc,GroupName='private-network',Description='Guest traffic')['GroupId']
     ec2.authorize_security_group_ingress(GroupId=group,IpPermissions=[
         {'IpProtocol':'tcp','FromPort':8080,'ToPort':8080,'IpRanges':[{'CidrIp':'127.0.0.0/8'},{'CidrIp':'10.96.0.0/16'}]},
@@ -50,6 +50,11 @@ def test_private_guest_tcp_udp_icmp_and_recovery(emulator,vm_tools,separate_subn
             guest=ec2.run_instances(ImageId=AMI,InstanceType='t3.micro',MinCount=1,MaxCount=1,SubnetId=subnets[n if separate_subnets else 0],SecurityGroupIds=[group],BlockDeviceMappings=[{'DeviceName':'/dev/sda1','Ebs':{'VolumeSize':25}}],UserData=Path('tests/terraform/ec2-network/user-data.sh').read_text())['Instances'][0]
             guests.append(guest)
         for guest in guests:guest['identity']=json.loads(wait_application(guest['PublicIpAddress'],ec2,guest['InstanceId']))['identity']
+        if not separate_subnets:
+            # Same-subnet packets bypass even an unavailable local-route appliance.
+            unused=ec2.create_network_interface(SubnetId=subnets[0],Groups=[group])['NetworkInterface']['NetworkInterfaceId']
+            main=ec2.describe_route_tables(Filters=[{'Name':'vpc-id','Values':[vpc]},{'Name':'association.main','Values':['true']}])['RouteTables'][0]['RouteTableId']
+            ec2.replace_route(RouteTableId=main,DestinationCidrBlock='10.96.0.0/16',NetworkInterfaceId=unused)
         check_pair(guests)
         target=guests[1];ec2.stop_instances(InstanceIds=[target['InstanceId']],Force=True)
         with requests.Session() as session:
@@ -63,6 +68,7 @@ def test_private_guest_tcp_udp_icmp_and_recovery(emulator,vm_tools,separate_subn
         check_pair(guests)
     finally:
         for guest in guests:ec2.terminate_instances(InstanceIds=[guest['InstanceId']],Force=True)
+        if unused:ec2.delete_network_interface(NetworkInterfaceId=unused)
         ec2.delete_security_group(GroupId=group)
         for subnet in subnets:ec2.delete_subnet(SubnetId=subnet)
         ec2.delete_vpc(VpcId=vpc)

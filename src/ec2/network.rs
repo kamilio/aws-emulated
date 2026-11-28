@@ -256,20 +256,30 @@ fn forward(
     {
         return false;
     }
-    if !arp && ip(&packet[26..30]) != source.address {
-        return true;
-    }
+    // Release the peer registry before reading SQLite: instance teardown can
+    // remove a link while it owns the database transaction.
     let peers = peers
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some(target) = peers
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .values()
-        .find(|peer| peer.scope == source.scope && peer.address == destination)
+        .filter(|peer| peer.scope == source.scope)
         .cloned()
-    else {
-        return true;
+        .collect::<Vec<_>>();
+    let target = if arp {
+        peers
+            .iter()
+            .find(|peer| peer.address == destination)
+            .cloned()
+    } else {
+        match policy.target(source, &peers, destination) {
+            Ok(target) => target,
+            Err(error) => {
+                tracing::error!(%error, "Cannot read EC2 guest route");
+                None
+            }
+        }
     };
-    drop(peers);
+    let Some(target) = target else { return true };
     if arp {
         let mut reply = packet[..42].to_vec();
         reply[..6].copy_from_slice(&source.mac);
@@ -281,7 +291,7 @@ fn forward(
         reply[38..42].copy_from_slice(&packet[28..32]);
         let _ = source.incoming.try_send(reply);
     } else {
-        for mut packet in policy.frames(source, &target, packet) {
+        for mut packet in policy.frames(source, &target, packet, &peers) {
             packet[..6].copy_from_slice(&target.mac);
             let _ = target.incoming.try_send(packet);
         }

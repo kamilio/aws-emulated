@@ -16,8 +16,18 @@ use uuid::Uuid;
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
 struct Key {
     local: Uuid,
-    remote: Uuid,
+    endpoints: [Option<Uuid>; 2],
+    addresses: [Ipv4Addr; 2],
     transport: Transport,
+}
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+struct FragmentKey {
+    source: Uuid,
+    target: Uuid,
+    endpoints: [Option<Uuid>; 2],
+    addresses: [Ipv4Addr; 2],
+    protocol: u8,
+    id: u16,
 }
 struct Flow {
     tracked: bool,
@@ -31,7 +41,7 @@ struct Flow {
 struct State {
     active: HashSet<Uuid>,
     flows: HashMap<Key, Flow>,
-    fragments: HashMap<(Uuid, Uuid, u8, u16), Fragments>,
+    fragments: HashMap<FragmentKey, Fragments>,
     swept: Instant,
 }
 impl State {
@@ -61,7 +71,16 @@ impl State {
     ) -> bool {
         let key = Key {
             local: peers[index].connection,
-            remote: peers[1 - index].connection,
+            endpoints: if egress {
+                live.endpoints
+            } else {
+                [live.endpoints[1], live.endpoints[0]]
+            },
+            addresses: if egress {
+                [packet.ip.source, packet.ip.destination]
+            } else {
+                [packet.ip.destination, packet.ip.source]
+            },
             transport: if egress {
                 packet.transport
             } else {
@@ -171,28 +190,119 @@ impl Policy {
         state.active.remove(&connection);
         state
             .flows
-            .retain(|key, _| key.local != connection && key.remote != connection);
-        state
-            .fragments
-            .retain(|(source, target, _, _), _| *source != connection && *target != connection);
+            .retain(|key, _| key.local != connection && !key.endpoints.contains(&Some(connection)));
+        state.fragments.retain(|key, _| {
+            key.source != connection
+                && key.target != connection
+                && !key.endpoints.contains(&Some(connection))
+        });
     }
-    pub fn frames(&self, source: &Peer, target: &Peer, frame: &[u8]) -> Vec<Vec<u8>> {
+    pub fn target(
+        &self,
+        source: &Peer,
+        peers: &[Peer],
+        destination: Ipv4Addr,
+    ) -> Result<Option<Peer>, Error> {
+        let direct = peers.iter().find(|peer| peer.address == destination);
+        // AWS does not route traffic within a subnet through an appliance.
+        if direct.is_some_and(|peer| peer.subnet == source.subnet) {
+            return Ok(direct.cloned());
+        }
+        let ctx = Context {
+            account: source.scope.0.clone(),
+            region: source.scope.1.clone(),
+            endpoint: String::new(),
+            access_key: String::new(),
+            identity: None,
+        };
+        let db = self.store.lock()?;
+        let tables = list(&db, &ctx, "route-table")?
+            .into_iter()
+            .filter(|table| table["vpcId"] == source.scope.2)
+            .collect::<Vec<_>>();
+        let associated = |table: &Value, main: bool| {
+            table["associationSet"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|association| {
+                    if main {
+                        association["main"] == true
+                    } else {
+                        association["subnetId"] == source.subnet
+                    }
+                })
+        };
+        let table = tables
+            .iter()
+            .find(|table| associated(table, false))
+            .or_else(|| tables.iter().find(|table| associated(table, true)));
+        let route = table
+            .into_iter()
+            .flat_map(|table| table["routeSet"].as_array().into_iter().flatten())
+            .filter_map(|route| {
+                let network = route["destinationCidrBlock"]
+                    .as_str()?
+                    .parse::<ipnet::Ipv4Net>()
+                    .ok()?;
+                network
+                    .contains(&destination)
+                    .then_some((network.prefix_len(), route))
+            })
+            .max_by_key(|(prefix, _)| *prefix)
+            .map(|(_, route)| route);
+        let target = match route {
+            Some(route) if route["state"] != "blackhole" && route["gatewayId"] == "local" => direct,
+            Some(route) if route["state"] != "blackhole" => peers
+                .iter()
+                .find(|peer| route["networkInterfaceId"] == peer.interface),
+            _ => None,
+        };
+        Ok(target
+            .filter(|peer| peer.connection != source.connection)
+            .cloned())
+    }
+    pub fn frames(
+        &self,
+        source: &Peer,
+        target: &Peer,
+        frame: &[u8],
+        peers: &[Peer],
+    ) -> Vec<Vec<u8>> {
         let now = Instant::now();
         let Some(ip) = Ipv4::parse(frame) else {
             return vec![];
+        };
+        let endpoints = [ip.source, ip.destination].map(|address| {
+            peers
+                .iter()
+                .find(|peer| peer.address == address)
+                .map(|peer| peer.connection)
+        });
+        let active = |state: &State| {
+            [Some(source.connection), Some(target.connection)]
+                .into_iter()
+                .chain(endpoints)
+                .flatten()
+                .all(|connection| state.active.contains(&connection))
         };
         let (assembled, frames) = if ip.fragmented() {
             let mut state = self
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if !state.active.contains(&source.connection)
-                || !state.active.contains(&target.connection)
-            {
+            if !active(&state) {
                 return vec![];
             }
             state.sweep(now);
-            let key = (source.connection, target.connection, ip.protocol, ip.id);
+            let key = FragmentKey {
+                source: source.connection,
+                target: target.connection,
+                endpoints,
+                addresses: [ip.source, ip.destination],
+                protocol: ip.protocol,
+                id: ip.id,
+            };
             if state.fragments.len() >= 256 && !state.fragments.contains_key(&key) {
                 return vec![];
             }
@@ -223,20 +333,24 @@ impl Policy {
         };
         // Never hold the packet-state lock while reading SQLite. Instance image
         // capture can drop a network link while holding the EC2 transaction.
-        let live = match Live::load(&self.store, source, target) {
+        let live = match Live::load(&self.store, source, target, endpoints) {
             Ok(live) => live,
             Err(error) => {
                 tracing::error!(%error,"Cannot read EC2 packet policy");
                 return vec![];
             }
         };
+        if (live.checks[0] && packet.ip.source != source.address)
+            || (live.checks[1] && packet.ip.destination != target.address)
+        {
+            return vec![];
+        }
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         // A peer cloned before link teardown must not recreate the old state.
-        if !state.active.contains(&source.connection) || !state.active.contains(&target.connection)
-        {
+        if !active(&state) {
             return vec![];
         }
         state.sweep(now);
@@ -261,12 +375,20 @@ struct Live {
     groups: [Vec<String>; 2],
     acl: [Option<Value>; 2],
     same_subnet: bool,
+    addresses: [Ipv4Addr; 2],
+    checks: [bool; 2],
+    endpoints: [Option<Uuid>; 2],
     prefixes: Vec<Value>,
     account: String,
     vpc: String,
 }
 impl Live {
-    fn load(store: &Store, source: &Peer, target: &Peer) -> Result<Self, Error> {
+    fn load(
+        store: &Store,
+        source: &Peer,
+        target: &Peer,
+        endpoints: [Option<Uuid>; 2],
+    ) -> Result<Self, Error> {
         let ctx = Context {
             account: source.scope.0.clone(),
             region: source.scope.1.clone(),
@@ -276,8 +398,10 @@ impl Live {
         };
         let db = store.lock()?;
         let mut groups = [vec![], vec![]];
+        let mut checks = [true; 2];
         for (index, peer) in [source, target].iter().enumerate() {
             let interface = load(&db, &ctx, "network-interface", &peer.interface)?;
+            checks[index] = interface["sourceDestCheck"] != false;
             groups[index] = interface["groupSet"]
                 .as_array()
                 .into_iter()
@@ -320,6 +444,9 @@ impl Live {
             groups,
             acl,
             same_subnet,
+            addresses: [source.address, target.address],
+            checks,
+            endpoints,
             prefixes,
             account: ctx.account,
             vpc: source.scope.2.clone(),
@@ -336,7 +463,8 @@ impl Live {
                 && rule["isEgress"] == egress
                 && transport_rule(rule, "ipProtocol", packet)
                 && (contains(&rule["cidrIpv4"], address)
-                    || (rule["referencedGroupInfo"].is_object()
+                    || ([packet.ip.source, packet.ip.destination] == self.addresses
+                        && rule["referencedGroupInfo"].is_object()
                         && rule["referencedGroupInfo"]["userId"]
                             .as_str()
                             .is_none_or(|id| id == self.account)
@@ -485,6 +613,9 @@ mod tests {
             groups: [vec!["sg-source".into()], vec!["sg-target".into()]],
             acl: [None, None],
             same_subnet: true,
+            addresses: ["10.96.0.4".parse().unwrap(), "10.96.1.4".parse().unwrap()],
+            checks: [true; 2],
+            endpoints: [None; 2],
             prefixes: vec![],
             account: "123456789012".into(),
             vpc: "vpc-one".into(),
@@ -571,7 +702,14 @@ mod tests {
             now + Duration::from_secs(212)
         ));
         state.fragments.insert(
-            (peers[0].connection, peers[1].connection, 17, 1),
+            FragmentKey {
+                source: peers[0].connection,
+                target: peers[1].connection,
+                endpoints: [Some(peers[0].connection), Some(peers[1].connection)],
+                addresses: [peers[0].address, peers[1].address],
+                protocol: 17,
+                id: 1,
+            },
             Fragments::new(now),
         );
         state.sweep(now + Duration::from_secs(213));
@@ -697,7 +835,11 @@ mod tests {
         peers[1].subnet = "subnet-other".into();
         let (policy, root) = policy(&[&peers[0], &peers[1]]);
         let bytes = request(&peers, 40000);
-        assert!(policy.frames(&peers[0], &peers[1], &bytes).is_empty());
+        assert!(
+            policy
+                .frames(&peers[0], &peers[1], &bytes, &peers)
+                .is_empty()
+        );
         {
             let state = policy.state.lock().unwrap();
             assert_eq!(state.flows.len(), 1);
@@ -725,25 +867,300 @@ mod tests {
             })).unwrap();
             crate::ec2::remove(&db, &ctx, "security-group-rule", "in").unwrap();
         }
-        assert!(policy.frames(&peers[0], &peers[1], &bytes).is_empty());
+        assert!(
+            policy
+                .frames(&peers[0], &peers[1], &bytes, &peers)
+                .is_empty()
+        );
         {
             let db = policy.store.lock().unwrap();
             crate::ec2::save(&db, &ctx, "security-group-rule", "in", &json!({"groupId":"sg-all", "isEgress":false, "ipProtocol":"17", "fromPort":8081,"toPort":8081,"cidrIpv4":"10.96.0.0/16"})).unwrap();
         }
         assert_eq!(
-            policy.frames(&peers[0], &peers[1], &bytes),
+            policy.frames(&peers[0], &peers[1], &bytes, &peers),
             vec![bytes.clone()]
         );
         let first = fragment(&bytes, 0, 8);
-        assert!(policy.frames(&peers[0], &peers[1], &first).is_empty());
+        assert!(
+            policy
+                .frames(&peers[0], &peers[1], &first, &peers)
+                .is_empty()
+        );
         assert_eq!(policy.state.lock().unwrap().fragments.len(), 1);
         // AMI capture can release a link while it owns the SQLite transaction.
         {
             let _db = policy.store.lock().unwrap();
             policy.remove(peers[0].connection);
         }
-        assert!(policy.frames(&peers[0], &peers[1], &bytes).is_empty());
-        assert!(policy.frames(&peers[0], &peers[1], &first).is_empty());
+        assert!(
+            policy
+                .frames(&peers[0], &peers[1], &bytes, &peers)
+                .is_empty()
+        );
+        assert!(
+            policy
+                .frames(&peers[0], &peers[1], &first, &peers)
+                .is_empty()
+        );
+        let state = policy.state.lock().unwrap();
+        assert!(state.flows.is_empty() && state.fragments.is_empty());
+        drop(state);
+        drop(policy);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn route_lookup_reads_associations_longest_prefix_and_unavailable_targets() {
+        use super::super::tests::policy;
+        let mut peers = vec![
+            peer("10.96.0.4", [2, 0, 0, 0, 0, 1]).0,
+            peer("10.96.1.4", [2, 0, 0, 0, 0, 2]).0,
+            peer("10.96.2.4", [2, 0, 0, 0, 0, 3]).0,
+        ];
+        for (index, peer) in peers.iter_mut().enumerate() {
+            peer.subnet = format!("subnet-{index}");
+        }
+        let (policy, root) = policy(&peers.iter().collect::<Vec<_>>());
+        let ctx = Context {
+            account: peers[0].scope.0.clone(),
+            region: peers[0].scope.1.clone(),
+            endpoint: String::new(),
+            access_key: String::new(),
+            identity: None,
+        };
+        let save = |id: &str, table: &Value| {
+            crate::ec2::save(
+                &policy.store.lock().unwrap(),
+                &ctx,
+                "route-table",
+                id,
+                table,
+            )
+            .unwrap()
+        };
+        let target = || {
+            policy
+                .target(&peers[0], &peers, peers[1].address)
+                .unwrap()
+                .map(|peer| peer.interface)
+        };
+        assert_eq!(target(), None);
+        let mut main = json!({"vpcId":peers[0].scope.2,"associationSet":[{"main":true}],"routeSet":[{"destinationCidrBlock":"10.96.0.0/16","gatewayId":"local","state":"active"}]});
+        save("main", &main);
+        assert_eq!(target(), Some(peers[1].interface.clone()));
+        let mut custom = json!({"vpcId":peers[0].scope.2,"associationSet":[{"subnetId":peers[0].subnet}],"routeSet":[{"destinationCidrBlock":"10.96.0.0/16","networkInterfaceId":peers[2].interface,"state":"active"}]});
+        save("custom", &custom);
+        assert_eq!(target(), Some(peers[2].interface.clone()));
+        custom["routeSet"].as_array_mut().unwrap().push(json!({"destinationCidrBlock":"10.96.1.0/24","networkInterfaceId":"eni-unavailable","state":"active"}));
+        save("custom", &custom);
+        assert_eq!(target(), None); // Never fall back to the less-specific local route.
+        custom["routeSet"][1]["networkInterfaceId"] = json!(peers[1].interface);
+        save("custom", &custom);
+        assert_eq!(target(), Some(peers[1].interface.clone()));
+        custom["routeSet"][1]["state"] = json!("blackhole");
+        save("custom", &custom);
+        assert_eq!(target(), None);
+        let mut same_subnet = peers.clone();
+        same_subnet[1].subnet = peers[0].subnet.clone();
+        assert_eq!(
+            policy
+                .target(&peers[0], &same_subnet, peers[1].address)
+                .unwrap()
+                .unwrap()
+                .interface,
+            peers[1].interface
+        );
+        custom["associationSet"] = json!([]);
+        save("custom", &custom);
+        assert_eq!(target(), Some(peers[1].interface.clone()));
+        main["associationSet"] = json!([]);
+        save("main", &main);
+        custom["associationSet"] = json!([{"main":true}]);
+        save("custom", &custom);
+        assert_eq!(target(), None);
+        custom["routeSet"] = json!([{"destinationCidrBlock":"10.96.0.0/16","networkInterfaceId":peers[2].interface}]);
+        save("custom", &custom);
+        assert_eq!(target(), Some(peers[2].interface.clone()));
+        assert!(
+            policy
+                .target(&peers[0], &peers[..2], peers[1].address)
+                .unwrap()
+                .is_none()
+        );
+        custom["vpcId"] = json!("vpc-other");
+        save("custom", &custom);
+        assert_eq!(target(), None);
+        drop(policy);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn appliance_packets_obey_live_checks_and_keep_fragment_addresses_separate() {
+        use super::super::{packet::tests::fragment, tests::policy};
+        let peers = peers();
+        let (policy, root) = policy(&[&peers[0], &peers[1]]);
+        let ctx = Context {
+            account: peers[0].scope.0.clone(),
+            region: peers[0].scope.1.clone(),
+            endpoint: String::new(),
+            access_key: String::new(),
+            identity: None,
+        };
+        let set_check = |index: usize, enabled: bool| {
+            let db = policy.store.lock().unwrap();
+            let mut interface =
+                load(&db, &ctx, "network-interface", &peers[index].interface).unwrap();
+            interface["sourceDestCheck"] = json!(enabled);
+            crate::ec2::save(
+                &db,
+                &ctx,
+                "network-interface",
+                &peers[index].interface,
+                &interface,
+            )
+            .unwrap();
+        };
+        let first = frame(
+            "10.96.3.4".parse().unwrap(),
+            peers[1].address,
+            17,
+            &udp(40000, 8081, 8),
+        );
+        assert!(
+            policy
+                .frames(&peers[0], &peers[1], &first, &peers)
+                .is_empty()
+        );
+        set_check(0, false);
+        assert_eq!(
+            policy.frames(&peers[0], &peers[1], &first, &peers),
+            vec![first.clone()]
+        );
+        set_check(0, true); // Source/dest checks take precedence over tracked state.
+        assert!(
+            policy
+                .frames(&peers[0], &peers[1], &first, &peers)
+                .is_empty()
+        );
+        set_check(0, false);
+        let second = frame(
+            "10.96.4.4".parse().unwrap(),
+            peers[1].address,
+            17,
+            &udp(40000, 8081, 8),
+        );
+        for bytes in [&first, &second] {
+            assert!(
+                policy
+                    .frames(&peers[0], &peers[1], &fragment(bytes, 0, 8), &peers)
+                    .is_empty()
+            );
+        }
+        assert_eq!(policy.state.lock().unwrap().fragments.len(), 2);
+        for bytes in [&second, &first] {
+            assert_eq!(
+                policy.frames(&peers[0], &peers[1], &fragment(bytes, 8, 16), &peers),
+                vec![fragment(bytes, 0, 8), fragment(bytes, 8, 16)]
+            );
+        }
+        let transit = frame(
+            peers[0].address,
+            "10.96.5.4".parse().unwrap(),
+            17,
+            &udp(40000, 8081, 8),
+        );
+        assert!(
+            policy
+                .frames(&peers[0], &peers[1], &transit, &peers)
+                .is_empty()
+        );
+        set_check(1, false);
+        assert_eq!(
+            policy.frames(&peers[0], &peers[1], &transit, &peers),
+            vec![transit]
+        );
+        drop(policy);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn tracked_flows_keep_endpoint_identity_across_next_hop_changes() {
+        let peers = peers();
+        let appliance = peer("10.96.2.4", [2, 0, 0, 0, 0, 3]).0;
+        let mut state = State::new();
+        let mut live = live();
+        let now = Instant::now();
+        live.endpoints = [Some(peers[0].connection), Some(peers[1].connection)];
+        let bytes = request(&peers, 40000);
+        let packet = Packet::parse(&bytes).unwrap();
+        assert!(state.admit([&peers[0], &peers[1]], true, &packet, &live, 0, now));
+        live.rules.clear();
+        assert!(state.admit([&peers[0], &appliance], true, &packet, &live, 0, now));
+        let different = frame(
+            peers[0].address,
+            "10.96.3.4".parse().unwrap(),
+            17,
+            &udp(40000, 8081, 8),
+        );
+        assert!(!state.admit(
+            [&peers[0], &appliance],
+            true,
+            &Packet::parse(&different).unwrap(),
+            &live,
+            0,
+            now
+        ));
+        live.endpoints[1] = Some(Uuid::new_v4()); // A restarted endpoint cannot borrow old authorization.
+        assert!(!state.admit([&peers[0], &appliance], true, &packet, &live, 0, now));
+    }
+    #[test]
+    fn endpoint_teardown_removes_appliance_state_and_rejects_stale_peer_snapshots() {
+        use super::super::{packet::tests::fragment, tests::policy};
+        let mut peers = peers().to_vec();
+        peers.push(peer("10.96.2.4", [2, 0, 0, 0, 0, 3]).0);
+        let (policy, root) = policy(&peers.iter().collect::<Vec<_>>());
+        let ctx = Context {
+            account: peers[0].scope.0.clone(),
+            region: peers[0].scope.1.clone(),
+            endpoint: String::new(),
+            access_key: String::new(),
+            identity: None,
+        };
+        {
+            let db = policy.store.lock().unwrap();
+            let mut interface = load(&db, &ctx, "network-interface", &peers[2].interface).unwrap();
+            interface["sourceDestCheck"] = json!(false);
+            crate::ec2::save(
+                &db,
+                &ctx,
+                "network-interface",
+                &peers[2].interface,
+                &interface,
+            )
+            .unwrap();
+        }
+        let bytes = frame(peers[0].address, peers[1].address, 17, &udp(40000, 8081, 8));
+        assert_eq!(
+            policy.frames(&peers[2], &peers[1], &bytes, &peers),
+            vec![bytes.clone()]
+        );
+        let part = fragment(&bytes, 0, 8);
+        assert!(
+            policy
+                .frames(&peers[2], &peers[1], &part, &peers)
+                .is_empty()
+        );
+        assert_eq!(policy.state.lock().unwrap().fragments.len(), 1);
+        policy.remove(peers[0].connection);
+        assert!(
+            policy
+                .frames(&peers[2], &peers[1], &bytes, &peers)
+                .is_empty()
+        );
+        assert!(
+            policy
+                .frames(&peers[2], &peers[1], &part, &peers)
+                .is_empty()
+        );
         let state = policy.state.lock().unwrap();
         assert!(state.flows.is_empty() && state.fragments.is_empty());
         drop(state);
