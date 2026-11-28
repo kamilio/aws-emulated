@@ -1183,7 +1183,7 @@ fn read_or_modify(app: &App, ctx: &Context, action: &str, input: &Value) -> Resu
                 | "instanceInitiatedShutdownBehavior" => {
                     json!({"instanceId":id,field:{"value":attrs[field]}})
                 }
-                "sourceDestCheck" => {
+                "sourceDestCheck" | "groupSet" => {
                     let interface = instance["networkInterfaceSet"]
                         .as_array()
                         .and_then(|interfaces| interfaces.first())
@@ -1196,15 +1196,19 @@ fn read_or_modify(app: &App, ctx: &Context, action: &str, input: &Value) -> Resu
                             )
                         })
                         .transpose()?;
-                    let check = interface
+                    let value = interface
                         .as_ref()
                         .map_or(&instance[field], |interface| &interface[field]);
-                    json!({"instanceId":id,field:{"value":check}})
+                    if field == "groupSet" {
+                        json!({"instanceId":id,field:value})
+                    } else {
+                        json!({"instanceId":id,field:{"value":value}})
+                    }
                 }
                 "instanceType" | "rootDeviceName" | "ebsOptimized" | "enaSupport" => {
                     json!({"instanceId":id,field:{"value":instance[field]}})
                 }
-                "groupSet" | "blockDeviceMapping" => {
+                "blockDeviceMapping" => {
                     json!({"instanceId":id,field:instance[field]})
                 }
                 _ => return Err(Error::unsupported(field)),

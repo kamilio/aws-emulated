@@ -1451,6 +1451,22 @@ fn selected(
             .map(|id| load(db, ctx, kind, id))
             .collect::<Result<Vec<_>, _>>()?
     };
+    if kind == "instance" {
+        for row in &mut rows {
+            if let Some(interface) = row["networkInterfaceSet"]
+                .as_array()
+                .and_then(|interfaces| interfaces.first())
+            {
+                row["groupSet"] = load(
+                    db,
+                    ctx,
+                    "network-interface",
+                    text(interface, "networkInterfaceId"),
+                )?["groupSet"]
+                    .clone();
+            }
+        }
+    }
     for filter in indexed(input, "Filter") {
         let name = required(&filter, "Name")?;
         let patterns = values(&filter, "Value")
@@ -1537,6 +1553,8 @@ fn selected(
             "status" => "status",
             "description" => "description",
             "interface-type" => "interfaceType",
+            "instance.group-id" if kind == "instance" => "groupId",
+            "instance.group-name" if kind == "instance" => "groupName",
             "group-id" => "groupId",
             "group-name" => "groupName",
             "cidr" | "cidr-block" => "cidrBlock",
@@ -1619,12 +1637,12 @@ fn selected(
                 vec![text(&row["instanceState"], "name").to_owned()]
             } else if key == "monitoring.state" {
                 vec![text(&row["monitoring"], "state").to_owned()]
-            } else if key == "groupId" && row.get("groupSet").is_some() {
+            } else if matches!(key, "groupId" | "groupName") && row.get("groupSet").is_some() {
                 row["groupSet"]
                     .as_array()
                     .into_iter()
                     .flatten()
-                    .map(|group| text(group, "groupId").to_owned())
+                    .map(|group| text(group, key).to_owned())
                     .collect()
             } else if key.starts_with("association.") || key.starts_with("attachment.") {
                 let (collection, field) = match key {
