@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 mod auth;
 mod endpoints;
+mod rbac;
 mod replication;
 mod runtime;
 mod scaling;
@@ -144,6 +145,9 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
         "AddTagsToResource" | "RemoveTagsFromResource" | "ListTagsForResource" => {
             let (kind, name) = resource(ctx, required(input, "ResourceName")?)?;
             let mut doc = load(&tx, ctx, kind, name)?;
+            if kind == "user" && name == "default" && action != "ListTagsForResource" {
+                return Err(invalid("The built-in default user cannot be modified"));
+            }
             let mut current: BTreeMap<String, String> =
                 serde_json::from_value(doc["Tags"].clone())?;
             if action == "AddTagsToResource" {
@@ -196,6 +200,8 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
             }
             json!({"TagList":current.into_iter().map(|(k,v)|json!({"Key":k,"Value":v})).collect::<Vec<_>>()})
         }
+        "DescribeUsers" | "DescribeUserGroups" | "CreateUserGroup" | "ModifyUserGroup"
+        | "DeleteUserGroup" | "DeleteUser" => rbac::handle(&tx, ctx, action, input, false)?,
         _ => return Err(Error::unsupported(action)),
     };
     tx.commit()?;
@@ -358,6 +364,9 @@ fn network(db: &Connection, ctx: &Context, kind: &str, id: &str) -> Result<Value
     .map_err(Into::into)
 }
 fn load(db: &Connection, ctx: &Context, kind: &str, name: &str) -> Result<Value, Error> {
+    if kind == "user" && name == "default" {
+        return Ok(rbac::default_user(ctx));
+    }
     if kind == "parametergroup" && name == "default.redis7" {
         return Ok(default_group(ctx));
     }
@@ -365,6 +374,8 @@ fn load(db: &Connection, ctx: &Context, kind: &str, name: &str) -> Result<Value,
     let doc = doc.ok_or_else(|| {
         let mut error = Error::new(
             match kind {
+                "user" => "UserNotFound",
+                "usergroup" => "UserGroupNotFound",
                 "cluster" => "CacheClusterNotFound",
                 "replicationgroup" => "ReplicationGroupNotFoundFault",
                 "parametergroup" => "CacheParameterGroupNotFound",
@@ -381,6 +392,8 @@ fn absent(db: &Connection, ctx: &Context, kind: &str, name: &str) -> Result<(), 
     match load(db, ctx, kind, name) {
         Ok(_) => Err(Error::new(
             match kind {
+                "user" => "UserAlreadyExists",
+                "usergroup" => "UserGroupAlreadyExists",
                 "cluster" => "CacheClusterAlreadyExists",
                 "replicationgroup" => "ReplicationGroupAlreadyExists",
                 "parametergroup" => "CacheParameterGroupAlreadyExists",
@@ -438,7 +451,7 @@ fn resource<'a>(ctx: &Context, value: &'a str) -> Result<(&'a str, &'a str), Err
         .ok_or_else(|| invalid("ARN must belong to this account and region"))?;
     if !matches!(
         kind,
-        "cluster" | "subnetgroup" | "parametergroup" | "replicationgroup"
+        "cluster" | "subnetgroup" | "parametergroup" | "replicationgroup" | "user" | "usergroup"
     ) || name.is_empty()
     {
         return Err(invalid("Invalid ElastiCache ARN"));

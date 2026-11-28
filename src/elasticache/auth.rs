@@ -56,6 +56,20 @@ pub(super) fn modify(
         return Ok(());
     }
     let strategy = text(input, "AuthTokenUpdateStrategy").unwrap_or("ROTATE");
+    if clusters
+        .first()
+        .is_some_and(|doc| doc["Local"].get("Rbac").is_some())
+    {
+        if strategy == "DELETE"
+            && group["UserGroupIds"]
+                .as_array()
+                .is_some_and(|v| !v.is_empty())
+            && input.get("AuthToken").is_none()
+        {
+            return Ok(());
+        }
+        return Err(Error::unsupported("AUTH tokens on RBAC-managed groups"));
+    }
     if strategy == "DELETE" {
         return Err(Error::unsupported(
             "ElastiCache AUTH deletion requires RBAC user groups",

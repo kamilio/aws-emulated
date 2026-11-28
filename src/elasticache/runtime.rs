@@ -61,6 +61,55 @@ impl Caches {
         }
         Ok(())
     }
+    fn child_command(&self) -> Command {
+        let mut cmd = Command::new(&self.executable);
+        cmd.kill_on_drop(true);
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::process::CommandExt;
+            let parent = nix::unistd::getpid();
+            unsafe {
+                cmd.as_std_mut().pre_exec(move || {
+                    nix::sys::prctl::set_pdeathsig(nix::sys::signal::Signal::SIGTERM)
+                        .map_err(std::io::Error::from)?;
+                    if nix::unistd::getppid() != parent {
+                        return Err(std::io::Error::from(nix::errno::Errno::ECHILD));
+                    }
+                    Ok(())
+                });
+            }
+        }
+        cmd
+    }
+    pub(super) async fn validate_acl(&self, user: &Value) -> Result<(), Error> {
+        self.version().await?;
+        let doc = json!({"Local":{"Id":uuid::Uuid::new_v4().to_string()}});
+        let directory = self.directory(&doc)?;
+        private_directory(&directory).map_err(runtime_error)?;
+        let result=async {
+            let rules=super::rbac::rules(user)?.into_iter().map(|v|json!(v).to_string()).collect::<Vec<_>>().join(" ");
+            // Use the pinned native engine's ACL parser, including command and
+            // selector validation. This process has no network listener or data.
+            fs::write(directory.join("redis.conf"),format!("port 0\nunixsocket admin.sock\nunixsocketperm 700\nsave \"\"\nappendonly no\nuser validation {rules}\n")).map_err(runtime_error)?;
+            let log=OpenOptions::new().create(true).append(true).open(directory.join("redis.log")).map_err(runtime_error)?;
+            let mut child=self.child_command().arg(directory.join("redis.conf")).current_dir(&directory).stdin(Stdio::null()).stdout(log.try_clone().map_err(runtime_error)?).stderr(log).spawn().map_err(runtime_error)?;
+            let result=async {
+                for _ in 0..100 {
+                    if child.try_wait().map_err(runtime_error)?.is_some() {
+                        let log=fs::read_to_string(directory.join("redis.log")).map_err(runtime_error)?;
+                        return Err(if log.contains("Error in user declaration") || log.contains("Error loading ACL rule") {invalid("Redis rejected AccessString: invalid ACL rule, command, category or selector")}else{runtime_error("Redis ACL validation failed to start")});
+                    }
+                    if command(self,&doc,&["PING".into()]).await.is_ok(){return Ok(());}
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(runtime_error("Redis ACL validation timed out"))
+            }.await;
+            stop_child(&mut child).await;
+            result
+        }.await;
+        fs::remove_dir_all(directory).map_err(runtime_error)?;
+        result
+    }
     pub(super) async fn start(
         &self,
         store: &Store,
@@ -104,7 +153,9 @@ impl Caches {
                 config.push_str(&format!("{key} {}\n", json!(value)));
             }
         }
-        if let Some(token) = text(&doc["Local"], "AuthToken") {
+        if doc["Local"].get("Rbac").is_some() {
+            config.push_str(&super::rbac::config(store, doc)?);
+        } else if let Some(token) = text(&doc["Local"], "AuthToken") {
             config.push_str("user default on ~* &* +@all");
             for accepted in super::auth::tokens(doc) {
                 config.push_str(&format!(" >{accepted}"));
@@ -132,28 +183,12 @@ impl Caches {
             .append(true)
             .open(directory.join("redis.log"))
             .map_err(runtime_error)?;
-        let mut cmd = Command::new(&self.executable);
-        cmd.kill_on_drop(true)
-            .arg(directory.join("redis.conf"))
+        let mut cmd = self.child_command();
+        cmd.arg(directory.join("redis.conf"))
             .current_dir(&directory)
             .stdin(Stdio::null())
             .stdout(log.try_clone().map_err(runtime_error)?)
             .stderr(log);
-        #[cfg(target_os = "linux")]
-        {
-            use std::os::unix::process::CommandExt;
-            let parent = nix::unistd::getpid();
-            unsafe {
-                cmd.as_std_mut().pre_exec(move || {
-                    nix::sys::prctl::set_pdeathsig(nix::sys::signal::Signal::SIGTERM)
-                        .map_err(std::io::Error::from)?;
-                    if nix::unistd::getppid() != parent {
-                        return Err(std::io::Error::from(nix::errno::Errno::ECHILD));
-                    }
-                    Ok(())
-                });
-            }
-        }
         let mut child = cmd.spawn().map_err(runtime_error)?;
         let pid = child
             .id()
@@ -437,13 +472,23 @@ pub(super) async fn command(
         .await
         .map_err(runtime_error)?;
         let mut reader = BufReader::new(socket);
+        let mut credentials = vec![];
+        if let Some(password) = text(&doc["Local"]["Rbac"], "ControlPassword") {
+            credentials.push(vec![
+                "AUTH".into(),
+                super::rbac::CONTROL.into(),
+                password.into(),
+            ]);
+        }
         let tokens = super::auth::control_tokens(doc);
-        if !tokens.is_empty() {
+        let required_auth = !tokens.is_empty();
+        credentials.extend(tokens.into_iter().map(|token| vec!["AUTH".into(), token]));
+        if !credentials.is_empty() {
             let mut authenticated = false;
-            for token in tokens {
+            for request_args in credentials {
                 reader
                     .get_mut()
-                    .write_all(&request(&["AUTH".into(), token]))
+                    .write_all(&request(&request_args))
                     .await
                     .map_err(runtime_error)?;
                 let mut response = String::new();
@@ -456,7 +501,7 @@ pub(super) async fn command(
                     break;
                 }
             }
-            if !authenticated {
+            if !authenticated && required_auth {
                 return Err(runtime_error("Redis control authentication failed"));
             }
         }
@@ -530,6 +575,19 @@ pub async fn dispatch(
             | "DecreaseReplicaCount"
     ) {
         return super::replication::dispatch(store, caches, &mut live, ctx, action, input).await;
+    }
+    if matches!(
+        action,
+        "CreateUser"
+            | "ModifyUser"
+            | "DeleteUser"
+            | "DescribeUsers"
+            | "CreateUserGroup"
+            | "ModifyUserGroup"
+            | "DeleteUserGroup"
+            | "DescribeUserGroups"
+    ) {
+        return super::rbac::dispatch(store, caches, &mut live, ctx, action, input).await;
     }
     match action {
         "CreateCacheCluster" => {

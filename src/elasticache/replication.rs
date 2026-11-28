@@ -288,6 +288,7 @@ async fn reconcile_group(
     bind_endpoints(caches, &group).await?;
     super::transport::reconcile(store, caches, live, &mut group).await?;
     super::auth::reconcile(store, caches, live, &mut group).await?;
+    super::rbac::reconcile(store, caches, live, &mut group).await?;
     let current = required(&group["Local"], "Primary")?.to_owned();
     let primary = load(&*store.lock()?, &ctx, "cluster", &current)?;
     if names.len() > 1
@@ -420,7 +421,8 @@ pub(super) async fn dispatch(
             let mut group = {
                 let mut db = store.lock()?;
                 let tx = db.transaction()?;
-                let group = create(&tx, ctx, input)?;
+                let mut group = create(&tx, ctx, input)?;
+                super::rbac::create(&tx, ctx, &mut group, input)?;
                 save(
                     &tx,
                     ctx,
@@ -629,7 +631,8 @@ fn create(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error>
             {
                 base[key] = value.clone();
             }
-            _ if key.starts_with("PreferredCacheClusterAZs.AvailabilityZone.") => {}
+            _ if key.starts_with("PreferredCacheClusterAZs.AvailabilityZone.")
+                || key.starts_with("UserGroupIds.member.") => {}
             _ => {
                 return Err(Error::unsupported(&format!(
                     "ElastiCache CreateReplicationGroup {key}"
@@ -721,8 +724,11 @@ fn modify(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error>
             | "ApplyImmediately"
             | "AuthToken"
             | "AuthTokenUpdateStrategy"
+            | "RemoveUserGroups"
             | "TransitEncryptionEnabled"
             | "TransitEncryptionMode" => {}
+            _ if key.starts_with("UserGroupIdsToAdd.member.")
+                || key.starts_with("UserGroupIdsToRemove.member.") => {}
             "ReplicationGroupDescription" => {
                 group["Description"] = json!(description(input, key)?);
             }
@@ -791,6 +797,7 @@ fn modify(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error>
         ));
     }
     super::transport::modify(&mut group, &mut clusters, input)?;
+    super::rbac::modify(db, ctx, &mut group, &mut clusters, input)?;
     super::auth::modify(&mut group, &mut clusters, input)?;
     for doc in clusters {
         save(db, ctx, "cluster", required(&doc, "CacheClusterId")?, &doc)?;
