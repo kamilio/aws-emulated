@@ -131,29 +131,30 @@ impl Network {
         let worker_id = id.clone();
         let worker = tokio::spawn(async move {
             let run = async {
-                let (mut capture, _) = capture.accept().await?;
-                let (mut upstream, _) = upstream.accept().await?;
-                let (mut incoming, _) = incoming.accept().await?;
+                let (mut captured, _) = capture.accept().await?;
+                let (mut backend, _) = upstream.accept().await?;
+                let (mut guest, _) = incoming.accept().await?;
+                drop((capture, upstream, incoming));
                 // A separate reader keeps partial TCP frames intact when a
                 // packet arrives for the NIC while capture is still reading.
                 let reader = async {
                     loop {
-                        let length = capture.read_u32().await? as usize;
+                        let length = captured.read_u32().await? as usize;
                         if !(14..=65550).contains(&length) {
                             return Err(std::io::Error::other(
                                 "Invalid QEMU Ethernet frame length",
                             ));
                         }
                         let mut packet = vec![0; length];
-                        capture.read_exact(&mut packet).await?;
+                        captured.read_exact(&mut packet).await?;
                         if !forward(&peers, &source, &packet) {
-                            send(&mut upstream, &packet).await?;
+                            send(&mut backend, &packet).await?;
                         }
                     }
                 };
                 let writer = async {
                     while let Some(packet) = receiver.recv().await {
-                        send(&mut incoming, &packet).await?;
+                        send(&mut guest, &packet).await?;
                     }
                     Ok::<(), std::io::Error>(())
                 };
@@ -288,6 +289,14 @@ mod tests {
         packet[26..30].copy_from_slice(&source.address.octets());
         packet[30..34].copy_from_slice(&destination.octets());
         packet[34..42].copy_from_slice(&[0xc0, 0x00, 0x1f, 0x91, 0, 8, 0, 0]);
+        let mut sum = packet[14..34]
+            .chunks_exact(2)
+            .map(|word| u16::from_be_bytes([word[0], word[1]]) as u32)
+            .sum::<u32>();
+        while sum >> 16 != 0 {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        packet[24..26].copy_from_slice(&(!(sum as u16)).to_be_bytes());
         packet
     }
 
