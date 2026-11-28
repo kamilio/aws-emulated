@@ -9,6 +9,10 @@ variable "endpoint" { type = string }
 variable "environment" { default = "development" }
 variable "auto_create_topics" { default = true }
 variable "broker_count" { default = 2 }
+variable "configuration_overrides" {
+  type    = map(string)
+  default = {}
+}
 variable "enable_storage_autoscaling" { default = false }
 variable "scaling_max_capacity" { default = 30 }
 variable "scaling_target_value" { default = 70 }
@@ -68,14 +72,14 @@ module "cluster" {
       principals = [{ type = "AWS", identifiers = ["arn:aws:iam::000000000000:root"] }]
     }
   }
-  configuration_server_properties = {
+  configuration_server_properties = merge({
     "auto.create.topics.enable"  = tostring(var.auto_create_topics)
     "default.replication.factor" = "1"
     "num.partitions"             = "3"
     "log.retention.hours"        = "168"
     "log.retention.bytes"        = "67108864"
     "message.max.bytes"          = "2097152"
-  }
+  }, var.configuration_overrides)
   tags = { Environment = var.environment }
 }
 output "bootstrap_brokers_tls" { value = module.cluster.bootstrap_brokers_tls }
