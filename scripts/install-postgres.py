@@ -38,7 +38,7 @@ def main():
         wrappers = root / 'bin'
         wrappers.mkdir(exist_ok=True)
         preamble = '#!/bin/sh\npostgres_runtime="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"\nexport LD_LIBRARY_PATH="$postgres_runtime/usr/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"\n'
-        for name in ['postgres', 'initdb', 'psql', 'createdb', 'pg_isready']:
+        for name in ['postgres', 'initdb', 'psql', 'createdb', 'pg_isready', 'pg_basebackup', 'pg_verifybackup']:
             wrapper = wrappers / name
             wrapper.write_text(preamble + 'exec "$postgres_runtime/usr/lib/postgresql/16/bin/' + name + '" "$@"\n')
             wrapper.chmod(0o755)

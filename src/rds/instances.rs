@@ -17,6 +17,8 @@ use tokio::{
 #[cfg(all(feature = "secretsmanager", feature = "kms"))]
 mod credentials;
 
+mod snapshots;
+
 /// PostgreSQL runtime settings and owned child processes.
 pub struct Databases {
     bin: PathBuf,
@@ -152,6 +154,7 @@ impl Databases {
                 save_instance(store, &ctx, &document)?;
             }
         }
+        snapshots::recover(store, self).await?;
         Ok(())
     }
     pub async fn stop_all(&self) {
@@ -303,7 +306,7 @@ impl Databases {
         } else {
             "hostssl"
         };
-        replace_configuration(&data.join("pg_hba.conf"),format!("local all all trust\nhost all rdsadmin 0.0.0.0/0 reject\nhost all rdsadmin ::/0 reject\n{transport} all all 0.0.0.0/0 scram-sha-256\n{transport} all all ::/0 scram-sha-256\n").as_bytes())?;
+        replace_configuration(&data.join("pg_hba.conf"),format!("local all all trust\nlocal replication rdsadmin trust\nhost all rdsadmin 0.0.0.0/0 reject\nhost all rdsadmin ::/0 reject\n{transport} all all 0.0.0.0/0 scram-sha-256\n{transport} all all ::/0 scram-sha-256\n").as_bytes())?;
         Ok(())
     }
     async fn reload(&self, document: &Value) -> Result<(), Error> {
@@ -433,6 +436,9 @@ pub async fn dispatch(
 ) -> Result<Value, Error> {
     let mut live = databases.children.lock().await;
     match action {
+        "CreateDBSnapshot" | "DeleteDBSnapshot" => {
+            snapshots::dispatch(store, databases, ctx, action, input).await
+        }
         "ModifyDBParameterGroup" | "ResetDBParameterGroup" => {
             let result = {
                 let mut db = store.lock()?;
@@ -762,6 +768,7 @@ pub async fn dispatch(
             }
             let name = instance_name(ctx, required(input, "DBInstanceIdentifier")?)?;
             let mut document = load(&*store.lock()?, ctx, "db", &name)?;
+            snapshots::guard_source(&*store.lock()?, ctx, &document)?;
             if action == "DeleteDBInstance" {
                 if document["DeletionProtection"] == true {
                     return Err(invalid("Deletion protection is enabled"));

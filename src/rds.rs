@@ -10,6 +10,7 @@ mod instances;
 pub use instances::{Databases, dispatch};
 mod parameters;
 mod protocol;
+mod snapshots;
 pub use protocol::{respond, router};
 
 /// Handle an RDS Query action. Input keys retain the AWS form field names.
@@ -17,6 +18,9 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
     let mut db = store.lock()?;
     let tx = db.transaction()?;
     let result = match action {
+        "DescribeDBSnapshots" | "DescribeDBSnapshotAttributes" => {
+            snapshots::describe(&tx, ctx, action, input)?
+        }
         "CreateDBSubnetGroup" | "ModifyDBSubnetGroup" => {
             let name = name(input, "DBSubnetGroupName")?;
             let mut document = if action == "CreateDBSubnetGroup" {
@@ -235,6 +239,8 @@ fn load(db: &Connection, ctx: &Context, kind: &str, name: &str) -> Result<Value,
         let mut error = Error::new(
             if kind == "pg" {
                 "DBParameterGroupNotFound"
+            } else if kind == "snapshot" {
+                "DBSnapshotNotFound"
             } else if kind == "db" {
                 "DBInstanceNotFound"
             } else {
@@ -261,6 +267,8 @@ fn absent(db: &Connection, ctx: &Context, kind: &str, name: &str) -> Result<(), 
         Ok(_) => Err(Error::new(
             if kind == "pg" {
                 "DBParameterGroupAlreadyExists"
+            } else if kind == "snapshot" {
+                "DBSnapshotAlreadyExists"
             } else if kind == "db" {
                 "DBInstanceAlreadyExists"
             } else {
@@ -321,7 +329,7 @@ fn resource<'a>(ctx: &Context, value: &'a str) -> Result<(&'a str, &'a str), Err
         .strip_prefix(&prefix)
         .and_then(|v| v.split_once(':'))
         .ok_or_else(|| invalid("Resource ARN does not belong to this account and region"))?;
-    if !matches!(kind, "pg" | "subgrp" | "db") || name.is_empty() {
+    if !matches!(kind, "pg" | "subgrp" | "db" | "snapshot") || name.is_empty() {
         return Err(invalid("Unsupported RDS resource ARN"));
     }
     Ok((kind, name))
@@ -348,7 +356,7 @@ fn name(input: &Value, key: &str) -> Result<String, Error> {
                 }
         })
         || (!subnet && (value.ends_with('-') || value.contains("--")))
-        || value == "default"
+        || (value == "default" && key != "DBSnapshotIdentifier")
     {
         return Err(invalid(format!("Invalid {key}")));
     }
