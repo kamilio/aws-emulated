@@ -166,7 +166,24 @@ fn roles(group: &mut Value) -> Result<(), Error> {
             "replica"
         });
     }
-    group["SnapshottingClusterId"] = json!(primary);
+    let selected = text(&group["Local"], "SnapshottingClusterId")
+        .filter(|name| {
+            group["MemberClusters"]
+                .as_array()
+                .expect("members")
+                .iter()
+                .any(|member| member == *name)
+        })
+        .map(str::to_owned);
+    if let Some(selected) = selected {
+        group["SnapshottingClusterId"] = json!(selected);
+    } else {
+        group["Local"]
+            .as_object_mut()
+            .expect("local state")
+            .remove("SnapshottingClusterId");
+        group["SnapshottingClusterId"] = json!(primary);
+    }
     Ok(())
 }
 
@@ -775,6 +792,15 @@ fn modify(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error>
             "Engine" if value == "redis" => {}
             "EngineVersion" if value == "7.0" || value == "7.0.15" => {}
             "CacheNodeType" if value == &group["CacheNodeType"] => {}
+            "SnapshottingClusterId" => {
+                let name = required(input, key)?.to_lowercase();
+                load(db, ctx, "cluster", &name)?;
+                if !clusters.iter().any(|doc| doc["CacheClusterId"] == name) {
+                    return Err(invalid("SnapshottingClusterId must be a member of this replication group"));
+                }
+                group[key] = json!(name);
+                group["Local"][key] = json!(name);
+            }
             "SnapshotRetentionLimit" => {
                 let days = super::automatic::retention(input, &group)?;
                 group[key] = json!(days);

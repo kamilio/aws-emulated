@@ -131,7 +131,7 @@ pub(super) fn schedule(store: &Store, now: DateTime<Utc>) -> Result<(), Error> {
         } else {
             (
                 "ReplicationGroupId",
-                load(&tx, &ctx, "cluster", required(&doc["Local"], "Primary")?)?,
+                load(&tx, &ctx, "cluster", required(&doc, "SnapshottingClusterId")?)?,
             )
         };
         if source["CacheClusterStatus"] != "available" {
@@ -150,8 +150,7 @@ pub(super) fn schedule(store: &Store, now: DateTime<Utc>) -> Result<(), Error> {
             &uuid::Uuid::new_v4().simple().to_string()[..8]
         );
         let mut snapshot =
-            snapshots::create(&tx, &ctx, &json!({"SnapshotName":name,key:doc[key]}))?;
-        snapshot["SnapshotSource"] = json!("automated");
+            snapshots::create(&tx, &ctx, &json!({"SnapshotName":name,key:doc[key]}), true)?;
         snapshot["Tags"] = doc["Tags"].clone();
         snapshot["Local"]["AutomaticOwner"] = doc["ARN"].clone();
         snapshot["Local"]["AutomaticOwnerCreated"] = created(&doc).clone();

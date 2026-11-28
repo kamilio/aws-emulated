@@ -41,7 +41,12 @@ fn validate_fields(input: &Value, allowed: &[&str]) -> Result<(), Error> {
     }
     Ok(())
 }
-pub(super) fn create(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
+pub(super) fn create(
+    db: &Connection,
+    ctx: &Context,
+    input: &Value,
+    automatic: bool,
+) -> Result<Value, Error> {
     validate_fields(
         input,
         &["SnapshotName", "CacheClusterId", "ReplicationGroupId"],
@@ -62,7 +67,16 @@ pub(super) fn create(db: &Connection, ctx: &Context, input: &Value) -> Result<Va
                 ));
             }
             (
-                load(db, ctx, "cluster", required(&group["Local"], "Primary")?)?,
+                load(
+                    db,
+                    ctx,
+                    "cluster",
+                    if automatic {
+                        required(&group, "SnapshottingClusterId")?
+                    } else {
+                        required(&group["Local"], "Primary")?
+                    },
+                )?,
                 Some(group),
             )
         }
@@ -85,7 +99,7 @@ pub(super) fn create(db: &Connection, ctx: &Context, input: &Value) -> Result<Va
             "Snapshots do not support cache.t1.micro",
         ));
     }
-    let mut doc = json!({"SnapshotName":name,"SnapshotStatus":"creating","SnapshotSource":"manual","ARN":arn(ctx,"snapshot",&name),"Tags":tags(input)?,"Local":{"Id":uuid::Uuid::new_v4().to_string(),"SourceId":cluster["Local"]["Id"],"SourceCluster":cluster["CacheClusterId"]}});
+    let mut doc = json!({"SnapshotName":name,"SnapshotStatus":"creating","SnapshotSource":if automatic {"automated"}else{"manual"},"ARN":arn(ctx,"snapshot",&name),"Tags":tags(input)?,"Local":{"Id":uuid::Uuid::new_v4().to_string(),"SourceId":cluster["Local"]["Id"],"SourceCluster":cluster["CacheClusterId"]}});
     for key in [
         "ReplicationGroupId",
         "Engine",
@@ -115,7 +129,11 @@ pub(super) fn create(db: &Connection, ctx: &Context, input: &Value) -> Result<Va
         doc["NumNodeGroups"] = json!(1);
         doc["AutomaticFailover"] = group["AutomaticFailover"].clone();
         node["NodeGroupId"] = json!("0001");
-        node["NodeGroupConfiguration"] = json!({"NodeGroupId":"0001","PrimaryAvailabilityZone":cluster["PreferredAvailabilityZone"],"ReplicaCount":group["MemberClusters"].as_array().expect("members").len()-1});
+        let primary_zone = group["NodeGroups"][0]["NodeGroupMembers"]
+            .as_array().expect("members").iter()
+            .find(|member| member["CacheClusterId"] == group["Local"]["Primary"])
+            .ok_or_else(|| Error::internal("Snapshot group has no primary member"))?["PreferredAvailabilityZone"].clone();
+        node["NodeGroupConfiguration"] = json!({"NodeGroupId":"0001","PrimaryAvailabilityZone":primary_zone,"ReplicaCount":group["MemberClusters"].as_array().expect("members").len()-1});
     } else {
         doc["CacheClusterId"] = cluster["CacheClusterId"].clone();
     }
@@ -123,6 +141,7 @@ pub(super) fn create(db: &Connection, ctx: &Context, input: &Value) -> Result<Va
     save(db, ctx, "snapshot", &name, &doc)?;
     Ok(doc)
 }
+
 pub(super) fn describe(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
     validate_fields(
         input,
@@ -220,7 +239,7 @@ pub(super) fn prepare_final(
     } else {
         "ReplicationGroupId"
     };
-    let snapshot = create(db, ctx, &json!({"SnapshotName":name,key:doc[key]}))?;
+    let snapshot = create(db, ctx, &json!({"SnapshotName":name,key:doc[key]}), false)?;
     doc["Local"]["FinalSnapshot"] = json!({"Name":name,"Id":snapshot["Local"]["Id"]});
     Ok(())
 }
@@ -308,7 +327,7 @@ pub(super) async fn dispatch(
         let mut db = store.lock()?;
         let tx = db.transaction()?;
         let doc = match action {
-            "CreateSnapshot" => create(&tx, ctx, input)?,
+            "CreateSnapshot" => create(&tx, ctx, input, false)?,
             "CopySnapshot" => {
                 validate_fields(input, &["SourceSnapshotName", "TargetSnapshotName"])?;
                 let name = name(input, "TargetSnapshotName")?;
