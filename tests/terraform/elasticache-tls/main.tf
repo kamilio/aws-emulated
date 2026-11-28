@@ -11,6 +11,10 @@ variable "auth_token" {
 }
 variable "auth_strategy" { default = "ROTATE" }
 variable "tls_mode" { default = "required" }
+variable "user_group_ids" {
+  type    = list(string)
+  default = null
+}
 provider "aws" {
   region                      = "us-east-1"
   access_key                  = "test"
@@ -42,6 +46,7 @@ resource "aws_elasticache_replication_group" "cache" {
   transit_encryption_mode    = var.tls_mode
   auth_token                 = var.auth_token
   auth_token_update_strategy = var.auth_strategy
+  user_group_ids             = var.user_group_ids
   parameter_group_name       = aws_elasticache_parameter_group.cache.name
   apply_immediately          = true
   snapshot_retention_limit   = 0
