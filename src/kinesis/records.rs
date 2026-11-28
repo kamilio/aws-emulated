@@ -123,6 +123,17 @@ pub(super) fn iterator(
     stream: &Stream,
     input: &Value,
 ) -> Result<Value, Error> {
+    let after = starting_position(db, stream, input)?;
+    Ok(
+        json!({"ShardIterator":token(db,ctx,"iterator",json!({"StreamARN":stream.doc["StreamARN"],"id":stream.id,"shard":required(input,"ShardId")?,"after":after}))?}),
+    )
+}
+
+pub(super) fn starting_position(
+    db: &Connection,
+    stream: &Stream,
+    input: &Value,
+) -> Result<i64, Error> {
     let shard = required(input, "ShardId")?;
     let exists: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM kinesis_shards WHERE stream=?1 AND shard=?2)",
@@ -153,7 +164,8 @@ pub(super) fn iterator(
             let seq = parse_sequence(required(input, "StartingSequenceNumber")?)?;
             let exists:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM kinesis_records WHERE stream=?1 AND shard=?2 AND seq=?3)",params![stream.id,shard,seq],|r|r.get(0))?;
             let start: String = db.query_row("SELECT json_extract(document,'$.SequenceNumberRange.StartingSequenceNumber') FROM kinesis_shards WHERE stream=?1 AND shard=?2", params![stream.id,shard], |r|r.get(0))?;
-            if !exists && seq != parse_sequence(&start)? {
+            // Zero is the local checkpoint before any record, including an empty child shard.
+            if !exists && seq != 0 && seq != parse_sequence(&start)? {
                 return Err(invalid(
                     "Sequence number does not belong to a retained record or shard starting position",
                 ));
@@ -178,9 +190,7 @@ pub(super) fn iterator(
         }
         _ => return Err(invalid("Invalid ShardIteratorType")),
     };
-    Ok(
-        json!({"ShardIterator":token(db,ctx,"iterator",json!({"StreamARN":stream.doc["StreamARN"],"id":stream.id,"shard":shard,"after":after}))?}),
-    )
+    Ok(after)
 }
 pub(super) fn get(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
     let mut saved = untoken(db, ctx, "iterator", required(input, "ShardIterator")?)?;
@@ -199,6 +209,24 @@ pub(super) fn get(db: &Connection, ctx: &Context, input: &Value) -> Result<Value
         .as_i64()
         .ok_or_else(|| Error::internal("Invalid saved iterator"))?;
     let shard = required(&saved, "shard")?.to_owned();
+    let (mut result, position) = read(db, &stream, &shard, after, limit, 10 * 1024 * 1024)?;
+    saved["after"] = json!(position);
+    result["NextShardIterator"] = if result.get("ChildShards").is_some() {
+        Value::Null
+    } else {
+        json!(token(db, ctx, "iterator", saved)?)
+    };
+    Ok(result)
+}
+
+pub(super) fn read(
+    db: &Connection,
+    stream: &Stream,
+    shard: &str,
+    after: i64,
+    limit: u64,
+    max_bytes: usize,
+) -> Result<(Value, i64), Error> {
     let cutoff = now() - stream.doc["RetentionPeriodHours"].as_f64().unwrap_or(24.0) * 3600.0;
     db.execute(
         "DELETE FROM kinesis_records WHERE stream=?1 AND arrival<?2",
@@ -214,7 +242,7 @@ pub(super) fn get(db: &Connection, ctx: &Context, input: &Value) -> Result<Value
         let data: Vec<u8> = row.get(2)?;
         let key: String = row.get(1)?;
         size += data.len() + key.len();
-        if size > 10 * 1024 * 1024 {
+        if size > max_bytes && !records.is_empty() {
             break;
         }
         position = row.get(0)?;
@@ -241,12 +269,13 @@ pub(super) fn get(db: &Connection, ctx: &Context, input: &Value) -> Result<Value
             let parents: Vec<_> = ["ParentShardId","AdjacentParentShardId"].into_iter().filter_map(|key|s.get(key).cloned()).collect();
             json!({"ShardId":s["ShardId"],"ParentShards":parents,"HashKeyRange":s["HashKeyRange"]})
         }).collect();
-        return Ok(
-            json!({"Records":records,"NextShardIterator":null,"ChildShards":children,"MillisBehindLatest":0}),
-        );
+        return Ok((
+            json!({"Records":records,"ChildShards":children,"MillisBehindLatest":0}),
+            position,
+        ));
     }
-    saved["after"] = json!(position);
-    Ok(
-        json!({"Records":records,"NextShardIterator":token(db,ctx,"iterator",saved)?,"MillisBehindLatest":((latest-arrival).max(0.0)*1000.0) as u64}),
-    )
+    Ok((
+        json!({"Records":records,"MillisBehindLatest":((latest-arrival).max(0.0)*1000.0) as u64}),
+        position,
+    ))
 }

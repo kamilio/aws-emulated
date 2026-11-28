@@ -86,7 +86,10 @@ impl Store {
             CREATE INDEX IF NOT EXISTS kinesis_records_stream_shard ON kinesis_records(stream,shard,seq);
             CREATE INDEX IF NOT EXISTS kinesis_records_retention ON kinesis_records(stream,arrival);
             CREATE TABLE IF NOT EXISTS kinesis_tokens (token TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,kind TEXT NOT NULL,document TEXT NOT NULL,expires REAL NOT NULL);
-            CREATE INDEX IF NOT EXISTS kinesis_tokens_expiry ON kinesis_tokens(expires);")?;
+            CREATE INDEX IF NOT EXISTS kinesis_tokens_expiry ON kinesis_tokens(expires);
+            CREATE TABLE IF NOT EXISTS kinesis_consumers(id INTEGER PRIMARY KEY AUTOINCREMENT,stream INTEGER NOT NULL REFERENCES kinesis_streams(id) ON DELETE CASCADE,name TEXT NOT NULL,arn TEXT NOT NULL UNIQUE,document TEXT NOT NULL,tags TEXT NOT NULL,UNIQUE(stream,name));
+            CREATE TABLE IF NOT EXISTS kinesis_subscriptions(consumer TEXT NOT NULL REFERENCES kinesis_consumers(arn) ON DELETE CASCADE,stream INTEGER NOT NULL,shard TEXT NOT NULL,token TEXT NOT NULL,created REAL NOT NULL,PRIMARY KEY(consumer,shard),FOREIGN KEY(stream,shard) REFERENCES kinesis_shards(stream,shard) ON DELETE CASCADE);
+            DELETE FROM kinesis_subscriptions;")?;
         #[cfg(feature = "kinesis")]
         if !connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('kinesis_shards') WHERE name='created')",

@@ -86,7 +86,7 @@ fn from_cbor(value: Cbor, depth: usize) -> Result<Value, Error> {
         _ => return Err(malformed("Unsupported CBOR value")),
     })
 }
-fn encode(value: Value, key: &str, records: bool) -> Result<Cbor, Error> {
+pub(super) fn encode(value: Value, key: &str, records: bool) -> Result<Cbor, Error> {
     if key.ends_with("Timestamp")
         && let Some(number) = value.as_f64()
     {

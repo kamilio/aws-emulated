@@ -1,7 +1,9 @@
 //! Persistent Kinesis streams and ordered shard records.
 mod cbor;
+mod consumers;
 mod records;
 mod resharding;
+mod subscription;
 use crate::{Context, Error, Store};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Map, Value, json};
@@ -32,7 +34,7 @@ pub fn router(
 
 /// Serve both Kinesis wire encodings with the same credential and operation handling.
 pub fn http(
-    store: &Store,
+    store: &std::sync::Arc<Store>,
     ctx: &Context,
     method: &axum::http::Method,
     uri: &axum::http::Uri,
@@ -57,13 +59,23 @@ pub fn http(
         };
         let mut ctx = ctx.clone();
         ctx.resolve_credentials(store, headers, uri)?;
-        handle(store, &ctx, action, &input)
+        if action == "SubscribeToShard" {
+            return subscription::subscribe(store.clone(), &ctx, &input, binary);
+        }
+        let value = handle(store, &ctx, action, &input)?;
+        Ok(if binary {
+            cbor::respond(action, Ok(value))
+        } else {
+            respond(Ok(value))
+        })
     })();
-    if binary {
-        cbor::respond(action, result)
-    } else {
-        respond(result)
-    }
+    result.unwrap_or_else(|error| {
+        if binary {
+            cbor::respond(action, Err(error))
+        } else {
+            respond(Err(error))
+        }
+    })
 }
 
 pub fn respond(result: Result<Value, Error>) -> axum::response::Response {
@@ -154,9 +166,15 @@ fn load(db: &Connection, ctx: &Context, input: &Value) -> Result<Stream, Error> 
     let row: Option<(i64, String, String)> = db.query_row("SELECT id,document,tags FROM kinesis_streams WHERE account=?1 AND region=?2 AND name=?3", params![ctx.account,ctx.region,name], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
     let (id, doc, tags) =
         row.ok_or_else(|| Error::new("ResourceNotFoundException", "Stream not found"))?;
+    let mut doc: Value = serde_json::from_str(&doc)?;
+    doc["ConsumerCount"] = json!(db.query_row(
+        "SELECT count(*) FROM kinesis_consumers WHERE stream=?1",
+        [id],
+        |r| r.get::<_, i64>(0)
+    )?);
     Ok(Stream {
         id,
-        doc: serde_json::from_str(&doc)?,
+        doc,
         tags: serde_json::from_str(&tags)?,
     })
 }
@@ -340,6 +358,17 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
         "DescribeLimits" => {
             json!({"ShardLimit":10000,"OpenShardCount":tx.query_row("SELECT count(*) FROM kinesis_shards JOIN kinesis_streams ON stream=id WHERE account=?1 AND region=?2 AND closed IS NULL",params![ctx.account,ctx.region],|r|r.get::<_,i64>(0))?,"OnDemandStreamCount":tx.query_row("SELECT count(*) FROM kinesis_streams WHERE account=?1 AND region=?2 AND json_extract(document,'$.StreamModeDetails.StreamMode')='ON_DEMAND'",params![ctx.account,ctx.region],|r|r.get::<_,i64>(0))?,"OnDemandStreamCountLimit":50})
         }
+        "RegisterStreamConsumer"
+        | "DescribeStreamConsumer"
+        | "DeregisterStreamConsumer"
+        | "ListStreamConsumers" => consumers::handle(&tx, ctx, action, input)?,
+        "TagResource" | "UntagResource" | "ListTagsForResource"
+            if input["ResourceARN"]
+                .as_str()
+                .is_some_and(|v| v.contains("/consumer/")) =>
+        {
+            consumers::handle(&tx, ctx, action, input)?
+        }
         "GetRecords" => records::get(&tx, ctx, input)?,
         "ListShards" => list_shards(&tx, ctx, input)?,
         _ => {
@@ -374,6 +403,20 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                     json!({"StreamDescription":stream.doc})
                 }
                 "DeleteStream" => {
+                    if input
+                        .get("EnforceConsumerDeletion")
+                        .is_some_and(|v| !v.is_boolean())
+                    {
+                        return Err(invalid("Invalid EnforceConsumerDeletion"));
+                    }
+                    if stream.doc["ConsumerCount"].as_u64().unwrap_or(0) > 0
+                        && input["EnforceConsumerDeletion"] != true
+                    {
+                        return Err(Error::new(
+                            "ResourceInUseException",
+                            "Deregister consumers or set EnforceConsumerDeletion",
+                        ));
+                    }
                     tx.execute("DELETE FROM kinesis_streams WHERE id=?1", [stream.id])?;
                     json!({})
                 }
@@ -451,7 +494,6 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                     }
                     json!({"StreamName":stream.doc["StreamName"],"StreamARN":stream.doc["StreamARN"],"CurrentShardLevelMetrics":[],"DesiredShardLevelMetrics":[]})
                 }
-                "ListStreamConsumers" => json!({"Consumers":[]}),
                 _ => return Err(Error::unsupported(&format!("Kinesis {action}"))),
             }
         }
