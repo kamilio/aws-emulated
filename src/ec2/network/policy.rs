@@ -647,6 +647,18 @@ impl Live {
                 .into_iter()
                 .filter(|rule| groups[index].iter().any(|id| rule["groupId"] == *id))
                 .collect();
+            for rule in &mut rules[index] {
+                if rule["referencedGroupInfo"].is_object()
+                    && !peering::refresh_reference(
+                        &db,
+                        &ctx,
+                        &peer.scope.2,
+                        &mut rule["referencedGroupInfo"],
+                    )?
+                {
+                    rule["referencedGroupInfo"] = Value::Null;
+                }
+            }
             if rules[index]
                 .iter()
                 .any(|rule| rule.get("prefixListId").is_some())
@@ -696,7 +708,9 @@ impl Live {
                 && transport_rule(rule, "ipProtocol", packet)
                 && (contains(&rule["cidrIpv4"], address)
                     || ([packet.ip.source, packet.ip.destination] == self.addresses
-                        && self.scopes[0] == self.scopes[1]
+                        && self.scopes[0].1 == self.scopes[1].1
+                        && (self.scopes[0] == self.scopes[1]
+                            || rule["referencedGroupInfo"]["peeringStatus"] == "active")
                         && rule["referencedGroupInfo"].is_object()
                         && rule["referencedGroupInfo"]["userId"]
                             .as_str()
@@ -1151,6 +1165,20 @@ mod tests {
         assert!(!live.sg(1, false, &packet));
         live.rules[1][0]["referencedGroupInfo"] =
             json!({"groupId":"sg-source","userId":live.scopes[0].0,"vpcId":live.scopes[0].2});
+        assert!(live.sg(1, false, &packet));
+        live.scopes[1] = ("234567890123".into(), "us-east-1".into(), "vpc-two".into());
+        assert!(!live.sg(1, false, &packet));
+        live.rules[1][0]["referencedGroupInfo"]["peeringStatus"] = json!("active");
+        assert!(live.sg(1, false, &packet));
+        live.scopes[1].1 = "us-west-2".into();
+        assert!(!live.sg(1, false, &packet));
+        live.scopes[1].1 = "us-east-1".into();
+        live.rules[1][0]["referencedGroupInfo"]["userId"] = json!("234567890123");
+        assert!(!live.sg(1, false, &packet));
+        live.rules[1][0]["referencedGroupInfo"]["userId"] = json!("123456789012");
+        live.rules[1][0]["referencedGroupInfo"]["vpcId"] = json!("vpc-two");
+        assert!(!live.sg(1, false, &packet));
+        live.rules[1][0]["referencedGroupInfo"]["vpcId"] = json!("vpc-one");
         assert!(live.sg(1, false, &packet));
         live.groups[0] = vec!["sg-other".into()];
         assert!(!live.sg(1, false, &packet));

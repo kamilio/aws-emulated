@@ -69,7 +69,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
     elif transport=='icmp':
      with socket.socket(socket.AF_INET,socket.SOCK_RAW,socket.IPPROTO_ICMP) as stream:
       stream.settimeout(3)
-      packet=struct.pack('!BBHHH',8,0,0,1974,1)+payload[:32]
+      packet=struct.pack('!BBHHH',8,0,0,int(query.get('icmp_id',['1974'])[0]),1)+payload[:32]
       packet=packet[:2]+struct.pack('!H',checksum(packet))+packet[4:]
       stream.sendto(packet,(target,0));reply,peer=stream.recvfrom(65535)
      offset=(reply[0]&15)*4
