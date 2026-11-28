@@ -66,8 +66,35 @@ resource "aws_vpc_security_group_egress_rule" "prefix" {
   to_port           = 443
   prefix_list_id    = data.aws_prefix_list.s3.id
 }
+resource "aws_security_group_rule" "legacy_in" {
+  type              = "ingress"
+  security_group_id = aws_security_group.modern.id
+  protocol          = "tcp"
+  from_port         = 8443
+  to_port           = 8443
+  cidr_blocks       = ["10.98.3.0/24", "10.98.4.0/24"]
+  description       = var.description
+}
+resource "aws_security_group_rule" "legacy_out" {
+  type              = "egress"
+  security_group_id = aws_security_group.modern.id
+  protocol          = "tcp"
+  from_port         = 9443
+  to_port           = 9443
+  prefix_list_ids   = [data.aws_prefix_list.s3.id]
+  description       = var.description
+}
+output "legacy_imports" {
+  value = {
+    "aws_security_group_rule.legacy_in"  = "${aws_security_group.modern.id}_ingress_tcp_8443_8443_10.98.3.0/24_10.98.4.0/24"
+    "aws_security_group_rule.legacy_out" = "${aws_security_group.modern.id}_egress_tcp_9443_9443_${data.aws_prefix_list.s3.id}"
+  }
+}
+output "modern_group" { value = aws_security_group.modern.id }
 output "ids" {
   value = {
+    "aws_security_group_rule.legacy_in"             = aws_security_group_rule.legacy_in.id
+    "aws_security_group_rule.legacy_out"            = aws_security_group_rule.legacy_out.id
     "aws_security_group.legacy"                     = aws_security_group.legacy.id
     "aws_vpc_security_group_ingress_rule.ipv4"      = aws_vpc_security_group_ingress_rule.ipv4.id
     "aws_vpc_security_group_ingress_rule.ipv6"      = aws_vpc_security_group_ingress_rule.ipv6.id
