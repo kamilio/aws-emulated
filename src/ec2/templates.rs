@@ -152,6 +152,9 @@ fn validate_data(db: &Connection, ctx: &Context, data: &Value) -> Result<(), Err
         )?;
     }
     super::instances::credits::launch(data, data["InstanceType"].as_str())?;
+    for interface in indexed(data, "NetworkInterface") {
+        connection_tracking(&Value::Null, &interface)?;
+    }
     for key in data.as_object().expect("launch data").keys() {
         if key.starts_with("BlockDeviceMapping.") && key.ends_with(".VirtualName") {
             return Err(Error::unsupported(

@@ -570,6 +570,18 @@ async fn run(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<Value, Erro
                 "Primary network interface DeviceIndex must be zero",
             ));
         }
+        if spec.is_some_and(|spec| {
+            spec.get("NetworkInterfaceId").is_some()
+                && spec
+                    .as_object()
+                    .into_iter()
+                    .flatten()
+                    .any(|(key, _)| key.starts_with("ConnectionTracking"))
+        }) {
+            return Err(Error::unsupported(
+                "Launch-time connection tracking changes to existing interfaces; use ModifyNetworkInterfaceAttribute",
+            ));
+        }
         let (mut interface, created) =
             if let Some(id) = spec.and_then(|s| s["NetworkInterfaceId"].as_str()) {
                 let interface = load(&tx, ctx, "network-interface", id)?;

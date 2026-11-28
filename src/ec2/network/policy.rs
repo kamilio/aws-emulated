@@ -147,13 +147,21 @@ impl State {
                 if flow.closing || !flow.established {
                     120
                 } else {
-                    432000
+                    live.tracking[index]["tcpEstablishedTimeout"]
+                        .as_u64()
+                        .unwrap_or(432000)
                 }
             }
             17 => {
                 let direction = usize::from(egress);
                 flow.udp[direction] = flow.udp[direction].saturating_add(1).min(2);
-                if flow.udp == [2, 2] { 180 } else { 30 }
+                if flow.udp == [2, 2] {
+                    live.tracking[index]["udpStreamTimeout"]
+                        .as_u64()
+                        .unwrap_or(180)
+                } else {
+                    live.tracking[index]["udpTimeout"].as_u64().unwrap_or(30)
+                }
             }
             1 => 30,
             _ => 600,
@@ -377,6 +385,7 @@ struct Live {
     same_subnet: bool,
     addresses: [Ipv4Addr; 2],
     checks: [bool; 2],
+    tracking: [Value; 2],
     endpoints: [Option<Uuid>; 2],
     prefixes: Vec<Value>,
     account: String,
@@ -399,9 +408,11 @@ impl Live {
         let db = store.lock()?;
         let mut groups = [vec![], vec![]];
         let mut checks = [true; 2];
+        let mut tracking = [Value::Null, Value::Null];
         for (index, peer) in [source, target].iter().enumerate() {
             let interface = load(&db, &ctx, "network-interface", &peer.interface)?;
             checks[index] = interface["sourceDestCheck"] != false;
+            tracking[index] = interface["connectionTrackingConfiguration"].clone();
             groups[index] = interface["groupSet"]
                 .as_array()
                 .into_iter()
@@ -446,6 +457,7 @@ impl Live {
             same_subnet,
             addresses: [source.address, target.address],
             checks,
+            tracking,
             endpoints,
             prefixes,
             account: ctx.account,
@@ -615,6 +627,7 @@ mod tests {
             same_subnet: true,
             addresses: ["10.96.0.4".parse().unwrap(), "10.96.1.4".parse().unwrap()],
             checks: [true; 2],
+            tracking: [Value::Null, Value::Null],
             endpoints: [None; 2],
             prefixes: vec![],
             account: "123456789012".into(),
@@ -714,6 +727,68 @@ mod tests {
         );
         state.sweep(now + Duration::from_secs(213));
         assert!(state.flows.is_empty() && state.fragments.is_empty());
+    }
+    #[test]
+    fn configured_udp_deadlines_are_per_interface_and_require_two_exchanges() {
+        let peers = peers();
+        let pair = [&peers[0], &peers[1]];
+        let now = Instant::now();
+        let bytes = request(&peers, 40000);
+        let packet = Packet::parse(&bytes).unwrap();
+        let bytes = frame(peers[1].address, peers[0].address, 17, &udp(8081, 40000, 8));
+        let reply = Packet::parse(&bytes).unwrap();
+        for exchanges in [1, 2] {
+            let mut state = State::new();
+            let mut live = live();
+            live.tracking = [
+                json!({"udpTimeout":30,"udpStreamTimeout":60}),
+                json!({"udpTimeout":60,"udpStreamTimeout":180}),
+            ];
+            for _ in 0..exchanges {
+                for index in 0..2 {
+                    assert!(state.admit(pair, index == 0, &packet, &live, index, now));
+                    assert!(state.admit(pair, index == 1, &reply, &live, index, now));
+                }
+            }
+            live.rules.clear();
+            let deadline = now + Duration::from_secs(if exchanges == 1 { 30 } else { 60 });
+            assert!(!state.admit(pair, true, &packet, &live, 0, deadline));
+            assert!(state.admit(pair, false, &packet, &live, 1, deadline));
+            let deadline = deadline + Duration::from_secs(if exchanges == 1 { 60 } else { 180 });
+            assert!(!state.admit(pair, false, &packet, &live, 1, deadline));
+        }
+    }
+    #[test]
+    fn configured_tcp_deadline_refreshes_with_live_setting() {
+        use super::super::packet::tests::tcp;
+        let peers = peers();
+        let pair = [&peers[0], &peers[1]];
+        let now = Instant::now();
+        let mut state = State::new();
+        let mut live = live();
+        live.tracking[0] = json!({"tcpEstablishedTimeout":60});
+        let bytes = tcp(peers[0].address, peers[1].address, [40000, 8080], 10, 2);
+        let syn = Packet::parse(&bytes).unwrap();
+        assert!(state.admit(pair, true, &syn, &live, 0, now));
+        live.rules.clear();
+        let bytes = tcp(peers[0].address, peers[1].address, [40000, 8080], 11, 16);
+        let ack = Packet::parse(&bytes).unwrap();
+        // Incomplete TCP still uses its fixed 120-second timeout.
+        let established = now + Duration::from_secs(119);
+        assert!(state.admit(pair, true, &ack, &live, 0, established));
+        live.tracking[0]["tcpEstablishedTimeout"] = json!(90);
+        let refreshed = established + Duration::from_secs(59);
+        assert!(state.admit(pair, true, &ack, &live, 0, refreshed));
+        live.tracking[0]["tcpEstablishedTimeout"] = json!(432000);
+        // A setting update does not resurrect an already expired flow.
+        assert!(!state.admit(
+            pair,
+            true,
+            &ack,
+            &live,
+            0,
+            refreshed + Duration::from_secs(90)
+        ));
     }
     #[test]
     fn rules_match_ports_cidrs_groups_prefixes_and_protocols() {

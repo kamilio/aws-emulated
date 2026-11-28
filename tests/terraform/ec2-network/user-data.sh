@@ -8,6 +8,7 @@ identity=pathlib.Path('/srv/app/identity').read_text().strip()
 payload=bytes(range(256))*234
 blob=bytes(range(256))*4096
 connections={}
+datagrams={}
 connection_lock=threading.Lock()
 def udp():
  with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as server:
@@ -46,6 +47,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
       data['error']=str(error)
       connection=connections.pop(name,None)
       if connection:connection.close()
+  elif self.path.startswith('/datagram'):
+   with connection_lock:
+    name=query.get('name',['default'])[0]
+    try:
+     stream=datagrams.get(name)
+     if stream is None:
+      stream=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);stream.settimeout(3);datagrams[name]=stream
+     stream.sendto(b'tracking',(query['ip'][0],8081));reply,peer=stream.recvfrom(65535)
+     remote,address,echo=reply.split(b'|',2)
+     data.update(remote=remote.decode(),source=address.decode(),correct=echo==b'tracking',port=stream.getsockname()[1])
+    except OSError as error:data['error']=str(error)
   elif self.path.startswith('/probe'):
    try:
     target=query['ip'][0];transport=query.get('transport',['tcp'])[0]

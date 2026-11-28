@@ -11,6 +11,7 @@ use tokio::{
 
 pub fn create_interface(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
     reject_unsupported_interface_fields(input)?;
+    let tracking = connection_tracking(&Value::Null, input)?;
     let subnet_id = required(input, "SubnetId")?;
     let subnet = load(db, ctx, "subnet", subnet_id)?;
     let groups = interface_groups(
@@ -59,10 +60,53 @@ pub fn create_interface(db: &Connection, ctx: &Context, input: &Value) -> Result
         .map(|a| text(a, "PrivateIpAddress"))
         .unwrap_or(&ips[0]);
     let id = new_id("eni");
-    let interface = json!({"networkInterfaceId":id,"subnetId":subnet_id,"vpcId":subnet["vpcId"],"availabilityZone":subnet["availabilityZone"],"ownerId":ctx.account,"requesterManaged":false,"status":"available","description":input["Description"].as_str().unwrap_or_default(),"interfaceType":"interface","macAddress":format!("02:00:{}:{}:{}:{}",&id[4..6],&id[6..8],&id[8..10],&id[10..12]),"privateIpAddress":primary,"privateDnsName":private_dns(primary,&ctx.region),"sourceDestCheck":true,"groupSet":groups,"privateIpAddressesSet":ips.iter().map(|ip| json!({"privateIpAddress":ip,"privateDnsName":private_dns(ip,&ctx.region),"primary":ip==primary})).collect::<Vec<_>>(),"ipv6AddressesSet":[],"tagSet":tags(input,"network-interface")?});
+    let interface = json!({"networkInterfaceId":id,"connectionTrackingConfiguration":tracking,"subnetId":subnet_id,"vpcId":subnet["vpcId"],"availabilityZone":subnet["availabilityZone"],"ownerId":ctx.account,"requesterManaged":false,"status":"available","description":input["Description"].as_str().unwrap_or_default(),"interfaceType":"interface","macAddress":format!("02:00:{}:{}:{}:{}",&id[4..6],&id[6..8],&id[8..10],&id[10..12]),"privateIpAddress":primary,"privateDnsName":private_dns(primary,&ctx.region),"sourceDestCheck":true,"groupSet":groups,"privateIpAddressesSet":ips.iter().map(|ip| json!({"privateIpAddress":ip,"privateDnsName":private_dns(ip,&ctx.region),"primary":ip==primary})).collect::<Vec<_>>(),"ipv6AddressesSet":[],"tagSet":tags(input,"network-interface")?});
     save(db, ctx, "network-interface", &id, &interface)?;
     update_subnet_capacity(db, ctx, subnet_id)?;
     Ok(interface)
+}
+
+/// Merge a Query timeout specification with the interface's current settings.
+pub fn connection_tracking(current: &Value, input: &Value) -> Result<Value, Error> {
+    let mut result = json!({});
+    let fields = [
+        (
+            "TcpEstablishedTimeout",
+            "tcpEstablishedTimeout",
+            60,
+            432000,
+            432000,
+        ),
+        ("UdpTimeout", "udpTimeout", 30, 60, 30),
+        ("UdpStreamTimeout", "udpStreamTimeout", 60, 180, 180),
+    ];
+    for key in input.as_object().into_iter().flatten().map(|(key, _)| key) {
+        if key.starts_with("ConnectionTracking")
+            && !fields
+                .iter()
+                .any(|(request, ..)| key == &format!("ConnectionTrackingSpecification.{request}"))
+        {
+            return Err(invalid("Invalid connection tracking specification"));
+        }
+    }
+    for (request, response, min, max, default) in fields {
+        let key = format!("ConnectionTrackingSpecification.{request}");
+        let value = if let Some(value) = input.get(&key) {
+            value
+                .as_str()
+                .and_then(|s| s.parse::<u64>().ok())
+                .filter(|value| (min..=max).contains(value))
+                .ok_or_else(|| {
+                    invalid(&format!(
+                        "{request} must be between {min} and {max} seconds"
+                    ))
+                })?
+        } else {
+            current[response].as_u64().unwrap_or(default)
+        };
+        result[response] = json!(value);
+    }
+    Ok(result)
 }
 
 pub fn reject_unsupported_interface_fields(input: &Value) -> Result<(), Error> {
@@ -74,7 +118,6 @@ pub fn reject_unsupported_interface_fields(input: &Value) -> Result<(), Error> {
             "AssociatePublicIpAddress",
             "AssociatedSubnetId",
             "EnaSrd",
-            "ConnectionTracking",
             "Operator.",
             "EnablePrimaryIpv6",
         ]
@@ -378,6 +421,10 @@ pub fn load(db: &Connection, ctx: &Context, kind: &str, id: &str) -> Result<Valu
     if kind == "security-group-rule" {
         normalize_security_group_rule(&mut value);
     }
+    if kind == "network-interface" {
+        value["connectionTrackingConfiguration"] =
+            connection_tracking(&value["connectionTrackingConfiguration"], &Value::Null)?;
+    }
     Ok(value)
 }
 /// Whether a configured local image or an available registered AMI exists.
@@ -421,6 +468,10 @@ pub fn list(db: &Connection, ctx: &Context, kind: &str) -> Result<Vec<Value>, Er
             let mut value = serde_json::from_str(&v)?;
             if kind == "security-group-rule" {
                 normalize_security_group_rule(&mut value);
+            }
+            if kind == "network-interface" {
+                value["connectionTrackingConfiguration"] =
+                    connection_tracking(&value["connectionTrackingConfiguration"], &Value::Null)?;
             }
             Ok(value)
         })

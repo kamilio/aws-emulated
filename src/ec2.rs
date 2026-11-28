@@ -1,7 +1,8 @@
 use aws_mock::ec2_catalog::{
-    allocate_ips, boolean, cidr, create_interface, indexed, interface_groups, invalid, missing,
-    new_id, normalize_security_group_rule, private_dns, reject_unsupported_interface_fields,
-    remove, required, security_group_protocol, tags, text, update_subnet_capacity, values,
+    allocate_ips, boolean, cidr, connection_tracking, create_interface, indexed, interface_groups,
+    invalid, missing, new_id, normalize_security_group_rule, private_dns,
+    reject_unsupported_interface_fields, remove, required, security_group_protocol, tags, text,
+    update_subnet_capacity, values,
 };
 pub(crate) use aws_mock::ec2_catalog::{list, load, save};
 mod acls;
@@ -628,6 +629,16 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
                 ));
             }
             let mut changed = false;
+            if input
+                .as_object()
+                .into_iter()
+                .flatten()
+                .any(|(key, _)| key.starts_with("ConnectionTracking"))
+            {
+                interface["connectionTrackingConfiguration"] =
+                    connection_tracking(&interface["connectionTrackingConfiguration"], input)?;
+                changed = true;
+            }
             if let Some(description) = input.get("Description.Value") {
                 interface["description"] = description.clone();
                 changed = true;
