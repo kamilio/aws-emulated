@@ -16,10 +16,11 @@ provider "aws" {
   skip_requesting_account_id  = true
   default_tags { tags = { project = "local-kubernetes" } }
   endpoints {
-    ec2 = var.endpoint
-    eks = var.endpoint
-    sts = var.endpoint
-    iam = var.endpoint
+    autoscaling = var.endpoint
+    ec2         = var.endpoint
+    eks         = var.endpoint
+    sts         = var.endpoint
+    iam         = var.endpoint
   }
 }
 resource "aws_vpc" "app" { cidr_block = "10.80.0.0/16" }
@@ -124,3 +125,19 @@ resource "kubernetes_deployment_v1" "app" {
 output "nodegroup_arn" { value = data.aws_eks_node_group.workers.arn }
 output "nodegroups" { value = data.aws_eks_node_groups.app.names }
 output "deployment_uid" { value = kubernetes_deployment_v1.app.metadata[0].uid }
+
+data "aws_autoscaling_group" "workers" {
+  depends_on = [aws_eks_node_group.workers]
+  name       = aws_eks_node_group.workers.resources[0].autoscaling_groups[0].name
+}
+data "aws_instances" "workers" {
+  depends_on = [aws_eks_node_group.workers]
+  filter {
+    name   = "tag:aws:autoscaling:groupName"
+    values = [data.aws_autoscaling_group.workers.name]
+  }
+  instance_state_names = ["running"]
+}
+output "worker_instance_ids" { value = data.aws_instances.workers.ids }
+output "worker_asg" { value = data.aws_autoscaling_group.workers.name }
+output "worker_template" { value = data.aws_autoscaling_group.workers.launch_template[0].id }

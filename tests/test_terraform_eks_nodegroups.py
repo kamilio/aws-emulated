@@ -29,11 +29,15 @@ def test_terraform_managed_workers_lifecycle(runtime, emulator, tmp_path, versio
     run('init','-lockfile=readonly'); run('apply','-auto-approve')
     before = outputs()
     assert before['nodegroups'] == ['workers']
+    assert len(before['worker_instance_ids']) == 1
+    assert before['worker_asg'].startswith('eks-workers-')
+    assert before['worker_template'].startswith('lt-')
     api = client(endpoint); admin, server = kubernetes(endpoint,tmp_path)
     def workload():
         items = admin.get(server+'/api/v1/namespaces/default/pods',params={'labelSelector':'app=workload'},timeout=15).json()['items']
         return next((p for p in items if p['status']['phase']=='Running' and not p['metadata'].get('deletionTimestamp')),None)
     deployed = eventually(workload)
+    assert nodes(admin,server,'workers')[0]['spec']['providerID'].endswith('/'+before['worker_instance_ids'][0])
     assert deployed['spec']['nodeName'] == nodes(admin,server,'workers')[0]['metadata']['name']
     assert admin.get(server+'/api/v1/namespaces/default/pods/'+deployed['metadata']['name']+'/log',timeout=20).text == 'terraform-workers\n'
     assert 'No changes' in run('plan','-detailed-exitcode')
@@ -46,7 +50,9 @@ def test_terraform_managed_workers_lifecycle(runtime, emulator, tmp_path, versio
     assert len(current) == 2
     assert all(n['metadata']['labels']['stage']=='updated' for n in current)
     assert all({'key':'dedicated','value':'updated','effect':'NoSchedule'} in n['spec']['taints'] for n in current)
-    assert outputs() == before
+    after = outputs()
+    assert len(after['worker_instance_ids']) == 2
+    assert {k:v for k,v in after.items() if k!='worker_instance_ids'} == {k:v for k,v in before.items() if k!='worker_instance_ids'}
     # Repair control-plane drift and verify the change reaches native workers.
     api.update_nodegroup_config(clusterName='app',nodegroupName='workers',labels={'addOrUpdateLabels':{'stage':'drift'}},scalingConfig={'desiredSize':1})
     group_wait(api)
