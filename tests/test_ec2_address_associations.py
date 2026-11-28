@@ -157,6 +157,8 @@ def test_guest_elastic_ip_movement_stop_restart_conflict_and_termination(emulato
     guests = []
     def describe(i): return ec2.describe_instances(InstanceIds=[guests[i]])['Reservations'][0]['Instances'][0]
     def identity(i): return json.loads(wait_application(describe(i)['PublicIpAddress'], ec2, guests[i]))['identity']
+    sticky = requests.Session()
+    sticky.trust_env = False
     def unused(ip):
         with socket.socket() as stream:
             stream.settimeout(1)
@@ -169,6 +171,7 @@ def test_guest_elastic_ip_movement_stop_restart_conflict_and_termination(emulato
         guests.append(ec2.run_instances(**launch, NetworkInterfaces=[{'NetworkInterfaceId': eni, 'DeviceIndex': 0, 'DeleteOnTermination': False}])['Instances'][0]['InstanceId'])
         before = [identity(i) for i in range(2)]
         auto = describe(0)['PublicIpAddress']
+        assert sticky.get(f'http://{auto}:8080/', timeout=5).json()['identity'] == before[0]
         assert describe(1)['PublicIpAddress'] == addresses[1]['PublicIp']
         request = dict(AllocationId=addresses[0]['AllocationId'], InstanceId=guests[0])
         # Force a real host bind conflict after old forwarding has been removed.
@@ -184,6 +187,7 @@ def test_guest_elastic_ip_movement_stop_restart_conflict_and_termination(emulato
                 with pytest.raises(ClientError) as checkpoint: ec2.associate_address(**request)
                 assert injected.is_set() and checkpoint.value.response['Error']['Code'] == 'InternalError'
             assert describe(0)['PublicIpAddress'] == auto and identity(0) == before[0]
+            assert sticky.get(f'http://{auto}:8080/', timeout=5).json()['identity'] == before[0]
             assert 'AssociationId' not in ec2.describe_addresses(AllocationIds=[addresses[0]['AllocationId']])['Addresses'][0]
         with intercept_forwarding(database, guests[0], 'metadata', endpoint) as (injected, tokens):
             association = ec2.associate_address(**request)['AssociationId']
@@ -195,6 +199,10 @@ def test_guest_elastic_ip_movement_stop_restart_conflict_and_termination(emulato
             response = session.get(f'{endpoint}/__aws_mock/ec2/{guests[0]}/{seed}/imds/latest/meta-data/public-ipv4', headers={'X-aws-ec2-metadata-token': tokens[0]}, timeout=5)
             assert response.status_code == 200 and response.text == addresses[0]['PublicIp']
         assert identity(0) == before[0]
+        with pytest.raises(requests.RequestException):
+            sticky.get(f'http://{auto}:8080/', timeout=3)
+        sticky.close()
+        assert sticky.get(f'http://{addresses[0]["PublicIp"]}:8080/', timeout=5).json()['identity'] == before[0]
         unused(auto)
         assert ec2.associate_address(**request)['AssociationId'] == association
         failure('Resource.AlreadyAssociated', ec2.associate_address, AllocationId=addresses[0]['AllocationId'], InstanceId=guests[1], AllowReassociation=False)
@@ -202,6 +210,10 @@ def test_guest_elastic_ip_movement_stop_restart_conflict_and_termination(emulato
         assert moved != association and [identity(i) for i in range(2)] == before
         assert describe(0)['PublicIpAddress'] != addresses[0]['PublicIp']
         assert describe(1)['PublicIpAddress'] == addresses[0]['PublicIp']
+        with pytest.raises(requests.RequestException):
+            sticky.get(f'http://{addresses[0]["PublicIp"]}:8080/', timeout=3)
+        sticky.close()
+        assert sticky.get(f'http://{addresses[0]["PublicIp"]}:8080/', timeout=5).json()['identity'] == before[1]
         unused(addresses[1]['PublicIp'])
         assert 'AssociationId' not in ec2.describe_addresses(AllocationIds=[addresses[1]['AllocationId']])['Addresses'][0]
         with requests.Session() as session:
@@ -233,6 +245,7 @@ def test_guest_elastic_ip_movement_stop_restart_conflict_and_termination(emulato
         assert 'AssociationId' not in ec2.describe_addresses(AllocationIds=[addresses[0]['AllocationId']])['Addresses'][0]
         assert 'PublicIpAddress' not in describe(0)
     finally:
+        sticky.close()
         if guests: ec2.terminate_instances(InstanceIds=guests)
         if eni: ec2.delete_network_interface(NetworkInterfaceId=eni)
         for a in addresses: ec2.release_address(AllocationId=a['AllocationId'])

@@ -225,6 +225,25 @@ impl Policy {
                 && !key.endpoints.contains(&Some(connection))
         });
     }
+    pub fn invalidate_address(&self, connection: Uuid, address: Ipv4Addr) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let affected = |key: &Key| {
+            (key.local == connection || key.endpoints.contains(&Some(connection)))
+                && key.addresses.contains(&address)
+        };
+        state.flows.retain(|key, _| !affected(key));
+        state.backend.retain(|key, _| !affected(key));
+        state.host.retain(|key, _| !affected(key));
+        state.fragments.retain(|key, _| {
+            !(key.addresses.contains(&address)
+                && (key.source == connection
+                    || key.target == connection
+                    || key.endpoints.contains(&Some(connection))))
+        });
+    }
     // Address assignment changes do not require replacing the guest's NIC or link.
     pub fn addresses(&self, peers: &[Peer]) -> Result<Vec<Peer>, Error> {
         let db = self.store.lock()?;
@@ -279,13 +298,27 @@ impl Policy {
             return Ok(false);
         };
         let local_ip = local.to_string();
-        let binding = interface["privateIpAddressesSet"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|address| address["privateIpAddress"].as_str() == Some(local_ip.as_str()))
-            .and_then(|address| address["association"]["associationId"].as_str())
-            .map(str::to_owned);
+        let binding = if local == peer.address {
+            // Primary host forwards also serve private guests for other local
+            // services. Their runtime listener address is the binding identity.
+            interface["attachment"]["instanceId"]
+                .as_str()
+                .map(|id| aws_mock::ec2_catalog::instance_attributes(&db, &ctx, id))
+                .transpose()?
+                .and_then(|attrs| {
+                    attrs["localAddress"].as_str().map(|address| {
+                        json!([address, interface["association"]["associationId"]]).to_string()
+                    })
+                })
+        } else {
+            interface["privateIpAddressesSet"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|address| address["privateIpAddress"].as_str() == Some(local_ip.as_str()))
+                .and_then(|address| address["association"]["associationId"].as_str())
+                .map(str::to_owned)
+        };
         let key = Key {
             local: peer.connection,
             endpoints: [Some(peer.connection), None],
@@ -318,7 +351,9 @@ impl Policy {
         {
             // Guest-originated AWS/metadata connections do not need a public IP.
             // Host forwards retain the exact EIP association that admitted SYN.
-            if !egress && binding.is_none() {
+            if (!egress && binding.is_none())
+                || (!state.host.contains_key(&key) && state.host.len() >= 131072)
+            {
                 return Ok(false);
             }
             state.host.insert(
@@ -2104,6 +2139,128 @@ mod tests {
             &tcp(local, peer.gateway, [45000, 4566], 40, 0x02),
             true
         ));
+        drop(policy);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn primary_host_connections_follow_public_and_private_listener_bindings() {
+        use super::super::{packet::tests::tcp, tests::policy};
+        use aws_mock::ec2_catalog::save_instance_attributes;
+        let peer = &peers()[0];
+        let (policy, root) = policy(&[peer]);
+        let ctx = Context {
+            account: peer.scope.0.clone(),
+            region: peer.scope.1.clone(),
+            endpoint: String::new(),
+            access_key: String::new(),
+            identity: None,
+        };
+        let mut interface = json!({"privateIpAddressesSet":[{"privateIpAddress":peer.address.to_string()}],"attachment":{"instanceId":"i-host"}});
+        let save = |interface: &Value, local: &str| {
+            let db = policy.store.lock().unwrap();
+            crate::ec2::save(&db, &ctx, "network-interface", &peer.interface, interface).unwrap();
+            crate::ec2::save(&db, &ctx, "instance", "i-host", &json!({})).unwrap();
+            save_instance_attributes(&db, &ctx, "i-host", &json!({"localAddress":local})).unwrap();
+        };
+        let allow = |frame: &[u8], egress| {
+            policy
+                .host_address_allowed(peer, &Ipv4::parse(frame).unwrap(), egress)
+                .unwrap()
+        };
+        let syn = tcp(peer.gateway, peer.address, [40000, 8080], 10, 0x02);
+        let data = tcp(peer.gateway, peer.address, [40000, 8080], 11, 0x18);
+        let sdk_syn = tcp(peer.address, peer.gateway, [45000, 4566], 20, 0x02);
+        let sdk_reply = tcp(peer.gateway, peer.address, [4566, 45000], 30, 0x12);
+        // Local services can reach a private primary interface with no public IP.
+        save(&interface, "127.64.0.1");
+        assert!(allow(&syn, false));
+        assert!(allow(&data, false));
+        assert!(allow(&sdk_syn, true));
+        assert!(allow(&sdk_reply, false));
+        interface["association"] = json!({"associationId":"eipassoc-first"});
+        save(&interface, "127.32.0.1");
+        assert!(!allow(&data, false));
+        assert!(!allow(&syn, false));
+        assert!(allow(&sdk_reply, false));
+        assert!(allow(
+            &tcp(peer.gateway, peer.address, [40000, 8080], 40, 0x02),
+            false
+        ));
+        assert!(allow(&data, false));
+        // Rebinding the same public IP still creates a distinct association.
+        interface["association"]["associationId"] = json!("eipassoc-replacement");
+        save(&interface, "127.32.0.1");
+        assert!(!allow(&data, false));
+        assert!(allow(
+            &tcp(peer.gateway, peer.address, [40000, 8080], 50, 0x02),
+            false
+        ));
+        policy.invalidate_address(peer.connection, "10.96.0.99".parse().unwrap());
+        assert!(allow(&data, false));
+        policy.invalidate_address(peer.connection, peer.address);
+        assert!(!allow(&data, false));
+        assert!(!allow(&sdk_reply, false));
+        drop(policy);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn returned_secondary_address_does_not_recover_revoked_group_permissions() {
+        use super::super::{
+            forward,
+            tests::{ipv4, peer, policy},
+        };
+        let (source, _) = peer("10.96.0.4", [2, 0, 0, 0, 0, 1]);
+        let (target, mut received) = peer("10.96.0.5", [2, 0, 0, 0, 0, 2]);
+        let (policy, root) = policy(&[&source, &target]);
+        let peers = Mutex::new(HashMap::from([
+            ("source".into(), source.clone()),
+            ("target".into(), target.clone()),
+        ]));
+        let alias = Peer {
+            address: "10.96.0.99".parse().unwrap(),
+            ..source.clone()
+        };
+        let ctx = Context {
+            account: source.scope.0.clone(),
+            region: source.scope.1.clone(),
+            endpoint: String::new(),
+            access_key: String::new(),
+            identity: None,
+        };
+        let db = policy.store.lock().unwrap();
+        let mut interface = load(&db, &ctx, "network-interface", &source.interface).unwrap();
+        interface["privateIpAddressesSet"] = json!([{"privateIpAddress":source.address.to_string()},{"privateIpAddress":alias.address.to_string()}]);
+        crate::ec2::save(
+            &db,
+            &ctx,
+            "network-interface",
+            &source.interface,
+            &interface,
+        )
+        .unwrap();
+        drop(db);
+        crate::ec2::save(&policy.store.lock().unwrap(), &ctx, "security-group-rule", "in", &json!({"groupId":"sg-all","ipProtocol":"-1","cidrIpv4":"10.96.0.0/16","isEgress":false})).unwrap();
+        let secondary = ipv4(&alias, target.address);
+        let primary = ipv4(&source, target.address);
+        for packet in [&secondary, &primary] {
+            forward(&peers, &policy, &source, packet);
+            assert!(received.try_recv().is_ok());
+        }
+        crate::ec2::remove(
+            &policy.store.lock().unwrap(),
+            &ctx,
+            "security-group-rule",
+            "in",
+        )
+        .unwrap();
+        forward(&peers, &policy, &source, &secondary);
+        assert!(received.try_recv().is_ok()); // Still tracked before ownership changes.
+        policy.invalidate_address(source.connection, alias.address);
+        forward(&peers, &policy, &source, &secondary);
+        assert!(received.try_recv().is_err());
+        forward(&peers, &policy, &source, &primary);
+        assert!(received.try_recv().is_ok()); // An unrelated primary flow survives.
         drop(policy);
         std::fs::remove_dir_all(root).unwrap();
     }

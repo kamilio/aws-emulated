@@ -69,6 +69,23 @@ impl Network {
             peers: Arc::new(Mutex::new(HashMap::new())),
         }
     }
+    pub fn invalidate_address(&self, ctx: &Context, interface: &str, address: Ipv4Addr) {
+        let connections = self
+            .peers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .filter(|peer| {
+                peer.scope.0 == ctx.account
+                    && peer.scope.1 == ctx.region
+                    && peer.interface == interface
+            })
+            .map(|peer| peer.connection)
+            .collect::<Vec<_>>();
+        for connection in connections {
+            self.policy.invalidate_address(connection, address);
+        }
+    }
     pub async fn connect(
         &self,
         ctx: &Context,
@@ -259,7 +276,10 @@ fn backend_frames(
         // A moved address must stop reaching its previous guest even on those
         // sockets, while DHCP bootstrap and appliance forwarding remain usable.
         let local = if egress { ip.source } else { ip.destination };
-        if local != source.address && !local.is_unspecified() && !local.is_broadcast() {
+        if (local != source.address || ip.protocol == 6)
+            && !local.is_unspecified()
+            && !local.is_broadcast()
+        {
             match policy.host_address_allowed(source, &ip, egress) {
                 Ok(true) => {}
                 Ok(false) => return vec![],

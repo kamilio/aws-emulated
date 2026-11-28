@@ -29,7 +29,7 @@ pub struct Instances {
     images: HashMap<String, PathBuf>,
     root: PathBuf,
     children: Mutex<HashMap<String, Vm>>,
-    network: super::network::Network,
+    pub(super) network: super::network::Network,
     copies: Mutex<HashMap<String, Child>>,
 }
 

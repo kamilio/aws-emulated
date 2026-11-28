@@ -51,6 +51,33 @@ pub(crate) async fn handle(
         tx.rollback()?;
         (changes, result)
     };
+    let mut revoked = Vec::new();
+    for (before, after) in &changes {
+        if before.kind != "network-interface" {
+            continue;
+        }
+        let before_doc: Value = serde_json::from_str(&before.document)?;
+        let after_doc: Value = serde_json::from_str(&after.document)?;
+        for address in before_doc["privateIpAddressesSet"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            if !after_doc["privateIpAddressesSet"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|current| current["privateIpAddress"] == address["privateIpAddress"])
+            {
+                revoked.push((
+                    before.id.clone(),
+                    text(address, "privateIpAddress")
+                        .parse::<std::net::Ipv4Addr>()
+                        .map_err(|_| Error::internal("Invalid stored interface address"))?,
+                ));
+            }
+        }
+    }
     let mut remove = Vec::new();
     let mut add = Vec::new();
     for (before, after) in &changes {
@@ -140,6 +167,13 @@ pub(crate) async fn handle(
             }
         }
         tx.commit()?;
+        // Keep the database mutex until the old address's tracked permissions
+        // are gone. Failed commits must preserve those permissions for rollback.
+        for (interface, address) in &revoked {
+            app.instances
+                .network
+                .invalidate_address(ctx, interface, *address);
+        }
         Ok(())
     })();
     if let Err(error) = persist {
