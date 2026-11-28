@@ -199,6 +199,13 @@ impl Caches {
                 continue;
             }
             if let Err(error) = self.start(store, &mut live, &doc).await {
+                if error.code == "CacheRuntimeError"
+                    && doc.get("ReplicationGroupId").is_some()
+                    && doc["CacheClusterStatus"] == "creating"
+                {
+                    tracing::warn!(%error,cluster=%doc["CacheClusterId"],"New replica startup will retry");
+                    continue;
+                }
                 for (_, mut child) in live.drain() {
                     stop_child(&mut child).await;
                 }
@@ -412,6 +419,8 @@ pub async fn dispatch(
             | "ModifyReplicationGroup"
             | "DeleteReplicationGroup"
             | "TestFailover"
+            | "IncreaseReplicaCount"
+            | "DecreaseReplicaCount"
     ) {
         return super::replication::dispatch(store, caches, &mut live, ctx, action, input).await;
     }

@@ -19,7 +19,7 @@ fn save_group(store: &Store, group: &Value) -> Result<(), Error> {
         group,
     )
 }
-fn cluster_names(group: &Value) -> Result<Vec<String>, Error> {
+pub(super) fn cluster_names(group: &Value) -> Result<Vec<String>, Error> {
     group["MemberClusters"]
         .as_array()
         .ok_or_else(|| Error::internal("Invalid replication group members"))?
@@ -179,6 +179,40 @@ pub(super) async fn reconcile(
     }
     Ok(())
 }
+async fn remove_clusters(
+    store: &Store,
+    caches: &Caches,
+    live: &mut HashMap<String, Child>,
+    ctx: &Context,
+    names: Vec<String>,
+) -> Result<(), Error> {
+    for name in names {
+        let doc = match load(&*store.lock()?, ctx, "cluster", &name) {
+            Ok(v) => v,
+            Err(e) if e.status == StatusCode::NOT_FOUND => continue,
+            Err(e) => return Err(e),
+        };
+        if let Some(mut child) = live.remove(required(&doc["Local"], "Id")?) {
+            stop_child(&mut child).await;
+        }
+        let dir = caches.directory(&doc)?;
+        wait_previous(&dir).await?;
+        if dir.exists() {
+            fs::remove_dir_all(dir).map_err(runtime_error)?;
+        }
+        remove(&*store.lock()?, ctx, "cluster", &name)?;
+    }
+    Ok(())
+}
+fn removing(group: &Value) -> Vec<String> {
+    group["Local"]["RemovingClusters"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str().map(str::to_owned))
+        .collect()
+}
+
 async fn reconcile_group(
     store: &Store,
     caches: &Caches,
@@ -193,22 +227,14 @@ async fn reconcile_group(
             .lock()
             .await
             .remove(required(&group, "ARN")?);
-        for name in names {
-            let doc = match load(&*store.lock()?, &ctx, "cluster", &name) {
-                Ok(v) => v,
-                Err(e) if e.status == StatusCode::NOT_FOUND => continue,
-                Err(e) => return Err(e),
-            };
-            if let Some(mut child) = live.remove(required(&doc["Local"], "Id")?) {
-                stop_child(&mut child).await;
-            }
-            let dir = caches.directory(&doc)?;
-            wait_previous(&dir).await?;
-            if dir.exists() {
-                fs::remove_dir_all(dir).map_err(runtime_error)?;
-            }
-            remove(&*store.lock()?, &ctx, "cluster", &name)?;
-        }
+        remove_clusters(
+            store,
+            caches,
+            live,
+            &ctx,
+            names.into_iter().chain(removing(&group)).collect(),
+        )
+        .await?;
         remove(
             &*store.lock()?,
             &ctx,
@@ -238,7 +264,8 @@ async fn reconcile_group(
     bind_endpoints(caches, &group).await?;
     let current = required(&group["Local"], "Primary")?.to_owned();
     let primary = load(&*store.lock()?, &ctx, "cluster", &current)?;
-    if primary["CacheClusterStatus"] == "failed"
+    if names.len() > 1
+        && primary["CacheClusterStatus"] == "failed"
         && group["AutomaticFailover"] == "enabled"
         && group["Local"].get("PreviousPrimary").is_none()
         && let Err(error) = select_primary(store, caches, &mut group, false).await
@@ -281,34 +308,46 @@ async fn reconcile_group(
         if name == &selected {
             continue;
         }
-        let mut replica = load(&*store.lock()?, &ctx, "cluster", name)?;
-        if caches.start(store, live, &replica).await? {
-            available(&mut replica);
-            save_cluster(store, &replica)?;
+        let result: Result<_, Error> = async {
+            let mut replica = load(&*store.lock()?, &ctx, "cluster", name)?;
+            if caches.start(store, live, &replica).await? {
+                available(&mut replica);
+                save_cluster(store, &replica)?;
+            }
+            let mut observed = info(&replica).await?;
+            if observed.get("role").is_none_or(|v| v != "slave")
+                || observed.get("master_host").map(String::as_str) != address["Address"].as_str()
+                || observed.get("master_port").map(String::as_str)
+                    != Some(address["Port"].to_string().as_str())
+            {
+                command(
+                    &replica,
+                    &[
+                        "REPLICAOF".into(),
+                        required(address, "Address")?.into(),
+                        address["Port"].to_string(),
+                    ],
+                )
+                .await?;
+                observed = info(&replica).await?;
+            }
+            if synced(&observed) && persisted(&replica).await? {
+                Ok(Some(super::endpoints::address(
+                    &replica["CacheNodes"][0]["Endpoint"],
+                )?))
+            } else {
+                Ok(None)
+            }
         }
-        let mut observed = info(&replica).await?;
-        if observed.get("role").is_none_or(|v| v != "slave")
-            || observed.get("master_host").map(String::as_str) != address["Address"].as_str()
-            || observed.get("master_port").map(String::as_str)
-                != Some(address["Port"].to_string().as_str())
-        {
-            command(
-                &replica,
-                &[
-                    "REPLICAOF".into(),
-                    required(address, "Address")?.into(),
-                    address["Port"].to_string(),
-                ],
-            )
-            .await?;
-            observed = info(&replica).await?;
-        }
-        if synced(&observed) && persisted(&replica).await? {
-            readers.push(super::endpoints::address(
-                &replica["CacheNodes"][0]["Endpoint"],
-            )?);
-        } else {
-            ready = false;
+        .await;
+        match result {
+            Ok(Some(target)) => readers.push(target),
+            Ok(None) => ready = false,
+            Err(error) if error.code == "CacheRuntimeError" => {
+                ready = false;
+                tracing::warn!(%error,cluster=%name,"Replica reconciliation will retry");
+            }
+            Err(error) => return Err(error),
         }
     }
     if names.len() == 1 {
@@ -317,6 +356,11 @@ async fn reconcile_group(
     if let Some(endpoints) = caches.endpoints.lock().await.get(required(&group, "ARN")?) {
         endpoints.update(vec![primary_target], readers);
     }
+    remove_clusters(store, caches, live, &ctx, removing(&group)).await?;
+    group["Local"]
+        .as_object_mut()
+        .expect("local state")
+        .remove("RemovingClusters");
     group["Status"] = json!(if ready {
         "available"
     } else if group["Status"] == "creating" {
@@ -452,6 +496,24 @@ pub(super) async fn dispatch(
             }
             select_primary(store, caches, &mut group, true).await?;
             reconcile_group(store, caches, live, group.clone()).await?;
+            Ok(
+                json!({"ReplicationGroup":public(load(&*store.lock()?,ctx,"replicationgroup",required(&group,"ReplicationGroupId")?)?)}),
+            )
+        }
+        "IncreaseReplicaCount" | "DecreaseReplicaCount" => {
+            let group = {
+                let mut db = store.lock()?;
+                let tx = db.transaction()?;
+                let group = super::scaling::change(&tx, ctx, action, input)?;
+                tx.commit()?;
+                group
+            };
+            if let Err(error) = reconcile_group(store, caches, live, group.clone()).await {
+                if error.code != "CacheRuntimeError" {
+                    return Err(error);
+                }
+                tracing::warn!(%error,"Accepted replica change will retry");
+            }
             Ok(
                 json!({"ReplicationGroup":public(load(&*store.lock()?,ctx,"replicationgroup",required(&group,"ReplicationGroupId")?)?)}),
             )
@@ -668,7 +730,7 @@ fn modify(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error>
             }
         }
     }
-    if (group["AutomaticFailover"] == "enabled" && clusters.len() < 2)
+    if (input["AutomaticFailoverEnabled"] == "true" && clusters.len() < 2)
         || (group["MultiAZ"] == "enabled"
             && (group["AutomaticFailover"] != "enabled"
                 || clusters

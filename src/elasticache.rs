@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 mod endpoints;
 mod replication;
 mod runtime;
+mod scaling;
 pub use runtime::{Caches, dispatch};
 mod protocol;
 pub use protocol::{respond, router};
@@ -537,6 +538,8 @@ fn members(input: &Value, prefix: &str) -> Result<BTreeMap<usize, Value>, Error>
         "SecurityGroupIds" => "SecurityGroupId",
         "PreferredCacheClusterAZs" => "AvailabilityZone",
         "CacheNodeIdsToReboot" => "CacheNodeId",
+        "ReplicaConfiguration" => "ConfigureShard",
+        "PreferredAvailabilityZones" => "PreferredAvailabilityZone",
         _ => "member",
     };
     let mut values = BTreeMap::new();
