@@ -152,3 +152,6 @@ mod aws_schedule;
 
 #[cfg(feature = "firehose")]
 pub mod firehose;
+
+#[cfg(feature = "eks")]
+pub mod eks;

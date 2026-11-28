@@ -1,0 +1,109 @@
+use super::*;
+use axum::{
+    body::Bytes,
+    http::{HeaderMap, Method, Uri},
+    response::{IntoResponse, Response},
+};
+
+pub fn is_request(uri: &Uri, headers: &HeaderMap) -> bool {
+    uri.path().starts_with("/_aws/eks/")
+        || headers
+            .get("authorization")
+            .and_then(|h| h.to_str().ok())
+            .is_some_and(|s| s.contains("/eks/aws4_request"))
+}
+pub fn http(
+    runtime: &Clusters,
+    ctx: &Context,
+    method: &Method,
+    uri: &Uri,
+    body: Bytes,
+) -> Response {
+    match request(runtime, ctx, method, uri, &body) {
+        Ok(value) => axum::Json(value).into_response(),
+        Err(error) => error.json_response(),
+    }
+}
+fn request(
+    runtime: &Clusters,
+    ctx: &Context,
+    method: &Method,
+    uri: &Uri,
+    body: &[u8],
+) -> Result<Value, Error> {
+    let mut input: Value = if body.is_empty() {
+        json!({})
+    } else {
+        serde_json::from_slice(body).map_err(|_| invalid("Invalid JSON body"))?
+    };
+    if !input.is_object() {
+        return Err(invalid("Expected a JSON object"));
+    }
+    let path = uri
+        .path()
+        .trim_matches('/')
+        .split('/')
+        .map(|s| {
+            percent_encoding::percent_decode_str(s)
+                .decode_utf8()
+                .map(|s| s.into_owned())
+                .map_err(|_| invalid("Invalid URL encoding"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let path: Vec<&str> = path.iter().map(String::as_str).collect();
+    for (k, v) in url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes()) {
+        match k.as_ref() {
+            "maxResults" => {
+                input["maxResults"] = json!(
+                    v.parse::<u64>()
+                        .map_err(|_| invalid("Invalid maxResults"))?
+                )
+            }
+            "nextToken" => input["nextToken"] = json!(v),
+            "tagKeys" | "include" => {
+                if input.get(k.as_ref()).is_none() {
+                    input[k.as_ref()] = json!([]);
+                }
+                input[k.as_ref()]
+                    .as_array_mut()
+                    .ok_or_else(|| invalid("Expected array"))?
+                    .push(json!(v));
+            }
+            _ => return Err(Error::unsupported(&format!("EKS query parameter {k}"))),
+        }
+    }
+    let action = match (method.as_str(), path.as_slice()) {
+        ("POST", ["clusters"]) => "CreateCluster",
+        ("GET", ["clusters"]) => "ListClusters",
+        ("GET", ["clusters", name]) => {
+            input["name"] = json!(name);
+            "DescribeCluster"
+        }
+        ("DELETE", ["clusters", name]) => {
+            input["name"] = json!(name);
+            "DeleteCluster"
+        }
+        ("POST", ["clusters", name, "update-config"]) => {
+            input["name"] = json!(name);
+            "UpdateClusterConfig"
+        }
+        ("GET", ["clusters", name, "updates", id]) => {
+            input["name"] = json!(name);
+            input["updateId"] = json!(id);
+            "DescribeUpdate"
+        }
+        ("GET" | "POST" | "DELETE", ["tags", arn]) => {
+            input["resourceArn"] = json!(arn);
+            match method.as_str() {
+                "GET" => "ListTagsForResource",
+                "POST" => "TagResource",
+                _ => "UntagResource",
+            }
+        }
+        ("GET", ["_aws", "eks", "clusters", name, "kubeconfig"]) => {
+            return runtime.kubeconfig(ctx, name);
+        }
+        _ => return Err(Error::unsupported(&format!("EKS {method} {}", uri.path()))),
+    };
+    handle(&runtime.store, ctx, action, &input)
+}

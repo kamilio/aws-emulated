@@ -80,7 +80,7 @@ struct Args {
     #[cfg(feature = "ec2")]
     #[arg(long, env = "AWS_MOCK_QEMU_IMG", default_value = "qemu-img")]
     qemu_img: PathBuf,
-    #[cfg(any(feature = "lambda", feature = "ecs"))]
+    #[cfg(any(feature = "lambda", feature = "ecs", feature = "eks"))]
     #[arg(long, env = "AWS_MOCK_DOCKER", default_value = "docker")]
     docker: PathBuf,
     /// Address of this process as seen from Lambda containers on the Docker host network.
@@ -115,6 +115,8 @@ struct App {
     )]
     store: Arc<Store>,
     endpoint: String,
+    #[cfg(feature = "eks")]
+    clusters: Arc<aws_mock::eks::Clusters>,
     #[cfg(feature = "elasticache")]
     caches: aws_mock::elasticache::Caches,
     #[cfg(feature = "rds")]
@@ -189,7 +191,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(feature = "ecs")]
     let tasks = {
         #[allow(unused_mut)]
-        let mut tasks = aws_mock::ecs::Tasks::new(store.clone(), args.docker, &args.data)?;
+        let mut tasks = aws_mock::ecs::Tasks::new(store.clone(), args.docker.clone(), &args.data)?;
         #[cfg(feature = "route53")]
         if let Some(bind) = args.dns_bind {
             tasks.enable_dns(bind.ip());
@@ -208,7 +210,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         })
     };
+    #[cfg(feature = "eks")]
+    let clusters = Arc::new(aws_mock::eks::Clusters::new(
+        store.clone(),
+        args.docker.clone(),
+        &args.data,
+    )?);
+    #[cfg(feature = "eks")]
+    let eks_worker = {
+        let clusters = clusters.clone();
+        tokio::spawn(async move {
+            loop {
+                if let Err(error) = clusters.tick().await {
+                    tracing::warn!(%error, "EKS worker will retry");
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            }
+        })
+    };
     let app = Arc::new(App {
+        #[cfg(feature = "eks")]
+        clusters,
         #[cfg(feature = "ecs")]
         tasks,
         #[cfg(any(feature = "ec2", feature = "route53"))]
@@ -735,6 +757,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     ("firehose", cfg!(feature = "firehose")),
                     ("kinesis", cfg!(feature = "kinesis")),
                     ("ecs", cfg!(feature = "ecs")),
+                    ("eks", cfg!(feature = "eks")),
                     (
                         "application-autoscaling",
                         cfg!(feature = "applicationautoscaling"),
@@ -816,6 +839,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         mapping_worker.abort();
         let _ = mapping_worker.await;
+    }
+    #[cfg(feature = "eks")]
+    {
+        eks_worker.abort();
+        let _ = eks_worker.await;
     }
     #[cfg(feature = "ecs")]
     {
@@ -1106,6 +1134,10 @@ async fn dispatch(
             body,
         )
         .await;
+    }
+    #[cfg(feature = "eks")]
+    if aws_mock::eks::is_request(&uri, &headers) {
+        return aws_mock::eks::http(&app.clusters, &context, &method, &uri, body);
     }
     #[cfg(feature = "scheduler")]
     if aws_mock::scheduler::is_request(&uri, &headers) {

@@ -198,6 +198,7 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
         "DeleteSubnet" => {
             let id = required(input, "SubnetId")?;
             load(&tx, ctx, "subnet", id)?;
+            check_eks_dependency(&tx, ctx, "subnetIds", id)?;
             check_msk_dependency(&tx, ctx, "clientSubnets", id)?;
             check_vpc_link_dependency(&tx, ctx, "$.subnetIds", id)?;
             check_elbv2_dependency(&tx, ctx, "$.AvailabilityZones", "$.SubnetId", id)?;
@@ -325,6 +326,7 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
                     "Default security groups cannot be deleted",
                 ));
             }
+            check_eks_dependency(&tx, ctx, "securityGroupIds", id)?;
             check_msk_dependency(&tx, ctx, "securityGroups", id)?;
             check_vpc_link_dependency(&tx, ctx, "$.securityGroupIds", id)?;
             check_elbv2_dependency(&tx, ctx, "$.SecurityGroups", "$", id)?;
@@ -2205,4 +2207,21 @@ fn create_subnet(
         }
     }
     Ok(subnet)
+}
+
+fn check_eks_dependency(
+    db: &Connection,
+    ctx: &Context,
+    field: &str,
+    id: &str,
+) -> Result<(), Error> {
+    let exists: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='eks_clusters')",
+        [],
+        |r| r.get(0),
+    )?;
+    if exists && db.query_row("SELECT EXISTS(SELECT 1 FROM eks_clusters,json_each(document,?3) WHERE account=?1 AND region=?2 AND json_each.value=?4)",params![ctx.account,ctx.region,format!("$.resourcesVpcConfig.{field}"),id],|r| r.get::<_,bool>(0))? {
+        return Err(Error::new("DependencyViolation","An EKS cluster uses this resource"));
+    }
+    Ok(())
 }

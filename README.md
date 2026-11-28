@@ -37,10 +37,38 @@ State lives in the SQLite database, its WAL files, and the adjacent `.msk`, `.ec
 
 Credentials select local state; they are not authenticated against AWS. A twelve-digit access key selects that local account ID; other unissued keys use `000000000000`. Keys created by local IAM select their recorded user and account across services, track usage, and respect inactive/deleted status after restarts. Deleted keys retain a revocation record without the secret key. AWS API signatures are generally not verified; Lambda URLs and MSK IAM listeners verify their supported SigV4 formats. The signing region selects region-specific state. Temporary credentials issued by STS select their session identity and require their matching token until expiration. Role trust policies are checked for supported conditions; IAM permission policies are not enforced. Bind to loopback for local use.
 
+## Local Kubernetes through EKS
+
+The optional `eks` feature includes the EC2 catalog for validating subnet and security-group references. It starts a real k3s `v1.35.0+k3s1` server with a schedulable local node in privileged Docker containers. The k3s and forwarding images are pinned by digest. Docker must be reachable through `--docker` / `AWS_MOCK_DOCKER` and the CLI's ordinary context or `DOCKER_HOST`; the daemon can be remote. First creation downloads missing images. Allow several minutes and enough memory for Kubernetes. No JVM is involved.
+
+```sh
+cargo build --locked --no-default-features --features cli,eks
+./target/debug/aws-mock --data data/aws-mock.sqlite
+# After creating a cluster named app in the default local account/us-east-1:
+mkdir -p .work
+curl -fsS http://127.0.0.1:4566/_aws/eks/clusters/app/kubeconfig > .work/eks.kubeconfig
+KUBECONFIG="$PWD/.work/eks.kubeconfig" kubectl get nodes
+```
+
+The kubeconfig endpoint returns JSON accepted by kubectl. It contains **cluster administrator credentials** and follows the emulator's ordinary account/region selection. It is a local extension, not an AWS API. EKS IAM bearer tokens (`aws eks get-token` and `aws_eks_cluster_auth`) are not implemented yet. The TLS Kubernetes endpoint binds to a persisted loopback address and remains stable across emulator restarts; clients currently run on the emulator host. Each cluster has an isolated Docker network namespace and k3s pod network, independently of its API-level EC2 subnet references. EC2 routes, security groups and other emulated service discovery do not govern that network.
+
+Cluster data is in a Docker named volume, associated with the database's canonical path using ownership labels. Preserve both the database path and the Docker volume. Stopping or restarting the emulator leaves the Kubernetes containers and workloads running; restarting restores endpoint forwarding and adopts the same containers. Deleting a cluster removes only its owned containers and data volume, after checking deletion protection. Missing data volumes on active clusters are not silently recreated. Local Kubernetes uses a built-in schedulable node and k3s networking/CoreDNS; this is not a managed EKS node group or the AWS VPC CNI.
+
+Creation requires existing subnets in two availability zones of one VPC and security groups in that VPC. Those references prevent EC2 deletion until the cluster is removed. Kubernetes version `1.35`, public endpoint access and unrestricted `publicAccessCidrs` are the current supported settings. Unsupported options return errors. Only tags and deletion protection can currently be changed after creation. The cluster role ARN is checked for account/partition and syntax; IAM role existence and permission policies are not enforced.
+
+The fixture in `tests/terraform/eks` passes with AWS provider 6.74.0: creation, import, tag and deletion-protection updates, drift repair, restart, no-change plans and destruction. Native tests also run a real pod and preserve its UID across emulator and server-container restarts, recover after an injected database completion failure, and refuse foreign Docker volumes. Native tests require `AWS_MOCK_TEST_EKS=1`, reachable Docker and image-download access:
+
+```sh
+AWS_MOCK_TEST_EKS=1 .venv/bin/pytest --basetemp=.work/eks-tests tests/test_eks.py tests/test_terraform_eks.py
+```
+
+EKS work inspected Floci's [k3s lifecycle manager](https://github.com/floci-io/floci/blob/12a10d5319df40c6d34cd70855fdb09d4667e0f8/src/main/java/io/floci/aws/services/eks/EksClusterManager.java), Amazon's [CreateCluster handler](https://github.com/aws/aws-emulator/blob/461e190cfbed2a60f922688bafee74a0fd88eec8/services/service-com-amazonaws-eks-awswesleyfrontend/src/ops/create_cluster.rs), the [AWS CreateCluster contract](https://docs.aws.amazon.com/eks/latest/APIReference/API_CreateCluster.html), and Terraform's [cluster resource](https://github.com/hashicorp/terraform-provider-aws/blob/v6.74.0/internal/service/eks/cluster.go). This EKS comparison reviewed source; it did not run Amazon's EKS emulator or contact live AWS.
+
 ## Implemented coverage
 
 | Service | Implemented and exercised | Material gaps |
 | --- | --- | --- |
+| EKS | Optional Rust cluster API with real k3s 1.35 containers, persistent Docker volumes, TLS endpoints, local admin kubeconfigs, scoped create/read/list/delete, tags, idempotency, deletion protection and update reads; crash recovery and Terraform cluster lifecycle | Initial cluster support only: no managed node groups, Fargate, IAM bearer-token authentication/access entries, addons API, OIDC/IRSA, AWS CNI, EC2 VPC/SG enforcement, cluster security-group creation, private endpoints, log export, encryption configuration, Auto Mode or version upgrades |
 | SES | Persistent shared v1/v2 email/domain identities, local verification, DKIM tokens, MAIL FROM settings, identity tags, configuration sets and sending controls; templates with real rendering, simple/raw/templated mail capture, scoped inbox and send statistics; Terraform identity/configuration/template lifecycle | No outbound SMTP, DNS ownership verification, actual DKIM signing, identity policies, receipt rules, event destinations, suppression, dedicated IPs or quota enforcement |
 | S3 | Persistent buckets and objects, versions/delete markers, Object Lock retention/legal holds, conditional writes, byte ranges, checksums, copies, tags, listing/pagination, presigned URL routing, persistent multipart uploads and part checksums, AWS chunked payload decoding, optional SSE-KMS, multipart copies and individual-part reads, durable SQS/SNS/Lambda/EventBridge object notifications, lifecycle expiration, multipart cleanup, browser CORS and static websites with index/error pages and redirects; Terraform bucket configuration, lifecycle, CORS, notifications and objects | Storage-class transitions, replication and REST signature/policy enforcement absent; website access supports unconditional public bucket policies; 128 MiB object/request limit |
 | API Gateway REST | Persistent APIs, resource trees, methods, HTTP, SQS/DynamoDB/Step Functions/Lambda, HTTP/Lambda proxy and MOCK integrations, native Rust mapping templates, method responses, immutable deployments, stages, tags, scoped pagination and patch updates; real HTTP/Lambda requests, binary bodies, parameter mappings, stage variables, Swagger/OpenAPI import/update/export, native TOKEN/REQUEST Lambda authorizers with persistent caching, Cognito user-pool authorization, JSON Schema request models/validators, persistent API keys/usage plans with quotas and throttling, CSV key import, gzip/deflate payloads, and Terraform lifecycle | No custom domains, private integrations, other AWS service integrations, native JWT authorizers, model templates/flattened reads, response caching, access logs, tracing or IAM/policy enforcement |

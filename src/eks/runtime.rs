@@ -1,0 +1,446 @@
+use super::*;
+use base64::engine::general_purpose::STANDARD;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeMap,
+    io::Read,
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::{
+    process::Command,
+    task::{JoinHandle, JoinSet},
+};
+
+const IMAGE: &str =
+    "rancher/k3s@sha256:10464930d9bad0c06aef9830e84cd4019c24ed44d5eab594efb7416119097248";
+const SOCAT: &str =
+    "alpine/socat@sha256:beb4a68d9e4fe6b0f21ea774a0fde6c31f580dde6368939ed70100c5385b015e";
+
+pub struct Clusters {
+    pub(super) store: Arc<Store>,
+    docker: PathBuf,
+    owner: String,
+    forwarders: Mutex<BTreeMap<String, JoinHandle<()>>>,
+    tick: tokio::sync::Mutex<()>,
+}
+impl Drop for Clusters {
+    fn drop(&mut self) {
+        for (_, task) in std::mem::take(
+            self.forwarders
+                .get_mut()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        ) {
+            task.abort();
+        }
+    }
+}
+impl Clusters {
+    pub fn new(
+        store: Arc<Store>,
+        docker: PathBuf,
+        database: &Path,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let path = std::fs::canonicalize(database)?;
+        Ok(Self {
+            store,
+            docker,
+            owner: format!("{:x}", Sha256::digest(path.as_os_str().as_encoded_bytes())),
+            forwarders: Mutex::new(BTreeMap::new()),
+            tick: tokio::sync::Mutex::new(()),
+        })
+    }
+    fn container(&self, internal: &Value) -> String {
+        format!(
+            "aws-emulated-eks-{}-{}",
+            &self.owner[..12],
+            internal["id"].as_str().expect("cluster id")
+        )
+    }
+    async fn command(&self, args: &[&str]) -> Result<Vec<u8>, Error> {
+        let output = tokio::time::timeout(
+            Duration::from_secs(180),
+            Command::new(&self.docker)
+                .args(args)
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .map_err(|_| Error::internal("EKS Docker command timed out"))?
+        .map_err(|e| Error::internal(format!("EKS Docker command failed: {e}")))?;
+        if !output.status.success() {
+            return Err(Error::internal(format!(
+                "EKS Docker command failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+                    .chars()
+                    .take(2000)
+                    .collect::<String>()
+            )));
+        }
+        Ok(output.stdout)
+    }
+    async fn inspect(&self, kind: &str, name: &str, id: &str) -> Result<Option<Value>, Error> {
+        // List first to distinguish a missing object from an unavailable daemon.
+        let bytes = if kind == "volume" {
+            self.command(&[
+                "volume",
+                "ls",
+                "--filter",
+                &format!("name={name}"),
+                "--format",
+                "{{.Name}}",
+            ])
+            .await?
+        } else {
+            self.command(&[
+                "ps",
+                "-a",
+                "--filter",
+                &format!("name=^/{name}$"),
+                "--format",
+                "{{.Names}}",
+            ])
+            .await?
+        };
+        if !String::from_utf8_lossy(&bytes).lines().any(|n| n == name) {
+            return Ok(None);
+        }
+        let raw = self.command(&[kind, "inspect", name]).await?;
+        let value: Value = serde_json::from_slice(&raw)?;
+        let value = value[0].clone();
+        let labels = if kind == "volume" {
+            &value["Labels"]
+        } else {
+            &value["Config"]["Labels"]
+        };
+        if labels["aws-emulated.eks.owner"] != self.owner || labels["aws-emulated.eks.id"] != id {
+            return Err(Error::new(
+                "ContainerOwnershipConflict",
+                "EKS runtime object is owned by another cluster or database",
+            ));
+        }
+        Ok(Some(value))
+    }
+    fn labels(&self, id: &str) -> [String; 2] {
+        [
+            format!("aws-emulated.eks.owner={}", self.owner),
+            format!("aws-emulated.eks.id={id}"),
+        ]
+    }
+    async fn prepare(&self, doc: &Value, internal: &Value) -> Result<Option<Value>, Error> {
+        let name = self.container(internal);
+        let volume = format!("{name}-data");
+        let forward = format!("{name}-forward");
+        let id = required(internal, "id")?;
+        let labels = self.labels(id);
+        if self.inspect("volume", &volume, id).await?.is_none() {
+            if doc["status"] != "CREATING" {
+                return Err(Error::internal(
+                    "EKS data volume is missing; refusing to replace cluster data",
+                ));
+            }
+            self.command(&[
+                "volume", "create", "--label", &labels[0], "--label", &labels[1], &volume,
+            ])
+            .await?;
+        }
+        if self.inspect("container", &name, id).await?.is_none() {
+            if self.inspect("container", &forward, id).await?.is_some() {
+                self.command(&["rm", "-fv", &forward]).await?;
+            }
+            let cidr = required(&doc["kubernetesNetworkConfig"], "serviceIpv4Cidr")?;
+            let net: ipnet::Ipv4Net = cidr
+                .parse()
+                .map_err(|_| Error::internal("Invalid saved service CIDR"))?;
+            let dns = std::net::Ipv4Addr::from(u32::from(net.network()) + 10).to_string();
+            self.command(&[
+                "create",
+                "--name",
+                &name,
+                "--hostname",
+                &format!("eks-{}", &id[..12]),
+                "--privileged",
+                "--label",
+                &labels[0],
+                "--label",
+                &labels[1],
+                "--mount",
+                &format!("type=volume,src={volume},dst=/var/lib/rancher/k3s"),
+                IMAGE,
+                "server",
+                "--disable",
+                "traefik",
+                "--disable",
+                "servicelb",
+                "--service-cidr",
+                cidr,
+                "--cluster-dns",
+                &dns,
+                "--tls-san",
+                required(internal, "address")?
+                    .split(':')
+                    .next()
+                    .expect("address"),
+            ])
+            .await?;
+        }
+        if self
+            .inspect("container", &name, id)
+            .await?
+            .is_some_and(|v| v["State"]["Running"] != true)
+        {
+            self.command(&["start", &name]).await?;
+            // A restarted server has a new network namespace. Recreate the
+            // owned helper so it joins that namespace, including after a crash.
+        }
+        let server = self
+            .inspect("container", &name, id)
+            .await?
+            .ok_or_else(|| Error::internal("EKS server disappeared"))?;
+        if let Some(helper) = self.inspect("container", &forward, id).await?
+            && helper["Config"]["Labels"]["aws-emulated.eks.server-start"]
+                != server["State"]["StartedAt"]
+        {
+            self.command(&["rm", "-fv", &forward]).await?;
+        }
+        if self.inspect("container", &forward, id).await?.is_none() {
+            self.command(&[
+                "create",
+                "--name",
+                &forward,
+                "--network",
+                &format!("container:{name}"),
+                "--label",
+                &labels[0],
+                "--label",
+                &labels[1],
+                "--label",
+                &format!(
+                    "aws-emulated.eks.server-start={}",
+                    required(&server["State"], "StartedAt")?
+                ),
+                "--entrypoint",
+                "/bin/sh",
+                SOCAT,
+                "-c",
+                "exec sleep infinity",
+            ])
+            .await?;
+        }
+        if self
+            .inspect("container", &forward, id)
+            .await?
+            .is_some_and(|v| v["State"]["Running"] != true)
+        {
+            self.command(&["start", &forward]).await?;
+        }
+        self.forward(internal, &forward)?;
+        // Docker cp does not exec inside the k3s cgroup during its startup reorganization.
+        let raw = match self
+            .command(&["cp", &format!("{name}:/etc/rancher/k3s/k3s.yaml"), "-"])
+            .await
+        {
+            Ok(raw) => raw,
+            Err(_) if now() < internal["deadline"].as_f64().unwrap_or_default() => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let mut archive = tar::Archive::new(raw.as_slice());
+        let mut yaml = String::new();
+        for file in archive
+            .entries()
+            .map_err(|e| Error::internal(e.to_string()))?
+        {
+            let mut file = file.map_err(|e| Error::internal(e.to_string()))?;
+            if file
+                .path()
+                .map_err(|e| Error::internal(e.to_string()))?
+                .file_name()
+                == Some(std::ffi::OsStr::new("k3s.yaml"))
+            {
+                file.read_to_string(&mut yaml)
+                    .map_err(|e| Error::internal(e.to_string()))?;
+            }
+        }
+        let mut config: Value = serde_yaml_ng::from_str(&yaml)
+            .map_err(|_| Error::internal("Invalid k3s kubeconfig"))?;
+        let endpoint = format!("https://{}", required(internal, "address")?);
+        config["clusters"][0]["cluster"]["server"] = json!(endpoint);
+        let pem = |key: &str| -> Result<Vec<u8>, Error> {
+            STANDARD
+                .decode(required(&config["users"][0]["user"], key)?)
+                .map_err(|_| Error::internal("Invalid k3s client certificate"))
+        };
+        let mut identity = pem("client-certificate-data")?;
+        identity.extend(pem("client-key-data")?);
+        let ca = STANDARD
+            .decode(required(
+                &config["clusters"][0]["cluster"],
+                "certificate-authority-data",
+            )?)
+            .map_err(|_| Error::internal("Invalid k3s CA"))?;
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .add_root_certificate(
+                reqwest::Certificate::from_pem(&ca).map_err(|e| Error::internal(e.to_string()))?,
+            )
+            .identity(
+                reqwest::Identity::from_pem(&identity)
+                    .map_err(|e| Error::internal(e.to_string()))?,
+            )
+            .build()
+            .map_err(|e| Error::internal(e.to_string()))?;
+        match client.get(format!("{endpoint}/readyz")).send().await {
+            Ok(response) if response.status().is_success() => {
+                // /readyz can become green before controllers create the default
+                // service account. Do not advertise a cluster that rejects pods.
+                match client
+                    .get(format!(
+                        "{endpoint}/api/v1/namespaces/default/serviceaccounts/default"
+                    ))
+                    .send()
+                    .await
+                {
+                    Ok(response) if response.status().is_success() => Ok(Some(config)),
+                    _ if now() < internal["deadline"].as_f64().unwrap_or_default()
+                        || doc["status"] == "ACTIVE" =>
+                    {
+                        Ok(None)
+                    }
+                    _ => Err(Error::internal(
+                        "Kubernetes controllers did not become ready within 10 minutes",
+                    )),
+                }
+            }
+            _ if now() < internal["deadline"].as_f64().unwrap_or_default()
+                || doc["status"] == "ACTIVE" =>
+            {
+                Ok(None)
+            }
+            _ => Err(Error::internal(
+                "Kubernetes API did not become ready within 10 minutes",
+            )),
+        }
+    }
+    fn forward(&self, internal: &Value, container: &str) -> Result<(), Error> {
+        let id = required(internal, "id")?;
+        let mut forwards = self
+            .forwarders
+            .lock()
+            .map_err(|_| Error::internal("EKS forwarders poisoned"))?;
+        if forwards.get(id).is_some_and(|task| !task.is_finished()) {
+            return Ok(());
+        }
+        let listener = std::net::TcpListener::bind(required(internal, "address")?)
+            .map_err(|e| Error::internal(format!("Cannot bind EKS endpoint: {e}")))?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|e| Error::internal(e.to_string()))?;
+        let listener = tokio::net::TcpListener::from_std(listener)
+            .map_err(|e| Error::internal(e.to_string()))?;
+        let docker = self.docker.clone();
+        let container = container.to_owned();
+        forwards.insert(id.to_owned(),tokio::spawn(async move {
+            let mut connections = JoinSet::new();
+            loop {
+                tokio::select! {
+                    _ = connections.join_next(), if !connections.is_empty() => {},
+                    accepted = listener.accept() => {
+                        let Ok((mut stream,_)) = accepted else { break };
+                        let docker = docker.clone(); let container = container.clone();
+                        connections.spawn(async move {
+                            let Ok(mut child) = Command::new(docker).args(["exec","-i",&container,"socat","STDIO","TCP:127.0.0.1:6443,connect-timeout=10"])
+                                .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true).spawn() else { return };
+                            let mut io = tokio::io::join(child.stdout.take().expect("stdout"),child.stdin.take().expect("stdin"));
+                            let _ = tokio::io::copy_bidirectional(&mut stream,&mut io).await;
+                            drop(io); let _ = child.kill().await;
+                        });
+                    }
+                }
+            }
+        }));
+        Ok(())
+    }
+    async fn cleanup(&self, internal: &Value) -> Result<(), Error> {
+        let id = required(internal, "id")?;
+        if let Some(task) = self
+            .forwarders
+            .lock()
+            .map_err(|_| Error::internal("EKS forwarders poisoned"))?
+            .remove(id)
+        {
+            task.abort();
+        }
+        let name = self.container(internal);
+        for container in [format!("{name}-forward"), name.clone()] {
+            if self.inspect("container", &container, id).await?.is_some() {
+                self.command(&["rm", "-fv", &container]).await?;
+            }
+        }
+        let volume = format!("{name}-data");
+        if self.inspect("volume", &volume, id).await?.is_some() {
+            self.command(&["volume", "rm", &volume]).await?;
+        }
+        Ok(())
+    }
+    /// Reconcile persisted admission and recover owned runtimes after a process crash.
+    pub async fn tick(&self) -> Result<(), Error> {
+        let _tick = self.tick.lock().await;
+        let rows = {
+            let db = self.store.lock()?;
+            let mut statement =
+                db.prepare("SELECT account,region,name,document,internal FROM eks_clusters")?;
+            statement
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        for (account, region, name, doc, internal) in rows {
+            let doc: Value = serde_json::from_str(&doc)?;
+            let internal: Value = serde_json::from_str(&internal)?;
+            if doc["status"] == "FAILED" {
+                continue;
+            }
+            if doc["status"] == "DELETING" {
+                if let Err(error) = self.cleanup(&internal).await {
+                    tracing::warn!(%error,%name,"EKS cleanup will retry");
+                    continue;
+                }
+                self.store.lock()?.execute("DELETE FROM eks_clusters WHERE account=?1 AND region=?2 AND name=?3 AND json_extract(internal,'$.id')=?4 AND json_extract(document,'$.status')='DELETING'",params![account,region,name,internal["id"].as_str()])?;
+                continue;
+            }
+            match self.prepare(&doc, &internal).await {
+                Ok(Some(config)) => {
+                    // Merge only runtime fields, preserving concurrent tags, deletion and updates.
+                    self.store.lock()?.execute("UPDATE eks_clusters SET document=json_set(document,'$.status','ACTIVE','$.endpoint',?1,'$.certificateAuthority',json(?2),'$.health.issues',json('[]')),internal=json_set(internal,'$.kubeconfig',json(?3)) WHERE account=?4 AND region=?5 AND name=?6 AND json_extract(internal,'$.id')=?7 AND json_extract(document,'$.status') IN ('CREATING','ACTIVE')",params![config["clusters"][0]["cluster"]["server"].as_str(),json!({"data":config["clusters"][0]["cluster"]["certificate-authority-data"]}).to_string(),config.to_string(),account,region,name,internal["id"].as_str()])?;
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::warn!(%error,%name,"EKS runtime reconciliation failed");
+                    self.store.lock()?.execute("UPDATE eks_clusters SET document=json_set(document,'$.status',CASE WHEN json_extract(document,'$.status')='CREATING' THEN 'FAILED' ELSE 'ACTIVE' END,'$.health.issues',json(?1)) WHERE account=?2 AND region=?3 AND name=?4 AND json_extract(internal,'$.id')=?5 AND json_extract(document,'$.status') IN ('CREATING','ACTIVE')",params![json!([{"code":"InternalFailure","message":error.message}]).to_string(),account,region,name,internal["id"].as_str()])?;
+                }
+            }
+        }
+        Ok(())
+    }
+    /// Local-only admin kubeconfig, with the same account/region selection as AWS APIs.
+    pub fn kubeconfig(&self, ctx: &Context, name: &str) -> Result<Value, Error> {
+        let (doc, internal) = cluster(&*self.store.lock()?, ctx, name)?;
+        if doc["status"] != "ACTIVE" {
+            return Err(Error::new(
+                "ResourceInUseException",
+                "Cluster is not active",
+            ));
+        }
+        Ok(internal["kubeconfig"].clone())
+    }
+}
