@@ -39,7 +39,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
      try:
       connection=connections.get(name)
       if connection is None:
-       connection=http.client.HTTPConnection(query['ip'][0],8080,timeout=3)
+       connection=http.client.HTTPConnection(query['ip'][0],int(query.get('port',['8080'])[0]),timeout=3)
        connections[name]=connection
       connection.request('GET','/identity');remote=json.loads(connection.getresponse().read())
       data.update(remote=remote['identity'],source=remote['peer'],port=connection.sock.getsockname()[1])
@@ -54,7 +54,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
      stream=datagrams.get(name)
      if stream is None:
       stream=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);stream.settimeout(3);datagrams[name]=stream
-     stream.sendto(b'tracking',(query['ip'][0],8081));reply,peer=stream.recvfrom(65535)
+     stream.sendto(b'tracking',(query['ip'][0],int(query.get('port',['8081'])[0])));reply,peer=stream.recvfrom(65535)
      remote,address,echo=reply.split(b'|',2)
      data.update(remote=remote.decode(),source=address.decode(),correct=echo==b'tracking',port=stream.getsockname()[1])
     except OSError as error:data['error']=str(error)
@@ -63,7 +63,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
     target=query['ip'][0];transport=query.get('transport',['tcp'])[0]
     if transport=='udp':
      with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as stream:
-      stream.settimeout(3);stream.sendto(payload,(target,8081));reply,peer=stream.recvfrom(65535)
+      stream.settimeout(3);stream.sendto(payload,(target,int(query.get('port',['8081'])[0])));reply,peer=stream.recvfrom(65535)
      remote,address,echo=reply.split(b'|',2)
      data.update(remote=remote.decode(),source=address.decode(),received=len(echo),correct=echo==payload,peer=peer[0])
     elif transport=='icmp':
@@ -75,12 +75,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
      offset=(reply[0]&15)*4
      data.update(correct=reply[offset:offset+2]==b'\0\0' and reply[offset+4:]==packet[4:],peer=peer[0])
     else:
-     connection=http.client.HTTPConnection(target,8080,timeout=3)
+     connection=http.client.HTTPConnection(target,int(query.get('port',['8080'])[0]),timeout=3)
      try:
       connection.request('GET','/identity');remote=json.loads(connection.getresponse().read())
       connection.request('GET','/blob');body=connection.getresponse().read()
       data.update(remote=remote['identity'],source=remote['peer'],received=len(body),correct=body==blob)
      finally:connection.close()
+   except OSError as error:data['error']=str(error)
+  elif self.path.startswith('/fetch'):
+   try:
+    opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(query['url'][0],timeout=10) as response:data['response']=json.loads(response.read())
    except OSError as error:data['error']=str(error)
   elif self.path.startswith('/external'):
    try:data['addresses']=sorted({v[4][0] for v in socket.getaddrinfo('example.com',443)})

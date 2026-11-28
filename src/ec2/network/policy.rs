@@ -224,42 +224,8 @@ impl Policy {
             identity: None,
         };
         let db = self.store.lock()?;
-        let tables = list(&db, &ctx, "route-table")?
-            .into_iter()
-            .filter(|table| table["vpcId"] == source.scope.2)
-            .collect::<Vec<_>>();
-        let associated = |table: &Value, main: bool| {
-            table["associationSet"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .any(|association| {
-                    if main {
-                        association["main"] == true
-                    } else {
-                        association["subnetId"] == source.subnet
-                    }
-                })
-        };
-        let table = tables
-            .iter()
-            .find(|table| associated(table, false))
-            .or_else(|| tables.iter().find(|table| associated(table, true)));
-        let route = table
-            .into_iter()
-            .flat_map(|table| table["routeSet"].as_array().into_iter().flatten())
-            .filter_map(|route| {
-                let network = route["destinationCidrBlock"]
-                    .as_str()?
-                    .parse::<ipnet::Ipv4Net>()
-                    .ok()?;
-                network
-                    .contains(&destination)
-                    .then_some((network.prefix_len(), route))
-            })
-            .max_by_key(|(prefix, _)| *prefix)
-            .map(|(_, route)| route);
-        let target = match route {
+        let route = route(&db, &ctx, &source.scope.2, &source.subnet, destination)?;
+        let target = match route.as_ref() {
             Some(route) if route["state"] != "blackhole" && route["gatewayId"] == "local" => direct,
             Some(route) if route["state"] != "blackhole" => peers
                 .iter()
@@ -270,10 +236,88 @@ impl Policy {
             .filter(|peer| peer.connection != source.connection)
             .cloned())
     }
+    fn external_route(
+        &self,
+        source: &Peer,
+        packet: &Packet<'_>,
+        egress: bool,
+    ) -> Result<bool, Error> {
+        let ctx = Context {
+            account: source.scope.0.clone(),
+            region: source.scope.1.clone(),
+            endpoint: String::new(),
+            access_key: String::new(),
+            identity: None,
+        };
+        let db = self.store.lock()?;
+        let remote = if egress {
+            packet.ip.destination
+        } else {
+            packet.ip.source
+        };
+        let Some(selected) = route(&db, &ctx, &source.scope.2, &source.subnet, remote)? else {
+            return Ok(false);
+        };
+        if selected["state"] == "blackhole" {
+            return Ok(false);
+        }
+        let gateways = list(&db, &ctx, "internet-gateway")?;
+        let internet = |selected: &Value| {
+            gateways.iter().any(|gateway| {
+                selected["state"] != "blackhole"
+                    && gateway["internetGatewayId"] == selected["gatewayId"]
+                    && gateway["attachmentSet"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .any(|a| a["vpcId"] == source.scope.2)
+            })
+        };
+        if internet(&selected) {
+            let interface = load(&db, &ctx, "network-interface", &source.interface)?;
+            return Ok(interface["association"]["publicIp"].as_str().is_some());
+        }
+        let Some(id) = selected["natGatewayId"].as_str() else {
+            return Ok(false);
+        };
+        let nat = list(&db, &ctx, "natgateway")?
+            .into_iter()
+            .find(|nat| nat["natGatewayId"] == id);
+        let Some(nat) = nat.filter(|nat| {
+            nat["vpcId"] == source.scope.2
+                && nat["state"] == "available"
+                && nat["connectivityType"] == "public"
+        }) else {
+            return Ok(false);
+        };
+        let Some(subnet) = nat["subnetId"].as_str() else {
+            return Ok(false);
+        };
+        if !route(&db, &ctx, &source.scope.2, subnet, remote)?
+            .as_ref()
+            .is_some_and(internet)
+        {
+            return Ok(false);
+        }
+        // A public NAT gateway has no security groups. Both directions still
+        // cross its subnet ACL, using the original guest tuple locally.
+        let rows = list(&db, &ctx, "network-acl")?;
+        let nat_acl = rows.iter().find(|acl| {
+            acl["vpcId"] == source.scope.2
+                && acl["associationSet"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|a| a["subnetId"] == subnet)
+        });
+        Ok(acl(nat_acl, false, packet.ip.source, packet)
+            && acl(nat_acl, true, packet.ip.destination, packet))
+    }
     pub fn frames(
         &self,
         source: &Peer,
-        target: &Peer,
+        target: Option<&Peer>,
+        egress: bool,
         frame: &[u8],
         peers: &[Peer],
     ) -> Vec<Vec<u8>> {
@@ -288,7 +332,7 @@ impl Policy {
                 .map(|peer| peer.connection)
         });
         let active = |state: &State| {
-            [Some(source.connection), Some(target.connection)]
+            [Some(source.connection), target.map(|peer| peer.connection)]
                 .into_iter()
                 .chain(endpoints)
                 .flatten()
@@ -305,7 +349,7 @@ impl Policy {
             state.sweep(now);
             let key = FragmentKey {
                 source: source.connection,
-                target: target.connection,
+                target: target.unwrap_or(source).connection,
                 endpoints,
                 addresses: [ip.source, ip.destination],
                 protocol: ip.protocol,
@@ -348,11 +392,25 @@ impl Policy {
                 return vec![];
             }
         };
-        if (live.checks[0] && packet.ip.source != source.address)
-            || (live.checks[1] && packet.ip.destination != target.address)
+        if (live.checks[0]
+            && if egress {
+                packet.ip.source != source.address
+            } else {
+                packet.ip.destination != source.address
+            })
+            || target
+                .is_some_and(|target| live.checks[1] && packet.ip.destination != target.address)
         {
             return vec![];
         }
+        let external_allowed = target.is_some()
+            || match self.external_route(source, &packet, egress) {
+                Ok(allowed) => allowed,
+                Err(error) => {
+                    tracing::error!(%error, "Cannot read EC2 external route");
+                    false
+                }
+            };
         let mut state = self
             .state
             .lock()
@@ -364,10 +422,28 @@ impl Policy {
         state.sweep(now);
         // Each ENI observes only packets that reach it. An outgoing packet can
         // be tracked at its source even when an ACL or destination group drops it.
-        if !state.admit([source, target], true, &packet, &live, 0, now)
-            || !live.acls(&packet)
-            || !state.admit([source, target], false, &packet, &live, 1, now)
-        {
+        let allowed = if let Some(target) = target {
+            state.admit([source, target], true, &packet, &live, 0, now)
+                && live.acls(&packet)
+                && state.admit([source, target], false, &packet, &live, 1, now)
+        } else {
+            let remote = if egress {
+                packet.ip.destination
+            } else {
+                packet.ip.source
+            };
+            // An incoming ACL drop must not create security-group tracking state.
+            if egress {
+                state.admit([source, source], true, &packet, &live, 0, now)
+                    && external_allowed
+                    && acl(live.acl[0].as_ref(), true, remote, &packet)
+            } else {
+                external_allowed
+                    && acl(live.acl[0].as_ref(), false, remote, &packet)
+                    && state.admit([source, source], false, &packet, &live, 0, now)
+            }
+        };
+        if !allowed {
             return vec![];
         }
         if frames.is_empty() {
@@ -376,6 +452,51 @@ impl Policy {
             frames
         }
     }
+}
+
+fn route(
+    db: &rusqlite::Connection,
+    ctx: &Context,
+    vpc: &str,
+    subnet: &str,
+    destination: Ipv4Addr,
+) -> Result<Option<Value>, Error> {
+    let tables = list(db, ctx, "route-table")?
+        .into_iter()
+        .filter(|table| table["vpcId"] == vpc)
+        .collect::<Vec<_>>();
+    let associated = |table: &Value, main: bool| {
+        table["associationSet"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|association| {
+                if main {
+                    association["main"] == true
+                } else {
+                    association["subnetId"] == subnet
+                }
+            })
+    };
+    let table = tables
+        .iter()
+        .find(|table| associated(table, false))
+        .or_else(|| tables.iter().find(|table| associated(table, true)));
+    let route = table
+        .into_iter()
+        .flat_map(|table| table["routeSet"].as_array().into_iter().flatten())
+        .filter_map(|route| {
+            let network = route["destinationCidrBlock"]
+                .as_str()?
+                .parse::<ipnet::Ipv4Net>()
+                .ok()?;
+            network
+                .contains(&destination)
+                .then_some((network.prefix_len(), route))
+        })
+        .max_by_key(|(prefix, _)| *prefix)
+        .map(|(_, route)| route);
+    Ok(route.cloned())
 }
 
 struct Live {
@@ -395,7 +516,7 @@ impl Live {
     fn load(
         store: &Store,
         source: &Peer,
-        target: &Peer,
+        target: Option<&Peer>,
         endpoints: [Option<Uuid>; 2],
     ) -> Result<Self, Error> {
         let ctx = Context {
@@ -409,7 +530,7 @@ impl Live {
         let mut groups = [vec![], vec![]];
         let mut checks = [true; 2];
         let mut tracking = [Value::Null, Value::Null];
-        for (index, peer) in [source, target].iter().enumerate() {
+        for (index, peer) in std::iter::once(source).chain(target).enumerate() {
             let interface = load(&db, &ctx, "network-interface", &peer.interface)?;
             checks[index] = interface["sourceDestCheck"] != false;
             tracking[index] = interface["connectionTrackingConfiguration"].clone();
@@ -433,10 +554,10 @@ impl Live {
             vec![]
         };
         let mut acl = [None, None];
-        let same_subnet = source.subnet == target.subnet;
+        let same_subnet = target.is_some_and(|target| source.subnet == target.subnet);
         if !same_subnet {
             let rows = list(&db, &ctx, "network-acl")?;
-            for (index, peer) in [source, target].iter().enumerate() {
+            for (index, peer) in std::iter::once(source).chain(target).enumerate() {
                 acl[index] = rows
                     .iter()
                     .find(|acl| {
@@ -455,7 +576,10 @@ impl Live {
             groups,
             acl,
             same_subnet,
-            addresses: [source.address, target.address],
+            addresses: [
+                source.address,
+                target.map_or(Ipv4Addr::UNSPECIFIED, |peer| peer.address),
+            ],
             checks,
             tracking,
             endpoints,
@@ -912,7 +1036,7 @@ mod tests {
         let bytes = request(&peers, 40000);
         assert!(
             policy
-                .frames(&peers[0], &peers[1], &bytes, &peers)
+                .frames(&peers[0], Some(&peers[1]), true, &bytes, &peers)
                 .is_empty()
         );
         {
@@ -944,7 +1068,7 @@ mod tests {
         }
         assert!(
             policy
-                .frames(&peers[0], &peers[1], &bytes, &peers)
+                .frames(&peers[0], Some(&peers[1]), true, &bytes, &peers)
                 .is_empty()
         );
         {
@@ -952,13 +1076,13 @@ mod tests {
             crate::ec2::save(&db, &ctx, "security-group-rule", "in", &json!({"groupId":"sg-all", "isEgress":false, "ipProtocol":"17", "fromPort":8081,"toPort":8081,"cidrIpv4":"10.96.0.0/16"})).unwrap();
         }
         assert_eq!(
-            policy.frames(&peers[0], &peers[1], &bytes, &peers),
+            policy.frames(&peers[0], Some(&peers[1]), true, &bytes, &peers),
             vec![bytes.clone()]
         );
         let first = fragment(&bytes, 0, 8);
         assert!(
             policy
-                .frames(&peers[0], &peers[1], &first, &peers)
+                .frames(&peers[0], Some(&peers[1]), true, &first, &peers)
                 .is_empty()
         );
         assert_eq!(policy.state.lock().unwrap().fragments.len(), 1);
@@ -969,17 +1093,129 @@ mod tests {
         }
         assert!(
             policy
-                .frames(&peers[0], &peers[1], &bytes, &peers)
+                .frames(&peers[0], Some(&peers[1]), true, &bytes, &peers)
                 .is_empty()
         );
         assert!(
             policy
-                .frames(&peers[0], &peers[1], &first, &peers)
+                .frames(&peers[0], Some(&peers[1]), true, &first, &peers)
                 .is_empty()
         );
         let state = policy.state.lock().unwrap();
         assert!(state.flows.is_empty() && state.fragments.is_empty());
         drop(state);
+        drop(policy);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn external_paths_check_live_targets_and_both_packet_directions() {
+        use super::super::{packet::tests::fragment, tests::policy};
+        let peers = peers();
+        let source = &peers[0];
+        let (policy, root) = policy(&[source]);
+        let ctx = Context {
+            account: source.scope.0.clone(),
+            region: source.scope.1.clone(),
+            endpoint: String::new(),
+            access_key: String::new(),
+            identity: None,
+        };
+        let save = |kind: &str, id: &str, value: &Value| {
+            crate::ec2::save(&policy.store.lock().unwrap(), &ctx, kind, id, value).unwrap();
+        };
+        let mut interface = json!({"groupSet":[{"groupId":"sg-all"}]});
+        let mut table = json!({"vpcId":source.scope.2,"associationSet":[{"subnetId":source.subnet}],"routeSet":[{"destinationCidrBlock":"0.0.0.0/0","gatewayId":"igw-one"}]});
+        let gateway =
+            json!({"internetGatewayId":"igw-one","attachmentSet":[{"vpcId":source.scope.2}]});
+        let allow = |egress| json!({"ruleNumber":100,"protocol":"-1","ruleAction":"allow","egress":egress,"cidrBlock":"0.0.0.0/0"});
+        let mut acl = json!({"vpcId":source.scope.2,"associationSet":[{"subnetId":source.subnet},{"subnetId":"subnet-nat"}],"entrySet":[allow(false),allow(true)]});
+        save("network-interface", &source.interface, &interface);
+        save("route-table", "rtb-source", &table);
+        save("internet-gateway", "igw-one", &gateway);
+        save("network-acl", "acl-one", &acl);
+        // Replies need tracking: no reverse-direction group rule exists.
+        save(
+            "security-group-rule",
+            "in",
+            &json!({"groupId":"sg-unrelated"}),
+        );
+        let remote: Ipv4Addr = "192.0.2.10".parse().unwrap();
+        let outgoing = frame(source.address, remote, 17, &udp(40000, 8081, 24));
+        let incoming = frame(remote, source.address, 17, &udp(8081, 40000, 24));
+        let send = |bytes: &[u8], egress| policy.frames(source, None, egress, bytes, &peers);
+        assert!(send(&outgoing, true).is_empty()); // IGW cannot serve a private ENI.
+        interface["association"] = json!({"publicIp":"127.64.0.1"});
+        save("network-interface", &source.interface, &interface);
+        assert_eq!(send(&outgoing, true), vec![outgoing.clone()]);
+        assert_eq!(send(&incoming, false), vec![incoming.clone()]);
+        save(
+            "security-group-rule",
+            "out",
+            &json!({"groupId":"sg-unrelated"}),
+        );
+        assert_eq!(send(&outgoing, true), vec![outgoing.clone()]);
+        let new = frame(source.address, remote, 17, &udp(40001, 8081, 24));
+        assert!(send(&new, true).is_empty());
+        // ACL and route changes apply even to a tracked connection.
+        acl["entrySet"][0]["ruleAction"] = json!("deny");
+        save("network-acl", "acl-one", &acl);
+        assert!(send(&incoming, false).is_empty());
+        acl["entrySet"][0]["ruleAction"] = json!("allow");
+        save("network-acl", "acl-one", &acl);
+        save(
+            "internet-gateway",
+            "igw-one",
+            &json!({"internetGatewayId":"igw-one","attachmentSet":[]}),
+        );
+        assert!(send(&outgoing, true).is_empty());
+        assert!(send(&incoming, false).is_empty());
+        save("internet-gateway", "igw-one", &gateway);
+        assert_eq!(send(&incoming, false), vec![incoming.clone()]);
+        // Fragment reassembly and checksum validation also apply to backend traffic.
+        assert!(send(&fragment(&incoming, 0, 8), false).is_empty());
+        assert_eq!(send(&fragment(&incoming, 8, 32), false).len(), 2);
+        let mut corrupt = outgoing.clone();
+        corrupt[24] ^= 1;
+        assert!(send(&corrupt, true).is_empty());
+        interface.as_object_mut().unwrap().remove("association");
+        save("network-interface", &source.interface, &interface);
+        table["routeSet"][0] = json!({"destinationCidrBlock":"0.0.0.0/0","natGatewayId":"nat-one"});
+        save("route-table", "rtb-source", &table);
+        let mut nat = json!({"natGatewayId":"nat-one","vpcId":source.scope.2,"subnetId":"subnet-nat","state":"available","connectivityType":"public"});
+        save("natgateway", "nat-one", &nat);
+        assert!(send(&outgoing, true).is_empty()); // NAT subnet still lacks an IGW route.
+        save(
+            "route-table",
+            "rtb-nat",
+            &json!({"vpcId":source.scope.2,"associationSet":[{"subnetId":"subnet-nat"}],"routeSet":[{"destinationCidrBlock":"0.0.0.0/0","gatewayId":"igw-one"}]}),
+        );
+        assert_eq!(send(&outgoing, true), vec![outgoing.clone()]);
+        assert_eq!(send(&incoming, false), vec![incoming.clone()]);
+        for (field, value) in [
+            ("state", "deleted"),
+            ("connectivityType", "private"),
+            ("vpcId", "vpc-other"),
+        ] {
+            let old = nat[field].clone();
+            nat[field] = json!(value);
+            save("natgateway", "nat-one", &nat);
+            assert!(send(&outgoing, true).is_empty());
+            assert!(send(&incoming, false).is_empty());
+            nat[field] = old;
+        }
+        save("natgateway", "nat-one", &nat);
+        table["routeSet"].as_array_mut().unwrap().push(
+            json!({"destinationCidrBlock":"192.0.2.10/32","networkInterfaceId":"eni-missing"}),
+        );
+        save("route-table", "rtb-source", &table);
+        assert!(send(&outgoing, true).is_empty());
+        assert!(send(&incoming, false).is_empty());
+        table["routeSet"].as_array_mut().unwrap().pop();
+        save("route-table", "rtb-source", &table);
+        assert_eq!(send(&incoming, false), vec![incoming.clone()]);
+        policy.remove(source.connection);
+        assert!(send(&outgoing, true).is_empty());
+        assert!(send(&incoming, false).is_empty());
         drop(policy);
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -1102,18 +1338,18 @@ mod tests {
         );
         assert!(
             policy
-                .frames(&peers[0], &peers[1], &first, &peers)
+                .frames(&peers[0], Some(&peers[1]), true, &first, &peers)
                 .is_empty()
         );
         set_check(0, false);
         assert_eq!(
-            policy.frames(&peers[0], &peers[1], &first, &peers),
+            policy.frames(&peers[0], Some(&peers[1]), true, &first, &peers),
             vec![first.clone()]
         );
         set_check(0, true); // Source/dest checks take precedence over tracked state.
         assert!(
             policy
-                .frames(&peers[0], &peers[1], &first, &peers)
+                .frames(&peers[0], Some(&peers[1]), true, &first, &peers)
                 .is_empty()
         );
         set_check(0, false);
@@ -1126,14 +1362,26 @@ mod tests {
         for bytes in [&first, &second] {
             assert!(
                 policy
-                    .frames(&peers[0], &peers[1], &fragment(bytes, 0, 8), &peers)
+                    .frames(
+                        &peers[0],
+                        Some(&peers[1]),
+                        true,
+                        &fragment(bytes, 0, 8),
+                        &peers
+                    )
                     .is_empty()
             );
         }
         assert_eq!(policy.state.lock().unwrap().fragments.len(), 2);
         for bytes in [&second, &first] {
             assert_eq!(
-                policy.frames(&peers[0], &peers[1], &fragment(bytes, 8, 16), &peers),
+                policy.frames(
+                    &peers[0],
+                    Some(&peers[1]),
+                    true,
+                    &fragment(bytes, 8, 16),
+                    &peers
+                ),
                 vec![fragment(bytes, 0, 8), fragment(bytes, 8, 16)]
             );
         }
@@ -1145,12 +1393,12 @@ mod tests {
         );
         assert!(
             policy
-                .frames(&peers[0], &peers[1], &transit, &peers)
+                .frames(&peers[0], Some(&peers[1]), true, &transit, &peers)
                 .is_empty()
         );
         set_check(1, false);
         assert_eq!(
-            policy.frames(&peers[0], &peers[1], &transit, &peers),
+            policy.frames(&peers[0], Some(&peers[1]), true, &transit, &peers),
             vec![transit]
         );
         drop(policy);
@@ -1215,25 +1463,25 @@ mod tests {
         }
         let bytes = frame(peers[0].address, peers[1].address, 17, &udp(40000, 8081, 8));
         assert_eq!(
-            policy.frames(&peers[2], &peers[1], &bytes, &peers),
+            policy.frames(&peers[2], Some(&peers[1]), true, &bytes, &peers),
             vec![bytes.clone()]
         );
         let part = fragment(&bytes, 0, 8);
         assert!(
             policy
-                .frames(&peers[2], &peers[1], &part, &peers)
+                .frames(&peers[2], Some(&peers[1]), true, &part, &peers)
                 .is_empty()
         );
         assert_eq!(policy.state.lock().unwrap().fragments.len(), 1);
         policy.remove(peers[0].connection);
         assert!(
             policy
-                .frames(&peers[2], &peers[1], &bytes, &peers)
+                .frames(&peers[2], Some(&peers[1]), true, &bytes, &peers)
                 .is_empty()
         );
         assert!(
             policy
-                .frames(&peers[2], &peers[1], &part, &peers)
+                .frames(&peers[2], Some(&peers[1]), true, &part, &peers)
                 .is_empty()
         );
         let state = policy.state.lock().unwrap();

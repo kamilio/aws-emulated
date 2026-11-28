@@ -164,7 +164,7 @@ impl Instances {
             .open(directory.join("qemu.log"))
             .map_err(runtime_error)?;
         let mut net = format!(
-            "user,id=net0,net={},host={},dns={},dhcpstart={}",
+            "user,id=net0,ipv6=off,net={},host={},dns={},dhcpstart={}",
             text(attrs, "network"),
             text(attrs, "gateway"),
             text(attrs, "dns"),

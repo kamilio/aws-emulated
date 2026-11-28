@@ -86,6 +86,9 @@ impl Network {
         let upstream = TcpListener::bind(("127.0.0.1", 0))
             .await
             .map_err(io_error)?;
+        let returning = TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .map_err(io_error)?;
         let incoming = TcpListener::bind(("127.0.0.1", 0))
             .await
             .map_err(io_error)?;
@@ -93,6 +96,7 @@ impl Network {
             ("vpc-capture", &capture),
             ("vpc-upstream", &upstream),
             ("vpc-incoming", &incoming),
+            ("vpc-returning", &returning),
         ] {
             command.arg("-chardev").arg(format!(
                 "socket,id={id},host=127.0.0.1,port={}",
@@ -102,6 +106,8 @@ impl Network {
         command.args([
             "-chardev",
             "null,id=vpc-drop",
+            "-chardev",
+            "null,id=vpc-return-drop",
             // RX walks the filter list backwards. Capture runs first; if its
             // connection fails, the null sink prevents leaking private packets
             // into the host network. Backend reinjection starts after that sink.
@@ -111,6 +117,10 @@ impl Network {
             "filter-redirector,id=vpc-drop,netdev=net0,queue=rx,outdev=vpc-drop",
             "-object",
             "filter-redirector,id=vpc-capture,netdev=net0,queue=rx,outdev=vpc-capture",
+            "-object",
+            "filter-redirector,id=vpc-returning,netdev=net0,queue=tx,outdev=vpc-returning",
+            "-object",
+            "filter-redirector,id=vpc-return-drop,netdev=net0,queue=tx,outdev=vpc-return-drop",
             "-object",
             "filter-redirector,id=vpc-incoming,netdev=net0,queue=tx,indev=vpc-incoming",
         ]);
@@ -157,21 +167,25 @@ impl Network {
                 let (mut captured, _) = capture.accept().await?;
                 let (mut backend, _) = upstream.accept().await?;
                 let (mut guest, _) = incoming.accept().await?;
-                drop((capture, upstream, incoming));
+                let (mut returned, _) = returning.accept().await?;
+                drop((capture, upstream, incoming, returning));
                 // A separate reader keeps partial TCP frames intact when a
                 // packet arrives for the NIC while capture is still reading.
                 let reader = async {
                     loop {
-                        let length = captured.read_u32().await? as usize;
-                        if !(14..=65550).contains(&length) {
-                            return Err(std::io::Error::other(
-                                "Invalid QEMU Ethernet frame length",
-                            ));
-                        }
-                        let mut packet = vec![0; length];
-                        captured.read_exact(&mut packet).await?;
+                        let packet = receive(&mut captured).await?;
                         if !forward(&peers, &policy, &source, &packet) {
-                            send(&mut backend, &packet).await?;
+                            for packet in backend_frames(&peers, &policy, &source, &packet, true) {
+                                send(&mut backend, &packet).await?;
+                            }
+                        }
+                    }
+                };
+                let replies = async {
+                    loop {
+                        let packet = receive(&mut returned).await?;
+                        for packet in backend_frames(&peers, &policy, &source, &packet, false) {
+                            let _ = source.incoming.try_send(packet);
                         }
                     }
                 };
@@ -181,7 +195,7 @@ impl Network {
                     }
                     Ok::<(), std::io::Error>(())
                 };
-                tokio::select! { result = reader => result, result = writer => result }
+                tokio::select! { result = reader => result, result = writer => result, result = replies => result }
             }
             .await;
             if let Err(error) = run
@@ -207,6 +221,50 @@ fn io_error(error: impl std::fmt::Display) -> Error {
 async fn send(stream: &mut TcpStream, packet: &[u8]) -> std::io::Result<()> {
     stream.write_u32(packet.len() as u32).await?;
     stream.write_all(packet).await
+}
+async fn receive(stream: &mut TcpStream) -> std::io::Result<Vec<u8>> {
+    let length = stream.read_u32().await? as usize;
+    if !(14..=65550).contains(&length) {
+        return Err(std::io::Error::other("Invalid QEMU Ethernet frame length"));
+    }
+    let mut packet = vec![0; length];
+    stream.read_exact(&mut packet).await?;
+    Ok(packet)
+}
+fn backend_frames(
+    peers: &Mutex<HashMap<String, Peer>>,
+    policy: &Policy,
+    source: &Peer,
+    frame: &[u8],
+    egress: bool,
+) -> Vec<Vec<u8>> {
+    // IPv6 routing is not implemented. ARP and DHCP bootstrap remain local to QEMU.
+    if frame.len() < 14 || frame[12..14] == [0x86, 0xdd] {
+        return vec![];
+    }
+    if frame[12..14] != [8, 0] {
+        return vec![frame.to_vec()];
+    }
+    let Some(ip) = packet::Ipv4::parse(frame) else {
+        return vec![];
+    };
+    let remote = if egress { ip.destination } else { ip.source };
+    if remote == source.gateway
+        || remote == source.dns
+        || std::net::IpAddr::V4(remote) == source.host
+        || remote == Ipv4Addr::new(169, 254, 169, 254)
+        || (ip.protocol == 17 && ip.destination.is_broadcast())
+    {
+        return vec![frame.to_vec()];
+    }
+    let peers = peers
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .values()
+        .filter(|peer| peer.scope == source.scope)
+        .cloned()
+        .collect::<Vec<_>>();
+    policy.frames(source, None, egress, frame, &peers)
 }
 fn ip(bytes: &[u8]) -> Ipv4Addr {
     Ipv4Addr::new(bytes[0], bytes[1], bytes[2], bytes[3])
@@ -252,7 +310,6 @@ fn forward(
     if destination == source.gateway
         || destination == source.dns
         || std::net::IpAddr::V4(destination) == source.host
-        || !source.range.contains(&destination)
     {
         return false;
     }
@@ -279,7 +336,9 @@ fn forward(
             }
         }
     };
-    let Some(target) = target else { return true };
+    let Some(target) = target else {
+        return source.range.contains(&destination);
+    };
     if arp {
         let mut reply = packet[..42].to_vec();
         reply[..6].copy_from_slice(&source.mac);
@@ -291,7 +350,7 @@ fn forward(
         reply[38..42].copy_from_slice(&packet[28..32]);
         let _ = source.incoming.try_send(reply);
     } else {
-        for mut packet in policy.frames(source, &target, packet, &peers) {
+        for mut packet in policy.frames(source, Some(&target), true, packet, &peers) {
             packet[..6].copy_from_slice(&target.mac);
             let _ = target.incoming.try_send(packet);
         }
