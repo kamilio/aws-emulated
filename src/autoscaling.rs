@@ -298,6 +298,10 @@ fn configure(
         group["LaunchTemplate"] = template;
     }
     let (data, selected) = template_parameters(db, ctx, group)?;
+    let managed_image: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM ec2_resources WHERE account=?1 AND region=?2 AND kind='image' AND id=?3 AND json_extract(attributes,'$.runtime')='eks')",params![ctx.account,ctx.region,data["ImageId"].as_str()],|r|r.get(0))?;
+    if managed_image && !db.query_row("SELECT EXISTS(SELECT 1 FROM autoscaling_groups WHERE account=?1 AND region=?2 AND name=?3 AND json_extract(internal,'$.eks') IS NOT NULL)",params![ctx.account,ctx.region,group["AutoScalingGroupName"].as_str()],|r|r.get::<_,bool>(0))? {
+        return Err(Error::unsupported("Managed EKS images cannot launch ordinary Auto Scaling instances"));
+    }
     group["LaunchTemplate"]["LaunchTemplateId"] = selected["launchTemplateId"].clone();
     group["LaunchTemplate"]["LaunchTemplateName"] = selected["launchTemplateName"].clone();
     if let Some(subnets) = input["VPCZoneIdentifier"].as_str() {
@@ -380,6 +384,79 @@ fn configure(
     Ok(())
 }
 
+fn protect_managed(
+    db: &Connection,
+    ctx: &Context,
+    action: &str,
+    input: &Value,
+) -> Result<(), Error> {
+    if action.starts_with("Describe") {
+        return Ok(());
+    }
+    for group in groups(db, ctx)? {
+        let name = required(&group, "AutoScalingGroupName")?;
+        let (_, attrs) = load(db, ctx, name)?;
+        if attrs.get("eks").is_none() {
+            continue;
+        }
+        let selected = input["AutoScalingGroupName"] == name
+            || members(input, "Tags")
+                .iter()
+                .any(|v| v["ResourceId"] == name)
+            || group["Instances"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|v| v["InstanceId"] == input["InstanceId"]);
+        if !selected {
+            continue;
+        }
+        if !cfg!(feature = "eks") {
+            return Err(Error::unsupported("EKS worker runtime is not enabled"));
+        }
+        if !matches!(
+            action,
+            "UpdateAutoScalingGroup"
+                | "SetDesiredCapacity"
+                | "DeleteAutoScalingGroup"
+                | "SuspendProcesses"
+                | "ResumeProcesses"
+                | "SetInstanceProtection"
+                | "SetInstanceHealth"
+                | "CreateOrUpdateTags"
+                | "DeleteTags"
+        ) {
+            return Err(Error::unsupported(
+                "This Auto Scaling operation is unavailable for managed EKS workers",
+            ));
+        }
+        if action == "UpdateAutoScalingGroup" {
+            for key in input.as_object().expect("request").keys() {
+                if !matches!(
+                    key.as_str(),
+                    "Action"
+                        | "Version"
+                        | "AutoScalingGroupName"
+                        | "MinSize"
+                        | "MaxSize"
+                        | "DesiredCapacity"
+                        | "DefaultCooldown"
+                        | "NewInstancesProtectedFromScaleIn"
+                ) && !key.starts_with("TerminationPolicies.member.")
+                {
+                    return Err(Error::unsupported(
+                        "Managed EKS launch configuration changes",
+                    ));
+                }
+            }
+            if integer(input, "MaxSize", group["MaxSize"].as_i64().unwrap_or(0), 1)? > 1000 {
+                return Err(invalid("Managed EKS groups support at most 1000 workers"));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn handle(
     app: &App,
     ctx: &Context,
@@ -388,6 +465,7 @@ pub(crate) fn handle(
 ) -> Result<Value, Error> {
     let mut db = app.store.lock()?;
     let tx = db.transaction()?;
+    protect_managed(&tx, ctx, action, input)?;
     let result = match action {
         "StartInstanceRefresh" | "DescribeInstanceRefreshes" | "CancelInstanceRefresh" => {
             refreshes::handle(&tx, ctx, action, input)?

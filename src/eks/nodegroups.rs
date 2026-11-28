@@ -424,6 +424,7 @@ pub(super) fn handle(
             let mut parameters = vec![];
             if let Some(value) = input.get("scalingConfig") {
                 doc["scalingConfig"] = scaling(value, Some(&doc["scalingConfig"]))?;
+                compute::update_scaling(db, ctx, &doc, &internal)?;
                 for key in ["minSize", "maxSize", "desiredSize"] {
                     if let Some(v) = value.get(key) {
                         let kind = format!("{}{}", key[..1].to_ascii_uppercase(), &key[1..]);

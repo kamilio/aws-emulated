@@ -39,6 +39,7 @@ pub async fn handle(
     input: &Value,
 ) -> Result<Value, Error> {
     defaults::initialize(app, ctx)?;
+    protect_managed(app, ctx, action, input)?;
     if keypairs::handles(action) {
         return keypairs::handle(app, ctx, action, input).await;
     }
@@ -54,6 +55,55 @@ pub async fn handle(
         Some(app.store.ec2_operations.lock().await)
     };
     control(app, ctx, action, input)
+}
+
+// The Docker worker backend owns these resources even in builds without EKS.
+// Reject mutations before dispatching to QEMU, EBS, or VPC handlers.
+fn protect_managed(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<(), Error> {
+    if action.starts_with("Describe")
+        || action.starts_with("Get")
+        || matches!(action, "CreateTags" | "DeleteTags")
+    {
+        return Ok(());
+    }
+    let db = app.store.lock()?;
+    for (key, value) in input.as_object().into_iter().flatten() {
+        if !key.split('.').any(|part| {
+            matches!(
+                part,
+                "InstanceId"
+                    | "VolumeId"
+                    | "ImageId"
+                    | "SourceImageId"
+                    | "NetworkInterfaceId"
+                    | "AttachmentId"
+                    | "LaunchTemplateId"
+                    | "LaunchTemplateName"
+            )
+        }) {
+            continue;
+        }
+        let Some(value) = value.as_str() else {
+            continue;
+        };
+        let owned: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM ec2_resources WHERE account=?1 AND region=?2 AND json_extract(attributes,'$.runtime')='eks' AND (id=?3 OR json_extract(document,'$.launchTemplateName')=?3 OR json_extract(document,'$.attachment.attachmentId')=?3))",
+            params![ctx.account,input["SourceRegion"].as_str().unwrap_or(&ctx.region),value],|r|r.get(0))?;
+        if owned {
+            if cfg!(feature = "eks")
+                && matches!(
+                    action,
+                    "StartInstances" | "StopInstances" | "RebootInstances" | "TerminateInstances"
+                )
+            {
+                continue;
+            }
+            return Err(Error::unsupported(
+                "This operation is unavailable for managed EKS compute resources",
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {

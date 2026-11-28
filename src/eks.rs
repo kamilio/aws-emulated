@@ -7,6 +7,7 @@ use std::collections::BTreeSet;
 
 mod access;
 mod auth;
+mod compute;
 mod nodegroups;
 mod runtime;
 mod wire;

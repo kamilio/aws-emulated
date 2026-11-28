@@ -488,6 +488,21 @@ pub async fn handle(
     action: &str,
     input: &Value,
 ) -> Result<Value, Error> {
+    #[cfg(feature = "eks")]
+    if action == "GetConsoleOutput" {
+        let id = required(input, "InstanceId")?;
+        let owned = {
+            let db = app.store.lock()?;
+            load(&db, ctx, "instance", id)?;
+            attributes(&db, ctx, id)?["runtime"] == "eks"
+        };
+        if owned {
+            let content = app.clusters.worker_console(ctx, id).await?;
+            return Ok(
+                json!({"instanceId":id,"timestamp":chrono::Utc::now().to_rfc3339(),"output":base64::engine::general_purpose::STANDARD.encode(content)}),
+            );
+        }
+    }
     match action {
         action if images::handles(action) => images::handle(app, ctx, action, input).await,
         action if snapshots::handles(action) => snapshots::handle(app, ctx, action, input).await,
@@ -944,6 +959,30 @@ async fn transition(
             .collect::<Result<Vec<_>, Error>>()?
     };
     for (instance, attrs) in &instances {
+        if attrs["runtime"] == "eks" && !cfg!(feature = "eks") {
+            return Err(Error::unsupported("EKS worker runtime is not enabled"));
+        }
+        if attrs["runtime"] == "eks"
+            && matches!(action, "StartInstances" | "StopInstances")
+            && matches!(
+                instance["instanceState"]["name"].as_str(),
+                Some("shutting-down" | "terminated")
+            )
+        {
+            return Err(Error::new(
+                "IncorrectInstanceState",
+                "Instance is terminating or terminated",
+            ));
+        }
+        if attrs["runtime"] == "eks"
+            && action == "StartInstances"
+            && instance["instanceState"]["name"] == "stopping"
+        {
+            return Err(Error::new(
+                "IncorrectInstanceState",
+                "Wait for the worker to stop",
+            ));
+        }
         if instance["instanceState"]["name"] == "pending"
             && attrs["asyncLaunch"] == true
             && action != "TerminateInstances"
@@ -998,9 +1037,18 @@ async fn transition(
         {
             let mut db = app.store.lock()?;
             let tx = db.transaction()?;
-            for (instance, _) in &instances {
-                if instance["instanceState"]["name"] != "terminated" {
-                    let mut pending = instance.clone();
+            for (instance, attrs) in &instances {
+                // EKS can finish deletion independently of the QEMU operation
+                // lock. Never resurrect its retired instance from our snapshot.
+                let mut pending = load(&tx, ctx, "instance", text(instance, "instanceId"))?;
+                if pending["instanceState"]["name"] != "terminated"
+                    && !(attrs["runtime"] == "eks"
+                        && !terminating
+                        && matches!(
+                            pending["instanceState"]["name"].as_str(),
+                            Some("stopped" | "shutting-down")
+                        ))
+                {
                     pending["instanceState"] = if terminating {
                         state(32, "shutting-down")
                     } else {
@@ -1013,6 +1061,9 @@ async fn transition(
         }
         let mut shutdowns = tokio::task::JoinSet::new();
         for (instance, attrs) in &instances {
+            if attrs["runtime"] == "eks" {
+                continue;
+            }
             volumes::cancel_launch_disks(app, instance).await?;
             if instance["instanceState"]["name"] != "terminated" {
                 let app = Arc::clone(app);
@@ -1028,11 +1079,11 @@ async fn transition(
         let mut db = app.store.lock()?;
         let tx = db.transaction()?;
         let mut results = vec![];
-        for (previous, _) in &instances {
+        for (previous, attrs) in &instances {
             let id = text(previous, "instanceId");
             // Tags and other control-plane fields may change during shutdown.
             let mut instance = load(&tx, ctx, "instance", id)?;
-            if instance["instanceState"]["name"] != "terminated" {
+            if instance["instanceState"]["name"] != "terminated" && attrs["runtime"] != "eks" {
                 if terminating {
                     finish_termination(app, &tx, ctx, id, &mut instance)?;
                 } else {
@@ -1049,6 +1100,19 @@ async fn transition(
     for (mut instance, attrs) in instances {
         let id = text(&instance, "instanceId").to_owned();
         let previous = instance["instanceState"].clone();
+        if attrs["runtime"] == "eks" {
+            let mut db = app.store.lock()?;
+            let tx = db.transaction()?;
+            if action == "StartInstances" && previous["name"] != "running" {
+                tx.execute("UPDATE ec2_resources SET document=json_set(document,'$.instanceState',json('{\"code\":0,\"name\":\"pending\"}')) WHERE account=?1 AND region=?2 AND kind='instance' AND id=?3 AND json_extract(document,'$.instanceState.name') IN ('stopped','pending')",params![ctx.account,ctx.region,id])?;
+            } else if action == "RebootInstances" {
+                tx.execute("UPDATE ec2_resources SET attributes=json_set(json_remove(attributes,'$.restartStartedAt'),'$.restartRequested',?1) WHERE account=?2 AND region=?3 AND kind='instance' AND id=?4",params![uuid::Uuid::new_v4().to_string(),ctx.account,ctx.region,id])?;
+            }
+            instance = load(&tx, ctx, "instance", &id)?;
+            tx.commit()?;
+            results.push(json!({"instanceId":id,"previousState":previous,"currentState":instance["instanceState"]}));
+            continue;
+        }
         match action {
             "StartInstances" => {
                 if previous["name"] != "running" {
@@ -1446,6 +1510,9 @@ fn read_or_modify(app: &App, ctx: &Context, action: &str, input: &Value) -> Resu
         "GetConsoleOutput" => {
             let id = required(input, "InstanceId")?;
             load(&tx, ctx, "instance", id)?;
+            if attributes(&tx, ctx, id)?["runtime"] == "eks" {
+                return Err(Error::unsupported("EKS worker runtime is not enabled"));
+            }
             let path = app.instances.directory(id).join("console.log");
             let content = if path.exists() {
                 use std::io::{Read, Seek, SeekFrom};
@@ -1830,6 +1897,9 @@ pub async fn restore(app: &Arc<App>) -> Result<(), Error> {
         };
         let mut instance: Value = serde_json::from_str(&document)?;
         let mut attrs: Value = serde_json::from_str(&attrs)?;
+        if attrs["runtime"] == "eks" {
+            continue;
+        }
         {
             let db = app.store.lock()?;
             if images::defer_restore(&db, &ctx, &id)? {

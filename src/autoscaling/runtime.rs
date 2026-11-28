@@ -204,6 +204,11 @@ fn claim(app: &App) -> Result<Option<Job>, Error> {
         };
         let mut group: Value = serde_json::from_str(&raw)?;
         let mut internal: Value = serde_json::from_str(&private)?;
+        // Managed Kubernetes capacity is reconciled by the EKS worker runtime.
+        // Preserve this ownership even when EKS is omitted from the executable.
+        if internal.get("eks").is_some() {
+            continue;
+        }
         if internal["nextAttempt"].as_i64().unwrap_or(0) > now {
             continue;
         }

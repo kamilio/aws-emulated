@@ -432,6 +432,9 @@ pub(super) fn launch(
     })?;
     input["ImageId"] = json!(resolved);
     let image = get(app, db, ctx, required(&input, "ImageId")?)?;
+    if db.query_row("SELECT EXISTS(SELECT 1 FROM ec2_resources WHERE account=?1 AND region=?2 AND kind='image' AND id=?3 AND json_extract(attributes,'$.runtime')='eks')",params![ctx.account,ctx.region,image["imageId"].as_str()],|r|r.get::<_,bool>(0))? {
+        return Err(Error::unsupported("Managed EKS images cannot be launched as QEMU guests"));
+    }
     if image["imageState"] != "available" {
         return Err(Error::new(
             "InvalidAMIID.Unavailable",
