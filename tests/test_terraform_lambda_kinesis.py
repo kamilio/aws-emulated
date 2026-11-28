@@ -13,17 +13,22 @@ from test_lambda_sqs import receive
 from test_sns import client as service
 
 
-def test_terraform_kinesis_lambda_execution_import_update_reshard_restart_destroy(emulator,tmp_path):
+@pytest.mark.parametrize('version,consumer',[('6.70.0',False),('5.100.0',True),('6.74.0',True)])
+def test_terraform_kinesis_lambda_execution_import_update_reshard_restart_destroy(emulator,tmp_path,version,consumer):
     terraform=shutil.which('terraform') or str(Path('.tools/terraform').resolve())
     if not Path(terraform).is_file():pytest.skip('Terraform is required')
-    process,endpoint,database=emulator()
+    process,endpoint,database=emulator(executable=os.environ.get("AWS_MOCK_LAMBDA_EFO_BINARY"))
     api,kinesis,sqs=client(endpoint),service(endpoint,'kinesis'),service(endpoint,'sqs')
     work=tmp_path/'terraform'
     shutil.copytree('tests/terraform/lambda-kinesis',work,ignore=shutil.ignore_patterns('.terraform','terraform.tfstate*'))
+    main=work/'main.tf';text=main.read_text().replace('= 6.70.0','= '+version)
+    if consumer:text=text.replace('variable "consumer_name" { default = null }','variable "consumer_name" { default = "application" }')
+    main.write_text(text)
+    if version!='6.70.0':shutil.copyfile(Path('tests/terraform/provider-compatibility')/(version+'.lock.hcl'),work/'.terraform.lock.hcl')
     (work/'function.zip').write_bytes(deployment(POISON))
     variables=['-var=endpoint='+endpoint]
     def run(*args,variable=True):
-        result=subprocess.run([terraform,*args,'-input=false','-no-color',*(variables if variable else [])],cwd=work,text=True,capture_output=True,timeout=150)
+        result=subprocess.run([terraform,args[0],'-input=false','-no-color',*(variables if variable else []),*args[1:]],cwd=work,text=True,capture_output=True,timeout=150)
         assert result.returncode==0,result.stdout+result.stderr
         return result.stdout+result.stderr
     def output():
@@ -40,12 +45,16 @@ def test_terraform_kinesis_lambda_execution_import_update_reshard_restart_destro
     assert 'No changes' in run('plan','-detailed-exitcode')
     values=output();consume(values,'created')
     mapping=api.get_event_source_mapping(UUID=values['mapping_id'])
+    if consumer:
+        assert mapping['EventSourceArn']==values['consumer_arn']
+        subprocess.run([terraform,'state','rm','aws_kinesis_stream_consumer.source[0]'],cwd=work,capture_output=True,check=True)
+        run('import','aws_kinesis_stream_consumer.source[0]',values['consumer_arn'])
+        assert 'No changes' in run('plan','-detailed-exitcode')
     assert mapping['FunctionArn'].endswith(':live')
     assert len(mapping['FilterCriteria']['Filters'])==1
     assert mapping['BatchSize']==2 and mapping['MaximumBatchingWindowInSeconds']==1
     subprocess.run([terraform,'state','rm','aws_lambda_event_source_mapping.stream'],cwd=work,capture_output=True,check=True)
-    imported=subprocess.run([terraform,'import','-input=false','-no-color',*variables,'aws_lambda_event_source_mapping.stream',values['mapping_id']],cwd=work,text=True,capture_output=True,timeout=120)
-    assert imported.returncode==0,imported.stdout+imported.stderr
+    run('import','aws_lambda_event_source_mapping.stream',values['mapping_id'])
     assert 'No changes' in run('plan','-detailed-exitcode')
     variables+=['-var=enabled=false','-var=batch_size=3','-var=window=2','-var=value=staging','-var=shards=2','-var=retries=2','-var=record_age=120','-var=bisect=true','-var=destination=sns','-var=filter_excluded=skip']
     run('apply','-auto-approve');assert 'No changes' in run('plan','-detailed-exitcode')
@@ -57,7 +66,7 @@ def test_terraform_kinesis_lambda_execution_import_update_reshard_restart_destro
     assert mapping['MaximumRetryAttempts']==2 and mapping['MaximumRecordAgeInSeconds']==120
     assert api.list_tags(Resource=mapping['EventSourceMappingArn'])['Tags']=={'Environment':'local','Team':'staging'}
     if os.environ.get('AWS_MOCK_TEST_LAMBDA')=='1':pending=write(kinesis,updated['stream'],b'waiting-for-enable')
-    process.kill();process.wait(timeout=10);emulator()
+    process.kill();process.wait(timeout=10);emulator(executable=os.environ.get("AWS_MOCK_LAMBDA_EFO_BINARY"))
     assert 'No changes' in run('plan','-detailed-exitcode')
     variables[1]='-var=enabled=true'
     run('apply','-auto-approve');assert 'No changes' in run('plan','-detailed-exitcode')

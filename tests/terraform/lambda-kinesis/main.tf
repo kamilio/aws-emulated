@@ -7,6 +7,7 @@ terraform {
 variable "endpoint" { type = string }
 variable "value" { default = "development" }
 variable "enabled" { default = true }
+variable "consumer_name" { default = null }
 variable "batch_size" { default = 2 }
 variable "window" { default = 1 }
 variable "shards" { default = 1 }
@@ -39,6 +40,11 @@ resource "aws_kinesis_stream" "source" {
   name        = "rust-terraform-lambda-stream"
   shard_count = var.shards
   tags        = { Team = var.value }
+}
+resource "aws_kinesis_stream_consumer" "source" {
+  count      = var.consumer_name == null ? 0 : 1
+  name       = var.consumer_name
+  stream_arn = aws_kinesis_stream.source.arn
 }
 resource "aws_sqs_queue" "audit" {
   name = "rust-terraform-stream-audit"
@@ -83,7 +89,7 @@ resource "aws_lambda_alias" "live" {
   function_version = aws_lambda_function.app.version
 }
 resource "aws_lambda_event_source_mapping" "stream" {
-  event_source_arn                   = aws_kinesis_stream.source.arn
+  event_source_arn                   = var.consumer_name == null ? aws_kinesis_stream.source.arn : aws_kinesis_stream_consumer.source[0].arn
   function_name                      = aws_lambda_alias.live.arn
   starting_position                  = "TRIM_HORIZON"
   batch_size                         = var.batch_size
@@ -116,3 +122,5 @@ output "dead_url" { value = aws_sqs_queue.dead.url }
 output "dead_bucket" { value = aws_s3_bucket.dead.id }
 
 output "filter_excluded" { value = var.filter_excluded }
+
+output "consumer_arn" { value = try(aws_kinesis_stream_consumer.source[0].arn, null) }
