@@ -221,6 +221,32 @@ impl Policy {
                 && !key.endpoints.contains(&Some(connection))
         });
     }
+    // Address assignment changes do not require replacing the guest's NIC or link.
+    pub fn addresses(&self, peers: &[Peer]) -> Result<Vec<Peer>, Error> {
+        let db = self.store.lock()?;
+        let mut result = Vec::new();
+        for peer in peers {
+            let ctx = Context {
+                account: peer.scope.0.clone(),
+                region: peer.scope.1.clone(),
+                endpoint: String::new(),
+                access_key: String::new(),
+                identity: None,
+            };
+            let interface = match load(&db, &ctx, "network-interface", &peer.interface) {
+                Ok(interface) => interface,
+                Err(error) if error.code == "InvalidNetworkInterfaceID.NotFound" => continue,
+                Err(error) => return Err(error),
+            };
+            for address in assigned(&interface, peer) {
+                result.push(Peer {
+                    address,
+                    ..peer.clone()
+                });
+            }
+        }
+        Ok(result)
+    }
     pub fn target(
         &self,
         source: &Peer,
@@ -329,6 +355,16 @@ impl Policy {
             return Ok(None);
         };
         if internet(&json!({"gatewayId":id})) {
+            // A public address on the primary IP does not give secondary IPs
+            // an internet-gateway translation. They can use a public NAT route.
+            let local = if egress {
+                packet.ip.source
+            } else {
+                packet.ip.destination
+            };
+            if local != source.address {
+                return Ok(None);
+            }
             let interface = load(&db, &ctx, "network-interface", &source.interface)?;
             return Ok(interface["association"]["publicIp"].as_str().map(|_| id));
         }
@@ -465,12 +501,13 @@ impl Policy {
         }
         if (live.checks[0]
             && if egress {
-                packet.ip.source != source.address
+                !live.addresses[0].contains(&packet.ip.source)
             } else {
-                packet.ip.destination != source.address
+                !live.addresses[0].contains(&packet.ip.destination)
             })
-            || target
-                .is_some_and(|target| live.checks[1] && packet.ip.destination != target.address)
+            || target.is_some_and(|_| {
+                live.checks[1] && !live.addresses[1].contains(&packet.ip.destination)
+            })
         {
             return vec![];
         }
@@ -598,12 +635,24 @@ fn route(
     Ok(route.cloned())
 }
 
+fn assigned(interface: &Value, peer: &Peer) -> Vec<Ipv4Addr> {
+    interface["privateIpAddressesSet"]
+        .as_array()
+        .map(|addresses| {
+            addresses
+                .iter()
+                .filter_map(|entry| entry["privateIpAddress"].as_str()?.parse().ok())
+                .collect()
+        })
+        .unwrap_or_else(|| vec![peer.address])
+}
+
 struct Live {
     rules: [Vec<Value>; 2],
     groups: [Vec<String>; 2],
     acl: [Option<Value>; 2],
     same_subnet: bool,
-    addresses: [Ipv4Addr; 2],
+    addresses: [Vec<Ipv4Addr>; 2],
     checks: [bool; 2],
     tracking: [Value; 2],
     endpoints: [Option<Uuid>; 2],
@@ -619,6 +668,7 @@ impl Live {
     ) -> Result<Self, Error> {
         let db = store.lock()?;
         let mut groups = [vec![], vec![]];
+        let mut addresses = [vec![], vec![]];
         let mut checks = [true; 2];
         let mut tracking = [Value::Null, Value::Null];
         let mut rules = [vec![], vec![]];
@@ -635,6 +685,7 @@ impl Live {
                 identity: None,
             };
             let interface = load(&db, &ctx, "network-interface", &peer.interface)?;
+            addresses[index] = assigned(&interface, peer);
             checks[index] = interface["sourceDestCheck"] != false;
             tracking[index] = interface["connectionTrackingConfiguration"].clone();
             groups[index] = interface["groupSet"]
@@ -685,10 +736,7 @@ impl Live {
             groups,
             acl,
             same_subnet,
-            addresses: [
-                source.address,
-                target.map_or(Ipv4Addr::UNSPECIFIED, |peer| peer.address),
-            ],
+            addresses,
             checks,
             tracking,
             endpoints,
@@ -707,7 +755,8 @@ impl Live {
                 && rule["isEgress"] == egress
                 && transport_rule(rule, "ipProtocol", packet)
                 && (contains(&rule["cidrIpv4"], address)
-                    || ([packet.ip.source, packet.ip.destination] == self.addresses
+                    || (self.addresses[0].contains(&packet.ip.source)
+                        && self.addresses[1].contains(&packet.ip.destination)
                         && self.scopes[0].1 == self.scopes[1].1
                         && (self.scopes[0] == self.scopes[1]
                             || rule["referencedGroupInfo"]["peeringStatus"] == "active")
@@ -972,6 +1021,98 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    #[test]
+    fn secondary_addresses_require_live_ownership_even_for_tracked_flows() {
+        use super::super::{
+            forward,
+            tests::{ipv4, peer, policy},
+        };
+        use crate::ec2::save;
+        let (source, mut replies) = peer("10.96.0.4", [2, 0, 0, 0, 0, 1]);
+        let (target, mut received) = peer("10.96.0.5", [2, 0, 0, 0, 0, 2]);
+        let (policy, root) = policy(&[&source, &target]);
+        let peers = Mutex::new(HashMap::from([
+            ("source".into(), source.clone()),
+            ("target".into(), target.clone()),
+        ]));
+        let alias = Peer {
+            address: "10.96.0.90".parse().unwrap(),
+            ..source.clone()
+        };
+        let target_alias = Peer {
+            address: "10.96.0.91".parse().unwrap(),
+            ..target.clone()
+        };
+        let ctx = Context {
+            account: source.scope.0.clone(),
+            region: source.scope.1.clone(),
+            endpoint: String::new(),
+            access_key: String::new(),
+            identity: None,
+        };
+        let assign = |peer: &Peer, secondary: Option<Ipv4Addr>| {
+            let db = policy.store.lock().unwrap();
+            let mut interface = load(&db, &ctx, "network-interface", &peer.interface).unwrap();
+            interface["privateIpAddressesSet"] = json!(
+                std::iter::once(peer.address)
+                    .chain(secondary)
+                    .map(|ip| json!({"privateIpAddress":ip.to_string()}))
+                    .collect::<Vec<_>>()
+            );
+            save(&db, &ctx, "network-interface", &peer.interface, &interface).unwrap();
+        };
+        let packet = ipv4(&alias, target_alias.address);
+        forward(&peers, &policy, &source, &packet);
+        assert!(received.try_recv().is_err());
+        assign(&source, Some(alias.address));
+        assign(&target, Some(target_alias.address));
+        // A group reference must identify either assigned address, but not spoofed addresses.
+        save(
+            &policy.store.lock().unwrap(),
+            &ctx,
+            "security-group",
+            "sg-all",
+            &json!({"groupId":"sg-all","vpcId":source.scope.2}),
+        )
+        .unwrap();
+        save(&policy.store.lock().unwrap(),&ctx,"security-group-rule","in",&json!({"groupId":"sg-all","ipProtocol":"-1","isEgress":false,"referencedGroupInfo":{"groupId":"sg-all"}})).unwrap();
+        forward(&peers, &policy, &source, &packet);
+        assert_eq!(received.try_recv().unwrap()[26..34], packet[26..34]);
+        let mut arp = vec![0; 42];
+        arp[..6].fill(255);
+        arp[6..12].copy_from_slice(&source.mac);
+        arp[12..22].copy_from_slice(&[8, 6, 0, 1, 8, 0, 6, 4, 0, 1]);
+        arp[22..28].copy_from_slice(&source.mac);
+        arp[28..32].copy_from_slice(&alias.address.octets());
+        arp[38..42].copy_from_slice(&target_alias.address.octets());
+        forward(&peers, &policy, &source, &arp);
+        let reply = replies.try_recv().unwrap();
+        assert_eq!(reply[22..28], target.mac);
+        assert_eq!(reply[28..32], target_alias.address.octets());
+        assign(&source, None);
+        forward(&peers, &policy, &source, &packet);
+        forward(&peers, &policy, &source, &arp);
+        assert!(received.try_recv().is_err() && replies.try_recv().is_err());
+        assign(&source, Some(alias.address));
+        assign(&target, None);
+        // Assignment can disappear after route selection and before policy evaluation.
+        assert!(
+            policy
+                .frames(
+                    &source,
+                    Some(&target_alias),
+                    true,
+                    &packet,
+                    &[alias, target_alias.clone()]
+                )
+                .is_empty()
+        );
+        forward(&peers, &policy, &source, &packet);
+        assert!(received.try_recv().is_err());
+        drop(policy);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     fn live() -> Live {
         Live {
             rules: [
@@ -985,7 +1126,10 @@ mod tests {
             groups: [vec!["sg-source".into()], vec!["sg-target".into()]],
             acl: [None, None],
             same_subnet: true,
-            addresses: ["10.96.0.4".parse().unwrap(), "10.96.1.4".parse().unwrap()],
+            addresses: [
+                vec!["10.96.0.4".parse().unwrap()],
+                vec!["10.96.1.4".parse().unwrap()],
+            ],
             checks: [true; 2],
             tracking: [Value::Null, Value::Null],
             endpoints: [None; 2],

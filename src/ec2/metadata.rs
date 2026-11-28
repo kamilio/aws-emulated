@@ -504,6 +504,34 @@ fn content(
             entries.insert(path.into(), value.into());
         }
     }
+    for interface in instance["networkInterfaceSet"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        let interface = load(
+            db,
+            ctx,
+            "network-interface",
+            required(interface, "networkInterfaceId")?,
+        )?;
+        let prefix = format!(
+            "network/interfaces/macs/{}/",
+            required(&interface, "macAddress")?
+        );
+        let ips = interface["privateIpAddressesSet"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|ip| ip["privateIpAddress"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        entries.insert(format!("{prefix}local-ipv4s"), ips);
+        entries.insert(
+            format!("{prefix}interface-id"),
+            required(&interface, "networkInterfaceId")?.to_owned(),
+        );
+    }
     entries.insert("placement/region".into(), ctx.region.clone());
     entries.insert("profile".into(), "default-hvm".into());
     if path == "user-data" {

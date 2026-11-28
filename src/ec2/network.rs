@@ -264,7 +264,13 @@ fn backend_frames(
         .filter(|peer| peer.scope == source.scope)
         .cloned()
         .collect::<Vec<_>>();
-    policy.frames(source, None, egress, frame, &peers)
+    match policy.addresses(&peers) {
+        Ok(peers) => policy.frames(source, None, egress, frame, &peers),
+        Err(error) => {
+            tracing::error!(%error, "Cannot read EC2 guest addresses");
+            vec![]
+        }
+    }
 }
 fn ip(bytes: &[u8]) -> Ipv4Addr {
     Ipv4Addr::new(bytes[0], bytes[1], bytes[2], bytes[3])
@@ -285,10 +291,6 @@ fn forward(
         [0x08, 0x06] => {
             if packet.len() < 42 || packet[14..22] != [0, 1, 8, 0, 6, 4, 0, 1] {
                 return false;
-            }
-            let sender = ip(&packet[28..32]);
-            if sender != source.address && !sender.is_unspecified() {
-                return true;
             }
             (ip(&packet[38..42]), true)
         }
@@ -321,6 +323,30 @@ fn forward(
         .values()
         .cloned()
         .collect::<Vec<_>>();
+    let mut peers = peers;
+    if !peers
+        .iter()
+        .any(|peer| peer.connection == source.connection)
+    {
+        peers.push(source.clone());
+    }
+    let peers = match policy.addresses(&peers) {
+        Ok(peers) => peers,
+        Err(error) => {
+            tracing::error!(%error, "Cannot read EC2 guest addresses");
+            return true;
+        }
+    };
+    if arp {
+        let sender = ip(&packet[28..32]);
+        if !sender.is_unspecified()
+            && !peers
+                .iter()
+                .any(|peer| peer.connection == source.connection && peer.address == sender)
+        {
+            return true;
+        }
+    }
     let target = if arp {
         peers
             .iter()

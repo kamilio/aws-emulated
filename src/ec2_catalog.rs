@@ -23,19 +23,14 @@ pub fn create_interface(db: &Connection, ctx: &Context, input: &Value) -> Result
     )?;
     let mut addresses = indexed(input, "PrivateIpAddresses");
     if let Some(primary) = input.get("PrivateIpAddress") {
-        if !addresses.is_empty() {
-            return Err(invalid(
-                "Specify PrivateIpAddress or PrivateIpAddresses, not both",
-            ));
-        }
-        addresses.push(json!({"PrivateIpAddress":primary,"Primary":"true"}));
+        addresses.insert(0, json!({"PrivateIpAddress":primary,"Primary":"true"}));
     }
     let primary_count = addresses
         .iter()
         .filter(|a| text(a, "Primary") == "true")
         .count();
-    if primary_count > 1 || (!addresses.is_empty() && primary_count != 1) {
-        return Err(invalid("Exactly one address must be primary"));
+    if primary_count > 1 {
+        return Err(invalid("Only one address can be primary"));
     }
     let requested = addresses
         .iter()
@@ -46,22 +41,28 @@ pub fn create_interface(db: &Connection, ctx: &Context, input: &Value) -> Result
         .unwrap_or("0")
         .parse::<usize>()
         .map_err(|_| invalid("Invalid secondary address count"))?;
-    let ips = allocate_ips(
+    if secondary > 0 && addresses.len() > primary_count {
+        return Err(invalid(
+            "Specify secondary addresses or a secondary address count",
+        ));
+    }
+    let mut ips = allocate_ips(
         db,
         ctx,
         &subnet,
         &requested,
         secondary
-            .checked_add(usize::from(addresses.is_empty()))
+            .checked_add(usize::from(primary_count == 0))
             .ok_or_else(|| invalid("Invalid secondary address count"))?,
     )?;
     let primary = addresses
         .iter()
         .find(|a| text(a, "Primary") == "true")
-        .map(|a| text(a, "PrivateIpAddress"))
-        .unwrap_or(&ips[0]);
+        .map(|a| text(a, "PrivateIpAddress").to_owned())
+        .unwrap_or_else(|| ips[requested.len()].clone());
+    ips.sort_by_key(|ip| ip != &primary);
     let id = new_id("eni");
-    let interface = json!({"networkInterfaceId":id,"connectionTrackingConfiguration":tracking,"subnetId":subnet_id,"vpcId":subnet["vpcId"],"availabilityZone":subnet["availabilityZone"],"ownerId":ctx.account,"requesterManaged":false,"status":"available","description":input["Description"].as_str().unwrap_or_default(),"interfaceType":"interface","macAddress":format!("02:00:{}:{}:{}:{}",&id[4..6],&id[6..8],&id[8..10],&id[10..12]),"privateIpAddress":primary,"privateDnsName":private_dns(primary,&ctx.region),"sourceDestCheck":true,"groupSet":groups,"privateIpAddressesSet":ips.iter().map(|ip| json!({"privateIpAddress":ip,"privateDnsName":private_dns(ip,&ctx.region),"primary":ip==primary})).collect::<Vec<_>>(),"ipv6AddressesSet":[],"tagSet":tags(input,"network-interface")?});
+    let interface = json!({"networkInterfaceId":id,"connectionTrackingConfiguration":tracking,"subnetId":subnet_id,"vpcId":subnet["vpcId"],"availabilityZone":subnet["availabilityZone"],"ownerId":ctx.account,"requesterManaged":false,"status":"available","description":input["Description"].as_str().unwrap_or_default(),"interfaceType":"interface","macAddress":format!("02:00:{}:{}:{}:{}",&id[4..6],&id[6..8],&id[8..10],&id[10..12]),"privateIpAddress":primary,"privateDnsName":private_dns(&primary,&ctx.region),"sourceDestCheck":true,"groupSet":groups,"privateIpAddressesSet":ips.iter().map(|ip| json!({"privateIpAddress":ip,"privateDnsName":private_dns(ip,&ctx.region),"primary":ip==&primary})).collect::<Vec<_>>(),"ipv6AddressesSet":[],"tagSet":tags(input,"network-interface")?});
     save(db, ctx, "network-interface", &id, &interface)?;
     update_subnet_capacity(db, ctx, subnet_id)?;
     Ok(interface)
