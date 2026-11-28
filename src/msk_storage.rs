@@ -187,19 +187,29 @@ pub fn update(tx: &Connection, ctx: &Context, action: &str, input: &Value) -> Re
     Ok(json!({"clusterArn":arn,"clusterOperationArn":operation}))
 }
 
-/// Commit one minute's physical broker-disk utilization with its replay checkpoint.
+/// Commit one minute's broker measurements with its rate baselines and replay checkpoint.
 #[cfg(feature = "cloudwatch")]
-pub fn publish_utilization(
+pub fn publish_metrics(
     store: &crate::Store,
     ctx: &Context,
     arn: &str,
     version: &str,
     slot: i64,
-    used_bytes: &[u64],
+    sample: &Value,
 ) -> Result<(), Error> {
     let mut db = store.lock()?;
     let tx = db.transaction()?;
     let info = cluster(&tx, ctx, arn)?;
+    let used_bytes = sample["bytes"]
+        .as_array()
+        .ok_or_else(|| bad("Missing broker disk samples"))?
+        .iter()
+        .map(|value| {
+            value
+                .as_u64()
+                .ok_or_else(|| bad("Invalid broker disk sample"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     let previous: Option<i64> = tx
         .query_row(
             "SELECT slot FROM msk_metric_checkpoints WHERE cluster=?1",
@@ -219,15 +229,26 @@ pub fn publish_utilization(
     let capacity = volume(&info)? as f64 * 1024.0 * 1024.0 * 1024.0;
     let maximum = used_bytes.iter().copied().max().expect("brokers") as f64 / capacity * 100.0;
     let name = required(&info, "clusterName")?;
-    crate::cloudwatch::put(
-        &tx,
-        ctx,
-        &json!({"Namespace":"AWS/Kafka","MetricData":[{
-            "MetricName":"KafkaDataLogsDiskUsed","Dimensions":[{"Name":"Cluster Name","Value":name}],
-            "Unit":"Percent","Timestamp":slot,"StorageResolution":60,"Value":maximum
-        }]}),
-    )?;
-    tx.execute("INSERT INTO msk_metric_checkpoints(cluster,slot) VALUES(?1,?2) ON CONFLICT(cluster) DO UPDATE SET slot=excluded.slot",params![arn,slot])?;
+    let mut data = sample["data"]
+        .as_array()
+        .ok_or_else(|| bad("Missing broker metric samples"))?
+        .clone();
+    data.push(json!({"MetricName":"KafkaDataLogsDiskUsed","Dimensions":[{"Name":"Cluster Name","Value":name}],"Unit":"Percent","Value":maximum}));
+    for (id, bytes) in used_bytes.iter().enumerate() {
+        data.push(json!({"MetricName":"KafkaDataLogsDiskUsed","Dimensions":[{"Name":"Cluster Name","Value":name},{"Name":"Broker ID","Value":id.to_string()}],"Unit":"Percent","Value":*bytes as f64/capacity*100.0}));
+    }
+    for datum in &mut data {
+        datum["Timestamp"] = json!(slot);
+        datum["StorageResolution"] = json!(60);
+    }
+    for batch in data.chunks(1000) {
+        crate::cloudwatch::put(
+            &tx,
+            ctx,
+            &json!({"Namespace":"AWS/Kafka","MetricData":batch}),
+        )?;
+    }
+    tx.execute("INSERT INTO msk_metric_checkpoints(cluster,slot,sample) VALUES(?1,?2,?3) ON CONFLICT(cluster) DO UPDATE SET slot=excluded.slot,sample=excluded.sample",params![arn,slot,json!({"brokers":sample["brokers"]}).to_string()])?;
     tx.commit()?;
     Ok(())
 }

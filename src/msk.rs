@@ -1693,8 +1693,8 @@ pub async fn monitor(app: std::sync::Weak<App>) {
             tracing::warn!(%error,"Cannot collect MSK broker logs");
         }
         #[cfg(feature = "cloudwatch")]
-        if let Err(error) = metrics::tick(&app) {
-            tracing::warn!(%error,"Cannot collect MSK disk utilization");
+        if let Err(error) = metrics::tick(&app).await {
+            tracing::warn!(%error,"Cannot collect MSK broker metrics");
         }
     }
 }

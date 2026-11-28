@@ -238,7 +238,7 @@ def test_disk_metrics_rollback_checkpoint_and_restart_without_duplicates(emulato
     # Every recorded minute appears once, including the minute of crash recovery.
     with sqlite3.connect(database) as db:
         assert db.execute('SELECT count(*) FROM cloudwatch_samples').fetchone()[0] > 0
-        assert db.execute('SELECT count(*) FROM (SELECT timestamp FROM cloudwatch_samples GROUP BY timestamp HAVING count(*)>1)').fetchone()[0] == 0
+        assert db.execute('SELECT count(*) FROM (SELECT metric,timestamp FROM cloudwatch_samples GROUP BY metric,timestamp HAVING count(*)>1)').fetchone()[0] == 0
     kafka.delete_cluster(ClusterArn=arn)
 
 

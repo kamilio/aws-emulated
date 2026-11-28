@@ -11,10 +11,14 @@ fn destination(info: &Value) -> Option<&str> {
 }
 
 pub(super) fn validate(_db: &Connection, _ctx: &Context, input: &Value) -> Result<(), Error> {
-    if let Some(mode) = input.get("enhancedMonitoring")
-        && mode != "DEFAULT"
-    {
-        return Err(Error::unsupported("MSK enhanced broker metrics"));
+    if let Some(mode) = input.get("enhancedMonitoring") {
+        match mode.as_str() {
+            Some("DEFAULT" | "PER_BROKER" | "PER_TOPIC_PER_BROKER") => {}
+            Some("PER_TOPIC_PER_PARTITION") => {
+                return Err(Error::unsupported("MSK partition consumer lag metrics"));
+            }
+            _ => return Err(bad("Invalid enhancedMonitoring level")),
+        }
     }
     if let Some(open) = input.get("openMonitoring") {
         let exporters = open["prometheus"]
