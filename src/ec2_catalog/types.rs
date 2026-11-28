@@ -36,7 +36,7 @@ pub fn get(name: &str) -> Option<&'static InstanceType> {
 }
 
 #[rustfmt::skip]
-pub(super) const TYPES: &[InstanceType] = &[
+pub const TYPES: &[InstanceType] = &[
     InstanceType { name: "c5.12xlarge", cpus: 48, memory: 98304, threads: 2, interfaces: 8, ipv4: 30, valid_cores: &[2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24] },
     InstanceType { name: "c5.18xlarge", cpus: 72, memory: 147456, threads: 2, interfaces: 15, ipv4: 50, valid_cores: &[4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30, 32, 34, 36] },
     InstanceType { name: "c5.24xlarge", cpus: 96, memory: 196608, threads: 2, interfaces: 15, ipv4: 50, valid_cores: &[2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30, 32, 34, 36, 38, 40, 42, 44, 46, 48] },

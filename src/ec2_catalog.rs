@@ -1,4 +1,5 @@
 //! Shared persistent EC2 resource and network address operations.
+pub mod types;
 use crate::{Context, Error};
 use ipnet::Ipv4Net;
 use rusqlite::{Connection, OptionalExtension, params};

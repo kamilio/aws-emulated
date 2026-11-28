@@ -5,7 +5,7 @@ use aws_mock::ec2_catalog::{
 pub(super) mod credits;
 mod images;
 mod snapshots;
-pub(super) mod types;
+use aws_mock::ec2_catalog::types;
 mod volumes;
 use base64::Engine;
 use sha2::Digest;

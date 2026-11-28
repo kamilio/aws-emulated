@@ -142,13 +142,13 @@ fn validate_data(db: &Connection, ctx: &Context, data: &Value) -> Result<(), Err
         .keys()
         .any(|key| key.starts_with("CpuOptions."))
     {
-        super::instances::types::options(
+        aws_mock::ec2_catalog::types::options(
             &Value::Null,
             data,
             "CpuOptions.",
             data["InstanceType"]
                 .as_str()
-                .and_then(super::instances::types::get),
+                .and_then(aws_mock::ec2_catalog::types::get),
         )?;
     }
     super::instances::credits::launch(data, data["InstanceType"].as_str())?;
