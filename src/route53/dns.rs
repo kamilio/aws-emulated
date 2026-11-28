@@ -1,11 +1,11 @@
 //! Authoritative UDP and TCP DNS over the same persisted Route 53 records.
 use super::*;
-mod resolver;
+use crate::dns::answer;
+pub use crate::dns::resolve;
 use hickory_proto::{
-    op::{Edns, Message, MessageType, OpCode, ResponseCode},
-    rr::{DNSClass, Record, rdata::A},
+    op::{Message, ResponseCode},
+    rr::{Record, rdata::A},
 };
-pub use resolver::resolve;
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -406,97 +406,21 @@ impl Resolver<'_> {
         self.negative(&zone, &records, response)
     }
 }
-fn answer(
+pub(crate) fn lookup(
     store: &Store,
     account: &str,
     vpc: Option<&(String, String)>,
     private_zones: bool,
-    packet: &[u8],
-    tcp: bool,
-) -> Option<Vec<u8>> {
-    if packet.len() < 2 {
-        return None;
-    }
-    let request = match Message::from_vec(packet) {
-        Ok(request) => request,
-        Err(_) => {
-            return Message::error_msg(
-                u16::from_be_bytes([packet[0], packet[1]]),
-                OpCode::Query,
-                ResponseCode::FormErr,
-            )
-            .to_vec()
-            .ok();
-        }
+    request: &Message,
+    response: &mut Message,
+) -> Result<(), Error> {
+    let db = store.lock()?;
+    let resolver = Resolver {
+        db: &db,
+        account,
+        vpc,
+        private_zones,
     };
-    let mut response = Message::new(
-        request.metadata.id,
-        MessageType::Response,
-        request.metadata.op_code,
-    );
-    response.metadata.recursion_desired = request.metadata.recursion_desired;
-    if request.queries.len() == 1 {
-        response.queries = request.queries.clone();
-    }
-    if request.edns.is_some() {
-        let mut edns = Edns::new();
-        edns.set_max_payload(4096);
-        response.edns = Some(edns);
-    }
-    if request.metadata.message_type != MessageType::Query {
-        return None;
-    }
-    if request.metadata.op_code != OpCode::Query {
-        response.metadata.response_code = ResponseCode::NotImp;
-    } else if request.queries.len() != 1 {
-        response.metadata.response_code = ResponseCode::FormErr;
-    } else if request.queries[0].query_class != DNSClass::IN
-        || request.signature.is_some()
-        || matches!(
-            request.queries[0].query_type,
-            RecordType::AXFR | RecordType::IXFR
-        )
-    {
-        response.metadata.response_code = ResponseCode::Refused;
-    } else if request.version() != 0 {
-        response.metadata.response_code = ResponseCode::BADVERS;
-    } else {
-        let result = (|| {
-            let db = store.lock()?;
-            let resolver = Resolver {
-                db: &db,
-                account,
-                vpc,
-                private_zones,
-            };
-            let query = &request.queries[0];
-            resolver.resolve(&query.name, query.query_type, None, &mut response, 0)
-        })();
-        if let Err(error) = result {
-            tracing::debug!(%error,"DNS lookup failed");
-            response.answers.clear();
-            response.authorities.clear();
-            response.metadata.authoritative = false;
-            response.metadata.response_code = ResponseCode::ServFail;
-        }
-    }
-    let limit = if tcp {
-        65535
-    } else {
-        request.max_payload().clamp(512, 4096) as usize
-    };
-    if let Ok(bytes) = response.to_vec()
-        && bytes.len() <= limit
-    {
-        return Some(bytes);
-    }
-    response.answers.clear();
-    response.authorities.clear();
-    response.additionals.clear();
-    if tcp {
-        response.metadata.response_code = ResponseCode::ServFail;
-    } else {
-        response.metadata.truncation = true;
-    }
-    response.to_vec().ok()
+    let query = &request.queries[0];
+    resolver.resolve(&query.name, query.query_type, None, response, 0)
 }

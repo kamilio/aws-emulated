@@ -237,7 +237,6 @@ pub(super) fn validate_tags(instance: &Value) -> Result<(), Error> {
     Ok(())
 }
 
-#[cfg(feature = "route53")]
 pub(super) fn resolver_addresses(attrs: &Value) -> Vec<&str> {
     let mut addresses = vec!["169.254.169.253", "fd00:ec2::253"];
     if let Some(address) = attrs["vpcDns"].as_str() {
@@ -270,9 +269,7 @@ pub(super) fn vendor(app: &App, instance: &Value, attrs: &Value) -> Result<Strin
         &serde_json::to_string(&url.replace("/imds", "/network-config"))?,
     );
     let dns = base64::engine::general_purpose::STANDARD.encode(dns);
-    let resolver_install = String::new();
-    #[cfg(feature = "route53")]
-    let resolver_install = if app.dns_address.is_some() && attrs["dnsResolver"] == true {
+    let resolver_install = if attrs["dnsResolver"] == true {
         let addresses = resolver_addresses(attrs);
         let source = include_str!("resolver_guest.py")
             .replace(
@@ -296,7 +293,7 @@ subprocess.run(['systemctl','disable','aws-emulated-resolver.service'],check=Tru
 "#
         )
     } else {
-        resolver_install
+        String::new()
     };
     let install = format!(
         r#"import base64, pathlib, subprocess

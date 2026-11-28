@@ -19,10 +19,10 @@ from test_route53 import client, change, record
 from test_route53_dns import values
 
 
-def start(emulator, vm_tools):
+def start(emulator, vm_tools, listener=True):
     qemu,qemu_img,image=vm_tools
-    return emulator('--qemu',qemu,'--qemu-img',qemu_img,'--ec2-image',f'{AMI}={image}',
-                    '--dns-bind','127.0.0.1:0','--dns-account','999999999999',
+    arguments=['--dns-bind','127.0.0.1:0','--dns-account','999999999999'] if listener else []
+    return emulator('--qemu',qemu,'--qemu-img',qemu_img,'--ec2-image',f'{AMI}={image}',*arguments,
                     executable=os.environ.get('AWS_MOCK_EC2_ROUTE53_BINARY'))
 
 
@@ -169,22 +169,21 @@ def test_dns_module_changes_preserve_guest_disks_and_existing_bootstrap(emulator
         guests.append(iid);return iid
     def host_dns(iid):
         body=json.loads(wait_application(instance(ec2,iid)['PublicIpAddress'],ec2,iid))
-        assert 'nameserver 10.99.0.2' in body['resolv'] and '169.254.169.253' not in body['resolv'],body
+        assert 'nameserver 169.254.169.253' in body['resolv'],body
         assert body['metadata_checks']['failures']==0,body
         connection=http.client.HTTPConnection(instance(ec2,iid)['PublicIpAddress'],8080,timeout=30)
         try:assert lookup(connection,'example.com')['addresses']
         finally:connection.close()
         return body['identity']
     try:
-        # This guest never received the Route 53 transport. Adding the module
-        # must not silently change it to an unusable nameserver.
-        legacy=launch();identity=host_dns(legacy)
-        process.kill();process.wait(timeout=15);process,_,_=start(emulator,vm_tools);with_dns=True
-        assert host_dns(legacy)==identity
-        ec2.terminate_instances(InstanceIds=[legacy],Force=True)
+        # EC2 installs its resolver independently. Adding Route 53 supplies
+        # private zones on the same disk without an authoritative listener.
+        current=launch();identity=host_dns(current)
+        process.kill();process.wait(timeout=15);process,_,_=start(emulator,vm_tools,listener=False);with_dns=True
+        assert host_dns(current)==identity
         zone=r53.create_hosted_zone(Name='modules.internal',CallerReference='modules',VPC={'VPCRegion':'us-east-1','VPCId':vpc})['HostedZone']['Id']
         change(r53,zone,('CREATE',record('api.modules.internal',values=('127.0.0.1',),ttl=0)))
-        current=launch();before=ready(ec2,current)
+        before=ready(ec2,current)
         connection=http.client.HTTPConnection(instance(ec2,current)['PublicIpAddress'],8080,timeout=30)
         try:assert lookup(connection,'api.modules.internal',fetch=True)['application']['identity']==before['identity']
         finally:connection.close()

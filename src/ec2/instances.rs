@@ -738,15 +738,12 @@ async fn run(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<Value, Erro
             instance["dnsName"] = json!(local_address);
         }
         let mut attrs = json!({"cpuOptionsSpecified":input.get("CpuOptions.CoreCount").is_some(),"createdInterfaceId":if created {interface["networkInterfaceId"].clone()} else {Value::Null},"clientToken":input["ClientToken"],"request":request,"userData":user_data,"sshPublicKey":key_pair.as_ref().map(|key| key["publicKey"].clone()),"seedToken":uuid::Uuid::new_v4().simple().to_string(),"network":subnet["cidrBlock"],"gateway":std::net::Ipv4Addr::from(u32::from(cidr(text(&subnet,"cidrBlock"))?.network())+1).to_string(),"dns":std::net::Ipv4Addr::from(u32::from(cidr(text(&subnet,"cidrBlock"))?.network())+2).to_string(),"qmpPort":qmp_port,"localAddress":local_address,"ports":ports,"disableApiTermination":input["DisableApiTermination"].as_str().map(boolean).transpose()?.unwrap_or(false),"disableApiStop":input["DisableApiStop"].as_str().map(boolean).transpose()?.unwrap_or(false),"instanceInitiatedShutdownBehavior":"stop"});
-        #[cfg(feature = "route53")]
-        if app.dns_address.is_some() {
-            attrs["dnsResolver"] = json!(true);
-            let vpc = load(&tx, ctx, "vpc", text(&subnet, "vpcId"))?;
-            attrs["vpcDns"] = json!(
-                std::net::Ipv4Addr::from(u32::from(cidr(text(&vpc, "cidrBlock"))?.network()) + 2)
-                    .to_string()
-            );
-        }
+        attrs["dnsResolver"] = json!(true);
+        let vpc = load(&tx, ctx, "vpc", text(&subnet, "vpcId"))?;
+        attrs["vpcDns"] = json!(
+            std::net::Ipv4Addr::from(u32::from(cidr(text(&vpc, "cidrBlock"))?.network()) + 2)
+                .to_string()
+        );
         attrs["cpuCredits"] = match credits {
             Some(credits) => json!(credits),
             None => match credits::family(instance_type) {
@@ -1651,9 +1648,8 @@ pub async fn seed(
         if attrs["seedToken"] != parts[1] || instance["instanceState"]["name"] == "terminated" {
             return Err(invalid("Invalid cloud-init token"));
         }
-        #[cfg(feature = "route53")]
         if parts[2] == "dns" {
-            if app.dns_address.is_none() || instance["instanceState"]["name"] != "running" {
+            if instance["instanceState"]["name"] != "running" {
                 return Ok(StatusCode::SERVICE_UNAVAILABLE.into_response());
             }
             if *method != axum::http::Method::POST {
@@ -1678,7 +1674,7 @@ pub async fn seed(
             }
             let scope = (region, vpc.to_owned());
             return Ok(
-                match aws_mock::route53::dns::resolve(
+                match aws_mock::dns::resolve(
                     &app.store,
                     &account,
                     &scope,
@@ -1720,11 +1716,9 @@ pub async fn seed(
             "user-data" => text(&attrs, "userData").to_owned(),
             "vendor-data" => super::metadata::vendor(app, &instance, &attrs)?,
             "resolver-config" => {
-                let addresses: Vec<&str> = vec![];
-                #[cfg(feature = "route53")]
-                let addresses = if app.dns_address.is_some() && attrs["dnsResolver"] == true {
+                let addresses = if attrs["dnsResolver"] == true {
                     super::metadata::resolver_addresses(&attrs)
-                } else { addresses };
+                } else { vec![] };
                 json!({"addresses":addresses}).to_string()
             }
             "network-config" => {
@@ -1735,12 +1729,10 @@ pub async fn seed(
                     access_key: String::new(),
                     identity: None,
                 };
-                let amazon_dns = text(&attrs, "dns");
-                #[cfg(feature = "route53")]
-                let amazon_dns = if app.dns_address.is_some() && attrs["dnsResolver"] == true {
+                let amazon_dns = if attrs["dnsResolver"] == true {
                     "169.254.169.253"
                 } else {
-                    amazon_dns
+                    text(&attrs, "dns")
                 };
                 super::dhcp::network_config(&db, &ctx, &instance, amazon_dns)?.to_string()
             }

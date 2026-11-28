@@ -14,7 +14,7 @@ from test_route53 import client as route53,change,record
 
 @pytest.mark.parametrize('version',['6.74.0','5.100.0','6.70.0'])
 def test_terraform_private_dns_guest_records_import_and_recovery(emulator,vm_tools,tmp_path,version):
-    process,endpoint,database=start(emulator,vm_tools);ec2=ec2_client(endpoint)
+    process,endpoint,database=start(emulator,vm_tools,listener=False);ec2=ec2_client(endpoint)
     work=tmp_path/'terraform';terraform=str(Path('.tools/terraform').resolve())
     shutil.copytree('tests/terraform/ec2-route53',work,ignore=shutil.ignore_patterns('.terraform','terraform.tfstate*'))
     if version!='6.74.0':
@@ -51,7 +51,7 @@ def test_terraform_private_dns_guest_records_import_and_recovery(emulator,vm_too
         assert lookup(connection,'app.production.internal')['addresses']==['127.0.0.2']
         assert 'No changes' in run('plan','-detailed-exitcode')
     finally:connection.close()
-    process.kill();process.wait(timeout=15);start(emulator,vm_tools)
+    process.kill();process.wait(timeout=15);start(emulator,vm_tools,listener=False)
     assert ready(ec2,iid)['identity']==guest['identity']
     connection=http.client.HTTPConnection(instance(ec2,iid)['PublicIpAddress'],8080,timeout=30)
     try:assert lookup(connection,'app.production.internal',fetch=True)['addresses']==['127.0.0.2']

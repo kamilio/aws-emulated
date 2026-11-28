@@ -1,5 +1,14 @@
-use super::*;
-use tokio::net::TcpStream;
+//! DNS packet handling and VPC recursive resolution, shared by EC2 and Route 53.
+use crate::Store;
+use hickory_proto::{
+    op::{Edns, Message, MessageType, OpCode, ResponseCode},
+    rr::{DNSClass, RData, RecordType},
+};
+use std::time::Duration;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpStream, UdpSocket},
+};
 
 async fn upstream(request: &Message) -> Option<Message> {
     let packet = request.to_vec().ok()?;
@@ -155,4 +164,103 @@ pub async fn resolve(
         reply.metadata.truncation = true;
     }
     reply.to_vec().ok()
+}
+
+pub(crate) fn answer(
+    store: &Store,
+    account: &str,
+    vpc: Option<&(String, String)>,
+    private_zones: bool,
+    packet: &[u8],
+    tcp: bool,
+) -> Option<Vec<u8>> {
+    if packet.len() < 2 {
+        return None;
+    }
+    let request = match Message::from_vec(packet) {
+        Ok(request) => request,
+        Err(_) => {
+            return Message::error_msg(
+                u16::from_be_bytes([packet[0], packet[1]]),
+                OpCode::Query,
+                ResponseCode::FormErr,
+            )
+            .to_vec()
+            .ok();
+        }
+    };
+    let mut response = Message::new(
+        request.metadata.id,
+        MessageType::Response,
+        request.metadata.op_code,
+    );
+    response.metadata.recursion_desired = request.metadata.recursion_desired;
+    if request.queries.len() == 1 {
+        response.queries = request.queries.clone();
+    }
+    if request.edns.is_some() {
+        let mut edns = Edns::new();
+        edns.set_max_payload(4096);
+        response.edns = Some(edns);
+    }
+    if request.metadata.message_type != MessageType::Query {
+        return None;
+    }
+    if request.metadata.op_code != OpCode::Query {
+        response.metadata.response_code = ResponseCode::NotImp;
+    } else if request.queries.len() != 1 {
+        response.metadata.response_code = ResponseCode::FormErr;
+    } else if request.queries[0].query_class != DNSClass::IN
+        || request.signature.is_some()
+        || matches!(
+            request.queries[0].query_type,
+            RecordType::AXFR | RecordType::IXFR
+        )
+    {
+        response.metadata.response_code = ResponseCode::Refused;
+    } else if request.version() != 0 {
+        response.metadata.response_code = ResponseCode::BADVERS;
+    } else {
+        #[cfg(feature = "route53")]
+        let result = crate::route53::dns::lookup(
+            store,
+            account,
+            vpc,
+            private_zones,
+            &request,
+            &mut response,
+        );
+        #[cfg(not(feature = "route53"))]
+        let result: Result<(), crate::Error> = {
+            let _ = (store, account, vpc, private_zones);
+            response.metadata.response_code = ResponseCode::Refused;
+            Ok(())
+        };
+        if let Err(error) = result {
+            tracing::debug!(%error,"DNS lookup failed");
+            response.answers.clear();
+            response.authorities.clear();
+            response.metadata.authoritative = false;
+            response.metadata.response_code = ResponseCode::ServFail;
+        }
+    }
+    let limit = if tcp {
+        65535
+    } else {
+        request.max_payload().clamp(512, 4096) as usize
+    };
+    if let Ok(bytes) = response.to_vec()
+        && bytes.len() <= limit
+    {
+        return Some(bytes);
+    }
+    response.answers.clear();
+    response.authorities.clear();
+    response.additionals.clear();
+    if tcp {
+        response.metadata.response_code = ResponseCode::ServFail;
+    } else {
+        response.metadata.truncation = true;
+    }
+    response.to_vec().ok()
 }
