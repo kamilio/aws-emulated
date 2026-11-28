@@ -20,6 +20,33 @@ struct Key {
     addresses: [Ipv4Addr; 2],
     transport: Transport,
 }
+impl Key {
+    fn packet(
+        local: Uuid,
+        endpoints: [Option<Uuid>; 2],
+        packet: &Packet<'_>,
+        egress: bool,
+    ) -> Self {
+        Self {
+            local,
+            endpoints: if egress {
+                endpoints
+            } else {
+                [endpoints[1], endpoints[0]]
+            },
+            addresses: if egress {
+                [packet.ip.source, packet.ip.destination]
+            } else {
+                [packet.ip.destination, packet.ip.source]
+            },
+            transport: if egress {
+                packet.transport
+            } else {
+                packet.transport.reverse()
+            },
+        }
+    }
+}
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
 struct FragmentKey {
     source: Uuid,
@@ -41,6 +68,7 @@ struct Flow {
 struct State {
     active: HashSet<Uuid>,
     flows: HashMap<Key, Flow>,
+    backend: HashMap<Key, (String, Instant)>,
     fragments: HashMap<FragmentKey, Fragments>,
     swept: Instant,
 }
@@ -49,6 +77,7 @@ impl State {
         Self {
             active: HashSet::new(),
             flows: HashMap::new(),
+            backend: HashMap::new(),
             fragments: HashMap::new(),
             swept: Instant::now(),
         }
@@ -56,6 +85,7 @@ impl State {
     fn sweep(&mut self, now: Instant) {
         if now.saturating_duration_since(self.swept) >= Duration::from_secs(1) {
             self.flows.retain(|_, flow| flow.expires > now);
+            self.backend.retain(|_, (_, expires)| *expires > now);
             self.fragments.retain(|_, parts| parts.expires > now);
             self.swept = now;
         }
@@ -69,24 +99,7 @@ impl State {
         index: usize,
         now: Instant,
     ) -> bool {
-        let key = Key {
-            local: peers[index].connection,
-            endpoints: if egress {
-                live.endpoints
-            } else {
-                [live.endpoints[1], live.endpoints[0]]
-            },
-            addresses: if egress {
-                [packet.ip.source, packet.ip.destination]
-            } else {
-                [packet.ip.destination, packet.ip.source]
-            },
-            transport: if egress {
-                packet.transport
-            } else {
-                packet.transport.reverse()
-            },
-        };
+        let key = Key::packet(peers[index].connection, live.endpoints, packet, egress);
         if let Some(quoted) = packet.quoted() {
             let related = Key {
                 transport: if egress { quoted.reverse() } else { quoted },
@@ -199,6 +212,9 @@ impl Policy {
         state
             .flows
             .retain(|key, _| key.local != connection && !key.endpoints.contains(&Some(connection)));
+        state
+            .backend
+            .retain(|key, _| key.local != connection && !key.endpoints.contains(&Some(connection)));
         state.fragments.retain(|key, _| {
             key.source != connection
                 && key.target != connection
@@ -241,7 +257,8 @@ impl Policy {
         source: &Peer,
         packet: &Packet<'_>,
         egress: bool,
-    ) -> Result<bool, Error> {
+        previous: Option<&str>,
+    ) -> Result<Option<String>, Error> {
         let ctx = Context {
             account: source.scope.0.clone(),
             region: source.scope.1.clone(),
@@ -255,31 +272,49 @@ impl Policy {
         } else {
             packet.ip.source
         };
-        let Some(selected) = route(&db, &ctx, &source.scope.2, &source.subnet, remote)? else {
-            return Ok(false);
-        };
-        if selected["state"] == "blackhole" {
-            return Ok(false);
-        }
         let gateways = list(&db, &ctx, "internet-gateway")?;
+        let attached = |gateway: &&Value| {
+            gateway["attachmentSet"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|a| a["vpcId"] == source.scope.2)
+        };
         let internet = |selected: &Value| {
-            gateways.iter().any(|gateway| {
-                selected["state"] != "blackhole"
-                    && gateway["internetGatewayId"] == selected["gatewayId"]
-                    && gateway["attachmentSet"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .any(|a| a["vpcId"] == source.scope.2)
-            })
+            selected["state"] != "blackhole"
+                && gateways
+                    .iter()
+                    .filter(attached)
+                    .any(|gateway| gateway["internetGatewayId"] == selected["gatewayId"])
         };
-        if internet(&selected) {
+        let id = if egress {
+            let Some(selected) = route(&db, &ctx, &source.scope.2, &source.subnet, remote)? else {
+                return Ok(None);
+            };
+            if selected["state"] == "blackhole" {
+                return Ok(None);
+            }
+            selected["natGatewayId"]
+                .as_str()
+                .or_else(|| selected["gatewayId"].as_str())
+                .unwrap_or_default()
+                .to_owned()
+        } else if let Some(previous) = previous {
+            previous.to_owned()
+        } else {
+            // An unsolicited public packet enters through the attached IGW, not
+            // through the instance subnet's outbound default route.
+            gateways
+                .iter()
+                .filter(attached)
+                .find_map(|gateway| gateway["internetGatewayId"].as_str())
+                .unwrap_or_default()
+                .to_owned()
+        };
+        if internet(&json!({"gatewayId":id})) {
             let interface = load(&db, &ctx, "network-interface", &source.interface)?;
-            return Ok(interface["association"]["publicIp"].as_str().is_some());
+            return Ok(interface["association"]["publicIp"].as_str().map(|_| id));
         }
-        let Some(id) = selected["natGatewayId"].as_str() else {
-            return Ok(false);
-        };
         let nat = list(&db, &ctx, "natgateway")?
             .into_iter()
             .find(|nat| nat["natGatewayId"] == id);
@@ -288,19 +323,28 @@ impl Policy {
                 && nat["state"] == "available"
                 && nat["connectivityType"] == "public"
         }) else {
-            return Ok(false);
+            return Ok(None);
         };
         let Some(subnet) = nat["subnetId"].as_str() else {
-            return Ok(false);
+            return Ok(None);
         };
-        if !route(&db, &ctx, &source.scope.2, subnet, remote)?
-            .as_ref()
-            .is_some_and(internet)
-        {
-            return Ok(false);
+        if egress {
+            if !route(&db, &ctx, &source.scope.2, subnet, remote)?
+                .as_ref()
+                .is_some_and(internet)
+            {
+                return Ok(None);
+            }
+        } else {
+            // De-NAT return traffic follows the NAT subnet's route to the guest.
+            // Private NAT/appliance return paths are not delegated to the backend.
+            if !gateways.iter().any(|gateway| attached(&gateway))
+                || !route(&db, &ctx, &source.scope.2, subnet, packet.ip.destination)?
+                    .is_some_and(|r| r["state"] != "blackhole" && r["gatewayId"] == "local")
+            {
+                return Ok(None);
+            }
         }
-        // A public NAT gateway has no security groups. Both directions still
-        // cross its subnet ACL, using the original guest tuple locally.
         let rows = list(&db, &ctx, "network-acl")?;
         let nat_acl = rows.iter().find(|acl| {
             acl["vpcId"] == source.scope.2
@@ -310,8 +354,10 @@ impl Policy {
                     .flatten()
                     .any(|a| a["subnetId"] == subnet)
         });
-        Ok(acl(nat_acl, false, packet.ip.source, packet)
+        // NAT ACLs use the original guest ports in this userspace backend.
+        Ok((acl(nat_acl, false, packet.ip.source, packet)
             && acl(nat_acl, true, packet.ip.destination, packet))
+        .then_some(id))
     }
     pub fn frames(
         &self,
@@ -403,14 +449,33 @@ impl Policy {
         {
             return vec![];
         }
-        let external_allowed = target.is_some()
-            || match self.external_route(source, &packet, egress) {
-                Ok(allowed) => allowed,
+        let key = Key::packet(source.connection, endpoints, &packet, egress);
+        let external_path = if target.is_none() {
+            let previous = if egress {
+                None
+            } else {
+                let state = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let related = packet.quoted().map(|transport| Key { transport, ..key });
+                state
+                    .backend
+                    .get(&key)
+                    .or_else(|| related.and_then(|key| state.backend.get(&key)))
+                    .filter(|(_, expires)| *expires > now)
+                    .map(|(id, _)| id.clone())
+            };
+            match self.external_route(source, &packet, egress, previous.as_deref()) {
+                Ok(path) => path,
                 Err(error) => {
                     tracing::error!(%error, "Cannot read EC2 external route");
-                    false
+                    None
                 }
-            };
+            }
+        } else {
+            None
+        };
         let mut state = self
             .state
             .lock()
@@ -435,16 +500,25 @@ impl Policy {
             // An incoming ACL drop must not create security-group tracking state.
             if egress {
                 state.admit([source, source], true, &packet, &live, 0, now)
-                    && external_allowed
+                    && external_path.is_some()
                     && acl(live.acl[0].as_ref(), true, remote, &packet)
             } else {
-                external_allowed
+                external_path.is_some()
                     && acl(live.acl[0].as_ref(), false, remote, &packet)
                     && state.admit([source, source], false, &packet, &live, 0, now)
             }
         };
         if !allowed {
             return vec![];
+        }
+        if let Some(id) = external_path {
+            if state.backend.len() >= 131072 && !state.backend.contains_key(&key) {
+                return vec![];
+            }
+            let seconds = if id.starts_with("nat-") { 350 } else { 432000 };
+            state
+                .backend
+                .insert(key, (id, now + Duration::from_secs(seconds)));
         }
         if frames.is_empty() {
             vec![assembled]
@@ -1184,13 +1258,40 @@ mod tests {
         let mut nat = json!({"natGatewayId":"nat-one","vpcId":source.scope.2,"subnetId":"subnet-nat","state":"available","connectivityType":"public"});
         save("natgateway", "nat-one", &nat);
         assert!(send(&outgoing, true).is_empty()); // NAT subnet still lacks an IGW route.
-        save(
-            "route-table",
-            "rtb-nat",
-            &json!({"vpcId":source.scope.2,"associationSet":[{"subnetId":"subnet-nat"}],"routeSet":[{"destinationCidrBlock":"0.0.0.0/0","gatewayId":"igw-one"}]}),
-        );
+        let mut nat_table = json!({"vpcId":source.scope.2,"associationSet":[{"subnetId":"subnet-nat"}],"routeSet":[{"destinationCidrBlock":"0.0.0.0/0","gatewayId":"igw-one"},{"destinationCidrBlock":"10.96.0.0/16","gatewayId":"local"}]});
+        save("route-table", "rtb-nat", &nat_table);
         assert_eq!(send(&outgoing, true), vec![outgoing.clone()]);
         assert_eq!(send(&incoming, false), vec![incoming.clone()]);
+        // A response requires its original NAT mapping, even when SG tracking lives longer.
+        let key = Key::packet(
+            source.connection,
+            [Some(source.connection), None],
+            &Packet::parse(&outgoing).unwrap(),
+            true,
+        );
+        policy
+            .state
+            .lock()
+            .unwrap()
+            .backend
+            .get_mut(&key)
+            .unwrap()
+            .1 = Instant::now() - Duration::from_secs(1);
+        assert!(send(&incoming, false).is_empty());
+        assert_eq!(send(&outgoing, true), vec![outgoing.clone()]);
+        assert_eq!(send(&incoming, false), vec![incoming.clone()]);
+        // Return traffic consults the NAT subnet route toward the guest.
+        nat_table["routeSet"].as_array_mut().unwrap().push(
+            json!({"destinationCidrBlock":"10.96.0.0/24","networkInterfaceId":"eni-missing"}),
+        );
+        save("route-table", "rtb-nat", &nat_table);
+        assert_eq!(send(&outgoing, true), vec![outgoing.clone()]);
+        assert!(send(&incoming, false).is_empty());
+        nat_table["routeSet"].as_array_mut().unwrap().pop();
+        save("route-table", "rtb-nat", &nat_table);
+        let mut other_nat = nat.clone();
+        other_nat["natGatewayId"] = json!("nat-other");
+        save("natgateway", "nat-other", &other_nat);
         for (field, value) in [
             ("state", "deleted"),
             ("connectivityType", "private"),
@@ -1209,7 +1310,7 @@ mod tests {
         );
         save("route-table", "rtb-source", &table);
         assert!(send(&outgoing, true).is_empty());
-        assert!(send(&incoming, false).is_empty());
+        assert_eq!(send(&incoming, false), vec![incoming.clone()]);
         table["routeSet"].as_array_mut().unwrap().pop();
         save("route-table", "rtb-source", &table);
         assert_eq!(send(&incoming, false), vec![incoming.clone()]);

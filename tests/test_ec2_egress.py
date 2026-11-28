@@ -122,16 +122,25 @@ def test_private_nat_and_public_internet_routes_filter_live_tcp_udp_and_replies(
                 for egress in [False,True]:
                     ec2.create_network_acl_entry(NetworkAclId=acl,RuleNumber=50,Protocol='-1',RuleAction='deny',Egress=egress,CidrBlock=host+'/32');check(False)
                     ec2.delete_network_acl_entry(NetworkAclId=acl,RuleNumber=50,Egress=egress);check(True)
-            # Delete the route after the server receives a request, before it sends data.
+            # The response uses the NAT subnet return route, not the private outbound route.
             server.gate=threading.Event();server.entered.clear()
             with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
                 pending=pool.submit(private,tcp+'&name=delayed')
                 assert server.entered.wait(5)
                 ec2.delete_route(**route);server.gate.set()
+                assert pending.result(timeout=15)['remote']=='external-host'
+            server.gate=None
+            check(False)
+            ec2.create_route(**route,NatGatewayId=nat);check(True)
+            # An in-flight response cannot switch to another gateway after its NAT is deleted.
+            server.gate=threading.Event();server.entered.clear()
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                pending=pool.submit(private,tcp+'&name=deleted-nat')
+                assert server.entered.wait(5)
+                ec2.delete_nat_gateway(NatGatewayId=nat);server.gate.set()
                 assert 'error' in pending.result(timeout=15)
             server.gate=None
-            ec2.create_route(**route,NatGatewayId=nat);check(True)
-            ec2.delete_nat_gateway(NatGatewayId=nat);check(False)
+            check(False)
             nat=ec2.create_nat_gateway(SubnetId=subnets[0],AllocationId=allocation)['NatGateway']['NatGatewayId']
             ec2.replace_route(**route,NatGatewayId=nat);check(True)
             process.kill();process.wait(timeout=15);start(emulator,vm_tools)
