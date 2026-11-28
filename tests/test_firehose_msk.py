@@ -211,3 +211,39 @@ def test_oversized_record_preserves_offset_and_other_partitions_continue(emulato
     with sqlite3.connect(database) as db:
         assert dict(db.execute('SELECT partition,checkpoint FROM firehose_msk_partitions'))=={0:1,1:1}
     api.delete_delivery_stream(DeliveryStreamName='events');kafka.delete_cluster(ClusterArn=arn)
+
+
+def test_security_updates_pause_source_without_iam_and_resume_from_saved_offsets(emulator):
+    from test_msk_configuration_updates import complete
+    from test_msk_security import update as security
+    from test_msk_tls import settings
+    _, endpoint, database, kafka, arn, config = setup(emulator)
+    api, s3 = client(endpoint, 'firehose'), client(endpoint, 's3')
+    sourced(api, arn, timestamp=0)
+    ready(api)
+    produce(config, b'before security change\n')
+    wait(lambda: queued(database) == [b'before security change\n'])
+    complete(kafka, security(kafka, arn, ClientAuthentication={
+        'Sasl': {'Iam': {'Enabled': False}}, 'Unauthenticated': {'Enabled': True}}))
+    endpoints, _ = active(kafka, arn)
+    assert 'BootstrapBrokerStringSaslIam' not in endpoints
+    wait_sql(database, "SELECT last_error LIKE '%requires an IAM listener%' FROM firehose_msk_sources", 1)
+    with sqlite3.connect(database) as db:
+        checkpoint = dict(db.execute('SELECT partition,checkpoint FROM firehose_msk_partitions'))
+        next_poll = db.execute('SELECT next_poll FROM firehose_msk_sources').fetchone()[0]
+    produce(settings(endpoints['BootstrapBrokerStringTls'], database.with_suffix('.msk') / 'ca.crt'), b'while IAM disabled\n')
+    wait_sql(database, f'SELECT next_poll>{next_poll} FROM firehose_msk_sources', 1)
+    assert queued(database) == [b'before security change\n']
+    with sqlite3.connect(database) as db:
+        assert dict(db.execute('SELECT partition,checkpoint FROM firehose_msk_partitions')) == checkpoint
+    complete(kafka, security(kafka, arn, ClientAuthentication={
+        'Sasl': {'Iam': {'Enabled': True}}, 'Unauthenticated': {'Enabled': False}}))
+    endpoints, _ = active(kafka, arn)
+    produce(oauth_config(endpoints, database), b'after IAM restored\n')
+    expected = [b'before security change\n', b'while IAM disabled\n', b'after IAM restored\n']
+    wait(lambda: queued(database) == expected)
+    update(api, BufferingHints={'IntervalInSeconds': 0})
+    wait(lambda: delivered(s3) == b''.join(expected))
+    wait_sql(database, 'SELECT count(*) FROM firehose_records', 0)
+    api.delete_delivery_stream(DeliveryStreamName='events')
+    kafka.delete_cluster(ClusterArn=arn)

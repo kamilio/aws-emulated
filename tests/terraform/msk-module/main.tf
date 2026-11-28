@@ -9,6 +9,11 @@ variable "endpoint" { type = string }
 variable "environment" { default = "development" }
 variable "auto_create_topics" { default = true }
 variable "broker_count" { default = 2 }
+variable "client_authentication" {
+  type    = any
+  default = { unauthenticated = true }
+}
+variable "client_broker" { default = "TLS" }
 variable "configuration_overrides" {
   type    = map(string)
   default = {}
@@ -52,6 +57,8 @@ module "cluster" {
 
   name                                   = "kafka-module"
   kafka_version                          = "3.9.x"
+  client_authentication                  = var.client_authentication
+  encryption_in_transit_client_broker    = var.client_broker
   number_of_broker_nodes                 = var.broker_count
   broker_node_instance_type              = "kafka.t3.small"
   broker_node_client_subnets             = aws_subnet.app[*].id
