@@ -357,7 +357,10 @@ fn name(input: &Value, key: &str) -> Result<String, Error> {
         })
         || (!subnet && (value.ends_with('-') || value.contains("--")))
         || (value == "default"
-            && !matches!(key, "DBSnapshotIdentifier" | "TargetDBSnapshotIdentifier"))
+            && !matches!(
+                key,
+                "DBSnapshotIdentifier" | "TargetDBSnapshotIdentifier" | "FinalDBSnapshotIdentifier"
+            ))
     {
         return Err(invalid(format!("Invalid {key}")));
     }

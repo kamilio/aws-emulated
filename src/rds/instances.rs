@@ -100,8 +100,12 @@ impl Databases {
                 access_key: String::new(),
             };
             if document["DBInstanceStatus"] == "deleting" {
-                self.remove(&document).await?;
-                delete_instance(store, &ctx, &document)?;
+                if let Err(error) = self
+                    .complete_deletion(store, &ctx, &mut live, &mut document)
+                    .await
+                {
+                    tracing::warn!(%error, "Interrupted PostgreSQL deletion could not be recovered");
+                }
                 continue;
             }
             #[cfg(all(feature = "secretsmanager", feature = "kms"))]
@@ -245,6 +249,62 @@ impl Databases {
     /// Finish accepted snapshot copies. Embedders should call this periodically.
     pub async fn copy_pending(&self, store: &Store) -> Result<(), Error> {
         snapshots::copy_pending(store, self).await
+    }
+    /// Finish accepted instance deletions, including verified final snapshots.
+    pub async fn delete_pending(&self, store: &Store) -> Result<(), Error> {
+        let rows = {
+            let db = store.lock()?;
+            let mut query = db.prepare("SELECT account,region,name FROM rds_resources WHERE kind='db' AND json_extract(document,'$.DBInstanceStatus')='deleting'")?;
+            query
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let mut live = self.children.lock().await;
+        for (account, region, name) in rows {
+            let ctx = Context {
+                account,
+                region,
+                endpoint: String::new(),
+                identity: None,
+                access_key: String::new(),
+            };
+            let mut document = match load(&*store.lock()?, &ctx, "db", &name) {
+                Ok(doc) => doc,
+                Err(error) if error.status == StatusCode::NOT_FOUND => continue,
+                Err(error) => return Err(error),
+            };
+            if document["DBInstanceStatus"] == "deleting"
+                && let Err(error) = self
+                    .complete_deletion(store, &ctx, &mut live, &mut document)
+                    .await
+            {
+                tracing::warn!(%error, "PostgreSQL deletion failed");
+            }
+        }
+        Ok(())
+    }
+    async fn complete_deletion(
+        &self,
+        store: &Store,
+        ctx: &Context,
+        live: &mut HashMap<String, Child>,
+        document: &mut Value,
+    ) -> Result<(), Error> {
+        snapshots::finish_final(store, self, ctx, live, document).await?;
+        if let Some(mut child) = live.remove(required(&document["Local"], "Id")?) {
+            stop_child(&mut child).await;
+        }
+        self.remove(document).await?;
+        delete_instance(store, ctx, document)
     }
     pub async fn stop_all(&self) {
         self.stop_children(&mut *self.children.lock().await).await;
@@ -799,7 +859,8 @@ pub async fn dispatch(
                         | "SkipFinalSnapshot"
                         | "DeleteAutomatedBackups"
                         | "ForceFailover"
-                ) {
+                ) && !(action == "DeleteDBInstance" && key == "FinalDBSnapshotIdentifier")
+                {
                     return Err(Error::unsupported(&format!("{action} {key}")));
                 }
             }
@@ -813,10 +874,35 @@ pub async fn dispatch(
                 if document["DeletionProtection"] == true {
                     return Err(invalid("Deletion protection is enabled"));
                 }
-                if text(input, "SkipFinalSnapshot") != Some("true") {
-                    return Err(Error::unsupported(
-                        "RDS final snapshots; set SkipFinalSnapshot=true",
+                let skip = match text(input, "SkipFinalSnapshot") {
+                    None | Some("false") => false,
+                    Some("true") => true,
+                    _ => return Err(invalid("Invalid SkipFinalSnapshot")),
+                };
+                if text(input, "DeleteAutomatedBackups")
+                    .is_some_and(|v| !matches!(v, "true" | "false"))
+                {
+                    return Err(invalid("Invalid DeleteAutomatedBackups"));
+                }
+                if skip == input.get("FinalDBSnapshotIdentifier").is_some() {
+                    return Err(Error::new(
+                        "InvalidParameterCombination",
+                        "Specify a FinalDBSnapshotIdentifier or enable SkipFinalSnapshot",
                     ));
+                }
+                if document["DBInstanceStatus"] == "deleting" {
+                    return Err(Error::new(
+                        "InvalidDBInstanceState",
+                        "Instance is already being deleted",
+                    ));
+                }
+                if !skip {
+                    let snapshot = super::name(input, "FinalDBSnapshotIdentifier")?;
+                    let mut db = store.lock()?;
+                    let tx = db.transaction()?;
+                    snapshots::prepare_final(&tx, ctx, &mut document, &snapshot)?;
+                    tx.commit()?;
+                    return Ok(json!({"DBInstance":public(document)}));
                 }
             } else {
                 let expected = if action == "StartDBInstance" {
@@ -862,8 +948,9 @@ pub async fn dispatch(
                 document["DBInstanceStatus"] = json!("stopped");
                 save_instance(store, ctx, &document)?;
             } else {
-                databases.remove(&document).await?;
-                delete_instance(store, ctx, &document)?;
+                databases
+                    .complete_deletion(store, ctx, &mut live, &mut document)
+                    .await?;
             }
             Ok(json!({"DBInstance":public(document)}))
         }

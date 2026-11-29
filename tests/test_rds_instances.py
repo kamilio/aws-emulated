@@ -96,7 +96,7 @@ def test_real_postgres_tls_sql_stop_start_crash_recovery_delete(emulator, postgr
     assert sql(postgres, recovered, state, 'SELECT name FROM items;') == 'durable'
     api.reboot_db_instance(DBInstanceIdentifier='application')
     assert sql(postgres, recovered, state, 'SELECT name FROM items;') == 'durable'
-    error('NotImplemented', api.delete_db_instance, DBInstanceIdentifier='application', SkipFinalSnapshot=False)
+    error('InvalidParameterCombination', api.delete_db_instance, DBInstanceIdentifier='application', SkipFinalSnapshot=False)
     api.delete_db_instance(DBInstanceIdentifier='application', SkipFinalSnapshot=True)
     assert api.describe_db_instances()['DBInstances'] == []
     assert not directories[0].exists()

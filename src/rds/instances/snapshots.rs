@@ -36,13 +36,13 @@ pub(super) async fn dispatch(
                 "Snapshot is still being created",
             ));
         }
-        if list(&*store.lock()?, ctx, "db")?
-            .iter()
-            .any(|db| db["Local"]["RestoreSnapshotId"] == doc["Local"]["Id"])
-        {
+        if list(&*store.lock()?, ctx, "db")?.iter().any(|db| {
+            db["Local"]["RestoreSnapshotId"] == doc["Local"]["Id"]
+                || db["Local"]["FinalSnapshot"]["Id"] == doc["Local"]["Id"]
+        }) {
             return Err(Error::new(
                 "InvalidDBSnapshotState",
-                "Snapshot is required by an unfinished restore",
+                "Snapshot is required by an unfinished restore or final backup",
             ));
         }
         doc["Status"] = json!("deleting");
@@ -78,39 +78,161 @@ pub(super) async fn dispatch(
         if tags.as_object().is_some_and(|v| v.is_empty()) && source["CopyTagsToSnapshot"] == true {
             tags = source["Tags"].clone();
         }
-        let now = chrono::Utc::now().to_rfc3339();
-        let mut doc = json!({
-            "DBSnapshotIdentifier":name,"DBSnapshotArn":arn(ctx,"snapshot",&name),
-            "Status":"creating","SnapshotType":"manual","PercentProgress":0,
-            "Encrypted":false,"SnapshotCreateTime":now,"OriginalSnapshotCreateTime":now,
-            "Port":source["Endpoint"]["Port"],"Tags":tags,
-            "Local":{"Id":uuid::Uuid::new_v4().to_string(),"SourceId":source["Local"]["Id"],"DBName":source["DBName"],"DBInstanceClass":source["DBInstanceClass"]}
-        });
-        for key in [
-            "DBInstanceIdentifier",
-            "DbiResourceId",
-            "Engine",
-            "EngineVersion",
-            "MasterUsername",
-            "AllocatedStorage",
-            "AvailabilityZone",
-            "InstanceCreateTime",
-            "LicenseModel",
-            "StorageType",
-        ] {
-            if let Some(value) = source.get(key) {
-                doc[key] = value.clone();
-            }
-        }
-        if let Some(vpc) = source["DBSubnetGroup"].get("VpcId") {
-            doc["VpcId"] = vpc.clone();
-        }
+        let doc = snapshot(ctx, &source, &name, tags);
         save(&tx, ctx, "snapshot", &name, &doc)?;
         tx.commit()?;
         doc
     };
     finish(store, runtime, ctx, &mut doc).await?;
     Ok(json!({"DBSnapshot":public(doc)}))
+}
+
+fn snapshot(ctx: &Context, source: &Value, name: &str, tags: Value) -> Value {
+    let now = chrono::Utc::now().to_rfc3339();
+    let mut doc = json!({
+        "DBSnapshotIdentifier":name,"DBSnapshotArn":arn(ctx,"snapshot",&name),
+        "Status":"creating","SnapshotType":"manual","PercentProgress":0,
+        "Encrypted":false,"SnapshotCreateTime":now,"OriginalSnapshotCreateTime":now,
+        "Port":source["Endpoint"]["Port"],"Tags":tags,
+        "Local":{"Id":uuid::Uuid::new_v4().to_string(),"SourceId":source["Local"]["Id"],"DBName":source["DBName"],"DBInstanceClass":source["DBInstanceClass"]}
+    });
+    for key in [
+        "DBInstanceIdentifier",
+        "DbiResourceId",
+        "Engine",
+        "EngineVersion",
+        "MasterUsername",
+        "AllocatedStorage",
+        "AvailabilityZone",
+        "InstanceCreateTime",
+        "LicenseModel",
+        "StorageType",
+    ] {
+        if let Some(value) = source.get(key) {
+            doc[key] = value.clone();
+        }
+    }
+    if let Some(vpc) = source["DBSubnetGroup"].get("VpcId") {
+        doc["VpcId"] = vpc.clone();
+    }
+    doc
+}
+
+pub(super) fn prepare_final(
+    db: &Connection,
+    ctx: &Context,
+    source: &mut Value,
+    name: &str,
+) -> Result<(), Error> {
+    absent(db, ctx, "snapshot", name)?;
+    if !matches!(
+        text(source, "DBInstanceStatus"),
+        Some("available" | "stopped")
+    ) {
+        return Err(Error::new(
+            "InvalidDBInstanceState",
+            "Final snapshots require an available or stopped instance",
+        ));
+    }
+    let tags = if source["CopyTagsToSnapshot"] == true {
+        source["Tags"].clone()
+    } else {
+        json!({})
+    };
+    let doc = snapshot(ctx, source, name, tags);
+    source["Local"]["FinalSnapshot"] =
+        json!({"Id":doc["Local"]["Id"], "Name":name, "PreviousStatus":source["DBInstanceStatus"]});
+    source["DBInstanceStatus"] = json!("deleting");
+    save(db, ctx, "snapshot", name, &doc)?;
+    save(
+        db,
+        ctx,
+        "db",
+        required(source, "DBInstanceIdentifier")?,
+        source,
+    )?;
+    Ok(())
+}
+
+pub(super) async fn finish_final(
+    store: &Store,
+    runtime: &Databases,
+    ctx: &Context,
+    live: &mut HashMap<String, Child>,
+    source: &mut Value,
+) -> Result<(), Error> {
+    let Some(pending) = source["Local"].get("FinalSnapshot").cloned() else {
+        return Ok(());
+    };
+    let mut doc = load(
+        &*store.lock()?,
+        ctx,
+        "snapshot",
+        required(&pending, "Name")?,
+    )?;
+    if doc["Local"]["Id"] != pending["Id"] || doc["Local"]["SourceId"] != source["Local"]["Id"] {
+        return Err(Error::new(
+            "InvalidDBSnapshotState",
+            "Original final snapshot is missing or replaced",
+        ));
+    }
+    if pending["Ready"] == true {
+        // Deletion may already have removed some source files. Never restart or
+        // recapture this database after the verified-backup checkpoint.
+        output(
+            runtime
+                .command("pg_verifybackup")
+                .arg(runtime.directory(&doc)?.join("backup")),
+        )
+        .await?;
+        return Ok(());
+    }
+    let result = async {
+        if !runtime.directory(&doc)?.join("backup").exists() {
+            runtime.start(live, source).await?;
+        }
+        capture(store, runtime, ctx, &doc).await
+    }
+    .await;
+    if result.is_err()
+        && pending["PreviousStatus"] == "stopped"
+        && let Some(mut child) = live.remove(required(&source["Local"], "Id")?)
+    {
+        stop_child(&mut child).await;
+    }
+    if result.is_ok() {
+        doc["Status"] = json!("available");
+        doc["PercentProgress"] = json!(100);
+        source["Local"]["FinalSnapshot"]["Ready"] = json!(true);
+    } else {
+        // A backup failure must not turn an accepted delete into data loss.
+        doc["Status"] = json!("failed");
+        source["DBInstanceStatus"] = pending["PreviousStatus"].clone();
+        source["Local"]
+            .as_object_mut()
+            .expect("local instance")
+            .remove("FinalSnapshot");
+    }
+    {
+        let mut db = store.lock()?;
+        let tx = db.transaction()?;
+        save(
+            &tx,
+            ctx,
+            "snapshot",
+            required(&doc, "DBSnapshotIdentifier")?,
+            &doc,
+        )?;
+        save(
+            &tx,
+            ctx,
+            "db",
+            required(source, "DBInstanceIdentifier")?,
+            source,
+        )?;
+        tx.commit()?;
+    }
+    result
 }
 
 fn copy(store: &Store, ctx: &Context, input: &Value) -> Result<Value, Error> {
@@ -352,7 +474,9 @@ async fn capture(
         required(doc, "DBInstanceIdentifier")?,
     )?;
     if source["Local"]["Id"] != doc["Local"]["SourceId"]
-        || source["DBInstanceStatus"] != "available"
+        || (source["DBInstanceStatus"] != "available"
+            && !(source["DBInstanceStatus"] == "deleting"
+                && source["Local"]["FinalSnapshot"]["Id"] == doc["Local"]["Id"]))
     {
         return Err(Error::new(
             "InvalidDBInstanceState",
@@ -448,6 +572,9 @@ pub(super) async fn recover(store: &Store, runtime: &Databases) -> Result<(), Er
         if doc["Status"] == "deleting" {
             remove(store, runtime, &ctx, &doc)?;
         } else if matches!(text(&doc, "Status"), Some("creating" | "copying"))
+            && !list(&*store.lock()?, &ctx, "db")?
+                .iter()
+                .any(|db| db["Local"]["FinalSnapshot"]["Id"] == doc["Local"]["Id"])
             && let Err(error) = finish(store, runtime, &ctx, &mut doc).await
         {
             tracing::warn!(%error, "Interrupted PostgreSQL snapshot could not be recovered");
