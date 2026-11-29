@@ -9,6 +9,9 @@ pub(super) async fn dispatch(
     action: &str,
     input: &Value,
 ) -> Result<Value, Error> {
+    if action == "CopyDBSnapshot" {
+        return copy(store, ctx, input);
+    }
     for key in input
         .as_object()
         .ok_or_else(|| invalid("Expected Query fields"))?
@@ -43,7 +46,18 @@ pub(super) async fn dispatch(
             ));
         }
         doc["Status"] = json!("deleting");
-        save(&*store.lock()?, ctx, "snapshot", &name, &doc)?;
+        {
+            let mut db = store.lock()?;
+            let tx = db.transaction()?;
+            // Deleting a source terminates pending copies, including other regions.
+            // The runtime lock serializes deletion with native copy publication.
+            tx.execute(
+                "UPDATE rds_resources SET document=json_set(document,'$.Status','failed') WHERE account=?1 AND kind='snapshot' AND json_extract(document,'$.Status')='copying' AND json_extract(document,'$.Local.CopySnapshotId')=?2",
+                params![ctx.account, required(&doc["Local"], "Id")?],
+            )?;
+            save(&tx, ctx, "snapshot", &name, &doc)?;
+            tx.commit()?;
+        }
         remove(store, runtime, ctx, &doc)?;
         return Ok(json!({"DBSnapshot":public(doc)}));
     }
@@ -99,13 +113,206 @@ pub(super) async fn dispatch(
     Ok(json!({"DBSnapshot":public(doc)}))
 }
 
+fn copy(store: &Store, ctx: &Context, input: &Value) -> Result<Value, Error> {
+    for key in input
+        .as_object()
+        .ok_or_else(|| invalid("Expected Query fields"))?
+        .keys()
+    {
+        if !matches!(
+            key.as_str(),
+            "Action"
+                | "Version"
+                | "SourceDBSnapshotIdentifier"
+                | "TargetDBSnapshotIdentifier"
+                | "CopyTags"
+                | "PreSignedUrl"
+                | "SourceRegion"
+        ) && !key.starts_with("Tags.Tag.")
+            && !(key == "SnapshotTarget" && input[key] == "region")
+            && !(key == "CopyOptionGroup" && input[key] == "false")
+        {
+            return Err(Error::unsupported(&format!("CopyDBSnapshot {key}")));
+        }
+    }
+    let name = name(input, "TargetDBSnapshotIdentifier")?;
+    let requested = required(input, "SourceDBSnapshotIdentifier")?;
+    let mut source_ctx = ctx.clone();
+    if requested.starts_with("arn:") {
+        let parts: Vec<_> = requested.splitn(7, ':').collect();
+        if parts.len() != 7
+            || parts[1] != ctx.partition()
+            || parts[2] != "rds"
+            || parts[3].is_empty()
+            || parts[4] != ctx.account
+            || parts[5] != "snapshot"
+        {
+            return Err(invalid(
+                "Source snapshot ARN must belong to this account and partition",
+            ));
+        }
+        source_ctx.region = parts[3].into();
+        if source_ctx.partition() != ctx.partition() {
+            return Err(invalid("Source snapshot must belong to this partition"));
+        }
+    }
+    if text(input, "SourceRegion").is_some_and(|v| v != source_ctx.region) {
+        return Err(invalid(
+            "SourceRegion must match the source snapshot region",
+        ));
+    }
+    // AWS ignores this signing helper outside GovCloud. Never dereference it.
+    if input.get("PreSignedUrl").is_some() && ctx.partition() == "aws-us-gov" {
+        return Err(Error::unsupported("GovCloud presigned snapshot copies"));
+    }
+    let source_name = snapshot_identifier(&source_ctx, requested)?;
+    let inherit = match text(input, "CopyTags") {
+        None | Some("false") => false,
+        Some("true") => true,
+        _ => return Err(invalid("Invalid CopyTags")),
+    };
+    let explicit = tags(input)?;
+    let mut db = store.lock()?;
+    let tx = db.transaction()?;
+    absent(&tx, ctx, "snapshot", &name)?;
+    let mut doc = load(&tx, &source_ctx, "snapshot", &source_name)?;
+    if doc["Status"] != "available" {
+        return Err(Error::new(
+            "InvalidDBSnapshotState",
+            "Source snapshot must be available",
+        ));
+    }
+    if doc["Encrypted"] == true {
+        return Err(Error::unsupported("Encrypted snapshot copies"));
+    }
+    let mut tags = if inherit {
+        doc["Tags"].as_object().cloned().unwrap_or_default()
+    } else {
+        serde_json::Map::new()
+    };
+    tags.extend(explicit.into_iter().map(|(k, v)| (k, json!(v))));
+    if tags.len() > 50 {
+        return Err(invalid("A resource can have at most 50 tags"));
+    }
+    doc["Local"]["CopySnapshotId"] = doc["Local"]["Id"].clone();
+    doc["Local"]["CopySourceName"] = json!(source_name);
+    doc["Local"]["Id"] = json!(uuid::Uuid::new_v4().to_string());
+    doc["DBSnapshotIdentifier"] = json!(name);
+    doc["DBSnapshotArn"] = json!(arn(ctx, "snapshot", &name));
+    doc["SourceDBSnapshotIdentifier"] = json!(if requested.starts_with("arn:") {
+        requested.to_owned()
+    } else {
+        source_name
+    });
+    doc["SourceRegion"] = json!(source_ctx.region);
+    doc["SnapshotCreateTime"] = json!(chrono::Utc::now().to_rfc3339());
+    doc["SnapshotType"] = json!("manual");
+    doc["Status"] = json!("copying");
+    doc["PercentProgress"] = json!(0);
+    doc["Tags"] = json!(tags);
+    save(&tx, ctx, "snapshot", &name, &doc)?;
+    tx.commit()?;
+    Ok(json!({"DBSnapshot":public(doc)}))
+}
+
+pub(super) async fn copy_pending(store: &Store, runtime: &Databases) -> Result<(), Error> {
+    let rows = {
+        let db = store.lock()?;
+        let mut statement = db.prepare("SELECT account,region,name FROM rds_resources WHERE kind='snapshot' AND json_extract(document,'$.Status')='copying'")?;
+        statement
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let _live = runtime.children.lock().await;
+    for (account, region, name) in rows {
+        let ctx = Context {
+            account,
+            region,
+            endpoint: String::new(),
+            identity: None,
+            access_key: String::new(),
+        };
+        let mut doc = match load(&*store.lock()?, &ctx, "snapshot", &name) {
+            Ok(doc) => doc,
+            Err(error) if error.status == StatusCode::NOT_FOUND => continue,
+            Err(error) => return Err(error),
+        };
+        if doc["Status"] == "copying"
+            && let Err(error) = finish(store, runtime, &ctx, &mut doc).await
+        {
+            tracing::warn!(%error, "PostgreSQL snapshot copy failed");
+        }
+    }
+    Ok(())
+}
+
+async fn capture_copy(
+    store: &Store,
+    runtime: &Databases,
+    ctx: &Context,
+    doc: &Value,
+) -> Result<(), Error> {
+    let directory = runtime.directory(doc)?;
+    let archive = directory.join("backup");
+    if archive.exists() {
+        output(runtime.command("pg_verifybackup").arg(&archive)).await?;
+        return Ok(());
+    }
+    let mut source_ctx = ctx.clone();
+    source_ctx.region = required(doc, "SourceRegion")?.into();
+    let source = load(
+        &*store.lock()?,
+        &source_ctx,
+        "snapshot",
+        required(&doc["Local"], "CopySourceName")?,
+    )?;
+    if source["Status"] != "available" || source["Local"]["Id"] != doc["Local"]["CopySnapshotId"] {
+        return Err(Error::new(
+            "InvalidDBSnapshotState",
+            "Original copy source is not available",
+        ));
+    }
+    let source = runtime.directory(&source)?.join("backup");
+    output(runtime.command("pg_verifybackup").arg(&source)).await?;
+    private_directory(&directory).map_err(runtime_error)?;
+    let staging = directory.join("backup.partial");
+    let copy = staging.clone();
+    tokio::task::spawn_blocking(move || {
+        if copy.exists() {
+            fs::remove_dir_all(&copy).map_err(runtime_error)?;
+        }
+        copy_backup(&source, &copy)
+    })
+    .await
+    .map_err(runtime_error)??;
+    output(runtime.command("pg_verifybackup").arg(&staging)).await?;
+    fs::rename(&staging, &archive).map_err(runtime_error)?;
+    fs::File::open(&directory)
+        .and_then(|f| f.sync_all())
+        .map_err(runtime_error)?;
+    Ok(())
+}
+
 async fn finish(
     store: &Store,
     runtime: &Databases,
     ctx: &Context,
     doc: &mut Value,
 ) -> Result<(), Error> {
-    let result = capture(store, runtime, ctx, doc).await;
+    let result = if doc["Local"].get("CopySnapshotId").is_some() {
+        capture_copy(store, runtime, ctx, doc).await
+    } else {
+        capture(store, runtime, ctx, doc).await
+    };
     doc["Status"] = json!(if result.is_ok() {
         "available"
     } else {
@@ -240,7 +447,7 @@ pub(super) async fn recover(store: &Store, runtime: &Databases) -> Result<(), Er
         let mut doc: Value = serde_json::from_str(&doc)?;
         if doc["Status"] == "deleting" {
             remove(store, runtime, &ctx, &doc)?;
-        } else if doc["Status"] == "creating"
+        } else if matches!(text(&doc, "Status"), Some("creating" | "copying"))
             && let Err(error) = finish(store, runtime, &ctx, &mut doc).await
         {
             tracing::warn!(%error, "Interrupted PostgreSQL snapshot could not be recovered");

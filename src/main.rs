@@ -331,6 +331,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             loop {
                 interval.tick().await;
                 let Some(app) = app.upgrade() else { break };
+                if let Err(error) = app.databases.copy_pending(&app.store).await {
+                    tracing::warn!(%error, "RDS snapshot copy reconciliation failed");
+                }
                 if let Err(error) = app.databases.restore_pending(&app.store).await {
                     tracing::warn!(%error, "RDS snapshot restore reconciliation failed");
                 }

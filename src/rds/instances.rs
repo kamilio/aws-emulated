@@ -242,6 +242,10 @@ impl Databases {
         }
         Ok(())
     }
+    /// Finish accepted snapshot copies. Embedders should call this periodically.
+    pub async fn copy_pending(&self, store: &Store) -> Result<(), Error> {
+        snapshots::copy_pending(store, self).await
+    }
     pub async fn stop_all(&self) {
         self.stop_children(&mut *self.children.lock().await).await;
     }
@@ -532,7 +536,7 @@ pub async fn dispatch(
     }
     let mut live = databases.children.lock().await;
     match action {
-        "CreateDBSnapshot" | "DeleteDBSnapshot" => {
+        "CreateDBSnapshot" | "DeleteDBSnapshot" | "CopyDBSnapshot" => {
             snapshots::dispatch(store, databases, ctx, action, input).await
         }
         "ModifyDBParameterGroup" | "ResetDBParameterGroup" => {
