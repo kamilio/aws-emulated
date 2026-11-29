@@ -33,6 +33,15 @@ pub(super) async fn dispatch(
                 "Snapshot is still being created",
             ));
         }
+        if list(&*store.lock()?, ctx, "db")?
+            .iter()
+            .any(|db| db["Local"]["RestoreSnapshotId"] == doc["Local"]["Id"])
+        {
+            return Err(Error::new(
+                "InvalidDBSnapshotState",
+                "Snapshot is required by an unfinished restore",
+            ));
+        }
         doc["Status"] = json!("deleting");
         save(&*store.lock()?, ctx, "snapshot", &name, &doc)?;
         remove(store, runtime, ctx, &doc)?;
@@ -61,7 +70,7 @@ pub(super) async fn dispatch(
             "Status":"creating","SnapshotType":"manual","PercentProgress":0,
             "Encrypted":false,"SnapshotCreateTime":now,"OriginalSnapshotCreateTime":now,
             "Port":source["Endpoint"]["Port"],"Tags":tags,
-            "Local":{"Id":uuid::Uuid::new_v4().to_string(),"SourceId":source["Local"]["Id"]}
+            "Local":{"Id":uuid::Uuid::new_v4().to_string(),"SourceId":source["Local"]["Id"],"DBName":source["DBName"],"DBInstanceClass":source["DBInstanceClass"]}
         });
         for key in [
             "DBInstanceIdentifier",
@@ -237,5 +246,117 @@ pub(super) async fn recover(store: &Store, runtime: &Databases) -> Result<(), Er
             tracing::warn!(%error, "Interrupted PostgreSQL snapshot could not be recovered");
         }
     }
+    Ok(())
+}
+
+pub(super) fn restore_source(
+    db: &Connection,
+    ctx: &Context,
+    input: &Value,
+) -> Result<Value, Error> {
+    if input.get("DBClusterSnapshotIdentifier").is_some() {
+        if input.get("DBSnapshotIdentifier").is_some() {
+            return Err(Error::new(
+                "InvalidParameterCombination",
+                "Choose a DB snapshot or a cluster snapshot",
+            ));
+        }
+        return Err(Error::unsupported("RDS cluster snapshot restore"));
+    }
+    let name = text(input, "DBSnapshotIdentifier")
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| {
+            Error::new(
+                "InvalidParameterCombination",
+                "DBSnapshotIdentifier is required",
+            )
+        })?;
+    let snapshot = load(db, ctx, "snapshot", &snapshot_identifier(ctx, name)?)?;
+    if snapshot["Status"] != "available" {
+        return Err(Error::new(
+            "InvalidDBSnapshotState",
+            "Snapshot must be available",
+        ));
+    }
+    if snapshot["Engine"] != "postgres"
+        || !text(&snapshot, "EngineVersion").is_some_and(|v| v.starts_with("16."))
+    {
+        return Err(Error::unsupported(
+            "Only native PostgreSQL 16 snapshots can be restored",
+        ));
+    }
+    Ok(snapshot)
+}
+
+pub(super) async fn seed(runtime: &Databases, document: &Value) -> Result<(), Error> {
+    let Some(id) = document["Local"]["RestoreSnapshotId"].as_str() else {
+        return Ok(());
+    };
+    let directory = runtime.directory(document)?;
+    let data = directory.join("pgdata");
+    if data.exists() {
+        // Publication is the durable boundary, even if startup's SQLite checkpoint
+        // was interrupted. Replaying the seed could destroy later SQL writes.
+        if !data.join("PG_VERSION").is_file() {
+            return Err(runtime_error(
+                "Published restored PostgreSQL data is incomplete",
+            ));
+        }
+        return Ok(());
+    }
+    if document["Local"]["Initialized"] == true {
+        return Err(runtime_error(
+            "Initialized PostgreSQL data is missing; refusing to replay the snapshot",
+        ));
+    }
+    let archive = runtime
+        .directory(&json!({"Local":{"Id":id}}))?
+        .join("backup");
+    output(runtime.command("pg_verifybackup").arg(&archive)).await?;
+    private_directory(&directory).map_err(runtime_error)?;
+    let staging = directory.join("restore.partial");
+    let copy = staging.clone();
+    tokio::task::spawn_blocking(move || {
+        if copy.exists() {
+            fs::remove_dir_all(&copy).map_err(runtime_error)?;
+        }
+        copy_backup(&archive, &copy)
+    })
+    .await
+    .map_err(runtime_error)??;
+    output(runtime.command("pg_verifybackup").arg(&staging)).await?;
+    fs::remove_file(staging.join("backup_manifest")).map_err(runtime_error)?;
+    fs::File::open(&staging)
+        .and_then(|f| f.sync_all())
+        .map_err(runtime_error)?;
+    fs::rename(&staging, &data).map_err(runtime_error)?;
+    fs::File::open(&directory)
+        .and_then(|f| f.sync_all())
+        .map_err(runtime_error)?;
+    Ok(())
+}
+
+fn copy_backup(source: &Path, target: &Path) -> Result<(), Error> {
+    private_directory(target).map_err(runtime_error)?;
+    for entry in fs::read_dir(source).map_err(runtime_error)? {
+        let entry = entry.map_err(runtime_error)?;
+        let kind = entry.file_type().map_err(runtime_error)?;
+        let destination = target.join(entry.file_name());
+        if kind.is_dir() {
+            copy_backup(&entry.path(), &destination)?;
+        } else if kind.is_file() {
+            fs::copy(entry.path(), &destination).map_err(runtime_error)?;
+            fs::File::open(destination)
+                .and_then(|f| f.sync_all())
+                .map_err(runtime_error)?;
+        } else {
+            return Err(runtime_error(
+                "Snapshot contains an unsupported non-regular file",
+            ));
+        }
+    }
+    fs::File::open(target)
+        .and_then(|f| f.sync_all())
+        .map_err(runtime_error)?;
     Ok(())
 }

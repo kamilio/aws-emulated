@@ -150,11 +150,96 @@ impl Databases {
                     document["MasterUserSecret"]["SecretStatus"] = json!("active");
                 }
                 document["Local"]["Initialized"] = json!(true);
+                document["Local"]
+                    .as_object_mut()
+                    .expect("local instance")
+                    .remove("RestoreSnapshotId");
                 parameters::applied(&mut document);
                 save_instance(store, &ctx, &document)?;
             }
         }
         snapshots::recover(store, self).await?;
+        Ok(())
+    }
+    async fn complete_creation(
+        &self,
+        store: &Store,
+        ctx: &Context,
+        live: &mut HashMap<String, Child>,
+        document: &mut Value,
+    ) -> Result<(), Error> {
+        if let Err(error) = self.start(live, document).await {
+            document["DBInstanceStatus"] = json!("failed");
+            save_instance(store, ctx, document)?;
+            return Err(error);
+        }
+        document["DBInstanceStatus"] = json!("available");
+        document["Local"]["Initialized"] = json!(true);
+        document["Local"]
+            .as_object_mut()
+            .expect("local instance")
+            .remove("RestoreSnapshotId");
+        #[cfg(all(feature = "secretsmanager", feature = "kms"))]
+        if document["Local"].get("PendingSecretVersion").is_some() {
+            self.rotate_credentials(store, ctx, document).await?;
+        }
+        if document.get("MasterUserSecret").is_some() {
+            document["MasterUserSecret"]["SecretStatus"] = json!("active");
+        }
+        parameters::applied(document);
+        save_instance(store, ctx, document)?;
+        Ok(())
+    }
+    /// Finish accepted snapshot restores. Embedders should call this periodically.
+    pub async fn restore_pending(&self, store: &Store) -> Result<(), Error> {
+        let rows = {
+            let db = store.lock()?;
+            let mut query = db.prepare("SELECT account,region,document FROM rds_resources WHERE kind='db' AND json_extract(document,'$.DBInstanceStatus')='creating' AND json_extract(document,'$.Local.RestoreSnapshotId') IS NOT NULL")?;
+            query
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let mut live = self.children.lock().await;
+        for (account, region, raw) in rows {
+            let ctx = Context {
+                account,
+                region,
+                endpoint: String::new(),
+                identity: None,
+                access_key: String::new(),
+            };
+            let original: Value = serde_json::from_str(&raw)?;
+            let mut document = match load(
+                &*store.lock()?,
+                &ctx,
+                "db",
+                required(&original, "DBInstanceIdentifier")?,
+            ) {
+                Ok(document) => document,
+                Err(error) if error.status == StatusCode::NOT_FOUND => continue,
+                Err(error) => return Err(error),
+            };
+            if document["DBInstanceStatus"] != "creating"
+                || document["Local"]["Id"] != original["Local"]["Id"]
+            {
+                continue;
+            }
+            if let Err(error) = self
+                .complete_creation(store, &ctx, &mut live, &mut document)
+                .await
+            {
+                tracing::warn!(%error, "PostgreSQL snapshot restore failed");
+            }
+        }
         Ok(())
     }
     pub async fn stop_all(&self) {
@@ -179,6 +264,7 @@ impl Databases {
         }
         let directory = self.directory(document)?;
         let data = directory.join("pgdata");
+        snapshots::seed(self, document).await?;
         if !data.join("PG_VERSION").exists() {
             if document["DBInstanceStatus"] != "creating"
                 || !directory.join("bootstrap.sql").exists()
@@ -434,6 +520,16 @@ pub async fn dispatch(
     action: &str,
     input: &Value,
 ) -> Result<Value, Error> {
+    if action == "DescribeDBInstances" {
+        let mut live = databases.children.try_lock().ok();
+        return describe_instances(store, ctx, action, input, live.as_deref_mut());
+    }
+    if matches!(
+        action,
+        "DescribeDBSnapshots" | "DescribeDBSnapshotAttributes" | "ListTagsForResource"
+    ) {
+        return handle(store, ctx, action, input);
+    }
     let mut live = databases.children.lock().await;
     match action {
         "CreateDBSnapshot" | "DeleteDBSnapshot" => {
@@ -450,8 +546,8 @@ pub async fn dispatch(
             databases.reload_pending(store, ctx).await?;
             Ok(result)
         }
-        "CreateDBInstance" => {
-            if required(input, "Engine")? != "postgres" {
+        "CreateDBInstance" | "RestoreDBInstanceFromDBSnapshot" => {
+            if action == "CreateDBInstance" && required(input, "Engine")? != "postgres" {
                 return Err(Error::unsupported(
                     "Only native PostgreSQL 16 instances are supported",
                 ));
@@ -460,7 +556,12 @@ pub async fn dispatch(
             let (mut document, sql) = {
                 let mut db = store.lock()?;
                 let tx = db.transaction()?;
-                let result = create(&tx, databases, ctx, input, &version)?;
+                let snapshot = if action == "RestoreDBInstanceFromDBSnapshot" {
+                    Some(snapshots::restore_source(&tx, ctx, input)?)
+                } else {
+                    None
+                };
+                let result = create(&tx, databases, ctx, input, &version, snapshot.as_ref())?;
                 save(
                     &tx,
                     ctx,
@@ -473,22 +574,18 @@ pub async fn dispatch(
                 tx.commit()?;
                 result
             };
+            if action == "RestoreDBInstanceFromDBSnapshot" {
+                return Ok(json!({"DBInstance":public(document)}));
+            }
             let directory = databases.directory(&document)?;
             private_directory(&directory).map_err(runtime_error)?;
-            private_write(&directory.join("bootstrap.sql"), sql.as_bytes())?;
-            save_instance(store, ctx, &document)?;
-            if let Err(error) = databases.start(&mut live, &document).await {
-                document["DBInstanceStatus"] = json!("failed");
-                save_instance(store, ctx, &document)?;
-                return Err(error);
+            if !sql.is_empty() {
+                private_write(&directory.join("bootstrap.sql"), sql.as_bytes())?;
             }
-            document["DBInstanceStatus"] = json!("available");
-            if document.get("MasterUserSecret").is_some() {
-                document["MasterUserSecret"]["SecretStatus"] = json!("active");
-            }
-            document["Local"]["Initialized"] = json!(true);
-            parameters::applied(&mut document);
             save_instance(store, ctx, &document)?;
+            databases
+                .complete_creation(store, ctx, &mut live, &mut document)
+                .await?;
             Ok(json!({"DBInstance":public(document)}))
         }
         "ModifyDBInstance" => {
@@ -513,6 +610,7 @@ pub async fn dispatch(
                     "MasterUserSecretKmsKeyId" => {}
                     "RotateMasterUserPassword" if value == "true" || value == "false" => {}
                     "AllowMajorVersionUpgrade" if value == "true" || value == "false" => {}
+                    "BackupRetentionPeriod" if value == "0" => {}
                     "EngineVersion" if value == "16" || *value == document["EngineVersion"] => {}
                     "ApplyImmediately" if value == "true" => {}
                     "ApplyImmediately" => {
@@ -683,68 +781,6 @@ pub async fn dispatch(
             save_instance(store, ctx, &document)?;
             Ok(json!({"DBInstance":public(document)}))
         }
-        "DescribeDBInstances" => {
-            let db = store.lock()?;
-            let mut documents = if let Some(id) = text(input, "DBInstanceIdentifier") {
-                vec![load(&db, ctx, "db", &instance_name(ctx, id)?)?]
-            } else {
-                list(&db, ctx, "db")?
-            };
-            for filter in members(input, "Filters")?.into_values() {
-                let name = required(&filter, "Name")?;
-                if !matches!(
-                    name,
-                    "db-instance-id" | "dbi-resource-id" | "engine" | "db-cluster-id" | "domain"
-                ) {
-                    return Err(invalid(format!("Unsupported DB instance filter {name}")));
-                }
-                let values: Vec<_> = members(&filter, "Values")?
-                    .into_values()
-                    .map(|v| Ok(required(&v, "Value")?.to_owned()))
-                    .collect::<Result<_, Error>>()?;
-                if values.is_empty() {
-                    return Err(invalid("Filter Values cannot be empty"));
-                }
-                documents.retain(|d| {
-                    values.iter().any(|v| match name {
-                        "db-instance-id" => {
-                            d["DBInstanceIdentifier"] == v.to_lowercase()
-                                || d["DBInstanceArn"] == *v
-                        }
-                        "dbi-resource-id" => d["DbiResourceId"] == *v,
-                        "engine" => d["Engine"] == *v,
-                        _ => false,
-                    })
-                });
-            }
-            for document in &mut documents {
-                if document["DBInstanceStatus"] == "available" {
-                    let id = required(&document["Local"], "Id")?;
-                    let running = if let Some(child) = live.get_mut(id) {
-                        child.try_wait().map_err(runtime_error)?.is_none()
-                    } else {
-                        false
-                    };
-                    if !running {
-                        document["DBInstanceStatus"] = json!("failed");
-                        save(
-                            &db,
-                            ctx,
-                            "db",
-                            required(document, "DBInstanceIdentifier")?,
-                            document,
-                        )?;
-                    }
-                }
-            }
-            page(
-                ctx,
-                action,
-                input,
-                "DBInstances",
-                documents.into_iter().map(public).collect(),
-            )
-        }
         "StopDBInstance" | "StartDBInstance" | "RebootDBInstance" | "DeleteDBInstance" => {
             for key in input
                 .as_object()
@@ -837,13 +873,14 @@ fn create(
     ctx: &Context,
     input: &Value,
     version: &str,
+    snapshot: Option<&Value>,
 ) -> Result<(Value, String), Error> {
     let name = name(input, "DBInstanceIdentifier")?;
     if name.len() > 63 {
         return Err(invalid("DBInstanceIdentifier cannot exceed 63 characters"));
     }
     absent(db, ctx, "db", &name)?;
-    if required(input, "Engine")? != "postgres" {
+    if text(input, "Engine").unwrap_or("postgres") != "postgres" {
         return Err(Error::unsupported(
             "Only native PostgreSQL 16 instances are supported",
         ));
@@ -858,7 +895,18 @@ fn create(
         .ok_or_else(|| invalid("Expected Query fields"))?
     {
         let field = key.split('.').next().unwrap_or(key);
+        if snapshot.is_some()
+            && matches!(
+                field,
+                "MasterUsername" | "MasterUserPassword" | "EngineVersion"
+            )
+        {
+            return Err(invalid(format!(
+                "{field} cannot be specified during snapshot restore"
+            )));
+        }
         match field {
+            "DBSnapshotIdentifier" if snapshot.is_some() => {}
             "Action"
             | "Version"
             | "Engine"
@@ -900,21 +948,38 @@ fn create(
             _ => return Err(Error::unsupported(&format!("RDS CreateDBInstance {field}"))),
         }
     }
-    let class = required(input, "DBInstanceClass")?;
+    let class = text(input, "DBInstanceClass")
+        .or_else(|| snapshot.and_then(|s| s["Local"]["DBInstanceClass"].as_str()))
+        .ok_or_else(|| invalid("DBInstanceClass is required"))?;
     if !class.starts_with("db.") {
         return Err(invalid("DBInstanceClass must start with db."));
     }
+    let original_storage = snapshot
+        .and_then(|s| s["AllocatedStorage"].as_u64())
+        .unwrap_or(20);
+    let storage_default = original_storage.to_string();
     let storage = text(input, "AllocatedStorage")
-        .unwrap_or("20")
+        .unwrap_or(&storage_default)
         .parse::<u64>()
         .ok()
         .filter(|n| *n >= 20)
         .ok_or_else(|| invalid("AllocatedStorage must be at least 20 GiB"))?;
-    let storage_type = text(input, "StorageType").unwrap_or("gp2");
+    if storage < original_storage {
+        return Err(invalid(
+            "AllocatedStorage cannot be smaller than the snapshot",
+        ));
+    }
+    let storage_type = text(input, "StorageType")
+        .or_else(|| snapshot.and_then(|s| s["StorageType"].as_str()))
+        .unwrap_or("gp2");
     if !matches!(storage_type, "gp2" | "gp3" | "standard") {
         return Err(Error::unsupported("RDS provisioned IOPS storage"));
     }
-    let username = required(input, "MasterUsername")?;
+    let username = if let Some(snapshot) = snapshot {
+        required(snapshot, "MasterUsername")?
+    } else {
+        required(input, "MasterUsername")?
+    };
     if username.len() > 16
         || !username.as_bytes()[0].is_ascii_alphabetic()
         || !username
@@ -935,7 +1000,12 @@ fn create(
             "MasterUserSecretKmsKeyId requires ManageMasterUserPassword=true",
         ));
     }
-    let database = text(input, "DBName").unwrap_or("postgres");
+    // PostgreSQL restore ignores DBName; all captured databases keep their names.
+    let database = if let Some(snapshot) = snapshot {
+        snapshot["Local"]["DBName"].as_str().unwrap_or("postgres")
+    } else {
+        text(input, "DBName").unwrap_or("postgres")
+    };
     if database.is_empty()
         || database.len() > 63
         || !database.as_bytes()[0].is_ascii_alphabetic()
@@ -1028,6 +1098,45 @@ fn create(
             .as_array_mut()
             .expect("security groups")
             .push(json!({"VpcSecurityGroupId":id,"Status":"active"}));
+    }
+    if let Some(snapshot) = snapshot {
+        document["Local"]["RestoreSnapshotId"] = snapshot["Local"]["Id"].clone();
+        if snapshot["Local"]["DBName"].as_str().is_none() {
+            document.as_object_mut().expect("instance").remove("DBName");
+        }
+        if document["Tags"]
+            .as_object()
+            .is_some_and(|tags| tags.is_empty())
+        {
+            let source = load(db, ctx, "db", required(snapshot, "DBInstanceIdentifier")?);
+            document["Tags"] = match source {
+                Ok(source) if source["Local"]["Id"] == snapshot["Local"]["SourceId"] => {
+                    source["Tags"].clone()
+                }
+                Ok(_) => snapshot["Tags"].clone(),
+                Err(error) if error.status == StatusCode::NOT_FOUND => snapshot["Tags"].clone(),
+                Err(error) => return Err(error),
+            };
+        }
+        if managed {
+            #[cfg(all(feature = "secretsmanager", feature = "kms"))]
+            {
+                let (secret, pending) = crate::secretsmanager::prepare_rds_management(
+                    db,
+                    ctx,
+                    required(&document, "DbiResourceId")?,
+                    username,
+                    text(input, "MasterUserSecretKmsKeyId"),
+                )?;
+                document["MasterUserSecret"] = secret;
+                document["Local"]["PendingSecretVersion"] = json!(pending);
+            }
+            #[cfg(not(all(feature = "secretsmanager", feature = "kms")))]
+            return Err(Error::unsupported(
+                "RDS-managed credentials require the secretsmanager and kms features",
+            ));
+        }
+        return Ok((document, String::new()));
     }
     let password = if managed {
         #[cfg(all(feature = "secretsmanager", feature = "kms"))]
@@ -1182,4 +1291,73 @@ fn replace_configuration(path: &Path, data: &[u8]) -> Result<(), Error> {
     let staging = path.with_added_extension("next");
     private_write(&staging, data)?;
     fs::rename(staging, path).map_err(runtime_error)
+}
+
+fn describe_instances(
+    store: &Store,
+    ctx: &Context,
+    action: &str,
+    input: &Value,
+    mut live: Option<&mut HashMap<String, Child>>,
+) -> Result<Value, Error> {
+    let db = store.lock()?;
+    let mut documents = if let Some(id) = text(input, "DBInstanceIdentifier") {
+        vec![load(&db, ctx, "db", &instance_name(ctx, id)?)?]
+    } else {
+        list(&db, ctx, "db")?
+    };
+    for filter in members(input, "Filters")?.into_values() {
+        let name = required(&filter, "Name")?;
+        if !matches!(
+            name,
+            "db-instance-id" | "dbi-resource-id" | "engine" | "db-cluster-id" | "domain"
+        ) {
+            return Err(invalid(format!("Unsupported DB instance filter {name}")));
+        }
+        let values: Vec<_> = members(&filter, "Values")?
+            .into_values()
+            .map(|v| Ok(required(&v, "Value")?.to_owned()))
+            .collect::<Result<_, Error>>()?;
+        if values.is_empty() {
+            return Err(invalid("Filter Values cannot be empty"));
+        }
+        documents.retain(|d| {
+            values.iter().any(|v| match name {
+                "db-instance-id" => {
+                    d["DBInstanceIdentifier"] == v.to_lowercase() || d["DBInstanceArn"] == *v
+                }
+                "dbi-resource-id" => d["DbiResourceId"] == *v,
+                "engine" => d["Engine"] == *v,
+                _ => false,
+            })
+        });
+    }
+    for document in &mut documents {
+        let Some(live) = live.as_mut() else { break };
+        if document["DBInstanceStatus"] == "available" {
+            let id = required(&document["Local"], "Id")?;
+            let running = if let Some(child) = live.get_mut(id) {
+                child.try_wait().map_err(runtime_error)?.is_none()
+            } else {
+                false
+            };
+            if !running {
+                document["DBInstanceStatus"] = json!("failed");
+                save(
+                    &db,
+                    ctx,
+                    "db",
+                    required(document, "DBInstanceIdentifier")?,
+                    document,
+                )?;
+            }
+        }
+    }
+    page(
+        ctx,
+        action,
+        input,
+        "DBInstances",
+        documents.into_iter().map(public).collect(),
+    )
 }

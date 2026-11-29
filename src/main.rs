@@ -322,6 +322,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     elbv2::restore(&app)?;
     #[cfg(feature = "elbv2")]
     let load_balancer_monitor = tokio::spawn(elbv2::monitor(Arc::downgrade(&app)));
+    #[cfg(feature = "rds")]
+    let rds_restore_monitor = {
+        let app = Arc::downgrade(&app);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                let Some(app) = app.upgrade() else { break };
+                if let Err(error) = app.databases.restore_pending(&app.store).await {
+                    tracing::warn!(%error, "RDS snapshot restore reconciliation failed");
+                }
+            }
+        })
+    };
     #[cfg(all(feature = "rds", feature = "secretsmanager", feature = "kms"))]
     let rds_credentials_monitor = {
         let app = Arc::downgrade(&app);
@@ -1020,7 +1035,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let _ = rds_credentials_monitor.await;
     }
     #[cfg(feature = "rds")]
-    app.databases.stop_all().await;
+    {
+        rds_restore_monitor.abort();
+        let _ = rds_restore_monitor.await;
+        app.databases.stop_all().await;
+    }
     #[cfg(feature = "lambda")]
     {
         app.function_urls.stop_all().await;
