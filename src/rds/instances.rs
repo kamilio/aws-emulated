@@ -1009,7 +1009,9 @@ fn create(
     if database.is_empty()
         || database.len() > 63
         || !database.as_bytes()[0].is_ascii_alphabetic()
-        || !database.bytes().all(|b| b.is_ascii_alphanumeric())
+        || !database
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
         || matches!(database, "template0" | "template1")
     {
         return Err(invalid("Invalid DBName"));

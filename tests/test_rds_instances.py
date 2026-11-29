@@ -19,16 +19,16 @@ def postgres():
     return binaries
 
 
-def create(api, name='application', **kwargs):
+def create(api, name='application', *, database='app', **kwargs):
     return api.create_db_instance(DBInstanceIdentifier=name, DBInstanceClass='db.t3.micro', Engine='postgres',
-        EngineVersion='16', MasterUsername='developer', MasterUserPassword="local'pass\\word1", DBName='app', AllocatedStorage=20,
+        EngineVersion='16', MasterUsername='developer', MasterUserPassword="local'pass\\word1", DBName=database, AllocatedStorage=20,
         BackupRetentionPeriod=0, **kwargs)['DBInstance']
 
 
-def sql(postgres, instance, state, statement, *, password="local'pass\\word1", ssl='verify-full', success=True):
+def sql(postgres, instance, state, statement, *, password="local'pass\\word1", ssl='verify-full', success=True, database='app'):
     env = dict(os.environ, PGPASSWORD=password, PGSSLMODE=ssl, PGSSLROOTCERT=str(state.with_suffix('.rds') / 'ca.crt'), PGCONNECT_TIMEOUT='2')
     result = subprocess.run([str(postgres / 'psql'), '--no-psqlrc', '--quiet', '--no-align', '--tuples-only', '--set=ON_ERROR_STOP=1',
-        '--host=' + instance['Endpoint']['Address'], '--port=' + str(instance['Endpoint']['Port']), '--username=developer', '--dbname=app'],
+        '--host=' + instance['Endpoint']['Address'], '--port=' + str(instance['Endpoint']['Port']), '--username=developer', '--dbname='+database],
         input=statement, text=True, capture_output=True, env=env, timeout=10)
     if success: assert result.returncode == 0, result.stderr
     else: assert result.returncode != 0, result.stdout

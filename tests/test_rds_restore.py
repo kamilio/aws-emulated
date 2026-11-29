@@ -283,3 +283,19 @@ def test_restore_returns_and_remains_readable_during_slow_native_verification(em
     assert sql(postgres,doc,state,'SELECT 42;')=='42'
     api.delete_db_snapshot(DBSnapshotIdentifier='backup')
     for name in ['application','restored']: api.delete_db_instance(DBInstanceIdentifier=name,SkipFinalSnapshot=True)
+
+
+def test_postgres_database_names_with_underscores_survive_snapshot_restore(emulator,postgres):
+    _,endpoint,state=start(emulator,postgres);api=client(endpoint)
+    for name in ['_app','app-data','app.data']:
+        error('InvalidParameterValue',create,api=api,database=name)
+    source=create(api,database='app_data')
+    assert source['DBName']=='app_data'
+    sql(postgres,source,state,"CREATE TABLE saved (value text); INSERT INTO saved VALUES ('underscores');",database='app_data')
+    api.create_db_snapshot(DBSnapshotIdentifier='backup',DBInstanceIdentifier='application')
+    api.delete_db_instance(DBInstanceIdentifier='application',SkipFinalSnapshot=True)
+    restored=restore(api)
+    assert restored['DBName']=='app_data'
+    assert sql(postgres,restored,state,'SELECT value FROM saved;',database='app_data')=='underscores'
+    api.delete_db_snapshot(DBSnapshotIdentifier='backup')
+    api.delete_db_instance(DBInstanceIdentifier='restored',SkipFinalSnapshot=True)
