@@ -62,6 +62,19 @@ aws s3 cp s3://local-app/hello.txt -
 
 Add services through Cargo features, such as `cli,s3,sqs,sts`. The default build includes the full implemented set. Kafka, databases, VMs and containers use their respective native runtimes; install those when your stack needs them.
 
+### Node projects
+
+The S3 CLI can be installed directly from GitHub (Node and Cargo are required):
+
+```sh
+npm install --save-dev github:kamilio/aws-emulated
+npx aws-emulated --bind 127.0.0.1:4566 --data data/local.sqlite
+```
+
+The package's `prepare` script builds the Rust CLI with only `cli,s3` enabled.
+With Bun, add `aws-emulated` to `trustedDependencies` to allow that build. If
+install scripts are disabled, run `npm run prepare` inside the installed package.
+
 **[Runtime setup](docs/reference.md#run-locally)** · **[Kafka](docs/reference.md#msk--kafka)** · **[EC2 guests](docs/reference.md#ec2-workloads)** · **[PostgreSQL](docs/reference.md#rds--postgresql)**
 
 ## Keep your Terraform workflow

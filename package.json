@@ -1,0 +1,13 @@
+{
+  "name": "aws-emulated",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "bin": {
+    "aws-emulated": "node/cli.mjs"
+  },
+  "scripts": {
+    "prepare": "cargo build --locked --release --target-dir target --no-default-features --features cli,s3 --bin aws-mock"
+  }
+}
