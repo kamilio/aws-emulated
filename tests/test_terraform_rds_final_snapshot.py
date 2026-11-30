@@ -33,7 +33,7 @@ def test_terraform_destroy_preserves_restorable_final_snapshot(emulator,postgres
     source=api.describe_db_instances(DBInstanceIdentifier='final-source')['DBInstances'][0]
     sql(postgres,source,state,"CREATE TABLE saved(value bytea); INSERT INTO saved VALUES(decode(repeat('00ff',65536),'hex'));",password='terraform-local-password')
     variables['environment']='final-tags';run('apply','-auto-approve')
-    process.kill();process.wait(timeout=15);start(emulator,postgres)
+    process.kill();process.wait(timeout=15);process,_,_=start(emulator,postgres)
     assert 'No changes' in run('plan','-detailed-exitcode')
     run('destroy','-auto-approve')
     assert api.describe_db_instances()['DBInstances']==[]
@@ -43,7 +43,7 @@ def test_terraform_destroy_preserves_restorable_final_snapshot(emulator,postgres
     assert snapshot['DbiResourceId']==source['DbiResourceId']
     backup=archive(state,'terraform-final')
     assert backup.is_dir() and not list(state.with_suffix('.rds').glob('*/pgdata'))
-    process.kill();process.wait(timeout=15);start(emulator,postgres)
+    process.kill();process.wait(timeout=15);process,_,_=start(emulator,postgres)
     restored=restore(api,snapshot='terraform-final')
     assert sql(postgres,restored,state,'SELECT sum(octet_length(value)) FROM saved;',password='terraform-local-password')=='131072'
     api.delete_db_snapshot(DBSnapshotIdentifier='terraform-final')
