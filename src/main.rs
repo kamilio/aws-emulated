@@ -4,6 +4,7 @@ mod autoscaling;
 mod ec2;
 #[cfg(feature = "elbv2")]
 mod elbv2;
+mod endpoints;
 #[cfg(feature = "msk")]
 mod kafka;
 #[cfg(feature = "msk")]
@@ -57,6 +58,9 @@ struct Args {
     data: PathBuf,
     #[arg(long, env = "AWS_MOCK_ENDPOINT")]
     endpoint: Option<String>,
+    /// Publish this process's endpoints as JSON after service startup.
+    #[arg(long, env = "AWS_MOCK_ENDPOINT_FILE")]
+    endpoint_file: Option<PathBuf>,
     /// Serve authoritative DNS on this UDP and TCP address.
     #[cfg(any(feature = "ec2", feature = "route53"))]
     #[arg(long, env = "AWS_MOCK_DNS_BIND")]
@@ -154,6 +158,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .init();
     let args = Args::parse();
+    let publication = args
+        .endpoint_file
+        .as_deref()
+        .map(endpoints::Publication::new)
+        .transpose()?;
     let store = Arc::new(Store::open(&args.data)?);
     #[cfg(feature = "sns")]
     {
@@ -805,49 +814,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route(
             "/health",
             get(|State(_app): State<Arc<App>>| async move {
-                let services = [
-                    ("s3", cfg!(feature = "s3")),
-                    ("ssm", cfg!(feature = "ssm")),
-                    ("dynamodb", cfg!(feature = "dynamodb")),
-                    ("firehose", cfg!(feature = "firehose")),
-                    ("kinesis", cfg!(feature = "kinesis")),
-                    ("ecs", cfg!(feature = "ecs")),
-                    ("eks", cfg!(feature = "eks")),
-                    (
-                        "application-autoscaling",
-                        cfg!(feature = "applicationautoscaling"),
-                    ),
-                    ("ecr", cfg!(feature = "ecr")),
-                    ("lambda", cfg!(feature = "lambda")),
-                    ("logs", cfg!(feature = "logs")),
-                    ("cloudwatch", cfg!(feature = "cloudwatch")),
-                    ("events", cfg!(feature = "eventbridge")),
-                    ("scheduler", cfg!(feature = "scheduler")),
-                    ("states", cfg!(feature = "stepfunctions")),
-                    ("rds", cfg!(feature = "rds")),
-                    ("elasticache", cfg!(feature = "elasticache")),
-                    ("kms", cfg!(feature = "kms")),
-                    ("acm", cfg!(feature = "acm")),
-                    ("route53", cfg!(feature = "route53")),
-                    ("servicediscovery", cfg!(feature = "servicediscovery")),
-                    ("iam", cfg!(feature = "iam")),
-                    ("secretsmanager", cfg!(feature = "secretsmanager")),
-                    ("cognito-idp", cfg!(feature = "cognito")),
-                    ("sqs", cfg!(feature = "sqs")),
-                    ("sns", cfg!(feature = "sns")),
-                    ("ses", cfg!(feature = "ses")),
-                    ("ec2", cfg!(feature = "ec2")),
-                    ("autoscaling", cfg!(feature = "autoscaling")),
-                    ("elasticloadbalancing", cfg!(feature = "elbv2")),
-                    ("sts", cfg!(feature = "sts")),
-                    ("kafka", cfg!(feature = "msk")),
-                    ("apigatewayv2", cfg!(feature = "apigatewayv2")),
-                    ("apigateway", cfg!(feature = "apigateway")),
-                ]
-                .into_iter()
-                .filter(|(_, enabled)| *enabled)
-                .map(|(name, _)| (name, "running"))
-                .collect::<std::collections::BTreeMap<_, _>>();
+                let services = service_names()
+                    .map(|name| (name, "running"))
+                    .collect::<std::collections::BTreeMap<_, _>>();
                 let response = serde_json::json!({"status":"running", "services":services});
                 #[cfg(any(feature = "ec2", feature = "route53"))]
                 let response = if let Some(address) = _app.dns_address {
@@ -873,6 +842,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         app.clone(),
         s3_website,
     ));
+    if let Some(publication) = &publication {
+        let services = service_names()
+            .map(|name| (name, app.endpoint.as_str()))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        publication.write(&serde_json::json!({"pid": std::process::id(), "services": services}))?;
+    }
     tracing::info!(%address, "AWS endpoint listening");
     #[cfg(feature = "kinesis")]
     let subscription_store = app.store.clone();
@@ -1053,6 +1028,51 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     result?;
     Ok(())
+}
+
+fn service_names() -> impl Iterator<Item = &'static str> {
+    [
+        ("s3", cfg!(feature = "s3")),
+        ("ssm", cfg!(feature = "ssm")),
+        ("dynamodb", cfg!(feature = "dynamodb")),
+        ("firehose", cfg!(feature = "firehose")),
+        ("kinesis", cfg!(feature = "kinesis")),
+        ("ecs", cfg!(feature = "ecs")),
+        ("eks", cfg!(feature = "eks")),
+        (
+            "application-autoscaling",
+            cfg!(feature = "applicationautoscaling"),
+        ),
+        ("ecr", cfg!(feature = "ecr")),
+        ("lambda", cfg!(feature = "lambda")),
+        ("logs", cfg!(feature = "logs")),
+        ("cloudwatch", cfg!(feature = "cloudwatch")),
+        ("events", cfg!(feature = "eventbridge")),
+        ("scheduler", cfg!(feature = "scheduler")),
+        ("states", cfg!(feature = "stepfunctions")),
+        ("rds", cfg!(feature = "rds")),
+        ("elasticache", cfg!(feature = "elasticache")),
+        ("kms", cfg!(feature = "kms")),
+        ("acm", cfg!(feature = "acm")),
+        ("route53", cfg!(feature = "route53")),
+        ("servicediscovery", cfg!(feature = "servicediscovery")),
+        ("iam", cfg!(feature = "iam")),
+        ("secretsmanager", cfg!(feature = "secretsmanager")),
+        ("cognito-idp", cfg!(feature = "cognito")),
+        ("sqs", cfg!(feature = "sqs")),
+        ("sns", cfg!(feature = "sns")),
+        ("ses", cfg!(feature = "ses")),
+        ("ec2", cfg!(feature = "ec2")),
+        ("autoscaling", cfg!(feature = "autoscaling")),
+        ("elasticloadbalancing", cfg!(feature = "elbv2")),
+        ("sts", cfg!(feature = "sts")),
+        ("kafka", cfg!(feature = "msk")),
+        ("apigatewayv2", cfg!(feature = "apigatewayv2")),
+        ("apigateway", cfg!(feature = "apigateway")),
+    ]
+    .into_iter()
+    .filter(|(_, enabled)| *enabled)
+    .map(|(name, _)| name)
 }
 
 async fn shutdown() {
