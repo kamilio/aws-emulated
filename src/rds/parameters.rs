@@ -1,15 +1,16 @@
 use super::*;
 
 pub(super) fn family(value: &str) -> Result<(), Error> {
-    if value != "postgres16" {
+    if !matches!(value, "postgres16" | "postgres19") {
         return Err(invalid(
-            "Only the postgres16 parameter group family is supported",
+            "Only postgres16 and postgres19 parameter group families are supported",
         ));
     }
     Ok(())
 }
-pub(super) fn default_group(ctx: &Context) -> Value {
-    json!({"DBParameterGroupName":"default.postgres16","DBParameterGroupFamily":"postgres16","Description":"Default parameter group for postgres16","DBParameterGroupArn":arn(ctx,"pg","default.postgres16"),"Tags":{},"Parameters":{}})
+pub(super) fn default_group(ctx: &Context, family: &str) -> Value {
+    let name = format!("default.{family}");
+    json!({"DBParameterGroupName":name,"DBParameterGroupFamily":family,"Description":format!("Default parameter group for {family}"),"DBParameterGroupArn":arn(ctx,"pg",&name),"Tags":{},"Parameters":{}})
 }
 
 // This is the supported local PostgreSQL subset, not the full AWS engine catalog.
@@ -43,7 +44,7 @@ pub(super) fn handle(
             "Parameters",
             defaults().into_values().collect(),
         )?;
-        result["DBParameterGroupFamily"] = json!("postgres16");
+        result["DBParameterGroupFamily"] = json!(required(input, "DBParameterGroupFamily")?);
         return Ok(json!({"EngineDefaults":result}));
     }
     let name = required(input, "DBParameterGroupName")?.to_lowercase();

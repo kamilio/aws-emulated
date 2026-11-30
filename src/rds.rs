@@ -45,7 +45,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
             let name = name(input, "DBParameterGroupName")?;
             parameters::family(required(input, "DBParameterGroupFamily")?)?;
             absent(&tx, ctx, "pg", &name)?;
-            let document = json!({"DBParameterGroupName":name,"DBParameterGroupFamily":"postgres16","Description":description(input,"Description")?,"DBParameterGroupArn":arn(ctx,"pg",&name),"Tags":tags(input)?,"Parameters":{}});
+            let document = json!({"DBParameterGroupName":name,"DBParameterGroupFamily":required(input,"DBParameterGroupFamily")?,"Description":description(input,"Description")?,"DBParameterGroupArn":arn(ctx,"pg",&name),"Tags":tags(input)?,"Parameters":{}});
             save(&tx, ctx, "pg", &name, &document)?;
             json!({"DBParameterGroup":public(document)})
         }
@@ -83,7 +83,8 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
             } else {
                 let mut values = list(&tx, ctx, kind)?;
                 if kind == "pg" {
-                    values.push(parameters::default_group(ctx));
+                    values.push(parameters::default_group(ctx, "postgres16"));
+                    values.push(parameters::default_group(ctx, "postgres19"));
                 }
                 values.sort_by_key(|v| {
                     v[format!("{key}Name")]
@@ -231,8 +232,11 @@ fn subnets(db: &Connection, ctx: &Context, input: &Value) -> Result<(String, Vec
 }
 
 fn load(db: &Connection, ctx: &Context, kind: &str, name: &str) -> Result<Value, Error> {
-    if kind == "pg" && name == "default.postgres16" {
-        return Ok(parameters::default_group(ctx));
+    if kind == "pg" && matches!(name, "default.postgres16" | "default.postgres19") {
+        return Ok(parameters::default_group(
+            ctx,
+            name.strip_prefix("default.").unwrap(),
+        ));
     }
     let document: Option<String> = db.query_row("SELECT document FROM rds_resources WHERE account=?1 AND region=?2 AND kind=?3 AND name=?4",params![ctx.account,ctx.region,kind,name],|r|r.get(0)).optional()?;
     let document = document.ok_or_else(|| {

@@ -78,6 +78,10 @@ struct Args {
     #[cfg(feature = "rds")]
     #[arg(long, env = "AWS_MOCK_POSTGRES_BIN")]
     postgres_bin: Option<PathBuf>,
+    /// Use a PGlite lease-protocol server executable instead of native PostgreSQL.
+    #[cfg(feature = "rds")]
+    #[arg(long, env = "AWS_MOCK_PGLITE_SERVER", conflicts_with = "postgres_bin")]
+    pglite_server: Option<PathBuf>,
     #[cfg(feature = "msk")]
     #[arg(long, env = "AWS_MOCK_REDPANDA", default_value = "redpanda")]
     redpanda: PathBuf,
@@ -295,7 +299,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             &args.data,
             address.ip(),
             endpoint.host().expect("endpoint host").to_string(),
-        )?,
+        )?
+        .with_pglite(args.pglite_server)?,
         store: store.clone(),
         endpoint: endpoint.as_str().trim_end_matches('/').to_owned(),
         #[cfg(feature = "sqs")]

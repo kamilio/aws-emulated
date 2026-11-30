@@ -17,11 +17,13 @@ use tokio::{
 #[cfg(all(feature = "secretsmanager", feature = "kms"))]
 mod credentials;
 
+mod pglite;
 mod snapshots;
 
 /// PostgreSQL runtime settings and owned child processes.
 pub struct Databases {
     bin: PathBuf,
+    pglite: Option<PathBuf>,
     root: PathBuf,
     bind: IpAddr,
     host: String,
@@ -37,6 +39,7 @@ impl Databases {
         let root = data.with_extension("rds");
         private_directory(&root)?;
         Ok(Self {
+            pglite: None,
             bin: if bin.as_os_str().is_empty() {
                 bin
             } else {
@@ -66,6 +69,12 @@ impl Databases {
         command
     }
     async fn version(&self) -> Result<String, Error> {
+        if let Some(server) = &self.pglite {
+            return Ok(output(Command::new(server).arg("--version"))
+                .await?
+                .trim()
+                .into());
+        }
         let output = output(self.command("postgres").arg("--version")).await?;
         let version = output
             .split_whitespace()
@@ -319,6 +328,14 @@ impl Databases {
         live: &mut HashMap<String, Child>,
         document: &Value,
     ) -> Result<(), Error> {
+        if (document["Local"]["Backend"] == "pglite") != self.pglite.is_some() {
+            return Err(invalid(
+                "An existing RDS instance cannot change its database backend",
+            ));
+        }
+        if self.pglite.is_some() {
+            return self.start_pglite(live, document).await;
+        }
         let id = required(&document["Local"], "Id")?;
         if let Some(child) = live.get_mut(id) {
             if child.try_wait().map_err(runtime_error)?.is_none() {
@@ -460,6 +477,9 @@ impl Databases {
         Ok(())
     }
     async fn reload(&self, document: &Value) -> Result<(), Error> {
+        if self.pglite.is_some() {
+            return Err(Error::unsupported("PGlite parameter group changes"));
+        }
         let data = self.directory(document)?.join("pgdata");
         let port = document["Endpoint"]["Port"]
             .as_u64()
@@ -508,6 +528,14 @@ impl Databases {
         failure.map_or(Ok(()), Err)
     }
     async fn sql(&self, data: &Path, port: u64, sql: &str) -> Result<String, Error> {
+        if self.pglite.is_some() {
+            let directory = data
+                .parent()
+                .ok_or_else(|| runtime_error("Invalid PGlite data directory"))?;
+            self.pglite_request(&directory.join("socket"), &json!({"op":"batch","sql":sql}))
+                .await?;
+            return Ok(String::new());
+        }
         let mut command = self.command("psql");
         command
             .args([
@@ -584,6 +612,9 @@ pub async fn dispatch(
     action: &str,
     input: &Value,
 ) -> Result<Value, Error> {
+    if databases.pglite.is_some() {
+        pglite::validate(action, input)?;
+    }
     if action == "DescribeDBInstances" {
         let mut live = databases.children.try_lock().ok();
         return describe_instances(store, ctx, action, input, live.as_deref_mut());
@@ -613,7 +644,7 @@ pub async fn dispatch(
         "CreateDBInstance" | "RestoreDBInstanceFromDBSnapshot" => {
             if action == "CreateDBInstance" && required(input, "Engine")? != "postgres" {
                 return Err(Error::unsupported(
-                    "Only native PostgreSQL 16 instances are supported",
+                    "Only PostgreSQL instances are supported",
                 ));
             }
             let version = databases.version().await?;
@@ -675,7 +706,12 @@ pub async fn dispatch(
                     "RotateMasterUserPassword" if value == "true" || value == "false" => {}
                     "AllowMajorVersionUpgrade" if value == "true" || value == "false" => {}
                     "BackupRetentionPeriod" if value == "0" => {}
-                    "EngineVersion" if value == "16" || *value == document["EngineVersion"] => {}
+                    "EngineVersion"
+                        if *value == document["EngineVersion"]
+                            || value.as_str()
+                                == document["EngineVersion"]
+                                    .as_str()
+                                    .and_then(|v| v.split('.').next()) => {}
                     "ApplyImmediately" if value == "true" => {}
                     "ApplyImmediately" => {
                         return Err(Error::unsupported(
@@ -973,10 +1009,12 @@ fn create(
     absent(db, ctx, "db", &name)?;
     if text(input, "Engine").unwrap_or("postgres") != "postgres" {
         return Err(Error::unsupported(
-            "Only native PostgreSQL 16 instances are supported",
+            "Only PostgreSQL instances are supported",
         ));
     }
-    if text(input, "EngineVersion").is_some_and(|v| v != "16" && v != version) {
+    if text(input, "EngineVersion")
+        .is_some_and(|v| v != version.split('.').next().unwrap_or(version) && v != version)
+    {
         return Err(invalid(format!(
             "The installed PostgreSQL engine version is {version}"
         )));
@@ -1107,10 +1145,24 @@ fn create(
     {
         return Err(invalid("Invalid DBName"));
     }
+    let default_group = format!(
+        "default.postgres{}",
+        version.split('.').next().unwrap_or(version)
+    );
     let group = text(input, "DBParameterGroupName")
-        .unwrap_or("default.postgres16")
+        .unwrap_or(&default_group)
         .to_lowercase();
     let parameters = load(db, ctx, "pg", &group)?;
+    if parameters["DBParameterGroupFamily"]
+        != format!("postgres{}", version.split('.').next().unwrap_or(version))
+    {
+        return Err(invalid(
+            "Parameter group family must match the database engine version",
+        ));
+    }
+    if runtime.pglite.is_some() && group != default_group {
+        return Err(Error::unsupported("PGlite custom parameter groups"));
+    }
     let mut settings = super::parameters::defaults();
     for (name, parameter) in parameters["Parameters"]
         .as_object()
@@ -1118,7 +1170,9 @@ fn create(
     {
         settings.insert(name.clone(), parameter.clone());
     }
-    let port = if let Some(port) = text(input, "Port") {
+    let port = if runtime.pglite.is_some() {
+        0
+    } else if let Some(port) = text(input, "Port") {
         port.parse::<u16>()
             .ok()
             .filter(|p| *p >= 1150)
@@ -1252,6 +1306,18 @@ fn create(
         master_password(input)?.to_owned()
     };
     // The application master is not a PostgreSQL superuser and cannot read host files.
+    if runtime.pglite.is_some() {
+        document["Local"]["Backend"] = json!("pglite");
+        document["Endpoint"]["Address"] = json!(runtime.directory(&document)?.join("socket"));
+        document["Endpoint"]["Port"] = json!(0);
+        let sql = format!(
+            "DO $bootstrap$ BEGIN IF NOT EXISTS(SELECT FROM pg_roles WHERE rolname={user}) THEN CREATE ROLE {identifier} LOGIN CREATEDB CREATEROLE; END IF; END $bootstrap$; ALTER ROLE {identifier} PASSWORD {password};",
+            user = quote(username),
+            identifier = identifier(username),
+            password = quote(&password)
+        );
+        return Ok((document, sql));
+    }
     let sql = format!(
         "SELECT format('CREATE ROLE %I LOGIN CREATEDB CREATEROLE', {user}) WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname={user})\n\\gexec\nALTER ROLE {identifier} PASSWORD {password};\nSELECT format('CREATE DATABASE %I OWNER %I', {database}, {user}) WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname={database})\n\\gexec\nALTER DATABASE {db_identifier} OWNER TO {identifier};\n",
         user = quote(username),

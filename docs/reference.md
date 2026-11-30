@@ -560,6 +560,36 @@ The replication Terraform fixture provisions a three-node group in two availabil
 
 ## RDS / PostgreSQL
 
+The native PostgreSQL backend is the default. For a lightweight embedded database,
+`--pglite-server /absolute/path/to/server` selects an existing PGlite lease-protocol
+server executable instead; it conflicts with `--postgres-bin`. The executable
+accepts `DATA_DIRECTORY SOCKET_PATH --owned`, prints its PostgreSQL engine version
+for `--version`, and exits when its stdin closes. This reuses the application's
+PGlite runtime without installing or starting a native PostgreSQL server.
+
+PGlite instances support create, describe, stop/start, reboot, tags, password SQL
+updates, deletion protection and deletion. SQL data persists beside the emulator
+state. The current supported PGlite engine is PostgreSQL 19 with database name
+`postgres` and the default `postgres19` parameter group. An instance cannot switch
+backends in place. Native snapshots, custom parameter groups, VPC networking,
+managed credentials and TCP port selection are rejected for PGlite.
+
+For this local backend, `Endpoint.Address` is the absolute Unix socket path and
+`Endpoint.Port` is zero. Connect with the application's PGlite transport, not a
+PostgreSQL TCP driver. The server serializes operation leases across transactions;
+SQL-only connection multiplexing cannot preserve filesystem maintenance locks.
+Socket permissions control which local operating-system user can connect.
+PostgreSQL SQL roles and row security work inside the database, but the socket
+does not authenticate database passwords or implement TLS/IAM login. The master
+role password is stored by PostgreSQL; it is not transport authentication.
+
+The administrative transport sends one JSON object per line (`{"op":"ping"}` or
+`{"op":"batch","sql":"..."}`) and requires a response with `ok:true,count:0`.
+Applications use the same server's operation leases and parameterized query
+protocol. `tests/test_rds_pglite.py` exercises lifecycle, persistent SQL, row
+security and unsupported-option rejection with `PGLITE_TEST_SERVER` set to the
+server executable; `PGLITE_TEST_EMULATOR` can select a reduced-feature binary.
+
 Select `cli,rds` for RDS alone, or `cli,rds,ec2` to create the VPC subnets used by subnet groups. A subnet group requires existing subnets in this account and region, in one VPC and at least two availability zones. RDS-only builds can read a network catalog created by a previous EC2-enabled build. Group state, tags and parameter overrides survive restarts. Terraform tests exercise create, update, import, parameter removal/reset, zero-change refresh and destroy with AWS provider 6.70.0.
 
 `tests/terraform/rds-module` exercises `terraform-aws-modules/rds/aws` version 7.2.2 with AWS providers 6.70.0 and 6.74.0: module-created subnet and parameter groups, real PostgreSQL SQL over verified TLS, write-only password rotation, parameter/tag changes, import, crash recovery, unchanged plans and destruction. Its ephemeral `password_wo` input stays out of Terraform state; increment `password_wo_version` when rotating it. The fixture disables backups and storage encryption and covers both caller-supplied write-only passwords and RDS-managed Secrets Manager credentials. Its required features are `cli,rds,ec2,sts`, with `secretsmanager,kms` added for managed credentials. Set `AWS_MOCK_RDS_MODULE_BINARY` to select a reduced executable when running `tests/test_terraform_rds_module.py`.
