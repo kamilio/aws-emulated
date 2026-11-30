@@ -338,6 +338,8 @@ impl Store {
                 COMMIT;")?;
         }
         #[cfg(feature = "s3")]
+        connection.execute_batch("CREATE INDEX IF NOT EXISTS s3_noncurrent_expiration ON s3_objects(bucket,noncurrent_at,key);")?;
+        #[cfg(feature = "s3")]
         for table in ["s3_objects", "s3_upload_parts"] {
             let mut statement = connection.prepare(&format!("PRAGMA table_info({table})"))?;
             let columns = statement

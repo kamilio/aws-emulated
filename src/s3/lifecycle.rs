@@ -428,7 +428,24 @@ pub fn expire(store: &Store) -> Result<usize, Error> {
         if rules.is_empty() {
             continue;
         }
-        let keys = {
+        let keys = if rules.iter().all(|rule| rule.expiration.is_none()) {
+            // Retention-only buckets cannot expire current objects. Avoid
+            // loading every object's metadata (and its SQLite overflow pages)
+            // on each API request when no noncurrent version is old enough.
+            if let Some(days) = rules
+                .iter()
+                .filter_map(|rule| rule.noncurrent.map(|(days, _)| days))
+                .min()
+            {
+                // after_days(since, days) <= at iff since < this UTC midnight.
+                let before = (at.div_euclid(86400) - days) * 86400;
+                let mut stmt = tx.prepare("SELECT DISTINCT key FROM s3_objects WHERE bucket=?1 AND noncurrent_at<?2 ORDER BY key")?;
+                stmt.query_map(params![bucket, before], |r| r.get::<_, String>(0))?
+                    .collect::<Result<Vec<_>, _>>()?
+            } else {
+                Vec::new()
+            }
+        } else {
             let mut stmt =
                 tx.prepare("SELECT DISTINCT key FROM s3_objects WHERE bucket=?1 ORDER BY key")?;
             stmt.query_map([&bucket], |r| r.get::<_, String>(0))?

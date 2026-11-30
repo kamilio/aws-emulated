@@ -164,6 +164,30 @@ def test_s3_lifecycle_multipart_abort_is_prefix_scoped_and_cascades_parts(emulat
     assert s3.list_multipart_uploads(Bucket=name)['Uploads'][0]['Key']=='keep/upload'
 
 
+def test_s3_lifecycle_noncurrent_candidate_cutoff_preserves_rule_boundaries(emulator,name):
+    _,endpoint,database=emulator();s3=setup(endpoint,name,'Enabled')
+    old={}
+    for key in ['short/due','short/boundary','long/retained','disabled/retained']:
+        old[key]=s3.put_object(Bucket=name,Key=key,Body=b'old')['VersionId']
+        s3.put_object(Bucket=name,Key=key,Body=b'current')
+    cutoff=(int(time.time())//86400-1)*86400
+    with sqlite3.connect(database) as db:
+        db.execute('UPDATE s3_objects SET modified=modified-? WHERE bucket=?',[200*86400,name])
+        db.execute('UPDATE s3_objects SET noncurrent_at=? WHERE bucket=? AND noncurrent_at IS NOT NULL',[cutoff-1,name])
+        db.execute('UPDATE s3_objects SET noncurrent_at=? WHERE bucket=? AND version=?',[cutoff,name,old['short/boundary']])
+    configure(s3,name,
+        rule('short',filter={'Prefix':'short/'},NoncurrentVersionExpiration={'NoncurrentDays':1}),
+        rule('long',filter={'Prefix':'long/'},NoncurrentVersionExpiration={'NoncurrentDays':90}),
+        rule('disabled',status='Disabled',NoncurrentVersionExpiration={'NoncurrentDays':1}))
+    stored(database,name,7)
+    for key,version in old.items():
+        assert s3.get_object(Bucket=name,Key=key)['Body'].read()==b'current'
+        if key=='short/due':
+            with pytest.raises(ClientError,match='NoSuchVersion'):s3.get_object(Bucket=name,Key=key,VersionId=version)
+        else:
+            assert s3.get_object(Bucket=name,Key=key,VersionId=version)['Body'].read()==b'old'
+
+
 def test_s3_lifecycle_notifications_use_service_identity_and_separate_event_types(emulator,name):
     from test_s3_eventbridge import listen,received
     _,endpoint,database=emulator();s3=setup(endpoint,name,'Enabled');sqs=client(endpoint,'sqs');events=client(endpoint,'events')
@@ -228,6 +252,7 @@ def test_s3_lifecycle_noncurrent_migration_restart_and_independent_build(emulato
     newer=s3.put_object(Bucket=name,Key='key',Body=b'new')['VersionId']
     process.kill();process.wait(timeout=10)
     with sqlite3.connect(database) as db:
+        db.execute('DROP INDEX s3_noncurrent_expiration')
         db.execute('ALTER TABLE s3_objects DROP COLUMN noncurrent_at')
         db.execute('UPDATE s3_objects SET modified=modified-?', [3*86400])
     process,_,_=emulator(executable=binary)
