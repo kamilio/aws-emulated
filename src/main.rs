@@ -9,6 +9,7 @@ mod endpoints;
 mod kafka;
 #[cfg(feature = "msk")]
 mod msk;
+mod stack;
 use aws_mock::Store;
 #[cfg(feature = "dynamodb")]
 use aws_mock::dynamodb;
@@ -52,6 +53,8 @@ use tokio::sync::Notify;
 #[derive(Parser)]
 #[command(version, about)]
 struct Args {
+    #[command(subcommand)]
+    command: Option<Command>,
     #[arg(long, env = "AWS_MOCK_BIND", default_value = "127.0.0.1:4566")]
     bind: SocketAddr,
     #[arg(long, env = "AWS_MOCK_DATA", default_value = "data/aws-mock.sqlite")]
@@ -109,6 +112,12 @@ struct Args {
     ec2_image: Vec<String>,
 }
 
+#[derive(clap::Subcommand)]
+enum Command {
+    /// Run standalone service executables with assigned ports and separate state.
+    Stack(stack::Args),
+}
+
 struct App {
     #[cfg(any(feature = "ec2", feature = "route53"))]
     dns_address: Option<SocketAddr>,
@@ -158,6 +167,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .init();
     let args = Args::parse();
+    if let Some(Command::Stack(args)) = args.command {
+        return stack::run(args).await;
+    }
     let publication = args
         .endpoint_file
         .as_deref()

@@ -136,3 +136,331 @@ fn endpoint_publication_has_assigned_ports_exclusive_ownership_and_crash_recover
     assert!(!path.exists());
     assert!(workspace.0.join("first.sqlite").exists());
 }
+
+impl Workspace {
+    fn stack(&self, services: &[(&str, &str)]) -> Process {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_aws-mock"));
+        command.arg("stack").arg("--data-dir").arg(&self.0);
+        for (name, binary) in services {
+            command.arg("--service").arg(format!("{name}={binary}"));
+        }
+        // The launcher must not inherit a public AWS endpoint into its children.
+        command.env("AWS_MOCK_ENDPOINT", "https://s3.amazonaws.com");
+        Process {
+            child: command
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        }
+    }
+}
+fn await_exit(process: &mut Process) -> std::process::ExitStatus {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(status) = process.child.try_wait().unwrap() {
+            return status;
+        }
+        assert!(Instant::now() < deadline, "process did not exit");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+fn await_child_cleanup(workspace: &Workspace) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    for service in ["s3", "sqs"] {
+        let path = workspace.0.join(service).join("endpoint.json");
+        while path.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "child did not clean up: {service}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // Endpoint cleanup alone is insufficient: the process must release its database.
+        let store = aws_mock::Store::open(&workspace.0.join(service).join("state.sqlite")).unwrap();
+        drop(store);
+    }
+}
+async fn sqs_call(client: &reqwest::Client, endpoint: &str, action: &str, body: Value) -> Value {
+    let response = client
+        .post(endpoint)
+        .header("X-Amz-Target", format!("AmazonSQS.{action}"))
+        .header("Content-Type", "application/x-amz-json-1.0")
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    let status = response.status();
+    let body = response.text().await.unwrap();
+    assert!(status.is_success(), "{status}: {body}");
+    serde_json::from_str(&body).unwrap()
+}
+
+#[tokio::test]
+#[ignore = "Run with cli,s3 only and AWS_MOCK_SQS_BINARY pointing to a cli,sqs executable"]
+async fn independent_services_persist_data_and_stop_together_on_failure() {
+    let workspace = Workspace::new();
+    let sqs_binary = std::env::var("AWS_MOCK_SQS_BINARY").unwrap();
+    let services = [
+        ("s3", env!("CARGO_BIN_EXE_aws-mock")),
+        ("sqs", sqs_binary.as_str()),
+    ];
+    let mut stack = workspace.stack(&services);
+    let endpoints = announcement(&workspace.0.join("endpoints.json"), &mut stack);
+    let s3 = endpoints["services"]["s3"].as_str().unwrap();
+    let sqs = endpoints["services"]["sqs"].as_str().unwrap();
+    assert_ne!(s3, sqs);
+    assert_eq!(health(s3)["services"], json!({"s3": "running"}));
+    assert_eq!(health(sqs)["services"], json!({"sqs": "running"}));
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    client
+        .put(format!("{s3}/test-bucket"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    client
+        .put(format!("{s3}/test-bucket/hello"))
+        .body("persistent object")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let queue = sqs_call(
+        &client,
+        sqs,
+        "CreateQueue",
+        json!({"QueueName":"test-queue"}),
+    )
+    .await;
+    assert!(queue["QueueUrl"].as_str().unwrap().starts_with(sqs));
+    sqs_call(
+        &client,
+        sqs,
+        "SendMessage",
+        json!({"QueueUrl":queue["QueueUrl"],"MessageBody":"persistent message"}),
+    )
+    .await;
+    let mut duplicate = workspace.stack(&services);
+    assert!(!await_exit(&mut duplicate).success());
+    assert_eq!(health(s3)["status"], "running");
+    stack.stop();
+    assert!(!workspace.0.join("endpoints.json").exists());
+    await_child_cleanup(&workspace);
+    let mut stack = workspace.stack(&services);
+    let endpoints = announcement(&workspace.0.join("endpoints.json"), &mut stack);
+    let s3 = endpoints["services"]["s3"].as_str().unwrap();
+    let sqs = endpoints["services"]["sqs"].as_str().unwrap();
+    let body = client
+        .get(format!("{s3}/test-bucket/hello"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert_eq!(body, "persistent object");
+    let queue = sqs_call(
+        &client,
+        sqs,
+        "GetQueueUrl",
+        json!({"QueueName":"test-queue"}),
+    )
+    .await;
+    assert!(queue["QueueUrl"].as_str().unwrap().starts_with(sqs));
+    let messages = sqs_call(
+        &client,
+        sqs,
+        "ReceiveMessage",
+        json!({"QueueUrl":queue["QueueUrl"]}),
+    )
+    .await;
+    assert_eq!(messages["Messages"][0]["Body"], "persistent message");
+    // One child's failure must withdraw discovery and stop its sibling.
+    let sqs_info: Value =
+        serde_json::from_slice(&fs::read(workspace.0.join("sqs/endpoint.json")).unwrap()).unwrap();
+    Command::new("kill")
+        .args(["-TERM", &sqs_info["pid"].to_string()])
+        .status()
+        .unwrap();
+    assert!(!await_exit(&mut stack).success());
+    assert!(!workspace.0.join("endpoints.json").exists());
+    await_child_cleanup(&workspace);
+    // The launcher must release ownership even after a child fails.
+    let mut stack = workspace.stack(&services);
+    announcement(&workspace.0.join("endpoints.json"), &mut stack);
+    stack.stop();
+    await_child_cleanup(&workspace);
+}
+
+#[test]
+#[ignore = "Run with cli,s3 only and AWS_MOCK_SQS_BINARY pointing to a cli,sqs executable"]
+fn launcher_rejects_wrong_binaries_and_cleans_up_after_spawn_failure() {
+    let workspace = Workspace::new();
+    let binary = env!("CARGO_BIN_EXE_aws-mock");
+    let sqs_binary = std::env::var("AWS_MOCK_SQS_BINARY").unwrap();
+    // Pointing a service name at the wrong executable cannot publish a ready stack.
+    let mut stack = workspace.stack(&[("s3", binary), ("sqs", binary)]);
+    assert!(!await_exit(&mut stack).success());
+    assert!(!workspace.0.join("endpoints.json").exists());
+    await_child_cleanup(&workspace);
+    // The first child must be reaped if spawning the next one fails.
+    let invalid = workspace.0.join("not-executable");
+    fs::write(&invalid, b"not executable").unwrap();
+    let mut stack = workspace.stack(&[("s3", binary), ("sqs", invalid.to_str().unwrap())]);
+    assert!(!await_exit(&mut stack).success());
+    await_child_cleanup(&workspace);
+    let mut stack = workspace.stack(&[("s3", binary), ("sqs", sqs_binary.as_str())]);
+    announcement(&workspace.0.join("endpoints.json"), &mut stack);
+    stack.stop();
+    await_child_cleanup(&workspace);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+#[ignore = "Run with cli,s3 only and AWS_MOCK_SQS_BINARY pointing to a cli,sqs executable"]
+fn killing_launcher_stops_its_owned_children() {
+    let workspace = Workspace::new();
+    let sqs_binary = std::env::var("AWS_MOCK_SQS_BINARY").unwrap();
+    let services = [
+        ("s3", env!("CARGO_BIN_EXE_aws-mock")),
+        ("sqs", sqs_binary.as_str()),
+    ];
+    let mut stack = workspace.stack(&services);
+    announcement(&workspace.0.join("endpoints.json"), &mut stack);
+    stack.child.kill().unwrap();
+    stack.child.wait().unwrap();
+    await_child_cleanup(&workspace);
+    // A new launcher replaces the stale aggregate announcement after a hard kill.
+    let mut replacement = workspace.stack(&services);
+    announcement(&workspace.0.join("endpoints.json"), &mut replacement);
+    replacement.stop();
+    await_child_cleanup(&workspace);
+}
+
+#[test]
+#[ignore = "Requires cli,s3, AWS_MOCK_SQS_BINARY and .tools/terraform; downloads AWS providers"]
+fn terraform_refresh_import_and_destroy_follow_discovery_after_ports_change() {
+    let sqs_binary = std::env::var("AWS_MOCK_SQS_BINARY").unwrap();
+    let terraform = std::env::var_os("AWS_MOCK_TERRAFORM_BINARY")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::current_dir().unwrap().join(".tools/terraform"));
+    for version in ["6.74.0", "5.100.0"] {
+        let workspace = Workspace::new();
+        let configuration = workspace.0.join("terraform");
+        fs::create_dir_all(&configuration).unwrap();
+        let source = fs::read_to_string("tests/terraform/standalone/main.tf").unwrap();
+        fs::write(
+            configuration.join("main.tf"),
+            source.replace("= 6.74.0", &format!("= {version}")),
+        )
+        .unwrap();
+        fs::copy(
+            format!("tests/terraform/provider-compatibility/{version}.lock.hcl"),
+            configuration.join(".terraform.lock.hcl"),
+        )
+        .unwrap();
+        let run = |arguments: &[&str]| {
+            eprintln!("Terraform {version}: {}", arguments.join(" "));
+            let output = configuration.join("command.log");
+            let log = fs::File::create(&output).unwrap();
+            let mut process = Process {
+                child: Command::new(&terraform)
+                    .args(arguments)
+                    .current_dir(&configuration)
+                    .env("TMPDIR", &workspace.0)
+                    .env("TF_VAR_discovery_file", workspace.0.join("endpoints.json"))
+                    .env("TF_INPUT", "0")
+                    .env("CHECKPOINT_DISABLE", "1")
+                    .env("AWS_EC2_METADATA_DISABLED", "true")
+                    .stdout(log.try_clone().unwrap())
+                    .stderr(log)
+                    .spawn()
+                    .unwrap(),
+            };
+            let deadline = Instant::now() + Duration::from_secs(300);
+            loop {
+                if let Some(status) = process.child.try_wait().unwrap() {
+                    let output = fs::read_to_string(output).unwrap();
+                    assert!(
+                        status.success(),
+                        "Terraform {version} {arguments:?}: {output}"
+                    );
+                    return output;
+                }
+                assert!(Instant::now() < deadline, "Terraform command timed out");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        };
+        let services = [
+            ("s3", env!("CARGO_BIN_EXE_aws-mock")),
+            ("sqs", sqs_binary.as_str()),
+        ];
+        let mut stack = workspace.stack(&services);
+        let original = announcement(&workspace.0.join("endpoints.json"), &mut stack);
+        run(&["init", "-no-color", "-lockfile=readonly"]);
+        run(&["apply", "-no-color", "-auto-approve"]);
+        run(&["plan", "-no-color", "-detailed-exitcode"]);
+        fs::write(
+            configuration.join("settings.auto.tfvars.json"),
+            b"{\"environment\":\"updated\"}",
+        )
+        .unwrap();
+        run(&["apply", "-no-color", "-auto-approve"]);
+        stack.stop();
+        await_child_cleanup(&workspace);
+        // Occupy the previous ports to guarantee restart really changes both endpoints.
+        let occupied: Vec<_> = original["services"]
+            .as_object()
+            .unwrap()
+            .values()
+            .map(|endpoint| {
+                std::net::TcpListener::bind(
+                    endpoint.as_str().unwrap().strip_prefix("http://").unwrap(),
+                )
+                .unwrap()
+            })
+            .collect();
+        let mut stack = workspace.stack(&services);
+        let replacement = announcement(&workspace.0.join("endpoints.json"), &mut stack);
+        assert_ne!(original["services"]["s3"], replacement["services"]["s3"]);
+        assert_ne!(original["services"]["sqs"], replacement["services"]["sqs"]);
+        drop(occupied);
+        run(&["plan", "-no-color", "-detailed-exitcode"]);
+        // The provider parses import IDs before contacting the configured local API.
+        let queue_url = "https://sqs.us-east-1.amazonaws.com/000000000000/standalone-jobs";
+        run(&["state", "rm", "aws_s3_bucket.app", "aws_sqs_queue.jobs"]);
+        run(&[
+            "import",
+            "-no-color",
+            "aws_s3_bucket.app",
+            "standalone-application",
+        ]);
+        run(&["import", "-no-color", "aws_sqs_queue.jobs", queue_url]);
+        // force_destroy is provider-local metadata and cannot be read from S3.
+        run(&["apply", "-no-color", "-auto-approve"]);
+        run(&["plan", "-no-color", "-detailed-exitcode"]);
+        run(&["destroy", "-no-color", "-auto-approve"]);
+        stack.stop();
+        await_child_cleanup(&workspace);
+    }
+}
+
+#[test]
+fn publishing_endpoints_never_overwrites_an_unrelated_file() {
+    let workspace = Workspace::new();
+    let path = workspace.0.join("endpoint.json");
+    fs::write(&path, b"existing application data").unwrap();
+    let mut process = workspace.server("state.sqlite");
+    assert!(!await_exit(&mut process).success());
+    assert_eq!(fs::read(&path).unwrap(), b"existing application data");
+    assert!(!workspace.0.join("state.sqlite").exists());
+}

@@ -43,6 +43,55 @@ State lives in the SQLite database, its WAL files, and the adjacent `.msk`, `.ec
 
 Credentials select local state; they are not authenticated against AWS. A twelve-digit access key selects that local account ID; other unissued keys use `000000000000`. Keys created by local IAM select their recorded user and account across services, track usage, and respect inactive/deleted status after restarts. Deleted keys retain a revocation record without the secret key. AWS API signatures are generally not verified; Lambda URLs, MSK IAM listeners and EKS bearer tokens verify their supported SigV4 formats. The signing region selects region-specific state. Temporary credentials issued by STS select their session identity and require their matching token until expiration. Role trust policies are checked for supported conditions; IAM permission policies are not enforced. Bind to loopback for local use.
 
+## Standalone service processes
+
+The native `stack` launcher runs service executables as separate processes. Each owns a database and binds a free loopback port. It publishes `endpoints.json` only after every service passes its HTTP health check. There is no Docker dependency in the launcher, S3, or SQS.
+
+Build and save the executables before launching them; successive Cargo builds otherwise replace `target/debug/aws-mock`:
+
+```sh
+mkdir -p target/services
+CARGO_INCREMENTAL=0 cargo build --locked --no-default-features --features cli,s3
+cp target/debug/aws-mock target/services/s3
+CARGO_INCREMENTAL=0 cargo build --locked --no-default-features --features cli,sqs
+cp target/debug/aws-mock target/services/sqs
+
+target/services/s3 stack --data-dir data/local-stack \
+  --service s3=target/services/s3 --service sqs=target/services/sqs
+```
+
+Read `data/local-stack/endpoints.json` to discover the API addresses:
+
+```json
+{"pid":123,"services":{"s3":"http://127.0.0.1:49152","sqs":"http://127.0.0.1:49153"}}
+```
+
+For SDKs and the AWS CLI, export the per-service endpoints:
+
+```sh
+export AWS_ENDPOINT_URL_S3=$(jq -r .services.s3 data/local-stack/endpoints.json)
+export AWS_ENDPOINT_URL_SQS=$(jq -r .services.sqs data/local-stack/endpoints.json)
+export AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test AWS_DEFAULT_REGION=us-east-1
+```
+
+Ports can change after restarting the stack; reload these values and recreate SDK clients. The [standalone Terraform fixture](../tests/terraform/standalone/main.tf) reads the discovery file for each invocation and configures the provider's S3 and SQS endpoints. Keep Terraform's local state separate from production state. The AWS provider requires a regional AWS-format SQS URL for import IDs even when its configured API endpoint is local.
+
+State remains under `data/local-stack/s3/state.sqlite` and `data/local-stack/sqs/state.sqlite`. SIGINT/SIGTERM withdraws discovery, asks all owned children to stop, waits up to 15 seconds, then terminates any remaining children. A failed child stops the stack and returns an error. Linux also asks children to terminate if the launcher dies abruptly. A second launcher cannot own the same directory. Abrupt termination can leave stale announcement files; the next owner replaces them. Readiness describes the API servers, not the health of every provisioned workload.
+
+Each `--service` name must match the sole service reported by that executable's `/health` response. This prevents accidentally starting a full emulator for each requested service. Services with forced Cargo dependencies (currently MSK, Auto Scaling, ELBv2, EKS, and Cloud Map) still need dependency separation before they can use this launcher individually. Native runtime paths can be supplied through the existing `AWS_MOCK_*` environment variables.
+
+**Cross-service integration is still in progress.** The discovery file currently connects clients and Terraform to independently running APIs. It does not yet replace internal shared-database integrations such as S3 notifications to SQS, IAM credentials across processes, or network-resource lookups. Run those combinations together in one executable until their integrations support remote endpoints. Lambda, ECS, and EKS also still use Docker for their workloads.
+
+The Rust integration tests in `tests/standalone.rs` cover endpoint ownership, process failures, launcher crashes, and data persistence. Terraform apply/update/import/destroy and unchanged plans after reassigned ports pass with AWS providers 6.74.0 and 5.100.0. To run them with the binaries above:
+
+```sh
+AWS_MOCK_SQS_BINARY="$PWD/target/services/sqs" CARGO_INCREMENTAL=0 \
+  cargo test --locked --no-default-features --features cli,s3 \
+  --test standalone -- --include-ignored
+```
+
+The Terraform test needs `.tools/terraform` (or `AWS_MOCK_TERRAFORM_BINARY`) and downloads providers into its temporary workspace under `.work`.
+
 ## Local Kubernetes through EKS
 
 The optional `eks` feature includes EC2 and Auto Scaling for network references and managed-worker resources. It starts a real k3s `v1.35.0+k3s1` server with a schedulable local node in privileged Docker containers. The k3s and forwarding images are pinned by digest. Each k3s node stores its own workload-image copies; low Docker filesystem space can cause Kubernetes to evict pods. Run native EKS suites sequentially on storage-constrained Docker hosts. Docker must be reachable through `--docker` / `AWS_MOCK_DOCKER` and the CLI's ordinary context or `DOCKER_HOST`; the daemon can be remote. First creation downloads missing images. Allow several minutes and enough memory for Kubernetes. No JVM is involved.

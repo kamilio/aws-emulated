@@ -96,7 +96,7 @@ You can also embed S3 directly in a Rust application:
 aws-mock = { git = "https://github.com/kamilio/aws-emulated", default-features = false, features = ["s3"] }
 ```
 
-**[Complete S3 example →](examples/s3.rs)** · **[Service features and embedding →](docs/reference.md#select-services-or-embed-a-module)**
+**[Run separate service processes →](docs/reference.md#standalone-service-processes)** · **[Complete S3 example →](examples/s3.rs)** · **[Service features and embedding →](docs/reference.md#select-services-or-embed-a-module)**
 
 ---
 

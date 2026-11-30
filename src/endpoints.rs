@@ -28,9 +28,29 @@ impl Publication {
                 path.display()
             )
         })?;
-        // A previous process may have died before removing its announcement.
-        match std::fs::remove_file(path) {
-            Ok(()) => {}
+        // Replace only our own announcement format, never an unrelated file or database.
+        match File::open(path) {
+            Ok(file) => {
+                let previous: serde_json::Value = serde_json::from_reader(file).map_err(|_| {
+                    format!(
+                        "Refusing to replace a non-endpoint file: {}",
+                        path.display()
+                    )
+                })?;
+                if previous["pid"].as_u64().is_none()
+                    || !previous["services"].as_object().is_some_and(|services| {
+                        services.values().all(|endpoint| endpoint.is_string())
+                    })
+                {
+                    return Err(format!(
+                        "Refusing to replace a non-endpoint file: {}",
+                        path.display()
+                    )
+                    .into());
+                }
+                // A previous process died before removing its announcement.
+                std::fs::remove_file(path)?;
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
@@ -38,6 +58,10 @@ impl Publication {
             path: path.into(),
             _lock: lock,
         })
+    }
+
+    pub(crate) fn clear(&self) {
+        let _ = std::fs::remove_file(&self.path);
     }
 
     pub(crate) fn write(
@@ -67,6 +91,6 @@ impl Publication {
 
 impl Drop for Publication {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        self.clear();
     }
 }
