@@ -4,6 +4,7 @@
   "private": true,
   "type": "module",
   "license": "MIT",
+  "files": ["Cargo.toml", "Cargo.lock", "src", "runtime", "node", "target/release/aws-mock", "LICENSE", "THIRD_PARTY_NOTICES.txt"],
   "bin": {
     "aws-emulated": "node/cli.mjs"
   },
