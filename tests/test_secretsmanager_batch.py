@@ -133,7 +133,7 @@ def test_all_filters_share_word_prefixes_and_negation_between_list_and_batch(emu
     ({'SecretIdList': ['x'], 'Filters': []}, 'InvalidParameterException'),
     ({'SecretIdList': []}, 'InvalidParameterException'),
     ({'SecretIdList': ['x'] * 21}, 'InvalidParameterException'),
-    ({'SecretIdList': ['x', 'x']}, 'InvalidParameterException'),
+    ({'SecretIdList': ['x', 'x']}, 'InvalidRequestException'),
     ({'SecretIdList': [None]}, 'InvalidParameterException'),
     ({'SecretIdList': ['x'], 'MaxResults': 1}, 'InvalidParameterException'),
     ({'SecretIdList': ['x'], 'NextToken': '1'}, 'InvalidParameterException'),
@@ -160,7 +160,7 @@ def test_duplicate_batch_ids_fail_before_any_value_is_read(emulator):
     _, endpoint, _ = start(emulator)
     api = client(endpoint, 'secretsmanager')
     api.create_secret(Name='duplicate', SecretString='private')
-    with pytest.raises(ClientError, match='InvalidParameterException'):
+    with pytest.raises(ClientError, match='InvalidRequestException'):
         api.batch_get_secret_value(SecretIdList=['duplicate', 'duplicate'])
     assert 'LastAccessedDate' not in api.describe_secret(SecretId='duplicate')
     assert 'LastAccessedDate' not in api.list_secret_version_ids(SecretId='duplicate')['Versions'][0]

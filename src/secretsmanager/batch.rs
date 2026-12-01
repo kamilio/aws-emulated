@@ -21,7 +21,8 @@ pub(super) fn get(db: &Connection, ctx: &Context, input: &Value) -> Result<Value
                     .filter(|id| !id.is_empty() && id.len() <= 2048)
                     .ok_or_else(|| invalid("Invalid secret identifier"))?;
                 if !seen.insert(id) {
-                    return Err(invalid(
+                    return Err(Error::new(
+                        "InvalidRequestException",
                         "SecretIdList must not contain duplicate identifiers",
                     ));
                 }
