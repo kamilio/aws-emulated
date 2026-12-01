@@ -10,15 +10,18 @@ from botocore.exceptions import ClientError
 from test_ecs import client, definition, start
 from test_ecs_runtime import IMAGE, docker, empty, runtime, wait
 from test_logs import client as logs_client
+from test_logs_cli import cli
 
 pytestmark = pytest.mark.skipif(os.environ.get('AWS_MOCK_TEST_ECS') != '1', reason='Requires a reachable Docker daemon and Python 3.11 image')
 GROUP = '/ecs/application'
 
 
-def app(api, code='import time;print("ready",flush=True);time.sleep(120)', options=None, **kwargs):
+def app(api, code='import time;print("ready",flush=True);time.sleep(120)', options=None, automatic=False, **kwargs):
     settings = {'awslogs-group': GROUP, 'awslogs-region': 'us-east-1', 'awslogs-stream-prefix': 'local'}
     if options is not None: settings.update(options)
-    return definition(api, containerDefinitions=[{'name': 'web', 'image': IMAGE, 'entryPoint': ['python3', '-u', '-c'], 'command': [code], 'memory': 64, 'logConfiguration': {'logDriver': 'awslogs', 'options': settings}}], **kwargs)
+    container = {'name': 'web', 'image': IMAGE, 'entryPoint': ['python3', '-u', '-c'], 'command': [code], 'memory': 64}
+    if not automatic: container['logConfiguration'] = {'logDriver': 'awslogs', 'options': settings}
+    return definition(api, containerDefinitions=[container], **kwargs)
 
 
 def events(logs, group=GROUP):
@@ -148,22 +151,25 @@ def test_creation_options_native_id_and_initialization_errors(runtime):
     assert len(logs.describe_log_streams(logGroupName=GROUP)['logStreams']) == 1
 
 
+@pytest.mark.parametrize('automatic', [False, True])
 @pytest.mark.parametrize('table,operation', [('logs_events', 'INSERT'), ('ecs_log_sources', 'UPDATE')])
-def test_delivery_transaction_failure_retains_native_output_and_recovers_once(runtime, emulator, table, operation):
+def test_delivery_transaction_failure_retains_native_output_and_recovers_once(runtime, emulator, table, operation, automatic):
     process, endpoint, database, owner = runtime
     api = client(endpoint); api.create_cluster(clusterName='app')
-    logs = logs_client(endpoint); logs.create_log_group(logGroupName=GROUP)
+    logs = logs_client(endpoint)
+    group = '/aws/ecs/app' if automatic else GROUP
+    logs.create_log_group(logGroupName=group)
     with sqlite3.connect(database) as db:
         db.execute(f"CREATE TRIGGER fail_logs BEFORE {operation} ON {table} BEGIN SELECT RAISE(FAIL,'injected log delivery failure'); END")
-    app(api, 'print("retained-output")')
+    app(api, 'print("retained-output")', automatic=automatic)
     arn = api.run_task(cluster='app', taskDefinition='app')['tasks'][0]['taskArn']
     wait(api, arn, 'STOPPED'); failure(database, 'injected log delivery failure')
     native = docker('ps', '-aq', '--filter', 'label=aws-emulated.ecs.owner=' + owner).split()
-    assert len(native) == 1 and events(logs) == []
+    assert len(native) == 1 and events(logs, group) == []
     process.kill(); process.wait(timeout=15)
     with sqlite3.connect(database) as db: db.execute('DROP TRIGGER fail_logs')
     start(emulator); empty(owner)
-    output = events(logs)
+    output = events(logs, group)
     assert len(output) == 1 and output[0]['message'].strip() == 'retained-output'
 
 
@@ -344,3 +350,73 @@ os.execv({executable!r},[{executable!r},*sys.argv[1:]])
     task = wait(api, arn, 'STOPPED'); empty(owner)
     assert task['stopCode'] == 'EssentialContainerExited'
     assert [(v['logStreamName'], v['message']) for v in events(logs)] == [(stream, 'existing-stream')]
+
+
+@pytest.mark.parametrize('region', ['us-east-1', 'eu-west-1'])
+def test_default_capture_cli_crash_recreation_and_unchanged_definition(runtime, emulator, region):
+    process, endpoint, database, owner = runtime
+    api = client(endpoint, region=region); api.create_cluster(clusterName='app')
+    logs = logs_client(endpoint, region=region); group = '/aws/ecs/app'
+    code = '''import os,sys,time
+print('default-stdout',flush=True)
+print('default-stderr',file=sys.stderr,flush=True)
+while not os.path.exists('/continue'):time.sleep(.05)
+print('after-deletion',flush=True)
+sys.stderr.write('final-unterminated')
+'''
+    registered = app(api, code, automatic=True)
+    arn = api.run_task(cluster='app', taskDefinition='app')['tasks'][0]['taskArn']
+    native = wait(api, arn, 'RUNNING')['containers'][0]['runtimeId']
+    until(lambda: len(events(logs, group)) == 2)
+    before = events(logs, group)
+    assert {v['message'] for v in before} == {'default-stdout', 'default-stderr'}
+    assert {v['logStreamName'] for v in before} == {'ecs/web/' + arn.rsplit('/', 1)[1]}
+    assert json.loads(docker('inspect', native))[0]['HostConfig']['LogConfig']['Type'] == 'local'
+    assert logs_client(endpoint, region=region, account='111111111111').describe_log_groups()['logGroups'] == []
+    other = 'eu-west-1' if region == 'us-east-1' else 'us-east-1'
+    assert logs_client(endpoint, region=other).describe_log_groups()['logGroups'] == []
+    assert 'default-stderr' in cli(endpoint, '--region', region, 'logs', 'tail', group, '--since', '1h')
+    process.kill(); process.wait(timeout=15); start(emulator)
+    wait(api, arn, 'RUNNING')
+    assert events(logs, group) == before
+    assert api.describe_task_definition(taskDefinition='app')['taskDefinition'] == registered
+    assert 'logConfiguration' not in registered['containerDefinitions'][0]
+    logs.delete_log_group(logGroupName=group)
+    docker('exec', native, 'touch', '/continue')
+    wait(api, arn, 'STOPPED'); empty(owner)
+    assert [v['message'] for v in events(logs, group)] == ['after-deletion', 'final-unterminated']
+    with sqlite3.connect(database) as db:
+        assert db.execute('SELECT count(*) FROM ecs_log_sources').fetchone()[0] == 0
+
+
+@pytest.mark.parametrize('adopt', [False, True])
+def test_default_capture_module_removal_and_adoption(runtime, emulator, adopt):
+    binary = os.environ.get('AWS_MOCK_ECS_NO_LOGS_BINARY')
+    if not binary: pytest.skip('Set AWS_MOCK_ECS_NO_LOGS_BINARY to check module recovery')
+    process, endpoint, database, owner = runtime
+    if adopt:
+        process.kill(); process.wait(timeout=15)
+        process, _, _ = emulator(executable=binary)
+    api = client(endpoint); api.create_cluster(clusterName='app')
+    logs = logs_client(endpoint); group = '/aws/ecs/app'
+    app(api, 'import os,time;print("started",flush=True)\nwhile not os.path.exists("/continue"):time.sleep(.05)\nprint("finished",flush=True)', automatic=True)
+    arn = api.run_task(cluster='app', taskDefinition='app')['tasks'][0]['taskArn']
+    native = wait(api, arn, 'RUNNING')['containers'][0]['runtimeId']
+    if not adopt:
+        until(lambda: len(events(logs, group)) == 1)
+        before = events(logs, group)
+        process.kill(); process.wait(timeout=15)
+        process, _, _ = emulator(executable=binary)
+        docker('exec', native, 'touch', '/continue')
+        wait(api, arn, 'STOPPED'); failure(database, 'ECS log delivery requires the logs module')
+        assert json.loads(docker('inspect', native))[0]['State']['Status'] == 'exited'
+    process.kill(); process.wait(timeout=15); start(emulator)
+    if adopt:
+        wait(api, arn, 'RUNNING')
+        until(lambda: logs.describe_log_groups(logGroupNamePrefix=group)['logGroups'])
+        until(lambda: len(events(logs, group)) == 1)
+        docker('exec', native, 'touch', '/continue')
+    wait(api, arn, 'STOPPED'); empty(owner)
+    output = events(logs, group)
+    assert [v['message'] for v in output] == ['started', 'finished']
+    if not adopt: assert output[0] == before[0]

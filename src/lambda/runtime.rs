@@ -129,6 +129,7 @@ impl Runtimes {
                     self.store.clone(),
                     &path,
                     "lambda_native_log_sources",
+                    true,
                 )?
                 .expect("native log source");
                 source.sync(true).await?;
@@ -247,6 +248,7 @@ impl Runtimes {
                 self.store.clone(),
                 name,
                 "lambda_log_sources",
+                true,
             )?;
             #[cfg(feature = "logs")]
             if let Some(source) = &source

@@ -58,14 +58,30 @@ pub(super) fn validate(container: &Value, launch: &str) -> Result<(), Error> {
 }
 
 #[cfg(not(feature = "logs"))]
+fn has_checkpoint(tasks: &Tasks, name: &str) -> Result<bool, Error> {
+    let db = tasks.store.lock()?;
+    let exists: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='ecs_log_sources')",
+        [],
+        |row| row.get(0),
+    )?;
+    Ok(exists
+        && db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM ecs_log_sources WHERE container=?1)",
+            [name],
+            |row| row.get(0),
+        )?)
+}
+
+#[cfg(not(feature = "logs"))]
 pub(super) fn prepare(
-    _tasks: &Tasks,
+    tasks: &Tasks,
     _task: &Value,
     container: &Value,
-    _name: &str,
+    name: &str,
     _native: &Value,
 ) -> Result<(), Error> {
-    if container.get("logConfiguration").is_some() {
+    if container.get("logConfiguration").is_some() || has_checkpoint(tasks, name)? {
         return Err(Error::new(
             "TaskLogDeliveryUnavailable",
             "ECS awslogs requires the logs module; pending containers will be retried",
@@ -82,21 +98,38 @@ pub(super) fn prepare(
     name: &str,
     native: &Value,
 ) -> Result<(), Error> {
-    let Some(config) = container.get("logConfiguration") else {
-        return Ok(());
+    let arn = required(task, "taskArn")?;
+    let defaults;
+    let config = if let Some(config) = container.get("logConfiguration") {
+        config
+    } else {
+        let family = required(task, "taskDefinitionArn")?
+            .rsplit('/')
+            .next()
+            .expect("task definition")
+            .split(':')
+            .next()
+            .expect("task family");
+        defaults = json!({"options":{
+            "awslogs-group":format!("/aws/ecs/{family}"),
+            "awslogs-region":arn.split(':').nth(3).ok_or_else(|| invalid("Invalid task ARN"))?,
+            "awslogs-stream-prefix":"ecs",
+            "awslogs-create-group":"true"
+        }});
+        &defaults
     };
     if crate::container_logs::Source::restore(
         tasks.docker.clone(),
         tasks.store.clone(),
         name,
         "ecs_log_sources",
+        container.get("logConfiguration").is_none(),
     )?
     .is_some()
     {
         return Ok(());
     }
     let options = &config["options"];
-    let arn = required(task, "taskArn")?;
     let account = arn
         .split(':')
         .nth(4)
@@ -166,27 +199,34 @@ pub(super) fn prepare(
 
 pub(super) async fn sync(
     tasks: &Tasks,
+    task: &Value,
     container: &Value,
     name: &str,
+    native: &Value,
     finalize: bool,
 ) -> Result<(), Error> {
-    if container.get("logConfiguration").is_none() {
-        return Ok(());
-    }
     #[cfg(not(feature = "logs"))]
     {
-        let _ = (tasks, name, finalize);
+        let _ = (task, native, finalize);
+        if container.get("logConfiguration").is_none() && !has_checkpoint(tasks, name)? {
+            return Ok(());
+        }
         Err(Error::unsupported(
             "ECS log delivery requires the logs module; retained containers will be retried",
         ))
     }
     #[cfg(feature = "logs")]
     {
+        if container.get("logConfiguration").is_none() {
+            // Also adopt writers started while the Logs module was absent.
+            prepare(tasks, task, container, name, native)?;
+        }
         if let Some(source) = crate::container_logs::Source::restore(
             tasks.docker.clone(),
             tasks.store.clone(),
             name,
             "ecs_log_sources",
+            container.get("logConfiguration").is_none(),
         )? {
             source.sync(finalize).await?;
             Ok(())

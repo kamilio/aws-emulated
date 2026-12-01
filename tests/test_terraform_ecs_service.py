@@ -123,6 +123,12 @@ def test_terraform_ecs_service_steady_state_update_import_restart_and_destroy(ru
             assert any(v['message'].strip() == 'staging' and v['logStreamName'] == 'service/app/' + task['taskArn'].rsplit('/', 1)[1] for v in records)
         assert logs.describe_log_groups(logGroupNamePrefix=group)['logGroups'][0]['retentionInDays'] == 7
         assert logs.list_tags_log_group(logGroupName=group)['tags'] == {'ManagedBy': 'Terraform', 'Environment': 'staging'}
+    if fixture == 'ecs-dependencies':
+        automatic_group = '/aws/ecs/local-service'
+        automatic = events(logs, automatic_group)
+        assert sorted(v['message'] for v in automatic) == ['initialize development', 'initialize staging', 'initialize staging']
+        for task in deployed:
+            assert any(v['logStreamName'] == 'ecs/initialize/' + task['taskArn'].rsplit('/', 1)[1] for v in automatic)
     if fixture == 'ecs-secrets':
         from test_ecs_secrets import environment
         for task in deployed:
@@ -150,6 +156,8 @@ def test_terraform_ecs_service_steady_state_update_import_restart_and_destroy(ru
         assert {v['eventId'] for v in records} <= {v['eventId'] for v in restored}
         for label in ['development', 'staging']:
             assert sum(v['message'].strip() == label for v in restored) == sum(v['message'].strip() == label for v in records)
+    if fixture == 'ecs-dependencies':
+        assert events(logs, automatic_group) == automatic
     if fixture == 'ecs-secrets':
         for task in tasks():
             assert environment(task, ['DB_PASSWORD', 'CONFIG_VALUE']) == {'DB_PASSWORD': 'staging-secret', 'CONFIG_VALUE': 'staging-parameter'}
@@ -161,6 +169,8 @@ def test_terraform_ecs_service_steady_state_update_import_restart_and_destroy(ru
         assert http.get(after['url'], timeout=15).text == 'staging'
         assert http.get(after['gateway_url'], timeout=15).text == 'staging'
     run('destroy', '-auto-approve', *variables)
+    if fixture == 'ecs-dependencies':
+        assert events(logs, automatic_group) == automatic
     if fixture in ('ecs-service', 'ecs-dependencies', 'ecs-fargate', 'ecs-balancer', 'ecs-secrets'):
         assert logs.describe_log_groups(logGroupNamePrefix=group)['logGroups'] == []
     if fixture == 'ecs-balancer':

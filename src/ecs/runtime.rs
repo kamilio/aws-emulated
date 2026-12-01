@@ -820,7 +820,7 @@ impl Tasks {
             {
                 // Finish partial log lines before the same container starts a
                 // new run. Native timestamps make retry after a crash safe.
-                logs::sync(self, &definitions[index], name, true).await?;
+                logs::sync(self, &task, &definitions[index], name, value, true).await?;
                 if !self.store.lock()?.query_row("SELECT json_extract(document,'$.desiredStatus')='STOPPED' FROM ecs_tasks WHERE arn=?1", [&arn], |r| r.get::<_, bool>(0))? {
                     self.command(&["start".into(), name.clone()]).await?;
                     state = self.inspect(name, &arn).await?;
@@ -1021,8 +1021,10 @@ impl Tasks {
             {
                 logs::sync(
                     self,
+                    &task,
                     container,
                     name,
+                    value,
                     stopped || value["State"]["Status"] == "exited",
                 )
                 .await?;
@@ -1095,7 +1097,7 @@ impl Tasks {
         if let Some(check) = container.get("healthCheck") {
             config["Healthcheck"] = health::docker(check);
         }
-        if container.get("logConfiguration").is_some() {
+        if cfg!(feature = "logs") || container.get("logConfiguration").is_some() {
             let size = container["logConfiguration"]["options"]["max-buffer-size"]
                 .as_str()
                 .unwrap_or("10m");

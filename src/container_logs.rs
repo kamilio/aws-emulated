@@ -20,6 +20,7 @@ pub(crate) struct Source {
     ctx: Context,
     group: String,
     stream: String,
+    recreate_destination: bool,
     reading: Mutex<()>,
 }
 impl Source {
@@ -42,6 +43,7 @@ impl Source {
             ctx,
             group,
             stream,
+            recreate_destination: true,
             reading: Mutex::new(()),
         }))
     }
@@ -50,6 +52,7 @@ impl Source {
         store: Arc<Store>,
         container: &str,
         table: &'static str,
+        recreate_destination: bool,
     ) -> Result<Option<Arc<Self>>, Error> {
         let row: Option<(String, String, String, String)> = store
             .lock()?
@@ -76,6 +79,7 @@ impl Source {
                 },
                 group,
                 stream,
+                recreate_destination,
                 reading: Mutex::new(()),
             })
         }))
@@ -342,9 +346,9 @@ impl Source {
         if events.is_empty() {
             return Ok(());
         }
-        // ECS provisions its configured destination before starting the writer.
-        // Lambda recreates its managed destination on demand.
-        if self.table != "ecs_log_sources" {
+        // Automatic destinations are recreated with the events and checkpoint.
+        // Explicit ECS destinations retain their configured creation policy.
+        if self.recreate_destination {
             for (action, input) in [
                 ("CreateLogGroup", json!({"logGroupName":self.group})),
                 (
