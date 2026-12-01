@@ -4,6 +4,7 @@ mod data_key_pair;
 mod encryption;
 mod grants;
 mod import;
+mod listing;
 mod mac;
 mod mldsa;
 mod rotation;
@@ -152,22 +153,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
             let size = number(input, "NumberOfBytes", 32, 1, 1024)?;
             json!({"Plaintext":STANDARD.encode(random(size as usize)?)})
         }
-        "ListKeys" => {
-            let mut statement = tx.prepare(
-                "SELECT id,metadata FROM kms_keys WHERE account=?1 AND region=?2 ORDER BY id",
-            )?;
-            let rows = statement
-                .query_map(params![ctx.account, ctx.region], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                })?
-                .collect::<Result<Vec<_>, _>>()?;
-            let mut keys = Vec::new();
-            for (id, metadata) in rows {
-                let metadata: Value = serde_json::from_str(&metadata)?;
-                keys.push(json!({"KeyId":id,"KeyArn":metadata["Arn"]}));
-            }
-            page("Keys", keys, input, 1000)?
-        }
+        "ListKeys" | "ListAliases" => listing::handle(&tx, ctx, action, input)?,
         "CreateAlias" | "UpdateAlias" | "DeleteAlias" => {
             let name = required(input, "AliasName")?;
             if !name.starts_with("alias/")
@@ -215,30 +201,6 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                 tx.execute("INSERT INTO kms_aliases(account,region,name,key_id,created,modified) VALUES(?1,?2,?3,?4,?5,?5) ON CONFLICT(account,region,name) DO UPDATE SET key_id=excluded.key_id,modified=excluded.modified",params![ctx.account,ctx.region,name,key.id,now()])?;
             }
             json!({})
-        }
-        "ListAliases" => {
-            let key = input["KeyId"]
-                .as_str()
-                .map(|id| load(&tx, ctx, id))
-                .transpose()?;
-            let key = key.as_ref().map(|key| key.id.as_str());
-            let mut statement=tx.prepare("SELECT name,key_id,created,modified FROM kms_aliases WHERE account=?1 AND region=?2 AND (?3 IS NULL OR key_id=?3) ORDER BY name")?;
-            let aliases=statement.query_map(params![ctx.account,ctx.region,key],|r|Ok(json!({"AliasName":r.get::<_,String>(0)?,"TargetKeyId":r.get::<_,String>(1)?,"CreationDate":r.get::<_,f64>(2)?,"LastUpdatedDate":r.get::<_,f64>(3)?})))?.collect::<Result<Vec<_>,_>>()?;
-            let aliases = aliases
-                .into_iter()
-                .map(|mut alias| {
-                    alias["AliasArn"] = json!(arn(
-                        ctx,
-                        "alias",
-                        alias["AliasName"]
-                            .as_str()
-                            .expect("alias name")
-                            .trim_start_matches("alias/")
-                    ));
-                    alias
-                })
-                .collect();
-            page("Aliases", aliases, input, 100)?
         }
         _ => {
             let mut key = load(&tx, ctx, required(input, "KeyId")?)?;
@@ -406,15 +368,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                     save(&tx, &key)?;
                     json!({})
                 }
-                "ListResourceTags" => page(
-                    "Tags",
-                    key.tags
-                        .iter()
-                        .map(|(k, v)| json!({"TagKey":k,"TagValue":v}))
-                        .collect(),
-                    input,
-                    50,
-                )?,
+                "ListResourceTags" => listing::tags(ctx, &key, input)?,
                 _ => return Err(Error::unsupported(action)),
             }
         }
@@ -885,28 +839,6 @@ fn add_tags(tags: &mut BTreeMap<String, String>, input: Option<&Value>) -> Resul
     }
     Ok(())
 }
-fn page(field: &str, values: Vec<Value>, input: &Value, max: i64) -> Result<Value, Error> {
-    let limit = number(input, "Limit", max.min(100), 1, max)? as usize;
-    let offset = match input["Marker"].as_str() {
-        None => 0,
-        Some(marker) => String::from_utf8(
-            STANDARD
-                .decode(marker)
-                .map_err(|_| Error::new("InvalidMarkerException", "Invalid marker"))?,
-        )
-        .ok()
-        .and_then(|s| s.parse::<usize>().ok())
-        .filter(|offset| *offset < values.len())
-        .ok_or_else(|| Error::new("InvalidMarkerException", "Invalid marker"))?,
-    };
-    let truncated = offset + limit < values.len();
-    let mut result = json!({field:values.into_iter().skip(offset).take(limit).collect::<Vec<_>>(),"Truncated":truncated});
-    if truncated {
-        result["NextMarker"] = json!(STANDARD.encode((offset + limit).to_string()));
-    }
-    Ok(result)
-}
-
 #[cfg(any(
     feature = "s3",
     feature = "secretsmanager",

@@ -835,6 +835,7 @@ impl Store {
                 tags TEXT NOT NULL,
                 rotation TEXT NOT NULL
             );
+            CREATE INDEX IF NOT EXISTS kms_keys_by_scope ON kms_keys(account,region,id);
             CREATE INDEX IF NOT EXISTS kms_keys_expiring ON kms_keys(json_extract(metadata,'$.DeletionDate')) WHERE json_extract(metadata,'$.KeyState')='PendingDeletion';
             CREATE TABLE IF NOT EXISTS kms_key_materials (
                 key_id TEXT NOT NULL REFERENCES kms_keys(id) ON DELETE CASCADE,
@@ -867,6 +868,7 @@ impl Store {
                 modified REAL NOT NULL,
                 PRIMARY KEY(account,region,name)
             );
+            CREATE INDEX IF NOT EXISTS kms_aliases_by_key ON kms_aliases(account,region,key_id,name);
             CREATE TABLE IF NOT EXISTS kms_grants (
                 id TEXT PRIMARY KEY,
                 key_id TEXT NOT NULL REFERENCES kms_keys(id) ON DELETE CASCADE,
