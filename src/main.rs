@@ -130,7 +130,7 @@ enum Command {
 }
 
 struct App {
-    #[cfg_attr(not(feature = "s3"), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "s3", feature = "sns")), allow(dead_code))]
     services: Option<aws_mock::discovery::Discovery>,
     #[cfg(any(feature = "ec2", feature = "route53"))]
     dns_address: Option<SocketAddr>,
@@ -736,12 +736,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let Some(app) = app.upgrade() else {
                     break;
                 };
-                let worker_app = app.clone();
-                match tokio::task::spawn_blocking(move || {
-                    sns::deliver(&worker_app.store, &worker_app.endpoint)
-                })
-                .await
-                {
+                let result = if let Some(services) = &app.services {
+                    Ok(sns::deliver_discovered(&app.store, &app.endpoint, services).await)
+                } else {
+                    let worker_app = app.clone();
+                    tokio::task::spawn_blocking(move || {
+                        sns::deliver(&worker_app.store, &worker_app.endpoint)
+                    })
+                    .await
+                };
+                match result {
                     #[cfg(feature = "sqs")]
                     Ok(Ok(count)) if count > 0 => app.messages.notify_waiters(),
                     Ok(Ok(_)) => {}

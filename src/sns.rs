@@ -1,5 +1,9 @@
 //! Persistent SNS topics, subscriptions and local SQS/Lambda/Firehose deliveries.
+#[cfg(feature = "discovery")]
+mod discovered;
 mod filter;
+#[cfg(feature = "discovery")]
+pub use discovered::deliver as deliver_discovered;
 pub mod http;
 pub mod signing;
 use crate::{Context, Error, Store};
@@ -611,23 +615,7 @@ pub fn deliver(store: &Store, endpoint_url: &str) -> Result<usize, Error> {
     for (id, endpoint, document, attempts, subscription, chain_depth) in rows {
         let mut input: Value = serde_json::from_str(&document)?;
         let subscription: Value = serde_json::from_str(&subscription)?;
-        if let Some(version) = input
-            .as_object_mut()
-            .expect("delivery")
-            .remove("SignatureVersion")
-        {
-            let mut envelope: Value = serde_json::from_str(required(&input, "MessageBody")?)?;
-            signing::sign(
-                &tx,
-                endpoint_url,
-                version
-                    .as_str()
-                    .ok_or_else(|| invalid("Invalid signature version"))?,
-                required(&subscription, "Protocol")?,
-                &mut envelope,
-            )?;
-            input["MessageBody"] = json!(envelope.to_string());
-        }
+        sign_delivery(&tx, endpoint_url, &mut input, &subscription)?;
         tx.execute_batch("SAVEPOINT sns_delivery")?;
         let result = send(&tx, &endpoint, &input, &subscription, chain_depth);
         match result {
@@ -651,19 +639,7 @@ pub fn deliver(store: &Store, endpoint_url: &str) -> Result<usize, Error> {
                 {
                     let policy = parse_json(policy)?;
                     if let Some(target) = policy["deadLetterTargetArn"].as_str() {
-                        if target.ends_with(".fifo") {
-                            // A failed subscription is a separate delivery, even when several
-                            // subscriptions send the same publication to one FIFO dead-letter queue.
-                            input["MessageDeduplicationId"] = json!(format!("sns-delivery-{id}"));
-                            if input.get("MessageGroupId").is_none() {
-                                input["MessageGroupId"] = json!(format!("sns-delivery-{id}"));
-                            }
-                        } else {
-                            input
-                                .as_object_mut()
-                                .expect("delivery")
-                                .remove("MessageDeduplicationId");
-                        }
+                        dead_letter(&mut input, target, id, &subscription)?;
                         tx.execute_batch("SAVEPOINT sns_deadletter")?;
                         if crate::sqs::send_to_arn(&tx, target, &input).is_ok() {
                             tx.execute_batch("RELEASE sns_deadletter")?;
@@ -1234,4 +1210,60 @@ fn not_found() -> Error {
         status: axum::http::StatusCode::NOT_FOUND,
         details: serde_json::Map::new(),
     }
+}
+
+fn sign_delivery(
+    db: &Connection,
+    endpoint_url: &str,
+    input: &mut Value,
+    subscription: &Value,
+) -> Result<(), Error> {
+    if let Some(version) = input
+        .as_object_mut()
+        .expect("delivery")
+        .remove("SignatureVersion")
+    {
+        let mut envelope: Value = serde_json::from_str(required(&input, "MessageBody")?)?;
+        signing::sign(
+            db,
+            endpoint_url,
+            version
+                .as_str()
+                .ok_or_else(|| invalid("Invalid signature version"))?,
+            required(&subscription, "Protocol")?,
+            &mut envelope,
+        )?;
+        input["MessageBody"] = json!(envelope.to_string());
+    }
+    Ok(())
+}
+
+#[cfg(any(feature = "sqs", feature = "discovery"))]
+fn dead_letter(
+    input: &mut Value,
+    target: &str,
+    id: i64,
+    subscription: &Value,
+) -> Result<(), Error> {
+    if target.ends_with(".fifo") {
+        // Subscription identity prevents collisions between independent SNS stores
+        // that allocate the same local delivery ID and share a dead-letter queue.
+        let identity = format!(
+            "sns-delivery-{:x}",
+            Sha256::digest(format!(
+                "{}:{id}",
+                required(subscription, "SubscriptionArn")?
+            ))
+        );
+        input["MessageDeduplicationId"] = json!(identity);
+        if input.get("MessageGroupId").is_none() {
+            input["MessageGroupId"] = json!(identity);
+        }
+    } else {
+        input
+            .as_object_mut()
+            .expect("delivery")
+            .remove("MessageDeduplicationId");
+    }
+    Ok(())
 }

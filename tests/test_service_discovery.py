@@ -15,18 +15,22 @@ from test_s3_notifications import configuration, records
 
 @pytest.fixture
 def stack(tmp_path):
-    binaries = {name: os.environ.get('AWS_MOCK_' + name.upper() + '_BINARY') for name in ('s3', 'sqs')}
-    if not all(binaries.values()):
+    binaries = {name: os.environ.get('AWS_MOCK_' + name.upper() + '_BINARY') for name in ('s3', 'sqs', 'sns')}
+    if not all(binaries[name] for name in ('s3', 'sqs')):
         pytest.skip('Set AWS_MOCK_S3_BINARY and AWS_MOCK_SQS_BINARY to standalone executables')
     processes = []
     announcement = tmp_path / 'endpoints.json'
 
-    def start(service=None):
+    def start(service=None, include_sns=False):
+        if (include_sns or service == "sns") and not binaries["sns"]:
+            pytest.skip("Set AWS_MOCK_SNS_BINARY to a standalone SNS executable")
         published = tmp_path / service / "endpoint.json" if service else announcement
         command = ([binaries[service], "--bind", "127.0.0.1:0", "--data", str(tmp_path / service / "state.sqlite"),
                     "--endpoint-file", str(published), "--service-endpoints", str(announcement)] if service else
                    [binaries["s3"], "stack", "--data-dir", str(tmp_path), "--service", "s3=" + binaries["s3"],
                     "--service", "sqs=" + binaries["sqs"]])
+        if include_sns:
+            command += ["--service", "sns=" + binaries["sns"]]
         with (tmp_path / 'stack.log').open('a') as output:
             process = subprocess.Popen(command,
                 stdout=output, stderr=output)
@@ -221,3 +225,184 @@ def test_remote_validation_releases_database_and_preserves_concurrent_bucket_set
     finally:
         release.set(); publish(root, endpoints)
         server.shutdown(); server.server_close(); thread.join(timeout=5)
+
+
+def test_three_independent_services_deliver_signed_s3_topic_notifications(stack):
+    from test_sns_signatures import verify
+    process, endpoints, root = stack(include_sns=True)
+    s3, sns, sqs = [client(endpoints[kind], kind) for kind in ('s3', 'sns', 'sqs')]
+    topic = sns.create_topic(Name='object-events', Attributes={'SignatureVersion': '2'})['TopicArn']
+    wrapped_url, wrapped_arn = queue(sqs, 'wrapped-events')
+    raw_url, raw_arn = queue(sqs, 'raw-events')
+    sns.subscribe(TopicArn=topic, Protocol='sqs', Endpoint=wrapped_arn)
+    sns.subscribe(TopicArn=topic, Protocol='sqs', Endpoint=raw_arn, Attributes={'RawMessageDelivery': 'true'})
+    attributes = {'kind': {'DataType': 'String', 'StringValue': 'probe'}, 'binary': {'DataType': 'Binary', 'BinaryValue': b'bytes'}}
+    message = sns.publish(TopicArn=topic, Message='probe', MessageAttributes=attributes)
+    raw = messages(sqs, raw_url)
+    assert len(raw) == 1 and raw[0]['Body'] == 'probe' and raw[0]['MessageAttributes'] == attributes
+    wrapped = json.loads(messages(sqs, wrapped_url)[0]['Body']); verify(wrapped)
+    assert wrapped['MessageId'] == message['MessageId']
+    s3.create_bucket(Bucket='topic-events')
+    entry = {'Id': 'fanout', 'TopicArn': topic, 'Events': ['s3:ObjectCreated:*']}
+    s3.put_bucket_notification_configuration(Bucket='topic-events', NotificationConfiguration={'TopicConfigurations': [entry]})
+    assert json.loads(messages(sqs, raw_url)[0]['Body'])['Event'] == 's3:TestEvent'
+    wrapped = json.loads(messages(sqs, wrapped_url)[0]['Body']); verify(wrapped)
+    assert json.loads(wrapped['Message'])['Event'] == 's3:TestEvent'
+    s3.put_object(Bucket='topic-events', Key='first', Body=b'one')
+    assert records(sqs, raw_url)[0]['s3']['object']['key'] == 'first'
+    wrapped = json.loads(messages(sqs, wrapped_url)[0]['Body']); certificate = verify(wrapped)
+    assert json.loads(wrapped['Message'])['Records'][0]['s3']['object']['key'] == 'first'
+    with sqlite3.connect(root / 'sqs/state.sqlite') as db:
+        db.execute("CREATE TRIGGER unavailable BEFORE INSERT ON messages BEGIN SELECT RAISE(FAIL,'destination unavailable'); END")
+    s3.put_object(Bucket='topic-events', Key='pending-at-restart', Body=b'pending')
+    deadline = time.monotonic() + 10
+    while True:
+        with sqlite3.connect(root / 'sns/state.sqlite') as db:
+            pending = db.execute('SELECT count(*) FROM sns_deliveries').fetchone()[0]
+        if pending == 2: break
+        assert time.monotonic() < deadline
+        time.sleep(.05)
+    process.terminate(); assert process.wait(timeout=20) == 0
+    with sqlite3.connect(root / 'sqs/state.sqlite') as db: db.execute('DROP TRIGGER unavailable')
+    _, endpoints, _ = stack(include_sns=True)
+    s3, sqs = client(endpoints['s3'], 's3'), client(endpoints['sqs'], 'sqs')
+    wrapped_url = sqs.get_queue_url(QueueName='wrapped-events')['QueueUrl']
+    pending = json.loads(messages(sqs, wrapped_url)[0]['Body'])
+    assert json.loads(pending['Message'])['Records'][0]['s3']['object']['key'] == 'pending-at-restart'
+    assert verify(pending) == certificate
+    s3.put_object(Bucket='topic-events', Key='after-restart', Body=b'two')
+    wrapped = json.loads(messages(sqs, wrapped_url)[0]['Body'])
+    assert verify(wrapped) == certificate
+    assert json.loads(wrapped['Message'])['Records'][0]['s3']['object']['key'] == 'after-restart'
+    with sqlite3.connect(root / 'sns/state.sqlite') as db:
+        assert not db.execute("SELECT 1 FROM sqlite_master WHERE name IN ('queues','s3_buckets')").fetchone()
+
+
+def test_discovered_sns_fifo_order_filtering_and_acknowledgement_replay(stack):
+    _, endpoints, root = stack(include_sns=True)
+    sns, sqs = client(endpoints['sns'], 'sns'), client(endpoints['sqs'], 'sqs')
+    topic = sns.create_topic(Name='ordered.fifo', Attributes={'FifoTopic': 'true'})['TopicArn']
+    url, arn = queue(sqs, 'ordered.fifo')
+    sns.subscribe(TopicArn=topic, Protocol='sqs', Endpoint=arn, Attributes={
+        'RawMessageDelivery': 'true', 'FilterPolicyScope': 'MessageBody', 'FilterPolicy': '{"deliver":[true]}'})
+    with sqlite3.connect(root / 'sns/state.sqlite') as db:
+        db.execute("CREATE TRIGGER fail_ack BEFORE DELETE ON sns_deliveries BEGIN SELECT RAISE(FAIL,'source acknowledgement unavailable'); END")
+    sns.publish(TopicArn=topic, Message='{"deliver":false}', MessageGroupId='orders', MessageDeduplicationId='ignored')
+    for number in [1, 1, 2]:
+        sns.publish(TopicArn=topic, Message=json.dumps({'deliver': True, 'number': number}), MessageGroupId='orders', MessageDeduplicationId=str(number))
+    first = messages(sqs, url)
+    assert len(first) == 1 and json.loads(first[0]['Body'])['number'] == 1
+    assert messages(sqs, url, wait=1) == []  # Retry is deduplicated; later group members stay queued.
+    with sqlite3.connect(root / 'sns/state.sqlite') as db:
+        assert db.execute('SELECT count(*) FROM sns_deliveries').fetchone()[0] == 2
+        db.execute('DROP TRIGGER fail_ack')
+    second = messages(sqs, url)
+    assert len(second) == 1 and json.loads(second[0]['Body'])['number'] == 2
+    assert messages(sqs, url, wait=1) == []
+
+
+def test_discovered_sns_delivers_each_failed_subscription_to_shared_fifo_deadletter_queue(stack):
+    _, endpoints, _ = stack(include_sns=True)
+    sns, sqs = client(endpoints['sns'], 'sns'), client(endpoints['sqs'], 'sqs')
+    topic = sns.create_topic(Name='failed.fifo', Attributes={'FifoTopic': 'true'})['TopicArn']
+    url, arn = queue(sqs, 'deadletters.fifo')
+    for name in ['first-missing.fifo', 'second-missing.fifo']:
+        sns.subscribe(TopicArn=topic, Protocol='sqs', Endpoint=arn.rsplit(':', 1)[0] + ':' + name,
+            Attributes={'RawMessageDelivery': 'true', 'RedrivePolicy': json.dumps({'deadLetterTargetArn': arn})})
+    sns.publish(TopicArn=topic, Message='each subscription matters', MessageGroupId='orders', MessageDeduplicationId='one-publication')
+    received = messages(sqs, url, count=2, wait=20)
+    assert len(received) == 2
+    assert all(message['Body'] == 'each subscription matters' for message in received)
+    assert len({message['Attributes']['MessageDeduplicationId'] for message in received}) == 2
+
+
+def test_discovered_sns_routes_to_the_queue_account_and_region(stack):
+    _, endpoints, _ = stack(include_sns=True)
+    sns = client(endpoints['sns'], 'sns', account='111122223333', region='eu-west-1')
+    sqs = client(endpoints['sqs'], 'sqs', account='444455556666', region='eu-west-2')
+    topic = sns.create_topic(Name='scoped')['TopicArn']; url, arn = queue(sqs, 'scoped')
+    sns.subscribe(TopicArn=topic, Protocol='sqs', Endpoint=arn, Attributes={'RawMessageDelivery': 'true'})
+    sns.publish(TopicArn=topic, Message='cross-scope')
+    assert messages(sqs, url)[0]['Body'] == 'cross-scope'
+    assert client(endpoints['sqs'], 'sqs', account='111122223333', region='eu-west-1').list_queues().get('QueueUrls', []) == []
+
+
+@pytest.mark.parametrize('version', ['6.74.0', '5.100.0'])
+def test_terraform_independent_fanout_import_update_restart_and_destroy(stack, version):
+    import shutil
+    from pathlib import Path
+    terraform = shutil.which('terraform') or str(Path('.tools/terraform').resolve())
+    if not Path(terraform).is_file(): pytest.skip('Terraform is required')
+    process, endpoints, root = stack(include_sns=True)
+    work = root / 'terraform'; work.mkdir()
+    source = Path('tests/terraform/standalone-fanout/main.tf').read_text()
+    (work / 'main.tf').write_text(source.replace('= 6.74.0', '= ' + version))
+    shutil.copyfile('tests/terraform/provider-compatibility/' + version + '.lock.hcl', work / '.terraform.lock.hcl')
+    env = {**os.environ, 'TF_VAR_discovery_file': str(root / 'endpoints.json'), 'TMPDIR': str(Path('.work').resolve()), 'CHECKPOINT_DISABLE': '1'}
+
+    def run(*arguments):
+        result = subprocess.run([terraform, *arguments], cwd=work, env=env, capture_output=True, text=True, timeout=180)
+        assert result.returncode == 0, result.stdout + result.stderr
+        return result.stdout
+
+    def delivered(prefix):
+        sqs = client(endpoints['sqs'], 'sqs'); url = sqs.get_queue_url(QueueName='standalone-fanout')['QueueUrl']
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            for message in messages(sqs, url, wait=1):
+                envelope = json.loads(message['Body']); event = json.loads(envelope['Message'])
+                if event.get('Records') and unquote_plus(event['Records'][0]['s3']['object']['key']) == prefix + '/probe': return
+        raise AssertionError('Terraform object did not reach the independent queue through SNS')
+
+    run('init', '-input=false', '-no-color', '-lockfile=readonly')
+    run('apply', '-input=false', '-no-color', '-auto-approve')
+    assert 'No changes' in run('plan', '-input=false', '-no-color', '-detailed-exitcode')
+    delivered('development')
+    subscription = json.loads(run('output', '-json'))['subscription']['value']
+    run('state', 'rm', 'aws_s3_bucket_notification.events', 'aws_sns_topic_subscription.events')
+    run('import', '-input=false', '-no-color', 'aws_sns_topic_subscription.events', subscription)
+    run('import', '-input=false', '-no-color', 'aws_s3_bucket_notification.events', 'standalone-fanout')
+    # The AWS provider does not recover these two configuration-only defaults on import.
+    run('plan', '-input=false', '-no-color', '-out=import.plan')
+    plan = json.loads(run('show', '-json', 'import.plan'))
+    changed = [change for change in plan['resource_changes'] if change['change']['actions'] != ['no-op']]
+    assert len(changed) == 1 and changed[0]['address'] == 'aws_sns_topic_subscription.events'
+    assert changed[0]['change']['actions'] == ['update']
+    before, after = changed[0]['change']['before'], changed[0]['change']['after']
+    assert {key for key in before.keys() | after.keys() if before.get(key) != after.get(key)} == {'confirmation_timeout_in_minutes', 'endpoint_auto_confirms'}
+    run('apply', '-input=false', '-no-color', 'import.plan')
+    assert 'No changes' in run('plan', '-input=false', '-no-color', '-detailed-exitcode')
+    (work / 'settings.auto.tfvars.json').write_text('{"environment":"updated"}')
+    run('apply', '-input=false', '-no-color', '-auto-approve'); delivered('updated')
+    process.terminate(); assert process.wait(timeout=20) == 0
+    _, endpoints, _ = stack(include_sns=True)
+    assert 'No changes' in run('plan', '-input=false', '-no-color', '-detailed-exitcode')
+    client(endpoints['s3'], 's3').put_object(Bucket='standalone-fanout', Key='updated/probe', Body=b'after restart')
+    delivered('updated')
+    # Restore the Terraform-managed object's content before checking the stable plan.
+    run('apply', '-input=false', '-no-color', '-auto-approve')
+    assert 'No changes' in run('plan', '-input=false', '-no-color', '-detailed-exitcode')
+    run('destroy', '-input=false', '-no-color', '-auto-approve')
+    assert client(endpoints['s3'], 's3').list_buckets()['Buckets'] == []
+    assert client(endpoints['sns'], 'sns').list_topics()['Topics'] == []
+    assert client(endpoints['sqs'], 'sqs').list_queues().get('QueueUrls', []) == []
+
+
+def test_independent_sns_stores_do_not_collide_in_a_shared_fifo_deadletter_queue(stack):
+    _, endpoints, root = stack('sqs')
+    publish(root, endpoints)
+    sqs = client(endpoints['sqs'], 'sqs'); url, arn = queue(sqs, 'shared.fifo')
+    for index in [1, 2]:
+        process, source, _ = stack('sns')
+        sns = client(source['sns'], 'sns')
+        topic = sns.create_topic(Name='same.fifo', Attributes={'FifoTopic': 'true'})['TopicArn']
+        sns.subscribe(TopicArn=topic, Protocol='sqs', Endpoint=arn.rsplit(':', 1)[0] + ':missing.fifo',
+            Attributes={'RawMessageDelivery': 'true', 'RedrivePolicy': json.dumps({'deadLetterTargetArn': arn})})
+        sns.publish(TopicArn=topic, Message='store-' + str(index), MessageGroupId='same', MessageDeduplicationId='same')
+        with sqlite3.connect(root / 'sns/state.sqlite') as db:
+            assert db.execute('SELECT id FROM sns_deliveries').fetchone()[0] == 1
+            db.execute('UPDATE sns_deliveries SET attempts=4,available=0')
+        received = messages(sqs, url, wait=20)
+        assert len(received) == 1 and received[0]['Body'] == 'store-' + str(index)
+        process.terminate(); assert process.wait(timeout=10) == 0
+        (root / 'sns').rename(root / ('sns-store-' + str(index)))

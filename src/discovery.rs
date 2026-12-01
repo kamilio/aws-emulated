@@ -23,13 +23,7 @@ impl Discovery {
     }
 
     // Resolve each request again: independently restarted services can change ports.
-    pub async fn json(
-        &self,
-        ctx: &Context,
-        service: &str,
-        target: &str,
-        input: &Value,
-    ) -> Result<Value, Error> {
+    fn request(&self, ctx: &Context, service: &str) -> Result<reqwest::RequestBuilder, Error> {
         let bytes = std::fs::read(&self.path).map_err(|error| {
             if error.kind() == std::io::ErrorKind::NotFound {
                 Error::new(
@@ -60,12 +54,23 @@ impl Discovery {
                 "Service discovery requires a loopback HTTP origin",
             ));
         }
-        let response = self.client.post(endpoint)
+        Ok(self.client.post(endpoint).header("authorization", format!("AWS4-HMAC-SHA256 Credential={}/19700101/{}/{service}/aws4_request, SignedHeaders=host, Signature=local", ctx.account, ctx.region)))
+    }
+
+    pub async fn json(
+        &self,
+        ctx: &Context,
+        service: &str,
+        target: &str,
+        input: &Value,
+    ) -> Result<Value, Error> {
+        let response = self
+            .request(ctx, service)?
             .header("content-type", "application/x-amz-json-1.0")
             .header("x-amz-target", target)
-            // The local AWS wire protocol selects account/region from the credential scope.
-            .header("authorization", format!("AWS4-HMAC-SHA256 Credential={}/19700101/{}/{service}/aws4_request, SignedHeaders=host, Signature=local", ctx.account, ctx.region))
-            .json(input).send().await
+            .json(input)
+            .send()
+            .await
             .map_err(|error| Error::internal(format!("Calling local {service}: {error}")))?;
         let status = response.status();
         let body: Value = response.json().await.map_err(|error| {
@@ -88,5 +93,89 @@ impl Discovery {
             return Err(error);
         }
         Ok(body)
+    }
+
+    /// Call an AWS Query API, retaining its XML response.
+    pub async fn query(
+        &self,
+        ctx: &Context,
+        service: &str,
+        input: &[(&str, &str)],
+    ) -> Result<String, Error> {
+        let response = self
+            .request(ctx, service)?
+            .form(input)
+            .send()
+            .await
+            .map_err(|error| Error::internal(format!("Calling local {service}: {error}")))?;
+        let status = response.status();
+        let body = response.text().await.map_err(|error| {
+            Error::internal(format!("Reading local {service} response: {error}"))
+        })?;
+        let document = roxmltree::Document::parse(&body).map_err(|error| {
+            Error::internal(format!("Invalid local {service} response: {error}"))
+        })?;
+        if !status.is_success() {
+            let field = |name| {
+                document
+                    .descendants()
+                    .find(|node| node.has_tag_name(name))
+                    .and_then(|node| node.text())
+            };
+            let mut error = Error::new(
+                field("Code").unwrap_or("InternalError"),
+                field("Message").unwrap_or("Local service request failed"),
+            );
+            error.status = status;
+            return Err(error);
+        }
+        Ok(body)
+    }
+
+    #[cfg(any(feature = "s3", feature = "sns"))]
+    pub(crate) async fn queue(&self, arn: &str) -> Result<(Context, String), Error> {
+        let parts: Vec<_> = arn.split(':').collect();
+        if parts.len() != 6
+            || parts[0] != "arn"
+            || parts[2] != "sqs"
+            || parts[4].len() != 12
+            || !parts[4].bytes().all(|byte| byte.is_ascii_digit())
+            || parts[3].is_empty()
+            || parts[5].is_empty()
+        {
+            return Err(Error::new("InvalidParameterValue", "Invalid SQS queue ARN"));
+        }
+        let ctx = Context {
+            account: parts[4].into(),
+            region: parts[3].into(),
+            endpoint: String::new(),
+            identity: None,
+            access_key: String::new(),
+        };
+        if parts[1] != ctx.partition() {
+            return Err(Error::new("InvalidParameterValue", "Invalid SQS partition"));
+        }
+        let result = self
+            .json(
+                &ctx,
+                "sqs",
+                "AmazonSQS.GetQueueUrl",
+                &serde_json::json!({"QueueName":parts[5],"QueueOwnerAWSAccountId":parts[4]}),
+            )
+            .await?;
+        let url = result["QueueUrl"]
+            .as_str()
+            .ok_or_else(|| Error::internal("SQS did not return a queue URL"))?
+            .to_owned();
+        Ok((ctx, url))
+    }
+
+    #[cfg(any(feature = "s3", feature = "sns"))]
+    pub(crate) async fn send_queue(&self, arn: &str, input: &Value) -> Result<Value, Error> {
+        let (ctx, url) = self.queue(arn).await?;
+        let mut input = input.clone();
+        input["QueueUrl"] = Value::String(url);
+        self.json(&ctx, "sqs", "AmazonSQS.SendMessage", &input)
+            .await
     }
 }

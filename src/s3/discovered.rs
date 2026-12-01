@@ -71,13 +71,12 @@ pub async fn handle(
         let validation = async {
             // Resolve every destination before sending any test messages. A missing
             // second queue must not alter the bucket or send a test to the first.
-            let mut queues = Vec::new();
             for target in &targets {
-                queues.push(queue_url(services, &ctx, &target.arn).await?);
+                validate(services, &ctx, &target.arn).await?;
             }
             let test = json!({"Service":"Amazon S3","Event":"s3:TestEvent","Time":timestamp(now()),"Bucket":bucket,"RequestId":uuid::Uuid::new_v4().to_string(),"HostId":"local"}).to_string();
-            for queue in queues {
-                send(services, &ctx, &queue, &test).await?;
+            for target in &targets {
+                send(services, &ctx, &target.arn, &test).await?;
             }
             Ok::<_, Error>(())
         }.await;
@@ -99,49 +98,71 @@ pub async fn handle(
     dispatch(store, &ctx, method, uri, &headers, &body).unwrap_or_else(error_response)
 }
 
-async fn queue_url(services: &Discovery, ctx: &Context, arn: &str) -> Result<String, Error> {
+fn destination<'a>(ctx: &Context, arn: &'a str) -> Result<&'a str, Error> {
     let parts: Vec<_> = arn.split(':').collect();
-    if parts.len() != 6 || parts[2] != "sqs" {
+    if !matches!(parts.get(2), Some(&"sqs" | &"sns")) {
         return Err(Error::new(
             "ServiceDisabled",
-            "Remote notification delivery currently requires SQS",
+            "Remote notification delivery currently requires SQS or SNS",
         ));
     }
-    if parts[0] != "arn"
+    if parts.len() != 6
+        || parts[0] != "arn"
         || parts[1] != ctx.partition()
         || parts[3] != ctx.region
         || parts[4] != ctx.account
     {
         return Err(invalid("Invalid notification destination scope"));
     }
-    let result = services
-        .json(
-            ctx,
-            "sqs",
-            "AmazonSQS.GetQueueUrl",
-            &json!({"QueueName":parts[5],"QueueOwnerAWSAccountId":parts[4]}),
-        )
-        .await?;
-    result["QueueUrl"]
-        .as_str()
-        .map(str::to_owned)
-        .ok_or_else(|| Error::internal("SQS did not return a queue URL"))
+    Ok(parts[2])
 }
 
-async fn send(
-    services: &Discovery,
-    ctx: &Context,
-    queue: &str,
-    document: &str,
-) -> Result<(), Error> {
-    services
-        .json(
-            ctx,
-            "sqs",
-            "AmazonSQS.SendMessage",
-            &json!({"QueueUrl":queue,"MessageBody":document}),
-        )
-        .await?;
+async fn validate(services: &Discovery, ctx: &Context, arn: &str) -> Result<(), Error> {
+    match destination(ctx, arn)? {
+        "sqs" => {
+            services.queue(arn).await?;
+        }
+        "sns" => {
+            services
+                .query(
+                    ctx,
+                    "sns",
+                    &[
+                        ("Action", "GetTopicAttributes"),
+                        ("Version", "2010-03-31"),
+                        ("TopicArn", arn),
+                    ],
+                )
+                .await?;
+        }
+        _ => unreachable!(),
+    }
+    Ok(())
+}
+
+async fn send(services: &Discovery, ctx: &Context, arn: &str, document: &str) -> Result<(), Error> {
+    match destination(ctx, arn)? {
+        "sqs" => {
+            services
+                .send_queue(arn, &json!({"MessageBody":document}))
+                .await?;
+        }
+        "sns" => {
+            services
+                .query(
+                    ctx,
+                    "sns",
+                    &[
+                        ("Action", "Publish"),
+                        ("Version", "2010-03-31"),
+                        ("TopicArn", arn),
+                        ("Message", document),
+                    ],
+                )
+                .await?;
+        }
+        _ => unreachable!(),
+    }
     Ok(())
 }
 
@@ -174,11 +195,7 @@ pub async fn deliver(store: &Store, services: &Discovery) -> Result<usize, Error
             identity: None,
             access_key: String::new(),
         };
-        let result = async {
-            let queue = queue_url(services, &ctx, &target).await?;
-            send(services, &ctx, &queue, &document).await
-        }
-        .await;
+        let result = send(services, &ctx, &target, &document).await;
         match result {
             Ok(()) => {
                 store
