@@ -45,18 +45,22 @@ pub async fn invoke(
     let id = uuid::Uuid::new_v4().to_string();
     let result = async {
         if body.len()>LIMIT { return Err(failure(StatusCode::PAYLOAD_TOO_LARGE,"Request exceeds 10 MiB")); }
-        let path = uri.path().strip_prefix("/_aws/apigateway/").ok_or_else(missing)?;
+        let floci = uri.path().starts_with("/execute-api/");
+        let path = uri.path().strip_prefix("/_aws/apigateway/").or_else(|| uri.path().strip_prefix("/execute-api/")).ok_or_else(missing)?;
         let (api_id,raw_path) = path.split_once('/').map(|(id,_)|(id,&path[id.len()..])).unwrap_or((path,"/"));
         let (ctx,stage,snapshot,current_api) = {
             let db = store.lock()?;
             let row: (String,String,String) = db.query_row("SELECT account,region,document FROM apigateway_apis WHERE id=?1",[api_id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?.ok_or_else(missing)?;
             let first = percent_encoding::percent_decode_str(raw_path[1..].split('/').next().unwrap_or_default()).decode_utf8().map_err(|_|invalid("Invalid path"))?;
-            let stage = match resource(&db,api_id,"stages",&first) { Ok(v)=>v, Err(e) if e.status == StatusCode::NOT_FOUND => resource(&db,api_id,"stages","$default")?, Err(e)=>return Err(e) };
+            let stage = match resource(&db,api_id,"stages",&first) { Ok(v)=>v, Err(e) if !floci && e.status == StatusCode::NOT_FOUND => resource(&db,api_id,"stages","$default")?, Err(e)=>return Err(e) };
             let deployment = stage["deploymentId"].as_str().ok_or_else(missing)?;
             let snapshot: String = db.query_row("SELECT snapshot FROM apigateway_resources WHERE api=?1 AND kind='deployments' AND id=?2",params![api_id,deployment],|r|r.get(0)).optional()?.ok_or_else(missing)?;
             (Context{account:row.0,region:row.1,endpoint:endpoint.into(),identity:None,access_key:String::new()},stage,serde_json::from_str::<Value>(&snapshot)?,serde_json::from_str::<Value>(&row.2)?)
         };
         if current_api["disableExecuteApiEndpoint"] == true { return Err(failure(StatusCode::FORBIDDEN,"Forbidden")); }
+        let raw_path = if floci && stage["stageName"] == "$default" {
+            raw_path[1..].find('/').map(|i| &raw_path[i+1..]).unwrap_or("/")
+        } else { raw_path };
         let route_path = if stage["stageName"] == "$default" { raw_path } else { raw_path[1..].find('/').map(|i|&raw_path[i+1..]).unwrap_or("/") };
         let cors = snapshot["api"].get("corsConfiguration");
         if *method == Method::OPTIONS && headers.contains_key("access-control-request-method") && let Some(cors) = cors {

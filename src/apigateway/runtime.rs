@@ -30,7 +30,8 @@ fn execute_host(headers: &HeaderMap) -> Option<(&str, &str)> {
     (!api.is_empty() && !region.is_empty()).then_some((api, region))
 }
 fn location<'a>(uri: &'a Uri, headers: &'a HeaderMap) -> Result<(&'a str, String, &'a str), Error> {
-    let (aid, path) = if let Some(path) = uri.path().strip_prefix("/_aws/apigateway-rest/") {
+    let (aid, path) = if let Some(path) = uri.path().strip_prefix("/_aws/apigateway-rest/")
+        .or_else(|| uri.path().strip_prefix("/execute-api/")) {
         path.split_once('/').ok_or_else(forbidden)?
     } else if let Some(path) = uri.path().strip_prefix("/restapis/") {
         let (aid, path) = path.split_once('/').ok_or_else(forbidden)?;

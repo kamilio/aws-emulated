@@ -1204,8 +1204,44 @@ async fn dispatch(
     if let Some(response) = ec2::instances::seed(&app, &method, &uri, &body).await {
         return response;
     }
+    #[cfg(any(feature = "apigateway", feature = "apigatewayv2"))]
+    let floci_api = if let Some(_path) = uri.path().strip_prefix("/execute-api/") {
+        // This alias is also a legal S3 bucket/object prefix. Keep signed S3
+        // traffic on its own route, including presigned v2 and v4 requests.
+        let query = url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes());
+        let s3 = headers.get("authorization").and_then(|v| v.to_str().ok()).is_some_and(|v| {
+            v.starts_with("AWS ") || v.split("Credential=").nth(1).and_then(|v| v.split('/').nth(3)) == Some("s3")
+        }) || query.clone().any(|(key, value)| key == "X-Amz-Credential" && value.split('/').nth(3) == Some("s3"))
+            && query.clone().any(|(key, _)| key == "X-Amz-Signature")
+            || query.clone().any(|(key, _)| key == "AWSAccessKeyId")
+                && query.clone().any(|(key, _)| key == "Signature")
+                && query.clone().any(|(key, _)| key == "Expires");
+        if s3 {
+            None
+        } else {
+            #[cfg(feature = "apigatewayv2")]
+            let http = {
+                let db = match app.store.lock() {
+                    Ok(db) => db,
+                    Err(error) => return error.json_response(),
+                };
+                match db.query_row("SELECT EXISTS(SELECT 1 FROM apigateway_apis WHERE id=?1)",
+                    [_path.split('/').next().unwrap_or_default()], |row| row.get::<_, bool>(0)) {
+                    Ok(found) => found,
+                    Err(error) => return aws_mock::Error::from(error).json_response(),
+                }
+            };
+            #[cfg(not(feature = "apigatewayv2"))]
+            let http = false;
+            Some(http)
+        }
+    } else {
+        None
+    };
     #[cfg(feature = "apigateway")]
-    if aws_mock::apigateway::is_invocation(&uri, &headers) {
+    if floci_api == Some(false)
+        || !uri.path().starts_with("/execute-api/") && aws_mock::apigateway::is_invocation(&uri, &headers)
+    {
         return aws_mock::apigateway::invoke(
             &app.store,
             #[cfg(feature = "sqs")]
@@ -1222,7 +1258,10 @@ async fn dispatch(
         .await;
     }
     #[cfg(feature = "apigatewayv2")]
-    if uri.path().starts_with("/_aws/apigateway/") {
+    if uri.path().starts_with("/_aws/apigateway/")
+        || floci_api == Some(true)
+        || cfg!(not(feature = "apigateway")) && floci_api.is_some()
+    {
         return aws_mock::apigatewayv2::invoke(
             &app.store,
             #[cfg(feature = "ecs")]

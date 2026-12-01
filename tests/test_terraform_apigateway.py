@@ -26,6 +26,8 @@ def test_terraform_rest_api_import_update_restart_destroy(emulator, tmp_path, ba
     assert requests.post(first['endpoint']+'/orders/a%25b?query=one&query=two',timeout=10).json()['path']=='/development/orders/a%25b?query=one&query=two'
     assert 'No changes' in run('plan','-detailed-exitcode')
     aid,rid=first['api'],first['resource']
+    alias=endpoint+f'/execute-api/{aid}/release'
+    assert requests.post(alias+'/orders/a%25b?query=one&query=two',timeout=10).json()['path']=='/development/orders/a%25b?query=one&query=two'
     for resource,identifier in [('aws_api_gateway_rest_api.application',aid),('aws_api_gateway_resource.proxy',aid+'/'+rid),('aws_api_gateway_method.proxy',aid+'/'+rid+'/ANY'),('aws_api_gateway_integration.backend',aid+'/'+rid+'/ANY'),('aws_api_gateway_deployment.release',aid+'/'+first['deployment']),('aws_api_gateway_stage.release',aid+'/release')]:
         subprocess.run([terraform,'state','rm',resource],cwd=work,check=True,capture_output=True)
         imported=subprocess.run([terraform,'import','-input=false','-no-color',*variables,resource,identifier],cwd=work,text=True,capture_output=True,timeout=120)
@@ -40,6 +42,7 @@ def test_terraform_rest_api_import_update_restart_destroy(emulator, tmp_path, ba
     process.kill();process.wait(timeout=10);start(emulator)
     assert 'No changes' in run('plan','-detailed-exitcode')
     assert requests.get(second['endpoint']+'/after-restart',timeout=10).json()['path']=='/staging/after-restart'
+    assert requests.get(alias+'/after-restart',timeout=10).json()['path']=='/staging/after-restart'
     run('destroy','-auto-approve')
     assert client(endpoint,'apigateway').get_rest_apis()['items']==[]
     assert requests.get(second['endpoint']+'/after-delete',timeout=10).status_code==403
