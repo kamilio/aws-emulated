@@ -323,6 +323,10 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                     let mut rotation = key.rotation.clone();
                     if key.metadata["KeyState"] == "PendingDeletion" {
                         rotation["KeyRotationEnabled"] = json!(false);
+                        rotation
+                            .as_object_mut()
+                            .expect("rotation")
+                            .remove("NextRotationDate");
                     }
                     if key.metadata["KeySpec"] != "SYMMETRIC_DEFAULT"
                         || key.metadata["Origin"] == "EXTERNAL"
@@ -340,8 +344,14 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                     usable(&key)?;
                     key.rotation["KeyRotationEnabled"] = json!(action == "EnableKeyRotation");
                     if action == "EnableKeyRotation" {
-                        key.rotation["RotationPeriodInDays"] =
-                            json!(number(input, "RotationPeriodInDays", 365, 90, 2560)?);
+                        let period = number(input, "RotationPeriodInDays", 365, 90, 2560)?;
+                        key.rotation["RotationPeriodInDays"] = json!(period);
+                        key.rotation["NextRotationDate"] = json!(now() + period as f64 * 86400.);
+                    } else {
+                        key.rotation
+                            .as_object_mut()
+                            .expect("rotation")
+                            .remove("NextRotationDate");
                     }
                     save(&tx, &key)?;
                     json!({})
@@ -451,6 +461,7 @@ fn load(db: &Connection, ctx: &Context, id: &str) -> Result<Key, Error> {
         rotation: serde_json::from_str(&row.4)?,
     };
     import::expire(db, &mut key)?;
+    rotation::automatic(db, &mut key)?;
     Ok(key)
 }
 

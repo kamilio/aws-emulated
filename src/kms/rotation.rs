@@ -48,8 +48,10 @@ pub(super) fn select_material(db: &Connection, key: &mut Key, blob: &[u8]) -> Re
     Ok(())
 }
 
-fn rotate(db: &Connection, key: &mut Key) -> Result<(), Error> {
-    customer_key(key)?;
+fn rotate(db: &Connection, key: &mut Key, kind: &str) -> Result<(), Error> {
+    if kind == "ON_DEMAND" {
+        customer_key(key)?;
+    }
     usable(key)?;
     if key.metadata["KeySpec"] != "SYMMETRIC_DEFAULT" {
         return Err(Error::new(
@@ -68,7 +70,7 @@ fn rotate(db: &Connection, key: &mut Key) -> Result<(), Error> {
         [&key.id],
         |r| r.get(0),
     )?;
-    if count >= 25 {
+    if kind == "ON_DEMAND" && count >= 25 {
         return Err(Error::new(
             "LimitExceededException",
             "The key has reached its 25 on-demand rotations",
@@ -84,10 +86,17 @@ fn rotate(db: &Connection, key: &mut Key) -> Result<(), Error> {
     let material = random(32)?;
     let id = hex(&fingerprint(&key.id, &material));
     let date = now();
-    db.execute("INSERT INTO kms_key_materials(key_id,sequence,material_id,material,rotated,rotation_type) VALUES(?1,?2,?3,?4,?5,'ON_DEMAND')", params![key.id,sequence,id,material,date])?;
+    db.execute("INSERT INTO kms_key_materials(key_id,sequence,material_id,material,rotated,rotation_type) VALUES(?1,?2,?3,?4,?5,?6)", params![key.id,sequence,id,material,date,kind])?;
     key.material = material;
     key.metadata["CurrentKeyMaterialId"] = json!(id);
-    key.rotation["OnDemandRotationStartDate"] = json!(date);
+    if kind == "ON_DEMAND" {
+        key.rotation["OnDemandRotationStartDate"] = json!(date);
+    } else {
+        let period = key.rotation["RotationPeriodInDays"]
+            .as_f64()
+            .unwrap_or(365.);
+        key.rotation["NextRotationDate"] = json!(date + period * 86400.);
+    }
     db.execute(
         "UPDATE kms_keys SET material=?2,metadata=?3,rotation=?4 WHERE id=?1",
         params![
@@ -98,6 +107,48 @@ fn rotate(db: &Connection, key: &mut Key) -> Result<(), Error> {
         ],
     )?;
     Ok(())
+}
+
+// Key access is the synchronization point for due rotations, including service consumers.
+// The savepoint also protects callers that hold a connection without an outer transaction.
+pub(super) fn automatic(db: &Connection, key: &mut Key) -> Result<(), Error> {
+    if key.metadata["Origin"] != "AWS_KMS"
+        || key.metadata["KeySpec"] != "SYMMETRIC_DEFAULT"
+        || key.metadata["KeyState"] != "Enabled"
+        || key.rotation["KeyRotationEnabled"] != true
+    {
+        return Ok(());
+    }
+    let due = match key.rotation["NextRotationDate"].as_f64() {
+        Some(date) => date,
+        None => {
+            let period = key.rotation["RotationPeriodInDays"]
+                .as_f64()
+                .unwrap_or(365.);
+            let due = key.metadata["CreationDate"].as_f64().unwrap_or_else(now) + period * 86400.;
+            key.rotation["NextRotationDate"] = json!(due);
+            if due > now() {
+                db.execute(
+                    "UPDATE kms_keys SET rotation=?2 WHERE id=?1",
+                    params![key.id, key.rotation.to_string()],
+                )?;
+            }
+            due
+        }
+    };
+    if due > now() {
+        return Ok(());
+    }
+    db.execute_batch("SAVEPOINT kms_automatic_rotation")?;
+    let result = (|| {
+        rotate(db, key, "AUTOMATIC")?;
+        db.execute_batch("RELEASE SAVEPOINT kms_automatic_rotation")?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = db.execute_batch("ROLLBACK TO SAVEPOINT kms_automatic_rotation; RELEASE SAVEPOINT kms_automatic_rotation");
+    }
+    result
 }
 
 pub(super) fn handle(
@@ -118,7 +169,7 @@ pub(super) fn handle(
     }
     if action == "RotateKeyOnDemand" {
         let mut key = load(db, ctx, id)?;
-        rotate(db, &mut key)?;
+        rotate(db, &mut key, "ON_DEMAND")?;
         return Ok(json!({"KeyId":key.metadata["Arn"]}));
     }
     let include = match input.get("IncludeKeyMaterial") {
