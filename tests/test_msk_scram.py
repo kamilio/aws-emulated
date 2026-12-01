@@ -28,11 +28,11 @@ def authenticated(endpoints, state, username='developer', password='local-scram-
     return config
 
 
-def create_secret(endpoint, username='developer', password='local-scram-password', name=None, encrypted=True):
+def create_secret(endpoint, username='developer', password='local-scram-password', name=None, encrypted=True, kms_endpoint=None):
     secrets = client('secretsmanager', endpoint)
     kwargs = {}
     if encrypted:
-        kwargs['KmsKeyId'] = client('kms', endpoint).create_key()['KeyMetadata']['Arn']
+        kwargs['KmsKeyId'] = client('kms', kms_endpoint or endpoint).create_key()['KeyMetadata']['Arn']
     return secrets.create_secret(Name=name or 'AmazonMSK_' + uuid.uuid4().hex,
         SecretString=json.dumps({'username': username, 'password': password}), **kwargs)['ARN']
 

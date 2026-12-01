@@ -77,13 +77,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
         "BatchGetSecretValue" => batch::get(&tx, ctx, input)?,
         "CreateSecret" => {
             let name = required(input, "Name")?;
-            if name.len() > 512
-                || !name
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || b"/_+=.@-".contains(&c))
-            {
-                return Err(invalid("Invalid secret name"));
-            }
+            validate_name(name)?;
             if tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM secrets WHERE account=?1 AND region=?2 AND name=?3)",
                 params![ctx.account, ctx.region, name],
@@ -101,22 +95,8 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                     "A secret with this name already exists",
                 ));
             }
-            let arn = format!(
-                "arn:{}:secretsmanager:{}:{}:secret:{}-{}",
-                ctx.partition(),
-                ctx.region,
-                ctx.account,
-                name,
-                &uuid::Uuid::new_v4().simple().to_string()[..6]
-            );
-            let mut secret = json!({"ARN":arn,"Name":name,"CreatedDate":now(),"LastChangedDate":now(),"Tags":[]});
-            if let Some(description) = input.get("Description") {
-                validate_description(description)?;
-                secret["Description"] = description.clone();
-            }
-            if let Some(tags) = input.get("Tags") {
-                secret["Tags"] = parse_tags(tags)?;
-            }
+            let mut secret = new_secret(ctx, input)?;
+            let arn = required(&secret, "ARN")?.to_owned();
             if let Some(id) = input.get("KmsKeyId") {
                 secret["KmsKeyId"] = json!(resolve_key(
                     &tx,
@@ -893,12 +873,41 @@ fn move_stage(values: &mut BTreeMap<String, Value>, stage: &str, to: Option<&str
         value["VersionStages"] = json!(labels);
     }
 }
-fn put_version(
-    db: &Connection,
-    ctx: &Context,
-    secret: &mut Value,
-    input: &Value,
-) -> Result<Value, Error> {
+fn validate_name(name: &str) -> Result<(), Error> {
+    if name.len() > 512
+        || !name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"/_+=.@-".contains(&c))
+    {
+        return Err(invalid("Invalid secret name"));
+    }
+    Ok(())
+}
+
+fn new_secret(ctx: &Context, input: &Value) -> Result<Value, Error> {
+    let name = required(input, "Name")?;
+    validate_name(name)?;
+    let arn = format!(
+        "arn:{}:secretsmanager:{}:{}:secret:{}-{}",
+        ctx.partition(),
+        ctx.region,
+        ctx.account,
+        name,
+        &uuid::Uuid::new_v4().simple().to_string()[..6]
+    );
+    let mut secret =
+        json!({"ARN":arn,"Name":name,"CreatedDate":now(),"LastChangedDate":now(),"Tags":[]});
+    if let Some(description) = input.get("Description") {
+        validate_description(description)?;
+        secret["Description"] = description.clone();
+    }
+    if let Some(tags) = input.get("Tags") {
+        secret["Tags"] = parse_tags(tags)?;
+    }
+    Ok(secret)
+}
+
+fn version_input(input: &Value) -> Result<(String, Value), Error> {
     let string = input.get("SecretString");
     let binary = input.get("SecretBinary");
     if string.is_some() == binary.is_some() {
@@ -935,6 +944,45 @@ fn put_version(
             "ClientRequestToken must contain 32 to 64 characters",
         ));
     }
+    let mut value = json!({});
+    for field in ["SecretString", "SecretBinary"] {
+        if let Some(data) = input.get(field) {
+            value[field] = data.clone();
+        }
+    }
+    Ok((id, value))
+}
+
+fn version_labels(input: &Value) -> Result<BTreeSet<String>, Error> {
+    if let Some(labels) = input.get("VersionStages") {
+        let labels = labels
+            .as_array()
+            .ok_or_else(|| invalid("VersionStages must be an array"))?;
+        if labels.is_empty() || labels.len() > 20 {
+            return Err(invalid("VersionStages requires 1 to 20 stages"));
+        }
+        labels
+            .iter()
+            .map(|stage| {
+                let stage = stage
+                    .as_str()
+                    .ok_or_else(|| invalid("Version stages must be strings"))?;
+                validate_stage(stage)?;
+                Ok(stage.to_owned())
+            })
+            .collect()
+    } else {
+        Ok(BTreeSet::from(["AWSCURRENT".into()]))
+    }
+}
+
+fn put_version(
+    db: &Connection,
+    ctx: &Context,
+    secret: &mut Value,
+    input: &Value,
+) -> Result<Value, Error> {
+    let (id, value) = version_input(input)?;
     let arn = required(secret, "ARN")?;
     let mut values = labeled_versions(db, arn)?;
     if !values.contains_key(&id)
@@ -944,40 +992,17 @@ fn put_version(
     }
     if let Some(existing) = values.get(&id) {
         let existing = read_value(db, ctx, arn, &id, existing)?;
-        if existing.get("SecretString") != string || existing.get("SecretBinary") != binary {
+        if existing != value {
             return Err(Error::new(
                 "ResourceExistsException",
                 "The version already exists with different secret data",
             ));
         }
     } else {
-        let labels = if let Some(labels) = input.get("VersionStages") {
-            let labels = labels
-                .as_array()
-                .ok_or_else(|| invalid("VersionStages must be an array"))?;
-            if labels.is_empty() || labels.len() > 20 {
-                return Err(invalid("VersionStages requires 1 to 20 stages"));
-            }
-            labels
-                .iter()
-                .map(|stage| {
-                    let stage = stage
-                        .as_str()
-                        .ok_or_else(|| invalid("Version stages must be strings"))?;
-                    validate_stage(stage)?;
-                    Ok(stage.to_owned())
-                })
-                .collect::<Result<BTreeSet<_>, Error>>()?
-        } else {
-            BTreeSet::from(["AWSCURRENT".into()])
-        };
-        let mut version = json!({"CreatedDate":now(),"VersionStages":[]});
-        if let Some(value) = string {
-            version["SecretString"] = value.clone();
-        }
-        if let Some(value) = binary {
-            version["SecretBinary"] = value.clone();
-        }
+        let labels = version_labels(input)?;
+        let mut version = value;
+        version["CreatedDate"] = json!(now());
+        version["VersionStages"] = json!([]);
         encrypt_value(db, ctx, secret, &id, &mut version)?;
         values.insert(id.clone(), version);
         for stage in labels {

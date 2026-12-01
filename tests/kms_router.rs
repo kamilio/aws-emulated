@@ -329,6 +329,10 @@ async fn embedded_secret_decryption_preserves_existing_large_ciphertext() {
     )
     .unwrap();
     assert_eq!(value["SecretString"], payload);
+    let encrypted = request(address, "AwsEmulatedKms.EncryptSecretValue", json!({"KeyId":key,"Plaintext":STANDARD.encode(serde_json::to_vec(&json!({"SecretString":payload})).unwrap()),"EncryptionContext":{"SecretARN":secret["ARN"],"SecretVersionId":secret["VersionId"]}})).await;
+    let decrypted = request(address, "AwsEmulatedKms.DecryptSecretValue", json!({"KeyId":key,"CiphertextBlob":encrypted["CiphertextBlob"],"EncryptionContext":{"SecretARN":secret["ARN"],"SecretVersionId":secret["VersionId"]}})).await;
+    assert_eq!(decrypted["Plaintext"], result["Plaintext"]);
+
     server.abort();
     assert!(server.await.unwrap_err().is_cancelled());
     std::fs::remove_dir_all(directory).unwrap();

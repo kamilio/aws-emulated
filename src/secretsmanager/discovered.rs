@@ -1,7 +1,7 @@
 use super::*;
 use crate::discovery::Discovery;
 
-/// Use discovered KMS for encrypted value reads when KMS is not compiled locally.
+/// Use discovered KMS for secret values when KMS is not compiled locally.
 /// Explicitly selected local KMS remains authoritative for combined deployments.
 pub async fn handle(
     store: &Store,
@@ -15,6 +15,9 @@ pub async fn handle(
     }
     let services = services.expect("discovery checked");
     match action {
+        "CreateSecret" | "PutSecretValue" | "UpdateSecret" => {
+            write(store, ctx, action, input, services).await
+        }
         "GetSecretValue" => get(store, ctx, input, services).await,
         "BatchGetSecretValue" => {
             let (ids, next) = {
@@ -58,44 +61,7 @@ async fn get(
             let db = store.lock()?;
             select_value(&db, ctx, input)?
         };
-        let value = if let Some(ciphertext) = version["KmsCiphertext"].as_str() {
-            let bytes = STANDARD
-                .decode(ciphertext)
-                .map_err(|_| Error::internal("Invalid stored secret ciphertext"))?;
-            let context = json!({"SecretARN":secret["ARN"],"SecretVersionId":id});
-            // Historical service ciphertext can exceed the public KMS API's 6 KiB
-            // limit. The scoped internal operation preserves those existing values.
-            let target = if bytes.len() > 6144 {
-                "AwsEmulatedKms.DecryptSecretValue"
-            } else {
-                "TrentService.Decrypt"
-            };
-            let result = services
-                .json(
-                    ctx,
-                    "kms",
-                    target,
-                    &json!({
-                        "KeyId":required(&version,"KmsKeyId")?,
-                        "CiphertextBlob":ciphertext,
-                        "EncryptionContext":context,
-                    }),
-                )
-                .await
-                .map_err(|error| Error::new("DecryptionFailure", error.message))?;
-            let plaintext = STANDARD
-                .decode(required(&result, "Plaintext")?)
-                .map_err(|_| Error::internal("Invalid KMS plaintext encoding"))?;
-            serde_json::from_slice(&plaintext)?
-        } else {
-            let mut value = json!({});
-            for field in ["SecretString", "SecretBinary"] {
-                if let Some(data) = version.get(field) {
-                    value[field] = data.clone();
-                }
-            }
-            value
-        };
+        let value = read_value(ctx, required(&secret, "ARN")?, &id, &version, services).await?;
         let mut db = store.lock()?;
         let tx = db.transaction()?;
         let (mut current, selected_id, selected) = select_value(&tx, ctx, input)?;
@@ -104,9 +70,7 @@ async fn get(
         // updates and concurrent reads are preserved without repeating KMS work.
         if current["ARN"] != secret["ARN"]
             || selected_id != id
-            || ["KmsKeyId", "KmsCiphertext", "SecretString", "SecretBinary"]
-                .iter()
-                .any(|field| selected[field] != version[field])
+            || !same_payload(&selected, &version)
         {
             continue;
         }
@@ -117,5 +81,337 @@ async fn get(
     Err(Error::new(
         "InvalidRequestException",
         "The secret changed repeatedly during decryption; retry the read",
+    ))
+}
+
+async fn read_value(
+    ctx: &Context,
+    arn: &str,
+    id: &str,
+    version: &Value,
+    services: &Discovery,
+) -> Result<Value, Error> {
+    if let Some(ciphertext) = version["KmsCiphertext"].as_str() {
+        let bytes = STANDARD
+            .decode(ciphertext)
+            .map_err(|_| Error::internal("Invalid stored secret ciphertext"))?;
+        let context = json!({"SecretARN":arn,"SecretVersionId":id});
+        // Service ciphertext can exceed the public KMS API's 6 KiB limit.
+        // The scoped internal operation preserves the stored value format.
+        let target = if bytes.len() > 6144 {
+            "AwsEmulatedKms.DecryptSecretValue"
+        } else {
+            "TrentService.Decrypt"
+        };
+        let result = services
+            .json(
+                ctx,
+                "kms",
+                target,
+                &json!({
+                    "KeyId":required(&version,"KmsKeyId")?,
+                    "CiphertextBlob":ciphertext,
+                    "EncryptionContext":context,
+                }),
+            )
+            .await
+            .map_err(|error| Error::new("DecryptionFailure", error.message))?;
+        let plaintext = STANDARD
+            .decode(required(&result, "Plaintext")?)
+            .map_err(|_| Error::internal("Invalid KMS plaintext encoding"))?;
+        serde_json::from_slice(&plaintext).map_err(Into::into)
+    } else {
+        let mut value = json!({});
+        for field in ["SecretString", "SecretBinary"] {
+            if let Some(data) = version.get(field) {
+                value[field] = data.clone();
+            }
+        }
+        Ok(value)
+    }
+}
+
+fn same_payload(left: &Value, right: &Value) -> bool {
+    ["KmsKeyId", "KmsCiphertext", "SecretString", "SecretBinary"]
+        .iter()
+        .all(|field| left[field] == right[field])
+}
+
+fn write_allowed(secret: &Value) -> Result<(), Error> {
+    active(secret)?;
+    replication::writable(secret)?;
+    if let Some(owner) = secret["OwningService"].as_str() {
+        return Err(Error::new(
+            "InvalidRequestException",
+            format!(
+                "This secret is managed by {owner}; use the owning service to modify or delete it"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+async fn resolve_key(ctx: &Context, id: &Value, services: &Discovery) -> Result<String, Error> {
+    let id = id
+        .as_str()
+        .ok_or_else(|| invalid("KmsKeyId must be a string"))?;
+    let result = services
+        .json(ctx, "kms", "TrentService.DescribeKey", &json!({"KeyId":id}))
+        .await
+        .map_err(|error| Error::new("EncryptionFailure", error.message))?;
+    let key = &result["KeyMetadata"];
+    if key["KeySpec"] != "SYMMETRIC_DEFAULT"
+        || key["KeyUsage"] != "ENCRYPT_DECRYPT"
+        || key["KeyState"] != "Enabled"
+    {
+        return Err(Error::new(
+            "EncryptionFailure",
+            "An enabled symmetric encryption key is required",
+        ));
+    }
+    Ok(required(key, "Arn")?.to_owned())
+}
+
+async fn encrypted_value(
+    ctx: &Context,
+    secret: &Value,
+    id: &str,
+    value: &Value,
+    services: &Discovery,
+) -> Result<Value, Error> {
+    let Some(key) = secret["KmsKeyId"].as_str() else {
+        return Ok(value.clone());
+    };
+    let bytes = serde_json::to_vec(value)?;
+    let target = if bytes.len() > 4096 {
+        "AwsEmulatedKms.EncryptSecretValue"
+    } else {
+        "TrentService.Encrypt"
+    };
+    let result = services.json(ctx, "kms", target, &json!({"KeyId":key,"Plaintext":STANDARD.encode(bytes),"EncryptionContext":{"SecretARN":secret["ARN"],"SecretVersionId":id}}))
+        .await.map_err(|error| Error::new("EncryptionFailure", error.message))?;
+    Ok(
+        json!({"KmsKeyId":required(&result,"KeyId")?,"KmsCiphertext":required(&result,"CiphertextBlob")?}),
+    )
+}
+
+async fn write(
+    store: &Store,
+    ctx: &Context,
+    action: &str,
+    input: &Value,
+    services: &Discovery,
+) -> Result<Value, Error> {
+    let create = action == "CreateSecret";
+    let update = action == "UpdateSecret";
+    let name = required(input, if create { "Name" } else { "SecretId" })?;
+    if create {
+        validate_name(name)?;
+    }
+    let value = if action == "PutSecretValue"
+        || input.get("SecretString").is_some()
+        || input.get("SecretBinary").is_some()
+    {
+        Some(version_input(input)?)
+    } else {
+        None
+    };
+    if update && let Some(description) = input.get("Description") {
+        validate_description(description)?;
+    }
+    for _ in 0..3 {
+        let (before, existing, versions) = {
+            let db = store.lock()?;
+            let secret = match load(&db, ctx, name) {
+                Ok(secret)
+                    if create
+                        && secret["DeletedDate"]
+                            .as_f64()
+                            .is_some_and(|deadline| deadline <= now()) =>
+                {
+                    None
+                }
+                Ok(secret) => Some(secret),
+                Err(error) if create && error.code == "ResourceNotFoundException" => None,
+                Err(error) => return Err(error),
+            };
+            if let Some(secret) = &secret {
+                write_allowed(secret)?;
+            }
+            let existing_id = match &value {
+                Some((id, _)) => Some(id.as_str()),
+                None if create => input["ClientRequestToken"].as_str(),
+                None => None,
+            };
+            let existing = match (&secret, existing_id) {
+                (Some(secret), Some(id)) => load_version(&db, required(secret, "ARN")?, id)?,
+                _ => None,
+            };
+            if create
+                && secret.is_some()
+                && (input["ClientRequestToken"].as_str().is_none() || existing.is_none())
+            {
+                return Err(Error::new(
+                    "ResourceExistsException",
+                    "A secret with this name already exists",
+                ));
+            }
+            if create && secret.is_some() && value.is_none() {
+                return Err(invalid(
+                    "Supply exactly one of SecretString and SecretBinary",
+                ));
+            }
+            let versions = if update && input.get("KmsKeyId").is_some() {
+                labeled_versions(
+                    &db,
+                    required(secret.as_ref().expect("update target"), "ARN")?,
+                )?
+            } else {
+                BTreeMap::new()
+            };
+            (secret, existing, versions)
+        };
+        let fresh = before.is_none();
+        let mut prepared = match &before {
+            Some(secret) => secret.clone(),
+            None => new_secret(ctx, input)?,
+        };
+        let arn = required(&prepared, "ARN")?.to_owned();
+        if (fresh || update)
+            && let Some(key) = input.get("KmsKeyId")
+        {
+            prepared["KmsKeyId"] = json!(resolve_key(ctx, key, services).await?);
+        }
+        let rekey =
+            update && prepared["KmsKeyId"] != before.as_ref().expect("update target")["KmsKeyId"];
+        let mut replacements = BTreeMap::new();
+        if rekey {
+            for (id, version) in &versions {
+                if stages(version).iter().any(|stage| {
+                    matches!(stage.as_str(), "AWSCURRENT" | "AWSPREVIOUS" | "AWSPENDING")
+                }) {
+                    let value = read_value(ctx, &arn, id, version, services).await?;
+                    replacements.insert(
+                        id.clone(),
+                        encrypted_value(ctx, &prepared, id, &value, services).await?,
+                    );
+                }
+            }
+        }
+        let mut labels = BTreeSet::new();
+        let payload = if let Some((id, value)) = &value {
+            if let Some(existing) = &existing {
+                if read_value(ctx, &arn, id, existing, services).await? != *value {
+                    return Err(Error::new(
+                        "ResourceExistsException",
+                        "The version already exists with different secret data",
+                    ));
+                }
+                None
+            } else {
+                labels = version_labels(input)?;
+                Some(encrypted_value(ctx, &prepared, id, value, services).await?)
+            }
+        } else {
+            None
+        };
+        // All KMS work is complete. Revalidate identity, key and version state
+        // before any source changes; unrelated metadata is taken from this read.
+        let mut db = store.lock()?;
+        let tx = db.transaction()?;
+        let mut secret = if let Some(before) = &before {
+            let current = load(&tx, ctx, &arn)?;
+            write_allowed(&current)?;
+            if current["KmsKeyId"] != before["KmsKeyId"] {
+                continue;
+            }
+            current
+        } else {
+            tx.execute("DELETE FROM secrets INDEXED BY secrets_deletion_date WHERE json_extract(document,'$.DeletedDate')<=?1", [now()])?;
+            if tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM secrets WHERE account=?1 AND region=?2 AND name=?3)",
+                params![ctx.account, ctx.region, name],
+                |row| row.get::<_, bool>(0),
+            )? {
+                continue;
+            }
+            tx.execute(
+                "INSERT INTO secrets(arn,account,region,name,document) VALUES(?1,?2,?3,?4,?5)",
+                params![arn, ctx.account, ctx.region, name, prepared.to_string()],
+            )?;
+            prepared.clone()
+        };
+        if let Some((id, _)) = &value {
+            let current = load_version(&tx, &arn, id)?;
+            match (&existing, &current) {
+                (None, None) => {}
+                (Some(old), Some(current)) if same_payload(old, current) => {}
+                _ => continue,
+            }
+        }
+        if rekey {
+            // Staging changes can alter which versions need the new key. Retry
+            // those races, but preserve access dates written by concurrent reads.
+            let mut current = labeled_versions(&tx, &arn)?;
+            if current.len() != versions.len()
+                || versions.iter().any(|(id, old)| {
+                    current.get(id).is_none_or(|v| {
+                        !same_payload(old, v) || v["VersionStages"] != old["VersionStages"]
+                    })
+                })
+            {
+                continue;
+            }
+            for (id, payload) in replacements {
+                let version = current.get_mut(&id).expect("checked version");
+                for field in ["SecretString", "SecretBinary", "KmsKeyId", "KmsCiphertext"] {
+                    version.as_object_mut().expect("version").remove(field);
+                }
+                for (field, value) in payload.as_object().expect("payload") {
+                    version[field] = value.clone();
+                }
+            }
+            save_versions(&tx, &arn, &current)?;
+            secret["KmsKeyId"] = prepared["KmsKeyId"].clone();
+        }
+        if update {
+            if let Some(description) = input.get("Description") {
+                secret["Description"] = description.clone();
+            }
+            secret["LastChangedDate"] = json!(now());
+            save(&tx, &secret)?;
+        }
+        let mut result = identity(&secret);
+        if let Some((id, _)) = &value {
+            let version = if let Some(mut payload) = payload {
+                payload["CreatedDate"] = json!(now());
+                payload["VersionStages"] = json!([]);
+                let mut current = labeled_versions(&tx, &arn)?;
+                current.insert(id.clone(), payload);
+                for stage in labels {
+                    move_stage(&mut current, &stage, Some(id));
+                }
+                save_versions(&tx, &arn, &current)?;
+                secret["LastChangedDate"] = json!(now());
+                save(&tx, &secret)?;
+                current.remove(id).expect("new version")
+            } else {
+                load_version(&tx, &arn, id)?.expect("checked retry version")
+            };
+            result["VersionId"] = json!(id);
+            result["VersionStages"] = version["VersionStages"].clone();
+        }
+        if fresh && input.get("AddReplicaRegions").is_some() {
+            result["ReplicationStatus"] =
+                replication::add(&tx, ctx, &mut secret, input)?["ReplicationStatus"].clone();
+        } else if !create {
+            replication::synchronize(&tx, ctx, &mut secret)?;
+        }
+        tx.commit()?;
+        return Ok(result);
+    }
+    Err(Error::new(
+        "InvalidRequestException",
+        "The secret changed repeatedly during encryption; retry the write",
     ))
 }

@@ -22,9 +22,30 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
-/// Decrypt historical Secrets Manager values exceeding the public KMS blob limit.
+/// Decrypt full-sized Secrets Manager values exceeding the public KMS blob limit.
 /// This local service operation retains the original key and encryption context.
 pub fn decrypt_secret_value(store: &Store, ctx: &Context, input: &Value) -> Result<Value, Error> {
+    let context = secret_context(ctx, input)?;
+    let blob = decode(input, "CiphertextBlob")?;
+    // A 64 KiB JSON string can expand sixfold through control-character escaping.
+    if blob.is_empty() || blob.len() > 400 * 1024 {
+        return Err(validation("Invalid secret ciphertext size"));
+    }
+    let key = {
+        let db = store.lock()?;
+        decryption_key(
+            &db,
+            ctx,
+            &blob,
+            Some(required(input, "KeyId")?),
+            "SYMMETRIC_DEFAULT",
+        )?
+    };
+    let plaintext = decrypt_payload(&key, &blob, Some(context), "SYMMETRIC_DEFAULT")?;
+    Ok(json!({"KeyId":key.metadata["Arn"],"Plaintext":STANDARD.encode(plaintext)}))
+}
+
+fn secret_context<'a>(ctx: &Context, input: &'a Value) -> Result<&'a Value, Error> {
     let context = &input["EncryptionContext"];
     let arn = required(context, "SecretARN")?;
     let prefix = format!(
@@ -43,23 +64,22 @@ pub fn decrypt_secret_value(store: &Store, ctx: &Context, input: &Value) -> Resu
             "Secret encryption context must match the caller account, region and partition",
         ));
     }
-    let blob = decode(input, "CiphertextBlob")?;
-    // A 64 KiB JSON string can expand sixfold through control-character escaping.
-    if blob.is_empty() || blob.len() > 400 * 1024 {
-        return Err(validation("Invalid secret ciphertext size"));
+    Ok(context)
+}
+
+/// Encrypt full-sized Secrets Manager values without changing the public KMS limit.
+pub fn encrypt_secret_value(store: &Store, ctx: &Context, input: &Value) -> Result<Value, Error> {
+    let context = secret_context(ctx, input)?;
+    let plaintext = decode(input, "Plaintext")?;
+    if plaintext.is_empty() || plaintext.len() > 400 * 1024 {
+        return Err(validation("Invalid secret plaintext size"));
     }
     let key = {
         let db = store.lock()?;
-        decryption_key(
-            &db,
-            ctx,
-            &blob,
-            Some(required(input, "KeyId")?),
-            "SYMMETRIC_DEFAULT",
-        )?
+        load(&db, ctx, required(input, "KeyId")?)?
     };
-    let plaintext = decrypt_payload(&key, &blob, Some(context), "SYMMETRIC_DEFAULT")?;
-    Ok(json!({"KeyId":key.metadata["Arn"],"Plaintext":STANDARD.encode(plaintext)}))
+    let ciphertext = encrypt(&key, &plaintext, Some(context), "SYMMETRIC_DEFAULT")?;
+    Ok(json!({"KeyId":key.metadata["Arn"],"CiphertextBlob":STANDARD.encode(ciphertext)}))
 }
 
 /// Open a persistent KMS service as an Axum router without other AWS services.
@@ -88,7 +108,7 @@ pub fn router(
                         .get("x-amz-target")
                         .and_then(|h| h.to_str().ok())
                         .and_then(|target| target.strip_prefix("TrentService.").or_else(|| {
-                            (target == "AwsEmulatedKms.DecryptSecretValue").then_some(target)
+                            matches!(target, "AwsEmulatedKms.DecryptSecretValue" | "AwsEmulatedKms.EncryptSecretValue").then_some(target)
                         }))
                         .ok_or_else(|| Error::new("InvalidAction", "Missing KMS action"))?;
                     let input: Value = serde_json::from_slice(&body)?;
@@ -123,6 +143,9 @@ pub async fn dispatch(
 ) -> Result<Value, Error> {
     if action == "AwsEmulatedKms.DecryptSecretValue" {
         return decrypt_secret_value(&store, &ctx, &input);
+    }
+    if action == "AwsEmulatedKms.EncryptSecretValue" {
+        return encrypt_secret_value(&store, &ctx, &input);
     }
     if matches!(
         action.as_str(),

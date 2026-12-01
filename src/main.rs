@@ -1626,6 +1626,8 @@ async fn dispatch(
         "AwsEmulatedEc2" => ec2::msk_network::handle(&app, &context, &request.action, &request.input).await,
         #[cfg(feature = "kms")]
         "AwsEmulatedKms" if request.action == "DecryptSecretValue" => aws_mock::kms::decrypt_secret_value(&app.store, &context, &request.input),
+        #[cfg(feature = "kms")]
+        "AwsEmulatedKms" if request.action == "EncryptSecretValue" => aws_mock::kms::encrypt_secret_value(&app.store, &context, &request.input),
         #[cfg(feature = "msk")]
         "kafka" => msk::handle(&app, &context, &request.action, request.input).await,
         #[cfg(feature = "sts")]

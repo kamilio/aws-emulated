@@ -23,6 +23,11 @@ from test_service_discovery import publish
 
 @pytest.fixture
 def secret_service(emulator, services, tmp_path):
+    if os.environ.get('AWS_MOCK_SECRETSMANAGER_BINARY'):
+        def launch():
+            if 'kms' not in services.endpoints: services('kms')
+            return services('secretsmanager')
+        return launch
     binary = os.environ.get('AWS_MOCK_SECRETS_KMS_BINARY')
     if not binary: pytest.skip('Set AWS_MOCK_SECRETS_KMS_BINARY to cli,secretsmanager,kms')
     announcement = tmp_path / 'secrets-endpoint.json'
@@ -48,8 +53,8 @@ def test_remote_rotations_revocation_and_independent_restarts(services, secret_s
     source, kafka_endpoint, database = start(services)
     api, arn = create(kafka_endpoint, ec2_endpoint=services.endpoints['ec2'])
     endpoints, _ = active(api, arn)
-    secret = create_secret(endpoint)
-    secrets, kms = client(endpoint, 'secretsmanager'), client(endpoint, 'kms')
+    secret = create_secret(endpoint, kms_endpoint=services.endpoints['kms'])
+    secrets, kms = client(endpoint, 'secretsmanager'), client(services.endpoints['kms'], 'kms')
     key = secrets.describe_secret(SecretId=secret)['KmsKeyId']
     assert api.batch_associate_scram_secret(ClusterArn=arn, SecretArnList=[secret])['UnprocessedScramSecrets'] == []
     original = authenticated(endpoints, database)
@@ -106,10 +111,10 @@ def test_remote_admission_scope_validation_and_partial_batches(services, secret_
     _, kafka_endpoint, database = start(services)
     api, arn = create(kafka_endpoint, ec2_endpoint=services.endpoints['ec2'])
     endpoints, _ = active(api, arn)
-    valid = create_secret(endpoint)
-    invalid = [create_secret(endpoint, encrypted=False), create_secret(endpoint, name='ordinary-secret'), valid+'missing']
+    valid = create_secret(endpoint, kms_endpoint=services.endpoints['kms'])
+    invalid = [create_secret(endpoint, encrypted=False, kms_endpoint=services.endpoints['kms']), create_secret(endpoint, name='ordinary-secret', kms_endpoint=services.endpoints['kms']), valid+'missing']
     for account, region in [('111122223333','us-east-1'), ('000000000000','eu-west-1')]:
-        keys = client(endpoint, 'kms', account=account, region=region)
+        keys = client(services.endpoints['kms'], 'kms', account=account, region=region)
         secrets = client(endpoint, 'secretsmanager', account=account, region=region)
         invalid.append(secrets.create_secret(Name='AmazonMSK_foreign', KmsKeyId=keys.create_key()['KeyMetadata']['Arn'], SecretString='{"username":"foreign","password":"foreign-password"}')['ARN'])
     result = api.batch_associate_scram_secret(ClusterArn=arn, SecretArnList=[valid, *invalid])
@@ -126,7 +131,7 @@ def test_remote_association_recovers_after_failed_checkpoint_and_source_crash(se
     source, kafka_endpoint, database = start(services)
     api, arn = create(kafka_endpoint, ec2_endpoint=services.endpoints['ec2'])
     endpoints, _ = active(api, arn)
-    secret = create_secret(endpoint)
+    secret = create_secret(endpoint, kms_endpoint=services.endpoints['kms'])
     with sqlite3.connect(database) as db:
         db.execute("CREATE TRIGGER fail_scram_checkpoint BEFORE UPDATE ON msk_scram BEGIN SELECT RAISE(FAIL,'checkpoint failed'); END")
     result = api.batch_associate_scram_secret(ClusterArn=arn, SecretArnList=[secret])
@@ -148,7 +153,7 @@ def test_cluster_deletion_during_remote_secret_read(services, secret_service, tm
     _, kafka_endpoint, database = start(services)
     api, arn = create(kafka_endpoint, ec2_endpoint=services.endpoints['ec2'])
     active(api, arn)
-    secret = create_secret(endpoint)
+    secret = create_secret(endpoint, kms_endpoint=services.endpoints['kms'])
     if phase == 'rotation':
         assert api.batch_associate_scram_secret(ClusterArn=arn, SecretArnList=[secret])['UnprocessedScramSecrets'] == []
     accepted, release = threading.Event(), threading.Event()
@@ -247,7 +252,7 @@ def test_missing_kms_and_secret_discovery_preserves_credentials(services, secret
     source, kafka_endpoint, database = start(services)
     api, arn = create(kafka_endpoint, ec2_endpoint=services.endpoints['ec2'])
     endpoints, _ = active(api, arn)
-    secret = create_secret(endpoint)
+    secret = create_secret(endpoint, kms_endpoint=services.endpoints['kms'])
     assert api.batch_associate_scram_secret(ClusterArn=arn, SecretArnList=[secret])['UnprocessedScramSecrets'] == []
     original = authenticated(endpoints, database)
     secrets = client(endpoint, 'secretsmanager')
@@ -299,7 +304,7 @@ def test_remote_credentials_use_cluster_account_region_and_partition(services, s
     ec2 = client(services.endpoints['ec2'], 'ec2', account=account, region=region)
     api = client(endpoint, 'kafka', account=account, region=region)
     secrets = client(secret_endpoint, 'secretsmanager', account=account, region=region)
-    kms = client(secret_endpoint, 'kms', account=account, region=region)
+    kms = client(services.endpoints['kms'], 'kms', account=account, region=region)
     vpc = ec2.create_vpc(CidrBlock='10.102.0.0/16')['Vpc']['VpcId']
     subnets = [ec2.create_subnet(VpcId=vpc, CidrBlock=f'10.102.{i}.0/24', AvailabilityZone=region+zone)['Subnet']['SubnetId'] for i,zone in enumerate(['a','b'])]
     arn = api.create_cluster(ClusterName='scoped-scram', KafkaVersion='3.9.x', NumberOfBrokerNodes=2,

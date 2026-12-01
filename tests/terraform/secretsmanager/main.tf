@@ -8,6 +8,10 @@ variable "endpoint" {
   type    = string
   default = "http://127.0.0.1:4566"
 }
+variable "service_endpoints" {
+  type    = map(string)
+  default = {}
+}
 variable "password" {
   type      = string
   default   = "local-development-password"
@@ -25,9 +29,9 @@ provider "aws" {
   skip_metadata_api_check     = true
   skip_requesting_account_id  = true
   endpoints {
-    kms            = var.endpoint
-    secretsmanager = var.endpoint
-    sts            = var.endpoint
+    kms            = lookup(var.service_endpoints, "kms", var.endpoint)
+    secretsmanager = lookup(var.service_endpoints, "secretsmanager", var.endpoint)
+    sts            = lookup(var.service_endpoints, "sts", var.endpoint)
   }
   default_tags { tags = { Environment = "local" } }
 }
