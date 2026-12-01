@@ -39,10 +39,21 @@ pub(super) fn archive(
     Ok(())
 }
 
-#[cfg(feature = "logs")]
+#[cfg(any(feature = "logs", feature = "discovery"))]
 impl Databases {
     /// Deliver native PostgreSQL output to CloudWatch Logs. Embedders should call this periodically.
+    #[cfg(feature = "logs")]
     pub async fn collect_logs(&self, store: &Store) -> Result<(), Error> {
+        self.collect_output(store, false).await
+    }
+
+    /// Capture output durably for `discovery::deliver_logs`, without enabling Logs locally.
+    #[cfg(feature = "discovery")]
+    pub async fn collect_logs_discovered(&self, store: &Store) -> Result<(), Error> {
+        self.collect_output(store, true).await
+    }
+
+    async fn collect_output(&self, store: &Store, discovered: bool) -> Result<(), Error> {
         // Serialize file discovery with instance start, stop, and archive operations.
         let _live = self.children.lock().await;
         let rows = {
@@ -70,6 +81,7 @@ impl Databases {
                 let document: Value = serde_json::from_str(&raw)?;
                 sync(
                     store,
+                    discovered,
                     &ctx,
                     required(&document["Local"], "Id")?,
                     required(&document, "DBInstanceIdentifier")?,
@@ -114,7 +126,7 @@ impl Databases {
                     .root
                     .with_extension("rds-logs")
                     .join(format!("{id}.log"));
-                if sync(store, &ctx, &id, &name, &file, true)? {
+                if sync(store, discovered, &ctx, &id, &name, &file, true)? {
                     match fs::remove_file(file) {
                         Ok(()) => {}
                         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -133,9 +145,10 @@ impl Databases {
     }
 }
 
-#[cfg(feature = "logs")]
+#[cfg(any(feature = "logs", feature = "discovery"))]
 fn sync(
     store: &Store,
+    discovered: bool,
     ctx: &Context,
     id: &str,
     name: &str,
@@ -162,40 +175,26 @@ fn sync(
         })
         .map(|(_, offset)| offset as u64)
         .unwrap_or(0);
-    let (consumed, events) = crate::logs::read_output(&mut file, offset, stopped)?;
+    let (consumed, events) = crate::native_logs::read_output(&mut file, offset, stopped)?;
     if consumed == 0 {
         drop(tx);
         drop(db);
-        crate::logs::reclaim_output(path, &metadata, offset);
+        crate::native_logs::reclaim_output(path, &metadata, offset);
         return Ok(offset == metadata.len());
     }
-    if !events.is_empty() {
-        let group = format!("/aws/rds/instance/{name}/postgresql");
-        for (action, input) in [
-            ("CreateLogGroup", json!({"logGroupName":group})),
-            (
-                "CreateLogStream",
-                json!({"logGroupName":group,"logStreamName":id}),
-            ),
-        ] {
-            if let Err(error) = crate::logs::dispatch(&tx, ctx, action, &input)
-                && error.code != "ResourceAlreadyExistsException"
-            {
-                return Err(error);
-            }
-        }
-        crate::logs::dispatch(
-            &tx,
-            ctx,
-            "PutLogEvents",
-            &json!({"logGroupName":group,"logStreamName":id,"logEvents":events}),
-        )?;
-    }
+    crate::native_logs::write(
+        &tx,
+        ctx,
+        &format!("/aws/rds/instance/{name}/postgresql"),
+        id,
+        &events,
+        discovered,
+    )?;
     tx.execute("INSERT INTO rds_log_sources(account,region,instance,name,file_identity,offset) VALUES(?1,?2,?3,?4,?5,?6)
         ON CONFLICT(account,region,instance) DO UPDATE SET file_identity=excluded.file_identity,offset=excluded.offset",
         params![ctx.account,ctx.region,id,name,identity,i64::try_from(offset+consumed as u64).map_err(runtime_error)?])?;
     tx.commit()?;
     drop(db);
-    crate::logs::reclaim_output(path, &metadata, offset + consumed as u64);
+    crate::native_logs::reclaim_output(path, &metadata, offset + consumed as u64);
     Ok(offset + consumed as u64 == metadata.len())
 }

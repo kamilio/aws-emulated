@@ -130,7 +130,10 @@ enum Command {
 }
 
 struct App {
-    #[cfg_attr(not(any(feature = "s3", feature = "sns")), allow(dead_code))]
+    #[cfg_attr(
+        not(any(feature = "s3", feature = "sns", feature = "rds", feature = "elasticache")),
+        allow(dead_code)
+    )]
     services: Option<aws_mock::discovery::Discovery>,
     #[cfg(any(feature = "ec2", feature = "route53"))]
     dns_address: Option<SocketAddr>,
@@ -383,9 +386,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if let Err(error) = app.databases.restore_pending(&app.store).await {
                     tracing::warn!(%error, "RDS snapshot restore reconciliation failed");
                 }
-                #[cfg(feature = "logs")]
-                if let Err(error) = app.databases.collect_logs(&app.store).await {
-                    tracing::warn!(%error, "RDS log delivery will retry");
+                if app.services.is_some() {
+                    if let Err(error) = app.databases.collect_logs_discovered(&app.store).await {
+                        tracing::warn!(%error, "RDS log capture will retry");
+                    }
+                } else {
+                    #[cfg(feature = "logs")]
+                    if let Err(error) = app.databases.collect_logs(&app.store).await {
+                        tracing::warn!(%error, "RDS log delivery will retry");
+                    }
                 }
             }
         })
@@ -501,6 +510,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let Some(app) = app.upgrade() else { break };
                 if let Err(error) = aws_mock::applicationautoscaling::tick(&app.store) {
                     tracing::error!(%error, "Application Auto Scaling scheduled action failed");
+                }
+            }
+        })
+    };
+    #[cfg(any(feature = "rds", feature = "elasticache"))]
+    let native_log_delivery = {
+        let app = Arc::downgrade(&app);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_millis(200));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                let Some(app) = app.upgrade() else { break };
+                if let Some(services) = &app.services
+                    && let Err(error) = aws_mock::discovery::deliver_logs(&app.store, services).await
+                {
+                    tracing::warn!(%error, "Native log delivery will retry");
                 }
             }
         })
@@ -712,9 +738,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if let Err(error) = app.caches.tick(&app.store).await {
                     tracing::error!(%error,"Cache reconciliation failed");
                 }
-                #[cfg(feature = "logs")]
-                if let Err(error) = app.caches.collect_logs(&app.store).await {
-                    tracing::warn!(%error,"Redis log delivery will retry");
+                if app.services.is_some() {
+                    if let Err(error) = app.caches.collect_logs_discovered(&app.store).await {
+                        tracing::warn!(%error, "Redis log capture will retry");
+                    }
+                } else {
+                    #[cfg(feature = "logs")]
+                    if let Err(error) = app.caches.collect_logs(&app.store).await {
+                        tracing::warn!(%error, "Redis log delivery will retry");
+                    }
                 }
             }
         })
@@ -1025,6 +1057,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     redrive_worker.abort();
     #[cfg(feature = "sqs")]
     let _ = redrive_worker.await;
+    #[cfg(any(feature = "rds", feature = "elasticache"))]
+    {
+        native_log_delivery.abort();
+        let _ = native_log_delivery.await;
+    }
     #[cfg(feature = "logs")]
     {
         log_subscriptions.abort();

@@ -6,10 +6,9 @@ use serde_json::{Value, json};
 mod events;
 mod filter;
 mod metrics;
-mod native;
-pub use native::read_output;
+pub use crate::native_logs::read_output;
 #[cfg(any(feature = "ec2", feature = "rds", feature = "elasticache"))]
-pub use native::reclaim_output;
+pub use crate::native_logs::reclaim_output;
 mod subscriptions;
 pub use subscriptions::tick as deliver_subscriptions;
 

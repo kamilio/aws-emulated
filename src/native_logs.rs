@@ -58,7 +58,7 @@ pub fn read_output(
 }
 
 /// Release committed native output on Linux, retaining its last 64 KiB.
-/// The supplied checkpoint must already be committed with its CloudWatch events.
+/// The supplied checkpoint must already be committed with its captured events.
 /// File length and append offsets stay unchanged. Reclamation is best effort:
 /// read-only files and filesystems without hole punching still deliver normally.
 #[cfg(any(feature = "ec2", feature = "rds", feature = "elasticache"))]
@@ -166,4 +166,56 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), replacement[..1024 * 1024]);
         fs::remove_dir_all(root).unwrap();
     }
+}
+
+/// Write output inside the same transaction as its source checkpoint.
+#[cfg(any(feature = "rds", feature = "elasticache"))]
+pub(crate) fn write(
+    db: &rusqlite::Connection,
+    ctx: &crate::Context,
+    group: &str,
+    stream: &str,
+    events: &[Value],
+    discovered: bool,
+) -> Result<(), Error> {
+    if events.is_empty() {
+        return Ok(());
+    }
+    #[cfg(feature = "discovery")]
+    if discovered {
+        db.execute(
+            "INSERT INTO native_log_deliveries(account,region,log_group,log_stream,events) VALUES(?1,?2,?3,?4,?5)",
+            rusqlite::params![ctx.account, ctx.region, group, stream, serde_json::to_string(events)?],
+        )?;
+        return Ok(());
+    }
+    let _ = (db, ctx, group, stream, discovered);
+    #[cfg(feature = "logs")]
+    {
+        for (action, input) in [
+            ("CreateLogGroup", json!({"logGroupName":group})),
+            (
+                "CreateLogStream",
+                json!({"logGroupName":group,"logStreamName":stream}),
+            ),
+        ] {
+            if let Err(error) = crate::logs::dispatch(db, ctx, action, &input)
+                && error.code != "ResourceAlreadyExistsException"
+            {
+                return Err(error);
+            }
+        }
+        crate::logs::dispatch(
+            db,
+            ctx,
+            "PutLogEvents",
+            &json!({"logGroupName":group,"logStreamName":stream,"logEvents":events}),
+        )?;
+        Ok(())
+    }
+    #[cfg(not(feature = "logs"))]
+    Err(Error::new(
+        "ServiceDisabled",
+        "CloudWatch Logs is not enabled",
+    ))
 }
