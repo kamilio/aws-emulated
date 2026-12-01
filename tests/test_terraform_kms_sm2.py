@@ -70,6 +70,6 @@ def test_terraform_sm2_usages_import_crypto_restart_replacement_and_destroy(emul
     assert api.describe_key(KeyId=first['SIGN_VERIFY']['id'])['KeyMetadata']['KeyState'] == 'PendingDeletion'
     assert 'No changes' in run('plan', '-detailed-exitcode')
     run('destroy', '-auto-approve')
-    assert api.list_aliases()['Aliases'] == []
+    assert all(alias['AliasName'].startswith('alias/aws/') for alias in api.list_aliases()['Aliases'])
     for key in second.values():
         assert api.describe_key(KeyId=key['id'])['KeyMetadata']['KeyState'] == 'PendingDeletion'

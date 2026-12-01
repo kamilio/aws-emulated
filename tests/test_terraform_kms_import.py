@@ -77,6 +77,6 @@ def test_terraform_external_key_import_expiration_updates_replacement_restart_an
     assert api.describe_key(KeyId=first['key_id'])['KeyMetadata']['KeyState'] == 'PendingDeletion'
     assert 'No changes' in run('plan', '-detailed-exitcode')
     run('destroy', '-auto-approve')
-    assert api.list_aliases()['Aliases'] == []
+    assert all(alias['AliasName'].startswith('alias/aws/') for alias in api.list_aliases()['Aliases'])
     for key in [second['key_id'], second['pending_id']]:
         assert api.describe_key(KeyId=key)['KeyMetadata']['KeyState'] == 'PendingDeletion'

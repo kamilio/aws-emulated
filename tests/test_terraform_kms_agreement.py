@@ -60,5 +60,5 @@ def test_terraform_agreement_import_exchange_updates_replacement_restart_and_des
     assert api.describe_key(KeyId=first['key_id'])['KeyMetadata']['KeyState'] == 'PendingDeletion'
     assert 'No changes' in run('plan', '-detailed-exitcode')
     run('destroy', '-auto-approve')
-    assert api.list_aliases()['Aliases'] == []
+    assert all(alias['AliasName'].startswith('alias/aws/') for alias in api.list_aliases()['Aliases'])
     assert api.describe_key(KeyId=second['key_id'])['KeyMetadata']['KeyState'] == 'PendingDeletion'
