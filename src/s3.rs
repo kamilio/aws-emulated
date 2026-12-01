@@ -77,7 +77,13 @@ pub fn is_request(method: &Method, uri: &Uri, headers: &HeaderMap) -> bool {
     if website::bucket(uri, headers).is_some() {
         return true;
     }
-    if header(headers, "authorization").contains("/s3/aws4_request") {
+    if header(headers, "authorization").contains("/s3/aws4_request")
+        || uri.query().is_some_and(|query| {
+            url::form_urlencoded::parse(query.as_bytes()).any(|(key, value)| {
+                key == "X-Amz-Credential" && value.split('/').nth(3) == Some("s3")
+            })
+        })
+    {
         return true;
     }
     if uri.path().starts_with("/v1/")

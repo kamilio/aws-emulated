@@ -386,3 +386,20 @@ def test_part_reads_preserve_versioned_multipart_boundaries(bucket):
     with pytest.raises(ClientError) as error:
         s3.get_object(Bucket=bucket, Key="parts", PartNumber=2)
     assert error.value.response["Error"]["Code"] == "InvalidPartNumber"
+
+
+def test_presigned_s3_service_takes_precedence_over_query_operation_names(bucket):
+    from botocore.auth import SigV4QueryAuth
+    from botocore.awsrequest import AWSRequest
+    from botocore.credentials import Credentials
+
+    s3, bucket = bucket
+    s3.put_object(Bucket=bucket, Key='query-routing', Body=b'signed S3 object')
+    for selector in ['Operation=CreateQueue&QueueName=must-not-be-created', 'Action=CreateQueue&QueueName=must-not-be-created']:
+        request = AWSRequest(method='GET', url=f'{s3.meta.endpoint_url}/{bucket}/query-routing?{selector}')
+        SigV4QueryAuth(Credentials('test', 'test'), 's3', 'us-east-1').add_auth(request)
+        response = requests.get(request.url, timeout=5)
+        # Unknown parameters remain S3 errors, rather than executing Query actions.
+        assert response.status_code == 501, response.text
+        assert '<Error><Code>NotImplemented</Code>' in response.text
+    assert s3.get_object(Bucket=bucket, Key='query-routing')['Body'].read() == b'signed S3 object'
