@@ -1,4 +1,5 @@
 //! Persistent KMS keys and local AWS-compatible cryptographic operations.
+mod encryption;
 mod mac;
 mod signing;
 use crate::{Context, Error, Store};
@@ -91,13 +92,13 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
             }
             let signing = usage == "SIGN_VERIFY" && signing::algorithms(spec).is_some();
             let mac = mac::algorithm(spec);
+            let asymmetric_encryption = usage == "ENCRYPT_DECRYPT" && encryption::supports(spec);
             if !(spec == "SYMMETRIC_DEFAULT" && usage == "ENCRYPT_DECRYPT")
                 && !signing
                 && mac.is_none()
+                && !asymmetric_encryption
             {
-                return Err(Error::unsupported(
-                    "KMS asymmetric encryption and key-agreement keys",
-                ));
+                return Err(Error::unsupported("KMS key spec or usage"));
             }
             if input["MultiRegion"] == true
                 || input.get("CustomKeyStoreId").is_some()
@@ -119,7 +120,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
             validate_policy(&policy)?;
             let mut tags = BTreeMap::new();
             add_tags(&mut tags, input.get("Tags"))?;
-            if signing || mac.is_some() {
+            if signing || mac.is_some() || asymmetric_encryption {
                 metadata["KeyUsage"] = json!(usage);
                 metadata["KeySpec"] = json!(spec);
                 metadata["CustomerMasterKeySpec"] = json!(spec);
@@ -131,9 +132,13 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
             let material = if let Some((algorithm, size)) = mac {
                 metadata["MacAlgorithms"] = json!([algorithm]);
                 random(size)?
-            } else if signing {
-                metadata["SigningAlgorithms"] =
-                    json!(signing::algorithms(spec).expect("signing spec"));
+            } else if signing || asymmetric_encryption {
+                if signing {
+                    metadata["SigningAlgorithms"] =
+                        json!(signing::algorithms(spec).expect("signing spec"));
+                } else {
+                    metadata["EncryptionAlgorithms"] = json!(encryption::ALGORITHMS);
+                }
                 signing::generate(spec)?
             } else {
                 random(32)?
@@ -229,7 +234,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
             if input.get("Recipient").is_some() {
                 return Err(Error::unsupported("KMS enclave recipients"));
             }
-            algorithm(
+            let source_algorithm = algorithm(
                 input,
                 if action == "Decrypt" {
                     "EncryptionAlgorithm"
@@ -238,6 +243,9 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                 },
             )?;
             let blob = decode(input, "CiphertextBlob")?;
+            if blob.is_empty() || blob.len() > 6144 {
+                return Err(validation("CiphertextBlob must contain 1 to 6144 bytes"));
+            }
             let (source, plaintext) = decrypt(
                 &tx,
                 ctx,
@@ -253,18 +261,20 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                 } else {
                     "SourceEncryptionContext"
                 }),
+                source_algorithm,
             )?;
             if action == "Decrypt" {
-                json!({"KeyId":source.metadata["Arn"],"Plaintext":STANDARD.encode(plaintext),"EncryptionAlgorithm":"SYMMETRIC_DEFAULT"})
+                json!({"KeyId":source.metadata["Arn"],"Plaintext":STANDARD.encode(plaintext),"EncryptionAlgorithm":source_algorithm})
             } else {
-                algorithm(input, "DestinationEncryptionAlgorithm")?;
+                let destination_algorithm = algorithm(input, "DestinationEncryptionAlgorithm")?;
                 let target = load(&tx, ctx, required(input, "DestinationKeyId")?)?;
                 let ciphertext = encrypt(
                     &target,
                     &plaintext,
                     input.get("DestinationEncryptionContext"),
+                    destination_algorithm,
                 )?;
-                json!({"CiphertextBlob":STANDARD.encode(ciphertext),"SourceKeyId":source.metadata["Arn"],"KeyId":target.metadata["Arn"],"SourceEncryptionAlgorithm":"SYMMETRIC_DEFAULT","DestinationEncryptionAlgorithm":"SYMMETRIC_DEFAULT"})
+                json!({"CiphertextBlob":STANDARD.encode(ciphertext),"SourceKeyId":source.metadata["Arn"],"KeyId":target.metadata["Arn"],"SourceEncryptionAlgorithm":source_algorithm,"DestinationEncryptionAlgorithm":destination_algorithm})
             }
         }
         _ => {
@@ -291,12 +301,12 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                 "Verify" => signing::verify(&key, input)?,
                 "GenerateMac" | "VerifyMac" => mac::handle(&key, action, input)?,
                 "Encrypt" => {
-                    algorithm(input, "EncryptionAlgorithm")?;
+                    let algorithm = algorithm(input, "EncryptionAlgorithm")?;
                     let plaintext = decode(input, "Plaintext")?;
                     if plaintext.is_empty() || plaintext.len() > 4096 {
                         return Err(validation("Plaintext must contain 1 to 4096 bytes"));
                     }
-                    json!({"CiphertextBlob":STANDARD.encode(encrypt(&key,&plaintext,input.get("EncryptionContext"))?),"KeyId":key.metadata["Arn"],"EncryptionAlgorithm":"SYMMETRIC_DEFAULT"})
+                    json!({"CiphertextBlob":STANDARD.encode(encrypt(&key,&plaintext,input.get("EncryptionContext"),algorithm)?),"KeyId":key.metadata["Arn"],"EncryptionAlgorithm":algorithm})
                 }
                 "GenerateDataKey" | "GenerateDataKeyWithoutPlaintext" => {
                     if input.get("Recipient").is_some() {
@@ -313,7 +323,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                         }
                     };
                     let plaintext = random(size as usize)?;
-                    let mut result = json!({"KeyId":key.metadata["Arn"],"CiphertextBlob":STANDARD.encode(encrypt(&key,&plaintext,input.get("EncryptionContext"))?)});
+                    let mut result = json!({"KeyId":key.metadata["Arn"],"CiphertextBlob":STANDARD.encode(encrypt(&key,&plaintext,input.get("EncryptionContext"),"SYMMETRIC_DEFAULT")?)});
                     if action == "GenerateDataKey" {
                         result["Plaintext"] = json!(STANDARD.encode(plaintext));
                     }
@@ -532,7 +542,15 @@ fn rotation_supported(key: &Key) -> Result<(), Error> {
     }
     Ok(())
 }
-fn encrypt(key: &Key, plaintext: &[u8], context: Option<&Value>) -> Result<Vec<u8>, Error> {
+fn encrypt(
+    key: &Key,
+    plaintext: &[u8],
+    context: Option<&Value>,
+    algorithm: &str,
+) -> Result<Vec<u8>, Error> {
+    if algorithm != "SYMMETRIC_DEFAULT" {
+        return encryption::encrypt(key, plaintext, context, algorithm);
+    }
     usable(key)?;
     symmetric(key)?;
     let aad = encryption_context(context)?;
@@ -567,7 +585,18 @@ fn decrypt(
     blob: &[u8],
     hint: Option<&str>,
     context: Option<&Value>,
+    algorithm: &str,
 ) -> Result<(Key, Vec<u8>), Error> {
+    if algorithm != "SYMMETRIC_DEFAULT" {
+        let key = load(
+            db,
+            ctx,
+            hint.filter(|id| !id.is_empty())
+                .ok_or_else(|| validation("KeyId is required for asymmetric decryption"))?,
+        )?;
+        let plaintext = encryption::decrypt(&key, blob, context, algorithm)?;
+        return Ok((key, plaintext));
+    }
     let invalid = || {
         Error::new(
             "InvalidCiphertextException",
@@ -631,14 +660,21 @@ fn random(size: usize) -> Result<Vec<u8>, Error> {
         .map_err(|_| Error::internal("Operating-system random generation failed"))?;
     Ok(value)
 }
-fn algorithm(input: &Value, name: &str) -> Result<(), Error> {
-    if input[name]
-        .as_str()
-        .is_some_and(|value| value != "SYMMETRIC_DEFAULT")
-    {
-        return Err(validation("The key only supports SYMMETRIC_DEFAULT"));
+fn algorithm<'a>(input: &'a Value, name: &str) -> Result<&'a str, Error> {
+    let algorithm = match input.get(name) {
+        None => "SYMMETRIC_DEFAULT",
+        Some(value) => value
+            .as_str()
+            .ok_or_else(|| validation("Expected an encryption algorithm"))?,
+    };
+    match algorithm {
+        "SYMMETRIC_DEFAULT" | "RSAES_OAEP_SHA_1" | "RSAES_OAEP_SHA_256" => Ok(algorithm),
+        "SM2PKE" => Err(Error::new(
+            "UnsupportedOperationException",
+            "SM2PKE is not supported",
+        )),
+        _ => Err(validation("Invalid encryption algorithm")),
     }
-    Ok(())
 }
 fn decode(input: &Value, name: &str) -> Result<Vec<u8>, Error> {
     STANDARD
@@ -781,7 +817,12 @@ pub(crate) fn encrypt_data(
     body: &[u8],
     context: &Value,
 ) -> Result<Vec<u8>, Error> {
-    encrypt(&load(db, ctx, id)?, body, Some(context))
+    encrypt(
+        &load(db, ctx, id)?,
+        body,
+        Some(context),
+        "SYMMETRIC_DEFAULT",
+    )
 }
 
 #[cfg(any(
@@ -798,7 +839,7 @@ pub(crate) fn decrypt_data(
     body: &[u8],
     context: &Value,
 ) -> Result<Vec<u8>, Error> {
-    decrypt(db, ctx, body, Some(id), Some(context)).map(|(_, body)| body)
+    decrypt(db, ctx, body, Some(id), Some(context), "SYMMETRIC_DEFAULT").map(|(_, body)| body)
 }
 
 #[cfg(feature = "kinesis")]

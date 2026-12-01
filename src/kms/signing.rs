@@ -66,7 +66,7 @@ pub(super) fn generate(spec: &str) -> Result<Vec<u8>, Error> {
 pub(super) fn public_key(key: &Key) -> Result<Value, Error> {
     usable(key)?;
     let spec = required(&key.metadata, "KeySpec")?;
-    let algorithms = algorithms(spec)
+    algorithms(spec)
         .ok_or_else(|| Error::new("InvalidKeyUsageException", "The key has no public key"))?;
     macro_rules! ec {
         ($curve:ident) => {
@@ -100,10 +100,15 @@ pub(super) fn public_key(key: &Key) -> Result<Value, Error> {
             .to_vec(),
         _ => unreachable!("validated signing spec"),
     };
-    Ok(
-        json!({"KeyId":key.metadata["Arn"], "PublicKey":STANDARD.encode(public),
-        "KeySpec":spec,"CustomerMasterKeySpec":spec,"KeyUsage":"SIGN_VERIFY","SigningAlgorithms":algorithms}),
-    )
+    let mut result = json!({"KeyId":key.metadata["Arn"], "PublicKey":STANDARD.encode(public),
+        "KeySpec":spec,"CustomerMasterKeySpec":spec,"KeyUsage":key.metadata["KeyUsage"]});
+    let field = if key.metadata["KeyUsage"] == "SIGN_VERIFY" {
+        "SigningAlgorithms"
+    } else {
+        "EncryptionAlgorithms"
+    };
+    result[field] = key.metadata[field].clone();
+    Ok(result)
 }
 
 fn message<'a>(key: &Key, input: &'a Value) -> Result<(&'a str, Vec<u8>), Error> {
