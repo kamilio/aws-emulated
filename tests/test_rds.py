@@ -139,3 +139,17 @@ def test_missing_subnet_returns_modeled_error(emulator):
     _, endpoint, _ = emulator()
     error('InvalidSubnet', client(endpoint).create_db_subnet_group,
         DBSubnetGroupName='database', DBSubnetGroupDescription='Missing', SubnetIds=['subnet-missing'])
+
+
+@pytest.mark.parametrize('method', ['GET', 'POST'])
+def test_query_operation_alias_does_not_reach_instance_field_validation(emulator, method):
+    import requests
+    import xml.etree.ElementTree as ET
+
+    _, endpoint, _ = emulator()
+    headers = {'Authorization': 'AWS4-HMAC-SHA256 Credential=test/20261201/us-east-1/rds/aws4_request',
+               'Content-Type': 'application/x-www-form-urlencoded'}
+    parameters = {'Operation': 'StartDBInstance', 'Version': '2014-10-31', 'DBInstanceIdentifier': 'missing'}
+    response = requests.request(method, endpoint, headers=headers,
+                                **({'params': parameters} if method == 'GET' else {'data': parameters}), timeout=5)
+    assert [node.text for node in ET.fromstring(response.content).iter() if node.tag.endswith('}Code')] == ['DBInstanceNotFound']

@@ -126,12 +126,16 @@ impl Request {
         } else {
             body
         };
-        let form: BTreeMap<String, String> =
+        let mut form: BTreeMap<String, String> =
             url::form_urlencoded::parse(encoded).into_owned().collect();
         let action = form
             .get("Action")
+            .or_else(|| form.get("Operation"))
             .cloned()
             .ok_or_else(|| Error::new("InvalidAction", "Missing Action or X-Amz-Target"))?;
+        if form.remove("Operation").is_some() {
+            form.insert("Action".into(), action.clone());
+        }
         let signing_service = headers
             .get("authorization")
             .and_then(|h| h.to_str().ok())

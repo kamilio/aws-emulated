@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 pub fn query(form: &BTreeMap<String, String>) -> Result<Value, Error> {
     let mut result = json!({});
     for (key, value) in form {
-        if matches!(key.as_str(), "Action" | "Version") {
+        if matches!(key.as_str(), "Action" | "Operation" | "Version") {
             continue;
         }
         let parts = key.split('.').collect::<Vec<_>>();

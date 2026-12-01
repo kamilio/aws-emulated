@@ -207,3 +207,19 @@ def test_cloudwatch_only_build_and_shared_database_preserve_other_modules(emulat
     emulator()
     assert s3.list_buckets()['Buckets'][0]['Name'] == 'preserved-cloudwatch-modularity'
     s3.delete_bucket(Bucket='preserved-cloudwatch-modularity')
+
+
+@pytest.mark.parametrize('method', ['GET', 'POST'])
+def test_query_operation_alias_and_action_precedence(emulator, method):
+    _, endpoint, _ = emulator()
+    client(endpoint).put_metric_data(Namespace='QueryAlias', MetricData=[{'MetricName': 'Requests', 'Value': 7}])
+    headers = {'Authorization': 'AWS4-HMAC-SHA256 Credential=test/20261201/us-east-1/monitoring/aws4_request',
+               'Content-Type': 'application/x-www-form-urlencoded'}
+    for selection in [{'Operation': 'ListMetrics'}, {'Action': 'ListMetrics', 'Operation': 'PutDashboard'}]:
+        parameters = {'Version': '2010-08-01', 'Namespace': 'QueryAlias', **selection}
+        response = requests.request(method, endpoint, headers=headers,
+                                    **({'params': parameters} if method == 'GET' else {'data': parameters}), timeout=5)
+        assert response.status_code == 200, response.text
+        result = ET.fromstring(response.content)
+        assert result.tag.endswith('ListMetricsResponse')
+        assert [node.text for node in result.iter() if node.tag.endswith('}MetricName')] == ['Requests']

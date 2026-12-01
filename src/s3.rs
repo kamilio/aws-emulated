@@ -88,7 +88,8 @@ pub fn is_request(method: &Method, uri: &Uri, headers: &HeaderMap) -> bool {
         return false;
     }
     if uri.query().is_some_and(|query| {
-        url::form_urlencoded::parse(query.as_bytes()).any(|(key, _)| key == "Action")
+        url::form_urlencoded::parse(query.as_bytes())
+            .any(|(key, _)| matches!(key.as_ref(), "Action" | "Operation"))
     }) {
         return false;
     }
