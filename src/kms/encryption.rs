@@ -1,8 +1,103 @@
-use super::{Error, Key, Value, usable, validation};
+use super::{
+    Context, Error, Key, STANDARD, Store, Value, algorithm, decode, json, load, remove_expired,
+    required, usable, validation,
+};
+use base64::Engine;
 use rand::rngs::OsRng;
 use rsa::{Oaep, RsaPrivateKey, pkcs8::DecodePrivateKey, traits::PublicKeyParts};
 use sha1::Sha1;
 use sha2::Sha256;
+
+/// Public requests snapshot their selected keys before doing cryptographic work.
+pub(super) fn handle(
+    store: &Store,
+    ctx: &Context,
+    action: &str,
+    input: &Value,
+) -> Result<Value, Error> {
+    if action == "Encrypt" {
+        let algorithm = algorithm(input, "EncryptionAlgorithm")?;
+        let plaintext = decode(input, "Plaintext")?;
+        if plaintext.is_empty() || plaintext.len() > 4096 {
+            return Err(validation("Plaintext must contain 1 to 4096 bytes"));
+        }
+        let key = {
+            let mut db = store.lock()?;
+            let tx = db.transaction()?;
+            remove_expired(&tx)?;
+            let key = load(&tx, ctx, required(input, "KeyId")?)?;
+            tx.commit()?;
+            key
+        };
+        let blob = super::encrypt(&key, &plaintext, input.get("EncryptionContext"), algorithm)?;
+        return Ok(
+            json!({"CiphertextBlob":STANDARD.encode(blob),"KeyId":key.metadata["Arn"],"EncryptionAlgorithm":algorithm}),
+        );
+    }
+    if input.get("Recipient").is_some() {
+        return Err(Error::unsupported("KMS enclave recipients"));
+    }
+    let source_algorithm = algorithm(
+        input,
+        if action == "Decrypt" {
+            "EncryptionAlgorithm"
+        } else {
+            "SourceEncryptionAlgorithm"
+        },
+    )?;
+    let blob = decode(input, "CiphertextBlob")?;
+    if blob.is_empty() || blob.len() > 6144 {
+        return Err(validation("CiphertextBlob must contain 1 to 6144 bytes"));
+    }
+    let source = {
+        let mut db = store.lock()?;
+        let tx = db.transaction()?;
+        remove_expired(&tx)?;
+        let key = super::decryption_key(
+            &tx,
+            ctx,
+            &blob,
+            input[if action == "Decrypt" {
+                "KeyId"
+            } else {
+                "SourceKeyId"
+            }]
+            .as_str(),
+            source_algorithm,
+        )?;
+        tx.commit()?;
+        key
+    };
+    let plaintext = super::decrypt_payload(
+        &source,
+        &blob,
+        input.get(if action == "Decrypt" {
+            "EncryptionContext"
+        } else {
+            "SourceEncryptionContext"
+        }),
+        source_algorithm,
+    )?;
+    if action == "Decrypt" {
+        return Ok(
+            json!({"KeyId":source.metadata["Arn"],"Plaintext":STANDARD.encode(plaintext),"EncryptionAlgorithm":source_algorithm}),
+        );
+    }
+    let destination_algorithm = algorithm(input, "DestinationEncryptionAlgorithm")?;
+    let target = {
+        let db = store.lock()?;
+        load(&db, ctx, required(input, "DestinationKeyId")?)?
+    };
+    let ciphertext = super::encrypt(
+        &target,
+        &plaintext,
+        input.get("DestinationEncryptionContext"),
+        destination_algorithm,
+    )?;
+    Ok(
+        json!({"CiphertextBlob":STANDARD.encode(ciphertext),"SourceKeyId":source.metadata["Arn"],"KeyId":target.metadata["Arn"],"SourceEncryptionAlgorithm":source_algorithm,"DestinationEncryptionAlgorithm":destination_algorithm}),
+    )
+}
 
 pub(super) const ALGORITHMS: [&str; 2] = ["RSAES_OAEP_SHA_1", "RSAES_OAEP_SHA_256"];
 

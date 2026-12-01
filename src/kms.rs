@@ -83,6 +83,9 @@ pub async fn dispatch(
             | "Sign"
             | "Verify"
             | "GetPublicKey"
+            | "Encrypt"
+            | "Decrypt"
+            | "ReEncrypt"
     ) {
         tokio::task::spawn_blocking(move || handle(&store, &ctx, &action, &input))
             .await
@@ -108,6 +111,9 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
     }
     if action == "CreateKey" {
         return create_key(store, ctx, input);
+    }
+    if matches!(action, "Encrypt" | "Decrypt" | "ReEncrypt") {
+        return encryption::handle(store, ctx, action, input);
     }
     if matches!(action, "Sign" | "Verify" | "GetPublicKey") {
         return signing::handle(store, ctx, action, input);
@@ -223,53 +229,6 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                 .collect();
             page("Aliases", aliases, input, 100)?
         }
-        "Decrypt" | "ReEncrypt" => {
-            if input.get("Recipient").is_some() {
-                return Err(Error::unsupported("KMS enclave recipients"));
-            }
-            let source_algorithm = algorithm(
-                input,
-                if action == "Decrypt" {
-                    "EncryptionAlgorithm"
-                } else {
-                    "SourceEncryptionAlgorithm"
-                },
-            )?;
-            let blob = decode(input, "CiphertextBlob")?;
-            if blob.is_empty() || blob.len() > 6144 {
-                return Err(validation("CiphertextBlob must contain 1 to 6144 bytes"));
-            }
-            let (source, plaintext) = decrypt(
-                &tx,
-                ctx,
-                &blob,
-                input[if action == "Decrypt" {
-                    "KeyId"
-                } else {
-                    "SourceKeyId"
-                }]
-                .as_str(),
-                input.get(if action == "Decrypt" {
-                    "EncryptionContext"
-                } else {
-                    "SourceEncryptionContext"
-                }),
-                source_algorithm,
-            )?;
-            if action == "Decrypt" {
-                json!({"KeyId":source.metadata["Arn"],"Plaintext":STANDARD.encode(plaintext),"EncryptionAlgorithm":source_algorithm})
-            } else {
-                let destination_algorithm = algorithm(input, "DestinationEncryptionAlgorithm")?;
-                let target = load(&tx, ctx, required(input, "DestinationKeyId")?)?;
-                let ciphertext = encrypt(
-                    &target,
-                    &plaintext,
-                    input.get("DestinationEncryptionContext"),
-                    destination_algorithm,
-                )?;
-                json!({"CiphertextBlob":STANDARD.encode(ciphertext),"SourceKeyId":source.metadata["Arn"],"KeyId":target.metadata["Arn"],"SourceEncryptionAlgorithm":source_algorithm,"DestinationEncryptionAlgorithm":destination_algorithm})
-            }
-        }
         _ => {
             let mut key = load(&tx, ctx, required(input, "KeyId")?)?;
             if matches!(
@@ -290,14 +249,6 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
             match action {
                 "DescribeKey" => json!({"KeyMetadata":key.metadata}),
                 "GenerateMac" | "VerifyMac" => mac::handle(&key, action, input)?,
-                "Encrypt" => {
-                    let algorithm = algorithm(input, "EncryptionAlgorithm")?;
-                    let plaintext = decode(input, "Plaintext")?;
-                    if plaintext.is_empty() || plaintext.len() > 4096 {
-                        return Err(validation("Plaintext must contain 1 to 4096 bytes"));
-                    }
-                    json!({"CiphertextBlob":STANDARD.encode(encrypt(&key,&plaintext,input.get("EncryptionContext"),algorithm)?),"KeyId":key.metadata["Arn"],"EncryptionAlgorithm":algorithm})
-                }
                 "GenerateDataKey" | "GenerateDataKeyWithoutPlaintext" => {
                     if input.get("Recipient").is_some() {
                         return Err(Error::unsupported("KMS enclave recipients"));
@@ -573,23 +524,20 @@ fn encrypt(
     Ok(result)
 }
 
-fn decrypt(
+fn decryption_key(
     db: &Connection,
     ctx: &Context,
     blob: &[u8],
     hint: Option<&str>,
-    context: Option<&Value>,
     algorithm: &str,
-) -> Result<(Key, Vec<u8>), Error> {
+) -> Result<Key, Error> {
     if algorithm != "SYMMETRIC_DEFAULT" {
-        let key = load(
+        return load(
             db,
             ctx,
             hint.filter(|id| !id.is_empty())
                 .ok_or_else(|| validation("KeyId is required for asymmetric decryption"))?,
-        )?;
-        let plaintext = encryption::decrypt(&key, blob, context, algorithm)?;
-        return Ok((key, plaintext));
+        );
     }
     let invalid = || {
         Error::new(
@@ -612,13 +560,32 @@ fn decrypt(
             "The ciphertext was encrypted with another key",
         ));
     }
-    usable(&key)?;
-    symmetric(&key)?;
+    Ok(key)
+}
+
+fn decrypt_payload(
+    key: &Key,
+    blob: &[u8],
+    context: Option<&Value>,
+    algorithm: &str,
+) -> Result<Vec<u8>, Error> {
+    if algorithm != "SYMMETRIC_DEFAULT" {
+        return encryption::decrypt(key, blob, context, algorithm);
+    }
+    usable(key)?;
+    symmetric(key)?;
+    let invalid = || {
+        Error::new(
+            "InvalidCiphertextException",
+            "Ciphertext or encryption context is invalid",
+        )
+    };
     let aad = encryption_context(context)?;
     let cipher = Aes256Gcm::new_from_slice(&key.material)
         .map_err(|_| Error::internal("Invalid stored key material"))?;
+    // decryption_key has already checked the envelope's header and minimum length.
     let nonce: [u8; 12] = blob[20..32].try_into().map_err(|_| invalid())?;
-    let plaintext = cipher
+    cipher
         .decrypt(
             &nonce.into(),
             Payload {
@@ -626,8 +593,7 @@ fn decrypt(
                 aad: &aad,
             },
         )
-        .map_err(|_| invalid())?;
-    Ok((key, plaintext))
+        .map_err(|_| invalid())
 }
 
 fn encryption_context(context: Option<&Value>) -> Result<Vec<u8>, Error> {
@@ -919,7 +885,8 @@ pub(crate) fn decrypt_data(
     body: &[u8],
     context: &Value,
 ) -> Result<Vec<u8>, Error> {
-    decrypt(db, ctx, body, Some(id), Some(context), "SYMMETRIC_DEFAULT").map(|(_, body)| body)
+    let key = decryption_key(db, ctx, body, Some(id), "SYMMETRIC_DEFAULT")?;
+    decrypt_payload(&key, body, Some(context), "SYMMETRIC_DEFAULT")
 }
 
 #[cfg(feature = "kinesis")]
