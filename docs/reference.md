@@ -585,6 +585,9 @@ role password is stored by PostgreSQL; it is not transport authentication.
 
 The administrative transport sends one JSON object per line (`{"op":"ping"}` or
 `{"op":"batch","sql":"..."}`) and requires a response with `ok:true,count:0`.
+Responses are limited to 64 KiB, including the newline. Startup readiness and
+bootstrap share a ten-second deadline; a failed server is stopped before the
+operation returns. Each later administrative request also has a ten-second timeout.
 Applications use the same server's operation leases and parameterized query
 protocol. `tests/test_rds_pglite.py` exercises lifecycle, persistent SQL, row
 security and unsupported-option rejection with `PGLITE_TEST_SERVER` set to the

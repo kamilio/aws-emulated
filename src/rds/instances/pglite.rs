@@ -2,7 +2,7 @@
 //! across transactions; pretending its single session is a PostgreSQL pool would
 //! break advisory locks and leak session state between clients.
 use super::*;
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 
 impl Databases {
     /// Select an executable accepting DATA_DIRECTORY SOCKET_PATH --owned and
@@ -34,7 +34,7 @@ impl Databases {
                 .write_all(format!("{request}\n").as_bytes())
                 .await
                 .map_err(runtime_error)?;
-            let mut reader = BufReader::new(stream);
+            let mut reader = BufReader::new(stream.take(65537));
             let mut line = String::new();
             reader.read_line(&mut line).await.map_err(runtime_error)?;
             if line.len() > 65536 {
@@ -84,8 +84,8 @@ impl Databases {
             .kill_on_drop(true)
             .spawn()
             .map_err(runtime_error)?;
-        let ready = async {
-            for _ in 0..200 {
+        let ready = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
                 if child.try_wait().map_err(runtime_error)?.is_some() {
                     return Err(runtime_error(
                         "PGlite exited during startup; inspect its pglite.log",
@@ -107,9 +107,9 @@ impl Databases {
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            Err(runtime_error("PGlite startup timed out"))
-        }
-        .await;
+        })
+        .await
+        .unwrap_or_else(|_| Err(runtime_error("PGlite startup timed out")));
         if let Err(error) = ready {
             stop_child(&mut child).await;
             return Err(error);
@@ -158,4 +158,135 @@ pub(super) fn validate(action: &str, input: &Value) -> Result<(), Error> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use tokio::net::UnixListener;
+
+    struct Directory(PathBuf);
+    impl Directory {
+        fn new() -> Self {
+            let path = std::env::current_dir().unwrap().join(".work").join(format!(
+                "pg-{}",
+                &uuid::Uuid::new_v4().simple().to_string()[..8]
+            ));
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+        fn databases(&self) -> Databases {
+            Databases::new(
+                PathBuf::new(),
+                &self.0.join("state.sqlite"),
+                "127.0.0.1".parse().unwrap(),
+                "127.0.0.1".into(),
+            )
+            .unwrap()
+        }
+    }
+    impl Drop for Directory {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[tokio::test]
+    async fn oversized_response_is_rejected_without_waiting_for_a_newline() {
+        let directory = Directory::new();
+        let socket = directory.0.join("socket");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            stream.write_all(&vec![b' '; 65537]).await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let databases = directory.databases();
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            databases.pglite_request(&socket, &json!({"op":"ping"})),
+        )
+        .await;
+        server.abort();
+        let error = result
+            .expect("an oversized unterminated line must fail promptly")
+            .unwrap_err();
+        assert!(error.message.contains("Invalid PGlite response"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn startup_has_one_deadline_even_when_the_server_accepts_but_never_replies() {
+        let directory = Directory::new();
+        let executable = directory.0.join("server");
+        fs::write(
+            &executable,
+            "#!/bin/sh\necho $$ > \"${2%/*}/pid\"\nexec sleep 60\n",
+        )
+        .unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        let databases = directory.databases().with_pglite(Some(executable)).unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        let document = json!({"Local":{"Id":id,"Backend":"pglite"}});
+        let data = databases.directory(&document).unwrap();
+        fs::create_dir_all(&data).unwrap();
+        // Keep the fixture path short enough for the platform Unix socket limit.
+        let socket = data.join("socket");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let _stream = stream;
+            std::future::pending::<()>().await;
+        });
+        let mut children = HashMap::new();
+        let result = tokio::time::timeout(
+            Duration::from_secs(12),
+            databases.start_pglite(&mut children, &document),
+        )
+        .await;
+        server.abort();
+        databases.stop_children(&mut children).await;
+        let error = result
+            .expect("startup must not multiply per-request timeouts by 200 retries")
+            .unwrap_err();
+        assert!(error.message.contains("startup timed out"), "{error}");
+        assert!(children.is_empty());
+        let pid = fs::read_to_string(data.join("pid"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_eq!(
+            nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None),
+            Err(nix::errno::Errno::ESRCH)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_complete_response_at_the_size_limit_is_accepted() {
+        let directory = Directory::new();
+        let socket = directory.0.join("socket");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            let mut request = String::new();
+            stream.read_line(&mut request).await.unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(&request).unwrap(),
+                json!({"op":"ping"})
+            );
+            let mut response = br#"{"ok":true,"count":0}"#.to_vec();
+            response.resize(65535, b' ');
+            response.push(b'\n');
+            stream.get_mut().write_all(&response).await.unwrap();
+        });
+        let response = directory
+            .databases()
+            .pglite_request(&socket, &json!({"op":"ping"}))
+            .await
+            .unwrap();
+        assert_eq!(response, json!({"ok":true,"count":0}));
+        server.await.unwrap();
+    }
 }
