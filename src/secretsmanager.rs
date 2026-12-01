@@ -1,4 +1,5 @@
 //! Persistent local Secrets Manager values, versions, and staging labels.
+mod replication;
 use crate::{Context, Error, Store};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -69,9 +70,6 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
     let result = match action {
         "GetSecretValue" => get_secret_value(&tx, ctx, input)?,
         "CreateSecret" => {
-            if input.get("AddReplicaRegions").is_some() {
-                return Err(Error::unsupported("Secrets Manager replication"));
-            }
             let name = required(input, "Name")?;
             if name.len() > 512
                 || !name
@@ -125,11 +123,17 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                 "INSERT INTO secrets(arn,account,region,name,document) VALUES(?1,?2,?3,?4,?5)",
                 params![arn, ctx.account, ctx.region, name, secret.to_string()],
             )?;
-            if input.get("SecretString").is_some() || input.get("SecretBinary").is_some() {
-                put_version(&tx, ctx, &mut secret, input)?
-            } else {
-                identity(&secret)
+            let mut result =
+                if input.get("SecretString").is_some() || input.get("SecretBinary").is_some() {
+                    put_version(&tx, ctx, &mut secret, input)?
+                } else {
+                    identity(&secret)
+                };
+            if input.get("AddReplicaRegions").is_some() {
+                let replication = replication::add(&tx, ctx, &mut secret, input)?;
+                result["ReplicationStatus"] = replication["ReplicationStatus"].clone();
             }
+            result
         }
         "ListSecrets" => {
             let sort = match input["SortBy"].as_str().unwrap_or("created-date") {
@@ -206,6 +210,9 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                         | "RestoreSecret"
                         | "RotateSecret"
                         | "CancelRotateSecret"
+                        | "ReplicateSecretToRegions"
+                        | "RemoveRegionsFromReplication"
+                        | "StopReplicationToReplica"
                 )
             {
                 return Err(Error::new(
@@ -215,14 +222,35 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                     ),
                 ));
             }
-            match action {
+            if matches!(
+                action,
+                "PutSecretValue"
+                    | "UpdateSecret"
+                    | "UpdateSecretVersionStage"
+                    | "DeleteSecret"
+                    | "RestoreSecret"
+                    | "TagResource"
+                    | "UntagResource"
+                    | "PutResourcePolicy"
+                    | "DeleteResourcePolicy"
+                    | "RotateSecret"
+                    | "CancelRotateSecret"
+            ) {
+                replication::writable(&secret)?;
+            }
+            let result = match action {
+                "ReplicateSecretToRegions" => replication::add(&tx, ctx, &mut secret, input)?,
+                "RemoveRegionsFromReplication" => {
+                    replication::remove(&tx, ctx, &mut secret, input)?
+                }
+                "StopReplicationToReplica" => replication::promote(&tx, ctx, &mut secret)?,
                 "DescribeSecret" => {
                     describe(&tx, &mut secret)?;
                     secret
                         .as_object_mut()
                         .expect("secret")
                         .remove("ResourcePolicy");
-                    secret
+                    secret.clone()
                 }
                 "PutSecretValue" => {
                     active(&secret)?;
@@ -277,6 +305,15 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                     }
                 }
                 "DeleteSecret" => {
+                    if secret["ReplicationStatus"]
+                        .as_array()
+                        .is_some_and(|statuses| !statuses.is_empty())
+                    {
+                        return Err(Error::new(
+                            "InvalidRequestException",
+                            "Remove replica regions before deleting the primary secret",
+                        ));
+                    }
                     if input["ForceDeleteWithoutRecovery"] == true
                         && input.get("RecoveryWindowInDays").is_some()
                     {
@@ -429,7 +466,20 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                     identity(&secret)
                 }
                 _ => return Err(Error::unsupported(action)),
+            };
+            if matches!(
+                action,
+                "PutSecretValue"
+                    | "UpdateSecret"
+                    | "UpdateSecretVersionStage"
+                    | "TagResource"
+                    | "UntagResource"
+                    | "PutResourcePolicy"
+                    | "DeleteResourcePolicy"
+            ) {
+                replication::synchronize(&tx, ctx, &mut secret)?;
             }
+            result
         }
     };
     tx.commit()?;
@@ -822,6 +872,12 @@ fn put_version(
     Ok(result)
 }
 fn describe(db: &Connection, secret: &mut Value) -> Result<(), Error> {
+    if secret["ReplicationStatus"]
+        .as_array()
+        .is_some_and(|statuses| !statuses.is_empty())
+    {
+        secret["PrimaryRegion"] = json!(required(secret, "ARN")?.split(':').nth(3));
+    }
     // Older state wrote a false flag even when rotation had never been configured.
     if secret["RotationEnabled"] == false
         && ["RotationRules", "RotationLambdaARN", "LastRotatedDate"]
@@ -854,6 +910,12 @@ fn matches_filter(secret: &Value, filter: &Value) -> Result<bool, Error> {
         "name" => vec![secret["Name"].as_str().unwrap_or_default()],
         "description" => vec![secret["Description"].as_str().unwrap_or_default()],
         "owning-service" => vec![secret["OwningService"].as_str().unwrap_or_default()],
+        "primary-region" => vec![secret["PrimaryRegion"].as_str().unwrap_or_else(|| {
+            secret["ARN"]
+                .as_str()
+                .and_then(|arn| arn.split(':').nth(3))
+                .unwrap_or_default()
+        })],
         "tag-key" | "tag-value" => secret["Tags"]
             .as_array()
             .expect("tags")
