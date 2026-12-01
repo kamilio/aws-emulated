@@ -6,6 +6,8 @@ use serde_json::{Value, json};
 mod events;
 mod filter;
 mod metrics;
+mod native;
+pub use native::read_output;
 mod subscriptions;
 pub use subscriptions::tick as deliver_subscriptions;
 

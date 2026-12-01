@@ -1,0 +1,188 @@
+use super::*;
+
+fn path(caches: &Caches, document: &Value) -> Result<PathBuf, Error> {
+    Ok(caches.directory(document)?.join("redis.log"))
+}
+
+// Keep the source identity independently of the cache record, which deletion removes.
+// This runs without Logs as well, so returning to that module can finish delivery.
+pub(super) fn archive(
+    caches: &Caches,
+    store: &Store,
+    ctx: &Context,
+    document: &Value,
+) -> Result<(), Error> {
+    let current = path(caches, document)?;
+    if !current.exists() {
+        return Ok(());
+    }
+    let id = required(&document["Local"], "Id")?;
+    let archive = caches.root.with_extension("elasticache-logs");
+    private_directory(&archive).map_err(runtime_error)?;
+    store.lock()?.execute(
+        "INSERT INTO elasticache_log_sources(account,region,instance,name,archived) VALUES(?1,?2,?3,?4,1)
+         ON CONFLICT(account,region,instance) DO UPDATE SET archived=1",
+        params![
+            ctx.account,
+            ctx.region,
+            id,
+            required(document, "CacheClusterId")?
+        ],
+    )?;
+    fs::rename(current, archive.join(format!("{id}.log"))).map_err(runtime_error)?;
+    Ok(())
+}
+
+#[cfg(feature = "logs")]
+impl Caches {
+    /// Deliver native Redis output to CloudWatch Logs. Embedders should call this periodically.
+    pub async fn collect_logs(&self, store: &Store) -> Result<(), Error> {
+        // Serialize file discovery with instance start, stop, and archive operations.
+        let _live = self.children.lock().await;
+        let rows = {
+            let db = store.lock()?;
+            let mut stmt = db.prepare(
+                "SELECT account,region,document FROM elasticache_resources WHERE kind='cluster'",
+            )?;
+            stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?
+        };
+        for (account, region, raw) in rows {
+            let ctx = Context {
+                account,
+                region,
+                endpoint: String::new(),
+                identity: None,
+                access_key: String::new(),
+            };
+            let result = (|| -> Result<(), Error> {
+                let document: Value = serde_json::from_str(&raw)?;
+                sync(
+                    store,
+                    &ctx,
+                    required(&document["Local"], "Id")?,
+                    required(&document, "CacheClusterId")?,
+                    &path(self, &document)?,
+                    matches!(text(&document, "CacheClusterStatus"), Some("failed")),
+                )?;
+                Ok(())
+            })();
+            if let Err(error) = result {
+                tracing::warn!(%error,"Redis log delivery will retry");
+            }
+        }
+        let archived = {
+            let db = store.lock()?;
+            let mut stmt = db.prepare("SELECT s.account,s.region,s.instance,s.name FROM elasticache_log_sources s
+                WHERE s.archived=1 AND NOT EXISTS(SELECT 1 FROM elasticache_resources r WHERE r.account=s.account
+                AND r.region=s.region AND r.kind='cluster' AND r.name=s.name AND json_extract(r.document,'$.Local.Id')=s.instance)")?;
+            stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?
+        };
+        for (account, region, id, name) in archived {
+            let ctx = Context {
+                account,
+                region,
+                endpoint: String::new(),
+                identity: None,
+                access_key: String::new(),
+            };
+            let result = (|| -> Result<(), Error> {
+                uuid::Uuid::parse_str(&id).map_err(runtime_error)?;
+                let file = self
+                    .root
+                    .with_extension("elasticache-logs")
+                    .join(format!("{id}.log"));
+                if sync(store, &ctx, &id, &name, &file, true)? {
+                    match fs::remove_file(file) {
+                        Ok(()) => {}
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(error) => return Err(runtime_error(error)),
+                    }
+                    store.lock()?.execute("DELETE FROM elasticache_log_sources WHERE account=?1 AND region=?2 AND instance=?3",
+                        params![ctx.account,ctx.region,id])?;
+                }
+                Ok(())
+            })();
+            if let Err(error) = result {
+                tracing::warn!(%id,%error,"Archived Redis log delivery will retry");
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "logs")]
+fn sync(
+    store: &Store,
+    ctx: &Context,
+    id: &str,
+    name: &str,
+    path: &Path,
+    stopped: bool,
+) -> Result<bool, Error> {
+    use std::os::unix::fs::MetadataExt;
+    let mut file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+        Err(error) => return Err(runtime_error(error)),
+    };
+    let metadata = file.metadata().map_err(runtime_error)?;
+    let identity = format!("{}:{}", metadata.dev(), metadata.ino());
+    let mut db = store.lock()?;
+    let tx = db.transaction()?;
+    let previous: Option<(String,i64)> = tx.query_row(
+        "SELECT file_identity,offset FROM elasticache_log_sources WHERE account=?1 AND region=?2 AND instance=?3",
+        params![ctx.account,ctx.region,id], |row| Ok((row.get(0)?,row.get(1)?)),
+    ).optional()?;
+    let offset = previous
+        .filter(|(old, offset)| {
+            old == &identity && *offset >= 0 && *offset as u64 <= metadata.len()
+        })
+        .map(|(_, offset)| offset as u64)
+        .unwrap_or(0);
+    let (consumed, events) = crate::logs::read_output(&mut file, offset, stopped)?;
+    if consumed == 0 {
+        return Ok(offset == metadata.len());
+    }
+    if !events.is_empty() {
+        let group = format!("/aws/elasticache/{name}/engine-log");
+        for (action, input) in [
+            ("CreateLogGroup", json!({"logGroupName":group})),
+            (
+                "CreateLogStream",
+                json!({"logGroupName":group,"logStreamName":id}),
+            ),
+        ] {
+            if let Err(error) = crate::logs::dispatch(&tx, ctx, action, &input)
+                && error.code != "ResourceAlreadyExistsException"
+            {
+                return Err(error);
+            }
+        }
+        crate::logs::dispatch(
+            &tx,
+            ctx,
+            "PutLogEvents",
+            &json!({"logGroupName":group,"logStreamName":id,"logEvents":events}),
+        )?;
+    }
+    tx.execute("INSERT INTO elasticache_log_sources(account,region,instance,name,file_identity,offset) VALUES(?1,?2,?3,?4,?5,?6)
+        ON CONFLICT(account,region,instance) DO UPDATE SET file_identity=excluded.file_identity,offset=excluded.offset",
+        params![ctx.account,ctx.region,id,name,identity,i64::try_from(offset+consumed as u64).map_err(runtime_error)?])?;
+    tx.commit()?;
+    Ok(offset + consumed as u64 == metadata.len())
+}

@@ -14,6 +14,8 @@ use tokio::{
     sync::Mutex,
 };
 
+mod logging;
+
 /// Native Redis children and their persistent data directories.
 pub struct Caches {
     executable: PathBuf,
@@ -336,6 +338,7 @@ impl Caches {
         }
         let directory = self.directory(doc)?;
         wait_previous(&directory).await?;
+        logging::archive(self, store, &context(doc)?, doc)?;
         if directory.exists() {
             fs::remove_dir_all(directory).map_err(runtime_error)?;
         }

@@ -697,6 +697,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if let Err(error) = app.caches.tick(&app.store).await {
                     tracing::error!(%error,"Cache reconciliation failed");
                 }
+                #[cfg(feature = "logs")]
+                if let Err(error) = app.caches.collect_logs(&app.store).await {
+                    tracing::warn!(%error,"Redis log delivery will retry");
+                }
             }
         })
     };

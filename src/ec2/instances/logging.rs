@@ -1,9 +1,5 @@
 use super::*;
-use std::io::{Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
-
-// Keep each collection pass bounded even when a guest writes continuously.
-const LIMIT: usize = 256 * 1024;
 
 pub(super) fn tick(app: &App) -> Result<(), Error> {
     let rows = {
@@ -83,48 +79,8 @@ pub(super) fn sync(app: &App, ctx: &Context, id: &str, state: &str) -> Result<()
         })
         .map(|(_, offset)| offset as u64)
         .unwrap_or(0);
-    file.seek(SeekFrom::Start(offset)).map_err(runtime_error)?;
-    let mut bytes = Vec::new();
-    file.take(LIMIT as u64)
-        .read_to_end(&mut bytes)
-        .map_err(runtime_error)?;
-    let final_page =
-        matches!(state, "stopped" | "terminated") && offset + bytes.len() as u64 >= metadata.len();
-    let mut consumed = 0;
-    let mut events = Vec::new();
-    let now = chrono::Utc::now().timestamp_millis();
-    while consumed < bytes.len() && events.len() < 1000 {
-        let remaining = &bytes[consumed..];
-        let (end, delimiter) = if let Some(end) = remaining.iter().position(|byte| *byte == b'\n') {
-            (end, 1)
-        } else if final_page || remaining.len() == LIMIT {
-            let mut end = remaining.len();
-            if !final_page
-                && let Some(start) = remaining.iter().rposition(|byte| byte & 0xc0 != 0x80)
-            {
-                let width = match remaining[start] {
-                    0xc2..=0xdf => 2,
-                    0xe0..=0xef => 3,
-                    0xf0..=0xf4 => 4,
-                    _ => 1,
-                };
-                if end - start < width {
-                    end = start;
-                }
-            }
-            (end, 0)
-        } else {
-            break;
-        };
-        if end + delimiter == 0 {
-            break;
-        }
-        let message = String::from_utf8_lossy(&remaining[..end]);
-        if !message.is_empty() {
-            events.push(json!({"timestamp":now,"message":message}));
-        }
-        consumed += end + delimiter;
-    }
+    let (consumed, events) =
+        aws_mock::logs::read_output(&mut file, offset, matches!(state, "stopped" | "terminated"))?;
     let finished = state == "terminated" && offset + consumed as u64 == metadata.len();
     if consumed == 0 && !finished {
         return Ok(());

@@ -377,6 +377,12 @@ impl Store {
         connection.execute_batch("CREATE TABLE IF NOT EXISTS elasticache_resources (account TEXT NOT NULL,region TEXT NOT NULL,kind TEXT NOT NULL,name TEXT NOT NULL,document TEXT NOT NULL,PRIMARY KEY(account,region,kind,name));")?;
         #[cfg(feature = "rds")]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS rds_resources (account TEXT NOT NULL, region TEXT NOT NULL, kind TEXT NOT NULL, name TEXT NOT NULL, document TEXT NOT NULL, PRIMARY KEY(account,region,kind,name));")?;
+        #[cfg(feature = "elasticache")]
+        connection.execute_batch("CREATE TABLE IF NOT EXISTS elasticache_log_sources (
+            account TEXT NOT NULL, region TEXT NOT NULL, instance TEXT NOT NULL,
+            name TEXT NOT NULL, file_identity TEXT NOT NULL DEFAULT '', offset INTEGER NOT NULL DEFAULT 0,
+            archived INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(account,region,instance)
+        );")?;
         // Preserve pending PostgreSQL output when Logs is temporarily omitted.
         #[cfg(feature = "rds")]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS rds_log_sources (

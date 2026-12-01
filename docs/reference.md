@@ -39,7 +39,7 @@ With `--bind 127.0.0.1:0`, the operating system assigns an available port. Add `
 
 `--endpoint` controls URLs returned by the API, such as SQS queue URLs, and the host advertised in Kafka metadata. Kafka client listeners bind to the same IP as the HTTP API; internal broker RPC and administration stay on loopback. The equivalent environment variables are `AWS_MOCK_BIND`, `AWS_MOCK_DATA`, `AWS_MOCK_ENDPOINT`, and `AWS_MOCK_REDPANDA`.
 
-State lives in the SQLite database, its WAL files, and the adjacent `.msk`, `.ec2`, `.ec2-logs`, `.rds`, `.rds-logs` and `.elasticache` directories. Keep these together. One process can own a database at a time. Graceful shutdown stops brokers; Linux parent-death signals also stop them if the emulator crashes. Restart preserves broker addresses, messages, and committed consumer offsets. Deleting a cluster removes its broker data. On SIGINT/SIGTERM, the CLI allows up to five seconds for HTTP requests to drain before shutting down service runtimes; longer requests may be disconnected.
+State lives in the SQLite database, its WAL files, and the adjacent `.msk`, `.ec2`, `.ec2-logs`, `.rds`, `.rds-logs`, `.elasticache` and `.elasticache-logs` directories. Keep these together. One process can own a database at a time. Graceful shutdown stops brokers; Linux parent-death signals also stop them if the emulator crashes. Restart preserves broker addresses, messages, and committed consumer offsets. Deleting a cluster removes its broker data. On SIGINT/SIGTERM, the CLI allows up to five seconds for HTTP requests to drain before shutting down service runtimes; longer requests may be disconnected.
 
 Credentials select local state; they are not authenticated against AWS. A twelve-digit access key selects that local account ID; other unissued keys use `000000000000`. Keys created by local IAM select their recorded user and account across services, track usage, and respect inactive/deleted status after restarts. Deleted keys retain a revocation record without the secret key. AWS API signatures are generally not verified; Lambda URLs, MSK IAM listeners and EKS bearer tokens verify their supported SigV4 formats. The signing region selects region-specific state. Temporary credentials issued by STS select their session identity and require their matching token until expiration. Role trust policies are checked for supported conditions; IAM permission policies are not enforced. Bind to loopback for local use.
 
@@ -468,6 +468,12 @@ Account and configuration-set sending controls reject new mail while disabled; a
 
 ## ElastiCache / Redis
 
+With `elasticache,logs`, native Redis engine stdout/stderr is captured automatically under `/aws/elasticache/{cache-cluster-id}/engine-log`. Every cache incarnation has its own stream; replication-group members use their individual cache IDs. The default leaves `LogDeliveryConfigurations` unchanged, so it does not add Terraform drift. This captures Redis engine diagnostics, including startup, replication and persistence messages; it does not implement Redis slow-log export or the AWS log-delivery configuration API.
+
+The collector shares EC2 and PostgreSQL's bounded reader: up to 256 KiB and 1,000 lines per source per pass, preserving incomplete UTF-8 and splitting long lines. Events and offsets commit together. Native deletion archives pending output under the adjacent `.elasticache-logs` directory, including during replica removal or deletion while Logs is absent. Restoring Logs drains the archive and removes its files/checkpoints after delivery. CloudWatch history survives cache deletion. Active Redis log files are retained independently of CloudWatch retention. Library embedders should call `Caches::collect_logs` periodically alongside `Caches::tick`.
+
+`tests/test_elasticache_logs.py` exercises actual Redis startup and background-save messages, AWS CLI tailing, account/region isolation, restart, failed checkpoint writes, replica removal, group deletion and module restoration. Set `AWS_MOCK_ELASTICACHE_BINARY` for a full or `cli,elasticache,logs` executable and `AWS_MOCK_ELASTICACHE_NO_LOGS_BINARY` for the module-removal checks. The native cache Terraform lifecycle also verifies captured events across restart, import, updates and destroy.
+
 Select `--no-default-features --features cli,elasticache` for ElastiCache alone. Its Rust control plane launches native Redis 7.0.15 processes; no JVM or Docker is required. On Ubuntu 24.04 amd64, install the runtime locally without changing host services:
 
 ```sh
@@ -799,7 +805,7 @@ Samples and outgoing stream records commit together. Missing destinations retry 
 
 ## CloudWatch Logs
 
-CloudWatch Metrics and Logs are included in the default build. Lambda stdout/stderr and platform records are captured automatically under `/aws/lambda/{function-name}`. ECS stdout/stderr defaults to `/aws/ecs/{task-family}` unless the container specifies its own `awslogs` configuration. EC2 guest serial-console output is captured under `/aws/ec2/{instance-id}`, in a `console` stream. Native RDS PostgreSQL diagnostics go to `/aws/rds/instance/{db-identifier}/postgresql`. MSK broker output defaults to `/aws/msk/{cluster-name}` when the Logs module is enabled and no CloudWatch destination is specified. Explicit MSK destinations and `Enabled=false` take precedence. These local broker defaults do not alter the cluster's API configuration, so existing Terraform configurations do not acquire a logging block. Groups and their events remain after deleting the workload. Apply a log-group retention policy through the normal AWS API when needed.
+CloudWatch Metrics and Logs are included in the default build. Lambda stdout/stderr and platform records are captured automatically under `/aws/lambda/{function-name}`. ECS stdout/stderr defaults to `/aws/ecs/{task-family}` unless the container specifies its own `awslogs` configuration. EC2 guest serial-console output is captured under `/aws/ec2/{instance-id}`, in a `console` stream. Native RDS PostgreSQL diagnostics go to `/aws/rds/instance/{db-identifier}/postgresql`. Redis engine output goes to `/aws/elasticache/{cache-cluster-id}/engine-log`, including each replication-group member. MSK broker output defaults to `/aws/msk/{cluster-name}` when the Logs module is enabled and no CloudWatch destination is specified. Explicit MSK destinations and `Enabled=false` take precedence. These local broker defaults do not alter the cluster's API configuration, so existing Terraform configurations do not acquire a logging block. Groups and their events remain after deleting the workload. Apply a log-group retention policy through the normal AWS API when needed.
 
 Use the standard AWS CLI against the local endpoint:
 
@@ -812,10 +818,11 @@ aws logs tail /aws/ecs/my-task-family --follow
 aws logs tail /aws/msk/my-cluster --follow
 aws logs tail /aws/ec2/i-0123456789abcdef0 --follow
 aws logs tail /aws/rds/instance/my-database/postgresql --follow
+aws logs tail /aws/elasticache/my-cache/engine-log --follow
 aws cloudwatch list-metrics
 ```
 
-`tests/test_logs_cli.py` runs the actual AWS CLI (verified with 2.38.0) to list groups/streams, read/filter/tail native Lambda and Kafka output, and query a CloudWatch metric produced by a log filter. It verifies persistence without duplicate delivery after restart. Select `lambda,logs,cloudwatch` for the Lambda-to-metric path, or `msk,logs` for default broker capture. A service-only build still needs `logs` selected to expose CloudWatch log APIs. Redis process logs and the emulator's own terminal diagnostics are not automatically forwarded into CloudWatch Logs.
+`tests/test_logs_cli.py` runs the actual AWS CLI (verified with 2.38.0) to list groups/streams, read/filter/tail native Lambda and Kafka output, and query a CloudWatch metric produced by a log filter. It verifies persistence without duplicate delivery after restart. Select `lambda,logs,cloudwatch` for the Lambda-to-metric path, or `msk,logs` for default broker capture. A service-only build still needs `logs` selected to expose CloudWatch log APIs. The emulator's own terminal diagnostics remain in the terminal.
 
 Use `--no-default-features --features cli,logs` for a Logs-only server, or embed its router with the `logs` library feature. JSON requests using the SDK's `Logs_20140328` target prefix and Floci's documented `Logs` prefix share the same API. Log groups, streams, tags and events persist per account and region. Terraform's log-group and log-stream lifecycle covers default/explicit tags, retention updates, deletion protection, restart, zero-change plans and destroy.
 

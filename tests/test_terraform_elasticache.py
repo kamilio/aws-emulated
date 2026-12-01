@@ -4,6 +4,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+import requests
 from test_elasticache import runtime, redis, describe
 from test_sns import client
 
@@ -14,6 +15,7 @@ def test_terraform_elasticache_real_cache_update_import_restart_destroy(emulator
         pytest.skip('Terraform is required')
     process, endpoint, _ = emulator('--redis-server', str(runtime()))
     api = client(endpoint, 'elasticache')
+    logging_enabled = 'logs' in requests.get(endpoint + '/health', timeout=5).json()['services']
     work = tmp_path / 'terraform'
     shutil.copytree('tests/terraform/elasticache', work, ignore=shutil.ignore_patterns('.terraform', 'terraform.tfstate*'))
     variables = ['-var=endpoint=' + endpoint]
@@ -30,6 +32,12 @@ def test_terraform_elasticache_real_cache_update_import_restart_destroy(emulator
     name = outputs['cluster']['value']
     cluster = describe(api, name)
     node = cluster['CacheNodes'][0]['Endpoint']
+    if logging_enabled:
+        from test_elasticache_logs import events, marker
+        from test_logs import client as logs_client
+        logs = logs_client(endpoint)
+        marker(logs, 'Ready to accept connections', name)
+        original_log_ids = {event['eventId'] for event in events(logs, name)}
     assert outputs['nodes']['value'][0]['address'] == node['Address']
     assert redis(node, 'SET', 'terraform', 'persistent value') == b'OK'
     assert redis(node, 'CONFIG', 'GET', 'maxmemory-policy') == b'maxmemory-policy\nallkeys-lru'
@@ -50,6 +58,8 @@ def test_terraform_elasticache_real_cache_update_import_restart_destroy(emulator
     assert redis(node, 'CONFIG', 'GET', 'timeout') == b'timeout\n60'
     assert {t['Key']: t['Value'] for t in api.list_tags_for_resource(ResourceName=cluster['ARN'])['TagList']} == {'ManagedBy': 'Terraform', 'Environment': 'staging'}
     run('destroy', '-auto-approve')
+    if logging_enabled:
+        assert original_log_ids <= {event['eventId'] for event in events(logs, name)}
     assert api.describe_cache_clusters()['CacheClusters'] == []
     assert api.describe_cache_subnet_groups()['CacheSubnetGroups'] == []
     assert client(endpoint, 'ec2').describe_subnets(Filters=[{'Name':'default-for-az','Values':['false']}])['Subnets'] == []
