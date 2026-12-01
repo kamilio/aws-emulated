@@ -262,6 +262,12 @@ pub(super) fn handle(
         return Ok(json!({"executionArn":execution_arn,"startDate":clock}));
     }
     if action == "ListExecutions" {
+        if let Some(status) = input.get("statusFilter")
+            && !matches!(status.as_str(), Some("SUCCEEDED" | "TIMED_OUT" | "PENDING_REDRIVE" | "ABORTED" | "FAILED" | "RUNNING"))
+        {
+            let value = status.as_str().map(str::to_owned).unwrap_or_else(|| status.to_string());
+            return Err(invalid(format!("1 validation error detected: Value '{value}' at 'statusFilter' failed to satisfy constraint: Member must satisfy enum value set: [SUCCEEDED, TIMED_OUT, PENDING_REDRIVE, ABORTED, FAILED, RUNNING]")));
+        }
         let resource_arn = required(input, "stateMachineArn")?;
         let selected = resource(ctx, resource_arn, "stateMachine")?;
         let n = selected.split(':').next().expect("name");

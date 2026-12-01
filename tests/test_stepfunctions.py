@@ -315,3 +315,33 @@ def test_history_reads_state_details_from_earlier_databases(emulator):
             if key in event:
                 assert 'input' not in event[key] and 'output' not in event[key]
                 assert event[key]['name'] == 'Done'
+
+
+def test_execution_status_filters_validate_and_follow_transitions_after_restart(emulator):
+    binary = os.environ.get("AWS_MOCK_STEPFUNCTIONS_ONLY_BINARY")
+    process, endpoint, _ = emulator(executable=binary)
+    api = client(endpoint)
+    arn = machine(api, {'Wait': {'Type': 'Wait', 'Seconds': 300, 'End': True}})['stateMachineArn']
+    executions = [start(api, arn, name=f'waiting-{index}') for index in range(3)]
+    api.stop_execution(executionArn=executions[0])
+    arguments = {'stateMachineArn': arn, 'statusFilter': 'RUNNING', 'maxResults': 1}
+    page = api.list_executions(**arguments)
+    assert len(page['executions']) == 1 and page['executions'][0]['status'] == 'RUNNING'
+    with pytest.raises(ClientError, match='InvalidToken'):
+        api.list_executions(**{**arguments, 'statusFilter': 'ABORTED'}, nextToken=page['nextToken'])
+    for status in ['', 'succeeded', 'UNKNOWN', ' RUNNING ', 1, [], {}]:
+        with pytest.raises(ClientError) as caught:
+            api.list_executions(stateMachineArn=arn, statusFilter=status)
+        assert caught.value.response['Error']['Code'] == 'ValidationException'
+        assert caught.value.response['ResponseMetadata']['HTTPStatusCode'] == 400
+    assert {e['executionArn'] for e in api.list_executions(stateMachineArn=arn)['executions']} == set(executions)
+    for status in ['SUCCEEDED', 'TIMED_OUT', 'PENDING_REDRIVE', 'FAILED']:
+        assert api.list_executions(stateMachineArn=arn, statusFilter=status)['executions'] == []
+    process.kill(); process.wait(timeout=10); emulator(executable=binary)
+    rest = api.list_executions(**arguments, nextToken=page['nextToken'])
+    assert not rest.get('nextToken')
+    assert {e['executionArn'] for e in page['executions'] + rest['executions']} == set(executions[1:])
+    for execution in executions[1:]:
+        api.stop_execution(executionArn=execution)
+    assert api.list_executions(stateMachineArn=arn, statusFilter='RUNNING')['executions'] == []
+    assert {e['executionArn'] for e in api.list_executions(stateMachineArn=arn, statusFilter='ABORTED')['executions']} == set(executions)
