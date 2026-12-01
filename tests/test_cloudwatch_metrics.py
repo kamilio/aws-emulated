@@ -195,6 +195,14 @@ def test_cloudwatch_only_build_and_shared_database_preserve_other_modules(emulat
     api = client(endpoint)
     start = timestamp()
     api.put_metric_data(Namespace='Development', MetricData=[{'MetricName': 'Requests', 'Value': 42, 'Timestamp': start}])
+    headers = {'Authorization': 'AWS4-HMAC-SHA256 Credential=test/20261201/us-east-1/monitoring/aws4_request',
+               'X-Amz-Target': 'AmazonSSM.GetParameter'}
+    response = requests.get(endpoint, params={'Action': 'ListMetrics'}, headers=headers, timeout=5)
+    assert response.status_code == 200, response.text
+    assert ET.fromstring(response.content).tag.endswith('ListMetricsResponse')
+    response = requests.get(endpoint, headers=headers, timeout=5)
+    assert response.status_code == 404
+    assert ET.fromstring(response.content).tag == 'UnknownOperationException'
     process.terminate(); process.wait(timeout=15)
     process, _, _ = emulator()
     s3 = boto3.client('s3', endpoint_url=endpoint, region_name='us-east-1', aws_access_key_id='test', aws_secret_access_key='test')
@@ -223,3 +231,57 @@ def test_query_operation_alias_and_action_precedence(emulator, method):
         result = ET.fromstring(response.content)
         assert result.tag.endswith('ListMetricsResponse')
         assert [node.text for node in result.iter() if node.tag.endswith('}MetricName')] == ['Requests']
+
+
+@pytest.mark.parametrize('presigned', [False, True])
+def test_query_get_signing_scope_overrides_json_targets_and_preserves_xml_errors(emulator, presigned):
+    from botocore.auth import SigV4Auth, SigV4QueryAuth
+    from botocore.awsrequest import AWSRequest
+    from botocore.credentials import Credentials
+    from urllib.parse import urlencode
+
+    _, endpoint, _ = emulator()
+    api = client(endpoint)
+    api.put_metric_data(Namespace='QueryGet', MetricData=[{'MetricName': 'Requests', 'Value': 17}])
+
+    def call(parameters, version='2010-08-01', target=None):
+        parameters = dict(parameters)
+        if version is not None:
+            parameters['Version'] = version
+        headers = {'X-Amz-Target': target} if target else {}
+        request = AWSRequest(method='GET', url=endpoint + '/?' + urlencode(parameters), headers=headers)
+        signer = SigV4QueryAuth if presigned else SigV4Auth
+        signer(Credentials('test', 'test'), 'monitoring', 'us-east-1').add_auth(request)
+        response = requests.get(request.url, headers=dict(request.headers), timeout=5)
+        assert response.headers['Content-Type'].startswith('text/xml'), response.text
+        return response.status_code, ET.fromstring(response.content)
+
+    for target in [None, 'AmazonSSM.GetParameter', 'AmazonSQS.CreateQueue', 'Firehose_20150804.CreateDeliveryStream']:
+        status, root = call({'Operation': 'ListMetrics', 'Namespace': 'QueryGet', 'QueueName': 'must-not-exist'}, target=target)
+        assert status == 200
+        assert root.tag.endswith('ListMetricsResponse')
+        assert [node.text for node in root.iter() if node.tag.endswith('}MetricName')] == ['Requests']
+    sqs = boto3.client('sqs', endpoint_url=endpoint, region_name='us-east-1', aws_access_key_id='test', aws_secret_access_key='test')
+    assert sqs.list_queues().get('QueueUrls', []) == []
+    for action, version, expected in [
+        ('ListMetrics', None, 200), ('ListMetrics', '2009-05-15', 200),
+        ('ListMetrics', '', 404), ('ListMetrics', '2000-01-01', 404),
+        ('ListMetricStreams', None, 404), ('ListMetricStreams', '2009-05-15', 404),
+        ('DefinitelyUnknownAction', '2010-08-01', 404), ('', '2010-08-01', 404),
+        ('PutDashboard', '2010-08-01', 400),
+    ]:
+        status, root = call({'Action': action}, version=version)
+        assert status == expected
+        if expected == 404:
+            assert root.tag.endswith('ErrorResponse')
+            assert [node.text for node in root.iter() if node.tag.endswith('}Code')] == ['InvalidAction']
+    status, root = call({})
+    assert status == 404
+    assert root.tag == 'UnknownOperationException'
+    status, root = call({'Action': 'GetMetricStatistics', 'StartTime': 'invalid'})
+    assert status == 400
+    assert root.tag.endswith('ErrorResponse')
+    # A modeled operation stays explicitly unsupported until it is implemented.
+    status, root = call({'Action': 'GetMetricWidgetImage'})
+    assert status == 501
+    assert [node.text for node in root.iter() if node.tag.endswith('}Code')] == ['NotImplemented']

@@ -1236,6 +1236,19 @@ async fn dispatch(
         .await;
     }
     let mut context = protocol::Context::from_request(&headers, &uri, &app.endpoint);
+    #[cfg(feature = "cloudwatch")]
+    if aws_mock::cloudwatch::is_query_get(&method, &uri, &headers) {
+        let request = match protocol::Request::parse(&method, &uri, &headers, &body) {
+            Ok(request) => request,
+            Err(error) => return protocol::respond("cloudwatch", "", true, Err(error)),
+        };
+        let result = context
+            .resolve_credentials(&app.store, &headers, &uri)
+            .and_then(|()| {
+                aws_mock::cloudwatch::handle(&app.store, &context, &request.action, &request.input)
+            });
+        return protocol::respond("cloudwatch", &request.action, true, result);
+    }
     #[cfg(feature = "lambda")]
     if lambda::is_request(&uri, &headers) {
         return lambda::handle(

@@ -9,7 +9,7 @@ pub mod alarms;
 pub mod cbor;
 mod dashboards;
 mod protocol;
-pub use protocol::{query, query_timestamps};
+pub use protocol::{is_query_get, query, query_get, query_timestamps};
 
 const STATISTICS: [&str; 5] = ["Average", "Sum", "Minimum", "Maximum", "SampleCount"];
 const UNITS: [&str; 27] = [

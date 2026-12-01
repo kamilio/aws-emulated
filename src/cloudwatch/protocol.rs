@@ -1,6 +1,128 @@
 use super::{Error, Value, invalid, json};
 use std::collections::BTreeMap;
 
+/// Select the CloudWatch Query GET endpoint before JSON targets and S3 fallbacks.
+pub fn is_query_get(
+    method: &axum::http::Method,
+    uri: &axum::http::Uri,
+    headers: &axum::http::HeaderMap,
+) -> bool {
+    if method != axum::http::Method::GET {
+        return false;
+    }
+    if let Some(service) = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|auth| auth.split("Credential=").nth(1))
+        .and_then(|credential| credential.split('/').nth(3))
+    {
+        return service == "monitoring";
+    }
+    let mut cloudwatch_version = false;
+    for (key, value) in url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes()) {
+        if key == "X-Amz-Credential"
+            && let Some(service) = value.split('/').nth(3)
+        {
+            return service == "monitoring";
+        }
+        if key == "Version" {
+            cloudwatch_version = matches!(value.as_ref(), "2009-05-15" | "2010-08-01");
+        }
+    }
+    cloudwatch_version
+}
+
+/// Validate the operation against CloudWatch's GET API version before decoding fields.
+pub fn query_get(form: &BTreeMap<String, String>) -> Result<(String, Value), Error> {
+    let not_found = |code, message| {
+        let mut error = Error::new(code, message);
+        error.status = axum::http::StatusCode::NOT_FOUND;
+        error
+    };
+    let action = form
+        .get("Action")
+        .or_else(|| form.get("Operation"))
+        .ok_or_else(|| not_found("UnknownOperationException", "Missing Action".to_owned()))?;
+    let version = form
+        .get("Version")
+        .map(String::as_str)
+        .unwrap_or("2009-05-15");
+    let known = match version {
+        "2009-05-15" => matches!(action.as_str(), "ListMetrics" | "GetMetricStatistics"),
+        // Modeled operations are distinct from operations implemented by this emulator.
+        "2010-08-01" => matches!(
+            action.as_str(),
+            "AssociateDatasetKmsKey"
+                | "CreateResourceMetricsConfiguration"
+                | "DeleteAlarmMuteRule"
+                | "DeleteAlarms"
+                | "DeleteAnomalyDetector"
+                | "DeleteDashboards"
+                | "DeleteInsightRules"
+                | "DeleteMetricDataQueryDefinition"
+                | "DeleteMetricStream"
+                | "DeleteResourceMetricsConfiguration"
+                | "DescribeAlarmContributors"
+                | "DescribeAlarmHistory"
+                | "DescribeAlarms"
+                | "DescribeAlarmsForMetric"
+                | "DescribeAnomalyDetectors"
+                | "DescribeInsightRules"
+                | "DisableAlarmActions"
+                | "DisableInsightRules"
+                | "DisassociateDatasetKmsKey"
+                | "EnableAlarmActions"
+                | "EnableInsightRules"
+                | "GetAlarmMuteRule"
+                | "GetDashboard"
+                | "GetDataset"
+                | "GetInsightRuleReport"
+                | "GetMetricData"
+                | "GetMetricDataQueryDefinition"
+                | "GetMetricStatistics"
+                | "GetMetricStream"
+                | "GetMetricWidgetImage"
+                | "GetOTelEnrichment"
+                | "GetResourceMetricsConfiguration"
+                | "ListAlarmMuteRules"
+                | "ListDashboards"
+                | "ListManagedInsightRules"
+                | "ListMetricDataQueryDefinitions"
+                | "ListMetricStreams"
+                | "ListMetrics"
+                | "ListTagsForResource"
+                | "PutAlarmMuteRule"
+                | "PutAnomalyDetector"
+                | "PutCompositeAlarm"
+                | "PutDashboard"
+                | "PutInsightRule"
+                | "PutLogAlarm"
+                | "PutManagedInsightRules"
+                | "PutMetricAlarm"
+                | "PutMetricData"
+                | "PutMetricDataQueryDefinition"
+                | "PutMetricStream"
+                | "SetAlarmState"
+                | "StartMetricStreams"
+                | "StartOTelEnrichment"
+                | "StopMetricStreams"
+                | "StopOTelEnrichment"
+                | "TagResource"
+                | "UntagResource"
+                | "UpdateOTelEnrichment"
+                | "UpdateResourceMetricsConfiguration"
+        ),
+        _ => false,
+    };
+    if !known {
+        return Err(not_found(
+            "InvalidAction",
+            format!("Could not find operation {action} for version {version}"),
+        ));
+    }
+    Ok((action.clone(), query(form)?))
+}
+
 /// Decode CloudWatch's legacy Query protocol into its JSON API shapes.
 pub fn query(form: &BTreeMap<String, String>) -> Result<Value, Error> {
     let mut result = json!({});

@@ -36,6 +36,26 @@ impl Request {
         headers: &HeaderMap,
         body: &[u8],
     ) -> Result<Self, Error> {
+        #[cfg(feature = "cloudwatch")]
+        if crate::cloudwatch::is_query_get(method, uri, headers) {
+            let form = url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes())
+                .into_owned()
+                .collect();
+            let (action, input) = crate::cloudwatch::query_get(&form)?;
+            if action == "PutMetricData" && uri.query().unwrap_or_default().len() > 1024 * 1024 {
+                return Err(Error::new(
+                    "RequestEntityTooLarge",
+                    "CloudWatch request exceeds 1 MiB",
+                ));
+            }
+            return Ok(Self {
+                service: "cloudwatch".into(),
+                action,
+                input,
+                query: true,
+                cbor: false,
+            });
+        }
         #[cfg(any(feature = "cloudwatch", feature = "msk"))]
         let decoded;
         #[cfg(any(feature = "cloudwatch", feature = "msk"))]
@@ -402,6 +422,14 @@ pub fn respond(service: &str, action: &str, query: bool, result: Result<Value, E
                 ([("content-type", "text/xml")], xml).into_response()
             }
             Err(error) => {
+                if service == "cloudwatch" && error.code == "UnknownOperationException" {
+                    return (
+                        error.status,
+                        [("content-type", "text/xml")],
+                        "<UnknownOperationException/>",
+                    )
+                        .into_response();
+                }
                 let code = if service == "sqs" {
                     query_error_code(&error.code)
                 } else {
