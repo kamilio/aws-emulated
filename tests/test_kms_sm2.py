@@ -185,6 +185,7 @@ def test_sm2_wrapped_pairs_and_region_restrictions(emulator, tmp_path):
     process, endpoint, database = emulator(executable=binary)
     api = client(endpoint, region='cn-northwest-1')
     wrapper = api.create_key()['KeyMetadata']['KeyId']
+    before = api.list_keys()['Keys']
     context = {'application': 'local'}
     for operation in [api.generate_data_key_pair, api.generate_data_key_pair_without_plaintext]:
         pair = operation(KeyId=wrapper, KeyPairSpec='SM2', EncryptionContext=context)
@@ -197,15 +198,16 @@ def test_sm2_wrapped_pairs_and_region_restrictions(emulator, tmp_path):
         assert openssl('pkeyutl', '-decrypt', '-inkey', private_path, data=encrypted) == b'wrapped pair'
     process.kill(); process.wait(timeout=10); emulator(executable=binary)
     assert api.decrypt(CiphertextBlob=pair['PrivateKeyCiphertextBlob'], EncryptionContext=context)['Plaintext'] == private
-    assert len(api.list_keys()['Keys']) == 1
+    assert api.list_keys()['Keys'] == before
     with sqlite3.connect(database) as db:
-        assert db.execute('SELECT COUNT(*) FROM kms_keys').fetchone()[0] == 1
+        assert db.execute('SELECT COUNT(*) FROM kms_keys').fetchone()[0] == len(before)
         assert all(private not in row[0] for row in db.execute('SELECT material FROM kms_keys'))
     for region in ['us-east-1', 'eu-west-1', 'us-gov-west-1']:
         other = client(endpoint, region=region)
+        other_before = other.list_keys()['Keys']
         for usage in ['SIGN_VERIFY', 'ENCRYPT_DECRYPT', 'KEY_AGREEMENT']:
             with pytest.raises(ClientError, match='UnsupportedOperationException'):
                 other.create_key(KeySpec='SM2', KeyUsage=usage)
         with pytest.raises(ClientError, match='UnsupportedOperationException'):
             other.generate_data_key_pair(KeyId=wrapper, KeyPairSpec='SM2')
-        assert other.list_keys()['Keys'] == []
+        assert other.list_keys()['Keys'] == other_before

@@ -6,6 +6,7 @@ mod grants;
 mod import;
 mod listing;
 mod mac;
+mod managed;
 mod mldsa;
 mod rotation;
 mod signing;
@@ -395,13 +396,17 @@ fn load(db: &Connection, ctx: &Context, id: &str) -> Result<Key, Error> {
         id
     };
     let resolved = if id.starts_with("alias/") {
-        db.query_row(
-            "SELECT key_id FROM kms_aliases WHERE account=?1 AND region=?2 AND name=?3",
-            params![ctx.account, ctx.region, id],
-            |r| r.get::<_, String>(0),
-        )
-        .optional()?
-        .ok_or_else(|| not_found(id))?
+        match db
+            .query_row(
+                "SELECT key_id FROM kms_aliases WHERE account=?1 AND region=?2 AND name=?3",
+                params![ctx.account, ctx.region, id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+        {
+            Some(key) => key,
+            None => managed::create(db, ctx, id)?.ok_or_else(|| not_found(id))?,
+        }
     } else {
         id.strip_prefix("key/").unwrap_or(id).to_owned()
     };
@@ -914,33 +919,7 @@ pub(crate) fn default_service_key(
     ctx: &Context,
     service: &str,
 ) -> Result<String, Error> {
-    let description = match service {
-        "ssm" => "SSM parameters",
-        "kinesis" => "Kinesis records",
-        "sqs" => "SQS messages",
-        "s3" => "S3 objects",
-        "secretsmanager" => "Secrets Manager secrets",
-        _ => return Err(Error::internal("Unknown managed key service")),
-    };
-    let alias = format!("alias/aws/{service}");
-    match load(db, ctx, &alias) {
-        Ok(key) => {
-            usable(&key)?;
-            return Ok(key.metadata["Arn"].as_str().expect("key ARN").into());
-        }
-        Err(error) if error.code == "NotFoundException" => {}
-        Err(error) => return Err(error),
-    }
-    let id = uuid::Uuid::new_v4().to_string();
-    let key_arn = arn(ctx, "key", &id);
-    let metadata = json!({"AWSAccountId":ctx.account,"KeyId":id,"Arn":key_arn,"CreationDate":now(),"Enabled":true,"Description":format!("Default key that protects my {description} when no other key is defined"),"KeyUsage":"ENCRYPT_DECRYPT","KeyState":"Enabled","Origin":"AWS_KMS","KeyManager":"AWS","CustomerMasterKeySpec":"SYMMETRIC_DEFAULT","KeySpec":"SYMMETRIC_DEFAULT","EncryptionAlgorithms":["SYMMETRIC_DEFAULT"],"MultiRegion":false});
-    let suffix = if ctx.partition() == "aws-cn" {
-        "amazonaws.com.cn"
-    } else {
-        "amazonaws.com"
-    };
-    let policy = json!({"Version":"2012-10-17","Id":format!("auto-{service}-1"),"Statement":[{"Sid":format!("Allow access through {}", service.to_uppercase()),"Effect":"Allow","Principal":{"AWS":"*"},"Action":["kms:Encrypt","kms:Decrypt","kms:ReEncrypt*","kms:GenerateDataKey*","kms:DescribeKey"],"Resource":"*","Condition":{"StringEquals":{"kms:CallerAccount":ctx.account,"kms:ViaService":format!("{service}.{}.{suffix}",ctx.region)}}},{"Sid":"Allow account metadata access","Effect":"Allow","Principal":{"AWS":format!("arn:{}:iam::{}:root",ctx.partition(),ctx.account)},"Action":["kms:Describe*","kms:Get*","kms:List*"],"Resource":"*"}]}).to_string();
-    db.execute("INSERT INTO kms_keys(id,account,region,metadata,material,policy,tags,rotation) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)", params![id,ctx.account,ctx.region,metadata.to_string(),random(32)?,policy,"{}",json!({"KeyRotationEnabled":true,"RotationPeriodInDays":365}).to_string()])?;
-    db.execute("INSERT INTO kms_aliases(account,region,name,key_id,created,modified) VALUES(?1,?2,?3,?4,?5,?5)",params![ctx.account,ctx.region,alias,id,now()])?;
-    Ok(key_arn)
+    let key = load(db, ctx, &format!("alias/aws/{service}"))?;
+    usable(&key)?;
+    Ok(key.metadata["Arn"].as_str().expect("key ARN").into())
 }

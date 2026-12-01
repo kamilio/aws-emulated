@@ -10,13 +10,15 @@ def test_key_and_alias_pages_do_not_skip_after_earlier_items_are_deleted(emulato
     _,endpoint,database=emulator(executable=os.environ.get('AWS_MOCK_KMS_BINARY'))
     api=client(endpoint)
     keys=sorted(api.create_key()['KeyMetadata']['KeyId'] for _ in range(7))
-    first=api.list_keys(Limit=2)
-    assert [item['KeyId'] for item in first['Keys']]==keys[:2]
+    catalog=api.list_keys(Limit=1000)['Keys']
+    boundary=next(index for index,row in enumerate(catalog) if row['KeyId']==keys[1])+1
+    first=api.list_keys(Limit=boundary)
+    assert first['Keys']==catalog[:boundary]
     for key in keys[:2]:api.schedule_key_deletion(KeyId=key)
     with sqlite3.connect(database) as db:
         db.execute("UPDATE kms_keys SET metadata=json_set(metadata,'$.DeletionDate',0) WHERE json_extract(metadata,'$.KeyState')='PendingDeletion'")
     second=api.list_keys(Limit=2,Marker=first['NextMarker'])
-    assert [item['KeyId'] for item in second['Keys']]==keys[2:4]
+    assert second['Keys']==catalog[boundary:boundary+2]
     for index in range(7):api.create_alias(AliasName=f'alias/pagination-{index}',TargetKeyId=keys[-1])
     first=api.list_aliases(KeyId=keys[-1],Limit=2)
     for row in first['Aliases']:api.delete_alias(AliasName=row['AliasName'])
@@ -30,6 +32,7 @@ def test_listing_tokens_bind_account_region_operation_and_key_filter_and_survive
     api=client(endpoint)
     keys=[api.create_key()['KeyMetadata'] for _ in range(3)]
     for index in range(4):api.create_alias(AliasName=f'alias/scope-{index}',TargetKeyId=keys[0]['KeyId'])
+    all_keys=api.list_keys(Limit=1000)['Keys']
     key_page=api.list_keys(Limit=1)
     alias_page=api.list_aliases(KeyId=keys[0]['KeyId'],Limit=1)
     unfiltered=api.list_aliases(Limit=1)
@@ -46,7 +49,7 @@ def test_listing_tokens_bind_account_region_operation_and_key_filter_and_survive
         with pytest.raises(ClientError,match='InvalidMarkerException'):api.list_keys(Marker=marker)
     process.kill();process.wait(timeout=10);emulator(executable=binary)
     rest=api.list_keys(Marker=key_page['NextMarker'],Limit=1000)
-    assert [r['KeyId'] for r in key_page['Keys']+rest['Keys']]==sorted(k['KeyId'] for k in keys)
+    assert key_page['Keys']+rest['Keys']==all_keys
     # A key ARN and key ID select the same resource and therefore the same token scope.
     rest=api.list_aliases(KeyId=keys[0]['Arn'],Marker=alias_page['NextMarker'],Limit=100)
     assert [r['AliasName'] for r in rest['Aliases']]==[f'alias/scope-{index}' for index in range(1,4)]
@@ -56,11 +59,12 @@ def test_listing_tokens_bind_account_region_operation_and_key_filter_and_survive
 def test_listing_large_pages_and_alias_updates_keep_correct_resource_metadata(emulator):
     _,endpoint,_=emulator(executable=os.environ.get('AWS_MOCK_KMS_BINARY'))
     api=client(endpoint);keys=[api.create_key()['KeyMetadata'] for _ in range(2)]
+    managed=api.list_aliases()['Aliases']
     for index in range(110):api.create_alias(AliasName=f'alias/catalog-{index:03}',TargetKeyId=keys[0]['KeyId'])
     pages=list(api.get_paginator('list_aliases').paginate(KeyId=keys[0]['Arn'],PaginationConfig={'PageSize':17}))
     aliases=[row for page in pages for row in page['Aliases']]
     assert len(aliases)==110 and len({row['AliasName'] for row in aliases})==110
-    assert len(api.list_aliases(Limit=1000)['Aliases'])==110
+    assert len(api.list_aliases(Limit=1000)['Aliases'])==110+len(managed)
     assert all(row['AliasArn'].endswith(':'+row['AliasName']) and row['TargetKeyId']==keys[0]['KeyId'] for row in aliases)
     first=api.list_aliases(KeyId=keys[0]['KeyId'],Limit=2)
     api.update_alias(AliasName='alias/catalog-000',TargetKeyId=keys[1]['KeyId'])

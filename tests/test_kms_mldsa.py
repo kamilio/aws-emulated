@@ -114,6 +114,7 @@ def test_mldsa_errors_states_scope_and_grants(emulator, spec, public_type, signa
 def test_known_key_specs_reject_incompatible_usages_atomically(emulator):
     _, endpoint, _ = emulator(executable=os.environ.get('AWS_MOCK_KMS_BINARY'))
     api = client(endpoint)
+    before = api.list_keys()['Keys']
     allowed = {
         'SYMMETRIC_DEFAULT': ['ENCRYPT_DECRYPT'],
         **{spec: ['GENERATE_VERIFY_MAC'] for spec in ['HMAC_224', 'HMAC_256', 'HMAC_384', 'HMAC_512']},
@@ -125,7 +126,7 @@ def test_known_key_specs_reject_incompatible_usages_atomically(emulator):
         for usage in set(['ENCRYPT_DECRYPT', 'SIGN_VERIFY', 'KEY_AGREEMENT', 'GENERATE_VERIFY_MAC', 'invalid']) - set(supported):
             with pytest.raises(ClientError, match='ValidationException'):
                 api.create_key(KeySpec=spec, KeyUsage=usage)
-    assert api.list_keys()['Keys'] == []
+    assert api.list_keys()['Keys'] == before
 
 
 @pytest.mark.parametrize(('spec', 'algorithm'), [('ECC_NIST_P256', 'ECDSA_SHA_256'), ('RSA_2048', 'RSASSA_PSS_SHA_256'), ('ECC_NIST_EDWARDS25519', 'ED25519_SHA_512')])

@@ -26,6 +26,9 @@ pub(super) fn handle(
     };
     let scope = json!([action, ctx.account, ctx.region, key]);
     let after = marker(input, &scope)?;
+    if key.is_none() {
+        super::managed::ensure_catalog(db, ctx)?;
+    }
     let rows = if action == "ListKeys" {
         let mut statement = db.prepare("SELECT id,json_extract(metadata,'$.Arn') FROM kms_keys WHERE account=?1 AND region=?2 AND id>?3 ORDER BY id LIMIT ?4")?;
         statement

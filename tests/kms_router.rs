@@ -27,6 +27,7 @@ async fn rsa_creation_keeps_embedded_requests_responsive_and_commits_complete_ke
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let existing = request(address, "CreateKey", json!({})).await["KeyMetadata"]["KeyId"].clone();
+    let before = request(address, "ListKeys", json!({})).await;
     let generation = tokio::spawn(request(
         address,
         "CreateKey",
@@ -62,12 +63,20 @@ async fn rsa_creation_keeps_embedded_requests_responsive_and_commits_complete_ke
         "unrelated request blocked for {latency:?}"
     );
     assert_eq!(
-        during["Keys"].as_array().unwrap().len(),
-        1,
+        during["Keys"], before["Keys"],
         "unfinished key appeared in ListKeys"
     );
-    assert_eq!(during["Keys"][0]["KeyId"], existing);
-    assert_eq!(final_keys["Keys"].as_array().unwrap().len(), 2);
+    assert!(
+        during["Keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|key| key["KeyId"] == existing)
+    );
+    assert_eq!(
+        final_keys["Keys"].as_array().unwrap().len(),
+        before["Keys"].as_array().unwrap().len() + 1
+    );
     assert_eq!(restored["KeyMetadata"], completed["KeyMetadata"]);
     assert_eq!(public["KeySpec"], "RSA_4096");
 }

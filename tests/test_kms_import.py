@@ -52,7 +52,7 @@ def test_symmetric_import_tokens_crypto_reimport_disabled_and_restart(emulator):
         assert_error('KMSInvalidStateException', operation, KeyId=key['KeyId'])
     assert_error('KMSInvalidStateException', api.encrypt, KeyId=key['KeyId'], Plaintext=b'pending')
     api.create_alias(AliasName='alias/import', TargetKeyId=key['KeyId'])
-    for alias in ['alias/import', api.list_aliases()['Aliases'][0]['AliasArn']]:
+    for alias in ['alias/import', api.list_aliases(KeyId=key['KeyId'])['Aliases'][0]['AliasArn']]:
         assert_error('InvalidArnException', api.get_parameters_for_import, KeyId=alias,
             WrappingAlgorithm='RSAES_OAEP_SHA_256', WrappingKeySpec='RSA_2048')
     first = parameters(api, key['Arn'])

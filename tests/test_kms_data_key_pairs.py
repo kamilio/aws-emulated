@@ -21,7 +21,7 @@ def test_data_key_pairs_independent_crypto_context_no_storage_and_restart(emulat
     api = client(endpoint)
     metadata = api.create_key()['KeyMetadata']
     api.create_alias(AliasName='alias/wrapping', TargetKeyId=metadata['KeyId'])
-    alias_arn = api.list_aliases()['Aliases'][0]['AliasArn']
+    alias_arn = api.list_aliases(KeyId=metadata['KeyId'])['Aliases'][0]['AliasArn']
     before = api.list_keys()['Keys']
     context = {'purpose': 'data key pair', 'tenant': 'local'}
     private_keys = []
@@ -102,6 +102,7 @@ def test_data_key_pair_generation_keeps_alias_target_and_rechecks_disabled_key(e
     _, endpoint, _ = emulator(executable=os.environ.get('AWS_MOCK_KMS_BINARY'))
     api = client(endpoint)
     first, second = [api.create_key()['KeyMetadata'] for _ in range(2)]
+    before = api.list_keys()['Keys']
     api.create_alias(AliasName='alias/moving', TargetKeyId=first['KeyId'])
     with ThreadPoolExecutor(max_workers=1) as pool:
         generating = pool.submit(client(endpoint).generate_data_key_pair_without_plaintext, KeyId='alias/moving', KeyPairSpec='RSA_4096')
@@ -120,4 +121,4 @@ def test_data_key_pair_generation_keeps_alias_target_and_rechecks_disabled_key(e
         latency = time.perf_counter() - start
         with pytest.raises(ClientError, match='DisabledException'): generating.result(timeout=120)
         assert latency < 2, f'Key disable blocked for {latency:.3f}s'
-    assert len(api.list_keys()['Keys']) == 2
+    assert api.list_keys()['Keys'] == before
