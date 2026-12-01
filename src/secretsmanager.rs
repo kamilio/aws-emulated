@@ -1,6 +1,7 @@
 //! Persistent local Secrets Manager values, versions, and staging labels.
 mod batch;
 mod password;
+mod policy;
 mod replication;
 use crate::{Context, Error, Store};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -60,11 +61,6 @@ pub fn router(
 pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
     if action == "GetRandomPassword" {
         return password::generate(input);
-    }
-    if input["BlockPublicPolicy"] == true {
-        return Err(Error::unsupported(
-            "Secrets Manager public-policy enforcement",
-        ));
     }
     let mut db = store.lock()?;
     let tx = db.transaction()?;
@@ -194,7 +190,12 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
             result
         }
         "ValidateResourcePolicy" => {
-            return Err(Error::unsupported("Secrets Manager policy validation"));
+            if input.get("SecretId").is_some() {
+                load(&tx, ctx, required(input, "SecretId")?)?;
+            }
+            let policy = policy::parse(required(input, "ResourcePolicy")?)?;
+            let findings = policy::findings(&policy);
+            json!({"PolicyValidationPassed":findings.is_empty(),"ValidationErrors":findings})
         }
         _ => {
             let mut secret = load(&tx, ctx, required(input, "SecretId")?)?;
@@ -486,7 +487,14 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                 "PutResourcePolicy" => {
                     active(&secret)?;
                     let policy = required(input, "ResourcePolicy")?;
-                    validate_policy(policy)?;
+                    let parsed = policy::parse(policy)?;
+                    let block = match input.get("BlockPublicPolicy") {
+                        None => false,
+                        Some(value) => value.as_bool().ok_or_else(|| invalid("BlockPublicPolicy must be a boolean"))?,
+                    };
+                    if block && !policy::findings(&parsed).is_empty() {
+                        return Err(Error::new("PublicPolicyException", "The resource policy grants broad access to the secret"));
+                    }
                     secret["ResourcePolicy"] = json!(policy);
                     save(&tx, &secret)?;
                     identity(&secret)
@@ -1144,14 +1152,6 @@ fn parse_tags(value: &Value) -> Result<Value, Error> {
             .map(|(key, value)| json!({"Key":key,"Value":value}))
             .collect::<Vec<_>>()
     ))
-}
-fn validate_policy(policy: &str) -> Result<(), Error> {
-    let value: Value =
-        serde_json::from_str(policy).map_err(|_| invalid("ResourcePolicy must be valid JSON"))?;
-    if !value.is_object() || !(value["Statement"].is_array() || value["Statement"].is_object()) {
-        return Err(invalid("ResourcePolicy must contain a Statement"));
-    }
-    Ok(())
 }
 fn validate_description(value: &Value) -> Result<(), Error> {
     if value.as_str().is_none_or(|value| value.len() > 2048) {

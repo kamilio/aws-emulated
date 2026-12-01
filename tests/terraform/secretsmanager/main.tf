@@ -49,7 +49,8 @@ resource "aws_secretsmanager_secret_version" "app" {
   version_stages = ["AWSCURRENT"]
 }
 resource "aws_secretsmanager_secret_policy" "app" {
-  secret_arn = aws_secretsmanager_secret.app.arn
+  secret_arn          = aws_secretsmanager_secret.app.arn
+  block_public_policy = true
   policy = jsonencode({
     Version = "2012-10-17"
     Statement = [{
