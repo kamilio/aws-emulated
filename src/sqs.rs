@@ -174,33 +174,35 @@ pub async fn handle(
             Ok(json!({"QueueUrl":queue_url(&owner, &queue.name)}))
         }
         "ListQueues" => {
-            let mut statement =
-                tx.prepare("SELECT name FROM queues WHERE account=?1 AND region=?2 ORDER BY name")?;
             let prefix = input
                 .get("QueueNamePrefix")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            let names: Vec<String> = statement
-                .query_map(params![ctx.account, ctx.region], |r| r.get(0))?
-                .collect::<Result<_, _>>()?;
-            let names: Vec<_> = names
-                .into_iter()
-                .filter(|n| n.starts_with(prefix))
-                .collect();
-            let offset = page_offset(&input)?;
-            let max = integer(&input, "MaxResults", 1000, 1, 1000)? as usize;
-            if offset > names.len() {
-                return Err(Error::new("InvalidAddress", "Invalid pagination token"));
+            let last = page_after(ctx, action, prefix, &input)?;
+            if !last.is_empty() && !last.starts_with(prefix) {
+                return Err(Error::new(
+                    "InvalidParameterValue",
+                    "Invalid pagination token",
+                ));
             }
-            let urls: Vec<_> = names
-                .iter()
-                .skip(offset)
-                .take(max)
-                .map(|n| queue_url(ctx, n))
-                .collect();
-            let mut result = json!({"QueueUrls":urls});
-            if input.get("MaxResults").is_some() && offset + max < names.len() {
-                result["NextToken"] = json!(page_token(offset + max));
+            let max = integer(&input, "MaxResults", 1000, 1, 1000)?;
+            // Queue names are ASCII. The DEL suffix bounds a literal prefix using the
+            // existing account/region/name index, including underscores and empty prefixes.
+            let end = format!("{prefix}\x7f");
+            let start = if last.is_empty() { prefix } else { &last };
+            let mut statement = tx.prepare("SELECT name FROM queues WHERE account=?1 AND region=?2 AND name>=?3 AND name<?4 AND name<>?5 ORDER BY name LIMIT ?6")?;
+            let mut names = statement
+                .query_map(
+                    params![ctx.account, ctx.region, start, end, last, max + 1],
+                    |r| r.get::<_, String>(0),
+                )?
+                .collect::<Result<Vec<_>, _>>()?;
+            let more = names.len() > max as usize;
+            names.truncate(max as usize);
+            let mut result =
+                json!({"QueueUrls":names.iter().map(|name|queue_url(ctx,name)).collect::<Vec<_>>()});
+            if input.get("MaxResults").is_some() && more {
+                result["NextToken"] = json!(page_token(ctx, action, prefix, names.last().expect("page")));
             }
             Ok(result)
         }
@@ -217,36 +219,22 @@ pub async fn handle(
                     permissions::update(&tx, ctx, &queue, action, &input)
                 }
                 "ListDeadLetterSourceQueues" => {
-                    let mut statement = tx.prepare("SELECT name,attributes FROM queues WHERE account=?1 AND region=?2 ORDER BY name")?;
-                    let rows = statement
-                        .query_map(params![ctx.account, ctx.region], |row| {
-                            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-                        })?
-                        .collect::<Result<Vec<_>, _>>()?;
                     let arn = queue_arn(ctx, &queue.name);
-                    let mut sources = vec![];
-                    for (name, attributes) in rows {
-                        let attributes: Attributes = serde_json::from_str(&attributes)?;
-                        if let Some(policy) =
-                            attributes.get("RedrivePolicy").filter(|p| !p.is_empty())
-                        {
-                            let policy: Value = serde_json::from_str(policy)?;
-                            if policy["deadLetterTargetArn"].as_str() == Some(&arn) {
-                                sources.push(queue_url(ctx, &name));
-                            }
-                        }
-                    }
-                    let offset = page_offset(&input)?;
-                    let max = integer(&input, "MaxResults", 1000, 1, 1000)? as usize;
-                    if offset > sources.len() {
-                        return Err(Error::new(
-                            "InvalidParameterValue",
-                            "Invalid pagination token",
-                        ));
-                    }
-                    let mut result = json!({"queueUrls":sources.iter().skip(offset).take(max).collect::<Vec<_>>()});
-                    if input.get("MaxResults").is_some() && offset + max < sources.len() {
-                        result["NextToken"] = json!(page_token(offset + max));
+                    let last = page_after(ctx, action, &arn, &input)?;
+                    let max = integer(&input, "MaxResults", 1000, 1, 1000)?;
+                    let mut statement = tx.prepare("SELECT name FROM queues WHERE account=?1 AND region=?2 AND name>?3 AND json_extract(NULLIF(json_extract(attributes,'$.RedrivePolicy'),''),'$.deadLetterTargetArn')=?4 ORDER BY name LIMIT ?5")?;
+                    let mut names = statement
+                        .query_map(
+                            params![ctx.account, ctx.region, last, arn, max + 1],
+                            |row| row.get::<_, String>(0),
+                        )?
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let more = names.len() > max as usize;
+                    names.truncate(max as usize);
+                    let mut result =
+                        json!({"queueUrls":names.iter().map(|name|queue_url(ctx,name)).collect::<Vec<_>>()});
+                    if input.get("MaxResults").is_some() && more {
+                        result["NextToken"] = json!(page_token(ctx, action, &arn, names.last().expect("page")));
                     }
                     Ok(result)
                 }
@@ -422,19 +410,39 @@ fn attr_int(queue: &Queue, name: &str) -> i64 {
 fn fifo(queue: &Queue) -> bool {
     queue.name.ends_with(".fifo")
 }
-fn page_token(offset: usize) -> String {
-    base64::engine::general_purpose::STANDARD.encode(offset.to_string())
+fn page_token(ctx: &Context, action: &str, selector: &str, last: &str) -> String {
+    base64::engine::general_purpose::STANDARD.encode(json!({"account":ctx.account,"region":ctx.region,"action":action,"selector":selector,"last":last}).to_string())
 }
-fn page_offset(input: &Value) -> Result<usize, Error> {
+fn page_after(ctx: &Context, action: &str, selector: &str, input: &Value) -> Result<String, Error> {
     let Some(token) = input.get("NextToken") else {
-        return Ok(0);
+        return Ok(String::new());
     };
-    token
+    let bad = || Error::new("InvalidParameterValue", "Invalid pagination token");
+    let token = token.as_str().ok_or_else(bad)?;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(token)
+        .map_err(|_| bad())?;
+    let cursor: Value = serde_json::from_slice(&bytes).map_err(|_| bad())?;
+    let last = cursor["last"]
         .as_str()
-        .and_then(|t| base64::engine::general_purpose::STANDARD.decode(t).ok())
-        .and_then(|v| String::from_utf8(v).ok())
-        .and_then(|s| s.parse().ok())
-        .ok_or_else(|| Error::new("InvalidParameterValue", "Invalid pagination token"))
+        .filter(|name| !name.is_empty() && name.len() <= 80)
+        .ok_or_else(bad)?;
+    let stem = last.strip_suffix(".fifo").unwrap_or(last);
+    if stem.is_empty()
+        || !stem
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    {
+        return Err(bad());
+    }
+    if cursor["account"] != ctx.account
+        || cursor["region"] != ctx.region
+        || cursor["action"] != action
+        || cursor["selector"] != selector
+    {
+        return Err(bad());
+    }
+    Ok(last.to_owned())
 }
 
 fn queue_by_name(db: &Connection, ctx: &Context, name: &str) -> Result<Queue, Error> {

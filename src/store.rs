@@ -634,6 +634,7 @@ impl Store {
                 modified INTEGER NOT NULL,
                 UNIQUE(account, region, name)
             );
+            CREATE INDEX IF NOT EXISTS sqs_queues_by_dead_letter ON queues(account,region,json_extract(NULLIF(json_extract(attributes,'$.RedrivePolicy'),''),'$.deadLetterTargetArn'),name);
             CREATE TABLE IF NOT EXISTS messages (
                 sequence INTEGER PRIMARY KEY AUTOINCREMENT,
                 id TEXT NOT NULL UNIQUE,

@@ -94,3 +94,13 @@ resource "aws_sqs_queue_policy" "jobs" {
     }]
   })
 }
+
+
+data "aws_sqs_queues" "application" {
+  queue_name_prefix = "rust-terraform-"
+  depends_on = [aws_sqs_queue.jobs, aws_sqs_queue.dead_letter, aws_sqs_queue.default_kms]
+}
+
+output "discovered_queue_urls" {
+  value = data.aws_sqs_queues.application.queue_urls
+}

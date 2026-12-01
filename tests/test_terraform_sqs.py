@@ -34,6 +34,9 @@ def test_terraform_queue_encryption_import_redrive_updates_and_restart(emulator,
     run("apply", "-auto-approve", *variables)
     assert "No changes" in run("plan", "-detailed-exitcode", *variables)
     outputs = json.loads(subprocess.check_output([terraform, "output", "-json"], cwd=work))
+    expected_names = ["rust-terraform-dead-letter", "rust-terraform-jobs"]
+    if kms_encryption: expected_names.append("rust-terraform-default-kms")
+    assert sorted(url.rsplit("/",1)[-1] for url in outputs["discovered_queue_urls"]["value"]) == sorted(expected_names)
     queues = [outputs["queue_url"]["value"]]
     if kms_encryption:
         queues.append(outputs["default_kms_url"]["value"])
