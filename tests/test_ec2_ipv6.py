@@ -172,6 +172,7 @@ def test_larger_ipv6_subnet_ranges_and_duplicate_interface_addresses(emulator):
     cidr=next(block.subnets(new_prefix=60))
     subnet=api.create_subnet(VpcId=network['VpcId'],CidrBlock='10.94.1.0/24',Ipv6CidrBlock=str(cidr))['Subnet']
     ip=str(cidr.network_address+10)
+    failure('NotImplemented', api.create_network_interface, SubnetId=subnet['SubnetId'], Ipv6Addresses=[{'Ipv6Address':ip,'IsPrimaryIpv6':True}])
     interface=api.create_network_interface(SubnetId=subnet['SubnetId'],Ipv6Addresses=[{'Ipv6Address':ip}]*2)['NetworkInterface']
     assert interface['Ipv6Addresses']==[{'Ipv6Address':ip}]
     failure('InvalidSubnet.Conflict', api.create_subnet,VpcId=network['VpcId'],CidrBlock='10.94.2.0/24',Ipv6CidrBlock=str(next(cidr.subnets(new_prefix=64))))

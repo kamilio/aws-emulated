@@ -1413,6 +1413,21 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
         _ => Err(Error::unsupported(action)),
     }?;
     tx.commit()?;
+    if action == "UnassignIpv6Addresses" {
+        for address in result["unassignedIpv6Addresses"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            if let Some(address) = address.as_str().and_then(|ip| ip.parse().ok()) {
+                app.instances.network.invalidate_address(
+                    ctx,
+                    text(&result, "networkInterfaceId"),
+                    address,
+                );
+            }
+        }
+    }
     Ok(result)
 }
 

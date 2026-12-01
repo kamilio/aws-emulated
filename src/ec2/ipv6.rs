@@ -363,6 +363,13 @@ fn interface_addresses(
                 .map_err(|_| invalid("Invalid IPv6 address count"))
         })
         .transpose()?;
+    let limit = if let Some(id) = interface["attachment"]["instanceId"].as_str() {
+        let instance = load(db, ctx, "instance", id)?;
+        aws_mock::ec2_catalog::types::get(text(&instance, "instanceType"))
+            .map_or(50, |kind| kind.ipv4 as usize)
+    } else {
+        50
+    };
     let held = interface["ipv6AddressesSet"]
         .as_array_mut()
         .ok_or_else(|| Error::internal("Missing IPv6 address list"))?;
@@ -384,7 +391,7 @@ fn interface_addresses(
             .len()
             .saturating_add(requested.len())
             .saturating_add(count.unwrap_or(0));
-        if total > 50 {
+        if total > limit {
             return Err(Error::new(
                 "Ipv6AddressLimitExceeded",
                 "Too many IPv6 addresses on this interface",

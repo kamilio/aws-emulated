@@ -6,6 +6,7 @@ terraform {
 }
 variable "endpoint" { default = "http://127.0.0.1:4566" }
 variable "deployment" { default = "initial" }
+variable "ipv6" { default = false }
 provider "aws" {
   region                      = "us-east-1"
   access_key                  = "test"
@@ -19,15 +20,18 @@ provider "aws" {
   }
 }
 resource "aws_vpc" "app" {
-  cidr_block           = "10.96.0.0/16"
-  enable_dns_support   = true
-  enable_dns_hostnames = true
+  assign_generated_ipv6_cidr_block = var.ipv6
+  cidr_block                       = "10.96.0.0/16"
+  enable_dns_support               = true
+  enable_dns_hostnames             = true
 }
 resource "aws_subnet" "app" {
-  for_each                = { one = "10.96.0.0/24", two = "10.96.1.0/24" }
-  vpc_id                  = aws_vpc.app.id
-  cidr_block              = each.value
-  map_public_ip_on_launch = true
+  for_each                        = { one = "10.96.0.0/24", two = "10.96.1.0/24" }
+  vpc_id                          = aws_vpc.app.id
+  cidr_block                      = each.value
+  map_public_ip_on_launch         = true
+  ipv6_cidr_block                 = var.ipv6 ? cidrsubnet(aws_vpc.app.ipv6_cidr_block, 8, each.key == "one" ? 0 : 1) : null
+  assign_ipv6_address_on_creation = var.ipv6
 }
 resource "aws_security_group" "app" {
   name   = "private-network"
@@ -51,6 +55,12 @@ resource "aws_vpc_security_group_egress_rule" "app" {
   ip_protocol       = "-1"
   cidr_ipv4         = "0.0.0.0/0"
 }
+resource "aws_vpc_security_group_egress_rule" "ipv6" {
+  count             = var.ipv6 ? 1 : 0
+  security_group_id = aws_security_group.app.id
+  ip_protocol       = "-1"
+  cidr_ipv6         = "::/0"
+}
 resource "aws_route53_zone" "app" {
   name = "network.internal"
   vpc { vpc_id = aws_vpc.app.id }
@@ -59,6 +69,7 @@ resource "aws_instance" "app" {
   for_each               = aws_subnet.app
   ami                    = "ami-00000000000000001"
   instance_type          = "t3.micro"
+  ipv6_address_count     = var.ipv6 ? 1 : null
   subnet_id              = each.value.id
   vpc_security_group_ids = [aws_security_group.app.id]
   user_data              = file("${path.module}/user-data.sh")
@@ -78,6 +89,7 @@ output "nodes" {
   value = { for name, instance in aws_instance.app : name => {
     InstanceId       = instance.id
     PrivateIpAddress = instance.private_ip
+    ipv6             = try(tolist(instance.ipv6_addresses)[0], null)
     PublicIpAddress  = instance.public_ip
     VolumeId         = instance.root_block_device[0].volume_id
     hostname         = aws_route53_record.app[name].fqdn

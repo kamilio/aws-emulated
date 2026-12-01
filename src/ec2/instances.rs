@@ -579,7 +579,7 @@ async fn run(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<Value, Erro
     })?;
     let cpu = types::options(&Value::Null, input, "CpuOptions.", Some(kind))?;
     let credits = credits::launch(input, Some(instance_type))?;
-    for field in ["Ipv6", "InstanceMarketOptions."] {
+    for field in ["Ipv6Prefix", "EnablePrimaryIpv6", "InstanceMarketOptions."] {
         if input
             .as_object()
             .into_iter()
@@ -638,7 +638,12 @@ async fn run(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<Value, Erro
         if spec.is_some()
             && (input.get("SubnetId").is_some()
                 || !values(input, "SecurityGroupId").is_empty()
-                || !values(input, "SecurityGroup").is_empty())
+                || !values(input, "SecurityGroup").is_empty()
+                || input
+                    .as_object()
+                    .into_iter()
+                    .flatten()
+                    .any(|(key, _)| key.starts_with("Ipv6")))
         {
             return Err(Error::new(
                 "InvalidParameterCombination",
@@ -664,6 +669,17 @@ async fn run(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<Value, Erro
         }
         let (mut interface, created) =
             if let Some(id) = spec.and_then(|s| s["NetworkInterfaceId"].as_str()) {
+                if spec.is_some_and(|s| {
+                    s.as_object()
+                        .into_iter()
+                        .flatten()
+                        .any(|(key, _)| key.starts_with("Ipv6"))
+                }) {
+                    return Err(Error::new(
+                        "InvalidParameterCombination",
+                        "Assign IPv6 addresses on the existing interface before launch",
+                    ));
+                }
                 let interface = load(&tx, ctx, "network-interface", id)?;
                 if interface["status"] != "available" {
                     return Err(Error::new(
@@ -719,6 +735,15 @@ async fn run(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<Value, Erro
                 }
                 (create_interface(&tx, ctx, &interface_input)?, true)
             };
+        if interface["ipv6AddressesSet"]
+            .as_array()
+            .is_some_and(|addresses| addresses.len() > kind.ipv4 as usize)
+        {
+            return Err(Error::new(
+                "Ipv6AddressLimitExceeded",
+                "Interface exceeds this instance type's IPv6 address limit",
+            ));
+        }
         let subnet = load(&tx, ctx, "subnet", text(&interface, "subnetId"))?;
         if input["Placement.AvailabilityZone"]
             .as_str()
@@ -1433,6 +1458,21 @@ fn read_or_modify(app: &App, ctx: &Context, action: &str, input: &Value) -> Resu
                         "Instance type; use DescribeInstanceTypes for the local catalog",
                     )
                 })?;
+                if instance["networkInterfaceSet"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|interface| {
+                        interface["ipv6AddressesSet"]
+                            .as_array()
+                            .is_some_and(|addresses| addresses.len() > sizing.ipv4 as usize)
+                    })
+                {
+                    return Err(Error::new(
+                        "Ipv6AddressLimitExceeded",
+                        "Interface exceeds the new instance type's IPv6 address limit",
+                    ));
+                }
                 images::protect_instance(&tx, ctx, id)?;
                 let cores = instance["cpuOptions"]["coreCount"].as_u64().unwrap_or(0);
                 let threads = instance["cpuOptions"]["threadsPerCore"]
@@ -1574,7 +1614,7 @@ fn read_or_modify(app: &App, ctx: &Context, action: &str, input: &Value) -> Resu
                     continue;
                 }
                 let kind = types::get(&name).ok_or_else(|| invalid("Unknown instance type"))?;
-                types.push(json!({"instanceType":name,"currentGeneration":true,"freeTierEligible":matches!(name.as_str(),"t2.micro"|"t3.micro"),"supportedUsageClasses":["on-demand"],"supportedRootDeviceTypes":["ebs"],"supportedVirtualizationTypes":["hvm"],"burstablePerformanceSupported":name.starts_with('t'),"vCpuInfo":{"defaultVCpus":kind.cpus,"defaultCores":kind.cores(),"defaultThreadsPerCore":kind.threads,"validCores":kind.valid_cores,"validThreadsPerCore":kind.valid_threads()},"memoryInfo":{"sizeInMiB":kind.memory},"processorInfo":{"supportedArchitectures":["x86_64"]},"ebsInfo":{"ebsOptimizedSupport":"unsupported","encryptionSupport":"unsupported","nvmeSupport":"unsupported"},"placementGroupInfo":{"supportedStrategies":[]},"networkInfo":{"maximumNetworkInterfaces":kind.interfaces,"ipv4AddressesPerInterface":kind.ipv4,"ipv6Supported":true}}));
+                types.push(json!({"instanceType":name,"currentGeneration":true,"freeTierEligible":matches!(name.as_str(),"t2.micro"|"t3.micro"),"supportedUsageClasses":["on-demand"],"supportedRootDeviceTypes":["ebs"],"supportedVirtualizationTypes":["hvm"],"burstablePerformanceSupported":name.starts_with('t'),"vCpuInfo":{"defaultVCpus":kind.cpus,"defaultCores":kind.cores(),"defaultThreadsPerCore":kind.threads,"validCores":kind.valid_cores,"validThreadsPerCore":kind.valid_threads()},"memoryInfo":{"sizeInMiB":kind.memory},"processorInfo":{"supportedArchitectures":["x86_64"]},"ebsInfo":{"ebsOptimizedSupport":"unsupported","encryptionSupport":"unsupported","nvmeSupport":"unsupported"},"placementGroupInfo":{"supportedStrategies":[]},"networkInfo":{"maximumNetworkInterfaces":kind.interfaces,"ipv4AddressesPerInterface":kind.ipv4,"ipv6AddressesPerInterface":kind.ipv4,"ipv6Supported":true}}));
             }
             for filter in &filters {
                 let name = required(filter, "Name")?;

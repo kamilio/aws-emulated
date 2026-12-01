@@ -1,6 +1,6 @@
 use std::{
     collections::BTreeMap,
-    net::Ipv4Addr,
+    net::{IpAddr, Ipv6Addr},
     time::{Duration, Instant},
 };
 
@@ -19,18 +19,49 @@ pub(super) fn checksum(bytes: &[u8]) -> u16 {
     !(sum as u16)
 }
 
-pub(super) struct Ipv4<'a> {
+pub(super) fn transport_checksum(
+    source: IpAddr,
+    destination: IpAddr,
+    protocol: u8,
+    body: &[u8],
+) -> Option<u16> {
+    let mut pseudo = Vec::with_capacity(40 + body.len());
+    match (source, destination) {
+        (IpAddr::V4(source), IpAddr::V4(destination)) => {
+            pseudo.extend_from_slice(&source.octets());
+            pseudo.extend_from_slice(&destination.octets());
+            pseudo.extend_from_slice(&[0, protocol]);
+            pseudo.extend_from_slice(&(body.len() as u16).to_be_bytes());
+        }
+        (IpAddr::V6(source), IpAddr::V6(destination)) => {
+            pseudo.extend_from_slice(&source.octets());
+            pseudo.extend_from_slice(&destination.octets());
+            pseudo.extend_from_slice(&(body.len() as u32).to_be_bytes());
+            pseudo.extend_from_slice(&[0, 0, 0, protocol]);
+        }
+        _ => return None,
+    }
+    pseudo.extend_from_slice(body);
+    Some(checksum(&pseudo))
+}
+
+pub(super) struct Ip<'a> {
     pub header: &'a [u8],
     pub body: &'a [u8],
     pub protocol: u8,
-    pub source: Ipv4Addr,
-    pub destination: Ipv4Addr,
-    pub id: u16,
+    pub source: IpAddr,
+    pub destination: IpAddr,
+    pub id: u32,
     pub offset: usize,
     pub more: bool,
+    // IPv6 fragment header and the previous next-header byte, relative to the IP header.
+    fragment: Option<(usize, usize)>,
 }
-impl<'a> Ipv4<'a> {
+impl<'a> Ip<'a> {
     pub fn parse(frame: &'a [u8]) -> Option<Self> {
+        if frame.len() >= 54 && frame[12..14] == [0x86, 0xdd] {
+            return Self::ipv6(frame);
+        }
         if frame.len() < 34 || frame[12..14] != [8, 0] || frame[14] >> 4 != 4 {
             return None;
         }
@@ -58,15 +89,99 @@ impl<'a> Ipv4<'a> {
             header,
             body,
             protocol: header[9],
-            source: super::ip(&header[12..16]),
-            destination: super::ip(&header[16..20]),
-            id: u16::from_be_bytes([header[4], header[5]]),
+            source: super::ip(&header[12..16]).into(),
+            destination: super::ip(&header[16..20]).into(),
+            id: u16::from_be_bytes([header[4], header[5]]) as u32,
             offset,
             more,
+            fragment: None,
+        })
+    }
+    fn ipv6(frame: &'a [u8]) -> Option<Self> {
+        let bytes = &frame[14..];
+        let size = 40 + u16::from_be_bytes([bytes[4], bytes[5]]) as usize;
+        if bytes[0] >> 4 != 6 || bytes.len() < size {
+            return None;
+        }
+        let bytes = &bytes[..size];
+        let mut next = 6;
+        let mut offset = 40;
+        let mut protocol = bytes[next];
+        let mut fragment = None;
+        let mut id = 0;
+        let mut start = 0;
+        let mut more = false;
+        // Bound extension traversal; routing headers (including source routing),
+        // AH/ESP and jumbograms are not interpreted as ordinary transport traffic.
+        for _ in 0..8 {
+            match protocol {
+                0 | 60 => {
+                    if protocol == 0 && offset != 40 {
+                        return None;
+                    }
+                    let length = (*bytes.get(offset + 1)? as usize + 1) * 8;
+                    let options = bytes.get(offset + 2..offset + length)?;
+                    let mut i = 0;
+                    while i < options.len() {
+                        if options[i] == 0 {
+                            i += 1;
+                            continue;
+                        }
+                        let n = *options.get(i + 1)? as usize;
+                        // Unknown options whose action bits require discarding are rejected.
+                        if options[i] & 0xc0 != 0 || i + 2 + n > options.len() {
+                            return None;
+                        }
+                        i += 2 + n;
+                    }
+                    next = offset;
+                    protocol = bytes[next];
+                    offset += length;
+                }
+                44 => {
+                    let header = bytes.get(offset..offset + 8)?;
+                    let flags = u16::from_be_bytes([header[2], header[3]]);
+                    if header[1] != 0 || flags & 6 != 0 {
+                        return None;
+                    }
+                    start = (flags & 0xfff8) as usize;
+                    more = flags & 1 != 0;
+                    id = u32::from_be_bytes(header[4..8].try_into().ok()?);
+                    fragment = Some((offset, next));
+                    protocol = header[0];
+                    offset += 8;
+                    break;
+                }
+                43 | 50 | 51 | 59 => return None,
+                _ => break,
+            }
+        }
+        if matches!(protocol, 0 | 43 | 44 | 50 | 51 | 59) {
+            return None;
+        }
+        if protocol == 60 && fragment.is_none() {
+            return None;
+        }
+        let body = &bytes[offset..];
+        if (more && (body.is_empty() || !body.len().is_multiple_of(8)))
+            || start + body.len() + offset - 40 - usize::from(fragment.is_some()) * 8 > 65535
+        {
+            return None;
+        }
+        Some(Self {
+            header: &bytes[..offset],
+            body,
+            protocol,
+            source: Ipv6Addr::from(<[u8; 16]>::try_from(&bytes[8..24]).ok()?).into(),
+            destination: Ipv6Addr::from(<[u8; 16]>::try_from(&bytes[24..40]).ok()?).into(),
+            id,
+            offset: start,
+            more,
+            fragment,
         })
     }
     pub fn fragmented(&self) -> bool {
-        self.offset != 0 || self.more
+        self.offset != 0 || self.more || self.fragment.is_some()
     }
 }
 
@@ -97,20 +212,28 @@ impl Transport {
                     0,
                 )
             }
-            1 => {
+            1 | 58 => {
                 if body.len() < 8 {
                     return None;
                 }
-                let reverse = match body[0] {
-                    0 => 8,
-                    8 => 0,
-                    13 => 14,
-                    14 => 13,
-                    15 => 16,
-                    16 => 15,
-                    17 => 18,
-                    18 => 17,
-                    _ => body[0],
+                let reverse = if protocol == 58 {
+                    match body[0] {
+                        128 => 129,
+                        129 => 128,
+                        kind => kind,
+                    }
+                } else {
+                    match body[0] {
+                        0 => 8,
+                        8 => 0,
+                        13 => 14,
+                        14 => 13,
+                        15 => 16,
+                        16 => 15,
+                        17 => 18,
+                        18 => 17,
+                        _ => body[0],
+                    }
                 };
                 (
                     body[0] as u16,
@@ -130,7 +253,7 @@ impl Transport {
 }
 
 pub(super) struct Packet<'a> {
-    pub ip: Ipv4<'a>,
+    pub ip: Ip<'a>,
     pub transport: Transport,
     pub tcp_flags: u8,
     pub sequence: u32,
@@ -138,8 +261,11 @@ pub(super) struct Packet<'a> {
 }
 impl<'a> Packet<'a> {
     pub fn parse(frame: &'a [u8]) -> Option<Self> {
-        let ip = Ipv4::parse(frame)?;
+        let ip = Ip::parse(frame)?;
         if ip.fragmented() {
+            return None;
+        }
+        if (ip.source.is_ipv6() && ip.protocol == 1) || (ip.source.is_ipv4() && ip.protocol == 58) {
             return None;
         }
         let body = ip.body;
@@ -155,23 +281,21 @@ impl<'a> Packet<'a> {
                 }
             }
             17 => {
-                if body.len() < 8 || u16::from_be_bytes([body[4], body[5]]) as usize != body.len() {
+                if body.len() < 8
+                    || u16::from_be_bytes([body[4], body[5]]) as usize != body.len()
+                    || (ip.source.is_ipv6() && body[6..8] == [0, 0])
+                {
                     return None;
                 }
             }
             1 if checksum(body) != 0 => return None,
             _ => {}
         }
-        if matches!(ip.protocol, 6 | 17) && !(ip.protocol == 17 && body[6..8] == [0, 0]) {
-            let mut pseudo = Vec::with_capacity(12 + body.len());
-            pseudo.extend_from_slice(&ip.source.octets());
-            pseudo.extend_from_slice(&ip.destination.octets());
-            pseudo.extend_from_slice(&[0, ip.protocol]);
-            pseudo.extend_from_slice(&(body.len() as u16).to_be_bytes());
-            pseudo.extend_from_slice(body);
-            if checksum(&pseudo) != 0 {
-                return None;
-            }
+        if matches!(ip.protocol, 6 | 17 | 58)
+            && !(ip.source.is_ipv4() && ip.protocol == 17 && body[6..8] == [0, 0])
+            && transport_checksum(ip.source, ip.destination, ip.protocol, body)? != 0
+        {
+            return None;
         }
         Some(Self {
             tcp_flags: if ip.protocol == 6 { body[13] } else { 0 },
@@ -180,7 +304,7 @@ impl<'a> Packet<'a> {
             } else {
                 0
             },
-            icmp: if ip.protocol == 1 {
+            icmp: if matches!(ip.protocol, 1 | 58) {
                 Some((body[0], body[1]))
             } else {
                 None
@@ -191,10 +315,32 @@ impl<'a> Packet<'a> {
     }
     pub fn trackable(&self) -> bool {
         self.icmp.is_none_or(|(kind, code)| {
-            code == 0 && matches!(kind, 0 | 8 | 13 | 14 | 15 | 16 | 17 | 18)
+            code == 0
+                && if self.ip.protocol == 58 {
+                    matches!(kind, 128 | 129)
+                } else {
+                    matches!(kind, 0 | 8 | 13 | 14 | 15 | 16 | 17 | 18)
+                }
         })
     }
     pub fn quoted(&self) -> Option<Transport> {
+        if self.ip.protocol == 58 {
+            if !matches!(self.icmp, Some((1..=4, _))) {
+                return None;
+            }
+            let quote = self.ip.body.get(8..)?;
+            if quote.len() < 48
+                || quote[0] >> 4 != 6
+                || IpAddr::V6(Ipv6Addr::from(<[u8; 16]>::try_from(&quote[8..24]).ok()?))
+                    != self.ip.destination
+                || IpAddr::V6(Ipv6Addr::from(<[u8; 16]>::try_from(&quote[24..40]).ok()?))
+                    != self.ip.source
+                || u16::from_be_bytes([quote[4], quote[5]]) < 8
+            {
+                return None;
+            }
+            return Transport::parse(quote[6], &quote[40..]);
+        }
         if !matches!(self.icmp, Some((3 | 11 | 12, _))) {
             return None;
         }
@@ -230,6 +376,7 @@ pub(super) struct Fragments {
     pub expires: Instant,
     pieces: BTreeMap<usize, Vec<u8>>,
     end: Option<usize>,
+    invalid: bool,
 }
 impl Fragments {
     pub fn new(now: Instant) -> Self {
@@ -237,10 +384,22 @@ impl Fragments {
             expires: now + Duration::from_secs(30),
             pieces: BTreeMap::new(),
             end: None,
+            invalid: false,
         }
     }
     pub fn insert(&mut self, frame: &[u8]) -> Result<Option<Reassembled>, ()> {
-        let ip = Ipv4::parse(frame).ok_or(())?;
+        if self.invalid {
+            return Err(());
+        }
+        let result = self.insert_valid(frame);
+        if result.is_err() {
+            self.invalid = true;
+            self.pieces.clear();
+        }
+        result
+    }
+    fn insert_valid(&mut self, frame: &[u8]) -> Result<Option<Reassembled>, ()> {
+        let ip = Ip::parse(frame).ok_or(())?;
         let end = ip.offset + ip.body.len();
         if ip.body.is_empty()
             || self
@@ -250,8 +409,23 @@ impl Fragments {
             return Err(());
         }
         for (start, piece) in &self.pieces {
-            let other = Ipv4::parse(piece).ok_or(())?;
-            if ip.offset == *start && other.body == ip.body && other.more == ip.more {
+            let other = Ip::parse(piece).ok_or(())?;
+            if ip.source != other.source
+                || ip.destination != other.destination
+                || ip.protocol != other.protocol
+                || ip.id != other.id
+                || ip.fragment != other.fragment
+                || ip
+                    .fragment
+                    .is_some_and(|(offset, _)| ip.header[6..offset] != other.header[6..offset])
+            {
+                return Err(());
+            }
+            if ip.source.is_ipv4()
+                && ip.offset == *start
+                && other.body == ip.body
+                && other.more == ip.more
+            {
                 return Ok(None);
             }
             if ip.offset < start + other.body.len() && *start < end {
@@ -262,7 +436,7 @@ impl Fragments {
             if self
                 .pieces
                 .iter()
-                .any(|(start, piece)| *start + Ipv4::parse(piece).map_or(0, |v| v.body.len()) > end)
+                .any(|(start, piece)| *start + Ip::parse(piece).map_or(0, |v| v.body.len()) > end)
             {
                 return Err(());
             }
@@ -284,22 +458,31 @@ impl Fragments {
             if *offset != next {
                 return Ok(None);
             }
-            next += Ipv4::parse(piece).ok_or(())?.body.len();
+            next += Ip::parse(piece).ok_or(())?.body.len();
         }
         if next != last {
             return Ok(None);
         }
         let first = &self.pieces[&0];
-        let header = Ipv4::parse(first).ok_or(())?.header.len();
-        let length = u16::try_from(header + last).map_err(|_| ())?;
-        let mut assembled = first[..14 + header].to_vec();
-        assembled[16..18].copy_from_slice(&length.to_be_bytes());
-        assembled[20..22].fill(0);
-        assembled[24..26].fill(0);
-        let sum = checksum(&assembled[14..]);
-        assembled[24..26].copy_from_slice(&sum.to_be_bytes());
+        let header = Ip::parse(first).ok_or(())?.header.len();
+        let first_ip = Ip::parse(first).ok_or(())?;
+        let mut assembled;
+        if let Some((fragment, previous)) = first_ip.fragment {
+            let length = u16::try_from(fragment - 40 + last).map_err(|_| ())?;
+            assembled = first[..14 + fragment].to_vec();
+            assembled[14 + previous] = first_ip.protocol;
+            assembled[18..20].copy_from_slice(&length.to_be_bytes());
+        } else {
+            let length = u16::try_from(header + last).map_err(|_| ())?;
+            assembled = first[..14 + header].to_vec();
+            assembled[16..18].copy_from_slice(&length.to_be_bytes());
+            assembled[20..22].fill(0);
+            assembled[24..26].fill(0);
+            let sum = checksum(&assembled[14..]);
+            assembled[24..26].copy_from_slice(&sum.to_be_bytes());
+        }
         for piece in self.pieces.values() {
-            assembled.extend_from_slice(Ipv4::parse(piece).ok_or(())?.body);
+            assembled.extend_from_slice(Ip::parse(piece).ok_or(())?.body);
         }
         Ok(Some(Reassembled {
             packet: assembled,
@@ -312,7 +495,22 @@ impl Fragments {
 pub(super) mod tests {
     use super::*;
 
-    pub fn frame(source: Ipv4Addr, destination: Ipv4Addr, protocol: u8, body: &[u8]) -> Vec<u8> {
+    pub fn frame(source: IpAddr, destination: IpAddr, protocol: u8, body: &[u8]) -> Vec<u8> {
+        let (IpAddr::V4(source), IpAddr::V4(destination)) = (source, destination) else {
+            let (IpAddr::V6(source), IpAddr::V6(destination)) = (source, destination) else {
+                panic!("mixed families")
+            };
+            let mut frame = vec![0; 54];
+            frame[12..14].copy_from_slice(&[0x86, 0xdd]);
+            frame[14] = 0x60;
+            frame[18..20].copy_from_slice(&(body.len() as u16).to_be_bytes());
+            frame[20] = protocol;
+            frame[21] = 64;
+            frame[22..38].copy_from_slice(&source.octets());
+            frame[38..54].copy_from_slice(&destination.octets());
+            frame.extend_from_slice(body);
+            return frame;
+        };
         let mut frame = vec![0; 34];
         frame[12..14].copy_from_slice(&[8, 0]);
         frame[14] = 0x45;
@@ -342,7 +540,7 @@ pub(super) mod tests {
         body
     }
     pub fn fragment(frame: &[u8], start: usize, end: usize) -> Vec<u8> {
-        let ip = Ipv4::parse(frame).unwrap();
+        let ip = Ip::parse(frame).unwrap();
         let mut part = frame[..34].to_vec();
         part.extend_from_slice(&ip.body[start..end]);
         part[16..18].copy_from_slice(&((20 + end - start) as u16).to_be_bytes());
@@ -352,8 +550,8 @@ pub(super) mod tests {
         part
     }
     pub fn tcp(
-        source: Ipv4Addr,
-        destination: Ipv4Addr,
+        source: IpAddr,
+        destination: IpAddr,
         ports: [u16; 2],
         sequence: u32,
         flags: u8,
@@ -364,17 +562,13 @@ pub(super) mod tests {
         body[4..8].copy_from_slice(&sequence.to_be_bytes());
         body[12] = 0x50;
         body[13] = flags;
-        let mut pseudo = Vec::new();
-        pseudo.extend_from_slice(&source.octets());
-        pseudo.extend_from_slice(&destination.octets());
-        pseudo.extend_from_slice(&[0, 6, 0, 20]);
-        pseudo.extend_from_slice(&body);
-        body[16..18].copy_from_slice(&checksum(&pseudo).to_be_bytes());
+        let sum = transport_checksum(source, destination, 6, &body).unwrap();
+        body[16..18].copy_from_slice(&sum.to_be_bytes());
         frame(source, destination, 6, &body)
     }
     pub fn icmp(
-        source: Ipv4Addr,
-        destination: Ipv4Addr,
+        source: IpAddr,
+        destination: IpAddr,
         kind: u8,
         code: u8,
         payload: &[u8],
@@ -396,7 +590,7 @@ pub(super) mod tests {
     #[test]
     fn reassembles_out_of_order_without_retaining_padding() {
         let original = datagram();
-        let size = Ipv4::parse(&original).unwrap().body.len();
+        let size = Ip::parse(&original).unwrap().body.len();
         let mut fragments = Fragments::new(Instant::now());
         let mut result = None;
         for offset in (0..size).step_by(1480).rev() {
@@ -455,7 +649,7 @@ pub(super) mod tests {
         let mut bad = fragment(&original, 0, 16);
         bad[20] |= 0x40;
         header_checksum(&mut bad);
-        assert!(Ipv4::parse(&bad).is_none());
+        assert!(Ip::parse(&bad).is_none());
         let mut body = vec![8, 0, 0, 0, 1, 2, 0, 1, 123];
         let sum = checksum(&body);
         body[2..4].copy_from_slice(&sum.to_be_bytes());
@@ -471,5 +665,133 @@ pub(super) mod tests {
         assert_eq!(parsed.transport.icmp_id, 258);
         body[8] ^= 1;
         assert!(Packet::parse(&frame(parsed.ip.source, parsed.ip.destination, 1, &body)).is_none());
+    }
+    pub fn ipv6_udp(source: IpAddr, destination: IpAddr, payload: usize) -> Vec<u8> {
+        let mut body = udp(40000, 8081, payload);
+        let sum = transport_checksum(source, destination, 17, &body).unwrap();
+        body[6..8].copy_from_slice(&if sum == 0 { u16::MAX } else { sum }.to_be_bytes());
+        frame(source, destination, 17, &body)
+    }
+    fn fragment6(frame: &[u8], start: usize, end: usize) -> Vec<u8> {
+        let ip = Ip::parse(frame).unwrap();
+        let mut result = frame[..54].to_vec();
+        result[18..20].copy_from_slice(&((8 + end - start) as u16).to_be_bytes());
+        result[20] = 44;
+        let flags = start as u16 | u16::from(end < ip.body.len());
+        result.extend_from_slice(&[ip.protocol, 0]);
+        result.extend_from_slice(&flags.to_be_bytes());
+        result.extend_from_slice(&0x12345678u32.to_be_bytes());
+        result.extend_from_slice(&ip.body[start..end]);
+        result
+    }
+    #[test]
+    fn ipv6_checksums_lengths_and_extension_headers() {
+        let original = ipv6_udp(
+            "2001:db8::4".parse().unwrap(),
+            "2001:db8:1::4".parse().unwrap(),
+            32,
+        );
+        assert!(Packet::parse(&original).is_some());
+        for n in 0..original.len() {
+            assert!(Packet::parse(&original[..n]).is_none());
+        }
+        for offset in [22, 38, 54, 60, 70] {
+            let mut bad = original.clone();
+            bad[offset] ^= 1;
+            assert!(Packet::parse(&bad).is_none());
+        }
+        let mut zero = original.clone();
+        zero[60..62].fill(0);
+        assert!(Packet::parse(&zero).is_none());
+        let mut options = original[..54].to_vec();
+        options[18..20].copy_from_slice(&48u16.to_be_bytes());
+        options[20] = 0;
+        options.extend_from_slice(&[17, 0, 1, 4, 0, 0, 0, 0]);
+        options.extend_from_slice(&original[54..]);
+        assert!(Packet::parse(&options).is_some());
+        for kind in [43, 50, 51, 59] {
+            let mut bad = options.clone();
+            bad[20] = kind;
+            assert!(Packet::parse(&bad).is_none());
+        }
+        let mut bad = options.clone();
+        bad[56] = 0x80;
+        assert!(Packet::parse(&bad).is_none());
+        let mut bad = options.clone();
+        bad[57] = 100;
+        assert!(Packet::parse(&bad).is_none());
+        let mut bad = options.clone();
+        bad[55] = 255;
+        assert!(Packet::parse(&bad).is_none());
+    }
+    #[test]
+    fn ipv6_reassembly_preserves_fragments_and_rejects_overlap() {
+        let original = ipv6_udp(
+            "2001:db8::4".parse().unwrap(),
+            "2001:db8:1::4".parse().unwrap(),
+            59904,
+        );
+        let size = original.len() - 54;
+        let mut parts = Fragments::new(Instant::now());
+        let mut result = None;
+        for start in (0..size).step_by(1448).rev() {
+            let mut fragment = fragment6(&original, start, (start + 1448).min(size));
+            fragment.resize(65589, 0xff);
+            result = parts.insert(&fragment).unwrap();
+        }
+        let result = result.unwrap();
+        assert_eq!(result.packet, original);
+        assert!(Packet::parse(&result.packet).is_some());
+        assert!(result.frames.iter().all(|frame| frame.len() <= 1510));
+        let mut parts = Fragments::new(Instant::now());
+        let fragment = fragment6(&original, 0, 1448);
+        parts.insert(&fragment).unwrap();
+        assert!(parts.insert(&fragment).is_err());
+        assert!(parts.insert(&fragment6(&original, 1448, 2896)).is_err());
+        let atomic = fragment6(&original, 0, size);
+        assert!(Packet::parse(&atomic).is_none());
+        let assembled = Fragments::new(Instant::now())
+            .insert(&atomic)
+            .unwrap()
+            .unwrap();
+        assert_eq!(assembled.packet, original);
+        let mut bad = fragment.clone();
+        bad[57] |= 2;
+        assert!(Ip::parse(&bad).is_none());
+        let mut bad = fragment;
+        bad[55] = 1;
+        assert!(Ip::parse(&bad).is_none());
+    }
+    pub fn icmp6(
+        source: IpAddr,
+        destination: IpAddr,
+        kind: u8,
+        code: u8,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let mut body = vec![kind, code, 0, 0, 0, 0, 0, 0];
+        body.extend_from_slice(payload);
+        let sum = transport_checksum(source, destination, 58, &body).unwrap();
+        body[2..4].copy_from_slice(&sum.to_be_bytes());
+        frame(source, destination, 58, &body)
+    }
+    #[test]
+    fn ipv6_echo_and_related_errors_use_the_original_transport() {
+        let a = "2001:db8::4".parse().unwrap();
+        let b = "2001:db8:1::4".parse().unwrap();
+        let echo = icmp6(a, b, 128, 0, b"echo");
+        let parsed = Packet::parse(&echo).unwrap();
+        assert!(parsed.trackable());
+        assert_eq!(parsed.transport.reverse().source_port, 129);
+        let udp = ipv6_udp(a, b, 10);
+        let error = icmp6(b, a, 1, 4, &udp[14..62]);
+        let parsed = Packet::parse(&error).unwrap();
+        assert!(!parsed.trackable());
+        assert_eq!(
+            parsed.quoted().unwrap(),
+            Packet::parse(&udp).unwrap().transport
+        );
+        let unrelated = icmp6(a, b, 1, 4, &udp[14..62]);
+        assert!(Packet::parse(&unrelated).unwrap().quoted().is_none());
     }
 }

@@ -1,11 +1,12 @@
 //! Private guest Ethernet forwarding, without host bridges or guest agents.
 use super::*;
+mod ipv6;
 mod packet;
 mod policy;
 use policy::Policy;
 use std::{
     collections::HashMap,
-    net::Ipv4Addr,
+    net::{IpAddr, Ipv4Addr},
     sync::{Arc, Mutex},
 };
 use tokio::{
@@ -22,9 +23,9 @@ struct Peer {
     interface: String,
     subnet: String,
     scope: (String, String, String),
-    address: Ipv4Addr,
+    address: IpAddr,
     mac: [u8; 6],
-    range: Ipv4Net,
+    range: ipnet::IpNet,
     gateway: Ipv4Addr,
     dns: Ipv4Addr,
     host: std::net::IpAddr,
@@ -69,7 +70,7 @@ impl Network {
             peers: Arc::new(Mutex::new(HashMap::new())),
         }
     }
-    pub fn invalidate_address(&self, ctx: &Context, interface: &str, address: Ipv4Addr) {
+    pub fn invalidate_address(&self, ctx: &Context, interface: &str, address: IpAddr) {
         let connections = self
             .peers
             .lock()
@@ -164,7 +165,7 @@ impl Network {
             mac: mac
                 .try_into()
                 .map_err(|_| Error::internal("Invalid guest MAC address"))?,
-            range: cidr(required(vpc, "cidrBlock")?)?,
+            range: cidr(required(vpc, "cidrBlock")?)?.into(),
             gateway: required(attrs, "gateway")?.parse().map_err(io_error)?,
             dns: required(attrs, "dns")?.parse().map_err(io_error)?,
             host,
@@ -241,7 +242,7 @@ async fn send(stream: &mut TcpStream, packet: &[u8]) -> std::io::Result<()> {
 }
 async fn receive(stream: &mut TcpStream) -> std::io::Result<Vec<u8>> {
     let length = stream.read_u32().await? as usize;
-    if !(14..=65550).contains(&length) {
+    if !(14..=65589).contains(&length) {
         return Err(std::io::Error::other("Invalid QEMU Ethernet frame length"));
     }
     let mut packet = vec![0; length];
@@ -255,22 +256,22 @@ fn backend_frames(
     frame: &[u8],
     egress: bool,
 ) -> Vec<Vec<u8>> {
-    // IPv6 routing is not implemented. ARP and DHCP bootstrap remain local to QEMU.
+    // Private IPv6 is handled by our router. ARP and DHCP bootstrap remain local to QEMU.
     if frame.len() < 14 || frame[12..14] == [0x86, 0xdd] {
         return vec![];
     }
     if frame[12..14] != [8, 0] {
         return vec![frame.to_vec()];
     }
-    let Some(ip) = packet::Ipv4::parse(frame) else {
+    let Some(ip) = packet::Ip::parse(frame) else {
         return vec![];
     };
     let remote = if egress { ip.destination } else { ip.source };
     if remote == source.gateway
         || remote == source.dns
-        || std::net::IpAddr::V4(remote) == source.host
+        || remote == source.host
         || remote == Ipv4Addr::new(169, 254, 169, 254)
-        || (ip.protocol == 17 && ip.destination.is_broadcast())
+        || (ip.protocol == 17 && ip.destination == Ipv4Addr::BROADCAST)
     {
         // Removing a hostfwd listener does not close QEMU's established sockets.
         // A moved address must stop reaching its previous guest even on those
@@ -278,7 +279,7 @@ fn backend_frames(
         let local = if egress { ip.source } else { ip.destination };
         if (local != source.address || ip.protocol == 6)
             && !local.is_unspecified()
-            && !local.is_broadcast()
+            && local != Ipv4Addr::BROADCAST
         {
             match policy.host_address_allowed(source, &ip, egress) {
                 Ok(true) => {}
@@ -319,6 +320,10 @@ fn forward(
     packet: &[u8],
 ) -> bool {
     if packet.len() < 14 || packet[6..12] != source.mac {
+        return true;
+    }
+    if packet[12..14] == [0x86, 0xdd] {
+        ipv6::forward(peers, policy, source, packet);
         return true;
     }
     let (destination, arp) = match &packet[12..14] {
@@ -387,7 +392,7 @@ fn forward(
             .find(|peer| peer.scope == source.scope && peer.address == destination)
             .cloned()
     } else {
-        match policy.target(source, &peers, destination) {
+        match policy.target(source, &peers, destination.into()) {
             Ok(target) => target,
             Err(error) => {
                 tracing::error!(%error, "Cannot read EC2 guest route");
@@ -396,7 +401,7 @@ fn forward(
         }
     };
     let Some(target) = target else {
-        return source.range.contains(&destination);
+        return source.range.contains(&IpAddr::V4(destination));
     };
     if arp {
         let mut reply = packet[..42].to_vec();
@@ -427,6 +432,12 @@ fn forward(
 mod tests {
     use super::*;
 
+    pub(super) fn v4(address: IpAddr) -> Ipv4Addr {
+        let IpAddr::V4(address) = address else {
+            panic!("IPv4 test address")
+        };
+        address
+    }
     pub(super) fn peer(address: &str, mac: [u8; 6]) -> (Peer, mpsc::Receiver<Vec<u8>>) {
         let (incoming, receiver) = mpsc::channel(4);
         (
@@ -480,7 +491,7 @@ mod tests {
         }
         (policy, root)
     }
-    pub(super) fn ipv4(source: &Peer, destination: Ipv4Addr) -> Vec<u8> {
+    pub(super) fn ipv4(source: &Peer, destination: IpAddr) -> Vec<u8> {
         // A complete IPv4/UDP datagram; zero UDP checksum is legal for IPv4.
         let mut packet = vec![0; 42];
         packet[..6].copy_from_slice(&[0x52, 0x55, 10, 96, 0, 1]);
@@ -490,8 +501,8 @@ mod tests {
         packet[17] = 28;
         packet[22] = 64;
         packet[23] = 17;
-        packet[26..30].copy_from_slice(&source.address.octets());
-        packet[30..34].copy_from_slice(&destination.octets());
+        packet[26..30].copy_from_slice(&v4(source.address).octets());
+        packet[30..34].copy_from_slice(&v4(destination).octets());
         packet[34..42].copy_from_slice(&[0xc0, 0x00, 0x1f, 0x91, 0, 8, 0, 0]);
         let mut sum = packet[14..34]
             .as_chunks::<2>()
@@ -558,16 +569,16 @@ mod tests {
         request[6..12].copy_from_slice(&source.mac);
         request[12..22].copy_from_slice(&[8, 6, 0, 1, 8, 0, 6, 4, 0, 1]);
         request[22..28].copy_from_slice(&source.mac);
-        request[28..32].copy_from_slice(&source.address.octets());
-        request[38..42].copy_from_slice(&target.address.octets());
+        request[28..32].copy_from_slice(&v4(source.address).octets());
+        request[38..42].copy_from_slice(&v4(target.address).octets());
         assert!(forward(&peers, &policy, &source, &request));
         let reply = replies.try_recv().unwrap();
         assert_eq!(&reply[..12], &[2, 0, 0, 0, 0, 1, 2, 0, 0, 0, 0, 2]);
         assert_eq!(reply[21], 2);
         assert_eq!(reply[22..28], target.mac);
-        assert_eq!(reply[28..32], target.address.octets());
+        assert_eq!(reply[28..32], v4(target.address).octets());
         assert_eq!(reply[32..38], source.mac);
-        assert_eq!(reply[38..42], source.address.octets());
+        assert_eq!(reply[38..42], v4(source.address).octets());
         let packet = ipv4(&source, target.address);
         for offset in [6, 26] {
             let mut spoof = packet.clone();
@@ -594,8 +605,8 @@ mod tests {
         let mut secondary = source.clone();
         secondary.address = "10.96.0.99".parse().unwrap();
         let mut gateway = source.clone();
-        gateway.address = source.gateway;
-        let outgoing = ipv4(&secondary, source.gateway);
+        gateway.address = source.gateway.into();
+        let outgoing = ipv4(&secondary, source.gateway.into());
         let incoming = ipv4(&gateway, secondary.address);
         let ctx = Context {
             account: source.scope.0.clone(),

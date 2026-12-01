@@ -1,13 +1,13 @@
 use super::{
     Peer,
-    packet::{Fragments, Ipv4, Packet, Transport},
+    packet::{Fragments, Ip, Packet, Transport},
 };
 use crate::ec2::{list, load, peering};
 use aws_mock::{Context, Error, Store};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
-    net::Ipv4Addr,
+    net::IpAddr,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -17,7 +17,7 @@ use uuid::Uuid;
 struct Key {
     local: Uuid,
     endpoints: [Option<Uuid>; 2],
-    addresses: [Ipv4Addr; 2],
+    addresses: [IpAddr; 2],
     transport: Transport,
 }
 impl Key {
@@ -52,9 +52,9 @@ struct FragmentKey {
     source: Uuid,
     target: Uuid,
     endpoints: [Option<Uuid>; 2],
-    addresses: [Ipv4Addr; 2],
+    addresses: [IpAddr; 2],
     protocol: u8,
-    id: u16,
+    id: u32,
 }
 struct Flow {
     tracked: bool,
@@ -179,7 +179,7 @@ impl State {
                     live.tracking[index]["udpTimeout"].as_u64().unwrap_or(30)
                 }
             }
-            1 => 30,
+            1 | 58 => 30,
             _ => 600,
         };
         flow.expires = now + Duration::from_secs(seconds);
@@ -189,7 +189,7 @@ impl State {
 }
 
 pub(super) struct Policy {
-    store: Arc<Store>,
+    pub(super) store: Arc<Store>,
     state: Mutex<State>,
 }
 impl Policy {
@@ -225,7 +225,7 @@ impl Policy {
                 && !key.endpoints.contains(&Some(connection))
         });
     }
-    pub fn invalidate_address(&self, connection: Uuid, address: Ipv4Addr) {
+    pub fn invalidate_address(&self, connection: Uuid, address: IpAddr) {
         let mut state = self
             .state
             .lock()
@@ -273,7 +273,7 @@ impl Policy {
     pub fn host_address_allowed(
         &self,
         peer: &Peer,
-        ip: &Ipv4<'_>,
+        ip: &Ip<'_>,
         egress: bool,
     ) -> Result<bool, Error> {
         let ctx = Context {
@@ -380,7 +380,7 @@ impl Policy {
         &self,
         source: &Peer,
         peers: &[Peer],
-        destination: Ipv4Addr,
+        destination: IpAddr,
     ) -> Result<Option<Peer>, Error> {
         let direct = peers
             .iter()
@@ -483,6 +483,9 @@ impl Policy {
             // ports and virtual host services are handled before this path.
             return Ok(None);
         };
+        if remote.is_ipv6() {
+            return Ok(None);
+        }
         if internet(&json!({"gatewayId":id})) {
             // Internet-gateway translation belongs to this exact private IP.
             let local = if egress {
@@ -556,7 +559,7 @@ impl Policy {
         peers: &[Peer],
     ) -> Vec<Vec<u8>> {
         let now = Instant::now();
-        let Some(ip) = Ipv4::parse(frame) else {
+        let Some(ip) = Ip::parse(frame) else {
             return vec![];
         };
         let endpoints = [ip.source, ip.destination].map(|address| {
@@ -572,7 +575,13 @@ impl Policy {
                 .flatten()
                 .all(|connection| state.active.contains(&connection))
         };
-        let (assembled, frames) = if ip.fragmented() {
+        let (assembled, frames) = if ip.fragmented() && ip.offset == 0 && !ip.more {
+            // Atomic IPv6 fragments do not share reassembly state with ordinary fragments.
+            let Ok(Some(complete)) = Fragments::new(now).insert(frame) else {
+                return vec![];
+            };
+            (complete.packet, complete.frames)
+        } else if ip.fragmented() {
             let mut state = self
                 .state
                 .lock()
@@ -603,10 +612,8 @@ impl Policy {
                     (complete.packet, complete.frames)
                 }
                 Ok(None) => return vec![],
-                Err(()) => {
-                    state.fragments.remove(&key);
-                    return vec![];
-                }
+                // Retain rejected datagram IDs until expiry; later fragments cannot revive an overlap.
+                Err(()) => return vec![],
             }
         } else {
             (
@@ -629,8 +636,13 @@ impl Policy {
         // Peering cannot transit a third VPC or carry traffic to its gateways.
         if target.is_some_and(|target| {
             target.scope != source.scope
-                && (!source.range.contains(&packet.ip.source)
-                    || packet.ip.destination != target.address)
+                && ((if packet.ip.source.is_ipv4() {
+                    !source.range.contains(&packet.ip.source)
+                } else {
+                    !peers
+                        .iter()
+                        .any(|peer| peer.scope == source.scope && peer.address == packet.ip.source)
+                }) || packet.ip.destination != target.address)
         }) {
             return vec![];
         }
@@ -730,7 +742,7 @@ fn route(
     ctx: &Context,
     vpc: &str,
     subnet: &str,
-    destination: Ipv4Addr,
+    destination: IpAddr,
 ) -> Result<Option<Value>, Error> {
     let tables = list(db, ctx, "route-table")?
         .into_iter()
@@ -759,7 +771,12 @@ fn route(
         .into_iter()
         .flat_map(|table| table["routeSet"].as_array().into_iter().flatten())
     {
-        let explicit = route["destinationCidrBlock"].as_str();
+        let explicit = route[if destination.is_ipv6() {
+            "destinationIpv6CidrBlock"
+        } else {
+            "destinationCidrBlock"
+        }]
+        .as_str();
         let prefix = route["destinationPrefixListId"]
             .as_str()
             .unwrap_or_default();
@@ -773,7 +790,7 @@ fn route(
         for cidr in cidrs {
             let Some(network) = cidr
                 .as_str()
-                .and_then(|cidr| cidr.parse::<ipnet::Ipv4Net>().ok())
+                .and_then(|cidr| cidr.parse::<ipnet::IpNet>().ok())
             else {
                 continue;
             };
@@ -790,8 +807,8 @@ fn route(
     Ok(selected)
 }
 
-fn assigned(interface: &Value, peer: &Peer) -> Vec<Ipv4Addr> {
-    interface["privateIpAddressesSet"]
+fn assigned(interface: &Value, peer: &Peer) -> Vec<IpAddr> {
+    let mut addresses = interface["privateIpAddressesSet"]
         .as_array()
         .map(|addresses| {
             addresses
@@ -799,7 +816,15 @@ fn assigned(interface: &Value, peer: &Peer) -> Vec<Ipv4Addr> {
                 .filter_map(|entry| entry["privateIpAddress"].as_str()?.parse().ok())
                 .collect()
         })
-        .unwrap_or_else(|| vec![peer.address])
+        .unwrap_or_else(|| vec![peer.address]);
+    addresses.extend(
+        interface["ipv6AddressesSet"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| entry["ipv6Address"].as_str()?.parse::<IpAddr>().ok()),
+    );
+    addresses
 }
 
 struct Live {
@@ -807,7 +832,7 @@ struct Live {
     groups: [Vec<String>; 2],
     acl: [Option<Value>; 2],
     same_subnet: bool,
-    addresses: [Vec<Ipv4Addr>; 2],
+    addresses: [Vec<IpAddr>; 2],
     checks: [bool; 2],
     tracking: [Value; 2],
     endpoints: [Option<Uuid>; 2],
@@ -911,7 +936,7 @@ impl Live {
             self.groups[index].iter().any(|id| rule["groupId"] == *id)
                 && rule["isEgress"] == egress
                 && transport_rule(rule, "ipProtocol", packet)
-                && (contains(&rule["cidrIpv4"], address)
+                && ((contains(&rule["cidrIpv4"], address) || contains(&rule["cidrIpv6"], address))
                     || (self.addresses[0].contains(&packet.ip.source)
                         && self.addresses[1].contains(&packet.ip.destination)
                         && self.scopes[0].1 == self.scopes[1].1
@@ -945,10 +970,14 @@ impl Live {
             self.rules[index].iter().any(|rule| {
                 self.groups[index].iter().any(|id| rule["groupId"] == *id)
                     && rule["isEgress"] == direction
-                    && rule["cidrIpv4"]
-                        .as_str()
-                        .and_then(|value| value.parse::<ipnet::Ipv4Net>().ok())
-                        .is_some_and(|range| range.prefix_len() == 0)
+                    && rule[if packet.ip.source.is_ipv6() {
+                        "cidrIpv6"
+                    } else {
+                        "cidrIpv4"
+                    }]
+                    .as_str()
+                    .and_then(|value| value.parse::<ipnet::IpNet>().ok())
+                    .is_some_and(|range| range.prefix_len() == 0)
                     && protocol(&rule["ipProtocol"])
                         .is_some_and(|kind| kind == -1 || kind == packet.transport.protocol as i16)
                     && (protocol(&rule["ipProtocol"]) == Some(-1)
@@ -971,10 +1000,10 @@ impl Live {
                 && acl(self.acl[1].as_ref(), false, packet.ip.source, packet))
     }
 }
-fn contains(value: &Value, address: Ipv4Addr) -> bool {
+fn contains(value: &Value, address: IpAddr) -> bool {
     value
         .as_str()
-        .and_then(|value| value.parse::<ipnet::Ipv4Net>().ok())
+        .and_then(|value| value.parse::<ipnet::IpNet>().ok())
         .is_some_and(|range| range.contains(&address))
 }
 fn protocol(value: &Value) -> Option<i16> {
@@ -1011,7 +1040,7 @@ fn transport_rule(rule: &Value, field: &str, packet: &Packet<'_>) -> bool {
                 )
             }
         }
-        1 => {
+        1 | 58 => {
             let Some((kind, code)) = packet.icmp else {
                 return false;
             };
@@ -1026,7 +1055,7 @@ fn transport_rule(rule: &Value, field: &str, packet: &Packet<'_>) -> bool {
         _ => true,
     }
 }
-fn acl(acl: Option<&Value>, egress: bool, address: Ipv4Addr, packet: &Packet<'_>) -> bool {
+fn acl(acl: Option<&Value>, egress: bool, address: IpAddr, packet: &Packet<'_>) -> bool {
     let Some(acl) = acl else {
         return false;
     };
@@ -1036,7 +1065,8 @@ fn acl(acl: Option<&Value>, egress: bool, address: Ipv4Addr, packet: &Packet<'_>
         .flatten()
         .filter(|rule| {
             rule["egress"] == egress
-                && contains(&rule["cidrBlock"], address)
+                && (contains(&rule["cidrBlock"], address)
+                    || contains(&rule["ipv6CidrBlock"], address))
                 && transport_rule(rule, "protocol", packet)
         })
         .min_by_key(|rule| rule["ruleNumber"].as_u64().unwrap_or(32767))
@@ -1207,7 +1237,7 @@ mod tests {
             access_key: String::new(),
             identity: None,
         };
-        let assign = |peer: &Peer, secondary: Option<Ipv4Addr>| {
+        let assign = |peer: &Peer, secondary: Option<IpAddr>| {
             let db = policy.store.lock().unwrap();
             let mut interface = load(&db, &ctx, "network-interface", &peer.interface).unwrap();
             interface["privateIpAddressesSet"] = json!(
@@ -1240,12 +1270,15 @@ mod tests {
         arp[6..12].copy_from_slice(&source.mac);
         arp[12..22].copy_from_slice(&[8, 6, 0, 1, 8, 0, 6, 4, 0, 1]);
         arp[22..28].copy_from_slice(&source.mac);
-        arp[28..32].copy_from_slice(&alias.address.octets());
-        arp[38..42].copy_from_slice(&target_alias.address.octets());
+        arp[28..32].copy_from_slice(&super::super::tests::v4(alias.address).octets());
+        arp[38..42].copy_from_slice(&super::super::tests::v4(target_alias.address).octets());
         forward(&peers, &policy, &source, &arp);
         let reply = replies.try_recv().unwrap();
         assert_eq!(reply[22..28], target.mac);
-        assert_eq!(reply[28..32], target_alias.address.octets());
+        assert_eq!(
+            reply[28..32],
+            super::super::tests::v4(target_alias.address).octets()
+        );
         assign(&source, None);
         forward(&peers, &policy, &source, &packet);
         forward(&peers, &policy, &source, &arp);
@@ -1690,7 +1723,7 @@ mod tests {
             "in",
             &json!({"groupId":"sg-unrelated"}),
         );
-        let remote: Ipv4Addr = "192.0.2.10".parse().unwrap();
+        let remote: IpAddr = "192.0.2.10".parse().unwrap();
         let outgoing = frame(source.address, remote, 17, &udp(40000, 8081, 24));
         let incoming = frame(remote, source.address, 17, &udp(8081, 40000, 24));
         let send = |bytes: &[u8], egress| policy.frames(source, None, egress, bytes, &peers);
@@ -2082,7 +2115,7 @@ mod tests {
             access_key: String::new(),
             identity: None,
         };
-        let local: Ipv4Addr = "10.96.0.99".parse().unwrap();
+        let local: IpAddr = "10.96.0.99".parse().unwrap();
         let mut interface = json!({"privateIpAddressesSet":[{"privateIpAddress":peer.address.to_string()},{"privateIpAddress":local.to_string(),"association":{"associationId":"first"}}]});
         let save = |interface: &Value| {
             crate::ec2::save(
@@ -2096,23 +2129,23 @@ mod tests {
         };
         let allow = |frame: &[u8], egress| {
             policy
-                .host_address_allowed(peer, &Ipv4::parse(frame).unwrap(), egress)
+                .host_address_allowed(peer, &Ip::parse(frame).unwrap(), egress)
                 .unwrap()
         };
-        let syn = tcp(peer.gateway, local, [40000, 8080], 10, 0x02);
-        let data = tcp(peer.gateway, local, [40000, 8080], 11, 0x18);
-        let reply = tcp(local, peer.gateway, [8080, 40000], 100, 0x12);
+        let syn = tcp(peer.gateway.into(), local, [40000, 8080], 10, 0x02);
+        let data = tcp(peer.gateway.into(), local, [40000, 8080], 11, 0x18);
+        let reply = tcp(local, peer.gateway.into(), [8080, 40000], 100, 0x12);
         save(&interface);
         assert!(!allow(&data, false));
         assert!(allow(&syn, false));
         assert!(allow(&reply, true));
         assert!(allow(&data, false));
         assert!(allow(
-            &tcp(peer.gateway, local, [40000, 8080], 12, 0x11),
+            &tcp(peer.gateway.into(), local, [40000, 8080], 12, 0x11),
             false
         ));
         assert!(allow(
-            &tcp(local, peer.gateway, [8080, 40000], 101, 0x10),
+            &tcp(local, peer.gateway.into(), [8080, 40000], 101, 0x10),
             true
         ));
         assert!(
@@ -2132,7 +2165,7 @@ mod tests {
         assert!(!allow(&data, false));
         assert!(!allow(&reply, true));
         assert!(allow(
-            &tcp(peer.gateway, local, [40000, 8080], 200, 0x02),
+            &tcp(peer.gateway.into(), local, [40000, 8080], 200, 0x02),
             false
         ));
         assert!(allow(&data, false));
@@ -2143,22 +2176,22 @@ mod tests {
         save(&interface);
         assert!(!allow(&data, false));
         assert!(!allow(
-            &tcp(peer.gateway, local, [40001, 8080], 200, 0x02),
+            &tcp(peer.gateway.into(), local, [40001, 8080], 200, 0x02),
             false
         ));
         // SDK/metadata TCP initiated inside the guest remains available without EIPs.
         assert!(allow(
-            &tcp(local, peer.gateway, [45000, 4566], 20, 0x02),
+            &tcp(local, peer.gateway.into(), [45000, 4566], 20, 0x02),
             true
         ));
         assert!(allow(
-            &tcp(peer.gateway, local, [4566, 45000], 30, 0x12),
+            &tcp(peer.gateway.into(), local, [4566, 45000], 30, 0x12),
             false
         ));
         policy.remove(peer.connection);
         assert!(policy.state.lock().unwrap().host.is_empty());
         assert!(!allow(
-            &tcp(local, peer.gateway, [45000, 4566], 40, 0x02),
+            &tcp(local, peer.gateway.into(), [45000, 4566], 40, 0x02),
             true
         ));
         drop(policy);
@@ -2186,13 +2219,13 @@ mod tests {
         };
         let allow = |frame: &[u8], egress| {
             policy
-                .host_address_allowed(peer, &Ipv4::parse(frame).unwrap(), egress)
+                .host_address_allowed(peer, &Ip::parse(frame).unwrap(), egress)
                 .unwrap()
         };
-        let syn = tcp(peer.gateway, peer.address, [40000, 8080], 10, 0x02);
-        let data = tcp(peer.gateway, peer.address, [40000, 8080], 11, 0x18);
-        let sdk_syn = tcp(peer.address, peer.gateway, [45000, 4566], 20, 0x02);
-        let sdk_reply = tcp(peer.gateway, peer.address, [4566, 45000], 30, 0x12);
+        let syn = tcp(peer.gateway.into(), peer.address, [40000, 8080], 10, 0x02);
+        let data = tcp(peer.gateway.into(), peer.address, [40000, 8080], 11, 0x18);
+        let sdk_syn = tcp(peer.address, peer.gateway.into(), [45000, 4566], 20, 0x02);
+        let sdk_reply = tcp(peer.gateway.into(), peer.address, [4566, 45000], 30, 0x12);
         // Local services can reach a private primary interface with no public IP.
         save(&interface, "127.64.0.1");
         assert!(allow(&syn, false));
@@ -2205,7 +2238,7 @@ mod tests {
         assert!(!allow(&syn, false));
         assert!(allow(&sdk_reply, false));
         assert!(allow(
-            &tcp(peer.gateway, peer.address, [40000, 8080], 40, 0x02),
+            &tcp(peer.gateway.into(), peer.address, [40000, 8080], 40, 0x02),
             false
         ));
         assert!(allow(&data, false));
@@ -2214,7 +2247,7 @@ mod tests {
         save(&interface, "127.32.0.1");
         assert!(!allow(&data, false));
         assert!(allow(
-            &tcp(peer.gateway, peer.address, [40000, 8080], 50, 0x02),
+            &tcp(peer.gateway.into(), peer.address, [40000, 8080], 50, 0x02),
             false
         ));
         policy.invalidate_address(peer.connection, "10.96.0.99".parse().unwrap());
@@ -2285,5 +2318,54 @@ mod tests {
         assert!(received.try_recv().is_ok()); // An unrelated primary flow survives.
         drop(policy);
         std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn ipv6_policies_keep_families_distinct_and_match_icmp_types_and_prefixes() {
+        use super::super::packet::tests::{icmp6, ipv6_udp};
+        let a = "2001:db8::4".parse().unwrap();
+        let b = "2001:db8:1::4".parse().unwrap();
+        let bytes = ipv6_udp(a, b, 32);
+        let packet = Packet::parse(&bytes).unwrap();
+        let mut live = live();
+        live.addresses = [vec![a], vec![b]];
+        assert!(!live.sg(0, true, &packet));
+        assert!(!live.sg(1, false, &packet));
+        live.rules[0][0]["cidrIpv6"] = json!("::/0");
+        live.rules[1][0]["cidrIpv6"] = json!("2001:db8::/64");
+        assert!(live.sg(0, true, &packet));
+        assert!(live.sg(1, false, &packet));
+        live.rules[1][0]["cidrIpv6"] = Value::Null;
+        live.rules[1][0]["prefixListId"] = json!("pl-six");
+        live.prefixes[1] = vec![json!({"prefixListId":"pl-six","cidrSet":["2001:db8::/64"]})];
+        assert!(live.sg(1, false, &packet));
+        live.prefixes[1][0]["cidrSet"] = json!(["2001:db8:9::/64"]);
+        assert!(!live.sg(1, false, &packet));
+        let acl_rules = json!({"entrySet":[
+            {"ruleNumber":10,"egress":false,"protocol":"-1","ruleAction":"deny","cidrBlock":"0.0.0.0/0"},
+            {"ruleNumber":100,"egress":false,"protocol":"17","ruleAction":"allow","ipv6CidrBlock":"::/0","portRange":{"from":8081,"to":8081}}
+        ]});
+        assert!(acl(Some(&acl_rules), false, a, &packet));
+        assert!(!acl(Some(&acl_rules), true, b, &packet));
+        let echo = icmp6(a, b, 128, 0, b"echo");
+        let echo = Packet::parse(&echo).unwrap();
+        let rule = json!({"ipProtocol":"58","fromPort":128,"toPort":0});
+        assert!(transport_rule(&rule, "ipProtocol", &echo));
+        assert!(!transport_rule(
+            &json!({"ipProtocol":"58","fromPort":129,"toPort":0}),
+            "ipProtocol",
+            &echo
+        ));
+        assert!(!transport_rule(
+            &json!({"ipProtocol":"1","fromPort":-1,"toPort":-1}),
+            "ipProtocol",
+            &echo
+        ));
+        live.rules[1] = vec![
+            json!({"groupId":"sg-target","isEgress":false,"ipProtocol":"17","fromPort":8081,"toPort":8081,"cidrIpv6":"::/0"}),
+            json!({"groupId":"sg-target","isEgress":true,"ipProtocol":"-1","cidrIpv6":"::/0"}),
+        ];
+        assert!(live.untracked(1, false, &packet));
+        live.rules[1][1]["cidrIpv6"] = json!("2001:db8::/64");
+        assert!(!live.untracked(1, false, &packet));
     }
 }

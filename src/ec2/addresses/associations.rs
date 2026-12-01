@@ -172,7 +172,7 @@ pub(crate) async fn handle(
         for (interface, address) in &revoked {
             app.instances
                 .network
-                .invalidate_address(ctx, interface, *address);
+                .invalidate_address(ctx, interface, (*address).into());
         }
         Ok(())
     })();

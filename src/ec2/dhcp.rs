@@ -256,6 +256,28 @@ pub(super) fn network_config(
 ) -> Result<Value, Error> {
     let mut network =
         json!({"version":2,"ethernets":{"primary":{"match":{"name":"en*"},"dhcp4":true}}});
+    let interface = load(
+        db,
+        ctx,
+        "network-interface",
+        required(&instance["networkInterfaceSet"][0], "networkInterfaceId")?,
+    )?;
+    let addresses = interface["ipv6AddressesSet"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry["ipv6Address"].as_str())
+        .map(|ip| format!("{ip}/128"))
+        .collect::<Vec<_>>();
+    let primary = &mut network["ethernets"]["primary"];
+    primary["dhcp6"] = json!(false);
+    primary["accept-ra"] = json!(false);
+    primary["routes"] = if addresses.is_empty() {
+        json!([])
+    } else {
+        json!([{"to":"::/0","via":"fe80::1","on-link":true,"metric":100}])
+    };
+    primary["addresses"] = json!(addresses);
     let vpc = load(db, ctx, "vpc", required(instance, "vpcId")?)?;
     let id = required(&vpc, "dhcpOptionsId")?;
     let configurations = if id == "default" {

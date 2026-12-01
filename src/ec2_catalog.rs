@@ -65,7 +65,17 @@ pub fn create_interface(db: &Connection, ctx: &Context, input: &Value) -> Result
     let requested_ipv6 = indexed(input, "Ipv6Addresses")
         .into_iter()
         .chain(indexed(input, "Ipv6Address"))
-        .map(|v| ipv6::address(required(&v, "Ipv6Address")?))
+        .map(|v| {
+            if v["IsPrimaryIpv6"]
+                .as_str()
+                .map(boolean)
+                .transpose()?
+                .unwrap_or(false)
+            {
+                return Err(Error::unsupported("Primary IPv6 selection"));
+            }
+            ipv6::address(required(&v, "Ipv6Address")?)
+        })
         .collect::<Result<Vec<_>, Error>>()?;
     let count = input["Ipv6AddressCount"]
         .as_str()
@@ -145,6 +155,7 @@ pub fn reject_unsupported_interface_fields(input: &Value) -> Result<(), Error> {
             "EnaSrd",
             "Operator.",
             "EnablePrimaryIpv6",
+            "PrimaryIpv6",
         ]
         .iter()
         .any(|prefix| key.starts_with(prefix))

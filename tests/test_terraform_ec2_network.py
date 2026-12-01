@@ -9,10 +9,11 @@ import requests
 from test_instances import AMI,ec2_client,vm_tools,wait_application
 from test_ec2_network import check_pair,request
 from test_route53 import client as route53
+from test_ec2_ipv6_network import check_ipv6,wait_ipv6
 
 
-@pytest.mark.parametrize('version',['6.74.0','5.100.0','6.70.0'])
-def test_terraform_private_guest_network_dns_import_and_recovery(emulator,vm_tools,tmp_path,version):
+@pytest.mark.parametrize('version,ipv6',[('6.74.0',False),('5.100.0',False),('6.70.0',False),('6.74.0',True)])
+def test_terraform_private_guest_network_dns_import_and_recovery(emulator,vm_tools,tmp_path,version,ipv6):
     qemu,qemu_img,image=vm_tools
     def start():
         return emulator('--qemu',qemu,'--qemu-img',qemu_img,'--ec2-image',f'{AMI}={image}','--dns-bind','127.0.0.1:0',executable=os.environ.get('AWS_MOCK_EC2_ROUTE53_BINARY'))
@@ -23,7 +24,7 @@ def test_terraform_private_guest_network_dns_import_and_recovery(emulator,vm_too
         main=work/'main.tf';main.write_text(main.read_text().replace('= 6.74.0','= '+version))
         lock='.terraform.lock.hcl' if version=='6.70.0' else version+'.lock.hcl'
         shutil.copyfile(Path('tests/terraform/provider-compatibility')/lock,work/'.terraform.lock.hcl')
-    variables=['-var=endpoint='+endpoint]
+    variables=['-var=endpoint='+endpoint,'-var=ipv6='+str(ipv6).lower()]
     def run(*args):
         result=subprocess.run([terraform,args[0],'-input=false','-no-color',*(variables if args[0]!='init' else []),*args[1:]],cwd=work,text=True,capture_output=True,timeout=300)
         assert result.returncode==0,result.stdout+result.stderr
@@ -36,6 +37,9 @@ def test_terraform_private_guest_network_dns_import_and_recovery(emulator,vm_too
         check_pair(guests)
         with requests.Session() as session:
             session.trust_env=False
+            if ipv6:
+                for guest in guests:wait_ipv6(session,guest,[guest['ipv6']])
+                check_ipv6(session,guests)
             for source,target in [guests,guests[::-1]]:
                 for protocol in ['tcp','udp','icmp']:
                     reply=request(session,source,'/probe?ip='+target['hostname']+'&transport='+protocol)
@@ -61,6 +65,10 @@ def test_terraform_private_guest_network_dns_import_and_recovery(emulator,vm_too
             result=request(session,source,'/probe?ip='+target['PrivateIpAddress']+'&transport='+transport)
             assert ('error' not in result)==allowed,result
             if allowed:assert result['correct'],result
+            if ipv6:
+                result=request(session,source,'/probe?ip='+target['ipv6']+'&transport='+transport)
+                assert ('error' not in result)==allowed,result
+                if allowed:assert result['correct'],result
         first=stream();assert first['remote']==target['identity'],first
         run('apply','-auto-approve','-var=private_reference=false')
         assert stream()==first

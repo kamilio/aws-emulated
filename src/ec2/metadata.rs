@@ -527,6 +527,33 @@ fn content(
             .collect::<Vec<_>>()
             .join("\n");
         entries.insert(format!("{prefix}local-ipv4s"), ips);
+        let ipv6 = interface["ipv6AddressesSet"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|ip| ip["ipv6Address"].as_str())
+            .collect::<Vec<_>>();
+        if let Some(address) = ipv6.first() {
+            entries
+                .entry("ipv6".into())
+                .or_insert_with(|| (*address).into());
+            entries.insert(format!("{prefix}ipv6s"), ipv6.join("\n"));
+        }
+        for (kind, key, field) in [
+            ("vpc", "vpcId", "vpc-ipv6-cidr-blocks"),
+            ("subnet", "subnetId", "subnet-ipv6-cidr-blocks"),
+        ] {
+            let resource = load(db, ctx, kind, required(&interface, key)?)?;
+            let cidrs = resource["ipv6CidrBlockAssociationSet"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|a| a["ipv6CidrBlock"].as_str())
+                .collect::<Vec<_>>();
+            if !cidrs.is_empty() {
+                entries.insert(format!("{prefix}{field}"), cidrs.join("\n"));
+            }
+        }
         let mut public = BTreeMap::new();
         if let Some(address) = interface["association"]["publicIp"].as_str() {
             public.insert(address, text(&interface, "privateIpAddress"));
