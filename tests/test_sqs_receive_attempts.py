@@ -43,7 +43,13 @@ def test_fifo_receive_retry_preserves_receipts_counts_and_resets_visibility(emul
         after = db.execute('SELECT available FROM messages ORDER BY sequence').fetchall()
         assert all(a[0] > b[0] for a, b in zip(after, before))
         assert db.execute('SELECT receives,queue_receives FROM messages').fetchall() == [(1, 1), (1, 1)]
-    process.kill(); process.wait(timeout=10); start(emulator)
+    process.kill(); process.wait(timeout=10)
+    # Reopen the earlier queue-index layout without losing live receive attempts.
+    with sqlite3.connect(database) as db:
+        db.execute('CREATE INDEX messages_queue ON messages(queue, sequence)')
+        db.execute('DROP INDEX messages_receive')
+        db.execute('DROP INDEX messages_expiry')
+    start(emulator)
     assert receive(api, url, **options) == first
     for message in first:
         api.delete_message(QueueUrl=url, ReceiptHandle=message['ReceiptHandle'])

@@ -1209,24 +1209,17 @@ pub(crate) fn receive_matching(
         "DELETE FROM messages WHERE queue=?1 AND expires<=?2",
         params![queue.id, time],
     )?;
-    let mut statement = tx.prepare("SELECT sequence,id,body,attributes,sent,available,receives,first_received,group_id,dedup_id,encryption,dead_letter_source,queue_receives,receipt FROM messages WHERE queue=?1 ORDER BY sequence")?;
+    // Decide visibility, FIFO blocking and retry membership without loading payloads.
+    let mut statement = tx.prepare(
+        "SELECT sequence,available,group_id,receipt FROM messages WHERE queue=?1 ORDER BY sequence",
+    )?;
     let rows = statement
         .query_map([queue.id], |r| {
             Ok((
                 r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, i64>(4)?,
-                r.get::<_, i64>(5)?,
-                r.get::<_, i64>(6)?,
-                r.get::<_, Option<i64>>(7)?,
-                r.get::<_, Option<String>>(8)?,
-                r.get::<_, Option<String>>(9)?,
-                r.get::<_, Option<String>>(10)?,
-                r.get::<_, Option<String>>(11)?,
-                r.get::<_, i64>(12)?,
-                r.get::<_, Option<String>>(13)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, Option<String>>(3)?,
             ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -1237,7 +1230,7 @@ pub(crate) fn receive_matching(
             .filter(|row| {
                 replay
                     .get(&row.0)
-                    .is_some_and(|receipt| row.13.as_ref() == Some(receipt))
+                    .is_some_and(|receipt| row.3.as_ref() == Some(receipt))
             })
             .count();
         if unchanged != replay.len() {
@@ -1255,23 +1248,7 @@ pub(crate) fn receive_matching(
         }
     })?;
     let message_names = array_strings(input, "MessageAttributeNames")?;
-    for (
-        sequence,
-        id,
-        body,
-        attributes,
-        sent,
-        available,
-        receives,
-        first_received,
-        group,
-        dedup,
-        encryption,
-        dead_letter_source,
-        queue_receives,
-        _,
-    ) in rows
-    {
+    for (sequence, available, group, _) in rows {
         if let Some(replay) = &replay {
             if !replay.contains_key(&sequence) {
                 continue;
@@ -1289,6 +1266,23 @@ pub(crate) fn receive_matching(
                 }
                 continue;
             }
+        }
+        let (id, body, attributes, sent, receives, first_received, dedup, encryption, dead_letter_source, queue_receives) = tx.query_row(
+            "SELECT id,body,attributes,sent,receives,first_received,dedup_id,encryption,dead_letter_source,queue_receives FROM messages WHERE sequence=?1",
+            [sequence], |r| Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, Option<i64>>(5)?,
+                r.get::<_, Option<String>>(6)?,
+                r.get::<_, Option<String>>(7)?,
+                r.get::<_, Option<String>>(8)?,
+                r.get::<_, i64>(9)?,
+            )),
+        )?;
+        if replay.is_none() {
             if let Some(policy) = queue
                 .attributes
                 .get("RedrivePolicy")

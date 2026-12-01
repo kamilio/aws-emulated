@@ -640,7 +640,9 @@ impl Store {
                 group_id TEXT,
                 dedup_id TEXT
             );
-            CREATE INDEX IF NOT EXISTS messages_queue ON messages(queue, sequence);
+            CREATE INDEX IF NOT EXISTS messages_receive ON messages(queue, sequence, available, group_id, receipt);
+            CREATE INDEX IF NOT EXISTS messages_expiry ON messages(queue, expires);
+            DROP INDEX IF EXISTS messages_queue;
             CREATE TABLE IF NOT EXISTS sqs_receive_attempts (
                 queue INTEGER NOT NULL REFERENCES queues(id) ON DELETE CASCADE,
                 token TEXT NOT NULL,
