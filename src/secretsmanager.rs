@@ -165,7 +165,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                 .transpose()?;
             let mut values = Vec::new();
             for row in rows {
-                let mut secret: Value = serde_json::from_str(&row)?;
+                let secret: Value = serde_json::from_str(&row)?;
                 if secret.get("DeletedDate").is_some() && input["IncludePlannedDeletion"] != true {
                     continue;
                 }
@@ -178,17 +178,6 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                         continue;
                     }
                 }
-                describe(&tx, &mut secret)?;
-                secret
-                    .as_object_mut()
-                    .expect("secret")
-                    .remove("ResourcePolicy");
-                let stages = secret
-                    .as_object_mut()
-                    .expect("secret")
-                    .remove("VersionIdsToStages")
-                    .expect("stages");
-                secret["SecretVersionsToStages"] = stages;
                 values.push(secret);
             }
             match input["SortOrder"].as_str().unwrap_or("asc") {
@@ -196,7 +185,15 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                 "desc" => values.reverse(),
                 _ => return Err(invalid("Invalid sort order")),
             }
-            page("SecretList", values, input)?
+            let mut result = page("SecretList", values, input)?;
+            for secret in result["SecretList"].as_array_mut().expect("secret list") {
+                describe(&tx, secret)?;
+                let fields = secret.as_object_mut().expect("secret");
+                fields.remove("ResourcePolicy");
+                let stages = fields.remove("VersionIdsToStages").expect("stages");
+                secret["SecretVersionsToStages"] = stages;
+            }
+            result
         }
         "ValidateResourcePolicy" => {
             return Err(Error::unsupported("Secrets Manager policy validation"));
@@ -354,16 +351,50 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                 }
                 "ListSecretVersionIds" => {
                     active(&secret)?;
-                    let values = versions(&tx, &arn)?.into_iter()
-                        .filter(|(_, version)| input["IncludeDeprecated"] == true || !stages(version).is_empty())
-                        .map(|(id, version)| {
-                            let mut value = json!({"VersionId":id,"VersionStages":version["VersionStages"],"CreatedDate":version["CreatedDate"]});
-                            if let Some(accessed) = version.get("LastAccessedDate") {
-                                value["LastAccessedDate"] = accessed.clone();
-                            }
-                            value
-                        }).collect();
-                    let mut result = page("Versions", values, input)?;
+                    let (limit, offset) = page_bounds(input)?;
+                    let labeled = if input["IncludeDeprecated"] == true {
+                        ""
+                    } else {
+                        " AND json_array_length(document,'$.VersionStages')>0"
+                    };
+                    let index = if input["IncludeDeprecated"] == true {
+                        ""
+                    } else {
+                        " INDEXED BY secret_versions_labeled"
+                    };
+                    let mut statement = tx.prepare(&format!(
+                        "SELECT id,json_extract(document,'$.VersionStages'),
+                         json_extract(document,'$.CreatedDate'),json_extract(document,'$.LastAccessedDate')
+                         FROM secret_versions{index} WHERE arn=?1{labeled} ORDER BY id LIMIT ?2 OFFSET ?3"
+                    ))?;
+                    let rows = statement.query_map(params![arn, (limit + 1) as i64, offset as i64], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?,
+                            row.get::<_, f64>(2)?, row.get::<_, Option<f64>>(3)?))
+                    })?;
+                    let mut values = Vec::new();
+                    for row in rows {
+                        let (id, labels, created, accessed) = row?;
+                        let mut value = json!({"VersionId":id,"VersionStages":serde_json::from_str::<Value>(&labels)?,"CreatedDate":created});
+                        if let Some(accessed) = accessed {
+                            value["LastAccessedDate"] = json!(accessed);
+                        }
+                        values.push(value);
+                    }
+                    if values.is_empty() && offset > 0 {
+                        let count: i64 = tx.query_row(
+                            &format!("SELECT count(*) FROM secret_versions{index} WHERE arn=?1{labeled}"),
+                            [&arn], |row| row.get(0),
+                        )?;
+                        if offset as i64 > count {
+                            return Err(invalid("Invalid next token"));
+                        }
+                    }
+                    let more = values.len() > limit;
+                    values.truncate(limit);
+                    let mut result = json!({"Versions":values});
+                    if more {
+                        result["NextToken"] = json!((offset + limit).to_string());
+                    }
                     result["ARN"] = secret["ARN"].clone();
                     result["Name"] = secret["Name"].clone();
                     result
@@ -505,23 +536,39 @@ pub(crate) fn get_secret_value(
     }
     let arn = required(&secret, "ARN")?.to_owned();
     active(&secret)?;
-    let versions = versions(db, &arn)?;
     let id = input["VersionId"].as_str();
     let stage = input["VersionStage"].as_str().or(if id.is_none() {
         Some("AWSCURRENT")
     } else {
         None
     });
-    let (id, version) = versions
-        .iter()
-        .find(|(version_id, value)| {
-            id.is_none_or(|id| id == *version_id)
-                && stage.is_none_or(|stage| stages(value).contains(&stage.to_owned()))
-        })
+    // Pin the partial index: without statistics SQLite can prefer the primary key
+    // and parse every deprecated payload just to test its labels.
+    let row: Option<(String, String)> = if let Some(id) = id {
+        db.query_row(
+            "SELECT id,document FROM secret_versions WHERE arn=?1 AND id=?2",
+            params![arn, id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).optional()?
+    } else {
+        db.query_row(
+            "SELECT id,document FROM secret_versions INDEXED BY secret_versions_labeled
+             WHERE arn=?1 AND json_array_length(document,'$.VersionStages')>0
+             AND EXISTS(SELECT 1 FROM json_each(json_extract(document,'$.VersionStages')) WHERE value=?2)
+             ORDER BY id LIMIT 1",
+            params![arn, stage],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).optional()?
+    };
+    let (id, document) = row
         .ok_or_else(|| not_found("The requested secret version does not exist"))?;
+    let version: Value = serde_json::from_str(&document)?;
+    if stage.is_some_and(|stage| !stages(&version).iter().any(|label| label == stage)) {
+        return Err(not_found("The requested secret version does not exist"));
+    }
     let mut result = identity(&secret);
     result["VersionId"] = json!(id);
-    let value = read_value(db, ctx, &arn, id, version)?;
+    let value = read_value(db, ctx, &arn, &id, &version)?;
     for field in ["SecretString", "SecretBinary"] {
         if let Some(value) = value.get(field) {
             result[field] = value.clone();
@@ -896,13 +943,19 @@ fn describe(db: &Connection, secret: &mut Value) -> Result<(), Error> {
     if let Some(accessed) = secret["LastAccessedDate"].as_f64() {
         secret["LastAccessedDate"] = json!((accessed / 86400.0).floor() * 86400.0);
     }
-    secret["VersionIdsToStages"] = json!(
-        versions(db, required(secret, "ARN")?)?
-            .into_iter()
-            .filter(|(_, version)| !stages(version).is_empty())
-            .map(|(id, version)| (id, version["VersionStages"].clone()))
-            .collect::<BTreeMap<_, _>>()
-    );
+    let mut statement = db.prepare(
+        "SELECT id,json_extract(document,'$.VersionStages') FROM secret_versions INDEXED BY secret_versions_labeled
+         WHERE arn=?1 AND json_array_length(document,'$.VersionStages')>0 ORDER BY id",
+    )?;
+    let rows = statement.query_map([required(secret, "ARN")?], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    let mut labels = BTreeMap::new();
+    for row in rows {
+        let (id, stages) = row?;
+        labels.insert(id, serde_json::from_str::<Value>(&stages)?);
+    }
+    secret["VersionIdsToStages"] = json!(labels);
     Ok(())
 }
 fn matches_filter(secret: &Value, filter: &Value) -> Result<bool, Error> {
@@ -950,7 +1003,7 @@ fn matches_filter(secret: &Value, filter: &Value) -> Result<bool, Error> {
     }
     Ok(matched)
 }
-fn page(field: &str, values: Vec<Value>, input: &Value) -> Result<Value, Error> {
+fn page_bounds(input: &Value) -> Result<(usize, usize), Error> {
     let limit = input["MaxResults"].as_u64().unwrap_or(100);
     if !(1..=100).contains(&limit) {
         return Err(invalid("MaxResults must be 1 to 100"));
@@ -964,13 +1017,20 @@ fn page(field: &str, values: Vec<Value>, input: &Value) -> Result<Value, Error> 
         })
         .transpose()?
         .unwrap_or(0);
+    if offset > i64::MAX as usize {
+        return Err(invalid("Invalid next token"));
+    }
+    Ok((limit as usize, offset))
+}
+fn page(field: &str, values: Vec<Value>, input: &Value) -> Result<Value, Error> {
+    let (limit, offset) = page_bounds(input)?;
     if offset > values.len() {
         return Err(invalid("Invalid next token"));
     }
-    let next = offset.saturating_add(limit as usize);
+    let next = offset.saturating_add(limit);
     let more = next < values.len();
     let mut result =
-        json!({field:values.into_iter().skip(offset).take(limit as usize).collect::<Vec<_>>()});
+        json!({field:values.into_iter().skip(offset).take(limit).collect::<Vec<_>>()});
     if more {
         result["NextToken"] = json!(next.to_string());
     }

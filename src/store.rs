@@ -921,7 +921,10 @@ impl Store {
                 id TEXT NOT NULL,
                 document TEXT NOT NULL,
                 PRIMARY KEY(arn,id)
-            );",
+            );
+            CREATE INDEX IF NOT EXISTS secret_versions_labeled
+                ON secret_versions(arn,id,json_extract(document,'$.VersionStages'))
+                WHERE json_array_length(document,'$.VersionStages')>0;",
         )?;
         #[cfg(feature = "sns")]
         connection.execute_batch(

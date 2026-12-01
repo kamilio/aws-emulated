@@ -1,0 +1,60 @@
+import json
+import os
+import sqlite3
+
+from test_rds import client, error
+
+
+def test_history_reads_stages_and_pagination_survive_upgrade(emulator):
+    binary = os.environ.get('AWS_MOCK_SECRETS_BINARY')
+    process, endpoint, state = emulator(executable=binary)
+    api = client(endpoint, 'secretsmanager')
+    created = api.create_secret(Name='history', SecretString='current')
+    arn, current = created['ARN'], created['VersionId']
+    # Model a long-lived secret without spending the test on writes/rotations.
+    history = {f'{index:032}': {'SecretString': str(index) + 'x' * 65500,
+               'VersionStages': [], 'CreatedDate': 1700000000 + index}
+               for index in range(103)}
+    with sqlite3.connect(state) as db:
+        db.executemany('INSERT INTO secret_versions(arn,id,document) VALUES(?,?,?)',
+                       [(arn, key, json.dumps(value)) for key, value in history.items()])
+        # Simulate the persisted schema from before indexed history reads.
+        db.execute('DROP INDEX IF EXISTS secret_versions_labeled')
+    process.kill(); process.wait(timeout=10); process, _, _ = emulator(executable=binary)
+
+    assert api.get_secret_value(SecretId=arn)['SecretString'] == 'current'
+    assert api.get_secret_value(SecretId=arn, VersionId=current)['SecretString'] == 'current'
+    old = next(iter(history))
+    assert api.get_secret_value(SecretId=arn, VersionId=old)['SecretString'] == history[old]['SecretString']
+    error('ResourceNotFoundException', api.get_secret_value, SecretId=arn, VersionId=old, VersionStage='AWSCURRENT')
+    error('ResourceNotFoundException', api.get_secret_value, SecretId=arn, VersionStage='absent')
+    assert api.describe_secret(SecretId=arn)['VersionIdsToStages'] == {current: ['AWSCURRENT']}
+    assert api.list_secrets(MaxResults=1)['SecretList'][0]['SecretVersionsToStages'] == {current: ['AWSCURRENT']}
+    assert [v['VersionId'] for v in api.list_secret_version_ids(SecretId=arn)['Versions']] == [current]
+    pages = []
+    options = {'SecretId': arn, 'IncludeDeprecated': True, 'MaxResults': 7}
+    while True:
+        page = api.list_secret_version_ids(**options)
+        pages.append(page)
+        if 'NextToken' not in page:
+            break
+        options['NextToken'] = page['NextToken']
+    versions = [v for page in pages for v in page['Versions']]
+    assert len(versions) == 104
+    assert [v['VersionId'] for v in versions] == sorted([*history, current])
+    assert all(len(page['Versions']) <= 7 for page in pages)
+    assert 'NextToken' not in pages[-1]
+    assert all('SecretString' not in v and 'SecretBinary' not in v for v in versions)
+    accessed = {v['VersionId'] for v in versions if 'LastAccessedDate' in v}
+    assert accessed == {old, current}
+    assert api.list_secret_version_ids(SecretId=arn, IncludeDeprecated=True, NextToken='104')['Versions'] == []
+    for token in ['105', '-1', 'invalid', str(2**64-1)]:
+        error('InvalidParameterException', api.list_secret_version_ids, SecretId=arn, IncludeDeprecated=True, NextToken=token)
+
+    api.update_secret_version_stage(SecretId=arn, VersionStage='AWSCURRENT',
+                                   MoveToVersionId=old, RemoveFromVersionId=current)
+    assert api.get_secret_value(SecretId=arn)['VersionId'] == old
+    assert api.get_secret_value(SecretId=arn, VersionStage='AWSPREVIOUS')['VersionId'] == current
+    assert api.describe_secret(SecretId=arn)['VersionIdsToStages'] == {old: ['AWSCURRENT'], current: ['AWSPREVIOUS']}
+    process.kill(); process.wait(timeout=10); process, _, _ = emulator(executable=binary)
+    assert api.get_secret_value(SecretId=arn)['SecretString'] == history[old]['SecretString']
