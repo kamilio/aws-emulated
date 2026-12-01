@@ -88,13 +88,9 @@ impl Process {
             for path in [&task, &opt, &temp] {
                 fs::create_dir(path).map_err(io_error)?;
             }
-            tar::Archive::new(std::io::Cursor::new(code::archive(code)?))
-                .unpack(&task)
-                .map_err(io_error)?;
+            code::extract(code, &task)?;
             for layer in layers {
-                tar::Archive::new(std::io::Cursor::new(code::archive(&layer)?))
-                    .unpack(&opt)
-                    .map_err(io_error)?;
+                code::extract(&layer, &opt)?;
             }
             // Keep the host application's package.json from changing Node's module mode.
             fs::write(directory.join("package.json"), "{\"type\":\"commonjs\"}")

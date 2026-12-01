@@ -270,3 +270,42 @@ def test_native_node_layer(native,name):
     assert invoke(api,name)[1]==42
     api.delete_function(FunctionName=name)
     api.delete_layer_version(LayerName=name,VersionNumber=layer['Version'])
+
+
+@pytest.mark.parametrize('kind',['crc','backslash','special','normalized-duplicate'])
+def test_native_deployment_validation_is_atomic(native,name,kind):
+    _,api,_=native
+    original=native_create(api,name,'def handler(event,context):\n return "original"')
+    output=io.BytesIO()
+    with zipfile.ZipFile(output,'w',zipfile.ZIP_STORED) as archive:
+        if kind=='special':
+            entry=zipfile.ZipInfo('app.py');entry.create_system=3;entry.external_attr=0o020666<<16
+            archive.writestr(entry,'bad')
+        elif kind=='backslash':archive.writestr('..\\app.py','bad')
+        else:
+            archive.writestr('app.py','def handler(event,context):\n return "changed"')
+            if kind=='normalized-duplicate':archive.writestr('x/../app.py','bad')
+    data=bytearray(output.getvalue())
+    if kind=='crc':data[30+len('app.py')]^=1
+    with pytest.raises(ClientError,match='InvalidParameterValueException'):
+        api.update_function_code(FunctionName=name,ZipFile=bytes(data))
+    with pytest.raises(ClientError,match='InvalidParameterValueException'):
+        api.publish_layer_version(LayerName=name,Content={'ZipFile':bytes(data)})
+    assert api.get_function_configuration(FunctionName=name)['RevisionId']==original['RevisionId']
+    assert invoke(api,name)[1]=='original'
+    api.delete_function(FunctionName=name)
+
+
+def test_native_streamed_extraction_preserves_executable_files(native,name):
+    _,api,_=native
+    output=io.BytesIO()
+    with zipfile.ZipFile(output,'w',zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr('app.py','import os,stat,subprocess\ndef handler(event,context):\n return [subprocess.check_output(["./bin/hello"]).decode().strip(),stat.S_IMODE(os.stat("bin/hello").st_mode)]')
+        script=zipfile.ZipInfo('bin/hello');script.create_system=3;script.external_attr=0o104755<<16
+        archive.writestr(script,'#!/bin/sh\nprintf hello')
+    api.create_function(FunctionName=name,Runtime='python3.12',Handler='app.handler',
+        Role='arn:aws:iam::000000000000:role/test',Code={'ZipFile':output.getvalue()})
+    response,value=invoke(api,name)
+    assert 'FunctionError' not in response,value
+    assert value==['hello',0o755]
+    api.delete_function(FunctionName=name)
