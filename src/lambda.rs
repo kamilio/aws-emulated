@@ -74,6 +74,7 @@ pub fn is_request(uri: &Uri, headers: &HeaderMap) -> bool {
     }
     [
         "/2015-03-31/",
+        "/2016-08-19/",
         "/2017-03-31/",
         "/2017-10-31/",
         "/2018-10-31/",
@@ -302,6 +303,9 @@ fn dispatch(
         serde_json::from_slice(body).map_err(|_| invalid("Invalid JSON request"))?
     };
     let mut db = store.lock()?;
+    if parts.as_slice() == ["2016-08-19", "account-settings"] && *method == Method::GET {
+        return concurrency::account_settings(&db, ctx);
+    }
     if parts.first().is_some_and(|p| p == "2018-10-31")
         && parts.get(1).is_some_and(|p| p == "layers")
     {

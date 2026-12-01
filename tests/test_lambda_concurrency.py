@@ -367,3 +367,45 @@ def test_concurrency_error_identity_and_atomic_invalid_requests(native,name):
         assert 'SerializationException' in response.text and kind in response.text
     assert api.list_provisioned_concurrency_configs(FunctionName=name)['ProvisionedConcurrencyConfigs']==[]
     api.delete_function(FunctionName=name)
+
+
+def test_account_settings_tracks_latest_usage_reservations_and_scope(emulator,name):
+    import boto3
+    from test_lambda_runtime import client
+    process,endpoint,_=emulator()
+    api=client(endpoint)
+    expected_limits={'TotalCodeSize':80530636800,'CodeSizeUnzipped':262144000,'CodeSizeZipped':52428800,'ConcurrentExecutions':1000,'UnreservedConcurrentExecutions':1000}
+    def usage(count,size,unreserved=1000):
+        result=api.get_account_settings()
+        assert result['AccountUsage']=={'TotalCodeSize':size,'FunctionCount':count}
+        assert result['AccountLimit']=={**expected_limits,'UnreservedConcurrentExecutions':unreserved}
+    usage(0,0)
+    original=native_create(api,name,SOURCE,Publish=True)
+    size=original['CodeSize']
+    usage(1,size)
+    api.create_alias(FunctionName=name,Name='live',FunctionVersion='1')
+    api.update_function_configuration(FunctionName=name,Description='second')
+    api.publish_version(FunctionName=name)
+    api.put_function_concurrency(FunctionName=name,ReservedConcurrentExecutions=25)
+    usage(1,size,975)
+    second=native_create(api,name+'-other',SOURCE)
+    usage(2,size+second['CodeSize'],975)
+    for region,account in [('us-west-2','000000000000'),('us-east-1','123456789012')]:
+        other=boto3.client('lambda',endpoint_url=endpoint,region_name=region,aws_access_key_id=account,aws_secret_access_key='test')
+        assert other.get_account_settings()['AccountUsage']=={'TotalCodeSize':0,'FunctionCount':0}
+        other.create_function(FunctionName=name,Runtime='python3.12',Handler='app.handler',Role=f'arn:aws:iam::{account}:role/test',Code={'ZipFile':deployment(SOURCE)})
+        other.put_function_concurrency(FunctionName=name,ReservedConcurrentExecutions=5)
+        assert other.get_account_settings()['AccountLimit']['UnreservedConcurrentExecutions']==995
+    usage(2,size+second['CodeSize'],975)
+    updated=api.update_function_code(FunctionName=name,ZipFile=deployment('def handler(event,context): return 1'))
+    assert updated['CodeSize']!=size
+    usage(2,updated['CodeSize']+second['CodeSize'],975)
+    process.kill();process.wait(timeout=10);emulator()
+    usage(2,updated['CodeSize']+second['CodeSize'],975)
+    api.delete_function_concurrency(FunctionName=name)
+    usage(2,updated['CodeSize']+second['CodeSize'])
+    api.put_function_concurrency(FunctionName=name,ReservedConcurrentExecutions=900)
+    api.delete_function(FunctionName=name)
+    usage(1,second['CodeSize'])
+    api.delete_function(FunctionName=name+'-other')
+    usage(0,0)

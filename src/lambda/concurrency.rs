@@ -84,6 +84,30 @@ pub(super) fn admit(
     })
 }
 
+pub(super) fn account_settings(db: &Connection, ctx: &Context) -> Result<Response, Error> {
+    let (count, bytes): (i64, i64) = db.query_row(
+        "SELECT COUNT(*),COALESCE(SUM(json_extract(configuration,'$.CodeSize')),0) FROM lambda_functions WHERE account=?1 AND region=?2 AND version='$LATEST'",
+        params![ctx.account, ctx.region],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let reserved: i64 = db.query_row(
+        "SELECT COALESCE(SUM(reserved),0) FROM lambda_reserved_concurrency WHERE account=?1 AND region=?2",
+        params![ctx.account, ctx.region],
+        |row| row.get(0),
+    )?;
+    Ok(axum::Json(json!({
+        "AccountLimit": {
+            "TotalCodeSize": 80_530_636_800i64,
+            "CodeSizeUnzipped": 262_144_000,
+            "CodeSizeZipped": 52_428_800,
+            "ConcurrentExecutions": 1000,
+            "UnreservedConcurrentExecutions": (1000 - reserved).max(0),
+        },
+        "AccountUsage": {"TotalCodeSize": bytes, "FunctionCount": count},
+    }))
+    .into_response())
+}
+
 pub(super) fn reservation(
     db: &Connection,
     ctx: &Context,
