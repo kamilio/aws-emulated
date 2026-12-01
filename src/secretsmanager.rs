@@ -1,4 +1,5 @@
 //! Persistent local Secrets Manager values, versions, and staging labels.
+mod batch;
 mod password;
 mod replication;
 use crate::{Context, Error, Store};
@@ -73,6 +74,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
     )?;
     let result = match action {
         "GetSecretValue" => get_secret_value(&tx, ctx, input)?,
+        "BatchGetSecretValue" => batch::get(&tx, ctx, input)?,
         "CreateSecret" => {
             let name = required(input, "Name")?;
             if name.len() > 512
@@ -157,11 +159,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                 .collect::<Result<Vec<_>, _>>()?;
             let filters = input
                 .get("Filters")
-                .map(|value| {
-                    value
-                        .as_array()
-                        .ok_or_else(|| invalid("Filters must be an array"))
-                })
+                .map(validate_filters)
                 .transpose()?;
             let mut values = Vec::new();
             for row in rows {
@@ -958,12 +956,58 @@ fn describe(db: &Connection, secret: &mut Value) -> Result<(), Error> {
     secret["VersionIdsToStages"] = json!(labels);
     Ok(())
 }
+fn validate_filters(value: &Value) -> Result<&Vec<Value>, Error> {
+    let filters = value.as_array().filter(|filters| filters.len() <= 10)
+        .ok_or_else(|| invalid("Filters must contain at most 10 filters"))?;
+    for filter in filters {
+        if !matches!(required(filter, "Key")?, "name" | "description" | "owning-service" | "primary-region" | "tag-key" | "tag-value" | "all") {
+            return Err(invalid("Invalid filter key"));
+        }
+        let values = filter["Values"].as_array().filter(|values| (1..=10).contains(&values.len()))
+            .ok_or_else(|| invalid("Filters require 1 to 10 values"))?;
+        if values.iter().any(|value| value.as_str().is_none_or(|value| value.len() > 512)) {
+            return Err(invalid("Filter values must be strings of at most 512 bytes"));
+        }
+    }
+    Ok(filters)
+}
+fn filter_words(value: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut previous = ' ';
+    for c in value.chars() {
+        if !c.is_alphanumeric()
+            || (previous.is_lowercase() && c.is_uppercase())
+            || (previous.is_alphabetic() && c.is_numeric())
+        {
+            if !word.is_empty() {
+                words.push(std::mem::take(&mut word));
+            }
+        }
+        if c.is_alphanumeric() {
+            word.extend(c.to_lowercase());
+        }
+        previous = c;
+    }
+    if !word.is_empty() {
+        words.push(word);
+    }
+    words
+}
 fn matches_filter(secret: &Value, filter: &Value) -> Result<bool, Error> {
     let key = required(filter, "Key")?;
     let values = filter["Values"]
         .as_array()
         .ok_or_else(|| invalid("Filter values must be an array"))?;
     let candidates = match key {
+        "all" => {
+            let mut attributes = vec![secret["Name"].as_str().unwrap_or_default(), secret["Description"].as_str().unwrap_or_default()];
+            for tag in secret["Tags"].as_array().expect("tags") {
+                attributes.push(tag["Key"].as_str().unwrap_or_default());
+                attributes.push(tag["Value"].as_str().unwrap_or_default());
+            }
+            attributes
+        }
         "name" => vec![secret["Name"].as_str().unwrap_or_default()],
         "description" => vec![secret["Description"].as_str().unwrap_or_default()],
         "owning-service" => vec![secret["OwningService"].as_str().unwrap_or_default()],
@@ -993,7 +1037,10 @@ fn matches_filter(secret: &Value, filter: &Value) -> Result<bool, Error> {
         let negative = value.starts_with('!');
         let value = value.strip_prefix('!').unwrap_or(value);
         let found = candidates.iter().any(|candidate| {
-            if key == "description" {
+            if key == "all" {
+                let words = filter_words(value);
+                words.is_empty() || filter_words(candidate).iter().any(|word| words.iter().any(|prefix| word.starts_with(prefix)))
+            } else if key == "description" {
                 candidate.to_lowercase().starts_with(&value.to_lowercase())
             } else {
                 candidate.starts_with(value)

@@ -31,6 +31,10 @@ def test_terraform_secret_values_policy_updates_and_restart(emulator, tmp_path, 
     assert "No changes" in run("plan", "-detailed-exitcode", *variables)
     outputs = json.loads(subprocess.check_output([terraform, "output", "-json"], cwd=work))
     arn = outputs["secret_arn"]["value"]
+    assert outputs["matching_arns"]["value"] == [arn]
+    batch = client.batch_get_secret_value(SecretIdList=[arn])
+    assert batch["Errors"] == []
+    assert json.loads(batch["SecretValues"][0]["SecretString"])["password"] == "local-development-password"
     assert json.loads(client.get_secret_value(SecretId=arn)["SecretString"])["password"] == "local-development-password"
     process.kill()
     process.wait(timeout=10)
@@ -40,5 +44,8 @@ def test_terraform_secret_values_policy_updates_and_restart(emulator, tmp_path, 
     run("apply", "-auto-approve", *variables)
     assert "No changes" in run("plan", "-detailed-exitcode", *variables)
     assert json.loads(client.get_secret_value(SecretId=arn)["SecretString"])["password"] == "rotated-local-password"
+    batch = client.batch_get_secret_value(Filters=[{"Key": "all", "Values": ["terraform"]}])
+    assert batch["Errors"] == []
+    assert json.loads(batch["SecretValues"][0]["SecretString"])["password"] == "rotated-local-password"
     run("destroy", "-auto-approve", *variables)
     assert not client.list_secrets(IncludePlannedDeletion=True)["SecretList"]

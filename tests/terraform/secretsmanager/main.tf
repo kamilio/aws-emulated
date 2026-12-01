@@ -66,3 +66,12 @@ data "aws_secretsmanager_secret_version" "app" {
 }
 output "secret_arn" { value = aws_secretsmanager_secret.app.arn }
 output "version_id" { value = data.aws_secretsmanager_secret_version.app.version_id }
+
+data "aws_secretsmanager_secrets" "app" {
+  filter {
+    name   = "all"
+    values = ["terraform"]
+  }
+  depends_on = [aws_secretsmanager_secret.app]
+}
+output "matching_arns" { value = data.aws_secretsmanager_secrets.app.arns }
