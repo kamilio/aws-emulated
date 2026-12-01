@@ -442,14 +442,34 @@ pub fn tags(input: &Value, kind: &str) -> Result<Value, Error> {
         if text(&spec, "ResourceType") == kind {
             for tag in indexed(&spec, "Tag") {
                 let key = required(&tag, "Key")?;
-                if key.to_ascii_lowercase().starts_with("aws:") {
-                    return Err(invalid("The aws: tag prefix is reserved"));
-                }
-                tags.push(json!({"key":key,"value":tag["Value"].as_str().unwrap_or_default()}));
+                let value = tag["Value"].as_str().unwrap_or_default();
+                validate_user_tag(key, value)?;
+                tags.push(json!({"key":key,"value":value}));
             }
         }
     }
+    validate_tag_limit(&tags)?;
     Ok(json!(tags))
+}
+
+pub fn validate_user_tag(key: &str, value: &str) -> Result<(), Error> {
+    if key.to_ascii_lowercase().starts_with("aws:") {
+        return Err(invalid("The aws: tag prefix is reserved"));
+    }
+    if key.chars().count() > 128 || value.chars().count() > 256 {
+        return Err(invalid("Tag keys must not exceed 128 Unicode characters and values must not exceed 256"));
+    }
+    Ok(())
+}
+
+pub fn validate_tag_limit(tags: &[Value]) -> Result<(), Error> {
+    let keys = tags.iter().map(|tag| text(tag, "key"))
+        .filter(|key| !key.to_ascii_lowercase().starts_with("aws:"))
+        .collect::<std::collections::BTreeSet<_>>();
+    if keys.len() > 50 {
+        return Err(Error::new("TagLimitExceeded", "A resource can have at most 50 user-defined tags"));
+    }
+    Ok(())
 }
 
 pub fn check_eks_dependency(

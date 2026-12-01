@@ -1389,7 +1389,7 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
             let resources = values(input, "ResourceId");
             let changes = indexed(input, "Tag");
             if resources.is_empty() {
-                return Err(invalid("ResourceId is required"));
+                return Err(Error::new("MissingParameter", "ResourceId is required"));
             }
             for id in resources {
                 let kind = kind_for_id(&id)?;
@@ -1403,20 +1403,24 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
                 }
                 for change in &changes {
                     let key = required(change, "Key")?;
-                    if key.to_ascii_lowercase().starts_with("aws:") {
-                        return Err(invalid("The aws: tag prefix is reserved"));
-                    }
                     if action == "CreateTags" {
+                        aws_mock::ec2_catalog::validate_user_tag(key, change["Value"].as_str().unwrap_or_default())?;
                         tags.retain(|t| text(t, "key") != key);
                         tags.push(
                             json!({"key":key,"value":change["Value"].as_str().unwrap_or_default()}),
                         );
                     } else {
+                        if key.to_ascii_lowercase().starts_with("aws:") {
+                            return Err(invalid("The aws: tag prefix is reserved"));
+                        }
                         tags.retain(|t| {
                             text(t, "key") != key
                                 || change.get("Value").is_some_and(|v| v != &t["value"])
                         });
                     }
+                }
+                if action == "CreateTags" {
+                    aws_mock::ec2_catalog::validate_tag_limit(&tags)?;
                 }
                 resource["tagSet"] = json!(tags);
                 if kind == "instance" {
@@ -2128,7 +2132,7 @@ fn kind_for_id(id: &str) -> Result<&'static str, Error> {
             return Ok(kind);
         }
     }
-    Err(invalid("Unsupported resource ID"))
+    Err(Error::new("InvalidID", format!("The ID '{id}' is not valid")))
 }
 
 pub fn respond(action: &str, request_id: &str, result: Result<Value, Error>) -> Response {
