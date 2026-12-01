@@ -32,6 +32,7 @@ def test_terraform_secret_values_policy_updates_and_restart(emulator, tmp_path, 
     outputs = json.loads(subprocess.check_output([terraform, "output", "-json"], cwd=work))
     arn = outputs["secret_arn"]["value"]
     assert outputs["matching_arns"]["value"] == [arn]
+    assert outputs["resolved_arn"]["value"] == arn
     batch = client.batch_get_secret_value(SecretIdList=[arn])
     assert batch["Errors"] == []
     assert json.loads(batch["SecretValues"][0]["SecretString"])["password"] == "local-development-password"

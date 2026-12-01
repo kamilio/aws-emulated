@@ -754,13 +754,26 @@ pub(crate) fn schedule_rds_rotation(
 }
 
 fn load(db: &Connection, ctx: &Context, id: &str) -> Result<Value, Error> {
-    let value: Option<String> = db
-        .query_row(
-            "SELECT document FROM secrets WHERE account=?1 AND region=?2 AND (arn=?3 OR name=?3)",
-            params![ctx.account, ctx.region, id],
-            |row| row.get(0),
-        )
+    let query = if id.starts_with("arn:") {
+        "SELECT document FROM secrets WHERE account=?1 AND region=?2 AND arn=?3"
+    } else {
+        "SELECT document FROM secrets WHERE account=?1 AND region=?2 AND name=?3"
+    };
+    let mut value: Option<String> = db
+        .query_row(query, params![ctx.account, ctx.region, id], |row| row.get(0))
         .optional()?;
+    if value.is_none()
+        && let Some(name) = id.strip_prefix(&format!(
+            "arn:{}:secretsmanager:{}:{}:secret:", ctx.partition(), ctx.region, ctx.account
+        ))
+    {
+        // Exact full ARNs win when another secret's name includes that ARN's
+        // random suffix. Partial ARNs omit only the suffix, never account scope.
+        value = db.query_row(
+            "SELECT document FROM secrets WHERE account=?1 AND region=?2 AND name=?3",
+            params![ctx.account, ctx.region, name], |row| row.get(0),
+        ).optional()?;
+    }
     serde_json::from_str(&value.ok_or_else(|| not_found("The requested secret does not exist"))?)
         .map_err(Into::into)
 }

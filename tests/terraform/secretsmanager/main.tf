@@ -61,7 +61,7 @@ resource "aws_secretsmanager_secret_policy" "app" {
   })
 }
 data "aws_secretsmanager_secret_version" "app" {
-  secret_id  = aws_secretsmanager_secret.app.id
+  secret_id  = substr(aws_secretsmanager_secret.app.arn, 0, length(aws_secretsmanager_secret.app.arn) - 7)
   depends_on = [aws_secretsmanager_secret_version.app]
 }
 output "secret_arn" { value = aws_secretsmanager_secret.app.arn }
@@ -75,3 +75,8 @@ data "aws_secretsmanager_secrets" "app" {
   depends_on = [aws_secretsmanager_secret.app]
 }
 output "matching_arns" { value = data.aws_secretsmanager_secrets.app.arns }
+
+data "aws_secretsmanager_secret" "partial" {
+  arn = substr(aws_secretsmanager_secret.app.arn, 0, length(aws_secretsmanager_secret.app.arn) - 7)
+}
+output "resolved_arn" { value = data.aws_secretsmanager_secret.partial.arn }
