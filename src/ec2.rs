@@ -13,6 +13,7 @@ mod defaults;
 mod dhcp;
 mod endpoints;
 pub(crate) mod instances;
+mod ipv6;
 mod keypairs;
 mod metadata;
 mod nat;
@@ -160,6 +161,7 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
     let mut db = app.store.lock()?;
     let tx = db.transaction()?;
     let result = match action {
+        action if ipv6::handles(action) => ipv6::control(&tx, ctx, action, input),
         action if prefix_lists::handles(action) => prefix_lists::control(&tx, ctx, action, input),
         action if dhcp::handles(action) => dhcp::control(&tx, ctx, action, input),
         action if endpoints::handles(action) => endpoints::control(&tx, ctx, action, input),
@@ -312,7 +314,18 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
                 ("EnableDns64", "enableDns64"),
             ] {
                 if let Some(value) = input.get(format!("{field}.Value")) {
-                    subnet[key] = json!(boolean(value.as_str().unwrap_or_default())?);
+                    let value = boolean(value.as_str().unwrap_or_default())?;
+                    if key == "assignIpv6AddressOnCreation"
+                        && value
+                        && subnet["ipv6CidrBlockAssociationSet"]
+                            .as_array()
+                            .is_none_or(Vec::is_empty)
+                    {
+                        return Err(invalid(
+                            "IPv6 address assignment requires an associated subnet IPv6 CIDR",
+                        ));
+                    }
+                    subnet[key] = json!(value);
                 }
             }
             save(&tx, ctx, "subnet", id, &subnet)?;
@@ -899,7 +912,11 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
             let vpc_id = required(input, "VpcId")?;
             let vpc = load(&tx, ctx, "vpc", vpc_id)?;
             let id = new_id("rtb");
-            let table = json!({"routeTableId":id,"vpcId":vpc_id,"ownerId":ctx.account,"routeSet":[{"destinationCidrBlock":vpc["cidrBlock"],"gatewayId":"local","state":"active","origin":"CreateRouteTable"}],"associationSet":[],"propagatingVgwSet":[],"tagSet":tags(input,"route-table")?});
+            let mut table = json!({"routeTableId":id,"vpcId":vpc_id,"ownerId":ctx.account,"routeSet":[{"destinationCidrBlock":vpc["cidrBlock"],"gatewayId":"local","state":"active","origin":"CreateRouteTable"}],"associationSet":[],"propagatingVgwSet":[],"tagSet":tags(input,"route-table")?});
+            table["routeSet"]
+                .as_array_mut()
+                .expect("routes")
+                .extend(ipv6::routes(&vpc));
             save(&tx, ctx, "route-table", &id, &table)?;
             Ok(json!({"routeTable":table}))
         }
@@ -1504,6 +1521,14 @@ fn selected(
             "service-name" if kind == "vpc-endpoint" => "serviceName",
             "dhcp-options-id" => "dhcpOptionsId",
             "key" | "value" | "tag-value" if kind == "dhcp-options" => name,
+            "ipv6-cidr-block-association.ipv6-cidr-block"
+            | "ipv6-cidr-block-association.association-id"
+            | "ipv6-cidr-block-association.state"
+                if matches!(kind, "vpc" | "subnet") =>
+            {
+                name
+            }
+            "assign-ipv6-address-on-creation" if kind == "subnet" => "assignIpv6AddressOnCreation",
             "vpc-id" => "vpcId",
             "subnet-id" => "subnetId",
             "network-interface-id" => "networkInterfaceId",
@@ -1532,6 +1557,9 @@ fn selected(
             }
             "instance-state-name" => "instanceState.name",
             "monitoring-state" if kind == "instance" => "monitoring.state",
+            "ipv6-addresses.ipv6-address" if kind == "network-interface" => {
+                "ipv6AddressesSet.ipv6Address"
+            }
             "private-ip-address" => "privateIpAddress",
             "dns-name" if kind == "instance" => "dnsName",
             "private-dns-name" if matches!(kind, "instance" | "network-interface") => {
@@ -1624,6 +1652,27 @@ fn selected(
             } else if kind == "vpc-peering-connection" && key.contains('.') {
                 let (side, field) = key.split_once('.').expect("peering filter");
                 vec![text(&row[side], field).to_owned()]
+            } else if let Some(field) = key.strip_prefix("ipv6-cidr-block-association.") {
+                row["ipv6CidrBlockAssociationSet"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|a| {
+                        match field {
+                            "state" => text(&a["ipv6CidrBlockState"], "state"),
+                            "association-id" => text(a, "associationId"),
+                            _ => text(a, "ipv6CidrBlock"),
+                        }
+                        .to_owned()
+                    })
+                    .collect()
+            } else if key == "ipv6AddressesSet.ipv6Address" {
+                row["ipv6AddressesSet"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|a| text(a, "ipv6Address").to_owned())
+                    .collect()
             } else if key == "association.publicDnsName" {
                 vec![text(&row["association"], "publicDnsName").to_owned()]
             } else if key == "instanceState.name" {
@@ -1991,6 +2040,7 @@ fn create_vpc(
     input: &Value,
     is_default: bool,
 ) -> Result<Value, Error> {
+    let assign_ipv6 = ipv6::requested(input)?;
     let network = cidr(required(input, "CidrBlock")?)?;
     let id = new_id("vpc");
     let vpc = json!({"vpcId":id,"state":"available","cidrBlock":network.to_string(),"isDefault":is_default,"instanceTenancy":input["InstanceTenancy"].as_str().unwrap_or("default"),"dhcpOptionsId":dhcp::initialize(db,ctx)?,"ownerId":ctx.account,"cidrBlockAssociationSet":[{"associationId":new_id("vpc-cidr-assoc"),"cidrBlock":network.to_string(),"cidrBlockState":{"state":"associated"}}],"tagSet":tags(input,"vpc")?});
@@ -2028,6 +2078,10 @@ fn create_vpc(
         &acl_id,
         &json!({"networkAclId":acl_id,"vpcId":id,"ownerId":ctx.account,"isDefault":true,"associationSet":[],"entrySet":[{"ruleNumber":100,"protocol":"-1","ruleAction":"allow","egress":false,"cidrBlock":"0.0.0.0/0"},{"ruleNumber":100,"protocol":"-1","ruleAction":"allow","egress":true,"cidrBlock":"0.0.0.0/0"}],"tagSet":[]}),
     )?;
+    if assign_ipv6 {
+        ipv6::associate_vpc(db, ctx, &id, input)?;
+        return load(db, ctx, "vpc", &id);
+    }
     Ok(vpc)
 }
 
@@ -2083,7 +2137,18 @@ fn create_subnet(
         ));
     }
     let id = new_id("subnet");
-    let subnet = json!({"subnetId":id,"subnetArn":format!("arn:{}:ec2:{}:{}:subnet/{}",ctx.partition(),ctx.region,ctx.account,id),"vpcId":vpc_id,"state":"available","cidrBlock":range.to_string(),"availableIpAddressCount":(1u64<<(32-range.prefix_len()))-5,"availabilityZone":zone,"availabilityZoneId":zone_id(&zone),"ownerId":ctx.account,"defaultForAz":is_default,"mapPublicIpOnLaunch":is_default,"assignIpv6AddressOnCreation":false,"ipv6Native":false,"enableDns64":false,"tagSet":tags(input,"subnet")?,"privateDnsNameOptionsOnLaunch":{"hostnameType":"ip-name","enableResourceNameDnsARecord":false,"enableResourceNameDnsAAAARecord":false}});
+    let mut subnet = json!({"subnetId":id,"subnetArn":format!("arn:{}:ec2:{}:{}:subnet/{}",ctx.partition(),ctx.region,ctx.account,id),"vpcId":vpc_id,"state":"available","cidrBlock":range.to_string(),"availableIpAddressCount":(1u64<<(32-range.prefix_len()))-5,"availabilityZone":zone,"availabilityZoneId":zone_id(&zone),"ownerId":ctx.account,"defaultForAz":is_default,"mapPublicIpOnLaunch":is_default,"assignIpv6AddressOnCreation":false,"ipv6Native":false,"enableDns64":false,"tagSet":tags(input,"subnet")?,"privateDnsNameOptionsOnLaunch":{"hostnameType":"ip-name","enableResourceNameDnsARecord":false,"enableResourceNameDnsAAAARecord":false}});
+    if input["Ipv6Native"]
+        .as_str()
+        .map(boolean)
+        .transpose()?
+        .unwrap_or(false)
+    {
+        return Err(Error::unsupported("IPv6-only subnets"));
+    }
+    if let Some(range) = input["Ipv6CidrBlock"].as_str() {
+        ipv6::associate_subnet(db, ctx, &mut subnet, range)?;
+    }
     save(db, ctx, "subnet", &id, &subnet)?;
     for mut acl in list(db, ctx, "network-acl")? {
         if text(&acl, "vpcId") == vpc_id && acl["isDefault"] == true {

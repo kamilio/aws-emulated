@@ -1,4 +1,5 @@
 //! Shared persistent EC2 resource and network address operations.
+pub mod ipv6;
 pub mod types;
 use crate::{Context, Error};
 use ipnet::Ipv4Net;
@@ -61,8 +62,30 @@ pub fn create_interface(db: &Connection, ctx: &Context, input: &Value) -> Result
         .map(|a| text(a, "PrivateIpAddress").to_owned())
         .unwrap_or_else(|| ips[requested.len()].clone());
     ips.sort_by_key(|ip| ip != &primary);
+    let requested_ipv6 = indexed(input, "Ipv6Addresses")
+        .into_iter()
+        .chain(indexed(input, "Ipv6Address"))
+        .map(|v| ipv6::address(required(&v, "Ipv6Address")?))
+        .collect::<Result<Vec<_>, Error>>()?;
+    let count = input["Ipv6AddressCount"]
+        .as_str()
+        .map(|v| {
+            v.parse::<usize>()
+                .map_err(|_| invalid("Invalid IPv6 address count"))
+        })
+        .transpose()?;
+    if count.is_some() && !requested_ipv6.is_empty() {
+        return Err(Error::new(
+            "InvalidParameterCombination",
+            "Specify IPv6 addresses or an IPv6 address count",
+        ));
+    }
+    let count = count.unwrap_or(usize::from(
+        requested_ipv6.is_empty() && subnet["assignIpv6AddressOnCreation"] == true,
+    ));
+    let ipv6 = ipv6::allocate(db, ctx, &subnet, &requested_ipv6, count)?;
     let id = new_id("eni");
-    let interface = json!({"networkInterfaceId":id,"connectionTrackingConfiguration":tracking,"subnetId":subnet_id,"vpcId":subnet["vpcId"],"availabilityZone":subnet["availabilityZone"],"ownerId":ctx.account,"requesterManaged":false,"status":"available","description":input["Description"].as_str().unwrap_or_default(),"interfaceType":"interface","macAddress":format!("02:00:{}:{}:{}:{}",&id[4..6],&id[6..8],&id[8..10],&id[10..12]),"privateIpAddress":primary,"privateDnsName":private_dns(&primary,&ctx.region),"sourceDestCheck":true,"groupSet":groups,"privateIpAddressesSet":ips.iter().map(|ip| json!({"privateIpAddress":ip,"privateDnsName":private_dns(ip,&ctx.region),"primary":ip==&primary})).collect::<Vec<_>>(),"ipv6AddressesSet":[],"tagSet":tags(input,"network-interface")?});
+    let interface = json!({"networkInterfaceId":id,"connectionTrackingConfiguration":tracking,"subnetId":subnet_id,"vpcId":subnet["vpcId"],"availabilityZone":subnet["availabilityZone"],"ownerId":ctx.account,"requesterManaged":false,"status":"available","description":input["Description"].as_str().unwrap_or_default(),"interfaceType":"interface","macAddress":format!("02:00:{}:{}:{}:{}",&id[4..6],&id[6..8],&id[8..10],&id[10..12]),"privateIpAddress":primary,"privateDnsName":private_dns(&primary,&ctx.region),"sourceDestCheck":true,"groupSet":groups,"privateIpAddressesSet":ips.iter().map(|ip| json!({"privateIpAddress":ip,"privateDnsName":private_dns(ip,&ctx.region),"primary":ip==&primary})).collect::<Vec<_>>(),"ipv6AddressesSet":ipv6.iter().map(|ip|json!({"ipv6Address":ip})).collect::<Vec<_>>(),"tagSet":tags(input,"network-interface")?});
     save(db, ctx, "network-interface", &id, &interface)?;
     update_subnet_capacity(db, ctx, subnet_id)?;
     Ok(interface)
@@ -114,7 +137,7 @@ pub fn connection_tracking(current: &Value, input: &Value) -> Result<Value, Erro
 pub fn reject_unsupported_interface_fields(input: &Value) -> Result<(), Error> {
     for key in input.as_object().into_iter().flatten().map(|(key, _)| key) {
         if [
-            "Ipv6",
+            "Ipv6Prefix",
             "Ipv4Prefix",
             "Attachment.",
             "AssociatePublicIpAddress",
@@ -580,14 +603,26 @@ pub fn create_group(
         &id,
         &json!({"groupId":id,"groupName":name,"groupDescription":description,"vpcId":vpc,"ownerId":ctx.account,"tagSet":tags}),
     )?;
-    let rule = json!({"securityGroupRuleId":new_id("sgr"),"groupId":id,"groupOwnerId":ctx.account,"isEgress":true,"ipProtocol":"-1","cidrIpv4":"0.0.0.0/0","tagSet":[]});
-    save(
-        db,
-        ctx,
-        "security-group-rule",
-        text(&rule, "securityGroupRuleId"),
-        &rule,
-    )?;
+    let dual_stack = load(db, ctx, "vpc", vpc)?["ipv6CidrBlockAssociationSet"]
+        .as_array()
+        .is_some_and(|entries| {
+            entries
+                .iter()
+                .any(|a| a["ipv6CidrBlockState"]["state"] == "associated")
+        });
+    for (field, range) in [("cidrIpv4", "0.0.0.0/0"), ("cidrIpv6", "::/0")]
+        .into_iter()
+        .take(if dual_stack { 2 } else { 1 })
+    {
+        let rule = json!({"securityGroupRuleId":new_id("sgr"),"groupId":id,"groupOwnerId":ctx.account,"isEgress":true,"ipProtocol":"-1",field:range,"tagSet":[]});
+        save(
+            db,
+            ctx,
+            "security-group-rule",
+            text(&rule, "securityGroupRuleId"),
+            &rule,
+        )?;
+    }
     Ok(id)
 }
 pub fn delete_group(db: &Connection, ctx: &Context, id: &str) -> Result<(), Error> {
