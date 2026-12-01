@@ -775,7 +775,7 @@ impl Runtimes {
             let image = if image_package { image::load(&self.docker,&self.store,&deployment,&self.owner,&self.images).await? }
                 else if let Some(version) = runtime.strip_prefix("python") { format!("public.ecr.aws/lambda/python:{version}") } else { format!("public.ecr.aws/lambda/nodejs:{}",runtime.trim_start_matches("nodejs").trim_end_matches(".x")) };
             let mut args = vec!["create".into(),"--name".into(),name.clone(),"--label".into(),format!("aws-emulated.lambda.owner={}",self.owner),"--network".into(),"host".into(),"--user".into(),
-                "1000:1000".into(),"--tmpfs".into(),"/tmp:rw,nosuid,size=512m".into(),"--memory".into(),format!("{}m",config["MemorySize"]),"--memory-swap".into(),format!("{}m",config["MemorySize"]),"--log-driver".into(),"local".into(),"--log-opt".into(),"max-size=1m".into(),"--log-opt".into(),"max-file=2".into()];
+                "1000:1000".into(),"--tmpfs".into(),format!("/tmp:rw,nosuid,size={}m",config["EphemeralStorage"]["Size"]),"--memory".into(),format!("{}m",config["MemorySize"]),"--memory-swap".into(),format!("{}m",config["MemorySize"]),"--log-driver".into(),"local".into(),"--log-opt".into(),"max-size=1m".into(),"--log-opt".into(),"max-file=2".into()];
             for (key,value) in env { args.extend(["--env".into(),format!("{key}={value}")]); }
             if image_package {
                 let (entry,command)=image::command(&deployment,config)?;

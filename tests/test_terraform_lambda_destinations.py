@@ -31,6 +31,7 @@ def test_terraform_lambda_destinations_dead_letter_and_recursion_lifecycle(nativ
     run('apply','-auto-approve',*variables)
     assert 'No changes' in run('plan','-detailed-exitcode',*variables)
     initial=outputs();name=initial['function_name']
+    assert api.get_function_configuration(FunctionName=name)['EphemeralStorage']=={'Size':1024}
     sqs=client(api.meta.endpoint_url,'sqs')
     def receive():
         result=messages(sqs,initial['results'],wait=10)
@@ -49,9 +50,11 @@ def test_terraform_lambda_destinations_dead_letter_and_recursion_lifecycle(nativ
         subprocess.run([terraform,'state','rm',address],cwd=work,check=True,capture_output=True)
         run('import',*variables,address,initial[key])
     assert 'No changes' in run('plan','-detailed-exitcode',*variables)
-    variables+=['-var=failure_to_bus=true','-var=generation=second','-var=recursive_loop=Allow']
+    variables+=['-var=failure_to_bus=true','-var=generation=second','-var=recursive_loop=Allow','-var=temporary_storage=2048']
     run('apply','-auto-approve',*variables)
     assert api.get_function_recursion_config(FunctionName=name)['RecursiveLoop']=='Allow'
+    assert api.get_function_configuration(FunctionName=name)['EphemeralStorage']=={'Size':2048}
+    assert api.get_function_configuration(FunctionName=name,Qualifier=initial['version'])['EphemeralStorage']=={'Size':1024}
     event(api,name,{'fail':True},Qualifier='live')
     failed=receive()
     assert failed['source']=='lambda' and failed['detail-type']=='Lambda Function Invocation Result - Failure'

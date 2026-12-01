@@ -157,7 +157,7 @@ def handler(event,context):
     time.sleep(.3)
     process.kill();process.wait(timeout=10)
     gone(value['pid']);gone(value['child'])
-    emulator()
+    emulator(executable=os.environ.get("AWS_MOCK_NATIVE_LAMBDA_BINARY"))
     records=logs.filter_log_events(logGroupName='/aws/lambda/'+name)['events']
     text=''.join(v['message'] for v in records)
     assert text.count('before-crash')==1 and text.count('background-output')==1
@@ -181,7 +181,7 @@ def test_native_logs_retry_without_duplicates(native, emulator, name):
     with sqlite3.connect(database) as db: db.execute('DROP TRIGGER native_log_failure')
     # Recovery runs on restart and commits the event batch and byte offset atomically.
     emulator.stop()
-    emulator()
+    emulator(executable=os.environ.get("AWS_MOCK_NATIVE_LAMBDA_BINARY"))
     records=logs.filter_log_events(logGroupName='/aws/lambda/'+name)['events']
     assert ''.join(v['message'] for v in records).count('界')==100000
     assert directories(database)==[]

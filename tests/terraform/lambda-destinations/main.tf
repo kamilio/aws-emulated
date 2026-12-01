@@ -6,6 +6,7 @@ terraform {
 }
 variable "endpoint" { type = string }
 variable "generation" { default = "first" }
+variable "temporary_storage" { default = 1024 }
 variable "failure_to_bus" { default = false }
 variable "recursive_loop" { default = "Terminate" }
 provider "aws" {
@@ -68,6 +69,7 @@ resource "aws_lambda_function" "source" {
   filename         = "function.zip"
   source_code_hash = filebase64sha256("function.zip")
   publish          = true
+  ephemeral_storage { size = var.temporary_storage }
   dead_letter_config { target_arn = aws_sqs_queue.dead.arn }
   environment { variables = { GENERATION = var.generation } }
 }

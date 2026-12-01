@@ -787,8 +787,13 @@ fn configuration(
             return Err(invalid(&format!("{field} must be between {min} and {max}")));
         }
     }
-    if config["EphemeralStorage"]["Size"] != 512 {
-        return Err(Error::unsupported("Lambda custom ephemeral storage size"));
+    if config["EphemeralStorage"]["Size"]
+        .as_u64()
+        .is_none_or(|size| !(512..=10240).contains(&size))
+    {
+        return Err(invalid(
+            "EphemeralStorage.Size must be between 512 and 10240 MiB",
+        ));
     }
     if config["Description"].as_str().is_none_or(|v| v.len() > 256) {
         return Err(invalid("Description must be at most 256 bytes"));
