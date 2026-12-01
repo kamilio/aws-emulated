@@ -402,8 +402,8 @@ impl Databases {
             }
         }
         let mut child = command.spawn().map_err(runtime_error)?;
-        let started = async {
-            for _ in 0..200 {
+        let started = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
                 if child.try_wait().map_err(runtime_error)?.is_some() {
                     return Err(runtime_error(
                         "PostgreSQL exited during startup; inspect its postgres.log",
@@ -437,9 +437,9 @@ impl Databases {
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            Err(runtime_error("PostgreSQL startup timed out"))
-        }
-        .await;
+        })
+        .await
+        .unwrap_or_else(|_| Err(runtime_error("PostgreSQL startup timed out")));
         if let Err(error) = started {
             stop_child(&mut child).await;
             return Err(error);
@@ -1519,4 +1519,83 @@ fn describe_instances(
         "DBInstances",
         documents.into_iter().map(public).collect(),
     )
+}
+
+#[cfg(test)]
+mod startup_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    struct Directory(PathBuf);
+    impl Drop for Directory {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[tokio::test]
+    async fn native_readiness_timeout_stops_both_postgres_and_its_admin_probe() {
+        let directory = Directory(
+            std::env::current_dir()
+                .unwrap()
+                .join(".work")
+                .join(format!("postgres-startup-{}", uuid::Uuid::new_v4())),
+        );
+        let bin = directory.0.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        for program in ["postgres", "psql"] {
+            let path = bin.join(program);
+            fs::write(
+                &path,
+                format!("#!/bin/sh\necho $$ > {program}.pid\nexec sleep 60\n"),
+            )
+            .unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let databases = Databases::new(
+            bin,
+            &directory.0.join("state.sqlite"),
+            "127.0.0.1".parse().unwrap(),
+            "127.0.0.1".into(),
+        )
+        .unwrap();
+        let document = json!({"Local":{"Id":uuid::Uuid::new_v4().to_string(),"Initialized":true,"Parameters":parameters::defaults()},
+            "DBInstanceStatus":"available","Endpoint":{"Port":5432}});
+        let data = databases.directory(&document).unwrap().join("pgdata");
+        fs::create_dir_all(&data).unwrap();
+        fs::write(data.join("PG_VERSION"), b"16\n").unwrap();
+        let mut children = HashMap::new();
+        let result = tokio::time::timeout(
+            Duration::from_secs(15),
+            databases.start(&mut children, &document),
+        )
+        .await;
+        databases.stop_children(&mut children).await;
+        let error = result
+            .expect("a stalled probe must not multiply readiness timeouts by 200 retries")
+            .unwrap_err();
+        assert!(error.message.contains("startup timed out"), "{error}");
+        assert!(children.is_empty());
+        for program in ["postgres", "psql"] {
+            let pid = fs::read_to_string(data.join(format!("{program}.pid")))
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            // Tokio may reap a cancelled probe on the next runtime poll.
+            for _ in 0..100 {
+                if nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None)
+                    == Err(nix::errno::Errno::ESRCH)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(
+                nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None),
+                Err(nix::errno::Errno::ESRCH),
+                "{program} survived the timeout"
+            );
+        }
+    }
 }
