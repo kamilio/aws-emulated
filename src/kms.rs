@@ -42,8 +42,12 @@ pub fn router(
                     let input: Value = serde_json::from_slice(&body)?;
                     let mut context = Context::from_request(&headers, &uri, "");
                     context.resolve_credentials(&store, &headers, &uri)?;
-                    handle(&store, &context, action, &input)
+                    Ok((context, action.to_owned(), input))
                 })();
+                let result = match result {
+                    Ok((context, action, input)) => dispatch(store, context, action, input).await,
+                    Err(error) => Err(error),
+                };
                 let mut response = match result {
                     Ok(value) => axum::Json(value).into_response(),
                     Err(error) => error.json_response(),
@@ -56,6 +60,22 @@ pub fn router(
             },
         )
         .with_state(store))
+}
+
+/// Keep key generation off async runtime workers, including single-thread embeddings.
+pub async fn dispatch(
+    store: std::sync::Arc<Store>,
+    ctx: Context,
+    action: String,
+    input: Value,
+) -> Result<Value, Error> {
+    if action == "CreateKey" {
+        tokio::task::spawn_blocking(move || handle(&store, &ctx, &action, &input))
+            .await
+            .map_err(|_| Error::internal("KMS request worker failed"))?
+    } else {
+        handle(&store, &ctx, &action, &input)
+    }
 }
 
 struct Key {
@@ -72,80 +92,13 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
     if input["DryRun"] == true {
         return Err(Error::unsupported("KMS DryRun"));
     }
+    if action == "CreateKey" {
+        return create_key(store, ctx, input);
+    }
     let mut db = store.lock()?;
     let tx = db.transaction()?;
     tx.execute("DELETE FROM kms_keys WHERE json_extract(metadata,'$.KeyState')='PendingDeletion' AND json_extract(metadata,'$.DeletionDate')<=?1",[now()])?;
     let result = match action {
-        "CreateKey" => {
-            let spec = input["KeySpec"]
-                .as_str()
-                .or(input["CustomerMasterKeySpec"].as_str())
-                .unwrap_or("SYMMETRIC_DEFAULT");
-            let usage = input["KeyUsage"].as_str().unwrap_or("ENCRYPT_DECRYPT");
-            if spec.starts_with("ECC_") && usage == "ENCRYPT_DECRYPT"
-                || spec == "SYMMETRIC_DEFAULT" && usage != "ENCRYPT_DECRYPT"
-                || mac::algorithm(spec).is_some() && usage != "GENERATE_VERIFY_MAC"
-            {
-                return Err(validation(
-                    "The key usage is incompatible with the key spec",
-                ));
-            }
-            let signing = usage == "SIGN_VERIFY" && signing::algorithms(spec).is_some();
-            let mac = mac::algorithm(spec);
-            let asymmetric_encryption = usage == "ENCRYPT_DECRYPT" && encryption::supports(spec);
-            if !(spec == "SYMMETRIC_DEFAULT" && usage == "ENCRYPT_DECRYPT")
-                && !signing
-                && mac.is_none()
-                && !asymmetric_encryption
-            {
-                return Err(Error::unsupported("KMS key spec or usage"));
-            }
-            if input["MultiRegion"] == true
-                || input.get("CustomKeyStoreId").is_some()
-                || input["Origin"]
-                    .as_str()
-                    .is_some_and(|value| value != "AWS_KMS")
-            {
-                return Err(Error::unsupported(
-                    "KMS multi-region, imported, or custom key-store keys",
-                ));
-            }
-            let description = input["Description"].as_str().unwrap_or_default();
-            if description.len() > 8192 {
-                return Err(validation("Description is too long"));
-            }
-            let id = uuid::Uuid::new_v4().to_string();
-            let mut metadata = json!({"AWSAccountId":ctx.account,"KeyId":id,"Arn":arn(ctx,"key",&id),"CreationDate":now(),"Enabled":true,"Description":description,"KeyUsage":"ENCRYPT_DECRYPT","KeyState":"Enabled","Origin":"AWS_KMS","KeyManager":"CUSTOMER","CustomerMasterKeySpec":"SYMMETRIC_DEFAULT","KeySpec":"SYMMETRIC_DEFAULT","EncryptionAlgorithms":["SYMMETRIC_DEFAULT"],"MultiRegion":false});
-            let policy=input["Policy"].as_str().map(str::to_owned).unwrap_or_else(||json!({"Version":"2012-10-17","Id":"key-default-1","Statement":[{"Sid":"Enable IAM User Permissions","Effect":"Allow","Principal":{"AWS":format!("arn:{}:iam::{}:root",ctx.partition(),ctx.account)},"Action":"kms:*","Resource":"*"}]}).to_string());
-            validate_policy(&policy)?;
-            let mut tags = BTreeMap::new();
-            add_tags(&mut tags, input.get("Tags"))?;
-            if signing || mac.is_some() || asymmetric_encryption {
-                metadata["KeyUsage"] = json!(usage);
-                metadata["KeySpec"] = json!(spec);
-                metadata["CustomerMasterKeySpec"] = json!(spec);
-                metadata
-                    .as_object_mut()
-                    .expect("metadata")
-                    .remove("EncryptionAlgorithms");
-            }
-            let material = if let Some((algorithm, size)) = mac {
-                metadata["MacAlgorithms"] = json!([algorithm]);
-                random(size)?
-            } else if signing || asymmetric_encryption {
-                if signing {
-                    metadata["SigningAlgorithms"] =
-                        json!(signing::algorithms(spec).expect("signing spec"));
-                } else {
-                    metadata["EncryptionAlgorithms"] = json!(encryption::ALGORITHMS);
-                }
-                signing::generate(spec)?
-            } else {
-                random(32)?
-            };
-            tx.execute("INSERT INTO kms_keys(id,account,region,metadata,material,policy,tags,rotation) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",params![id,ctx.account,ctx.region,metadata.to_string(),material,policy,serde_json::to_string(&tags)?,json!({"KeyRotationEnabled":false,"RotationPeriodInDays":365}).to_string()])?;
-            json!({"KeyMetadata":metadata})
-        }
         "GenerateRandom" => {
             if input.get("CustomKeyStoreId").is_some() {
                 return Err(Error::unsupported("KMS custom key stores"));
@@ -703,6 +656,81 @@ fn required<'a>(input: &'a Value, name: &str) -> Result<&'a str, Error> {
 fn now() -> f64 {
     chrono::Utc::now().timestamp_millis() as f64 / 1000.
 }
+fn create_key(store: &Store, ctx: &Context, input: &Value) -> Result<Value, Error> {
+    let spec = input["KeySpec"]
+        .as_str()
+        .or(input["CustomerMasterKeySpec"].as_str())
+        .unwrap_or("SYMMETRIC_DEFAULT");
+    let usage = input["KeyUsage"].as_str().unwrap_or("ENCRYPT_DECRYPT");
+    if spec.starts_with("ECC_") && usage == "ENCRYPT_DECRYPT"
+        || spec == "SYMMETRIC_DEFAULT" && usage != "ENCRYPT_DECRYPT"
+        || mac::algorithm(spec).is_some() && usage != "GENERATE_VERIFY_MAC"
+    {
+        return Err(validation(
+            "The key usage is incompatible with the key spec",
+        ));
+    }
+    let signing = usage == "SIGN_VERIFY" && signing::algorithms(spec).is_some();
+    let mac = mac::algorithm(spec);
+    let asymmetric_encryption = usage == "ENCRYPT_DECRYPT" && encryption::supports(spec);
+    if !(spec == "SYMMETRIC_DEFAULT" && usage == "ENCRYPT_DECRYPT")
+        && !signing
+        && mac.is_none()
+        && !asymmetric_encryption
+    {
+        return Err(Error::unsupported("KMS key spec or usage"));
+    }
+    if input["MultiRegion"] == true
+        || input.get("CustomKeyStoreId").is_some()
+        || input["Origin"]
+            .as_str()
+            .is_some_and(|value| value != "AWS_KMS")
+    {
+        return Err(Error::unsupported(
+            "KMS multi-region, imported, or custom key-store keys",
+        ));
+    }
+    let description = input["Description"].as_str().unwrap_or_default();
+    if description.len() > 8192 {
+        return Err(validation("Description is too long"));
+    }
+    let id = uuid::Uuid::new_v4().to_string();
+    let mut metadata = json!({"AWSAccountId":ctx.account,"KeyId":id,"Arn":arn(ctx,"key",&id),"CreationDate":now(),"Enabled":true,"Description":description,"KeyUsage":"ENCRYPT_DECRYPT","KeyState":"Enabled","Origin":"AWS_KMS","KeyManager":"CUSTOMER","CustomerMasterKeySpec":"SYMMETRIC_DEFAULT","KeySpec":"SYMMETRIC_DEFAULT","EncryptionAlgorithms":["SYMMETRIC_DEFAULT"],"MultiRegion":false});
+    let policy=input["Policy"].as_str().map(str::to_owned).unwrap_or_else(||json!({"Version":"2012-10-17","Id":"key-default-1","Statement":[{"Sid":"Enable IAM User Permissions","Effect":"Allow","Principal":{"AWS":format!("arn:{}:iam::{}:root",ctx.partition(),ctx.account)},"Action":"kms:*","Resource":"*"}]}).to_string());
+    validate_policy(&policy)?;
+    let mut tags = BTreeMap::new();
+    add_tags(&mut tags, input.get("Tags"))?;
+    if signing || mac.is_some() || asymmetric_encryption {
+        metadata["KeyUsage"] = json!(usage);
+        metadata["KeySpec"] = json!(spec);
+        metadata["CustomerMasterKeySpec"] = json!(spec);
+        metadata
+            .as_object_mut()
+            .expect("metadata")
+            .remove("EncryptionAlgorithms");
+    }
+    let material = if let Some((algorithm, size)) = mac {
+        metadata["MacAlgorithms"] = json!([algorithm]);
+        random(size)?
+    } else if signing || asymmetric_encryption {
+        if signing {
+            metadata["SigningAlgorithms"] =
+                json!(signing::algorithms(spec).expect("signing spec"));
+        } else {
+            metadata["EncryptionAlgorithms"] = json!(encryption::ALGORITHMS);
+        }
+        signing::generate(spec)?
+    } else {
+        random(32)?
+    };
+    let mut db = store.lock()?;
+    let tx = db.transaction()?;
+    tx.execute("DELETE FROM kms_keys WHERE json_extract(metadata,'$.KeyState')='PendingDeletion' AND json_extract(metadata,'$.DeletionDate')<=?1",[now()])?;
+    tx.execute("INSERT INTO kms_keys(id,account,region,metadata,material,policy,tags,rotation) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",params![id,ctx.account,ctx.region,metadata.to_string(),material,policy,serde_json::to_string(&tags)?,json!({"KeyRotationEnabled":false,"RotationPeriodInDays":365}).to_string()])?;
+    tx.commit()?;
+    Ok(json!({"KeyMetadata":metadata}))
+}
+
 fn arn(ctx: &Context, kind: &str, id: &str) -> String {
     format!(
         "arn:{}:kms:{}:{}:{kind}/{id}",

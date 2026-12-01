@@ -1441,7 +1441,15 @@ async fn dispatch(
         #[cfg(feature = "ecr")]
         "ecr" => aws_mock::ecr::handle(&app.store, &context, &request.action, &request.input),
         #[cfg(feature = "kms")]
-        "kms" => kms::handle(&app.store, &context, &request.action, &request.input),
+        "kms" => {
+            kms::dispatch(
+                app.store.clone(),
+                context.clone(),
+                request.action.clone(),
+                request.input.clone(),
+            )
+            .await
+        }
         #[cfg(feature = "sqs")]
         "sqs" => {
             sqs::handle(
