@@ -113,10 +113,10 @@ pub(super) fn public_key(key: &Key) -> Result<Value, Error> {
     let public = public_bytes(spec, &key.material)?;
     let mut result = json!({"KeyId":key.metadata["Arn"], "PublicKey":STANDARD.encode(public),
         "KeySpec":spec,"CustomerMasterKeySpec":spec,"KeyUsage":key.metadata["KeyUsage"]});
-    let field = if key.metadata["KeyUsage"] == "SIGN_VERIFY" {
-        "SigningAlgorithms"
-    } else {
-        "EncryptionAlgorithms"
+    let field = match key.metadata["KeyUsage"].as_str() {
+        Some("SIGN_VERIFY") => "SigningAlgorithms",
+        Some("KEY_AGREEMENT") => "KeyAgreementAlgorithms",
+        _ => "EncryptionAlgorithms",
     };
     result[field] = key.metadata[field].clone();
     Ok(result)

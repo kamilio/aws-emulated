@@ -1,4 +1,5 @@
 //! Persistent KMS keys and local AWS-compatible cryptographic operations.
+mod agreement;
 mod data_key_pair;
 mod encryption;
 mod grants;
@@ -64,7 +65,7 @@ pub fn router(
         .with_state(store))
 }
 
-/// Keep key generation off async runtime workers, including single-thread embeddings.
+/// Keep key generation and ECDH off async workers, including single-thread embeddings.
 pub async fn dispatch(
     store: std::sync::Arc<Store>,
     ctx: Context,
@@ -73,7 +74,10 @@ pub async fn dispatch(
 ) -> Result<Value, Error> {
     if matches!(
         action.as_str(),
-        "CreateKey" | "GenerateDataKeyPair" | "GenerateDataKeyPairWithoutPlaintext"
+        "CreateKey"
+            | "GenerateDataKeyPair"
+            | "GenerateDataKeyPairWithoutPlaintext"
+            | "DeriveSharedSecret"
     ) {
         tokio::task::spawn_blocking(move || handle(&store, &ctx, &action, &input))
             .await
@@ -99,6 +103,9 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
     }
     if action == "CreateKey" {
         return create_key(store, ctx, input);
+    }
+    if action == "DeriveSharedSecret" {
+        return agreement::derive(store, ctx, input);
     }
     if matches!(
         action,
@@ -700,12 +707,14 @@ fn create_key(store: &Store, ctx: &Context, input: &Value) -> Result<Value, Erro
         ));
     }
     let signing = usage == "SIGN_VERIFY" && signing::algorithms(spec).is_some();
+    let agreement = usage == "KEY_AGREEMENT" && agreement::supports(spec);
     let mac = mac::algorithm(spec);
     let asymmetric_encryption = usage == "ENCRYPT_DECRYPT" && encryption::supports(spec);
     if !(spec == "SYMMETRIC_DEFAULT" && usage == "ENCRYPT_DECRYPT")
         && !signing
         && mac.is_none()
         && !asymmetric_encryption
+        && !agreement
     {
         return Err(Error::unsupported("KMS key spec or usage"));
     }
@@ -729,7 +738,7 @@ fn create_key(store: &Store, ctx: &Context, input: &Value) -> Result<Value, Erro
     validate_policy(&policy)?;
     let mut tags = BTreeMap::new();
     add_tags(&mut tags, input.get("Tags"))?;
-    if signing || mac.is_some() || asymmetric_encryption {
+    if signing || mac.is_some() || asymmetric_encryption || agreement {
         metadata["KeyUsage"] = json!(usage);
         metadata["KeySpec"] = json!(spec);
         metadata["CustomerMasterKeySpec"] = json!(spec);
@@ -741,9 +750,11 @@ fn create_key(store: &Store, ctx: &Context, input: &Value) -> Result<Value, Erro
     let material = if let Some((algorithm, size)) = mac {
         metadata["MacAlgorithms"] = json!([algorithm]);
         random(size)?
-    } else if signing || asymmetric_encryption {
+    } else if signing || asymmetric_encryption || agreement {
         if signing {
             metadata["SigningAlgorithms"] = json!(signing::algorithms(spec).expect("signing spec"));
+        } else if agreement {
+            metadata["KeyAgreementAlgorithms"] = json!(["ECDH"]);
         } else {
             metadata["EncryptionAlgorithms"] = json!(encryption::ALGORITHMS);
         }
