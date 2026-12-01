@@ -4,6 +4,7 @@ mod data_key_pair;
 mod encryption;
 mod grants;
 mod mac;
+mod mldsa;
 mod signing;
 use crate::{Context, Error, Store};
 use aes_gcm::{
@@ -65,7 +66,7 @@ pub fn router(
         .with_state(store))
 }
 
-/// Keep key generation and ECDH off async workers, including single-thread embeddings.
+/// Keep asymmetric cryptography off async workers, including single-thread embeddings.
 pub async fn dispatch(
     store: std::sync::Arc<Store>,
     ctx: Context,
@@ -78,6 +79,9 @@ pub async fn dispatch(
             | "GenerateDataKeyPair"
             | "GenerateDataKeyPairWithoutPlaintext"
             | "DeriveSharedSecret"
+            | "Sign"
+            | "Verify"
+            | "GetPublicKey"
     ) {
         tokio::task::spawn_blocking(move || handle(&store, &ctx, &action, &input))
             .await
@@ -103,6 +107,9 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
     }
     if action == "CreateKey" {
         return create_key(store, ctx, input);
+    }
+    if matches!(action, "Sign" | "Verify" | "GetPublicKey") {
+        return signing::handle(store, ctx, action, input);
     }
     if action == "DeriveSharedSecret" {
         return agreement::derive(store, ctx, input);
@@ -281,9 +288,6 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
             }
             match action {
                 "DescribeKey" => json!({"KeyMetadata":key.metadata}),
-                "GetPublicKey" => signing::public_key(&key)?,
-                "Sign" => signing::sign(&key, input)?,
-                "Verify" => signing::verify(&key, input)?,
                 "GenerateMac" | "VerifyMac" => mac::handle(&key, action, input)?,
                 "Encrypt" => {
                     let algorithm = algorithm(input, "EncryptionAlgorithm")?;
@@ -698,10 +702,15 @@ fn create_key(store: &Store, ctx: &Context, input: &Value) -> Result<Value, Erro
         .or(input["CustomerMasterKeySpec"].as_str())
         .unwrap_or("SYMMETRIC_DEFAULT");
     let usage = input["KeyUsage"].as_str().unwrap_or("ENCRYPT_DECRYPT");
-    if spec.starts_with("ECC_") && usage == "ENCRYPT_DECRYPT"
-        || spec == "SYMMETRIC_DEFAULT" && usage != "ENCRYPT_DECRYPT"
-        || mac::algorithm(spec).is_some() && usage != "GENERATE_VERIFY_MAC"
-    {
+    let compatible_usage = match spec {
+        "SYMMETRIC_DEFAULT" => usage == "ENCRYPT_DECRYPT",
+        spec if mac::algorithm(spec).is_some() => usage == "GENERATE_VERIFY_MAC",
+        spec if encryption::supports(spec) => matches!(usage, "ENCRYPT_DECRYPT" | "SIGN_VERIFY"),
+        spec if agreement::supports(spec) => matches!(usage, "KEY_AGREEMENT" | "SIGN_VERIFY"),
+        spec if signing::algorithms(spec).is_some() => usage == "SIGN_VERIFY",
+        _ => true,
+    };
+    if !compatible_usage {
         return Err(validation(
             "The key usage is incompatible with the key spec",
         ));

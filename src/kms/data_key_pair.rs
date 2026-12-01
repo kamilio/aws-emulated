@@ -11,7 +11,7 @@ pub(super) fn generate(
     input: &Value,
 ) -> Result<Value, Error> {
     let spec = required(input, "KeyPairSpec")?;
-    if signing::algorithms(spec).is_none() {
+    if signing::algorithms(spec).is_none() || super::mldsa::supports(spec) {
         return Err(match spec {
             "SM2" | "ML_KEM_512" | "ML_KEM_768" | "ML_KEM_1024" => {
                 Error::unsupported("KMS data key pair spec")

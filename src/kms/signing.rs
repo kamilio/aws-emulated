@@ -1,4 +1,4 @@
-use super::{Error, Key, STANDARD, Value, decode, json, required, usable, validation};
+use super::{Error, Key, STANDARD, Value, decode, json, mldsa, required, usable, validation};
 use base64::Engine;
 use p256::ecdsa::signature::{
     Signer,
@@ -7,6 +7,29 @@ use p256::ecdsa::signature::{
 use rand::rngs::OsRng;
 use rsa::pkcs8::{DecodePrivateKey, EncodePrivateKey, EncodePublicKey};
 use sha2::{Digest, Sha256, Sha384, Sha512};
+
+pub(super) fn handle(
+    store: &super::Store,
+    ctx: &super::Context,
+    action: &str,
+    input: &Value,
+) -> Result<Value, Error> {
+    // Snapshot the selected key before CPU-intensive parsing, signing or verification.
+    let key = {
+        let mut db = store.lock()?;
+        let tx = db.transaction()?;
+        super::remove_expired(&tx)?;
+        let key = super::load(&tx, ctx, required(input, "KeyId")?)?;
+        tx.commit()?;
+        key
+    };
+    match action {
+        "Sign" => sign(&key, input),
+        "Verify" => verify(&key, input),
+        "GetPublicKey" => public_key(&key),
+        _ => Err(Error::unsupported(action)),
+    }
+}
 
 pub(super) fn algorithms(spec: &str) -> Option<&'static [&'static str]> {
     Some(match spec {
@@ -22,6 +45,7 @@ pub(super) fn algorithms(spec: &str) -> Option<&'static [&'static str]> {
         "ECC_NIST_P384" => &["ECDSA_SHA_384"],
         "ECC_NIST_P521" => &["ECDSA_SHA_512"],
         "ECC_NIST_EDWARDS25519" => &["ED25519_SHA_512", "ED25519_PH_SHA_512"],
+        "ML_DSA_44" | "ML_DSA_65" | "ML_DSA_87" => &["ML_DSA_SHAKE_256"],
         _ => return None,
     })
 }
@@ -31,6 +55,9 @@ fn stored_key_error(_: impl std::fmt::Display) -> Error {
 }
 
 pub(super) fn generate(spec: &str) -> Result<Vec<u8>, Error> {
+    if mldsa::supports(spec) {
+        return mldsa::generate(spec);
+    }
     macro_rules! ec {
         ($curve:ident) => {
             $curve::SecretKey::random(&mut OsRng)
@@ -71,6 +98,9 @@ pub(super) fn generate(spec: &str) -> Result<Vec<u8>, Error> {
 }
 
 pub(super) fn public_bytes(spec: &str, material: &[u8]) -> Result<Vec<u8>, Error> {
+    if mldsa::supports(spec) {
+        return mldsa::public(spec, material);
+    }
     algorithms(spec)
         .ok_or_else(|| Error::new("InvalidKeyUsageException", "The key has no public key"))?;
     macro_rules! ec {
@@ -183,6 +213,9 @@ fn message<'a>(key: &Key, input: &'a Value) -> Result<(&'a str, Vec<u8>), Error>
 }
 
 pub(super) fn sign(key: &Key, input: &Value) -> Result<Value, Error> {
+    if mldsa::supports(required(&key.metadata, "KeySpec")?) {
+        return mldsa::handle(key, "Sign", input);
+    }
     let (algorithm, message) = message(key, input)?;
     macro_rules! ec {
         ($curve:ident) => {{
@@ -250,10 +283,13 @@ pub(super) fn sign(key: &Key, input: &Value) -> Result<Value, Error> {
 }
 
 pub(super) fn verify(key: &Key, input: &Value) -> Result<Value, Error> {
+    if mldsa::supports(required(&key.metadata, "KeySpec")?) {
+        return mldsa::handle(key, "Verify", input);
+    }
     let (algorithm, message) = message(key, input)?;
     let signature = decode(input, "Signature")?;
-    if signature.is_empty() || signature.len() > 4096 {
-        return Err(validation("Signature must contain 1 to 4096 bytes"));
+    if signature.is_empty() || signature.len() > 6144 {
+        return Err(validation("Signature must contain 1 to 6144 bytes"));
     }
     let invalid_signature =
         || Error::new("KMSInvalidSignatureException", "The signature is not valid");
