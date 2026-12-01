@@ -188,6 +188,28 @@ def test_s3_lifecycle_noncurrent_candidate_cutoff_preserves_rule_boundaries(emul
             assert s3.get_object(Bucket=name,Key=key,VersionId=version)['Body'].read()==b'old'
 
 
+@pytest.mark.parametrize('expiration,retained', [({'NewerNoncurrentVersions': 2}, 3), ({}, 5)])
+def test_s3_lifecycle_noncurrent_retention_without_an_age_threshold(emulator, name, expiration, retained):
+    _, endpoint, database = emulator()
+    s3 = setup(endpoint, name, 'Enabled')
+    versions = {}
+    for key in ['expire/object', 'keep/object']:
+        versions[key] = [s3.put_object(Bucket=name, Key=key, Body=str(index).encode())['VersionId']
+                         for index in range(5)]
+    configured = rule(filter={'Prefix': 'expire/'}, NoncurrentVersionExpiration=expiration)
+    configure(s3, name, configured)
+    assert s3.get_bucket_lifecycle_configuration(Bucket=name)['Rules'] == [configured]
+    stored(database, name, retained + 5)
+    for key, ids in versions.items():
+        for index, version in enumerate(ids):
+            if key == 'expire/object' and index < 5 - retained:
+                with pytest.raises(ClientError, match='NoSuchVersion'):
+                    s3.get_object(Bucket=name, Key=key, VersionId=version)
+            else:
+                assert s3.get_object(Bucket=name, Key=key, VersionId=version)['Body'].read() == str(index).encode()
+        assert s3.get_object(Bucket=name, Key=key)['Body'].read() == b'4'
+
+
 def test_s3_lifecycle_notifications_use_service_identity_and_separate_event_types(emulator,name):
     from test_s3_eventbridge import listen,received
     _,endpoint,database=emulator();s3=setup(endpoint,name,'Enabled');sqs=client(endpoint,'sqs');events=client(endpoint,'events')

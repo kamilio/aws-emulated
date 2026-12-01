@@ -7,7 +7,7 @@ struct Rule {
     enabled: bool,
     filter: Filter,
     expiration: Option<Expiration>,
-    noncurrent: Option<(i64, usize)>,
+    noncurrent: Option<(Option<i64>, Option<usize>)>,
     abort: Option<i64>,
 }
 #[derive(Default)]
@@ -216,19 +216,16 @@ fn parse(body: &[u8]) -> Result<Vec<Rule>, Error> {
                     &["NoncurrentDays", "NewerNoncurrentVersions"],
                     &[],
                 )?;
-                let days = number(
-                    child(expiration, "NoncurrentDays")
-                        .ok_or_else(|| invalid("NoncurrentDays is required"))?,
-                    1,
-                    i32::MAX as i64,
-                )?;
+                let days = child(expiration, "NoncurrentDays")
+                    .map(|value| number(value, 1, i32::MAX as i64))
+                    .transpose()?;
                 let keep = child(expiration, "NewerNoncurrentVersions")
                     .map(|value| number(value, 1, 100))
                     .transpose()?;
                 if keep.is_some() && child(node, "Filter").is_none() {
                     return Err(invalid("NewerNoncurrentVersions requires Filter"));
                 }
-                Ok((days, keep.unwrap_or(0) as usize))
+                Ok((days, keep.map(|keep| keep as usize)))
             })
             .transpose()?;
         let abort = child(node, "AbortIncompleteMultipartUpload")
@@ -432,9 +429,18 @@ pub fn expire(store: &Store) -> Result<usize, Error> {
             // Retention-only buckets cannot expire current objects. Avoid
             // loading every object's metadata (and its SQLite overflow pages)
             // on each API request when no noncurrent version is old enough.
-            if let Some(days) = rules
+            if rules
                 .iter()
-                .filter_map(|rule| rule.noncurrent.map(|(days, _)| days))
+                .any(|rule| matches!(rule.noncurrent, Some((None, Some(_)))))
+            {
+                // Count-only retention can expire versions immediately, but current-only
+                // keys still cannot be candidates.
+                let mut stmt = tx.prepare("SELECT DISTINCT key FROM s3_objects WHERE bucket=?1 AND noncurrent_at IS NOT NULL ORDER BY key")?;
+                stmt.query_map([&bucket], |r| r.get::<_, String>(0))?
+                    .collect::<Result<Vec<_>, _>>()?
+            } else if let Some(days) = rules
+                .iter()
+                .filter_map(|rule| rule.noncurrent.and_then(|(days, _)| days))
                 .min()
             {
                 // after_days(since, days) <= at iff since < this UTC midnight.
@@ -472,8 +478,11 @@ pub fn expire(store: &Store) -> Result<usize, Error> {
                 let mut due = false;
                 for rule in &rules {
                     if let Some((days, keep)) = rule.noncurrent
-                        && rank >= keep
-                        && noncurrent.is_some_and(|since| after_days(since, days) <= at)
+                        && (days.is_some() || keep.is_some())
+                        && keep.is_none_or(|keep| rank >= keep)
+                        && days.is_none_or(|days| {
+                            noncurrent.is_some_and(|since| after_days(since, days) <= at)
+                        })
                         && rule.filter.matches(&key, *size, tags)?
                     {
                         due = true;
