@@ -132,7 +132,7 @@ enum Command {
 struct App {
     #[cfg_attr(
         not(any(
-            feature = "s3", feature = "sns", feature = "lambda", feature = "ec2", feature = "rds", feature = "elasticache"
+            feature = "s3", feature = "sns", feature = "ecs", feature = "lambda", feature = "ec2", feature = "rds", feature = "elasticache"
         )),
         allow(dead_code)
     )]
@@ -242,8 +242,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     #[cfg(feature = "ecs")]
     let tasks = {
-        #[allow(unused_mut)]
         let mut tasks = aws_mock::ecs::Tasks::new(store.clone(), args.docker.clone(), &args.data)?;
+        if let Some(path) = &args.service_endpoints {
+            tasks = tasks.discovered_logs(aws_mock::discovery::Discovery::new(path)?);
+        }
         #[cfg(feature = "route53")]
         if let Some(bind) = args.dns_bind {
             tasks.enable_dns(bind.ip());
@@ -517,7 +519,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         })
     };
-    #[cfg(any(feature = "lambda", feature = "ec2", feature = "rds", feature = "elasticache"))]
+    #[cfg(any(feature = "ecs", feature = "lambda", feature = "ec2", feature = "rds", feature = "elasticache"))]
     let native_log_delivery = {
         let app = Arc::downgrade(&app);
         tokio::spawn(async move {
@@ -1060,7 +1062,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     redrive_worker.abort();
     #[cfg(feature = "sqs")]
     let _ = redrive_worker.await;
-    #[cfg(any(feature = "lambda", feature = "ec2", feature = "rds", feature = "elasticache"))]
+    #[cfg(any(feature = "ecs", feature = "lambda", feature = "ec2", feature = "rds", feature = "elasticache"))]
     {
         native_log_delivery.abort();
         let _ = native_log_delivery.await;

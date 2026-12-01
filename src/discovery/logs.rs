@@ -10,7 +10,7 @@ pub async fn deliver(store: &Store, services: &Discovery) -> Result<(), Error> {
     let batches = {
         let db = store.lock()?;
         // Preserve each stream's order while allowing other streams past a failed one.
-        let mut query = db.prepare("SELECT id,account,region,log_group,log_stream,events,attempts
+        let mut query = db.prepare("SELECT id,account,region,log_group,log_stream,events,attempts,recreate_destination
             FROM native_log_deliveries d WHERE available<=?1 AND NOT EXISTS(
                 SELECT 1 FROM native_log_deliveries p WHERE p.account=d.account AND p.region=d.region
                 AND p.log_group=d.log_group AND p.log_stream=d.log_stream AND p.id<d.id)
@@ -25,11 +25,12 @@ pub async fn deliver(store: &Store, services: &Discovery) -> Result<(), Error> {
                     row.get::<_, String>(4)?,
                     row.get::<_, String>(5)?,
                     row.get::<_, u32>(6)?,
+                    row.get::<_, bool>(7)?,
                 ))
             })?
             .collect::<Result<Vec<_>, _>>()?
     };
-    for (id, account, region, group, stream, raw, attempts) in batches {
+    for (id, account, region, group, stream, raw, attempts, recreate_destination) in batches {
         let ctx = Context {
             account,
             region,
@@ -39,14 +40,16 @@ pub async fn deliver(store: &Store, services: &Discovery) -> Result<(), Error> {
         };
         let result = async {
             let events: Value = serde_json::from_str(&raw)?;
-            for (action, input) in [
-                ("CreateLogGroup", json!({"logGroupName":group})),
-                ("CreateLogStream", json!({"logGroupName":group,"logStreamName":stream})),
-            ] {
-                if let Err(error) = services.json(&ctx, "logs", &format!("Logs_20140328.{action}"), &input).await
-                    && error.code != "ResourceAlreadyExistsException"
-                {
-                    return Err(error);
+            if recreate_destination {
+                for (action, input) in [
+                    ("CreateLogGroup", json!({"logGroupName":group})),
+                    ("CreateLogStream", json!({"logGroupName":group,"logStreamName":stream})),
+                ] {
+                    if let Err(error) = services.json(&ctx, "logs", &format!("Logs_20140328.{action}"), &input).await
+                        && error.code != "ResourceAlreadyExistsException"
+                    {
+                        return Err(error);
+                    }
                 }
             }
             let result = services.json(&ctx, "logs", "Logs_20140328.PutLogEvents",

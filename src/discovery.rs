@@ -5,6 +5,7 @@ use std::{path::PathBuf, time::Duration};
 
 #[cfg(any(
     feature = "lambda",
+    feature = "ecs",
     feature = "ec2",
     feature = "rds",
     feature = "elasticache"
@@ -12,6 +13,7 @@ use std::{path::PathBuf, time::Duration};
 mod logs;
 #[cfg(any(
     feature = "lambda",
+    feature = "ecs",
     feature = "ec2",
     feature = "rds",
     feature = "elasticache"

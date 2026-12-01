@@ -55,14 +55,18 @@ def services(tmp_path):
         publish(tmp_path, endpoints)
         return process, found[service], directory / 'state.sqlite'
 
+    def stop():
+        for process in reversed(processes):
+            if process.poll() is None:
+                process.terminate()
+                try: process.wait(timeout=20)
+                except subprocess.TimeoutExpired:
+                    process.kill(); process.wait(timeout=5)
+                    raise
+
+    start.stop = stop
     yield start
-    for process in reversed(processes):
-        if process.poll() is None:
-            process.terminate()
-            try: process.wait(timeout=20)
-            except subprocess.TimeoutExpired:
-                process.kill(); process.wait(timeout=5)
-                raise
+    stop()
 
 
 def events(logs, group):

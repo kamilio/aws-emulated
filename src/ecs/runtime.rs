@@ -12,6 +12,8 @@ type StopRequest = tokio::task::JoinHandle<Result<(), Error>>;
 pub struct Tasks {
     pub(super) store: Arc<Store>,
     pub(super) docker: PathBuf,
+    #[cfg(feature = "discovery")]
+    pub(super) discovered_logs: Option<crate::discovery::Discovery>,
     pub(super) owner: String,
     stops: tokio::sync::Mutex<std::collections::BTreeMap<String, StopRequest>>,
     pub(super) forwarders: forward::Forwarders,
@@ -32,6 +34,8 @@ impl Tasks {
         Ok(Self {
             store,
             docker,
+            #[cfg(feature = "discovery")]
+            discovered_logs: None,
             #[cfg(feature = "route53")]
             dns_bind: None,
             #[cfg(feature = "route53")]
@@ -41,6 +45,19 @@ impl Tasks {
             images: tokio::sync::Mutex::new(std::collections::BTreeMap::new()),
             owner: format!("{:x}", Sha256::digest(path.as_os_str().as_encoded_bytes())),
         })
+    }
+    /// Deliver container output to the Logs endpoint in service discovery.
+    #[cfg(feature = "discovery")]
+    pub fn discovered_logs(mut self, services: crate::discovery::Discovery) -> Self {
+        self.discovered_logs = Some(services);
+        self
+    }
+    pub(super) fn logging_enabled(&self) -> bool {
+        #[cfg(feature = "discovery")]
+        if self.discovered_logs.is_some() {
+            return true;
+        }
+        cfg!(feature = "logs")
     }
     /// Enable VPC-scoped DNS for newly allocated awsvpc tasks.
     #[cfg(feature = "route53")]
@@ -172,6 +189,19 @@ impl Tasks {
                     }
                     // Validate the effective size without changing the stored revision.
                     definitions::validate(&mut definition)?;
+                }
+                if !self.logging_enabled()
+                    && definition["containerDefinitions"]
+                        .as_array()
+                        .is_some_and(|containers| {
+                            containers
+                                .iter()
+                                .any(|container| container.get("logConfiguration").is_some())
+                        })
+                {
+                    return Err(Error::unsupported(
+                        "ECS awslogs requires the logs module or service discovery",
+                    ));
                 }
                 validate_run(&launch_request, &definition)?;
                 let mut service_balancers = json!([]);
@@ -788,11 +818,12 @@ impl Tasks {
             if let Some(value) = &state
                 && value["State"]["Status"] == "created"
                 && task["desiredStatus"] == "RUNNING"
-                && let Err(error) = logs::prepare(self, &task, &definitions[index], name, value)
+                && let Err(error) =
+                    logs::prepare(self, &task, &definitions[index], name, value).await
             {
                 if matches!(
                     error.code.as_str(),
-                    "InternalError" | "TaskLogDeliveryUnavailable"
+                    "InternalError" | "TaskLogDeliveryUnavailable" | "ServiceDisabled"
                 ) {
                     return Err(error);
                 }
@@ -800,6 +831,11 @@ impl Tasks {
                 task["stopCode"] = json!("TaskFailedToStart");
                 task["stoppedReason"] =
                     json!(format!("Cannot initialize awslogs: {}", error.message));
+            }
+            // Destination setup can wait on a separate Logs process. Honor a stop
+            // accepted during that wait before starting the workload.
+            if self.store.lock()?.query_row("SELECT json_extract(document,'$.desiredStatus')='STOPPED' FROM ecs_tasks WHERE arn=?1",[&arn],|r|r.get::<_,bool>(0))? {
+                task["desiredStatus"]=json!("STOPPED");
             }
             if let Some(value) = &state
                 && value["State"]["Status"] == "created"
@@ -1097,7 +1133,7 @@ impl Tasks {
         if let Some(check) = container.get("healthCheck") {
             config["Healthcheck"] = health::docker(check);
         }
-        if cfg!(feature = "logs") || container.get("logConfiguration").is_some() {
+        if self.logging_enabled() || container.get("logConfiguration").is_some() {
             let size = container["logConfiguration"]["options"]["max-buffer-size"]
                 .as_str()
                 .unwrap_or("10m");

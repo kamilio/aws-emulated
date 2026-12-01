@@ -387,19 +387,15 @@ impl Source {
                     }))
             {
                 if self.discovered {
-                    #[cfg(all(feature = "discovery", feature = "lambda"))]
-                    crate::native_logs::write(
-                        db,
-                        &self.ctx,
-                        &self.group,
-                        &self.stream,
-                        &events[start..index],
-                        true,
+                    #[cfg(feature = "discovery")]
+                    db.execute(
+                        "INSERT INTO native_log_deliveries(account,region,log_group,log_stream,events,recreate_destination) VALUES(?1,?2,?3,?4,?5,?6)",
+                        params![self.ctx.account, self.ctx.region, self.group, self.stream, serde_json::to_string(&events[start..index])?, self.recreate_destination],
                     )?;
-                    #[cfg(not(all(feature = "discovery", feature = "lambda")))]
+                    #[cfg(not(feature = "discovery"))]
                     return Err(Error::new(
                         "ServiceDisabled",
-                        "Discovered Lambda logging is not enabled",
+                        "Service discovery is not enabled",
                     ));
                 } else {
                     #[cfg(feature = "logs")]
