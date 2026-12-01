@@ -10,7 +10,7 @@ pub async fn deliver(store: &Store, services: &Discovery) -> Result<(), Error> {
     let batches = {
         let db = store.lock()?;
         // Preserve each stream's order while allowing other streams past a failed one.
-        let mut query = db.prepare("SELECT id,account,region,log_group,log_stream,events,attempts,recreate_destination
+        let mut query = db.prepare("SELECT id,account,region,log_group,log_stream,events,attempts,recreate_destination,create_stream
             FROM native_log_deliveries d WHERE available<=?1 AND NOT EXISTS(
                 SELECT 1 FROM native_log_deliveries p WHERE p.account=d.account AND p.region=d.region
                 AND p.log_group=d.log_group AND p.log_stream=d.log_stream AND p.id<d.id)
@@ -26,11 +26,14 @@ pub async fn deliver(store: &Store, services: &Discovery) -> Result<(), Error> {
                     row.get::<_, String>(5)?,
                     row.get::<_, u32>(6)?,
                     row.get::<_, bool>(7)?,
+                    row.get::<_, bool>(8)?,
                 ))
             })?
             .collect::<Result<Vec<_>, _>>()?
     };
-    for (id, account, region, group, stream, raw, attempts, recreate_destination) in batches {
+    for (id, account, region, group, stream, raw, attempts, recreate_destination, create_stream) in
+        batches
+    {
         let ctx = Context {
             account,
             region,
@@ -40,16 +43,14 @@ pub async fn deliver(store: &Store, services: &Discovery) -> Result<(), Error> {
         };
         let result = async {
             let events: Value = serde_json::from_str(&raw)?;
-            if recreate_destination {
-                for (action, input) in [
-                    ("CreateLogGroup", json!({"logGroupName":group})),
-                    ("CreateLogStream", json!({"logGroupName":group,"logStreamName":stream})),
-                ] {
-                    if let Err(error) = services.json(&ctx, "logs", &format!("Logs_20140328.{action}"), &input).await
-                        && error.code != "ResourceAlreadyExistsException"
-                    {
-                        return Err(error);
-                    }
+            for (enabled, action, input) in [
+                (recreate_destination, "CreateLogGroup", json!({"logGroupName":group})),
+                (recreate_destination || create_stream, "CreateLogStream", json!({"logGroupName":group,"logStreamName":stream})),
+            ] {
+                if enabled && let Err(error) = services.json(&ctx, "logs", &format!("Logs_20140328.{action}"), &input).await
+                    && error.code != "ResourceAlreadyExistsException"
+                {
+                    return Err(error);
                 }
             }
             let result = services.json(&ctx, "logs", "Logs_20140328.PutLogEvents",
@@ -64,15 +65,18 @@ pub async fn deliver(store: &Store, services: &Discovery) -> Result<(), Error> {
         }.await;
         match result {
             Ok(()) => {
-                store
-                    .lock()?
-                    .execute("DELETE FROM native_log_deliveries WHERE id=?1", [id])?;
+                // A concurrent monitoring update can retarget this saved batch.
+                // An acknowledgement from the old group must not delete it.
+                store.lock()?.execute(
+                    "DELETE FROM native_log_deliveries WHERE id=?1 AND log_group=?2",
+                    params![id, group],
+                )?;
             }
             Err(error) => {
                 let delay = (1_i64 << attempts.min(5)) * 1000;
                 store.lock()?.execute(
-                    "UPDATE native_log_deliveries SET attempts=attempts+1,available=?2 WHERE id=?1",
-                    params![id, chrono::Utc::now().timestamp_millis() + delay],
+                    "UPDATE native_log_deliveries SET attempts=attempts+1,available=?2 WHERE id=?1 AND log_group=?3",
+                    params![id, chrono::Utc::now().timestamp_millis() + delay, group],
                 )?;
                 tracing::warn!(%error, %group, %stream, "Independent native log delivery will retry");
             }

@@ -401,6 +401,10 @@ impl Store {
         if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('native_log_deliveries') WHERE name='recreate_destination')", [], |r|r.get::<_,bool>(0))? {
             connection.execute_batch("ALTER TABLE native_log_deliveries ADD COLUMN recreate_destination INTEGER NOT NULL DEFAULT 1")?;
         }
+        #[cfg(all(feature = "discovery", any(feature = "ecs", feature = "lambda", feature = "ec2", feature = "rds", feature = "elasticache")))]
+        if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('native_log_deliveries') WHERE name='create_stream')", [], |r|r.get::<_,bool>(0))? {
+            connection.execute_batch("ALTER TABLE native_log_deliveries ADD COLUMN create_stream INTEGER NOT NULL DEFAULT 0")?;
+        }
         #[cfg(feature = "logs")]
         connection.execute_batch(
             "CREATE TABLE IF NOT EXISTS logs_groups (

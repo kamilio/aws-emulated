@@ -251,8 +251,12 @@ def test_terraform_independent_lambda_logs(services, tmp_path, version):
     assert logs.describe_log_groups()['logGroups'] == []
 
 
-def test_pre_destination_policy_outbox_upgrade_preserves_pending_logs(services, monkeypatch):
-    old = os.environ.get('AWS_MOCK_LAMBDA_PRE_OUTBOX_BINARY')
+@pytest.mark.parametrize('column,baseline', [
+    ('recreate_destination', 'AWS_MOCK_LAMBDA_PRE_OUTBOX_BINARY'),
+    ('create_stream', 'AWS_MOCK_LAMBDA_PRE_STREAM_BINARY'),
+])
+def test_pre_destination_policy_outbox_upgrade_preserves_pending_logs(services, monkeypatch, column, baseline):
+    old = os.environ.get(baseline)
     current = os.environ.get('AWS_MOCK_LAMBDA_BINARY')
     if not old or not current: pytest.skip('Set old and current standalone Lambda binaries for outbox upgrade')
     monkeypatch.setenv('AWS_MOCK_LAMBDA_BINARY', old)
@@ -263,14 +267,14 @@ def test_pre_destination_policy_outbox_upgrade_preserves_pending_logs(services, 
     api.delete_function(FunctionName='outbox-upgrade')
     source.terminate(); assert source.wait(timeout=20) == 0
     with sqlite3.connect(database) as db:
-        assert 'recreate_destination' not in [row[1] for row in db.execute('PRAGMA table_info(native_log_deliveries)')]
+        assert column not in [row[1] for row in db.execute('PRAGMA table_info(native_log_deliveries)')]
         before = db.execute('SELECT id,events FROM native_log_deliveries ORDER BY id').fetchall()
         assert before
     monkeypatch.setenv('AWS_MOCK_LAMBDA_BINARY', current)
     services('lambda', '--docker', '/does-not-exist')
     with sqlite3.connect(database) as db:
         assert db.execute('SELECT id,events FROM native_log_deliveries ORDER BY id').fetchall() == before
-        assert db.execute('SELECT DISTINCT recreate_destination FROM native_log_deliveries').fetchall() == [(1,)]
+        assert db.execute('SELECT DISTINCT recreate_destination,create_stream FROM native_log_deliveries').fetchall() == [(1,0)]
     _, endpoint, _ = services('logs')
     logs = client(endpoint, 'logs')
     until(lambda: pending(database) == 0)

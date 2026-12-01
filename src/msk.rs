@@ -629,7 +629,7 @@ pub async fn handle(
         "ListScramSecrets" => scram::list(app, ctx, &input),
         "UpdateClusterConfiguration" => operations::update(app, ctx, &input),
         "UpdateBrokerCount" => operations::scale(app, ctx, &input),
-        "UpdateMonitoring" => logging::update(app, ctx, &input),
+        "UpdateMonitoring" => logging::update(app, ctx, &input).await,
         "UpdateSecurity" => security::update(app, ctx, &input),
         "CreateTopic" | "DescribeTopic" | "ListTopics" | "UpdateTopic" | "DeleteTopic" => {
             topics::handle(app, ctx, action, &input).await
@@ -650,22 +650,32 @@ pub async fn handle(
                 info["state"] = json!("DELETING");
                 save_cluster(&db, arn, &info)?;
             }
-            let _scram = app.brokers.scram_changes.lock().await;
-            app.brokers.stop(arn).await;
-            #[cfg(any(feature = "logs", feature = "s3", feature = "firehose"))]
-            logging::flush(app, arn);
-            let directory = app.brokers.directory(arn);
-            if directory.exists() {
-                fs::remove_dir_all(directory).map_err(runtime_error)?;
-            }
-            app.store.lock()?.execute(
-                "DELETE FROM msk_clusters WHERE account=?1 AND region=?2 AND arn=?3",
-                params![ctx.account, ctx.region, arn],
-            )?;
+            remove_cluster(app, arn).await?;
             Ok(json!({"clusterArn":arn,"state":"DELETING"}))
         }
         _ => control(app, ctx, action, &input),
     }
+}
+
+async fn remove_cluster(app: &App, arn: &str) -> Result<(), Error> {
+    let _scram = app.brokers.scram_changes.lock().await;
+    if !app.store.lock()?.query_row(
+        "SELECT EXISTS(SELECT 1 FROM msk_clusters WHERE arn=?1)",
+        [arn],
+        |r| r.get::<_, bool>(0),
+    )? {
+        return Ok(());
+    }
+    app.brokers.stop(arn).await;
+    logging::flush(app, arn)?;
+    let directory = app.brokers.directory(arn);
+    if directory.exists() {
+        fs::remove_dir_all(directory).map_err(runtime_error)?;
+    }
+    app.store
+        .lock()?
+        .execute("DELETE FROM msk_clusters WHERE arn=?1", [arn])?;
+    Ok(())
 }
 
 async fn create_cluster(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<Value, Error> {
@@ -700,6 +710,7 @@ async fn create_cluster(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<
         uuid::Uuid::new_v4(),
         if serverless { "s2" } else { "1" }
     );
+    logging::validate_discovered(app, ctx, input).await?;
     let mut tasks = app
         .brokers
         .tasks
@@ -722,7 +733,7 @@ async fn create_cluster(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<
             });
         }
         let mut info = input.clone();
-        logging::validate(&tx, ctx, input)?;
+        logging::validate(&tx, ctx, input, app.services.is_some())?;
         if serverless {
             serverless::validate(&tx, ctx, &mut info["serverless"])?;
         } else {
@@ -1611,14 +1622,9 @@ pub async fn restore(app: &App) -> Result<(), Error> {
             for index in 0..brokers.len() {
                 wait_for_broker_shutdown(&directory.join(index.to_string())).await?;
             }
-            #[cfg(any(feature = "logs", feature = "s3", feature = "firehose"))]
-            logging::flush(app, &arn);
-            if directory.exists() {
-                fs::remove_dir_all(directory).map_err(runtime_error)?;
+            if let Err(error) = remove_cluster(app, &arn).await {
+                tracing::warn!(%arn,%error,"MSK deletion retains pending broker logs and will retry");
             }
-            app.store
-                .lock()?
-                .execute("DELETE FROM msk_clusters WHERE arn=?1", [&arn])?;
             continue;
         }
         if info["state"] == "FAILED" {
@@ -1805,7 +1811,27 @@ pub async fn monitor(app: std::sync::Weak<App>) {
                 Err(error) => tracing::error!(%arn, %error, "Cannot record Kafka broker failure"),
             }
         }
-        #[cfg(any(feature = "logs", feature = "s3", feature = "firehose"))]
+        let deleting = (|| {
+            let db = app.store.lock()?;
+            let mut statement = db.prepare(
+                "SELECT arn FROM msk_clusters WHERE json_extract(info,'$.state')='DELETING'",
+            )?;
+            Ok::<_, Error>(
+                statement
+                    .query_map([], |r| r.get::<_, String>(0))?
+                    .collect::<Result<Vec<_>, _>>()?,
+            )
+        })();
+        match deleting {
+            Ok(arns) => {
+                for arn in arns {
+                    if let Err(error) = remove_cluster(&app, &arn).await {
+                        tracing::warn!(%arn,%error,"MSK deletion retains pending broker logs and will retry");
+                    }
+                }
+            }
+            Err(error) => tracing::warn!(%error,"Cannot read pending MSK deletions"),
+        }
         if let Err(error) = logging::tick(&app) {
             tracing::warn!(%error,"Cannot collect MSK broker logs");
         }

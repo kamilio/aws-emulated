@@ -186,3 +186,25 @@ def test_omitted_sinks_keep_independent_pending_bytes_and_firehose_buffer(emulat
     for bucket in ['broker-direct','broker-firehose']:
         wait_s3(s3,bucket,b'buffered with S3 absent\n');wait_s3(s3,bucket,b'before removing S3\n')
     api.delete_cluster(ClusterArn=arn)
+
+
+def test_failed_final_destination_preserves_files_and_flushes_other_sinks(emulator):
+    _, endpoint, database = emulator(executable=os.environ.get('AWS_MOCK_MSK_BINARY'))
+    s3, _ = setup(endpoint)
+    logs = client(endpoint, 'logs')
+    api, arn = create(endpoint, LoggingInfo=configuration()); active(api, arn)
+    logs.delete_log_group(logGroupName='brokers')
+    marker = b'final output while CloudWatch is unavailable\n'
+    append(database, arn, marker)
+    error('ResourceNotFoundException', api.delete_cluster, ClusterArn=arn)
+    assert api.describe_cluster(ClusterArn=arn)['ClusterInfo']['State'] == 'DELETING'
+    path = files(database, arn)[0]
+    assert path.exists()
+    for bucket in ['broker-direct', 'broker-firehose']:
+        wait_s3(s3, bucket, marker)
+    logs.create_log_group(logGroupName='brokers')
+    wait_message(logs, 'brokers', marker.decode().rstrip())
+    wait(lambda: api.list_clusters()['ClusterInfoList'] == [])
+    assert not path.exists()
+    for bucket in ['broker-direct', 'broker-firehose']:
+        assert sum(data.count(marker) for data in contents(s3, bucket).values()) == 1
