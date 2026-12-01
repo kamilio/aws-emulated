@@ -53,6 +53,9 @@ pub(super) fn import(
             .unwrap_or("ignore"),
     )?;
     let mut warnings = Vec::new();
+    if document.get("security").is_some_and(|value| !value.is_array()) {
+        warnings.push("Ignoring security: expected an array".to_owned());
+    }
     extensions(
         document,
         &[
@@ -227,6 +230,9 @@ pub(super) fn import(
             }
             let mut request =
                 json!({"authorizationType":"NONE","apiKeyRequired":false,"requestParameters":{}});
+            if operation.get("security").is_some_and(|value| !value.is_array()) {
+                warnings.push(format!("Ignoring security for '{verb} {path}': expected an array"));
+            }
             authorizers::assign(
                 db,
                 &aid,
@@ -305,8 +311,21 @@ pub(super) fn import(
                 call(db, ctx, &Method::DELETE, &target, &json!({}))?;
             }
             call(db, ctx, &Method::PUT, &target, &request)?;
-            if let Some(value) = operation.get("x-amazon-apigateway-integration") {
-                let mut integration = resolve(document, value)?.clone();
+            let integration = operation.get("x-amazon-apigateway-integration")
+                .map(|value| resolve(document, value)).transpose()?;
+            let integration = match integration {
+                Some(value) if value["type"].as_str().is_some_and(|kind| {
+                    !["HTTP", "HTTP_PROXY", "AWS", "AWS_PROXY", "MOCK"].iter()
+                        .any(|known| kind.eq_ignore_ascii_case(known))
+                }) => {
+                    warnings.push(format!("Unknown integration type '{}' for '{verb} {path}'. Ignoring.",
+                        value["type"].as_str().expect("integration type")));
+                    None
+                }
+                other => other,
+            };
+            if let Some(value) = integration {
+                let mut integration = value.clone();
                 let fields = integration
                     .as_object_mut()
                     .ok_or_else(|| invalid("Invalid integration"))?;
@@ -481,10 +500,11 @@ pub(super) fn import(
     if fail && !warnings.is_empty() {
         return Err(invalid(warnings.join("; ")));
     }
-    save_api(db, &aid, &definition)?;
+    definition.as_object_mut().expect("API").remove("warnings");
     if !warnings.is_empty() {
         definition["warnings"] = json!(warnings);
     }
+    save_api(db, &aid, &definition)?;
     Ok((
         if creating {
             StatusCode::CREATED

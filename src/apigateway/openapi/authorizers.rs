@@ -10,7 +10,8 @@ pub(super) fn assign(
 ) -> Result<(), Error> {
     let Some(security) = operation
         .get("security")
-        .or_else(|| document.get("security"))
+        .filter(|value| value.is_array())
+        .or_else(|| document.get("security").filter(|value| value.is_array()))
     else {
         return Ok(());
     };

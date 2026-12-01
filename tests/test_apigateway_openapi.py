@@ -59,7 +59,7 @@ def test_rest_import_merge_overwrite_snapshots_and_atomicity(emulator, backend):
     changed = copy.deepcopy(document); changed['info']['title']='failed'; changed['paths'].pop('/extra')
     changed['paths']['/{proxy+}']['get']['responses'] = {'202': {'description':'new'}}
     changed['paths']['/{proxy+}']['get']['x-amazon-apigateway-integration']['type']='unsupported'
-    error('NotImplemented',api.put_rest_api,restApiId=aid,body=json.dumps(changed),mode='overwrite')
+    error('BadRequestException',api.put_rest_api,restApiId=aid,body=json.dumps(changed),mode='overwrite',failOnWarnings=True)
     assert nodes(api,aid) == before and api.get_rest_api(restApiId=aid)['name'] == before_api['name']
     with sqlite3.connect(database) as db:
         db.execute("CREATE TRIGGER reject_import BEFORE UPDATE ON rest_gateway_apis BEGIN SELECT RAISE(FAIL,'import failed'); END")
@@ -180,3 +180,71 @@ def test_rest_imported_lambda_proxy_export_and_restart(emulator,name):
     process.kill();process.wait(timeout=10);start(emulator)
     assert requests.get(url,timeout=30).json()['resource']=='/hello'
     api.delete_rest_api(restApiId=aid);functions.delete_function(FunctionName=name)
+
+
+@pytest.mark.parametrize('operation', ['get', 'x-amazon-apigateway-any-method'])
+def test_import_security_warnings_persist_inherit_and_clear(emulator, operation):
+    process, endpoint, _ = start(emulator)
+    api = client(endpoint, 'apigateway')
+    document = {'openapi': '3.0.1', 'info': {'title': 'warnings', 'version': '1'},
+        'security': [{'key': []}],
+        'components': {'securitySchemes': {'key': {'type': 'apiKey', 'in': 'header', 'name': 'x-api-key'}}},
+        'paths': {'/item': {operation: {'security': 'invalid', 'responses': {'200': {'description': 'ok'}}}}}}
+    error('BadRequestException', api.import_rest_api, body=json.dumps(document), failOnWarnings=True)
+    assert api.get_rest_apis()['items'] == []
+    imported = api.import_rest_api(body=json.dumps(document))
+    aid = imported['id']
+    before = nodes(api, aid)
+    method = {'restApiId': aid, 'resourceId': before['/item']['id'], 'httpMethod': 'GET' if operation == 'get' else 'ANY'}
+    assert api.get_method(**method)['apiKeyRequired'] is True
+    assert 'security' in imported['warnings'][0]
+    assert api.get_rest_api(restApiId=aid)['warnings'] == imported['warnings']
+    process.kill(); process.wait(timeout=10); start(emulator)
+    assert api.get_rest_api(restApiId=aid)['warnings'] == imported['warnings']
+    document['info']['title'] = 'rejected'
+    for mode in ['merge', 'overwrite']:
+        error('BadRequestException', api.put_rest_api, restApiId=aid, body=json.dumps(document), mode=mode, failOnWarnings=True)
+        assert api.get_rest_api(restApiId=aid)['name'] == 'warnings'
+        assert nodes(api, aid) == before
+    document['paths']['/item'][operation]['security'] = []
+    api.put_rest_api(restApiId=aid, body=json.dumps(document), failOnWarnings=True)
+    assert not api.get_rest_api(restApiId=aid).get('warnings')
+    assert api.get_method(**method)['apiKeyRequired'] is False
+    document['security'] = 'invalid'
+    document['paths']['/item'][operation].pop('security')
+    updated = api.put_rest_api(restApiId=aid, body=json.dumps(document))
+    assert 'security' in updated['warnings'][0]
+    assert api.get_method(**method)['apiKeyRequired'] is False
+    assert api.get_rest_api(restApiId=aid)['warnings'] == updated['warnings']
+
+
+@pytest.mark.parametrize('mode', ['merge', 'overwrite'])
+def test_unknown_import_integration_warns_without_losing_method_responses(emulator, mode):
+    process, endpoint, _ = start(emulator)
+    api = client(endpoint, 'apigateway')
+    operation = {'responses': {'200': {'description': 'ok'}},
+        'x-amazon-apigateway-integration': {'type': 'mock', 'responses': {'default': {'statusCode': '200'}}}}
+    document = {'openapi': '3.0.1', 'info': {'title': 'integration warnings', 'version': '1'},
+        'paths': {'/item': {'get': operation}}}
+    aid = api.import_rest_api(body=json.dumps(document), failOnWarnings=True)['id']
+    before = nodes(api, aid)
+    method = {'restApiId': aid, 'resourceId': before['/item']['id'], 'httpMethod': 'GET'}
+    deploy(api, aid)
+    url = endpoint + f'/execute-api/{aid}/prod/item'
+    assert requests.get(url, timeout=5).status_code == 200
+    for kind in ['custom_type', '', ' mock', 'mock ', 'http-proxy', 'moc\u212a']:
+        operation['x-amazon-apigateway-integration']['type'] = kind
+        error('BadRequestException', api.put_rest_api, restApiId=aid, body=json.dumps(document), mode=mode, failOnWarnings=True)
+        assert nodes(api, aid) == before
+    updated = api.put_rest_api(restApiId=aid, body=json.dumps(document), mode=mode)
+    assert updated['warnings'] == ["Unknown integration type 'moc\u212a' for 'GET /item'. Ignoring."]
+    current = api.get_method(**method)
+    assert 'methodIntegration' not in current and set(current['methodResponses']) == {'200'}
+    error('NotFoundException', api.get_integration, **method)
+    process.kill(); process.wait(timeout=10); start(emulator)
+    assert api.get_rest_api(restApiId=aid)['warnings'] == updated['warnings']
+    assert requests.get(url, timeout=5).status_code == 200  # Published deployment is unchanged.
+    operation['x-amazon-apigateway-integration']['type'] = 'MoCk'
+    api.put_rest_api(restApiId=aid, body=json.dumps(document), mode=mode, failOnWarnings=True)
+    assert api.get_integration(**method)['type'] == 'MOCK'
+    assert not api.get_rest_api(restApiId=aid).get('warnings')
