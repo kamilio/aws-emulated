@@ -25,24 +25,31 @@ pub(super) fn transport_checksum(
     protocol: u8,
     body: &[u8],
 ) -> Option<u16> {
-    let mut pseudo = Vec::with_capacity(40 + body.len());
-    match (source, destination) {
+    let mut pseudo = [0u8; 40];
+    let length = match (source, destination) {
         (IpAddr::V4(source), IpAddr::V4(destination)) => {
-            pseudo.extend_from_slice(&source.octets());
-            pseudo.extend_from_slice(&destination.octets());
-            pseudo.extend_from_slice(&[0, protocol]);
-            pseudo.extend_from_slice(&(body.len() as u16).to_be_bytes());
+            pseudo[..4].copy_from_slice(&source.octets());
+            pseudo[4..8].copy_from_slice(&destination.octets());
+            pseudo[9] = protocol;
+            pseudo[10..12].copy_from_slice(&(body.len() as u16).to_be_bytes());
+            12
         }
         (IpAddr::V6(source), IpAddr::V6(destination)) => {
-            pseudo.extend_from_slice(&source.octets());
-            pseudo.extend_from_slice(&destination.octets());
-            pseudo.extend_from_slice(&(body.len() as u32).to_be_bytes());
-            pseudo.extend_from_slice(&[0, 0, 0, protocol]);
+            pseudo[..16].copy_from_slice(&source.octets());
+            pseudo[16..32].copy_from_slice(&destination.octets());
+            pseudo[32..36].copy_from_slice(&(body.len() as u32).to_be_bytes());
+            pseudo[39] = protocol;
+            40
         }
         _ => return None,
+    };
+    // Both pseudo-headers have even length, so their sums can be folded with
+    // the payload sum without copying the payload or changing odd-byte padding.
+    let mut sum = u32::from(!checksum(&pseudo[..length])) + u32::from(!checksum(body));
+    while sum >> 16 != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
     }
-    pseudo.extend_from_slice(body);
-    Some(checksum(&pseudo))
+    Some(!(sum as u16))
 }
 
 pub(super) struct Ip<'a> {
@@ -666,6 +673,42 @@ pub(super) mod tests {
         body[8] ^= 1;
         assert!(Packet::parse(&frame(parsed.ip.source, parsed.ip.destination, 1, &body)).is_none());
     }
+    #[test]
+    fn transport_checksum_vectors_cover_odd_lengths_and_carry_folding() {
+        // Independently computed from contiguous RFC 768/8200 pseudo-headers
+        // and payload byte i = (i * 37) mod 256.
+        for (source, destination, expected) in [
+            ("10.96.0.4", "10.96.1.4", [59942, 59941, 2957, 17491, 43841]),
+            (
+                "2001:db8::4",
+                "2001:db8:1::4",
+                [42099, 42098, 50649, 65183, 25998],
+            ),
+        ] {
+            for (length, expected) in [0, 1, 5, 1460, 65535].into_iter().zip(expected) {
+                let body = (0..length).map(|i| (i * 37) as u8).collect::<Vec<_>>();
+                assert_eq!(
+                    transport_checksum(
+                        source.parse().unwrap(),
+                        destination.parse().unwrap(),
+                        17,
+                        &body
+                    ),
+                    Some(expected)
+                );
+            }
+        }
+        assert_eq!(
+            transport_checksum(
+                "10.0.0.1".parse().unwrap(),
+                "2001:db8::1".parse().unwrap(),
+                17,
+                b"hello"
+            ),
+            None
+        );
+    }
+
     pub fn ipv6_udp(source: IpAddr, destination: IpAddr, payload: usize) -> Vec<u8> {
         let mut body = udp(40000, 8081, payload);
         let sum = transport_checksum(source, destination, 17, &body).unwrap();
