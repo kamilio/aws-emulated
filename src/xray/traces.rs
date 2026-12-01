@@ -47,6 +47,7 @@ pub(super) fn put(db: &Connection, ctx: &Context, input: &Value) -> Result<Value
         return Err(invalid("TraceSegmentDocuments must contain JSON strings"));
     }
     let mut rejected = Vec::new();
+    let mut affected = BTreeSet::new();
     for document in documents {
         let raw = document.as_str().expect("document string");
         let node = match validate(raw) {
@@ -70,6 +71,9 @@ pub(super) fn put(db: &Connection, ctx: &Context, input: &Value) -> Result<Value
             params![ctx.account, ctx.region, trace, start, end],
         )?;
         db.execute("INSERT INTO xray_segments(account,region,trace,id,start,end,document) VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(account,region,trace,id) DO UPDATE SET start=excluded.start,end=excluded.end,document=excluded.document",params![ctx.account,ctx.region,trace,id,start,end,raw])?;
+        affected.insert(trace.to_owned());
+    }
+    for trace in affected {
         db.execute("UPDATE xray_traces SET (start,end)=(SELECT min(start),max(end) FROM xray_segments WHERE account=?1 AND region=?2 AND trace=?3) WHERE account=?1 AND region=?2 AND id=?3",params![ctx.account,ctx.region,trace])?;
     }
     db.execute(

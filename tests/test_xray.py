@@ -203,3 +203,28 @@ def test_trace_retention_and_capacity(xray):
     with sqlite3.connect(database) as db:
         assert db.execute('SELECT count(*) FROM xray_traces').fetchone()[0]==10000
         assert db.execute('SELECT count(*) FROM xray_segments').fetchone()[0]==10000
+
+
+def test_shared_trace_bounds_shrink_after_batched_replacement(xray):
+    _,api,database=xray
+    start=int(time.time())
+    first=segment(start_time=start-20,end_time=start+20)
+    middle=segment(trace_id=first['trace_id'],start_time=start,end_time=start+1)
+    last=segment(trace_id=first['trace_id'],start_time=start-10,end_time=start+30)
+    other=segment(start_time=start-5,end_time=start+5)
+    assert put(api,first,middle,last,other)==[]
+    assert api.batch_get_traces(TraceIds=[first['trace_id']])['Traces'][0]['Duration']==50
+    first.update(start_time=start+2,end_time=start+3)
+    last.update(start_time=start+4,end_time=start+5)
+    retried={**last,'end_time':start+6}
+    assert put(api,first,last,retried)==[]
+    saved=api.batch_get_traces(TraceIds=[first['trace_id'],other['trace_id']])['Traces']
+    assert saved[0]['Duration']==6 and len(saved[0]['Segments'])==3
+    assert saved[1]['Duration']==10
+    with sqlite3.connect(database) as db:
+        db.execute("CREATE TRIGGER reject_bounds BEFORE UPDATE ON xray_traces BEGIN SELECT RAISE(FAIL,'injected bounds failure'); END")
+    with pytest.raises(ClientError):put(api,{**first,'end_time':start+10},segment())
+    assert api.batch_get_traces(TraceIds=[first['trace_id']])['Traces'][0]==saved[0]
+    with sqlite3.connect(database) as db:
+        assert db.execute('SELECT count(*) FROM xray_traces').fetchone()[0]==2
+        db.execute('DROP TRIGGER reject_bounds')
