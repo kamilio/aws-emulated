@@ -818,7 +818,8 @@ impl Store {
                 document TEXT NOT NULL,
                 attributes TEXT NOT NULL DEFAULT '{}',
                 PRIMARY KEY(account, region, kind, id)
-            );",
+            );
+            CREATE INDEX IF NOT EXISTS ec2_rules_by_group ON ec2_resources(account,region,json_extract(document,'$.groupId'),id) WHERE kind='security-group-rule';",
         )?;
         #[cfg(feature = "kms")]
         connection.execute_batch(

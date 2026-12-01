@@ -883,10 +883,22 @@ impl Live {
                 .flatten()
                 .filter_map(|group| group["groupId"].as_str().map(str::to_owned))
                 .collect();
-            rules[index] = list(&db, &ctx, "security-group-rule")?
-                .into_iter()
-                .filter(|rule| groups[index].iter().any(|id| rule["groupId"] == *id))
-                .collect();
+            // Equality lookups use ec2_rules_by_group; an IN subquery can scan all scoped rules.
+            let mut statement = db.prepare(
+                "SELECT document FROM ec2_resources WHERE account=?1 AND region=?2 AND kind='security-group-rule'
+                 AND json_extract(document,'$.groupId')=?3 ORDER BY id",
+            )?;
+            for group in &groups[index] {
+                let rows = statement.query_map(
+                    rusqlite::params![ctx.account, ctx.region, group],
+                    |row| row.get::<_, String>(0),
+                )?;
+                for row in rows {
+                    let mut rule = serde_json::from_str(&row?)?;
+                    aws_mock::ec2_catalog::normalize_security_group_rule(&mut rule);
+                    rules[index].push(rule);
+                }
+            }
             for rule in &mut rules[index] {
                 if rule["referencedGroupInfo"].is_object()
                     && !peering::refresh_reference(
@@ -1096,6 +1108,60 @@ mod tests {
             peer("10.96.1.4", [2, 0, 0, 0, 0, 2]).0,
         ]
     }
+    #[test]
+    fn live_rules_select_current_groups_and_keep_scopes_and_normalization() {
+        use super::super::tests::policy;
+        let peers = peers();
+        let (policy, root) = policy(&[&peers[0], &peers[1]]);
+        let ctx = Context {
+            account: peers[0].scope.0.clone(), region: peers[0].scope.1.clone(),
+            endpoint: String::new(), access_key: String::new(), identity: None,
+        };
+        let mut rule = json!({"groupId":"sg-selected","ipProtocol":"17","fromPort":8081,"toPort":8081,"cidrIpv4":"10.96.0.17/24","isEgress":false});
+        {
+            let mut db = policy.store.lock().unwrap();
+            let tx = db.transaction().unwrap();
+            for n in 0..1_000 {
+                crate::ec2::save(&tx, &ctx, "security-group-rule", &format!("unrelated-{n}"),
+                    &json!({"groupId":format!("sg-unused-{n}"),"ipProtocol":"-1","cidrIpv4":"0.0.0.0/0","isEgress":false})).unwrap();
+            }
+            for other in [Context { account:"999999999999".into(), ..ctx.clone() }, Context { region:"us-west-2".into(), ..ctx.clone() }] {
+                crate::ec2::save(&tx, &other, "security-group-rule", "foreign", &rule).unwrap();
+            }
+            crate::ec2::save(&tx, &ctx, "security-group-rule", "selected", &rule).unwrap();
+            tx.commit().unwrap();
+        }
+        let assign = |groups: &[&str]| {
+            let db = policy.store.lock().unwrap();
+            let mut interface = load(&db, &ctx, "network-interface", &peers[1].interface).unwrap();
+            interface["groupSet"] = json!(groups.iter().map(|id| json!({"groupId":id})).collect::<Vec<_>>());
+            crate::ec2::save(&db, &ctx, "network-interface", &peers[1].interface, &interface).unwrap();
+        };
+        let current = || Live::load(&policy.store, &peers[0], Some(&peers[1]), [None, None]).unwrap();
+        assert_eq!(current().rules[1].len(), 2);
+        assign(&["sg-selected", "sg-all"]);
+        assert_eq!(current().rules[1].len(), 3);
+        assign(&["sg-selected"]);
+        let live = current();
+        assert_eq!(live.rules[1].len(), 1);
+        assert_eq!(live.rules[1][0]["ipProtocol"], "udp");
+        assert_eq!(live.rules[1][0]["cidrIpv4"], "10.96.0.0/24");
+        let bytes = request(&peers, 40000);
+        let packet = Packet::parse(&bytes).unwrap();
+        assert!(live.sg(1, false, &packet));
+        rule["fromPort"] = json!(80); rule["toPort"] = json!(80);
+        crate::ec2::save(&policy.store.lock().unwrap(), &ctx, "security-group-rule", "selected", &rule).unwrap();
+        assert!(!current().sg(1, false, &packet));
+        crate::ec2::remove(&policy.store.lock().unwrap(), &ctx, "security-group-rule", "selected").unwrap();
+        assert!(current().rules[1].is_empty());
+        assign(&["sg-all"]);
+        assert!(current().sg(1, false, &packet));
+        assign(&[]);
+        assert!(current().rules[1].is_empty());
+        drop(policy);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn peering_routes_select_the_remote_scope_and_enforce_its_policy() {
         use super::super::{
