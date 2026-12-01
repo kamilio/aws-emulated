@@ -13,12 +13,19 @@ pub(super) fn get(db: &Connection, ctx: &Context, input: &Value) -> Result<Value
             .as_array()
             .filter(|ids| (1..=20).contains(&ids.len()))
             .ok_or_else(|| invalid("SecretIdList requires 1 to 20 identifiers"))?;
+        let mut seen = BTreeSet::new();
         ids.iter()
             .map(|id| {
-                id.as_str()
+                let id = id
+                    .as_str()
                     .filter(|id| !id.is_empty() && id.len() <= 2048)
-                    .map(str::to_owned)
-                    .ok_or_else(|| invalid("Invalid secret identifier"))
+                    .ok_or_else(|| invalid("Invalid secret identifier"))?;
+                if !seen.insert(id) {
+                    return Err(invalid(
+                        "SecretIdList must not contain duplicate identifiers",
+                    ));
+                }
+                Ok(id.to_owned())
             })
             .collect::<Result<Vec<_>, _>>()?
     } else {
