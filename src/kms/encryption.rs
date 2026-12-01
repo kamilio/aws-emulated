@@ -40,6 +40,9 @@ pub(super) fn encrypt(
     context: Option<&Value>,
     algorithm: &str,
 ) -> Result<Vec<u8>, Error> {
+    if key.metadata["KeySpec"] == "SM2" {
+        return super::sm2::encrypt(key, plaintext, context, algorithm);
+    }
     let public = private_key(key, context, algorithm)?.to_public_key();
     let digest_bytes = if algorithm == "RSAES_OAEP_SHA_1" {
         20
@@ -66,6 +69,9 @@ pub(super) fn decrypt(
     context: Option<&Value>,
     algorithm: &str,
 ) -> Result<Vec<u8>, Error> {
+    if key.metadata["KeySpec"] == "SM2" {
+        return super::sm2::decrypt(key, ciphertext, context, algorithm);
+    }
     let private = private_key(key, context, algorithm)?;
     let plaintext = if algorithm == "RSAES_OAEP_SHA_1" {
         private.decrypt_blinded(&mut OsRng, Oaep::new::<Sha1>(), ciphertext)

@@ -1,4 +1,4 @@
-//! NIST elliptic-curve Diffie-Hellman with standard SPKI peer public keys.
+//! Elliptic-curve Diffie-Hellman with standard SPKI peer public keys.
 use super::{
     Context, Error, STANDARD, Store, Value, decode, json, load, remove_expired, required, usable,
     validation,
@@ -7,7 +7,10 @@ use base64::Engine;
 use rsa::pkcs8::{DecodePrivateKey, DecodePublicKey};
 
 pub(super) fn supports(spec: &str) -> bool {
-    matches!(spec, "ECC_NIST_P256" | "ECC_NIST_P384" | "ECC_NIST_P521")
+    matches!(
+        spec,
+        "ECC_NIST_P256" | "ECC_NIST_P384" | "ECC_NIST_P521" | "SM2"
+    )
 }
 
 pub(super) fn derive(store: &Store, ctx: &Context, input: &Value) -> Result<Value, Error> {
@@ -56,6 +59,7 @@ pub(super) fn derive(store: &Store, ctx: &Context, input: &Value) -> Result<Valu
         "ECC_NIST_P256" => agree!(p256),
         "ECC_NIST_P384" => agree!(p384),
         "ECC_NIST_P521" => agree!(p521),
+        "SM2" => super::sm2::derive(&key.material, &public)?,
         _ => {
             return Err(Error::new(
                 "InvalidKeyUsageException",

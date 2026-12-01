@@ -46,6 +46,7 @@ pub(super) fn algorithms(spec: &str) -> Option<&'static [&'static str]> {
         "ECC_NIST_P521" => &["ECDSA_SHA_512"],
         "ECC_NIST_EDWARDS25519" => &["ED25519_SHA_512", "ED25519_PH_SHA_512"],
         "ML_DSA_44" | "ML_DSA_65" | "ML_DSA_87" => &["ML_DSA_SHAKE_256"],
+        "SM2" => &["SM2DSA"],
         _ => return None,
     })
 }
@@ -55,6 +56,9 @@ fn stored_key_error(_: impl std::fmt::Display) -> Error {
 }
 
 pub(super) fn generate(spec: &str) -> Result<Vec<u8>, Error> {
+    if spec == "SM2" {
+        return super::sm2::generate();
+    }
     if mldsa::supports(spec) {
         return mldsa::generate(spec);
     }
@@ -98,6 +102,9 @@ pub(super) fn generate(spec: &str) -> Result<Vec<u8>, Error> {
 }
 
 pub(super) fn public_bytes(spec: &str, material: &[u8]) -> Result<Vec<u8>, Error> {
+    if spec == "SM2" {
+        return super::sm2::public(material);
+    }
     if mldsa::supports(spec) {
         return mldsa::public(spec, material);
     }
@@ -213,6 +220,9 @@ fn message<'a>(key: &Key, input: &'a Value) -> Result<(&'a str, Vec<u8>), Error>
 }
 
 pub(super) fn sign(key: &Key, input: &Value) -> Result<Value, Error> {
+    if key.metadata["KeySpec"] == "SM2" {
+        return super::sm2::signature(key, "Sign", input);
+    }
     if mldsa::supports(required(&key.metadata, "KeySpec")?) {
         return mldsa::handle(key, "Sign", input);
     }
@@ -283,6 +293,9 @@ pub(super) fn sign(key: &Key, input: &Value) -> Result<Value, Error> {
 }
 
 pub(super) fn verify(key: &Key, input: &Value) -> Result<Value, Error> {
+    if key.metadata["KeySpec"] == "SM2" {
+        return super::sm2::signature(key, "Verify", input);
+    }
     if mldsa::supports(required(&key.metadata, "KeySpec")?) {
         return mldsa::handle(key, "Verify", input);
     }

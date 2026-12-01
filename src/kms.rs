@@ -6,6 +6,7 @@ mod grants;
 mod mac;
 mod mldsa;
 mod signing;
+mod sm2;
 use crate::{Context, Error, Store};
 use aes_gcm::{
     Aes256Gcm, KeyInit,
@@ -661,11 +662,7 @@ fn algorithm<'a>(input: &'a Value, name: &str) -> Result<&'a str, Error> {
             .ok_or_else(|| validation("Expected an encryption algorithm"))?,
     };
     match algorithm {
-        "SYMMETRIC_DEFAULT" | "RSAES_OAEP_SHA_1" | "RSAES_OAEP_SHA_256" => Ok(algorithm),
-        "SM2PKE" => Err(Error::new(
-            "UnsupportedOperationException",
-            "SM2PKE is not supported",
-        )),
+        "SYMMETRIC_DEFAULT" | "RSAES_OAEP_SHA_1" | "RSAES_OAEP_SHA_256" | "SM2PKE" => Ok(algorithm),
         _ => Err(validation("Invalid encryption algorithm")),
     }
 }
@@ -702,7 +699,11 @@ fn create_key(store: &Store, ctx: &Context, input: &Value) -> Result<Value, Erro
         .or(input["CustomerMasterKeySpec"].as_str())
         .unwrap_or("SYMMETRIC_DEFAULT");
     let usage = input["KeyUsage"].as_str().unwrap_or("ENCRYPT_DECRYPT");
+    if spec == "SM2" {
+        sm2::require_region(ctx)?;
+    }
     let compatible_usage = match spec {
+        "SM2" => matches!(usage, "ENCRYPT_DECRYPT" | "SIGN_VERIFY" | "KEY_AGREEMENT"),
         "SYMMETRIC_DEFAULT" => usage == "ENCRYPT_DECRYPT",
         spec if mac::algorithm(spec).is_some() => usage == "GENERATE_VERIFY_MAC",
         spec if encryption::supports(spec) => matches!(usage, "ENCRYPT_DECRYPT" | "SIGN_VERIFY"),
@@ -718,7 +719,8 @@ fn create_key(store: &Store, ctx: &Context, input: &Value) -> Result<Value, Erro
     let signing = usage == "SIGN_VERIFY" && signing::algorithms(spec).is_some();
     let agreement = usage == "KEY_AGREEMENT" && agreement::supports(spec);
     let mac = mac::algorithm(spec);
-    let asymmetric_encryption = usage == "ENCRYPT_DECRYPT" && encryption::supports(spec);
+    let asymmetric_encryption =
+        usage == "ENCRYPT_DECRYPT" && (encryption::supports(spec) || spec == "SM2");
     if !(spec == "SYMMETRIC_DEFAULT" && usage == "ENCRYPT_DECRYPT")
         && !signing
         && mac.is_none()
@@ -764,6 +766,8 @@ fn create_key(store: &Store, ctx: &Context, input: &Value) -> Result<Value, Erro
             metadata["SigningAlgorithms"] = json!(signing::algorithms(spec).expect("signing spec"));
         } else if agreement {
             metadata["KeyAgreementAlgorithms"] = json!(["ECDH"]);
+        } else if spec == "SM2" {
+            metadata["EncryptionAlgorithms"] = json!(["SM2PKE"]);
         } else {
             metadata["EncryptionAlgorithms"] = json!(encryption::ALGORITHMS);
         }
