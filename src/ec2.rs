@@ -197,6 +197,98 @@ fn instance_route_active(db: &Connection, ctx: &Context, route: &Value) -> Resul
     )?)
 }
 
+fn create_network_interface(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
+    let Some(token) = input.get("ClientToken") else {
+        return Ok(json!({"networkInterface":create_interface(db, ctx, input)?}));
+    };
+    let token = token
+        .as_str()
+        .filter(|token| !token.is_empty() && token.len() <= 64 && token.is_ascii())
+        .ok_or_else(|| invalid("ClientToken must contain 1 to 64 ASCII characters"))?;
+    // Compare the caller's request, not addresses/defaults chosen by EC2 or
+    // mutable interface attributes. Set order and signing fields are irrelevant.
+    let mut request = input.clone();
+    request
+        .as_object_mut()
+        .expect("Query input")
+        .retain(|key, _| {
+            !matches!(
+                key.as_str(),
+                "Action"
+                    | "Version"
+                    | "ClientToken"
+                    | "Signature"
+                    | "SignatureMethod"
+                    | "SignatureVersion"
+                    | "AWSAccessKeyId"
+                    | "SecurityToken"
+                    | "Timestamp"
+                    | "Expires"
+            ) && !key.starts_with("X-Amz-")
+        });
+    for prefix in [
+        "SecurityGroupId",
+        "PrivateIpAddresses",
+        "Ipv6Addresses",
+        "Ipv6Address",
+        "TagSpecification",
+    ] {
+        let mut entries = if prefix == "SecurityGroupId" {
+            values(input, prefix)
+                .into_iter()
+                .map(Value::String)
+                .collect::<Vec<_>>()
+        } else if prefix == "TagSpecification" {
+            let mut specifications = indexed(input, prefix);
+            for specification in &mut specifications {
+                let mut tags = indexed(specification, "Tag");
+                tags.sort_by_cached_key(Value::to_string);
+                specification
+                    .as_object_mut()
+                    .expect("Query tag specification")
+                    .retain(|key, _| !key.starts_with("Tag."));
+                specification["Tags"] = json!(tags);
+            }
+            specifications
+        } else {
+            indexed(input, prefix)
+        };
+        entries.sort_by_cached_key(Value::to_string);
+        request
+            .as_object_mut()
+            .expect("Query input")
+            .retain(|key, _| !key.starts_with(&format!("{prefix}.")));
+        request[prefix] = json!(entries);
+    }
+    let prior: Option<(String, String)> = db.query_row(
+        "SELECT request,response FROM ec2_interface_requests WHERE account=?1 AND region=?2 AND token=?3",
+        params![ctx.account, ctx.region, token], |row| Ok((row.get(0)?, row.get(1)?)),
+    ).optional()?;
+    if let Some((previous, response)) = prior {
+        if serde_json::from_str::<Value>(&previous)? != request {
+            return Err(Error::new(
+                "IdempotentParameterMismatch",
+                "ClientToken was used with different network interface parameters",
+            ));
+        }
+        let mut response: Value = serde_json::from_str(&response)?;
+        let id = required(&response["networkInterface"], "networkInterfaceId")?;
+        match load(db, ctx, "network-interface", id) {
+            Ok(interface) => response["networkInterface"] = interface,
+            // Retain the original receipt after deletion; a delayed retry must
+            // never recreate the interface or consume another subnet address.
+            Err(error) if error.code == "InvalidNetworkInterfaceID.NotFound" => {}
+            Err(error) => return Err(error),
+        }
+        return Ok(response);
+    }
+    let response =
+        json!({"clientToken":token,"networkInterface":create_interface(db, ctx, input)?});
+    db.execute("INSERT INTO ec2_interface_requests(account,region,token,request,response) VALUES(?1,?2,?3,?4,?5)",
+        params![ctx.account, ctx.region, token, request.to_string(), response.to_string()])?;
+    Ok(response)
+}
+
 fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
     let mut db = app.store.lock()?;
     let tx = db.transaction()?;
@@ -771,9 +863,7 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
             }
             Ok(json!({"return":true}))
         }
-        "CreateNetworkInterface" => {
-            Ok(json!({"networkInterface":create_interface(&tx, ctx, input)?}))
-        }
+        "CreateNetworkInterface" => create_network_interface(&tx, ctx, input),
         "DescribeNetworkInterfaceAttribute" => {
             let id = required(input, "NetworkInterfaceId")?;
             let interface = load(&tx, ctx, "network-interface", id)?;
