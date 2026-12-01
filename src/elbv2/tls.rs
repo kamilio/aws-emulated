@@ -129,10 +129,8 @@ pub(super) fn validate(
             .remove("AlpnPolicy");
     }
     if matches!(listener["Protocol"].as_str(), Some("HTTP" | "TCP")) {
-        if input.get("Certificates").is_some() || input.get("SslPolicy").is_some() {
-            return Err(invalid(
-                "Plaintext listeners cannot specify certificates or TLS policies",
-            ));
+        if input.get("SslPolicy").is_some() {
+            return Err(invalid("Plaintext listeners cannot specify TLS policies"));
         }
         for key in ["Certificates", "SslPolicy"] {
             listener.as_object_mut().expect("listener").remove(key);

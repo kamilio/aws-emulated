@@ -143,7 +143,8 @@ def test_tls_http2_forwarded_headers_redirects_and_protocol_switch(emulator):
         api.modify_listener(ListenerArn=lid, DefaultActions=[{'Type':'redirect','RedirectConfig':{'StatusCode':'HTTP_302','Path':'/new/#{path}','Protocol':'#{protocol}'}}])
         headers = request(address, port, root, path='/old?q=1')[0]
         assert f'location: https://app.local:{port}/new/old?q=1'.encode() in headers.lower()
-    api.modify_listener(ListenerArn=lid, Protocol='HTTP', DefaultActions=args['DefaultActions'])
+    api.modify_listener(ListenerArn=lid, Protocol='HTTP', Certificates=[{'CertificateArn': arn + '-missing'}], DefaultActions=args['DefaultActions'])
+    assert not api.describe_listeners(ListenerArns=[lid])['Listeners'][0].get('Certificates')
     acm.delete_certificate(CertificateArn=arn)
     with socket.create_connection((address,port),timeout=5) as stream:
         stream.sendall(b'GET / HTTP/1.1\r\nHost: app.local\r\nConnection: close\r\n\r\n')
@@ -158,7 +159,7 @@ def test_tls_validation_and_slow_handshakes_do_not_block_clients(emulator):
     address = lb['DNSName']; lid = listener['ListenerArn']
     error('SSLPolicyNotFound', api.modify_listener, ListenerArn=lid, SslPolicy='unknown-policy')
     error('CertificateNotFound', api.modify_listener, ListenerArn=lid, Certificates=[{'CertificateArn':arn.replace('us-east-1','eu-west-1')}])
-    error('ValidationError', api.modify_listener, ListenerArn=lid, Protocol='HTTP', Certificates=[{'CertificateArn':arn}])
+    error('ValidationError', api.modify_listener, ListenerArn=lid, Protocol='HTTP', SslPolicy=POLICY)
     assert api.describe_listeners(ListenerArns=[lid])['Listeners'] == [listener]
     policies = list(api.get_paginator('describe_ssl_policies').paginate(PaginationConfig={'PageSize':2}))
     assert len(policies) == 3
