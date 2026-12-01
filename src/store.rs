@@ -439,6 +439,12 @@ impl Store {
                 document TEXT NOT NULL
             );",
         )?;
+        #[cfg(all(feature = "ec2", feature = "logs"))]
+        connection.execute_batch("CREATE TABLE IF NOT EXISTS ec2_log_sources (
+            account TEXT NOT NULL, region TEXT NOT NULL, instance TEXT NOT NULL,
+            file_identity TEXT NOT NULL, offset INTEGER NOT NULL, finished INTEGER NOT NULL,
+            PRIMARY KEY(account,region,instance)
+        );")?;
         #[cfg(all(feature = "ecs", feature = "logs"))]
         connection.execute_batch(
             "CREATE TABLE IF NOT EXISTS ecs_log_sources (

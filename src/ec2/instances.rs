@@ -5,6 +5,8 @@ use aws_mock::ec2_catalog::{
 pub(super) mod credits;
 mod images;
 mod snapshots;
+#[cfg(feature = "logs")]
+mod logging;
 use aws_mock::ec2_catalog::types;
 mod volumes;
 use base64::Engine;
@@ -88,6 +90,25 @@ impl Instances {
 
     fn directory(&self, id: &str) -> PathBuf {
         self.root.join(id)
+    }
+
+    fn console_path(&self, id: &str) -> PathBuf {
+        let current = self.directory(id).join("console.log");
+        if current.exists() {
+            current
+        } else {
+            self.root.with_extension("ec2-logs").join(format!("{id}.log"))
+        }
+    }
+
+    fn archive_console(&self, instance: &str) -> Result<(), Error> {
+        let current = self.directory(instance).join("console.log");
+        if current.exists() {
+            let archive = self.root.with_extension("ec2-logs");
+            fs::create_dir_all(&archive).map_err(runtime_error)?;
+            fs::rename(current, archive.join(format!("{instance}.log"))).map_err(runtime_error)?;
+        }
+        Ok(())
     }
 
     async fn prepare_disk(&self, id: &str, image: &str, size: u64) -> Result<(), Error> {
@@ -235,8 +256,17 @@ impl Instances {
                 "-monitor",
                 "none",
                 "-serial",
+                "chardev:console",
+                "-chardev",
             ])
-            .arg(format!("file:{}", directory.join("console.log").display()))
+            .arg(format!(
+                "file,id=console,path={},append=on",
+                directory
+                    .join("console.log")
+                    .display()
+                    .to_string()
+                    .replace(',', ",,")
+            ))
             .arg("-qmp")
             .arg(format!("tcp:127.0.0.1:{port},server=on,wait=off"))
             .arg("-blockdev")
@@ -1130,6 +1160,17 @@ async fn transition(
             results.push(json!({"instanceId":id,"previousState":previous["instanceState"],"currentState":instance["instanceState"]}));
         }
         tx.commit()?;
+        drop(db);
+        #[cfg(feature = "logs")]
+        for ((_, attrs), result) in instances.iter().zip(&results) {
+            if attrs["runtime"] != "eks"
+                && let Err(error) = logging::sync(
+                    app, ctx, text(result, "instanceId"), text(&result["currentState"], "name"),
+                )
+            {
+                tracing::warn!(%error, "EC2 console log delivery will retry");
+            }
+        }
         return Ok(json!({"instancesSet":results}));
     }
     let mut results = vec![];
@@ -1563,7 +1604,7 @@ fn read_or_modify(app: &App, ctx: &Context, action: &str, input: &Value) -> Resu
             if attributes(&tx, ctx, id)?["runtime"] == "eks" {
                 return Err(Error::unsupported("EKS worker runtime is not enabled"));
             }
-            let path = app.instances.directory(id).join("console.log");
+            let path = app.instances.console_path(id);
             let content = if path.exists() {
                 use std::io::{Read, Seek, SeekFrom};
                 let mut file = fs::File::open(path).map_err(runtime_error)?;
@@ -2134,6 +2175,10 @@ pub async fn monitor(app: Weak<App>) {
             if let Err(error) = result {
                 tracing::error!(%id,%error,"Cannot record VM exit");
             }
+        }
+        #[cfg(feature = "logs")]
+        if let Err(error) = logging::tick(&app) {
+            tracing::warn!(%error, "EC2 console log delivery will retry");
         }
     }
 }

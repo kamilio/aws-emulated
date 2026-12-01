@@ -412,6 +412,9 @@ async fn complete(app: &App, ctx: &Context, id: &str) -> Result<(), Error> {
         "delete" => {
             snapshots::cancel_copy(app, id).await?;
             let directory = directory(app, id, &attrs);
+            if let Some(instance) = attrs["diskInstanceId"].as_str() {
+                app.instances.archive_console(instance)?;
+            }
             if directory.exists() {
                 fs::remove_dir_all(directory).map_err(runtime_error)?;
             }
@@ -870,6 +873,9 @@ pub(super) fn terminate(
     let mut attrs = volume_attributes(db, ctx, id)?;
     if mapping["ebs"]["deleteOnTermination"] == true {
         let path = directory(app, id, &attrs);
+        if let Some(instance) = attrs["diskInstanceId"].as_str() {
+            app.instances.archive_console(instance)?;
+        }
         if path.exists() {
             fs::remove_dir_all(path).map_err(runtime_error)?;
         }
