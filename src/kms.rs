@@ -1,4 +1,5 @@
 //! Persistent KMS keys and local AWS-compatible cryptographic operations.
+mod mac;
 mod signing;
 use crate::{Context, Error, Store};
 use aes_gcm::{
@@ -82,15 +83,20 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
             let usage = input["KeyUsage"].as_str().unwrap_or("ENCRYPT_DECRYPT");
             if spec.starts_with("ECC_") && usage == "ENCRYPT_DECRYPT"
                 || spec == "SYMMETRIC_DEFAULT" && usage != "ENCRYPT_DECRYPT"
+                || mac::algorithm(spec).is_some() && usage != "GENERATE_VERIFY_MAC"
             {
                 return Err(validation(
                     "The key usage is incompatible with the key spec",
                 ));
             }
             let signing = usage == "SIGN_VERIFY" && signing::algorithms(spec).is_some();
-            if !(spec == "SYMMETRIC_DEFAULT" && usage == "ENCRYPT_DECRYPT") && !signing {
+            let mac = mac::algorithm(spec);
+            if !(spec == "SYMMETRIC_DEFAULT" && usage == "ENCRYPT_DECRYPT")
+                && !signing
+                && mac.is_none()
+            {
                 return Err(Error::unsupported(
-                    "KMS asymmetric encryption, HMAC, and key-agreement keys",
+                    "KMS asymmetric encryption and key-agreement keys",
                 ));
             }
             if input["MultiRegion"] == true
@@ -113,7 +119,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
             validate_policy(&policy)?;
             let mut tags = BTreeMap::new();
             add_tags(&mut tags, input.get("Tags"))?;
-            let material = if signing {
+            if signing || mac.is_some() {
                 metadata["KeyUsage"] = json!(usage);
                 metadata["KeySpec"] = json!(spec);
                 metadata["CustomerMasterKeySpec"] = json!(spec);
@@ -121,6 +127,11 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                     .as_object_mut()
                     .expect("metadata")
                     .remove("EncryptionAlgorithms");
+            }
+            let material = if let Some((algorithm, size)) = mac {
+                metadata["MacAlgorithms"] = json!([algorithm]);
+                random(size)?
+            } else if signing {
                 metadata["SigningAlgorithms"] =
                     json!(signing::algorithms(spec).expect("signing spec"));
                 signing::generate(spec)?
@@ -278,6 +289,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                 "GetPublicKey" => signing::public_key(&key)?,
                 "Sign" => signing::sign(&key, input)?,
                 "Verify" => signing::verify(&key, input)?,
+                "GenerateMac" | "VerifyMac" => mac::handle(&key, action, input)?,
                 "Encrypt" => {
                     algorithm(input, "EncryptionAlgorithm")?;
                     let plaintext = decode(input, "Plaintext")?;
