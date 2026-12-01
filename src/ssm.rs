@@ -343,7 +343,7 @@ fn invalid_batch_name(name: &str, error: &Error) -> bool {
 }
 
 fn put(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
-    let (_, mut parameter, value) = prepare_put(db, ctx, input)?;
+    let (_, mut parameter, value) = prepare_put(db, ctx, input, false)?;
     let value = encrypt(db, ctx, &mut parameter, &value)?;
     commit_put(db, ctx, &parameter, &value)
 }
@@ -352,6 +352,7 @@ fn prepare_put(
     db: &Connection,
     ctx: &Context,
     input: &Value,
+    defer_image_validation: bool,
 ) -> Result<(Option<Value>, Value, String), Error> {
     let name = required(input, "Name")?;
     let bare = name.trim_start_matches('/');
@@ -441,16 +442,18 @@ fn prepare_put(
                 "The aws:ec2:image data type requires a String parameter",
             ));
         }
-        #[cfg(feature = "ec2")]
-        if !crate::ec2_catalog::image_available(db, ctx, required(input, "Value")?)? {
-            return Err(invalid(
-                "The AMI does not exist or is not available in this account and region",
+        if !defer_image_validation {
+            #[cfg(feature = "ec2")]
+            if !crate::ec2_catalog::image_available(db, ctx, required(input, "Value")?)? {
+                return Err(invalid(
+                    "The AMI does not exist or is not available in this account and region",
+                ));
+            }
+            #[cfg(not(feature = "ec2"))]
+            return Err(Error::unsupported(
+                "SSM aws:ec2:image validation requires the EC2 module",
             ));
         }
-        #[cfg(not(feature = "ec2"))]
-        return Err(Error::unsupported(
-            "SSM aws:ec2:image validation requires the EC2 module",
-        ));
     }
     if parameter["Description"]
         .as_str()

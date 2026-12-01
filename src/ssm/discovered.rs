@@ -2,7 +2,7 @@ use super::*;
 use crate::discovery::Discovery;
 
 /// Use independently running dependencies while keeping explicitly compiled
-/// Secrets Manager and KMS modules authoritative for their existing state.
+/// EC2, Secrets Manager and KMS modules authoritative for their existing state.
 pub async fn handle(
     store: &Store,
     ctx: &Context,
@@ -10,12 +10,20 @@ pub async fn handle(
     input: &Value,
     services: Option<&Discovery>,
 ) -> Result<Value, Error> {
-    if services.is_none() || cfg!(all(feature = "kms", feature = "secretsmanager")) {
+    if services.is_none()
+        || cfg!(all(
+            feature = "kms",
+            feature = "secretsmanager",
+            feature = "ec2"
+        ))
+    {
         return super::handle(store, ctx, action, input);
     }
     let services = services.expect("discovery checked");
     match action {
-        "PutParameter" if !cfg!(feature = "kms") => put(store, ctx, input, services).await,
+        "PutParameter" if !cfg!(feature = "kms") || !cfg!(feature = "ec2") => {
+            put(store, ctx, input, services).await
+        }
         "GetParameter" => {
             if let Some(name) = required(input, "Name")?.strip_prefix(reference::PREFIX) {
                 Ok(
@@ -215,19 +223,23 @@ async fn put(
     for _ in 0..3 {
         let (before, mut parameter, value) = {
             let db = store.lock()?;
-            prepare_put(&db, ctx, input)?
+            prepare_put(&db, ctx, input, !cfg!(feature = "ec2"))?
         };
-        if parameter["Type"] != "SecureString" {
+        let stored = if parameter["DataType"] == "aws:ec2:image" && !cfg!(feature = "ec2") {
+            validate_image(ctx, &value, services).await?;
+            value
+        } else if parameter["Type"] == "SecureString" && !cfg!(feature = "kms") {
+            let requested = parameter["KeyId"]
+                .as_str()
+                .unwrap_or("alias/aws/ssm")
+                .to_owned();
+            let result = services.json(ctx,"kms","TrentService.Encrypt",&json!({"KeyId":requested,"Plaintext":STANDARD.encode(value.as_bytes()),"EncryptionAlgorithm":"SYMMETRIC_DEFAULT","EncryptionContext":{"PARAMETER_ARN":parameter["ARN"]}})).await.map_err(|error| Error::new("InvalidKeyId",error.message))?;
+            parameter["KeyId"] = json!(requested);
+            parameter["ResolvedKeyId"] = json!(required(&result, "KeyId")?);
+            required(&result, "CiphertextBlob")?.to_owned()
+        } else {
             return super::handle(store, ctx, "PutParameter", input);
-        }
-        let requested = parameter["KeyId"]
-            .as_str()
-            .unwrap_or("alias/aws/ssm")
-            .to_owned();
-        let result = services.json(ctx,"kms","TrentService.Encrypt",&json!({"KeyId":requested,"Plaintext":STANDARD.encode(value.as_bytes()),"EncryptionAlgorithm":"SYMMETRIC_DEFAULT","EncryptionContext":{"PARAMETER_ARN":parameter["ARN"]}})).await.map_err(|error| Error::new("InvalidKeyId",error.message))?;
-        parameter["KeyId"] = json!(requested);
-        parameter["ResolvedKeyId"] = json!(required(&result, "KeyId")?);
-        let ciphertext = required(&result, "CiphertextBlob")?;
+        };
         let mut db = store.lock()?;
         let tx = db.transaction()?;
         let current = match load(&tx, ctx, required(&parameter, "Name")?) {
@@ -238,12 +250,58 @@ async fn put(
         if current != before {
             continue;
         }
-        let result = commit_put(&tx, ctx, &parameter, ciphertext)?;
+        let result = commit_put(&tx, ctx, &parameter, &stored)?;
         tx.commit()?;
         return Ok(result);
     }
     Err(Error::new(
         "TooManyUpdates",
-        "The parameter changed repeatedly during encryption; retry the write",
+        "The parameter changed repeatedly during dependency validation; retry the write",
     ))
+}
+
+async fn validate_image(ctx: &Context, image: &str, services: &Discovery) -> Result<(), Error> {
+    let unavailable =
+        || invalid("The AMI does not exist or is not available in this account and region");
+    let response = services
+        .query(
+            ctx,
+            "ec2",
+            &[
+                ("Action", "DescribeImages"),
+                ("Version", "2016-11-15"),
+                ("ImageId.1", image),
+            ],
+        )
+        .await
+        .map_err(|error| {
+            if matches!(
+                error.code.as_str(),
+                "InvalidAMIID.NotFound" | "InvalidAMIID.Malformed"
+            ) {
+                unavailable()
+            } else {
+                error
+            }
+        })?;
+    let document = roxmltree::Document::parse(&response)
+        .map_err(|error| Error::internal(format!("Invalid EC2 image response: {error}")))?;
+    let available = document
+        .descendants()
+        .filter(|node| node.has_tag_name("imagesSet"))
+        .flat_map(|node| node.children().filter(|node| node.has_tag_name("item")))
+        .any(|image_node| {
+            let field = |name| {
+                image_node
+                    .children()
+                    .find(|node| node.has_tag_name(name))
+                    .and_then(|node| node.text())
+            };
+            field("imageId") == Some(image) && field("imageState") == Some("available")
+        });
+    if available {
+        Ok(())
+    } else {
+        Err(unavailable())
+    }
 }
