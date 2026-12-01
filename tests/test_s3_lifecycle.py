@@ -188,6 +188,27 @@ def test_s3_lifecycle_noncurrent_candidate_cutoff_preserves_rule_boundaries(emul
             assert s3.get_object(Bucket=name,Key=key,VersionId=version)['Body'].read()==b'old'
 
 
+def test_s3_lifecycle_current_candidates_preserve_midnight_and_future_date_boundaries(emulator, name):
+    _, endpoint, database = emulator()
+    s3 = setup(endpoint, name)
+    for key in ['age/due', 'age/boundary', 'future/keep', 'marker-rule/keep']:
+        s3.put_object(Bucket=name, Key=key, Body=b'preserve until due')
+    cutoff = (int(time.time()) // 86400 - 1) * 86400
+    with sqlite3.connect(database) as db:
+        db.execute('UPDATE s3_objects SET modified=? WHERE bucket=?', [cutoff - 1, name])
+        db.execute('UPDATE s3_objects SET modified=? WHERE bucket=? AND key=?', [cutoff, name, 'age/boundary'])
+    future = datetime.datetime.now(datetime.timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0) + datetime.timedelta(days=30)
+    configure(s3, name,
+              rule('age', filter={'Prefix': 'age/'}, Expiration={'Days': 1}),
+              rule('future', filter={'Prefix': 'future/'}, Expiration={'Date': future}),
+              rule('markers', filter={'Prefix': 'marker-rule/'}, Expiration={'ExpiredObjectDeleteMarker': True}))
+    stored(database, name, 3)
+    with pytest.raises(ClientError, match='NoSuchKey'):
+        s3.get_object(Bucket=name, Key='age/due')
+    for key in ['age/boundary', 'future/keep', 'marker-rule/keep']:
+        assert s3.get_object(Bucket=name, Key=key)['Body'].read() == b'preserve until due'
+
+
 @pytest.mark.parametrize('expiration,retained', [({'NewerNoncurrentVersions': 2}, 3), ({}, 5)])
 def test_s3_lifecycle_noncurrent_retention_without_an_age_threshold(emulator, name, expiration, retained):
     _, endpoint, database = emulator()

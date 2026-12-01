@@ -425,37 +425,68 @@ pub fn expire(store: &Store) -> Result<usize, Error> {
         if rules.is_empty() {
             continue;
         }
-        let keys = if rules.iter().all(|rule| rule.expiration.is_none()) {
-            // Retention-only buckets cannot expire current objects. Avoid
-            // loading every object's metadata (and its SQLite overflow pages)
-            // on each API request when no noncurrent version is old enough.
+        let keys = if rules
+            .iter()
+            .any(|rule| matches!(rule.expiration, Some(Expiration::Date(date)) if date <= at))
+        {
+            let mut stmt =
+                tx.prepare("SELECT DISTINCT key FROM s3_objects WHERE bucket=?1 ORDER BY key")?;
+            stmt.query_map([&bucket], |r| r.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            // Read only indexed candidate keys before loading version metadata, which
+            // can share SQLite overflow pages with large payloads. These predicates
+            // deliberately overselect; the full rule and version checks remain below.
+            let mut keys = BTreeSet::new();
+            if let Some(days) = rules
+                .iter()
+                .filter_map(|rule| match rule.expiration {
+                    Some(Expiration::Days(days)) => Some(days),
+                    _ => None,
+                })
+                .min()
+            {
+                // after_days(since, days) <= at iff since < this UTC midnight.
+                let before = (at.div_euclid(86400) - days) * 86400;
+                let mut stmt =
+                    tx.prepare("SELECT key FROM s3_objects WHERE bucket=?1 AND modified<?2")?;
+                for key in stmt.query_map(params![bucket, before], |r| r.get::<_, String>(0))? {
+                    keys.insert(key?);
+                }
+            }
+            if rules
+                .iter()
+                .any(|rule| matches!(rule.expiration, Some(Expiration::DeleteMarker(true))))
+            {
+                let mut stmt =
+                    tx.prepare("SELECT key FROM s3_objects WHERE bucket=?1 AND deleted=1")?;
+                for key in stmt.query_map([&bucket], |r| r.get::<_, String>(0))? {
+                    keys.insert(key?);
+                }
+            }
             if rules
                 .iter()
                 .any(|rule| matches!(rule.noncurrent, Some((None, Some(_)))))
             {
-                // Count-only retention can expire versions immediately, but current-only
-                // keys still cannot be candidates.
-                let mut stmt = tx.prepare("SELECT DISTINCT key FROM s3_objects WHERE bucket=?1 AND noncurrent_at IS NOT NULL ORDER BY key")?;
-                stmt.query_map([&bucket], |r| r.get::<_, String>(0))?
-                    .collect::<Result<Vec<_>, _>>()?
+                let mut stmt = tx.prepare(
+                    "SELECT key FROM s3_objects WHERE bucket=?1 AND noncurrent_at IS NOT NULL",
+                )?;
+                for key in stmt.query_map([&bucket], |r| r.get::<_, String>(0))? {
+                    keys.insert(key?);
+                }
             } else if let Some(days) = rules
                 .iter()
                 .filter_map(|rule| rule.noncurrent.and_then(|(days, _)| days))
                 .min()
             {
-                // after_days(since, days) <= at iff since < this UTC midnight.
                 let before = (at.div_euclid(86400) - days) * 86400;
-                let mut stmt = tx.prepare("SELECT DISTINCT key FROM s3_objects WHERE bucket=?1 AND noncurrent_at<?2 ORDER BY key")?;
-                stmt.query_map(params![bucket, before], |r| r.get::<_, String>(0))?
-                    .collect::<Result<Vec<_>, _>>()?
-            } else {
-                Vec::new()
+                let mut stmt =
+                    tx.prepare("SELECT key FROM s3_objects WHERE bucket=?1 AND noncurrent_at<?2")?;
+                for key in stmt.query_map(params![bucket, before], |r| r.get::<_, String>(0))? {
+                    keys.insert(key?);
+                }
             }
-        } else {
-            let mut stmt =
-                tx.prepare("SELECT DISTINCT key FROM s3_objects WHERE bucket=?1 ORDER BY key")?;
-            stmt.query_map([&bucket], |r| r.get::<_, String>(0))?
-                .collect::<Result<Vec<_>, _>>()?
+            keys.into_iter().collect()
         };
         for key in keys {
             let versions = {
