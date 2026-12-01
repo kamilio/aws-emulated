@@ -194,7 +194,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let signing_store = store.clone();
         tokio::task::spawn_blocking(move || sns::signing::initialize(&signing_store)).await??;
     }
-    let listener = tokio::net::TcpListener::bind(args.bind).await?;
+    let address_path = args.data.with_added_extension("listener.json");
+    let listener = endpoints::bind(&address_path, args.bind).await?;
     let address = listener.local_addr()?;
     let endpoint = args.endpoint.unwrap_or_else(|| {
         let ip = if address.ip().is_unspecified() {
@@ -921,6 +922,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         app.clone(),
         s3_website,
     ));
+    endpoints::write(&address_path, &serde_json::json!(address))?;
     if let Some(publication) = &publication {
         let services = service_names()
             .map(|name| (name, app.endpoint.as_str()))

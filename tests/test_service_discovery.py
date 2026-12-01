@@ -21,11 +21,11 @@ def stack(tmp_path):
     processes = []
     announcement = tmp_path / 'endpoints.json'
 
-    def start(service=None, include_sns=False):
+    def start(service=None, include_sns=False, bind="127.0.0.1:0"):
         if (include_sns or service == "sns") and not binaries["sns"]:
             pytest.skip("Set AWS_MOCK_SNS_BINARY to a standalone SNS executable")
         published = tmp_path / service / "endpoint.json" if service else announcement
-        command = ([binaries[service], "--bind", "127.0.0.1:0", "--data", str(tmp_path / service / "state.sqlite"),
+        command = ([binaries[service], "--bind", bind, "--data", str(tmp_path / service / "state.sqlite"),
                     "--endpoint-file", str(published), "--service-endpoints", str(announcement)] if service else
                    [binaries["s3"], "stack", "--data-dir", str(tmp_path), "--service", "s3=" + binaries["s3"],
                     "--service", "sqs=" + binaries["sqs"]])
@@ -144,7 +144,10 @@ def test_destination_can_restart_independently_and_lost_acknowledgements_retry(s
     with socket.socket() as occupied:
         occupied.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         occupied.bind(('127.0.0.1', int(endpoints['sqs'].rsplit(':', 1)[1])))
-        _, replacement, _ = stack('sqs')
+        with socket.socket() as candidate:
+            candidate.bind(('127.0.0.1', 0))
+            new_bind = '127.0.0.1:' + str(candidate.getsockname()[1])
+        _, replacement, _ = stack('sqs', bind=new_bind)
     assert replacement['sqs'] != endpoints['sqs']
     endpoints.update(replacement); publish(root, endpoints)
     sqs = client(endpoints['sqs'], 'sqs'); url = sqs.get_queue_url(QueueName='restart')['QueueUrl']
@@ -406,3 +409,33 @@ def test_independent_sns_stores_do_not_collide_in_a_shared_fifo_deadletter_queue
         assert len(received) == 1 and received[0]['Body'] == 'store-' + str(index)
         process.terminate(); assert process.wait(timeout=10) == 0
         (root / 'sns').rename(root / ('sns-store-' + str(index)))
+
+
+def test_existing_clients_and_signed_messages_survive_stack_restarts(stack):
+    from test_sns_signatures import verify
+    process, endpoints, root = stack(include_sns=True)
+    s3, sns, sqs = [client(endpoints[kind], kind) for kind in ('s3', 'sns', 'sqs')]
+    s3.create_bucket(Bucket='stable-clients'); s3.put_object(Bucket='stable-clients', Key='saved', Body=b'persistent')
+    topic = sns.create_topic(Name='stable-certificates')['TopicArn']
+    url, arn = queue(sqs, 'stable-certificates')
+    sns.subscribe(TopicArn=topic, Protocol='sqs', Endpoint=arn)
+    sns.publish(TopicArn=topic, Message='queued before restart')
+    envelope = json.loads(sqs.receive_message(QueueUrl=url, WaitTimeSeconds=3, VisibilityTimeout=0)['Messages'][0]['Body'])
+    certificate = verify(envelope)
+    process.terminate(); assert process.wait(timeout=20) == 0
+    process, restarted, _ = stack(include_sns=True)
+    assert restarted == endpoints
+    # Keep using the original SDK clients, queue URL and signed envelope.
+    assert verify(envelope) == certificate
+    assert s3.get_object(Bucket='stable-clients', Key='saved')['Body'].read() == b'persistent'
+    assert sns.get_topic_attributes(TopicArn=topic)['Attributes']['TopicArn'] == topic
+    queued = sqs.receive_message(QueueUrl=url, VisibilityTimeout=0)['Messages'][0]
+    assert json.loads(queued['Body']) == envelope
+    # A killed child also brings down the supervisor; restart must keep its addresses.
+    pid = json.loads((root / 'sns/endpoint.json').read_text())['pid']
+    os.kill(pid, 9)
+    assert process.wait(timeout=20) != 0
+    _, recovered, _ = stack(include_sns=True)
+    assert recovered == endpoints
+    assert verify(envelope) == certificate
+    assert json.loads(sqs.receive_message(QueueUrl=url)['Messages'][0]['Body']) == envelope

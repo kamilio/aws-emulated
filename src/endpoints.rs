@@ -2,6 +2,7 @@
 use std::{
     fs::File,
     io::Write,
+    net::SocketAddr,
     path::{Path, PathBuf},
 };
 
@@ -68,25 +69,76 @@ impl Publication {
         &self,
         value: &serde_json::Value,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let temporary = self
-            .path
-            .with_added_extension(format!("{}.new", uuid::Uuid::new_v4()));
-        let result = (|| {
-            let mut file = File::options()
-                .create_new(true)
-                .write(true)
-                .open(&temporary)?;
-            serde_json::to_writer(&mut file, value)?;
-            file.write_all(b"\n")?;
-            file.sync_all()?;
-            std::fs::rename(&temporary, &self.path)?;
-            Ok(())
-        })();
-        if result.is_err() {
-            let _ = std::fs::remove_file(temporary);
-        }
-        result
+        write(&self.path, value)
     }
+}
+
+/// Bind an automatically chosen port again when this database already has one.
+/// The caller holds the database lock and saves the address before advertising readiness.
+pub(crate) async fn bind(
+    path: &Path,
+    mut requested: SocketAddr,
+) -> Result<tokio::net::TcpListener, Box<dyn std::error::Error>> {
+    match std::fs::read(path) {
+        Ok(bytes) => {
+            let saved: SocketAddr = serde_json::from_slice(&bytes).map_err(|error| {
+                format!(
+                    "Invalid saved service address in {}: {error}",
+                    path.display()
+                )
+            })?;
+            if saved.port() == 0 {
+                return Err(format!(
+                    "Invalid zero port in saved service address: {}",
+                    path.display()
+                )
+                .into());
+            }
+            if requested.port() == 0 {
+                requested.set_port(saved.port());
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    tokio::net::TcpListener::bind(requested)
+        .await
+        .map_err(|error| {
+            format!(
+                "Cannot bind service address {requested} (saved in {}): {error}",
+                path.display()
+            )
+            .into()
+        })
+}
+
+pub(crate) fn write(
+    path: &Path,
+    value: &serde_json::Value,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let temporary = path.with_added_extension(format!("{}.new", uuid::Uuid::new_v4()));
+    let result = (|| {
+        let mut file = File::options()
+            .create_new(true)
+            .write(true)
+            .open(&temporary)?;
+        serde_json::to_writer(&mut file, value)?;
+        file.write_all(b"\n")?;
+        file.sync_all()?;
+        std::fs::rename(&temporary, path)?;
+        #[cfg(unix)]
+        File::open(
+            path.parent()
+                .filter(|path| !path.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new(".")),
+        )?
+        .sync_all()?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(temporary);
+    }
+    result
 }
 
 impl Drop for Publication {

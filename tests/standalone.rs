@@ -45,9 +45,12 @@ impl Workspace {
         Self(path)
     }
     fn server(&self, database: &str) -> Process {
+        self.server_at(database, "127.0.0.1:0")
+    }
+    fn server_at(&self, database: &str, bind: &str) -> Process {
         Process {
             child: Command::new(env!("CARGO_BIN_EXE_aws-mock"))
-                .args(["--bind", "127.0.0.1:0", "--data"])
+                .args(["--bind", bind, "--data"])
                 .arg(self.0.join(database))
                 .arg("--endpoint-file")
                 .arg(self.0.join("endpoint.json"))
@@ -132,6 +135,7 @@ fn endpoint_publication_has_assigned_ports_exclusive_ownership_and_crash_recover
     let mut restarted = workspace.server("first.sqlite");
     let replacement = announcement(&path, &mut restarted);
     assert_ne!(replacement["pid"], document["pid"]);
+    assert_eq!(replacement["services"], document["services"]);
     restarted.stop();
     assert!(!path.exists());
     assert!(workspace.0.join("first.sqlite").exists());
@@ -252,7 +256,9 @@ async fn verify_discovered_notification(endpoints: &Value, prefix: &str) {
     }
 }
 
-#[tokio::test]
+// Process helpers block their calling thread; keep the HTTP client driver running
+// while the servers stop, so it observes closed pooled connections before reuse.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "Run with cli,s3 only and AWS_MOCK_SQS_BINARY pointing to a cli,sqs executable"]
 async fn independent_services_persist_data_and_stop_together_on_failure() {
     let workspace = Workspace::new();
@@ -404,7 +410,7 @@ fn killing_launcher_stops_its_owned_children() {
 
 #[test]
 #[ignore = "Requires cli,s3, AWS_MOCK_SQS_BINARY and .tools/terraform; downloads AWS providers"]
-fn terraform_refresh_import_and_destroy_follow_discovery_after_ports_change() {
+fn terraform_refresh_import_and_destroy_preserve_stable_discovery() {
     let sqs_binary = std::env::var("AWS_MOCK_SQS_BINARY").unwrap();
     let terraform = std::env::var_os("AWS_MOCK_TERRAFORM_BINARY")
         .map(PathBuf::from)
@@ -475,23 +481,9 @@ fn terraform_refresh_import_and_destroy_follow_discovery_after_ports_change() {
         run(&["apply", "-no-color", "-auto-approve"]);
         stack.stop();
         await_child_cleanup(&workspace);
-        // Occupy the previous ports to guarantee restart really changes both endpoints.
-        let occupied: Vec<_> = original["services"]
-            .as_object()
-            .unwrap()
-            .values()
-            .map(|endpoint| {
-                std::net::TcpListener::bind(
-                    endpoint.as_str().unwrap().strip_prefix("http://").unwrap(),
-                )
-                .unwrap()
-            })
-            .collect();
         let mut stack = workspace.stack(&services);
         let replacement = announcement(&workspace.0.join("endpoints.json"), &mut stack);
-        assert_ne!(original["services"]["s3"], replacement["services"]["s3"]);
-        assert_ne!(original["services"]["sqs"], replacement["services"]["sqs"]);
-        drop(occupied);
+        assert_eq!(original["services"], replacement["services"]);
         run(&["plan", "-no-color", "-detailed-exitcode"]);
         runtime.block_on(verify_discovered_notification(&replacement, "updated"));
         // The provider parses import IDs before contacting the configured local API.
@@ -529,4 +521,127 @@ fn publishing_endpoints_never_overwrites_an_unrelated_file() {
     assert!(!await_exit(&mut process).success());
     assert_eq!(fs::read(&path).unwrap(), b"existing application data");
     assert!(!workspace.0.join("state.sqlite").exists());
+}
+
+#[test]
+fn saved_listener_conflicts_preserve_addresses_and_explicit_bind_can_move() {
+    let workspace = Workspace::new();
+    let endpoint_file = workspace.0.join("endpoint.json");
+    let saved_file = workspace.0.join("state.sqlite.listener.json");
+    let mut server = workspace.server("state.sqlite");
+    let original = announcement(&endpoint_file, &mut server);
+    let saved = fs::read(&saved_file).unwrap();
+    let address: String = serde_json::from_slice(&saved).unwrap();
+    server.stop();
+    let occupied = std::net::TcpListener::bind(&address).unwrap();
+    let mut conflict = workspace.server("state.sqlite");
+    assert!(!await_exit(&mut conflict).success());
+    assert!(!endpoint_file.exists());
+    assert_eq!(fs::read(&saved_file).unwrap(), saved);
+    let candidate = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let requested = candidate.local_addr().unwrap().to_string();
+    drop(candidate);
+    drop(occupied);
+    // An invalid advertised endpoint must not save an unsuccessful address change.
+    let status = Command::new(env!("CARGO_BIN_EXE_aws-mock"))
+        .args(["--bind", &requested, "--endpoint", "invalid", "--data"])
+        .arg(workspace.0.join("state.sqlite"))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(!status.success());
+    assert_eq!(fs::read(&saved_file).unwrap(), saved);
+    let mut moved = workspace.server_at("state.sqlite", &requested);
+    let moved_announcement = announcement(&endpoint_file, &mut moved);
+    for endpoint in moved_announcement["services"].as_object().unwrap().values() {
+        assert_eq!(endpoint, &json!(format!("http://{requested}")));
+    }
+    assert_ne!(moved_announcement["services"], original["services"]);
+    moved.stop();
+    let mut resumed = workspace.server("state.sqlite");
+    let restored = announcement(&endpoint_file, &mut resumed);
+    assert_eq!(restored["services"], moved_announcement["services"]);
+    resumed.stop();
+}
+
+#[test]
+fn invalid_listener_records_are_preserved() {
+    let workspace = Workspace::new();
+    let path = workspace.0.join("state.sqlite.listener.json");
+    for value in [b"unrelated data".as_slice(), br#""127.0.0.1:0""#.as_slice()] {
+        fs::write(&path, value).unwrap();
+        let mut server = workspace.server("state.sqlite");
+        assert!(!await_exit(&mut server).success());
+        assert_eq!(fs::read(&path).unwrap(), value);
+        assert!(!workspace.0.join("endpoint.json").exists());
+    }
+}
+
+#[test]
+#[ignore = "Run with cli,s3 only and AWS_MOCK_SQS_BINARY pointing to a cli,sqs executable"]
+fn stack_port_conflict_withdraws_discovery_and_recovers_without_readdressing() {
+    let workspace = Workspace::new();
+    let sqs_binary = std::env::var("AWS_MOCK_SQS_BINARY").unwrap();
+    let services = [
+        ("s3", env!("CARGO_BIN_EXE_aws-mock")),
+        ("sqs", sqs_binary.as_str()),
+    ];
+    let mut stack = workspace.stack(&services);
+    let original = announcement(&workspace.0.join("endpoints.json"), &mut stack);
+    stack.stop();
+    await_child_cleanup(&workspace);
+    let occupied = std::net::TcpListener::bind(
+        original["services"]["sqs"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("http://")
+            .unwrap(),
+    )
+    .unwrap();
+    let mut failed = workspace.stack(&services);
+    assert!(!await_exit(&mut failed).success());
+    assert!(!workspace.0.join("endpoints.json").exists());
+    await_child_cleanup(&workspace);
+    drop(occupied);
+    let mut restored = workspace.stack(&services);
+    let current = announcement(&workspace.0.join("endpoints.json"), &mut restored);
+    assert_eq!(current["services"], original["services"]);
+    restored.stop();
+    await_child_cleanup(&workspace);
+}
+
+#[test]
+#[cfg(not(any(feature = "lambda", feature = "ecs", feature = "eks")))]
+fn in_memory_database_can_publish_an_automatic_listener() {
+    let workspace = Workspace::new();
+    let mut server = Process {
+        child: Command::new(env!("CARGO_BIN_EXE_aws-mock"))
+            .current_dir(&workspace.0)
+            .args([
+                "--bind",
+                "127.0.0.1:0",
+                "--data",
+                ":memory:",
+                "--endpoint-file",
+                "endpoint.json",
+            ])
+            .env_remove("AWS_MOCK_ENDPOINT")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    };
+    let document = announcement(&workspace.0.join("endpoint.json"), &mut server);
+    let endpoint = document["services"]
+        .as_object()
+        .unwrap()
+        .values()
+        .next()
+        .unwrap()
+        .as_str()
+        .unwrap();
+    assert_eq!(health(endpoint)["status"], "running");
+    assert!(!workspace.0.join(":memory:").exists());
+    server.stop();
 }
