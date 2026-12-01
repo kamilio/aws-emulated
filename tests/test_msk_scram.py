@@ -1,4 +1,5 @@
 import json
+import os
 import time
 import uuid
 
@@ -9,8 +10,8 @@ from test_msk_lifecycle import client
 from test_msk_tls import active, settings, kafka_roundtrip
 
 
-def create(endpoint, anonymous=False):
-    ec2 = client('ec2', endpoint)
+def create(endpoint, anonymous=False, ec2_endpoint=None):
+    ec2 = client('ec2', ec2_endpoint or endpoint)
     vpc = ec2.create_vpc(CidrBlock='10.101.0.0/16')['Vpc']['VpcId']
     subnets = [ec2.create_subnet(VpcId=vpc, CidrBlock=f'10.101.{index}.0/24', AvailabilityZone=f'us-east-1{zone}')['Subnet']['SubnetId'] for index, zone in enumerate(['a', 'b'])]
     api = client('kafka', endpoint)
@@ -38,7 +39,7 @@ def create_secret(endpoint, username='developer', password='local-scram-password
 
 @pytest.mark.parametrize('anonymous', [False, True])
 def test_native_scram_transport_and_separate_anonymous_listeners(emulator, anonymous):
-    _, endpoint, state = emulator()
+    _, endpoint, state = emulator(executable=os.environ.get("AWS_MOCK_MSK_BINARY"))
     api, arn = create(endpoint, anonymous)
     endpoints, _ = active(api, arn)
     secret = create_secret(endpoint)
@@ -74,7 +75,7 @@ def wait_access(config, allowed=True):
 
 
 def test_secret_rotation_stages_rename_revocation_restore_and_restart(emulator):
-    process, endpoint, state = emulator()
+    process, endpoint, state = emulator(executable=os.environ.get("AWS_MOCK_MSK_BINARY"))
     api, arn = create(endpoint)
     endpoints, _ = active(api, arn)
     secret = create_secret(endpoint)
@@ -99,7 +100,7 @@ def test_secret_rotation_stages_rename_revocation_restore_and_restart(emulator):
     wait_access(pending, False)
     # An invalid rotation keeps the last usable native credentials, including after a crash.
     secrets.put_secret_value(SecretId=secret, SecretString=json.dumps({'username': 'renamed / user'}))
-    process.kill(); process.wait(timeout=15); process, _, _ = emulator()
+    process.kill(); process.wait(timeout=15); process, _, _ = emulator(executable=os.environ.get("AWS_MOCK_MSK_BINARY"))
     active(api, arn)
     wait_access(renamed)
     assert api.list_scram_secrets(ClusterArn=arn)['SecretArnList'] == [secret]
@@ -126,7 +127,7 @@ def test_secret_rotation_stages_rename_revocation_restore_and_restart(emulator):
 def test_batch_validation_partial_success_duplicates_and_scoped_pagination(emulator):
     import boto3
     from botocore.exceptions import ClientError
-    _, endpoint, state = emulator()
+    _, endpoint, state = emulator(executable=os.environ.get("AWS_MOCK_MSK_BINARY"))
     api, arn = create(endpoint)
     endpoints, _ = active(api, arn)
     valid = create_secret(endpoint)
@@ -161,7 +162,7 @@ def test_batch_validation_partial_success_duplicates_and_scoped_pagination(emula
 
 def test_interrupted_association_rename_and_disassociation_recover(emulator):
     import sqlite3
-    process, endpoint, state = emulator()
+    process, endpoint, state = emulator(executable=os.environ.get("AWS_MOCK_MSK_BINARY"))
     api, arn = create(endpoint)
     endpoints, _ = active(api, arn)
     secret = create_secret(endpoint)
@@ -170,13 +171,12 @@ def test_interrupted_association_rename_and_disassociation_recover(emulator):
     with sqlite3.connect(state) as db:
         db.execute('INSERT INTO msk_scram VALUES (?,?,?)', (arn, secret,
             json.dumps({'state': 'ASSOCIATING', 'username': 'developer', 'versionId': None})))
-    process, _, _ = emulator()
+    process, _, _ = emulator(executable=os.environ.get("AWS_MOCK_MSK_BINARY"))
     active(api, arn)
     config = authenticated(endpoints, state)
     wait_access(config)
     assert api.list_scram_secrets(ClusterArn=arn)['SecretArnList'] == [secret]
     # Pause the emulator so its monitor cannot race this persisted rename intent.
-    import os
     import signal
     os.kill(process.pid, signal.SIGSTOP)
     try:
@@ -186,7 +186,7 @@ def test_interrupted_association_rename_and_disassociation_recover(emulator):
             db.execute('UPDATE msk_scram SET info=?', (json.dumps(info),))
     finally:
         process.kill(); process.wait(timeout=15)
-    process, _, _ = emulator()
+    process, _, _ = emulator(executable=os.environ.get("AWS_MOCK_MSK_BINARY"))
     active(api, arn)
     # The source secret is authoritative; recovery deletes the old native user then reapplies it.
     wait_access(config)
@@ -198,7 +198,7 @@ def test_interrupted_association_rename_and_disassociation_recover(emulator):
     with sqlite3.connect(state) as db:
         info['state'] = 'DELETING'
         db.execute('UPDATE msk_scram SET info=?', (json.dumps(info),))
-    emulator()
+    emulator(executable=os.environ.get("AWS_MOCK_MSK_BINARY"))
     active(api, arn)
     assert api.list_scram_secrets(ClusterArn=arn)['SecretArnList'] == []
     wait_access(config, False)
@@ -206,7 +206,7 @@ def test_interrupted_association_rename_and_disassociation_recover(emulator):
 
 
 def test_shared_username_survives_restart_and_remaining_secret_recovers(emulator):
-    process, endpoint, state = emulator()
+    process, endpoint, state = emulator(executable=os.environ.get("AWS_MOCK_MSK_BINARY"))
     api, arn = create(endpoint)
     endpoints, _ = active(api, arn)
     first = create_secret(endpoint, name='AmazonMSK_z_first')
@@ -217,7 +217,7 @@ def test_shared_username_survives_restart_and_remaining_secret_recovers(emulator
     latest = authenticated(endpoints, state, password='second-password')
     wait_access(latest)
     wait_access(original, False)
-    process.kill(); process.wait(timeout=15); emulator()
+    process.kill(); process.wait(timeout=15); emulator(executable=os.environ.get("AWS_MOCK_MSK_BINARY"))
     active(api, arn)
     wait_access(latest)
     wait_access(original, False)
@@ -243,11 +243,10 @@ def test_shared_username_survives_restart_and_remaining_secret_recovers(emulator
 
 
 def test_cached_scram_credentials_and_disassociation_without_secret_modules(emulator):
-    import os
     binary = os.environ.get('AWS_MOCK_MSK_ONLY_BINARY')
     if not binary:
         pytest.skip('Set AWS_MOCK_MSK_ONLY_BINARY to a cli,msk,ec2 build')
-    process, endpoint, state = emulator()
+    process, endpoint, state = emulator(executable=os.environ.get("AWS_MOCK_MSK_BINARY"))
     api, arn = create(endpoint)
     endpoints, _ = active(api, arn)
     secret = create_secret(endpoint)
@@ -266,7 +265,7 @@ def test_cached_scram_credentials_and_disassociation_without_secret_modules(emul
     assert api.batch_disassociate_scram_secret(ClusterArn=arn, SecretArnList=[secret])['UnprocessedScramSecrets'] == []
     wait_access(config, False)
     process.terminate(); process.wait(timeout=30)
-    emulator()
+    emulator(executable=os.environ.get("AWS_MOCK_MSK_BINARY"))
     active(api, arn)
     assert api.list_scram_secrets(ClusterArn=arn)['SecretArnList'] == []
     wait_access(config, False)
@@ -276,7 +275,7 @@ def test_cached_scram_credentials_and_disassociation_without_secret_modules(emul
 
 
 def test_unreadable_encrypted_rotation_preserves_credentials_until_key_recovers(emulator):
-    _, endpoint, state = emulator()
+    _, endpoint, state = emulator(executable=os.environ.get("AWS_MOCK_MSK_BINARY"))
     api, arn = create(endpoint)
     endpoints, _ = active(api, arn)
     secret = create_secret(endpoint)
@@ -304,7 +303,7 @@ def test_unreadable_encrypted_rotation_preserves_credentials_until_key_recovers(
 def test_secret_association_requires_authenticated_listener(emulator):
     from test_msk_tls import cluster
     from botocore.exceptions import ClientError
-    _, endpoint, _ = emulator()
+    _, endpoint, _ = emulator(executable=os.environ.get("AWS_MOCK_MSK_BINARY"))
     api, arn, _, _, _ = cluster(endpoint)
     active(api, arn)
     secret = create_secret(endpoint)
@@ -318,7 +317,7 @@ def test_secret_association_requires_authenticated_listener(emulator):
 
 def test_native_username_rejection_preserves_working_rotation_credentials(emulator):
     import sqlite3
-    _, endpoint, database = emulator()
+    _, endpoint, database = emulator(executable=os.environ.get("AWS_MOCK_MSK_BINARY"))
     api, arn = create(endpoint)
     endpoints, _ = active(api, arn)
     secret = create_secret(endpoint)

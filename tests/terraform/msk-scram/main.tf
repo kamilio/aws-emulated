@@ -5,6 +5,10 @@ terraform {
   }
 }
 variable "endpoint" { type = string }
+variable "service_endpoints" {
+  type    = map(string)
+  default = {}
+}
 variable "environment" { default = "development" }
 variable "password" { default = "terraform-scram-password" }
 variable "username" { default = "terraform-user" }
@@ -16,11 +20,11 @@ provider "aws" {
   skip_metadata_api_check     = true
   skip_requesting_account_id  = true
   endpoints {
-    ec2            = var.endpoint
-    kafka          = var.endpoint
-    sts            = var.endpoint
-    kms            = var.endpoint
-    secretsmanager = var.endpoint
+    ec2            = lookup(var.service_endpoints, "ec2", var.endpoint)
+    kafka          = lookup(var.service_endpoints, "kafka", var.endpoint)
+    sts            = lookup(var.service_endpoints, "sts", var.endpoint)
+    kms            = lookup(var.service_endpoints, "kms", var.endpoint)
+    secretsmanager = lookup(var.service_endpoints, "secretsmanager", var.endpoint)
   }
   default_tags { tags = { ManagedBy = "Terraform" } }
 }

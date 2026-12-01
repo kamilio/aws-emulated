@@ -1,4 +1,5 @@
 import json
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -12,7 +13,7 @@ from test_msk_scram import authenticated, wait_access
 def test_terraform_scram_association_rotation_import_restart_and_destroy(emulator, tmp_path):
     terraform = shutil.which('terraform') or str(Path('.tools/terraform').resolve())
     if not Path(terraform).is_file(): pytest.skip('Terraform is required')
-    process, endpoint, state = emulator()
+    process, endpoint, state = emulator(executable=os.environ.get("AWS_MOCK_MSK_BINARY"))
     api = client('kafka', endpoint)
     work = tmp_path / 'terraform'
     shutil.copytree('tests/terraform/msk-scram', work)
@@ -41,7 +42,7 @@ def test_terraform_scram_association_rotation_import_restart_and_destroy(emulato
     wait_access(rotated)
     wait_access(config, False)
     assert 'No changes' in run('plan', '-detailed-exitcode', *variables)
-    process.kill(); process.wait(timeout=15); emulator()
+    process.kill(); process.wait(timeout=15); emulator(executable=os.environ.get("AWS_MOCK_MSK_BINARY"))
     assert active(api, arn)[0]['BootstrapBrokerStringSaslScram'] == endpoints['BootstrapBrokerStringSaslScram']
     wait_access(rotated)
     assert 'No changes' in run('plan', '-detailed-exitcode', *variables)

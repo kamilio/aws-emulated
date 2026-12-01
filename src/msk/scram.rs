@@ -45,19 +45,39 @@ fn brokers(app: &App, ctx: &Context, arn: &str) -> Result<Vec<Broker>, Error> {
     Ok(serde_json::from_str(&saved)?)
 }
 
-#[cfg(feature = "secretsmanager")]
-fn describe(app: &App, ctx: &Context, arn: &str) -> Result<Value, Error> {
-    aws_mock::secretsmanager::handle(&app.store, ctx, "DescribeSecret", &json!({"SecretId":arn}))
-}
-#[cfg(not(feature = "secretsmanager"))]
-fn describe(_app: &App, _ctx: &Context, _arn: &str) -> Result<Value, Error> {
-    Err(Error::unsupported(
-        "SCRAM secret synchronization requires Secrets Manager",
-    ))
+async fn secret_request(
+    app: &App,
+    ctx: &Context,
+    action: &str,
+    input: &Value,
+) -> Result<Value, Error> {
+    // Keep explicitly colocated modules authoritative, even when discovery is
+    // configured for unrelated services such as EC2 or Logs.
+    #[cfg(feature = "secretsmanager")]
+    {
+        aws_mock::secretsmanager::handle(&app.store, ctx, action, input)
+    }
+    #[cfg(not(feature = "secretsmanager"))]
+    {
+        let services = app.services.as_ref().ok_or_else(|| {
+            Error::unsupported("SCRAM secret synchronization requires Secrets Manager")
+        })?;
+        services
+            .json(
+                ctx,
+                "secretsmanager",
+                &format!("secretsmanager.{action}"),
+                input,
+            )
+            .await
+    }
 }
 
-#[cfg(all(feature = "secretsmanager", feature = "kms"))]
-fn credentials(
+async fn describe(app: &App, ctx: &Context, arn: &str) -> Result<Value, Error> {
+    secret_request(app, ctx, "DescribeSecret", &json!({"SecretId":arn})).await
+}
+
+async fn credentials(
     app: &App,
     ctx: &Context,
     secret: &Value,
@@ -66,7 +86,20 @@ fn credentials(
     let key = secret["KmsKeyId"]
         .as_str()
         .ok_or_else(|| bad("SCRAM secrets require a customer-managed symmetric KMS key"))?;
+    #[cfg(feature = "kms")]
     let key = aws_mock::kms::handle(&app.store, ctx, "DescribeKey", &json!({"KeyId":key}))?;
+    #[cfg(not(feature = "kms"))]
+    let key = app
+        .services
+        .as_ref()
+        .ok_or_else(|| Error::unsupported("SCRAM secret validation requires KMS"))?
+        .json(
+            ctx,
+            "kms",
+            "TrentService.DescribeKey",
+            &json!({"KeyId":key}),
+        )
+        .await?;
     if key["KeyMetadata"]["KeyManager"] != "CUSTOMER"
         || key["KeyMetadata"]["KeySpec"] != "SYMMETRIC_DEFAULT"
         || key["KeyMetadata"]["KeyUsage"] != "ENCRYPT_DECRYPT"
@@ -76,12 +109,13 @@ fn credentials(
         ));
     }
     let version = current_version(secret)?;
-    let value = aws_mock::secretsmanager::handle(
-        &app.store,
+    let value = secret_request(
+        app,
         ctx,
         "GetSecretValue",
         &json!({"SecretId":arn,"VersionId":version,"VersionStage":"AWSCURRENT"}),
-    )?;
+    )
+    .await?;
     let invalid = || {
         Error::new(
             "InvalidSecretArn",
@@ -116,16 +150,6 @@ fn credentials(
         username,
         password,
         required(&value, "VersionId")?.to_owned(),
-    ))
-}
-#[cfg(not(all(feature = "secretsmanager", feature = "kms")))]
-fn credentials(
-    _app: &App,
-    _ctx: &Context,
-    _secret: &Value,
-) -> Result<(String, String, String), Error> {
-    Err(Error::unsupported(
-        "SCRAM association requires Secrets Manager and KMS",
     ))
 }
 fn current_version(secret: &Value) -> Result<&str, Error> {
@@ -252,7 +276,7 @@ async fn synchronize(
         )?;
         return Ok(());
     }
-    let secret_info = match describe(app, ctx, secret) {
+    let secret_info = match describe(app, ctx, secret).await {
         Ok(value) if value.get("DeletedDate").is_none() => Some(value),
         Ok(_) => None,
         Err(error) if error.code == "ResourceNotFoundException" => None,
@@ -273,7 +297,9 @@ async fn synchronize(
     {
         return Ok(());
     }
-    let (username, password, version) = credentials(app, ctx, &secret_info)?;
+    let (username, password, version) = credentials(app, ctx, &secret_info).await?;
+    // DeleteCluster can mark the cluster while remote lookups are in flight.
+    self::brokers(app, ctx, cluster)?;
     if info["username"] != username {
         if info["revoked"] != true {
             info["previousUsername"] = info["username"].clone();
@@ -322,7 +348,10 @@ pub async fn batch(
             .ok_or_else(|| bad("Invalid secret ARN"))?;
     }
     let associating = action == "BatchAssociateScramSecret";
-    if associating && !cfg!(all(feature = "secretsmanager", feature = "kms")) {
+    if associating
+        && !cfg!(all(feature = "secretsmanager", feature = "kms"))
+        && app.services.is_none()
+    {
         return Err(Error::unsupported(
             "SCRAM association requires Secrets Manager and KMS",
         ));
@@ -336,7 +365,7 @@ pub async fn batch(
     let mut errors = Vec::new();
     for secret in secrets {
         let secret = secret.as_str().expect("validated ARN");
-        let prepared = (|| -> Result<(), Error> {
+        let prepared = async {
             let existing = association(app, arn, secret)?;
             if associating {
                 if !secret.starts_with(&prefix) {
@@ -353,11 +382,12 @@ pub async fn batch(
                         "The secret is being disassociated",
                     ));
                 }
-                let meta = describe(app, ctx, secret)?;
+                let meta = describe(app, ctx, secret).await?;
                 if meta["ARN"] != secret || meta.get("DeletedDate").is_some() {
                     return Err(Error::new("InvalidSecretArn", "The secret is unavailable"));
                 }
-                let (username, _, _) = credentials(app, ctx, &meta)?;
+                let (username, _, _) = credentials(app, ctx, &meta).await?;
+                self::brokers(app, ctx, arn)?;
                 if existing.is_none() {
                     let info = json!({"state":"ASSOCIATING","username":username,"versionId":null});
                     app.store.lock()?.execute(
@@ -373,7 +403,8 @@ pub async fn batch(
                 save(app, arn, secret, &info)?;
             }
             Ok(())
-        })();
+        }
+        .await;
         let result = match prepared {
             Ok(()) => synchronize(app, ctx, arn, secret, &brokers).await,
             Err(error) => Err(error),
