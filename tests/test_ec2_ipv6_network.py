@@ -74,6 +74,32 @@ def test_ipv6_guest_traffic_policy_address_changes_and_recovery(emulator, vm_too
             for guest in guests: wait_ipv6(session, guest, [guest['ipv6']])
             check_ipv6(session, guests)
             check_pair(guests)
+            table = ec2.describe_route_tables(Filters=[{'Name':'vpc-id','Values':[vpc['VpcId']]},{'Name':'association.main','Values':['true']}])['RouteTables'][0]['RouteTableId']
+            unused = ec2.create_network_interface(SubnetId=subnets[0])['NetworkInterface']['NetworkInterfaceId']
+            try:
+                ec2.replace_route(RouteTableId=table, DestinationIpv6CidrBlock=cidr, NetworkInterfaceId=unused)
+                if separate_subnets:
+                    assert 'error' in request(session, guests[0], '/probe?ip=' + guests[1]['ipv6'])
+                else:
+                    check_ipv6(session, guests)
+                ec2.replace_route(RouteTableId=table, DestinationIpv6CidrBlock=cidr, LocalTarget=True)
+                if separate_subnets:
+                    destination = str(networks[1])
+                    prefix = ec2.create_managed_prefix_list(PrefixListName='ipv6-traffic', AddressFamily='IPv6', MaxEntries=2, Entries=[{'Cidr':destination}])['PrefixList']['PrefixListId']
+                    ec2.create_route(RouteTableId=table, DestinationPrefixListId=prefix, NetworkInterfaceId=unused)
+                    assert 'error' in request(session, guests[0], '/probe?ip=' + guests[1]['ipv6'])
+                    ec2.create_route(RouteTableId=table, DestinationIpv6CidrBlock=destination, NetworkInterfaceId=guests[1]['NetworkInterfaces'][0]['NetworkInterfaceId'])
+                    check_ipv6(session, guests)
+                    ec2.delete_route(RouteTableId=table, DestinationIpv6CidrBlock=destination)
+                    assert 'error' in request(session, guests[0], '/probe?ip=' + guests[1]['ipv6'])
+                    ec2.modify_managed_prefix_list(PrefixListId=prefix, CurrentVersion=1, RemoveEntries=[{'Cidr':destination}], AddEntries=[{'Cidr':'2001:db8:ffff::/48'}])
+                    check_ipv6(session, guests)
+                    ec2.delete_route(RouteTableId=table, DestinationPrefixListId=prefix)
+                    ec2.delete_managed_prefix_list(PrefixListId=prefix)
+            finally:
+                ec2.replace_route(RouteTableId=table, DestinationIpv6CidrBlock=cidr, LocalTarget=True)
+                ec2.delete_network_interface(NetworkInterfaceId=unused)
+            check_ipv6(session, guests)
             # New connections obey live IPv6 permissions; IPv4 permissions cannot admit them.
             ec2.revoke_security_group_ingress(GroupId=group, IpPermissions=permissions)
             reply = request(session, guests[0], '/probe?ip=' + guests[1]['ipv6'])

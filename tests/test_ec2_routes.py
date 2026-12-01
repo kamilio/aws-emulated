@@ -23,8 +23,9 @@ def setup(ec2):
     return vpc, subnet, interface, table
 
 
-def routes(ec2, table):
-    return {route['DestinationCidrBlock']: route for route in ec2.describe_route_tables(RouteTableIds=[table])['RouteTables'][0]['Routes']}
+def routes(ec2, table, ipv6=False):
+    key = 'DestinationIpv6CidrBlock' if ipv6 else 'DestinationCidrBlock'
+    return {route[key]: route for route in ec2.describe_route_tables(RouteTableIds=[table])['RouteTables'][0]['Routes'] if key in route}
 
 
 def test_local_route_replacement_restore_blackhole_restart_and_delete(emulator):

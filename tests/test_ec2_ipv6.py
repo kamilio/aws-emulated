@@ -176,3 +176,71 @@ def test_larger_ipv6_subnet_ranges_and_duplicate_interface_addresses(emulator):
     interface=api.create_network_interface(SubnetId=subnet['SubnetId'],Ipv6Addresses=[{'Ipv6Address':ip}]*2)['NetworkInterface']
     assert interface['Ipv6Addresses']==[{'Ipv6Address':ip}]
     failure('InvalidSubnet.Conflict', api.create_subnet,VpcId=network['VpcId'],CidrBlock='10.94.2.0/24',Ipv6CidrBlock=str(next(cidr.subnets(new_prefix=64))))
+
+
+def test_ipv6_routes_canonicalize_replace_restore_and_preserve_atomicity(emulator):
+    process, endpoint, database = emulator(executable=os.environ.get('AWS_MOCK_EC2_BINARY'))
+    api = client(endpoint)
+    network = vpc(api); block = ipaddress.ip_network(ranges(network)[0]['Ipv6CidrBlock'])
+    subnet = api.create_subnet(VpcId=network['VpcId'], CidrBlock='10.94.1.0/24', Ipv6CidrBlock=str(subnet_range(network)))['Subnet']
+    interface = api.create_network_interface(SubnetId=subnet['SubnetId'])['NetworkInterface']['NetworkInterfaceId']
+    table = api.create_route_table(VpcId=network['VpcId'])['RouteTable']['RouteTableId']
+    gateway = api.create_internet_gateway()['InternetGateway']['InternetGatewayId']
+    api.attach_internet_gateway(InternetGatewayId=gateway, VpcId=network['VpcId'])
+    def routes():
+        return {r.get('DestinationIpv6CidrBlock', r.get('DestinationCidrBlock')):r for r in api.describe_route_tables(RouteTableIds=[table])['RouteTables'][0]['Routes']}
+    original = routes()
+    args = dict(RouteTableId=table, DestinationIpv6CidrBlock=str(block.network_address + 7)+'/56')
+    api.replace_route(**args, NetworkInterfaceId=interface)
+    assert routes()[str(block)] == {'DestinationIpv6CidrBlock':str(block), 'NetworkInterfaceId':interface, 'Origin':'CreateRouteTable', 'State':'active'}
+    failure('RouteAlreadyExists', api.create_route, **args, NetworkInterfaceId=interface)
+    failure('InvalidParameterValue', api.delete_route, **args)
+    failure('InvalidParameterValue', api.replace_route, **args, GatewayId=gateway)
+    for cidr in ['fd00:ec2::/32', 'fd00:ec2::254/128', str(block.network_address + 9)+'/128']:
+        failure('InvalidParameterValue', api.create_route, RouteTableId=table, DestinationIpv6CidrBlock=cidr, NetworkInterfaceId=interface)
+    failure('InvalidParameterValue', api.create_route, RouteTableId=table, DestinationIpv6CidrBlock='10.94.0.0/16', GatewayId=gateway)
+    failure('InvalidParameterValue', api.create_route, RouteTableId=table, DestinationCidrBlock='::/0', GatewayId=gateway)
+    subnet_cidr = str(subnet_range(network))
+    failure('InvalidParameterValue', api.create_route, RouteTableId=table, DestinationIpv6CidrBlock=subnet_cidr, GatewayId=gateway)
+    api.create_route(RouteTableId=table, DestinationIpv6CidrBlock=subnet_cidr, NetworkInterfaceId=interface)
+    api.create_route(RouteTableId=table, DestinationIpv6CidrBlock='::abcd/0', GatewayId=gateway)
+    assert routes()['::/0']['GatewayId'] == gateway
+    for name, value in [('route.destination-ipv6-cidr-block',subnet_cidr), ('route.destination-cidr-block','10.94.0.0/16')]:
+        assert [r['RouteTableId'] for r in api.describe_route_tables(RouteTableIds=[table], Filters=[{'Name':name,'Values':[value]}])['RouteTables']] == [table]
+    before = routes()
+    with sqlite3.connect(database) as db:
+        db.execute("CREATE TRIGGER reject_route BEFORE UPDATE ON ec2_resources WHEN NEW.kind='route-table' BEGIN SELECT RAISE(ABORT,'route rollback'); END")
+    failure('InternalError', api.replace_route, **args, LocalTarget=True)
+    assert routes() == before
+    with sqlite3.connect(database) as db: db.execute('DROP TRIGGER reject_route')
+    process.kill(); process.wait(timeout=15); emulator(executable=os.environ.get('AWS_MOCK_EC2_BINARY'))
+    assert routes() == before
+    api.delete_network_interface(NetworkInterfaceId=interface)
+    assert routes()[str(block)]['State'] == routes()[subnet_cidr]['State'] == 'blackhole'
+    api.replace_route(**args, LocalTarget=True)
+    assert routes()[str(block)] == original[str(block)]
+    for cidr in [subnet_cidr, '::/0']: api.delete_route(RouteTableId=table, DestinationIpv6CidrBlock=cidr)
+    assert routes() == original
+
+
+def test_ipv6_prefix_routes_validate_updates_and_retain_version_on_failure(emulator):
+    _, endpoint, database = emulator(executable=os.environ.get('AWS_MOCK_EC2_BINARY'))
+    api = client(endpoint)
+    network = vpc(api)
+    subnet = api.create_subnet(VpcId=network['VpcId'], CidrBlock='10.94.1.0/24', Ipv6CidrBlock=str(subnet_range(network)))['Subnet']['SubnetId']
+    interface = api.create_network_interface(SubnetId=subnet)['NetworkInterface']['NetworkInterfaceId']
+    table = api.create_route_table(VpcId=network['VpcId'])['RouteTable']['RouteTableId']
+    prefix = api.create_managed_prefix_list(PrefixListName='ipv6-routes', AddressFamily='IPv6', MaxEntries=4, Entries=[{'Cidr':'2001:db8:ffff::/48'}])['PrefixList']['PrefixListId']
+    api.create_route(RouteTableId=table, DestinationPrefixListId=prefix, NetworkInterfaceId=interface)
+    assert api.describe_route_tables(Filters=[{'Name':'route.destination-prefix-list-id','Values':[prefix]}])['RouteTables'][0]['RouteTableId'] == table
+    for cidr in ['fd00:ec2::/32', str(subnet_range(network).network_address + 9)+'/128']:
+        failure('InvalidParameterValue', api.modify_managed_prefix_list, PrefixListId=prefix, CurrentVersion=1, AddEntries=[{'Cidr':cidr}])
+        assert api.describe_managed_prefix_lists(PrefixListIds=[prefix])['PrefixLists'][0]['Version'] == 1
+    cidr = str(subnet_range(network))
+    api.modify_managed_prefix_list(PrefixListId=prefix, CurrentVersion=1, AddEntries=[{'Cidr':cidr}])
+    assert {e['Cidr'] for e in api.get_managed_prefix_list_entries(PrefixListId=prefix)['Entries']} == {'2001:db8:ffff::/48', cidr}
+    api.restore_managed_prefix_list_version(PrefixListId=prefix, CurrentVersion=2, PreviousVersion=1)
+    assert api.get_managed_prefix_list_entries(PrefixListId=prefix)['Entries'] == [{'Cidr':'2001:db8:ffff::/48'}]
+    failure('DependencyViolation', api.delete_managed_prefix_list, PrefixListId=prefix)
+    api.delete_route(RouteTableId=table, DestinationPrefixListId=prefix)
+    api.delete_managed_prefix_list(PrefixListId=prefix)

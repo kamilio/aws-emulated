@@ -31,7 +31,7 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use ipnet::Ipv4Net;
+use ipnet::{IpNet, Ipv4Net};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -120,24 +120,45 @@ fn validate_route_network(
     db: &Connection,
     ctx: &Context,
     table: &Value,
-    network: Ipv4Net,
+    network: IpNet,
     field: &str,
     local: bool,
 ) -> Result<(), Error> {
     let vpc = load(db, ctx, "vpc", text(table, "vpcId"))?;
-    let vpc_network = cidr(required(&vpc, "cidrBlock")?)?;
-    if network.prefix_len() >= 22
-        && Ipv4Net::new(std::net::Ipv4Addr::new(169, 254, 168, 0), 22)
-            .expect("reserved CIDR")
-            .contains(&network.network())
-    {
+    let vpc_networks = std::iter::once(required(&vpc, "cidrBlock")?)
+        .chain(
+            vpc["ipv6CidrBlockAssociationSet"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|a| a["ipv6CidrBlock"].as_str()),
+        )
+        .map(|cidr| {
+            cidr.parse::<IpNet>()
+                .map_err(|_| Error::internal("Invalid stored VPC CIDR"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let reserved: IpNet = match network {
+        IpNet::V4(_) => "169.254.168.0/22",
+        IpNet::V6(_) => "fd00:ec2::/32",
+    }
+    .parse()
+    .expect("reserved CIDR");
+    if network.prefix_len() >= reserved.prefix_len() && reserved.contains(&network.network()) {
         return Err(invalid("Route destination is reserved for AWS services"));
     }
-    let more_specific =
-        network.prefix_len() > vpc_network.prefix_len() && vpc_network.contains(&network.network());
+    let more_specific = vpc_networks
+        .iter()
+        .any(|vpc| network.prefix_len() > vpc.prefix_len() && vpc.contains(&network.network()));
     if more_specific
         && !list(db, ctx, "subnet")?.iter().any(|subnet| {
-            subnet["vpcId"] == table["vpcId"] && subnet["cidrBlock"] == network.to_string()
+            subnet["vpcId"] == table["vpcId"]
+                && (subnet["cidrBlock"] == network.to_string()
+                    || subnet["ipv6CidrBlockAssociationSet"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .any(|a| a["ipv6CidrBlock"] == network.to_string()))
         })
     {
         return Err(invalid(
@@ -1048,31 +1069,39 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
             {
                 return Err(invalid("Exactly one route destination is required"));
             }
-            if input.get("DestinationIpv6CidrBlock").is_some() {
-                return Err(Error::unsupported("IPv6 routes"));
-            }
             let (destination_key, destination, networks) =
                 if let Some(prefix) = input["DestinationPrefixListId"].as_str() {
-                    if prefix_lists::get(&tx, ctx, prefix)?["addressFamily"] != "IPv4" {
-                        return Err(Error::unsupported("IPv6 prefix-list routes"));
-                    }
                     let networks = prefix_lists::cidrs(&tx, ctx, prefix)?
                         .iter()
                         .map(|value| {
                             value
                                 .as_str()
                                 .unwrap_or_default()
-                                .parse::<Ipv4Net>()
+                                .parse::<IpNet>()
                                 .map_err(|_| invalid("Invalid prefix list CIDR"))
                         })
                         .collect::<Result<Vec<_>, _>>()?;
                     ("destinationPrefixListId", prefix.to_owned(), networks)
+                } else if let Some(cidr) = input["DestinationIpv6CidrBlock"].as_str() {
+                    let network = cidr
+                        .parse::<ipnet::Ipv6Net>()
+                        .map_err(|_| invalid("Invalid route destination IPv6 CIDR"))?
+                        .trunc();
+                    (
+                        "destinationIpv6CidrBlock",
+                        network.to_string(),
+                        vec![network.into()],
+                    )
                 } else {
                     let network = required(input, "DestinationCidrBlock")?
                         .parse::<Ipv4Net>()
                         .map_err(|_| invalid("Invalid route destination CIDR"))?
                         .trunc();
-                    ("destinationCidrBlock", network.to_string(), vec![network])
+                    (
+                        "destinationCidrBlock",
+                        network.to_string(),
+                        vec![network.into()],
+                    )
                 };
             let existing = table["routeSet"]
                 .as_array()
@@ -1600,6 +1629,15 @@ fn selected(
             "state" => "state",
             "owner-id" => "ownerId",
             "route-table-id" => "routeTableId",
+            "route.destination-cidr-block" if kind == "route-table" => {
+                "routeSet.destinationCidrBlock"
+            }
+            "route.destination-ipv6-cidr-block" if kind == "route-table" => {
+                "routeSet.destinationIpv6CidrBlock"
+            }
+            "route.destination-prefix-list-id" if kind == "route-table" => {
+                "routeSet.destinationPrefixListId"
+            }
             "network-acl-id" => "networkAclId",
             "is-egress" => "isEgress",
             "security-group-rule-id" => "securityGroupRuleId",
@@ -1680,6 +1718,13 @@ fn selected(
                         }
                         .to_owned()
                     })
+                    .collect()
+            } else if let Some(field) = key.strip_prefix("routeSet.") {
+                row["routeSet"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|route| route[field].as_str().map(str::to_owned))
                     .collect()
             } else if key == "ipv6AddressesSet.ipv6Address" {
                 row["ipv6AddressesSet"]

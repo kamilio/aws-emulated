@@ -379,8 +379,8 @@ pub(super) fn control(
                 };
                 for entry in &next {
                     let network = text(entry, "cidr")
-                        .parse::<Ipv4Net>()
-                        .map_err(|_| Error::unsupported("IPv6 prefix-list routes"))?;
+                        .parse::<IpNet>()
+                        .map_err(|_| invalid("Invalid prefix list CIDR"))?;
                     validate_route_network(db, ctx, &table, network, field, false)?;
                 }
             }
