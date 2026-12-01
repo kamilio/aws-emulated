@@ -710,6 +710,7 @@ pub fn missing(kind: &str, id: &str) -> Error {
         "network-acl" => "InvalidNetworkAclID.NotFound",
         "network-interface" => "InvalidNetworkInterfaceID.NotFound",
         "internet-gateway" => "InvalidInternetGatewayID.NotFound",
+        "egress-only-internet-gateway" => "InvalidGatewayID.NotFound",
         "instance" => "InvalidInstanceID.NotFound",
         "launch-template" => "InvalidLaunchTemplateId.NotFound",
         "volume" => "InvalidVolume.NotFound",

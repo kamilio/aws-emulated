@@ -11,6 +11,7 @@ mod acls;
 mod addresses;
 mod defaults;
 mod dhcp;
+mod egress;
 mod endpoints;
 pub(crate) mod instances;
 mod ipv6;
@@ -186,6 +187,7 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
         action if prefix_lists::handles(action) => prefix_lists::control(&tx, ctx, action, input),
         action if dhcp::handles(action) => dhcp::control(&tx, ctx, action, input),
         action if endpoints::handles(action) => endpoints::control(&tx, ctx, action, input),
+        action if egress::handles(action) => egress::control(&tx, ctx, action, input),
         action if peering::handles(action) => peering::control(&tx, ctx, action, input),
         action if nat::handles(action) => nat::control(&tx, ctx, action, input),
         action if addresses::handles(action) => addresses::control(&tx, ctx, action, input),
@@ -266,13 +268,16 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
                     "The VPC has dependent resources",
                 ));
             }
-            if list(&tx, ctx, "internet-gateway")?.iter().any(|gateway| {
-                gateway["attachmentSet"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .any(|a| a["vpcId"] == vpc)
-            }) || list(&tx, ctx, "route-table")?.iter().any(|table| {
+            if list(&tx, ctx, "internet-gateway")?
+                .into_iter()
+                .chain(list(&tx, ctx, "egress-only-internet-gateway")?)
+                .any(|gateway| {
+                    gateway["attachmentSet"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .any(|a| a["vpcId"] == vpc)
+                }) || list(&tx, ctx, "route-table")?.iter().any(|table| {
                 table["vpcId"] == vpc
                     && !table["associationSet"]
                         .as_array()
@@ -1190,6 +1195,24 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
                         peering::remote(ctx, &connection, text(&table, "vpcId"))?;
                         "vpcPeeringConnectionId"
                     }
+                    "EgressOnlyInternetGatewayId" => {
+                        if destination_key == "destinationCidrBlock"
+                            || (destination_key == "destinationPrefixListId"
+                                && prefix_lists::get(&tx, ctx, &destination)?["addressFamily"] != "IPv6")
+                        {
+                            return Err(invalid("Egress-only internet gateways require an IPv6 destination"));
+                        }
+                        let gateway = load(&tx, ctx, "egress-only-internet-gateway", target)?;
+                        if !gateway["attachmentSet"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .any(|a| a["vpcId"] == table["vpcId"] && a["state"] == "attached")
+                        {
+                            return Err(invalid("Egress-only internet gateway is not attached to this route table's VPC"));
+                        }
+                        "egressOnlyInternetGatewayId"
+                    }
                     "NatGatewayId" => {
                         let gateway = load(&tx, ctx, "natgateway", target)?;
                         if gateway["vpcId"] != table["vpcId"] || gateway["state"] != "available" {
@@ -1236,6 +1259,14 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
                                     vpc.as_str().unwrap_or_default(),
                                 )
                                 .is_ok()
+                        })
+                    } else if let Some(id) = route["egressOnlyInternetGatewayId"].as_str() {
+                        load(&tx, ctx, "egress-only-internet-gateway", id).is_ok_and(|g| {
+                            g["attachmentSet"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .any(|a| a["vpcId"] == vpc && a["state"] == "attached")
                         })
                     } else if let Some(id) = route["natGatewayId"].as_str() {
                         load(&tx, ctx, "natgateway", id).is_ok_and(|g| g["state"] == "available")
@@ -1485,6 +1516,11 @@ fn selected(
     let ids = values(input, id_prefix);
     let mut rows = if ids.is_empty() {
         list(db, ctx, kind)?
+    } else if kind == "egress-only-internet-gateway" {
+        list(db, ctx, kind)?
+            .into_iter()
+            .filter(|row| ids.iter().any(|id| row["egressOnlyInternetGatewayId"] == *id))
+            .collect()
     } else {
         ids.iter()
             .map(|id| load(db, ctx, kind, id))
@@ -1652,6 +1688,10 @@ fn selected(
             | "attachment.vpc-id"
             | "attachment.state" => name,
             "internet-gateway-id" => "internetGatewayId",
+            "egress-only-internet-gateway-id" if kind == "egress-only-internet-gateway" => {
+                "egressOnlyInternetGatewayId"
+            }
+            "tag-value" if kind == "egress-only-internet-gateway" => name,
             "tag-key" => "tag-key",
             _ if name.starts_with("tag:") => name,
             _ => {
@@ -2018,6 +2058,7 @@ fn kind_for_id(id: &str) -> Result<&'static str, Error> {
         ("acl-", "network-acl"),
         ("eni-", "network-interface"),
         ("igw-", "internet-gateway"),
+        ("eigw-", "egress-only-internet-gateway"),
         ("i-", "instance"),
         ("vol-", "volume"),
         ("snap-", "snapshot"),
