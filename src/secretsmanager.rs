@@ -1,4 +1,5 @@
 //! Persistent local Secrets Manager values, versions, and staging labels.
+mod password;
 mod replication;
 use crate::{Context, Error, Store};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -56,6 +57,9 @@ pub fn router(
 
 /// Handle a Secrets Manager JSON action within the selected local account and region.
 pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
+    if action == "GetRandomPassword" {
+        return password::generate(input);
+    }
     if input["BlockPublicPolicy"] == true {
         return Err(Error::unsupported(
             "Secrets Manager public-policy enforcement",
