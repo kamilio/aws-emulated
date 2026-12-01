@@ -671,6 +671,20 @@ impl Runtimes {
         {
             tracing::warn!(%error,"Lambda log delivery will retry");
         }
+        #[cfg(target_os = "linux")]
+        if let Some(native) = &runtime.native {
+            #[cfg(feature = "logs")]
+            let checkpoint = runtime
+                .source
+                .as_ref()
+                .and_then(|source| source.native_checkpoint().ok())
+                .unwrap_or(0);
+            #[cfg(not(feature = "logs"))]
+            let checkpoint = u64::MAX;
+            if let Err(error) = native.reclaim_logs(checkpoint) {
+                tracing::warn!(%error, "Could not reclaim delivered native Lambda log bytes");
+            }
+        }
         // A timeout leaves the runtime busy; never send the next event to it.
         if terminated {
             self.stop(slot.take().expect("runtime")).await;

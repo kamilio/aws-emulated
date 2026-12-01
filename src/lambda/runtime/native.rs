@@ -12,6 +12,8 @@ pub(super) struct Process {
     pid: std::sync::atomic::AtomicI32,
     pub directory: PathBuf,
     log_start: StdMutex<u64>,
+    #[cfg(target_os = "linux")]
+    reclaimed: StdMutex<u64>,
 }
 impl Process {
     pub async fn start(
@@ -189,6 +191,8 @@ impl Process {
                 pid: std::sync::atomic::AtomicI32::new(pid),
                 directory: directory.clone(),
                 log_start: StdMutex::new(0),
+                #[cfg(target_os = "linux")]
+                reclaimed: StdMutex::new(0),
             })
         })();
         if result.is_err() {
@@ -240,6 +244,40 @@ impl Process {
             Ok(bytes)
         })();
         result.unwrap_or_default()
+    }
+    // Called only after capturing this invocation's tail. Keep logical offsets
+    // stable for the append-only writer and the persisted delivery checkpoint.
+    #[cfg(target_os = "linux")]
+    pub fn reclaim_logs(&self, checkpoint: u64) -> Result<(), Error> {
+        use nix::fcntl::{FallocateFlags, fallocate};
+        let mut reclaimed = self.reclaimed.lock().expect("reclaimed log offset");
+        let end = checkpoint.saturating_sub(4096) & !4095;
+        if end.saturating_sub(*reclaimed) < 1024 * 1024 {
+            return Ok(());
+        }
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .open(self.directory.join("output.log"))
+            .map_err(io_error)?;
+        let end = end.min(
+            file.metadata()
+                .map_err(io_error)?
+                .len()
+                .saturating_sub(4096)
+                & !4095,
+        );
+        if end.saturating_sub(*reclaimed) < 1024 * 1024 {
+            return Ok(());
+        }
+        fallocate(
+            &file,
+            FallocateFlags::FALLOC_FL_PUNCH_HOLE | FallocateFlags::FALLOC_FL_KEEP_SIZE,
+            *reclaimed as i64,
+            (end - *reclaimed) as i64,
+        )
+        .map_err(|error| io_error(error.into()))?;
+        *reclaimed = end;
+        Ok(())
     }
     pub fn memory_used(&self) -> Option<u64> {
         let status = fs::read_to_string(format!(

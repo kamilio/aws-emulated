@@ -305,6 +305,14 @@ impl Source {
             }
         }
     }
+    #[cfg(all(feature = "lambda", target_os = "linux"))]
+    pub(crate) fn native_checkpoint(&self) -> Result<u64, Error> {
+        Ok(self.store.lock()?.query_row(
+            "SELECT COALESCE(json_extract(cursors,'$.offset'),0) FROM lambda_native_log_sources WHERE container=?1",
+            [&self.container],
+            |row| row.get::<_, i64>(0).map(|offset| offset.max(0) as u64),
+        )?)
+    }
     async fn snapshot(&self) -> Result<Bytes, Error> {
         // Preserve the Engine's multiplexed frames and timestamps without CLI text conversion.
         let (status, bytes) = crate::docker::request(
