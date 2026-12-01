@@ -69,13 +69,14 @@ def test_managed_credential_creation_rolls_back_with_instance(emulator, postgres
     api = client(endpoint); secrets = client(endpoint, 'secretsmanager'); kms = client(endpoint, 'kms')
     error('InvalidParameterValue', create, api=api, MasterUserPassword='conflicting-password')
     key = kms.create_key()['KeyMetadata']['KeyId']; kms.disable_key(KeyId=key)
+    aliases = kms.list_aliases()['Aliases']
     error('EncryptionFailure', create, api=api, MasterUserSecretKmsKeyId=key)
     with sqlite3.connect(state) as db:
         db.execute("CREATE TRIGGER fail_rds_creation BEFORE INSERT ON rds_resources WHEN NEW.kind='db' BEGIN SELECT RAISE(ABORT,'injected failure'); END")
     error('InternalError', create, api=api)
     assert not api.describe_db_instances()['DBInstances']
     assert not secrets.list_secrets()['SecretList']
-    assert not kms.list_aliases()['Aliases']
+    assert kms.list_aliases()['Aliases'] == aliases
     with sqlite3.connect(state) as db:
         assert db.execute('SELECT count(*) FROM secret_versions').fetchone()[0] == 0
         db.execute('DROP TRIGGER fail_rds_creation')

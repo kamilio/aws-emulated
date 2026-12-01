@@ -92,7 +92,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                 let mut secret = load(&tx, ctx, name)?;
                 active(&secret)?;
                 if let Some(token) = input["ClientRequestToken"].as_str()
-                    && versions(&tx, required(&secret, "ARN")?)?.contains_key(token)
+                    && load_version(&tx, required(&secret, "ARN")?, token)?.is_some()
                 {
                     return put_version(&tx, ctx, &mut secret, input);
                 }
@@ -265,7 +265,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                                 .ok_or_else(|| invalid("KmsKeyId must be a string"))?,
                         )?;
                         if secret["KmsKeyId"].as_str() != Some(&key) {
-                            let mut values = versions(&tx, &arn)?;
+                            let mut values = labeled_versions(&tx, &arn)?;
                             secret["KmsKeyId"] = json!(key);
                             for (id, version) in &mut values {
                                 if stages(version).iter().any(|stage| {
@@ -406,10 +406,12 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                     if to.is_none() && from.is_none() {
                         return Err(invalid("Supply MoveToVersionId or RemoveFromVersionId"));
                     }
-                    let mut values = versions(&tx, &arn)?;
+                    let mut values = labeled_versions(&tx, &arn)?;
                     for id in [to, from].into_iter().flatten() {
                         if !values.contains_key(id) {
-                            return Err(not_found("The requested secret version does not exist"));
+                            let version = load_version(&tx, &arn, id)?
+                                .ok_or_else(|| not_found("The requested secret version does not exist"))?;
+                            values.insert(id.to_owned(), version);
                         }
                     }
                     let owner = values
@@ -669,11 +671,9 @@ pub(crate) fn prepare_rds_rotation(
     }
     active(&secret)?;
     if let Some(id) = pending {
-        let values = versions(db, arn)?;
-        let version = values
-            .get(id)
+        let version = load_version(db, arn, id)?
             .ok_or_else(|| not_found("Pending RDS secret version is missing"))?;
-        let value = read_value(db, ctx, arn, id, version)?;
+        let value = read_value(db, ctx, arn, id, &version)?;
         let credentials: Value = serde_json::from_str(required(&value, "SecretString")?)?;
         if credentials["username"] != username {
             return Err(Error::internal(
@@ -712,7 +712,7 @@ pub(crate) fn finish_rds_rotation(
             "The secret is not owned by RDS",
         ));
     }
-    let mut values = versions(db, arn)?;
+    let mut values = labeled_versions(db, arn)?;
     if !values
         .get(id)
         .is_some_and(|v| stages(v).iter().any(|s| s == "AWSPENDING"))
@@ -786,6 +786,28 @@ fn save(db: &Connection, secret: &Value) -> Result<(), Error> {
 }
 fn identity(secret: &Value) -> Value {
     json!({"ARN":secret["ARN"],"Name":secret["Name"]})
+}
+fn load_version(db: &Connection, arn: &str, id: &str) -> Result<Option<Value>, Error> {
+    let document: Option<String> = db.query_row(
+        "SELECT document FROM secret_versions WHERE arn=?1 AND id=?2",
+        params![arn, id], |row| row.get(0),
+    ).optional()?;
+    document.map(|document| serde_json::from_str(&document).map_err(Into::into)).transpose()
+}
+fn labeled_versions(db: &Connection, arn: &str) -> Result<BTreeMap<String, Value>, Error> {
+    let mut statement = db.prepare(
+        "SELECT id,document FROM secret_versions INDEXED BY secret_versions_labeled
+         WHERE arn=?1 AND json_array_length(document,'$.VersionStages')>0 ORDER BY id",
+    )?;
+    let rows = statement.query_map([arn], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    let mut versions = BTreeMap::new();
+    for row in rows {
+        let (id, document) = row?;
+        versions.insert(id, serde_json::from_str(&document)?);
+    }
+    Ok(versions)
 }
 fn versions(db: &Connection, arn: &str) -> Result<BTreeMap<String, Value>, Error> {
     let mut statement =
@@ -882,7 +904,12 @@ fn put_version(
         ));
     }
     let arn = required(secret, "ARN")?;
-    let mut values = versions(db, arn)?;
+    let mut values = labeled_versions(db, arn)?;
+    if !values.contains_key(&id)
+        && let Some(existing) = load_version(db, arn, &id)?
+    {
+        values.insert(id.clone(), existing);
+    }
     if let Some(existing) = values.get(&id) {
         let existing = read_value(db, ctx, arn, &id, existing)?;
         if existing.get("SecretString") != string || existing.get("SecretBinary") != binary {

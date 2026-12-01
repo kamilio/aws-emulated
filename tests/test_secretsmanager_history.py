@@ -83,3 +83,31 @@ def test_indexed_deletion_cleanup_preserves_active_restored_and_future_secrets(e
         assert db.execute('SELECT count(*) FROM secret_versions').fetchone()[0] == 3
     api.restore_secret(SecretId='future')
     assert api.get_secret_value(SecretId='future')['SecretString'] == 'future'
+
+
+def test_version_mutations_do_not_rewrite_unrelated_deprecated_values(emulator):
+    _, endpoint, state = emulator(executable=os.environ.get('AWS_MOCK_SECRETS_BINARY'))
+    api = client(endpoint, 'secretsmanager')
+    first = api.create_secret(Name='bounded-writes', SecretString='initial')
+    arn = first['ARN']
+    untouched, promoted = '0' * 32, '1' * 32
+    original = json.dumps({'SecretString': 'historical', 'VersionStages': [], 'CreatedDate': 1700000000})
+    with sqlite3.connect(state) as db:
+        db.executemany('INSERT INTO secret_versions(arn,id,document) VALUES(?,?,?)',
+                       [(arn, version, original) for version in [untouched, promoted]])
+        db.execute("CREATE TRIGGER reject_unrelated_history BEFORE UPDATE ON secret_versions WHEN OLD.id='" + untouched + "' BEGIN SELECT RAISE(ABORT,'rewrote unrelated deprecated version'); END")
+    second = api.put_secret_value(SecretId=arn, SecretString='second')
+    third = api.put_secret_value(SecretId=arn, SecretString='third')
+    # Idempotent tokens still find a version after its last stage is removed.
+    assert api.put_secret_value(SecretId=arn, SecretString='initial', ClientRequestToken=first['VersionId'])['VersionId'] == first['VersionId']
+    assert api.create_secret(Name='bounded-writes', SecretString='initial', ClientRequestToken=first['VersionId'])['VersionId'] == first['VersionId']
+    error('ResourceExistsException', api.put_secret_value, SecretId=arn, SecretString='changed historical data', ClientRequestToken=first['VersionId'])
+    api.update_secret_version_stage(SecretId=arn, VersionStage='AWSCURRENT', MoveToVersionId=promoted, RemoveFromVersionId=third['VersionId'])
+    assert api.get_secret_value(SecretId=arn)['SecretString'] == 'historical'
+    assert api.get_secret_value(SecretId=arn, VersionStage='AWSPREVIOUS')['VersionId'] == third['VersionId']
+    api.update_secret(SecretId=arn, SecretString='updated')
+    assert api.get_secret_value(SecretId=arn)['SecretString'] == 'updated'
+    assert api.get_secret_value(SecretId=arn, VersionStage='AWSPREVIOUS')['VersionId'] == promoted
+    assert api.get_secret_value(SecretId=arn, VersionId=second['VersionId'])['SecretString'] == 'second'
+    with sqlite3.connect(state) as db:
+        assert db.execute('SELECT document FROM secret_versions WHERE arn=? AND id=?', [arn, untouched]).fetchone()[0] == original
