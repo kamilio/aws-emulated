@@ -1,5 +1,6 @@
 //! Persistent local IAM identities, policies, groups, and instance profiles.
 mod entities;
+mod certificates;
 mod oidc;
 mod policies;
 mod service_linked;
@@ -20,6 +21,9 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
     let tx = db.transaction()?;
     service_linked::guard(&tx, ctx, action, input)?;
     let result = match action {
+        "UploadServerCertificate" | "GetServerCertificate" | "ListServerCertificates"
+        | "UpdateServerCertificate" | "DeleteServerCertificate" | "TagServerCertificate"
+        | "UntagServerCertificate" | "ListServerCertificateTags" => certificates::handle(&tx, ctx, action, input)?,
         "CreateOpenIDConnectProvider"
         | "GetOpenIDConnectProvider"
         | "ListOpenIDConnectProviders"

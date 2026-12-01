@@ -1,3 +1,4 @@
+use rusqlite::OptionalExtension;
 use super::*;
 use tokio_rustls::rustls::{
     self, ServerConfig, SupportedCipherSuite, SupportedProtocolVersion,
@@ -77,11 +78,22 @@ pub(super) fn policies(ctx: &Context, input: &Value) -> Result<Value, Error> {
     page(ctx, "DescribeSSLPolicies", input, "SslPolicies", rows)
 }
 fn identity(db: &Connection, ctx: &Context, arn: &str) -> Result<CertifiedKey, Error> {
+    let missing = || Error::new("CertificateNotFound", "The specified certificate does not exist.");
+    if arn.starts_with(&format!("arn:{}:iam::{}:server-certificate/", ctx.partition(), ctx.account)) {
+        let exists: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='iam_resources')", [], |row| row.get(0))?;
+        if !exists { return Err(missing()); }
+        let row: Option<String> = db.query_row("SELECT document FROM iam_resources WHERE account=?1 AND partition=?2 AND kind='ServerCertificate' AND name=?3", params![ctx.account, ctx.partition(), arn.rsplit('/').next().unwrap_or_default()], |row| row.get(0)).optional()?;
+        let document: Value = serde_json::from_str(&row.ok_or_else(missing)?)?;
+        if document["ServerCertificateMetadata"]["Arn"] != arn { return Err(missing()); }
+        let key = aws_mock::acm::certified_key(&document["Material"])
+            .map_err(|e| Error::new("UnsupportedCertificate", e.message))?;
+        let (_, leaf) = X509Certificate::from_der(&key.cert[0])
+            .map_err(|_| Error::new("UnsupportedCertificate", "Invalid stored certificate"))?;
+        if !leaf.validity().is_valid() { return Err(Error::new("UnsupportedCertificate", "Certificate is expired or not yet valid")); }
+        return Ok(key);
+    }
     aws_mock::acm::identity(db, ctx, arn).map_err(|e| match e.code.as_str() {
-        "ResourceNotFoundException" => Error::new(
-            "CertificateNotFound",
-            "ACM certificate does not exist in this account and region",
-        ),
+        "ResourceNotFoundException" => missing(),
         "ValidationException" => Error::new("UnsupportedCertificate", e.message),
         _ => e,
     })
@@ -141,7 +153,7 @@ pub(super) fn validate(
         listener["Certificates"] = json!(updated);
     }
     if list(listener, "Certificates").is_empty() {
-        return Err(invalid("A TLS listener requires a default certificate"));
+        return Err(Error::new("InvalidConfigurationRequest", "A TLS listener requires a default certificate"));
     }
     if let Some(policy) = input.get("SslPolicy") {
         listener["SslPolicy"] = policy.clone()

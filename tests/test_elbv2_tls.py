@@ -148,7 +148,7 @@ def test_tls_http2_forwarded_headers_redirects_and_protocol_switch(emulator):
     with socket.create_connection((address,port),timeout=5) as stream:
         stream.sendall(b'GET / HTTP/1.1\r\nHost: app.local\r\nConnection: close\r\n\r\n')
         assert b'200 OK' in stream.recv(65536)
-    error('ValidationError', api.modify_listener, ListenerArn=lid, Protocol='HTTPS')
+    error('InvalidConfigurationRequest', api.modify_listener, ListenerArn=lid, Protocol='HTTPS')
     assert api.describe_listeners(ListenerArns=[lid])['Listeners'][0]['Protocol'] == 'HTTP'
 
 

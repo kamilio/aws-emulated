@@ -1,3 +1,4 @@
+use tokio_rustls::rustls::pki_types::{PrivateKeyDer, pem::PemObject};
 use super::*;
 use rand::RngCore;
 

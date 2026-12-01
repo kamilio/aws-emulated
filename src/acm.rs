@@ -9,10 +9,7 @@ use base64::{
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use tokio_rustls::rustls::{
-    self,
-    pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
-};
+use tokio_rustls::rustls;
 use x509_parser::{prelude::*, public_key::PublicKey};
 
 fn invalid(message: impl Into<String>) -> Error {
@@ -39,30 +36,8 @@ fn blob(input: &Value, key: &str, max: usize) -> Result<String, Error> {
     }
     String::from_utf8(bytes).map_err(|_| invalid(format!("{key} must be PEM encoded")))
 }
-fn certificates(pem: &str) -> Result<Vec<CertificateDer<'static>>, Error> {
-    let certs = CertificateDer::pem_slice_iter(pem.as_bytes())
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| invalid("Invalid PEM certificate"))?;
-    if certs.is_empty() {
-        return Err(invalid("Missing PEM certificate"));
-    }
-    Ok(certs)
-}
-/// Parse and match the private key to its leaf certificate. The chain is in TLS order.
-pub fn certified_key(material: &Value) -> Result<rustls::sign::CertifiedKey, Error> {
-    let mut certs = certificates(required(material, "Certificate")?)?;
-    if let Some(chain) = material["CertificateChain"].as_str() {
-        certs.extend(certificates(chain)?)
-    }
-    let key = PrivateKeyDer::from_pem_slice(required(material, "PrivateKey")?.as_bytes())
-        .map_err(|_| invalid("Invalid or encrypted private key"))?;
-    let provider = rustls::crypto::ring::default_provider();
-    let key = rustls::sign::CertifiedKey::from_der(certs, key, &provider)
-        .map_err(|_| invalid("Invalid private key or certificate/key mismatch"))?;
-    key.keys_match()
-        .map_err(|_| invalid("Certificate and private key do not match"))?;
-    Ok(key)
-}
+use crate::certificates::certificates;
+pub use crate::certificates::certified_key;
 fn metadata(material: &Value) -> Result<Value, Error> {
     let key = certified_key(material)?;
     if certificates(required(material, "Certificate")?)?.len() != 1 {
