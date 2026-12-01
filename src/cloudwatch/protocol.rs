@@ -146,6 +146,7 @@ pub fn query(form: &BTreeMap<String, String>) -> Result<Value, Error> {
                     | "Maximum"
                     | "MaxDatapoints"
                     | "MaxRecords"
+                    | "MaxResults"
                     | "EvaluationPeriods"
                     | "DatapointsToAlarm"
                     | "Threshold"
@@ -168,7 +169,10 @@ pub fn query(form: &BTreeMap<String, String>) -> Result<Value, Error> {
                 .ok_or_else(|| invalid(format!("Invalid {leaf}")))?
         } else if matches!(
             leaf,
-            "ReturnData" | "IncludeLinkedAccounts" | "ActionsEnabled"
+            "ReturnData"
+                | "IncludeLinkedAccounts"
+                | "IncludeLinkedAccountsMetrics"
+                | "ActionsEnabled"
         ) {
             match value.as_str() {
                 "true" => json!(true),
@@ -227,7 +231,12 @@ pub fn query_timestamps(mut value: Value) -> Value {
         match value {
             Value::Object(map) => {
                 for (key, value) in map {
-                    if key.ends_with("Timestamp") || key == "LastModified" {
+                    if key.ends_with("Timestamp")
+                        || matches!(
+                            key.as_str(),
+                            "LastModified" | "CreationDate" | "LastUpdateDate"
+                        )
+                    {
                         timestamp(value);
                     } else if key == "Timestamps" {
                         if let Some(array) = value.as_array_mut() {

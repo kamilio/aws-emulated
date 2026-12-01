@@ -9,6 +9,7 @@ pub mod alarms;
 pub mod cbor;
 mod dashboards;
 mod protocol;
+mod streams;
 pub use protocol::{is_query_get, query, query_get, query_timestamps};
 
 const STATISTICS: [&str; 5] = ["Average", "Sum", "Minimum", "Maximum", "SampleCount"];
@@ -126,6 +127,16 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
         | "DisableAlarmActions"
         | "SetAlarmState"
         | "DescribeAlarmHistory" => alarms::handle(&tx, ctx, action, input),
+        "PutMetricStream" | "GetMetricStream" | "ListMetricStreams" | "DeleteMetricStream"
+        | "StartMetricStreams" | "StopMetricStreams" => streams::handle(&tx, ctx, action, input),
+        "TagResource" | "UntagResource" | "ListTagsForResource"
+            if input["ResourceARN"]
+                .as_str()
+                .and_then(|arn| arn.splitn(6, ':').nth(5))
+                .is_some_and(|resource| resource.starts_with("metric-stream/")) =>
+        {
+            streams::handle(&tx, ctx, action, input)
+        }
         "TagResource" | "UntagResource" | "ListTagsForResource"
             if input["ResourceARN"]
                 .as_str()

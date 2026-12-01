@@ -1042,6 +1042,11 @@ impl Store {
                 maximum REAL NOT NULL
             );
             CREATE INDEX IF NOT EXISTS cloudwatch_samples_time ON cloudwatch_samples(metric,timestamp);
+            CREATE TABLE IF NOT EXISTS cloudwatch_metric_streams (
+                account TEXT NOT NULL, region TEXT NOT NULL, name TEXT NOT NULL,
+                document TEXT NOT NULL, tags TEXT NOT NULL,
+                PRIMARY KEY(account,region,name)
+            );
             CREATE TABLE IF NOT EXISTS cloudwatch_dashboards (
                 account TEXT NOT NULL,
                 partition TEXT NOT NULL,

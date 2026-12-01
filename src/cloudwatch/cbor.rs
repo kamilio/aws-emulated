@@ -110,7 +110,10 @@ fn encode(value: Value, timestamp: bool) -> Result<Cbor, Error> {
             map.into_iter()
                 .map(|(key, value)| {
                     let timestamp = key.ends_with("Timestamp")
-                        || matches!(key.as_str(), "Timestamps" | "LastModified");
+                        || matches!(
+                            key.as_str(),
+                            "Timestamps" | "LastModified" | "CreationDate" | "LastUpdateDate"
+                        );
                     Ok((Cbor::Text(key), encode(value, timestamp)?))
                 })
                 .collect::<Result<_, Error>>()?,
