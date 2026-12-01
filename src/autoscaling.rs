@@ -126,10 +126,20 @@ fn paginate(
         if cursor["scope"] != scope {
             return Err(invalid("Invalid NextToken"));
         }
-        cursor["offset"]
-            .as_u64()
-            .and_then(|v| usize::try_from(v).ok())
-            .ok_or_else(|| invalid("Invalid NextToken"))?
+        if action == "DescribeTags" && cursor.get("after").is_some() {
+            let Some([group, key]) = cursor["after"].as_array().map(Vec::as_slice) else {
+                return Err(invalid("Invalid NextToken"));
+            };
+            let group = group.as_str().ok_or_else(|| invalid("Invalid NextToken"))?;
+            let key = key.as_str().ok_or_else(|| invalid("Invalid NextToken"))?;
+            rows.partition_point(|tag| (text(tag, "ResourceId"), text(tag, "Key")) <= (group, key))
+        } else {
+            // Keep accepting tokens issued before tag pagination used a stable cursor.
+            cursor["offset"]
+                .as_u64()
+                .and_then(|v| usize::try_from(v).ok())
+                .ok_or_else(|| invalid("Invalid NextToken"))?
+        }
     } else {
         0
     };
@@ -139,8 +149,12 @@ fn paginate(
     let end = offset.saturating_add(limit).min(rows.len());
     let mut result = json!({key:rows[offset..end]});
     if end < rows.len() {
-        result["NextToken"] =
-            json!(URL_SAFE_NO_PAD.encode(json!({"scope":scope,"offset":end}).to_string()));
+        let cursor = if action == "DescribeTags" {
+            json!({"scope":scope,"after":[rows[end - 1]["ResourceId"], rows[end - 1]["Key"]]})
+        } else {
+            json!({"scope":scope,"offset":end})
+        };
+        result["NextToken"] = json!(URL_SAFE_NO_PAD.encode(cursor.to_string()));
     }
     Ok(result)
 }

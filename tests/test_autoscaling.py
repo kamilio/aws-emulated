@@ -209,3 +209,33 @@ def test_describe_tags_filters_pagination_isolation_and_restart(emulator):
     wait_for(lambda:api.describe_auto_scaling_groups()['AutoScalingGroups'],lambda rows:not rows)
     assert api.describe_tags()['Tags']==[]
     ec2.delete_launch_template(LaunchTemplateId=template);ec2.delete_subnet(SubnetId=subnet);ec2.delete_vpc(VpcId=vpc)
+
+
+def test_tag_pagination_resumes_after_deleted_tags_and_groups(emulator):
+    process, endpoint, _ = emulator()
+    ec2 = ec2_client(endpoint); api = client(endpoint)
+    vpc, subnet, template = network(ec2)
+    for name in ['first-group', 'second-group']:
+        api.create_auto_scaling_group(AutoScalingGroupName=name, MinSize=0, MaxSize=0,
+            DesiredCapacity=0, VPCZoneIdentifier=subnet, LaunchTemplate={'LaunchTemplateId':template},
+            Tags=[{'Key':key, 'Value':'local', 'PropagateAtLaunch':False} for key in ['A', 'B']])
+    filters = [{'Name':'value', 'Values':['local']}]
+    first = api.describe_tags(MaxRecords=1, Filters=filters)
+    assert [(tag['ResourceId'], tag['Key']) for tag in first['Tags']] == [('first-group', 'A')]
+    api.delete_tags(Tags=[{'ResourceId':'first-group', 'ResourceType':'auto-scaling-group', 'Key':'A'}])
+    process.kill(); process.wait(timeout=10); emulator()
+    second = api.describe_tags(MaxRecords=1, Filters=filters, NextToken=first['NextToken'])
+    assert [(tag['ResourceId'], tag['Key']) for tag in second['Tags']] == [('first-group', 'B')]
+    # A new tag before the cursor must not repeat the tag on the previous page.
+    api.create_or_update_tags(Tags=[{'ResourceId':'first-group', 'ResourceType':'auto-scaling-group', 'Key':'0', 'Value':'local', 'PropagateAtLaunch':False}])
+    after_insert = api.describe_tags(MaxRecords=1, Filters=filters, NextToken=second['NextToken'])
+    assert [(tag['ResourceId'], tag['Key']) for tag in after_insert['Tags']] == [('second-group', 'A')]
+    api.delete_auto_scaling_group(AutoScalingGroupName='first-group', ForceDelete=True)
+    wait_for(lambda:api.describe_auto_scaling_groups(AutoScalingGroupNames=['first-group'])['AutoScalingGroups'], lambda rows:not rows)
+    final = api.describe_tags(MaxRecords=2, Filters=filters, NextToken=second['NextToken'])
+    assert [(tag['ResourceId'], tag['Key']) for tag in final['Tags']] == [('second-group', 'A'), ('second-group', 'B')]
+    assert 'NextToken' not in final
+    api.delete_auto_scaling_group(AutoScalingGroupName='second-group', ForceDelete=True)
+    wait_for(lambda:api.describe_auto_scaling_groups()['AutoScalingGroups'], lambda rows:not rows)
+    assert api.describe_tags(Filters=filters, NextToken=second['NextToken'])['Tags'] == []
+    ec2.delete_launch_template(LaunchTemplateId=template); ec2.delete_subnet(SubnetId=subnet); ec2.delete_vpc(VpcId=vpc)
