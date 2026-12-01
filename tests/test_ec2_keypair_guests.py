@@ -31,9 +31,11 @@ def wait_ssh(private, address, api, iid):
     raise AssertionError((result.stderr, api.get_console_output(InstanceId=iid)))
 
 
-@pytest.mark.parametrize('template', [False, True])
-def test_key_pair_guest_login_metadata_snapshot_and_restart(emulator, vm_tools, tmp_path, template):
+@pytest.mark.parametrize('template,key_type,key_format', [(False,'rsa','pem'), (True,'ed25519','pem'), (False,'rsa','ppk'), (False,'ed25519','ppk')])
+def test_key_pair_guest_login_metadata_snapshot_and_restart(emulator, vm_tools, tmp_path, template, key_type, key_format):
     if not shutil.which('ssh'): pytest.skip('OpenSSH client is required')
+    puttygen = os.environ.get('AWS_MOCK_PUTTYGEN') or shutil.which('puttygen') or str(Path('.tools/putty/usr/bin/puttygen').resolve())
+    if key_format == 'ppk' and not Path(puttygen).is_file(): pytest.skip('PuTTYgen is required')
     qemu, qemu_img, image = vm_tools
     binary = os.environ.get('AWS_MOCK_EC2_BINARY')
     process, endpoint, _ = emulator('--qemu', qemu, '--qemu-img', qemu_img, '--ec2-image', f'{AMI}={image}', executable=binary)
@@ -45,8 +47,13 @@ def test_key_pair_guest_login_metadata_snapshot_and_restart(emulator, vm_tools, 
         api.import_key_pair(KeyName='guest-login', PublicKeyMaterial=public)
         private.write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.OpenSSH, serialization.NoEncryption()))
     else:
-        created = api.create_key_pair(KeyName='guest-login')
-        private.write_text(created['KeyMaterial'])
+        created = api.create_key_pair(KeyName='guest-login', KeyType=key_type, KeyFormat=key_format)
+        if key_format == 'ppk':
+            ppk = tmp_path/'identity.ppk'; ppk.write_text(created['KeyMaterial']); ppk.chmod(0o600)
+            converted = subprocess.run([puttygen,str(ppk),'-O','private-openssh-new','-o',str(private)],capture_output=True,text=True,timeout=10)
+            assert converted.returncode == 0, converted.stderr
+        else:
+            private.write_text(created['KeyMaterial'])
         public = api.describe_key_pairs(KeyNames=['guest-login'], IncludePublicKey=True)['KeyPairs'][0]['PublicKey'].encode()
     private.chmod(0o600)
     vpc = api.create_vpc(CidrBlock='10.112.0.0/16')['Vpc']['VpcId']

@@ -1,5 +1,9 @@
 import base64
 import hashlib
+import hmac
+import shutil
+import subprocess
+from pathlib import Path
 import os
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
@@ -34,6 +38,41 @@ def colon_digest(algorithm, data):
     return ':'.join(f'{b:02x}' for b in algorithm(data).digest())
 
 
+def load_ppk(material, comment):
+    lines = iter(material.decode().splitlines())
+    algorithm = next(lines).removeprefix('PuTTY-User-Key-File-2: ')
+    assert algorithm in ('ssh-rsa', 'ssh-ed25519')
+    assert next(lines) == 'Encryption: none'
+    assert next(lines) == 'Comment: '+comment
+    blobs = []
+    for header in ('Public-Lines', 'Private-Lines'):
+        count = int(next(lines).removeprefix(header+': '))
+        rows = [next(lines) for _ in range(count)]
+        assert all(len(row) == 64 for row in rows[:-1]) and 0 < len(rows[-1]) <= 64
+        blobs.append(base64.b64decode(''.join(rows), validate=True))
+    public, private = blobs
+    payload = b''.join(len(field).to_bytes(4, 'big')+field for field in (algorithm.encode(), b'none', comment.encode(), public, private))
+    expected = hmac.new(hashlib.sha1(b'putty-private-key-file-mac-key').digest(), payload, hashlib.sha1).hexdigest()
+    assert next(lines) == 'Private-MAC: '+expected
+    assert list(lines) == [] and material.endswith(b'\n')
+    fields = []
+    while private:
+        length = int.from_bytes(private[:4], 'big')
+        assert length <= len(private)-4
+        fields.append(private[4:4+length]); private = private[4+length:]
+    if algorithm == 'ssh-rsa':
+        assert len(fields) == 4
+        d, p, q, iqmp = [int.from_bytes(field, 'big', signed=True) for field in fields]
+        assert p > q and all(value > 0 for value in (d, p, q, iqmp))
+        pub = serialization.load_ssh_public_key(algorithm.encode()+b' '+base64.b64encode(public)).public_numbers()
+        key = rsa.RSAPrivateNumbers(p, q, d, rsa.rsa_crt_dmp1(d,p), rsa.rsa_crt_dmq1(d,q), iqmp, pub).private_key()
+    else:
+        assert len(fields) == 1 and len(fields[0]) == 32
+        key = ed25519.Ed25519PrivateKey.from_private_bytes(fields[0])
+    assert public_key(key).split()[1] == base64.b64encode(public)
+    return key
+
+
 @pytest.mark.parametrize('kind,form', [('rsa','openssh'), ('rsa','pem'), ('rsa','der'), ('rsa','rfc4716'), ('ed25519','openssh')])
 def test_import_formats_fingerprints_and_public_key(api, keys, kind, form, name):
     client, _, _, _ = api; ec2 = client(); key = keys[kind]; public = public_key(key)
@@ -57,18 +96,21 @@ def test_import_formats_fingerprints_and_public_key(api, keys, kind, form, name)
 
 
 @pytest.mark.parametrize('kind', ['rsa','ed25519'])
-def test_created_key_is_usable_private_material_is_returned_once_and_restart_keeps_public(api, emulator, kind, name):
+@pytest.mark.parametrize('form', ['pem','ppk'])
+def test_created_key_is_usable_private_material_is_returned_once_and_restart_keeps_public(api, emulator, kind, form, name):
     client, process, database, binary = api; ec2 = client()
-    created = ec2.create_key_pair(KeyName=name, KeyType=kind)
+    created = ec2.create_key_pair(KeyName=name, KeyType=kind, KeyFormat=form)
     material = created['KeyMaterial'].encode()
-    private = serialization.load_pem_private_key(material, password=None) if kind == 'rsa' else serialization.load_ssh_private_key(material, password=None)
+    private = load_ppk(material, name) if form == 'ppk' else serialization.load_pem_private_key(material, password=None) if kind == 'rsa' else serialization.load_ssh_private_key(material, password=None)
     public = public_key(private)
     expected = colon_digest(hashlib.sha1, private.private_bytes(serialization.Encoding.DER, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())) if kind == 'rsa' else base64.b64encode(hashlib.sha256(base64.b64decode(public.split()[1])).digest()).decode()
     assert created['KeyFingerprint'] == expected
-    if kind == 'rsa': assert private.key_size == 2048 and material.startswith(b'-----BEGIN RSA PRIVATE KEY-----')
+    if kind == 'rsa':
+        assert private.key_size == 2048
+        if form == 'pem': assert material.startswith(b'-----BEGIN RSA PRIVATE KEY-----')
     with sqlite3.connect(database) as db:
         stored = db.execute("SELECT document FROM ec2_resources WHERE kind='key-pair'").fetchone()[0]
-        assert 'PRIVATE KEY' not in stored and 'keyMaterial' not in stored and material.decode() not in stored
+        assert 'PRIVATE KEY' not in stored and 'PuTTY' not in stored and 'keyMaterial' not in stored and material.decode() not in stored
     process.kill(); process.wait(timeout=10); emulator(executable=binary)
     record = ec2.describe_key_pairs(KeyNames=[name], IncludePublicKey=True)['KeyPairs'][0]
     assert record['PublicKey'].encode() == public and record['KeyFingerprint'] == expected
@@ -117,7 +159,7 @@ def test_invalid_imports_and_names_leave_no_key_pairs(api, keys, name):
     for value in ['leading ', ' trailing', 'non-ascii-λ', 'x'*256, 'line\nbreak']:
         with pytest.raises(ClientError) as error: ec2.import_key_pair(KeyName=value, PublicKeyMaterial=public)
         assert error.value.response['Error']['Code'] == 'InvalidParameterValue'
-    for arguments in [{'KeyType':'ecdsa'},{'KeyFormat':'ppk'}]:
+    for arguments in [{'KeyType':'ecdsa'},{'KeyFormat':'invalid'},{'KeyFormat':'PPK'}]:
         with pytest.raises(ClientError): ec2.create_key_pair(KeyName=name, **arguments)
     assert ec2.describe_key_pairs()['KeyPairs'] == []
 
@@ -181,3 +223,24 @@ def test_selectors_validate_before_lookup_and_failed_deletes_preserve_keys(api, 
     assert error.value.response['Error']['Code'] == 'MissingParameter'
     assert api.describe_key_pairs(KeyNames=[name])['KeyPairs'][0]['KeyPairId'] == kid
     api.delete_key_pair(KeyPairId=kid, KeyName=name)
+
+
+@pytest.mark.parametrize('kind', ['rsa','ed25519'])
+def test_puttygen_reads_generated_key_and_rejects_tampering(api, tmp_path, kind, name):
+    puttygen = os.environ.get('AWS_MOCK_PUTTYGEN') or shutil.which('puttygen') or str(Path('.tools/putty/usr/bin/puttygen').resolve())
+    if not Path(puttygen).is_file(): pytest.skip('PuTTYgen is required')
+    client, _, _, _ = api; ec2 = client()
+    created = ec2.create_key_pair(KeyName=name, KeyType=kind, KeyFormat='ppk')
+    ppk = tmp_path/'identity.ppk'; ppk.write_text(created['KeyMaterial']); ppk.chmod(0o600)
+    converted = tmp_path/'identity.openssh'
+    result = subprocess.run([puttygen,str(ppk),'-O','private-openssh-new','-o',str(converted)],capture_output=True,text=True,timeout=10)
+    assert result.returncode == 0, result.stderr
+    key = serialization.load_ssh_private_key(converted.read_bytes(), password=None)
+    described = ec2.describe_key_pairs(KeyNames=[name], IncludePublicKey=True)['KeyPairs'][0]
+    assert public_key(key).decode() == described['PublicKey']
+    expected = colon_digest(hashlib.sha1, key.private_bytes(serialization.Encoding.DER, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())) if kind == 'rsa' else base64.b64encode(hashlib.sha256(base64.b64decode(public_key(key).split()[1])).digest()).decode()
+    assert created['KeyFingerprint'] == expected
+    ppk.write_text(created['KeyMaterial'].replace('Comment: '+name, 'Comment: tampered'))
+    rejected = subprocess.run([puttygen,str(ppk),'-O','private-openssh-new','-o',str(tmp_path/'invalid')],capture_output=True,text=True,timeout=10)
+    assert rejected.returncode != 0 and 'MAC' in rejected.stderr
+    ec2.delete_key_pair(KeyName=name)

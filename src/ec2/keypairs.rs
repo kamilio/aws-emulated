@@ -4,7 +4,7 @@ use md5::{Digest, Md5};
 use rsa::{
     pkcs1::EncodeRsaPrivateKey,
     pkcs8::{EncodePrivateKey, EncodePublicKey, LineEnding, der::Decode},
-    traits::PublicKeyParts,
+    traits::{PrivateKeyParts, PublicKeyParts},
 };
 use ssh_key::{Algorithm, PublicKey, public::KeyData};
 
@@ -205,27 +205,37 @@ fn rsa_public(key: &rsa::RsaPublicKey) -> Result<PublicKey, Error> {
     Ok(PublicKey::new(KeyData::Rsa(key), ""))
 }
 fn generate(input: &Value) -> Result<(PublicKey, String, Option<String>), Error> {
-    if input["KeyFormat"].as_str().unwrap_or("pem") != "pem" {
-        return Err(Error::unsupported(
-            "Only PEM/OpenSSH key material is supported; PuTTY PPK is not implemented",
-        ));
+    let format = input["KeyFormat"].as_str().unwrap_or("pem");
+    if !matches!(format, "pem" | "ppk") {
+        return Err(invalid("KeyFormat must be pem or ppk"));
     }
     match input["KeyType"].as_str().unwrap_or("rsa") {
         "rsa" => {
-            let key =
+            let mut key =
                 rsa::RsaPrivateKey::new(&mut rand::rngs::OsRng, 2048).map_err(crypto_error)?;
+            // PuTTY exports the larger prime first; fingerprint that same private key.
+            if format == "ppk" && key.primes()[0] < key.primes()[1] {
+                key = rsa::RsaPrivateKey::from_components(
+                    key.n().clone(), key.e().clone(), key.d().clone(),
+                    vec![key.primes()[1].clone(), key.primes()[0].clone()],
+                ).map_err(crypto_error)?;
+            }
+            let public = rsa_public(&key.to_public_key())?;
             let fingerprint = colon_hex(&sha1::Sha1::digest(
                 key.to_pkcs8_der().map_err(crypto_error)?.as_bytes(),
             ));
-            let private = key
-                .to_pkcs1_pem(LineEnding::LF)
-                .map_err(crypto_error)?
-                .to_string();
-            Ok((
-                rsa_public(&key.to_public_key())?,
-                fingerprint,
-                Some(private),
-            ))
+            let private = if format == "ppk" {
+                let mut blob = Vec::new();
+                let coefficient = key.crt_coefficient().ok_or_else(|| crypto_error("Invalid RSA CRT coefficient"))?;
+                for integer in [key.d(), &key.primes()[0], &key.primes()[1], &coefficient] {
+                    let encoded = ssh_key::Mpint::from_positive_bytes(&integer.to_bytes_be()).map_err(crypto_error)?;
+                    ssh_string(&mut blob, encoded.as_bytes());
+                }
+                putty(&public, &blob, required(input, "KeyName")?)?
+            } else {
+                key.to_pkcs1_pem(LineEnding::LF).map_err(crypto_error)?.to_string()
+            };
+            Ok((public, fingerprint, Some(private)))
         }
         "ed25519" => {
             let key = ssh_key::PrivateKey::random(&mut rand::rngs::OsRng, Algorithm::Ed25519)
@@ -234,19 +244,52 @@ fn generate(input: &Value) -> Result<(PublicKey, String, Option<String>), Error>
             let fingerprint = STANDARD.encode(sha2::Sha256::digest(
                 public.to_bytes().map_err(crypto_error)?,
             ));
-            Ok((
-                public,
-                fingerprint,
-                Some(
-                    key.to_openssh(ssh_key::LineEnding::LF)
-                        .map_err(crypto_error)?
-                        .to_string(),
-                ),
-            ))
+            let private = if format == "ppk" {
+                let mut blob = Vec::new();
+                ssh_string(&mut blob, &key.key_data().ed25519().expect("generated Ed25519 key").private.to_bytes());
+                putty(&public, &blob, required(input, "KeyName")?)?
+            } else {
+                key.to_openssh(ssh_key::LineEnding::LF).map_err(crypto_error)?.to_string()
+            };
+            Ok((public, fingerprint, Some(private)))
         }
         _ => Err(invalid("KeyType must be rsa or ed25519")),
     }
 }
+fn ssh_string(output: &mut Vec<u8>, value: &[u8]) {
+    output.extend_from_slice(&(value.len() as u32).to_be_bytes());
+    output.extend_from_slice(value);
+}
+
+fn putty(public: &PublicKey, private: &[u8], comment: &str) -> Result<String, Error> {
+    use hmac::{Hmac, Mac};
+    let algorithm = public.algorithm();
+    let algorithm = algorithm.as_str();
+    let public = public.to_bytes().map_err(crypto_error)?;
+    let mut output = format!("PuTTY-User-Key-File-2: {algorithm}\nEncryption: none\nComment: {comment}\n");
+    for (header, blob) in [("Public-Lines", public.as_slice()), ("Private-Lines", private)] {
+        let encoded = STANDARD.encode(blob);
+        output.push_str(&format!("{header}: {}\n", encoded.len().div_ceil(64)));
+        for start in (0..encoded.len()).step_by(64) {
+            output.push_str(&encoded[start..(start + 64).min(encoded.len())]);
+            output.push('\n');
+        }
+    }
+    // PPK v2 authenticates five SSH strings, even for an unencrypted private key.
+    let mut mac = Hmac::<sha1::Sha1>::new_from_slice(&sha1::Sha1::digest(b"putty-private-key-file-mac-key")).map_err(crypto_error)?;
+    for field in [algorithm.as_bytes(), b"none", comment.as_bytes(), &public, private] {
+        mac.update(&(field.len() as u32).to_be_bytes());
+        mac.update(field);
+    }
+    output.push_str("Private-MAC: ");
+    for byte in mac.finalize().into_bytes() {
+        use std::fmt::Write;
+        write!(output, "{byte:02x}").expect("write to String");
+    }
+    output.push('\n');
+    Ok(output)
+}
+
 fn import(input: &Value) -> Result<(PublicKey, String, Option<String>), Error> {
     let bytes = STANDARD
         .decode(required(input, "PublicKeyMaterial")?)
