@@ -744,13 +744,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let provisioned_worker = {
         let app = Arc::downgrade(&app);
         tokio::spawn(async move {
+            let mut reconciliation = tokio::task::JoinSet::new();
             let mut interval = tokio::time::interval(std::time::Duration::from_millis(250));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 interval.tick().await;
                 let Some(app) = app.upgrade() else { break };
-                if let Err(error) = app.functions.reconcile_provisioned(&app.endpoint).await {
-                    tracing::warn!(%error,"Lambda provisioned-concurrency reconciliation failed");
+                app.functions.prune_idle().await;
+                while let Some(result) = reconciliation.try_join_next() {
+                    if let Err(error) = result {
+                        tracing::error!(%error,"Lambda provisioned-concurrency task failed");
+                    }
+                }
+                if reconciliation.is_empty() {
+                    reconciliation.spawn(async move {
+                        if let Err(error) = app.functions.reconcile_provisioned(&app.endpoint).await {
+                            tracing::warn!(%error,"Lambda provisioned-concurrency reconciliation failed");
+                        }
+                    });
                 }
             }
         })

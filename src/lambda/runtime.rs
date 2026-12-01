@@ -16,6 +16,7 @@ use tokio::{
     task::JoinHandle,
 };
 
+mod idle;
 mod native;
 mod provisioned;
 
@@ -45,6 +46,7 @@ struct Running {
     sender: mpsc::Sender<Invocation>,
     server: JoinHandle<()>,
     init_duration_ms: f64,
+    last_used: std::time::Instant,
     #[cfg(feature = "logs")]
     source: Option<Arc<logs::Source>>,
     #[cfg(feature = "logs")]
@@ -422,6 +424,9 @@ impl Runtimes {
                 provisioned.is_some(),
             ) => result,
         };
+        if let Some(runtime) = slot.as_mut() {
+            runtime.last_used = std::time::Instant::now();
+        }
         let retired = {
             // Release the slot while holding the same database lock used by
             // configuration changes. An invalidator then either finds it idle,
@@ -727,6 +732,7 @@ impl Runtimes {
             sender,
             server,
             init_duration_ms: 0.0,
+            last_used: std::time::Instant::now(),
             #[cfg(feature = "logs")]
             source: None,
             #[cfg(feature = "logs")]

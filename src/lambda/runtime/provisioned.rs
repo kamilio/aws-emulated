@@ -101,6 +101,9 @@ impl Runtimes {
         }
     }
     pub async fn reconcile_provisioned(self: &Arc<Self>, endpoint: &str) -> Result<(), Error> {
+        if *self.stopping.borrow() {
+            return Ok(());
+        }
         let rows = {
             let db = self.store.lock()?;
             let mut query=db.prepare("SELECT account,region,name,version,generation,json_extract(document,'$.RequestedProvisionedConcurrentExecutions') FROM lambda_provisioned_concurrency")?;
