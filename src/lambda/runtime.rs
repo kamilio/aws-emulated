@@ -12,7 +12,7 @@ use std::{
 use tokio::{
     io::AsyncWriteExt,
     process::Command,
-    sync::{Mutex, Notify, mpsc, oneshot},
+    sync::{Mutex, Notify, mpsc, oneshot, watch},
     task::JoinHandle,
 };
 
@@ -23,6 +23,7 @@ mod provisioned;
 pub struct Runtimes {
     docker: PathBuf,
     docker_zip: bool,
+    stopping: watch::Sender<bool>,
     provisioned: Mutex<BTreeMap<String, Arc<provisioned::Pool>>>,
     active: concurrency::Active,
     native_root: PathBuf,
@@ -85,6 +86,7 @@ impl Runtimes {
         Ok(Self {
             docker,
             docker_zip: false,
+            stopping: watch::channel(false).0,
             provisioned: Mutex::new(BTreeMap::new()),
             active: Arc::new(StdMutex::new(BTreeMap::new())),
             native_root: native::prepare(&path)?,
@@ -364,6 +366,10 @@ impl Runtimes {
         request_id: &str,
         on_admitted: impl FnOnce() -> Result<(), Error>,
     ) -> Result<Output, Error> {
+        let mut stopping = self.stopping.subscribe();
+        if *stopping.borrow() {
+            return Err(conflict("Lambda executor is stopping"));
+        }
         let selected = self.select_provisioned(ctx, config).await?;
         let _admission = concurrency::admit(
             &self.store,
@@ -401,8 +407,10 @@ impl Runtimes {
             };
             (slot, None)
         };
-        let result = self
-            .invoke_runtime(
+        let result = tokio::select! {
+            biased;
+            _ = stopping.wait_for(|stopping| *stopping) => Err(conflict("Lambda executor is stopping")),
+            result = self.invoke_runtime(
                 ctx,
                 config,
                 code,
@@ -412,8 +420,8 @@ impl Runtimes {
                 request_id,
                 &mut slot,
                 provisioned.is_some(),
-            )
-            .await;
+            ) => result,
+        };
         let retired = {
             // Release the slot while holding the same database lock used by
             // configuration changes. An invalidator then either finds it idle,
@@ -424,13 +432,19 @@ impl Runtimes {
                 params![ctx.account, ctx.region, config["FunctionName"].as_str(), config["Version"].as_str(), config["RevisionId"].as_str()],
                 |row| row.get(0),
             )?;
-            let retired = if current { None } else { slot.take() };
+            let retired = if current && !*stopping.borrow() {
+                None
+            } else {
+                slot.take()
+            };
             if let Some(provisioned) = provisioned {
                 provisioned
                     .initialized
                     .store(slot.is_some(), std::sync::atomic::Ordering::Release);
             }
-            drop(slot);
+            if retired.is_none() {
+                drop(slot);
+            }
             retired
         };
         if let Some(runtime) = retired {
@@ -718,7 +732,11 @@ impl Runtimes {
             #[cfg(feature = "logs")]
             collector: None,
         };
-        let result = async {
+        let mut stopping = self.stopping.subscribe();
+        let result = tokio::select! {
+            biased;
+            _ = stopping.wait_for(|stopping| *stopping) => Err(conflict("Lambda executor is stopping")),
+            result = async {
             let image_package = config["PackageType"] == "Image";
             let runtime = config["Runtime"].as_str().unwrap_or_default();
             let deployment: Value = if image_package {serde_json::from_slice(code)?} else {Value::Null};
@@ -794,7 +812,8 @@ impl Runtimes {
             }
             running.init_duration_ms=initializing.elapsed().as_secs_f64()*1000.0;
             Ok::<_,Error>(())
-        }.await;
+            } => result,
+        };
         match result {
             Ok(()) => Ok(running),
             Err(error) => {
@@ -911,6 +930,7 @@ impl Runtimes {
         }
     }
     pub async fn stop_all(&self) {
+        self.stopping.send_replace(true);
         self.stop_provisioned().await;
         let slots = self
             .functions
