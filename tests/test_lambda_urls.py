@@ -90,7 +90,7 @@ def test_url_configuration_lifecycle_pagination_and_isolation(emulator,name):
 
 
 def test_url_cors_preflight_requires_no_runtime_or_public_grant(emulator,name):
-    _,endpoint,database=emulator('--docker','/unavailable-for-preflight')
+    _,endpoint,database=emulator('--lambda-docker','--docker','/unavailable-for-preflight')
     api=client(endpoint)
     create(api,name,SOURCE)
     config=api.create_function_url_config(FunctionName=name,AuthType='NONE',Cors={'AllowOrigins':['https://example.test'],'AllowMethods':['GET','POST'],'AllowHeaders':['content-type','X-Client'],'ExposeHeaders':['x-app'],'AllowCredentials':True,'MaxAge':120})
@@ -205,7 +205,7 @@ def test_url_alias_versions_request_ids_and_persistent_address(emulator,name,run
 
 
 def test_url_binary_event_size_limit_does_not_start_runtime(emulator,name):
-    _,endpoint,_=emulator('--docker','/unavailable-for-size-validation')
+    _,endpoint,_=emulator('--lambda-docker','--docker','/unavailable-for-size-validation')
     api=client(endpoint)
     create(api,name,SOURCE)
     url=api.create_function_url_config(FunctionName=name,AuthType='NONE')['FunctionUrl']

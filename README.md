@@ -20,6 +20,7 @@ AWS Emulated gives those interactions a persistent local environment. Restart it
 
 - **Rust at the core.** The AWS API server and state management run in Rust. No JVM required.
 - **Choose your services.** Build S3 alone, combine the services your application needs, or enable the full implemented set.
+- **Invoke functions locally.** Python and Node Lambda ZIP functions run as local processes, with warm reuse, layers and logs.
 - **Run real workloads.** Kafka traffic runs through Redpanda, SQL through PostgreSQL, EC2 guests through QEMU, and container workloads through Docker and k3s.
 - **Keep your local state.** Objects, queues, configuration and native runtime data persist across restarts.
 

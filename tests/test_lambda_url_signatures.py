@@ -35,7 +35,7 @@ def send(request):
 
 
 def test_url_signatures_reject_tampering_without_starting_runtime(emulator,name):
-    _,endpoint,_=emulator('--docker','/unavailable-for-signature-tests')
+    _,endpoint,_=emulator('--lambda-docker','--docker','/unavailable-for-signature-tests')
     api=client(endpoint)
     create(api,name,SOURCE)
     url=api.create_function_url_config(FunctionName=name,AuthType='NONE',Cors={'AllowOrigins':['https://example.test']})['FunctionUrl']

@@ -95,8 +95,12 @@ def emulator(tmp_path):
         if arguments:
             extra_arguments = arguments
         executable = str(executable or binary)
-        supports_brokers = "--redpanda" in subprocess.check_output([executable, "--help"], text=True)
+        help_text = subprocess.check_output([executable, "--help"], text=True)
+        supports_brokers = "--redpanda" in help_text
         command = [executable, "--bind", endpoint.removeprefix("http://") if endpoint else f"{bind}:0", "--data", str(database)]
+        if ("--lambda-docker" in help_text and os.environ.get("AWS_MOCK_TEST_LAMBDA") == "1"
+                and "AWS_MOCK_LAMBDA_DOCKER" not in os.environ and "--lambda-docker" not in extra_arguments):
+            command.append("--lambda-docker")
         if supports_brokers:
             redpanda = os.environ.get("AWS_MOCK_REDPANDA", str(Path(".tools/redpanda/run").resolve()))
             command += ["--redpanda", redpanda]

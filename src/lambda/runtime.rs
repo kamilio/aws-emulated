@@ -16,10 +16,14 @@ use tokio::{
     task::JoinHandle,
 };
 
-/// Official Lambda runtime containers. Docker is contacted for invocation and pending log recovery.
-/// Containers use the Linux daemon's host network and call a per-runtime Rust API.
+mod native;
+
+/// Native ZIP handlers and optional Docker runtimes share a per-runtime Rust API.
 pub struct Runtimes {
     docker: PathBuf,
+    docker_zip: bool,
+    native_root: PathBuf,
+    native_recovered: tokio::sync::OnceCell<()>,
     store: Arc<Store>,
     host: String,
     bind: IpAddr,
@@ -30,6 +34,7 @@ pub struct Runtimes {
 }
 
 struct Running {
+    native: Option<native::Process>,
     name: String,
     revision: String,
     state: Arc<RuntimeState>,
@@ -76,6 +81,9 @@ impl Runtimes {
         let path = std::fs::canonicalize(database)?;
         Ok(Self {
             docker,
+            docker_zip: false,
+            native_root: native::prepare(&path)?,
+            native_recovered: tokio::sync::OnceCell::new(),
             store,
             host,
             bind,
@@ -84,6 +92,77 @@ impl Runtimes {
             images: Mutex::new(BTreeMap::new()),
             functions: Mutex::new(BTreeMap::new()),
         })
+    }
+    /// Select official Docker images for ZIP functions instead of installed interpreters.
+    pub fn docker_for_zip(mut self, enabled: bool) -> Self {
+        self.docker_zip = enabled;
+        self
+    }
+    async fn recover_native(&self) -> Result<(), Error> {
+        self.native_recovered
+            .get_or_try_init(|| async {
+                #[cfg(feature = "logs")]
+                {
+                    let paths = {
+                        let db = self.store.lock()?;
+                        let mut query =
+                            db.prepare("SELECT container FROM lambda_native_log_sources")?;
+                        query
+                            .query_map([], |row| row.get::<_, String>(0))?
+                            .collect::<Result<Vec<_>, _>>()?
+                    };
+                    for path in paths {
+                        let source = logs::Source::restore(
+                            self.docker.clone(),
+                            self.store.clone(),
+                            &path,
+                            "lambda_native_log_sources",
+                        )?
+                        .expect("native log source");
+                        source.sync(true).await?;
+                        source.forget()?;
+                    }
+                }
+                #[cfg(not(feature = "logs"))]
+                let retained = {
+                    let db = self.store.lock()?;
+                    let exists: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='lambda_native_log_sources')", [], |r|r.get(0))?;
+                    if exists {
+                        let mut query=db.prepare("SELECT container FROM lambda_native_log_sources")?;
+                        query.query_map([],|r|r.get::<_,String>(0))?.collect::<Result<Vec<_>,_>>()?
+                    } else {Vec::new()}
+                };
+                for entry in std::fs::read_dir(&self.native_root)
+                    .map_err(|e| Error::internal(e.to_string()))?
+                {
+                    let entry = entry.map_err(|e| Error::internal(e.to_string()))?;
+                    #[cfg(not(feature = "logs"))]
+                    if retained.iter().any(|path|Path::new(path).parent()==Some(entry.path().as_path())) {continue;}
+                    if entry
+                        .file_name()
+                        .to_str()
+                        .is_some_and(|name| name.starts_with("aws-emulated-lambda-"))
+                    {
+                        std::fs::remove_dir_all(entry.path())
+                            .map_err(|e| Error::internal(e.to_string()))?;
+                    }
+                }
+                Ok::<(), Error>(())
+            })
+            .await?;
+        Ok(())
+    }
+    async fn running_state(&self, running: &Running) -> Result<Value, Error> {
+        if let Some(native) = &running.native {
+            return Ok(json!({"Running":native.alive()?}));
+        }
+        self.container_state(&running.name).await
+    }
+    async fn output_logs(&self, running: &Running, since: Option<&str>) -> Vec<u8> {
+        if let Some(native) = &running.native {
+            return native.logs(since.is_none());
+        }
+        self.logs(&running.name, since).await
     }
     async fn command(
         &self,
@@ -206,6 +285,7 @@ impl Runtimes {
     }
     #[cfg(feature = "logs")]
     pub async fn recover_logs(&self) -> Result<(), Error> {
+        self.recover_native().await?;
         let pending: bool = self.store.lock()?.query_row(
             "SELECT EXISTS(SELECT 1 FROM lambda_log_sources)",
             [],
@@ -269,7 +349,10 @@ impl Runtimes {
         logs: bool,
         request_id: &str,
     ) -> Result<Output, Error> {
-        self.recover().await?;
+        self.recover_native().await?;
+        if self.docker_zip || config["PackageType"] == "Image" {
+            self.recover().await?;
+        }
         let key = format!(
             "{}:{}:{}:{}",
             ctx.account,
@@ -292,7 +375,7 @@ impl Runtimes {
             self.stop(slot.take().expect("runtime")).await;
         }
         if let Some(runtime) = slot.as_ref() {
-            match self.container_state(&runtime.name).await {
+            match self.running_state(runtime).await {
                 Ok(state) if state["Running"] == true => {}
                 _ => self.stop(slot.take().expect("runtime")).await,
             }
@@ -322,7 +405,7 @@ impl Runtimes {
                 true,
             );
             if logs {
-                output.logs = self.logs(&runtime.name, None).await;
+                output.logs = self.output_logs(runtime, None).await;
                 output.logs.extend(report.as_bytes());
                 trim_tail(&mut output.logs);
             }
@@ -331,22 +414,27 @@ impl Runtimes {
         }
         // Docker may run on another machine. Use its clock for the Runtime API
         // deadline and log cursor; enforce duration independently with Tokio.
-        let clock = self
-            .command(
-                &[
-                    "exec".into(),
-                    runtime.name.clone(),
-                    "date".into(),
-                    "+%s%3N".into(),
-                ],
-                None,
-                10,
-            )
-            .await?;
-        let now: i64 = String::from_utf8_lossy(&clock.stdout)
-            .trim()
-            .parse()
-            .map_err(|_| Error::internal("Unable to read runtime clock"))?;
+        let now: i64 = if let Some(native) = &runtime.native {
+            native.begin_logs();
+            chrono::Utc::now().timestamp_millis()
+        } else {
+            let clock = self
+                .command(
+                    &[
+                        "exec".into(),
+                        runtime.name.clone(),
+                        "date".into(),
+                        "+%s%3N".into(),
+                    ],
+                    None,
+                    10,
+                )
+                .await?;
+            String::from_utf8_lossy(&clock.stdout)
+                .trim()
+                .parse()
+                .map_err(|_| Error::internal("Unable to read runtime clock"))?
+        };
         let started = chrono::DateTime::from_timestamp_millis(now)
             .ok_or_else(|| Error::internal("Invalid runtime clock"))?
             .to_rfc3339();
@@ -390,7 +478,7 @@ impl Runtimes {
                 },
                 _=&mut deadline=>{ terminated=true;break failure_output("Sandbox.Timedout",&format!("Task timed out after {timeout:.2} seconds"),&id); },
                 _=tokio::time::sleep(Duration::from_millis(250))=>{
-                    let state=self.container_state(&runtime.name).await;
+                    let state=self.running_state(runtime).await;
                     match state {
                         Ok(state) if state["Running"]==true=>{},
                         Ok(state)=>{ terminated=true;break if state["OOMKilled"]==true { failure_output("Runtime.OutOfMemory","Runtime exceeded its memory limit",&id) } else { failure_output("Runtime.ExitError","Runtime exited without a response",&id) }; },
@@ -441,7 +529,7 @@ impl Runtimes {
             config["MemorySize"]
         );
         if (logs || cfg!(feature = "logs"))
-            && let Some(memory) = self.memory_used(&runtime.name).await
+            && let Some(memory) = self.memory_used(runtime).await
         {
             metrics["maxMemoryUsedMB"] = json!(memory);
             report.push_str(&format!("\tMax Memory Used: {memory} MB"));
@@ -468,7 +556,7 @@ impl Runtimes {
         ));
         if logs {
             let application = self
-                .logs(&runtime.name, if cold { None } else { Some(&started) })
+                .output_logs(runtime, if cold { None } else { Some(&started) })
                 .await;
             output.logs = start_log.into_bytes();
             output.logs.extend(application);
@@ -529,6 +617,7 @@ impl Runtimes {
             config["Version"].as_str().expect("version")
         );
         let mut running = Running {
+            native: None,
             name: name.clone(),
             revision: config["RevisionId"].as_str().expect("revision").into(),
             state,
@@ -544,12 +633,11 @@ impl Runtimes {
             let image_package = config["PackageType"] == "Image";
             let runtime = config["Runtime"].as_str().unwrap_or_default();
             let deployment: Value = if image_package {serde_json::from_slice(code)?} else {Value::Null};
-            let image = if image_package { image::load(&self.docker,&self.store,&deployment,&self.owner,&self.images).await? }
-                else if let Some(version) = runtime.strip_prefix("python") { format!("public.ecr.aws/lambda/python:{version}") } else { format!("public.ecr.aws/lambda/nodejs:{}",runtime.trim_start_matches("nodejs").trim_end_matches(".x")) };
             let mut endpoint = url::Url::parse(&ctx.endpoint).map_err(|_| invalid("Invalid emulator endpoint"))?;
             if endpoint.host_str().is_some_and(|h| h=="localhost" || h.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())) { endpoint.set_host(Some(&self.host)).map_err(|_| invalid("Invalid Lambda runtime host"))?; }
             let mut env = BTreeMap::from([
                 ("AWS_LAMBDA_RUNTIME_API".to_string(),format!("{}:{}",self.host,address.port())),
+                ("AWS_LAMBDA_INITIALIZATION_TYPE".into(),"on-demand".into()),
                 ("AWS_LAMBDA_FUNCTION_NAME".into(),config["FunctionName"].as_str().expect("name").into()),
                 ("AWS_LAMBDA_FUNCTION_VERSION".into(),config["Version"].as_str().expect("version").into()),
                 ("AWS_LAMBDA_FUNCTION_MEMORY_SIZE".into(),config["MemorySize"].to_string()),
@@ -563,6 +651,16 @@ impl Runtimes {
             if !image_package { env.insert("AWS_EXECUTION_ENV".into(),format!("AWS_Lambda_{runtime}")); }
             if let Some(level)=config["LoggingConfig"]["ApplicationLogLevel"].as_str() {env.insert("AWS_LAMBDA_LOG_LEVEL".into(),level.into());}
             if let Some(vars) = config["Environment"]["Variables"].as_object() { for (key,value) in vars { env.insert(key.clone(),value.as_str().expect("environment string").into()); } }
+            let initializing;
+            if !image_package && !self.docker_zip {
+                let layer_codes = { let db=self.store.lock()?; layers::archives(&db,ctx,config)? };
+                initializing=std::time::Instant::now();
+                running.native=Some(native::Process::start(&self.native_root,&name,config,code,layer_codes,env).await?);
+                #[cfg(feature="logs")]
+                {running.source=Some(logs::Source::register(self.docker.clone(),self.store.clone(),running.native.as_ref().expect("native runtime").directory.join("output.log").display().to_string(),ctx.clone(),log_group.clone(),log_stream.clone(),"lambda_native_log_sources")?);}
+            } else {
+            let image = if image_package { image::load(&self.docker,&self.store,&deployment,&self.owner,&self.images).await? }
+                else if let Some(version) = runtime.strip_prefix("python") { format!("public.ecr.aws/lambda/python:{version}") } else { format!("public.ecr.aws/lambda/nodejs:{}",runtime.trim_start_matches("nodejs").trim_end_matches(".x")) };
             let mut args = vec!["create".into(),"--name".into(),name.clone(),"--label".into(),format!("aws-emulated.lambda.owner={}",self.owner),"--network".into(),"host".into(),"--user".into(),
                 "1000:1000".into(),"--tmpfs".into(),"/tmp:rw,nosuid,size=512m".into(),"--memory".into(),format!("{}m",config["MemorySize"]),"--memory-swap".into(),format!("{}m",config["MemorySize"]),"--log-driver".into(),"local".into(),"--log-opt".into(),"max-size=1m".into(),"--log-opt".into(),"max-file=2".into()];
             for (key,value) in env { args.extend(["--env".into(),format!("{key}={value}")]); }
@@ -575,7 +673,7 @@ impl Runtimes {
             } else {args.extend([image,config["Handler"].as_str().expect("handler").into()]);}
             self.command(&args,None,300).await?;
             #[cfg(feature="logs")]
-            {running.source=Some(logs::Source::register(self.docker.clone(),self.store.clone(),name.clone(),ctx.clone(),log_group.clone(),log_stream.clone())?);}
+            {running.source=Some(logs::Source::register(self.docker.clone(),self.store.clone(),name.clone(),ctx.clone(),log_group.clone(),log_stream.clone(),"lambda_log_sources")?);}
             if !image_package {
             self.command(&["cp".into(),"-".into(),format!("{name}:/var/task")],Some(code::archive(code)?),60).await?;
             let layer_codes = { let db = self.store.lock()?; layers::archives(&db,ctx,config)? };
@@ -583,8 +681,9 @@ impl Runtimes {
                 self.command(&["cp".into(),"-".into(),format!("{name}:/opt")],Some(code::archive(&layer)?),60).await?;
             }
             }
-            let initializing=std::time::Instant::now();
+            initializing=std::time::Instant::now();
             self.command(&["start".into(),name.clone()],None,30).await?;
+            }
             #[cfg(feature="logs")]
             {running.collector=Some(running.source.as_ref().expect("source").follow());}
             let ready=running.state.ready.notified();
@@ -596,9 +695,9 @@ impl Runtimes {
                     _=&mut ready=>break,
                     _=&mut deadline=>return Err(Error::internal("Lambda runtime did not connect within 60 seconds; check --lambda-runtime-host")),
                     _=tokio::time::sleep(Duration::from_millis(250))=>{
-                        if self.container_state(&name).await?["Running"]!=true {
+                        if self.running_state(&running).await?["Running"]!=true {
                             if running.state.failure.lock().expect("runtime failure").is_some() { break; }
-                            let logs=self.logs(&name,None).await;
+                            let logs=self.output_logs(&running,None).await;
                             return Err(Error::internal(format!("Lambda runtime failed to start: {}",String::from_utf8_lossy(&logs))));
                         }
                     }
@@ -615,8 +714,12 @@ impl Runtimes {
             }
         }
     }
-    async fn memory_used(&self, name: &str) -> Option<u64> {
-        let result=self.command(&["exec".into(),name.into(),"sh".into(),"-c".into(),"cat /sys/fs/cgroup/memory.peak 2>/dev/null || cat /sys/fs/cgroup/memory/memory.max_usage_in_bytes".into()],None,10).await.ok()?;
+    async fn memory_used(&self, running: &Running) -> Option<u64> {
+        if let Some(native) = &running.native {
+            return native.memory_used();
+        }
+        let name = &running.name;
+        let result=self.command(&["exec".into(),name.clone(),"sh".into(),"-c".into(),"cat /sys/fs/cgroup/memory.peak 2>/dev/null || cat /sys/fs/cgroup/memory/memory.max_usage_in_bytes".into()],None,10).await.ok()?;
         let bytes = String::from_utf8_lossy(&result.stdout)
             .trim()
             .parse::<u64>()
@@ -642,6 +745,9 @@ impl Runtimes {
         }
     }
     async fn stop(&self, mut running: Running) {
+        if let Some(native) = &running.native {
+            native.stop().await;
+        }
         #[cfg(feature = "logs")]
         {
             if let Some(task) = running.collector.take() {
@@ -649,7 +755,16 @@ impl Runtimes {
                 let _ = task.await;
             }
             if let Some(source) = &running.source
-                && !self.flush_logs(&running.name, source).await
+                && if running.native.is_some() {
+                    if let Err(error) = source.sync(true).await {
+                        tracing::warn!(%error,"Keeping native Lambda files for log recovery");
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    !self.flush_logs(&running.name, source).await
+                }
             {
                 running.server.abort();
                 let _ = (&mut running.server).await;
@@ -658,14 +773,27 @@ impl Runtimes {
         }
         running.server.abort();
         let _ = (&mut running.server).await;
-        let removed = self
-            .command(&["rm".into(), "-f".into(), running.name.clone()], None, 30)
-            .await;
+        #[cfg(feature = "logs")]
+        if running.native.is_some()
+            && let Some(source) = &running.source
+            && let Err(error) = source.forget()
+        {
+            tracing::warn!(%error,"Keeping native Lambda files until log checkpoint removal succeeds");
+            return;
+        }
+        let removed = if let Some(native) = &running.native {
+            std::fs::remove_dir_all(&native.directory).map_err(|e| Error::internal(e.to_string()))
+        } else {
+            self.command(&["rm".into(), "-f".into(), running.name.clone()], None, 30)
+                .await
+                .map(|_| ())
+        };
         if let Err(error) = &removed {
-            tracing::warn!(%error,"Unable to remove Lambda container");
+            tracing::warn!(%error,"Unable to remove Lambda runtime");
         }
         #[cfg(feature = "logs")]
         if removed.is_ok()
+            && running.native.is_none()
             && let Some(source) = &running.source
             && let Err(error) = source.forget()
         {

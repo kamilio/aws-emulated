@@ -102,6 +102,10 @@ struct Args {
         default_value = "host.docker.internal"
     )]
     eks_runtime_host: String,
+    /// Use official Docker images instead of installed Python/Node for Lambda ZIP functions.
+    #[cfg(feature = "lambda")]
+    #[arg(long, env = "AWS_MOCK_LAMBDA_DOCKER")]
+    lambda_docker: bool,
     /// Address of this process as seen from Lambda containers on the Docker host network.
     #[cfg(feature = "lambda")]
     #[arg(
@@ -205,13 +209,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("--endpoint must be an HTTP(S) origin".into());
     }
     #[cfg(feature = "lambda")]
-    let functions = Arc::new(lambda::Runtimes::new(
-        args.docker.clone(),
-        &args.data,
-        address.ip(),
-        args.lambda_runtime_host,
-        store.clone(),
-    )?);
+    let functions = Arc::new(
+        lambda::Runtimes::new(
+            args.docker.clone(),
+            &args.data,
+            address.ip(),
+            args.lambda_runtime_host,
+            store.clone(),
+        )?
+        .docker_for_zip(args.lambda_docker),
+    );
     #[cfg(any(feature = "ec2", feature = "route53"))]
     let dns_server = if let Some(bind) = args.dns_bind {
         if args.dns_account.len() != 12 || !args.dns_account.bytes().all(|b| b.is_ascii_digit()) {

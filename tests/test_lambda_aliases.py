@@ -272,7 +272,7 @@ def test_legacy_lambda_targets_migrate_without_losing_pending_work(emulator, nam
 
 
 def test_completed_alias_event_keeps_executed_version_after_restart_and_retarget(emulator, name):
-    process, endpoint, database = emulator('--docker', '/unavailable-docker-for-terminal-event')
+    process, endpoint, database = emulator('--lambda-docker','--docker', '/unavailable-docker-for-terminal-event')
     api, sqs = client(endpoint), sqs_client(endpoint)
     alias = versions(api,name)
     queue = destination(api,sqs,name,qualifier='stable')
@@ -293,7 +293,7 @@ def test_completed_alias_event_keeps_executed_version_after_restart_and_retarget
 
 def test_alias_async_admission_pins_version_across_retarget_and_restart(emulator, name, runtime):
     from test_lambda_runtime import create as runtime_create
-    process, endpoint, database = emulator('--docker','/unavailable-docker-before-restart')
+    process, endpoint, database = emulator('--lambda-docker','--docker','/unavailable-docker-before-restart')
     api, sqs = client(endpoint), sqs_client(endpoint)
     runtime_create(api,name,Publish=True)
     api.update_function_configuration(FunctionName=name,Description='second')
@@ -308,7 +308,7 @@ def test_alias_async_admission_pins_version_across_retarget_and_restart(emulator
     process.wait(timeout=10)
     with sqlite3.connect(database) as db:
         db.execute('UPDATE lambda_events SET available=0')
-    emulator('--docker','docker')
+    emulator('--lambda-docker','--docker','docker')
     record = receive(sqs,queue)
     assert record['requestContext']['functionArn'] == alias['AliasArn']
     assert record['responseContext']['executedVersion'] == '2'
@@ -331,7 +331,7 @@ def test_alias_mapping_visibility_covers_both_weighted_versions(emulator, name):
 
 
 def test_expired_alias_event_reports_admitted_numeric_version(emulator, name):
-    process, endpoint, database = emulator('--docker','/unavailable-docker-for-expired-event')
+    process, endpoint, database = emulator('--lambda-docker','--docker','/unavailable-docker-for-expired-event')
     api, sqs = client(endpoint), sqs_client(endpoint)
     versions(api,name)
     api.update_alias(FunctionName=name,Name='stable',RoutingConfig={'AdditionalVersionWeights':{'2':1.0}})

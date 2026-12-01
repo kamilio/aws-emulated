@@ -31,10 +31,11 @@ impl Source {
         ctx: Context,
         group: String,
         stream: String,
+        table: &'static str,
     ) -> Result<Arc<Self>, Error> {
-        store.lock()?.execute("INSERT INTO lambda_log_sources(container,account,region,log_group,log_stream,cursors) VALUES(?1,?2,?3,?4,?5,'{}')",params![container,ctx.account,ctx.region,group,stream])?;
+        store.lock()?.execute(&format!("INSERT INTO {table}(container,account,region,log_group,log_stream,cursors) VALUES(?1,?2,?3,?4,?5,'{{}}')"),params![container,ctx.account,ctx.region,group,stream])?;
         Ok(Arc::new(Self {
-            table: "lambda_log_sources",
+            table,
             docker,
             store,
             container,
@@ -95,6 +96,10 @@ impl Source {
     }
     pub(crate) async fn sync(&self, finalize: bool) -> Result<(), Error> {
         let _reading = self.reading.lock().await;
+        #[cfg(feature = "lambda")]
+        if self.table == "lambda_native_log_sources" {
+            return self.sync_file(finalize);
+        }
         let snapshot = tokio::time::timeout(Duration::from_secs(10), self.snapshot())
             .await
             .map_err(|_| Error::internal("Reading container Docker logs timed out"))??;
@@ -245,6 +250,61 @@ impl Source {
         tx.commit()?;
         Ok(())
     }
+    #[cfg(feature = "lambda")]
+    fn sync_file(&self, finalize: bool) -> Result<(), Error> {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut file = std::fs::File::open(&self.container)
+            .map_err(|e| Error::internal(format!("Reading native Lambda logs: {e}")))?;
+        let end = file
+            .metadata()
+            .map_err(|e| Error::internal(e.to_string()))?
+            .len();
+        loop {
+            let mut db = self.store.lock()?;
+            let tx = db.transaction()?;
+            let previous: String = tx.query_row(
+                "SELECT cursors FROM lambda_native_log_sources WHERE container=?1",
+                [&self.container],
+                |r| r.get(0),
+            )?;
+            let previous: Value = serde_json::from_str(&previous)?;
+            let offset = previous["offset"].as_u64().unwrap_or(0);
+            file.seek(SeekFrom::Start(offset))
+                .map_err(|e| Error::internal(e.to_string()))?;
+            let mut chunk = Vec::new();
+            (&mut file)
+                .take((256 * 1024).min(end.saturating_sub(offset)))
+                .read_to_end(&mut chunk)
+                .map_err(|e| Error::internal(e.to_string()))?;
+            let count = chunk.len();
+            let mut pending = previous["pending"]
+                .as_str()
+                .map(|v| BASE64.decode(v))
+                .transpose()
+                .map_err(|_| Error::internal("Invalid native log checkpoint"))?
+                .unwrap_or_default();
+            if count == 0 && (!finalize || pending.is_empty()) {
+                return Ok(());
+            }
+            let timestamp = if pending.is_empty() {
+                chrono::Utc::now().timestamp_millis()
+            } else {
+                previous["timestamp"]
+                    .as_i64()
+                    .unwrap_or_else(|| chrono::Utc::now().timestamp_millis())
+            };
+            pending.extend(chunk);
+            let mut events = Vec::new();
+            drain_events(&mut events, timestamp, &mut pending, finalize && count == 0);
+            self.write(&tx, &events)?;
+            tx.execute("UPDATE lambda_native_log_sources SET cursors=?2 WHERE container=?1",
+                params![self.container, json!({"offset":offset + count as u64,"pending":BASE64.encode(pending),"timestamp":timestamp}).to_string()])?;
+            tx.commit()?;
+            if count == 0 {
+                return Ok(());
+            }
+        }
+    }
     async fn snapshot(&self) -> Result<Bytes, Error> {
         // Preserve the Engine's multiplexed frames and timestamps without CLI text conversion.
         let (status, bytes) = crate::docker::request(
@@ -276,7 +336,7 @@ impl Source {
         }
         // ECS provisions its configured destination before starting the writer.
         // Lambda recreates its managed destination on demand.
-        if self.table == "lambda_log_sources" {
+        if self.table != "ecs_log_sources" {
             for (action, input) in [
                 ("CreateLogGroup", json!({"logGroupName":self.group})),
                 (

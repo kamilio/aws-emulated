@@ -234,7 +234,7 @@ def test_lambda_log_delivery_failure_retains_output_and_retries_recovery(emulato
     wrapper.write_text('#!/bin/sh\nif [ "$1" = system ] && [ -f ' + shlex.quote(str(block)) + ' ]; then exit 1; fi\nexec docker "$@"\n')
     wrapper.chmod(0o700)
     block.touch()
-    process, endpoint, database = emulator('--docker', str(wrapper))
+    process, endpoint, database = emulator('--lambda-docker','--docker', str(wrapper))
     api, logs = client(endpoint), logs_client(endpoint)
     group = '/aws/lambda/' + name
     create(api, name, 'def handler(event, context):\n print("retained-output",flush=True)\n return "ok"\n')
