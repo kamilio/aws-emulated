@@ -1579,7 +1579,7 @@ async fn dispatch(
         }
         #[cfg(feature = "secretsmanager")]
         "secretsmanager" => {
-            secretsmanager::handle(&app.store, &context, &request.action, &request.input)
+            secretsmanager::handle_discovered(&app.store, &context, &request.action, &request.input, app.services.as_ref()).await
         }
         #[cfg(feature = "iam")]
         "iam" => iam::handle(&app.store, &context, &request.action, &request.input),
@@ -1624,6 +1624,8 @@ async fn dispatch(
         "ec2" => ec2::handle(&app, &context, &request.action, &request.input).await,
         #[cfg(feature = "ec2")]
         "AwsEmulatedEc2" => ec2::msk_network::handle(&app, &context, &request.action, &request.input).await,
+        #[cfg(feature = "kms")]
+        "AwsEmulatedKms" if request.action == "DecryptSecretValue" => aws_mock::kms::decrypt_secret_value(&app.store, &context, &request.input),
         #[cfg(feature = "msk")]
         "kafka" => msk::handle(&app, &context, &request.action, request.input).await,
         #[cfg(feature = "sts")]

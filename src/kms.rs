@@ -22,6 +22,46 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
+/// Decrypt historical Secrets Manager values exceeding the public KMS blob limit.
+/// This local service operation retains the original key and encryption context.
+pub fn decrypt_secret_value(store: &Store, ctx: &Context, input: &Value) -> Result<Value, Error> {
+    let context = &input["EncryptionContext"];
+    let arn = required(context, "SecretARN")?;
+    let prefix = format!(
+        "arn:{}:secretsmanager:{}:{}:secret:",
+        ctx.partition(),
+        ctx.region,
+        ctx.account
+    );
+    if arn
+        .strip_prefix(&prefix)
+        .is_none_or(|suffix| suffix.is_empty())
+        || context.as_object().is_none_or(|fields| fields.len() != 2)
+        || !(32..=64).contains(&required(context, "SecretVersionId")?.len())
+    {
+        return Err(validation(
+            "Secret encryption context must match the caller account, region and partition",
+        ));
+    }
+    let blob = decode(input, "CiphertextBlob")?;
+    // A 64 KiB JSON string can expand sixfold through control-character escaping.
+    if blob.is_empty() || blob.len() > 400 * 1024 {
+        return Err(validation("Invalid secret ciphertext size"));
+    }
+    let key = {
+        let db = store.lock()?;
+        decryption_key(
+            &db,
+            ctx,
+            &blob,
+            Some(required(input, "KeyId")?),
+            "SYMMETRIC_DEFAULT",
+        )?
+    };
+    let plaintext = decrypt_payload(&key, &blob, Some(context), "SYMMETRIC_DEFAULT")?;
+    Ok(json!({"KeyId":key.metadata["Arn"],"Plaintext":STANDARD.encode(plaintext)}))
+}
+
 /// Open a persistent KMS service as an Axum router without other AWS services.
 pub fn router(
     data: impl AsRef<std::path::Path>,
@@ -47,7 +87,9 @@ pub fn router(
                     let action = headers
                         .get("x-amz-target")
                         .and_then(|h| h.to_str().ok())
-                        .and_then(|target| target.strip_prefix("TrentService."))
+                        .and_then(|target| target.strip_prefix("TrentService.").or_else(|| {
+                            (target == "AwsEmulatedKms.DecryptSecretValue").then_some(target)
+                        }))
                         .ok_or_else(|| Error::new("InvalidAction", "Missing KMS action"))?;
                     let input: Value = serde_json::from_slice(&body)?;
                     let mut context = Context::from_request(&headers, &uri, "");
@@ -79,6 +121,9 @@ pub async fn dispatch(
     action: String,
     input: Value,
 ) -> Result<Value, Error> {
+    if action == "AwsEmulatedKms.DecryptSecretValue" {
+        return decrypt_secret_value(&store, &ctx, &input);
+    }
     if matches!(
         action.as_str(),
         "CreateKey"

@@ -1,6 +1,10 @@
 use super::*;
 
-pub(super) fn get(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
+pub(super) fn select(
+    db: &Connection,
+    ctx: &Context,
+    input: &Value,
+) -> Result<(Vec<String>, Option<String>), Error> {
     if input.get("SecretIdList").is_some() == input.get("Filters").is_some() {
         return Err(invalid("Supply exactly one of SecretIdList and Filters"));
     }
@@ -75,6 +79,11 @@ pub(super) fn get(db: &Connection, ctx: &Context, input: &Value) -> Result<Value
         }
         ids
     };
+    Ok((ids, next))
+}
+
+pub(super) fn get(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
+    let (ids, next) = select(db, ctx, input)?;
     let mut values = Vec::new();
     let mut errors = Vec::new();
     for id in ids {

@@ -1,5 +1,9 @@
 //! Persistent local Secrets Manager values, versions, and staging labels.
 mod batch;
+#[cfg(feature = "discovery")]
+mod discovered;
+#[cfg(feature = "discovery")]
+pub use discovered::handle as handle_discovered;
 mod password;
 mod policy;
 mod replication;
@@ -535,7 +539,17 @@ pub(crate) fn get_secret_value(
     ctx: &Context,
     input: &Value,
 ) -> Result<Value, Error> {
-    let mut secret = load(db, ctx, required(input, "SecretId")?)?;
+    let (mut secret, id, version) = select_value(db, ctx, input)?;
+    let value = read_value(db, ctx, required(&secret, "ARN")?, &id, &version)?;
+    finish_read(db, &mut secret, &id, &version, &value)
+}
+
+fn select_value(
+    db: &Connection,
+    ctx: &Context,
+    input: &Value,
+) -> Result<(Value, String, Value), Error> {
+    let secret = load(db, ctx, required(input, "SecretId")?)?;
     if secret["DeletedDate"]
         .as_f64()
         .is_some_and(|date| date <= now())
@@ -574,9 +588,19 @@ pub(crate) fn get_secret_value(
     if stage.is_some_and(|stage| !stages(&version).iter().any(|label| label == stage)) {
         return Err(not_found("The requested secret version does not exist"));
     }
-    let mut result = identity(&secret);
+    Ok((secret, id, version))
+}
+
+fn finish_read(
+    db: &Connection,
+    secret: &mut Value,
+    id: &str,
+    version: &Value,
+    value: &Value,
+) -> Result<Value, Error> {
+    let arn = required(secret, "ARN")?.to_owned();
+    let mut result = identity(secret);
     result["VersionId"] = json!(id);
-    let value = read_value(db, ctx, &arn, &id, &version)?;
     for field in ["SecretString", "SecretBinary"] {
         if let Some(value) = value.get(field) {
             result[field] = value.clone();
@@ -591,7 +615,7 @@ pub(crate) fn get_secret_value(
         params![arn, id, accessed],
     )?;
     secret["LastAccessedDate"] = json!(accessed);
-    save(db, &secret)?;
+    save(db, secret)?;
     Ok(result)
 }
 

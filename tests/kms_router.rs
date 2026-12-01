@@ -4,9 +4,14 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 async fn request(address: std::net::SocketAddr, action: &str, input: Value) -> Value {
+    let target = if action.contains('.') {
+        action.to_owned()
+    } else {
+        format!("TrentService.{action}")
+    };
     let body = input.to_string();
     let mut socket = tokio::net::TcpStream::connect(address).await.unwrap();
-    socket.write_all(format!("POST / HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\nX-Amz-Target: TrentService.{action}\r\nContent-Type: application/x-amz-json-1.1\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+    socket.write_all(format!("POST / HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\nX-Amz-Target: {target}\r\nContent-Type: application/x-amz-json-1.1\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
     let mut response = String::new();
     socket.read_to_string(&mut response).await.unwrap();
     let (headers, body) = response.split_once("\r\n\r\n").unwrap();
@@ -273,6 +278,57 @@ async fn imported_keys_preserve_tokens_across_router_restart_and_keep_keygen_res
             .unwrap(),
         b"router import"
     );
+    server.abort();
+    assert!(server.await.unwrap_err().is_cancelled());
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[cfg(feature = "secretsmanager")]
+#[tokio::test(flavor = "current_thread")]
+async fn embedded_secret_decryption_preserves_existing_large_ciphertext() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let directory = std::env::current_dir()
+        .unwrap()
+        .join(".work")
+        .join(format!("kms-secret-router-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let database = directory.join("state.sqlite");
+    let store = aws_mock::Store::open(&database).unwrap();
+    let ctx = aws_mock::Context::from_request(&Default::default(), &"/".parse().unwrap(), "");
+    let key = aws_mock::kms::handle(&store, &ctx, "CreateKey", &json!({})).unwrap()["KeyMetadata"]
+        ["Arn"]
+        .clone();
+    let payload = "x".repeat(65536);
+    let secret = aws_mock::secretsmanager::handle(
+        &store,
+        &ctx,
+        "CreateSecret",
+        &json!({"Name":"large","KmsKeyId":key,"SecretString":payload}),
+    )
+    .unwrap();
+    let db = rusqlite::Connection::open(&database).unwrap();
+    let document: String = db
+        .query_row(
+            "SELECT document FROM secret_versions WHERE arn=?1",
+            [secret["ARN"].as_str().unwrap()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let version: Value = serde_json::from_str(&document).unwrap();
+    drop(db);
+    drop(store);
+    let router = aws_mock::kms::router(&database).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let result = request(address, "AwsEmulatedKms.DecryptSecretValue", json!({"KeyId":key,"CiphertextBlob":version["KmsCiphertext"],"EncryptionContext":{"SecretARN":secret["ARN"],"SecretVersionId":secret["VersionId"]}})).await;
+    let value: Value = serde_json::from_slice(
+        &STANDARD
+            .decode(result["Plaintext"].as_str().unwrap())
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(value["SecretString"], payload);
     server.abort();
     assert!(server.await.unwrap_err().is_cancelled());
     std::fs::remove_dir_all(directory).unwrap();
