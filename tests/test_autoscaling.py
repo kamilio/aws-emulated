@@ -179,8 +179,21 @@ def test_describe_tags_filters_pagination_isolation_and_restart(emulator):
     error('ValidationError',client(endpoint,key='111122223333').describe_tags,NextToken=token)
     error('ValidationError',client(endpoint,region='eu-west-1').describe_tags,NextToken=token)
     error('ValidationError',api.describe_auto_scaling_groups,NextToken=token)
-    for filters in [[{'Name':'tag:Environment','Values':['local']}],[{'Name':'key','Values':[]}],[{'Name':'propagate-at-launch','Values':['True']}]]:
+    for filters in [[{'Name':'tag:Environment','Values':['local']}],[{'Name':'key'}],[{'Values':['local']}],[{'Name':'propagate-at-launch','Values':['tru e']}]]:
         error('ValidationError',api.describe_tags,Filters=filters)
+    for name in ['KEY', 'Key']:
+        assert [tag['Key'] for tag in api.describe_tags(Filters=[{'Name':name,'Values':['Environment']}])['Tags']] == ['Environment', 'Environment']
+    for value in ['TrUe', '\tTRUE\n']:
+        assert [tag['Key'] for tag in api.describe_tags(Filters=[{'Name':'propagate-at-launch','Values':[value]}])['Tags']] == ['Environment', 'Environment']
+    assert [tag['Key'] for tag in api.describe_tags(Filters=[{'Name':'propagate-at-launch','Values':[' false ']}])['Tags']] == ['Owner', 'Owner']
+    for name in ['key', 'propagate-at-launch']:
+        assert api.describe_tags(Filters=[{'Name':name,'Values':[]}])['Tags'] == tags
+    raw = boto3.client('autoscaling', endpoint_url=endpoint, region_name='us-east-1', aws_access_key_id='test', aws_secret_access_key='test', config=Config(parameter_validation=False, retries={'max_attempts':0}))
+    for value in ['abc', '', '1.5']:
+        error('MalformedInput', raw.describe_tags, MaxRecords=value)
+    for value in [0, -1, 101]:
+        error('ValidationError', raw.describe_tags, MaxRecords=value)
+    raw.close()
     process.kill();process.wait(timeout=10);emulator()
     collected=first['Tags']
     while token:

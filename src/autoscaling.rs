@@ -97,10 +97,16 @@ fn paginate(
     key: &str,
     rows: Vec<Value>,
 ) -> Result<Value, Error> {
-    let limit = integer(input, "MaxRecords", 50, 1)? as usize;
-    if limit > 100 {
-        return Err(invalid("MaxRecords cannot exceed 100"));
+    let limit = input["MaxRecords"]
+        .as_str()
+        .map(str::parse::<i64>)
+        .transpose()
+        .map_err(|_| Error::new("MalformedInput", "MaxRecords must be an integer"))?
+        .unwrap_or(50);
+    if !(1..=100).contains(&limit) {
+        return Err(invalid("MaxRecords must be between 1 and 100"));
     }
+    let limit = limit as usize;
     let mut selection = input.clone();
     selection
         .as_object_mut()
@@ -711,23 +717,29 @@ pub(crate) fn handle(
         "DescribeTags" => {
             let mut filters = Vec::new();
             for filter in members(input, "Filters") {
-                let field = match required(&filter, "Name")? {
+                let field = match required(&filter, "Name")?.to_lowercase().as_str() {
                     "auto-scaling-group" => "ResourceId",
                     "key" => "Key",
                     "value" => "Value",
                     "propagate-at-launch" => "PropagateAtLaunch",
                     _ => return Err(invalid("Invalid tag filter name")),
                 };
-                let values = strings(&filter, "Values");
-                if values.is_empty() {
-                    return Err(invalid("Tag filters require at least one value"));
-                }
-                if field == "PropagateAtLaunch"
-                    && values
-                        .iter()
-                        .any(|value| !matches!(value.as_str(), "true" | "false"))
+                if !filter
+                    .as_object()
+                    .expect("filter")
+                    .keys()
+                    .any(|key| key == "Values" || key.starts_with("Values.member."))
                 {
-                    return Err(invalid("Boolean parameter can only be true or false"));
+                    return Err(invalid("Tag filters require Values"));
+                }
+                let mut values = strings(&filter, "Values");
+                if field == "PropagateAtLaunch" {
+                    for value in &mut values {
+                        *value = value.trim().to_lowercase();
+                        if !matches!(value.as_str(), "true" | "false") {
+                            return Err(invalid("Boolean parameter can only be true or false"));
+                        }
+                    }
                 }
                 filters.push((field, values));
             }
@@ -740,7 +752,7 @@ pub(crate) fn handle(
                         } else {
                             text(tag, field)
                         };
-                        values.iter().any(|candidate| candidate == value)
+                        values.is_empty() || values.iter().any(|candidate| candidate == value)
                     }) {
                         tags.push(tag.clone());
                     }
