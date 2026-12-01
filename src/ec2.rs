@@ -1342,16 +1342,81 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
             Ok(json!({"routeTableSet":tables}))
         }
         "DescribeTags" => {
-            let mut statement = tx.prepare("SELECT kind,id,document FROM ec2_resources WHERE account=?1 AND region=?2 ORDER BY id")?;
-            let rows = statement
-                .query_map(params![ctx.account, ctx.region], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                    ))
-                })?
-                .collect::<Result<Vec<_>, _>>()?;
+            use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+            let limit = input["MaxResults"]
+                .as_str()
+                .map(|value| {
+                    value
+                        .parse::<usize>()
+                        .ok()
+                        .filter(|n| (5..=1000).contains(n))
+                        .ok_or_else(|| {
+                            Error::new("InvalidMaxResults", "MaxResults must be between 5 and 1000")
+                        })
+                })
+                .transpose()?
+                .unwrap_or(1000);
+            let mut query = input.clone();
+            query.as_object_mut().expect("request").remove("NextToken");
+            query.as_object_mut().expect("request").remove("MaxResults");
+            let scope =
+                json!({"account":ctx.account,"region":ctx.region,"operation":"DescribeTags","query":query});
+            let offset = if let Some(token) = input["NextToken"].as_str() {
+                let bad = || Error::new("InvalidNextToken", "Invalid tag continuation token");
+                let bytes = URL_SAFE_NO_PAD.decode(token).map_err(|_| bad())?;
+                let cursor: Value = serde_json::from_slice(&bytes).map_err(|_| bad())?;
+                if cursor["scope"] != scope {
+                    return Err(bad());
+                }
+                usize::try_from(
+                    cursor["offset"]
+                        .as_u64()
+                        .filter(|n| *n > 0)
+                        .ok_or_else(bad)?,
+                )
+                .map_err(|_| bad())?
+            } else {
+                0
+            };
+            let filters = indexed(input, "Filter");
+            let exact_ids = filters
+                .iter()
+                .filter(|filter| text(filter, "Name") == "resource-id")
+                .find_map(|filter| {
+                    let ids = values(filter, "Value");
+                    ids.iter()
+                        .all(|id| !id.contains(['*', '?', '[', ']']))
+                        .then(|| ids.into_iter().collect::<std::collections::BTreeSet<_>>())
+                });
+            let rows = if let Some(ids) = exact_ids {
+                // Resource IDs supply their kind, so exact filters use the existing primary key.
+                let mut statement = tx.prepare("SELECT document FROM ec2_resources WHERE account=?1 AND region=?2 AND kind=?3 AND id=?4")?;
+                let mut rows = Vec::new();
+                for id in ids {
+                    if let Ok(kind) = kind_for_id(&id) {
+                        let document: Option<String> = statement
+                            .query_row(params![ctx.account, ctx.region, kind, id], |row| row.get(0))
+                            .optional()?;
+                        if let Some(document) = document {
+                            rows.push((kind.to_owned(), id, document));
+                        }
+                    }
+                }
+                rows
+            } else {
+                let mut statement = tx.prepare(
+                    "SELECT kind,id,document FROM ec2_resources WHERE account=?1 AND region=?2 ORDER BY id",
+                )?;
+                statement
+                    .query_map(params![ctx.account, ctx.region], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                        ))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?
+            };
             let mut found = vec![];
             for (kind, id, document) in rows {
                 let document: Value = serde_json::from_str(&document)?;
@@ -1359,31 +1424,44 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
                     continue;
                 }
                 for tag in document["tagSet"].as_array().into_iter().flatten() {
-                    found.push(json!({"resourceId":id,"resourceType":kind,"key":tag["key"],"value":tag["value"]}));
+                    found.push(
+                        json!({"resourceId":id,"resourceType":kind,"key":tag["key"],"value":tag["value"]}),
+                    );
                 }
             }
-            for filter in indexed(input, "Filter") {
-                let key = match required(&filter, "Name")? {
+            for filter in filters {
+                let name = required(&filter, "Name")?;
+                let tag_key = name.strip_prefix("tag:");
+                let key = match name {
                     "resource-id" => "resourceId",
                     "resource-type" => "resourceType",
                     "key" => "key",
                     "value" => "value",
+                    _ if tag_key.is_some() => "value",
                     _ => return Err(invalid("Unknown tag filter")),
                 };
                 let patterns = values(&filter, "Value")
                     .into_iter()
                     .map(|pattern| {
-                        glob::Pattern::new(&pattern)
-                            .map_err(|_| invalid("Invalid tag filter pattern"))
+                        glob::Pattern::new(&pattern).map_err(|_| invalid("Invalid tag filter pattern"))
                     })
                     .collect::<Result<Vec<_>, _>>()?;
                 found.retain(|tag| {
-                    patterns
-                        .iter()
-                        .any(|pattern| pattern.matches(text(tag, key)))
+                    tag_key.is_none_or(|key| text(tag, "key") == key)
+                        && patterns
+                            .iter()
+                            .any(|pattern| pattern.matches(text(tag, key)))
                 });
             }
-            Ok(json!({"tagSet":found}))
+            let more = found.len().saturating_sub(offset) > limit;
+            let mut result =
+                json!({"tagSet":found.into_iter().skip(offset).take(limit).collect::<Vec<_>>()});
+            if more {
+                result["nextToken"] = json!(
+                    URL_SAFE_NO_PAD.encode(json!({"scope":scope,"offset":offset + limit}).to_string())
+                );
+            }
+            Ok(result)
         }
         "CreateTags" | "DeleteTags" => {
             let resources = values(input, "ResourceId");
