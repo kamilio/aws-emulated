@@ -37,3 +37,13 @@ resource "aws_sqs_queue" "jobs" {
   visibility_timeout_seconds = 10
 }
 output "queue_url" { value = aws_sqs_queue.jobs.url }
+
+resource "aws_s3_bucket_notification" "events" {
+  bucket = aws_s3_bucket.app.id
+  queue {
+    id            = "independent-queue"
+    queue_arn     = aws_sqs_queue.jobs.arn
+    events        = ["s3:ObjectCreated:*"]
+    filter_prefix = "${var.environment}/"
+  }
+}

@@ -4,8 +4,12 @@ mod cors;
 mod encryption;
 mod lifecycle;
 pub use lifecycle::expire;
+#[cfg(feature = "discovery")]
+mod discovered;
 mod multipart;
 mod notifications;
+#[cfg(feature = "discovery")]
+pub use discovered::{deliver as deliver_discovered, handle as handle_discovered};
 mod object_lock;
 mod website;
 pub use notifications::deliver;
@@ -174,20 +178,7 @@ fn dispatch(
             .into_owned()
             .collect();
     let path = decode(uri.path().strip_prefix('/').unwrap_or_default())?;
-    let host = header(headers, "host")
-        .split(':')
-        .next()
-        .unwrap_or_default();
-    let endpoint = url::Url::parse(&ctx.endpoint).map_err(|e| Error::internal(e.to_string()))?;
-    let virtual_bucket = endpoint
-        .host_str()
-        .and_then(|base| host.strip_suffix(&format!(".{base}")))
-        .or_else(|| host.split_once(".s3.").map(|(bucket, _)| bucket));
-    let (bucket, key) = if let Some(bucket) = virtual_bucket {
-        (bucket, path.as_str())
-    } else {
-        path.split_once('/').unwrap_or((&path, ""))
-    };
+    let (bucket, key) = bucket_key(ctx, &path, headers)?;
     let mut db = store.lock()?;
     let tx = db.transaction()?;
     let result = if bucket.is_empty() {
@@ -274,37 +265,7 @@ fn dispatch(
             Vec::new(),
         )?
     } else {
-        let (owner, region, configuration): (String, String, String) = tx
-            .query_row(
-                "SELECT account,region,configuration FROM s3_buckets WHERE name=?1",
-                [bucket],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional()?
-            .ok_or_else(|| {
-                s3_error(
-                    StatusCode::NOT_FOUND,
-                    "NoSuchBucket",
-                    "The specified bucket does not exist",
-                )
-            })?;
-        if owner != ctx.account {
-            return Err(s3_error(
-                StatusCode::FORBIDDEN,
-                "AccessDenied",
-                "The bucket belongs to a different local account",
-            ));
-        }
-        if headers.contains_key("x-amz-expected-bucket-owner")
-            && header(headers, "x-amz-expected-bucket-owner") != owner
-        {
-            return Err(s3_error(
-                StatusCode::FORBIDDEN,
-                "AccessDenied",
-                "Unexpected bucket owner",
-            ));
-        }
-        let config: Value = serde_json::from_str(&configuration)?;
+        let (region, config) = bucket_configuration(&tx, ctx, bucket, headers)?;
         let operation = if method == Method::OPTIONS {
             cors::preflight(&config, headers)
         } else if key.is_empty() {
@@ -2214,4 +2175,66 @@ fn response(
         );
     }
     Ok(response)
+}
+
+fn bucket_key<'a>(
+    ctx: &Context,
+    path: &'a str,
+    headers: &'a HeaderMap,
+) -> Result<(&'a str, &'a str), Error> {
+    let host = header(headers, "host")
+        .split(':')
+        .next()
+        .unwrap_or_default();
+    let endpoint = url::Url::parse(&ctx.endpoint).map_err(|e| Error::internal(e.to_string()))?;
+    let virtual_bucket = endpoint
+        .host_str()
+        .and_then(|base| host.strip_suffix(&format!(".{base}")))
+        .or_else(|| host.split_once(".s3.").map(|(bucket, _)| bucket));
+    let (bucket, key) = if let Some(bucket) = virtual_bucket {
+        (bucket, path)
+    } else {
+        path.split_once('/').unwrap_or((path, ""))
+    };
+    Ok((bucket, key))
+}
+
+fn bucket_configuration(
+    db: &Connection,
+    ctx: &Context,
+    bucket: &str,
+    headers: &HeaderMap,
+) -> Result<(String, Value), Error> {
+    let (owner, region, configuration): (String, String, String) = db
+        .query_row(
+            "SELECT account,region,configuration FROM s3_buckets WHERE name=?1",
+            [bucket],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?
+        .ok_or_else(|| {
+            s3_error(
+                StatusCode::NOT_FOUND,
+                "NoSuchBucket",
+                "The specified bucket does not exist",
+            )
+        })?;
+    if owner != ctx.account {
+        return Err(s3_error(
+            StatusCode::FORBIDDEN,
+            "AccessDenied",
+            "The bucket belongs to a different local account",
+        ));
+    }
+    if headers.contains_key("x-amz-expected-bucket-owner")
+        && header(headers, "x-amz-expected-bucket-owner") != owner
+    {
+        return Err(s3_error(
+            StatusCode::FORBIDDEN,
+            "AccessDenied",
+            "Unexpected bucket owner",
+        ));
+    }
+    let config: Value = serde_json::from_str(&configuration)?;
+    Ok((region, config))
 }

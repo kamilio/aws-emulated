@@ -1,14 +1,14 @@
 use super::*;
 
-struct Target {
+pub(super) struct Target {
     id: String,
-    arn: String,
+    pub(super) arn: String,
     kind: String,
     events: Vec<String>,
     prefix: Option<String>,
     suffix: Option<String>,
 }
-fn parse(ctx: &Context, body: &[u8]) -> Result<(Vec<Target>, bool), Error> {
+pub(super) fn parse(ctx: &Context, body: &[u8]) -> Result<(Vec<Target>, bool), Error> {
     let document = xml(body)?;
     let root = document.root_element();
     if !root.has_tag_name("NotificationConfiguration") {
@@ -262,11 +262,7 @@ pub(super) fn configuration(
         ..ctx.clone()
     };
     let (targets, eventbridge) = parse(&ctx, body)?;
-    let skip = match header(headers, "x-amz-skip-destination-validation") {
-        "" | "false" => false,
-        "true" => true,
-        _ => return Err(invalid("Invalid skip destination validation header")),
-    };
+    let skip = skip_validation(headers)?;
     if !skip {
         let test = json!({"Service":"Amazon S3","Event":"s3:TestEvent","Time":timestamp(now()),"Bucket":bucket,"RequestId":uuid::Uuid::new_v4().to_string(),"HostId":"local"}).to_string();
         for target in &targets {
@@ -477,4 +473,12 @@ pub fn deliver(store: &Store) -> Result<usize, Error> {
     }
     tx.commit()?;
     Ok(delivered)
+}
+
+pub(super) fn skip_validation(headers: &HeaderMap) -> Result<bool, Error> {
+    match header(headers, "x-amz-skip-destination-validation") {
+        "" | "false" => Ok(false),
+        "true" => Ok(true),
+        _ => Err(invalid("Invalid skip destination validation header")),
+    }
 }

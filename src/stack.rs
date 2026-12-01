@@ -74,6 +74,8 @@ async fn serve(args: &Args, publication: &Publication, children: &mut Vec<Child>
             .arg(directory.join("state.sqlite"))
             .arg("--endpoint-file")
             .arg(directory.join("endpoint.json"))
+            .arg("--service-endpoints")
+            .arg(args.data_dir.join("endpoints.json"))
             .env_remove("AWS_MOCK_ENDPOINT")
             .stdin(Stdio::null())
             .kill_on_drop(true);

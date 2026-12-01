@@ -2,6 +2,8 @@
 #[cfg(all(feature = "logs", any(feature = "lambda", feature = "ecs")))]
 mod container_logs;
 mod context;
+#[cfg(feature = "discovery")]
+pub mod discovery;
 #[cfg(any(feature = "acm", feature = "iam"))]
 mod certificates;
 #[cfg(any(feature = "ec2", feature = "route53"))]

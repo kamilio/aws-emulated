@@ -64,6 +64,9 @@ struct Args {
     /// Publish this process's endpoints as JSON after service startup.
     #[arg(long, env = "AWS_MOCK_ENDPOINT_FILE")]
     endpoint_file: Option<PathBuf>,
+    /// Discover other local services through the stack endpoint file.
+    #[arg(long, env = "AWS_MOCK_SERVICE_ENDPOINTS")]
+    service_endpoints: Option<PathBuf>,
     /// Serve authoritative DNS on this UDP and TCP address.
     #[cfg(any(feature = "ec2", feature = "route53"))]
     #[arg(long, env = "AWS_MOCK_DNS_BIND")]
@@ -127,6 +130,8 @@ enum Command {
 }
 
 struct App {
+    #[cfg_attr(not(feature = "s3"), allow(dead_code))]
+    services: Option<aws_mock::discovery::Discovery>,
     #[cfg(any(feature = "ec2", feature = "route53"))]
     dns_address: Option<SocketAddr>,
     #[cfg(feature = "elbv2")]
@@ -308,6 +313,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             endpoint.host().expect("endpoint host").to_string(),
         )?
         .with_pglite(args.pglite_server)?,
+        services: args
+            .service_endpoints
+            .map(aws_mock::discovery::Discovery::new)
+            .transpose()?,
         store: store.clone(),
         endpoint: endpoint.as_str().trim_end_matches('/').to_owned(),
         #[cfg(feature = "sqs")]
@@ -407,7 +416,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let Some(app) = app.upgrade() else {
                     break;
                 };
-                match aws_mock::s3::deliver(&app.store) {
+                let result = if let Some(services) = &app.services {
+                    aws_mock::s3::deliver_discovered(&app.store, services).await
+                } else {
+                    aws_mock::s3::deliver(&app.store)
+                };
+                match result {
                     #[cfg(feature = "sqs")]
                     Ok(count) if count > 0 => app.messages.notify_waiters(),
                     Ok(_) => {}
@@ -1401,6 +1415,12 @@ async fn dispatch(
     }
     #[cfg(feature = "s3")]
     if s3::is_request(&method, &uri, &headers) {
+        if let Some(services) = &app.services {
+            return s3::handle_discovered(
+                &app.store, services, &context, &method, &uri, &headers, body,
+            )
+            .await;
+        }
         return s3::handle(&app.store, &context, &method, &uri, &headers, body);
     }
     let request = match protocol::Request::parse(&method, &uri, &headers, &body) {

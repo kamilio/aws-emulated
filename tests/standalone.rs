@@ -196,6 +196,62 @@ async fn sqs_call(client: &reqwest::Client, endpoint: &str, action: &str, body: 
     serde_json::from_str(&body).unwrap()
 }
 
+async fn verify_discovered_notification(endpoints: &Value, prefix: &str) {
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let sqs = endpoints["services"]["sqs"].as_str().unwrap();
+    let s3 = endpoints["services"]["s3"].as_str().unwrap();
+    let queue = sqs_call(
+        &client,
+        sqs,
+        "GetQueueUrl",
+        json!({"QueueName":"standalone-jobs"}),
+    )
+    .await;
+    client
+        .put(format!("{s3}/standalone-application/{prefix}/probe"))
+        .body("Terraform notification delivery")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let received = sqs_call(
+            &client,
+            sqs,
+            "ReceiveMessage",
+            json!({"QueueUrl":queue["QueueUrl"],"WaitTimeSeconds":1,"MaxNumberOfMessages":10}),
+        )
+        .await;
+        let mut found = false;
+        if let Some(messages) = received["Messages"].as_array() {
+            for message in messages {
+                let event: Value = serde_json::from_str(message["Body"].as_str().unwrap()).unwrap();
+                found |= event["Records"][0]["s3"]["object"]["key"] == format!("{prefix}%2Fprobe");
+                sqs_call(
+                    &client,
+                    sqs,
+                    "DeleteMessage",
+                    json!({"QueueUrl":queue["QueueUrl"],"ReceiptHandle":message["ReceiptHandle"]}),
+                )
+                .await;
+            }
+        }
+        if found {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Terraform configured notification was not delivered"
+        );
+    }
+}
+
 #[tokio::test]
 #[ignore = "Run with cli,s3 only and AWS_MOCK_SQS_BINARY pointing to a cli,sqs executable"]
 async fn independent_services_persist_data_and_stop_together_on_failure() {
@@ -353,6 +409,7 @@ fn terraform_refresh_import_and_destroy_follow_discovery_after_ports_change() {
     let terraform = std::env::var_os("AWS_MOCK_TERRAFORM_BINARY")
         .map(PathBuf::from)
         .unwrap_or_else(|| std::env::current_dir().unwrap().join(".tools/terraform"));
+    let runtime = tokio::runtime::Runtime::new().unwrap();
     for version in ["6.74.0", "5.100.0"] {
         let workspace = Workspace::new();
         let configuration = workspace.0.join("terraform");
@@ -409,6 +466,7 @@ fn terraform_refresh_import_and_destroy_follow_discovery_after_ports_change() {
         run(&["init", "-no-color", "-lockfile=readonly"]);
         run(&["apply", "-no-color", "-auto-approve"]);
         run(&["plan", "-no-color", "-detailed-exitcode"]);
+        runtime.block_on(verify_discovered_notification(&original, "development"));
         fs::write(
             configuration.join("settings.auto.tfvars.json"),
             b"{\"environment\":\"updated\"}",
@@ -435,6 +493,7 @@ fn terraform_refresh_import_and_destroy_follow_discovery_after_ports_change() {
         assert_ne!(original["services"]["sqs"], replacement["services"]["sqs"]);
         drop(occupied);
         run(&["plan", "-no-color", "-detailed-exitcode"]);
+        runtime.block_on(verify_discovered_notification(&replacement, "updated"));
         // The provider parses import IDs before contacting the configured local API.
         let queue_url = "https://sqs.us-east-1.amazonaws.com/000000000000/standalone-jobs";
         run(&["state", "rm", "aws_s3_bucket.app", "aws_sqs_queue.jobs"]);
@@ -445,6 +504,13 @@ fn terraform_refresh_import_and_destroy_follow_discovery_after_ports_change() {
             "standalone-application",
         ]);
         run(&["import", "-no-color", "aws_sqs_queue.jobs", queue_url]);
+        run(&["state", "rm", "aws_s3_bucket_notification.events"]);
+        run(&[
+            "import",
+            "-no-color",
+            "aws_s3_bucket_notification.events",
+            "standalone-application",
+        ]);
         // force_destroy is provider-local metadata and cannot be read from S3.
         run(&["apply", "-no-color", "-auto-approve"]);
         run(&["plan", "-no-color", "-detailed-exitcode"]);
