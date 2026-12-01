@@ -1056,6 +1056,14 @@ impl Store {
                 document TEXT NOT NULL, tags TEXT NOT NULL,
                 PRIMARY KEY(account,region,name)
             );
+            CREATE TABLE IF NOT EXISTS cloudwatch_stream_records (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                account TEXT NOT NULL, region TEXT NOT NULL, name TEXT NOT NULL,
+                target TEXT NOT NULL, payload BLOB NOT NULL, available REAL NOT NULL,
+                attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT,
+                FOREIGN KEY(account,region,name) REFERENCES cloudwatch_metric_streams(account,region,name) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS cloudwatch_stream_records_due ON cloudwatch_stream_records(available,id);
             CREATE TABLE IF NOT EXISTS cloudwatch_dashboards (
                 account TEXT NOT NULL,
                 partition TEXT NOT NULL,

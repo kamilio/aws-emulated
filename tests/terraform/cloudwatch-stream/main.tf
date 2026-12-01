@@ -14,16 +14,33 @@ provider "aws" {
   skip_credentials_validation = true
   skip_metadata_api_check     = true
   skip_requesting_account_id  = true
+  s3_use_path_style           = true
   endpoints {
+    s3         = var.endpoint
+    firehose   = var.endpoint
     cloudwatch = var.endpoint
     sts        = var.endpoint
   }
   default_tags { tags = { ManagedBy = "terraform" } }
 }
+resource "aws_s3_bucket" "metrics" {
+  bucket        = "terraform-cloudwatch-metrics"
+  force_destroy = true
+}
+resource "aws_kinesis_firehose_delivery_stream" "metrics" {
+  name        = "metrics"
+  destination = "extended_s3"
+  extended_s3_configuration {
+    role_arn           = "arn:aws:iam::000000000000:role/metric-delivery"
+    bucket_arn         = aws_s3_bucket.metrics.arn
+    buffering_size     = 1
+    buffering_interval = 1
+  }
+}
 resource "aws_cloudwatch_metric_stream" "app" {
   name                            = "local-application"
   role_arn                        = "arn:aws:iam::000000000000:role/metric-stream"
-  firehose_arn                    = "arn:aws:firehose:us-east-1:000000000000:deliverystream/metrics"
+  firehose_arn                    = aws_kinesis_firehose_delivery_stream.metrics.arn
   output_format                   = var.format
   include_linked_accounts_metrics = true
   include_filter {

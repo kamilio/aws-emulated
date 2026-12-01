@@ -1,3 +1,9 @@
+mod export;
+mod otel;
+mod statistics;
+pub use export::deliver;
+pub(crate) use export::enqueue;
+
 use super::{Connection, Context, Error, OptionalExtension, Value, invalid, json, now, params};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use std::collections::BTreeMap;
@@ -62,7 +68,7 @@ fn filters(input: &Value, field: &str) -> Result<Value, Error> {
     }
     Ok(value.clone())
 }
-fn statistics(input: &Value) -> Result<Value, Error> {
+fn statistics(input: &Value, format: &str) -> Result<Value, Error> {
     let Some(value) = input.get("StatisticsConfigurations") else {
         return Ok(json!([]));
     };
@@ -80,11 +86,17 @@ fn statistics(input: &Value) -> Result<Value, Error> {
         }
         for stat in config["AdditionalStatistics"]
             .as_array()
-            .filter(|v| !v.is_empty())
+            .filter(|v| !v.is_empty() && v.len() <= 20)
             .ok_or_else(|| invalid("StatisticsConfigurations requires AdditionalStatistics"))?
         {
-            if !stat.as_str().is_some_and(|v| !v.is_empty()) {
-                return Err(invalid("Invalid AdditionalStatistics entry"));
+            let statistic = stat
+                .as_str()
+                .and_then(statistics::Statistic::parse)
+                .ok_or_else(|| invalid("Invalid AdditionalStatistics entry"))?;
+            if format != "json" && !statistic.is_percentile() {
+                return Err(invalid(
+                    "OpenTelemetry streams support only percentile additional statistics",
+                ));
             }
         }
     }
@@ -116,7 +128,7 @@ pub(super) fn handle(
                     "IncludeFilters and ExcludeFilters cannot both be specified",
                 ));
             }
-            let statistics = statistics(input)?;
+            let statistics = statistics(input, format)?;
             let linked = input
                 .get("IncludeLinkedAccountsMetrics")
                 .map(|v| {

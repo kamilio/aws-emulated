@@ -666,6 +666,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if let Err(error) = aws_mock::logs::publish_metrics(&app.store) {
                     tracing::error!(%error,"Log metric publication failed");
                 }
+                if let Err(error) = aws_mock::cloudwatch::deliver_streams(&app.store) {
+                    tracing::error!(%error,"CloudWatch metric stream delivery failed");
+                }
                 if let Err(error) = aws_mock::cloudwatch::alarms::tick(&app.store) {
                     tracing::error!(%error,"CloudWatch alarm evaluation failed");
                 }

@@ -11,6 +11,8 @@ mod dashboards;
 mod protocol;
 mod streams;
 pub use protocol::{is_query_get, query, query_get, query_timestamps};
+pub use streams::deliver as deliver_streams;
+pub(crate) use streams::enqueue as enqueue_streams;
 
 const STATISTICS: [&str; 5] = ["Average", "Sum", "Minimum", "Maximum", "SampleCount"];
 const UNITS: [&str; 27] = [
@@ -167,6 +169,7 @@ pub(crate) fn put(db: &Connection, ctx: &Context, input: &Value) -> Result<Value
         .filter(|v| !v.is_empty() && v.len() <= 1000)
         .ok_or_else(|| invalid("MetricData must contain 1 to 1000 entries"))?;
     let clock = now();
+    let mut touched = std::collections::BTreeSet::new();
     for datum in datums {
         let name = text(datum, "MetricName", 255)?;
         let dimensions = dimensions(datum)?.to_string();
@@ -252,10 +255,18 @@ pub(crate) fn put(db: &Connection, ctx: &Context, input: &Value) -> Result<Value
             }
         }
         let metric:i64=db.query_row("INSERT INTO cloudwatch_metrics(account,region,namespace,name,dimensions,updated) VALUES (?1,?2,?3,?4,?5,?6) ON CONFLICT(account,region,namespace,name,dimensions) DO UPDATE SET updated=excluded.updated RETURNING id",params![ctx.account,ctx.region,namespace,name,dimensions,clock],|r|r.get(0))?;
+        if !samples.is_empty() {
+            touched.insert((
+                (timestamp / 60.0).floor() as i64 * 60,
+                metric,
+                unit.to_owned(),
+            ));
+        }
         for (count, sum, min, max) in samples {
             db.execute("INSERT INTO cloudwatch_samples(metric,timestamp,unit,resolution,sample_count,sum,minimum,maximum) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",params![metric,timestamp,unit,resolution,count,sum,min,max])?;
         }
     }
+    enqueue_streams(db, ctx, &touched)?;
     Ok(json!({}))
 }
 

@@ -340,9 +340,21 @@ pub(super) fn publish(db: &Connection) -> Result<(), Error> {
             ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
+    let mut touched = std::collections::BTreeMap::<
+        (String, String),
+        std::collections::BTreeSet<(i64, i64, String)>,
+    >::new();
     for (id, account, region, document) in rows {
         let v: Value = serde_json::from_str(&document)?;
         if let Some(sample) = v["RemoveSample"].as_i64() {
+            let removed: Option<(i64,i64,String)> = db.query_row("SELECT CAST(s.timestamp/60 AS INTEGER)*60,s.metric,s.unit FROM cloudwatch_samples s JOIN cloudwatch_metrics m ON m.id=s.metric WHERE s.id=?1 AND m.account=?2 AND m.region=?3",params![sample,account,region],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
+            if let Some(key) = removed {
+                touched
+                    .entry((account.clone(), region.clone()))
+                    .or_default()
+                    .insert(key);
+            }
+
             db.execute("DELETE FROM cloudwatch_samples WHERE id=?1 AND metric IN(SELECT id FROM cloudwatch_metrics WHERE account=?2 AND region=?3)",params![sample,account,region])?;
             db.execute("DELETE FROM logs_metric_pending WHERE id=?1", [id])?;
             continue;
@@ -350,11 +362,30 @@ pub(super) fn publish(db: &Connection) -> Result<(), Error> {
         let metric: i64 = db.query_row("INSERT INTO cloudwatch_metrics(account,region,namespace,name,dimensions,updated) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(account,region,namespace,name,dimensions) DO UPDATE SET updated=excluded.updated RETURNING id",params![account,region,v["Namespace"].as_str(),v["MetricName"].as_str(),v["Dimensions"].to_string(),now() as f64/1000.0],|r|r.get(0))?;
         db.execute("INSERT INTO cloudwatch_samples(metric,timestamp,unit,resolution,sample_count,sum,minimum,maximum) VALUES(?1,?2,?3,60,1,?4,?4,?4)",params![metric,v["Timestamp"].as_f64(),v["Unit"].as_str(),v["Value"].as_f64()])?;
         let sample = db.last_insert_rowid();
+        touched
+            .entry((account.clone(), region.clone()))
+            .or_default()
+            .insert((
+                (v["Timestamp"].as_f64().expect("stored timestamp") / 60.0).floor() as i64 * 60,
+                metric,
+                v["Unit"].as_str().expect("stored unit").to_owned(),
+            ));
+
         db.execute(
             "UPDATE logs_metric_windows SET pending_id=NULL,sample_id=?2 WHERE pending_id=?1",
             params![id, sample],
         )?;
         db.execute("DELETE FROM logs_metric_pending WHERE id=?1", [id])?;
+    }
+    for ((account, region), touched) in touched {
+        let ctx = Context {
+            account,
+            region,
+            endpoint: String::new(),
+            identity: None,
+            access_key: String::new(),
+        };
+        crate::cloudwatch::enqueue_streams(db, &ctx, &touched)?;
     }
     Ok(())
 }
