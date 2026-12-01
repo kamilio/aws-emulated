@@ -60,3 +60,18 @@ resource "aws_route53_record" "cname" {
 output "zone" { value = aws_route53_zone.app.zone_id }
 output "selected" { value = data.aws_route53_zone.selected.zone_id }
 output "address" { value = aws_route53_record.app.fqdn }
+
+variable "blue_weight" { default = 255 }
+resource "aws_route53_record" "weighted" {
+  for_each       = { blue = "192.0.2.21", green = "192.0.2.22" }
+  zone_id        = aws_route53_zone.app.zone_id
+  name           = "weighted.${aws_route53_zone.app.name}"
+  type           = "A"
+  ttl            = var.ttl
+  records        = [each.value]
+  set_identifier = each.key
+  weighted_routing_policy {
+    weight = each.key == "blue" ? var.blue_weight : 255 - var.blue_weight
+  }
+}
+output "weighted_address" { value = aws_route53_record.weighted["blue"].fqdn }

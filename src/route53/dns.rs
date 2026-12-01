@@ -84,7 +84,43 @@ impl Resolver<'_> {
         }) {
             return Err(Error::internal("DNS zone selection is ambiguous"));
         }
-        let mut records = records(self.db, id)?;
+        let mut records = Vec::new();
+        let mut weighted = BTreeMap::<(String, String), Vec<Value>>::new();
+        for record in super::records(self.db, id)? {
+            if record.get("Weight").is_some() {
+                weighted
+                    .entry((
+                        text(&record, "Name").to_owned(),
+                        text(&record, "Type").to_owned(),
+                    ))
+                    .or_default()
+                    .push(record);
+            } else {
+                records.push(record);
+            }
+        }
+        // Pick one record set per name/type. All-zero groups fall back to equal weights.
+        for group in weighted.into_values() {
+            let total: u64 = group.iter().filter_map(|r| r["Weight"].as_u64()).sum();
+            let mut ticket = (uuid::Uuid::new_v4().as_u128()
+                % if total == 0 {
+                    group.len() as u128
+                } else {
+                    total as u128
+                }) as u64;
+            for record in group {
+                let weight = if total == 0 {
+                    1
+                } else {
+                    record["Weight"].as_u64().unwrap_or(0)
+                };
+                if ticket < weight {
+                    records.push(record);
+                    break;
+                }
+                ticket -= weight;
+            }
+        }
         for (policy, group) in discovery_records(self.db, id)? {
             let group = group
                 .as_array()

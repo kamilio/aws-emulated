@@ -110,8 +110,17 @@ impl Store {
         }
         #[cfg(feature = "route53")]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS route53_zones (id TEXT PRIMARY KEY,account TEXT NOT NULL,name TEXT NOT NULL,reference TEXT NOT NULL,document TEXT NOT NULL,internal TEXT NOT NULL,UNIQUE(account,reference));
-            CREATE TABLE IF NOT EXISTS route53_records (zone TEXT NOT NULL REFERENCES route53_zones(id) ON DELETE CASCADE,name TEXT NOT NULL,kind TEXT NOT NULL,document TEXT NOT NULL,PRIMARY KEY(zone,name,kind));
+            CREATE TABLE IF NOT EXISTS route53_records (zone TEXT NOT NULL REFERENCES route53_zones(id) ON DELETE CASCADE,name TEXT NOT NULL,kind TEXT NOT NULL,identifier TEXT NOT NULL DEFAULT '',document TEXT NOT NULL,PRIMARY KEY(zone,name,kind,identifier));
             CREATE TABLE IF NOT EXISTS route53_changes (id TEXT PRIMARY KEY,account TEXT NOT NULL,document TEXT NOT NULL);")?;
+        #[cfg(feature = "route53")]
+        if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('route53_records') WHERE name='identifier')", [], |r| r.get::<_, bool>(0))? {
+            connection.execute_batch("BEGIN IMMEDIATE;
+                ALTER TABLE route53_records RENAME TO route53_records_legacy;
+                CREATE TABLE route53_records (zone TEXT NOT NULL REFERENCES route53_zones(id) ON DELETE CASCADE,name TEXT NOT NULL,kind TEXT NOT NULL,identifier TEXT NOT NULL DEFAULT '',document TEXT NOT NULL,PRIMARY KEY(zone,name,kind,identifier));
+                INSERT INTO route53_records(zone,name,kind,document) SELECT zone,name,kind,document FROM route53_records_legacy;
+                DROP TABLE route53_records_legacy;
+                COMMIT;")?;
+        }
         #[cfg(feature = "servicediscovery")]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS discovery_namespaces(id TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,name TEXT NOT NULL,document TEXT NOT NULL,tags TEXT NOT NULL,zone TEXT UNIQUE REFERENCES route53_zones(id),UNIQUE(account,region,name));
             CREATE TABLE IF NOT EXISTS discovery_services(id TEXT PRIMARY KEY,namespace TEXT NOT NULL REFERENCES discovery_namespaces(id),name TEXT NOT NULL,document TEXT NOT NULL,tags TEXT NOT NULL,attributes TEXT NOT NULL DEFAULT '{}',revision INTEGER NOT NULL DEFAULT 1,UNIQUE(namespace,name));

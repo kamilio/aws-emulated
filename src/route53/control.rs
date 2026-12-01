@@ -90,6 +90,8 @@ pub(crate) fn canonical_record(input: &Value, zone: &str) -> Result<Value, Error
             "ResourceRecords",
             "AliasTarget",
             "MultiValueAnswer",
+            "SetIdentifier",
+            "Weight",
         ]
         .contains(&key.as_str())
         {
@@ -100,6 +102,25 @@ pub(crate) fn canonical_record(input: &Value, zone: &str) -> Result<Value, Error
         return Err(Error::unsupported("Route 53 multivalue routing"));
     }
     let mut doc = json!({"Name":name,"Type":kind});
+    if input.get("SetIdentifier").is_some() || input.get("Weight").is_some() {
+        let identifier = input["SetIdentifier"]
+            .as_str()
+            .filter(|v| !v.is_empty() && v.chars().count() <= 128)
+            .ok_or_else(|| {
+                fail("Weighted records require a SetIdentifier of 1 to 128 characters")
+            })?;
+        if input.get("Weight").is_none() {
+            return Err(fail("Weight is required with SetIdentifier"));
+        }
+        if matches!(kind, "NS" | "SOA") {
+            return Err(fail("Weighted routing is not supported for NS or SOA"));
+        }
+        doc["SetIdentifier"] = json!(identifier);
+        doc["Weight"] = json!(
+            integer(input, "Weight", 0, 255)
+                .map_err(|_| fail("Weight must be an integer between 0 and 255"))?
+        );
+    }
     if input.get("AliasTarget").is_some() {
         if input.get("TTL").is_some() || input.get("ResourceRecords").is_some() {
             return Err(fail("Alias records cannot include TTL or resource values"));
@@ -108,7 +129,24 @@ pub(crate) fn canonical_record(input: &Value, zone: &str) -> Result<Value, Error
             return Err(Error::unsupported("Route 53 aliases other than A and AAAA"));
         }
         let target = &input["AliasTarget"];
-        doc["AliasTarget"] = json!({"DNSName":dns_name(required(target,"DNSName")?)?,"HostedZoneId":id(required(target,"HostedZoneId")?),"EvaluateTargetHealth":boolean(target,"EvaluateTargetHealth",false)?});
+        let target_name = required(target, "DNSName")?;
+        let target_name = if target_name.is_ascii() {
+            dns_name(target_name)?
+        } else {
+            // DNS comparison folds ASCII only; IDNA conversion would merge distinct aliases.
+            Name::from_labels(
+                target_name
+                    .trim_end_matches('.')
+                    .split('.')
+                    .map(str::as_bytes),
+            )
+            .map_err(|_| fail("Invalid alias DNS name"))?;
+            format!(
+                "{}.",
+                target_name.trim_end_matches('.').to_ascii_lowercase()
+            )
+        };
+        doc["AliasTarget"] = json!({"DNSName":target_name,"HostedZoneId":id(required(target,"HostedZoneId")?),"EvaluateTargetHealth":boolean(target,"EvaluateTargetHealth",false)?});
     } else {
         if input.get("TTL").is_none() {
             return Err(fail("TTL is required"));
@@ -118,6 +156,9 @@ pub(crate) fn canonical_record(input: &Value, zone: &str) -> Result<Value, Error
             .as_array()
             .filter(|v| !v.is_empty() && v.len() <= 1000)
             .ok_or_else(|| fail("ResourceRecords must contain 1 to 1000 values"))?;
+        if input.get("Weight").is_some() && values.len() != 1 {
+            return Err(fail("Weighted records require exactly one resource value"));
+        }
         if (kind == "CNAME" || kind == "SOA") && values.len() != 1 {
             return Err(fail("CNAME and SOA require exactly one value"));
         }
@@ -156,6 +197,8 @@ fn equivalent(a: &Value, b: &Value) -> bool {
         || a["Type"] != b["Type"]
         || a["TTL"] != b["TTL"]
         || a["AliasTarget"] != b["AliasTarget"]
+        || a["SetIdentifier"] != b["SetIdentifier"]
+        || a["Weight"] != b["Weight"]
     {
         return false;
     }
@@ -181,7 +224,7 @@ fn equivalent(a: &Value, b: &Value) -> bool {
     values(a) == values(b)
 }
 pub(crate) fn put_record(db: &Connection, zone: &str, record: &Value) -> Result<(), Error> {
-    db.execute("INSERT INTO route53_records(zone,name,kind,document) VALUES(?1,?2,?3,?4) ON CONFLICT(zone,name,kind) DO UPDATE SET document=excluded.document",params![id(zone),required(record,"Name")?,required(record,"Type")?,record.to_string()])?;
+    db.execute("INSERT INTO route53_records(zone,name,kind,identifier,document) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(zone,name,kind,identifier) DO UPDATE SET document=excluded.document",params![id(zone),required(record,"Name")?,required(record,"Type")?,text(record,"SetIdentifier"),record.to_string()])?;
     Ok(())
 }
 fn batch(db: &Connection, ctx: &Context, identifier: &str, input: &Value) -> Result<Value, Error> {
@@ -213,9 +256,11 @@ fn batch(db: &Connection, ctx: &Context, identifier: &str, input: &Value) -> Res
             ));
         }
         let existing = records(db, identifier)?;
-        let previous = existing
-            .iter()
-            .find(|v| v["Name"] == record["Name"] && v["Type"] == record["Type"]);
+        let previous = existing.iter().find(|v| {
+            v["Name"] == record["Name"]
+                && v["Type"] == record["Type"]
+                && v["SetIdentifier"] == record["SetIdentifier"]
+        });
         match required(change, "Action")? {
             "CREATE" | "UPSERT" => {
                 if change["Action"] == "CREATE" && previous.is_some() {
@@ -234,6 +279,25 @@ fn batch(db: &Connection, ctx: &Context, identifier: &str, input: &Value) -> Res
                         "CNAME cannot coexist with another record type",
                     ));
                 }
+                let siblings = existing
+                    .iter()
+                    .filter(|r| r["Name"] == record["Name"] && r["Type"] == record["Type"])
+                    .collect::<Vec<_>>();
+                if siblings
+                    .iter()
+                    .any(|r| r.get("Weight").is_some() != record.get("Weight").is_some())
+                {
+                    return Err(Error::new(
+                        "InvalidChangeBatch",
+                        "Simple and weighted records cannot share a name and type",
+                    ));
+                }
+                if record.get("Weight").is_some() && previous.is_none() && siblings.len() >= 100 {
+                    return Err(Error::new(
+                        "InvalidChangeBatch",
+                        "At most 100 weighted records can share a name and type",
+                    ));
+                }
                 put_record(db, identifier, &record)?;
             }
             "DELETE" => {
@@ -250,11 +314,12 @@ fn batch(db: &Connection, ctx: &Context, identifier: &str, input: &Value) -> Res
                     ));
                 }
                 db.execute(
-                    "DELETE FROM route53_records WHERE zone=?1 AND name=?2 AND kind=?3",
+                    "DELETE FROM route53_records WHERE zone=?1 AND name=?2 AND kind=?3 AND identifier=?4",
                     params![
                         id(identifier),
                         record["Name"].as_str(),
-                        record["Type"].as_str()
+                        record["Type"].as_str(),
+                        text(&record,"SetIdentifier")
                     ],
                 )?;
             }
