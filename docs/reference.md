@@ -793,6 +793,21 @@ Samples and outgoing stream records commit together. Missing destinations retry 
 
 ## CloudWatch Logs
 
+CloudWatch Metrics and Logs are included in the default build. Lambda stdout/stderr and platform records are captured automatically under `/aws/lambda/{function-name}`. MSK broker output defaults to `/aws/msk/{cluster-name}` when the Logs module is enabled and no CloudWatch destination is specified. Explicit MSK destinations and `Enabled=false` take precedence. These local broker defaults do not alter the cluster's API configuration, so existing Terraform configurations do not acquire a logging block. Groups and their events remain after deleting the workload. Apply a log-group retention policy through the normal AWS API when needed.
+
+Use the standard AWS CLI against the local endpoint:
+
+```sh
+export AWS_ENDPOINT_URL=http://127.0.0.1:4566
+export AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test AWS_DEFAULT_REGION=us-east-1
+aws logs describe-log-groups
+aws logs tail /aws/lambda/my-function --follow
+aws logs tail /aws/msk/my-cluster --follow
+aws cloudwatch list-metrics
+```
+
+`tests/test_logs_cli.py` runs the actual AWS CLI (verified with 2.38.0) to list groups/streams, read/filter/tail native Lambda and Kafka output, and query a CloudWatch metric produced by a log filter. It verifies persistence without duplicate delivery after restart. Select `lambda,logs,cloudwatch` for the Lambda-to-metric path, or `msk,logs` for default broker capture. A service-only build still needs `logs` selected to expose CloudWatch log APIs. ECS currently requires its explicit `awslogs` configuration. EC2 guest consoles, PostgreSQL/Redis process logs and the emulator's own terminal diagnostics are not automatically forwarded into CloudWatch Logs.
+
 Use `--no-default-features --features cli,logs` for a Logs-only server, or embed its router with the `logs` library feature. JSON requests using the SDK's `Logs_20140328` target prefix and Floci's documented `Logs` prefix share the same API. Log groups, streams, tags and events persist per account and region. Terraform's log-group and log-stream lifecycle covers default/explicit tags, retention updates, deletion protection, restart, zero-change plans and destroy.
 
 `PutLogEvents` ignores sequence tokens, supports concurrent batches, enforces chronological order, the 10,000-event and 1 MiB UTF-8-plus-overhead batch limits, and a 24-hour span for events inside the 14-day/two-hour ingestion window, including retention-expired events. It reports old, retention-expired and future event indexes while storing valid events. Invalid batches make no partial writes. Retention removes expired events on Logs requests; unlike AWS's delayed storage cleanup, local deletion is immediate. Log group deletion cascades to its streams and events unless deletion protection is enabled.

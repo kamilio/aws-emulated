@@ -177,7 +177,7 @@ def test_invalid_logging_and_failed_monitoring_updates_leave_state_unchanged(emu
         db.execute("CREATE TRIGGER fail_monitoring BEFORE INSERT ON msk_operations BEGIN SELECT RAISE(ABORT,'injected operation failure'); END")
     error('InternalError', update, api=api, arn=arn, LoggingInfo=logging('valid'))
     with sqlite3.connect(database) as db:
-        assert db.execute('SELECT count(*) FROM msk_log_sources').fetchone()[0] == 0
+        assert db.execute("SELECT count(*) FROM msk_log_sources WHERE kind!='cloudWatchLogs' OR destination!='/aws/msk/logged'").fetchone()[0] == 0
         db.execute('DROP TRIGGER fail_monitoring')
     current = api.describe_cluster(ClusterArn=arn)['ClusterInfo']
     assert current['CurrentVersion'] == first['CurrentVersion'] and 'LoggingInfo' not in current
@@ -185,15 +185,18 @@ def test_invalid_logging_and_failed_monitoring_updates_leave_state_unchanged(emu
     api.delete_cluster(ClusterArn=arn)
 
 
-def test_disabling_logs_module_preserves_offsets_and_pending_broker_output(emulator):
+@pytest.mark.parametrize("configured", [True, False], ids=["explicit", "default"])
+def test_disabling_logs_module_preserves_offsets_and_pending_broker_output(emulator, configured):
     binary = os.environ.get('AWS_MOCK_MSK_NO_LOGS_BINARY')
     if not binary: pytest.skip('Set AWS_MOCK_MSK_NO_LOGS_BINARY to an MSK-only build')
-    process, endpoint, database = emulator()
-    logs = client(endpoint, 'logs'); logs.create_log_group(logGroupName='module')
-    api, arn = create(endpoint, 'module'); active(api, arn)
+    full = os.environ.get('AWS_MOCK_MSK_BINARY')
+    group = 'module' if configured else '/aws/msk/logged'
+    process, endpoint, database = emulator(executable=full)
+    logs = client(endpoint, 'logs'); logs.create_log_group(logGroupName=group)
+    api, arn = create(endpoint, group if configured else None); active(api, arn)
     path = files(database, arn)[0]
     with path.open('ab') as output: output.write(b'before module removal\n')
-    wait_message(logs, 'module', 'before module removal')
+    wait_message(logs, group, 'before module removal')
     process.kill(); process.wait(timeout=15)
     path.rename(path.with_name('previous-broker.log'))
     process, _, _ = emulator(executable=binary); active(api, arn)
@@ -202,9 +205,9 @@ def test_disabling_logs_module_preserves_offsets_and_pending_broker_output(emula
     with sqlite3.connect(database) as db:
         assert db.execute("SELECT count(*) FROM logs_events WHERE message='while Logs is absent'").fetchone()[0] == 0
     error('NotImplemented', update, api=api, arn=arn, LoggingInfo=logging('module'))
-    process.kill(); process.wait(timeout=15); emulator(); active(api, arn)
-    wait_message(logs, 'module', 'while Logs is absent')
-    assert len([e for e in events(logs, 'module') if e['message'] == 'before module removal']) == 1
+    process.kill(); process.wait(timeout=15); emulator(executable=full); active(api, arn)
+    wait_message(logs, group, 'while Logs is absent')
+    assert len([e for e in events(logs, group) if e['message'] == 'before module removal']) == 1
     api.delete_cluster(ClusterArn=arn)
 
 

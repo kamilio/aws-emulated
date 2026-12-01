@@ -22,6 +22,7 @@ AWS Emulated gives those interactions a persistent local environment. Restart it
 - **Choose your services.** Build S3 alone, combine the services your application needs, or enable the full implemented set.
 - **Invoke functions locally.** Python and Node Lambda ZIP functions run as local processes, with warm reuse, layers and logs.
 - **Run real workloads.** Kafka traffic runs through Redpanda, SQL through PostgreSQL, EC2 guests through QEMU, and container workloads through Docker and k3s.
+- **See what happened.** Lambda and Kafka logs arrive in CloudWatch Logs automatically. Read them with `aws logs tail`, and turn matching events into metrics.
 - **Keep your local state.** Objects, queues, configuration and native runtime data persist across restarts.
 
 ## Build your local stack
@@ -33,7 +34,7 @@ AWS Emulated gives those interactions a persistent local environment. Restart it
 | Application compute | EC2, Lambda, ECS, EKS, ECR, Auto Scaling |
 | APIs and event flows | API Gateway, EventBridge, Scheduler, Step Functions |
 | Networking and discovery | VPC resources, load balancers, Route 53, Cloud Map, ACM |
-| Identity and operations | IAM, STS, Cognito, KMS, Secrets Manager, SSM, CloudWatch, SES |
+| Identity and operations | IAM, STS, Cognito, KMS, Secrets Manager, SSM, CloudWatch Metrics & Logs, X-Ray, SES |
 
 Each service has its own supported APIs and runtime requirements. **[See current coverage →](docs/reference.md#implemented-coverage)**
 

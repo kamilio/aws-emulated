@@ -130,7 +130,7 @@ def test_destination_validation_scope_and_atomic_update(emulator):
     error('InternalError',update,api=api,arn=arn,LoggingInfo=configuration(logs=False))
     assert api.describe_cluster(ClusterArn=arn)['ClusterInfo']['CurrentVersion']==initial['CurrentVersion']
     with sqlite3.connect(database) as db:
-        assert db.execute('SELECT count(*) FROM msk_log_sources').fetchone()[0]==0
+        assert db.execute("SELECT count(*) FROM msk_log_sources WHERE kind!='cloudWatchLogs' OR destination!='/aws/msk/logged'").fetchone()[0] == 0
         db.execute('DROP TRIGGER reject_log_change')
     complete(api,update(api,arn,LoggingInfo=configuration(prefix='/',logs=False)))
     append(database,arn,b'after valid configuration\n')

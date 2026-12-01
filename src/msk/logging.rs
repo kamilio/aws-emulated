@@ -7,6 +7,11 @@ const KINDS: &[&str] = &["cloudWatchLogs", "s3", "firehose"];
 
 fn destination(info: &Value, kind: &str) -> Option<String> {
     let value = &info["loggingInfo"]["brokerLogs"][kind];
+    if kind == "cloudWatchLogs" && value.is_null() && cfg!(feature = "logs") {
+        return info["clusterName"]
+            .as_str()
+            .map(|name| format!("/aws/msk/{name}"));
+    }
     if value["enabled"] != true {
         return None;
     }
@@ -205,9 +210,9 @@ pub(super) fn update(app: &App, ctx: &Context, input: &Value) -> Result<Value, E
 pub(super) fn tick(app: &App) -> Result<(), Error> {
     let arns = {
         let db = app.store.lock()?;
-        let mut statement = db.prepare("SELECT arn FROM msk_clusters WHERE json_extract(info,'$.state')!='DELETING' AND json_extract(info,'$.loggingInfo.brokerLogs') IS NOT NULL")?;
+        let mut statement = db.prepare("SELECT arn FROM msk_clusters WHERE json_extract(info,'$.state')!='DELETING' AND (?1 OR json_extract(info,'$.loggingInfo.brokerLogs') IS NOT NULL)")?;
         statement
-            .query_map([], |r| r.get::<_, String>(0))?
+            .query_map([cfg!(feature = "logs")], |r| r.get::<_, String>(0))?
             .collect::<Result<Vec<_>, _>>()?
     };
     for arn in arns {
@@ -338,6 +343,21 @@ fn sync(app: &App, arn: &str, kind: &str, finalize: bool) -> Result<bool, Error>
             match kind {
                 #[cfg(feature = "logs")]
                 "cloudWatchLogs" => {
+                    if info["loggingInfo"]["brokerLogs"]
+                        .get("cloudWatchLogs")
+                        .is_none()
+                    {
+                        match aws_mock::logs::dispatch(
+                            &tx,
+                            &ctx,
+                            "CreateLogGroup",
+                            &json!({"logGroupName":target}),
+                        ) {
+                            Ok(_) => {}
+                            Err(error) if error.code == "ResourceAlreadyExistsException" => {}
+                            Err(error) => return Err(error),
+                        }
+                    }
                     let stream = format!(
                         "{}/broker-{broker}",
                         arn.split(":cluster/")
