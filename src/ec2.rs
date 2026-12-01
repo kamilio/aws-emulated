@@ -1398,6 +1398,9 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
                     return Err(missing(kind, &id));
                 }
                 let mut tags = resource["tagSet"].as_array().cloned().unwrap_or_default();
+                if action == "DeleteTags" && changes.is_empty() {
+                    tags.retain(|tag| text(tag, "key").to_ascii_lowercase().starts_with("aws:"));
+                }
                 for change in &changes {
                     let key = required(change, "Key")?;
                     if key.to_ascii_lowercase().starts_with("aws:") {

@@ -40,6 +40,16 @@ def test_terraform_key_pair_import_replacement_rotation_ssh_and_restart(emulator
     assert first['public_key'].encode() == public_key(key)
     wait_ssh(private,first['public_ip'],api,first['instance_id'])
     assert 'No changes' in run('plan','-detailed-exitcode')
+    api.delete_tags(Resources=[first['key_pair_id']])
+    assert api.describe_key_pairs(KeyPairIds=[first['key_pair_id']])['KeyPairs'][0]['Tags'] == []
+    run('plan','-out=tag-repair.tfplan')
+    tag_plan = json.loads(subprocess.check_output([terraform,'show','-json','tag-repair.tfplan'],cwd=work))
+    tag_change = next(r['change'] for r in tag_plan['resource_changes'] if r['address']=='aws_key_pair.login')
+    assert tag_change['actions'] == ['update']
+    run('apply','-auto-approve'); repaired = outputs()
+    assert repaired == first
+    assert {tag['Key']:tag['Value'] for tag in api.describe_key_pairs(KeyPairIds=[first['key_pair_id']])['KeyPairs'][0]['Tags']} == {'Environment':'local','Name':'initial'}
+    assert 'No changes' in run('plan','-detailed-exitcode')
     # Trigger guest replacement only when the key-pair ID changes.
     variables['label'] = 'updated'; run('apply','-auto-approve'); tagged = outputs()
     assert tagged['key_pair_id'] == first['key_pair_id']
