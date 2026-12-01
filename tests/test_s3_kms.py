@@ -44,7 +44,10 @@ def test_default_kms_encryption_versions_sizes_and_key_states(encrypted):
     assert s3.list_object_versions(Bucket=bucket)["Versions"][0]["Size"] == len(payload)
     kms.disable_key(KeyId=key["KeyId"])
     assert s3.head_object(Bucket=bucket, Key="config")["ContentLength"] == len(payload)
-    for operation in [lambda: s3.get_object(Bucket=bucket, Key="config"), lambda: s3.put_object(Bucket=bucket, Key="config", Body=b"must not replace")]:
+    for operation in [lambda: s3.get_object(Bucket=bucket, Key="config"),
+                      lambda: s3.get_object(Bucket=bucket, Key="config", Range="bytes=0-0"),
+                      lambda: s3.get_object(Bucket=bucket, Key="config", PartNumber=1),
+                      lambda: s3.put_object(Bucket=bucket, Key="config", Body=b"must not replace")]:
         with pytest.raises(ClientError) as error:
             operation()
         assert error.value.response["Error"]["Code"] == "KMS.DisabledException"
@@ -237,7 +240,10 @@ def test_managed_encryption_survives_removing_and_restoring_kms(encrypted, emula
     process.kill(); process.wait(timeout=10)
     reduced, _, _ = emulator(executable=os.environ["AWS_MOCK_S3_BINARY"])
     assert s3.head_object(Bucket=bucket, Key="managed")["SSEKMSKeyId"] == key
-    for operation in [lambda: s3.get_object(Bucket=bucket, Key="managed"), lambda: s3.put_object(Bucket=bucket, Key="managed", Body=b"replacement", ServerSideEncryption="aws:kms")]:
+    for operation in [lambda: s3.get_object(Bucket=bucket, Key="managed"),
+                      lambda: s3.get_object(Bucket=bucket, Key="managed", Range="bytes=1-3"),
+                      lambda: s3.get_object(Bucket=bucket, Key="managed", PartNumber=1),
+                      lambda: s3.put_object(Bucket=bucket, Key="managed", Body=b"replacement", ServerSideEncryption="aws:kms")]:
         with pytest.raises(ClientError) as error:
             operation()
         assert error.value.response["Error"]["Code"] == "NotImplemented"

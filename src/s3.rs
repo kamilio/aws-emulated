@@ -1129,26 +1129,36 @@ fn object_operation(
         }
         return response(StatusCode::OK, &result, Vec::new());
     }
-    let object = load_object(
-        db,
-        bucket,
-        key,
-        version,
-        method == Method::GET
-            && !query.contains_key("tagging")
-            && !query.contains_key("attributes"),
-    )?
-    .ok_or_else(|| {
-        s3_error(
-            StatusCode::NOT_FOUND,
-            if version.is_some() {
-                "NoSuchVersion"
-            } else {
-                "NoSuchKey"
-            },
-            "The specified object does not exist",
-        )
-    })?;
+    let read_data = method == Method::GET
+        && !query.contains_key("tagging")
+        && !query.contains_key("attributes");
+    let ranged = requested_part.is_some() || !header(headers, "range").is_empty();
+    let mut object =
+        load_object(db, bucket, key, version, read_data && !ranged)?.ok_or_else(|| {
+            s3_error(
+                StatusCode::NOT_FOUND,
+                if version.is_some() {
+                    "NoSuchVersion"
+                } else {
+                    "NoSuchKey"
+                },
+                "The specified object does not exist",
+            )
+        })?;
+    let encrypted = object
+        .headers
+        .get("x-amz-server-side-encryption")
+        .is_some_and(|algorithm| algorithm == "aws:kms");
+    if read_data && ranged && encrypted && !object.deleted {
+        // Authenticated encryption needs the complete ciphertext, even for a range.
+        // Preserve KMS validation before serving any part of the object.
+        let body = db.query_row(
+            "SELECT body FROM s3_objects WHERE bucket=?1 AND key=?2 AND version=?3",
+            params![bucket, key, object.version],
+            |r| r.get::<_, Vec<u8>>(0),
+        )?;
+        object.body = encryption::decode(db, bucket, key, &object.headers, body)?;
+    }
     if object.deleted {
         let status = if version.is_some() {
             StatusCode::METHOD_NOT_ALLOWED
@@ -1241,6 +1251,20 @@ fn object_operation(
     } else {
         None
     };
+    if method == Method::GET
+        && !encrypted
+        && let Some((start, end)) = selected
+    {
+        let id = db.query_row(
+            "SELECT id FROM s3_objects WHERE bucket=?1 AND key=?2 AND version=?3",
+            params![bucket, key, object.version],
+            |r| r.get::<_, i64>(0),
+        )?;
+        object.body.resize(end - start + 1, 0);
+        // SQL substr(body, ...) still materializes the entire BLOB inside SQLite.
+        db.blob_open("main", "s3_objects", "body", id, true)?
+            .read_at_exact(&mut object.body, start)?;
+    }
     let mut result = vec![
         ("etag", object.etag.clone()),
         ("last-modified", http_date(object.modified)),
@@ -1284,8 +1308,10 @@ fn object_operation(
         result.push(("content-length", (end - start + 1).to_string()));
         if method == Method::HEAD {
             Vec::new()
-        } else {
+        } else if encrypted {
             object.body[start..=end].to_vec()
+        } else {
+            object.body
         }
     } else {
         result.push(("content-length", object.size.to_string()));
