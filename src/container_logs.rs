@@ -21,6 +21,7 @@ pub(crate) struct Source {
     group: String,
     stream: String,
     recreate_destination: bool,
+    discovered: bool,
     reading: Mutex<()>,
 }
 impl Source {
@@ -33,6 +34,7 @@ impl Source {
         group: String,
         stream: String,
         table: &'static str,
+        discovered: bool,
     ) -> Result<Arc<Self>, Error> {
         store.lock()?.execute(&format!("INSERT INTO {table}(container,account,region,log_group,log_stream,cursors) VALUES(?1,?2,?3,?4,?5,'{{}}')"),params![container,ctx.account,ctx.region,group,stream])?;
         Ok(Arc::new(Self {
@@ -44,6 +46,7 @@ impl Source {
             group,
             stream,
             recreate_destination: true,
+            discovered,
             reading: Mutex::new(()),
         }))
     }
@@ -53,6 +56,7 @@ impl Source {
         container: &str,
         table: &'static str,
         recreate_destination: bool,
+        discovered: bool,
     ) -> Result<Option<Arc<Self>>, Error> {
         let row: Option<(String, String, String, String)> = store
             .lock()?
@@ -80,6 +84,7 @@ impl Source {
                 group,
                 stream,
                 recreate_destination,
+                discovered,
                 reading: Mutex::new(()),
             })
         }))
@@ -348,7 +353,8 @@ impl Source {
         }
         // Automatic destinations are recreated with the events and checkpoint.
         // Explicit ECS destinations retain their configured creation policy.
-        if self.recreate_destination {
+        if self.recreate_destination && !self.discovered {
+            #[cfg(feature = "logs")]
             for (action, input) in [
                 ("CreateLogGroup", json!({"logGroupName":self.group})),
                 (
@@ -380,14 +386,39 @@ impl Source {
                             > 86400000
                     }))
             {
-                let result = crate::logs::dispatch(
-                    db,
-                    &self.ctx,
-                    "PutLogEvents",
-                    &json!({"logGroupName":self.group,"logStreamName":self.stream,"logEvents":&events[start..index]}),
-                )?;
-                if result.get("rejectedLogEventsInfo").is_some() {
-                    tracing::warn!(group=%self.group, "Container logs outside the ingestion/retention window were discarded");
+                if self.discovered {
+                    #[cfg(all(feature = "discovery", feature = "lambda"))]
+                    crate::native_logs::write(
+                        db,
+                        &self.ctx,
+                        &self.group,
+                        &self.stream,
+                        &events[start..index],
+                        true,
+                    )?;
+                    #[cfg(not(all(feature = "discovery", feature = "lambda")))]
+                    return Err(Error::new(
+                        "ServiceDisabled",
+                        "Discovered Lambda logging is not enabled",
+                    ));
+                } else {
+                    #[cfg(feature = "logs")]
+                    {
+                        let result = crate::logs::dispatch(
+                            db,
+                            &self.ctx,
+                            "PutLogEvents",
+                            &json!({"logGroupName":self.group,"logStreamName":self.stream,"logEvents":&events[start..index]}),
+                        )?;
+                        if result.get("rejectedLogEventsInfo").is_some() {
+                            tracing::warn!(group=%self.group, "Container logs outside the ingestion/retention window were discarded");
+                        }
+                    }
+                    #[cfg(not(feature = "logs"))]
+                    return Err(Error::new(
+                        "ServiceDisabled",
+                        "CloudWatch Logs is not enabled",
+                    ));
                 }
                 start = index;
                 size = 0;

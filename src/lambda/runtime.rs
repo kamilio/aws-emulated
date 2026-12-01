@@ -1,5 +1,5 @@
 use super::*;
-#[cfg(feature = "logs")]
+#[cfg(any(feature = "logs", feature = "discovery"))]
 use crate::container_logs as logs;
 use std::{
     collections::BTreeMap,
@@ -24,6 +24,7 @@ mod provisioned;
 pub struct Runtimes {
     docker: PathBuf,
     docker_zip: bool,
+    discovered_logs: bool,
     stopping: watch::Sender<bool>,
     provisioned: Mutex<BTreeMap<String, Arc<provisioned::Pool>>>,
     active: concurrency::Active,
@@ -47,9 +48,9 @@ struct Running {
     server: JoinHandle<()>,
     init_duration_ms: f64,
     last_used: std::time::Instant,
-    #[cfg(feature = "logs")]
+    #[cfg(any(feature = "logs", feature = "discovery"))]
     source: Option<Arc<logs::Source>>,
-    #[cfg(feature = "logs")]
+    #[cfg(any(feature = "logs", feature = "discovery"))]
     collector: Option<JoinHandle<()>>,
 }
 struct RuntimeState {
@@ -88,6 +89,7 @@ impl Runtimes {
         Ok(Self {
             docker,
             docker_zip: false,
+            discovered_logs: false,
             stopping: watch::channel(false).0,
             provisioned: Mutex::new(BTreeMap::new()),
             active: Arc::new(StdMutex::new(BTreeMap::new())),
@@ -107,6 +109,15 @@ impl Runtimes {
         self.docker_zip = enabled;
         self
     }
+    /// Queue runtime output for a separate Logs service through service discovery.
+    #[cfg(feature = "discovery")]
+    pub fn discovered_logs(mut self, enabled: bool) -> Self {
+        self.discovered_logs = enabled;
+        self
+    }
+    fn logging_enabled(&self) -> bool {
+        cfg!(feature = "logs") || self.discovered_logs
+    }
     async fn recover_native(&self) -> Result<(), Error> {
         self.native_recovered
             .get_or_try_init(|| self.cleanup_native())
@@ -114,47 +125,32 @@ impl Runtimes {
         Ok(())
     }
     async fn cleanup_native(&self) -> Result<(), Error> {
-        #[cfg(feature = "logs")]
-        {
-            let paths = {
-                let db = self.store.lock()?;
-                let mut query = db.prepare("SELECT container FROM lambda_native_log_sources")?;
-                query
-                    .query_map([], |row| row.get::<_, String>(0))?
-                    .collect::<Result<Vec<_>, _>>()?
-            };
-            for path in paths {
-                let source = logs::Source::restore(
-                    self.docker.clone(),
-                    self.store.clone(),
-                    &path,
-                    "lambda_native_log_sources",
-                    true,
-                )?
-                .expect("native log source");
-                source.sync(true).await?;
-                source.forget()?;
-            }
-        }
-        #[cfg(not(feature = "logs"))]
         let retained = {
             let db = self.store.lock()?;
             let exists: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='lambda_native_log_sources')", [], |r|r.get(0))?;
             if exists {
                 let mut query = db.prepare("SELECT container FROM lambda_native_log_sources")?;
-                query
-                    .query_map([], |r| r.get::<_, String>(0))?
-                    .collect::<Result<Vec<_>, _>>()?
+                query.query_map([], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?
             } else {
                 Vec::new()
             }
         };
+        #[cfg(any(feature = "logs", feature = "discovery"))]
+        if self.logging_enabled() {
+            for path in &retained {
+                let source = logs::Source::restore(
+                    self.docker.clone(), self.store.clone(), path,
+                    "lambda_native_log_sources", true, self.discovered_logs,
+                )?.expect("native log source");
+                source.sync(true).await?;
+                source.forget()?;
+            }
+        }
         for entry in
             std::fs::read_dir(&self.native_root).map_err(|e| Error::internal(e.to_string()))?
         {
             let entry = entry.map_err(|e| Error::internal(e.to_string()))?;
-            #[cfg(not(feature = "logs"))]
-            if retained
+            if !self.logging_enabled() && retained
                 .iter()
                 .any(|path| Path::new(path).parent() == Some(entry.path().as_path()))
             {
@@ -239,18 +235,31 @@ impl Runtimes {
             .split_whitespace()
             .map(str::to_owned)
             .collect::<Vec<_>>();
-        #[cfg(feature = "logs")]
+        let retained = if !self.logging_enabled() {
+            let db = self.store.lock()?;
+            let exists: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='lambda_log_sources')", [], |r|r.get(0))?;
+            if exists {
+                let mut query = db.prepare("SELECT container FROM lambda_log_sources")?;
+                query.query_map([], |r|r.get::<_,String>(0))?.collect::<Result<Vec<_>,_>>()?
+            } else { Vec::new() }
+        } else { Vec::new() };
         let mut pending_logs = false;
         for name in &names {
-            #[cfg(feature = "logs")]
+            if retained.contains(name) {
+                self.command(&["stop".into(), "--time".into(), "0".into(), name.clone()], None, 30).await?;
+                pending_logs = true;
+                continue;
+            }
+            #[cfg(any(feature = "logs", feature = "discovery"))]
             let source = logs::Source::restore(
                 self.docker.clone(),
                 self.store.clone(),
                 name,
                 "lambda_log_sources",
                 true,
+                self.discovered_logs,
             )?;
-            #[cfg(feature = "logs")]
+            #[cfg(any(feature = "logs", feature = "discovery"))]
             if let Some(source) = &source
                 && !self.flush_logs(name, source).await
             {
@@ -259,12 +268,12 @@ impl Runtimes {
             }
             self.command(&["rm".into(), "-f".into(), name.clone()], None, 30)
                 .await?;
-            #[cfg(feature = "logs")]
+            #[cfg(any(feature = "logs", feature = "discovery"))]
             if let Some(source) = source {
                 source.forget()?;
             }
         }
-        #[cfg(feature = "logs")]
+        #[cfg(any(feature = "logs", feature = "discovery"))]
         {
             let db = self.store.lock()?;
             let mut statement = db.prepare("SELECT container FROM lambda_log_sources")?;
@@ -277,8 +286,8 @@ impl Runtimes {
                 }
             }
         }
-        #[cfg(feature = "logs")]
         if pending_logs {
+            if !self.logging_enabled() { return Ok(()); }
             return Err(Error::internal(
                 "Lambda log recovery is incomplete; retained containers will be retried",
             ));
@@ -303,8 +312,9 @@ impl Runtimes {
         }
         Ok(())
     }
-    #[cfg(feature = "logs")]
+    #[cfg(any(feature = "logs", feature = "discovery"))]
     pub async fn recover_logs(&self) -> Result<(), Error> {
+        if !self.logging_enabled() { return Ok(()); }
         self.recover_native().await?;
         let pending: bool = self.store.lock()?.query_row(
             "SELECT EXISTS(SELECT 1 FROM lambda_log_sources)",
@@ -316,7 +326,7 @@ impl Runtimes {
         }
         Ok(())
     }
-    #[cfg(feature = "logs")]
+    #[cfg(any(feature = "logs", feature = "discovery"))]
     async fn flush_logs(&self, name: &str, source: &logs::Source) -> bool {
         // Stop the writer before the final snapshot so deletion cannot lose its last records.
         if let Err(error) = self
@@ -632,7 +642,7 @@ impl Runtimes {
             "REPORT RequestId: {id}\tDuration: {duration_ms:.2} ms\tBilled Duration: {billed} ms\tMemory Size: {} MB",
             config["MemorySize"]
         );
-        if (logs || cfg!(feature = "logs"))
+        if (logs || self.logging_enabled())
             && let Some(memory) = self.memory_used(runtime).await
         {
             metrics["maxMemoryUsedMB"] = json!(memory);
@@ -667,7 +677,7 @@ impl Runtimes {
             output.logs.extend(finish_log.as_bytes());
             trim_tail(&mut output.logs);
         }
-        #[cfg(feature = "logs")]
+        #[cfg(any(feature = "logs", feature = "discovery"))]
         if let Some(source) = &runtime.source
             && let Err(error) = source.sync(false).await
         {
@@ -675,13 +685,13 @@ impl Runtimes {
         }
         #[cfg(target_os = "linux")]
         if let Some(native) = &runtime.native {
-            #[cfg(feature = "logs")]
+            #[cfg(any(feature = "logs", feature = "discovery"))]
             let checkpoint = runtime
                 .source
                 .as_ref()
                 .and_then(|source| source.native_checkpoint().ok())
-                .unwrap_or(0);
-            #[cfg(not(feature = "logs"))]
+                .unwrap_or(if self.logging_enabled() { 0 } else { u64::MAX });
+            #[cfg(not(any(feature = "logs", feature = "discovery")))]
             let checkpoint = u64::MAX;
             if let Err(error) = native.reclaim_logs(checkpoint) {
                 tracing::warn!(%error, "Could not reclaim delivered native Lambda log bytes");
@@ -749,9 +759,9 @@ impl Runtimes {
             server,
             init_duration_ms: 0.0,
             last_used: std::time::Instant::now(),
-            #[cfg(feature = "logs")]
+            #[cfg(any(feature = "logs", feature = "discovery"))]
             source: None,
-            #[cfg(feature = "logs")]
+            #[cfg(any(feature = "logs", feature = "discovery"))]
             collector: None,
         };
         let mut stopping = self.stopping.subscribe();
@@ -785,8 +795,8 @@ impl Runtimes {
                 let layer_codes = { let db=self.store.lock()?; layers::archives(&db,ctx,config)? };
                 initializing=std::time::Instant::now();
                 running.native=Some(native::Process::start(&self.native_root,&name,config,code,layer_codes,env).await?);
-                #[cfg(feature="logs")]
-                {running.source=Some(logs::Source::register(self.docker.clone(),self.store.clone(),running.native.as_ref().expect("native runtime").directory.join("output.log").display().to_string(),ctx.clone(),log_group.clone(),log_stream.clone(),"lambda_native_log_sources")?);}
+                #[cfg(any(feature="logs", feature="discovery"))]
+                if self.logging_enabled() {running.source=Some(logs::Source::register(self.docker.clone(),self.store.clone(),running.native.as_ref().expect("native runtime").directory.join("output.log").display().to_string(),ctx.clone(),log_group.clone(),log_stream.clone(),"lambda_native_log_sources",self.discovered_logs)?);}
             } else {
             let image = if image_package { image::load(&self.docker,&self.store,&deployment,&self.owner,&self.images).await? }
                 else if let Some(version) = runtime.strip_prefix("python") { format!("public.ecr.aws/lambda/python:{version}") } else { format!("public.ecr.aws/lambda/nodejs:{}",runtime.trim_start_matches("nodejs").trim_end_matches(".x")) };
@@ -801,8 +811,8 @@ impl Runtimes {
                 args.extend(command);
             } else {args.extend([image,config["Handler"].as_str().expect("handler").into()]);}
             self.command(&args,None,300).await?;
-            #[cfg(feature="logs")]
-            {running.source=Some(logs::Source::register(self.docker.clone(),self.store.clone(),name.clone(),ctx.clone(),log_group.clone(),log_stream.clone(),"lambda_log_sources")?);}
+            #[cfg(any(feature="logs", feature="discovery"))]
+            if self.logging_enabled() {running.source=Some(logs::Source::register(self.docker.clone(),self.store.clone(),name.clone(),ctx.clone(),log_group.clone(),log_stream.clone(),"lambda_log_sources",self.discovered_logs)?);}
             if !image_package {
             self.command(&["cp".into(),"-".into(),format!("{name}:/var/task")],Some(code::archive(code)?),60).await?;
             let layer_codes = { let db = self.store.lock()?; layers::archives(&db,ctx,config)? };
@@ -813,8 +823,8 @@ impl Runtimes {
             initializing=std::time::Instant::now();
             self.command(&["start".into(),name.clone()],None,30).await?;
             }
-            #[cfg(feature="logs")]
-            {running.collector=Some(running.source.as_ref().expect("source").follow());}
+            #[cfg(any(feature="logs", feature="discovery"))]
+            if let Some(source) = &running.source {running.collector=Some(source.follow());}
             let ready=running.state.ready.notified();
             tokio::pin!(ready);
             let deadline=tokio::time::sleep(Duration::from_secs(60));
@@ -878,7 +888,7 @@ impl Runtimes {
         if let Some(native) = &running.native {
             native.stop().await;
         }
-        #[cfg(feature = "logs")]
+        #[cfg(any(feature = "logs", feature = "discovery"))]
         {
             if let Some(task) = running.collector.take() {
                 task.abort();
@@ -903,7 +913,7 @@ impl Runtimes {
         }
         running.server.abort();
         let _ = (&mut running.server).await;
-        #[cfg(feature = "logs")]
+        #[cfg(any(feature = "logs", feature = "discovery"))]
         if running.native.is_some()
             && let Some(source) = &running.source
             && let Err(error) = source.forget()
@@ -921,7 +931,7 @@ impl Runtimes {
         if let Err(error) = &removed {
             tracing::warn!(%error,"Unable to remove Lambda runtime");
         }
-        #[cfg(feature = "logs")]
+        #[cfg(any(feature = "logs", feature = "discovery"))]
         if removed.is_ok()
             && running.native.is_none()
             && let Some(source) = &running.source
@@ -981,7 +991,7 @@ impl Runtimes {
 impl Drop for Running {
     fn drop(&mut self) {
         self.server.abort();
-        #[cfg(feature = "logs")]
+        #[cfg(any(feature = "logs", feature = "discovery"))]
         if let Some(task) = &self.collector {
             task.abort();
         }
@@ -1013,13 +1023,13 @@ fn platform_log(
     } else {
         text
     };
-    #[cfg(feature = "logs")]
+    #[cfg(any(feature = "logs", feature = "discovery"))]
     if let Some(source) = &running.source
         && let Err(error) = source.event(timestamp, &message)
     {
         tracing::warn!(%error,"Unable to publish Lambda platform log");
     }
-    #[cfg(not(feature = "logs"))]
+    #[cfg(not(any(feature = "logs", feature = "discovery")))]
     let _ = running;
     message
 }

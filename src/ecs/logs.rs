@@ -124,6 +124,7 @@ pub(super) fn prepare(
         name,
         "ecs_log_sources",
         container.get("logConfiguration").is_none(),
+        false,
     )?
     .is_some()
     {
@@ -227,6 +228,7 @@ pub(super) async fn sync(
             name,
             "ecs_log_sources",
             container.get("logConfiguration").is_none(),
+            false,
         )? {
             source.sync(finalize).await?;
             Ok(())

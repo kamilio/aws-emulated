@@ -172,7 +172,12 @@ mod tests {
 /// Write output inside the same transaction as its source checkpoint.
 /// `discovered` queues a batch for `discovery::deliver_logs`; otherwise use local Logs.
 /// The matching `discovery` or `logs` Cargo feature must be enabled.
-#[cfg(any(feature = "ec2", feature = "rds", feature = "elasticache"))]
+#[cfg(any(
+    feature = "lambda",
+    feature = "ec2",
+    feature = "rds",
+    feature = "elasticache"
+))]
 pub fn write(
     db: &rusqlite::Connection,
     ctx: &crate::Context,
