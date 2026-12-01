@@ -133,3 +133,7 @@ tar = { version = "0.4", optional = true }
 
 [profile.dev]
 debug = 0
+
+# Optimize the big-integer arithmetic used by RSA in development builds.
+[profile.dev.package.num-bigint-dig]
+opt-level = 3
