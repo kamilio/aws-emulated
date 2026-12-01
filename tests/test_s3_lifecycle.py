@@ -164,6 +164,34 @@ def test_s3_lifecycle_multipart_abort_is_prefix_scoped_and_cascades_parts(emulat
     assert s3.list_multipart_uploads(Bucket=name)['Uploads'][0]['Key']=='keep/upload'
 
 
+@pytest.mark.parametrize('days', [0, 1])
+def test_s3_lifecycle_multipart_cutoff_preserves_boundary_prefix_and_disabled_rules(emulator, name, days):
+    process, endpoint, database = emulator(); s3 = setup(endpoint, name)
+    keys = ['short/due', 'short/boundary', 'short/new', 'long/keep', 'disabled/keep', 'unmatched/keep']
+    uploads = {}
+    for key in keys:
+        upload = s3.create_multipart_upload(Bucket=name, Key=key)['UploadId']
+        uploads[key] = upload
+        s3.upload_part(Bucket=name, Key=key, UploadId=upload, PartNumber=1, Body=b'preserved part')
+    cutoff = (int(time.time()) // 86400 - days) * 86400
+    with sqlite3.connect(database) as db:
+        db.execute('UPDATE s3_uploads SET created=? WHERE bucket=?', [cutoff - 1, name])
+        db.execute('UPDATE s3_uploads SET created=? WHERE id=?', [cutoff, uploads['short/boundary']])
+        db.execute('UPDATE s3_uploads SET created=? WHERE id=?', [int(time.time()), uploads['short/new']])
+    configure(s3, name,
+              rule('short', filter={'Prefix': 'short/'}, AbortIncompleteMultipartUpload={'DaysAfterInitiation': days}),
+              rule('long', filter={'Prefix': 'long/'}, AbortIncompleteMultipartUpload={'DaysAfterInitiation': 90}),
+              rule('disabled', filter={'Prefix': 'disabled/'}, status='Disabled', AbortIncompleteMultipartUpload={'DaysAfterInitiation': 0}))
+    expected = set(keys) - {'short/due'}
+    assert {u['Key'] for u in s3.list_multipart_uploads(Bucket=name)['Uploads']} == expected
+    with sqlite3.connect(database) as db:
+        assert db.execute('SELECT count(*) FROM s3_upload_parts').fetchone()[0] == len(expected)
+    process.kill(); process.wait(timeout=15); emulator()
+    assert {u['Key'] for u in s3.list_multipart_uploads(Bucket=name)['Uploads']} == expected
+    for key in expected:
+        assert s3.list_parts(Bucket=name, Key=key, UploadId=uploads[key])['Parts'][0]['Size'] == len(b'preserved part')
+
+
 def test_s3_lifecycle_noncurrent_candidate_cutoff_preserves_rule_boundaries(emulator,name):
     _,endpoint,database=emulator();s3=setup(endpoint,name,'Enabled')
     old={}

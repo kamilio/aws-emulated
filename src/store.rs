@@ -349,7 +349,8 @@ impl Store {
         #[cfg(feature = "s3")]
         connection.execute_batch("CREATE INDEX IF NOT EXISTS s3_noncurrent_expiration ON s3_objects(bucket,noncurrent_at,key);
             CREATE INDEX IF NOT EXISTS s3_current_expiration ON s3_objects(bucket,modified,key);
-            CREATE INDEX IF NOT EXISTS s3_delete_markers ON s3_objects(bucket,key) WHERE deleted=1;")?;
+            CREATE INDEX IF NOT EXISTS s3_delete_markers ON s3_objects(bucket,key) WHERE deleted=1;
+            CREATE INDEX IF NOT EXISTS s3_upload_expiration ON s3_uploads(bucket,created,id,key);")?;
         #[cfg(feature = "s3")]
         for table in ["s3_objects", "s3_upload_parts"] {
             let mut statement = connection.prepare(&format!("PRAGMA table_info({table})"))?;

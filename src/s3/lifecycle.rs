@@ -575,11 +575,15 @@ pub fn expire(store: &Store) -> Result<usize, Error> {
         if count >= 1000 {
             break;
         }
+        let Some(days) = rules.iter().filter_map(|rule| rule.abort).min() else {
+            continue;
+        };
+        let before = (at.div_euclid(86400) - days) * 86400;
         let uploads = {
             let mut stmt = tx.prepare(
-                "SELECT id,key,created FROM s3_uploads WHERE bucket=?1 ORDER BY created,id",
+                "SELECT id,key,created FROM s3_uploads WHERE bucket=?1 AND created<?2 ORDER BY created,id",
             )?;
-            stmt.query_map([&bucket], |r| {
+            stmt.query_map(params![bucket, before], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
