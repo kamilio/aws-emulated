@@ -168,6 +168,28 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
         action if addresses::handles(action) => addresses::control(&tx, ctx, action, input),
         action if acls::handles(action) => acls::control(&tx, ctx, action, input),
         action if templates::handles(action) => templates::control(&tx, ctx, action, input),
+        "DescribeAccountAttributes" => {
+            let names = values(input, "AttributeName");
+            if names
+                .iter()
+                .any(|name| !matches!(name.as_str(), "supported-platforms" | "default-vpc"))
+            {
+                return Err(invalid("Unknown account attribute"));
+            }
+            let default = list(&tx, ctx, "vpc")?
+                .into_iter()
+                .find(|vpc| vpc["isDefault"] == true);
+            let vpc_id = default
+                .as_ref()
+                .map(|vpc| text(vpc, "vpcId"))
+                .unwrap_or("none");
+            let attributes: Vec<Value> = [("supported-platforms", "VPC"), ("default-vpc", vpc_id)]
+                .into_iter()
+                .filter(|(name, _)| names.is_empty() || names.iter().any(|requested| requested == name))
+                .map(|(name, value)| json!({"attributeName":name,"attributeValueSet":[{"attributeValue":value}]}))
+                .collect();
+            Ok(json!({"accountAttributeSet":attributes}))
+        }
         "CreateDefaultVpc" | "CreateDefaultSubnet" => defaults::control(&tx, ctx, action, input),
         "CreateVpc" => Ok(json!({"vpc":create_vpc(&tx, ctx, input, false)?})),
 

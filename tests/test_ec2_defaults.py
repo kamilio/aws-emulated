@@ -24,6 +24,33 @@ def cleanup(ec2, vpc):
     ec2.delete_vpc(VpcId=vpc)
 
 
+def test_account_attributes_follow_default_vpc_scope_deletion_and_restart(emulator):
+    process, endpoint, _, ec2 = open_emulator(emulator)
+
+    def attributes(api, **kwargs):
+        return {item['AttributeName']: [value['AttributeValue'] for value in item['AttributeValues']]
+                for item in api.describe_account_attributes(**kwargs)['AccountAttributes']}
+
+    reported = attributes(ec2)
+    vid = ec2.describe_vpcs(Filters=[{'Name': 'is-default', 'Values': ['true']}])['Vpcs'][0]['VpcId']
+    assert reported == {'supported-platforms': ['VPC'], 'default-vpc': [vid]}
+    assert attributes(ec2, AttributeNames=['supported-platforms']) == {'supported-platforms': ['VPC']}
+    assert attributes(ec2, AttributeNames=['default-vpc', 'default-vpc']) == {'default-vpc': [vid]}
+    error('InvalidParameterValue', ec2.describe_account_attributes, AttributeNames=['unknown-attribute'])
+    for other in [client(endpoint, region='eu-west-1', account='test'), client(endpoint, account='999999999999')]:
+        own = attributes(other)['default-vpc'][0]
+        assert own != vid and other.describe_vpcs(VpcIds=[own])['Vpcs'][0]['IsDefault']
+    cleanup(ec2, vid)
+    assert attributes(ec2) == {'supported-platforms': ['VPC'], 'default-vpc': ['none']}
+    assert not ec2.describe_vpcs()['Vpcs']
+    process.kill(); process.wait(timeout=15)
+    open_emulator(emulator)
+    assert attributes(ec2)['default-vpc'] == ['none']
+    replacement = ec2.create_default_vpc()['Vpc']['VpcId']
+    assert replacement != vid and attributes(ec2)['default-vpc'] == [replacement]
+    cleanup(ec2, replacement)
+
+
 def test_default_network_components_scope_restart_and_deletion(emulator):
     process,endpoint,_,ec2=open_emulator(emulator)
     vpc=ec2.describe_vpcs()['Vpcs'][0];vid=vpc['VpcId']
