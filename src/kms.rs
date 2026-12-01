@@ -3,6 +3,7 @@ mod agreement;
 mod data_key_pair;
 mod encryption;
 mod grants;
+mod import;
 mod mac;
 mod mldsa;
 mod signing;
@@ -86,6 +87,8 @@ pub async fn dispatch(
             | "Encrypt"
             | "Decrypt"
             | "ReEncrypt"
+            | "GetParametersForImport"
+            | "ImportKeyMaterial"
     ) {
         tokio::task::spawn_blocking(move || handle(&store, &ctx, &action, &input))
             .await
@@ -108,6 +111,12 @@ struct Key {
 pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
     if input["DryRun"] == true {
         return Err(Error::unsupported("KMS DryRun"));
+    }
+    if matches!(
+        action,
+        "GetParametersForImport" | "ImportKeyMaterial" | "DeleteImportedKeyMaterial"
+    ) {
+        return import::handle(store, ctx, action, input);
     }
     if action == "CreateKey" {
         return create_key(store, ctx, input);
@@ -296,6 +305,12 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                 }
                 "EnableKey" | "DisableKey" => {
                     mutable(&key)?;
+                    if key.metadata["KeyState"] == "PendingImport" {
+                        return Err(Error::new(
+                            "KMSInvalidStateException",
+                            "The key is pending import",
+                        ));
+                    }
                     let enabled = action == "EnableKey";
                     key.metadata["Enabled"] = json!(enabled);
                     key.metadata["KeyState"] = json!(if enabled { "Enabled" } else { "Disabled" });
@@ -307,7 +322,9 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                     if key.metadata["KeyState"] == "PendingDeletion" {
                         rotation["KeyRotationEnabled"] = json!(false);
                     }
-                    if key.metadata["KeySpec"] != "SYMMETRIC_DEFAULT" {
+                    if key.metadata["KeySpec"] != "SYMMETRIC_DEFAULT"
+                        || key.metadata["Origin"] == "EXTERNAL"
+                    {
                         rotation
                             .as_object_mut()
                             .expect("rotation")
@@ -344,7 +361,13 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                             "The key is not pending deletion",
                         ));
                     }
-                    key.metadata["KeyState"] = json!("Disabled");
+                    key.metadata["KeyState"] = json!(if key.metadata["Origin"] == "EXTERNAL"
+                        && key.material.is_empty()
+                    {
+                        "PendingImport"
+                    } else {
+                        "Disabled"
+                    });
                     key.metadata["Enabled"] = json!(false);
                     key.metadata
                         .as_object_mut()
@@ -417,14 +440,16 @@ fn load(db: &Connection, ctx: &Context, id: &str) -> Result<Key, Error> {
         id.strip_prefix("key/").unwrap_or(id).to_owned()
     };
     let row=db.query_row("SELECT metadata,material,policy,tags,rotation FROM kms_keys WHERE account=?1 AND region=?2 AND id=?3",params![ctx.account,ctx.region,resolved],|r|Ok((r.get::<_,String>(0)?,r.get::<_,Vec<u8>>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?))).optional()?.ok_or_else(||not_found(id))?;
-    Ok(Key {
+    let mut key = Key {
         id: resolved,
         metadata: serde_json::from_str(&row.0)?,
         material: row.1,
         policy: row.2,
         tags: serde_json::from_str(&row.3)?,
         rotation: serde_json::from_str(&row.4)?,
-    })
+    };
+    import::expire(db, &mut key)?;
+    Ok(key)
 }
 
 fn save(db: &Connection, key: &Key) -> Result<(), Error> {
@@ -442,6 +467,12 @@ fn save(db: &Connection, key: &Key) -> Result<(), Error> {
 }
 fn usable(key: &Key) -> Result<(), Error> {
     mutable(key)?;
+    if key.metadata["KeyState"] == "PendingImport" {
+        return Err(Error::new(
+            "KMSInvalidStateException",
+            "The key is pending import",
+        ));
+    }
     if key.metadata["KeyState"] == "Disabled" {
         return Err(Error::new("DisabledException", "The key is disabled"));
     }
@@ -479,10 +510,10 @@ fn symmetric(key: &Key) -> Result<(), Error> {
     Ok(())
 }
 fn rotation_supported(key: &Key) -> Result<(), Error> {
-    if key.metadata["KeySpec"] != "SYMMETRIC_DEFAULT" {
+    if key.metadata["KeySpec"] != "SYMMETRIC_DEFAULT" || key.metadata["Origin"] == "EXTERNAL" {
         return Err(Error::new(
             "UnsupportedOperationException",
-            "Automatic rotation is only supported for symmetric encryption keys",
+            "Automatic rotation requires a symmetric encryption key with AWS_KMS origin",
         ));
     }
     Ok(())
@@ -695,16 +726,22 @@ fn create_key(store: &Store, ctx: &Context, input: &Value) -> Result<Value, Erro
     {
         return Err(Error::unsupported("KMS key spec or usage"));
     }
-    if input["MultiRegion"] == true
-        || input.get("CustomKeyStoreId").is_some()
-        || input["Origin"]
-            .as_str()
-            .is_some_and(|value| value != "AWS_KMS")
-    {
+    if input["MultiRegion"] == true || input.get("CustomKeyStoreId").is_some() {
         return Err(Error::unsupported(
-            "KMS multi-region, imported, or custom key-store keys",
+            "KMS multi-region or custom key-store keys",
         ));
     }
+    let external = match input["Origin"].as_str().unwrap_or("AWS_KMS") {
+        "AWS_KMS" => false,
+        "EXTERNAL" => {
+            import::supported(spec)?;
+            true
+        }
+        "AWS_CLOUDHSM" | "EXTERNAL_KEY_STORE" => {
+            return Err(Error::unsupported("KMS custom key stores"));
+        }
+        _ => return Err(validation("Invalid key origin")),
+    };
     let description = input["Description"].as_str().unwrap_or_default();
     if description.len() > 8192 {
         return Err(validation("Description is too long"));
@@ -726,7 +763,7 @@ fn create_key(store: &Store, ctx: &Context, input: &Value) -> Result<Value, Erro
     }
     let material = if let Some((algorithm, size)) = mac {
         metadata["MacAlgorithms"] = json!([algorithm]);
-        random(size)?
+        if external { Vec::new() } else { random(size)? }
     } else if signing || asymmetric_encryption || agreement {
         if signing {
             metadata["SigningAlgorithms"] = json!(signing::algorithms(spec).expect("signing spec"));
@@ -737,10 +774,19 @@ fn create_key(store: &Store, ctx: &Context, input: &Value) -> Result<Value, Erro
         } else {
             metadata["EncryptionAlgorithms"] = json!(encryption::ALGORITHMS);
         }
-        signing::generate(spec)?
+        if external {
+            Vec::new()
+        } else {
+            signing::generate(spec)?
+        }
     } else {
-        random(32)?
+        if external { Vec::new() } else { random(32)? }
     };
+    if external {
+        metadata["Origin"] = json!("EXTERNAL");
+        metadata["Enabled"] = json!(false);
+        metadata["KeyState"] = json!("PendingImport");
+    }
     let mut db = store.lock()?;
     let tx = db.transaction()?;
     remove_expired(&tx)?;

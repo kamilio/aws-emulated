@@ -42,7 +42,7 @@ route53 = ["dep:percent-encoding", "dep:roxmltree", "dep:hickory-proto", "dep:ch
 acm = ["dep:pkcs8", "dep:base64", "dep:x509-parser", "dep:tokio-rustls", "dep:rcgen", "dep:rsa", "dep:rand", "dep:sha2"]
 msk = ["dep:flate2", "dep:lz4", "dep:snap", "dep:zstd", "dep:ring", "dep:hmac", "dep:tokio-rustls", "ec2", "dep:bytes", "dep:kafka-protocol", "dep:reqwest", "dep:sha2", "dep:serde", "dep:percent-encoding"]
 sts = ["dep:chrono", "dep:base64", "dep:reqwest", "dep:ring", "dep:p521"]
-kms = ["dep:sm2", "dep:ml-dsa", "dep:sha1", "dep:hmac", "dep:aes-gcm", "dep:base64", "dep:chrono", "dep:rsa", "dep:rand", "dep:sha2", "sha2/oid", "dep:p256", "dep:p384", "dep:p521", "dep:k256", "dep:ed25519-dalek"]
+kms = ["dep:aes-kw", "dep:sm2", "dep:ml-dsa", "dep:sha1", "dep:hmac", "dep:aes-gcm", "dep:base64", "dep:chrono", "dep:rsa", "dep:rand", "dep:sha2", "sha2/oid", "dep:p256", "dep:p384", "dep:p521", "dep:k256", "dep:ed25519-dalek"]
 secretsmanager = ["dep:base64"]
 iam = ["dep:chrono", "dep:percent-encoding", "dep:sha2"]
 ssm = ["dep:base64", "dep:regex", "dep:chrono"]
@@ -128,6 +128,7 @@ uuid = { version = "1", features = ["v4"] }
 roxmltree = { version = "0.21", optional = true }
 crc = { version = "3", optional = true }
 sha1 = { version = "0.10", optional = true }
+aes-kw = { version = "0.2", features = ["alloc"], optional = true }
 aes-gcm = { version = "0.10", optional = true }
 
 zip = { version = "9.8", default-features = false, features = ["deflate"], optional = true }

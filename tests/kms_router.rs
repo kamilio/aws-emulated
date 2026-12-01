@@ -196,3 +196,75 @@ async fn embedded_grants_upgrade_existing_keys_and_rollback_failed_token_storage
     drop(db);
     std::fs::remove_dir_all(directory).unwrap();
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn imported_keys_preserve_tokens_across_router_restart_and_keep_keygen_responsive() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use rsa::{Oaep, RsaPublicKey, pkcs8::DecodePublicKey};
+    let directory = std::env::current_dir()
+        .unwrap()
+        .join(".work")
+        .join(format!("kms-import-router-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let database = directory.join("state.sqlite");
+    let router = aws_mock::kms::router(&database).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let key =
+        request(address, "CreateKey", json!({"Origin":"EXTERNAL"})).await["KeyMetadata"]["KeyId"]
+            .clone();
+    let generation = tokio::spawn(request(
+        address,
+        "GetParametersForImport",
+        json!({"KeyId":key,"WrappingKeySpec":"RSA_4096","WrappingAlgorithm":"RSAES_OAEP_SHA_256"}),
+    ));
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    let start = std::time::Instant::now();
+    let metadata = request(address, "DescribeKey", json!({"KeyId":key})).await;
+    assert!(start.elapsed() < std::time::Duration::from_secs(2));
+    assert_eq!(metadata["KeyMetadata"]["KeyState"], "PendingImport");
+    let parameters = generation.await.unwrap();
+    server.abort();
+    assert!(server.await.unwrap_err().is_cancelled());
+    let router = aws_mock::kms::router(&database).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let public = RsaPublicKey::from_public_key_der(
+        &STANDARD
+            .decode(parameters["PublicKey"].as_str().unwrap())
+            .unwrap(),
+    )
+    .unwrap();
+    let encrypted = public
+        .encrypt(
+            &mut rand::rngs::OsRng,
+            Oaep::new::<sha2::Sha256>(),
+            &[42; 32],
+        )
+        .unwrap();
+    let imported = request(address, "ImportKeyMaterial", json!({"KeyId":key,"ImportToken":parameters["ImportToken"],"EncryptedKeyMaterial":STANDARD.encode(encrypted),"ExpirationModel":"KEY_MATERIAL_DOES_NOT_EXPIRE"})).await;
+    assert_eq!(imported["KeyMaterialId"].as_str().unwrap().len(), 64);
+    let ciphertext = request(
+        address,
+        "Encrypt",
+        json!({"KeyId":key,"Plaintext":STANDARD.encode(b"router import")}),
+    )
+    .await;
+    let restored = request(
+        address,
+        "Decrypt",
+        json!({"CiphertextBlob":ciphertext["CiphertextBlob"]}),
+    )
+    .await;
+    assert_eq!(
+        STANDARD
+            .decode(restored["Plaintext"].as_str().unwrap())
+            .unwrap(),
+        b"router import"
+    );
+    server.abort();
+    assert!(server.await.unwrap_err().is_cancelled());
+    std::fs::remove_dir_all(directory).unwrap();
+}

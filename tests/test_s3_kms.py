@@ -252,3 +252,30 @@ def test_managed_encryption_survives_removing_and_restoring_kms(encrypted, emula
     reduced.kill(); reduced.wait(timeout=10); emulator()
     assert s3.get_object(Bucket=bucket, Key="managed")["Body"].read() == b"preserved encrypted data"
     assert kms.describe_key(KeyId="alias/aws/s3")["KeyMetadata"]["Arn"] == key
+
+
+def test_imported_material_expiry_reimport_and_preserved_s3_objects(emulator):
+    from test_kms_import import import_material
+    process, endpoint, database = emulator()
+    session = boto3.Session(aws_access_key_id='test', aws_secret_access_key='test', region_name='us-east-1')
+    kms = session.client('kms', endpoint_url=endpoint, config=Config(retries={'max_attempts': 0}))
+    s3 = session.client('s3', endpoint_url=endpoint, config=Config(retries={'max_attempts': 0}))
+    key = kms.create_key(Origin='EXTERNAL')['KeyMetadata']['KeyId']
+    material = os.urandom(32)
+    import_material(kms, key, material)
+    s3.create_bucket(Bucket='imported-material')
+    s3.put_object(Bucket='imported-material', Key='data', Body=b'preserved object', ServerSideEncryption='aws:kms', SSEKMSKeyId=key)
+    with sqlite3.connect(database) as db:
+        db.execute("UPDATE kms_keys SET metadata=json_set(metadata,'$.ExpirationModel','KEY_MATERIAL_EXPIRES','$.ValidTo',0) WHERE id=?", (key,))
+    # Exercise expiry through a service consumer before any KMS operation reads the key.
+    for operation in [lambda: s3.get_object(Bucket='imported-material', Key='data'),
+        lambda: s3.put_object(Bucket='imported-material', Key='data', Body=b'must not overwrite', ServerSideEncryption='aws:kms', SSEKMSKeyId=key)]:
+        with pytest.raises(ClientError, match='KMSInvalidStateException'): operation()
+    import_material(kms, key, material)
+    assert s3.get_object(Bucket='imported-material', Key='data')['Body'].read() == b'preserved object'
+    kms.delete_imported_key_material(KeyId=key)
+    process.kill(); process.wait(timeout=15); emulator()
+    with pytest.raises(ClientError, match='KMSInvalidStateException'):
+        s3.get_object(Bucket='imported-material', Key='data')
+    import_material(kms, key, material)
+    assert s3.get_object(Bucket='imported-material', Key='data')['Body'].read() == b'preserved object'
