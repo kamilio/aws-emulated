@@ -8,6 +8,8 @@ mod filter;
 mod metrics;
 mod native;
 pub use native::read_output;
+#[cfg(any(feature = "ec2", feature = "rds", feature = "elasticache"))]
+pub use native::reclaim_output;
 mod subscriptions;
 pub use subscriptions::tick as deliver_subscriptions;
 

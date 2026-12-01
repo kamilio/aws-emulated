@@ -2,6 +2,7 @@
 import json
 import os
 import sqlite3
+import sys
 import time
 
 import pytest
@@ -138,3 +139,46 @@ def test_postgres_deletion_while_logs_module_absent_preserves_pending_output(emu
     assert len(marker(logs, 'written-without-logs')) == 1
     if initially_enabled: assert marker(logs, 'already-delivered') == original
     until(lambda: not archive.exists())
+
+
+@pytest.mark.skipif(sys.platform != 'linux', reason='Linux sparse-file reclamation')
+def test_committed_postgres_output_reclaims_disk_without_losing_pending_logs(emulator, postgres):
+    process, endpoint, database = start(emulator, postgres)
+    api = client(endpoint); logs = logs_client(endpoint)
+    instance = create(api)
+    warning(postgres, instance, database, 'before-reclamation')
+    marker(logs, 'before-reclamation')
+    api.stop_db_instance(DBInstanceIdentifier='application')
+    path = database.with_suffix('.rds') / source(database) / 'postgres.log'
+    payload = b'\n' + b'~' * (2 * 1024 * 1024 + 123) + b'\nretained-native-tail\n'
+    with sqlite3.connect(database) as db:
+        db.execute("CREATE TRIGGER fail_storage_checkpoint BEFORE UPDATE OF offset ON rds_log_sources BEGIN SELECT RAISE(FAIL,'injected reclaim checkpoint failure'); END")
+    with path.open('ab') as output: output.write(payload)
+    time.sleep(1.2)
+    assert path.stat().st_blocks * 512 >= 2 * 1024 * 1024
+    assert not any('~~~' in event['message'] for event in events(logs))
+    with sqlite3.connect(database) as db: db.execute('DROP TRIGGER fail_storage_checkpoint')
+    marker(logs, 'retained-native-tail')
+    stored = events(logs)
+    assert sum(event['message'].count('~') for event in stored if '~~~' in event['message']) == 2 * 1024 * 1024 + 123
+    until(lambda: path.stat().st_blocks * 512 <= 1024 * 1024 + 65536 + 8192, timeout=10)
+    status = path.stat()
+    assert status.st_size >= len(payload)
+    assert status.st_blocks * 512 <= 1024 * 1024 + 65536 + 8192, status
+    with path.open('rb') as output:
+        output.seek(-65536, 2)
+        assert output.read() == payload[-65536:]
+    # Failed new delivery must survive a crash after older output was reclaimed.
+    with sqlite3.connect(database) as db:
+        db.execute("CREATE TRIGGER fail_storage_checkpoint BEFORE UPDATE OF offset ON rds_log_sources BEGIN SELECT RAISE(FAIL,'injected reclaim checkpoint failure'); END")
+    with path.open('ab') as output: output.write(b'pending-after-reclaim\n')
+    time.sleep(1.2)
+    process.kill(); process.wait(timeout=10)
+    with sqlite3.connect(database) as db: db.execute('DROP TRIGGER fail_storage_checkpoint')
+    start(emulator, postgres)
+    assert len(marker(logs, 'pending-after-reclaim')) == 1
+    restored = events(logs)
+    assert {event['eventId'] for event in stored} <= {event['eventId'] for event in restored}
+    assert sum(event['message'].count('~') for event in restored if '~~~' in event['message']) == 2 * 1024 * 1024 + 123
+    assert not any('\x00' in event['message'] for event in restored)
+    api.delete_db_instance(DBInstanceIdentifier='application', SkipFinalSnapshot=True)

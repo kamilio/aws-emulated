@@ -156,6 +156,9 @@ fn sync(
         .unwrap_or(0);
     let (consumed, events) = crate::logs::read_output(&mut file, offset, stopped)?;
     if consumed == 0 {
+        drop(tx);
+        drop(db);
+        crate::logs::reclaim_output(path, &metadata, offset);
         return Ok(offset == metadata.len());
     }
     if !events.is_empty() {
@@ -184,5 +187,7 @@ fn sync(
         ON CONFLICT(account,region,instance) DO UPDATE SET file_identity=excluded.file_identity,offset=excluded.offset",
         params![ctx.account,ctx.region,id,name,identity,i64::try_from(offset+consumed as u64).map_err(runtime_error)?])?;
     tx.commit()?;
+    drop(db);
+    crate::logs::reclaim_output(path, &metadata, offset + consumed as u64);
     Ok(offset + consumed as u64 == metadata.len())
 }

@@ -2,6 +2,7 @@
 import json
 import os
 import sqlite3
+import sys
 import time
 
 import pytest
@@ -136,3 +137,27 @@ def test_replica_removal_and_group_deletion_retain_each_members_logs(emulator):
         assert len(marker(logs, 'pending-removal-' + name, name)) == 1
         assert {v['logStreamName'] for v in events(logs, name)} == {identities[name]}
     until(lambda: not list(database.with_suffix('.elasticache-logs').glob('*.log')))
+
+
+@pytest.mark.skipif(sys.platform != 'linux', reason='Linux sparse-file reclamation')
+def test_redis_committed_output_reclaims_disk_and_resumes_without_replay(emulator):
+    process, endpoint, database = start(emulator)
+    api = client(endpoint, 'elasticache'); logs = logs_client(endpoint)
+    create(api); marker(logs, 'Ready to accept connections')
+    _, path = source(database)
+    payload = b'\n' + b'~' * (2 * 1024 * 1024 + 123) + b'\nredis-tail-after-reclaim\n'
+    with path.open('ab') as output: output.write(payload)
+    marker(logs, 'redis-tail-after-reclaim')
+    stored = events(logs)
+    assert sum(event['message'].count('~') for event in stored if '~~~' in event['message']) == 2 * 1024 * 1024 + 123
+    until(lambda: path.stat().st_blocks * 512 <= 1024 * 1024 + 65536 + 8192, timeout=10)
+    status = path.stat()
+    assert status.st_size >= len(payload)
+    assert status.st_blocks * 512 <= 1024 * 1024 + 65536 + 8192, status
+    process.kill(); process.wait(timeout=10); start(emulator)
+    append(path, 'redis-after-storage-restart'); marker(logs, 'redis-after-storage-restart')
+    restored = events(logs)
+    assert {event['eventId'] for event in stored} <= {event['eventId'] for event in restored}
+    assert sum(event['message'].count('~') for event in restored if '~~~' in event['message']) == 2 * 1024 * 1024 + 123
+    assert not any('\x00' in event['message'] for event in restored)
+    api.delete_cache_cluster(CacheClusterId='cache')

@@ -1,6 +1,7 @@
 """Native EC2 console output delivered through the CloudWatch Logs API."""
 import os
 import sqlite3
+import sys
 import time
 
 import pytest
@@ -160,3 +161,32 @@ def test_ec2_console_survives_temporarily_removing_logs_module(emulator, vm_tool
     assert len(marker(logs, group, 'pending-without-logs-module')) == 1
     assert marker(logs, group, 'native-guest-stdout') == first
     api.terminate_instances(InstanceIds=[instance])
+
+
+@pytest.mark.skipif(sys.platform != 'linux', reason='Linux sparse-file reclamation')
+def test_console_reclamation_preserves_tail_restart_and_archived_console(emulator, vm_tools):
+    process, endpoint, database = start(emulator, vm_tools)
+    api = ec2_client(endpoint); logs = logs_client(endpoint)
+    instance = launch(api); group = '/aws/ec2/' + instance
+    api.stop_instances(InstanceIds=[instance], Force=True)
+    path = database.with_suffix('.ec2') / instance / 'console.log'
+    payload = b'\n' + b'~' * (2 * 1024 * 1024 + 123) + b'\nconsole-tail-after-reclaim\n'
+    with path.open('ab') as output: output.write(payload)
+    expected = api.get_console_output(InstanceId=instance)['Output']
+    marker(logs, group, 'console-tail-after-reclaim')
+    stored = records(logs, group)
+    assert sum(event['message'].count('~') for event in stored if '~~~' in event['message']) == 2 * 1024 * 1024 + 123
+    until(lambda: path.stat().st_blocks * 512 <= 1024 * 1024 + 65536 + 8192, timeout=10)
+    status = path.stat()
+    assert status.st_size >= len(payload)
+    assert status.st_blocks * 512 <= 1024 * 1024 + 65536 + 8192, status
+    assert api.get_console_output(InstanceId=instance)['Output'] == expected
+    assert expected == payload[-65536:].decode()
+    process.kill(); process.wait(timeout=10); start(emulator, vm_tools)
+    assert api.get_console_output(InstanceId=instance)['Output'] == expected
+    assert records(logs, group) == stored
+    api.terminate_instances(InstanceIds=[instance])
+    archive = database.with_suffix('.ec2-logs') / (instance + '.log')
+    assert archive.stat().st_blocks * 512 <= 1024 * 1024 + 65536 + 8192
+    assert api.get_console_output(InstanceId=instance)['Output'] == expected
+    assert records(logs, group) == stored

@@ -55,7 +55,7 @@ fn checkpoint(
 
 pub(super) fn sync(app: &App, ctx: &Context, id: &str, state: &str) -> Result<(), Error> {
     let path = app.instances.console_path(id);
-    let mut file = match fs::File::open(path) {
+    let mut file = match fs::File::open(&path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             if state == "terminated" {
@@ -83,6 +83,9 @@ pub(super) fn sync(app: &App, ctx: &Context, id: &str, state: &str) -> Result<()
         aws_mock::logs::read_output(&mut file, offset, matches!(state, "stopped" | "terminated"))?;
     let finished = state == "terminated" && offset + consumed as u64 == metadata.len();
     if consumed == 0 && !finished {
+        drop(tx);
+        drop(db);
+        aws_mock::logs::reclaim_output(&path, &metadata, offset);
         return Ok(());
     }
     if !events.is_empty() {
@@ -109,5 +112,7 @@ pub(super) fn sync(app: &App, ctx: &Context, id: &str, state: &str) -> Result<()
     }
     checkpoint(&tx, ctx, id, &identity, offset + consumed as u64, finished)?;
     tx.commit()?;
+    drop(db);
+    aws_mock::logs::reclaim_output(&path, &metadata, offset + consumed as u64);
     Ok(())
 }
