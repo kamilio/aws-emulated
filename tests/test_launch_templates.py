@@ -75,3 +75,33 @@ def test_launch_template_filters_tags_scope_and_atomic_validation(emulator):
     assert ec2.describe_launch_templates(LaunchTemplateIds=[ids[0]])['LaunchTemplates'][0]['LatestVersionNumber']==2
     error('InvalidLaunchTemplateName.NotFoundException',ec2.describe_launch_templates,LaunchTemplateNames=['missing'])
     for tid in ids:ec2.delete_launch_template(LaunchTemplateId=tid)
+
+
+def test_missing_template_version_deletions_return_per_version_errors_without_leaking_scope(emulator):
+    _, endpoint, _ = emulator()
+    ec2 = ec2_client(endpoint)
+    template = ec2.create_launch_template(LaunchTemplateName='scoped-deletion', LaunchTemplateData={'InstanceType': 't3.micro'})['LaunchTemplate']
+    tid = template['LaunchTemplateId']
+    ec2.create_launch_template_version(LaunchTemplateId=tid, LaunchTemplateData={})
+    before = ec2.describe_launch_template_versions(LaunchTemplateId=tid)['LaunchTemplateVersions']
+    for region, account in [('us-east-1', '111122223333'), ('eu-west-1', 'test')]:
+        foreign = boto3.client('ec2', endpoint_url=endpoint, region_name=region, aws_access_key_id=account, aws_secret_access_key='test')
+        for key, value, code, omitted in [
+            ('LaunchTemplateId', tid, 'launchTemplateIdDoesNotExist', 'LaunchTemplateName'),
+            ('LaunchTemplateName', 'scoped-deletion', 'launchTemplateNameDoesNotExist', 'LaunchTemplateId'),
+        ]:
+            result = foreign.delete_launch_template_versions(**{key: value}, Versions=['1', '2', '99'])
+            assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+            assert not result.get('SuccessfullyDeletedLaunchTemplateVersions')
+            failures = result['UnsuccessfullyDeletedLaunchTemplateVersions']
+            assert [item['VersionNumber'] for item in failures] == [1, 2, 99]
+            assert all(item[key] == value and omitted not in item for item in failures)
+            assert all(item['ResponseError']['Code'] == code and item['ResponseError']['Message'] for item in failures)
+        foreign.close()
+    assert ec2.describe_launch_template_versions(LaunchTemplateId=tid)['LaunchTemplateVersions'] == before
+    error('InvalidLaunchTemplateVersion.Malformed', ec2.delete_launch_template_versions, LaunchTemplateId=tid, Versions=['2', '$Latest'])
+    assert ec2.describe_launch_template_versions(LaunchTemplateId=tid)['LaunchTemplateVersions'] == before
+    failure = ec2.delete_launch_template_versions(LaunchTemplateId=tid, Versions=['1'])['UnsuccessfullyDeletedLaunchTemplateVersions'][0]
+    assert failure['ResponseError']['Code'] == 'unexpectedError'
+    error('MissingParameter', ec2.delete_launch_template_versions, LaunchTemplateId=tid, Versions=[])
+    ec2.delete_launch_template(LaunchTemplateId=tid)

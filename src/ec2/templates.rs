@@ -51,6 +51,34 @@ fn select(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error>
         )),
     }
 }
+fn deletion_versions(input: &Value) -> Result<Vec<u64>, Error> {
+    let versions = values(input, "LaunchTemplateVersion");
+    if versions.is_empty() {
+        return Err(Error::new(
+            "MissingParameter",
+            "LaunchTemplateVersion is required",
+        ));
+    }
+    if versions.len() > 200 {
+        return Err(invalid("Specify at most 200 version numbers"));
+    }
+    versions
+        .into_iter()
+        .map(|version| {
+            version
+                .parse::<u64>()
+                .ok()
+                .filter(|number| *number > 0)
+                .ok_or_else(|| {
+                    Error::new(
+                        "InvalidLaunchTemplateVersion.Malformed",
+                        "Specify positive numeric version numbers",
+                    )
+                })
+        })
+        .collect()
+}
+
 fn number(template: &Value, selector: &str) -> Result<u64, Error> {
     match selector {
         "$Default" => template["defaultVersionNumber"].as_u64(),
@@ -379,7 +407,23 @@ pub(super) fn control(
         persist(db, ctx, &template, &attrs)?;
         return Ok(result);
     }
-    let mut template = select(db, ctx, input)?;
+    let mut template = match select(db, ctx, input) {
+        Ok(template) => template,
+        Err(error) if action == "DeleteLaunchTemplateVersions" => {
+            let code = match error.code.as_str() {
+                "InvalidLaunchTemplateId.NotFound" => "launchTemplateIdDoesNotExist",
+                "InvalidLaunchTemplateName.NotFoundException" => "launchTemplateNameDoesNotExist",
+                _ => return Err(error),
+            };
+            let errors: Vec<Value> = deletion_versions(input)?.into_iter().map(|version| {
+                json!({"launchTemplateId":input["LaunchTemplateId"],"launchTemplateName":input["LaunchTemplateName"],"versionNumber":version,"responseError":{"code":code,"message":error.message}})
+            }).collect();
+            return Ok(
+                json!({"successfullyDeletedLaunchTemplateVersionSet":[],"unsuccessfullyDeletedLaunchTemplateVersionSet":errors}),
+            );
+        }
+        Err(error) => return Err(error),
+    };
     let id = required(&template, "launchTemplateId")?.to_owned();
     let mut attrs = attributes(db, ctx, &id)?;
     if let Some(result) = retry(&attrs, action, input)? {
@@ -466,24 +510,12 @@ pub(super) fn control(
             return Ok(result);
         }
         "DeleteLaunchTemplateVersions" => {
-            let versions = values(input, "LaunchTemplateVersion");
-            if versions.is_empty() || versions.len() > 200 {
-                return Err(invalid("Specify between 1 and 200 version numbers"));
-            }
             let mut success = vec![];
             let mut errors = vec![];
-            for selector in versions {
-                let n = selector
-                    .parse::<u64>()
-                    .ok()
-                    .filter(|v| *v > 0)
-                    .ok_or_else(|| invalid("Specify numeric version numbers"))?;
+            for n in deletion_versions(input)? {
                 let mut item = json!({"launchTemplateId":id,"launchTemplateName":template["launchTemplateName"],"versionNumber":n});
                 let error = if template["defaultVersionNumber"] == n {
-                    Some((
-                        "launchTemplateVersionIsDefault",
-                        "Cannot delete the default version",
-                    ))
+                    Some(("unexpectedError", "Cannot delete the default version"))
                 } else if attrs["versions"]
                     .as_object_mut()
                     .expect("versions")
