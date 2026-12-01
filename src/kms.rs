@@ -165,6 +165,17 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                 let key = load(&tx, ctx, required(input, "TargetKeyId")?)?;
                 customer_key(&key)?;
                 mutable(&key)?;
+                if action == "UpdateAlias" {
+                    let current = load(&tx, ctx, name)?;
+                    if current.metadata["KeyUsage"] != key.metadata["KeyUsage"]
+                        || (current.metadata["KeySpec"] == "SYMMETRIC_DEFAULT")
+                            != (key.metadata["KeySpec"] == "SYMMETRIC_DEFAULT")
+                    {
+                        return Err(validation(
+                            "The replacement key must have the same key usage and key type",
+                        ));
+                    }
+                }
                 tx.execute("INSERT INTO kms_aliases(account,region,name,key_id,created,modified) VALUES(?1,?2,?3,?4,?5,?5) ON CONFLICT(account,region,name) DO UPDATE SET key_id=excluded.key_id,modified=excluded.modified",params![ctx.account,ctx.region,name,key.id,now()])?;
             }
             json!({})
