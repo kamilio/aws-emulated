@@ -169,14 +169,32 @@ fn validate_route_network(
     if (local || more_specific)
         && !matches!(
             field,
-            "LocalTarget" | "NetworkInterfaceId" | "NatGatewayId" | "VpcEndpointId"
+            "LocalTarget" | "NetworkInterfaceId" | "InstanceId" | "NatGatewayId" | "VpcEndpointId"
         )
     {
         return Err(invalid(
-            "VPC appliance routes require a network interface, NAT gateway or Gateway Load Balancer endpoint",
+            "VPC appliance routes require a network interface, instance, NAT gateway or Gateway Load Balancer endpoint",
         ));
     }
     Ok(())
+}
+
+fn instance_route_active(db: &Connection, ctx: &Context, route: &Value) -> Result<bool, Error> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM ec2_resources i JOIN ec2_resources n ON n.account=i.account AND n.region=i.region
+         WHERE i.account=?1 AND i.region=?2 AND i.kind='instance' AND i.id=?3 AND n.kind='network-interface' AND n.id=?4
+         AND json_extract(i.document,'$.instanceState.name')='running'
+         AND json_extract(n.document,'$.attachment.instanceId')=i.id
+         AND json_extract(n.document,'$.attachment.status')='attached'
+         AND json_extract(n.document,'$.vpcId')=json_extract(i.document,'$.vpcId'))",
+        params![
+            ctx.account,
+            ctx.region,
+            text(route, "instanceId"),
+            text(route, "networkInterfaceId")
+        ],
+        |row| row.get(0),
+    )?)
 }
 
 fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
@@ -1222,6 +1240,7 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
                         }
                         "natGatewayId"
                     }
+                    "InstanceId" => "instanceId",
                     "NetworkInterfaceId" => {
                         let interface = load(&tx, ctx, "network-interface", target)?;
                         if interface["vpcId"] != table["vpcId"] {
@@ -1233,9 +1252,35 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
                     }
                     _ => return Err(Error::unsupported(field)),
                 };
-                Some(
-                    json!({destination_key:destination,key:target,"state":"active","origin":if local {"CreateRouteTable"} else {"CreateRoute"}}),
-                )
+                let mut route = json!({destination_key:destination,key:target,"state":"active","origin":if local {"CreateRouteTable"} else {"CreateRoute"}});
+                if field == "InstanceId" {
+                    let instance = load(&tx, ctx, "instance", target)?;
+                    if instance["vpcId"] != table["vpcId"] {
+                        return Err(invalid("Instance and route table must belong to the same VPC"));
+                    }
+                    if !matches!(
+                        text(&instance["instanceState"], "name"),
+                        "pending" | "running" | "stopping" | "stopped"
+                    ) {
+                        return Err(Error::new(
+                            "IncorrectInstanceState",
+                            "The instance is not a valid route target",
+                        ));
+                    }
+                    let interfaces = list(&tx, ctx, "network-interface")?
+                        .into_iter()
+                        .filter(|interface| {
+                            interface["attachment"]["instanceId"] == target
+                                && interface["attachment"]["status"] == "attached"
+                        })
+                        .collect::<Vec<_>>();
+                    if interfaces.len() != 1 {
+                        return Err(invalid("An instance route target must have exactly one attached network interface"));
+                    }
+                    route["networkInterfaceId"] = interfaces[0]["networkInterfaceId"].clone();
+                    route["instanceOwnerId"] = json!(ctx.account);
+                }
+                Some(route)
             };
             let routes = table["routeSet"].as_array_mut().expect("table routes");
             routes.retain(|r| r[destination_key] != destination);
@@ -1250,7 +1295,9 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
             for table in &mut tables {
                 let vpc = table["vpcId"].clone();
                 for route in table["routeSet"].as_array_mut().expect("table routes") {
-                    let active = if let Some(id) = route["vpcPeeringConnectionId"].as_str() {
+                    let active = if route["instanceId"].is_string() {
+                        instance_route_active(&tx, ctx, route)?
+                    } else if let Some(id) = route["vpcPeeringConnectionId"].as_str() {
                         load(&tx, ctx, "vpc-peering-connection", id).is_ok_and(|connection| {
                             connection["status"]["code"] == "active"
                                 && peering::remote(
@@ -1674,6 +1721,9 @@ fn selected(
             "route.destination-prefix-list-id" if kind == "route-table" => {
                 "routeSet.destinationPrefixListId"
             }
+            "route.instance-id" if kind == "route-table" => "routeSet.instanceId",
+            "route.instance-owner-id" if kind == "route-table" => "routeSet.instanceOwnerId",
+            "route.network-interface-id" if kind == "route-table" => "routeSet.networkInterfaceId",
             "network-acl-id" => "networkAclId",
             "is-egress" => "isEgress",
             "security-group-rule-id" => "securityGroupRuleId",

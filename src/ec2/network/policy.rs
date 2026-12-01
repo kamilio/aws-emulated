@@ -804,6 +804,15 @@ fn route(
             }
         }
     }
+    if let Some(route) = &mut selected
+        && route["instanceId"].is_string()
+    {
+        route["state"] = json!(if crate::ec2::instance_route_active(db, ctx, route)? {
+            "active"
+        } else {
+            "blackhole"
+        });
+    }
     Ok(selected)
 }
 
@@ -1910,6 +1919,31 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+        // An instance target must still own the resolved interface and be running.
+        custom["routeSet"][0]["instanceId"] = json!("i-appliance");
+        save("custom", &custom);
+        let instance = |state: &str| {
+            crate::ec2::save(&policy.store.lock().unwrap(), &ctx, "instance", "i-appliance",
+                &json!({"instanceId":"i-appliance","vpcId":peers[2].scope.2,"instanceState":{"name":state}})).unwrap();
+        };
+        let attach = |id: &str, state: &str| {
+            let db = policy.store.lock().unwrap();
+            let mut interface = load(&db, &ctx, "network-interface", &peers[2].interface).unwrap();
+            interface["vpcId"] = json!(peers[2].scope.2);
+            interface["attachment"] = json!({"instanceId":id,"status":state});
+            crate::ec2::save(&db, &ctx, "network-interface", &peers[2].interface, &interface).unwrap();
+        };
+        attach("i-appliance", "attached");
+        for state in ["running", "stopped", "stopping", "terminated", "running"] {
+            instance(state);
+            assert_eq!(target(), (state == "running").then(|| peers[2].interface.clone()));
+        }
+        attach("i-appliance", "detached");
+        assert_eq!(target(), None);
+        attach("i-replacement", "attached");
+        assert_eq!(target(), None); // Retained/reused ENIs cannot revive old instance routes.
+        attach("i-appliance", "attached");
+        assert_eq!(target(), Some(peers[2].interface.clone()));
         custom["vpcId"] = json!("vpc-other");
         save("custom", &custom);
         assert_eq!(target(), None);

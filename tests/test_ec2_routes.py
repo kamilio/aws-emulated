@@ -137,3 +137,17 @@ def test_local_and_subnet_routes_accept_nat_target_and_recover_from_deletion(emu
     ec2.replace_route(**local, LocalTarget=True)
     ec2.delete_route(**specific)
     assert routes(ec2, table) == {'10.97.0.0/16': {'DestinationCidrBlock': '10.97.0.0/16', 'GatewayId': 'local', 'State': 'active', 'Origin': 'CreateRouteTable'}}
+
+
+def test_missing_instance_route_targets_preserve_existing_routes(emulator):
+    _, endpoint, _ = emulator()
+    ec2 = ec2_client(endpoint)
+    _, _, interface, table = setup(ec2)
+    destination = {'RouteTableId': table, 'DestinationCidrBlock': '192.0.2.0/24'}
+    before = routes(ec2, table)
+    failure('InvalidInstanceID.NotFound', ec2.create_route, **destination, InstanceId='i-00000000000000000')
+    assert routes(ec2, table) == before
+    ec2.create_route(**destination, NetworkInterfaceId=interface)
+    before = routes(ec2, table)
+    failure('InvalidInstanceID.NotFound', ec2.replace_route, **destination, InstanceId='i-00000000000000000')
+    assert routes(ec2, table) == before

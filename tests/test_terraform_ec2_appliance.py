@@ -32,6 +32,9 @@ def test_terraform_appliance_routes_live_updates_import_and_recovery(emulator, v
     before = outputs()
     guests = [dict(node,identity=json.loads(wait_application(node['PublicIpAddress'],ec2,node['InstanceId']))['identity']) for node in before['guests']]
     check_pair(guests[:2]); assert 'No changes' in run('plan','-detailed-exitcode')
+    # Current provider schemas expose instance IDs as computed attributes. Adopt
+    # an SDK-created instance target through its resolved network interface.
+    ec2.replace_route(RouteTableId=before['tables'][0], DestinationCidrBlock='10.96.1.0/24', InstanceId=guests[2]['InstanceId'])
     subprocess.check_call([terraform,'state','rm','aws_route.appliance[0]'],cwd=work,stdout=subprocess.DEVNULL)
     run('import','aws_route.appliance[0]',before['tables'][0]+'_10.96.1.0/24')
     assert 'No changes' in run('plan','-detailed-exitcode')
