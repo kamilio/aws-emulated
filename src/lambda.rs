@@ -1,6 +1,7 @@
 //! Optional persistent Lambda deployment and version management.
 mod aliases;
 mod code;
+mod concurrency;
 mod events;
 mod image;
 #[cfg(any(
@@ -187,6 +188,7 @@ pub async fn handle(
                     client_context,
                     logs,
                     &request_id,
+                    || Ok(()),
                 )
                 .await?;
             let mut response =
@@ -218,6 +220,14 @@ pub async fn handle(
         }
         if parts.first().is_some_and(|part| part == "2021-10-31") {
             return urls.configure(&ctx, method, uri, &parts, &body);
+        }
+        if parts.len() == 4
+            && parts[0] == "2019-09-30"
+            && parts[1] == "functions"
+            && parts[3] == "provisioned-concurrency"
+        {
+            return concurrency::provisioned(store, runtimes, &ctx, method, uri, &parts, &body)
+                .await;
         }
         let response = dispatch(store, &ctx, method, uri, &body)?;
         if parts.len() >= 3
@@ -460,6 +470,13 @@ fn dispatch(
         );
     }
 
+    if parts.len() == 4
+        && action == "concurrency"
+        && ((parts[0] == "2019-09-30" && *method == Method::GET)
+            || (parts[0] == "2017-10-31" && matches!(*method, Method::PUT | Method::DELETE)))
+    {
+        return concurrency::reserved(&db, ctx, &name, &version, method, &input);
+    }
     let (mut config, mut code, tags) = load(&db, ctx, &name, &version, false)?;
     if parts[0] == "2019-09-25" && action == "event-invoke-config" {
         return events::configuration(
@@ -487,18 +504,27 @@ fn dispatch(
     }
     match (method.as_str(), action) {
         ("GET", "") => {
-            if config["PackageType"] == "Image" {
+            let location = if config["PackageType"] == "Image" {
                 let image: Value = serde_json::from_slice(&code)?;
-                return Ok(axum::Json(json!({"Configuration":config,"Code":{"RepositoryType":"ECR","ImageUri":image["ImageUri"],"ResolvedImageUri":image["ResolvedImageUri"]},"Tags":tags})).into_response());
+                json!({"RepositoryType":"ECR","ImageUri":image["ImageUri"],"ResolvedImageUri":image["ResolvedImageUri"]})
+            } else {
+                let encoded = percent_encoding::utf8_percent_encode(
+                    &name,
+                    percent_encoding::NON_ALPHANUMERIC,
+                );
+                let credential =
+                    format!("{}/local/{}/lambda/aws4_request", ctx.account, ctx.region);
+                let query = url::form_urlencoded::Serializer::new(String::new())
+                    .append_pair("Qualifier", config["Version"].as_str().expect("version"))
+                    .append_pair("X-Amz-Credential", &credential)
+                    .finish();
+                json!({"RepositoryType":"S3","Location":format!("{}/2015-03-31/functions/{encoded}/code?{query}",ctx.endpoint)})
+            };
+            let mut response = json!({"Configuration":config,"Code":location,"Tags":tags});
+            if let Some(count) = concurrency::reservation(&db, ctx, &name)? {
+                response["Concurrency"] = json!({"ReservedConcurrentExecutions":count});
             }
-            let encoded =
-                percent_encoding::utf8_percent_encode(&name, percent_encoding::NON_ALPHANUMERIC);
-            let credential = format!("{}/local/{}/lambda/aws4_request", ctx.account, ctx.region);
-            let query = url::form_urlencoded::Serializer::new(String::new())
-                .append_pair("Qualifier", config["Version"].as_str().expect("version"))
-                .append_pair("X-Amz-Credential", &credential)
-                .finish();
-            Ok(axum::Json(json!({"Configuration":config,"Code":{"RepositoryType":"S3","Location":format!("{}/2015-03-31/functions/{encoded}/code?{query}",ctx.endpoint)},"Tags":tags})).into_response())
+            Ok(axum::Json(response).into_response())
         }
         ("GET", "code") => {
             if config["PackageType"] == "Image" {
@@ -880,6 +906,13 @@ fn remove_targets(
     name: &str,
     version: Option<&str>,
 ) -> Result<(), Error> {
+    db.execute("DELETE FROM lambda_provisioned_concurrency WHERE account=?1 AND region=?2 AND name=?3 AND (?4 IS NULL OR qualifier=?4)",params![ctx.account,ctx.region,name,version])?;
+    if version.is_none() {
+        db.execute(
+            "DELETE FROM lambda_reserved_concurrency WHERE account=?1 AND region=?2 AND name=?3",
+            params![ctx.account, ctx.region, name],
+        )?;
+    }
     db.execute("DELETE FROM lambda_urls WHERE account=?1 AND region=?2 AND name=?3 AND (?4 IS NULL OR qualifier=?4)",params![ctx.account,ctx.region,name,version])?;
     db.execute("DELETE FROM lambda_policies WHERE account=?1 AND region=?2 AND name=?3 AND (?4 IS NULL OR qualifier=?4)",params![ctx.account,ctx.region,name,version])?;
     for table in ["lambda_event_configs", "lambda_events"] {

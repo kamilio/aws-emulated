@@ -150,6 +150,7 @@ impl Invocation {
                 self.context,
                 self.logs,
                 request_id,
+                || Ok(()),
             )
             .await
             .map_err(|error| {

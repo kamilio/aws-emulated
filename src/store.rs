@@ -497,6 +497,15 @@ impl Store {
                 revision TEXT NOT NULL,
                 PRIMARY KEY(account,region,name,qualifier)
             );
+            CREATE TABLE IF NOT EXISTS lambda_reserved_concurrency (
+                account TEXT NOT NULL, region TEXT NOT NULL, name TEXT NOT NULL, reserved INTEGER NOT NULL,
+                PRIMARY KEY(account,region,name)
+            );
+            CREATE TABLE IF NOT EXISTS lambda_provisioned_concurrency (
+                account TEXT NOT NULL, region TEXT NOT NULL, name TEXT NOT NULL, qualifier TEXT NOT NULL,
+                version TEXT NOT NULL, generation TEXT NOT NULL UNIQUE, document TEXT NOT NULL,
+                PRIMARY KEY(account,region,name,qualifier)
+            );
             CREATE TABLE IF NOT EXISTS lambda_aliases (
                 account TEXT NOT NULL,
                 region TEXT NOT NULL,

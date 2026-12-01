@@ -594,6 +594,7 @@ pub(super) async fn run(job: &Mapping, store: &Store, runtimes: &Runtimes) -> Re
             None,
             false,
             &request_id,
+            || Ok(()),
         )
         .await?;
     let mut acknowledged = acknowledged(

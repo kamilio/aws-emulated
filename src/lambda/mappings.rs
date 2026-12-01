@@ -686,6 +686,7 @@ impl Mapping {
             None,
             false,
             &request_id,
+            || Ok(()),
         );
         tokio::pin!(invocation);
         let output = loop {

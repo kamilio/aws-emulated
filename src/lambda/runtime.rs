@@ -17,11 +17,14 @@ use tokio::{
 };
 
 mod native;
+mod provisioned;
 
 /// Native ZIP handlers and optional Docker runtimes share a per-runtime Rust API.
 pub struct Runtimes {
     docker: PathBuf,
     docker_zip: bool,
+    provisioned: Mutex<BTreeMap<String, Arc<provisioned::Pool>>>,
+    active: concurrency::Active,
     native_root: PathBuf,
     native_recovered: tokio::sync::OnceCell<()>,
     store: Arc<Store>,
@@ -30,7 +33,7 @@ pub struct Runtimes {
     owner: String,
     recovered: tokio::sync::OnceCell<()>,
     images: Mutex<BTreeMap<String, String>>,
-    functions: Mutex<BTreeMap<String, Arc<Mutex<Option<Running>>>>>,
+    functions: Mutex<BTreeMap<String, Vec<Arc<Mutex<Option<Running>>>>>>,
 }
 
 struct Running {
@@ -82,6 +85,8 @@ impl Runtimes {
         Ok(Self {
             docker,
             docker_zip: false,
+            provisioned: Mutex::new(BTreeMap::new()),
+            active: Arc::new(StdMutex::new(BTreeMap::new())),
             native_root: native::prepare(&path)?,
             native_recovered: tokio::sync::OnceCell::new(),
             store,
@@ -100,56 +105,65 @@ impl Runtimes {
     }
     async fn recover_native(&self) -> Result<(), Error> {
         self.native_recovered
-            .get_or_try_init(|| async {
-                #[cfg(feature = "logs")]
-                {
-                    let paths = {
-                        let db = self.store.lock()?;
-                        let mut query =
-                            db.prepare("SELECT container FROM lambda_native_log_sources")?;
-                        query
-                            .query_map([], |row| row.get::<_, String>(0))?
-                            .collect::<Result<Vec<_>, _>>()?
-                    };
-                    for path in paths {
-                        let source = logs::Source::restore(
-                            self.docker.clone(),
-                            self.store.clone(),
-                            &path,
-                            "lambda_native_log_sources",
-                        )?
-                        .expect("native log source");
-                        source.sync(true).await?;
-                        source.forget()?;
-                    }
-                }
-                #[cfg(not(feature = "logs"))]
-                let retained = {
-                    let db = self.store.lock()?;
-                    let exists: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='lambda_native_log_sources')", [], |r|r.get(0))?;
-                    if exists {
-                        let mut query=db.prepare("SELECT container FROM lambda_native_log_sources")?;
-                        query.query_map([],|r|r.get::<_,String>(0))?.collect::<Result<Vec<_>,_>>()?
-                    } else {Vec::new()}
-                };
-                for entry in std::fs::read_dir(&self.native_root)
-                    .map_err(|e| Error::internal(e.to_string()))?
-                {
-                    let entry = entry.map_err(|e| Error::internal(e.to_string()))?;
-                    #[cfg(not(feature = "logs"))]
-                    if retained.iter().any(|path|Path::new(path).parent()==Some(entry.path().as_path())) {continue;}
-                    if entry
-                        .file_name()
-                        .to_str()
-                        .is_some_and(|name| name.starts_with("aws-emulated-lambda-"))
-                    {
-                        std::fs::remove_dir_all(entry.path())
-                            .map_err(|e| Error::internal(e.to_string()))?;
-                    }
-                }
-                Ok::<(), Error>(())
-            })
+            .get_or_try_init(|| self.cleanup_native())
             .await?;
+        Ok(())
+    }
+    async fn cleanup_native(&self) -> Result<(), Error> {
+        #[cfg(feature = "logs")]
+        {
+            let paths = {
+                let db = self.store.lock()?;
+                let mut query = db.prepare("SELECT container FROM lambda_native_log_sources")?;
+                query
+                    .query_map([], |row| row.get::<_, String>(0))?
+                    .collect::<Result<Vec<_>, _>>()?
+            };
+            for path in paths {
+                let source = logs::Source::restore(
+                    self.docker.clone(),
+                    self.store.clone(),
+                    &path,
+                    "lambda_native_log_sources",
+                )?
+                .expect("native log source");
+                source.sync(true).await?;
+                source.forget()?;
+            }
+        }
+        #[cfg(not(feature = "logs"))]
+        let retained = {
+            let db = self.store.lock()?;
+            let exists: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='lambda_native_log_sources')", [], |r|r.get(0))?;
+            if exists {
+                let mut query = db.prepare("SELECT container FROM lambda_native_log_sources")?;
+                query
+                    .query_map([], |r| r.get::<_, String>(0))?
+                    .collect::<Result<Vec<_>, _>>()?
+            } else {
+                Vec::new()
+            }
+        };
+        for entry in
+            std::fs::read_dir(&self.native_root).map_err(|e| Error::internal(e.to_string()))?
+        {
+            let entry = entry.map_err(|e| Error::internal(e.to_string()))?;
+            #[cfg(not(feature = "logs"))]
+            if retained
+                .iter()
+                .any(|path| Path::new(path).parent() == Some(entry.path().as_path()))
+            {
+                continue;
+            }
+            if entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with("aws-emulated-lambda-"))
+            {
+                std::fs::remove_dir_all(entry.path())
+                    .map_err(|e| Error::internal(e.to_string()))?;
+            }
+        }
         Ok(())
     }
     async fn running_state(&self, running: &Running) -> Result<Value, Error> {
@@ -348,26 +362,78 @@ impl Runtimes {
         client_context: Option<String>,
         logs: bool,
         request_id: &str,
+        on_admitted: impl FnOnce() -> Result<(), Error>,
     ) -> Result<Output, Error> {
+        let selected = self.select_provisioned(ctx, config).await?;
+        let _admission = concurrency::admit(
+            &self.store,
+            ctx,
+            required(config, "FunctionName")?,
+            selected.is_some(),
+            &self.active,
+        )?;
+        on_admitted()?;
         self.recover_native().await?;
         if self.docker_zip || config["PackageType"] == "Image" {
             self.recover().await?;
         }
-        let key = format!(
-            "{}:{}:{}:{}",
-            ctx.account,
-            ctx.region,
-            config["FunctionName"].as_str().expect("name"),
-            config["Version"].as_str().expect("version")
-        );
-        let slot = self
-            .functions
-            .lock()
-            .await
-            .entry(key)
-            .or_insert_with(|| Arc::new(Mutex::new(None)))
-            .clone();
-        let mut slot = slot.lock().await;
+        let (mut slot, provisioned) = if let Some((guard, pooled)) = selected {
+            (guard, Some(pooled))
+        } else {
+            let key = format!(
+                "{}:{}:{}:{}",
+                ctx.account,
+                ctx.region,
+                config["FunctionName"].as_str().expect("name"),
+                config["Version"].as_str().expect("version")
+            );
+            let mut functions = self.functions.lock().await;
+            let slots = functions.entry(key).or_default();
+            let slot = if let Some(guard) = slots
+                .iter()
+                .find_map(|slot| slot.clone().try_lock_owned().ok())
+            {
+                guard
+            } else {
+                let slot = Arc::new(Mutex::new(None));
+                slots.push(slot.clone());
+                slot.try_lock_owned().expect("new runtime slot")
+            };
+            (slot, None)
+        };
+        let result = self
+            .invoke_runtime(
+                ctx,
+                config,
+                code,
+                payload,
+                client_context,
+                logs,
+                request_id,
+                &mut slot,
+                provisioned.is_some(),
+            )
+            .await;
+        if let Some(provisioned) = provisioned {
+            provisioned
+                .initialized
+                .store(slot.is_some(), std::sync::atomic::Ordering::Release);
+        }
+        result
+    }
+    #[allow(clippy::too_many_arguments)]
+    async fn invoke_runtime(
+        &self,
+        ctx: &Context,
+        config: &Value,
+        code: &[u8],
+        payload: Bytes,
+        client_context: Option<String>,
+        logs: bool,
+        request_id: &str,
+        slot: &mut Option<Running>,
+        provisioned: bool,
+    ) -> Result<Output, Error> {
         if slot
             .as_ref()
             .is_some_and(|r| r.revision != config["RevisionId"].as_str().expect("revision"))
@@ -382,7 +448,7 @@ impl Runtimes {
         }
         let cold = slot.is_none();
         if cold {
-            *slot = Some(self.start(ctx, config, code).await?);
+            *slot = Some(self.start(ctx, config, code, provisioned).await?);
         }
         let runtime = slot.as_ref().expect("runtime");
         let failure = runtime
@@ -575,7 +641,13 @@ impl Runtimes {
         }
         Ok(output)
     }
-    async fn start(&self, ctx: &Context, config: &Value, code: &[u8]) -> Result<Running, Error> {
+    async fn start(
+        &self,
+        ctx: &Context,
+        config: &Value,
+        code: &[u8],
+        provisioned: bool,
+    ) -> Result<Running, Error> {
         let listener = tokio::net::TcpListener::bind(SocketAddr::new(self.bind, 0))
             .await
             .map_err(|e| Error::internal(e.to_string()))?;
@@ -637,7 +709,7 @@ impl Runtimes {
             if endpoint.host_str().is_some_and(|h| h=="localhost" || h.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())) { endpoint.set_host(Some(&self.host)).map_err(|_| invalid("Invalid Lambda runtime host"))?; }
             let mut env = BTreeMap::from([
                 ("AWS_LAMBDA_RUNTIME_API".to_string(),format!("{}:{}",self.host,address.port())),
-                ("AWS_LAMBDA_INITIALIZATION_TYPE".into(),"on-demand".into()),
+                ("AWS_LAMBDA_INITIALIZATION_TYPE".into(),if provisioned {"provisioned-concurrency"}else{"on-demand"}.into()),
                 ("AWS_LAMBDA_FUNCTION_NAME".into(),config["FunctionName"].as_str().expect("name").into()),
                 ("AWS_LAMBDA_FUNCTION_VERSION".into(),config["Version"].as_str().expect("version").into()),
                 ("AWS_LAMBDA_FUNCTION_MEMORY_SIZE".into(),config["MemorySize"].to_string()),
@@ -801,6 +873,7 @@ impl Runtimes {
         }
     }
     pub(super) async fn invalidate(&self, ctx: &Context, name: &str, version: Option<&str>) {
+        self.invalidate_provisioned(ctx, name, version).await;
         let prefix = format!("{}:{}:{name}:", ctx.account, ctx.region);
         let slots = self
             .functions
@@ -810,7 +883,7 @@ impl Runtimes {
             .filter(|(key, _)| {
                 key.starts_with(&prefix) && version.is_none_or(|v| key[prefix.len()..] == *v)
             })
-            .map(|(_, slot)| slot.clone())
+            .flat_map(|(_, slots)| slots.iter().cloned())
             .collect::<Vec<_>>();
         for slot in slots {
             if let Some(running) = slot.lock().await.take() {
@@ -819,17 +892,21 @@ impl Runtimes {
         }
     }
     pub async fn stop_all(&self) {
+        self.stop_provisioned().await;
         let slots = self
             .functions
             .lock()
             .await
             .values()
-            .cloned()
+            .flat_map(|slots| slots.iter().cloned())
             .collect::<Vec<_>>();
         for slot in slots {
             if let Some(running) = slot.lock().await.take() {
                 self.stop(running).await;
             }
+        }
+        if let Err(error) = self.cleanup_native().await {
+            tracing::warn!(%error,"Native Lambda files retained for log recovery");
         }
         // Also catch containers whose startup task was cancelled before registration.
         if self.recovered.get().is_some()

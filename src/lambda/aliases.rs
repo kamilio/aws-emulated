@@ -166,8 +166,11 @@ pub(super) fn handle(
             } else {
                 value["RoutingConfig"] = json!({"AdditionalVersionWeights":weights});
             }
+            let tx = db.unchecked_transaction()?;
+            concurrency::alias_update(&tx, ctx, name, alias, &value)?;
             value["RevisionId"] = json!(uuid::Uuid::new_v4().to_string());
-            db.execute("INSERT INTO lambda_aliases(account,region,name,alias,document) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(account,region,name,alias) DO UPDATE SET document=excluded.document", params![ctx.account,ctx.region,name,alias,value.to_string()])?;
+            tx.execute("INSERT INTO lambda_aliases(account,region,name,alias,document) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(account,region,name,alias) DO UPDATE SET document=excluded.document", params![ctx.account,ctx.region,name,alias,value.to_string()])?;
+            tx.commit()?;
             Ok((
                 if *method == Method::POST {
                     StatusCode::CREATED

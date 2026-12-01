@@ -273,11 +273,6 @@ impl Event {
                 };
                 config["FunctionArn"] = json!(function_arn(&self.ctx, &self.name, &self.version));
                 self.executed_version = Some(required(&config, "Version")?.into());
-                self.attempts += 1;
-                store.lock()?.execute(
-                    "UPDATE lambda_events SET attempts=?1,executed_version=?2 WHERE id=?3",
-                    params![self.attempts, self.executed_version, self.id],
-                )?;
                 let output = runtimes
                     .invoke(
                         &self.ctx,
@@ -287,29 +282,65 @@ impl Event {
                         None,
                         false,
                         &uuid::Uuid::new_v4().to_string(),
+                        || {
+                            // Persist an attempt only after concurrency admission, before
+                            // starting code. Throttled events have not executed an attempt.
+                            store.lock()?.execute(
+                                "UPDATE lambda_events SET attempts=?1,executed_version=?2 WHERE id=?3",
+                                params![self.attempts + 1, self.executed_version, self.id],
+                            )?;
+                            self.attempts += 1;
+                            Ok(())
+                        },
                     )
-                    .await?;
-                self.response = Some(output.body.to_vec());
-                if output.failed
-                    && self.failures
-                        < self.settings["MaximumRetryAttempts"]
-                            .as_i64()
-                            .expect("retry count")
-                    && now() < expires
-                {
-                    self.failures += 1;
-                    let available = (now() + 60.0 * self.failures as f64).min(expires);
-                    store.lock()?.execute("UPDATE lambda_events SET claimed=0,failures=?1,available=?2,response=?3 WHERE id=?4",params![self.failures,available,self.response,self.id])?;
-                    return Ok(());
-                }
-                self.terminal = Some(
-                    if output.failed {
-                        "RetriesExhausted"
-                    } else {
-                        "Success"
+                    .await;
+                let output = match output {
+                    Err(error)
+                        if error.code == "TooManyRequestsException"
+                            && concurrency::reservation(
+                                &*store.lock()?,
+                                &self.ctx,
+                                &self.name,
+                            )? == Some(0) =>
+                    {
+                        // A zero reservation discards accepted events immediately. Keep
+                        // an earlier attempt's response, if present, for the destination.
+                        if self.response.is_none() {
+                            self.response = Some(serde_json::to_vec(
+                                &json!({"errorType":error.code,"errorMessage":error.message}),
+                            )?);
+                            self.terminal = Some("ReservedConcurrencyExceeded".into());
+                        } else {
+                            self.terminal = Some("RetriesExhausted".into());
+                        }
+                        None
                     }
-                    .into(),
-                );
+                    Err(error) => return Err(error),
+                    Ok(output) => Some(output),
+                };
+                if let Some(output) = output {
+                    self.response = Some(output.body.to_vec());
+                    if output.failed
+                        && self.failures
+                            < self.settings["MaximumRetryAttempts"]
+                                .as_i64()
+                                .expect("retry count")
+                        && now() < expires
+                    {
+                        self.failures += 1;
+                        let available = (now() + 60.0 * self.failures as f64).min(expires);
+                        store.lock()?.execute("UPDATE lambda_events SET claimed=0,failures=?1,available=?2,response=?3 WHERE id=?4",params![self.failures,available,self.response,self.id])?;
+                        return Ok(());
+                    }
+                    self.terminal = Some(
+                        if output.failed {
+                            "RetriesExhausted"
+                        } else {
+                            "Success"
+                        }
+                        .into(),
+                    );
+                }
             }
             store.lock()?.execute(
                 "UPDATE lambda_events SET terminal=?1,response=?2 WHERE id=?3",
@@ -332,12 +363,18 @@ impl Event {
             return Ok(());
         }
         if let Some(destination) = destination {
-            let mut response_context = json!({"statusCode":200,"executedVersion":self.executed_version.as_deref().unwrap_or(&self.version)});
+            let reserved_zero = self.terminal.as_deref() == Some("ReservedConcurrencyExceeded");
+            let condition = if reserved_zero {
+                Some("RetriesExhausted")
+            } else {
+                self.terminal.as_deref()
+            };
+            let mut response_context = json!({"statusCode":if reserved_zero {429} else {200},"executedVersion":self.executed_version.as_deref().unwrap_or(&self.version)});
             if !success {
                 response_context["functionError"] = json!("Unhandled");
             }
             let response = self.response.as_deref().unwrap_or(b"null");
-            let record = json!({"version":"1.0","timestamp":chrono::Utc::now().to_rfc3339(),"requestContext":{"requestId":self.id,"functionArn":function_arn(&self.ctx,&self.name,&self.version),"condition":self.terminal,"approximateInvokeCount":self.attempts},"requestPayload":serde_json::from_slice::<Value>(&self.payload)?,"responseContext":response_context,"responsePayload":serde_json::from_slice::<Value>(response).unwrap_or(json!(String::from_utf8_lossy(response)))});
+            let record = json!({"version":"1.0","timestamp":chrono::Utc::now().to_rfc3339(),"requestContext":{"requestId":self.id,"functionArn":function_arn(&self.ctx,&self.name,&self.version),"condition":condition,"approximateInvokeCount":self.attempts},"requestPayload":serde_json::from_slice::<Value>(&self.payload)?,"responseContext":response_context,"responsePayload":serde_json::from_slice::<Value>(response).unwrap_or(json!(String::from_utf8_lossy(response)))});
             #[cfg(feature = "sqs")]
             {
                 tx.execute_batch("SAVEPOINT lambda_destination")?;

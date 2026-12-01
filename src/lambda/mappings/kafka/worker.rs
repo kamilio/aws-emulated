@@ -305,6 +305,7 @@ pub(in crate::lambda::mappings) async fn run(
                 None,
                 false,
                 &uuid::Uuid::new_v4().to_string(),
+                || Ok(()),
             )
             .await?;
         if result.failed {

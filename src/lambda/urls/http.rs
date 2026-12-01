@@ -210,6 +210,7 @@ async fn invoke(
             None,
             false,
             request_id,
+            || Ok(()),
         )
         .await?;
     if output.failed {

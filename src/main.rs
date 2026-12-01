@@ -741,6 +741,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(feature = "lambda")]
     lambda::recover_events(&app.store)?;
     #[cfg(feature = "lambda")]
+    let provisioned_worker = {
+        let app = Arc::downgrade(&app);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_millis(250));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                let Some(app) = app.upgrade() else { break };
+                if let Err(error) = app.functions.reconcile_provisioned(&app.endpoint).await {
+                    tracing::warn!(%error,"Lambda provisioned-concurrency reconciliation failed");
+                }
+            }
+        })
+    };
+    #[cfg(feature = "lambda")]
     let lambda_worker = {
         let app = Arc::downgrade(&app);
         tokio::spawn(async move {
@@ -927,7 +942,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(feature = "lambda")]
     {
         lambda_worker.abort();
+        provisioned_worker.abort();
         let _ = lambda_worker.await;
+        let _ = provisioned_worker.await;
     }
     #[cfg(feature = "sns")]
     {
