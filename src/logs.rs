@@ -295,19 +295,15 @@ fn describe_groups(db: &Connection, ctx: &Context, input: &Value) -> Result<Valu
         return Err(invalid("Invalid logGroupIdentifiers"));
     }
     let mut statement = db.prepare(
-        "SELECT id,name,document FROM logs_groups WHERE account=?1 AND region=?2 ORDER BY name",
+        "SELECT name,document FROM logs_groups WHERE account=?1 AND region=?2 ORDER BY name",
     )?;
     let rows = statement
         .query_map(params![ctx.account, ctx.region], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-            ))
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
         })?
         .collect::<Result<Vec<_>, _>>()?;
     let mut values = Vec::new();
-    for (id, name, document) in rows {
+    for (name, document) in rows {
         let mut value: Value = serde_json::from_str(&document)?;
         if prefix.is_some_and(|p| !name.starts_with(p))
             || pattern.is_some_and(|p| !name.contains(p))
@@ -321,19 +317,12 @@ fn describe_groups(db: &Connection, ctx: &Context, input: &Value) -> Result<Valu
         }) {
             continue;
         }
-        let size:i64=db.query_row("SELECT COALESCE(SUM(length(CAST(message AS BLOB))),0) FROM logs_events e JOIN logs_streams s ON s.id=e.stream_id WHERE s.group_id=?1",[&id],|r|r.get(0))?;
-        value["storedBytes"] = json!(size);
-        value["metricFilterCount"] = json!(db.query_row(
-            "SELECT count(*) FROM logs_metric_filters WHERE group_id=?1",
-            [&id],
-            |r| r.get::<_, i64>(0)
-        )?);
         if pattern.is_some() {
             value = json!({"logGroupName":value["logGroupName"],"creationTime":value["creationTime"],"arn":value["arn"]});
         }
         values.push((name, value));
     }
-    page(
+    let mut result = page(
         ctx,
         "DescribeLogGroups",
         input,
@@ -341,7 +330,22 @@ fn describe_groups(db: &Connection, ctx: &Context, input: &Value) -> Result<Valu
         values,
         "logGroups",
         false,
-    )
+    )?;
+    // Count payload bytes only for the returned page. Pattern searches omit these
+    // fields, so skip their aggregates entirely.
+    if pattern.is_none() {
+        for value in result["logGroups"].as_array_mut().expect("log groups") {
+            let (id, _) = group(db, ctx, required(value, "logGroupName")?)?;
+            let size:i64=db.query_row("SELECT COALESCE(SUM(length(CAST(message AS BLOB))),0) FROM logs_events e JOIN logs_streams s ON s.id=e.stream_id WHERE s.group_id=?1",[&id],|r|r.get(0))?;
+            value["storedBytes"] = json!(size);
+            value["metricFilterCount"] = json!(db.query_row(
+                "SELECT count(*) FROM logs_metric_filters WHERE group_id=?1",
+                [&id],
+                |r| r.get::<_, i64>(0)
+            )?);
+        }
+    }
+    Ok(result)
 }
 fn describe_streams(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
     let (id, _) = selected_group(db, ctx, input)?;

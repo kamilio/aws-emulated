@@ -154,3 +154,36 @@ def test_logs_parallel_writes_and_filter_pagination_order(emulator,name):
     assert messages(api.filter_log_events(logGroupName=name,startTime=now,startFromHead=True,nextToken=descending['nextToken'],limit=3))==['20','19','18']
     with pytest.raises(ClientError):api.filter_log_events(logGroupName=name,startFromHead=False)
     assert messages(api.filter_log_events(logGroupName=name,filterPattern='ERROR')) == []
+
+
+def test_log_group_pages_report_live_byte_and_filter_counts(emulator, name):
+    process, endpoint, _ = emulator(); api = client(endpoint)
+    now = int(time.time() * 1000)
+    names = [name + suffix for suffix in ('a', 'b', 'c')]
+    for index, group in enumerate(names):
+        setup(api, group, ('first', 'second'))
+        api.put_log_events(logGroupName=group, logStreamName='first', logEvents=[{'timestamp': now, 'message': '界' * (index + 1)}])
+        api.put_log_events(logGroupName=group, logStreamName='second', logEvents=[{'timestamp': now - 2 * 86400000, 'message': 'old'}])
+        for i in range(index):
+            api.put_metric_filter(logGroupName=group, filterName=f'filter-{i}', filterPattern='ERROR',
+                metricTransformations=[{'metricNamespace': 'page-test', 'metricName': f'count-{i}', 'metricValue': '1'}])
+    for other in [client(endpoint, account='111122223333'), client(endpoint, region='eu-west-1')]:
+        setup(other, names[0])
+        other.put_log_events(logGroupName=names[0], logStreamName='app', logEvents=[{'timestamp': now, 'message': 'other-account-or-region'}])
+    def pages():
+        return [group for page in api.get_paginator('describe_log_groups').paginate(logGroupNamePrefix=name, PaginationConfig={'PageSize': 1}) for group in page['logGroups']]
+    values = pages()
+    assert [v['logGroupName'] for v in values] == names
+    assert [v['storedBytes'] for v in values] == [6, 9, 12]
+    assert [v['metricFilterCount'] for v in values] == [0, 1, 2]
+    first = api.describe_log_groups(logGroupNamePrefix=name, limit=1)
+    api.delete_log_stream(logGroupName=names[1], logStreamName='first')
+    api.put_retention_policy(logGroupName=names[2], retentionInDays=1)
+    process.kill(); process.wait(timeout=10); emulator()
+    second = api.describe_log_groups(logGroupNamePrefix=name, limit=1, nextToken=first['nextToken'])
+    assert second['logGroups'][0]['storedBytes'] == 3
+    assert second['logGroups'][0]['metricFilterCount'] == 1
+    assert [v['storedBytes'] for v in pages()] == [6, 3, 9]
+    matches = [group for page in api.get_paginator('describe_log_groups').paginate(logGroupNamePattern=name, PaginationConfig={'PageSize': 1}) for group in page['logGroups']]
+    assert [v['logGroupName'] for v in matches] == names
+    assert all(set(v) == {'logGroupName', 'creationTime', 'arn'} for v in matches)
