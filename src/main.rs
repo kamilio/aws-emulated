@@ -519,7 +519,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         })
     };
-    #[cfg(any(feature = "ecs", feature = "lambda", feature = "ec2", feature = "rds", feature = "elasticache"))]
+    #[cfg(any(feature = "ecs", feature = "lambda", feature = "ec2", feature = "msk", feature = "rds", feature = "elasticache"))]
     let native_log_delivery = {
         let app = Arc::downgrade(&app);
         tokio::spawn(async move {
@@ -1062,7 +1062,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     redrive_worker.abort();
     #[cfg(feature = "sqs")]
     let _ = redrive_worker.await;
-    #[cfg(any(feature = "ecs", feature = "lambda", feature = "ec2", feature = "rds", feature = "elasticache"))]
+    #[cfg(any(feature = "ecs", feature = "lambda", feature = "ec2", feature = "msk", feature = "rds", feature = "elasticache"))]
     {
         native_log_delivery.abort();
         let _ = native_log_delivery.await;
@@ -1622,6 +1622,8 @@ async fn dispatch(
         "autoscaling" => autoscaling::handle(&app, &context, &request.action, &request.input),
         #[cfg(feature = "ec2")]
         "ec2" => ec2::handle(&app, &context, &request.action, &request.input).await,
+        #[cfg(feature = "ec2")]
+        "AwsEmulatedEc2" => ec2::msk_network::handle(&app, &context, &request.action, &request.input).await,
         #[cfg(feature = "msk")]
         "kafka" => msk::handle(&app, &context, &request.action, request.input).await,
         #[cfg(feature = "sts")]

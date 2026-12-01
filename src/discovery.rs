@@ -7,6 +7,7 @@ use std::{path::PathBuf, time::Duration};
     feature = "lambda",
     feature = "ecs",
     feature = "ec2",
+    feature = "msk",
     feature = "rds",
     feature = "elasticache"
 ))]
@@ -15,6 +16,7 @@ mod logs;
     feature = "lambda",
     feature = "ecs",
     feature = "ec2",
+    feature = "msk",
     feature = "rds",
     feature = "elasticache"
 ))]

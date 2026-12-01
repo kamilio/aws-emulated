@@ -164,7 +164,7 @@ def test_legacy_cloudwatch_checkpoints_migrate_and_add_s3_without_replay(emulato
 
 def test_omitted_sinks_keep_independent_pending_bytes_and_firehose_buffer(emulator):
     reduced=os.environ.get('AWS_MOCK_MSK_FIREHOSE_ONLY_BINARY')
-    if not reduced:pytest.skip('Set AWS_MOCK_MSK_FIREHOSE_ONLY_BINARY to cli,msk,firehose,sts')
+    if not reduced:pytest.skip('Set AWS_MOCK_MSK_FIREHOSE_ONLY_BINARY to cli,msk,ec2,firehose,sts')
     binary=os.environ.get('AWS_MOCK_MSK_BINARY')
     process,endpoint,database=emulator(executable=binary);s3,firehose=setup(endpoint,logs=False)
     api,arn=create(endpoint,LoggingInfo=configuration(logs=False));endpoints,_=active(api,arn)

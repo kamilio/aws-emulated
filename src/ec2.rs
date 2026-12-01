@@ -17,6 +17,7 @@ pub(crate) mod instances;
 mod ipv6;
 mod keypairs;
 mod metadata;
+pub(crate) mod msk_network;
 mod nat;
 mod network;
 mod peering;
@@ -97,6 +98,12 @@ fn protect_managed(app: &App, ctx: &Context, action: &str, input: &Value) -> Res
         let Some(value) = value.as_str() else {
             continue;
         };
+        let msk_owned: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM ec2_resources WHERE account=?1 AND region=?2 AND kind='network-interface' AND id=?3 AND json_extract(attributes,'$.runtime')='msk')",
+            params![ctx.account,ctx.region,value], |row|row.get(0))?;
+        if msk_owned {
+            return Err(Error::new("OperationNotPermitted", "The network interface is managed by MSK"));
+        }
         let owned: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM ec2_resources WHERE account=?1 AND region=?2 AND json_extract(attributes,'$.runtime')='eks' AND (id=?3 OR json_extract(document,'$.launchTemplateName')=?3 OR json_extract(document,'$.attachment.attachmentId')=?3))",
             params![ctx.account,input["SourceRegion"].as_str().unwrap_or(&ctx.region),value],|r|r.get(0))?;

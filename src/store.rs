@@ -390,18 +390,18 @@ impl Store {
             name TEXT NOT NULL, file_identity TEXT NOT NULL DEFAULT '', offset INTEGER NOT NULL DEFAULT 0,
             archived INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(account,region,instance)
         );")?;
-        #[cfg(all(feature = "discovery", any(feature = "ecs", feature = "lambda", feature = "ec2", feature = "rds", feature = "elasticache")))]
+        #[cfg(all(feature = "discovery", any(feature = "ecs", feature = "lambda", feature = "ec2", feature = "msk", feature = "rds", feature = "elasticache")))]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS native_log_deliveries (
             id INTEGER PRIMARY KEY AUTOINCREMENT, account TEXT NOT NULL, region TEXT NOT NULL,
             log_group TEXT NOT NULL, log_stream TEXT NOT NULL, events TEXT NOT NULL,
             attempts INTEGER NOT NULL DEFAULT 0, available INTEGER NOT NULL DEFAULT 0
         );
         CREATE INDEX IF NOT EXISTS native_log_delivery_stream ON native_log_deliveries(account,region,log_group,log_stream,id);")?;
-        #[cfg(all(feature = "discovery", any(feature = "ecs", feature = "lambda", feature = "ec2", feature = "rds", feature = "elasticache")))]
+        #[cfg(all(feature = "discovery", any(feature = "ecs", feature = "lambda", feature = "ec2", feature = "msk", feature = "rds", feature = "elasticache")))]
         if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('native_log_deliveries') WHERE name='recreate_destination')", [], |r|r.get::<_,bool>(0))? {
             connection.execute_batch("ALTER TABLE native_log_deliveries ADD COLUMN recreate_destination INTEGER NOT NULL DEFAULT 1")?;
         }
-        #[cfg(all(feature = "discovery", any(feature = "ecs", feature = "lambda", feature = "ec2", feature = "rds", feature = "elasticache")))]
+        #[cfg(all(feature = "discovery", any(feature = "ecs", feature = "lambda", feature = "ec2", feature = "msk", feature = "rds", feature = "elasticache")))]
         if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('native_log_deliveries') WHERE name='create_stream')", [], |r|r.get::<_,bool>(0))? {
             connection.execute_batch("ALTER TABLE native_log_deliveries ADD COLUMN create_stream INTEGER NOT NULL DEFAULT 0")?;
         }
@@ -807,6 +807,9 @@ impl Store {
                 brokers TEXT NOT NULL,
                 UNIQUE(account, region, name)
             );
+            CREATE TABLE IF NOT EXISTS msk_networks (
+                arn TEXT PRIMARY KEY, account TEXT NOT NULL, region TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS msk_cluster_policies (
                 cluster_arn TEXT PRIMARY KEY REFERENCES msk_clusters(arn) ON DELETE CASCADE,
                 version TEXT NOT NULL,
@@ -877,6 +880,11 @@ impl Store {
                 document TEXT NOT NULL,
                 attributes TEXT NOT NULL DEFAULT '{}',
                 PRIMARY KEY(account, region, kind, id)
+            );
+            CREATE TABLE IF NOT EXISTS ec2_msk_networks (
+                account TEXT NOT NULL, region TEXT NOT NULL, owner TEXT NOT NULL,
+                request TEXT NOT NULL, response TEXT NOT NULL, released INTEGER NOT NULL,
+                PRIMARY KEY(account,region,owner)
             );
             CREATE TABLE IF NOT EXISTS ec2_interface_requests (
                 account TEXT NOT NULL, region TEXT NOT NULL, token TEXT NOT NULL,

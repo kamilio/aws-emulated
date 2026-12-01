@@ -1,5 +1,7 @@
+#[cfg(feature = "ec2")]
+use crate::ec2::msk_network::validate_network;
 use crate::{
-    App, ec2,
+    App,
     protocol::{Context, Error},
 };
 use axum::http::StatusCode;
@@ -24,6 +26,7 @@ use std::{
 use tokio::process::{Child, Command};
 
 mod logging;
+mod network;
 #[cfg(feature = "cloudwatch")]
 mod metrics;
 mod operations;
@@ -668,6 +671,7 @@ async fn remove_cluster(app: &App, arn: &str) -> Result<(), Error> {
     }
     app.brokers.stop(arn).await;
     logging::flush(app, arn)?;
+    network::release(app, arn).await?;
     let directory = app.brokers.directory(arn);
     if directory.exists() {
         fs::remove_dir_all(directory).map_err(runtime_error)?;
@@ -711,6 +715,44 @@ async fn create_cluster(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<
         if serverless { "s2" } else { "1" }
     );
     logging::validate_discovered(app, ctx, input).await?;
+    let _network = app.brokers.scram_changes.lock().await;
+    let exists: bool = app.store.lock()?.query_row(
+        "SELECT EXISTS(SELECT 1 FROM msk_clusters WHERE account=?1 AND region=?2 AND name=?3)",
+        params![ctx.account, ctx.region, name],
+        |r| r.get(0),
+    )?;
+    if exists {
+        return Err(Error {
+            code: "ConflictException".into(),
+            message: "A cluster with this name already exists".into(),
+            status: StatusCode::CONFLICT,
+            details: serde_json::Map::new(),
+        });
+    }
+    let mut prepared = input.clone();
+    let result = match network::prepare(app, ctx, &arn, &mut prepared).await {
+        Ok(()) => create_registered(app, ctx, &prepared, &arn, count, encryption),
+        Err(error) => Err(error),
+    };
+    if result.is_err()
+        && let Err(error) = network::release(app, &arn).await
+    {
+        tracing::warn!(%arn,%error,"Failed MSK creation retains network cleanup intent");
+    }
+    result
+}
+
+fn create_registered(
+    app: &Arc<App>,
+    ctx: &Context,
+    input: &Value,
+    arn: &str,
+    count: usize,
+    encryption: Value,
+) -> Result<Value, Error> {
+    let name = required(input, "clusterName")?;
+    let serverless = input.get("serverless").is_some();
+    let arn = arn.to_owned();
     let mut tasks = app
         .brokers
         .tasks
@@ -719,36 +761,33 @@ async fn create_cluster(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<
     let (brokers, properties, info) = {
         let mut db = app.store.lock()?;
         let tx = db.transaction()?;
-        let exists: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM msk_clusters WHERE account=?1 AND region=?2 AND name=?3)",
-            params![ctx.account, ctx.region, name],
-            |r| r.get(0),
-        )?;
-        if exists {
-            return Err(Error {
-                code: "ConflictException".into(),
-                message: "A cluster with this name already exists".into(),
-                status: StatusCode::CONFLICT,
-                details: serde_json::Map::new(),
-            });
-        }
         let mut info = input.clone();
         logging::validate(&tx, ctx, input, app.services.is_some())?;
-        if serverless {
-            serverless::validate(&tx, ctx, &mut info["serverless"])?;
-        } else {
-            let subnets = input["brokerNodeGroupInfo"]["clientSubnets"]
-                .as_array()
-                .filter(|v| !v.is_empty())
-                .ok_or_else(|| bad("clientSubnets is required"))?;
-            if !count.is_multiple_of(subnets.len()) {
-                return Err(bad("Broker count must be a multiple of the subnet count"));
+        if cfg!(feature = "ec2") || app.services.is_none() {
+            #[cfg(feature = "ec2")]
+            if serverless {
+                serverless::validate(&tx, ctx, &mut info["serverless"])?;
+            } else {
+                let subnets = input["brokerNodeGroupInfo"]["clientSubnets"]
+                    .as_array()
+                    .filter(|v| !v.is_empty())
+                    .ok_or_else(|| bad("clientSubnets is required"))?;
+                if !count.is_multiple_of(subnets.len()) {
+                    return Err(bad("Broker count must be a multiple of the subnet count"));
+                }
+                let groups = input["brokerNodeGroupInfo"]["securityGroups"]
+                    .as_array()
+                    .map(Vec::as_slice)
+                    .unwrap_or_default();
+                validate_network(&tx, ctx, subnets, groups)?;
             }
-            let groups = input["brokerNodeGroupInfo"]["securityGroups"]
-                .as_array()
-                .map(Vec::as_slice)
-                .unwrap_or_default();
-            validate_network(&tx, ctx, subnets, groups)?;
+            #[cfg(not(feature = "ec2"))]
+            return Err(Error::new(
+                "ServiceDisabled",
+                "MSK requires an EC2 endpoint in service discovery",
+            ));
+        }
+        if !serverless {
             aws_mock::msk_storage::initialize(&mut info)?;
         }
         let properties = configuration_properties(&tx, ctx, input.get("configurationInfo"))?;
@@ -1066,52 +1105,6 @@ fn configuration_properties(
     Ok(properties)
 }
 
-fn validate_network(
-    db: &Connection,
-    ctx: &Context,
-    subnets: &[Value],
-    groups: &[Value],
-) -> Result<String, Error> {
-    let mut vpc = String::new();
-    let mut zones = std::collections::HashSet::new();
-    for subnet in subnets {
-        let subnet = ec2::load(
-            db,
-            ctx,
-            "subnet",
-            subnet.as_str().ok_or_else(|| bad("Invalid subnet ID"))?,
-        )
-        .map_err(|e| bad(e.message))?;
-        if !vpc.is_empty() && subnet["vpcId"] != vpc {
-            return Err(bad("Client subnets must belong to the same VPC"));
-        }
-        vpc = subnet["vpcId"].as_str().unwrap_or_default().into();
-        if !zones.insert(
-            subnet["availabilityZone"]
-                .as_str()
-                .unwrap_or_default()
-                .to_owned(),
-        ) {
-            return Err(bad(
-                "Client subnets must be in different availability zones",
-            ));
-        }
-    }
-    let mut seen = std::collections::HashSet::new();
-    for group in groups {
-        let id = group
-            .as_str()
-            .ok_or_else(|| bad("Invalid security group ID"))?;
-        if !seen.insert(id) {
-            return Err(bad("Duplicate security group ID"));
-        }
-        let group = ec2::load(db, ctx, "security-group", id).map_err(|e| bad(e.message))?;
-        if group["vpcId"] != vpc {
-            return Err(bad("Security groups must belong to the cluster VPC"));
-        }
-    }
-    Ok(vpc)
-}
 
 fn cluster_v2(mut info: Value) -> Value {
     if info["clusterType"] == "SERVERLESS" {
@@ -1598,6 +1591,7 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
 }
 
 pub async fn restore(app: &App) -> Result<(), Error> {
+    network::cleanup(app).await?;
     let rows = {
         let db = app.store.lock()?;
         let mut statement =
@@ -1810,6 +1804,9 @@ pub async fn monitor(app: std::sync::Weak<App>) {
                 Ok(false) => {}
                 Err(error) => tracing::error!(%arn, %error, "Cannot record Kafka broker failure"),
             }
+        }
+        if let Err(error) = network::cleanup(&app).await {
+            tracing::warn!(%error,"Cannot reconcile MSK network ownership");
         }
         let deleting = (|| {
             let db = app.store.lock()?;

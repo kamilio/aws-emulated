@@ -1,6 +1,10 @@
-use super::{Context, Error, bad};
+#[cfg(feature = "ec2")]
+use super::Context;
+use super::{Error, bad};
+#[cfg(feature = "ec2")]
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
+#[cfg(feature = "ec2")]
 use std::collections::HashSet;
 
 pub(super) fn create_input(input: &Value) -> Result<Value, Error> {
@@ -30,6 +34,7 @@ pub(super) fn create_input(input: &Value) -> Result<Value, Error> {
     Ok(result)
 }
 
+#[cfg(feature = "ec2")]
 pub(super) fn validate(
     db: &Connection,
     ctx: &Context,

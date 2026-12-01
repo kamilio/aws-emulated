@@ -246,7 +246,7 @@ def test_cached_scram_credentials_and_disassociation_without_secret_modules(emul
     import os
     binary = os.environ.get('AWS_MOCK_MSK_ONLY_BINARY')
     if not binary:
-        pytest.skip('Set AWS_MOCK_MSK_ONLY_BINARY to a cli,msk build')
+        pytest.skip('Set AWS_MOCK_MSK_ONLY_BINARY to a cli,msk,ec2 build')
     process, endpoint, state = emulator()
     api, arn = create(endpoint)
     endpoints, _ = active(api, arn)

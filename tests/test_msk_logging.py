@@ -16,8 +16,8 @@ def logging(group=None, enabled=True):
     return {'BrokerLogs': {'CloudWatchLogs': {'Enabled': enabled, **({'LogGroup': group} if group is not None else {})}}}
 
 
-def create(endpoint, group=None, **options):
-    ec2 = client(endpoint, 'ec2')
+def create(endpoint, group=None, ec2_endpoint=None, **options):
+    ec2 = client(ec2_endpoint or endpoint, 'ec2')
     vpc = ec2.create_vpc(CidrBlock='10.94.0.0/16')['Vpc']['VpcId']
     subnets = [ec2.create_subnet(VpcId=vpc, CidrBlock=f'10.94.{index}.0/24', AvailabilityZone=f'us-east-1{zone}')['Subnet']['SubnetId'] for index, zone in enumerate(['a', 'b'])]
     api = client(endpoint, 'kafka')
@@ -72,7 +72,7 @@ def paused(database):
 
 
 def test_native_broker_logs_updates_restart_and_deletion(emulator):
-    process, endpoint, database = emulator()
+    process, endpoint, database = emulator(executable=os.environ.get('AWS_MOCK_MSK_BINARY'))
     logs = client(endpoint, 'logs')
     for group in ['brokers', 'changed']:
         logs.create_log_group(logGroupName=group)
@@ -110,7 +110,7 @@ def test_native_broker_logs_updates_restart_and_deletion(emulator):
     with path.open('ab') as output: output.write(b'reenabled logging\n')
     wait_message(logs, 'changed', 'reenabled logging')
     assert not any(e['message'] == 'disabled logging' for e in events(logs, 'changed'))
-    process.kill(); process.wait(timeout=15); emulator()
+    process.kill(); process.wait(timeout=15); emulator(executable=os.environ.get('AWS_MOCK_MSK_BINARY'))
     active(api, arn)
     assert api.describe_cluster(ClusterArn=arn)['ClusterInfo']['LoggingInfo'] == logging('changed')
     assert len([e for e in events(logs, 'changed') if e['message'] == 'reenabled logging']) == 1
@@ -124,7 +124,7 @@ def test_native_broker_logs_updates_restart_and_deletion(emulator):
 
 
 def test_log_events_and_offsets_roll_back_together_and_partial_utf8_is_preserved(emulator):
-    _, endpoint, database = emulator()
+    _, endpoint, database = emulator(executable=os.environ.get('AWS_MOCK_MSK_BINARY'))
     logs = client(endpoint, 'logs'); logs.create_log_group(logGroupName='atomic')
     api, arn = create(endpoint, 'atomic'); active(api, arn)
     path = files(database, arn)[0]
@@ -159,7 +159,7 @@ def test_log_events_and_offsets_roll_back_together_and_partial_utf8_is_preserved
 
 
 def test_invalid_logging_and_failed_monitoring_updates_leave_state_unchanged(emulator):
-    _, endpoint, database = emulator()
+    _, endpoint, database = emulator(executable=os.environ.get('AWS_MOCK_MSK_BINARY'))
     logs = client(endpoint, 'logs'); logs.create_log_group(logGroupName='valid')
     # Validation occurs before native broker creation or cluster persistence.
     error('BadRequestException', create, endpoint=endpoint, group='missing')
@@ -188,7 +188,7 @@ def test_invalid_logging_and_failed_monitoring_updates_leave_state_unchanged(emu
 @pytest.mark.parametrize("configured", [True, False], ids=["explicit", "default"])
 def test_disabling_logs_module_preserves_offsets_and_pending_broker_output(emulator, configured):
     binary = os.environ.get('AWS_MOCK_MSK_NO_LOGS_BINARY')
-    if not binary: pytest.skip('Set AWS_MOCK_MSK_NO_LOGS_BINARY to an MSK-only build')
+    if not binary: pytest.skip('Set AWS_MOCK_MSK_NO_LOGS_BINARY to a cli,msk,ec2 build')
     full = os.environ.get('AWS_MOCK_MSK_BINARY')
     group = 'module' if configured else '/aws/msk/logged'
     process, endpoint, database = emulator(executable=full)
@@ -212,7 +212,7 @@ def test_disabling_logs_module_preserves_offsets_and_pending_broker_output(emula
 
 
 def test_interrupted_deletion_flushes_remaining_logs_before_removing_brokers(emulator):
-    process, endpoint, database = emulator()
+    process, endpoint, database = emulator(executable=os.environ.get('AWS_MOCK_MSK_BINARY'))
     logs = client(endpoint, 'logs'); logs.create_log_group(logGroupName='deletion')
     api, arn = create(endpoint, 'deletion'); active(api, arn)
     path = files(database, arn)[0]
@@ -228,7 +228,7 @@ def test_interrupted_deletion_flushes_remaining_logs_before_removing_brokers(emu
     # Leave more than one collection page, including an unfinished final line.
     with path.open('ab') as output:
         output.write((b'r' * 4095 + b'\n') * 80 + 'recovered deletion: λ'.encode())
-    emulator()
+    emulator(executable=os.environ.get('AWS_MOCK_MSK_BINARY'))
     wait_message(logs, 'deletion', 'recovered deletion: λ')
     assert api.list_clusters()['ClusterInfoList'] == []
     assert not path.exists()

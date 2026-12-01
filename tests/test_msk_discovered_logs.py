@@ -22,14 +22,15 @@ def arguments():
 
 
 def start(services, **kwargs):
-    return services('kafka', *arguments(), expected={'kafka', 'ec2'}, **kwargs)
+    if 'ec2' not in services.endpoints: services('ec2')
+    return services('kafka', *arguments(), **kwargs)
 
 
 def test_native_broker_output_reaches_separate_logs(services):
     _, endpoint, _ = services('logs')
     logs = client(endpoint, 'logs')
     _, endpoint, database = start(services)
-    api, arn = create(endpoint)
+    api, arn = create(endpoint, ec2_endpoint=services.endpoints['ec2'])
     try:
         endpoints, _ = active(api, arn)
         group = '/aws/msk/logged'
@@ -47,7 +48,7 @@ def test_remote_outage_retains_large_output_after_cluster_deletion_and_restart(s
     target, endpoint, _ = services('logs')
     logs = client(endpoint, 'logs')
     source, endpoint, database = start(services)
-    api, arn = create(endpoint); active(api, arn)
+    api, arn = create(endpoint, ec2_endpoint=services.endpoints['ec2']); active(api, arn)
     group = '/aws/msk/logged'; path = files(database, arn)[0]
     until(lambda: events(logs, group)); until(lambda: pending(database) == 0)
     target.terminate(); assert target.wait(timeout=20) == 0
@@ -77,16 +78,16 @@ def test_explicit_group_validation_scope_stream_recreation_and_updates(services)
     for group in ['brokers-near', 'changed']:
         logs.create_log_group(logGroupName=group)
     _, endpoint, database = start(services)
-    error('BadRequestException', create, endpoint=endpoint, group='brokers')
+    error('BadRequestException', create, endpoint=endpoint, ec2_endpoint=services.endpoints['ec2'], group='brokers')
     # An existing similarly named group, another account or another region cannot validate it.
     client(logs.meta.endpoint_url, 'logs', account='111122223333').create_log_group(logGroupName='foreign-account')
     client(logs.meta.endpoint_url, 'logs', region='eu-west-1').create_log_group(logGroupName='foreign-region')
     for group in ['foreign-account', 'foreign-region']:
-        error('BadRequestException', create, endpoint=endpoint, group=group)
+        error('BadRequestException', create, endpoint=endpoint, ec2_endpoint=services.endpoints['ec2'], group=group)
     with sqlite3.connect(database) as db:
         assert db.execute('SELECT count(*) FROM msk_clusters').fetchone()[0] == 0
     logs.create_log_group(logGroupName='brokers')
-    api, arn = create(endpoint, 'brokers'); endpoints, _ = active(api, arn)
+    api, arn = create(endpoint, 'brokers', ec2_endpoint=services.endpoints['ec2']); endpoints, _ = active(api, arn)
     try:
         path = files(database, arn)[0]
         until(lambda: events(logs, 'brokers')); until(lambda: pending(database) == 0)
@@ -131,7 +132,7 @@ def test_failed_final_checkpoint_retains_files_until_deletion_can_resume(service
     _, endpoint, _ = services('logs')
     logs = client(endpoint, 'logs')
     source, endpoint, database = start(services)
-    api, arn = create(endpoint); active(api, arn)
+    api, arn = create(endpoint, ec2_endpoint=services.endpoints['ec2']); active(api, arn)
     group = '/aws/msk/logged'; path = files(database, arn)[0]
     until(lambda: events(logs, group)); until(lambda: pending(database) == 0)
     with sqlite3.connect(database) as db:
@@ -164,7 +165,7 @@ def test_retarget_during_delivery_keeps_batch_until_new_destination_acknowledges
     logs = client(endpoint, 'logs')
     for group in ['before', 'after']: logs.create_log_group(logGroupName=group)
     _, endpoint, database = start(services)
-    api, arn = create(endpoint, 'before'); active(api, arn)
+    api, arn = create(endpoint, 'before', ec2_endpoint=services.endpoints['ec2']); active(api, arn)
     until(lambda: events(logs, 'before')); until(lambda: pending(database) == 0)
     waiting = threading.Event(); release = threading.Event()
 
@@ -186,7 +187,7 @@ def test_retarget_during_delivery_keeps_batch_until_new_destination_acknowledges
 
     server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True); thread.start()
-    publish(database.parent.parent, {'kafka':endpoint, 'ec2':endpoint, 'logs':f'http://127.0.0.1:{server.server_port}'})
+    publish(database.parent.parent, {'kafka':endpoint, 'ec2':services.endpoints['ec2'], 'logs':f'http://127.0.0.1:{server.server_port}'})
     try:
         with files(database, arn)[0].open('ab') as output: output.write(b'in-flight-retarget-record\n')
         assert waiting.wait(10)
@@ -200,7 +201,7 @@ def test_retarget_during_delivery_keeps_batch_until_new_destination_acknowledges
         wait_message(logs, 'before', 'in-flight-retarget-record')
     finally:
         release.set()
-        publish(database.parent.parent, {'kafka':endpoint, 'ec2':endpoint, 'logs':logs.meta.endpoint_url})
+        publish(database.parent.parent, {'kafka':endpoint, 'ec2':services.endpoints['ec2'], 'logs':logs.meta.endpoint_url})
         server.shutdown(); server.server_close(); thread.join(timeout=5)
         api.delete_cluster(ClusterArn=arn)
 
@@ -273,14 +274,14 @@ def test_terraform_msk_and_separate_logs_lifecycle(services, tmp_path, version):
     run('destroy', '-input=false', '-no-color', '-auto-approve')
     assert api.list_clusters()['ClusterInfoList'] == []
     assert not list(database.with_suffix('.msk').glob('*/0/broker.log'))
-    assert client(endpoint, 'ec2').describe_subnets(Filters=[{'Name':'default-for-az','Values':['false']}])['Subnets'] == []
+    assert client(services.endpoints['ec2'], 'ec2').describe_subnets(Filters=[{'Name':'default-for-az','Values':['false']}])['Subnets'] == []
 
 
 def test_default_capture_preserves_cluster_account_and_region(services):
     _, endpoint, _ = services('logs')
     logs = client(endpoint, 'logs', account='111122223333', region='eu-west-1')
     _, endpoint, database = start(services)
-    ec2 = client(endpoint, 'ec2', account='111122223333', region='eu-west-1')
+    ec2 = client(services.endpoints['ec2'], 'ec2', account='111122223333', region='eu-west-1')
     vpc = ec2.create_vpc(CidrBlock='10.94.0.0/16')['Vpc']['VpcId']
     subnets = [ec2.create_subnet(VpcId=vpc, CidrBlock=f'10.94.{index}.0/24', AvailabilityZone=f'eu-west-1{zone}')['Subnet']['SubnetId'] for index,zone in enumerate(['a','b'])]
     api = client(endpoint, 'kafka', account='111122223333', region='eu-west-1')
@@ -299,7 +300,7 @@ def test_explicit_same_named_group_stops_automatic_group_recreation(services):
     _, endpoint, target_database = services('logs')
     logs = client(endpoint, 'logs')
     _, endpoint, database = start(services)
-    api, arn = create(endpoint); active(api, arn)
+    api, arn = create(endpoint, ec2_endpoint=services.endpoints['ec2']); active(api, arn)
     group = '/aws/msk/logged'
     try:
         until(lambda: events(logs, group)); until(lambda: pending(database) == 0)
