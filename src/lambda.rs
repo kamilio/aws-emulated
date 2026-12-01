@@ -2,6 +2,7 @@
 mod aliases;
 mod code;
 mod concurrency;
+mod destinations;
 mod events;
 mod image;
 #[cfg(any(
@@ -11,6 +12,7 @@ mod image;
 ))]
 mod invocation;
 mod layers;
+mod recursion;
 #[cfg(any(
     feature = "stepfunctions",
     feature = "apigatewayv2",
@@ -83,6 +85,7 @@ pub fn is_request(uri: &Uri, headers: &HeaderMap) -> bool {
         "/2020-06-30/",
         "/2021-07-20/",
         "/2021-10-31/",
+        "/2024-08-31/",
     ]
     .iter()
     .any(|prefix| uri.path().starts_with(prefix))
@@ -161,6 +164,7 @@ pub async fn handle(
                     &version,
                     required(&config, "Version")?,
                     &payload,
+                    0,
                 )?;
                 return Ok(StatusCode::ACCEPTED.into_response());
             }
@@ -300,7 +304,8 @@ fn dispatch(
     let input: Value = if body.is_empty() {
         json!({})
     } else {
-        serde_json::from_slice(body).map_err(|_| invalid("Invalid JSON request"))?
+        serde_json::from_slice(body)
+            .map_err(|_| Error::new("InvalidRequestContentException", "Invalid JSON request"))?
     };
     let mut db = store.lock()?;
     if parts.as_slice() == ["2016-08-19", "account-settings"] && *method == Method::GET {
@@ -425,6 +430,9 @@ fn dispatch(
     }
     let (name, version) = resolve(ctx, &parts[2], query.get("Qualifier").map(String::as_str))?;
     let action = parts.get(3).map(String::as_str).unwrap_or("");
+    if parts.len() == 4 && parts[0] == "2024-08-31" && action == "recursion-config" {
+        return recursion::configuration(&db, ctx, &name, &version, method, &input);
+    }
     if parts[0] == "2015-03-31" && action == "aliases" {
         if version != "$LATEST" || parts.len() > 5 {
             return Err(invalid(
@@ -674,12 +682,6 @@ fn configuration(
             return Err(Error::unsupported(&format!("Lambda {field}")));
         }
     }
-    if input["DeadLetterConfig"]
-        .get("TargetArn")
-        .is_some_and(|v| v != "")
-    {
-        return Err(Error::unsupported("Lambda dead-letter delivery"));
-    }
     if input["TracingConfig"]
         .get("Mode")
         .is_some_and(|v| v != "PassThrough")
@@ -707,6 +709,30 @@ fn configuration(
     ] {
         if let Some(value) = input.get(field) {
             config[field] = value.clone();
+        }
+    }
+    if let Some(dead_letter) = input.get("DeadLetterConfig") {
+        let value = dead_letter
+            .as_object()
+            .ok_or_else(|| invalid("DeadLetterConfig must be an object"))?;
+        let arn = value
+            .get("TargetArn")
+            .map(|v| {
+                v.as_str()
+                    .ok_or_else(|| invalid("DeadLetterConfig TargetArn must be a string"))
+            })
+            .transpose()?
+            .unwrap_or_default();
+        if !arn.is_empty() {
+            if !matches!(arn.split(':').nth(2), Some("sqs" | "sns")) {
+                return Err(invalid(
+                    "DeadLetterConfig requires an SQS queue or SNS topic",
+                ));
+            }
+            destinations::validate(db, ctx, arn)?;
+            config["DeadLetterConfig"] = json!({"TargetArn":arn});
+        } else {
+            config["DeadLetterConfig"] = json!({});
         }
     }
     if let Some(logging) = input.get("LoggingConfig") {
@@ -913,6 +939,10 @@ fn remove_targets(
     db.execute("DELETE FROM lambda_provisioned_concurrency WHERE account=?1 AND region=?2 AND name=?3 AND (?4 IS NULL OR qualifier=?4)",params![ctx.account,ctx.region,name,version])?;
     if version.is_none() {
         db.execute(
+            "DELETE FROM lambda_recursion_configs WHERE account=?1 AND region=?2 AND name=?3",
+            params![ctx.account, ctx.region, name],
+        )?;
+        db.execute(
             "DELETE FROM lambda_reserved_concurrency WHERE account=?1 AND region=?2 AND name=?3",
             params![ctx.account, ctx.region, name],
         )?;
@@ -1105,18 +1135,12 @@ fn precondition(message: &str) -> Error {
 }
 
 /// Queue a service-triggered invocation inside the caller's transaction.
-#[cfg(any(
-    feature = "eventbridge",
-    feature = "scheduler",
-    feature = "s3",
-    feature = "sns",
-    feature = "logs"
-))]
 pub(crate) fn enqueue_event(
     db: &Connection,
     ctx: &Context,
     arn: &str,
     payload: &[u8],
+    chain_depth: u32,
 ) -> Result<(), Error> {
     if payload.len() > 1024 * 1024 {
         return Err(invalid("Async Lambda payload exceeds 1 MiB"));
@@ -1125,7 +1149,7 @@ pub(crate) fn enqueue_event(
         .map_err(|_| invalid("Invocation payload must be JSON"))?;
     let (name, version) = resolve(ctx, arn, None)?;
     let executed = aliases::version(db, ctx, &name, &version, true)?;
-    events::enqueue(db, ctx, &name, &version, &executed, payload)
+    events::enqueue(db, ctx, &name, &version, &executed, payload, chain_depth)
 }
 
 #[cfg(any(feature = "s3", feature = "logs", feature = "elbv2", feature = "ecs"))]

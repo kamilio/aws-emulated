@@ -155,7 +155,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
             }
         }
         "ConfirmSubscription" => http::confirm(&tx, ctx, input)?,
-        "Publish" => publish(&tx, ctx, input)?,
+        "Publish" => publish(&tx, ctx, input, 0)?,
         "PublishBatch" => {
             let arn = required(input, "TopicArn")?;
             load_topic(&tx, ctx, arn)?;
@@ -199,7 +199,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
             for mut entry in entries.into_values() {
                 entry["TopicArn"] = json!(arn);
                 tx.execute_batch("SAVEPOINT sns_batch")?;
-                match publish(&tx, ctx, &entry) {
+                match publish(&tx, ctx, &entry, 0) {
                     Ok(mut value) => {
                         tx.execute_batch("RELEASE sns_batch")?;
                         value["Id"] = entry["Id"].clone();
@@ -401,7 +401,12 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
     Ok(result)
 }
 
-pub(crate) fn publish(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
+pub(crate) fn publish(
+    db: &Connection,
+    ctx: &Context,
+    input: &Value,
+    chain_depth: u32,
+) -> Result<Value, Error> {
     if input.get("PhoneNumber").is_some() || input.get("TargetArn").is_some() {
         return Err(Error::unsupported("SNS direct SMS and mobile push"));
     }
@@ -571,7 +576,7 @@ pub(crate) fn publish(db: &Connection, ctx: &Context, input: &Value) -> Result<V
             delivery["Raw"] = json!(raw);
             http::enqueue(db, &subscription, &delivery)?;
         } else {
-            db.execute("INSERT INTO sns_deliveries(subscription,endpoint,group_id,document,available) VALUES(?1,?2,?3,?4,?5)",params![required(&subscription,"SubscriptionArn")?,required(&subscription,"Endpoint")?,group,delivery.to_string(),now()])?;
+            db.execute("INSERT INTO sns_deliveries(subscription,endpoint,group_id,document,available,chain_depth) VALUES(?1,?2,?3,?4,?5,?6)",params![required(&subscription,"SubscriptionArn")?,required(&subscription,"Endpoint")?,group,delivery.to_string(),now(),chain_depth])?;
         }
     }
     if let Some(token) = token {
@@ -588,7 +593,7 @@ pub fn deliver(store: &Store, endpoint_url: &str) -> Result<usize, Error> {
     signing::initialize(store)?;
     let mut db = store.lock()?;
     let tx = db.transaction()?;
-    let mut statement=tx.prepare("SELECT d.id,d.endpoint,d.document,d.attempts,s.document FROM sns_deliveries d JOIN sns_subscriptions s ON d.subscription=s.arn WHERE d.available<=?1 AND (d.group_id IS NULL OR NOT EXISTS(SELECT 1 FROM sns_deliveries older WHERE older.subscription=d.subscription AND older.group_id=d.group_id AND older.id<d.id)) ORDER BY d.id LIMIT 100")?;
+    let mut statement=tx.prepare("SELECT d.id,d.endpoint,d.document,d.attempts,s.document,d.chain_depth FROM sns_deliveries d JOIN sns_subscriptions s ON d.subscription=s.arn WHERE d.available<=?1 AND (d.group_id IS NULL OR NOT EXISTS(SELECT 1 FROM sns_deliveries older WHERE older.subscription=d.subscription AND older.group_id=d.group_id AND older.id<d.id)) ORDER BY d.id LIMIT 100")?;
     let rows = statement
         .query_map([now()], |row| {
             Ok((
@@ -597,12 +602,13 @@ pub fn deliver(store: &Store, endpoint_url: &str) -> Result<usize, Error> {
                 row.get::<_, String>(2)?,
                 row.get::<_, u32>(3)?,
                 row.get::<_, String>(4)?,
+                row.get::<_, u32>(5)?,
             ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
     drop(statement);
     let mut count = 0;
-    for (id, endpoint, document, attempts, subscription) in rows {
+    for (id, endpoint, document, attempts, subscription, chain_depth) in rows {
         let mut input: Value = serde_json::from_str(&document)?;
         let subscription: Value = serde_json::from_str(&subscription)?;
         if let Some(version) = input
@@ -623,7 +629,7 @@ pub fn deliver(store: &Store, endpoint_url: &str) -> Result<usize, Error> {
             input["MessageBody"] = json!(envelope.to_string());
         }
         tx.execute_batch("SAVEPOINT sns_delivery")?;
-        let result = send(&tx, &endpoint, &input, &subscription);
+        let result = send(&tx, &endpoint, &input, &subscription, chain_depth);
         match result {
             Ok(_) => {
                 tx.execute_batch("RELEASE sns_delivery")?;
@@ -689,6 +695,7 @@ fn send(
     _endpoint: &str,
     _input: &Value,
     subscription: &Value,
+    _chain_depth: u32,
 ) -> Result<(), Error> {
     match required(subscription, "Protocol")? {
         #[cfg(feature = "sqs")]
@@ -732,7 +739,7 @@ fn send(
                 envelope["Subject"] = Value::Null;
             }
             let event = json!({"Records":[{"EventSource":"aws:sns","EventVersion":"1.0","EventSubscriptionArn":subscription["SubscriptionArn"],"Sns":envelope}]}).to_string();
-            crate::lambda::enqueue_event(_db, &ctx, _endpoint, event.as_bytes())
+            crate::lambda::enqueue_event(_db, &ctx, _endpoint, event.as_bytes(), _chain_depth)
         }
         _ => Err(Error::new(
             "ServiceDisabled",

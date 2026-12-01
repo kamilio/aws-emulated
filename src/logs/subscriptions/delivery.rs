@@ -96,6 +96,7 @@ fn deliver(
             ctx,
             arn,
             &serde_json::to_vec(&json!({"awslogs":{"data":STANDARD.encode(_payload)}}))?,
+            0,
         ),
         (kind, _) => Err(Error::unsupported(&format!(
             "Logs subscription requires the {kind} module"

@@ -409,6 +409,7 @@ fn send(_db: &Connection, _ctx: &Context, arn: &str, _payload: &str) -> Result<(
             "default",
             &serde_json::from_str(_payload)?,
             false,
+            0,
         ),
         #[cfg(feature = "sqs")]
         Some("sqs") => {
@@ -417,11 +418,11 @@ fn send(_db: &Connection, _ctx: &Context, arn: &str, _payload: &str) -> Result<(
         }
         #[cfg(feature = "sns")]
         Some("sns") => {
-            crate::sns::publish(_db, _ctx, &json!({"TopicArn":arn,"Message":_payload}))?;
+            crate::sns::publish(_db, _ctx, &json!({"TopicArn":arn,"Message":_payload}), 0)?;
             Ok(())
         }
         #[cfg(feature = "lambda")]
-        Some("lambda") => crate::lambda::enqueue_event(_db, _ctx, arn, _payload.as_bytes()),
+        Some("lambda") => crate::lambda::enqueue_event(_db, _ctx, arn, _payload.as_bytes(), 0),
         _ => Err(Error::new(
             "ServiceDisabled",
             "The notification destination service is not enabled",

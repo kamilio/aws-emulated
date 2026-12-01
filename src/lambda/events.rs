@@ -11,6 +11,7 @@ fn now() -> f64 {
         .as_secs_f64()
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn enqueue(
     db: &Connection,
     ctx: &Context,
@@ -18,12 +19,18 @@ pub(super) fn enqueue(
     version: &str,
     executed_version: &str,
     payload: &[u8],
+    chain_depth: u32,
 ) -> Result<(), Error> {
     if !exists(db, ctx, name, version)? || !exists(db, ctx, name, executed_version)? {
         return Err(not_found("Function not found"));
     }
+    if chain_depth >= 16 && !recursion::allows(db, ctx, name)? {
+        tracing::warn!(function=%name, chain_depth, "Dropping recursive Lambda destination invocation");
+        return Ok(());
+    }
+    let dead_letter: Option<String> = db.query_row("SELECT json_extract(configuration,'$.DeadLetterConfig.TargetArn') FROM lambda_functions WHERE account=?1 AND region=?2 AND name=?3 AND version=?4",params![ctx.account,ctx.region,name,executed_version],|r|r.get(0))?;
     let time = now();
-    db.execute("INSERT INTO lambda_events(id,account,region,name,version,payload,created,available,executed_version) VALUES(?1,?2,?3,?4,?5,?6,?7,?7,?8)",params![uuid::Uuid::new_v4().to_string(),ctx.account,ctx.region,name,version,payload,time,executed_version])?;
+    db.execute("INSERT INTO lambda_events(id,account,region,name,version,payload,created,available,executed_version,chain_depth,dead_letter) VALUES(?1,?2,?3,?4,?5,?6,?7,?7,?8,?9,?10)",params![uuid::Uuid::new_v4().to_string(),ctx.account,ctx.region,name,version,payload,time,executed_version,chain_depth,dead_letter])?;
     Ok(())
 }
 
@@ -103,7 +110,7 @@ pub(super) fn configuration(
                         .as_str()
                         .ok_or_else(|| invalid("Destination ARN must be a string"))?;
                     if !arn.is_empty() {
-                        validate_destination(db, ctx, arn)?;
+                        destinations::validate(db, ctx, arn)?;
                     }
                     config["DestinationConfig"][kind] = if arn.is_empty() {
                         json!({})
@@ -128,43 +135,6 @@ pub(super) fn configuration(
 fn defaults() -> Value {
     json!({"MaximumRetryAttempts":2,"MaximumEventAgeInSeconds":21600,"DestinationConfig":{"OnSuccess":{},"OnFailure":{}}})
 }
-pub(super) fn validate_destination(
-    _db: &Connection,
-    ctx: &Context,
-    arn: &str,
-) -> Result<(), Error> {
-    let prefix = format!(
-        "arn:{}:sqs:{}:{}:",
-        ctx.partition(),
-        ctx.region,
-        ctx.account
-    );
-    let name = arn.strip_prefix(&prefix).ok_or_else(|| {
-        Error::unsupported(
-            "Lambda destinations other than standard SQS queues in the function account and region",
-        )
-    })?;
-    if name.ends_with(".fifo") {
-        return Err(invalid("Lambda destinations cannot be FIFO queues"));
-    }
-    #[cfg(feature = "sqs")]
-    {
-        let found: bool = _db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM queues WHERE account=?1 AND region=?2 AND name=?3)",
-            params![ctx.account, ctx.region, name],
-            |r| r.get(0),
-        )?;
-        if !found {
-            return Err(invalid("Destination queue does not exist"));
-        }
-        Ok(())
-    }
-    #[cfg(not(feature = "sqs"))]
-    Err(Error::unsupported(
-        "Lambda SQS destinations require the sqs feature",
-    ))
-}
-
 /// Release interrupted async work after acquiring the database's exclusive process lock.
 pub fn recover_events(store: &Store) -> Result<(), Error> {
     store
@@ -187,6 +157,8 @@ pub struct Event {
     response: Option<Vec<u8>>,
     settings: Value,
     executed_version: Option<String>,
+    chain_depth: u32,
+    dead_letter: Option<String>,
 }
 
 /// Claim at most one event per function version; unrelated functions may execute concurrently.
@@ -194,8 +166,8 @@ pub fn claim_event(store: &Store, endpoint: &str) -> Result<Option<Event>, Error
     let mut db = store.lock()?;
     let tx = db.transaction()?;
     let time = now();
-    let event=tx.query_row("SELECT e.id,e.account,e.region,e.name,e.version,e.payload,e.created,e.attempts,e.failures,e.terminal,e.response,c.document,e.executed_version FROM lambda_events e LEFT JOIN lambda_event_configs c ON c.account=e.account AND c.region=e.region AND c.name=e.name AND c.version=e.version WHERE e.claimed=0 AND (e.available<=?1 OR e.created+COALESCE(json_extract(c.document,'$.MaximumEventAgeInSeconds'),21600)<=?1) AND NOT EXISTS(SELECT 1 FROM lambda_events active WHERE active.claimed=1 AND active.account=e.account AND active.region=e.region AND active.name=e.name AND active.version=e.version) ORDER BY e.available,e.created,e.id LIMIT 1",[time],|row|{
-        Ok((Event { id:row.get(0)?,ctx:Context { account:row.get(1)?,region:row.get(2)?,endpoint:endpoint.into(),identity:None,access_key:String::new() },name:row.get(3)?,version:row.get(4)?,payload:row.get(5)?,created:row.get(6)?,attempts:row.get(7)?,failures:row.get(8)?,terminal:row.get(9)?,response:row.get(10)?,settings:Value::Null,executed_version:row.get(12)? },row.get::<_,Option<String>>(11)?))
+    let event=tx.query_row("SELECT e.id,e.account,e.region,e.name,e.version,e.payload,e.created,e.attempts,e.failures,e.terminal,e.response,c.document,e.executed_version,e.chain_depth,e.dead_letter FROM lambda_events e LEFT JOIN lambda_event_configs c ON c.account=e.account AND c.region=e.region AND c.name=e.name AND c.version=e.version WHERE e.claimed=0 AND (e.available<=?1 OR e.created+COALESCE(json_extract(c.document,'$.MaximumEventAgeInSeconds'),21600)<=?1) AND NOT EXISTS(SELECT 1 FROM lambda_events active WHERE active.claimed=1 AND active.account=e.account AND active.region=e.region AND active.name=e.name AND active.version=e.version) ORDER BY e.available,e.created,e.id LIMIT 1",[time],|row|{
+        Ok((Event { id:row.get(0)?,ctx:Context { account:row.get(1)?,region:row.get(2)?,endpoint:endpoint.into(),identity:None,access_key:String::new() },name:row.get(3)?,version:row.get(4)?,payload:row.get(5)?,created:row.get(6)?,attempts:row.get(7)?,failures:row.get(8)?,terminal:row.get(9)?,response:row.get(10)?,settings:Value::Null,executed_version:row.get(12)?,chain_depth:row.get(13)?,dead_letter:row.get(14)? },row.get::<_,Option<String>>(11)?))
     }).optional()?;
     let Some((mut event, settings)) = event else {
         return Ok(None);
@@ -281,7 +253,7 @@ impl Event {
                         self.payload.clone().into(),
                         None,
                         false,
-                        &uuid::Uuid::new_v4().to_string(),
+                        &self.id,
                         || {
                             // Persist an attempt only after concurrency admission, before
                             // starting code. Throttled events have not executed an attempt.
@@ -362,7 +334,17 @@ impl Event {
         if !present {
             return Ok(());
         }
-        if let Some(destination) = destination {
+        let selected = destination.map(|arn| (arn, false)).or_else(|| {
+            if success {
+                None
+            } else {
+                self.dead_letter
+                    .as_deref()
+                    .filter(|arn| !arn.is_empty())
+                    .map(|arn| (arn, true))
+            }
+        });
+        if let Some((destination, dead_letter)) = selected {
             let reserved_zero = self.terminal.as_deref() == Some("ReservedConcurrencyExceeded");
             let condition = if reserved_zero {
                 Some("RetriesExhausted")
@@ -374,25 +356,39 @@ impl Event {
                 response_context["functionError"] = json!("Unhandled");
             }
             let response = self.response.as_deref().unwrap_or(b"null");
-            let record = json!({"version":"1.0","timestamp":chrono::Utc::now().to_rfc3339(),"requestContext":{"requestId":self.id,"functionArn":function_arn(&self.ctx,&self.name,&self.version),"condition":condition,"approximateInvokeCount":self.attempts},"requestPayload":serde_json::from_slice::<Value>(&self.payload)?,"responseContext":response_context,"responsePayload":serde_json::from_slice::<Value>(response).unwrap_or(json!(String::from_utf8_lossy(response)))});
-            #[cfg(feature = "sqs")]
-            {
-                tx.execute_batch("SAVEPOINT lambda_destination")?;
-                if let Err(error) = crate::sqs::send_to_arn(
+            let record = json!({"version":"1.0","timestamp":chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis,true),"requestContext":{"requestId":self.id,"functionArn":function_arn(&self.ctx,&self.name,&self.version),"condition":condition,"approximateInvokeCount":self.attempts},"requestPayload":serde_json::from_slice::<Value>(&self.payload)?,"responseContext":response_context,"responsePayload":serde_json::from_slice::<Value>(response).unwrap_or(json!(String::from_utf8_lossy(response)))});
+            tx.execute_batch("SAVEPOINT lambda_destination")?;
+            let depth = self.chain_depth.saturating_add(1);
+            let result = if dead_letter {
+                let message = record["responsePayload"]["errorMessage"]
+                    .as_str()
+                    .unwrap_or("Unhandled");
+                let end = message.floor_char_boundary(message.len().min(1024));
+                let attributes = json!({
+                    "RequestID":{"DataType":"String","StringValue":self.id},
+                    "ErrorCode":{"DataType":"Number","StringValue":if reserved_zero {"429"} else {"200"}},
+                    "ErrorMessage":{"DataType":"String","StringValue":&message[..end]},
+                });
+                destinations::dead_letter(
                     &tx,
+                    &self.ctx,
                     destination,
-                    &json!({"MessageBody":record.to_string()}),
-                ) {
-                    tx.execute_batch("ROLLBACK TO lambda_destination")?;
-                    tracing::error!(event=%self.id,%destination,%error,"Lambda destination delivery failed");
+                    &self.payload,
+                    &attributes,
+                    depth,
+                )
+            } else {
+                destinations::deliver(&tx, &self.ctx, destination, &record, depth)
+            };
+            if let Err(error) = result {
+                tx.execute_batch("ROLLBACK TO lambda_destination")?;
+                // Module removal must not acknowledge and lose accepted results.
+                if error.code == "ServiceDisabled" {
+                    return Err(error);
                 }
-                tx.execute_batch("RELEASE lambda_destination")?;
+                tracing::error!(event=%self.id,%destination,%error,"Lambda destination delivery failed");
             }
-            #[cfg(not(feature = "sqs"))]
-            {
-                let _ = (destination, record);
-                return Err(Error::unsupported("Lambda destination service is disabled"));
-            }
+            tx.execute_batch("RELEASE lambda_destination")?;
         } else if !success {
             tracing::warn!(event=%self.id,function=%self.name,condition=?self.terminal,"Asynchronous Lambda invocation discarded after failure");
         }

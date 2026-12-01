@@ -497,6 +497,10 @@ impl Store {
                 revision TEXT NOT NULL,
                 PRIMARY KEY(account,region,name,qualifier)
             );
+            CREATE TABLE IF NOT EXISTS lambda_recursion_configs (
+                account TEXT NOT NULL, region TEXT NOT NULL, name TEXT NOT NULL, mode TEXT NOT NULL,
+                PRIMARY KEY(account,region,name)
+            );
             CREATE TABLE IF NOT EXISTS lambda_reserved_concurrency (
                 account TEXT NOT NULL, region TEXT NOT NULL, name TEXT NOT NULL, reserved INTEGER NOT NULL,
                 PRIMARY KEY(account,region,name)
@@ -1241,6 +1245,31 @@ impl Store {
         }
         #[cfg(feature = "eks")]
         crate::eks::security::migrate(&connection)?;
+        for (enabled, table) in [
+            (cfg!(feature = "lambda"), "lambda_events"),
+            (cfg!(feature = "sns"), "sns_deliveries"),
+            (cfg!(feature = "eventbridge"), "eventbridge_deliveries"),
+        ] {
+            if enabled
+                && !connection.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name='chain_depth')",
+                    [table],
+                    |row| row.get::<_, bool>(0),
+                )?
+            {
+                connection.execute(
+                    &format!(
+                        "ALTER TABLE {table} ADD COLUMN chain_depth INTEGER NOT NULL DEFAULT 0"
+                    ),
+                    [],
+                )?;
+            }
+        }
+        #[cfg(feature = "lambda")]
+        if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('lambda_events') WHERE name='dead_letter')", [], |row| row.get::<_,bool>(0))? {
+            connection.execute("ALTER TABLE lambda_events ADD COLUMN dead_letter TEXT", [])?;
+        }
+
         Ok(Self {
             #[cfg(feature = "kinesis")]
             kinesis_shutting_down: std::sync::atomic::AtomicBool::new(false),

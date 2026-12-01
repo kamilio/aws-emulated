@@ -416,7 +416,7 @@ fn dispatch(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Resu
         "PutTargets" | "RemoveTargets" | "ListTargetsByRule" => {
             targets::handle(db, ctx, action, input)
         }
-        "PutEvents" => put_events(db, ctx, input),
+        "PutEvents" => put_events(db, ctx, input, 0),
         "TestEventPattern" => {
             let pattern = pattern::parse(required(input, "EventPattern")?)?;
             let event: Value = serde_json::from_str(required(input, "Event")?)
@@ -571,7 +571,12 @@ fn permission(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Re
     )?;
     Ok(json!({}))
 }
-pub(crate) fn put_events(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
+pub(crate) fn put_events(
+    db: &Connection,
+    ctx: &Context,
+    input: &Value,
+    chain_depth: u32,
+) -> Result<Value, Error> {
     if input.get("EndpointId").is_some() {
         return Err(Error::unsupported("EventBridge global endpoints"));
     }
@@ -646,7 +651,7 @@ pub(crate) fn put_events(db: &Connection, ctx: &Context, input: &Value) -> Resul
         })();
         match prepared {
             Ok((selected, id, event)) => {
-                targets::route(db, ctx, &selected, &event, false)?;
+                targets::route(db, ctx, &selected, &event, false, chain_depth)?;
                 results.push(json!({"EventId":id}));
             }
             Err(error) => {

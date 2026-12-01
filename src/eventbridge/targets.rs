@@ -275,6 +275,7 @@ pub(crate) fn route(
     selected: &str,
     event: &Value,
     forwarded: bool,
+    chain_depth: u32,
 ) -> Result<(), Error> {
     // Publishing to a nonexistent bus succeeds but has no recipients, as on AWS.
     let mut stmt=db.prepare("SELECT document FROM eventbridge_rules WHERE account=?1 AND region=?2 AND bus=?3 ORDER BY name")?;
@@ -291,7 +292,7 @@ pub(crate) fn route(
         {
             continue;
         }
-        enqueue(db, ctx, selected, &rule, event, forwarded)?;
+        enqueue(db, ctx, selected, &rule, event, forwarded, chain_depth)?;
     }
     Ok(())
 }
@@ -302,6 +303,7 @@ pub(super) fn enqueue(
     rule: &Value,
     event: &Value,
     forwarded: bool,
+    chain_depth: u32,
 ) -> Result<(), Error> {
     let created = now();
     let mut stmt=db.prepare("SELECT document FROM eventbridge_targets WHERE account=?1 AND region=?2 AND bus=?3 AND rule=?4 ORDER BY id")?;
@@ -316,7 +318,7 @@ pub(super) fn enqueue(
         {
             continue;
         }
-        db.execute("INSERT INTO eventbridge_deliveries(account,region,rule,target,event,created,available) VALUES(?1,?2,?3,?4,?5,?6,?6)",params![ctx.account,ctx.region,rule.to_string(),target,event.to_string(),created])?;
+        db.execute("INSERT INTO eventbridge_deliveries(account,region,rule,target,event,created,available,chain_depth) VALUES(?1,?2,?3,?4,?5,?6,?6,?7)",params![ctx.account,ctx.region,rule.to_string(),target,event.to_string(),created,chain_depth])?;
     }
     Ok(())
 }
@@ -327,6 +329,7 @@ fn send(
     target: &Value,
     _payload: &str,
     _event: &Value,
+    chain_depth: u32,
 ) -> Result<(), Error> {
     match service(ctx, required(target, "Arn")?)? {
         "events" => {
@@ -349,6 +352,7 @@ fn send(
                     .expect("validated bus ARN"),
                 &event,
                 true,
+                chain_depth,
             )
         }
         #[cfg(feature = "stepfunctions")]
@@ -399,13 +403,18 @@ fn send(
                 _db,
                 ctx,
                 &json!({"TopicArn":target["Arn"],"Message":_payload}),
+                chain_depth,
             )?;
             Ok(())
         }
         #[cfg(feature = "lambda")]
-        "lambda" => {
-            crate::lambda::enqueue_event(_db, ctx, required(target, "Arn")?, _payload.as_bytes())
-        }
+        "lambda" => crate::lambda::enqueue_event(
+            _db,
+            ctx,
+            required(target, "Arn")?,
+            _payload.as_bytes(),
+            chain_depth,
+        ),
         _ => Err(Error::new(
             "ServiceDisabled",
             "The EventBridge target service is not enabled in this build",
@@ -488,7 +497,7 @@ pub fn tick(store: &Store) -> Result<usize, Error> {
     let clock = now();
     super::schedule::tick(&tx, clock)?;
     let rows = {
-        let mut stmt=tx.prepare("SELECT id,account,region,rule,target,event,created,attempts,terminal_error FROM eventbridge_deliveries WHERE available<=?1 ORDER BY id LIMIT 100")?;
+        let mut stmt=tx.prepare("SELECT id,account,region,rule,target,event,created,attempts,terminal_error,chain_depth FROM eventbridge_deliveries WHERE available<=?1 ORDER BY id LIMIT 100")?;
         stmt.query_map([clock], |r| {
             Ok((
                 r.get::<_, i64>(0)?,
@@ -500,12 +509,14 @@ pub fn tick(store: &Store) -> Result<usize, Error> {
                 r.get::<_, f64>(6)?,
                 r.get::<_, i64>(7)?,
                 r.get::<_, Option<String>>(8)?,
+                r.get::<_, u32>(9)?,
             ))
         })?
         .collect::<Result<Vec<_>, _>>()?
     };
     let mut sent = 0;
-    for (id, account, region, rule, target, event, created, attempts, terminal) in rows {
+    for (id, account, region, rule, target, event, created, attempts, terminal, chain_depth) in rows
+    {
         let ctx = Context {
             account,
             region,
@@ -533,7 +544,7 @@ pub fn tick(store: &Store) -> Result<usize, Error> {
             ))
         } else {
             super::input::apply(&target, &event, &rule, created)
-                .and_then(|payload| send(&tx, &ctx, &target, &payload, &event))
+                .and_then(|payload| send(&tx, &ctx, &target, &payload, &event, chain_depth))
         };
         match outcome {
             Ok(()) => {

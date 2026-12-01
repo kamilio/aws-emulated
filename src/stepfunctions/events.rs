@@ -96,6 +96,7 @@ pub fn deliver(store: &Store) -> Result<usize, Error> {
             "default",
             &serde_json::from_str(&document)?,
             false,
+            0,
         )?;
         tx.execute("DELETE FROM stepfunctions_events WHERE id=?1", [id])?;
     }

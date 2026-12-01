@@ -284,7 +284,7 @@ fn send(
         }
         #[cfg(feature = "sns")]
         "sns" => {
-            crate::sns::publish(_db, ctx, _request)?;
+            crate::sns::publish(_db, ctx, _request, 0)?;
             Ok(())
         }
         #[cfg(feature = "stepfunctions")]
@@ -298,6 +298,7 @@ fn send(
             ctx,
             required(target, "Arn")?,
             required(_request, "Payload")?.as_bytes(),
+            0,
         ),
         #[cfg(feature = "kinesis")]
         "kinesis" => {
@@ -306,7 +307,7 @@ fn send(
         }
         #[cfg(feature = "eventbridge")]
         "events" => {
-            let response = crate::eventbridge::put_events(_db, ctx, _request)?;
+            let response = crate::eventbridge::put_events(_db, ctx, _request, 0)?;
             if response["FailedEntryCount"].as_u64().unwrap_or(0) > 0 {
                 return Err(Error::new(
                     required(&response["Entries"][0], "ErrorCode")?,

@@ -958,7 +958,7 @@ fn deliver(db: &Connection) -> Result<(), Error> {
                     ));
                     input["MessageDeduplicationId"] = json!(format!("cloudwatch-alarm-{id}"));
                 }
-                crate::sns::publish(db, &ctx, &input).map(|_| ())
+                crate::sns::publish(db, &ctx, &input, 0).map(|_| ())
             }
             #[cfg(not(feature = "sns"))]
             {

@@ -48,7 +48,17 @@ pub(super) fn configuration(
 }
 fn validate(db: &Connection, ctx: &Context, arn: &str) -> Result<(), Error> {
     if arn.contains(":sqs:") {
-        return events::validate_destination(db, ctx, arn);
+        if !arn.starts_with(&format!(
+            "arn:{}:sqs:{}:{}:",
+            ctx.partition(),
+            ctx.region,
+            ctx.account
+        )) {
+            return Err(Error::unsupported(
+                "Stream SQS destinations outside the function account and region",
+            ));
+        }
+        return destinations::validate(db, ctx, arn);
     }
     if let Some(_bucket) = arn.strip_prefix(&format!("arn:{}:s3:::", ctx.partition())) {
         #[cfg(feature = "s3")]
@@ -209,6 +219,7 @@ fn send(
                 _db,
                 &_job.ctx,
                 &json!({"TopicArn":arn,"Message":_record.to_string()}),
+                0,
             )?;
             Ok(())
         }

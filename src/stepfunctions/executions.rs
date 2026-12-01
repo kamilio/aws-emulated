@@ -590,7 +590,7 @@ fn task(
             if !_sdk && input.get("Message").is_some() && !input["Message"].is_string() {
                 input["Message"] = json!(input["Message"].to_string());
             }
-            crate::sns::publish(_db, ctx, &input)
+            crate::sns::publish(_db, ctx, &input, 0)
         }
         #[cfg(feature = "dynamodb")]
         "dynamodb" => {
