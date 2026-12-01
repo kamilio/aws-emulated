@@ -54,23 +54,28 @@ pub(super) fn generate(spec: &str) -> Result<Vec<u8>, Error> {
         "ECC_NIST_P384" => ec!(p384),
         "ECC_NIST_P521" => ec!(p521),
         "ECC_SECG_P256K1" => ec!(k256),
-        "ECC_NIST_EDWARDS25519" => ed25519_dalek::SigningKey::generate(&mut OsRng)
-            .to_pkcs8_der()
-            .map_err(stored_key_error)?
-            .as_bytes()
-            .to_vec(),
+        "ECC_NIST_EDWARDS25519" => {
+            let key = ed25519_dalek::SigningKey::generate(&mut OsRng);
+            let mut encoded = ed25519_dalek::pkcs8::KeypairBytes::from(&key);
+            // PKCS#8 v1 PrivateKeyInfo is accepted by OpenSSL and other AWS clients.
+            // The optional public-key field would produce a v2 OneAsymmetricKey.
+            encoded.public_key = None;
+            encoded
+                .to_pkcs8_der()
+                .map_err(stored_key_error)?
+                .as_bytes()
+                .to_vec()
+        }
         _ => return Err(Error::unsupported("KMS signing key spec")),
     })
 }
 
-pub(super) fn public_key(key: &Key) -> Result<Value, Error> {
-    usable(key)?;
-    let spec = required(&key.metadata, "KeySpec")?;
+pub(super) fn public_bytes(spec: &str, material: &[u8]) -> Result<Vec<u8>, Error> {
     algorithms(spec)
         .ok_or_else(|| Error::new("InvalidKeyUsageException", "The key has no public key"))?;
     macro_rules! ec {
         ($curve:ident) => {
-            $curve::SecretKey::from_pkcs8_der(&key.material)
+            $curve::SecretKey::from_pkcs8_der(material)
                 .map_err(stored_key_error)?
                 .public_key()
                 .to_public_key_der()
@@ -79,8 +84,8 @@ pub(super) fn public_key(key: &Key) -> Result<Value, Error> {
                 .to_vec()
         };
     }
-    let public = match spec {
-        "RSA_2048" | "RSA_3072" | "RSA_4096" => rsa::RsaPrivateKey::from_pkcs8_der(&key.material)
+    Ok(match spec {
+        "RSA_2048" | "RSA_3072" | "RSA_4096" => rsa::RsaPrivateKey::from_pkcs8_der(material)
             .map_err(stored_key_error)?
             .to_public_key()
             .to_public_key_der()
@@ -91,7 +96,7 @@ pub(super) fn public_key(key: &Key) -> Result<Value, Error> {
         "ECC_NIST_P384" => ec!(p384),
         "ECC_NIST_P521" => ec!(p521),
         "ECC_SECG_P256K1" => ec!(k256),
-        "ECC_NIST_EDWARDS25519" => ed25519_dalek::SigningKey::from_pkcs8_der(&key.material)
+        "ECC_NIST_EDWARDS25519" => ed25519_dalek::SigningKey::from_pkcs8_der(material)
             .map_err(stored_key_error)?
             .verifying_key()
             .to_public_key_der()
@@ -99,7 +104,13 @@ pub(super) fn public_key(key: &Key) -> Result<Value, Error> {
             .as_bytes()
             .to_vec(),
         _ => unreachable!("validated signing spec"),
-    };
+    })
+}
+
+pub(super) fn public_key(key: &Key) -> Result<Value, Error> {
+    usable(key)?;
+    let spec = required(&key.metadata, "KeySpec")?;
+    let public = public_bytes(spec, &key.material)?;
     let mut result = json!({"KeyId":key.metadata["Arn"], "PublicKey":STANDARD.encode(public),
         "KeySpec":spec,"CustomerMasterKeySpec":spec,"KeyUsage":key.metadata["KeyUsage"]});
     let field = if key.metadata["KeyUsage"] == "SIGN_VERIFY" {

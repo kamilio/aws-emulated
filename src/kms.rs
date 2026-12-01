@@ -1,4 +1,5 @@
 //! Persistent KMS keys and local AWS-compatible cryptographic operations.
+mod data_key_pair;
 mod encryption;
 mod mac;
 mod signing;
@@ -69,7 +70,10 @@ pub async fn dispatch(
     action: String,
     input: Value,
 ) -> Result<Value, Error> {
-    if action == "CreateKey" {
+    if matches!(
+        action.as_str(),
+        "CreateKey" | "GenerateDataKeyPair" | "GenerateDataKeyPairWithoutPlaintext"
+    ) {
         tokio::task::spawn_blocking(move || handle(&store, &ctx, &action, &input))
             .await
             .map_err(|_| Error::internal("KMS request worker failed"))?
@@ -95,9 +99,15 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
     if action == "CreateKey" {
         return create_key(store, ctx, input);
     }
+    if matches!(
+        action,
+        "GenerateDataKeyPair" | "GenerateDataKeyPairWithoutPlaintext"
+    ) {
+        return data_key_pair::generate(store, ctx, action, input);
+    }
     let mut db = store.lock()?;
     let tx = db.transaction()?;
-    tx.execute("DELETE FROM kms_keys WHERE json_extract(metadata,'$.KeyState')='PendingDeletion' AND json_extract(metadata,'$.DeletionDate')<=?1",[now()])?;
+    remove_expired(&tx)?;
     let result = match action {
         "GenerateRandom" => {
             if input.get("CustomKeyStoreId").is_some() {
@@ -399,6 +409,11 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
     };
     tx.commit()?;
     Ok(result)
+}
+
+fn remove_expired(db: &Connection) -> Result<(), Error> {
+    db.execute("DELETE FROM kms_keys WHERE json_extract(metadata,'$.KeyState')='PendingDeletion' AND json_extract(metadata,'$.DeletionDate')<=?1",[now()])?;
+    Ok(())
 }
 
 fn load(db: &Connection, ctx: &Context, id: &str) -> Result<Key, Error> {
@@ -725,7 +740,7 @@ fn create_key(store: &Store, ctx: &Context, input: &Value) -> Result<Value, Erro
     };
     let mut db = store.lock()?;
     let tx = db.transaction()?;
-    tx.execute("DELETE FROM kms_keys WHERE json_extract(metadata,'$.KeyState')='PendingDeletion' AND json_extract(metadata,'$.DeletionDate')<=?1",[now()])?;
+    remove_expired(&tx)?;
     tx.execute("INSERT INTO kms_keys(id,account,region,metadata,material,policy,tags,rotation) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",params![id,ctx.account,ctx.region,metadata.to_string(),material,policy,serde_json::to_string(&tags)?,json!({"KeyRotationEnabled":false,"RotationPeriodInDays":365}).to_string()])?;
     tx.commit()?;
     Ok(json!({"KeyMetadata":metadata}))

@@ -71,3 +71,62 @@ async fn rsa_creation_keeps_embedded_requests_responsive_and_commits_complete_ke
     assert_eq!(restored["KeyMetadata"], completed["KeyMetadata"]);
     assert_eq!(public["KeySpec"], "RSA_4096");
 }
+
+#[test]
+fn legacy_ed25519_private_key_encoding_still_signs_after_restart() {
+    use base64::Engine;
+    use ed25519_dalek::pkcs8::{EncodePrivateKey, EncodePublicKey};
+    let directory = std::env::current_dir()
+        .unwrap()
+        .join(".work")
+        .join(format!("kms-legacy-ed25519-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let database = directory.join("state.sqlite");
+    let store = aws_mock::Store::open(&database).unwrap();
+    let ctx = aws_mock::Context::from_request(&Default::default(), &"/".parse().unwrap(), "");
+    let response = aws_mock::kms::handle(
+        &store,
+        &ctx,
+        "CreateKey",
+        &json!({"KeySpec":"ECC_NIST_EDWARDS25519","KeyUsage":"SIGN_VERIFY"}),
+    )
+    .unwrap();
+    let id = response["KeyMetadata"]["KeyId"].as_str().unwrap();
+    // Previous builds persisted Dalek's PKCS#8 v2 encoding with its public-key field.
+    let legacy = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
+    let material = legacy.to_pkcs8_der().unwrap();
+    let db = rusqlite::Connection::open(&database).unwrap();
+    db.execute(
+        "UPDATE kms_keys SET material=?1 WHERE id=?2",
+        rusqlite::params![material.as_bytes(), id],
+    )
+    .unwrap();
+    drop(db);
+    drop(store);
+    let store = aws_mock::Store::open(&database).unwrap();
+    let public = aws_mock::kms::handle(&store, &ctx, "GetPublicKey", &json!({"KeyId":id})).unwrap();
+    let encoding = base64::engine::general_purpose::STANDARD;
+    assert_eq!(
+        encoding
+            .decode(public["PublicKey"].as_str().unwrap())
+            .unwrap(),
+        legacy
+            .verifying_key()
+            .to_public_key_der()
+            .unwrap()
+            .as_bytes()
+    );
+    let signed = aws_mock::kms::handle(&store, &ctx, "Sign", &json!({"KeyId":id,"Message":encoding.encode(b"legacy key"),"SigningAlgorithm":"ED25519_SHA_512"})).unwrap();
+    let signature = ed25519_dalek::Signature::from_slice(
+        &encoding
+            .decode(signed["Signature"].as_str().unwrap())
+            .unwrap(),
+    )
+    .unwrap();
+    legacy
+        .verifying_key()
+        .verify_strict(b"legacy key", &signature)
+        .unwrap();
+    drop(store);
+    std::fs::remove_dir_all(directory).unwrap();
+}
