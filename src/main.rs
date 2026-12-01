@@ -1117,6 +1117,7 @@ fn service_names() -> impl Iterator<Item = &'static str> {
         ("sqs", cfg!(feature = "sqs")),
         ("sns", cfg!(feature = "sns")),
         ("ses", cfg!(feature = "ses")),
+        ("xray", cfg!(feature = "xray")),
         ("ec2", cfg!(feature = "ec2")),
         ("autoscaling", cfg!(feature = "autoscaling")),
         ("elasticloadbalancing", cfg!(feature = "elbv2")),
@@ -1343,6 +1344,10 @@ async fn dispatch(
     #[cfg(feature = "eks")]
     if aws_mock::eks::is_request(&uri, &headers) {
         return aws_mock::eks::http(&app.clusters, &context, &method, &uri, &headers, body).await;
+    }
+    #[cfg(feature = "xray")]
+    if aws_mock::xray::is_request(&uri, &headers) {
+        return aws_mock::xray::http(&app.store, &context, &method, &uri, &headers, body);
     }
     #[cfg(feature = "scheduler")]
     if aws_mock::scheduler::is_request(&uri, &headers) {

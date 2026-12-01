@@ -18,6 +18,9 @@ pub use store::Store;
 #[cfg(any(feature = "cli", feature = "sqs", feature = "apigateway"))]
 pub mod protocol;
 
+#[cfg(feature = "xray")]
+pub mod xray;
+
 #[cfg(feature = "ses")]
 pub mod ses;
 
