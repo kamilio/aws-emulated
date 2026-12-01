@@ -409,3 +409,60 @@ def test_account_settings_tracks_latest_usage_reservations_and_scope(emulator,na
     usage(1,second['CodeSize'])
     api.delete_function(FunctionName=name+'-other')
     usage(0,0)
+
+
+@pytest.mark.parametrize('change',['code','configuration','delete','delete_provisioned'])
+def test_function_changes_finish_while_old_invocation_drains(native,name,tmp_path,change):
+    _,api,database=native
+    entered=tmp_path/'entered'
+    release=tmp_path/'release'
+    source=SOURCE.replace("while event.get('hold')", "if event.get('hold'): open(os.environ['ENTERED'],'w').close()\n while event.get('hold')")
+    native_create(api,name,source,Environment={'Variables':{'ENTERED':str(entered),'RELEASE':str(release)}})
+    api.update_function_configuration(FunctionName=name,Timeout=30)
+    options={}
+    if change=='delete_provisioned':
+        version=api.publish_version(FunctionName=name)['Version']
+        api.put_provisioned_concurrency_config(FunctionName=name,Qualifier=version,ProvisionedConcurrentExecutions=1)
+        ready(api,name,version)
+        options={'Qualifier':version}
+    def mutate():
+        if change=='code':api.update_function_code(FunctionName=name,ZipFile=deployment('def handler(event,context): return "updated"'))
+        elif change=='configuration':api.update_function_configuration(FunctionName=name,Description='updated')
+        else:api.delete_function(FunctionName=name)
+    with concurrent.futures.ThreadPoolExecutor() as pool:
+        held=pool.submit(invoke,api,name,{'hold':True},**options)
+        try:
+            until(entered.exists)
+            pool.submit(mutate).result(timeout=1)
+            assert not held.done()
+            if change=='code':assert invoke(api,name)[1]=='updated'
+        finally:
+            release.touch()
+        response,value=held.result(timeout=10)
+    assert 'FunctionError' not in response,value
+    gone(value['pid'])
+    if change.startswith('delete'):
+        until(lambda:directories(database)==[])
+    else:
+        api.delete_function(FunctionName=name)
+        assert directories(database)==[]
+
+
+def test_disconnected_invocation_is_cleaned_after_function_deletion(native,name,tmp_path):
+    import requests
+    _,api,database=native
+    entered=tmp_path/'entered'
+    release=tmp_path/'release'
+    source=SOURCE.replace("while event.get('hold')", "if event.get('hold'):\n  with open(os.environ['ENTERED'],'w') as output: output.write(str(os.getpid()))\n while event.get('hold')")
+    native_create(api,name,source,Environment={'Variables':{'ENTERED':str(entered),'RELEASE':str(release)}})
+    api.update_function_configuration(FunctionName=name,Timeout=30)
+    with pytest.raises(requests.exceptions.ReadTimeout):
+        requests.post(api.meta.endpoint_url+'/2015-03-31/functions/'+name+'/invocations',json={'hold':True},timeout=(2,.3))
+    until(lambda:entered.exists() and entered.stat().st_size>0)
+    try:
+        with concurrent.futures.ThreadPoolExecutor() as pool:
+            pool.submit(api.delete_function,FunctionName=name).result(timeout=1)
+    finally:
+        release.touch()
+    gone(int(entered.read_text()))
+    until(lambda:directories(database)==[])

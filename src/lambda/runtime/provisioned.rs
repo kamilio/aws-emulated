@@ -276,10 +276,11 @@ impl Runtimes {
             .collect::<Vec<_>>();
         for pool in pools {
             for slot in &pool.slots {
-                let mut running = slot.running.lock().await;
-                slot.initialized.store(false, Ordering::Release);
-                if let Some(runtime) = running.take() {
-                    self.stop(runtime).await;
+                if let Ok(mut running) = slot.running.try_lock() {
+                    slot.initialized.store(false, Ordering::Release);
+                    if let Some(runtime) = running.take() {
+                        self.stop(runtime).await;
+                    }
                 }
             }
         }

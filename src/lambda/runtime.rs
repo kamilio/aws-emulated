@@ -414,10 +414,27 @@ impl Runtimes {
                 provisioned.is_some(),
             )
             .await;
-        if let Some(provisioned) = provisioned {
-            provisioned
-                .initialized
-                .store(slot.is_some(), std::sync::atomic::Ordering::Release);
+        let retired = {
+            // Release the slot while holding the same database lock used by
+            // configuration changes. An invalidator then either finds it idle,
+            // or this invocation observes the changed/deleted revision itself.
+            let db = self.store.lock()?;
+            let current: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM lambda_functions WHERE account=?1 AND region=?2 AND name=?3 AND version=?4 AND json_extract(configuration,'$.RevisionId')=?5)",
+                params![ctx.account, ctx.region, config["FunctionName"].as_str(), config["Version"].as_str(), config["RevisionId"].as_str()],
+                |row| row.get(0),
+            )?;
+            let retired = if current { None } else { slot.take() };
+            if let Some(provisioned) = provisioned {
+                provisioned
+                    .initialized
+                    .store(slot.is_some(), std::sync::atomic::Ordering::Release);
+            }
+            drop(slot);
+            retired
+        };
+        if let Some(runtime) = retired {
+            self.stop(runtime).await;
         }
         result
     }
@@ -886,7 +903,9 @@ impl Runtimes {
             .flat_map(|(_, slots)| slots.iter().cloned())
             .collect::<Vec<_>>();
         for slot in slots {
-            if let Some(running) = slot.lock().await.take() {
+            if let Ok(mut guard) = slot.try_lock()
+                && let Some(running) = guard.take()
+            {
                 self.stop(running).await;
             }
         }
