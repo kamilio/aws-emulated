@@ -1,3 +1,4 @@
+//! Capture native output locally or queue it for an independent Logs service.
 use crate::Error;
 use serde_json::{Value, json};
 use std::io::{Read, Seek, SeekFrom};
@@ -169,8 +170,10 @@ mod tests {
 }
 
 /// Write output inside the same transaction as its source checkpoint.
-#[cfg(any(feature = "rds", feature = "elasticache"))]
-pub(crate) fn write(
+/// `discovered` queues a batch for `discovery::deliver_logs`; otherwise use local Logs.
+/// The matching `discovery` or `logs` Cargo feature must be enabled.
+#[cfg(any(feature = "ec2", feature = "rds", feature = "elasticache"))]
+pub fn write(
     db: &rusqlite::Connection,
     ctx: &crate::Context,
     group: &str,
@@ -181,15 +184,22 @@ pub(crate) fn write(
     if events.is_empty() {
         return Ok(());
     }
-    #[cfg(feature = "discovery")]
     if discovered {
-        db.execute(
-            "INSERT INTO native_log_deliveries(account,region,log_group,log_stream,events) VALUES(?1,?2,?3,?4,?5)",
-            rusqlite::params![ctx.account, ctx.region, group, stream, serde_json::to_string(events)?],
-        )?;
-        return Ok(());
+        #[cfg(not(feature = "discovery"))]
+        return Err(Error::new(
+            "ServiceDisabled",
+            "Service discovery is not enabled",
+        ));
+        #[cfg(feature = "discovery")]
+        {
+            db.execute(
+                "INSERT INTO native_log_deliveries(account,region,log_group,log_stream,events) VALUES(?1,?2,?3,?4,?5)",
+                rusqlite::params![ctx.account, ctx.region, group, stream, serde_json::to_string(events)?],
+            )?;
+            return Ok(());
+        }
     }
-    let _ = (db, ctx, group, stream, discovered);
+    let _ = (db, ctx, group, stream);
     #[cfg(feature = "logs")]
     {
         for (action, input) in [

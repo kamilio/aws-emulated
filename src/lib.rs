@@ -4,9 +4,12 @@ mod container_logs;
 mod context;
 #[cfg(any(
     feature = "logs",
-    all(feature = "discovery", any(feature = "rds", feature = "elasticache"))
+    all(
+        feature = "discovery",
+        any(feature = "ec2", feature = "rds", feature = "elasticache")
+    )
 ))]
-mod native_logs;
+pub mod native_logs;
 #[cfg(feature = "discovery")]
 pub mod discovery;
 #[cfg(any(feature = "acm", feature = "iam"))]

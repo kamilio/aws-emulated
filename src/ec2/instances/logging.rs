@@ -54,6 +54,10 @@ fn checkpoint(
 }
 
 pub(super) fn sync(app: &App, ctx: &Context, id: &str, state: &str) -> Result<(), Error> {
+    // Removing both delivery paths must leave archived output and checkpoints intact.
+    if !cfg!(feature = "logs") && app.services.is_none() {
+        return Ok(());
+    }
     let path = app.instances.console_path(id);
     let mut file = match fs::File::open(&path) {
         Ok(file) => file,
@@ -79,40 +83,29 @@ pub(super) fn sync(app: &App, ctx: &Context, id: &str, state: &str) -> Result<()
         })
         .map(|(_, offset)| offset as u64)
         .unwrap_or(0);
-    let (consumed, events) =
-        aws_mock::logs::read_output(&mut file, offset, matches!(state, "stopped" | "terminated"))?;
+    let (consumed, events) = aws_mock::native_logs::read_output(
+        &mut file,
+        offset,
+        matches!(state, "stopped" | "terminated"),
+    )?;
     let finished = state == "terminated" && offset + consumed as u64 == metadata.len();
     if consumed == 0 && !finished {
         drop(tx);
         drop(db);
-        aws_mock::logs::reclaim_output(&path, &metadata, offset);
+        aws_mock::native_logs::reclaim_output(&path, &metadata, offset);
         return Ok(());
     }
-    if !events.is_empty() {
-        let group = format!("/aws/ec2/{id}");
-        for (action, input) in [
-            ("CreateLogGroup", json!({"logGroupName":group})),
-            (
-                "CreateLogStream",
-                json!({"logGroupName":group,"logStreamName":"console"}),
-            ),
-        ] {
-            if let Err(error) = aws_mock::logs::dispatch(&tx, ctx, action, &input)
-                && error.code != "ResourceAlreadyExistsException"
-            {
-                return Err(error);
-            }
-        }
-        aws_mock::logs::dispatch(
-            &tx,
-            ctx,
-            "PutLogEvents",
-            &json!({"logGroupName":group,"logStreamName":"console","logEvents":events}),
-        )?;
-    }
+    aws_mock::native_logs::write(
+        &tx,
+        ctx,
+        &format!("/aws/ec2/{id}"),
+        "console",
+        &events,
+        app.services.is_some(),
+    )?;
     checkpoint(&tx, ctx, id, &identity, offset + consumed as u64, finished)?;
     tx.commit()?;
     drop(db);
-    aws_mock::logs::reclaim_output(&path, &metadata, offset + consumed as u64);
+    aws_mock::native_logs::reclaim_output(&path, &metadata, offset + consumed as u64);
     Ok(())
 }

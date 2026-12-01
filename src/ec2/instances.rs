@@ -5,7 +5,7 @@ use aws_mock::ec2_catalog::{
 pub(super) mod credits;
 mod images;
 mod snapshots;
-#[cfg(feature = "logs")]
+#[cfg(any(feature = "logs", feature = "discovery"))]
 mod logging;
 use aws_mock::ec2_catalog::types;
 mod volumes;
@@ -1161,7 +1161,7 @@ async fn transition(
         }
         tx.commit()?;
         drop(db);
-        #[cfg(feature = "logs")]
+        #[cfg(any(feature = "logs", feature = "discovery"))]
         for ((_, attrs), result) in instances.iter().zip(&results) {
             if attrs["runtime"] != "eks"
                 && let Err(error) = logging::sync(
@@ -2176,7 +2176,7 @@ pub async fn monitor(app: Weak<App>) {
                 tracing::error!(%id,%error,"Cannot record VM exit");
             }
         }
-        #[cfg(feature = "logs")]
+        #[cfg(any(feature = "logs", feature = "discovery"))]
         if let Err(error) = logging::tick(&app) {
             tracing::warn!(%error, "EC2 console log delivery will retry");
         }

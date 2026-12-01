@@ -131,7 +131,9 @@ enum Command {
 
 struct App {
     #[cfg_attr(
-        not(any(feature = "s3", feature = "sns", feature = "rds", feature = "elasticache")),
+        not(any(
+            feature = "s3", feature = "sns", feature = "ec2", feature = "rds", feature = "elasticache"
+        )),
         allow(dead_code)
     )]
     services: Option<aws_mock::discovery::Discovery>,
@@ -514,7 +516,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         })
     };
-    #[cfg(any(feature = "rds", feature = "elasticache"))]
+    #[cfg(any(feature = "ec2", feature = "rds", feature = "elasticache"))]
     let native_log_delivery = {
         let app = Arc::downgrade(&app);
         tokio::spawn(async move {
@@ -1057,7 +1059,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     redrive_worker.abort();
     #[cfg(feature = "sqs")]
     let _ = redrive_worker.await;
-    #[cfg(any(feature = "rds", feature = "elasticache"))]
+    #[cfg(any(feature = "ec2", feature = "rds", feature = "elasticache"))]
     {
         native_log_delivery.abort();
         let _ = native_log_delivery.await;

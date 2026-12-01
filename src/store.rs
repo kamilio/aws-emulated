@@ -390,7 +390,7 @@ impl Store {
             name TEXT NOT NULL, file_identity TEXT NOT NULL DEFAULT '', offset INTEGER NOT NULL DEFAULT 0,
             archived INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(account,region,instance)
         );")?;
-        #[cfg(all(feature = "discovery", any(feature = "rds", feature = "elasticache")))]
+        #[cfg(all(feature = "discovery", any(feature = "ec2", feature = "rds", feature = "elasticache")))]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS native_log_deliveries (
             id INTEGER PRIMARY KEY AUTOINCREMENT, account TEXT NOT NULL, region TEXT NOT NULL,
             log_group TEXT NOT NULL, log_stream TEXT NOT NULL, events TEXT NOT NULL,
@@ -459,7 +459,7 @@ impl Store {
                 document TEXT NOT NULL
             );",
         )?;
-        #[cfg(all(feature = "ec2", feature = "logs"))]
+        #[cfg(all(feature = "ec2", any(feature = "logs", feature = "discovery")))]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS ec2_log_sources (
             account TEXT NOT NULL, region TEXT NOT NULL, instance TEXT NOT NULL,
             file_identity TEXT NOT NULL, offset INTEGER NOT NULL, finished INTEGER NOT NULL,

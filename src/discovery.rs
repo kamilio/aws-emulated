@@ -3,9 +3,9 @@ use crate::{Context, Error};
 use serde_json::Value;
 use std::{path::PathBuf, time::Duration};
 
-#[cfg(any(feature = "rds", feature = "elasticache"))]
+#[cfg(any(feature = "ec2", feature = "rds", feature = "elasticache"))]
 mod logs;
-#[cfg(any(feature = "rds", feature = "elasticache"))]
+#[cfg(any(feature = "ec2", feature = "rds", feature = "elasticache"))]
 pub use logs::deliver as deliver_logs;
 
 pub struct Discovery {
