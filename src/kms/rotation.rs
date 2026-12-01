@@ -18,8 +18,13 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 pub(super) fn select_material(db: &Connection, key: &mut Key, blob: &[u8]) -> Result<(), Error> {
-    if blob.starts_with(b"AMK2") {
-        if blob[20..52] == fingerprint(&key.id, &key.material) {
+    if blob.starts_with(b"AMK2") || blob.starts_with(b"AMK3") {
+        if blob[20..52]
+            == fingerprint(
+                key.metadata["KeyId"].as_str().expect("key ID"),
+                &key.material,
+            )
+        {
             return Ok(());
         }
         key.material = db
@@ -53,6 +58,9 @@ fn rotate(db: &Connection, key: &mut Key, kind: &str) -> Result<(), Error> {
         customer_key(key)?;
     }
     usable(key)?;
+    if key.metadata["MultiRegion"] == true {
+        super::multiregion::require_primary(key)?;
+    }
     if key.metadata["KeySpec"] != "SYMMETRIC_DEFAULT" {
         return Err(Error::new(
             "UnsupportedOperationException",
@@ -76,7 +84,10 @@ fn rotate(db: &Connection, key: &mut Key, kind: &str) -> Result<(), Error> {
             "The key has reached its 25 on-demand rotations",
         ));
     }
-    let original = hex(&fingerprint(&key.id, &key.material));
+    let original = hex(&fingerprint(
+        key.metadata["KeyId"].as_str().expect("key ID"),
+        &key.material,
+    ));
     db.execute("INSERT INTO kms_key_materials(key_id,sequence,material_id,material) VALUES(?1,0,?2,?3) ON CONFLICT(key_id,sequence) DO NOTHING", params![key.id,original,key.material])?;
     let sequence: i64 = db.query_row(
         "SELECT MAX(sequence)+1 FROM kms_key_materials WHERE key_id=?1",
@@ -84,7 +95,10 @@ fn rotate(db: &Connection, key: &mut Key, kind: &str) -> Result<(), Error> {
         |r| r.get(0),
     )?;
     let material = random(32)?;
-    let id = hex(&fingerprint(&key.id, &material));
+    let id = hex(&fingerprint(
+        key.metadata["KeyId"].as_str().expect("key ID"),
+        &material,
+    ));
     let date = now();
     db.execute("INSERT INTO kms_key_materials(key_id,sequence,material_id,material,rotated,rotation_type) VALUES(?1,?2,?3,?4,?5,?6)", params![key.id,sequence,id,material,date,kind])?;
     key.material = material;
@@ -106,13 +120,14 @@ fn rotate(db: &Connection, key: &mut Key, kind: &str) -> Result<(), Error> {
             key.rotation.to_string()
         ],
     )?;
-    Ok(())
+    super::multiregion::synchronize(db, key)
 }
 
 // Key access is the synchronization point for due rotations, including service consumers.
 // The savepoint also protects callers that hold a connection without an outer transaction.
 pub(super) fn automatic(db: &Connection, key: &mut Key) -> Result<(), Error> {
-    if key.metadata["Origin"] != "AWS_KMS"
+    if key.metadata["MultiRegionConfiguration"]["MultiRegionKeyType"] == "REPLICA"
+        || key.metadata["Origin"] != "AWS_KMS"
         || key.metadata["KeySpec"] != "SYMMETRIC_DEFAULT"
         || key.metadata["KeyState"] != "Enabled"
         || key.rotation["KeyRotationEnabled"] != true
@@ -236,7 +251,7 @@ pub(super) fn handle(
             }
         } else if key.metadata.get("CurrentKeyMaterialId").is_none() {
             if all && after < 0 {
-                rows.push((0,json!({"KeyId":key.metadata["Arn"],"KeyMaterialId":hex(&fingerprint(&key.id,&key.material)),"KeyMaterialState":"CURRENT"})));
+                rows.push((0,json!({"KeyId":key.metadata["Arn"],"KeyMaterialId":hex(&fingerprint(key.metadata["KeyId"].as_str().expect("key ID"),&key.material)),"KeyMaterialState":"CURRENT"})));
             }
         } else {
             let mut statement = db.prepare("SELECT sequence,material_id,rotated,rotation_type FROM kms_key_materials WHERE key_id=?1 AND sequence>?2 AND (?3 OR rotated IS NOT NULL) ORDER BY sequence LIMIT ?4")?;

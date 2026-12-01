@@ -30,22 +30,22 @@ pub(super) fn handle(
         super::managed::ensure_catalog(db, ctx)?;
     }
     let rows = if action == "ListKeys" {
-        let mut statement = db.prepare("SELECT id,json_extract(metadata,'$.Arn') FROM kms_keys WHERE account=?1 AND region=?2 AND id>?3 ORDER BY id LIMIT ?4")?;
+        let mut statement = db.prepare("SELECT id,json_extract(metadata,'$.Arn'),json_extract(metadata,'$.KeyId') FROM kms_keys WHERE account=?1 AND region=?2 AND id>?3 ORDER BY id LIMIT ?4")?;
         statement
             .query_map(params![ctx.account, ctx.region, after, limit + 1], |r| {
                 let id: String = r.get(0)?;
                 Ok((
                     id.clone(),
-                    json!({"KeyId":id,"KeyArn":r.get::<_,String>(1)?}),
+                    json!({"KeyId":r.get::<_,String>(2)?,"KeyArn":r.get::<_,String>(1)?}),
                 ))
             })?
             .collect::<Result<Vec<_>, _>>()?
     } else {
         // Separate statements keep filtered scans on the key/name index.
         let sql = if key.is_some() {
-            "SELECT name,key_id,created,modified FROM kms_aliases WHERE account=?1 AND region=?2 AND name>?3 AND key_id=?4 ORDER BY name LIMIT ?5"
+            "SELECT name,(SELECT json_extract(metadata,'$.KeyId') FROM kms_keys WHERE id=kms_aliases.key_id),created,modified FROM kms_aliases WHERE account=?1 AND region=?2 AND name>?3 AND key_id=?4 ORDER BY name LIMIT ?5"
         } else {
-            "SELECT name,key_id,created,modified FROM kms_aliases WHERE account=?1 AND region=?2 AND name>?3 ORDER BY name LIMIT ?5"
+            "SELECT name,(SELECT json_extract(metadata,'$.KeyId') FROM kms_keys WHERE id=kms_aliases.key_id),created,modified FROM kms_aliases WHERE account=?1 AND region=?2 AND name>?3 ORDER BY name LIMIT ?5"
         };
         let mut statement = db.prepare(sql)?;
         statement.query_map(params![ctx.account,ctx.region,after,key,limit+1], |r| {

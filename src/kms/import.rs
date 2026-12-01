@@ -351,7 +351,7 @@ pub(super) fn handle(
         &material,
     )?;
     let mut hash = Sha256::new();
-    hash.update(key.id.as_bytes());
+    hash.update(key.metadata["KeyId"].as_str().expect("key ID").as_bytes());
     hash.update(&material);
     let fingerprint = format!("{:x}", hash.finalize());
     let mut db = store.lock()?;

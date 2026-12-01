@@ -1,16 +1,22 @@
 import os
 
+import pytest
+
 from test_kinesis import create, iterator
 from test_sns import client
 
 
-def test_rotation_preserves_s3_secrets_parameters_messages_and_records_after_upgrade(emulator):
+@pytest.mark.parametrize("multi_region", [False, True])
+def test_rotation_preserves_s3_secrets_parameters_messages_and_records_after_upgrade(emulator, multi_region):
     binary = os.environ.get('AWS_MOCK_KMS_BINARY')
-    previous = os.environ.get('AWS_MOCK_PRE_ROTATION_BINARY', binary)
+    previous = binary if multi_region else os.environ.get('AWS_MOCK_PRE_ROTATION_BINARY', binary)
     process, endpoint, _ = emulator(executable=previous)
-    kms, s3, secrets, ssm, sqs, kinesis = [client(endpoint, service) for service in ['kms','s3','secretsmanager','ssm','sqs','kinesis']]
-    key = kms.create_key()['KeyMetadata']['KeyId']
-    s3.create_bucket(Bucket='rotating-material')
+    kms = client(endpoint, 'kms')
+    region = 'eu-west-1' if multi_region else 'us-east-1'
+    s3, secrets, ssm, sqs, kinesis = [client(endpoint, service, region=region) for service in ['s3','secretsmanager','ssm','sqs','kinesis']]
+    key = kms.create_key(MultiRegion=multi_region)['KeyMetadata']['KeyId']
+    if multi_region: kms.replicate_key(KeyId=key, ReplicaRegion=region)
+    s3.create_bucket(Bucket='rotating-material', **({'CreateBucketConfiguration': {'LocationConstraint': region}} if multi_region else {}))
     queue = sqs.create_queue(QueueName='rotating-material', Attributes={'KmsMasterKeyId':key})['QueueUrl']
     create(kinesis,count=1)
     kinesis.start_stream_encryption(StreamName='events',EncryptionType='KMS',KeyId=key)

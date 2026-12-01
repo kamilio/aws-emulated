@@ -8,6 +8,7 @@ mod listing;
 mod mac;
 mod managed;
 mod mldsa;
+mod multiregion;
 mod rotation;
 mod signing;
 mod sm2;
@@ -143,6 +144,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
     let tx = db.transaction()?;
     remove_expired(&tx)?;
     let result = match action {
+        "ReplicateKey" => multiregion::replicate(&tx, ctx, input)?,
         "RotateKeyOnDemand" | "ListKeyRotations" => rotation::handle(&tx, ctx, action, input)?,
         "CreateGrant" | "ListGrants" | "ListRetirableGrants" | "RevokeGrant" | "RetireGrant" => {
             grants::handle(&tx, ctx, action, input)?
@@ -221,7 +223,10 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                 customer_key(&key)?;
             }
             match action {
-                "DescribeKey" => json!({"KeyMetadata":key.metadata}),
+                "DescribeKey" => {
+                    multiregion::describe(&tx, &mut key)?;
+                    json!({"KeyMetadata":key.metadata})
+                }
                 "GenerateMac" | "VerifyMac" => mac::handle(&key, action, input)?,
                 "GenerateDataKey" | "GenerateDataKeyWithoutPlaintext" => {
                     if input.get("Recipient").is_some() {
@@ -284,7 +289,10 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                 }
                 "GetKeyRotationStatus" => {
                     let mut rotation = key.rotation.clone();
-                    if key.metadata["KeyState"] == "PendingDeletion" {
+                    if matches!(
+                        key.metadata["KeyState"].as_str(),
+                        Some("PendingDeletion" | "PendingReplicaDeletion")
+                    ) {
                         rotation["KeyRotationEnabled"] = json!(false);
                         rotation
                             .as_object_mut()
@@ -304,6 +312,9 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                 }
                 "EnableKeyRotation" | "DisableKeyRotation" => {
                     rotation_supported(&key)?;
+                    if key.metadata["MultiRegion"] == true {
+                        multiregion::require_primary(&key)?;
+                    }
                     usable(&key)?;
                     key.rotation["KeyRotationEnabled"] = json!(action == "EnableKeyRotation");
                     if action == "EnableKeyRotation" {
@@ -317,20 +328,33 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                             .remove("NextRotationDate");
                     }
                     save(&tx, &key)?;
+                    multiregion::synchronize(&tx, &key)?;
                     json!({})
                 }
                 "ScheduleKeyDeletion" => {
                     mutable(&key)?;
                     let days = number(input, "PendingWindowInDays", 30, 7, 30)?;
                     let date = now() + days as f64 * 86400.;
-                    key.metadata["KeyState"] = json!("PendingDeletion");
                     key.metadata["Enabled"] = json!(false);
-                    key.metadata["DeletionDate"] = json!(date);
+                    let mut result =
+                        json!({"KeyId":key.metadata["Arn"],"PendingWindowInDays":days});
+                    if multiregion::has_replicas(&tx, &key)? {
+                        key.metadata["KeyState"] = json!("PendingReplicaDeletion");
+                        key.metadata["PendingDeletionWindowInDays"] = json!(days);
+                    } else {
+                        key.metadata["KeyState"] = json!("PendingDeletion");
+                        key.metadata["DeletionDate"] = json!(date);
+                        result["DeletionDate"] = json!(date);
+                    }
+                    result["KeyState"] = key.metadata["KeyState"].clone();
                     save(&tx, &key)?;
-                    json!({"KeyId":key.metadata["Arn"],"KeyState":"PendingDeletion","DeletionDate":date,"PendingWindowInDays":days})
+                    result
                 }
                 "CancelKeyDeletion" => {
-                    if key.metadata["KeyState"] != "PendingDeletion" {
+                    if !matches!(
+                        key.metadata["KeyState"].as_str(),
+                        Some("PendingDeletion" | "PendingReplicaDeletion")
+                    ) {
                         return Err(Error::new(
                             "KMSInvalidStateException",
                             "The key is not pending deletion",
@@ -348,6 +372,10 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                         .as_object_mut()
                         .expect("key metadata")
                         .remove("DeletionDate");
+                    key.metadata
+                        .as_object_mut()
+                        .expect("key metadata")
+                        .remove("PendingDeletionWindowInDays");
                     save(&tx, &key)?;
                     json!({"KeyId":key.metadata["Arn"]})
                 }
@@ -380,7 +408,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
 
 fn remove_expired(db: &Connection) -> Result<(), Error> {
     db.execute("DELETE FROM kms_keys WHERE json_extract(metadata,'$.KeyState')='PendingDeletion' AND json_extract(metadata,'$.DeletionDate')<=?1",[now()])?;
-    Ok(())
+    multiregion::start_deletion_waits(db)
 }
 
 fn load(db: &Connection, ctx: &Context, id: &str) -> Result<Key, Error> {
@@ -408,7 +436,7 @@ fn load(db: &Connection, ctx: &Context, id: &str) -> Result<Key, Error> {
             None => managed::create(db, ctx, id)?.ok_or_else(|| not_found(id))?,
         }
     } else {
-        id.strip_prefix("key/").unwrap_or(id).to_owned()
+        multiregion::stored_id(ctx, id.strip_prefix("key/").unwrap_or(id))
     };
     let row=db.query_row("SELECT metadata,material,policy,tags,rotation FROM kms_keys WHERE account=?1 AND region=?2 AND id=?3",params![ctx.account,ctx.region,resolved],|r|Ok((r.get::<_,String>(0)?,r.get::<_,Vec<u8>>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?))).optional()?.ok_or_else(||not_found(id))?;
     let mut key = Key {
@@ -420,6 +448,7 @@ fn load(db: &Connection, ctx: &Context, id: &str) -> Result<Key, Error> {
         rotation: serde_json::from_str(&row.4)?,
     };
     import::expire(db, &mut key)?;
+    multiregion::refresh_replica(db, ctx, &mut key)?;
     rotation::automatic(db, &mut key)?;
     Ok(key)
 }
@@ -463,7 +492,10 @@ fn customer_key(key: &Key) -> Result<(), Error> {
 }
 
 fn mutable(key: &Key) -> Result<(), Error> {
-    if key.metadata["KeyState"] == "PendingDeletion" {
+    if matches!(
+        key.metadata["KeyState"].as_str(),
+        Some("PendingDeletion" | "PendingReplicaDeletion")
+    ) {
         return Err(Error::new(
             "KMSInvalidStateException",
             "The key is pending deletion",
@@ -502,13 +534,19 @@ fn encrypt(
     usable(key)?;
     symmetric(key)?;
     // Authenticate the key and backing-material identities as well as caller context.
-    let mut result = b"AMK2".to_vec();
+    let public_id = key.metadata["KeyId"].as_str().expect("key ID");
+    let mut result = if public_id.starts_with("mrk-") {
+        b"AMK3"
+    } else {
+        b"AMK2"
+    }
+    .to_vec();
     result.extend_from_slice(
-        uuid::Uuid::parse_str(&key.id)
+        uuid::Uuid::parse_str(public_id.strip_prefix("mrk-").unwrap_or(public_id))
             .map_err(|_| Error::internal("Invalid stored key ID"))?
             .as_bytes(),
     );
-    result.extend_from_slice(&rotation::fingerprint(&key.id, &key.material));
+    result.extend_from_slice(&rotation::fingerprint(public_id, &key.material));
     let mut aad = result.clone();
     aad.extend(encryption_context(context)?);
     let cipher = Aes256Gcm::new_from_slice(&key.material)
@@ -550,16 +588,19 @@ fn decryption_key(
         )
     };
     if !((blob.starts_with(b"AMK1") && blob.len() >= 48)
-        || (blob.starts_with(b"AMK2") && blob.len() >= 80))
+        || ((blob.starts_with(b"AMK2") || blob.starts_with(b"AMK3")) && blob.len() >= 80))
     {
         return Err(invalid());
     }
-    let id = uuid::Uuid::from_slice(&blob[4..20])
-        .map_err(|_| invalid())?
-        .to_string();
+    let uuid = uuid::Uuid::from_slice(&blob[4..20]).map_err(|_| invalid())?;
+    let id = if blob.starts_with(b"AMK3") {
+        format!("mrk-{}", uuid.simple())
+    } else {
+        uuid.to_string()
+    };
     let mut key = load(db, ctx, &id)?;
     if let Some(hint) = hint
-        && load(db, ctx, hint)?.id != id
+        && load(db, ctx, hint)?.id != key.id
     {
         return Err(Error::new(
             "IncorrectKeyException",
@@ -588,7 +629,7 @@ fn decrypt_payload(
             "Ciphertext or encryption context is invalid",
         )
     };
-    let mut aad = if blob.starts_with(b"AMK2") {
+    let mut aad = if blob.starts_with(b"AMK2") || blob.starts_with(b"AMK3") {
         blob[..52].to_vec()
     } else {
         Vec::new()
@@ -597,7 +638,11 @@ fn decrypt_payload(
     let cipher = Aes256Gcm::new_from_slice(&key.material)
         .map_err(|_| Error::internal("Invalid stored key material"))?;
     // decryption_key has already checked the envelope's header and minimum length.
-    let offset = if blob.starts_with(b"AMK2") { 52 } else { 20 };
+    let offset = if blob.starts_with(b"AMK2") || blob.starts_with(b"AMK3") {
+        52
+    } else {
+        20
+    };
     let nonce: [u8; 12] = blob[offset..offset + 12]
         .try_into()
         .map_err(|_| invalid())?;
@@ -711,11 +756,15 @@ fn create_key(store: &Store, ctx: &Context, input: &Value) -> Result<Value, Erro
     {
         return Err(Error::unsupported("KMS key spec or usage"));
     }
-    if input["MultiRegion"] == true || input.get("CustomKeyStoreId").is_some() {
-        return Err(Error::unsupported(
-            "KMS multi-region or custom key-store keys",
-        ));
+    if input.get("CustomKeyStoreId").is_some() {
+        return Err(Error::unsupported("KMS custom key-store keys"));
     }
+    let multi_region = match input.get("MultiRegion") {
+        None => false,
+        Some(value) => value
+            .as_bool()
+            .ok_or_else(|| validation("MultiRegion must be a boolean"))?,
+    };
     let external = match input["Origin"].as_str().unwrap_or("AWS_KMS") {
         "AWS_KMS" => false,
         "EXTERNAL" => {
@@ -731,8 +780,16 @@ fn create_key(store: &Store, ctx: &Context, input: &Value) -> Result<Value, Erro
     if description.len() > 8192 {
         return Err(validation("Description is too long"));
     }
-    let id = uuid::Uuid::new_v4().to_string();
+    let id = if multi_region {
+        format!("mrk-{}", uuid::Uuid::new_v4().simple())
+    } else {
+        uuid::Uuid::new_v4().to_string()
+    };
     let mut metadata = json!({"AWSAccountId":ctx.account,"KeyId":id,"Arn":arn(ctx,"key",&id),"CreationDate":now(),"Enabled":true,"Description":description,"KeyUsage":"ENCRYPT_DECRYPT","KeyState":"Enabled","Origin":"AWS_KMS","KeyManager":"CUSTOMER","CustomerMasterKeySpec":"SYMMETRIC_DEFAULT","KeySpec":"SYMMETRIC_DEFAULT","EncryptionAlgorithms":["SYMMETRIC_DEFAULT"],"MultiRegion":false});
+    if multi_region {
+        metadata["MultiRegion"] = json!(true);
+        metadata["MultiRegionConfiguration"] = json!({"MultiRegionKeyType":"PRIMARY","PrimaryKey":{"Arn":metadata["Arn"],"Region":ctx.region},"ReplicaKeys":[]});
+    }
     let policy=input["Policy"].as_str().map(str::to_owned).unwrap_or_else(||json!({"Version":"2012-10-17","Id":"key-default-1","Statement":[{"Sid":"Enable IAM User Permissions","Effect":"Allow","Principal":{"AWS":format!("arn:{}:iam::{}:root",ctx.partition(),ctx.account)},"Action":"kms:*","Resource":"*"}]}).to_string());
     validate_policy(&policy)?;
     let mut tags = BTreeMap::new();
@@ -775,7 +832,7 @@ fn create_key(store: &Store, ctx: &Context, input: &Value) -> Result<Value, Erro
     let mut db = store.lock()?;
     let tx = db.transaction()?;
     remove_expired(&tx)?;
-    tx.execute("INSERT INTO kms_keys(id,account,region,metadata,material,policy,tags,rotation) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",params![id,ctx.account,ctx.region,metadata.to_string(),material,policy,serde_json::to_string(&tags)?,json!({"KeyRotationEnabled":false,"RotationPeriodInDays":365}).to_string()])?;
+    tx.execute("INSERT INTO kms_keys(id,account,region,metadata,material,policy,tags,rotation) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",params![multiregion::stored_id(ctx,&id),ctx.account,ctx.region,metadata.to_string(),material,policy,serde_json::to_string(&tags)?,json!({"KeyRotationEnabled":false,"RotationPeriodInDays":365}).to_string()])?;
     tx.commit()?;
     Ok(json!({"KeyMetadata":metadata}))
 }
