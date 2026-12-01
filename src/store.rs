@@ -916,6 +916,9 @@ impl Store {
                 document TEXT NOT NULL,
                 UNIQUE(account,region,name)
             );
+            CREATE INDEX IF NOT EXISTS secrets_deletion_date
+                ON secrets(json_extract(document,'$.DeletedDate'))
+                WHERE json_extract(document,'$.DeletedDate') IS NOT NULL;
             CREATE TABLE IF NOT EXISTS secret_versions (
                 arn TEXT NOT NULL REFERENCES secrets(arn) ON DELETE CASCADE,
                 id TEXT NOT NULL,

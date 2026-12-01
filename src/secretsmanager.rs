@@ -69,7 +69,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
     let mut db = store.lock()?;
     let tx = db.transaction()?;
     tx.execute(
-        "DELETE FROM secrets WHERE json_extract(document,'$.DeletedDate')<=?1",
+        "DELETE FROM secrets INDEXED BY secrets_deletion_date WHERE json_extract(document,'$.DeletedDate')<=?1",
         [now()],
     )?;
     let result = match action {

@@ -58,3 +58,28 @@ def test_history_reads_stages_and_pagination_survive_upgrade(emulator):
     assert api.describe_secret(SecretId=arn)['VersionIdsToStages'] == {old: ['AWSCURRENT'], current: ['AWSPREVIOUS']}
     process.kill(); process.wait(timeout=10); process, _, _ = emulator(executable=binary)
     assert api.get_secret_value(SecretId=arn)['SecretString'] == history[old]['SecretString']
+
+
+def test_indexed_deletion_cleanup_preserves_active_restored_and_future_secrets(emulator):
+    binary = os.environ.get('AWS_MOCK_SECRETS_BINARY')
+    process, endpoint, state = emulator(executable=binary)
+    api = client(endpoint, 'secretsmanager')
+    arns = {name: api.create_secret(Name=name, SecretString=name)['ARN']
+            for name in ['active', 'expired', 'future', 'restored']}
+    for name in ['expired', 'future', 'restored']:
+        api.delete_secret(SecretId=name, RecoveryWindowInDays=7)
+    api.restore_secret(SecretId='restored')
+    with sqlite3.connect(state) as db:
+        db.execute("UPDATE secrets SET document=json_set(document,'$.DeletedDate',1) WHERE arn=?", [arns['expired']])
+        db.execute('DROP INDEX IF EXISTS secrets_deletion_date')
+    process.kill(); process.wait(timeout=10); emulator(executable=binary)
+    assert api.get_secret_value(SecretId='active')['SecretString'] == 'active'
+    assert api.get_secret_value(SecretId='restored')['SecretString'] == 'restored'
+    error('ResourceNotFoundException', api.describe_secret, SecretId='expired')
+    error('InvalidRequestException', api.get_secret_value, SecretId='future')
+    assert {v['Name'] for v in api.list_secrets(IncludePlannedDeletion=True)['SecretList']} == {'active', 'future', 'restored'}
+    with sqlite3.connect(state) as db:
+        assert db.execute('SELECT count(*) FROM secret_versions WHERE arn=?', [arns['expired']]).fetchone()[0] == 0
+        assert db.execute('SELECT count(*) FROM secret_versions').fetchone()[0] == 3
+    api.restore_secret(SecretId='future')
+    assert api.get_secret_value(SecretId='future')['SecretString'] == 'future'
