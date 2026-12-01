@@ -100,6 +100,6 @@ aws-mock = { git = "https://github.com/kamilio/aws-emulated", default-features =
 
 ---
 
-Built for local development. Coverage is expanding; complete AWS or Floci parity is not yet claimed. Check the [service reference](docs/reference.md#implemented-coverage) for your stack's supported behavior and limits.
+Built for local development. **Full Floci compatibility is the target**, alongside independent services and native local workloads. Explore the [verified service coverage](docs/reference.md#implemented-coverage) to see what your stack can run today.
 
 [MIT license](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES.txt) · [Run the tests](docs/reference.md#tests) · [Upstream emulator research](docs/reference.md#amazons-emulator)
