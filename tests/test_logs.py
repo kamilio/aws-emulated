@@ -187,3 +187,21 @@ def test_log_group_pages_report_live_byte_and_filter_counts(emulator, name):
     matches = [group for page in api.get_paginator('describe_log_groups').paginate(logGroupNamePattern=name, PaginationConfig={'PageSize': 1}) for group in page['logGroups']]
     assert [v['logGroupName'] for v in matches] == names
     assert all(set(v) == {'logGroupName', 'creationTime', 'arn'} for v in matches)
+
+
+def test_log_batch_storage_failure_rolls_back_earlier_events_and_metadata(emulator, name):
+    import sqlite3
+    _, endpoint, database = emulator(); api = client(endpoint); setup(api, name)
+    now = int(time.time() * 1000)
+    api.put_log_events(logGroupName=name, logStreamName='app', logEvents=[{'timestamp': now - 10, 'message': 'original'}])
+    before = api.describe_log_streams(logGroupName=name)['logStreams']
+    with sqlite3.connect(database) as db:
+        db.execute("CREATE TRIGGER fail_batch BEFORE INSERT ON logs_events WHEN NEW.message='fail' BEGIN SELECT RAISE(FAIL,'injected batch failure'); END")
+    batch = [{'timestamp': now, 'message': text} for text in ['first', 'fail', 'last']]
+    with pytest.raises(ClientError, match='InternalError'):
+        api.put_log_events(logGroupName=name, logStreamName='app', logEvents=batch)
+    assert messages(api.get_log_events(logGroupName=name, logStreamName='app', startFromHead=True)) == ['original']
+    assert api.describe_log_streams(logGroupName=name)['logStreams'] == before
+    with sqlite3.connect(database) as db: db.execute('DROP TRIGGER fail_batch')
+    api.put_log_events(logGroupName=name, logStreamName='app', logEvents=batch)
+    assert messages(api.get_log_events(logGroupName=name, logStreamName='app', startFromHead=True)) == ['original', 'first', 'fail', 'last']
