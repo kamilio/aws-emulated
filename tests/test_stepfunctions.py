@@ -345,3 +345,35 @@ def test_execution_status_filters_validate_and_follow_transitions_after_restart(
         api.stop_execution(executionArn=execution)
     assert api.list_executions(stateMachineArn=arn, statusFilter='RUNNING')['executions'] == []
     assert {e['executionArn'] for e in api.list_executions(stateMachineArn=arn, statusFilter='ABORTED')['executions']} == set(executions)
+
+
+@pytest.mark.parametrize('resource',['sns:publish','aws-sdk:sns:publish','sns:publish.waitForTaskToken'])
+def test_sns_task_attributes_survive_delivery_and_filtering(emulator,resource):
+    _,endpoint,_=emulator();api,sns,sqs=client(endpoint),service(endpoint,'sns'),service(endpoint,'sqs')
+    topic=sns.create_topic(Name='attributes')['TopicArn']
+    raw_url,raw_arn=queue(sqs,'raw');filtered_url,filtered_arn=queue(sqs,'filtered')
+    sns.subscribe(TopicArn=topic,Protocol='sqs',Endpoint=raw_arn,Attributes={'RawMessageDelivery':'true'})
+    sns.subscribe(TopicArn=topic,Protocol='sqs',Endpoint=filtered_arn,Attributes={'FilterPolicy':json.dumps({'category':['orders'],'total':[{'numeric':['>=',2]}]})})
+    attrs={'category':{'DataType':'String','StringValue.$':'$.category'},'total':{'DataType':'Number','StringValue':'2.5'},'blob':{'DataType':'Binary','BinaryValue':'AP8='}}
+    params={'TopicArn':topic,'Message':'created','MessageAttributes':attrs}
+    callback=resource.endswith('.waitForTaskToken')
+    if callback:params['Message']={'token.$':'$$.Task.Token'}
+    arn=machine(api,{'Notify':{'Type':'Task','Resource':'arn:aws:states:::'+resource,'Parameters':params,'End':True}})['stateMachineArn']
+    execution=start(api,arn,{'category':'orders'})
+    delivered=messages(sqs,raw_url,wait=5);assert len(delivered)==1
+    assert delivered[0].get('MessageAttributes')=={'category':{'DataType':'String','StringValue':'orders'},'total':{'DataType':'Number','StringValue':'2.5'},'blob':{'DataType':'Binary','BinaryValue':b'\x00\xff'}}
+    filtered=messages(sqs,filtered_url,wait=5);assert len(filtered)==1
+    assert json.loads(filtered[0]['Body'])['MessageAttributes']=={'category':{'Type':'String','Value':'orders'},'total':{'Type':'Number','Value':'2.5'},'blob':{'Type':'Binary','Value':'AP8='}}
+    if callback:api.send_task_success(taskToken=json.loads(delivered[0]['Body'])['token'],output='true')
+    finished(api,execution)
+
+
+@pytest.mark.parametrize('attributes',[None,[],{'':{'DataType':'String','StringValue':'x'}},{'bad':{'DataType':'Number','StringValue':'NaN'}},{'bad':{'DataType':'Binary','BinaryValue':'not-base64'}},{'bad':'value'}])
+def test_sns_task_rejects_invalid_attributes_before_publishing(emulator,attributes):
+    _,endpoint,_=emulator();api,sns,sqs=client(endpoint),service(endpoint,'sns'),service(endpoint,'sqs')
+    topic=sns.create_topic(Name='invalid')['TopicArn'];url,queue_arn=queue(sqs,'invalid')
+    sns.subscribe(TopicArn=topic,Protocol='sqs',Endpoint=queue_arn,Attributes={'RawMessageDelivery':'true'})
+    arn=machine(api,{'Notify':{'Type':'Task','Resource':'arn:aws:states:::sns:publish','Parameters':{'TopicArn':topic,'Message':'must not arrive','MessageAttributes':attributes},'End':True}})['stateMachineArn']
+    result=finished(api,start(api,arn),status='FAILED')
+    assert result['error'].startswith('SNS.InvalidParameter'),result
+    assert messages(sqs,url,wait=1)==[]

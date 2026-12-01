@@ -1006,12 +1006,30 @@ fn validate_queue_arn(arn: &str, partition: &str) -> Result<(), Error> {
     Ok(())
 }
 fn message_attributes(input: &Value) -> Result<Value, Error> {
-    let members = members(input, "MessageAttributes.entry.")?;
-    let mut attributes = serde_json::Map::new();
-    for member in members.into_values() {
+    let mut values = match input.get("MessageAttributes") {
+        Some(value) => value
+            .as_object()
+            .cloned()
+            .ok_or_else(|| invalid("MessageAttributes must be an object"))?,
+        None => serde_json::Map::new(),
+    };
+    for member in members(input, "MessageAttributes.entry.")?.into_values() {
         let name = required(&member, "Name")?;
-        let kind = required(&member, "Value.DataType")?;
-        if name.len() > 256
+        let mut value = json!({"DataType":member["Value.DataType"]});
+        for field in ["StringValue", "BinaryValue"] {
+            if let Some(content) = member.get(format!("Value.{field}")) {
+                value[field] = content.clone();
+            }
+        }
+        if values.insert(name.into(), value).is_some() {
+            return Err(invalid("Duplicate message attribute name"));
+        }
+    }
+    let mut attributes = serde_json::Map::new();
+    for (name, value) in values {
+        let kind = required(&value, "DataType")?;
+        if name.is_empty()
+            || name.len() > 256
             || name.starts_with('.')
             || name.ends_with('.')
             || name.contains("..")
@@ -1026,17 +1044,17 @@ fn message_attributes(input: &Value) -> Result<Value, Error> {
         let mut attribute = json!({"DataType":kind});
         match kind {
             "String" => {
-                attribute["StringValue"] = json!(required(&member, "Value.StringValue")?);
+                attribute["StringValue"] = json!(required(&value, "StringValue")?);
             }
             "String.Array" => {
-                let value = required(&member, "Value.StringValue")?;
+                let value = required(&value, "StringValue")?;
                 if !parse_json(value)?.is_array() {
                     return Err(invalid("String.Array requires a JSON array"));
                 }
                 attribute["StringValue"] = json!(value);
             }
             "Number" => {
-                let value = required(&member, "Value.StringValue")?;
+                let value = required(&value, "StringValue")?;
                 if !value
                     .parse::<f64>()
                     .is_ok_and(|n| n.is_finite() && n.abs() <= 1e9)
@@ -1046,7 +1064,7 @@ fn message_attributes(input: &Value) -> Result<Value, Error> {
                 attribute["StringValue"] = json!(value);
             }
             "Binary" => {
-                let value = required(&member, "Value.BinaryValue")?;
+                let value = required(&value, "BinaryValue")?;
                 STANDARD
                     .decode(value)
                     .map_err(|_| invalid("Invalid binary message attribute"))?;
@@ -1054,9 +1072,7 @@ fn message_attributes(input: &Value) -> Result<Value, Error> {
             }
             _ => return Err(invalid("Invalid message attribute data type")),
         }
-        if attributes.insert(name.into(), attribute).is_some() {
-            return Err(invalid("Duplicate message attribute name"));
-        }
+        attributes.insert(name, attribute);
     }
     Ok(json!(attributes))
 }

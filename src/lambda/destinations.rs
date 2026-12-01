@@ -162,19 +162,12 @@ pub(super) fn dead_letter(
         }
         #[cfg(feature = "sns")]
         "sns" => {
-            let mut input = json!({"TopicArn":arn,"Message":String::from_utf8_lossy(_payload),"Subject":"Lambda"});
-            for (index, (name, value)) in _attributes
-                .as_object()
-                .expect("dead-letter attributes")
-                .iter()
-                .enumerate()
-            {
-                let prefix = format!("MessageAttributes.entry.{}", index + 1);
-                input[format!("{prefix}.Name")] = json!(name);
-                input[format!("{prefix}.Value.DataType")] = value["DataType"].clone();
-                input[format!("{prefix}.Value.StringValue")] = value["StringValue"].clone();
-            }
-            crate::sns::publish(_db, &_ctx, &input, _chain_depth)?;
+            crate::sns::publish(
+                _db,
+                &_ctx,
+                &json!({"TopicArn":arn,"Message":String::from_utf8_lossy(_payload),"Subject":"Lambda","MessageAttributes":_attributes}),
+                _chain_depth,
+            )?;
             Ok(())
         }
         _ => Err(Error::new(
