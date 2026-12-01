@@ -1063,7 +1063,8 @@ impl Store {
                 attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT,
                 FOREIGN KEY(account,region,name) REFERENCES cloudwatch_metric_streams(account,region,name) ON DELETE CASCADE
             );
-            CREATE INDEX IF NOT EXISTS cloudwatch_stream_records_due ON cloudwatch_stream_records(available,id);
+            DROP INDEX IF EXISTS cloudwatch_stream_records_due;
+            CREATE INDEX IF NOT EXISTS cloudwatch_stream_records_stream_due ON cloudwatch_stream_records(account,region,name,available,id);
             CREATE TABLE IF NOT EXISTS cloudwatch_dashboards (
                 account TEXT NOT NULL,
                 partition TEXT NOT NULL,

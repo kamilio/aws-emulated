@@ -153,8 +153,14 @@ pub fn deliver(store: &Store) -> Result<(), Error> {
     #[cfg(feature = "firehose")]
     {
         let mut db = store.lock()?;
+        // Seek into each running stream before loading payloads. A stopped stream's
+        // backlog must not be scanned on every tick; cap candidates per active stream.
         let rows = {
-            let mut statement=db.prepare("SELECT r.id,r.account,r.region,r.target,r.payload,r.attempts FROM cloudwatch_stream_records r JOIN cloudwatch_metric_streams s ON s.account=r.account AND s.region=r.region AND s.name=r.name WHERE r.available<=?1 AND json_extract(s.document,'$.State')='running' ORDER BY r.available,r.id LIMIT 100")?;
+            let mut statement=db.prepare("SELECT r.id,r.account,r.region,r.target,r.payload,r.attempts FROM cloudwatch_stream_records r WHERE r.id IN (
+                SELECT candidate.id FROM cloudwatch_metric_streams s JOIN cloudwatch_stream_records candidate ON candidate.id IN (
+                    SELECT id FROM cloudwatch_stream_records WHERE account=s.account AND region=s.region AND name=s.name AND available<=?1 ORDER BY available,id LIMIT 100
+                ) WHERE json_extract(s.document,'$.State')='running' ORDER BY candidate.available,candidate.id LIMIT 100
+            ) ORDER BY r.available,r.id")?;
             statement
                 .query_map([now()], |r| {
                     Ok((
