@@ -66,6 +66,9 @@ pub async fn handle(
     } else {
         Some(app.store.ec2_operations.lock().await)
     };
+    if templates::handles(action) {
+        return templates::handle(app, ctx, action, input).await;
+    }
     control(app, ctx, action, input)
 }
 
@@ -309,7 +312,6 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
         action if nat::handles(action) => nat::control(&tx, ctx, action, input),
         action if addresses::handles(action) => addresses::control(&tx, ctx, action, input),
         action if acls::handles(action) => acls::control(&tx, ctx, action, input),
-        action if templates::handles(action) => templates::control(&tx, ctx, action, input),
         "DescribeAccountAttributes" => {
             let names = values(input, "AttributeName");
             if names

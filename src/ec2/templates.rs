@@ -123,12 +123,23 @@ fn merge(mut base: Value, overrides: &Value) -> Value {
     );
     base
 }
-fn validate_data(db: &Connection, ctx: &Context, data: &Value) -> Result<(), Error> {
+fn validate_data(
+    db: &Connection,
+    ctx: &Context,
+    data: &Value,
+    resolved_alias: Option<(&str, &str)>,
+) -> Result<(), Error> {
     if let Some(image) = data["ImageId"]
         .as_str()
         .filter(|image| image.starts_with("resolve:ssm:"))
     {
-        resolve_image(db, ctx, image)?;
+        if let Some((alias, id)) = resolved_alias.filter(|(alias, _)| *alias == image) {
+            if !aws_mock::ec2_catalog::image_available(db, ctx, id)? {
+                return Err(invalid_alias(alias.trim_start_matches("resolve:ssm:")));
+            }
+        } else {
+            resolve_image(db, ctx, image)?;
+        }
     }
     for (key, _) in data.as_object().expect("launch data") {
         if key
@@ -339,8 +350,43 @@ fn remember(attrs: &mut Value, action: &str, input: &Value, result: &Value) {
         attrs["tokens"][format!("{action}:{token}")] = json!({"request":input,"result":result});
     }
 }
-pub(super) fn control(
-    db: &Connection,
+fn create_retry(db: &Connection, ctx: &Context, input: &Value) -> Result<Option<Value>, Error> {
+    let name = required(input, "LaunchTemplateName")?;
+    if !(3..=128).contains(&name.len())
+        || !name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"().-/_".contains(&c))
+    {
+        return Err(invalid("Invalid LaunchTemplateName"));
+    }
+    for existing in list(db, ctx, KIND)? {
+        let attrs = attributes(db, ctx, text(&existing, "launchTemplateId"))?;
+        if let Some(result) = retry(&attrs, "CreateLaunchTemplate", input)? {
+            return Ok(Some(result));
+        }
+        if existing["launchTemplateName"] == name {
+            return Err(Error::new(
+                "InvalidLaunchTemplateName.AlreadyExistsException",
+                "Launch template name already exists",
+            ));
+        }
+    }
+    retry(&json!({}), "CreateLaunchTemplate", input)?;
+    Ok(None)
+}
+
+fn version_data(template: &Value, attrs: &Value, input: &Value) -> Result<Value, Error> {
+    let base = if let Some(source) = input["SourceVersion"].as_str() {
+        version(attrs, number(template, source)?)?["data"].clone()
+    } else {
+        json!({})
+    };
+    let data = merge(base, &prefixed(input, "LaunchTemplateData."));
+    Ok(data)
+}
+
+pub(super) async fn handle(
+    app: &App,
     ctx: &Context,
     action: &str,
     input: &Value,
@@ -358,6 +404,83 @@ pub(super) fn control(
     {
         return Err(invalid("VersionDescription exceeds 255 bytes"));
     }
+    // EC2's caller holds the mutation lock for writes, but no database lock is
+    // held across a remote SSM request. DescribeImages remains available to SSM.
+    let mut resolved = None;
+    if !cfg!(feature = "ssm") && app.services.is_some() {
+        if matches!(
+            action,
+            "CreateLaunchTemplate" | "CreateLaunchTemplateVersion"
+        ) {
+            let data = {
+                let db = app.store.lock()?;
+                if action == "CreateLaunchTemplate" {
+                    if let Some(result) = create_retry(&db, ctx, input)? {
+                        return Ok(result);
+                    }
+                    prefixed(input, "LaunchTemplateData.")
+                } else {
+                    let template = select(&db, ctx, input)?;
+                    let attrs = attributes(&db, ctx, text(&template, "launchTemplateId"))?;
+                    if let Some(result) = retry(&attrs, action, input)? {
+                        return Ok(result);
+                    }
+                    version_data(&template, &attrs, input)?
+                }
+            };
+            if let Some(alias) = data["ImageId"]
+                .as_str()
+                .filter(|image| image.starts_with("resolve:ssm:"))
+            {
+                resolved = Some((
+                    alias.to_owned(),
+                    resolve_image_discovered(app, ctx, alias).await?,
+                ));
+            }
+        } else if action == "DescribeLaunchTemplateVersions" && resolve_alias {
+            let mut result = {
+                let db = app.store.lock()?;
+                control(&db, ctx, action, input, false, None)?
+            };
+            for version in result["launchTemplateVersionSet"]
+                .as_array_mut()
+                .expect("versions")
+            {
+                if let Some(image) = version["launchTemplateData"]["imageId"].as_str() {
+                    match resolve_image_discovered(app, ctx, image).await {
+                        Ok(image) => version["launchTemplateData"]["imageId"] = json!(image),
+                        Err(error) if error.code == "SsmInvalidParameter" => {}
+                        Err(error) => return Err(error),
+                    }
+                }
+            }
+            return Ok(result);
+        }
+    }
+    let mut db = app.store.lock()?;
+    let tx = db.transaction()?;
+    let result = control(
+        &tx,
+        ctx,
+        action,
+        input,
+        resolve_alias,
+        resolved
+            .as_ref()
+            .map(|(alias, id)| (alias.as_str(), id.as_str())),
+    )?;
+    tx.commit()?;
+    Ok(result)
+}
+
+fn control(
+    db: &Connection,
+    ctx: &Context,
+    action: &str,
+    input: &Value,
+    resolve_alias: bool,
+    resolved_alias: Option<(&str, &str)>,
+) -> Result<Value, Error> {
     if action == "DescribeLaunchTemplates" {
         let mut rows = selected(db, ctx, KIND, "LaunchTemplateId", input)?;
         let names = values(input, "LaunchTemplateName");
@@ -370,29 +493,12 @@ pub(super) fn control(
         return page(rows, input, "launchTemplates");
     }
     if action == "CreateLaunchTemplate" {
+        if let Some(result) = create_retry(db, ctx, input)? {
+            return Ok(result);
+        }
         let name = required(input, "LaunchTemplateName")?;
-        if !(3..=128).contains(&name.len())
-            || !name
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || b"().-/_".contains(&c))
-        {
-            return Err(invalid("Invalid LaunchTemplateName"));
-        }
-        for existing in list(db, ctx, KIND)? {
-            let attrs = attributes(db, ctx, text(&existing, "launchTemplateId"))?;
-            if let Some(result) = retry(&attrs, action, input)? {
-                return Ok(result);
-            }
-            if existing["launchTemplateName"] == name {
-                return Err(Error::new(
-                    "InvalidLaunchTemplateName.AlreadyExistsException",
-                    "Launch template name already exists",
-                ));
-            }
-        }
-        retry(&json!({}), action, input)?;
         let data = prefixed(input, "LaunchTemplateData.");
-        validate_data(db, ctx, &data)?;
+        validate_data(db, ctx, &data, resolved_alias)?;
         let now = chrono::Utc::now().to_rfc3339();
         let caller = ctx
             .identity
@@ -431,13 +537,8 @@ pub(super) fn control(
     }
     let result = match action {
         "CreateLaunchTemplateVersion" => {
-            let base = if let Some(source) = input["SourceVersion"].as_str() {
-                version(&attrs, number(&template, source)?)?["data"].clone()
-            } else {
-                json!({})
-            };
-            let data = merge(base, &prefixed(input, "LaunchTemplateData."));
-            validate_data(db, ctx, &data)?;
+            let data = version_data(&template, &attrs, input)?;
+            validate_data(db, ctx, &data, resolved_alias)?;
             let n = attrs["lastVersion"].as_u64().unwrap_or(0) + 1;
             if attrs["versions"].as_object().expect("versions").len() >= 10000 {
                 return Err(Error::new(
@@ -615,49 +716,95 @@ pub(crate) fn resolve(
     ))
 }
 
+fn invalid_alias(name: &str) -> Error {
+    Error::new(
+        "SsmInvalidParameter",
+        format!("The following aliases are invalid: {name}"),
+    )
+}
+
+fn alias_error(name: &str, error: Error) -> Error {
+    if matches!(
+        error.code.as_str(),
+        "ParameterNotFound" | "ParameterVersionNotFound" | "ValidationException"
+    ) {
+        invalid_alias(name)
+    } else {
+        error
+    }
+}
+
+fn parameter_image(
+    db: &Connection,
+    ctx: &Context,
+    name: &str,
+    parameter: &Value,
+) -> Result<String, Error> {
+    let public = parameter["ARN"]
+        .as_str()
+        .is_some_and(|arn| arn.contains("::parameter/aws/service/"));
+    if parameter["Type"] != "String" || (!public && parameter["DataType"] != "aws:ec2:image") {
+        return Err(invalid_alias(name));
+    }
+    let id = parameter["Value"]
+        .as_str()
+        .ok_or_else(|| invalid_alias(name))?;
+    if !aws_mock::ec2_catalog::image_available(db, ctx, id)? {
+        return Err(invalid_alias(name));
+    }
+    Ok(id.into())
+}
+
 /// Resolve an AMI parameter without modifying the saved template or caller request.
 pub(super) fn resolve_image(db: &Connection, ctx: &Context, image: &str) -> Result<String, Error> {
     let Some(name) = image.strip_prefix("resolve:ssm:") else {
         return Ok(image.into());
     };
+    if name.starts_with("/aws/reference/secretsmanager/") {
+        return Err(invalid_alias(name));
+    }
     #[cfg(feature = "ssm")]
     {
-        let invalid_alias = || {
-            Error::new(
-                "SsmInvalidParameter",
-                format!("The following aliases are invalid: {name}"),
-            )
-        };
-        if name.starts_with("/aws/reference/secretsmanager/") {
-            return Err(invalid_alias());
-        }
-        let parameter = aws_mock::ssm::get_parameter(db, ctx, name, false).map_err(|error| {
-            if matches!(
-                error.code.as_str(),
-                "ParameterNotFound" | "ParameterVersionNotFound" | "ValidationException"
-            ) {
-                invalid_alias()
-            } else {
-                error
-            }
-        })?;
-        let public = parameter["ARN"]
-            .as_str()
-            .is_some_and(|arn| arn.contains("::parameter/aws/service/"));
-        if parameter["Type"] != "String" || (!public && parameter["DataType"] != "aws:ec2:image") {
-            return Err(invalid_alias());
-        }
-        let id = parameter["Value"].as_str().ok_or_else(invalid_alias)?;
-        if !aws_mock::ec2_catalog::image_available(db, ctx, id)? {
-            return Err(invalid_alias());
-        }
-        Ok(id.into())
+        let parameter = aws_mock::ssm::get_parameter(db, ctx, name, false)
+            .map_err(|error| alias_error(name, error))?;
+        parameter_image(db, ctx, name, &parameter)
     }
     #[cfg(not(feature = "ssm"))]
     {
-        let _ = (db, ctx, name);
+        let _ = (db, ctx);
         Err(Error::unsupported(
             "EC2 AMI parameter resolution requires the SSM module",
         ))
     }
+}
+
+pub(super) async fn resolve_image_discovered(
+    app: &App,
+    ctx: &Context,
+    image: &str,
+) -> Result<String, Error> {
+    if cfg!(feature = "ssm") || app.services.is_none() {
+        let db = app.store.lock()?;
+        return resolve_image(&db, ctx, image);
+    }
+    let Some(name) = image.strip_prefix("resolve:ssm:") else {
+        return Ok(image.into());
+    };
+    if name.starts_with("/aws/reference/secretsmanager/") {
+        return Err(invalid_alias(name));
+    }
+    let result = app
+        .services
+        .as_ref()
+        .expect("discovery checked")
+        .json(
+            ctx,
+            "ssm",
+            "AmazonSSM.GetParameter",
+            &json!({"Name":name,"WithDecryption":false}),
+        )
+        .await
+        .map_err(|error| alias_error(name, error))?;
+    let db = app.store.lock()?;
+    parameter_image(&db, ctx, name, &result["Parameter"])
 }

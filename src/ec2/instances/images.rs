@@ -410,9 +410,8 @@ fn describe(app: &App, db: &Connection, ctx: &Context, input: &Value) -> Result<
     Ok(result)
 }
 
-pub(super) fn launch(
+pub(super) async fn launch(
     app: &App,
-    db: &Connection,
     ctx: &Context,
     mut input: Value,
 ) -> Result<(Value, Value), Error> {
@@ -423,14 +422,18 @@ pub(super) fn launch(
             "An AMI parameter name is required",
         ));
     }
-    let resolved = super::super::templates::resolve_image(db, ctx, requested).map_err(|error| {
-        if error.code == "SsmInvalidParameter" {
-            missing("image", requested)
-        } else {
-            error
-        }
-    })?;
+    let resolved = super::super::templates::resolve_image_discovered(app, ctx, requested)
+        .await
+        .map_err(|error| {
+            if error.code == "SsmInvalidParameter" {
+                missing("image", requested)
+            } else {
+                error
+            }
+        })?;
     input["ImageId"] = json!(resolved);
+    let db = app.store.lock()?;
+    let db = &*db;
     let image = get(app, db, ctx, required(&input, "ImageId")?)?;
     if db.query_row("SELECT EXISTS(SELECT 1 FROM ec2_resources WHERE account=?1 AND region=?2 AND kind='image' AND id=?3 AND json_extract(attributes,'$.runtime')='eks')",params![ctx.account,ctx.region,image["imageId"].as_str()],|r|r.get::<_,bool>(0))? {
         return Err(Error::unsupported("Managed EKS images cannot be launched as QEMU guests"));

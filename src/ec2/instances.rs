@@ -67,10 +67,9 @@ impl Instances {
                 return Err("Duplicate EC2 image mapping".into());
             }
         }
-        #[cfg(feature = "ssm")]
         {
             // Runtime mappings are process configuration, not persistent AWS resources.
-            // Share their IDs with transactional SSM image validation.
+            // Share their IDs with SSM image validation and alias resolution.
             let db = store.lock()?;
             db.execute_batch("CREATE TEMP TABLE ec2_mapped_images(id TEXT PRIMARY KEY)")?;
             for id in mapped.keys() {
@@ -592,10 +591,7 @@ async fn run(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<Value, Erro
         }
         super::templates::resolve(&db, ctx, input)?
     };
-    let (resolved, image_settings) = {
-        let db = app.store.lock()?;
-        images::launch(app, &db, ctx, resolved)?
-    };
+    let (resolved, image_settings) = images::launch(app, ctx, resolved).await?;
     let input = &resolved;
     let image = required(input, "ImageId")?;
     if input["MinCount"].as_str() != Some("1") || input["MaxCount"].as_str() != Some("1") {

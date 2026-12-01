@@ -803,7 +803,6 @@ pub fn load(db: &Connection, ctx: &Context, kind: &str, id: &str) -> Result<Valu
     Ok(value)
 }
 /// Whether a configured local image or an available registered AMI exists.
-#[cfg(feature = "ssm")]
 pub fn image_available(db: &Connection, ctx: &Context, id: &str) -> Result<bool, Error> {
     if !id.strip_prefix("ami-").is_some_and(|suffix| {
         matches!(suffix.len(), 8 | 17) && suffix.bytes().all(|b| b.is_ascii_hexdigit())

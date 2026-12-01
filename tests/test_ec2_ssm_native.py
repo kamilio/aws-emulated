@@ -12,11 +12,11 @@ from test_ebs_attachments import network
 from test_autoscaling import client as scaling_client, wait_for
 
 
-def start(emulator, vm_tools, executable=None):
+def start(emulator, vm_tools, executable=None, arguments=()):
     qemu,qemu_img,image=vm_tools
     amazon=Path(os.environ.get('AWS_MOCK_TEST_AMAZON_LINUX_IMAGE','.tools/images/al2023-kvm-2023.12.20261127.0-kernel-6.1-x86_64.xfs.gpt.qcow2')).resolve()
     if not amazon.is_file():pytest.skip('Requires the Amazon Linux 2023 x86_64 KVM image')
-    return emulator('--qemu',qemu,'--qemu-img',qemu_img,'--ec2-image',f'{AMI}={image}','--ec2-image',f'{PUBLIC_AMI}={amazon}',executable=executable or os.environ.get('AWS_MOCK_AMI_SSM_BINARY'))
+    return emulator('--qemu',qemu,'--qemu-img',qemu_img,'--ec2-image',f'{AMI}={image}','--ec2-image',f'{PUBLIC_AMI}={amazon}',*arguments,executable=executable or os.environ.get('AWS_MOCK_AMI_SSM_BINARY'))
 
 
 def script():
