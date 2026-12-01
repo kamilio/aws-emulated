@@ -34,7 +34,7 @@ def test_terraform_external_key_import_expiration_updates_replacement_restart_an
         return {key: value['value'] for key, value in json.loads(subprocess.check_output([terraform, 'output', '-json'], cwd=work)).items()}
     def encrypt():
         ciphertext = api.encrypt(KeyId='alias/terraform-import', Plaintext=b'Terraform imported material')['CiphertextBlob']
-        assert AESGCM(material).decrypt(ciphertext[20:32], ciphertext[32:], b'{}') == b'Terraform imported material'
+        assert AESGCM(material).decrypt(ciphertext[52:64], ciphertext[64:], ciphertext[:52] + b'{}') == b'Terraform imported material'
         return ciphertext
     run('init', '-lockfile=readonly'); run('apply', '-auto-approve')
     first = outputs(); ciphertext = encrypt()

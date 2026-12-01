@@ -43,8 +43,14 @@ fn external(key: &Key) -> Result<(), Error> {
 
 fn key_id(input: &Value) -> Result<&str, Error> {
     let id = required(input, "KeyId")?;
-    if id.is_empty() || id.len() > 2048 || id.starts_with("alias/") || id.contains(":alias/") {
-        return Err(validation("Import operations require a key ID or key ARN"));
+    if id.is_empty() || id.len() > 2048 {
+        return Err(validation("KeyId must contain 1 to 2048 characters"));
+    }
+    if id.starts_with("alias/") || id.contains(":alias/") {
+        return Err(Error::new(
+            "InvalidArnException",
+            "Import operations require a key ID or key ARN",
+        ));
     }
     Ok(id)
 }

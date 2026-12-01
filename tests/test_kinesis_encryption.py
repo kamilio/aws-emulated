@@ -48,7 +48,7 @@ def test_key_changes_stop_restart_and_ciphertext_at_rest(emulator):
         assert stored[0] == (values[0], None) and stored[3] == (values[3], None)
         assert [row[1] for row in stored[1:3]] == [first['Arn'], second['Arn']]
         for row, value in zip(stored[1:3], values[1:3]):
-            assert row[0] != value and value not in row[0] and row[0].startswith(b'AMK1')
+            assert row[0] != value and value not in row[0] and row[0].startswith(b'AMK2')
     process.terminate(); process.wait(timeout=10); start(emulator)
     kms.delete_alias(AliasName='alias/events')
     page = records(api, result['ShardId'])

@@ -53,7 +53,7 @@ def test_symmetric_import_tokens_crypto_reimport_disabled_and_restart(emulator):
     assert_error('KMSInvalidStateException', api.encrypt, KeyId=key['KeyId'], Plaintext=b'pending')
     api.create_alias(AliasName='alias/import', TargetKeyId=key['KeyId'])
     for alias in ['alias/import', api.list_aliases()['Aliases'][0]['AliasArn']]:
-        assert_error('ValidationException', api.get_parameters_for_import, KeyId=alias,
+        assert_error('InvalidArnException', api.get_parameters_for_import, KeyId=alias,
             WrappingAlgorithm='RSAES_OAEP_SHA_256', WrappingKeySpec='RSA_2048')
     first = parameters(api, key['Arn'])
     second = parameters(api, key['KeyId'], 'RSAES_OAEP_SHA_1', 'RSA_3072')
@@ -71,7 +71,7 @@ def test_symmetric_import_tokens_crypto_reimport_disabled_and_restart(emulator):
         assert import_material(api, key['Arn'], material, params, algorithm)['KeyMaterialId'] == fingerprint
     context = {'tenant': 'local'}
     ciphertext = api.encrypt(KeyId='alias/import', Plaintext=b'external secret', EncryptionContext=context)['CiphertextBlob']
-    assert AESGCM(material).decrypt(ciphertext[20:32], ciphertext[32:], b'{"tenant":"local"}') == b'external secret'
+    assert AESGCM(material).decrypt(ciphertext[52:64], ciphertext[64:], ciphertext[:52] + b'{"tenant":"local"}') == b'external secret'
     api.disable_key(KeyId=key['KeyId'])
     import_material(api, key['KeyId'], material, first)
     assert api.describe_key(KeyId=key['KeyId'])['KeyMetadata']['KeyState'] == 'Disabled'
@@ -117,7 +117,7 @@ def test_symmetric_and_hmac_exact_material_lengths_and_independent_output(emulat
         assert result['Mac'] == hmac.digest(material, b'imported MAC', 'sha' + bits)
     else:
         ciphertext = api.encrypt(KeyId=key, Plaintext=b'imported AES')['CiphertextBlob']
-        assert AESGCM(material).decrypt(ciphertext[20:32], ciphertext[32:], b'{}') == b'imported AES'
+        assert AESGCM(material).decrypt(ciphertext[52:64], ciphertext[64:], ciphertext[:52] + b'{}') == b'imported AES'
 
 
 @pytest.mark.parametrize('spec,curve,algorithm,wrap,spec_wrap', [

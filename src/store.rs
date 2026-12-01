@@ -836,6 +836,16 @@ impl Store {
                 rotation TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS kms_keys_expiring ON kms_keys(json_extract(metadata,'$.DeletionDate')) WHERE json_extract(metadata,'$.KeyState')='PendingDeletion';
+            CREATE TABLE IF NOT EXISTS kms_key_materials (
+                key_id TEXT NOT NULL REFERENCES kms_keys(id) ON DELETE CASCADE,
+                sequence INTEGER NOT NULL,
+                material_id TEXT NOT NULL,
+                material BLOB NOT NULL,
+                rotated REAL,
+                rotation_type TEXT,
+                PRIMARY KEY(key_id,sequence),
+                UNIQUE(key_id,material_id)
+            );
             CREATE TABLE IF NOT EXISTS kms_imported_material (
                 key_id TEXT PRIMARY KEY REFERENCES kms_keys(id) ON DELETE CASCADE,
                 material_id TEXT NOT NULL

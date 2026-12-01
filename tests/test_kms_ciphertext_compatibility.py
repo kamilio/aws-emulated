@@ -30,8 +30,8 @@ def test_existing_symmetric_envelopes_remain_interoperable_after_crypto_dispatch
         api.decrypt(KeyId=target['KeyId'], CiphertextBlob=legacy, EncryptionContext=context)
     moved = api.re_encrypt(CiphertextBlob=legacy, SourceKeyId='alias/legacy', SourceEncryptionContext=context,
         DestinationKeyId=target['Arn'], DestinationEncryptionContext={'new': 'context'})['CiphertextBlob']
-    assert moved[:20] == b'AMK1' + uuid.UUID(target['KeyId']).bytes
-    assert AESGCM(materials[target['KeyId']]).decrypt(moved[20:32], moved[32:], b'{"new":"context"}') == plaintext
+    assert moved[:20] == b'AMK2' + uuid.UUID(target['KeyId']).bytes
+    assert AESGCM(materials[target['KeyId']]).decrypt(moved[52:64], moved[64:], moved[:52] + b'{"new":"context"}') == plaintext
     api.update_alias(AliasName='alias/legacy', TargetKeyId=target['KeyId'])
     process.kill(); process.wait(timeout=10); emulator(executable=binary)
     assert api.decrypt(CiphertextBlob=legacy, EncryptionContext=context)['Plaintext'] == plaintext

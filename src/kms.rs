@@ -6,6 +6,7 @@ mod grants;
 mod import;
 mod mac;
 mod mldsa;
+mod rotation;
 mod signing;
 mod sm2;
 use crate::{Context, Error, Store};
@@ -140,6 +141,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
     let tx = db.transaction()?;
     remove_expired(&tx)?;
     let result = match action {
+        "RotateKeyOnDemand" | "ListKeyRotations" => rotation::handle(&tx, ctx, action, input)?,
         "CreateGrant" | "ListGrants" | "ListRetirableGrants" | "RevokeGrant" | "RetireGrant" => {
             grants::handle(&tx, ctx, action, input)?
         }
@@ -529,7 +531,16 @@ fn encrypt(
     }
     usable(key)?;
     symmetric(key)?;
-    let aad = encryption_context(context)?;
+    // Authenticate the key and backing-material identities as well as caller context.
+    let mut result = b"AMK2".to_vec();
+    result.extend_from_slice(
+        uuid::Uuid::parse_str(&key.id)
+            .map_err(|_| Error::internal("Invalid stored key ID"))?
+            .as_bytes(),
+    );
+    result.extend_from_slice(&rotation::fingerprint(&key.id, &key.material));
+    let mut aad = result.clone();
+    aad.extend(encryption_context(context)?);
     let cipher = Aes256Gcm::new_from_slice(&key.material)
         .map_err(|_| Error::internal("Invalid stored key material"))?;
     let nonce = Aes256Gcm::generate_nonce(&mut OsRng);
@@ -542,14 +553,6 @@ fn encrypt(
             },
         )
         .map_err(|_| Error::internal("Encryption failed"))?;
-    // The blob is opaque to AWS clients. Its local version and key identifier
-    // allow decryption without requiring KeyId, just as the KMS API permits.
-    let mut result = b"AMK1".to_vec();
-    result.extend_from_slice(
-        uuid::Uuid::parse_str(&key.id)
-            .map_err(|_| Error::internal("Invalid stored key ID"))?
-            .as_bytes(),
-    );
     result.extend_from_slice(&nonce);
     result.extend(ciphertext);
     Ok(result)
@@ -576,13 +579,15 @@ fn decryption_key(
             "Ciphertext or encryption context is invalid",
         )
     };
-    if blob.len() < 48 || !blob.starts_with(b"AMK1") {
+    if !((blob.starts_with(b"AMK1") && blob.len() >= 48)
+        || (blob.starts_with(b"AMK2") && blob.len() >= 80))
+    {
         return Err(invalid());
     }
     let id = uuid::Uuid::from_slice(&blob[4..20])
         .map_err(|_| invalid())?
         .to_string();
-    let key = load(db, ctx, &id)?;
+    let mut key = load(db, ctx, &id)?;
     if let Some(hint) = hint
         && load(db, ctx, hint)?.id != id
     {
@@ -591,6 +596,8 @@ fn decryption_key(
             "The ciphertext was encrypted with another key",
         ));
     }
+    usable(&key)?;
+    rotation::select_material(db, &mut key, blob)?;
     Ok(key)
 }
 
@@ -611,16 +618,24 @@ fn decrypt_payload(
             "Ciphertext or encryption context is invalid",
         )
     };
-    let aad = encryption_context(context)?;
+    let mut aad = if blob.starts_with(b"AMK2") {
+        blob[..52].to_vec()
+    } else {
+        Vec::new()
+    };
+    aad.extend(encryption_context(context)?);
     let cipher = Aes256Gcm::new_from_slice(&key.material)
         .map_err(|_| Error::internal("Invalid stored key material"))?;
     // decryption_key has already checked the envelope's header and minimum length.
-    let nonce: [u8; 12] = blob[20..32].try_into().map_err(|_| invalid())?;
+    let offset = if blob.starts_with(b"AMK2") { 52 } else { 20 };
+    let nonce: [u8; 12] = blob[offset..offset + 12]
+        .try_into()
+        .map_err(|_| invalid())?;
     cipher
         .decrypt(
             &nonce.into(),
             Payload {
-                msg: &blob[32..],
+                msg: &blob[offset + 12..],
                 aad: &aad,
             },
         )
