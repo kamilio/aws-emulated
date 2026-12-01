@@ -130,3 +130,69 @@ fn legacy_ed25519_private_key_encoding_still_signs_after_restart() {
     drop(store);
     std::fs::remove_dir_all(directory).unwrap();
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn embedded_grants_upgrade_existing_keys_and_rollback_failed_token_storage() {
+    let directory = std::env::current_dir()
+        .unwrap()
+        .join(".work")
+        .join(format!("kms-grants-router-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let database = directory.join("state.sqlite");
+    let store = aws_mock::Store::open(&database).unwrap();
+    let ctx = aws_mock::Context::from_request(&Default::default(), &"/".parse().unwrap(), "");
+    let existing =
+        aws_mock::kms::handle(&store, &ctx, "CreateKey", &json!({})).unwrap()["KeyMetadata"]
+            .clone();
+    drop(store);
+    let db = rusqlite::Connection::open(&database).unwrap();
+    // Older KMS databases have keys and aliases but no grant tables.
+    db.execute_batch("DROP TABLE kms_grant_tokens; DROP TABLE kms_grants;")
+        .unwrap();
+    let router = aws_mock::kms::router(&database).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    assert_eq!(
+        request(address, "DescribeKey", json!({"KeyId":existing["KeyId"]})).await["KeyMetadata"],
+        existing
+    );
+    let input = json!({"KeyId":existing["Arn"],"Name":"embedded","GranteePrincipal":"arn:aws:iam::000000000000:role/application","Operations":["Decrypt"]});
+    let first = request(address, "CreateGrant", input.clone()).await;
+    server.abort();
+    assert!(server.await.unwrap_err().is_cancelled());
+    let store = aws_mock::Store::open(&database).unwrap();
+    db.execute_batch("CREATE TRIGGER reject_grant_token BEFORE INSERT ON kms_grant_tokens BEGIN SELECT RAISE(ABORT,'token storage failed'); END;").unwrap();
+    let mut distinct = input.clone();
+    distinct["Name"] = json!("failed");
+    assert!(aws_mock::kms::handle(&store, &ctx, "CreateGrant", &distinct).is_err());
+    assert!(aws_mock::kms::handle(&store, &ctx, "CreateGrant", &input).is_err());
+    assert_eq!(
+        db.query_row("SELECT COUNT(*) FROM kms_grants", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        db.query_row("SELECT COUNT(*) FROM kms_grant_tokens", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    aws_mock::kms::handle(
+        &store,
+        &ctx,
+        "RetireGrant",
+        &json!({"GrantToken":first["GrantToken"]}),
+    )
+    .unwrap();
+    assert_eq!(
+        db.query_row("SELECT COUNT(*) FROM kms_grant_tokens", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    drop(store);
+    drop(db);
+    std::fs::remove_dir_all(directory).unwrap();
+}

@@ -844,7 +844,23 @@ impl Store {
                 created REAL NOT NULL,
                 modified REAL NOT NULL,
                 PRIMARY KEY(account,region,name)
-            );",
+            );
+            CREATE TABLE IF NOT EXISTS kms_grants (
+                id TEXT PRIMARY KEY,
+                key_id TEXT NOT NULL REFERENCES kms_keys(id) ON DELETE CASCADE,
+                account TEXT NOT NULL,
+                region TEXT NOT NULL,
+                document TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS kms_grants_by_key ON kms_grants(key_id,account,region,id);
+            CREATE INDEX IF NOT EXISTS kms_grants_by_grantee ON kms_grants(account,region,key_id,json_extract(document,'$.GranteePrincipal'),id);
+            CREATE INDEX IF NOT EXISTS kms_grants_by_retiring ON kms_grants(account,region,json_extract(document,'$.RetiringPrincipal'),id);
+            CREATE INDEX IF NOT EXISTS kms_grants_by_retiring_service ON kms_grants(account,region,json_extract(document,'$.RetiringServicePrincipal'),id);
+            CREATE TABLE IF NOT EXISTS kms_grant_tokens (
+                token TEXT PRIMARY KEY,
+                grant_id TEXT NOT NULL REFERENCES kms_grants(id) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS kms_grant_tokens_by_grant ON kms_grant_tokens(grant_id);",
         )?;
         #[cfg(feature = "cognito")]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS cognito_resources (

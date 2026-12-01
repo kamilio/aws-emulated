@@ -1,6 +1,7 @@
 //! Persistent KMS keys and local AWS-compatible cryptographic operations.
 mod data_key_pair;
 mod encryption;
+mod grants;
 mod mac;
 mod signing;
 use crate::{Context, Error, Store};
@@ -109,6 +110,9 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
     let tx = db.transaction()?;
     remove_expired(&tx)?;
     let result = match action {
+        "CreateGrant" | "ListGrants" | "ListRetirableGrants" | "RevokeGrant" | "RetireGrant" => {
+            grants::handle(&tx, ctx, action, input)?
+        }
         "GenerateRandom" => {
             if input.get("CustomKeyStoreId").is_some() {
                 return Err(Error::unsupported("KMS custom key stores"));
@@ -413,7 +417,6 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                     input,
                     50,
                 )?,
-                "ListGrants" => json!({"Grants":[],"Truncated":false}),
                 _ => return Err(Error::unsupported(action)),
             }
         }
@@ -740,8 +743,7 @@ fn create_key(store: &Store, ctx: &Context, input: &Value) -> Result<Value, Erro
         random(size)?
     } else if signing || asymmetric_encryption {
         if signing {
-            metadata["SigningAlgorithms"] =
-                json!(signing::algorithms(spec).expect("signing spec"));
+            metadata["SigningAlgorithms"] = json!(signing::algorithms(spec).expect("signing spec"));
         } else {
             metadata["EncryptionAlgorithms"] = json!(encryption::ALGORITHMS);
         }
