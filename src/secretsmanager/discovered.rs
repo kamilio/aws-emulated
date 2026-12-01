@@ -1,5 +1,7 @@
 use super::*;
 use crate::discovery::Discovery;
+pub(super) mod replication;
+use super::replication as local_replication;
 
 /// Use discovered KMS for secret values when KMS is not compiled locally.
 /// Explicitly selected local KMS remains authoritative for combined deployments.
@@ -14,9 +16,17 @@ pub async fn handle(
         return super::handle(store, ctx, action, input);
     }
     let services = services.expect("discovery checked");
-    match action {
+    let mut result = match action {
         "CreateSecret" | "PutSecretValue" | "UpdateSecret" => {
-            write(store, ctx, action, input, services).await
+            write(store, ctx, action, input, services)
+                .await
+                .map_err(|error| {
+                    if error.code == "ServiceDisabled" {
+                        Error::new("EncryptionFailure", error.message)
+                    } else {
+                        error
+                    }
+                })
         }
         "GetSecretValue" => get(store, ctx, input, services).await,
         "BatchGetSecretValue" => {
@@ -46,8 +56,40 @@ pub async fn handle(
             }
             Ok(result)
         }
-        _ => super::handle(store, ctx, action, input),
+        _ => super::handle_inner(store, ctx, action, input, true),
+    }?;
+    if matches!(
+        action,
+        "CreateSecret"
+            | "PutSecretValue"
+            | "UpdateSecret"
+            | "ReplicateSecretToRegions"
+            | "UpdateSecretVersionStage"
+            | "TagResource"
+            | "UntagResource"
+            | "PutResourcePolicy"
+            | "DeleteResourcePolicy"
+    ) {
+        let arn = if let Some(arn) = result["ARN"].as_str() {
+            arn.to_owned()
+        } else {
+            let db = store.lock()?;
+            required(&load(&db, ctx, required(input, "SecretId")?)?, "ARN")?.to_owned()
+        };
+        replication::flush(store, ctx, &arn, services).await?;
+        if result.get("ReplicationStatus").is_some() {
+            let db = store.lock()?;
+            if let Some(status) = load(&db, ctx, &arn)?.get("ReplicationStatus") {
+                result["ReplicationStatus"] = status.clone();
+            } else {
+                result
+                    .as_object_mut()
+                    .expect("secret response")
+                    .remove("ReplicationStatus");
+            }
+        }
     }
+    Ok(result)
 }
 
 async fn get(
@@ -139,7 +181,7 @@ fn same_payload(left: &Value, right: &Value) -> bool {
 
 fn write_allowed(secret: &Value) -> Result<(), Error> {
     active(secret)?;
-    replication::writable(secret)?;
+    local_replication::writable(secret)?;
     if let Some(owner) = secret["OwningService"].as_str() {
         return Err(Error::new(
             "InvalidRequestException",
@@ -158,7 +200,13 @@ async fn resolve_key(ctx: &Context, id: &Value, services: &Discovery) -> Result<
     let result = services
         .json(ctx, "kms", "TrentService.DescribeKey", &json!({"KeyId":id}))
         .await
-        .map_err(|error| Error::new("EncryptionFailure", error.message))?;
+        .map_err(|error| {
+            if error.code == "ServiceDisabled" {
+                error
+            } else {
+                Error::new("EncryptionFailure", error.message)
+            }
+        })?;
     let key = &result["KeyMetadata"];
     if key["KeySpec"] != "SYMMETRIC_DEFAULT"
         || key["KeyUsage"] != "ENCRYPT_DECRYPT"
@@ -403,9 +451,10 @@ async fn write(
         }
         if fresh && input.get("AddReplicaRegions").is_some() {
             result["ReplicationStatus"] =
-                replication::add(&tx, ctx, &mut secret, input)?["ReplicationStatus"].clone();
+                local_replication::add(&tx, ctx, &mut secret, input, true)?["ReplicationStatus"]
+                    .clone();
         } else if !create {
-            replication::synchronize(&tx, ctx, &mut secret)?;
+            local_replication::synchronize(&tx, ctx, &mut secret, true)?;
         }
         tx.commit()?;
         return Ok(result);

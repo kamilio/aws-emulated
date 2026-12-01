@@ -536,6 +536,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         })
     };
+    #[cfg(feature = "secretsmanager")]
+    let secret_replication = {
+        let app = Arc::downgrade(&app);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                let Some(app) = app.upgrade() else { break };
+                if let Err(error) = secretsmanager::deliver_replication(&app.store, app.services.as_ref()).await {
+                    tracing::warn!(%error, "Secret replication will retry");
+                }
+            }
+        })
+    };
     #[cfg(feature = "logs")]
     let log_subscriptions = {
         let app = Arc::downgrade(&app);
@@ -1066,6 +1081,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         native_log_delivery.abort();
         let _ = native_log_delivery.await;
+    }
+    #[cfg(feature = "secretsmanager")]
+    {
+        secret_replication.abort();
+        let _ = secret_replication.await;
     }
     #[cfg(feature = "logs")]
     {

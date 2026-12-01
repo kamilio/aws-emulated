@@ -996,6 +996,14 @@ impl Store {
                 document TEXT NOT NULL,
                 PRIMARY KEY(arn,id)
             );
+            CREATE TABLE IF NOT EXISTS secret_replication_jobs (
+                arn TEXT NOT NULL REFERENCES secrets(arn) ON DELETE CASCADE,
+                region TEXT NOT NULL,
+                generation TEXT NOT NULL,
+                overwrite INTEGER NOT NULL,
+                available REAL NOT NULL,
+                PRIMARY KEY(arn,region)
+            );
             CREATE INDEX IF NOT EXISTS secret_versions_labeled
                 ON secret_versions(arn,id,json_extract(document,'$.VersionStages'))
                 WHERE json_array_length(document,'$.VersionStages')>0;",

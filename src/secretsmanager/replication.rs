@@ -10,7 +10,7 @@ pub(super) fn writable(secret: &Value) -> Result<(), Error> {
     Ok(())
 }
 
-fn target_context(ctx: &Context, region: &str) -> Result<Context, Error> {
+pub(super) fn target_context(ctx: &Context, region: &str) -> Result<Context, Error> {
     let parts: Vec<_> = region.split('-').collect();
     let target = Context {
         region: region.into(),
@@ -39,7 +39,7 @@ fn target_context(ctx: &Context, region: &str) -> Result<Context, Error> {
     Ok(target)
 }
 
-fn regional_arn(secret: &Value, region: &str) -> Result<String, Error> {
+pub(super) fn regional_arn(secret: &Value, region: &str) -> Result<String, Error> {
     let mut parts: Vec<_> = required(secret, "ARN")?.splitn(6, ':').collect();
     parts[3] = region;
     Ok(parts.join(":"))
@@ -50,6 +50,7 @@ pub(super) fn add(
     ctx: &Context,
     secret: &mut Value,
     input: &Value,
+    deferred: bool,
 ) -> Result<Value, Error> {
     writable(secret)?;
     active(secret)?;
@@ -86,7 +87,11 @@ pub(super) fn add(
     for target in targets {
         let region = required(target, "Region")?;
         statuses.retain(|row| row["Region"] != region);
-        statuses.push(copy_status(db, ctx, secret, target, overwrite)?);
+        statuses.push(if deferred {
+            enqueue(db, secret, target, Some(overwrite))?
+        } else {
+            copy_status(db, ctx, secret, target, overwrite)?
+        });
     }
     statuses.sort_by(|a, b| a["Region"].as_str().cmp(&b["Region"].as_str()));
     secret["ReplicationStatus"] = json!(statuses);
@@ -97,7 +102,7 @@ pub(super) fn add(
     Ok(result)
 }
 
-fn copy_status(
+pub(super) fn copy_status(
     db: &Connection,
     ctx: &Context,
     source: &Value,
@@ -124,6 +129,10 @@ fn copy_status(
             status["StatusMessage"] = json!(error.message);
         }
     }
+    db.execute(
+        "DELETE FROM secret_replication_jobs WHERE arn=?1 AND region=?2",
+        params![required(source, "ARN")?, required(target, "Region")?],
+    )?;
     Ok(status)
 }
 
@@ -141,56 +150,10 @@ fn copy(
         Err(error) if error.code == "ResourceNotFoundException" => None,
         Err(error) => return Err(error),
     };
-    if existing
-        .as_ref()
-        .is_some_and(|secret| secret.get("OwningService").is_some())
-    {
-        return Err(Error::new(
-            "InvalidRequestException",
-            "A service-managed secret cannot be overwritten by replication",
-        ));
-    }
-    if existing
-        .as_ref()
-        .is_some_and(|old| old["ARN"] != arn || old["PrimaryRegion"] != ctx.region)
-        && !overwrite
-    {
-        return Err(Error::new(
-            "ResourceExistsException",
-            "An unrelated secret already exists in the replica region",
-        ));
-    }
-    let same_replica = existing.as_ref().is_some_and(|old| {
-        old["ARN"] == arn && old["PrimaryRegion"] == ctx.region
-    });
-    // A force overwrite is explicit; the savepoint protects the replaced data on any failure.
-    if let Some(old) = &existing {
-        if old["ARN"] != arn {
-            db.execute("DELETE FROM secrets WHERE arn=?1", [required(old, "ARN")?])?;
-        }
-    }
-    let mut replica = source.clone();
-    for field in [
-        "ReplicationStatus",
-        "KmsKeyId",
-        "LastAccessedDate",
-        "VersionIdsToStages",
-    ] {
-        replica.as_object_mut().expect("secret").remove(field);
-    }
-    replica["ARN"] = json!(arn);
-    replica["PrimaryRegion"] = json!(ctx.region);
-    if let Some(accessed) = existing
-        .as_ref()
-        .and_then(|old| old.get("LastAccessedDate"))
-    {
-        replica["LastAccessedDate"] = accessed.clone();
-    }
-    if let Some(key) = target["KmsKeyId"].as_str() {
+    let same_replica = check_target(ctx, &arn, existing.as_ref(), overwrite)?;
+    let mut replica = replica_metadata(ctx, source, &arn, existing.as_ref());
+    if let Some(key) = replica_key(source, target) {
         replica["KmsKeyId"] = json!(resolve_key(db, &target_ctx, key)?);
-    } else if source.get("KmsKeyId").is_some() {
-        // Never copy an encrypted source into plaintext when the target key is omitted.
-        replica["KmsKeyId"] = json!(resolve_key(db, &target_ctx, "alias/aws/secretsmanager")?);
     }
     let mut values = versions(db, required(source, "ARN")?)?;
     let previous = versions(db, &arn)?;
@@ -202,15 +165,23 @@ fn copy(
         let plaintext = if old.is_some_and(|old| old["KmsKeyId"] == replica["KmsKeyId"]) {
             None
         } else {
-            Some(match read_value(db, ctx, required(source, "ARN")?, id, version) {
-                Ok(value) => value,
-                Err(error) if error.code == "DecryptionFailure" && old.is_some() => {
-                    // A retired source key need not strand a value that was
-                    // already copied under an accessible regional key.
-                    read_value(db, &target_ctx, &arn, id, old.expect("existing replica version"))?
-                }
-                Err(error) => return Err(error),
-            })
+            Some(
+                match read_value(db, ctx, required(source, "ARN")?, id, version) {
+                    Ok(value) => value,
+                    Err(error) if error.code == "DecryptionFailure" && old.is_some() => {
+                        // A retired source key need not strand a value that was
+                        // already copied under an accessible regional key.
+                        read_value(
+                            db,
+                            &target_ctx,
+                            &arn,
+                            id,
+                            old.expect("existing replica version"),
+                        )?
+                    }
+                    Err(error) => return Err(error),
+                },
+            )
         };
         let payload = plaintext.as_ref().or(old).expect("replica payload");
         for field in ["SecretString", "SecretBinary", "KmsCiphertext", "KmsKeyId"] {
@@ -219,7 +190,10 @@ fn copy(
                 version[field] = value.clone();
             }
         }
-        version.as_object_mut().expect("version").remove("LastAccessedDate");
+        version
+            .as_object_mut()
+            .expect("version")
+            .remove("LastAccessedDate");
         if let Some(accessed) = old.and_then(|old| old.get("LastAccessedDate")) {
             version["LastAccessedDate"] = accessed.clone();
         }
@@ -227,8 +201,87 @@ fn copy(
             encrypt_value(db, &target_ctx, &replica, id, version)?;
         }
     }
-    db.execute("INSERT INTO secrets(arn,account,region,name,document) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(arn) DO UPDATE SET document=excluded.document",params![arn,ctx.account,target_ctx.region,required(source,"Name")?,replica.to_string()])?;
-    save_versions(db, &arn, &values)?;
+    store_replica(
+        db,
+        &target_ctx,
+        &replica,
+        &values,
+        existing.as_ref(),
+        &previous,
+    )
+}
+
+pub(super) fn check_target(
+    ctx: &Context,
+    arn: &str,
+    existing: Option<&Value>,
+    overwrite: bool,
+) -> Result<bool, Error> {
+    if existing.is_some_and(|secret| secret.get("OwningService").is_some()) {
+        return Err(Error::new(
+            "InvalidRequestException",
+            "A service-managed secret cannot be overwritten by replication",
+        ));
+    }
+    let same = existing.is_some_and(|old| old["ARN"] == arn && old["PrimaryRegion"] == ctx.region);
+    if existing.is_some() && !same && !overwrite {
+        return Err(Error::new(
+            "ResourceExistsException",
+            "An unrelated secret already exists in the replica region",
+        ));
+    }
+    Ok(same)
+}
+
+pub(super) fn replica_metadata(
+    ctx: &Context,
+    source: &Value,
+    arn: &str,
+    existing: Option<&Value>,
+) -> Value {
+    let mut replica = source.clone();
+    for field in [
+        "ReplicationStatus",
+        "KmsKeyId",
+        "LastAccessedDate",
+        "VersionIdsToStages",
+    ] {
+        replica.as_object_mut().expect("secret").remove(field);
+    }
+    replica["ARN"] = json!(arn);
+    replica["PrimaryRegion"] = json!(ctx.region);
+    if let Some(accessed) = existing.and_then(|old| old.get("LastAccessedDate")) {
+        replica["LastAccessedDate"] = accessed.clone();
+    }
+    replica
+}
+
+pub(super) fn replica_key<'a>(source: &Value, target: &'a Value) -> Option<&'a str> {
+    target["KmsKeyId"]
+        .as_str()
+        .or_else(|| source.get("KmsKeyId").map(|_| "alias/aws/secretsmanager"))
+}
+
+pub(super) fn store_replica(
+    db: &Connection,
+    ctx: &Context,
+    replica: &Value,
+    values: &BTreeMap<String, Value>,
+    existing: Option<&Value>,
+    previous: &BTreeMap<String, Value>,
+) -> Result<(), Error> {
+    let arn = required(replica, "ARN")?;
+    // The caller's transaction/savepoint also protects explicitly overwritten secrets.
+    if let Some(old) = existing
+        && old["ARN"] != arn
+    {
+        db.execute("DELETE FROM secrets WHERE arn=?1", [required(old, "ARN")?])?;
+    }
+    // A promoted secret can have its own pending copies before a force overwrite.
+    // Becoming a replica cancels those copies, including any remote work in flight.
+    db.execute("DELETE FROM secret_replication_jobs WHERE arn=?1", [arn])?;
+    db.execute("INSERT INTO secrets(arn,account,region,name,document) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(arn) DO UPDATE SET document=excluded.document",params![arn,ctx.account,ctx.region,required(replica,"Name")?,replica.to_string()])?;
+    save_versions(db, arn, values)?;
     for id in previous.keys().filter(|id| !values.contains_key(*id)) {
         db.execute(
             "DELETE FROM secret_versions WHERE arn=?1 AND id=?2",
@@ -238,13 +291,52 @@ fn copy(
     Ok(())
 }
 
-pub(super) fn synchronize(db: &Connection, ctx: &Context, secret: &mut Value) -> Result<(), Error> {
+fn enqueue(
+    db: &Connection,
+    source: &Value,
+    target: &Value,
+    overwrite: Option<bool>,
+) -> Result<Value, Error> {
+    let arn = required(source, "ARN")?;
+    let region = required(target, "Region")?;
+    let overwrite = match overwrite {
+        Some(value) => value,
+        None => db
+            .query_row(
+                "SELECT overwrite FROM secret_replication_jobs WHERE arn=?1 AND region=?2",
+                params![arn, region],
+                |row| row.get::<_, bool>(0),
+            )
+            .optional()?
+            .unwrap_or(false),
+    };
+    // Let the initiating request finish first; interrupted work becomes eligible
+    // for the recovery worker after five seconds.
+    db.execute("INSERT INTO secret_replication_jobs(arn,region,generation,overwrite,available) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(arn,region) DO UPDATE SET generation=excluded.generation,overwrite=excluded.overwrite,available=excluded.available", params![arn,region,uuid::Uuid::new_v4().to_string(),overwrite,now()+5.0])?;
+    let mut status =
+        json!({"Region":region,"Status":"InProgress","StatusMessage":"Replication is pending."});
+    if let Some(key) = target.get("KmsKeyId") {
+        status["KmsKeyId"] = key.clone();
+    }
+    Ok(status)
+}
+
+pub(super) fn synchronize(
+    db: &Connection,
+    ctx: &Context,
+    secret: &mut Value,
+    deferred: bool,
+) -> Result<(), Error> {
     let Some(mut statuses) = secret["ReplicationStatus"].as_array().cloned() else {
         return Ok(());
     };
     for status in &mut statuses {
-        if status["Status"] == "InSync" {
-            *status = copy_status(db, ctx, secret, status, false)?;
+        if matches!(status["Status"].as_str(), Some("InSync" | "InProgress")) {
+            *status = if deferred {
+                enqueue(db, secret, status, None)?
+            } else {
+                copy_status(db, ctx, secret, status, false)?
+            };
         }
     }
     secret["ReplicationStatus"] = json!(statuses);
@@ -278,6 +370,10 @@ pub(super) fn remove(
         let region = region.as_str().expect("validated region");
         let arn = regional_arn(secret, region)?;
         db.execute(
+            "DELETE FROM secret_replication_jobs WHERE arn=?1 AND region=?2",
+            params![required(secret, "ARN")?, region],
+        )?;
+        db.execute(
             "DELETE FROM secrets WHERE arn=?1 AND json_extract(document,'$.PrimaryRegion')=?2",
             params![arn, ctx.region],
         )?;
@@ -300,6 +396,10 @@ pub(super) fn promote(db: &Connection, ctx: &Context, secret: &mut Value) -> Res
         ..ctx.clone()
     };
     let primary_arn = regional_arn(secret, region)?;
+    db.execute(
+        "DELETE FROM secret_replication_jobs WHERE arn=?1 AND region=?2",
+        params![primary_arn, ctx.region],
+    )?;
     match load(db, &primary_ctx, &primary_arn) {
         Ok(mut primary) => {
             if let Some(statuses) = primary["ReplicationStatus"].as_array_mut() {

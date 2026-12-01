@@ -4,6 +4,8 @@ mod batch;
 mod discovered;
 #[cfg(feature = "discovery")]
 pub use discovered::handle as handle_discovered;
+#[cfg(feature = "discovery")]
+pub use discovered::replication::deliver as deliver_replication;
 mod password;
 mod policy;
 mod replication;
@@ -63,6 +65,16 @@ pub fn router(
 
 /// Handle a Secrets Manager JSON action within the selected local account and region.
 pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
+    handle_inner(store, ctx, action, input, false)
+}
+
+fn handle_inner(
+    store: &Store,
+    ctx: &Context,
+    action: &str,
+    input: &Value,
+    deferred: bool,
+) -> Result<Value, Error> {
     if action == "GetRandomPassword" {
         return password::generate(input);
     }
@@ -116,7 +128,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                     identity(&secret)
                 };
             if input.get("AddReplicaRegions").is_some() {
-                let replication = replication::add(&tx, ctx, &mut secret, input)?;
+                let replication = replication::add(&tx, ctx, &mut secret, input, deferred)?;
                 result["ReplicationStatus"] = replication["ReplicationStatus"].clone();
             }
             result
@@ -223,7 +235,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                 replication::writable(&secret)?;
             }
             let result = match action {
-                "ReplicateSecretToRegions" => replication::add(&tx, ctx, &mut secret, input)?,
+                "ReplicateSecretToRegions" => replication::add(&tx, ctx, &mut secret, input, deferred)?,
                 "RemoveRegionsFromReplication" => {
                     replication::remove(&tx, ctx, &mut secret, input)?
                 }
@@ -504,7 +516,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                     | "PutResourcePolicy"
                     | "DeleteResourcePolicy"
             ) {
-                replication::synchronize(&tx, ctx, &mut secret)?;
+                replication::synchronize(&tx, ctx, &mut secret, deferred)?;
             }
             result
         }
