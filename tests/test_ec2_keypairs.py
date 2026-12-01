@@ -244,3 +244,62 @@ def test_puttygen_reads_generated_key_and_rejects_tampering(api, tmp_path, kind,
     rejected = subprocess.run([puttygen,str(ppk),'-O','private-openssh-new','-o',str(tmp_path/'invalid')],capture_output=True,text=True,timeout=10)
     assert rejected.returncode != 0 and 'MAC' in rejected.stderr
     ec2.delete_key_pair(KeyName=name)
+
+
+def test_named_reads_keep_filters_selectors_scope_and_restart_in_large_catalog(api, emulator, keys):
+    import json
+    client, process, database, binary = api; ec2 = client()
+    created = [ec2.import_key_pair(KeyName=name,PublicKeyMaterial=public_key(keys['ed25519'])) for name in ['selected-a','selected-b']]
+    ids = [key['KeyPairId'] for key in created]
+    ec2.create_tags(Resources=[ids[0]],Tags=[{'Key':'select','Value':'yes'}])
+    with sqlite3.connect(database) as db:
+        document = json.loads(db.execute("SELECT document FROM ec2_resources WHERE id=?",(ids[0],)).fetchone()[0])
+        for n in range(1000):
+            row = dict(document,keyPairId=f'key-{n:017x}',keyName=f'unrelated-{n}')
+            db.execute("INSERT INTO ec2_resources(account,region,kind,id,document) VALUES ('123456789012','us-east-1','key-pair',?,?)",(row['keyPairId'],json.dumps(row)))
+    def check():
+        rows = ec2.describe_key_pairs(KeyNames=['selected-b','selected-a','selected-b'])['KeyPairs']
+        assert [row['KeyPairId'] for row in rows] == sorted(ids)
+        rows = ec2.describe_key_pairs(KeyNames=['selected-a','selected-b'],Filters=[{'Name':'tag:select','Values':['yes']}])['KeyPairs']
+        assert [row['KeyPairId'] for row in rows] == [ids[0]]
+        assert ec2.describe_key_pairs(KeyNames=['selected-a'],KeyPairIds=[ids[1]])['KeyPairs'] == []
+        assert [row['KeyPairId'] for row in ec2.describe_key_pairs(KeyNames=['selected-a'],KeyPairIds=ids)['KeyPairs']] == [ids[0]]
+        for arguments in [dict(KeyNames=['selected-a','absent']), dict(KeyNames=['absent'],KeyPairIds=[ids[0]]),dict(KeyNames=['selected-a'],KeyPairIds=['key-fffffffffffffffff'])]:
+            with pytest.raises(ClientError) as error: ec2.describe_key_pairs(**arguments)
+            assert error.value.response['Error']['Code'] == 'InvalidKeyPair.NotFound'
+    check()
+    for other in [client(account='999999999999'),client(region='us-west-2')]:
+        with pytest.raises(ClientError) as error: other.describe_key_pairs(KeyNames=['selected-a'])
+        assert error.value.response['Error']['Code'] == 'InvalidKeyPair.NotFound'
+        other.import_key_pair(KeyName='selected-a',PublicKeyMaterial=public_key(keys['rsa']))
+        assert other.describe_key_pairs(KeyNames=['selected-a'],IncludePublicKey=True)['KeyPairs'][0]['PublicKey'].encode() == public_key(keys['rsa'])
+    # Existing databases acquire the name index without replacing their keys.
+    process.terminate(); process.wait(timeout=10)
+    with sqlite3.connect(database) as db: db.execute('DROP INDEX ec2_keys_by_name')
+    emulator(executable=binary); check()
+    with sqlite3.connect(database) as db:
+        assert db.execute("SELECT 1 FROM sqlite_master WHERE type='index' AND name='ec2_keys_by_name'").fetchone()
+    ec2.delete_key_pair(KeyName='selected-a')
+    ec2.import_key_pair(KeyName='selected-a',PublicKeyMaterial=public_key(keys['rsa']))
+    assert ec2.describe_key_pairs(KeyNames=['selected-a'],IncludePublicKey=True)['KeyPairs'][0]['PublicKey'].encode() == public_key(keys['rsa'])
+
+
+@pytest.mark.parametrize('kind', ['rsa','ed25519'])
+def test_concurrent_creates_keep_one_private_key_and_validate_duplicates(api, kind, name):
+    from threading import Barrier
+    client, _, _, _ = api; ec2 = client(); ready = Barrier(6)
+    def create(_):
+        ready.wait(timeout=10)
+        try: return ec2.create_key_pair(KeyName=name,KeyType=kind,KeyFormat='ppk')
+        except ClientError as error:
+            assert error.response['Error']['Code'] == 'InvalidKeyPair.Duplicate'
+    with ThreadPoolExecutor(max_workers=6) as pool: results = list(pool.map(create,range(6)))
+    created = [result for result in results if result is not None]; assert len(created) == 1
+    private = load_ppk(created[0]['KeyMaterial'].encode(),name)
+    before = ec2.describe_key_pairs(KeyNames=[name],IncludePublicKey=True)['KeyPairs'][0]
+    assert before['PublicKey'].encode() == public_key(private)
+    for arguments, code in [({},'InvalidKeyPair.Duplicate'),({'KeyType':'invalid'},'InvalidParameterValue'),({'KeyFormat':'invalid'},'InvalidParameterValue')]:
+        with pytest.raises(ClientError) as error: ec2.create_key_pair(KeyName=name,**arguments)
+        assert error.value.response['Error']['Code'] == code
+    assert ec2.describe_key_pairs(KeyNames=[name],IncludePublicKey=True)['KeyPairs'] == [before]
+    ec2.delete_key_pair(KeyName=name)

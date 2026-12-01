@@ -12,7 +12,8 @@ from test_ec2_keypair_guests import ssh, wait_ssh
 from test_instances import AMI, ec2_client, vm_tools
 
 
-def test_terraform_key_pair_import_replacement_rotation_ssh_and_restart(emulator, vm_tools, tmp_path):
+@pytest.mark.parametrize('version', ['6.70.0', '5.100.0', '6.74.0'])
+def test_terraform_key_pair_import_replacement_rotation_ssh_and_restart(emulator, vm_tools, tmp_path, version):
     terraform = shutil.which('terraform') or str(Path('.tools/terraform').resolve())
     if not Path(terraform).is_file() or not shutil.which('ssh'): pytest.skip('Terraform and OpenSSH are required')
     qemu, qemu_img, image = vm_tools
@@ -21,6 +22,9 @@ def test_terraform_key_pair_import_replacement_rotation_ssh_and_restart(emulator
     api = ec2_client(endpoint)
     work = tmp_path/'terraform'
     shutil.copytree('tests/terraform/key-pair', work, ignore=shutil.ignore_patterns('.terraform', 'terraform.tfstate*'))
+    if version != '6.70.0':
+        main = work/'main.tf'; main.write_text(main.read_text().replace('= 6.70.0', '= '+version))
+        shutil.copyfile(Path('tests/terraform/provider-compatibility')/(version+'.lock.hcl'),work/'.terraform.lock.hcl')
     key = ed25519.Ed25519PrivateKey.generate()
     private = tmp_path/'identity'; private.write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.OpenSSH, serialization.NoEncryption())); private.chmod(0o600)
     variables = {'endpoint':endpoint, 'public_key':public_key(key).decode()}

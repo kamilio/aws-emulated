@@ -1561,7 +1561,12 @@ fn selected(
     input: &Value,
 ) -> Result<Vec<Value>, Error> {
     let ids = values(input, id_prefix);
-    let mut rows = if ids.is_empty() {
+    let names = if kind == "key-pair" { values(input, "KeyName") } else { Vec::new() };
+    let mut rows = if ids.is_empty() && !names.is_empty() {
+        let mut rows = names.iter().map(|name| keypairs::by_name(db, ctx, name)).collect::<Result<Vec<_>, _>>()?;
+        rows.sort_by(|a, b| text(a, "keyPairId").cmp(text(b, "keyPairId")));
+        rows
+    } else if ids.is_empty() {
         list(db, ctx, kind)?
     } else if kind == "egress-only-internet-gateway" {
         list(db, ctx, kind)?

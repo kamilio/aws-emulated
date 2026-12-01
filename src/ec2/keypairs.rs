@@ -16,10 +16,23 @@ pub(super) fn handles(action: &str) -> bool {
 }
 
 pub(super) fn by_name(db: &Connection, ctx: &Context, name: &str) -> Result<Value, Error> {
-    list(db, ctx, "key-pair")?
-        .into_iter()
-        .find(|key| key["keyName"] == name)
-        .ok_or_else(|| missing("key-pair", name))
+    let document: Option<String> = db.query_row(
+        "SELECT document FROM ec2_resources WHERE account=?1 AND region=?2 AND kind='key-pair' AND json_extract(document,'$.keyName')=?3 ORDER BY id LIMIT 1",
+        params![ctx.account, ctx.region, name], |row| row.get(0),
+    ).optional()?;
+    Ok(serde_json::from_str(&document.ok_or_else(|| missing("key-pair", name))?)?)
+}
+
+fn check_name_available(db: &Connection, ctx: &Context, name: &str) -> Result<(), Error> {
+    let exists: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM ec2_resources WHERE account=?1 AND region=?2 AND kind='key-pair' AND json_extract(document,'$.keyName')=?3)",
+        params![ctx.account, ctx.region, name], |row| row.get(0),
+    )?;
+    if exists {
+        Err(Error::new("InvalidKeyPair.Duplicate", "A key pair with that name already exists"))
+    } else {
+        Ok(())
+    }
 }
 
 pub(super) async fn handle(
@@ -31,8 +44,20 @@ pub(super) async fn handle(
     let material = if matches!(action, "CreateKeyPair" | "ImportKeyPair") {
         let name = required(input, "KeyName")?;
         validate_name(name)?;
-        let input = input.clone();
         let create = action == "CreateKeyPair";
+        if create {
+            if !matches!(input["KeyFormat"].as_str().unwrap_or("pem"), "pem" | "ppk") {
+                return Err(invalid("KeyFormat must be pem or ppk"));
+            }
+            if !matches!(input["KeyType"].as_str().unwrap_or("rsa"), "rsa" | "ed25519") {
+                return Err(invalid("KeyType must be rsa or ed25519"));
+            }
+            // Avoid generating an RSA key for an already occupied name. Release the
+            // database before CPU work, then check again in the write transaction.
+            let db = app.store.lock()?;
+            check_name_available(&db, ctx, name)?;
+        }
+        let input = input.clone();
         Some(
             tokio::task::spawn_blocking(move || {
                 if create {
@@ -52,15 +77,7 @@ pub(super) async fn handle(
     let result = match action {
         "CreateKeyPair" | "ImportKeyPair" => {
             let name = required(input, "KeyName")?;
-            if list(&tx, ctx, "key-pair")?
-                .iter()
-                .any(|v| v["keyName"] == name)
-            {
-                return Err(Error::new(
-                    "InvalidKeyPair.Duplicate",
-                    "A key pair with that name already exists",
-                ));
-            }
+            check_name_available(&tx, ctx, name)?;
             let (public, fingerprint, private) = material.expect("key material");
             let id = new_id("key");
             let mut key = json!({"keyPairId":id,"keyName":name,"keyType":if matches!(public.key_data(),KeyData::Rsa(_)){"rsa"}else{"ed25519"},"keyFingerprint":fingerprint,"publicKey":public.to_openssh().map_err(crypto_error)?,"createTime":chrono::Utc::now().to_rfc3339(),"tagSet":tags(input,"key-pair")?});
@@ -206,9 +223,6 @@ fn rsa_public(key: &rsa::RsaPublicKey) -> Result<PublicKey, Error> {
 }
 fn generate(input: &Value) -> Result<(PublicKey, String, Option<String>), Error> {
     let format = input["KeyFormat"].as_str().unwrap_or("pem");
-    if !matches!(format, "pem" | "ppk") {
-        return Err(invalid("KeyFormat must be pem or ppk"));
-    }
     match input["KeyType"].as_str().unwrap_or("rsa") {
         "rsa" => {
             let mut key =
