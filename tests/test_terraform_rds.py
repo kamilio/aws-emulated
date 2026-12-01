@@ -43,5 +43,5 @@ def test_terraform_rds_groups_update_reset_import_restart_destroy(emulator, tmp_
     assert 'No changes' in run('plan', '-detailed-exitcode', *variables)
     run('destroy', '-auto-approve', *variables)
     assert api.describe_db_subnet_groups()['DBSubnetGroups'] == []
-    assert [g['DBParameterGroupName'] for g in api.describe_db_parameter_groups()['DBParameterGroups']] == ['default.postgres16']
+    assert [g['DBParameterGroupName'] for g in api.describe_db_parameter_groups()['DBParameterGroups']] == ['default.postgres16', 'default.postgres19']
     assert client(endpoint, 'ec2').describe_subnets(Filters=[{'Name':'default-for-az','Values':['false']}])['Subnets'] == []
