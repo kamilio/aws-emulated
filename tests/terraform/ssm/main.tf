@@ -4,6 +4,10 @@ terraform {
     aws = { source = "hashicorp/aws", version = "= 6.70.0" }
   }
 }
+variable "service_endpoints" {
+  type    = map(string)
+  default = {}
+}
 variable "endpoint" {
   type    = string
   default = "http://127.0.0.1:4566"
@@ -24,9 +28,9 @@ provider "aws" {
   skip_metadata_api_check     = true
   skip_requesting_account_id  = true
   endpoints {
-    ssm = var.endpoint
-    kms = var.endpoint
-    sts = var.endpoint
+    ssm = lookup(var.service_endpoints, "ssm", var.endpoint)
+    kms = lookup(var.service_endpoints, "kms", var.endpoint)
+    sts = lookup(var.service_endpoints, "sts", var.endpoint)
   }
   default_tags { tags = { Environment = "local" } }
 }

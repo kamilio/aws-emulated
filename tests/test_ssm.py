@@ -206,7 +206,7 @@ def test_default_secure_string_key_is_persistent_shared_and_protected(emulator):
     if "kms" not in requests.get(endpoint + "/health", timeout=5).json()["services"]:
         pytest.skip("KMS feature is required")
     kms, ssm = client(endpoint, "kms"), client(endpoint)
-    assert kms.list_keys()["Keys"] == []
+    catalog = {key["KeyId"] for key in kms.list_keys()["Keys"]}
     ssm.put_parameter(Name="/default-secret", Type="SecureString", Value="managed-key-secret")
     key = kms.describe_key(KeyId="alias/aws/ssm")["KeyMetadata"]
     assert key["KeyManager"] == "AWS"
@@ -215,7 +215,8 @@ def test_default_secure_string_key_is_persistent_shared_and_protected(emulator):
     alias = kms.list_aliases(KeyId=key["KeyId"])["Aliases"][0]
     for index, identifier in enumerate((alias["AliasName"], alias["AliasArn"])):
         ssm.put_parameter(Name=f"/explicit-default-{index}", Type="SecureString", KeyId=identifier, Value="same-key")
-    assert len(kms.list_keys()["Keys"]) == 1
+    assert {key["KeyId"] for key in kms.list_keys()["Keys"]} == catalog
+    assert key["KeyId"] in catalog
     assert ssm.get_parameter_history(Name="/default-secret")["Parameters"][0]["KeyId"] == "alias/aws/ssm"
     with sqlite3.connect(database) as db:
         assert all("managed-key-secret" not in row[0] for row in db.execute("SELECT document FROM ssm_versions"))
@@ -247,15 +248,19 @@ def test_default_secure_string_key_is_persistent_shared_and_protected(emulator):
 
 
 def test_default_parameter_keys_are_isolated_and_concurrent_creation_is_atomic(emulator):
-    _, endpoint, _ = emulator()
+    _, endpoint, database = emulator()
     if "kms" not in requests.get(endpoint + "/health", timeout=5).json()["services"]:
         pytest.skip("KMS feature is required")
     ssm = client(endpoint)
     with concurrent.futures.ThreadPoolExecutor(max_workers=5) as pool:
         list(pool.map(lambda index: ssm.put_parameter(Name=f"/concurrent/{index}", Type="SecureString", Value=str(index)), range(10)))
-    keys = client(endpoint, "kms").list_keys()["Keys"]
-    assert len(keys) == 1
-    arns = [keys[0]["KeyArn"]]
+    # ListKeys materializes the full AWS-managed catalog. Inspect the persisted
+    # keys first to verify these concurrent puts created exactly one SSM key.
+    with sqlite3.connect(database) as db:
+        rows = db.execute("SELECT metadata FROM kms_keys").fetchall()
+    assert len(rows) == 1
+    arns = [json.loads(rows[0][0])["Arn"]]
+    assert client(endpoint, "kms").describe_key(KeyId="alias/aws/ssm")["KeyMetadata"]["Arn"] == arns[0]
     for account, region in [("111222333444", "us-east-1"), ("test", "us-west-2")]:
         other = client(endpoint, account=account, region=region)
         other.put_parameter(Name="/isolated", Type="SecureString", Value="local")

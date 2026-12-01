@@ -6,6 +6,10 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 mod public;
 mod reference;
+#[cfg(feature = "discovery")]
+mod discovered;
+#[cfg(feature = "discovery")]
+pub use discovered::handle as handle_discovered;
 
 /// Open Parameter Store as an Axum router without other AWS services.
 pub fn router(
@@ -55,30 +59,32 @@ pub fn router(
 
 /// Handle a Parameter Store JSON action within the selected account and region.
 pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
+    handle_inner(store, ctx, action, input, false)
+}
+
+fn handle_inner(
+    store: &Store,
+    ctx: &Context,
+    action: &str,
+    input: &Value,
+    defer_decryption: bool,
+) -> Result<Value, Error> {
+    let decrypt = input["WithDecryption"] == true && !defer_decryption;
     let mut db = store.lock()?;
     let tx = db.transaction()?;
     let result = match action {
         "PutParameter" => put(&tx, ctx, input)?,
         "GetParameter" => {
-            json!({"Parameter":get_parameter(&tx,ctx,required(input,"Name")?,input["WithDecryption"]==true)?})
+            json!({"Parameter":get_parameter(&tx,ctx,required(input,"Name")?,decrypt)?})
         }
         "GetParameters" => {
             let names = names(input, "Names", 10)?;
             let mut parameters = Vec::new();
             let mut invalid_names = Vec::new();
             for name in names {
-                match get_parameter(&tx, ctx, &name, input["WithDecryption"] == true) {
+                match get_parameter(&tx, ctx, &name, decrypt) {
                     Ok(parameter) => parameters.push(parameter),
-                    Err(error)
-                        if matches!(
-                            error.code.as_str(),
-                            "ParameterNotFound" | "ParameterVersionNotFound"
-                        ) || (name.starts_with(reference::PREFIX)
-                            && error.code == "ValidationException"
-                            && error.message != reference::DEPENDENCY_FAILURE) =>
-                    {
-                        invalid_names.push(name)
-                    }
+                    Err(error) if invalid_batch_name(&name, &error) => invalid_names.push(name),
                     Err(error) => return Err(error),
                 }
             }
@@ -114,7 +120,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
             load(&tx, ctx, name)?;
             let mut result = page(ctx, action, input, versions(&tx, ctx, name)?, 50)?;
             for value in result["Parameters"].as_array_mut().expect("page") {
-                *value = read(&tx, ctx, value, None, input["WithDecryption"] == true, true)?;
+                *value = read(&tx, ctx, value, None, decrypt, true)?;
             }
             result
         }
@@ -209,7 +215,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                         ctx,
                         value,
                         None,
-                        input["WithDecryption"] == true,
+                        decrypt,
                         false,
                     )?;
                 }
@@ -330,7 +336,23 @@ pub fn get_parameter(
     read(db, ctx, &parameter, selector.as_deref(), decrypt, false)
 }
 
+fn invalid_batch_name(name: &str, error: &Error) -> bool {
+    matches!(error.code.as_str(), "ParameterNotFound" | "ParameterVersionNotFound")
+        || (name.starts_with(reference::PREFIX) && error.code == "ValidationException"
+            && error.message != reference::DEPENDENCY_FAILURE)
+}
+
 fn put(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
+    let (_, mut parameter, value) = prepare_put(db, ctx, input)?;
+    let value = encrypt(db, ctx, &mut parameter, &value)?;
+    commit_put(db, ctx, &parameter, &value)
+}
+
+fn prepare_put(
+    db: &Connection,
+    ctx: &Context,
+    input: &Value,
+) -> Result<(Option<Value>, Value, String), Error> {
     let name = required(input, "Name")?;
     let bare = name.trim_start_matches('/');
     if bare.is_empty()
@@ -498,7 +520,11 @@ fn put(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
     if let Some(tags) = input.get("Tags") {
         parameter["Tags"] = tag_values(parse_tags(tags)?);
     }
-    let value = encrypt(db, ctx, &mut parameter, &value)?;
+    Ok((old, parameter, value))
+}
+
+fn commit_put(db: &Connection, ctx: &Context, parameter: &Value, value: &str) -> Result<Value, Error> {
+    let name = required(parameter, "Name")?;
     let mut version = parameter.clone();
     version["Labels"] = json!([]);
     version["Value"] = json!(value);
@@ -516,9 +542,9 @@ fn put(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
             params![ctx.account, ctx.region, name, oldest["Version"].as_i64()],
         )?;
     }
-    save(db, ctx, &parameter)?;
+    save(db, ctx, parameter)?;
     save_version(db, ctx, &version)?;
-    Ok(json!({"Version":number,"Tier":"Standard"}))
+    Ok(json!({"Version":parameter["Version"],"Tier":"Standard"}))
 }
 
 fn load(db: &Connection, ctx: &Context, name: &str) -> Result<Value, Error> {

@@ -1,6 +1,10 @@
 terraform {
   required_providers { aws = { source = "hashicorp/aws", version = "= 6.74.0" } }
 }
+variable "service_endpoints" {
+  type    = map(string)
+  default = {}
+}
 variable "endpoint" { type = string }
 variable "password" {
   default   = "development-password"
@@ -14,9 +18,9 @@ provider "aws" {
   skip_metadata_api_check     = true
   skip_requesting_account_id  = true
   endpoints {
-    kms            = var.endpoint
-    secretsmanager = var.endpoint
-    ssm            = var.endpoint
+    kms            = lookup(var.service_endpoints, "kms", var.endpoint)
+    secretsmanager = lookup(var.service_endpoints, "secretsmanager", var.endpoint)
+    ssm            = lookup(var.service_endpoints, "ssm", var.endpoint)
   }
 }
 resource "aws_kms_key" "app" { deletion_window_in_days = 7 }

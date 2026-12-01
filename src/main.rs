@@ -1586,7 +1586,7 @@ async fn dispatch(
         #[cfg(feature = "sns")]
         "sns" => sns::handle(&app.store, &context, &request.action, &request.input),
         #[cfg(feature = "ssm")]
-        "ssm" => ssm::handle(&app.store, &context, &request.action, &request.input),
+        "ssm" => ssm::handle_discovered(&app.store, &context, &request.action, &request.input, app.services.as_ref()).await,
         #[cfg(feature = "cognito")]
         "cognito-idp" => {
             aws_mock::cognito::dispatch(
