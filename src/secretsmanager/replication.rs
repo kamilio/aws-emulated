@@ -160,6 +160,9 @@ fn copy(
             "An unrelated secret already exists in the replica region",
         ));
     }
+    let same_replica = existing.as_ref().is_some_and(|old| {
+        old["ARN"] == arn && old["PrimaryRegion"] == ctx.region
+    });
     // A force overwrite is explicit; the savepoint protects the replaced data on any failure.
     if let Some(old) = &existing {
         if old["ARN"] != arn {
@@ -192,19 +195,37 @@ fn copy(
     let mut values = versions(db, required(source, "ARN")?)?;
     let previous = versions(db, &arn)?;
     for (id, version) in &mut values {
-        let plaintext = read_value(db, ctx, required(source, "ARN")?, id, version)?;
-        for field in ["KmsCiphertext", "KmsKeyId", "LastAccessedDate"] {
+        // Version IDs identify immutable values. Reuse only this primary's own
+        // replica: a promoted or unrelated secret can hold different data under
+        // the same client-supplied version token.
+        let old = previous.get(id).filter(|_| same_replica);
+        let plaintext = if old.is_some_and(|old| old["KmsKeyId"] == replica["KmsKeyId"]) {
+            None
+        } else {
+            Some(match read_value(db, ctx, required(source, "ARN")?, id, version) {
+                Ok(value) => value,
+                Err(error) if error.code == "DecryptionFailure" && old.is_some() => {
+                    // A retired source key need not strand a value that was
+                    // already copied under an accessible regional key.
+                    read_value(db, &target_ctx, &arn, id, old.expect("existing replica version"))?
+                }
+                Err(error) => return Err(error),
+            })
+        };
+        let payload = plaintext.as_ref().or(old).expect("replica payload");
+        for field in ["SecretString", "SecretBinary", "KmsCiphertext", "KmsKeyId"] {
             version.as_object_mut().expect("version").remove(field);
-        }
-        if let Some(accessed) = previous.get(id).and_then(|old| old.get("LastAccessedDate")) {
-            version["LastAccessedDate"] = accessed.clone();
-        }
-        for field in ["SecretString", "SecretBinary"] {
-            if let Some(value) = plaintext.get(field) {
+            if let Some(value) = payload.get(field) {
                 version[field] = value.clone();
             }
         }
-        encrypt_value(db, &target_ctx, &replica, id, version)?;
+        version.as_object_mut().expect("version").remove("LastAccessedDate");
+        if let Some(accessed) = old.and_then(|old| old.get("LastAccessedDate")) {
+            version["LastAccessedDate"] = accessed.clone();
+        }
+        if plaintext.is_some() {
+            encrypt_value(db, &target_ctx, &replica, id, version)?;
+        }
     }
     db.execute("INSERT INTO secrets(arn,account,region,name,document) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(arn) DO UPDATE SET document=excluded.document",params![arn,ctx.account,target_ctx.region,required(source,"Name")?,replica.to_string()])?;
     save_versions(db, &arn, &values)?;

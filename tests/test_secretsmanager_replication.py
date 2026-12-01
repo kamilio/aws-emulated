@@ -116,3 +116,19 @@ def test_replication_cannot_replace_or_clone_service_owned_credentials(emulator)
     assert status[0]['Status']=='Failed'
     assert replica.get_secret_value(SecretId=owned['ARN'])['SecretString']=='managed password'
     with pytest.raises(ClientError,match='InvalidRequestException'):replica.replicate_secret_to_regions(SecretId=owned['ARN'],AddReplicaRegions=[{'Region':'ap-southeast-1'}])
+
+
+def test_forced_overwrite_does_not_reuse_promoted_versions_with_the_same_token(emulator):
+    _, endpoint, _ = emulator(executable=os.environ.get('AWS_MOCK_SECRETS_BINARY'))
+    primary = client(endpoint, 'secretsmanager')
+    replica = client(endpoint, 'secretsmanager', region='eu-west-1')
+    source = primary.create_secret(Name='forked-history', SecretString='original', AddReplicaRegions=[{'Region': 'eu-west-1'}])
+    arn = source['ARN']
+    replica.stop_replication_to_replica(SecretId='forked-history')
+    token = '1' * 32
+    primary.put_secret_value(SecretId=arn, SecretString='primary branch', ClientRequestToken=token)
+    replica.put_secret_value(SecretId='forked-history', SecretString='independent branch', ClientRequestToken=token)
+    result = primary.replicate_secret_to_regions(SecretId=arn, AddReplicaRegions=[{'Region': 'eu-west-1'}], ForceOverwriteReplicaSecret=True)
+    assert result['ReplicationStatus'][0]['Status'] == 'InSync'
+    assert replica.get_secret_value(SecretId='forked-history')['SecretString'] == 'primary branch'
+    assert replica.get_secret_value(SecretId='forked-history', VersionId=source['VersionId'])['SecretString'] == 'original'

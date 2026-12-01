@@ -54,3 +54,39 @@ def test_forced_replica_encryption_failure_restores_unrelated_secret_and_ciphert
         db.execute('UPDATE secret_versions SET document=? WHERE arn=?',(document,regional))
     with pytest.raises(ClientError,match='DecryptionFailure'):replica.get_secret_value(SecretId=regional)
     assert api.get_secret_value(SecretId=source['ARN'])['SecretString']=='source'
+
+
+def test_replication_keeps_immutable_history_after_source_key_retirement(emulator):
+    binary = os.environ.get('AWS_MOCK_SECRETS_BINARY')
+    process, endpoint, _ = emulator(executable=binary)
+    api = client(endpoint, 'secretsmanager')
+    replica = client(endpoint, 'secretsmanager', region='eu-west-1')
+    kms = client(endpoint, 'kms')
+    regional_kms = client(endpoint, 'kms', region='eu-west-1')
+    old_key = kms.create_key()['KeyMetadata']['Arn']
+    new_key = kms.create_key()['KeyMetadata']['Arn']
+    regional_key = regional_kms.create_key()['KeyMetadata']['Arn']
+    first = api.create_secret(Name='retired-source-key', SecretString='historical', KmsKeyId=old_key,
+        AddReplicaRegions=[{'Region': 'eu-west-1', 'KmsKeyId': regional_key}])
+    arn = first['ARN']
+    for value in ['previous', 'current']:
+        api.put_secret_value(SecretId=arn, SecretString=value)
+    api.update_secret(SecretId=arn, KmsKeyId=new_key)
+    kms.disable_key(KeyId=old_key)
+    api.put_secret_value(SecretId=arn, SecretString='after retirement')
+    assert api.describe_secret(SecretId=arn)['ReplicationStatus'][0]['Status'] == 'InSync'
+    assert replica.get_secret_value(SecretId='retired-source-key')['SecretString'] == 'after retirement'
+    with pytest.raises(ClientError, match='DecryptionFailure'):
+        api.get_secret_value(SecretId=arn, VersionId=first['VersionId'])
+    assert replica.get_secret_value(SecretId='retired-source-key', VersionId=first['VersionId'])['SecretString'] == 'historical'
+    process.kill(); process.wait(timeout=10); emulator(executable=binary)
+    api.tag_resource(SecretId=arn, Tags=[{'Key': 'after', 'Value': 'restart'}])
+    assert replica.describe_secret(SecretId='retired-source-key')['Tags'] == [{'Key': 'after', 'Value': 'restart'}]
+    replacement_key = regional_kms.create_key()['KeyMetadata']['Arn']
+    status = api.replicate_secret_to_regions(SecretId=arn,
+        AddReplicaRegions=[{'Region': 'eu-west-1', 'KmsKeyId': replacement_key}])['ReplicationStatus']
+    assert status[0]['Status'] == 'InSync'
+    regional_kms.disable_key(KeyId=regional_key)
+    assert replica.describe_secret(SecretId='retired-source-key')['KmsKeyId'] == replacement_key
+    assert replica.get_secret_value(SecretId='retired-source-key')['SecretString'] == 'after retirement'
+    assert replica.get_secret_value(SecretId='retired-source-key', VersionId=first['VersionId'])['SecretString'] == 'historical'
