@@ -4,6 +4,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+import requests
 from test_rds import client, error
 from test_rds_instances import postgres, sql
 
@@ -15,6 +16,7 @@ def test_terraform_postgres_sql_restart_update_destroy(emulator, postgres, tmp_p
     if not Path(terraform).is_file(): pytest.skip('Terraform is required')
     process, endpoint, state = emulator('--postgres-bin', str(postgres))
     api = client(endpoint)
+    logging_enabled = 'logs' in requests.get(endpoint + '/health', timeout=5).json()['services']
     work = tmp_path / 'terraform'
     shutil.copytree('tests/terraform/rds-instance', work)
     def run(*args):
@@ -43,6 +45,15 @@ def test_terraform_postgres_sql_restart_update_destroy(emulator, postgres, tmp_p
     assert 'No changes' in run('plan', '-detailed-exitcode', *variables)
     assert sql(postgres, instance, state, 'SELECT name FROM items;', password='rotated-terraform-password') == 'Terraform SQL'
     assert sql(postgres, instance, state, 'SHOW max_connections; SHOW log_statement;', password='rotated-terraform-password') == '100\nall'
+    if logging_enabled:
+        from test_rds_logs import until
+        from test_logs import client as logs_client
+        logs = logs_client(endpoint)
+        group = '/aws/rds/instance/local-postgres/postgresql'
+        def captured():
+            return [event for page in logs.get_paginator('filter_log_events').paginate(logGroupName=group) for event in page['events']]
+        until(lambda: any('SHOW max_connections' in event['message'] for event in captured()))
+        log_ids = {event['eventId'] for event in captured()}
     assert api.describe_db_instances(DBInstanceIdentifier='local-postgres')['DBInstances'][0]['DBParameterGroups'][0]['ParameterApplyStatus'] == 'pending-reboot'
     api.reboot_db_instance(DBInstanceIdentifier='local-postgres')
     assert sql(postgres, instance, state, 'SHOW max_connections;', password='rotated-terraform-password') == '120'
@@ -54,6 +65,8 @@ def test_terraform_postgres_sql_restart_update_destroy(emulator, postgres, tmp_p
     assert 'No changes' in run('plan', '-detailed-exitcode', *variables)
     assert sql(postgres, instance, state, 'SHOW max_connections; SHOW log_statement;', password='rotated-terraform-password') == '120\nnone'
     run('destroy', '-auto-approve', *variables)
+    if logging_enabled:
+        assert log_ids <= {event['eventId'] for event in captured()}
     assert api.describe_db_instances()['DBInstances'] == []
     assert api.describe_db_subnet_groups()['DBSubnetGroups'] == []
     assert client(endpoint, 'ec2').describe_subnets(Filters=[{'Name':'default-for-az','Values':['false']}])['Subnets'] == []

@@ -373,6 +373,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if let Err(error) = app.databases.restore_pending(&app.store).await {
                     tracing::warn!(%error, "RDS snapshot restore reconciliation failed");
                 }
+                #[cfg(feature = "logs")]
+                if let Err(error) = app.databases.collect_logs(&app.store).await {
+                    tracing::warn!(%error, "RDS log delivery will retry");
+                }
             }
         })
     };

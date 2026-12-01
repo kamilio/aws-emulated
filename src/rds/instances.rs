@@ -17,6 +17,7 @@ use tokio::{
 #[cfg(all(feature = "secretsmanager", feature = "kms"))]
 mod credentials;
 
+mod logging;
 mod pglite;
 mod snapshots;
 
@@ -312,6 +313,7 @@ impl Databases {
         if let Some(mut child) = live.remove(required(&document["Local"], "Id")?) {
             stop_child(&mut child).await;
         }
+        logging::archive(self, store, ctx, document)?;
         self.remove(document).await?;
         delete_instance(store, ctx, document)
     }
