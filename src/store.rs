@@ -835,6 +835,7 @@ impl Store {
                 tags TEXT NOT NULL,
                 rotation TEXT NOT NULL
             );
+            CREATE INDEX IF NOT EXISTS kms_keys_expiring ON kms_keys(json_extract(metadata,'$.DeletionDate')) WHERE json_extract(metadata,'$.KeyState')='PendingDeletion';
             CREATE TABLE IF NOT EXISTS kms_aliases (
                 account TEXT NOT NULL,
                 region TEXT NOT NULL,
