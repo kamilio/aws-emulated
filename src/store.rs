@@ -931,6 +931,11 @@ impl Store {
                     UPDATE messages SET queue_receives=receives;
                     COMMIT;")?;
             }
+            if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name='visibility_changed')",[],|r|r.get::<_,bool>(0))? {
+                // Old in-flight receipts have no ownership evidence. Preserve their deadlines
+                // until an ordinary receive establishes a new lease.
+                connection.execute("ALTER TABLE messages ADD COLUMN visibility_changed INTEGER NOT NULL DEFAULT 1",[])?;
+            }
             if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name='dead_letter_source')",[],|r|r.get::<_,bool>(0))? {
                 connection.execute("ALTER TABLE messages ADD COLUMN dead_letter_source TEXT",[])?;
             }

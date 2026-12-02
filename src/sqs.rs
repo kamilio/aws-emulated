@@ -1063,7 +1063,7 @@ fn visibility(db: &Connection, queue: &Queue, input: &Value) -> Result<Value, Er
     let timeout = integer(input, "VisibilityTimeout", 30, 0, 43200)?;
     let time = now();
     let count = db.execute(
-        "UPDATE messages SET available=?1 WHERE queue=?2 AND receipt=?3 AND available>?4",
+        "UPDATE messages SET available=?1,visibility_changed=1 WHERE queue=?2 AND receipt=?3 AND available>?4",
         params![time + timeout * 1000, queue.id, receipt, time],
     )?;
     if count == 0 {
@@ -1399,11 +1399,11 @@ pub(crate) fn receive_matching(
         }
         if replay.is_some() {
             tx.execute(
-                "UPDATE messages SET available=?1 WHERE sequence=?2",
+                "UPDATE messages SET available=?1,visibility_changed=0 WHERE sequence=?2",
                 params![time + visibility * 1000, sequence],
             )?;
         } else {
-            tx.execute("UPDATE messages SET available=?1,receipt=?2,receives=receives+1,queue_receives=queue_receives+1,first_received=COALESCE(first_received,?3) WHERE sequence=?4",params![time+visibility*1000,receipt,time,sequence])?;
+            tx.execute("UPDATE messages SET available=?1,visibility_changed=0,receipt=?2,receives=receives+1,queue_receives=queue_receives+1,first_received=COALESCE(first_received,?3) WHERE sequence=?4",params![time+visibility*1000,receipt,time,sequence])?;
         }
         if token.is_some() && replay.is_none() {
             delivered.insert(sequence, receipt);
@@ -1496,11 +1496,30 @@ pub(crate) fn settle_lambda_batch(
     for message in messages {
         let receipt = required(message, "ReceiptHandle")?;
         let result = if retained.contains(required(message, "MessageId")?) {
-            visibility(
+            // A handler owns the deadline after ChangeMessageVisibility. Neither
+            // heartbeats nor failure/release processing may take that ownership back.
+            let unchanged: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM messages WHERE queue=?1 AND receipt=?2 AND visibility_changed=0)",
+                params![queue.id, receipt],
+                |row| row.get(0),
+            )?;
+            if !unchanged {
+                continue;
+            }
+            let result = visibility(
                 db,
                 &queue,
                 &json!({"ReceiptHandle":receipt,"VisibilityTimeout":visibility_seconds.unwrap_or_else(||attr_int(&queue,"VisibilityTimeout"))}),
-            )
+            );
+            if result.is_ok() {
+                // This update belongs to the poller, in the same transaction as
+                // the ownership check; later heartbeats can still renew the lease.
+                db.execute(
+                    "UPDATE messages SET visibility_changed=0 WHERE queue=?1 AND receipt=?2",
+                    params![queue.id, receipt],
+                )?;
+            }
+            result
         } else {
             delete(db, &queue, &json!({"ReceiptHandle":receipt}))
         };

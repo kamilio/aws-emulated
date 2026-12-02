@@ -161,3 +161,88 @@ def test_embedded_queue_supports_independent_lambda_receipts(embedded_sqs):
     with sqlite3.connect(database) as db:
         assert db.execute('SELECT count(*) FROM sqs_lambda_settlements').fetchone()[0]==1
         assert not db.execute("SELECT name FROM sqlite_master WHERE name LIKE 'lambda_%'").fetchall()
+
+
+@pytest.mark.parametrize('visibility', [None, 0, 60], ids=['failure', 'release', 'heartbeat'])
+def test_lambda_settlement_preserves_handler_visibility(embedded_sqs, visibility):
+    process, endpoint, database = embedded_sqs()
+    api = client(endpoint, 'sqs')
+    queue = api.create_queue(QueueName='visibility', Attributes={'VisibilityTimeout':'3'})['QueueUrl']
+    source = arn(api, queue)
+    changed = api.send_message(QueueUrl=queue, MessageBody='handler changes this')['MessageId']
+    untouched = api.send_message(QueueUrl=queue, MessageBody='ordinary retry')['MessageId']
+    def rpc(action, data):
+        response = requests.post(endpoint, headers={'x-amz-target':'AwsEmulatedSqs.'+action}, json={'SourceARN':source}|data, timeout=5)
+        assert response.status_code == 200, response.text
+        return response.json()
+    messages = rpc('ReceiveLambdaMessages', {'MaxNumberOfMessages':2,'VisibilityTimeout':90})['Messages']
+    api.change_message_visibility(QueueUrl=queue, ReceiptHandle=messages[0]['ReceiptHandle'], VisibilityTimeout=120)
+    with sqlite3.connect(database) as db:
+        deadline = db.execute('SELECT available FROM messages WHERE id=?', [changed]).fetchone()[0]
+    process.kill()
+    process.wait(timeout=10)
+    embedded_sqs()
+    data = {'Messages':messages, 'Retained':[changed, untouched]}
+    if visibility is not None:
+        data['VisibilityTimeout'] = visibility
+    rpc('SettleLambdaMessages', data)
+    with sqlite3.connect(database) as db:
+        assert db.execute('SELECT available FROM messages WHERE id=?', [changed]).fetchone()[0] == deadline
+        other = db.execute('SELECT available FROM messages WHERE id=?', [untouched]).fetchone()[0]
+        assert abs(other - time.time()*1000 - (3 if visibility is None else visibility)*1000) < 2000
+
+
+def test_lambda_visibility_migration_preserves_unknown_lease_and_new_receives(embedded_sqs):
+    process, endpoint, database = embedded_sqs()
+    api = client(endpoint, 'sqs')
+    queue = api.create_queue(QueueName='legacy-lease', Attributes={'VisibilityTimeout':'3'})['QueueUrl']
+    source = arn(api, queue)
+    message = api.send_message(QueueUrl=queue, MessageBody='preserve through migration')['MessageId']
+    def rpc(action, data):
+        response = requests.post(endpoint, headers={'x-amz-target':'AwsEmulatedSqs.'+action}, json={'SourceARN':source}|data, timeout=5)
+        assert response.status_code == 200, response.text
+        return response.json()
+    old = rpc('ReceiveLambdaMessages', {'VisibilityTimeout':120})['Messages']
+    process.kill(); process.wait(timeout=10)
+    with sqlite3.connect(database) as db:
+        deadline = db.execute('SELECT available FROM messages WHERE id=?',[message]).fetchone()[0]
+        db.execute('ALTER TABLE messages DROP COLUMN visibility_changed')
+    embedded_sqs()
+    rpc('SettleLambdaMessages', {'Messages':old,'Retained':[message]})
+    with sqlite3.connect(database) as db:
+        assert db.execute('SELECT available FROM messages WHERE id=?',[message]).fetchone()[0] == deadline
+    api.change_message_visibility(QueueUrl=queue, ReceiptHandle=old[0]['ReceiptHandle'], VisibilityTimeout=0)
+    fresh = rpc('ReceiveLambdaMessages', {'VisibilityTimeout':120})['Messages']
+    assert fresh[0]['ReceiptHandle'] != old[0]['ReceiptHandle']
+    assert fresh[0]['Attributes']['ApproximateReceiveCount'] == '2'
+    rpc('SettleLambdaMessages', {'Messages':old,'Retained':[]})
+    rpc('SettleLambdaMessages', {'Messages':fresh,'Retained':[message]})
+    with sqlite3.connect(database) as db:
+        assert abs(db.execute('SELECT available FROM messages WHERE id=?',[message]).fetchone()[0]-time.time()*1000-3000) < 2000
+
+
+def test_lambda_visibility_renewal_rolls_back_with_failed_checkpoint(embedded_sqs):
+    _, endpoint, database = embedded_sqs()
+    api = client(endpoint, 'sqs')
+    queue = api.create_queue(QueueName='atomic-lease')['QueueUrl']
+    source = arn(api, queue)
+    message = api.send_message(QueueUrl=queue, MessageBody='atomic visibility')['MessageId']
+    def rpc(action, data):
+        return requests.post(endpoint, headers={'x-amz-target':'AwsEmulatedSqs.'+action}, json={'SourceARN':source}|data, timeout=5)
+    records = rpc('ReceiveLambdaMessages', {'VisibilityTimeout':90}).json()['Messages']
+    with sqlite3.connect(database) as db:
+        before = db.execute('SELECT available,visibility_changed FROM messages WHERE id=?',[message]).fetchone()
+        db.execute("CREATE TRIGGER fail_lease BEFORE UPDATE OF visibility_changed ON messages WHEN NEW.visibility_changed=0 BEGIN SELECT RAISE(ABORT,'lease checkpoint failed'); END")
+    action = {'RequestId':'lease-checkpoint','Messages':records,'Retained':[message],'VisibilityTimeout':120}
+    assert rpc('SettleLambdaMessages', action).status_code == 500
+    with sqlite3.connect(database) as db:
+        assert db.execute('SELECT available,visibility_changed FROM messages WHERE id=?',[message]).fetchone() == before
+        assert db.execute('SELECT count(*) FROM sqs_lambda_settlements').fetchone()[0] == 0
+        db.execute('DROP TRIGGER fail_lease')
+    assert rpc('SettleLambdaMessages', action).status_code == 200
+    with sqlite3.connect(database) as db:
+        after = db.execute('SELECT available,visibility_changed FROM messages WHERE id=?',[message]).fetchone()
+        assert after[0] > before[0] and after[1] == 0
+    assert rpc('SettleLambdaMessages', action).status_code == 200
+    with sqlite3.connect(database) as db:
+        assert db.execute('SELECT available,visibility_changed FROM messages WHERE id=?',[message]).fetchone() == after
