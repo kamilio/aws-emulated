@@ -1,4 +1,5 @@
 import base64
+import os
 import sqlite3
 import time
 from pathlib import Path
@@ -9,13 +10,23 @@ from test_autoscaling import client, network, wait_for
 from test_autoscaling_refresh import start, refresh, record
 from test_instances import AMI, ec2_client, vm_tools, wait_application
 from test_launch_templates import error
+from test_discovered_logs import services
 
 
-@pytest.fixture
-def guests(emulator, vm_tools):
+@pytest.fixture(params=['combined', 'independent'])
+def guests(emulator, vm_tools, services, tmp_path, monkeypatch, request):
     qemu, qemu_img, image = vm_tools
-    process, endpoint, database = start(emulator, '--qemu', qemu, '--qemu-img', qemu_img, '--ec2-image', f'{AMI}={image}')
-    ec2, api = ec2_client(endpoint), client(endpoint)
+    args = ('--qemu', qemu, '--qemu-img', qemu_img, '--ec2-image', f'{AMI}={image}')
+    if request.param == 'independent':
+        binary = os.environ.get('AWS_MOCK_AUTOSCALING_BINARY')
+        if not binary: pytest.skip('Set AWS_MOCK_AUTOSCALING_BINARY to cli,autoscaling')
+        monkeypatch.setenv('AWS_MOCK_AUTOSCALING_ONLY_BINARY', binary)
+        _, ec2_endpoint, ec2_database = services('ec2', *args)
+        process, endpoint, database = start(emulator, '--service-endpoints', str(tmp_path/'endpoints.json'))
+    else:
+        process, endpoint, database = start(emulator, *args)
+        ec2_endpoint, ec2_database = endpoint, database
+    ec2, api = ec2_client(ec2_endpoint), client(endpoint)
     vpc, subnet, template = network(ec2)
     ec2.modify_subnet_attribute(SubnetId=subnet, MapPublicIpOnLaunch={'Value': True})
     security = ec2.create_security_group(GroupName='refresh-versions', Description='Guest application', VpcId=vpc)['GroupId']
@@ -39,7 +50,7 @@ def guests(emulator, vm_tools):
         ec2.delete_launch_template(LaunchTemplateId=template); ec2.delete_security_group(GroupId=security)
         ec2.delete_subnet(SubnetId=subnet); ec2.delete_vpc(VpcId=vpc)
     assert not ec2.describe_volumes()['Volumes'] and not ec2.describe_network_interfaces()['NetworkInterfaces']
-    assert not list(database.with_suffix('.ec2').iterdir())
+    assert not list(ec2_database.with_suffix('.ec2').iterdir())
 
 
 @pytest.mark.parametrize('selector', ['$Latest', '$Default', 'numeric'], ids=['latest', 'default', 'numeric'])
