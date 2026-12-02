@@ -514,9 +514,14 @@ fn reconcile_one(tasks: &Tasks, ctx: &Context, cluster: &str, arn: &str) -> Resu
             let mut checked = BTreeSet::new();
             let mut all = Vec::new();
             let mut target_health = std::collections::BTreeMap::new();
+            let observed_at = now();
+            let mut protected = BTreeSet::new();
             for (task, internal) in rows {
                 let task: Value = serde_json::from_str(&task)?;
                 let internal: Value = serde_json::from_str(&internal)?;
+                if protection::enabled(&internal, observed_at) {
+                    protected.insert(required(&task, "taskArn")?.to_owned());
+                }
                 let definitions = internal["definition"]["containerDefinitions"]
                     .as_array()
                     .expect("containers");
@@ -530,7 +535,6 @@ fn reconcile_one(tasks: &Tasks, ctx: &Context, cluster: &str, arn: &str) -> Resu
                     all.push(task);
                 }
             }
-            let observed_at = now();
             let ready = |task: &Value| {
                 task["lastStatus"] == "RUNNING"
                     && task["desiredStatus"] == "RUNNING"
@@ -652,11 +656,12 @@ fn reconcile_one(tasks: &Tasks, ctx: &Context, cluster: &str, arn: &str) -> Resu
                 .copied()
                 .filter(|t| t["startedBy"] != primary && t["desiredStatus"] == "RUNNING")
                 .collect::<Vec<_>>();
-            let may_stop = |t: &&Value| !ready(t) || healthy > minimum;
+            let unprotected = |t: &Value| !protected.contains(t["taskArn"].as_str().unwrap_or_default());
+            let may_stop = |t: &&Value| unprotected(t) && (!ready(t) || healthy > minimum);
             let stop = if doc["status"] == "DRAINING" || desired == 0 {
                 live.iter()
                     .copied()
-                    .find(|t| t["desiredStatus"] == "RUNNING")
+                    .find(|t| t["desiredStatus"] == "RUNNING" && (doc["status"] == "DRAINING" || unprotected(t)))
             } else if !unhealthy_tasks.is_empty() {
                 // Keep the unhealthy task until a replacement is ready when capacity permits.
                 // At the deployment ceiling, free one slot if no sufficient replacement is in flight.

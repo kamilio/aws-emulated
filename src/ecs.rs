@@ -21,6 +21,7 @@ mod images;
 mod logs;
 mod metrics;
 mod network;
+mod protection;
 mod restart;
 mod runtime;
 mod secrets;
@@ -251,6 +252,7 @@ fn handle_checked(
             save_cluster(&tx, ctx, &cluster)?;
             json!({"cluster":cluster})
         }
+        "UpdateTaskProtection" | "GetTaskProtection" => protection::handle(&tx, ctx, action, input)?,
         "CreateService" | "DescribeServices" | "ListServices" | "UpdateService"
         | "DeleteService" => services::handle(&tx, ctx, action, input, zones, discovery)?,
         "ListServiceDeployments" | "DescribeServiceDeployments" | "DescribeServiceRevisions" => {

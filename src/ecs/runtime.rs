@@ -456,6 +456,19 @@ impl Tasks {
             }
             "StopTask" => {
                 let mut task = load_task(tx, ctx, cluster_arn, required(input, "task")?)?;
+                if let Some(service_arn) = service_arn.as_ref() {
+                    let saved: String = tx.query_row("SELECT internal FROM ecs_tasks WHERE arn=?1", [required(&task, "taskArn")?], |row| row.get(0))?;
+                    let internal: Value = serde_json::from_str(&saved)?;
+                    let (service, _) = services::load(tx, ctx, cluster_arn, service_arn)?;
+                    // Protection may change after the scheduler commits its stop intent.
+                    // Explicit deletion and failed-health replacement are not scale-in.
+                    if service["status"] != "DRAINING"
+                        && !matches!(input["reason"].as_str(), Some(health::FAILED | balancers::FAILED))
+                        && protection::enabled(&internal, now())
+                    {
+                        return Ok(json!({"task":task}));
+                    }
+                }
                 if task["desiredStatus"] != "STOPPED" {
                     task["desiredStatus"] = json!("STOPPED");
                     task["lastStatus"] = json!("STOPPING");
