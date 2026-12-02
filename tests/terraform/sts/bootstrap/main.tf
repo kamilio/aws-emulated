@@ -8,6 +8,10 @@ variable "endpoint" {
   type    = string
   default = "http://127.0.0.1:4566"
 }
+variable "service_endpoints" {
+  type    = map(string)
+  default = {}
+}
 provider "aws" {
   region                  = "us-east-1"
   access_key              = "111222333444"
@@ -15,8 +19,8 @@ provider "aws" {
   skip_metadata_api_check = true
   allowed_account_ids     = ["111222333444"]
   endpoints {
-    iam = var.endpoint
-    sts = var.endpoint
+    iam = lookup(var.service_endpoints, "iam", var.endpoint)
+    sts = lookup(var.service_endpoints, "sts", var.endpoint)
   }
 }
 resource "aws_iam_role" "app" {

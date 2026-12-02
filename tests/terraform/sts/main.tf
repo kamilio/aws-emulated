@@ -12,6 +12,10 @@ variable "retention" {
   type    = number
   default = 3600
 }
+variable "service_endpoints" {
+  type    = map(string)
+  default = {}
+}
 provider "aws" {
   alias                   = "app"
   region                  = "us-east-1"
@@ -20,8 +24,8 @@ provider "aws" {
   skip_metadata_api_check = true
   allowed_account_ids     = ["111222333444"]
   endpoints {
-    sqs = var.endpoint
-    sts = var.endpoint
+    sqs = lookup(var.service_endpoints, "sqs", var.endpoint)
+    sts = lookup(var.service_endpoints, "sts", var.endpoint)
   }
   assume_role {
     role_arn            = "arn:aws:iam::111222333444:role/rust-terraform-assumed-role"
