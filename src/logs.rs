@@ -11,6 +11,7 @@ mod events;
 mod filter;
 mod insights;
 mod metrics;
+mod policies;
 pub use crate::native_logs::read_output;
 #[cfg(any(feature = "ec2", feature = "rds", feature = "elasticache"))]
 pub use crate::native_logs::reclaim_output;
@@ -394,6 +395,9 @@ fn dispatch_prepared(
         }
         "StartQuery" | "GetQueryResults" | "StopQuery" | "DescribeQueries" => {
             insights::handle(db, ctx, action, input)?
+        }
+        "PutResourcePolicy" | "DescribeResourcePolicies" | "DeleteResourcePolicy" => {
+            policies::handle(db, ctx, action, input)?
         }
         "PutQueryDefinition" | "DescribeQueryDefinitions" | "DeleteQueryDefinition" => {
             definitions::handle(db, ctx, action, input)?

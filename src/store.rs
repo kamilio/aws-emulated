@@ -544,6 +544,16 @@ impl Store {
                 tags TEXT NOT NULL,
                 UNIQUE(account,region,name)
             );
+            CREATE TABLE IF NOT EXISTS logs_resource_policy_revisions (
+                account TEXT NOT NULL,region TEXT NOT NULL,prefix TEXT NOT NULL,issued INTEGER NOT NULL,
+                PRIMARY KEY(account,region)
+            );
+            CREATE TABLE IF NOT EXISTS logs_resource_policies (
+                account TEXT NOT NULL,region TEXT NOT NULL,scope TEXT NOT NULL,
+                name TEXT NOT NULL,document TEXT NOT NULL,
+                group_id TEXT UNIQUE REFERENCES logs_groups(id) ON DELETE CASCADE,
+                PRIMARY KEY(account,region,scope,name)
+            );
             CREATE TABLE IF NOT EXISTS logs_queries (
                 id TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,
                 created INTEGER NOT NULL,started INTEGER,expires INTEGER NOT NULL,

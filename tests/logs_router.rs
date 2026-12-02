@@ -297,3 +297,52 @@ async fn embedded_logs_uses_independent_kms_for_reads_and_queries() {
     assert!(key_server.await.unwrap_err().is_cancelled());
     std::fs::remove_dir_all(directory).unwrap();
 }
+
+#[test]
+fn embedded_resource_policy_survives_restart_and_group_delete_cascades() {
+    let directory = std::env::current_dir()
+        .unwrap()
+        .join(".work")
+        .join(format!("logs-policy-{}", uuid::Uuid::new_v4()));
+    let database = directory.join("state.sqlite");
+    let context =
+        aws_mock::Context::from_request(&axum::http::HeaderMap::new(), &"/".parse().unwrap(), "");
+    let original = {
+        let store = aws_mock::Store::open(&database).unwrap();
+        let call =
+            |action, input| aws_mock::logs::handle(&store, &context, action, &input).unwrap();
+        call("CreateLogGroup", json!({"logGroupName":"app"}));
+        let arn = call("DescribeLogGroups", json!({}))["logGroups"][0]["logGroupArn"].clone();
+        call(
+            "PutResourcePolicy",
+            json!({"resourceArn":arn,"policyDocument":"{}"}),
+        )["resourcePolicy"]
+            .clone()
+    };
+    {
+        let store = aws_mock::Store::open(&database).unwrap();
+        let call =
+            |action, input| aws_mock::logs::handle(&store, &context, action, &input).unwrap();
+        assert_eq!(
+            call(
+                "DescribeResourcePolicies",
+                json!({"policyScope":"RESOURCE"})
+            )["resourcePolicies"],
+            json!([original])
+        );
+        let update = call(
+            "PutResourcePolicy",
+            json!({"resourceArn":original["resourceArn"],"expectedRevisionId":original["revisionId"],"policyDocument":"{\"Statement\":[]}"}),
+        );
+        assert_ne!(update["revisionId"], original["revisionId"]);
+        call("DeleteLogGroup", json!({"logGroupName":"app"}));
+        assert_eq!(
+            call(
+                "DescribeResourcePolicies",
+                json!({"policyScope":"RESOURCE"})
+            )["resourcePolicies"],
+            json!([])
+        );
+    }
+    std::fs::remove_dir_all(directory).unwrap();
+}
