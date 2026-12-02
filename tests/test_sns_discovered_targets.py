@@ -359,3 +359,21 @@ def test_preexisting_sns_outbox_upgrades_without_losing_lambda_message(services,
     row,=until(lambda:captured(logs))
     assert row['event']['Records'][0]['Sns']['MessageId']==eid
     until(lambda:not pending(database))
+
+
+def test_s3_topic_notification_reaches_native_lambda_and_independent_logs(independent_lambda,services):
+    _,sns,database,_,_,_,logs,topic,_=independent_lambda
+    _,endpoint,_=services('s3');s3=client(endpoint,'s3')
+    s3.create_bucket(Bucket='native-topic-notifications')
+    s3.put_bucket_notification_configuration(Bucket='native-topic-notifications',NotificationConfiguration={
+        'TopicConfigurations':[{'Id':'native-consumer','TopicArn':topic,'Events':['s3:ObjectCreated:*']}]})
+    s3.put_object(Bucket='native-topic-notifications',Key='actual-object',Body=b'notification bytes')
+    def delivered():
+        for result in captured(logs):
+            body=json.loads(result['event']['Records'][0]['Sns']['Message'])
+            if body.get('Records'):return body
+    body=until(delivered)
+    record,=body['Records']
+    assert record['eventName']=='ObjectCreated:Put' and record['s3']['bucket']['name']=='native-topic-notifications'
+    assert record['s3']['object']['key']=='actual-object' and record['s3']['object']['size']==len(b'notification bytes')
+    until(lambda:not pending(database))
