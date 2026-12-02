@@ -1,5 +1,9 @@
 //! Persistent Firehose streams and buffered delivery to local S3.
 mod delivery;
+#[cfg(feature = "discovery")]
+mod discovered;
+#[cfg(feature = "discovery")]
+pub use discovered::{handle as handle_discovered, http as http_discovered, tick as tick_discovered};
 mod destination;
 mod msk;
 mod source;
@@ -40,6 +44,10 @@ pub fn http(
         ctx.resolve_credentials(store, headers, uri)?;
         handle(store, &ctx, action, &input)
     })();
+    response(result)
+}
+
+fn response(result: Result<Value, Error>) -> Response {
     let (status, value) = match result {
         Ok(value) => (axum::http::StatusCode::OK, value),
         Err(error) => (
@@ -184,6 +192,16 @@ pub(crate) fn dispatch(
     action: &str,
     input: &Value,
 ) -> Result<Value, Error> {
+    dispatch_validated(db, ctx, action, input, None)
+}
+
+fn dispatch_validated(
+    db: &Connection,
+    ctx: &Context,
+    action: &str,
+    input: &Value,
+    validated_bucket: Option<&str>,
+) -> Result<Value, Error> {
     if action == "ListDeliveryStreams" {
         let limit = number(input, "Limit", 10, 1, 10000)? as usize;
         if input.get("DeliveryStreamType").is_some_and(|v| {
@@ -223,58 +241,9 @@ pub(crate) fn dispatch(
     let stream_name = required(input, "DeliveryStreamName")?;
     name(stream_name)?;
     if action == "CreateDeliveryStream" {
-        let kind = input
-            .get("DeliveryStreamType")
-            .map(|_| required(input, "DeliveryStreamType"))
-            .transpose()?
-            .unwrap_or("DirectPut");
-        if !["DirectPut", "KinesisStreamAsSource", "MSKAsSource"].contains(&kind) {
-            return Err(Error::unsupported("Firehose source type"));
-        }
-        if kind != "KinesisStreamAsSource"
-            && input.get("KinesisStreamSourceConfiguration").is_some()
-        {
-            return Err(invalid(
-                "Kinesis source configuration requires KinesisStreamAsSource",
-            ));
-        }
-        if kind == "KinesisStreamAsSource" && !input["KinesisStreamSourceConfiguration"].is_object()
-        {
-            return Err(invalid("KinesisStreamSourceConfiguration is required"));
-        }
-        if kind != "MSKAsSource" && input.get("MSKSourceConfiguration").is_some() {
-            return Err(invalid("MSK source configuration requires MSKAsSource"));
-        }
-        if kind == "MSKAsSource" && !input["MSKSourceConfiguration"].is_object() {
-            return Err(invalid("MSKSourceConfiguration is required"));
-        }
-        for key in [
-            "DirectPutSourceConfiguration",
-            "DatabaseSourceConfiguration",
-            "DeliveryStreamEncryptionConfigurationInput",
-        ] {
-            if input.get(key).is_some() {
-                return Err(Error::unsupported(key));
-            }
-        }
-        let configs = input
-            .as_object()
-            .expect("object")
-            .keys()
-            .filter(|k| k.ends_with("DestinationConfiguration"))
-            .collect::<Vec<_>>();
-        if configs.len() != 1 {
-            return Err(invalid("Exactly one destination is required"));
-        }
-        if ![
-            "S3DestinationConfiguration",
-            "ExtendedS3DestinationConfiguration",
-        ]
-        .contains(&configs[0].as_str())
-        {
-            return Err(Error::unsupported(configs[0]));
-        }
-        let config = destination::validate(db, ctx, &input[configs[0]])?;
+        let config = create_destination(ctx, input)?;
+        check_bucket(db, ctx, &config, validated_bucket)?;
+        let kind = input["DeliveryStreamType"].as_str().unwrap_or("DirectPut");
         let tag_map = tags(input.get("Tags").unwrap_or(&json!([])))?;
         if db.query_row("SELECT EXISTS(SELECT 1 FROM firehose_streams WHERE account=?1 AND region=?2 AND name=?3)",params![ctx.account,ctx.region,stream_name],|r|r.get::<_,bool>(0))? { return Err(Error::new("ResourceInUseException","Delivery stream already exists")); }
         let arn = format!(
@@ -332,49 +301,8 @@ pub(crate) fn dispatch(
             Ok(json!({}))
         }
         "UpdateDestination" => {
-            if input["CurrentDeliveryStreamVersionId"] != stream.doc["VersionId"] {
-                return Err(Error::new(
-                    "ConcurrentModificationException",
-                    "Delivery stream version does not match",
-                ));
-            }
-            if input["DestinationId"] != stream.doc["Destinations"][0]["DestinationId"] {
-                return Err(invalid("DestinationId does not match"));
-            }
-            let updates = input
-                .as_object()
-                .expect("object")
-                .keys()
-                .filter(|k| k.ends_with("DestinationUpdate"))
-                .collect::<Vec<_>>();
-            if updates.len() != 1 {
-                return Err(invalid("Exactly one destination update is required"));
-            }
-            if !["S3DestinationUpdate", "ExtendedS3DestinationUpdate"]
-                .contains(&updates[0].as_str())
-            {
-                return Err(Error::unsupported(updates[0]));
-            }
-            let mut config = destination(&stream.doc).clone();
-            let patch = input[updates[0]]
-                .as_object()
-                .ok_or_else(|| invalid("Invalid destination update"))?;
-            for (key, value) in patch {
-                if ["BufferingHints", "CloudWatchLoggingOptions"].contains(&key.as_str())
-                    && value.is_object()
-                {
-                    if !config[key].is_object() {
-                        config[key] = json!({});
-                    }
-                    config[key]
-                        .as_object_mut()
-                        .expect("object")
-                        .extend(value.as_object().expect("object").clone());
-                } else {
-                    config[key] = value.clone();
-                }
-            }
-            let config = destination::validate(db, ctx, &config)?;
+            let config = update_destination(ctx, &stream, input)?;
+            check_bucket(db, ctx, &config, validated_bucket)?;
             set_destination(&mut stream.doc, config);
             let version = required(&stream.doc, "VersionId")?
                 .parse::<u64>()
@@ -535,4 +463,118 @@ pub fn put_msk_logs(db: &Connection, ctx: &Context, name: &str, body: &[u8]) -> 
         &json!({"DeliveryStreamName":name,"Record":{"Data":STANDARD.encode(body)}}),
     )?;
     Ok(())
+}
+
+fn check_bucket(
+    db: &Connection,
+    ctx: &Context,
+    config: &Value,
+    validated: Option<&str>,
+) -> Result<(), Error> {
+    if validated == config["BucketARN"].as_str() {
+        Ok(())
+    } else {
+        destination::bucket(db, ctx, config)
+    }
+}
+
+fn create_destination(ctx: &Context, input: &Value) -> Result<Value, Error> {
+    let kind = input
+        .get("DeliveryStreamType")
+        .map(|_| required(input, "DeliveryStreamType"))
+        .transpose()?
+        .unwrap_or("DirectPut");
+    if !["DirectPut", "KinesisStreamAsSource", "MSKAsSource"].contains(&kind) {
+        return Err(Error::unsupported("Firehose source type"));
+    }
+    if kind != "KinesisStreamAsSource"
+        && input.get("KinesisStreamSourceConfiguration").is_some()
+    {
+        return Err(invalid(
+            "Kinesis source configuration requires KinesisStreamAsSource",
+        ));
+    }
+    if kind == "KinesisStreamAsSource" && !input["KinesisStreamSourceConfiguration"].is_object()
+    {
+        return Err(invalid("KinesisStreamSourceConfiguration is required"));
+    }
+    if kind != "MSKAsSource" && input.get("MSKSourceConfiguration").is_some() {
+        return Err(invalid("MSK source configuration requires MSKAsSource"));
+    }
+    if kind == "MSKAsSource" && !input["MSKSourceConfiguration"].is_object() {
+        return Err(invalid("MSKSourceConfiguration is required"));
+    }
+    for key in [
+        "DirectPutSourceConfiguration",
+        "DatabaseSourceConfiguration",
+        "DeliveryStreamEncryptionConfigurationInput",
+    ] {
+        if input.get(key).is_some() {
+            return Err(Error::unsupported(key));
+        }
+    }
+    let configs = input
+        .as_object()
+        .expect("object")
+        .keys()
+        .filter(|k| k.ends_with("DestinationConfiguration"))
+        .collect::<Vec<_>>();
+    if configs.len() != 1 {
+        return Err(invalid("Exactly one destination is required"));
+    }
+    if ![
+        "S3DestinationConfiguration",
+        "ExtendedS3DestinationConfiguration",
+    ]
+    .contains(&configs[0].as_str())
+    {
+        return Err(Error::unsupported(configs[0]));
+    }
+    destination::validate(ctx, &input[configs[0]])
+}
+
+fn update_destination(ctx: &Context, stream: &Stream, input: &Value) -> Result<Value, Error> {
+    if input["CurrentDeliveryStreamVersionId"] != stream.doc["VersionId"] {
+        return Err(Error::new(
+            "ConcurrentModificationException",
+            "Delivery stream version does not match",
+        ));
+    }
+    if input["DestinationId"] != stream.doc["Destinations"][0]["DestinationId"] {
+        return Err(invalid("DestinationId does not match"));
+    }
+    let updates = input
+        .as_object()
+        .expect("object")
+        .keys()
+        .filter(|k| k.ends_with("DestinationUpdate"))
+        .collect::<Vec<_>>();
+    if updates.len() != 1 {
+        return Err(invalid("Exactly one destination update is required"));
+    }
+    if !["S3DestinationUpdate", "ExtendedS3DestinationUpdate"]
+        .contains(&updates[0].as_str())
+    {
+        return Err(Error::unsupported(updates[0]));
+    }
+    let mut config = destination(&stream.doc).clone();
+    let patch = input[updates[0]]
+        .as_object()
+        .ok_or_else(|| invalid("Invalid destination update"))?;
+    for (key, value) in patch {
+        if ["BufferingHints", "CloudWatchLoggingOptions"].contains(&key.as_str())
+            && value.is_object()
+        {
+            if !config[key].is_object() {
+                config[key] = json!({});
+            }
+            config[key]
+                .as_object_mut()
+                .expect("object")
+                .extend(value.as_object().expect("object").clone());
+        } else {
+            config[key] = value.clone();
+        }
+    }
+    destination::validate(ctx, &config)
 }

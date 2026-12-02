@@ -587,7 +587,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             loop {
                 interval.tick().await;
                 let Some(app) = app.upgrade() else { break };
-                if let Err(error) = aws_mock::firehose::tick(&app.store) {
+                if let Err(error) =
+                    aws_mock::firehose::tick_discovered(&app.store, app.services.as_ref()).await
+                {
                     tracing::error!(%error, "Firehose delivery failed");
                 }
             }
@@ -1472,7 +1474,9 @@ async fn dispatch(
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.starts_with("Firehose_20150804."))
     {
-        return aws_mock::firehose::http(&app.store, &context, &method, &uri, &headers, body);
+        return aws_mock::firehose::http_discovered(
+            &app.store, &context, &method, &uri, &headers, body, app.services.as_ref(),
+        ).await;
     }
     #[cfg(feature = "kinesis")]
     if headers

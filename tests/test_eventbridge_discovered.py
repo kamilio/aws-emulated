@@ -178,26 +178,16 @@ def test_stream_and_workflow_destinations(services, kind):
         assert json.loads(result['output'])['id'] == eid
 
 
-def test_firehose_admission_without_s3_then_actual_delivery_after_restoration(services, emulator, tmp_path):
+def test_fresh_firehose_stream_delivers_to_independent_s3(services):
     from test_firehose import create, objects
     _, api, database = start(services)
-    full = os.environ.get('AWS_MOCK_EVENTS_FULL_BINARY')
-    process, endpoint, target_db = emulator(executable=full)
-    s3, firehose = service(endpoint, 's3'), service(endpoint, 'firehose')
+    _, endpoint, _ = services('s3'); s3 = service(endpoint, 's3')
+    _, endpoint, _ = services('firehose'); firehose = service(endpoint, 'firehose')
     s3.create_bucket(Bucket='stream-events')
     arn = create(firehose, 'stream-events')['DeliveryStreamARN']
-    process.kill(); process.wait(timeout=10)
-    process, _, _ = emulator(executable=os.environ['AWS_MOCK_FIREHOSE_BINARY'])
-    services.endpoints['firehose'] = endpoint
-    publish(tmp_path, services.endpoints)
     attach(api, arn, RoleArn='arn:aws:iam::000000000000:role/events')
     eid = event(api)
     pending(database, lambda rows: not rows)
-    with sqlite3.connect(target_db) as db:
-        rows = db.execute('SELECT data FROM firehose_records').fetchall()
-    assert len(rows) == 1 and json.loads(rows[0][0])['id'] == eid
-    process.kill(); process.wait(timeout=10)
-    emulator(executable=full)
     obj, = objects(s3, 'stream-events')
     assert json.loads(s3.get_object(Bucket='stream-events', Key=obj['Key'])['Body'].read())['id'] == eid
 

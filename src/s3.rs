@@ -2235,6 +2235,17 @@ fn bucket_configuration(
             "Unexpected bucket owner",
         ));
     }
+    // Internal service deliveries retain the source region even if the bucket
+    // is replaced between destination validation and this transaction.
+    if headers.contains_key("x-aws-emulated-source-region")
+        && header(headers, "x-aws-emulated-source-region") != region
+    {
+        return Err(s3_error(
+            StatusCode::FORBIDDEN,
+            "AccessDenied",
+            "The destination bucket must belong to the source region",
+        ));
+    }
     let config: Value = serde_json::from_str(&configuration)?;
     Ok((region, config))
 }

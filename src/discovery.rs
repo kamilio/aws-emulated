@@ -22,6 +22,9 @@ mod logs;
 ))]
 pub use logs::deliver as deliver_logs;
 
+#[cfg(feature = "firehose")]
+mod s3;
+
 pub struct Discovery {
     path: PathBuf,
     client: reqwest::Client,

@@ -2,7 +2,7 @@ use super::*;
 use chrono::{DateTime, Utc};
 use std::io::{Cursor, Write};
 
-pub(super) fn validate(db: &Connection, ctx: &Context, value: &Value) -> Result<Value, Error> {
+pub(super) fn validate(ctx: &Context, value: &Value) -> Result<Value, Error> {
     let mut value = value.clone();
     let object = value
         .as_object()
@@ -38,26 +38,10 @@ pub(super) fn validate(db: &Connection, ctx: &Context, value: &Value) -> Result<
     {
         return Err(invalid("Destination role must belong to this account"));
     }
-    let bucket = required(&value, "BucketARN")?
+    required(&value, "BucketARN")?
         .strip_prefix(&format!("arn:{}:s3:::", ctx.partition()))
         .filter(|v| !v.is_empty() && !v.contains('/'))
         .ok_or_else(|| invalid("Invalid BucketARN"))?;
-    let available: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='s3_buckets')",
-        [],
-        |r| r.get(0),
-    )?;
-    let exists = available
-        && db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM s3_buckets WHERE name=?1 AND account=?2 AND region=?3)",
-            params![bucket, ctx.account, ctx.region],
-            |r| r.get::<_, bool>(0),
-        )?;
-    if !exists {
-        return Err(invalid(
-            "Create the destination bucket in this account and region first",
-        ));
-    }
     let hints = value.get("BufferingHints").cloned().unwrap_or(json!({}));
     if !hints.is_object() {
         return Err(invalid("Invalid BufferingHints"));
@@ -337,4 +321,28 @@ pub(super) fn compress(
         }
         _ => Err(invalid("Invalid CompressionFormat")),
     }
+}
+
+pub(super) fn bucket(db: &Connection, ctx: &Context, config: &Value) -> Result<(), Error> {
+    let bucket = required(config, "BucketARN")?
+        .rsplit(':')
+        .next()
+        .expect("bucket ARN");
+    let available: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='s3_buckets')",
+        [],
+        |r| r.get(0),
+    )?;
+    let exists = available
+        && db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM s3_buckets WHERE name=?1 AND account=?2 AND region=?3)",
+            params![bucket, ctx.account, ctx.region],
+            |r| r.get::<_, bool>(0),
+        )?;
+    if !exists {
+        return Err(invalid(
+            "Create the destination bucket in this account and region first",
+        ));
+    }
+    Ok(())
 }
