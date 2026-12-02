@@ -1,10 +1,17 @@
 import base64
+import os
+import json
+import sqlite3
+
+import pytest
 
 import requests
+from botocore.exceptions import ClientError
 
 from test_autoscaling import client as scaling_client,wait_for
 from test_elbv2 import client,free_port,network
 from test_instances import AMI,ec2_client,vm_tools
+from test_discovered_logs import services
 
 SCRIPT=r'''#!/bin/sh
 set -eu
@@ -41,10 +48,18 @@ systemctl start local-app.service
 '''
 
 
-def test_autoscaling_registers_drains_recovers_and_replaces_unhealthy_app(emulator,vm_tools):
+@pytest.mark.parametrize('independent',[False,True],ids=['combined','independent-ec2'])
+def test_autoscaling_registers_drains_recovers_and_replaces_unhealthy_app(emulator,vm_tools,services,tmp_path,independent):
     qemu,qemu_img,image=vm_tools
-    process,endpoint,_=emulator('--qemu',qemu,'--qemu-img',qemu_img,'--ec2-image',f'{AMI}={image}')
-    ec2=ec2_client(endpoint);api=client(endpoint);asg=scaling_client(endpoint)
+    args=('--qemu',qemu,'--qemu-img',qemu_img,'--ec2-image',f'{AMI}={image}')
+    binary=None
+    if independent:
+        binary=os.environ.get('AWS_MOCK_AUTOSCALING_ELBV2_BINARY')
+        if not binary:pytest.skip('Set AWS_MOCK_AUTOSCALING_ELBV2_BINARY to cli,autoscaling,elbv2')
+        ep,ee,_=services('ec2',*args)
+        args=('--service-endpoints',str(tmp_path/'endpoints.json'))
+    process,endpoint,database=emulator(*args,executable=binary)
+    ec2=ec2_client(ee if independent else endpoint);api=client(endpoint);asg=scaling_client(endpoint)
     vpc,subnets=network(ec2)
     lb=api.create_load_balancer(Name='scaling-app',Subnets=subnets)['LoadBalancers'][0]
     tg=api.create_target_group(Name='scaling-app',Protocol='HTTP',Port=8080,VpcId=vpc,HealthCheckPath='/health',HealthCheckIntervalSeconds=5,HealthCheckTimeoutSeconds=2,HealthyThresholdCount=2,UnhealthyThresholdCount=2)['TargetGroups'][0]['TargetGroupArn']
@@ -75,8 +90,24 @@ def test_autoscaling_registers_drains_recovers_and_replaces_unhealthy_app(emulat
         removed=next(t['Target']['Id'] for t in draining if t['TargetHealth']['State']=='draining')
         assert instance(removed)['State']['Name']=='running'
         assert {session.get(url,timeout=5).json()['instance'] for _ in range(3)}=={first}
-        process.kill();process.wait(timeout=10);emulator()
-        assert members(1)[0]['InstanceId']==first;ready(1)
+        with sqlite3.connect(database) as db:
+            before=json.loads(db.execute('SELECT internal FROM autoscaling_groups').fetchone()[0])
+        if independent:
+            # Keep Auto Scaling running while EC2 restores the existing guests.
+            ep.kill();ep.wait(timeout=15);services('ec2','--qemu',qemu,'--qemu-img',qemu_img,'--ec2-image',f'{AMI}={image}')
+        else:
+            process.kill();process.wait(timeout=10);emulator(executable=binary)
+        assert members(1)[0]['InstanceId']==first
+        def recovered():
+            assert any(m['InstanceId']==first for m in groups()[0]['Instances']),groups()
+            try:return session.get(url,timeout=1).json().get('instance')==first
+            except (requests.RequestException,ValueError):return False
+        wait_for(recovered,bool,timeout=150);ready(1)
+        with sqlite3.connect(database) as db:
+            after=json.loads(db.execute('SELECT internal FROM autoscaling_groups').fetchone()[0])
+        assert after['memberTimes'][first]==before['memberTimes'][first]
+        assert (after.get('memberWarmups') or {}).get(first)==(before.get('memberWarmups') or {}).get(first)
+        if independent:assert after['ec2Generation']!=before['ec2Generation'] and after['healthStarts'][first]>before['memberTimes'][first]
         assert instance(removed)['State']['Name']=='terminated'
         asg.update_auto_scaling_group(AutoScalingGroupName=name,HealthCheckGracePeriod=0)
         asg.suspend_processes(AutoScalingGroupName=name,ScalingProcesses=['Launch'])
@@ -94,8 +125,16 @@ def test_autoscaling_registers_drains_recovers_and_replaces_unhealthy_app(emulat
         wait_for(groups,lambda rows:not rows,timeout=120)
         api.delete_load_balancer(LoadBalancerArn=lb['LoadBalancerArn']);api.delete_target_group(TargetGroupArn=tg)
         ec2.delete_launch_template(LaunchTemplateId=template)
-        for subnet in subnets:ec2.delete_subnet(SubnetId=subnet)
+        for subnet in subnets:wait_for(lambda:delete_subnet(ec2,subnet),bool)
         ec2.delete_vpc(VpcId=vpc)
+
+
+
+def delete_subnet(ec2,subnet):
+    try:ec2.delete_subnet(SubnetId=subnet);return True
+    except ClientError as error:
+        if error.response['Error']['Code']!='DependencyViolation':raise
+        return False
 
 
 def test_target_group_references_survive_disabled_modules(emulator):
@@ -126,5 +165,5 @@ def test_target_group_references_survive_disabled_modules(emulator):
     asg.delete_auto_scaling_group(AutoScalingGroupName='module-group',ForceDelete=True)
     wait_for(lambda:asg.describe_auto_scaling_groups()['AutoScalingGroups'],lambda rows:not rows)
     ec2.delete_launch_template(LaunchTemplateId=template)
-    for subnet in subnets:ec2.delete_subnet(SubnetId=subnet)
+    for subnet in subnets:wait_for(lambda:delete_subnet(ec2,subnet),bool)
     ec2.delete_vpc(VpcId=vpc)

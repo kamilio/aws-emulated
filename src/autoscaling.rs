@@ -524,7 +524,7 @@ fn handle_checked(
                 &tx,
                 ctx,
                 &group,
-                &json!({"memberTimes":{},"nextAttempt":0,"createdWithTargets":group["TargetGroupARNs"],"ec2Owner":if checked["remote"]==true {json!("remote")} else {Value::Null}}),
+                &json!({"memberTimes":{},"nextAttempt":0,"createdWithTargets":group["TargetGroupARNs"],"ec2Generation":checked["generation"],"ec2Owner":if checked["remote"]==true {json!("remote")} else {Value::Null}}),
             )?;
             json!({})
         }

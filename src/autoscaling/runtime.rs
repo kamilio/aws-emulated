@@ -247,7 +247,13 @@ async fn claim(app: &App) -> Result<Option<Job>, Error> {
         if !remote && !cfg!(feature = "ec2") {
             continue;
         }
-        if internal["recoverHealth"] == true {
+        let ec2_restarted = checked["remote"] == true
+            && checked["generation"].is_string()
+            && internal["ec2Generation"] != checked["generation"];
+        if internal["recoverHealth"] == true || (ec2_restarted && group["HealthCheckType"] == "ELB")
+        {
+            // EC2 recovery reboots its guests even when this process stays alive.
+            // Renew their health grace without resetting their age or warmup.
             if !internal["healthStarts"].is_object() {
                 internal["healthStarts"] = json!({});
             }
@@ -263,6 +269,9 @@ async fn claim(app: &App) -> Result<Option<Job>, Error> {
                 .as_object_mut()
                 .expect("internal")
                 .remove("recoverHealth");
+        }
+        if ec2_restarted {
+            internal["ec2Generation"] = checked["generation"].clone();
         }
         if let Some(task) = internal.get("task") {
             if task["readyAt"].as_i64().unwrap_or(0) > chrono::Utc::now().timestamp_millis() {

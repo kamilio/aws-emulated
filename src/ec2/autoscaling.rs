@@ -52,7 +52,7 @@ fn catalog(app: &App, ctx: &Context, input: &Value) -> Result<Value, Error> {
         }
     }
     Ok(
-        json!({"remote":true,"templates":templates,"subnets":subnets,"instances":instances,"managedImages":managed}),
+        json!({"remote":true,"generation":app.instances.generation,"templates":templates,"subnets":subnets,"instances":instances,"managedImages":managed}),
     )
 }
 

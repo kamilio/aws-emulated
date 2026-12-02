@@ -26,6 +26,7 @@ use tokio::{
 };
 
 pub struct Instances {
+    pub(super) generation: String,
     qemu: PathBuf,
     qemu_img: PathBuf,
     images: HashMap<String, PathBuf>,
@@ -77,6 +78,7 @@ impl Instances {
             }
         }
         Ok(Self {
+            generation: uuid::Uuid::new_v4().to_string(),
             qemu,
             qemu_img,
             images: mapped,
