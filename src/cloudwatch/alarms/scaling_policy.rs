@@ -17,6 +17,9 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
     }
     let mut db = store.lock()?;
     let tx = db.transaction()?;
+    if action == "DeleteAutoScalingPolicyActions" {
+        super::tracking::remove(&tx, ctx, arn)?;
+    }
     let rows = {
         let mut stmt = tx.prepare("SELECT name,document FROM cloudwatch_alarms WHERE account=?1 AND region=?2 AND remote_autoscaling=1 ORDER BY name")?;
         stmt.query_map(params![ctx.account, ctx.region], |r| {

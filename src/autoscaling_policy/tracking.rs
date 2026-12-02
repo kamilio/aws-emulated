@@ -82,7 +82,7 @@ fn metric(group: &str, configuration: &Value) -> Result<Value, Error> {
     Ok(metric)
 }
 
-pub fn put_alarms(db: &Connection, ctx: &Context, policy: &Value) -> Result<(), Error> {
+pub fn validate(db: &Connection, ctx: &Context, policy: &Value) -> Result<(), Error> {
     let configuration = &policy["TargetTrackingConfiguration"];
     let group = required(policy, "AutoScalingGroupName")?;
     let arn = required(policy, "PolicyARN")?;
@@ -98,6 +98,19 @@ pub fn put_alarms(db: &Connection, ctx: &Context, policy: &Value) -> Result<(), 
             ));
         }
     }
+    Ok(())
+}
+
+/// Desired managed alarms, independent of the process that owns CloudWatch.
+pub fn definitions(policy: &Value) -> Result<Value, Error> {
+    if policy["PolicyType"] != "TargetTrackingScaling" {
+        return Ok(json!([]));
+    }
+    let configuration = &policy["TargetTrackingConfiguration"];
+    let group = required(policy, "AutoScalingGroupName")?;
+    let arn = required(policy, "PolicyARN")?;
+    let metric = metric(group, configuration)?;
+    let mut alarms = Vec::new();
     let id = arn
         .split(":scalingPolicy:")
         .nth(1)
@@ -106,33 +119,56 @@ pub fn put_alarms(db: &Connection, ctx: &Context, policy: &Value) -> Result<(), 
         .next()
         .expect("ID");
     for (direction, periods, factor) in [("High", 3, 1.0), ("Low", 15, 0.9)] {
+        if direction == "Low" && configuration["DisableScaleIn"] == true {
+            continue;
+        }
         let suffix = format!("-Alarm{direction}-{id}");
         let prefix: String = format!("TargetTracking-{group}")
             .chars()
             .take(255 - suffix.len())
             .collect();
         let name = format!("{prefix}{suffix}");
-        if direction == "Low" && configuration["DisableScaleIn"] == true {
-            let owned:bool = db.query_row("SELECT EXISTS(SELECT 1 FROM autoscaling_policy_alarms WHERE account=?1 AND region=?2 AND name=?3 AND policy=?4)",params![ctx.account,ctx.region,name,arn],|r|r.get(0))?;
-            if owned {
-                crate::cloudwatch::alarms::handle(
-                    db,
-                    ctx,
-                    "DeleteAlarms",
-                    &json!({"AlarmNames":[name]}),
-                )?;
-            }
-            continue;
+        let mut alarm = metric.clone();
+        alarm.as_object_mut().expect("metric").extend(json!({"AlarmName":name,"AlarmDescription":format!("DO NOT EDIT OR DELETE. For TargetTrackingScaling policy {} of Auto Scaling group {group}.",required(policy,"PolicyName")?),"EvaluationPeriods":periods,"Threshold":configuration["TargetValue"].as_f64().expect("target")*factor,"ComparisonOperator":if direction=="High"{"GreaterThanThreshold"}else{"LessThanThreshold"},"TreatMissingData":"missing","AlarmActions":[arn]}).as_object().expect("alarm").clone());
+        alarms.push(json!({"Direction":direction,"Alarm":alarm}));
+    }
+    Ok(json!(alarms))
+}
+
+#[cfg(feature = "cloudwatch")]
+pub fn put_alarms(db: &Connection, ctx: &Context, policy: &Value) -> Result<(), Error> {
+    validate(db, ctx, policy)?;
+    let arn = required(policy, "PolicyARN")?;
+    let definitions = definitions(policy)?;
+    let desired = definitions.as_array().expect("alarms");
+    let owned = {
+        let mut stmt = db.prepare("SELECT name FROM autoscaling_policy_alarms WHERE account=?1 AND region=?2 AND policy=?3")?;
+        stmt.query_map(params![ctx.account, ctx.region, arn], |r| {
+            r.get::<_, String>(0)
+        })?
+        .collect::<Result<Vec<_>, _>>()?
+    };
+    for name in owned {
+        if !desired.iter().any(|v| v["Alarm"]["AlarmName"] == name) {
+            crate::cloudwatch::alarms::handle(
+                db,
+                ctx,
+                "DeleteAlarms",
+                &json!({"AlarmNames":[name]}),
+            )?;
         }
+    }
+    for entry in desired {
+        let alarm = &entry["Alarm"];
+        let name = required(alarm, "AlarmName")?;
+        let direction = required(entry, "Direction")?;
         let collision:bool = db.query_row("SELECT EXISTS(SELECT 1 FROM cloudwatch_alarms a WHERE a.account=?1 AND a.region=?2 AND a.name=?3 AND NOT EXISTS(SELECT 1 FROM autoscaling_policy_alarms m WHERE m.account=a.account AND m.region=a.region AND m.name=a.name AND m.policy=?4))",params![ctx.account,ctx.region,name,arn],|r|r.get(0))?;
         if collision {
             return Err(invalid(
                 "A user alarm already uses the target tracking alarm name",
             ));
         }
-        let mut alarm = metric.clone();
-        alarm.as_object_mut().expect("metric").extend(json!({"AlarmName":name,"AlarmDescription":format!("DO NOT EDIT OR DELETE. For TargetTrackingScaling policy {} of Auto Scaling group {group}.",required(policy,"PolicyName")?),"EvaluationPeriods":periods,"Threshold":configuration["TargetValue"].as_f64().expect("target")*factor,"ComparisonOperator":if direction=="High"{"GreaterThanThreshold"}else{"LessThanThreshold"},"TreatMissingData":"missing","AlarmActions":[arn]}).as_object().expect("alarm").clone());
-        crate::cloudwatch::alarms::handle(db, ctx, "PutMetricAlarm", &alarm)?;
+        crate::cloudwatch::alarms::handle(db, ctx, "PutMetricAlarm", alarm)?;
         db.execute("INSERT INTO autoscaling_policy_alarms(account,region,name,policy,direction) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(account,region,name) DO UPDATE SET policy=excluded.policy,direction=excluded.direction",params![ctx.account,ctx.region,name,arn,direction])?;
     }
     db.execute(
@@ -168,12 +204,22 @@ fn alarm(
     ctx: &Context,
     policy: &Value,
     direction: &str,
+    remote: Option<&Value>,
 ) -> Result<Option<Value>, Error> {
-    let raw:Option<String> = db.query_row("SELECT a.document FROM cloudwatch_alarms a JOIN autoscaling_policy_alarms m ON a.account=m.account AND a.region=m.region AND a.name=m.name WHERE m.account=?1 AND m.region=?2 AND m.policy=?3 AND m.direction=?4",params![ctx.account,ctx.region,required(policy,"PolicyARN")?,direction],|r|r.get(0)).optional()?;
-    let Some(raw) = raw else {
-        return Ok(None);
+    let alarm = if let Some(remote) = remote {
+        let value = &remote[required(policy, "PolicyARN")?][direction];
+        if !value.is_object() {
+            return Ok(None);
+        }
+        value.clone()
+    } else {
+        let raw:Option<String> = db.query_row("SELECT a.document FROM cloudwatch_alarms a JOIN autoscaling_policy_alarms m ON a.account=m.account AND a.region=m.region AND a.name=m.name WHERE m.account=?1 AND m.region=?2 AND m.policy=?3 AND m.direction=?4",params![ctx.account,ctx.region,required(policy,"PolicyARN")?,direction],|r|r.get(0)).optional()?;
+        let Some(raw) = raw else {
+            return Ok(None);
+        };
+        let alarm: Value = serde_json::from_str(&raw)?;
+        alarm
     };
-    let alarm: Value = serde_json::from_str(&raw)?;
     let configuration = &policy["TargetTrackingConfiguration"];
     let expected = metric(required(policy, "AutoScalingGroupName")?, configuration)?;
     if alarm["StateValue"] != "ALARM"
@@ -214,14 +260,45 @@ pub(super) fn requested(
     policy: &Value,
     event: &Value,
     base: i64,
+    remote: Option<&Value>,
 ) -> Result<Option<i64>, Error> {
-    let direction:Option<String> = db.query_row("SELECT direction FROM autoscaling_policy_alarms WHERE account=?1 AND region=?2 AND name=?3 AND policy=?4",params![ctx.account,ctx.region,required(event,"AlarmName")?,required(policy,"PolicyARN")?],|r|r.get(0)).optional()?;
+    let direction = if let Some(remote) = remote {
+        ["High", "Low"]
+            .into_iter()
+            .find(|d| {
+                remote[policy["PolicyARN"].as_str().expect("ARN")][*d]["AlarmName"]
+                    == event["AlarmName"]
+            })
+            .map(str::to_owned)
+    } else {
+        let direction:Option<String> = db.query_row("SELECT direction FROM autoscaling_policy_alarms WHERE account=?1 AND region=?2 AND name=?3 AND policy=?4",params![ctx.account,ctx.region,required(event,"AlarmName")?,required(policy,"PolicyARN")?],|r|r.get(0)).optional()?;
+        direction
+    };
     let Some(direction) = direction else {
         return Ok(None);
     };
-    let Some(current) = alarm(db, ctx, policy, &direction)? else {
+    let Some(current) = alarm(db, ctx, policy, &direction, remote)? else {
         return Ok(None);
     };
+    // Policy updates clear queued actions, but an RPC may already be in flight.
+    // Its immutable event must still describe the current managed metric.
+    if remote.is_some()
+        && [
+            "Namespace",
+            "MetricName",
+            "Dimensions",
+            "Statistic",
+            "Unit",
+            "Period",
+            "EvaluationPeriods",
+            "Threshold",
+            "ComparisonOperator",
+        ]
+        .iter()
+        .any(|key| event[*key] != current[*key])
+    {
+        return Ok(None);
+    }
     let Some(measured) = measurement(&current) else {
         return Ok(None);
     };
@@ -244,7 +321,7 @@ pub(super) fn requested(
         |r| r.get::<_, String>(0),
     )? {
         let other: Value = serde_json::from_str(&raw?)?;
-        let Some(low) = alarm(db, ctx, &other, "Low")? else {
+        let Some(low) = alarm(db, ctx, &other, "Low", remote)? else {
             return Ok(None);
         };
         let Some(measured) = measurement(&low) else {

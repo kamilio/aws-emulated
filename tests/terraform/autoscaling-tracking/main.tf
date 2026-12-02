@@ -5,6 +5,10 @@ terraform {
   }
 }
 variable "endpoint" { type = string }
+variable "service_endpoints" {
+  type = map(string)
+  default = {}
+}
 variable "target" { default = 50 }
 variable "warmup" { default = 15 }
 variable "enabled" { default = true }
@@ -19,9 +23,9 @@ provider "aws" {
   skip_metadata_api_check     = true
   skip_requesting_account_id  = true
   endpoints {
-    cloudwatch  = var.endpoint
-    autoscaling = var.endpoint
-    ec2         = var.endpoint
+    cloudwatch  = lookup(var.service_endpoints, "cloudwatch", var.endpoint)
+    autoscaling = lookup(var.service_endpoints, "autoscaling", var.endpoint)
+    ec2         = lookup(var.service_endpoints, "ec2", var.endpoint)
   }
 }
 resource "aws_vpc" "app" { cidr_block = "10.83.0.0/16" }

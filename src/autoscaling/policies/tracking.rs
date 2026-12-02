@@ -1,4 +1,3 @@
-#![cfg(feature = "cloudwatch")]
 use super::*;
 
 pub(super) fn configuration(input: &Value) -> Result<Value, Error> {

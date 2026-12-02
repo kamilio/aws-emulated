@@ -124,7 +124,12 @@ fn remove_managed_alarms(db: &Connection, ctx: &Context, arn: &str) -> Result<()
 }
 
 fn remove(db: &Connection, ctx: &Context, arn: &str) -> Result<(), Error> {
-    let remote = db.query_row("SELECT remote_cloudwatch FROM autoscaling_policies WHERE account=?1 AND region=?2 AND arn=?3",params![ctx.account,ctx.region,arn],|r|r.get::<_,bool>(0))?;
+    let pending: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM autoscaling_alarm_updates WHERE account=?1 AND region=?2 AND policy=?3)",params![ctx.account,ctx.region,arn],|r|r.get(0))?;
+    let remote = db.query_row("SELECT remote_cloudwatch FROM autoscaling_policies WHERE account=?1 AND region=?2 AND arn=?3",params![ctx.account,ctx.region,arn],|r|r.get::<_,bool>(0)).optional()?.unwrap_or(false) || pending;
+    db.execute(
+        "DELETE FROM autoscaling_alarm_updates WHERE account=?1 AND region=?2 AND policy=?3",
+        params![ctx.account, ctx.region, arn],
+    )?;
     if remote {
         db.execute("INSERT OR IGNORE INTO autoscaling_alarm_cleanup(account,region,policy) VALUES(?1,?2,?3)",params![ctx.account,ctx.region,arn])?;
     } else {
@@ -175,7 +180,7 @@ fn remove(db: &Connection, ctx: &Context, arn: &str) -> Result<(), Error> {
 pub(super) fn delete_for_group(db: &Connection, ctx: &Context, group: &str) -> Result<(), Error> {
     let rows = {
         let mut statement = db.prepare(
-            "SELECT arn FROM autoscaling_policies WHERE account=?1 AND region=?2 AND group_name=?3",
+            "SELECT arn FROM autoscaling_policies WHERE account=?1 AND region=?2 AND group_name=?3 UNION SELECT policy FROM autoscaling_alarm_updates WHERE account=?1 AND region=?2 AND group_name=?3",
         )?;
         statement
             .query_map(params![ctx.account, ctx.region, group], |r| {
@@ -196,7 +201,7 @@ fn lookup(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error>
             "AutoScalingGroupName is required with a policy name",
         ));
     }
-    let raw: Option<String> = db.query_row("SELECT document FROM autoscaling_policies WHERE account=?1 AND region=?2 AND (?3 IS NULL OR group_name=?3) AND (name=?4 OR arn=?4)",params![ctx.account,ctx.region,group,name],|r|r.get(0)).optional()?;
+    let raw: Option<String> = db.query_row("SELECT document FROM autoscaling_policies WHERE account=?1 AND region=?2 AND (?3 IS NULL OR group_name=?3) AND (name=?4 OR arn=?4) UNION ALL SELECT document FROM autoscaling_alarm_updates WHERE account=?1 AND region=?2 AND (?3 IS NULL OR group_name=?3) AND (name=?4 OR policy=?4) LIMIT 1",params![ctx.account,ctx.region,group,name],|r|r.get(0)).optional()?;
     Ok(serde_json::from_str(
         &raw.ok_or_else(|| invalid("Scaling policy not found"))?,
     )?)
@@ -287,7 +292,16 @@ pub(super) fn handle(
             "Group deletion is in progress",
         ));
     }
+    if db.query_row("SELECT EXISTS(SELECT 1 FROM autoscaling_alarm_updates WHERE account=?1 AND region=?2 AND group_name=?3)",params![ctx.account,ctx.region,group],|r|r.get::<_,bool>(0))? {
+        return Err(Error::new("ResourceContention","A target tracking policy update is pending"));
+    }
     let old: Option<String> = db.query_row("SELECT document FROM autoscaling_policies WHERE account=?1 AND region=?2 AND group_name=?3 AND name=?4",params![ctx.account,ctx.region,group,name],|r|r.get(0)).optional()?;
+    let was_tracked = old
+        .as_deref()
+        .map(serde_json::from_str::<Value>)
+        .transpose()?
+        .is_some_and(|p| p["PolicyType"] == "TargetTrackingScaling");
+    let existed = old.is_some();
     let arn = match old {
         Some(raw) => serde_json::from_str::<Value>(&raw)?["PolicyARN"].clone(),
         None => {
@@ -312,7 +326,10 @@ pub(super) fn handle(
         [],
         |r| r.get(0),
     )?;
-    let remote = db.query_row("SELECT remote_cloudwatch FROM autoscaling_policies WHERE account=?1 AND region=?2 AND group_name=?3 AND name=?4",params![ctx.account,ctx.region,group,name],|r|r.get::<_,bool>(0)).optional()?.unwrap_or(false) || (discovery && !local);
+    // Adding modules must not split one group's tracking policies between two
+    // alarm owners; scale-in needs all their current measurements together.
+    let group_remote = db.query_row("SELECT EXISTS(SELECT 1 FROM autoscaling_policies WHERE account=?1 AND region=?2 AND group_name=?3 AND remote_cloudwatch=1)",params![ctx.account,ctx.region,group],|r|r.get::<_,bool>(0))?;
+    let remote = db.query_row("SELECT remote_cloudwatch FROM autoscaling_policies WHERE account=?1 AND region=?2 AND group_name=?3 AND name=?4",params![ctx.account,ctx.region,group,name],|r|r.get::<_,bool>(0)).optional()?.unwrap_or(false) || (discovery && !local) || (!existed && group_remote);
     let kind = input["PolicyType"].as_str().unwrap_or("SimpleScaling");
     let step = kind == "StepScaling";
     let tracked = kind == "TargetTrackingScaling";
@@ -334,20 +351,14 @@ pub(super) fn handle(
         }
     }
     if tracked {
-        if remote {
+        if !remote && !cfg!(feature = "cloudwatch") {
             return Err(Error::unsupported(
-                "Independent target-tracking alarm ownership is not yet supported",
+                "Target tracking requires the CloudWatch module or discovery",
             ));
         }
-        #[cfg(not(feature = "cloudwatch"))]
-        return Err(Error::unsupported(
-            "Target tracking requires the CloudWatch module",
-        ));
-        #[cfg(feature = "cloudwatch")]
-        {
-            doc["TargetTrackingConfiguration"] = tracking::configuration(input)?;
-        }
+        doc["TargetTrackingConfiguration"] = tracking::configuration(input)?;
     }
+
     if !tracked && let Some(value) = input.get("AdjustmentType") {
         doc["AdjustmentType"] = value.clone();
     }
@@ -423,6 +434,14 @@ pub(super) fn handle(
     }
     if input.get("Enabled").is_some() {
         doc["Enabled"] = json!(boolean(input, "Enabled", true)?);
+    }
+    if tracked {
+        aws_mock::autoscaling_policy::tracking::validate(db, ctx, &doc)?;
+    }
+    if remote && (tracked || was_tracked) {
+        let token = uuid::Uuid::new_v4().to_string();
+        db.execute("INSERT INTO autoscaling_alarm_updates(account,region,group_name,name,policy,token,document) VALUES(?1,?2,?3,?4,?5,?6,?7)",params![ctx.account,ctx.region,group,name,required(&doc,"PolicyARN")?,token,doc.to_string()])?;
+        return Ok(json!({"PolicyARN":doc["PolicyARN"],"_AlarmUpdate":token}));
     }
     db.execute("INSERT INTO autoscaling_policies(account,region,group_name,name,arn,document,remote_cloudwatch) VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(account,region,group_name,name) DO UPDATE SET document=excluded.document,remote_cloudwatch=excluded.remote_cloudwatch",params![ctx.account,ctx.region,group,name,required(&doc,"PolicyARN")?,doc.to_string(),remote])?;
     if tracked {

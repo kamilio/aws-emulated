@@ -1792,9 +1792,11 @@ async fn dispatch(
         #[cfg(feature = "cloudwatch")]
         "AwsEmulatedCloudWatch" if request.action == "PublishLogSample" => aws_mock::cloudwatch::publish_log_sample(&app.store, &context, &request.input),
         #[cfg(feature = "cloudwatch")]
+        "AwsEmulatedCloudWatch" if matches!(request.action.as_str(), "PutAutoScalingPolicyAlarms" | "GetAutoScalingTrackingAlarms") => aws_mock::cloudwatch::alarms::service_tracking(&app.store, &context, &request.action, &request.input),
+        #[cfg(feature = "cloudwatch")]
         "AwsEmulatedCloudWatch" if matches!(request.action.as_str(), "GetAutoScalingPolicyAlarms" | "DeleteAutoScalingPolicyActions") => aws_mock::cloudwatch::alarms::service_scaling_policy(&app.store, &context, &request.action, &request.input),
         #[cfg(feature = "autoscaling")]
-        "AwsEmulatedAutoScaling" if request.action == "ExecuteAlarmActions" => aws_mock::autoscaling_policy::execute_alarm_actions(&app.store, &context, &request.input),
+        "AwsEmulatedAutoScaling" if request.action == "ExecuteAlarmActions" => aws_mock::autoscaling_policy::execute_discovered_alarm_actions(&app.store, app.services.as_ref(), &context, &request.input).await,
         #[cfg(feature = "lambda")]
         "AwsEmulatedLambda" if request.action == "EnqueueServiceEvent" => aws_mock::lambda::enqueue_service_event(&app.store, &context, &request.input),
         #[cfg(feature = "lambda")]

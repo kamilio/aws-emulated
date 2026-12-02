@@ -1,9 +1,10 @@
 //! Capacity changes shared by EC2 Auto Scaling's API and CloudWatch actions.
-#[cfg(feature = "cloudwatch")]
-pub mod tracking;
 mod discovered;
-pub use discovered::execute as execute_alarm_actions;
+pub mod tracking;
 use crate::{Context, Error};
+pub use discovered::execute as execute_alarm_actions;
+#[cfg(feature = "discovery")]
+pub use discovered::execute_discovered as execute_discovered_alarm_actions;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
@@ -96,6 +97,19 @@ pub fn execute(
     event: Option<&Value>,
     batch: Option<&str>,
 ) -> Result<(), Error> {
+    execute_tracking(db, ctx, arn, honor_cooldown, breach, event, batch, None)
+}
+
+fn execute_tracking(
+    db: &Connection,
+    ctx: &Context,
+    arn: &str,
+    honor_cooldown: bool,
+    breach: Option<(f64, f64)>,
+    event: Option<&Value>,
+    batch: Option<&str>,
+    tracking_alarms: Option<&Value>,
+) -> Result<(), Error> {
     let alarm = event.map(|e| &e["Alarm"]);
     let raw: Option<String> = db
         .query_row(
@@ -108,6 +122,9 @@ pub fn execute(
         &raw.ok_or_else(|| Error::new("ValidationError", "Scaling policy not found"))?,
     )?;
     let name = policy["AutoScalingGroupName"].as_str().expect("group name");
+    if db.query_row("SELECT EXISTS(SELECT 1 FROM autoscaling_alarm_updates WHERE account=?1 AND region=?2 AND group_name=?3)",params![ctx.account,ctx.region,name],|r|r.get::<_,bool>(0))? {
+        return Err(Error::new("ResourceContention","A target tracking policy update is pending"));
+    }
     let (raw, private): (String,String) = db.query_row("SELECT document,internal FROM autoscaling_groups WHERE account=?1 AND region=?2 AND name=?3",params![ctx.account,ctx.region,name],|r|Ok((r.get(0)?,r.get(1)?)))?;
     let mut group: Value = serde_json::from_str(&raw)?;
     let mut internal: Value = serde_json::from_str(&private)?;
@@ -206,21 +223,24 @@ pub fn execute(
     });
     let change = change.unwrap_or(0);
     let requested = if tracked {
-        #[cfg(feature = "cloudwatch")]
-        {
-            tracking::requested(
-                db,
-                ctx,
-                &policy,
-                alarm.ok_or_else(|| invalid("Target tracking requires a managed alarm"))?,
-                base,
-            )?
-            .map(|v| v as i128)
+        let remote = db.query_row("SELECT remote_cloudwatch FROM autoscaling_policies WHERE account=?1 AND region=?2 AND arn=?3",params![ctx.account,ctx.region,arn],|r|r.get::<_,bool>(0))?;
+        if remote && tracking_alarms.is_none() {
+            return Err(Error::unsupported(
+                "Target tracking requires current discovered CloudWatch alarms",
+            ));
         }
-        #[cfg(not(feature = "cloudwatch"))]
-        {
+        if !remote && !cfg!(feature = "cloudwatch") {
             return Err(Error::unsupported("Target tracking requires CloudWatch"));
         }
+        tracking::requested(
+            db,
+            ctx,
+            &policy,
+            alarm.ok_or_else(|| invalid("Target tracking requires a managed alarm"))?,
+            base,
+            if remote { tracking_alarms } else { None },
+        )?
+        .map(|v| v as i128)
     } else {
         Some(
             match policy["AdjustmentType"].as_str().expect("adjustment type") {

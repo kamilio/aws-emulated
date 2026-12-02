@@ -245,6 +245,12 @@ impl Store {
             PRIMARY KEY(account,region,group_name,name),UNIQUE(arn),
             FOREIGN KEY(account,region,group_name) REFERENCES autoscaling_groups(account,region,name) ON DELETE CASCADE
         );
+        CREATE TABLE IF NOT EXISTS autoscaling_alarm_updates (
+            account TEXT NOT NULL,region TEXT NOT NULL,group_name TEXT NOT NULL,name TEXT NOT NULL,
+            policy TEXT NOT NULL,token TEXT NOT NULL,document TEXT NOT NULL,
+            PRIMARY KEY(account,region,group_name),UNIQUE(token),
+            FOREIGN KEY(account,region,group_name) REFERENCES autoscaling_groups(account,region,name) ON DELETE CASCADE
+        );
         CREATE TABLE IF NOT EXISTS autoscaling_schedules (
             account TEXT NOT NULL,region TEXT NOT NULL,group_name TEXT NOT NULL,name TEXT NOT NULL,document TEXT NOT NULL,due INTEGER,
             PRIMARY KEY(account,region,group_name,name),
@@ -253,6 +259,10 @@ impl Store {
         #[cfg(feature = "autoscaling")]
         if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('autoscaling_policies') WHERE name='remote_cloudwatch')", [], |r|r.get::<_,bool>(0))? {
             connection.execute_batch("ALTER TABLE autoscaling_policies ADD COLUMN remote_cloudwatch INTEGER NOT NULL DEFAULT 0;")?;
+        }
+        #[cfg(feature = "autoscaling")]
+        if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('autoscaling_policies') WHERE name='cloudwatch_revision')", [], |r|r.get::<_,bool>(0))? {
+            connection.execute_batch("ALTER TABLE autoscaling_policies ADD COLUMN cloudwatch_revision TEXT NOT NULL DEFAULT '';")?;
         }
         #[cfg(all(feature = "autoscaling", feature = "cloudwatch"))]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS autoscaling_policy_alarms (
@@ -1327,6 +1337,19 @@ impl Store {
                 evaluated_sample INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY(account,region,name)
             );
+            CREATE TABLE IF NOT EXISTS cloudwatch_remote_tracking_alarms (
+                account TEXT NOT NULL,region TEXT NOT NULL,name TEXT NOT NULL,policy TEXT NOT NULL,direction TEXT NOT NULL,
+                PRIMARY KEY(account,region,name),UNIQUE(policy,direction),
+                FOREIGN KEY(account,region,name) REFERENCES cloudwatch_alarms(account,region,name) ON DELETE CASCADE
+            );
+            CREATE TABLE IF NOT EXISTS cloudwatch_tracking_updates (
+                account TEXT NOT NULL,region TEXT NOT NULL,token TEXT NOT NULL,document TEXT NOT NULL,result TEXT NOT NULL,
+                PRIMARY KEY(account,region,token)
+            );
+            CREATE TABLE IF NOT EXISTS cloudwatch_deleted_scaling_policies (
+                account TEXT NOT NULL,region TEXT NOT NULL,policy TEXT NOT NULL,
+                PRIMARY KEY(account,region,policy)
+            );
             CREATE TABLE IF NOT EXISTS cloudwatch_alarm_history (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 account TEXT NOT NULL,
@@ -1356,6 +1379,10 @@ impl Store {
                 FOREIGN KEY(account,region,name) REFERENCES cloudwatch_alarms(account,region,name) ON DELETE CASCADE
             );",
         )?;
+        #[cfg(feature = "cloudwatch")]
+        if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('cloudwatch_remote_tracking_alarms') WHERE name='revision')", [], |r|r.get::<_,bool>(0))? {
+            connection.execute_batch("ALTER TABLE cloudwatch_remote_tracking_alarms ADD COLUMN revision TEXT NOT NULL DEFAULT '';")?;
+        }
         #[cfg(feature = "cloudwatch")]
         if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('cloudwatch_alarms') WHERE name='remote_sns')", [], |r|r.get::<_,bool>(0))? {
             connection.execute_batch("BEGIN;

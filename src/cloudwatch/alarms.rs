@@ -8,6 +8,8 @@ mod discovered;
 #[cfg(feature = "discovery")]
 mod scaling;
 mod scaling_policy;
+mod tracking;
+pub use tracking::handle as service_tracking;
 pub use scaling_policy::handle as service_scaling_policy;
 #[cfg(feature = "discovery")]
 pub use discovered::deliver as deliver_discovered;
@@ -690,7 +692,12 @@ fn enqueue(
         if targets.insert(target) {
             // Scaling actions retain evaluated datapoints without changing SNS's wire payload.
             let payload = if scaling {
-                json!({"Alarm":alarm,"EventId":event}).to_string()
+                let mut payload=json!({"Alarm":alarm,"EventId":event});
+                if remote_autoscaling {
+                    let revision:Option<String>=db.query_row("SELECT revision FROM cloudwatch_remote_tracking_alarms WHERE account=?1 AND region=?2 AND name=?3 AND policy=?4",params![ctx.account,ctx.region,name,target],|r|r.get(0)).optional()?;
+                    if let Some(revision)=revision.filter(|v|!v.is_empty()) { payload["TrackingRevision"]=json!(revision); }
+                }
+                payload.to_string()
             } else {
                 message.clone()
             };

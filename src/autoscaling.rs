@@ -477,7 +477,9 @@ pub(crate) async fn handle(
     let mut checked = catalog::prepare(app, ctx, action, input).await?;
     target_catalog::prepare(app, ctx, action, input, &mut checked).await?;
     let result = handle_checked(app, ctx, action, input, &checked)?;
-    if action == "DescribePolicies" {
+    if let Some(token) = result["_AlarmUpdate"].as_str() {
+        alarms::update(app, ctx, token).await
+    } else if action == "DescribePolicies" {
         alarms::describe(app, ctx, result).await
     } else {
         Ok(result)
