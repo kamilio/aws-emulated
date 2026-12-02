@@ -1770,7 +1770,7 @@ async fn dispatch(
         #[cfg(feature = "elbv2")]
         "elbv2" => elbv2::handle(&app, &context, &request.action, &request.input).await,
         #[cfg(feature = "autoscaling")]
-        "autoscaling" => autoscaling::handle(&app, &context, &request.action, &request.input),
+        "autoscaling" => autoscaling::handle(&app, &context, &request.action, &request.input).await,
         #[cfg(feature = "ec2")]
         "ec2" => ec2::handle(&app, &context, &request.action, &request.input).await,
         #[cfg(feature = "cognito")]
@@ -1813,6 +1813,8 @@ async fn dispatch(
         "AwsEmulatedEc2" if matches!(request.action.as_str(), "AcquireGatewayNetwork" | "ReleaseGatewayNetwork" | "ResolveGatewayTarget") => ec2::gateway_network::handle(&app, &context, &request.action, &request.input).await,
         #[cfg(feature = "ec2")]
         "AwsEmulatedEc2" if matches!(request.action.as_str(), "AcquireLoadBalancerNetwork" | "ReleaseLoadBalancerNetwork" | "ValidateLoadBalancerTargets" | "ResolveLoadBalancerTarget") => ec2::elbv2_network::handle(&app, &context, &request.action, &request.input).await,
+        #[cfg(feature = "ec2")]
+        "AwsEmulatedEc2" if matches!(request.action.as_str(), "DescribeAutoScalingResources" | "ExecuteAutoScalingInstance") => ec2::autoscaling::handle(&app, &context, &request.action, &request.input).await,
         #[cfg(feature = "ec2")]
         "AwsEmulatedEc2" => ec2::msk_network::handle(&app, &context, &request.action, &request.input).await,
         #[cfg(feature = "kms")]

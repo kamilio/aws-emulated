@@ -6,12 +6,13 @@ pub(super) fn validate(
     ctx: &Context,
     group: &Value,
     arns: &[String],
+    checked: &Value,
 ) -> Result<(), Error> {
     let subnet = required(group, "VPCZoneIdentifier")?
         .split(',')
         .next()
         .ok_or_else(|| invalid("No subnet"))?;
-    let vpc = ec2::load(db, ctx, "subnet", subnet)?["vpcId"].clone();
+    let vpc = catalog::resource(db, ctx, "subnet", subnet, checked)?["vpcId"].clone();
     for arn in arns {
         let (target, _) =
             elbv2::load(db, ctx, "targetgroup", arn).map_err(|e| invalid(e.message))?;
@@ -37,6 +38,7 @@ pub(super) fn reconcile(
     ctx: &Context,
     group: &Value,
     internal: &mut Value,
+    checked: &Value,
 ) -> Result<(), Error> {
     let desired = ids(&group["TargetGroupARNs"]);
     let members = group["Instances"]
@@ -77,11 +79,18 @@ pub(super) fn reconcile(
             .map(|id| json!({"Id":id}))
             .collect::<Vec<_>>();
         if !register.is_empty() {
-            elbv2::update_targets(
+            let (_, private) = elbv2::load(db, ctx, "targetgroup", &arn)?;
+            let proof = if checked["remote"] == true && private["network"].is_string() {
+                json!({"owner":arn,"token":private["network"],"Instances":checked["instances"].as_object().into_iter().flatten().map(|(_,v)|v.clone()).collect::<Vec<_>>()})
+            } else {
+                Value::Null
+            };
+            aws_mock::elbv2_catalog::targets_checked(
                 db,
                 ctx,
                 "RegisterTargets",
                 &json!({"TargetGroupArn":arn,"Targets":register}),
+                &proof,
             )?;
         }
         if !remove.is_empty() {

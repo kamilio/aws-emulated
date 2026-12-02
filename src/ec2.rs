@@ -20,6 +20,7 @@ mod metadata;
 pub(crate) mod msk_network;
 pub(crate) mod gateway_network;
 pub(crate) mod elbv2_network;
+pub(crate) mod autoscaling;
 mod nat;
 mod network;
 mod peering;

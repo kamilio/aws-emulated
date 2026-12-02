@@ -1,3 +1,4 @@
+mod catalog;
 mod policies;
 mod refreshes;
 mod runtime;
@@ -6,7 +7,9 @@ mod schedules;
 mod targets;
 pub(crate) use runtime::{monitor, recover};
 
-use crate::{App, ec2};
+use crate::App;
+#[cfg(feature = "ec2")]
+use crate::ec2;
 use aws_mock::{Context, Error};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -170,30 +173,13 @@ fn tag(input: &Value, name: &str) -> Result<Value, Error> {
         json!({"ResourceId":name,"ResourceType":"auto-scaling-group","Key":key,"Value":text(input,"Value"),"PropagateAtLaunch":boolean(input,"PropagateAtLaunch",false)?}),
     )
 }
-fn template_parameters(
-    db: &Connection,
-    ctx: &Context,
-    group: &Value,
-) -> Result<(Value, Value), Error> {
-    let mut input = json!({});
-    for (key, value) in group["LaunchTemplate"].as_object().into_iter().flatten() {
-        if key != "LaunchTemplateName" || group["LaunchTemplate"].get("LaunchTemplateId").is_none()
-        {
-            input[format!("LaunchTemplate.{key}")] = value.clone();
-        }
-    }
-    let (data, selected) = ec2::templates::resolve(db, ctx, &input)?;
-    Ok((
-        data,
-        selected.ok_or_else(|| invalid("LaunchTemplate is required"))?,
-    ))
-}
 fn configure(
     db: &Connection,
     ctx: &Context,
     group: &mut Value,
     input: &Value,
     create: bool,
+    checked: &Value,
 ) -> Result<(), Error> {
     for (key, value) in input.as_object().expect("request") {
         if [
@@ -317,8 +303,8 @@ fn configure(
         }
         group["LaunchTemplate"] = template;
     }
-    let (data, selected) = template_parameters(db, ctx, group)?;
-    let managed_image: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM ec2_resources WHERE account=?1 AND region=?2 AND kind='image' AND id=?3 AND json_extract(attributes,'$.runtime')='eks')",params![ctx.account,ctx.region,data["ImageId"].as_str()],|r|r.get(0))?;
+    let (data, selected) = catalog::template(db, ctx, group, checked)?;
+    let managed_image = catalog::managed_image(db, ctx, &data, checked)?;
     if managed_image && !db.query_row("SELECT EXISTS(SELECT 1 FROM autoscaling_groups WHERE account=?1 AND region=?2 AND name=?3 AND json_extract(internal,'$.eks') IS NOT NULL)",params![ctx.account,ctx.region,group["AutoScalingGroupName"].as_str()],|r|r.get::<_,bool>(0))? {
         return Err(Error::unsupported("Managed EKS images cannot launch ordinary Auto Scaling instances"));
     }
@@ -343,7 +329,7 @@ fn configure(
     let mut zones = BTreeSet::new();
     let mut vpc = None;
     for id in subnets {
-        let subnet = ec2::load(db, ctx, "subnet", id).map_err(|error| {
+        let subnet = catalog::resource(db, ctx, "subnet", id, checked).map_err(|error| {
             if error.code == "InvalidSubnetID.NotFound" {
                 invalid(format!("Subnet {id} does not exist"))
             } else {
@@ -378,7 +364,7 @@ fn configure(
     let target_groups = strings(input, "TargetGroupARNs");
     if !target_groups.is_empty() {
         #[cfg(feature = "elbv2")]
-        targets::validate(db, ctx, group, &target_groups)?;
+        targets::validate(db, ctx, group, &target_groups, checked)?;
         #[cfg(not(feature = "elbv2"))]
         return Err(Error::unsupported(
             "Load-balancer target groups require the elbv2 module",
@@ -477,18 +463,34 @@ fn protect_managed(
     Ok(())
 }
 
-pub(crate) fn handle(
+pub(crate) async fn handle(
     app: &App,
     ctx: &Context,
     action: &str,
     input: &Value,
 ) -> Result<Value, Error> {
+    let checked = catalog::prepare(app, ctx, action, input).await?;
+    handle_checked(app, ctx, action, input, &checked)
+}
+fn handle_checked(
+    app: &App,
+    ctx: &Context,
+    action: &str,
+    input: &Value,
+    checked: &Value,
+) -> Result<Value, Error> {
     let mut db = app.store.lock()?;
     let tx = db.transaction()?;
+    if action != "CreateAutoScalingGroup" && !catalog::unchanged(&tx, ctx, checked)? {
+        return Err(Error::new(
+            "ResourceContention",
+            "Auto Scaling group changed during EC2 lookup; retry the request",
+        ));
+    }
     protect_managed(&tx, ctx, action, input)?;
     let result = match action {
         "StartInstanceRefresh" | "DescribeInstanceRefreshes" | "CancelInstanceRefresh" => {
-            refreshes::handle(&tx, ctx, action, input)?
+            refreshes::handle(&tx, ctx, action, input, checked)?
         }
         "PutScalingPolicy" | "DescribePolicies" | "DeletePolicy" | "ExecutePolicy" => {
             policies::handle(&tx, ctx, action, input)?
@@ -511,7 +513,7 @@ pub(crate) fn handle(
                 ));
             }
             let mut group = json!({"AutoScalingGroupName":name,"AutoScalingGroupARN":format!("arn:{}:autoscaling:{}:{}:autoScalingGroup:{}:autoScalingGroupName/{name}",ctx.partition(),ctx.region,ctx.account,uuid::Uuid::new_v4()),"CreatedTime":chrono::Utc::now().to_rfc3339(),"Instances":[],"SuspendedProcesses":[],"EnabledMetrics":[],"LoadBalancerNames":[],"TargetGroupARNs":[],"TerminationPolicies":["Default"],"Tags":[],"CapacityRebalance":false,"ServiceLinkedRoleARN":format!("arn:{}:iam::{}:role/aws-service-role/autoscaling.amazonaws.com/AWSServiceRoleForAutoScaling",ctx.partition(),ctx.account)});
-            configure(&tx, ctx, &mut group, input, true)?;
+            configure(&tx, ctx, &mut group, input, true, checked)?;
             group["Tags"] = json!(
                 members(input, "Tags")
                     .iter()
@@ -522,7 +524,7 @@ pub(crate) fn handle(
                 &tx,
                 ctx,
                 &group,
-                &json!({"memberTimes":{},"nextAttempt":0,"createdWithTargets":group["TargetGroupARNs"]}),
+                &json!({"memberTimes":{},"nextAttempt":0,"createdWithTargets":group["TargetGroupARNs"],"ec2Owner":if checked["remote"]==true {json!("remote")} else {Value::Null}}),
             )?;
             json!({})
         }
@@ -575,7 +577,7 @@ pub(crate) fn handle(
             match action {
                 "UpdateAutoScalingGroup" => {
                     refreshes::validate_update(&tx, ctx, name, input)?;
-                    configure(&tx, ctx, &mut group, input, false)?;
+                    configure(&tx, ctx, &mut group, input, false, checked)?;
                 }
                 "SetDesiredCapacity" => {
                     required(input, "DesiredCapacity")?;
@@ -715,7 +717,7 @@ pub(crate) fn handle(
                     .filter_map(|v| v.as_str().map(str::to_owned))
                     .collect::<BTreeSet<_>>();
                 if action == "AttachLoadBalancerTargetGroups" {
-                    targets::validate(&tx, ctx, &group, &arns)?;
+                    targets::validate(&tx, ctx, &group, &arns, checked)?;
                     existing.extend(arns);
                 } else {
                     for arn in arns {
@@ -723,7 +725,7 @@ pub(crate) fn handle(
                     }
                 }
                 group["TargetGroupARNs"] = json!(existing);
-                targets::reconcile(&tx, ctx, &group, &mut internal)?;
+                targets::reconcile(&tx, ctx, &group, &mut internal, checked)?;
                 save(&tx, ctx, &group, &internal)?;
                 json!({})
             }

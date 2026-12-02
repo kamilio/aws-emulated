@@ -8,6 +8,8 @@ struct Job {
     ctx: Context,
     name: String,
     task: Value,
+    owner: String,
+    remote: bool,
 }
 pub(super) fn suspended(group: &Value, process: &str) -> bool {
     group["SuspendedProcesses"]
@@ -33,15 +35,16 @@ fn prepare_launch(
     internal: &Value,
     id: &str,
     now: i64,
+    checked: &Value,
 ) -> Result<Value, Error> {
-    let (mut request, template) = template_parameters(db, ctx, group)?;
+    let (mut request, template) = catalog::template(db, ctx, group, checked)?;
     let subnets = required(group, "VPCZoneIdentifier")?
         .split(',')
         .map(str::trim)
         .collect::<BTreeSet<_>>();
     let mut placements = Vec::new();
     for subnet in subnets {
-        let zone = match ec2::load(db, ctx, "subnet", subnet) {
+        let zone = match catalog::resource(db, ctx, "subnet", subnet, checked) {
             Ok(zone) => zone,
             Err(error) if error.code == "InvalidSubnetID.NotFound" => continue,
             Err(error) => return Err(error),
@@ -157,12 +160,17 @@ pub(crate) fn recover(app: &App) -> Result<(), Error> {
         if group["HealthCheckType"] != "ELB" {
             continue;
         }
+        if catalog::remote(&tx, &internal)? {
+            internal["recoverHealth"] = json!(true);
+            save(&tx, &ctx, &group, &internal)?;
+            continue;
+        }
         if !internal["healthStarts"].is_object() {
             internal["healthStarts"] = json!({});
         }
         for member in group["Instances"].as_array().into_iter().flatten() {
             let id = required(member, "InstanceId")?;
-            if ec2::load(&tx, &ctx, "instance", id)
+            if catalog::resource(&tx, &ctx, "instance", id, &Value::Null)
                 .is_ok_and(|i| i["instanceState"]["name"] == "running")
             {
                 internal["healthStarts"][id] = json!(now);
@@ -173,25 +181,29 @@ pub(crate) fn recover(app: &App) -> Result<(), Error> {
     tx.commit()?;
     Ok(())
 }
-fn claim(app: &App) -> Result<Option<Job>, Error> {
-    let mut db = app.store.lock()?;
-    let tx = db.transaction()?;
-    schedules::tick(&tx, &app.endpoint, chrono::Utc::now().timestamp())?;
+async fn claim(app: &App) -> Result<Option<Job>, Error> {
     let rows = {
-        let mut statement = tx.prepare(
+        let mut db = app.store.lock()?;
+        let tx = db.transaction()?;
+        schedules::tick(&tx, &app.endpoint, chrono::Utc::now().timestamp())?;
+        let rows = {
+            let mut statement = tx.prepare(
             "SELECT account,region,name,document,internal FROM autoscaling_groups ORDER BY name",
         )?;
-        statement
-            .query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                ))
-            })?
-            .collect::<Result<Vec<_>, _>>()?
+            statement
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        tx.commit()?;
+        rows
     };
     let now = chrono::Utc::now().timestamp();
     for (account, region, name, raw, private) in rows {
@@ -212,6 +224,46 @@ fn claim(app: &App) -> Result<Option<Job>, Error> {
         if internal["nextAttempt"].as_i64().unwrap_or(0) > now {
             continue;
         }
+        let checked = if internal.get("task").is_some() {
+            Value::Null
+        } else {
+            match catalog::fetch(app, &ctx, &group, &internal, None).await {
+                Ok(checked) => checked,
+                Err(error) => {
+                    tracing::warn!(%name,%error,"Auto Scaling EC2 lookup will retry");
+                    continue;
+                }
+            }
+        };
+        let mut db = app.store.lock()?;
+        let tx = db.transaction()?;
+        if load(&tx, &ctx, &name)? != (group.clone(), internal.clone())
+            || !catalog::unchanged(&tx, &ctx, &checked)?
+        {
+            continue;
+        }
+        let remote = catalog::remote(&tx, &internal)?;
+        let owner = required(&group, "AutoScalingGroupARN")?.to_owned();
+        if !remote && !cfg!(feature = "ec2") {
+            continue;
+        }
+        if internal["recoverHealth"] == true {
+            if !internal["healthStarts"].is_object() {
+                internal["healthStarts"] = json!({});
+            }
+            for member in group["Instances"].as_array().into_iter().flatten() {
+                let id = required(member, "InstanceId")?;
+                if catalog::resource(&tx, &ctx, "instance", id, &checked)
+                    .is_ok_and(|i| i["instanceState"]["name"] == "running")
+                {
+                    internal["healthStarts"][id] = json!(now);
+                }
+            }
+            internal
+                .as_object_mut()
+                .expect("internal")
+                .remove("recoverHealth");
+        }
         if let Some(task) = internal.get("task") {
             if task["readyAt"].as_i64().unwrap_or(0) > chrono::Utc::now().timestamp_millis() {
                 continue;
@@ -220,6 +272,8 @@ fn claim(app: &App) -> Result<Option<Job>, Error> {
                 ctx,
                 name,
                 task: task.clone(),
+                owner,
+                remote,
             };
             tx.commit()?;
             return Ok(Some(job));
@@ -229,7 +283,7 @@ fn claim(app: &App) -> Result<Option<Job>, Error> {
         let mut removed = BTreeSet::new();
         for member in &mut members {
             let id = required(member, "InstanceId")?;
-            match ec2::load(&tx, &ctx, "instance", id) {
+            match catalog::resource(&tx, &ctx, "instance", id, &checked) {
                 Ok(instance)
                     if matches!(
                         text(&instance["instanceState"], "name"),
@@ -281,12 +335,13 @@ fn claim(app: &App) -> Result<Option<Job>, Error> {
             launches.retain(|l| l["to"].as_i64().is_some_and(|to| to > members.len() as i64));
         }
         #[cfg(feature = "elbv2")]
-        targets::reconcile(&tx, &ctx, &group, &mut internal)?;
+        targets::reconcile(&tx, &ctx, &group, &mut internal, &checked)?;
         if deleting && members.is_empty() {
             tx.execute(
                 "DELETE FROM autoscaling_groups WHERE account=?1 AND region=?2 AND name=?3",
                 params![ctx.account, ctx.region, name],
             )?;
+            tx.commit()?;
             continue;
         }
         let desired = group["DesiredCapacity"].as_u64().unwrap_or(0) as usize;
@@ -322,13 +377,13 @@ fn claim(app: &App) -> Result<Option<Job>, Error> {
             None
         };
         let id = uuid::Uuid::new_v4().to_string();
-        let refresh = refreshes::plan(&tx, &ctx, &mut group, &internal, now)?;
+        let refresh = refreshes::plan(&tx, &ctx, &mut group, &internal, now, &checked)?;
         let task = if let Some(intent) = refresh {
             match text(&intent, "kind") {
                 "launch" => {
                     let mut selected = group.clone();
                     selected["LaunchTemplate"] = intent["template"].clone();
-                    match prepare_launch(&tx, &ctx, &selected, &internal, &id, now) {
+                    match prepare_launch(&tx, &ctx, &selected, &internal, &id, now, &checked) {
                         Ok(mut task) => {
                             task["refresh"] = intent["refresh"].clone();
                             task["warmup"] = intent["warmup"].clone();
@@ -362,13 +417,14 @@ fn claim(app: &App) -> Result<Option<Job>, Error> {
             }
             Some(json!({"kind":"terminate","id":id,"instance":iid,"request":{"InstanceId.1":iid}}))
         } else if members.len() < desired && !suspended(&group, "Launch") {
-            match prepare_launch(&tx, &ctx, &group, &internal, &id, now) {
+            match prepare_launch(&tx, &ctx, &group, &internal, &id, now, &checked) {
                 Ok(task) => Some(task),
                 Err(error) => {
                     let doc = json!({"ActivityId":id,"AutoScalingGroupName":name,"Description":"Launching an EC2 instance","Cause":"Desired capacity exceeds current capacity","StartTime":chrono::Utc::now().to_rfc3339(),"EndTime":chrono::Utc::now().to_rfc3339(),"StatusCode":"Failed","StatusMessage":error.message,"Progress":0,"Details":"{}"});
                     activity(&tx, &ctx, &name, &id, &doc)?;
                     internal["nextAttempt"] = json!(now + 10);
                     save(&tx, &ctx, &group, &internal)?;
+                    tx.commit()?;
                     continue;
                 }
             }
@@ -379,7 +435,7 @@ fn claim(app: &App) -> Result<Option<Job>, Error> {
             #[cfg(feature = "elbv2")]
             let task = {
                 let mut task = task;
-                targets::reconcile(&tx, &ctx, &group, &mut internal)?;
+                targets::reconcile(&tx, &ctx, &group, &mut internal, &checked)?;
                 if task["kind"] == "terminate" {
                     task["readyAt"] = json!(targets::termination_deadline(
                         &tx,
@@ -399,42 +455,82 @@ fn claim(app: &App) -> Result<Option<Job>, Error> {
             if task["readyAt"].as_i64().unwrap_or(0) > chrono::Utc::now().timestamp_millis() {
                 return Ok(None);
             }
-            return Ok(Some(Job { ctx, name, task }));
+            return Ok(Some(Job {
+                ctx,
+                name,
+                task,
+                owner,
+                remote,
+            }));
         }
         save(&tx, &ctx, &group, &internal)?;
+        tx.commit()?;
     }
-    tx.commit()?;
     Ok(None)
 }
 async fn deliver(app: &Arc<App>, job: Job) -> Result<(), Error> {
-    let result = if job.task["kind"] == "launch" {
-        if let Some(id) = job.task["instance"].as_str() {
-            let db = app.store.lock()?;
-            ec2::load(&db, &job.ctx, "instance", id)
-                .map(|instance| json!({"instancesSet":[instance]}))
-        } else {
-            ec2::handle(app, &job.ctx, "RunInstances", &job.task["request"]).await
+    let result = if job.remote {
+        match app.services.as_ref() {
+            Some(services) => {
+                services
+                    .json(
+                        &job.ctx,
+                        "ec2",
+                        "AwsEmulatedEc2.ExecuteAutoScalingInstance",
+                        &json!({"owner":job.owner,"name":job.name,"task":job.task}),
+                    )
+                    .await
+            }
+            None => Err(Error::unsupported("Auto Scaling requires discovered EC2")),
         }
     } else {
-        // Auto Scaling owns termination of its members; EC2 API termination
-        // protection does not protect an instance from its owning group.
-        let update =
-            json!({"InstanceId":job.task["instance"],"DisableApiTermination.Value":"false"});
-        let state = {
-            let db = app.store.lock()?;
-            ec2::load(&db, &job.ctx, "instance", text(&job.task, "instance"))
-        };
-        match state {
-            Ok(state) if state["instanceState"]["name"] == "terminated" => Ok(json!({})),
-            Err(e) if e.code == "InvalidInstanceID.NotFound" => Ok(json!({})),
-            Err(e) => Err(e),
-            _ => match ec2::handle(app, &job.ctx, "ModifyInstanceAttribute", &update).await {
-                Ok(_) => {
-                    ec2::handle(app, &job.ctx, "TerminateInstances", &job.task["request"]).await
+        #[cfg(feature = "ec2")]
+        {
+            if job.task["kind"] == "launch" {
+                if let Some(id) = job.task["instance"].as_str() {
+                    let db = app.store.lock()?;
+                    ec2::load(&db, &job.ctx, "instance", id)
+                        .map(|instance| json!({"instancesSet":[instance]}))
+                } else {
+                    ec2::handle(app, &job.ctx, "RunInstances", &job.task["request"]).await
                 }
-                Err(e) => Err(e),
-            },
+            } else {
+                // Auto Scaling owns termination of its members; EC2 API termination
+                // protection does not protect an instance from its owning group.
+                let update = json!({"InstanceId":job.task["instance"],"DisableApiTermination.Value":"false"});
+                let state = {
+                    let db = app.store.lock()?;
+                    ec2::load(&db, &job.ctx, "instance", text(&job.task, "instance"))
+                };
+                match state {
+                    Ok(state) if state["instanceState"]["name"] == "terminated" => Ok(json!({})),
+                    Err(e) if e.code == "InvalidInstanceID.NotFound" => Ok(json!({})),
+                    Err(e) => Err(e),
+                    _ => match ec2::handle(app, &job.ctx, "ModifyInstanceAttribute", &update).await
+                    {
+                        Ok(_) => {
+                            ec2::handle(app, &job.ctx, "TerminateInstances", &job.task["request"])
+                                .await
+                        }
+                        Err(e) => Err(e),
+                    },
+                }
+            }
         }
+        #[cfg(not(feature = "ec2"))]
+        {
+            Err(Error::unsupported(
+                "Restore EC2 to run the saved local Auto Scaling operation",
+            ))
+        }
+    };
+    let result = match result {
+        Err(error)
+            if job.task["kind"] == "terminate" && error.code == "InvalidInstanceID.NotFound" =>
+        {
+            Ok(json!({}))
+        }
+        result => result,
     };
     let result = result.and_then(|result| {
         let instance = &result["instancesSet"][0];
@@ -477,11 +573,14 @@ async fn deliver(app: &Arc<App>, job: Job) -> Result<(), Error> {
                     tx.commit()?;
                     return Ok(());
                 }
-                let mut persisted = ec2::load(&tx, &job.ctx, "instance", id)?;
-                let tags = persisted["tagSet"].as_array_mut().expect("tags");
-                tags.retain(|v| v["key"] != "aws:autoscaling:groupName");
-                tags.push(json!({"key":"aws:autoscaling:groupName","value":job.name}));
-                ec2::save(&tx, &job.ctx, "instance", id, &persisted)?;
+                #[cfg(feature = "ec2")]
+                if !job.remote {
+                    let mut persisted = ec2::load(&tx, &job.ctx, "instance", id)?;
+                    let tags = persisted["tagSet"].as_array_mut().expect("tags");
+                    tags.retain(|v| v["key"] != "aws:autoscaling:groupName");
+                    tags.push(json!({"key":"aws:autoscaling:groupName","value":job.name}));
+                    ec2::save(&tx, &job.ctx, "instance", id, &persisted)?;
+                }
                 group["Instances"].as_array_mut().expect("instances").push(json!({"InstanceId":id,"InstanceType":instance["instanceType"],"AvailabilityZone":instance["placement"]["availabilityZone"],"LifecycleState":"InService","HealthStatus":if instance["instanceState"]["name"]=="running"{"Healthy"}else{"Unhealthy"},"ProtectedFromScaleIn":job.task["protected"],"LaunchTemplate":job.task["template"]}));
                 internal["memberTimes"][id] = json!(now);
                 if let Some(warmup) = job.task["warmup"].as_i64() {
@@ -525,9 +624,23 @@ async fn deliver(app: &Arc<App>, job: Job) -> Result<(), Error> {
             }
             internal["lastScale"] = json!(now);
             doc["StatusCode"] = json!("Successful");
+            doc.as_object_mut()
+                .expect("activity")
+                .remove("StatusMessage");
             doc["Progress"] = json!(100);
         }
         Err(error) => {
+            if job.remote && (error.status.is_server_error() || error.code == "ServiceDisabled") {
+                // An unavailable endpoint or lost reply cannot establish whether EC2
+                // accepted a launch. Retain the same persisted client token and job.
+                internal["task"]["readyAt"] = json!(chrono::Utc::now().timestamp_millis() + 1000);
+                doc["StatusMessage"] =
+                    json!(format!("EC2 operation will retry: {}", error.message));
+                activity(&tx, &job.ctx, &job.name, text(&job.task, "id"), &doc)?;
+                save(&tx, &job.ctx, &group, &internal)?;
+                tx.commit()?;
+                return Ok(());
+            }
             refreshes::delivered(
                 &tx,
                 &job.ctx,
@@ -555,7 +668,9 @@ async fn deliver(app: &Arc<App>, job: Job) -> Result<(), Error> {
     activity(&tx, &job.ctx, &job.name, text(&job.task, "id"), &doc)?;
     internal.as_object_mut().expect("internal").remove("task");
     #[cfg(feature = "elbv2")]
-    targets::reconcile(&tx, &job.ctx, &group, &mut internal)?;
+    if !job.remote {
+        targets::reconcile(&tx, &job.ctx, &group, &mut internal, &Value::Null)?;
+    }
     save(&tx, &job.ctx, &group, &internal)?;
     tx.commit()?;
     Ok(())
@@ -567,7 +682,7 @@ pub(crate) async fn monitor(app: Weak<App>) {
         let Some(app) = app.upgrade() else {
             return;
         };
-        match claim(&app) {
+        match claim(&app).await {
             Ok(Some(job)) => {
                 if let Err(error) = deliver(&app, job).await {
                     tracing::error!(%error,"Auto Scaling activity failed");

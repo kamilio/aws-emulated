@@ -4,7 +4,11 @@ fn save(db: &Connection, ctx: &Context, doc: &Value, state: &Value) -> Result<()
     db.execute("INSERT INTO autoscaling_refreshes(id,account,region,group_name,document,internal) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(id) DO UPDATE SET document=excluded.document,internal=excluded.internal",params![required(doc,"InstanceRefreshId")?,ctx.account,ctx.region,required(doc,"AutoScalingGroupName")?,doc.to_string(),state.to_string()])?;
     Ok(())
 }
-fn active(db: &Connection, ctx: &Context, name: &str) -> Result<Option<(Value, Value)>, Error> {
+pub(super) fn active(
+    db: &Connection,
+    ctx: &Context,
+    name: &str,
+) -> Result<Option<(Value, Value)>, Error> {
     let row:Option<(String,String)>=db.query_row("SELECT document,internal FROM autoscaling_refreshes WHERE account=?1 AND region=?2 AND group_name=?3 AND json_extract(document,'$.Status') IN ('Pending','InProgress','Cancelling','Baking') ORDER BY rowid DESC LIMIT 1",params![ctx.account,ctx.region,name],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
     row.map(|(a, b)| Ok((serde_json::from_str(&a)?, serde_json::from_str(&b)?)))
         .transpose()
@@ -100,6 +104,7 @@ pub(super) fn handle(
     ctx: &Context,
     action: &str,
     input: &Value,
+    checked: &Value,
 ) -> Result<Value, Error> {
     let name = required(input, "AutoScalingGroupName")?;
     let (group, internal) = load(db, ctx, name)?;
@@ -175,7 +180,7 @@ pub(super) fn handle(
     if desired.get("LaunchTemplate").is_some() {
         selected["LaunchTemplate"] = desired["LaunchTemplate"].clone();
     }
-    let (request, template) = template_parameters(db, ctx, &selected)?;
+    let (request, template) = catalog::template(db, ctx, &selected, checked)?;
     let template = json!({"LaunchTemplateId":template["launchTemplateId"],"LaunchTemplateName":template["launchTemplateName"],"Version":template["version"]});
     let queue = members_to_replace(
         db,
@@ -184,6 +189,7 @@ pub(super) fn handle(
         &template,
         &request,
         prefs["SkipMatching"] == true,
+        checked,
     )?;
     let id = uuid::Uuid::new_v4().to_string();
     let mut doc = json!({"InstanceRefreshId":id,"AutoScalingGroupName":name,"Status":"Pending","StatusReason":"Waiting to begin instance replacement","StartTime":chrono::Utc::now().to_rfc3339(),"PercentageComplete":0,"InstancesToUpdate":queue.len(),"Preferences":prefs,"Strategy":"Rolling"});
@@ -201,11 +207,18 @@ fn members_to_replace(
     template: &Value,
     request: &Value,
     skip_matching: bool,
+    checked: &Value,
 ) -> Result<Vec<Value>, Error> {
     let mut queue = Vec::new();
     for member in group["Instances"].as_array().expect("instances") {
         let matching_type = if skip_matching {
-            match ec2::load(db, ctx, "instance", required(member, "InstanceId")?) {
+            match catalog::resource(
+                db,
+                ctx,
+                "instance",
+                required(member, "InstanceId")?,
+                checked,
+            ) {
                 Ok(instance) => {
                     instance["instanceType"]
                         == request["InstanceType"].as_str().unwrap_or("t3.micro")
@@ -233,6 +246,7 @@ fn ready(
     member: &Value,
     warmup: i64,
     now: i64,
+    checked: &Value,
 ) -> Result<bool, Error> {
     let id = required(member, "InstanceId")?;
     if member["LifecycleState"] != "InService"
@@ -241,7 +255,7 @@ fn ready(
     {
         return Ok(false);
     }
-    if ec2::load(db, ctx, "instance", id)?["instanceState"]["name"] != "running" {
+    if catalog::resource(db, ctx, "instance", id, checked)?["instanceState"]["name"] != "running" {
         return Ok(false);
     }
     #[cfg(feature = "elbv2")]
@@ -270,6 +284,7 @@ pub(super) fn plan(
     group: &mut Value,
     internal: &Value,
     now: i64,
+    checked: &Value,
 ) -> Result<Option<Value>, Error> {
     let name = required(group, "AutoScalingGroupName")?.to_owned();
     let Some((mut doc, mut state)) = active(db, ctx, &name)? else {
@@ -312,7 +327,7 @@ pub(super) fn plan(
     {
         let mut selected = group.clone();
         selected["LaunchTemplate"] = configuration;
-        let (request, template) = match template_parameters(db, ctx, &selected) {
+        let (request, template) = match catalog::template(db, ctx, &selected, checked) {
             Ok(value) => value,
             Err(error) => {
                 terminal(&mut doc, "Failed", &error.message);
@@ -325,7 +340,7 @@ pub(super) fn plan(
             // A symbolic desired version is a moving target. Finish any accepted
             // replacement first, then revisit every member that is now outdated,
             // including replacements completed before the pointer changed.
-            let pending = members_to_replace(db, ctx, group, &template, &request, true)?;
+            let pending = members_to_replace(db, ctx, group, &template, &request, true, checked)?;
             state["total"] = json!(pending.len());
             state["done"] = json!(0);
             state["pending"] = json!(pending);
@@ -360,7 +375,8 @@ pub(super) fn plan(
         let new = members.iter().find(|m| m["InstanceId"] == current["new"]);
         let unhealthy_new = if let Some(new) = new {
             new["HealthStatus"] == "Unhealthy"
-                || ec2::load(db, ctx, "instance", required(new, "InstanceId")?)?["instanceState"]["name"]
+                || catalog::resource(db, ctx, "instance", required(new, "InstanceId")?, checked)?["instanceState"]
+                    ["name"]
                     == "stopped"
         } else {
             false
@@ -399,6 +415,7 @@ pub(super) fn plan(
                 new.expect("new instance"),
                 warmup,
                 now,
+                checked,
             )?
         {
             waiting(
@@ -412,7 +429,7 @@ pub(super) fn plan(
         } else if new.is_none() && members.len() < desired {
             intent = json!({"kind":"launch"});
         } else if let Some(new) = new {
-            if ready(db, ctx, group, internal, new, warmup, now)? {
+            if ready(db, ctx, group, internal, new, warmup, now, checked)? {
                 complete_current = true;
             } else {
                 waiting(
@@ -459,12 +476,12 @@ pub(super) fn plan(
                     desired as i64 * prefs["MaxHealthyPercentage"].as_i64().expect("maximum") / 100;
                 let mut healthy = 0;
                 for m in members {
-                    if ready(db, ctx, group, internal, m, 0, now)? {
+                    if ready(db, ctx, group, internal, m, 0, now, checked)? {
                         healthy += 1;
                     }
                 }
                 let can_terminate = healthy
-                    - i64::from(ready(db, ctx, group, internal, member, 0, now)?)
+                    - i64::from(ready(db, ctx, group, internal, member, 0, now, checked)?)
                     >= minimum;
                 let can_launch = (members.len() as i64) < maximum;
                 // AWS explicitly distinguishes an omitted maximum from an explicit
@@ -476,7 +493,7 @@ pub(super) fn plan(
                 if !can_terminate
                     && !can_launch
                     && healthy < minimum
-                    && ready(db, ctx, group, internal, member, 0, now)?
+                    && ready(db, ctx, group, internal, member, 0, now, checked)?
                 {
                     waiting(
                         &mut doc,
