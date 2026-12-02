@@ -110,7 +110,7 @@ pub fn router(
                         .get("x-amz-target")
                         .and_then(|h| h.to_str().ok())
                         .and_then(|target| target.strip_prefix("TrentService.").or_else(|| {
-                            matches!(target, "AwsEmulatedKms.DecryptSecretValue" | "AwsEmulatedKms.EncryptSecretValue" | "AwsEmulatedKms.EncryptKinesisRecords" | "AwsEmulatedKms.DecryptKinesisRecords" | "AwsEmulatedKms.EncryptLogEvents" | "AwsEmulatedKms.DecryptLogEvents").then_some(target)
+                            matches!(target, "AwsEmulatedKms.DecryptSecretValue" | "AwsEmulatedKms.EncryptSecretValue" | "AwsEmulatedKms.EncryptKinesisRecords" | "AwsEmulatedKms.DecryptKinesisRecords" | "AwsEmulatedKms.EncryptLogEvents" | "AwsEmulatedKms.DecryptLogEvents" | "AwsEmulatedKms.EncryptSqsMessages" | "AwsEmulatedKms.DecryptSqsMessages").then_some(target)
                         }))
                         .ok_or_else(|| Error::new("InvalidAction", "Missing KMS action"))?;
                     let input: Value = serde_json::from_slice(&body)?;
@@ -144,7 +144,7 @@ pub async fn dispatch(
     action: String,
     input: Value,
 ) -> Result<Value, Error> {
-    if let Some(action)=action.strip_prefix("AwsEmulatedKms.").filter(|v|matches!(*v,"EncryptKinesisRecords"|"DecryptKinesisRecords"|"EncryptLogEvents"|"DecryptLogEvents")) {
+    if let Some(action)=action.strip_prefix("AwsEmulatedKms.").filter(|v|matches!(*v,"EncryptKinesisRecords"|"DecryptKinesisRecords"|"EncryptLogEvents"|"DecryptLogEvents"|"EncryptSqsMessages"|"DecryptSqsMessages")) {
         return stream_records(&store,&ctx,action,&input);
     }
     if action == "AwsEmulatedKms.DecryptSecretValue" {

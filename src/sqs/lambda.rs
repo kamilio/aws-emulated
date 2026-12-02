@@ -2,6 +2,16 @@
 use super::*;
 
 pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
+    handle_prepared(store, ctx, action, input, None)
+}
+
+fn handle_prepared(
+    store: &Store,
+    ctx: &Context,
+    action: &str,
+    input: &Value,
+    prepared: Option<&encryption::Decryption>,
+) -> Result<Value, Error> {
     let arn = required(input, "SourceARN")?;
     let prefix = format!(
         "arn:{}:sqs:{}:{}:",
@@ -26,18 +36,25 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
         receive["QueueUrl"] = json!(format!("/{}/{name}", ctx.account));
         receive["MessageSystemAttributeNames"] = json!(["All"]);
         receive["MessageAttributeNames"] = json!(["All"]);
-        let mut result = receive_matching(store, ctx, &receive, |message| {
-            let length = serde_json::to_vec(&crate::sqs_event::record(message, arn, &ctx.region))
-                .expect("event JSON")
-                .len()
-                + 1;
-            if size + length > budget {
-                full = true;
-                return false;
-            }
-            size += length;
-            true
-        })?;
+        let mut result = receive_matching_prepared(
+            store,
+            ctx,
+            &receive,
+            |message| {
+                let length =
+                    serde_json::to_vec(&crate::sqs_event::record(message, arn, &ctx.region))
+                        .expect("event JSON")
+                        .len()
+                        + 1;
+                if size + length > budget {
+                    full = true;
+                    return false;
+                }
+                size += length;
+                true
+            },
+            prepared,
+        )?;
         result["Full"] = json!(full);
         return Ok(result);
     }
@@ -49,7 +66,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
             json!({"SourceARN":arn,"Attributes":queue.attributes})
         }
         "ReadLambdaMessages" => {
-            json!({"Messages":live_lambda_receipts(&tx, arn, messages(input)?)?})
+            json!({"Messages":live_lambda_receipts_prepared(&tx, arn, messages(input)?,prepared)?})
         }
         "SettleLambdaMessages" => {
             let records = messages(input)?;
@@ -125,4 +142,58 @@ fn messages(input: &Value) -> Result<&[Value], Error> {
         required(message, "ReceiptHandle")?;
     }
     Ok(messages)
+}
+
+#[cfg(feature = "discovery")]
+pub async fn handle_discovered(
+    store: &Store,
+    ctx: &Context,
+    action: &str,
+    input: &Value,
+    services: Option<&crate::discovery::Discovery>,
+) -> Result<Value, Error> {
+    if !matches!(action, "ReceiveLambdaMessages" | "ReadLambdaMessages") {
+        return handle(store, ctx, action, input);
+    }
+    let arn = required(input, "SourceARN")?;
+    let (owner, name) = {
+        let (owner, queue) = queue_from_arn(&*store.lock()?, arn)?;
+        (owner, queue.name)
+    };
+    if owner.account != ctx.account || owner.region != ctx.region {
+        return Err(Error::new(
+            "InvalidParameterValue",
+            "SQS source must belong to the function account and region",
+        ));
+    }
+    for _ in 0..3 {
+        let prepared = if action == "ReceiveLambdaMessages" {
+            let mut receive = input.clone();
+            receive["QueueUrl"] = json!(format!("/{}/{name}", ctx.account));
+            discovered::prepare_receive(store, ctx, &receive, services).await?
+        } else {
+            let records = {
+                let db = store.lock()?;
+                let (_, queue) = queue_from_arn(&db, arn)?;
+                let mut records = Vec::new();
+                for message in messages(input)? {
+                    let id = required(message, "MessageId")?;
+                    let stored:Option<(String,Option<String>)>=db.query_row("SELECT body,encryption FROM messages WHERE queue=?1 AND id=?2 AND receipt=?3 AND available>?4 AND expires>?4",params![queue.id,id,required(message,"ReceiptHandle")?,now()],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+                    if let Some((body, Some(metadata))) = stored {
+                        let metadata: Value = serde_json::from_str(&metadata)?;
+                        if metadata["Remote"] == true {
+                            records.push((id.to_owned(), body, metadata));
+                        }
+                    }
+                }
+                records
+            };
+            discovered::decrypt_records(ctx, records, services).await?
+        };
+        match handle_prepared(store, ctx, action, input, Some(&prepared)) {
+            Err(error) if error.code == "RequestThrottled" => continue,
+            result => return result,
+        }
+    }
+    Err(encryption::changed())
 }

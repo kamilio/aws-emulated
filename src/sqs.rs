@@ -1,4 +1,8 @@
+#[cfg(feature = "discovery")]
+mod discovered;
 mod encryption;
+#[cfg(feature = "discovery")]
+pub use discovered::handle as handle_discovered;
 pub mod lambda;
 mod permissions;
 mod redrive;
@@ -6,6 +10,8 @@ use crate::{Context, Error, Store};
 use base64::Engine;
 use md5::{Digest, Md5};
 pub use redrive::tick;
+#[cfg(feature = "discovery")]
+pub use redrive::tick_discovered;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Map, Value, json};
 use sha2::Sha256;
@@ -16,6 +22,8 @@ use std::{
 
 struct HttpState {
     store: Store,
+    #[cfg(feature = "discovery")]
+    services: Option<crate::discovery::Discovery>,
     endpoint: String,
     messages: tokio::sync::Notify,
 }
@@ -27,6 +35,29 @@ struct HttpState {
 pub fn router(
     data: impl AsRef<std::path::Path>,
     endpoint: &str,
+) -> Result<axum::Router, Box<dyn std::error::Error>> {
+    router_inner(
+        data,
+        endpoint,
+        #[cfg(feature = "discovery")]
+        None,
+    )
+}
+
+/// Embed SQS with independent KMS and credential discovery.
+#[cfg(feature = "discovery")]
+pub fn router_discovered(
+    data: impl AsRef<std::path::Path>,
+    endpoint: &str,
+    services: crate::discovery::Discovery,
+) -> Result<axum::Router, Box<dyn std::error::Error>> {
+    router_inner(data, endpoint, Some(services))
+}
+
+fn router_inner(
+    data: impl AsRef<std::path::Path>,
+    endpoint: &str,
+    #[cfg(feature = "discovery")] services: Option<crate::discovery::Discovery>,
 ) -> Result<axum::Router, Box<dyn std::error::Error>> {
     use axum::{
         body::Bytes,
@@ -48,6 +79,8 @@ pub fn router(
     let runtime = tokio::runtime::Handle::try_current()?;
     let state = Arc::new(HttpState {
         store: Store::open(data.as_ref())?,
+        #[cfg(feature = "discovery")]
+        services,
         endpoint: endpoint.as_str().trim_end_matches('/').to_owned(),
         messages: tokio::sync::Notify::new(),
     });
@@ -57,7 +90,11 @@ pub fn router(
         loop {
             interval.tick().await;
             let Some(state) = worker.upgrade() else { break };
-            match tick(&state.store) {
+            #[cfg(feature = "discovery")]
+            let result = tick_discovered(&state.store, state.services.as_ref()).await;
+            #[cfg(not(feature = "discovery"))]
+            let result = tick(&state.store);
+            match result {
                 Ok(count) if count > 0 => state.messages.notify_waiters(),
                 Ok(_) => {}
                 Err(error) => tracing::error!(%error, "SQS message move failed"),
@@ -80,21 +117,61 @@ pub fn router(
                     Err(error) => return error.json_response(),
                 };
                 let mut ctx = Context::from_request(&headers, &uri, &state.endpoint);
+                #[cfg(feature = "discovery")]
+                let credentials = ctx
+                    .resolve_credentials_discovered(
+                        &state.store,
+                        state.services.as_ref(),
+                        &headers,
+                        &uri,
+                    )
+                    .await;
+                #[cfg(not(feature = "discovery"))]
+                let credentials = ctx.resolve_credentials(&state.store, &headers, &uri);
                 let result = if !matches!(request.service.as_str(), "sqs" | "AwsEmulatedSqs") {
                     Err(Error::unsupported("Only SQS is enabled on this router"))
-                } else if let Err(error) = ctx.resolve_credentials(&state.store, &headers, &uri) {
+                } else if let Err(error) = credentials {
                     Err(error)
                 } else if request.service == "AwsEmulatedSqs" {
-                    lambda::handle(&state.store, &ctx, &request.action, &request.input)
+                    #[cfg(feature = "discovery")]
+                    {
+                        lambda::handle_discovered(
+                            &state.store,
+                            &ctx,
+                            &request.action,
+                            &request.input,
+                            state.services.as_ref(),
+                        )
+                        .await
+                    }
+                    #[cfg(not(feature = "discovery"))]
+                    {
+                        lambda::handle(&state.store, &ctx, &request.action, &request.input)
+                    }
                 } else {
-                    handle(
-                        &state.store,
-                        &state.messages,
-                        &ctx,
-                        &request.action,
-                        request.input,
-                    )
-                    .await
+                    #[cfg(feature = "discovery")]
+                    {
+                        handle_discovered(
+                            &state.store,
+                            &state.messages,
+                            &ctx,
+                            &request.action,
+                            request.input,
+                            state.services.as_ref(),
+                        )
+                        .await
+                    }
+                    #[cfg(not(feature = "discovery"))]
+                    {
+                        handle(
+                            &state.store,
+                            &state.messages,
+                            &ctx,
+                            &request.action,
+                            request.input,
+                        )
+                        .await
+                    }
                 };
                 crate::protocol::respond("sqs", &request.action, request.query, result)
             },
@@ -112,6 +189,8 @@ struct Queue {
     tags: Attributes,
     created: i64,
     modified: i64,
+    identity: String,
+    kms_remote: Option<bool>,
 }
 
 pub async fn handle(
@@ -122,7 +201,7 @@ pub async fn handle(
     input: Value,
 ) -> Result<Value, Error> {
     if let Err(error) = tick(store) {
-        tracing::error!(%error,"SQS message move failed");
+        tracing::error!(%error, "SQS message move failed");
     }
     if action == "ReceiveMessage" {
         let wait = {
@@ -142,7 +221,7 @@ pub async fn handle(
             tokio::pin!(notified);
             notified.as_mut().enable();
             if let Err(error) = tick(store) {
-                tracing::error!(%error,"SQS message move failed");
+                tracing::error!(%error, "SQS message move failed");
             }
             let result = receive(store, ctx, &input)?;
             if result.get("Messages").is_some() || tokio::time::Instant::now() >= deadline {
@@ -202,10 +281,10 @@ pub async fn handle(
                 .collect::<Result<Vec<_>, _>>()?;
             let more = names.len() > max as usize;
             names.truncate(max as usize);
-            let mut result =
-                json!({"QueueUrls":names.iter().map(|name|queue_url(ctx,name)).collect::<Vec<_>>()});
+            let mut result = json!({"QueueUrls":names.iter().map(|name|queue_url(ctx,name)).collect::<Vec<_>>()});
             if input.get("MaxResults").is_some() && more {
-                result["NextToken"] = json!(page_token(ctx, action, prefix, names.last().expect("page")));
+                result["NextToken"] =
+                    json!(page_token(ctx, action, prefix, names.last().expect("page")));
             }
             Ok(result)
         }
@@ -234,10 +313,10 @@ pub async fn handle(
                         .collect::<Result<Vec<_>, _>>()?;
                     let more = names.len() > max as usize;
                     names.truncate(max as usize);
-                    let mut result =
-                        json!({"queueUrls":names.iter().map(|name|queue_url(ctx,name)).collect::<Vec<_>>()});
+                    let mut result = json!({"queueUrls":names.iter().map(|name|queue_url(ctx,name)).collect::<Vec<_>>()});
                     if input.get("MaxResults").is_some() && more {
-                        result["NextToken"] = json!(page_token(ctx, action, &arn, names.last().expect("page")));
+                        result["NextToken"] =
+                            json!(page_token(ctx, action, &arn, names.last().expect("page")));
                     }
                     Ok(result)
                 }
@@ -300,8 +379,8 @@ pub async fn handle(
                         )?;
                     }
                     tx.execute(
-                        "UPDATE queues SET attributes=?1, modified=?2 WHERE id=?3",
-                        params![serde_json::to_string(&attributes)?, now() / 1000, queue.id],
+                        "UPDATE queues SET attributes=?1, modified=?2,kms_remote=COALESCE(kms_remote,?4) WHERE id=?3",
+                        params![serde_json::to_string(&attributes)?, now() / 1000, queue.id,encryption::binding(&tx,&attributes)?],
                     )?;
                     Ok(json!({}))
                 }
@@ -449,8 +528,8 @@ fn page_after(ctx: &Context, action: &str, selector: &str, input: &Value) -> Res
 }
 
 fn queue_by_name(db: &Connection, ctx: &Context, name: &str) -> Result<Queue, Error> {
-    let row = db.query_row("SELECT id,name,attributes,tags,created,modified FROM queues WHERE account=?1 AND region=?2 AND name=?3", params![ctx.account,ctx.region,name], |r| {
-        Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,i64>(4)?,r.get::<_,i64>(5)?))
+    let row = db.query_row("SELECT id,name,attributes,tags,created,modified,identity,kms_remote FROM queues WHERE account=?1 AND region=?2 AND name=?3", params![ctx.account,ctx.region,name], |r| {
+        Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,i64>(4)?,r.get::<_,i64>(5)?,r.get::<_,String>(6)?,r.get::<_,Option<bool>>(7)?))
     }).optional()?.ok_or_else(|| Error::new("QueueDoesNotExist", "The specified queue does not exist"))?;
     let mut attributes = serde_json::from_str(&row.2)?;
     encryption::configure(&mut attributes, &Attributes::new())?;
@@ -461,6 +540,8 @@ fn queue_by_name(db: &Connection, ctx: &Context, name: &str) -> Result<Queue, Er
         tags: serde_json::from_str(&row.3)?,
         created: row.4,
         modified: row.5,
+        identity: row.6,
+        kms_remote: row.7,
     })
 }
 
@@ -542,7 +623,7 @@ fn create_queue(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, 
         Err(error) if error.code == "QueueDoesNotExist" => {}
         Err(error) => return Err(error),
     }
-    db.execute("INSERT INTO queues(account,region,name,attributes,tags,created,modified) VALUES (?1,?2,?3,?4,?5,?6,?6)", params![ctx.account,ctx.region,name,serde_json::to_string(&attributes)?,serde_json::to_string(&tags)?,now()/1000])?;
+    db.execute("INSERT INTO queues(account,region,name,attributes,tags,created,modified,identity,kms_remote) VALUES (?1,?2,?3,?4,?5,?6,?6,?7,?8)", params![ctx.account,ctx.region,name,serde_json::to_string(&attributes)?,serde_json::to_string(&tags)?,now()/1000,uuid::Uuid::new_v4().to_string(),encryption::binding(db,&attributes)?])?;
     Ok(json!({"QueueUrl":queue_url(ctx,name)}))
 }
 
@@ -915,7 +996,16 @@ fn message_size(input: &Value) -> usize {
     size
 }
 
-fn send(db: &Connection, ctx: &Context, queue: &Queue, input: &Value) -> Result<Value, Error> {
+struct Message {
+    body: String,
+    attributes: Value,
+    digest: Option<String>,
+    delay: i64,
+    group: Option<String>,
+    dedup: Option<String>,
+}
+
+fn message(queue: &Queue, input: &Value) -> Result<Message, Error> {
     let body = required(input, "MessageBody")?;
     if !body
         .chars()
@@ -981,6 +1071,38 @@ fn send(db: &Connection, ctx: &Context, queue: &Queue, input: &Value) -> Result<
             "MessageDeduplicationId requires a FIFO queue",
         ));
     }
+    Ok(Message {
+        body: body.to_owned(),
+        attributes,
+        digest,
+        delay,
+        group: group.map(str::to_owned),
+        dedup,
+    })
+}
+
+fn send(db: &Connection, ctx: &Context, queue: &Queue, input: &Value) -> Result<Value, Error> {
+    send_prepared(db, ctx, queue, input, None)
+}
+
+fn send_prepared(
+    db: &Connection,
+    ctx: &Context,
+    queue: &Queue,
+    input: &Value,
+    prepared: Option<&encryption::PreparedSend>,
+) -> Result<Value, Error> {
+    let Message {
+        body,
+        attributes,
+        digest,
+        delay,
+        group,
+        dedup,
+    } = message(queue, input)?;
+    if let Some(prepared) = prepared {
+        prepared.validate(queue, &body)?;
+    }
     let time = now();
     let mut result = json!({"MD5OfMessageBody":format!("{:x}",Md5::digest(body.as_bytes()))});
     if let Some(digest) = digest {
@@ -992,7 +1114,7 @@ fn send(db: &Connection, ctx: &Context, queue: &Queue, input: &Value) -> Result<
         .map(String::as_str)
         .unwrap_or("queue");
     let cache_group = if scope == "messageGroup" {
-        group.unwrap_or_default()
+        group.as_deref().unwrap_or_default()
     } else {
         ""
     };
@@ -1031,8 +1153,17 @@ fn send(db: &Connection, ctx: &Context, queue: &Queue, input: &Value) -> Result<
             return Ok(result);
         }
     }
-    let id = uuid::Uuid::new_v4().to_string();
-    let (stored_body, encryption) = encryption::encrypt(db, ctx, queue, &id, body)?;
+    let id = prepared
+        .map(|p| p.id.clone())
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let (stored_body, encryption) = if let Some(prepared) = prepared {
+        (
+            prepared.ciphertext.clone(),
+            Some(prepared.encryption.clone()),
+        )
+    } else {
+        encryption::encrypt(db, ctx, queue, &id, &body)?
+    };
     db.execute("INSERT INTO messages(id,queue,body,encryption,attributes,sent,available,expires,group_id,dedup_id) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",params![id,queue.id,stored_body,encryption.map(|value|value.to_string()),attributes.to_string(),time,time+delay*1000,time+attr_int(queue,"MessageRetentionPeriod")*1000,group,dedup])?;
     let sequence = db.last_insert_rowid().to_string();
     result["MessageId"] = json!(id);
@@ -1081,13 +1212,7 @@ fn visibility(db: &Connection, queue: &Queue, input: &Value) -> Result<Value, Er
     Ok(json!({}))
 }
 
-fn batch(
-    db: &Connection,
-    ctx: &Context,
-    queue: &Queue,
-    action: &str,
-    input: &Value,
-) -> Result<Value, Error> {
+fn entries<'a>(queue: &Queue, action: &str, input: &'a Value) -> Result<&'a [Value], Error> {
     let entries = input
         .get("Entries")
         .and_then(Value::as_array)
@@ -1143,6 +1268,17 @@ fn batch(
             "Total batch payload exceeds 1048576 bytes",
         ));
     }
+    Ok(entries)
+}
+
+fn batch(
+    db: &Connection,
+    ctx: &Context,
+    queue: &Queue,
+    action: &str,
+    input: &Value,
+) -> Result<Value, Error> {
+    let entries = entries(queue, action, input)?;
     let mut successful = vec![];
     let mut failed = vec![];
     for entry in entries {
@@ -1173,15 +1309,18 @@ fn receive(store: &Store, ctx: &Context, input: &Value) -> Result<Value, Error> 
 
 // Admit a message before changing its receipt/count, so a full Lambda payload
 // does not consume receive attempts for records left in the queue.
-pub(crate) fn receive_matching(
-    store: &Store,
-    ctx: &Context,
-    input: &Value,
-    mut accept: impl FnMut(&Value) -> bool,
-) -> Result<Value, Error> {
-    let mut db = store.lock()?;
-    let tx = db.transaction()?;
-    let queue = find_queue(&tx, ctx, required(input, "QueueUrl")?)?;
+struct Selection {
+    queue: Queue,
+    max: usize,
+    visibility: i64,
+    time: i64,
+    token: Option<String>,
+    replay: Option<BTreeMap<i64, String>>,
+    rows: Vec<(i64, i64, Option<String>, Option<String>)>,
+}
+
+fn selection(db: &Connection, ctx: &Context, input: &Value) -> Result<Selection, Error> {
+    let queue = find_queue(db, ctx, required(input, "QueueUrl")?)?;
     let max = integer(input, "MaxNumberOfMessages", 1, 1, 10)? as usize;
     let visibility = integer(
         input,
@@ -1194,7 +1333,7 @@ pub(crate) fn receive_matching(
     let token = input.get("ReceiveRequestAttemptId").map(|value| {
         value.as_str().filter(|token| !token.is_empty() && token.len() <= 128 && token.bytes().all(|b| b.is_ascii_graphic()))
             .ok_or_else(|| Error::new("InvalidParameterValue", "ReceiveRequestAttemptId must contain 1 to 128 ASCII alphanumeric or punctuation characters"))
-    }).transpose()?.filter(|_| fifo(&queue));
+    }).transpose()?.filter(|_| fifo(&queue)).map(str::to_owned);
     let modified = || {
         Error::new(
             "InvalidParameterValue",
@@ -1203,8 +1342,8 @@ pub(crate) fn receive_matching(
     };
     // Retain only identifiers, never decrypted message bodies. Retries decrypt
     // and project current message attributes through the ordinary receive path.
-    let replay: Option<BTreeMap<i64, String>> = if let Some(token) = token {
-        let attempt: Option<(String, bool)> = tx.query_row(
+    let replay: Option<BTreeMap<i64, String>> = if let Some(token) = token.as_deref() {
+        let attempt: Option<(String, bool)> = db.query_row(
             "SELECT messages,invalid FROM sqs_receive_attempts WHERE queue=?1 AND token=?2 AND expires>?3",
             params![queue.id, token, time], |r| Ok((r.get(0)?, r.get(1)?)),
         ).optional()?;
@@ -1216,16 +1355,12 @@ pub(crate) fn receive_matching(
     } else {
         None
     };
-    tx.execute(
-        "DELETE FROM messages WHERE queue=?1 AND expires<=?2",
-        params![queue.id, time],
-    )?;
     // Decide visibility, FIFO blocking and retry membership without loading payloads.
-    let mut statement = tx.prepare(
-        "SELECT sequence,available,group_id,receipt FROM messages WHERE queue=?1 ORDER BY sequence",
+    let mut statement = db.prepare(
+        "SELECT sequence,available,group_id,receipt FROM messages WHERE queue=?1 AND expires>?2 ORDER BY sequence",
     )?;
     let rows = statement
-        .query_map([queue.id], |r| {
+        .query_map(params![queue.id, time], |r| {
             Ok((
                 r.get::<_, i64>(0)?,
                 r.get::<_, i64>(1)?,
@@ -1248,6 +1383,81 @@ pub(crate) fn receive_matching(
             return Err(modified());
         }
     }
+    Ok(Selection {
+        queue,
+        max,
+        visibility,
+        time,
+        token,
+        replay,
+        rows,
+    })
+}
+
+fn dead_letter(
+    db: &Connection,
+    ctx: &Context,
+    queue: &Queue,
+    receives: i64,
+) -> Result<Option<Queue>, Error> {
+    let Some(policy) = queue
+        .attributes
+        .get("RedrivePolicy")
+        .filter(|v| !v.is_empty())
+    else {
+        return Ok(None);
+    };
+    let policy: Value = serde_json::from_str(policy)?;
+    let limit = policy["maxReceiveCount"]
+        .as_i64()
+        .or_else(|| policy["maxReceiveCount"].as_str()?.parse().ok())
+        .unwrap_or(0);
+    if receives < limit {
+        return Ok(None);
+    }
+    let target = required(&policy, "deadLetterTargetArn")?
+        .rsplit(':')
+        .next()
+        .unwrap_or_default();
+    let dlq = match queue_by_name(db, ctx, target) {
+        Ok(queue) => queue,
+        Err(error) if error.code == "QueueDoesNotExist" => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    Ok(redrive_allowed(&dlq, &queue_arn(ctx, &queue.name))?.then_some(dlq))
+}
+
+pub(crate) fn receive_matching(
+    store: &Store,
+    ctx: &Context,
+    input: &Value,
+    accept: impl FnMut(&Value) -> bool,
+) -> Result<Value, Error> {
+    receive_matching_prepared(store, ctx, input, accept, None)
+}
+
+fn receive_matching_prepared(
+    store: &Store,
+    ctx: &Context,
+    input: &Value,
+    mut accept: impl FnMut(&Value) -> bool,
+    prepared: Option<&encryption::Decryption>,
+) -> Result<Value, Error> {
+    let mut db = store.lock()?;
+    let tx = db.transaction()?;
+    let Selection {
+        queue,
+        max,
+        visibility,
+        time,
+        token,
+        replay,
+        rows,
+    } = selection(&tx, ctx, input)?;
+    tx.execute(
+        "DELETE FROM messages WHERE queue=?1 AND expires<=?2",
+        params![queue.id, time],
+    )?;
     let mut messages = vec![];
     let mut delivered = BTreeMap::new();
     let mut blocked = HashSet::new();
@@ -1294,49 +1504,22 @@ pub(crate) fn receive_matching(
             )),
         )?;
         if replay.is_none() {
-            if let Some(policy) = queue
-                .attributes
-                .get("RedrivePolicy")
-                .filter(|v| !v.is_empty())
-            {
-                let policy: Value = serde_json::from_str(policy)?;
-                let limit = policy["maxReceiveCount"]
-                    .as_i64()
-                    .or_else(|| {
-                        policy["maxReceiveCount"]
-                            .as_str()
-                            .and_then(|s| s.parse().ok())
-                    })
-                    .unwrap_or(0);
-                if queue_receives >= limit {
-                    let target = required(&policy, "deadLetterTargetArn")?
-                        .rsplit(':')
-                        .next()
-                        .unwrap_or_default();
-                    let dlq = match queue_by_name(&tx, ctx, target) {
-                        Ok(queue) => Some(queue),
-                        Err(error) if error.code == "QueueDoesNotExist" => None,
-                        Err(error) => return Err(error),
-                    };
-                    if let Some(dlq) = dlq
-                        && redrive_allowed(&dlq, &queue_arn(ctx, &queue.name))?
-                    {
-                        // Standard DLQs retain the original enqueue age; FIFO retention starts
-                        // at the move. SentTimestamp and delivery history stay with the message.
-                        let retention = if fifo(&dlq) { time } else { sent };
-                        tx.execute("DELETE FROM messages WHERE sequence=?1", [sequence])?;
-                        // Reinsertion gives the arrival a new FIFO ordering position while keeping
-                        // its message ID and original encrypted payload/key context intact.
-                        tx.execute("INSERT INTO messages(id,queue,body,encryption,attributes,sent,available,expires,receives,first_received,group_id,dedup_id,dead_letter_source) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",params![id,dlq.id,body,encryption,attributes,sent,time,retention+attr_int(&dlq,"MessageRetentionPeriod")*1000,receives,first_received,group,if fifo(&dlq){Some(&id)}else{dedup.as_ref()},queue_arn(ctx,&queue.name)])?;
-                        continue;
-                    }
-                }
+            if let Some(dlq) = dead_letter(&tx, ctx, &queue, queue_receives)? {
+                // Standard DLQs retain the original enqueue age; FIFO retention starts
+                // at the move. SentTimestamp and delivery history stay with the message.
+                let retention = if fifo(&dlq) { time } else { sent };
+                tx.execute("DELETE FROM messages WHERE sequence=?1", [sequence])?;
+                // Reinsertion gives the arrival a new FIFO ordering position while keeping
+                // its message ID and original encrypted payload/key context intact.
+                tx.execute("INSERT INTO messages(id,queue,body,encryption,attributes,sent,available,expires,receives,first_received,group_id,dedup_id,dead_letter_source) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",params![id,dlq.id,body,encryption,attributes,sent,time,retention+attr_int(&dlq,"MessageRetentionPeriod")*1000,receives,first_received,group,if fifo(&dlq){Some(&id)}else{dedup.as_ref()},queue_arn(ctx,&queue.name)])?;
+                continue;
             }
         }
         let encryption: Option<Value> = encryption
             .map(|value| serde_json::from_str(&value))
             .transpose()?;
-        let body = encryption::decrypt(&tx, ctx, &id, &body, encryption.as_ref())?;
+        let body =
+            encryption::decrypt_prepared(&tx, ctx, &id, &body, encryption.as_ref(), prepared)?;
         let receipt = replay
             .as_ref()
             .and_then(|replay| replay.get(&sequence))
@@ -1454,10 +1637,11 @@ fn queue_from_arn(db: &Connection, arn: &str) -> Result<(Context, Queue), Error>
     Ok((ctx, queue))
 }
 
-pub(crate) fn live_lambda_receipts(
+fn live_lambda_receipts_prepared(
     db: &Connection,
     arn: &str,
     messages: &[Value],
+    prepared: Option<&encryption::Decryption>,
 ) -> Result<Vec<Value>, Error> {
     let (ctx, queue) = queue_from_arn(db, arn)?;
     let mut statement=db.prepare("SELECT body,encryption FROM messages WHERE queue=?1 AND id=?2 AND receipt=?3 AND available>?4 AND expires>?4")?;
@@ -1475,7 +1659,8 @@ pub(crate) fn live_lambda_receipts(
             let encryption: Option<Value> = encryption
                 .map(|value| serde_json::from_str(&value))
                 .transpose()?;
-            let body = encryption::decrypt(db, &ctx, id, &body, encryption.as_ref())?;
+            let body =
+                encryption::decrypt_prepared(db, &ctx, id, &body, encryption.as_ref(), prepared)?;
             let mut message = message.clone();
             message["Body"] = json!(body);
             live.push(message);

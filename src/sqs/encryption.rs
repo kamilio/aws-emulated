@@ -46,6 +46,22 @@ pub(super) fn configure(attributes: &mut Attributes, changes: &Attributes) -> Re
     Ok(())
 }
 
+// An established key owner survives feature changes and disabling encryption.
+pub(super) fn binding(db: &Connection, attributes: &Attributes) -> Result<Option<bool>, Error> {
+    if attributes
+        .get("KmsMasterKeyId")
+        .is_none_or(String::is_empty)
+    {
+        return Ok(None);
+    }
+    let local: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='kms_keys')",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(Some(!local))
+}
+
 pub(super) fn encrypt(
     db: &Connection,
     ctx: &Context,
@@ -59,6 +75,12 @@ pub(super) fn encrypt(
         .get("KmsMasterKeyId")
         .filter(|value| !value.is_empty())
     {
+        if queue.kms_remote == Some(true) {
+            return Err(Error::new(
+                "ServiceDisabled",
+                "Independent SQS encryption requires prepared KMS delivery",
+            ));
+        }
         #[cfg(feature = "kms")]
         {
             let alias_arn = format!(
@@ -134,6 +156,7 @@ pub(super) fn encrypt(
     ))
 }
 
+#[cfg(feature = "discovery")]
 pub(super) fn decrypt(
     db: &Connection,
     ctx: &Context,
@@ -141,9 +164,41 @@ pub(super) fn decrypt(
     body: &str,
     encryption: Option<&Value>,
 ) -> Result<String, Error> {
+    decrypt_prepared(db, ctx, id, body, encryption, None)
+}
+
+pub(super) struct Decryption {
+    pub(super) records: std::collections::BTreeMap<String, (String, Value, Result<String, Error>)>,
+}
+
+pub(super) fn decrypt_prepared(
+    db: &Connection,
+    ctx: &Context,
+    id: &str,
+    body: &str,
+    encryption: Option<&Value>,
+    prepared: Option<&Decryption>,
+) -> Result<String, Error> {
     let Some(encryption) = encryption else {
         return Ok(body.into());
     };
+    if encryption["Remote"] == true {
+        if prepared.is_none() {
+            return Err(Error::new(
+                "ServiceDisabled",
+                "Independent SQS messages require prepared KMS decryption",
+            ));
+        }
+        let (_, _, result) = prepared
+            .and_then(|p| p.records.get(id))
+            .filter(|(saved, metadata, _)| saved == body && metadata == encryption)
+            .ok_or_else(changed)?;
+        return result.as_ref().cloned().map_err(|error| {
+            let mut copy = Error::new(&error.code, &error.message);
+            copy.status = error.status;
+            copy
+        });
+    }
     let context = json!({"aws:sqs:arn":encryption["QueueArn"],"MessageId":id});
     let ciphertext = STANDARD
         .decode(body)
@@ -191,8 +246,8 @@ pub(super) fn cleanup(db: &Connection) -> Result<(), Error> {
     db.execute("DELETE FROM sqs_keys WHERE queue IS NULL AND NOT EXISTS(SELECT 1 FROM messages WHERE json_extract(encryption,'$.SqsKeyId')=sqs_keys.id)",[])?;
     Ok(())
 }
-#[cfg(feature = "kms")]
-fn kms_error(error: Error) -> Error {
+#[cfg(any(feature = "kms", feature = "discovery"))]
+pub(super) fn kms_error(error: Error) -> Error {
     let code = match error.code.as_str() {
         "NotFoundException" => "KmsNotFound",
         "DisabledException" => "KmsDisabled",
@@ -202,4 +257,32 @@ fn kms_error(error: Error) -> Error {
         _ => return error,
     };
     Error::new(code, error.message)
+}
+
+pub(super) fn changed() -> Error {
+    Error::new(
+        "RequestThrottled",
+        "Queue or message changed during KMS processing; retry the request",
+    )
+}
+
+pub(super) struct PreparedSend {
+    pub(super) id: String,
+    pub(super) ciphertext: String,
+    pub(super) encryption: Value,
+    pub(super) identity: String,
+    pub(super) attributes: Attributes,
+    pub(super) body: String,
+}
+impl PreparedSend {
+    pub(super) fn validate(&self, queue: &Queue, body: &str) -> Result<(), Error> {
+        if queue.identity != self.identity
+            || queue.attributes != self.attributes
+            || queue.kms_remote != Some(true)
+            || body != self.body
+        {
+            return Err(changed());
+        }
+        Ok(())
+    }
 }

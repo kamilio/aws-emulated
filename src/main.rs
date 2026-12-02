@@ -770,7 +770,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             loop {
                 interval.tick().await;
                 let Some(app) = app.upgrade() else { break };
-                match sqs::tick(&app.store) {
+                match sqs::tick_discovered(&app.store,app.services.as_ref()).await {
                     Ok(count) if count > 0 => app.messages.notify_waiters(),
                     Ok(_) => {}
                     Err(error) => tracing::error!(%error,"SQS message move failed"),
@@ -1869,12 +1869,13 @@ async fn dispatch(
         }
         #[cfg(feature = "sqs")]
         "sqs" => {
-            sqs::handle(
+            sqs::handle_discovered(
                 &app.store,
                 &app.messages,
                 &context,
                 &request.action,
                 request.input,
+                app.services.as_ref(),
             )
             .await
         }
@@ -1947,7 +1948,7 @@ async fn dispatch(
         #[cfg(feature = "ec2")]
         "AwsEmulatedEc2" => ec2::msk_network::handle(&app, &context, &request.action, &request.input).await,
         #[cfg(feature = "kms")]
-        "AwsEmulatedKms" if matches!(request.action.as_str(),"EncryptKinesisRecords"|"DecryptKinesisRecords"|"EncryptLogEvents"|"DecryptLogEvents") => aws_mock::kms::stream_records(&app.store,&context,&request.action,&request.input),
+        "AwsEmulatedKms" if matches!(request.action.as_str(),"EncryptKinesisRecords"|"DecryptKinesisRecords"|"EncryptLogEvents"|"DecryptLogEvents"|"EncryptSqsMessages"|"DecryptSqsMessages") => aws_mock::kms::stream_records(&app.store,&context,&request.action,&request.input),
         #[cfg(feature = "kms")]
         "AwsEmulatedKms" if request.action == "DecryptSecretValue" => aws_mock::kms::decrypt_secret_value(&app.store, &context, &request.input),
         #[cfg(feature = "kms")]
@@ -1955,7 +1956,7 @@ async fn dispatch(
         #[cfg(feature = "msk")]
         "AwsEmulatedKafka" if matches!(request.action.as_str(), "ReadScalingCluster" | "ApplyScalingCapacity" | "ReleaseScalingTarget") => aws_mock::msk_storage::scaling::handle(&app.store, &context, &request.action, &request.input),
         #[cfg(feature = "sqs")]
-        "AwsEmulatedSqs" => aws_mock::sqs::lambda::handle(&app.store, &context, &request.action, &request.input),
+        "AwsEmulatedSqs" => aws_mock::sqs::lambda::handle_discovered(&app.store, &context, &request.action, &request.input,app.services.as_ref()).await,
         #[cfg(feature = "msk")]
         "AwsEmulatedKafka" if request.action == "GetLambdaSource" => aws_mock::kafka_wire::source::lambda(&app.store, &context, &request.input),
         #[cfg(feature = "msk")]

@@ -972,6 +972,18 @@ impl Store {
         )?;
         #[cfg(feature = "sqs")]
         {
+            if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('queues') WHERE name='identity')",[],|r|r.get::<_,bool>(0))? {
+                connection.execute_batch("BEGIN;
+                    ALTER TABLE queues ADD COLUMN identity TEXT NOT NULL DEFAULT '';
+                    UPDATE queues SET identity=lower(hex(randomblob(16)));
+                    COMMIT;")?;
+            }
+            if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('queues') WHERE name='kms_remote')",[],|r|r.get::<_,bool>(0))? {
+                connection.execute_batch("BEGIN;
+                    ALTER TABLE queues ADD COLUMN kms_remote INTEGER;
+                    UPDATE queues SET kms_remote=0 WHERE COALESCE(json_extract(attributes,'$.KmsMasterKeyId'),'')<>'';
+                    COMMIT;")?;
+            }
             if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name='queue_receives')",[],|r|r.get::<_,bool>(0))? {
                 connection.execute_batch("BEGIN;
                     ALTER TABLE messages ADD COLUMN queue_receives INTEGER NOT NULL DEFAULT 0;

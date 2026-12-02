@@ -1,4 +1,4 @@
-//! Scoped full-size record cryptography for independently running Kinesis and Logs.
+//! Scoped full-size record cryptography for independently running Kinesis, Logs and SQS.
 use super::*;
 
 pub fn records(store: &Store, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
@@ -7,8 +7,17 @@ pub fn records(store: &Store, ctx: &Context, action: &str, input: &Value) -> Res
         .filter(|v| !v.is_empty() && v.len() <= 10001)
         .ok_or_else(|| validation("Expected a bounded stream record batch"))?;
     let logs = matches!(action, "EncryptLogEvents" | "DecryptLogEvents");
-    let decrypt = matches!(action, "DecryptKinesisRecords" | "DecryptLogEvents");
-    if !decrypt && !matches!(action, "EncryptKinesisRecords" | "EncryptLogEvents") {
+    let sqs = matches!(action, "EncryptSqsMessages" | "DecryptSqsMessages");
+    let decrypt = matches!(
+        action,
+        "DecryptKinesisRecords" | "DecryptLogEvents" | "DecryptSqsMessages"
+    );
+    if !decrypt
+        && !matches!(
+            action,
+            "EncryptKinesisRecords" | "EncryptLogEvents" | "EncryptSqsMessages"
+        )
+    {
         return Err(Error::unsupported(action));
     }
     let mut total = 0;
@@ -16,7 +25,30 @@ pub fn records(store: &Store, ctx: &Context, action: &str, input: &Value) -> Res
     let db = store.lock()?;
     for entry in entries {
         let context = &entry["EncryptionContext"];
-        if logs {
+        if sqs {
+            let prefix = format!(
+                "arn:{}:sqs:{}:{}:",
+                ctx.partition(),
+                ctx.region,
+                ctx.account
+            );
+            let name = required(context, "aws:sqs:arn")?
+                .strip_prefix(&prefix)
+                .filter(|name| !name.is_empty() && name.len() <= 80)
+                .ok_or_else(|| validation("SQS encryption context must match the caller"))?;
+            let stem = name.strip_suffix(".fifo").unwrap_or(name);
+            if stem.is_empty()
+                || !stem
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+                || context.as_object().is_none_or(|v| v.len() != 2)
+                || uuid::Uuid::parse_str(required(context, "MessageId")?).is_err()
+            {
+                return Err(validation(
+                    "SQS encryption context must match the queue and message",
+                ));
+            }
+        } else if logs {
             let prefix = format!(
                 "arn:{}:logs:{}:{}:log-group:",
                 ctx.partition(),
@@ -79,14 +111,14 @@ pub fn records(store: &Store, ctx: &Context, action: &str, input: &Value) -> Res
             },
         )?;
         total += bytes.len();
-        let maximum = if logs {
+        let maximum = if logs || sqs {
             1024 * 1024 + 128
         } else {
             10 * 1024 * 1024 + 128
         };
         if bytes.len() > maximum
             || total
-                > if logs {
+                > if logs || sqs {
                     8 * 1024 * 1024
                 } else {
                     32 * 1024 * 1024

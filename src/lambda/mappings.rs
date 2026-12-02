@@ -638,12 +638,26 @@ impl Mapping {
             .map(|message| message["ReceiptHandle"].clone())
             .collect::<Vec<_>>();
         let source = required(&self.document, "EventSourceArn")?.to_owned();
-        let queue = source.rsplit(':').next().expect("queue name");
         let batch = self.document["BatchSize"].as_u64().expect("batch size") as usize;
         let window = self.document["MaximumBatchingWindowInSeconds"]
             .as_f64()
             .expect("window");
-        self.pending = crate::sqs::live_lambda_receipts(&*store.lock()?, &source, &self.pending)?;
+        let input = json!({"SourceARN":source,"Messages":self.pending});
+        #[cfg(feature = "discovery")]
+        let result = crate::sqs::lambda::handle_discovered(
+            store,
+            &self.ctx,
+            "ReadLambdaMessages",
+            &input,
+            runtimes.services.as_ref(),
+        )
+        .await?;
+        #[cfg(not(feature = "discovery"))]
+        let result = crate::sqs::lambda::handle(store, &self.ctx, "ReadLambdaMessages", &input)?;
+        self.pending = result["Messages"]
+            .as_array()
+            .cloned()
+            .ok_or_else(|| Error::internal("Invalid SQS receipt response"))?;
         if self.pending.is_empty() {
             self.window_started = None;
         }
@@ -660,27 +674,33 @@ impl Mapping {
                 .sum::<usize>();
         let mut full = false;
         while self.pending.len() < batch && !full {
-            let result = crate::sqs::receive_matching(
+            let input = json!({"SourceARN":source,"Bytes":(6*1024*1024usize).saturating_sub(size),"MaxNumberOfMessages":(batch-self.pending.len()).min(10),"VisibilityTimeout":timeout+window as i64+30});
+            #[cfg(feature = "discovery")]
+            let result = crate::sqs::lambda::handle_discovered(
                 store,
                 &self.ctx,
-                &json!({"QueueUrl":format!("/{}/{}",self.ctx.account,queue),"MaxNumberOfMessages":(batch-self.pending.len()).min(10),"VisibilityTimeout":timeout+window as i64+30,"MessageSystemAttributeNames":["All"],"MessageAttributeNames":["All"]}),
-                |message| {
-                    let length = serde_json::to_vec(&record(message, &source, &self.ctx.region))
-                        .expect("record JSON")
-                        .len()
-                        + 1;
-                    if size + length > 6 * 1024 * 1024 {
-                        full = true;
-                        return false;
-                    }
-                    size += length;
-                    true
-                },
-            )?;
+                "ReceiveLambdaMessages",
+                &input,
+                runtimes.services.as_ref(),
+            )
+            .await?;
+            #[cfg(not(feature = "discovery"))]
+            let result =
+                crate::sqs::lambda::handle(store, &self.ctx, "ReceiveLambdaMessages", &input)?;
+            full = result["Full"] == true;
             let messages = result["Messages"].as_array().cloned().unwrap_or_default();
             if messages.is_empty() {
                 break;
             }
+            size += messages
+                .iter()
+                .map(|message| {
+                    serde_json::to_vec(&record(message, &source, &self.ctx.region))
+                        .expect("record JSON")
+                        .len()
+                        + 1
+                })
+                .sum::<usize>();
             if self.window_started.is_none() {
                 self.window_started = Some(now());
             }

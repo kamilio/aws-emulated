@@ -152,7 +152,7 @@ pub fn tick(store: &Store) -> Result<usize, Error> {
         // One durable commit per scheduler pass, with each task isolated from
         // other tasks' statement failures. A failed commit rolls the whole pass back.
         tx.execute_batch("SAVEPOINT sqs_redrive_task")?;
-        match advance(&tx, &handle, time) {
+        match advance(&tx, &handle, time, None) {
             Ok(count) => {
                 tx.execute_batch("RELEASE sqs_redrive_task")?;
                 delivered += count;
@@ -167,7 +167,12 @@ pub fn tick(store: &Store) -> Result<usize, Error> {
     Ok(delivered)
 }
 
-fn advance(tx: &Connection, handle: &str, time: i64) -> Result<usize, Error> {
+fn advance(
+    tx: &Connection,
+    handle: &str,
+    time: i64,
+    prepared: Option<&PreparedMove>,
+) -> Result<usize, Error> {
     let (account,region,source,destination,document,next): (String,String,Option<i64>,Option<i64>,String,i64)=tx.query_row("SELECT account,region,source,destination,document,next FROM sqs_move_tasks WHERE handle=?1",[&handle],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?)))?;
     let mut task: Value = serde_json::from_str(&document)?;
     let ctx = Context {
@@ -184,9 +189,12 @@ fn advance(tx: &Connection, handle: &str, time: i64) -> Result<usize, Error> {
     if time - task["StartedTimestamp"].as_i64().unwrap_or(time) >= 36 * 60 * 60 * 1000 {
         fail(&mut task, "Message move task exceeded 36 hours");
     }
-    while task["Status"] == "RUNNING" && next <= time && moved < 50 {
+    while task["Status"] == "RUNNING"
+        && next <= time
+        && moved < if prepared.is_some() { 1 } else { 50 }
+    {
         tx.execute_batch("SAVEPOINT sqs_redrive_message")?;
-        match move_one(tx, &ctx, source, destination, &task, time) {
+        match move_one(tx, &ctx, source, destination, &task, time, prepared) {
             Ok(Some(true)) => {
                 tx.execute_batch("RELEASE sqs_redrive_message")?;
                 moved += 1;
@@ -212,7 +220,14 @@ fn advance(tx: &Connection, handle: &str, time: i64) -> Result<usize, Error> {
                 if error.code == "InternalError" {
                     return Err(error);
                 }
-                if error.code == "NotImplemented" {
+                if error.code == "ServiceDisabled" && prepared.is_none() {
+                    // Leave remote work due for the independent worker.
+                    break;
+                }
+                if matches!(
+                    error.code.as_str(),
+                    "NotImplemented" | "ServiceDisabled" | "RequestThrottled"
+                ) {
                     // A reduced build retains encrypted work until its KMS module returns.
                     next = time + 1000;
                     break;
@@ -244,6 +259,7 @@ fn move_one(
     destination_id: Option<i64>,
     task: &Value,
     time: i64,
+    prepared: Option<&PreparedMove>,
 ) -> Result<Option<bool>, Error> {
     let source = resolve(db, ctx, required(task, "SourceArn")?)?;
     if source_id != Some(source.id) {
@@ -278,7 +294,30 @@ fn move_one(
     }
     compatible(&source, &target)?;
     let encryption: Option<Value> = encryption.map(|v| serde_json::from_str(&v)).transpose()?;
-    let body = encryption::decrypt(db, ctx, &old_id, &body, encryption.as_ref())?;
+    if let Some(prepared) = prepared {
+        if prepared.old_id != old_id
+            || prepared.body != body
+            || prepared.encryption != encryption
+            || prepared.source != source.identity
+            || prepared.target != target.identity
+            || prepared.attributes != target.attributes
+        {
+            return Err(encryption::changed());
+        }
+    }
+    let (decrypted, encrypted) = match prepared {
+        Some(prepared) => match &prepared.result {
+            Ok((decrypted, encrypted)) => (Some(decrypted), encrypted.as_ref()),
+            Err(error) => {
+                let mut copy = Error::new(&error.code, &error.message);
+                copy.status = error.status;
+                return Err(copy);
+            }
+        },
+        None => (None, None),
+    };
+    let body =
+        encryption::decrypt_prepared(db, ctx, &old_id, &body, encryption.as_ref(), decrypted)?;
     let attrs: Value = serde_json::from_str(&attributes)?;
     if message_size(&json!({"MessageBody":body,"MessageAttributes":attrs}))
         > attr_int(&target, "MaximumMessageSize") as usize
@@ -288,10 +327,197 @@ fn move_one(
             "Message exceeds destination MaximumMessageSize",
         ));
     }
-    let id = uuid::Uuid::new_v4().to_string();
-    let (body, encryption) = encryption::encrypt(db, ctx, &target, &id, &body)?;
+    let id = encrypted
+        .map(|p| p.id.clone())
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let (body, encryption) = if let Some(encrypted) = encrypted {
+        encrypted.validate(&target, &body)?;
+        (
+            encrypted.ciphertext.clone(),
+            Some(encrypted.encryption.clone()),
+        )
+    } else {
+        encryption::encrypt(db, ctx, &target, &id, &body)?
+    };
     // Redrive creates a fresh message without producer deduplication suppressing it.
     db.execute("INSERT INTO messages(id,queue,body,encryption,attributes,sent,available,expires,group_id,dedup_id,dead_letter_source) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",params![id,target.id,body,encryption.map(|v|v.to_string()),attributes,time,time+attr_int(&target,"DelaySeconds")*1000,time+attr_int(&target,"MessageRetentionPeriod")*1000,group,dedup,origin])?;
     db.execute("DELETE FROM messages WHERE id=?1", [old_id])?;
     Ok(Some(true))
+}
+
+struct PreparedMove {
+    old_id: String,
+    body: String,
+    encryption: Option<Value>,
+    source: String,
+    target: String,
+    attributes: Attributes,
+    result: Result<(encryption::Decryption, Option<encryption::PreparedSend>), Error>,
+}
+
+#[cfg(feature = "discovery")]
+async fn prepare_move(
+    store: &Store,
+    handle: &str,
+    services: Option<&crate::discovery::Discovery>,
+) -> Result<Option<PreparedMove>, Error> {
+    let candidate = {
+        let db = store.lock()?;
+        let (account, region, source_id, destination_id, document): (
+            String,
+            String,
+            Option<i64>,
+            Option<i64>,
+            String,
+        ) = db.query_row(
+            "SELECT account,region,source,destination,document FROM sqs_move_tasks WHERE handle=?1",
+            [handle],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )?;
+        let task: Value = serde_json::from_str(&document)?;
+        if task["Status"] != "RUNNING" {
+            return Ok(None);
+        }
+        let ctx = Context {
+            account,
+            region,
+            endpoint: String::new(),
+            identity: None,
+            access_key: String::new(),
+        };
+        let source = resolve(&db, &ctx, required(&task, "SourceArn")?)?;
+        if source_id != Some(source.id) {
+            return Ok(None);
+        }
+        let message=db.query_row("SELECT id,body,encryption,dead_letter_source FROM messages m WHERE queue=?1 AND available<=?2 AND expires>?2 AND (?3=0 OR NOT EXISTS(SELECT 1 FROM messages prior WHERE prior.queue=m.queue AND prior.group_id=m.group_id AND prior.sequence<m.sequence AND prior.expires>?2)) ORDER BY sequence LIMIT 1",params![source.id,now(),fifo(&source)],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,Option<String>>(3)?))).optional()?;
+        let Some((old_id, body, metadata, origin)) = message else {
+            return Ok(None);
+        };
+        let explicit = task.get("DestinationArn").and_then(Value::as_str);
+        let target = resolve(
+            &db,
+            &ctx,
+            explicit.or(origin.as_deref()).ok_or_else(|| {
+                Error::new(
+                    "UnsupportedOperation",
+                    "Message has no original SQS source; specify DestinationArn",
+                )
+            })?,
+        )?;
+        if explicit.is_some() && destination_id != Some(target.id) {
+            return Ok(None);
+        }
+        compatible(&source, &target)?;
+        let metadata: Option<Value> = metadata.map(|s| serde_json::from_str(&s)).transpose()?;
+        let remote = metadata.as_ref().is_some_and(|v| v["Remote"] == true);
+        if !remote
+            && !(target.kms_remote == Some(true)
+                && target.attributes.contains_key("KmsMasterKeyId"))
+        {
+            return Ok(None);
+        }
+        let local = if remote {
+            None
+        } else {
+            Some(encryption::decrypt(
+                &db,
+                &ctx,
+                &old_id,
+                &body,
+                metadata.as_ref(),
+            ))
+        };
+        (ctx, source, target, old_id, body, metadata, local)
+    };
+    let (ctx, source, target, old_id, body, metadata, local) = candidate;
+    let result = async {
+        let records = if local.is_none() {
+            vec![(
+                old_id.clone(),
+                body.clone(),
+                metadata.clone().expect("remote metadata"),
+            )]
+        } else {
+            vec![]
+        };
+        let decrypted = super::discovered::decrypt_records(&ctx, records, services).await?;
+        let plaintext = if let Some(local) = local {
+            local?
+        } else {
+            let db = store.lock()?;
+            encryption::decrypt_prepared(
+                &db,
+                &ctx,
+                &old_id,
+                &body,
+                metadata.as_ref(),
+                Some(&decrypted),
+            )?
+        };
+        let encrypted = if target.kms_remote == Some(true)
+            && target.attributes.contains_key("KmsMasterKeyId")
+        {
+            Some(super::discovered::encrypt_message(&ctx, &target, &plaintext, services).await?)
+        } else {
+            None
+        };
+        Ok((decrypted, encrypted))
+    }
+    .await;
+    Ok(Some(PreparedMove {
+        old_id,
+        body,
+        encryption: metadata,
+        source: source.identity,
+        target: target.identity,
+        attributes: target.attributes,
+        result,
+    }))
+}
+
+/// Advance transfers with independent KMS calls outside the source transaction.
+#[cfg(feature = "discovery")]
+pub async fn tick_discovered(
+    store: &Store,
+    services: Option<&crate::discovery::Discovery>,
+) -> Result<usize, Error> {
+    let mut moved = tick(store)?;
+    let handles = {
+        let db = store.lock()?;
+        db.execute(
+            "DELETE FROM sqs_receive_attempts WHERE expires<=?1",
+            [now()],
+        )?;
+        let mut statement=db.prepare("SELECT handle FROM sqs_move_tasks WHERE json_extract(document,'$.Status')='RUNNING' AND next<=?1 ORDER BY next LIMIT 100")?;
+        statement
+            .query_map([now()], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    for handle in handles {
+        let prepared = match prepare_move(store, &handle, services).await {
+            Ok(Some(prepared)) => prepared,
+            Ok(None) => continue,
+            Err(error) => {
+                tracing::warn!(%handle,%error,"SQS encryption preparation will retry");
+                continue;
+            }
+        };
+        let result = (|| {
+            let mut db = store.lock()?;
+            let tx = db.transaction()?;
+            let live:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM sqs_move_tasks WHERE handle=?1 AND json_extract(document,'$.Status')='RUNNING' AND next<=?2)",params![handle,now()],|r|r.get(0))?;
+            if !live {
+                return Ok(0);
+            }
+            // A missing/replaced queue is handled by the ordinary state machine.
+            let count = advance(&tx, &handle, now(), Some(&prepared))?;
+            tx.commit()?;
+            Ok::<_, Error>(count)
+        })();
+        match result {
+            Ok(count) => moved += count,
+            Err(error) => tracing::warn!(%handle,%error,"SQS message move will retry"),
+        }
+    }
+    Ok(moved)
 }
