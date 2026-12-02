@@ -31,7 +31,8 @@ impl Store {
         connection.pragma_update(None, "foreign_keys", true)?;
         connection.busy_timeout(std::time::Duration::from_secs(5))?;
         #[cfg(feature = "eks")]
-        connection.execute_batch("CREATE TABLE IF NOT EXISTS eks_clusters(account TEXT NOT NULL,region TEXT NOT NULL,name TEXT NOT NULL,document TEXT NOT NULL,internal TEXT NOT NULL,PRIMARY KEY(account,region,name));
+        connection.execute_batch("CREATE TABLE IF NOT EXISTS eks_remote_principals(arn TEXT PRIMARY KEY);
+            CREATE TABLE IF NOT EXISTS eks_clusters(account TEXT NOT NULL,region TEXT NOT NULL,name TEXT NOT NULL,document TEXT NOT NULL,internal TEXT NOT NULL,PRIMARY KEY(account,region,name));
             CREATE TABLE IF NOT EXISTS eks_updates(account TEXT NOT NULL,region TEXT NOT NULL,cluster TEXT NOT NULL,id TEXT NOT NULL,token TEXT,request TEXT NOT NULL,document TEXT NOT NULL,PRIMARY KEY(account,region,cluster,id),UNIQUE(account,region,cluster,token),FOREIGN KEY(account,region,cluster) REFERENCES eks_clusters(account,region,name) ON DELETE CASCADE);
             CREATE TABLE IF NOT EXISTS eks_nodegroups(account TEXT NOT NULL,region TEXT NOT NULL,cluster TEXT NOT NULL,name TEXT NOT NULL,document TEXT NOT NULL,internal TEXT NOT NULL,PRIMARY KEY(account,region,cluster,name),FOREIGN KEY(account,region,cluster) REFERENCES eks_clusters(account,region,name) ON DELETE CASCADE);
             CREATE TABLE IF NOT EXISTS eks_nodegroup_nodes(account TEXT NOT NULL,region TEXT NOT NULL,cluster TEXT NOT NULL,nodegroup TEXT NOT NULL,id TEXT NOT NULL,document TEXT NOT NULL,PRIMARY KEY(account,region,cluster,nodegroup,id),FOREIGN KEY(account,region,cluster,nodegroup) REFERENCES eks_nodegroups(account,region,cluster,name) ON DELETE CASCADE);

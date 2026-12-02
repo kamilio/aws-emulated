@@ -83,9 +83,7 @@ impl Context {
             [&self.access_key],
         )?;
         self.account = account.into();
-        self.identity = Some(
-            json!({"Account":identity["Account"],"Arn":identity["Arn"],"UserId":identity["UserId"]}),
-        );
+        self.identity = Some(identity);
         Ok(())
     }
 }
@@ -130,4 +128,17 @@ pub fn resolve(store: &Store, ctx: &Context, input: &Value) -> Result<Value, Err
     caller
         .identity
         .ok_or_else(|| rejected("The local access key does not exist"))
+}
+
+/// Private EKS authentication callback verifies at the key owner without forwarding.
+#[cfg(any(feature = "iam", feature = "sts"))]
+pub async fn verify_eks_token(store: &Store, ctx: &Context, input: &Value) -> Result<Value, Error> {
+    let field = |key| {
+        input[key]
+            .as_str()
+            .ok_or_else(|| rejected("Invalid EKS verification request"))
+    };
+    let mut caller = ctx.clone();
+    caller.endpoint = field("Endpoint")?.into();
+    crate::eks_identity::verify(store, &caller, field("ClusterName")?, field("Token")?, None).await
 }

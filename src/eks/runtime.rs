@@ -27,6 +27,8 @@ pub struct Clusters {
     docker: PathBuf,
     owner: String,
     callback: String,
+    #[cfg(feature = "discovery")]
+    pub(super) services: Option<crate::discovery::Discovery>,
     forwarders: Mutex<BTreeMap<String, JoinHandle<()>>>,
     admissions: Mutex<BTreeMap<String, JoinHandle<()>>>,
     tick: tokio::sync::Mutex<()>,
@@ -61,11 +63,18 @@ impl Clusters {
             store,
             docker,
             callback,
+            #[cfg(feature = "discovery")]
+            services: None,
             owner: format!("{:x}", Sha256::digest(path.as_os_str().as_encoded_bytes())),
             forwarders: Mutex::new(BTreeMap::new()),
             admissions: Mutex::new(BTreeMap::new()),
             tick: tokio::sync::Mutex::new(()),
         })
+    }
+    #[cfg(feature = "discovery")]
+    pub fn discovered(mut self, services: crate::discovery::Discovery) -> Self {
+        self.services = Some(services);
+        self
     }
     fn container(&self, internal: &Value) -> String {
         format!(

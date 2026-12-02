@@ -39,7 +39,7 @@ fn policy<'a>(ctx: &Context, arn: &'a str) -> Result<&'a str, Error> {
     }
     Ok(name)
 }
-pub(super) fn identity(db: &Connection, ctx: &Context, arn: &str) -> Result<String, Error> {
+pub(super) fn validate_principal(ctx: &Context, arn: &str) -> Result<(), Error> {
     let parts: Vec<_> = arn.splitn(6, ':').collect();
     if parts.len() != 6
         || parts[0] != "arn"
@@ -55,6 +55,14 @@ pub(super) fn identity(db: &Connection, ctx: &Context, arn: &str) -> Result<Stri
             "principalArn must identify an IAM user or role, excluding service-linked roles",
         ));
     }
+    Ok(())
+}
+pub(super) fn identity(db: &Connection, ctx: &Context, arn: &str) -> Result<String, Error> {
+    validate_principal(ctx, arn)?;
+    if db.query_row("SELECT EXISTS(SELECT 1 FROM eks_remote_principals WHERE arn=?1)", [arn], |r| r.get::<_, bool>(0))? {
+        return Err(Error::new("ServiceDisabled", "This EKS principal requires independent IAM"));
+    }
+    let parts: Vec<_> = arn.splitn(6, ':').collect();
     let exists: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='iam_resources')",
         [],
@@ -212,6 +220,7 @@ pub(super) fn handle(
     ctx: &Context,
     action: &str,
     input: &Value,
+    principal: Option<&str>,
 ) -> Result<Value, Error> {
     if action == "ListAccessPolicies" {
         let values=POLICIES.as_object().expect("policies").keys().map(|name|json!({"name":name,"arn":format!("arn:{}:eks::aws:cluster-access-policy/{name}",ctx.partition())})).collect();
@@ -304,7 +313,11 @@ pub(super) fn handle(
         if input.get("type").is_some_and(|v| v != "STANDARD") {
             return Err(Error::unsupported("EKS node access entries"));
         }
-        let principal_id = identity(db, ctx, arn)?;
+        validate_principal(ctx, arn)?;
+        let principal_id = match principal {
+            Some(id) => id.to_owned(),
+            None => identity(db, ctx, arn)?,
+        };
         if let Some(value) = input.get("username") {
             username(value.as_str().ok_or_else(|| invalid("Invalid username"))?)?;
         }
@@ -314,7 +327,11 @@ pub(super) fn handle(
         if let Some(value) = input.get("tags") {
             tags(value)?;
         }
-        return Ok(json!({"accessEntry":create(db,ctx,name,input,&principal_id)?.0}));
+        let entry = create(db, ctx, name, input, &principal_id)?.0;
+        if principal.is_some() {
+            db.execute("INSERT OR IGNORE INTO eks_remote_principals(arn) VALUES(?1)", [arn])?;
+        }
+        return Ok(json!({"accessEntry":entry}));
     }
     let (mut doc, mut internal) = load(db, ctx, name, arn)?;
     match action {

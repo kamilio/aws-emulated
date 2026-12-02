@@ -276,12 +276,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         callback.to_string()
     };
     #[cfg(feature = "eks")]
-    let clusters = Arc::new(aws_mock::eks::Clusters::new(
-        store.clone(),
-        args.docker.clone(),
-        &args.data,
-        eks_callback,
-    )?);
+    let clusters = {
+        let mut clusters = aws_mock::eks::Clusters::new(store.clone(), args.docker.clone(), &args.data, eks_callback)?;
+        if let Some(path) = &args.service_endpoints {
+            clusters = clusters.discovered(aws_mock::discovery::Discovery::new(path)?);
+        }
+        Arc::new(clusters)
+    };
     #[cfg(feature = "eks")]
     let eks_worker = {
         let clusters = clusters.clone();
@@ -1723,6 +1724,8 @@ async fn dispatch(
         "AwsEmulatedIam" if request.action == "GetWebIdentityProvider" => aws_mock::iam::web_identity_provider(&app.store, &context, &request.input),
         #[cfg(any(feature = "iam", feature = "sts"))]
         "AwsEmulatedCredentials" if request.action == "Resolve" => aws_mock::discovery::resolve_credential(&app.store, &context, &request.input),
+        #[cfg(any(feature = "iam", feature = "sts"))]
+        "AwsEmulatedCredentials" if request.action == "VerifyEksToken" => aws_mock::discovery::verify_eks_token(&app.store, &context, &request.input).await,
         #[cfg(feature = "sns")]
         "AwsEmulatedSns" if request.action == "PublishServiceEvent" => aws_mock::sns::publish_service_event(&app.store, &context, &request.input),
         #[cfg(feature = "cloudwatch")]

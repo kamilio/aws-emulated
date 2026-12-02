@@ -30,7 +30,7 @@ fn handle_inner(
 ) -> Result<Value, Error> {
     let identity=ctx.identity.clone().unwrap_or_else(||json!({"Account":ctx.account,"Arn":format!("arn:{}:iam::{}:root",ctx.partition(),ctx.account),"UserId":ctx.account}));
     if action == "GetCallerIdentity" {
-        return Ok(identity);
+        return Ok(json!({"Account":identity["Account"],"Arn":identity["Arn"],"UserId":identity["UserId"]}));
     }
     if !matches!(
         action,

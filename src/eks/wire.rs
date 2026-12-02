@@ -36,15 +36,21 @@ pub async fn http(
         };
     }
     let mut ctx = ctx.clone();
-    if let Err(error) = ctx.resolve_credentials(&runtime.store, headers, uri) {
+    #[cfg(feature = "discovery")]
+    let resolved = ctx
+        .resolve_credentials_discovered(&runtime.store, runtime.services.as_ref(), headers, uri)
+        .await;
+    #[cfg(not(feature = "discovery"))]
+    let resolved = ctx.resolve_credentials(&runtime.store, headers, uri);
+    if let Err(error) = resolved {
         return error.json_response();
     }
-    match request(runtime, &ctx, method, uri, &body) {
+    match request(runtime, &ctx, method, uri, &body).await {
         Ok(value) => axum::Json(value).into_response(),
         Err(error) => error.json_response(),
     }
 }
-fn request(
+async fn request(
     runtime: &Clusters,
     ctx: &Context,
     method: &Method,
@@ -207,5 +213,19 @@ fn request(
         }
         _ => return Err(Error::unsupported(&format!("EKS {method} {}", uri.path()))),
     };
-    handle(&runtime.store, ctx, action, &input)
+    #[cfg(feature = "discovery")]
+    {
+        handle_discovered(
+            &runtime.store,
+            ctx,
+            action,
+            &input,
+            runtime.services.as_ref(),
+        )
+        .await
+    }
+    #[cfg(not(feature = "discovery"))]
+    {
+        handle(&runtime.store, ctx, action, &input)
+    }
 }

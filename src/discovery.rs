@@ -4,6 +4,8 @@ use serde_json::Value;
 use std::{path::PathBuf, time::Duration};
 mod credentials;
 pub use credentials::resolve as resolve_credential;
+#[cfg(any(feature = "iam", feature = "sts"))]
+pub use credentials::verify_eks_token;
 
 #[cfg(any(
     feature = "lambda",
@@ -47,7 +49,7 @@ impl Discovery {
     }
 
     // Resolve each request again: independently restarted services can change ports.
-    fn request(&self, ctx: &Context, service: &str) -> Result<reqwest::RequestBuilder, Error> {
+    pub(crate) fn endpoint(&self, service: &str) -> Result<url::Url, Error> {
         let bytes = std::fs::read(&self.path).map_err(|error| {
             if error.kind() == std::io::ErrorKind::NotFound {
                 Error::new(
@@ -78,6 +80,11 @@ impl Discovery {
                 "Service discovery requires a loopback HTTP origin",
             ));
         }
+        Ok(endpoint)
+    }
+
+    fn request(&self, ctx: &Context, service: &str) -> Result<reqwest::RequestBuilder, Error> {
+        let endpoint = self.endpoint(service)?;
         Ok(self.client.post(endpoint).header("authorization", format!("AWS4-HMAC-SHA256 Credential={}/19700101/{}/{service}/aws4_request, SignedHeaders=host, Signature=local", ctx.account, ctx.region)))
     }
 

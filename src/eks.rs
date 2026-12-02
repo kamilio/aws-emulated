@@ -11,6 +11,10 @@ pub fn signing_keys(store: &Store, input: &Value) -> Result<Value, Error> {
 use std::collections::BTreeSet;
 
 mod access;
+#[cfg(feature = "discovery")]
+mod discovered;
+#[cfg(feature = "discovery")]
+pub use discovered::handle as handle_discovered;
 mod auth;
 mod compute;
 mod nodegroups;
@@ -193,6 +197,9 @@ fn network(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error
 
 /// Persistent admission; Docker operations are performed by `Clusters::tick`.
 pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
+    handle_inner(store, ctx, action, input, None)
+}
+fn handle_inner(store: &Store, ctx: &Context, action: &str, input: &Value, principal: Option<&str>) -> Result<Value, Error> {
     if !input.is_object() {
         return Err(invalid("Expected a JSON object"));
     }
@@ -236,7 +243,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
         | "AssociateAccessPolicy"
         | "DisassociateAccessPolicy"
         | "ListAssociatedAccessPolicies"
-        | "ListAccessPolicies" => access::handle(&tx, ctx, action, input)?,
+        | "ListAccessPolicies" => access::handle(&tx, ctx, action, input, principal)?,
         "CreateCluster" => {
             fields(
                 input,
