@@ -1592,6 +1592,19 @@ impl Store {
             CREATE TABLE IF NOT EXISTS stepfunctions_events (
                 id INTEGER PRIMARY KEY, account TEXT NOT NULL, region TEXT NOT NULL, document TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS stepfunctions_execution_logs (
+                execution TEXT PRIMARY KEY REFERENCES stepfunctions_executions(arn) ON DELETE CASCADE,
+                account TEXT NOT NULL,region TEXT NOT NULL,log_group TEXT NOT NULL,log_stream TEXT NOT NULL,
+                level TEXT NOT NULL,include_data INTEGER NOT NULL,automatic INTEGER NOT NULL,remote INTEGER,
+                sequence INTEGER NOT NULL DEFAULT 0,attempts INTEGER NOT NULL DEFAULT 0,
+                available REAL NOT NULL DEFAULT 0,last_error TEXT
+            );
+            CREATE TABLE IF NOT EXISTS stepfunctions_log_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                execution TEXT NOT NULL REFERENCES stepfunctions_execution_logs(execution) ON DELETE CASCADE,
+                timestamp INTEGER NOT NULL,message TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS stepfunctions_log_order ON stepfunctions_log_events(execution,id);
             CREATE TABLE IF NOT EXISTS stepfunctions_activities (
                 account TEXT NOT NULL, region TEXT NOT NULL, name TEXT NOT NULL, document TEXT NOT NULL,
                 tags TEXT NOT NULL, PRIMARY KEY(account,region,name)
@@ -1614,11 +1627,11 @@ impl Store {
         )?;
         #[cfg(feature = "stepfunctions")]
         {
-            stepfunctions_execution_names(&connection)?;
             if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('stepfunctions_executions') WHERE name='event_remote')", [], |r|r.get::<_,bool>(0))? {
                 // Existing executions retain their original local EventBridge authority.
                 connection.execute("ALTER TABLE stepfunctions_executions ADD COLUMN event_remote INTEGER DEFAULT 0", [])?;
             }
+            stepfunctions_execution_names(&connection)?;
             for (column, definition) in [("attempts", "INTEGER NOT NULL DEFAULT 0"), ("available", "REAL NOT NULL DEFAULT 0"), ("last_error", "TEXT")] {
                 if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('stepfunctions_events') WHERE name=?1)", [column], |r|r.get::<_,bool>(0))? {
                     connection.execute(&format!("ALTER TABLE stepfunctions_events ADD COLUMN {column} {definition}"), [])?;
@@ -1793,8 +1806,9 @@ fn stepfunctions_execution_names(connection: &Connection) -> rusqlite::Result<()
         tx.execute_batch("CREATE TABLE stepfunctions_executions_new (
             arn TEXT PRIMARY KEY, account TEXT NOT NULL, region TEXT NOT NULL, machine TEXT NOT NULL, name TEXT NOT NULL,
             document TEXT NOT NULL, snapshot TEXT NOT NULL, runtime TEXT NOT NULL,
-            status TEXT NOT NULL, available REAL NOT NULL, created REAL NOT NULL);
-            INSERT INTO stepfunctions_executions_new SELECT * FROM stepfunctions_executions;
+            status TEXT NOT NULL, available REAL NOT NULL, created REAL NOT NULL, event_remote INTEGER DEFAULT 0);
+            INSERT INTO stepfunctions_executions_new(arn,account,region,machine,name,document,snapshot,runtime,status,available,created,event_remote)
+                SELECT arn,account,region,machine,name,document,snapshot,runtime,status,available,created,event_remote FROM stepfunctions_executions;
             DROP TABLE stepfunctions_executions;
             ALTER TABLE stepfunctions_executions_new RENAME TO stepfunctions_executions;
             CREATE INDEX stepfunctions_executions_due ON stepfunctions_executions(status,available);")?;

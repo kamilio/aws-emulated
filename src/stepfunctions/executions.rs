@@ -30,7 +30,7 @@ pub(super) fn history(
     details: Value,
 ) -> Result<(), Error> {
     if express::is_execution(execution) {
-        return Ok(());
+        return logging::record(db, execution, kind, &details, now());
     }
     let previous: i64 = db.query_row(
         "SELECT COALESCE(max(id),0) FROM stepfunctions_history WHERE execution=?1",
@@ -66,13 +66,13 @@ pub(super) fn history(
             detail_kind[..1].to_ascii_lowercase(),
             &detail_kind[1..]
         );
-        event[key] = details;
+        event[key] = details.clone();
     }
     db.execute(
         "INSERT INTO stepfunctions_history(execution,id,document) VALUES(?1,?2,?3)",
         params![execution, previous + 1, event.to_string()],
     )?;
-    Ok(())
+    logging::record(db, execution, kind, &details, event["timestamp"].as_f64().expect("timestamp"))
 }
 pub(super) fn task_history(
     db: &Connection,
@@ -252,6 +252,7 @@ pub(super) fn handle(
         }
         let runtime = json!({"state":definition["StartAt"],"data":data,"entered":false,"attempts":{},"retryCount":0});
         db.execute("INSERT INTO stepfunctions_executions(arn,account,region,machine,name,document,snapshot,runtime,status,available,created,event_remote) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'RUNNING',?9,?9,?10)",params![execution_arn,ctx.account,ctx.region,base,n,doc.to_string(),snapshot.to_string(),runtime.to_string(),clock,cfg!(feature="eventbridge").then_some(false)])?;
+        logging::start(db, ctx, &execution_arn, &snapshot)?;
         history(
             db,
             &execution_arn,

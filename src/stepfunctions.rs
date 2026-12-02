@@ -14,6 +14,10 @@ mod events;
 mod executions;
 mod express;
 mod nested;
+mod logging;
+pub use logging::deliver as deliver_logs;
+#[cfg(feature = "discovery")]
+pub use logging::deliver_discovered as deliver_logs_discovered;
 mod tasks;
 mod versions;
 pub use events::deliver;
@@ -85,6 +89,7 @@ fn save(db: &Connection, ctx: &Context, doc: &Value) -> Result<(), Error> {
 }
 fn public(mut doc: Value) -> Value {
     doc.as_object_mut().expect("machine").remove("versionCount");
+    doc.as_object_mut().expect("machine").remove("defaultLogging");
     doc
 }
 fn tags(value: Option<&Value>) -> Result<BTreeMap<String, String>, Error> {
@@ -182,24 +187,8 @@ fn configuration(ctx: &Context, input: &Value, document: &mut Value) -> Result<(
         document["definition"] = json!(raw);
     }
     if let Some(log) = input.get("loggingConfiguration") {
-        if !log.is_object() {
-            return Err(invalid("loggingConfiguration must be an object"));
-        }
-        let level = log.get("level").and_then(Value::as_str).unwrap_or("OFF");
-        if level != "OFF" {
-            return Err(Error::unsupported("Step Functions execution logging"));
-        }
-        let include = log
-            .get("includeExecutionData")
-            .map(|v| {
-                v.as_bool()
-                    .ok_or_else(|| invalid("includeExecutionData must be a boolean"))
-            })
-            .transpose()?
-            .unwrap_or(false);
-        document["loggingConfiguration"] = log.clone();
-        document["loggingConfiguration"]["level"] = json!(level);
-        document["loggingConfiguration"]["includeExecutionData"] = json!(include);
+        document["loggingConfiguration"] = logging::configure(ctx, log)?;
+        document["defaultLogging"] = json!(false);
     }
     if let Some(trace) = input.get("tracingConfiguration") {
         if !trace.is_object() {
@@ -287,7 +276,7 @@ pub(crate) fn request(
             {
                 return Err(invalid("type must be STANDARD or EXPRESS"));
             }
-            let mut doc = json!({"stateMachineArn":arn(ctx,"stateMachine",n),"name":n,"type":kind,"status":"ACTIVE","creationDate":now(),"revisionId":uuid::Uuid::new_v4().to_string(),"versionCount":0,"loggingConfiguration":{"level":"OFF","includeExecutionData":false},"tracingConfiguration":{"enabled":false},"encryptionConfiguration":{"type":"AWS_OWNED_KEY"}});
+            let mut doc = json!({"stateMachineArn":arn(ctx,"stateMachine",n),"name":n,"type":kind,"status":"ACTIVE","creationDate":now(),"revisionId":uuid::Uuid::new_v4().to_string(),"versionCount":0,"defaultLogging":true,"loggingConfiguration":{"level":"OFF","includeExecutionData":false},"tracingConfiguration":{"enabled":false},"encryptionConfiguration":{"type":"AWS_OWNED_KEY"}});
             configuration(ctx, input, &mut doc)?;
             let initial_tags = tags(input.get("tags"))?;
             match machine(db, ctx, n) {

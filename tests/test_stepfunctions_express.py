@@ -144,7 +144,8 @@ def test_unsupported_express_patterns_fail_when_reached_without_work(emulator):
         assert db.execute('SELECT count(*) FROM stepfunctions_callbacks').fetchone()[0] == 0
 
 
-def test_migration_keeps_standard_history_nested_tasks_and_callback_tokens(emulator):
+@pytest.mark.parametrize("remote", [None, 0, 1])
+def test_migration_keeps_standard_history_nested_tasks_and_callback_tokens(emulator, remote):
     process, api, database = launch(emulator)
     activity = api.create_activity(name='worker')['activityArn']
     child = machine(api, {'Work': {'Type': 'Task', 'Resource': activity, 'End': True}}, name='child')['stateMachineArn']
@@ -154,6 +155,9 @@ def test_migration_keeps_standard_history_nested_tasks_and_callback_tokens(emula
     events = history(api, execution)
     process.kill(); process.wait(timeout=10)
     with sqlite3.connect(database) as db:
+        # Exercise both the original schema and later persisted delivery bindings.
+        if remote is None: db.execute("ALTER TABLE stepfunctions_executions DROP COLUMN event_remote")
+        else: db.execute("UPDATE stepfunctions_executions SET event_remote=?", (remote,))
         # Restore the previous name-unique schema, retaining all dependent rows.
         sql = db.execute("SELECT sql FROM sqlite_master WHERE name='stepfunctions_executions'").fetchone()[0]
         sql = sql[:sql.rfind(')')] + ',UNIQUE(account,region,machine,name))'
@@ -170,6 +174,7 @@ def test_migration_keeps_standard_history_nested_tasks_and_callback_tokens(emula
     with sqlite3.connect(database) as db:
         assert db.execute('PRAGMA foreign_key_check').fetchall() == []
         assert [db.execute('SELECT count(*) FROM ' + table).fetchone()[0] for table in ['stepfunctions_executions', 'stepfunctions_tasks', 'stepfunctions_callbacks', 'stepfunctions_history']] == counts
+        assert db.execute("SELECT DISTINCT event_remote FROM stepfunctions_executions").fetchall() == [(0 if remote is None else remote,)]
     api.send_task_success(taskToken=job['taskToken'], output='42')
     assert json.loads(finished(api, execution)['output'])['Output'] == 42
     with pytest.raises(ClientError, match='ExecutionAlreadyExists'): start(api, parent, name='parent')

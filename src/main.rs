@@ -492,6 +492,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         })
     };
+    #[cfg(feature = "stepfunctions")]
+    let workflow_log_delivery = {
+        let app = Arc::downgrade(&app);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_millis(200));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                let Some(app) = app.upgrade() else { break };
+                if let Err(error) = aws_mock::stepfunctions::deliver_logs_discovered(&app.store, app.services.as_ref()).await {
+                    tracing::warn!(%error,"Step Functions log delivery will retry");
+                }
+            }
+        })
+    };
     #[cfg(all(feature = "stepfunctions", feature = "lambda"))]
     aws_mock::stepfunctions::recover_tasks(&app.store)?;
     #[cfg(all(feature = "stepfunctions", feature = "lambda"))]
@@ -1235,6 +1250,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         workflow_event_delivery.abort();
         let _ = workflow_event_delivery.await;
+        workflow_log_delivery.abort();
+        let _ = workflow_log_delivery.await;
     }
     #[cfg(feature = "sqs")]
     redrive_worker.abort();

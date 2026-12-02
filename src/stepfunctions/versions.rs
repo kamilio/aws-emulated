@@ -94,6 +94,9 @@ fn publish_version(
     doc["versionCount"] = json!(number);
     save(db, ctx, doc)?;
     let mut version = public(doc.clone());
+    if let Some(default) = doc.get("defaultLogging") {
+        version["defaultLogging"] = default.clone();
+    }
     version["stateMachineArn"] = json!(format!("{}:{number}", required(doc, "stateMachineArn")?));
     version["creationDate"] = json!(now());
     if let Some(description) = description {
