@@ -3,6 +3,7 @@ import base64
 import json
 import os
 import sqlite3
+import subprocess
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -218,7 +219,7 @@ def test_remote_scope_cannot_terminate_another_groups_instance(independent,servi
     wait_for(lambda:api.describe_auto_scaling_groups()['AutoScalingGroups'],lambda rows:not rows,timeout=120)
 
 
-@pytest.mark.parametrize('failure',['ownership','acknowledgement'])
+@pytest.mark.parametrize('failure',['ownership','acknowledgement','deletion'])
 def test_native_launch_write_failure_restarts_and_full_upgrade_preserve_one_guest(independent,services,emulator,vm_tools,failure):
     s=independent;native(s,services,vm_tools)
     api,ec2,*_=create(s)
@@ -241,13 +242,23 @@ def test_native_launch_write_failure_restarts_and_full_upgrade_preserve_one_gues
         task=json.loads(db.execute('SELECT internal FROM autoscaling_groups').fetchone()[0])['task']
     with sqlite3.connect(s.ed) as db:
         attrs=json.loads(db.execute("SELECT attributes FROM ec2_resources WHERE kind='instance' AND id=?",(iid,)).fetchone()[0])
-        assert (attrs.get('autoScalingOwner') is not None)==(failure=='acknowledgement')
+        assert (attrs.get('autoScalingOwner') is not None)==(failure!='ownership')
+    if failure=='deletion':
+        api.delete_auto_scaling_group(AutoScalingGroupName='workers',ForceDelete=True)
+        assert group(api)['Status']=='Delete in progress'
     s.process.kill();s.process.wait(timeout=15)
     s.ep.kill();s.ep.wait(timeout=15)
     with sqlite3.connect(database) as db:db.execute('DROP TRIGGER reject_launch')
     s.ep,_,_=services('ec2',*s.vmargs)
     full=os.environ.get('AWS_MOCK_AUTOSCALING_FULL_BINARY',s.binary)
     s.process,_,_=emulator(*s.args,executable=full)
+    if failure=='deletion':
+        wait_for(lambda:api.describe_auto_scaling_groups()['AutoScalingGroups'],lambda rows:not rows,timeout=120)
+        activities=api.describe_scaling_activities(AutoScalingGroupName='workers',IncludeDeletedGroups=True)['Activities']
+        assert len(activities)==2 and all(a['StatusCode']=='Successful' for a in activities)
+        assert task['id'] in {a['ActivityId'] for a in activities}
+        assert instances(ec2)==[] and ec2.describe_volumes()['Volumes']==[]
+        return
     assert members(api,1)[0]['InstanceId']==iid
     assert len(instances(ec2))==1
     activities=api.describe_scaling_activities(AutoScalingGroupName='workers')['Activities']
@@ -315,3 +326,37 @@ def test_remote_catalog_partition_scope(independent,region,partition):
     assert client(s.endpoint,'autoscaling').describe_auto_scaling_groups()['AutoScalingGroups']==[]
     api.delete_auto_scaling_group(AutoScalingGroupName='workers')
     wait_for(lambda:api.describe_auto_scaling_groups()['AutoScalingGroups'],lambda rows:not rows)
+
+
+def test_launcher_runs_independent_scaling_and_ec2_without_docker(tmp_path,vm_tools):
+    source=os.environ.get('AWS_MOCK_AUTOSCALING_BINARY');destination=os.environ.get('AWS_MOCK_EC2_BINARY')
+    if not source or not destination:pytest.skip('Set standalone Auto Scaling and EC2 executables')
+    qemu,img,image=vm_tools
+    env=dict(os.environ,AWS_MOCK_QEMU=qemu,AWS_MOCK_QEMU_IMG=img,AWS_MOCK_EC2_IMAGE=f'{AMI}={image}',AWS_MOCK_DOCKER='/does-not-exist')
+    command=[source,'stack','--data-dir',str(tmp_path),'--service','autoscaling='+source,'--service','ec2='+destination]
+    processes=[]
+    def launch():
+        with (tmp_path/'launcher.log').open('a') as output:process=subprocess.Popen(command,env=env,stdout=output,stderr=output)
+        processes.append(process)
+        def ready():
+            assert process.poll() is None,(tmp_path/'launcher.log').read_text()
+            path=tmp_path/'endpoints.json'
+            if path.exists():
+                value=json.loads(path.read_text())
+                if value['pid']==process.pid:return value['services']
+        return process,until(ready,timeout=30)
+    try:
+        process,endpoints=launch()
+        assert set(endpoints)=={'autoscaling','ec2'}
+        api,ec2,*_=create(SimpleNamespace(endpoint=endpoints['autoscaling'],ee=endpoints['ec2'],vmargs=()),desired=1)
+        iid=members(api,1)[0]['InstanceId']
+        process.terminate();assert process.wait(timeout=30)==0
+        _,restored=launch();assert restored==endpoints
+        assert members(api,1)[0]['InstanceId']==iid
+        assert [i['InstanceId'] for i in instances(ec2)]==[iid]
+        api.delete_auto_scaling_group(AutoScalingGroupName='workers',ForceDelete=True)
+        wait_for(lambda:api.describe_auto_scaling_groups()['AutoScalingGroups'],lambda rows:not rows,timeout=120)
+        assert instances(ec2)==[] and ec2.describe_volumes()['Volumes']==[]
+    finally:
+        for process in reversed(processes):
+            if process.poll() is None:process.terminate();assert process.wait(timeout=30)==0
