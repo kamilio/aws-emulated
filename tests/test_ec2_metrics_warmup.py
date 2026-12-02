@@ -13,16 +13,30 @@ from test_autoscaling import client as scaling, wait_for
 from test_cloudwatch_metrics import client as cloudwatch
 from test_ec2_metrics import binary, points, ready, sample
 from test_instances import AMI, ec2_client, vm_tools
+from test_discovered_logs import services
+from test_service_discovery import publish
 
 
+@pytest.mark.parametrize('independent',[False,True],ids=['combined','independent'])
 @pytest.mark.parametrize('omit_autoscaling', [False, True])
-def test_native_group_warmup_preserves_instance_metrics_restart_and_module_switch(emulator, vm_tools, omit_autoscaling):
+def test_native_group_warmup_preserves_instance_metrics_restart_and_module_switch(emulator, vm_tools, omit_autoscaling, independent, services, tmp_path):
     reduced = os.environ.get('AWS_MOCK_EC2_CLOUDWATCH_ONLY_BINARY')
-    if omit_autoscaling and not reduced:
+    if omit_autoscaling and not independent and not reduced:
         pytest.skip('Set AWS_MOCK_EC2_CLOUDWATCH_ONLY_BINARY to an EC2/CloudWatch build without Auto Scaling')
     qemu, qemu_img, image = vm_tools
-    process, endpoint, database = emulator('--qemu', qemu, '--qemu-img', qemu_img, '--ec2-image', f'{AMI}={image}', executable=binary())
-    ec2, api, cw = ec2_client(endpoint), scaling(endpoint), cloudwatch(endpoint)
+    args=('--qemu',qemu,'--qemu-img',qemu_img,'--ec2-image',f'{AMI}={image}')
+    selected=binary()
+    if independent:
+        ep,ee,ed=services('ec2',*args)
+        cp,ce,cd=services('cloudwatch')
+        selected=os.environ.get('AWS_MOCK_AUTOSCALING_BINARY')
+        if not selected:pytest.skip('Set AWS_MOCK_AUTOSCALING_BINARY')
+        process,endpoint,database=emulator('--service-endpoints',str(tmp_path/'endpoints.json'),executable=selected)
+        services.endpoints['autoscaling']=endpoint;publish(tmp_path,services.endpoints)
+    else:
+        process,endpoint,database=emulator(*args,executable=selected)
+        ee=ce=endpoint;ed=database
+    ec2, api, cw = ec2_client(ee), scaling(endpoint), cloudwatch(ce)
     vpc = ec2.create_vpc(CidrBlock='10.94.0.0/16')['Vpc']['VpcId']
     subnet = ec2.create_subnet(VpcId=vpc, CidrBlock='10.94.0.0/24')['Subnet']['SubnetId']
     security = ec2.create_security_group(GroupName='warmup', Description='Warmup workload', VpcId=vpc)['GroupId']
@@ -49,11 +63,16 @@ def test_native_group_warmup_preserves_instance_metrics_restart_and_module_switc
         api.update_auto_scaling_group(AutoScalingGroupName='warming', DefaultInstanceWarmup=0)
         assert deadline(iid) == saved_deadline
         process.kill(); process.wait(timeout=10)
-        process, _, _ = emulator(executable=reduced if omit_autoscaling else binary())
+        if independent:
+            if not omit_autoscaling:process,_,_=emulator(executable=selected)
+            cp.kill();cp.wait(timeout=15);services('cloudwatch')
+            ep.kill();ep.wait(timeout=15);services('ec2',*args)
+        else:
+            process, _, _ = emulator(executable=reduced if omit_autoscaling else selected)
         missing = omit_autoscaling
         second = ready(session, instance)
         assert second['boot'] != first['boot']
-        wait_for(lambda: sample(database, iid), lambda v: v and v['boot'] == second['boot'])
+        wait_for(lambda: sample(ed, iid), lambda v: v and v['boot'] == second['boot'])
         assert deadline(iid) == saved_deadline and saved_deadline > time.time()
         # Wait for real post-restart measurements while the group contribution remains excluded.
         boundary = int(time.time() // 60) * 60 + 60
@@ -66,14 +85,17 @@ def test_native_group_warmup_preserves_instance_metrics_restart_and_module_switc
             internal = json.loads(db.execute("SELECT internal FROM autoscaling_groups WHERE name='warming'").fetchone()[0])
             internal['memberWarmups'][iid] = expires
             db.execute("UPDATE autoscaling_groups SET internal=? WHERE name='warming'", (json.dumps(internal),))
+        if independent and missing:
+            process,_,_=emulator(executable=selected);missing=False
         for name in ['CPUUtilization', 'NetworkIn', 'NetworkOut']:
-            values = wait_for(lambda: shared(name), bool, timeout=100)
+            values = wait_for(lambda: shared(name), bool, timeout=140 if independent else 100)
             assert all(p['Timestamp'].timestamp() >= expires // 60 * 60 for p in values)
         current = {p['Timestamp']: p for p in points(cw, iid, 'NetworkIn')}
         assert all(current[stamp] == value for stamp, value in saved.items())
     finally:
         if missing:
-            process.kill(); process.wait(timeout=10); emulator(executable=binary())
+            if process.poll() is None:process.kill();process.wait(timeout=10)
+            emulator(executable=selected)
         api.delete_auto_scaling_group(AutoScalingGroupName='warming', ForceDelete=True)
         wait_for(lambda: api.describe_auto_scaling_groups()['AutoScalingGroups'], lambda rows: not rows, timeout=180)
         ec2.delete_launch_template(LaunchTemplateId=template)
@@ -82,4 +104,4 @@ def test_native_group_warmup_preserves_instance_metrics_restart_and_module_switc
         ec2.delete_vpc(VpcId=vpc)
         session.close()
     assert not ec2.describe_volumes()['Volumes'] and not ec2.describe_network_interfaces()['NetworkInterfaces']
-    assert not list(database.with_suffix('.ec2').iterdir())
+    assert not list(ed.with_suffix('.ec2').iterdir())
