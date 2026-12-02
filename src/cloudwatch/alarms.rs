@@ -206,11 +206,7 @@ pub(super) fn put_bound(
                 ctx.region,
                 ctx.account
             );
-            let scaling = arn.starts_with(&scaling_prefix)
-                && ((arn.contains(":resource/ecs/service/")
-                    || arn.contains(":resource/kafka/arn:"))
-                    && arn.contains("/policyName/")
-                    || arn.contains(":autoScalingGroupName/") && arn.contains(":policyName/"));
+            let scaling = arn.starts_with(&scaling_prefix) && scaling_policy::resource(arn).is_some();
             if !(arn.starts_with(&prefix) && arn.len() > prefix.len()) && !scaling {
                 return Err(Error::unsupported(
                     "Only SNS, EC2 Auto Scaling and ECS/MSK Application Auto Scaling actions in the alarm's account and region are supported",
@@ -244,7 +240,8 @@ pub(super) fn put_bound(
         alarm["StateTransitionedTimestamp"] = alarm["StateUpdatedTimestamp"].clone();
     }
     let local_scaling: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='autoscaling_groups')", [], |r|r.get(0))?;
-    db.execute("INSERT INTO cloudwatch_alarms(account,region,name,document,tags,remote_sns,remote_autoscaling) VALUES (?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(account,region,name) DO UPDATE SET document=excluded.document,evaluated_boundary=0,evaluated_sample=0",params![ctx.account,ctx.region,name,alarm.to_string(),serde_json::to_string(&tags)?,discovery && !cfg!(feature = "sns"),discovery && !local_scaling])?;
+    let local_application_scaling: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='application_scaling_policies')", [], |r|r.get(0))?;
+    db.execute("INSERT INTO cloudwatch_alarms(account,region,name,document,tags,remote_sns,remote_autoscaling,remote_applicationautoscaling) VALUES (?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT(account,region,name) DO UPDATE SET document=excluded.document,evaluated_boundary=0,evaluated_sample=0",params![ctx.account,ctx.region,name,alarm.to_string(),serde_json::to_string(&tags)?,discovery && !cfg!(feature = "sns"),discovery && !local_scaling,discovery && !local_application_scaling])?;
     history(
         db,
         ctx,
@@ -679,7 +676,7 @@ fn enqueue(
         .chars()
         .take(100)
         .collect::<String>();
-    let (remote_sns, remote_autoscaling): (bool, bool) = db.query_row("SELECT remote_sns,remote_autoscaling FROM cloudwatch_alarms WHERE account=?1 AND region=?2 AND name=?3",params![ctx.account,ctx.region,name],|r|Ok((r.get(0)?,r.get(1)?)))?;
+    let (remote_sns, remote_autoscaling, remote_applicationautoscaling): (bool, bool, bool) = db.query_row("SELECT remote_sns,remote_autoscaling,remote_applicationautoscaling FROM cloudwatch_alarms WHERE account=?1 AND region=?2 AND name=?3",params![ctx.account,ctx.region,name],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
     let mut targets = HashSet::new();
     let event = uuid::Uuid::new_v4().to_string();
     let mut scaled = false;
@@ -701,7 +698,8 @@ fn enqueue(
             } else {
                 message.clone()
             };
-            db.execute("INSERT INTO cloudwatch_alarm_actions(account,region,name,target,message,subject,available,remote_sns,event_id,remote_autoscaling,scaling_group) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",params![ctx.account,ctx.region,name,target,payload,subject,now(),remote_sns && !scaling,uuid::Uuid::new_v4().to_string(),remote_autoscaling && scaling && target.contains(":autoScalingGroupName/"),target.split_once(":autoScalingGroupName/").and_then(|(_,v)|v.rsplit_once(":policyName/")).map(|(group,_)|group).unwrap_or_default()])?;
+            let scaling_resource = scaling_policy::resource(target);
+            db.execute("INSERT INTO cloudwatch_alarm_actions(account,region,name,target,message,subject,available,remote_sns,event_id,remote_autoscaling,scaling_group,remote_applicationautoscaling) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",params![ctx.account,ctx.region,name,target,payload,subject,now(),remote_sns && !scaling,uuid::Uuid::new_v4().to_string(),remote_autoscaling && scaling_resource.is_some_and(|(application,_)|!application),scaling_resource.map(|(_,group)|group).unwrap_or_default(),remote_applicationautoscaling && scaling_resource.is_some_and(|(application,_)|application)])?;
             scaled |= scaling;
         }
     }
@@ -898,7 +896,7 @@ pub fn tick(store: &Store) -> Result<(), Error> {
 ))]
 fn deliver(db: &Connection) -> Result<(), Error> {
     let rows = {
-        let mut statement=db.prepare("SELECT id,account,region,name,target,message,subject,attempts,last_error,event_id FROM cloudwatch_alarm_actions WHERE remote_sns=0 AND remote_autoscaling=0 AND available<=?1 ORDER BY id LIMIT 100")?;
+        let mut statement=db.prepare("SELECT id,account,region,name,target,message,subject,attempts,last_error,event_id FROM cloudwatch_alarm_actions WHERE remote_sns=0 AND remote_autoscaling=0 AND remote_applicationautoscaling=0 AND available<=?1 ORDER BY id LIMIT 100")?;
         statement
             .query_map([now()], |r| {
                 Ok((
@@ -928,7 +926,7 @@ fn deliver(db: &Connection) -> Result<(), Error> {
         };
         db.execute_batch("SAVEPOINT cloudwatch_action")?;
         let result = if target.split(':').nth(2) == Some("autoscaling")
-            && target.contains(":autoScalingGroupName/")
+            && scaling_policy::resource(&target).is_some_and(|(application,_)|!application)
         {
             #[cfg(feature = "autoscaling")]
             {
@@ -959,6 +957,7 @@ fn deliver(db: &Connection) -> Result<(), Error> {
                     &target,
                     &serde_json::from_str(&message)?,
                     &batch,
+                    false,
                 )
             }
             #[cfg(not(feature = "applicationautoscaling"))]

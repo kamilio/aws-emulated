@@ -30,20 +30,34 @@ pub(crate) fn execute_policy(
     arn: &str,
     event: &Value,
     batch: &str,
+    remote: bool,
 ) -> Result<(), Error> {
     let alarm = &event["Alarm"];
     let saved: Option<(String,String)> = db.query_row("SELECT document,movement FROM application_scaling_policies WHERE account=?1 AND region=?2 AND arn=?3",params![ctx.account,ctx.region,arn],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
     let (policy, movement) = saved
         .ok_or_else(|| Error::new("ObjectNotFoundException", "Scaling policy does not exist"))?;
+    let binding: bool = db.query_row("SELECT remote_cloudwatch FROM application_scaling_policies WHERE account=?1 AND region=?2 AND arn=?3",params![ctx.account,ctx.region,arn],|r|r.get(0))?;
+    if binding != remote {
+        return Err(Error::new(
+            "ResourceContention",
+            "The policy belongs to a different CloudWatch destination",
+        ));
+    }
     let policy: Value = serde_json::from_str(&policy)?;
     let movement: Value = serde_json::from_str(&movement)?;
     let resource = required(&policy, "ResourceId")?;
     let target = load(db, ctx, resource)?;
+    #[cfg(feature = "cloudwatch")]
     if policy["ServiceNamespace"] == "kafka" {
         return kafka_policy(db, ctx, &policy, &target, event, batch);
     }
     let current = service(db, ctx, resource)?;
     let tracking = policy["PolicyType"] == "TargetTrackingScaling";
+    if tracking && remote {
+        return Err(Error::unsupported(
+            "Independent target tracking alarm execution",
+        ));
+    }
     let configuration = &policy[if tracking {
         "TargetTrackingScalingPolicyConfiguration"
     } else {
@@ -132,7 +146,14 @@ pub(crate) fn execute_policy(
     };
     let requested_capacity = |base| {
         if tracking {
-            tracking::requested(db, ctx, &policy, alarm, base)
+            #[cfg(feature = "cloudwatch")]
+            {
+                tracking::requested(db, ctx, &policy, alarm, base)
+            }
+            #[cfg(not(feature = "cloudwatch"))]
+            {
+                Err(Error::unsupported("Target tracking requires CloudWatch"))
+            }
         } else {
             Ok(Some(desired(configuration, base, adjustment)))
         }
@@ -215,6 +236,7 @@ pub(crate) fn execute_policy(
     Ok(())
 }
 
+#[cfg(feature = "cloudwatch")]
 fn kafka_policy(
     db: &Connection,
     ctx: &Context,

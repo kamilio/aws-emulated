@@ -523,6 +523,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         })
     };
+    #[cfg(feature = "applicationautoscaling")]
+    let application_scaling_alarm_cleanup = {
+        let app = Arc::downgrade(&app);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                let Some(app) = app.upgrade() else { break };
+                if let Err(error) = aws_mock::applicationautoscaling::cleanup_alarms(&app.store, app.services.as_ref()).await {
+                    tracing::warn!(%error,"Application Auto Scaling alarm cleanup will retry");
+                }
+            }
+        })
+    };
     #[cfg(any(feature = "ecs", feature = "lambda", feature = "ec2", feature = "msk", feature = "rds", feature = "elasticache"))]
     let native_log_delivery = {
         let app = Arc::downgrade(&app);
@@ -1233,9 +1248,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(feature = "eventbridge")]
     event_worker.abort();
     #[cfg(feature = "applicationautoscaling")]
-    application_scaling_worker.abort();
-    #[cfg(feature = "applicationautoscaling")]
-    let _ = application_scaling_worker.await;
+    {
+        application_scaling_worker.abort();
+        application_scaling_alarm_cleanup.abort();
+        let _ = application_scaling_worker.await;
+        let _ = application_scaling_alarm_cleanup.await;
+    }
     #[cfg(feature = "eventbridge")]
     let _ = event_worker.await;
     #[cfg(feature = "ecr")]
@@ -1734,12 +1752,15 @@ async fn dispatch(
         #[cfg(feature = "logs")]
         "logs" => logs::handle_discovered(&app.store, app.services.as_ref(), &context, &request.action, &request.input).await,
         #[cfg(feature = "applicationautoscaling")]
-        "application-autoscaling" => aws_mock::applicationautoscaling::handle(
+        "application-autoscaling" => aws_mock::applicationautoscaling::handle_discovered(
             &app.store,
             &context,
             &request.action,
             &request.input,
-        ),
+            app.services.as_ref(),
+        ).await,
+        #[cfg(feature = "applicationautoscaling")]
+        "AwsEmulatedApplicationAutoScaling" if request.action == "ExecuteAlarmActions" => aws_mock::applicationautoscaling::execute_alarm_actions(&app.store, &context, &request.input),
         #[cfg(feature = "ecs")]
         "ecs" => app.tasks.handle_discovered(&context, &request.action, &request.input).await,
         #[cfg(feature = "dynamodb")]

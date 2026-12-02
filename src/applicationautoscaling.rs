@@ -3,6 +3,10 @@ mod kafka;
 mod policies;
 #[cfg(feature = "cloudwatch")]
 pub(crate) use policies::execute_policy;
+mod alarms;
+pub use alarms::execute as execute_alarm_actions;
+#[cfg(feature = "discovery")]
+pub use alarms::{cleanup as cleanup_alarms, handle as handle_discovered};
 mod schedules;
 use crate::{Context, Error, Store};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -182,6 +186,16 @@ fn page(
 
 /// Handle the AWS JSON Application Auto Scaling API.
 pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
+    handle_bound(store, ctx, action, input, false)
+}
+
+fn handle_bound(
+    store: &Store,
+    ctx: &Context,
+    action: &str,
+    input: &Value,
+    discovery: bool,
+) -> Result<Value, Error> {
     if !input.is_object() {
         return Err(invalid("Expected a JSON object"));
     }
@@ -189,7 +203,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
     let tx = db.transaction()?;
     let result = match action {
         "PutScalingPolicy" | "DeleteScalingPolicy" | "DescribeScalingPolicies" => {
-            policies::handle(&tx, ctx, action, input)?
+            policies::handle(&tx, ctx, action, input, discovery)?
         }
         "PutScheduledAction" | "DeleteScheduledAction" | "DescribeScheduledActions" => {
             schedules::handle(&tx, ctx, action, input)?

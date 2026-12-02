@@ -1,5 +1,27 @@
 use super::*;
 
+// Policy names can contain delimiters; choose the service from the ARN resource prefix.
+pub(super) fn resource(arn: &str) -> Option<(bool, &str)> {
+    let (_, tail) = arn.split_once(":scalingPolicy:")?;
+    let (id, tail) = tail.split_once(':')?;
+    if id.is_empty() {
+        return None;
+    }
+    let (application, group, name) = if let Some(tail) = tail.strip_prefix("autoScalingGroupName/")
+    {
+        let (group, name) = tail.split_once(":policyName/")?;
+        (false, group, name)
+    } else {
+        let tail = tail.strip_prefix("resource/")?;
+        if !(tail.starts_with("ecs/service/") || tail.starts_with("kafka/arn:")) {
+            return None;
+        }
+        let (group, name) = tail.split_once("/policyName/")?;
+        (true, group, name)
+    };
+    (!group.is_empty() && !name.is_empty()).then_some((application, group))
+}
+
 /// Reads and cleanup for policies owned by a separate Auto Scaling service.
 pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
     let arn = required(input, "PolicyARN")?;
@@ -9,19 +31,21 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
         ctx.region,
         ctx.account
     );
-    if !arn.starts_with(&prefix)
-        || !arn.contains(":autoScalingGroupName/")
-        || !arn.contains(":policyName/")
-    {
-        return Err(invalid("Invalid scoped Auto Scaling policy ARN"));
-    }
+    let (application, _) = resource(arn)
+        .filter(|_| arn.starts_with(&prefix))
+        .ok_or_else(|| invalid("Invalid scoped Auto Scaling policy ARN"))?;
+    let column = if application {
+        "remote_applicationautoscaling"
+    } else {
+        "remote_autoscaling"
+    };
     let mut db = store.lock()?;
     let tx = db.transaction()?;
     if action == "DeleteAutoScalingPolicyActions" {
         super::tracking::remove(&tx, ctx, arn)?;
     }
     let rows = {
-        let mut stmt = tx.prepare("SELECT name,document FROM cloudwatch_alarms WHERE account=?1 AND region=?2 AND remote_autoscaling=1 ORDER BY name")?;
+        let mut stmt = tx.prepare(&format!("SELECT name,document FROM cloudwatch_alarms WHERE account=?1 AND region=?2 AND {column}=1 ORDER BY name"))?;
         stmt.query_map(params![ctx.account, ctx.region], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
         })?
@@ -50,7 +74,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
         }
     }
     if action == "DeleteAutoScalingPolicyActions" {
-        tx.execute("DELETE FROM cloudwatch_alarm_actions WHERE remote_autoscaling=1 AND account=?1 AND region=?2 AND target=?3",params![ctx.account,ctx.region,arn])?;
+        tx.execute(&format!("DELETE FROM cloudwatch_alarm_actions WHERE {column}=1 AND account=?1 AND region=?2 AND target=?3"),params![ctx.account,ctx.region,arn])?;
     } else if action != "GetAutoScalingPolicyAlarms" {
         return Err(Error::unsupported("CloudWatch Auto Scaling operation"));
     }

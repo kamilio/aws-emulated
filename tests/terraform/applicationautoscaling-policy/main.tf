@@ -5,6 +5,10 @@ terraform {
   }
 }
 variable "endpoint" { type = string }
+variable "service_endpoints" {
+  type    = map(string)
+  default = {}
+}
 variable "capacity" { default = 0 }
 variable "environment" { default = "development" }
 provider "aws" {
@@ -17,7 +21,7 @@ provider "aws" {
   endpoints {
     applicationautoscaling = var.endpoint
     ecs                    = var.endpoint
-    cloudwatch             = var.endpoint
+    cloudwatch             = lookup(var.service_endpoints, "cloudwatch", var.endpoint)
   }
   default_tags { tags = { ManagedBy = "Terraform" } }
 }

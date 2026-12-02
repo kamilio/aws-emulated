@@ -3,10 +3,19 @@ use crate::discovery::Discovery;
 
 /// Keep a scope's batch identity until every action is acknowledged. Otherwise
 /// retries could apply a step twice or lose arbitration between competing policies.
-pub(super) async fn deliver(store: &Store, services: &Discovery) -> Result<usize, Error> {
+pub(super) async fn deliver(
+    store: &Store,
+    services: &Discovery,
+    application: bool,
+) -> Result<usize, Error> {
+    let column = if application {
+        "remote_applicationautoscaling"
+    } else {
+        "remote_autoscaling"
+    };
     let scopes = {
         let db = store.lock()?;
-        let mut stmt = db.prepare("SELECT DISTINCT account,region,scaling_group FROM cloudwatch_alarm_actions WHERE remote_autoscaling=1 AND available<=?1 ORDER BY account,region,scaling_group LIMIT 100")?;
+        let mut stmt = db.prepare(&format!("SELECT DISTINCT account,region,scaling_group FROM cloudwatch_alarm_actions WHERE {column}=1 AND available<=?1 ORDER BY account,region,scaling_group LIMIT 100"))?;
         stmt.query_map([now()], |r| {
             Ok((
                 r.get::<_, String>(0)?,
@@ -28,14 +37,14 @@ pub(super) async fn deliver(store: &Store, services: &Discovery) -> Result<usize
         let (batch, rows) = {
             let mut db = store.lock()?;
             let tx = db.transaction()?;
-            let existing: Option<String> = tx.query_row("SELECT scaling_batch FROM cloudwatch_alarm_actions WHERE remote_autoscaling=1 AND account=?1 AND region=?2 AND scaling_group=?3 AND scaling_batch IS NOT NULL ORDER BY id LIMIT 1",params![ctx.account,ctx.region,group],|r|r.get(0)).optional()?;
+            let existing: Option<String> = tx.query_row(&format!("SELECT scaling_batch FROM cloudwatch_alarm_actions WHERE {column}=1 AND account=?1 AND region=?2 AND scaling_group=?3 AND scaling_batch IS NOT NULL ORDER BY id LIMIT 1"),params![ctx.account,ctx.region,group],|r|r.get(0)).optional()?;
             let new_batch = existing.is_none();
             let batch = existing.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
             if new_batch {
-                tx.execute("UPDATE cloudwatch_alarm_actions SET scaling_batch=?3 WHERE id IN (SELECT id FROM cloudwatch_alarm_actions WHERE remote_autoscaling=1 AND account=?1 AND region=?2 AND scaling_group=?5 AND available<=?4 AND scaling_batch IS NULL ORDER BY id LIMIT 100)",params![ctx.account,ctx.region,batch,now(),group])?;
+                tx.execute(&format!("UPDATE cloudwatch_alarm_actions SET scaling_batch=?3 WHERE id IN (SELECT id FROM cloudwatch_alarm_actions WHERE {column}=1 AND account=?1 AND region=?2 AND scaling_group=?5 AND available<=?4 AND scaling_batch IS NULL ORDER BY id LIMIT 100)"),params![ctx.account,ctx.region,batch,now(),group])?;
             }
             let rows = {
-                let mut stmt = tx.prepare("SELECT id,name,target,message,event_id,attempts,last_error FROM cloudwatch_alarm_actions WHERE remote_autoscaling=1 AND account=?1 AND region=?2 AND scaling_batch=?3 AND available<=?4 ORDER BY id")?;
+                let mut stmt = tx.prepare(&format!("SELECT id,name,target,message,event_id,attempts,last_error FROM cloudwatch_alarm_actions WHERE {column}=1 AND account=?1 AND region=?2 AND scaling_batch=?3 AND available<=?4 ORDER BY id"))?;
                 stmt.query_map(params![ctx.account, ctx.region, batch, now()], |r| {
                     Ok((
                         r.get::<_, i64>(0)?,
@@ -61,8 +70,16 @@ pub(super) async fn deliver(store: &Store, services: &Discovery) -> Result<usize
         let response = services
             .json(
                 &ctx,
-                "autoscaling",
-                "AwsEmulatedAutoScaling.ExecuteAlarmActions",
+                if application {
+                    "application-autoscaling"
+                } else {
+                    "autoscaling"
+                },
+                if application {
+                    "AwsEmulatedApplicationAutoScaling.ExecuteAlarmActions"
+                } else {
+                    "AwsEmulatedAutoScaling.ExecuteAlarmActions"
+                },
                 &json!({"BatchId":batch,"Actions":actions}),
             )
             .await;
