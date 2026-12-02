@@ -8,21 +8,29 @@ import pytest
 from test_apigatewayv2_jwt import issuer
 from test_sts_web_identity import setup
 from test_sts import client
+from test_discovered_logs import services
 
 
-@pytest.mark.parametrize('version',['5.100.0','6.70.0'])
-def test_terraform_web_identity_token_file_credentials_refresh_import_updates_restart_destroy(emulator,tmp_path,issuer,version):
+@pytest.mark.parametrize('version,independent',[('5.100.0',False),('6.70.0',False),('5.100.0',True),('6.74.0',True)])
+def test_terraform_web_identity_token_file_credentials_refresh_import_updates_restart_destroy(emulator,services,tmp_path,issuer,version,independent):
     terraform=shutil.which('terraform') or str(Path('.tools/terraform').resolve())
     if not Path(terraform).is_file(): pytest.skip('Terraform is required')
-    process,endpoint,_=emulator();iam,provider,role,_=setup(endpoint,issuer.url)
+    processes={}
+    if independent:
+        for name in ['iam','sts','sqs']:processes[name]=services(name)[0]
+        endpoints=services.endpoints
+    else:
+        process,endpoint,_=emulator()
+        endpoints={name:endpoint for name in ['iam','sts','sqs']}
+    iam,provider,role,_=setup(endpoints['iam'],issuer.url)
     work=tmp_path/'terraform';shutil.copytree('tests/terraform/sts-web-identity',work)
     if version!='6.70.0':
         main=work/'main.tf';main.write_text(main.read_text().replace('6.70.0',version))
         shutil.copyfile(Path('tests/terraform/provider-compatibility')/(version+'.lock.hcl'),work/'.terraform.lock.hcl')
     token_file=work/'token.jwt';token_file.write_text(issuer.token())
-    variables=['-var=endpoint='+endpoint,'-var=role_arn='+role['Arn'],'-var=token_file='+str(token_file)]
+    variables=['-var=service_endpoints='+json.dumps(endpoints),'-var=role_arn='+role['Arn'],'-var=token_file='+str(token_file)]
     env={k:v for k,v in os.environ.items() if not k.startswith(('AWS_','TF_VAR_'))}
-    env.update(AWS_EC2_METADATA_DISABLED='true',AWS_ENDPOINT_URL_STS=endpoint)
+    env.update(AWS_EC2_METADATA_DISABLED='true',AWS_ENDPOINT_URL_STS=endpoints['sts'])
     def run(*args,success=True):
         result=subprocess.run([terraform,*args,'-input=false','-no-color',*(variables if args[0]!='init' else [])],cwd=work,env=env,capture_output=True,text=True,timeout=180)
         if success: assert result.returncode==0,result.stdout+result.stderr
@@ -41,12 +49,18 @@ def test_terraform_web_identity_token_file_credentials_refresh_import_updates_re
     run('apply','-refresh-only','-auto-approve')
     assert 'No changes' in run('plan','-detailed-exitcode')
     variables+=['-var=label=updated'];run('apply','-auto-approve')
-    api=client('sqs',endpoint,account='111222333444')
+    api=client('sqs',endpoints['sqs'],account='111222333444')
     assert api.get_queue_attributes(QueueUrl=output['queue'],AttributeNames=['VisibilityTimeout'])['Attributes']['VisibilityTimeout']=='45'
+    api.send_message(QueueUrl=output['queue'],MessageBody='web identity provisioned queue')
+    assert api.receive_message(QueueUrl=output['queue'])['Messages'][0]['Body']=='web identity provisioned queue'
     token_file.write_text(issuer.token({'aud':'wrong'}))
     assert 'InvalidIdentityToken' in run('plan',success=False)
     token_file.write_text(issuer.token())
-    process.kill();process.wait(timeout=10);emulator()
+    if independent:
+        for name,process in processes.items():
+            process.kill();process.wait(timeout=10);services(name)
+    else:
+        process.kill();process.wait(timeout=10);emulator()
     assert 'No changes' in run('plan','-detailed-exitcode')
     run('destroy','-auto-approve')
     assert api.list_queues().get('QueueUrls',[])==[]
