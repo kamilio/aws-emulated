@@ -477,6 +477,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         })
     };
+    #[cfg(feature = "stepfunctions")]
+    let workflow_event_delivery = {
+        let app = Arc::downgrade(&app);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_millis(100));
+            loop {
+                interval.tick().await;
+                let Some(app) = app.upgrade() else { break };
+                if let Some(services) = app.services.as_ref()
+                    && let Err(error) = aws_mock::stepfunctions::deliver_discovered(&app.store, services).await {
+                    tracing::error!(%error,"Independent Step Functions event delivery failed");
+                }
+            }
+        })
+    };
     #[cfg(all(feature = "stepfunctions", feature = "lambda"))]
     aws_mock::stepfunctions::recover_tasks(&app.store)?;
     #[cfg(all(feature = "stepfunctions", feature = "lambda"))]
@@ -1216,6 +1231,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     workflow_worker.abort();
     #[cfg(feature = "stepfunctions")]
     let _ = workflow_worker.await;
+    #[cfg(feature = "stepfunctions")]
+    {
+        workflow_event_delivery.abort();
+        let _ = workflow_event_delivery.await;
+    }
     #[cfg(feature = "sqs")]
     redrive_worker.abort();
     #[cfg(feature = "sqs")]
@@ -1893,6 +1913,8 @@ async fn dispatch(
         "AwsEmulatedKinesis" => aws_mock::kinesis::service_source_discovered(&app.store, &context, &request.action, &request.input, app.services.as_ref()).await,
         #[cfg(feature = "eventbridge")]
         "AwsEmulatedEvents" if request.action == "PutS3Event" => aws_mock::eventbridge::put_s3_event(&app.store, &context, &request.input),
+        #[cfg(feature = "eventbridge")]
+        "AwsEmulatedEvents" if request.action == "PutStepFunctionsEvent" => aws_mock::eventbridge::put_stepfunctions_event(&app.store, &context, &request.input),
         #[cfg(feature = "acm")]
         "AwsEmulatedAcm" => aws_mock::acm::service_load_balancer(&app.store, &context, &request.action, &request.input),
         #[cfg(feature = "elbv2")]

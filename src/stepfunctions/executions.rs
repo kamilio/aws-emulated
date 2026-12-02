@@ -251,7 +251,7 @@ pub(super) fn handle(
             doc["traceHeader"] = trace.clone();
         }
         let runtime = json!({"state":definition["StartAt"],"data":data,"entered":false,"attempts":{},"retryCount":0});
-        db.execute("INSERT INTO stepfunctions_executions(arn,account,region,machine,name,document,snapshot,runtime,status,available,created) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'RUNNING',?9,?9)",params![execution_arn,ctx.account,ctx.region,base,n,doc.to_string(),snapshot.to_string(),runtime.to_string(),clock])?;
+        db.execute("INSERT INTO stepfunctions_executions(arn,account,region,machine,name,document,snapshot,runtime,status,available,created,event_remote) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'RUNNING',?9,?9,?10)",params![execution_arn,ctx.account,ctx.region,base,n,doc.to_string(),snapshot.to_string(),runtime.to_string(),clock,cfg!(feature="eventbridge").then_some(false)])?;
         history(
             db,
             &execution_arn,

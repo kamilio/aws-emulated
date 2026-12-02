@@ -46,6 +46,36 @@ pub fn put_s3_event(store: &Store, ctx: &Context, event: &Value) -> Result<Value
     Ok(json!({}))
 }
 
+/// Receive an immutable Standard workflow status envelope from local service IPC.
+#[doc(hidden)]
+pub fn put_stepfunctions_event(store: &Store, ctx: &Context, event: &Value) -> Result<Value, Error> {
+    let detail = &event["detail"];
+    let execution = required(detail, "executionArn")?;
+    let machine = required(detail, "stateMachineArn")?;
+    let prefix = format!("arn:{}:states:{}:{}:",ctx.partition(),ctx.region,ctx.account);
+    let machine_name = machine.strip_prefix(&format!("{prefix}stateMachine:"))
+        .filter(|v| !v.is_empty() && !v.contains(':'))
+        .ok_or_else(|| invalid("Invalid Step Functions service event machine"))?;
+    let name = required(detail, "name")?;
+    if event["source"] != "aws.states" || event["version"] != "0"
+        || event["account"] != ctx.account || event["region"] != ctx.region
+        || event["detail-type"] != "Step Functions Execution Status Change"
+        || uuid::Uuid::parse_str(required(event,"id")?).is_err()
+        || chrono::DateTime::parse_from_rfc3339(required(event,"time")?).is_err()
+        || execution != format!("{prefix}execution:{machine_name}:{name}")
+        || event["resources"] != json!([execution])
+        || !matches!(detail["status"].as_str(),Some("RUNNING"|"SUCCEEDED"|"FAILED"|"ABORTED"|"TIMED_OUT"|"PENDING_REDRIVE"))
+        || !detail["startDate"].is_number() {
+        return Err(invalid("Invalid Step Functions service event envelope"));
+    }
+    let mut db = store.lock()?;
+    let tx = db.transaction()?;
+    default_bus(&tx,ctx)?;
+    targets::route(&tx,ctx,"default",event,false,0)?;
+    tx.commit()?;
+    Ok(json!({}))
+}
+
 fn invalid(message: impl Into<String>) -> Error {
     Error::new("ValidationException", message)
 }

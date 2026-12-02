@@ -17,6 +17,8 @@ mod nested;
 mod tasks;
 mod versions;
 pub use events::deliver;
+#[cfg(feature = "discovery")]
+pub use events::deliver_discovered;
 pub use executions::tick;
 #[cfg(feature = "lambda")]
 pub use tasks::{claim_task, recover_tasks};

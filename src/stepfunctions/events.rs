@@ -68,7 +68,9 @@ pub fn deliver(store: &Store) -> Result<usize, Error> {
     let tx = db.transaction()?;
     let rows = {
         let mut statement = tx.prepare(
-            "SELECT id,account,region,document FROM stepfunctions_events ORDER BY id LIMIT 100",
+            "SELECT e.id,e.account,e.region,e.document FROM stepfunctions_events e
+             JOIN stepfunctions_executions x ON x.arn=json_extract(e.document,'$.detail.executionArn')
+             WHERE x.event_remote IS NULL OR x.event_remote=0 ORDER BY e.id LIMIT 100",
         )?;
         statement
             .query_map([], |row| {
@@ -90,14 +92,9 @@ pub fn deliver(store: &Store) -> Result<usize, Error> {
             identity: None,
             access_key: String::new(),
         };
-        crate::eventbridge::route(
-            &tx,
-            &ctx,
-            "default",
-            &serde_json::from_str(&document)?,
-            false,
-            0,
-        )?;
+        let event: Value = serde_json::from_str(&document)?;
+        db_bind(&tx, required(&event["detail"], "executionArn")?, false)?;
+        crate::eventbridge::route(&tx, &ctx, "default", &event, false, 0)?;
         tx.execute("DELETE FROM stepfunctions_events WHERE id=?1", [id])?;
     }
     tx.commit()?;
@@ -106,4 +103,91 @@ pub fn deliver(store: &Store) -> Result<usize, Error> {
 #[cfg(not(feature = "eventbridge"))]
 pub fn deliver(_store: &Store) -> Result<usize, Error> {
     Ok(0)
+}
+
+#[cfg(any(feature = "eventbridge", feature = "discovery"))]
+fn db_bind(db: &Connection, execution: &str, remote: bool) -> Result<(), Error> {
+    db.execute(
+        "UPDATE stepfunctions_executions SET event_remote=?2 WHERE arn=?1 AND event_remote IS NULL",
+        params![execution, remote],
+    )?;
+    Ok(())
+}
+
+/// Deliver status changes to independent EventBridge. Run one worker per store.
+/// Lost replies/acknowledgements can replay an event with its original ID.
+#[cfg(feature = "discovery")]
+pub async fn deliver_discovered(
+    store: &Store,
+    services: &crate::discovery::Discovery,
+) -> Result<usize, Error> {
+    let rows = {
+        let mut db = store.lock()?;
+        let tx = db.transaction()?;
+        let rows = {
+            let mut statement = tx.prepare(
+                "SELECT e.id,e.account,e.region,e.document,e.attempts FROM stepfunctions_events e
+                 JOIN stepfunctions_executions x ON x.arn=json_extract(e.document,'$.detail.executionArn')
+                 WHERE (x.event_remote=1 OR (x.event_remote IS NULL AND ?1)) AND e.available<=?2
+                 AND NOT EXISTS(SELECT 1 FROM stepfunctions_events earlier
+                     WHERE json_extract(earlier.document,'$.detail.executionArn')=x.arn AND earlier.id<e.id)
+                 ORDER BY e.id LIMIT 100")?;
+            statement
+                .query_map(params![!cfg!(feature = "eventbridge"), now()], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, i64>(4)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        for (_, _, _, document, _) in &rows {
+            let event: Value = serde_json::from_str(document)?;
+            db_bind(&tx, required(&event["detail"], "executionArn")?, true)?;
+        }
+        tx.commit()?;
+        rows
+    };
+    let mut sent = 0;
+    for (id, account, region, document, attempts) in rows {
+        let ctx = Context {
+            account,
+            region,
+            endpoint: String::new(),
+            identity: None,
+            access_key: String::new(),
+        };
+        let event: Value = serde_json::from_str(&document)?;
+        // No source database lock is held during the remote request.
+        let outcome = match services
+            .json(
+                &ctx,
+                "events",
+                "AwsEmulatedEvents.PutStepFunctionsEvent",
+                &event,
+            )
+            .await
+        {
+            Ok(_) => store
+                .lock()?
+                .execute(
+                    "DELETE FROM stepfunctions_events WHERE id=?1 AND document=?2",
+                    params![id, document],
+                )
+                .map(|_| ())
+                .map_err(Error::from),
+            Err(error) => Err(error),
+        };
+        if let Err(error) = outcome {
+            let delay = (1_i64 << attempts.min(6)).min(60) as f64;
+            store.lock()?.execute("UPDATE stepfunctions_events SET attempts=attempts+1,available=?3,last_error=?4 WHERE id=?1 AND document=?2",
+                params![id,document,now()+delay,error.to_string()])?;
+        } else {
+            sent += 1;
+        }
+    }
+    Ok(sent)
 }

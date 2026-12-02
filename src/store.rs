@@ -1615,6 +1615,17 @@ impl Store {
         #[cfg(feature = "stepfunctions")]
         {
             stepfunctions_execution_names(&connection)?;
+            if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('stepfunctions_executions') WHERE name='event_remote')", [], |r|r.get::<_,bool>(0))? {
+                // Existing executions retain their original local EventBridge authority.
+                connection.execute("ALTER TABLE stepfunctions_executions ADD COLUMN event_remote INTEGER DEFAULT 0", [])?;
+            }
+            for (column, definition) in [("attempts", "INTEGER NOT NULL DEFAULT 0"), ("available", "REAL NOT NULL DEFAULT 0"), ("last_error", "TEXT")] {
+                if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('stepfunctions_events') WHERE name=?1)", [column], |r|r.get::<_,bool>(0))? {
+                    connection.execute(&format!("ALTER TABLE stepfunctions_events ADD COLUMN {column} {definition}"), [])?;
+                }
+            }
+            connection.execute("CREATE INDEX IF NOT EXISTS stepfunctions_event_execution ON stepfunctions_events(json_extract(document,'$.detail.executionArn'),id)", [])?;
+
             if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('stepfunctions_tasks') WHERE name='child')", [], |row|row.get::<_,bool>(0))? {
                 connection.execute("ALTER TABLE stepfunctions_tasks ADD COLUMN child TEXT", [])?;
             }
