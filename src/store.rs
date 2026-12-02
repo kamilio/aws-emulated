@@ -432,6 +432,15 @@ impl Store {
                 tags TEXT NOT NULL,
                 UNIQUE(account,region,name)
             );
+            CREATE TABLE IF NOT EXISTS logs_query_definitions (
+                id TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,document TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS logs_query_definition_scope ON logs_query_definitions(account,region,id);
+            CREATE TABLE IF NOT EXISTS logs_query_definition_tokens (
+                account TEXT NOT NULL,region TEXT NOT NULL,token TEXT NOT NULL,
+                request TEXT NOT NULL,definition_id TEXT NOT NULL,
+                PRIMARY KEY(account,region,token)
+            );
             CREATE TABLE IF NOT EXISTS logs_streams (
                 id TEXT PRIMARY KEY,
                 group_id TEXT NOT NULL REFERENCES logs_groups(id) ON DELETE CASCADE,

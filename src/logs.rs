@@ -3,6 +3,7 @@ use crate::{Context, Error, Store};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
+mod definitions;
 mod events;
 mod filter;
 mod metrics;
@@ -289,6 +290,9 @@ pub fn dispatch(
         }
         "PutSubscriptionFilter" | "DescribeSubscriptionFilters" | "DeleteSubscriptionFilter" => {
             subscriptions::handle(db, ctx, action, input)?
+        }
+        "PutQueryDefinition" | "DescribeQueryDefinitions" | "DeleteQueryDefinition" => {
+            definitions::handle(db, ctx, action, input)?
         }
         "GetLogEvents" | "FilterLogEvents" => events::read(db, ctx, action, input)?,
         _ => return Err(Error::unsupported(action)),
