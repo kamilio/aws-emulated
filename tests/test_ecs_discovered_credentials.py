@@ -357,3 +357,20 @@ def test_legacy_local_tasks_keep_their_issuer_after_upgrade_and_module_removal(i
     stopped(s,arn);released_bridge(s.database,s.owner)
     assert rows(s.database,"SELECT count(*) FROM local_credentials WHERE json_extract(document,'$.Status')='Active'")==[(0,)]
     assert not rows(s.peers['sts'][2],'SELECT id FROM local_credentials')
+
+
+def test_missing_endpoint_publication_keeps_new_task_pending_until_restored(independent,services):
+    s=independent
+    definition(s.api,containerDefinitions=[{'name':'app','image':IMAGE,'memory':64,'stopTimeout':2,
+        'entryPoint':['python3','-c'],'command':['import time;time.sleep(600)']}])
+    (s.root/'endpoints.json').unlink()
+    arn=run(s)[0]['taskArn']
+    def observed():
+        return s.api.describe_tasks(cluster='app',tasks=[arn])['tasks'][0]['lastStatus']=='STOPPED' or 'Local service discovery is not available' in (s.root/'server.log').read_text()
+    until(observed)
+    task=s.api.describe_tasks(cluster='app',tasks=[arn])['tasks'][0]
+    assert task['lastStatus']=='PENDING' and 'runtimeId' not in task['containers'][0]
+    s.restart()
+    publish(s.root,services.endpoints)
+    wait(s.api,arn,'RUNNING');stopped(s,arn)
+    released_bridge(s.database,s.owner)

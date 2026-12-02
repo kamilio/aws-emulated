@@ -863,7 +863,7 @@ impl Tasks {
                         if state.is_none() {
                             if matches!(
                                 error.code.as_str(),
-                                "DockerOperationTimedOut" | "TaskImageModuleUnavailable"
+                                "DockerOperationTimedOut" | "TaskImageModuleUnavailable" | "ServiceDisabled"
                             ) {
                                 return Err(error);
                             }
