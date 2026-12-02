@@ -18,6 +18,7 @@ mod ipv6;
 mod keypairs;
 mod metadata;
 pub(crate) mod msk_network;
+pub(crate) mod gateway_network;
 mod nat;
 mod network;
 mod peering;

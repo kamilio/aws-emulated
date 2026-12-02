@@ -206,39 +206,47 @@ pub(super) async fn target(
             Some((ip, port))
         })
         .ok_or_else(|| invalid("No healthy Cloud Map instance has an IP address and port"))?;
-    let address = ip.to_string();
-    let instance: Option<String> = store.lock()?.query_row(
+    #[cfg(feature = "discovery")]
+    let remote = super::network::forward(store, ctx, integration, ip, port, services).await?;
+    #[cfg(not(feature = "discovery"))]
+    let remote: Option<IpAddr> = None;
+    let ip = if let Some(address) = remote {
+        address
+    } else {
+        let address = ip.to_string();
+        let instance: Option<String> = store.lock()?.query_row(
         "SELECT id FROM ec2_resources WHERE account=?1 AND region=?2 AND kind='instance' AND json_extract(document,'$.vpcId')=?3 AND json_extract(document,'$.privateIpAddress')=?4 AND json_extract(document,'$.instanceState.name')!='terminated'", params![ctx.account,ctx.region,vpc,address], |r| r.get(0)
     ).optional()?;
-    let ip = if let Some(_id) = instance {
-        #[cfg(feature = "ec2")]
-        {
-            crate::ec2_catalog::forward_port(store, ctx, &_id, port)
-                .await?
-                .parse::<IpAddr>()
-                .map_err(|_| Error::internal("Invalid VM forwarding address"))?
-        }
-        #[cfg(not(feature = "ec2"))]
-        {
-            return Err(Error::unsupported(
-                "EC2 module is required to reach this instance",
-            ));
-        }
-    } else {
-        #[cfg(feature = "ecs")]
-        let forward = tasks.forward_port(ctx, &vpc, &address, port)?;
-        #[cfg(not(feature = "ecs"))]
-        let forward: Option<String> = None;
-        if let Some(forward) = forward {
-            forward
-                .parse::<IpAddr>()
-                .map_err(|_| Error::internal("Invalid task forwarding address"))?
-        } else {
-            let managed: bool = store.lock()?.query_row("SELECT EXISTS(SELECT 1 FROM ec2_resources WHERE account=?1 AND region=?2 AND kind='network-interface' AND json_extract(document,'$.vpcId')=?3 AND json_extract(document,'$.privateIpAddress')=?4 AND json_extract(attributes,'$.ecsTask') IS NOT NULL)", params![ctx.account,ctx.region,vpc,address], |r| r.get(0))?;
-            if managed {
-                return Err(invalid("ECS target runtime is unavailable"));
+        if let Some(_id) = instance {
+            #[cfg(feature = "ec2")]
+            {
+                crate::ec2_catalog::forward_port(store, ctx, &_id, port)
+                    .await?
+                    .parse::<IpAddr>()
+                    .map_err(|_| Error::internal("Invalid VM forwarding address"))?
             }
-            ip
+            #[cfg(not(feature = "ec2"))]
+            {
+                return Err(Error::unsupported(
+                    "EC2 module is required to reach this instance",
+                ));
+            }
+        } else {
+            #[cfg(feature = "ecs")]
+            let forward = tasks.forward_port(ctx, &vpc, &address, port)?;
+            #[cfg(not(feature = "ecs"))]
+            let forward: Option<String> = None;
+            if let Some(forward) = forward {
+                forward
+                    .parse::<IpAddr>()
+                    .map_err(|_| Error::internal("Invalid task forwarding address"))?
+            } else {
+                let managed: bool = store.lock()?.query_row("SELECT EXISTS(SELECT 1 FROM ec2_resources WHERE account=?1 AND region=?2 AND kind='network-interface' AND json_extract(document,'$.vpcId')=?3 AND json_extract(document,'$.privateIpAddress')=?4 AND json_extract(attributes,'$.ecsTask') IS NOT NULL)", params![ctx.account,ctx.region,vpc,address], |r| r.get(0))?;
+                if managed {
+                    return Err(invalid("ECS target runtime is unavailable"));
+                }
+                ip
+            }
         }
     };
     let scheme = if integration["tlsConfig"]["serverNameToVerify"]

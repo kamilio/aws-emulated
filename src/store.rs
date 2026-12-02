@@ -9,6 +9,8 @@ pub struct Store {
     pub(crate) kinesis_shutting_down: std::sync::atomic::AtomicBool,
     #[cfg(feature = "ec2")]
     pub ec2_operations: tokio::sync::Mutex<()>,
+    #[cfg(all(feature = "apigatewayv2", feature = "discovery"))]
+    pub(crate) gateway_networks: tokio::sync::Mutex<()>,
     connection: Mutex<Connection>,
     _lock: std::fs::File,
 }
@@ -287,6 +289,7 @@ impl Store {
         );
         CREATE INDEX IF NOT EXISTS apigateway_scope ON apigateway_apis(account,region,id);
         CREATE TABLE IF NOT EXISTS apigateway_vpc_links(id TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,vpc TEXT NOT NULL,document TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS apigateway_networks(id TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,owner TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS apigateway_remote_cloudmap(arn TEXT PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS apigateway_jwks (issuer TEXT PRIMARY KEY,document TEXT NOT NULL,expires INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS apigateway_authorizer_generations (
@@ -955,6 +958,7 @@ impl Store {
                 attributes TEXT NOT NULL DEFAULT '{}',
                 PRIMARY KEY(account, region, kind, id)
             );
+            CREATE TABLE IF NOT EXISTS ec2_gateway_networks(account TEXT NOT NULL,region TEXT NOT NULL,owner TEXT NOT NULL,request TEXT NOT NULL,response TEXT NOT NULL,released INTEGER NOT NULL,PRIMARY KEY(account,region,owner));
             CREATE TABLE IF NOT EXISTS ec2_msk_networks (
                 account TEXT NOT NULL, region TEXT NOT NULL, owner TEXT NOT NULL,
                 request TEXT NOT NULL, response TEXT NOT NULL, released INTEGER NOT NULL,
@@ -1437,6 +1441,8 @@ impl Store {
         Ok(Self {
             #[cfg(feature = "kinesis")]
             kinesis_shutting_down: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(all(feature = "apigatewayv2", feature = "discovery"))]
+            gateway_networks: tokio::sync::Mutex::new(()),
             connection: Mutex::new(connection),
             _lock: lock,
             #[cfg(feature = "ec2")]

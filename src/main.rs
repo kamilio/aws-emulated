@@ -551,6 +551,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         })
     };
+    #[cfg(feature = "apigatewayv2")]
+    let gateway_networks = {
+        let app = Arc::downgrade(&app);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                let Some(app) = app.upgrade() else { break };
+                if let Err(error) = aws_mock::apigatewayv2::cleanup_networks(&app.store, app.services.as_ref()).await {
+                    tracing::warn!(%error, "API Gateway network cleanup will retry");
+                }
+            }
+        })
+    };
     #[cfg(feature = "servicediscovery")]
     let cloudmap_dns = {
         let app = Arc::downgrade(&app);
@@ -1153,6 +1168,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         secret_replication.abort();
         let _ = secret_replication.await;
+    }
+    #[cfg(feature = "apigatewayv2")]
+    {
+        gateway_networks.abort();
+        let _ = gateway_networks.await;
     }
     #[cfg(feature = "servicediscovery")]
     {
@@ -1781,6 +1801,8 @@ async fn dispatch(
         "AwsEmulatedKinesis" => aws_mock::kinesis::service_source(&app.store, &context, &request.action, &request.input),
         #[cfg(feature = "eventbridge")]
         "AwsEmulatedEvents" if request.action == "PutS3Event" => aws_mock::eventbridge::put_s3_event(&app.store, &context, &request.input),
+        #[cfg(feature = "ec2")]
+        "AwsEmulatedEc2" if matches!(request.action.as_str(), "AcquireGatewayNetwork" | "ReleaseGatewayNetwork" | "ResolveGatewayTarget") => ec2::gateway_network::handle(&app, &context, &request.action, &request.input).await,
         #[cfg(feature = "ec2")]
         "AwsEmulatedEc2" => ec2::msk_network::handle(&app, &context, &request.action, &request.input).await,
         #[cfg(feature = "kms")]

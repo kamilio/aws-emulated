@@ -6,6 +6,8 @@ mod discovered;
 #[cfg(feature = "discovery")]
 pub use discovered::handle as handle_discovered;
 #[cfg(feature = "discovery")]
+pub use vpc_links::network::cleanup as cleanup_networks;
+#[cfg(feature = "discovery")]
 pub use runtime::invoke_discovered;
 mod openapi;
 mod runtime;

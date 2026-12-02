@@ -540,6 +540,13 @@ pub fn check_vpc_link_dependency(
             ));
         }
     }
+    let used: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM ec2_gateway_networks l,json_each(l.response,?3) WHERE l.account=?1 AND l.region=?2 AND l.released=0 AND json_each.value=?4)", params![ctx.account,ctx.region,path,id], |r| r.get(0))?;
+    if used {
+        return Err(Error::new(
+            "DependencyViolation",
+            "Resource is in use by an independent API Gateway VPC link",
+        ));
+    }
     Ok(())
 }
 

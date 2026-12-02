@@ -56,6 +56,11 @@ def test_terraform_private_gateway_lifecycle(independent_gateway, emulator, serv
             cp.kill(); cp.wait(timeout=15)
             assert requests.get(first['endpoint'], timeout=8).status_code == 502
             services('servicediscovery')
+        if services.ec2:
+            ep, _, _ = services.ec2
+            ep.kill(); ep.wait(timeout=15)
+            assert requests.get(first['endpoint'], timeout=8).status_code == 502
+            services('ec2')
         check('two'); assert 'No changes' in run('plan','-detailed-exitcode')
         run('destroy','-auto-approve')
         assert client(endpoint,'apigatewayv2').get_apis()['Items'] == []

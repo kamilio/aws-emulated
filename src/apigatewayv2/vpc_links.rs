@@ -1,5 +1,7 @@
 use super::*;
 pub(super) mod discovery;
+#[cfg(feature = "discovery")]
+pub(crate) mod network;
 
 pub(super) fn load(db: &Connection, ctx: &Context, id: &str) -> Result<(Value, String), Error> {
     let row: Option<(String, String)> = db.query_row(
@@ -85,17 +87,9 @@ pub(super) fn dispatch(
         if *method != Method::POST {
             return Err(Error::unsupported(method.as_str()));
         }
-        for field in input.as_object().expect("object").keys() {
-            if !["name", "subnetIds", "securityGroupIds", "tags"].contains(&field.as_str()) {
-                return Err(invalid(format!("Unknown VPC link field {field}")));
-            }
-        }
-        let name = required(input, "name")?;
-        if name.len() > 128 {
-            return Err(invalid("VPC link name exceeds 128 characters"));
-        }
-        let subnets = ids(input, "subnetIds", true)?;
-        let mut groups = ids(input, "securityGroupIds", false)?;
+        let input = creation(input)?;
+        let subnets = ids(&input, "subnetIds", true)?;
+        let mut groups = ids(&input, "securityGroupIds", false)?;
         let mut vpc = None;
         for id in &subnets {
             let subnet = catalog(db, ctx, "subnet", id)?;
@@ -115,11 +109,13 @@ pub(super) fn dispatch(
                 return Err(invalid("VPC link security groups must belong to its VPC"));
             }
         }
-        let tags = input.get("tags").cloned().unwrap_or(json!({}));
-        validation::tags(&tags)?;
-        let id = super::id();
-        let value = json!({"vpcLinkId":id,"name":name,"subnetIds":subnets,"securityGroupIds":groups,"tags":tags,"createdDate":now(),"vpcLinkStatus":"AVAILABLE","vpcLinkStatusMessage":"Available locally","vpcLinkVersion":"V2"});
-        db.execute("INSERT INTO apigateway_vpc_links(id,account,region,vpc,document) VALUES(?1,?2,?3,?4,?5)",params![id,ctx.account,ctx.region,vpc,value.to_string()])?;
+        let value = create(
+            db,
+            ctx,
+            &super::id(),
+            &input,
+            &json!({"vpcId":vpc,"subnetIds":subnets,"securityGroupIds":groups}),
+        )?;
         return Ok((StatusCode::CREATED, value));
     }
     if path.len() != 3 {
@@ -160,6 +156,43 @@ pub(super) fn dispatch(
         }
         _ => Err(Error::unsupported(method.as_str())),
     }
+}
+
+pub(super) fn creation(input: &Value) -> Result<Value, Error> {
+    for field in input
+        .as_object()
+        .ok_or_else(|| invalid("Expected a JSON object"))?
+        .keys()
+    {
+        if !["name", "subnetIds", "securityGroupIds", "tags"].contains(&field.as_str()) {
+            return Err(invalid(format!("Unknown VPC link field {field}")));
+        }
+    }
+    let name = required(input, "name")?;
+    if name.len() > 128 {
+        return Err(invalid("VPC link name exceeds 128 characters"));
+    }
+    let subnets = ids(input, "subnetIds", true)?;
+    let groups = ids(input, "securityGroupIds", false)?;
+    let tags = input.get("tags").cloned().unwrap_or(json!({}));
+    validation::tags(&tags)?;
+    Ok(json!({"name":name,"subnetIds":subnets,"securityGroupIds":groups,"tags":tags}))
+}
+
+pub(super) fn create(
+    db: &Connection,
+    ctx: &Context,
+    id: &str,
+    input: &Value,
+    network: &Value,
+) -> Result<Value, Error> {
+    let vpc = required(network, "vpcId")?;
+    let value = json!({"vpcLinkId":id,"name":input["name"],"subnetIds":network["subnetIds"],"securityGroupIds":network["securityGroupIds"],"tags":input["tags"],"createdDate":now(),"vpcLinkStatus":"AVAILABLE","vpcLinkStatusMessage":"Available locally","vpcLinkVersion":"V2"});
+    db.execute(
+        "INSERT INTO apigateway_vpc_links(id,account,region,vpc,document) VALUES(?1,?2,?3,?4,?5)",
+        params![id, ctx.account, ctx.region, vpc, value.to_string()],
+    )?;
+    Ok(value)
 }
 
 pub(super) fn cloud_map(integration: &Value) -> bool {

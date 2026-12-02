@@ -20,14 +20,17 @@ from test_servicediscovery import client as cloud_client
 from test_sns import client
 
 
-@pytest.fixture(params=[False, True], ids=["local-cloudmap", "remote-cloudmap"])
+@pytest.fixture(params=[False, True, "remote-network"], ids=["local-cloudmap", "remote-cloudmap", "remote-network"])
 def independent_gateway(emulator, services, tmp_path, request):
     rp, re, rd = services('route53')
     args = ('--service-endpoints', str(tmp_path / 'endpoints.json'))
     services.cloudmap = services('servicediscovery') if request.param else None
-    source = binary('AWS_MOCK_GATEWAY_REMOTE_CLOUDMAP_BINARY' if request.param else 'AWS_MOCK_GATEWAY_DISCOVERY_BINARY')
+    services.ec2 = services('ec2') if request.param == 'remote-network' else None
+    if services.ec2: services('sts')
+    source = binary('AWS_MOCK_GATEWAY_INDEPENDENT_BINARY' if services.ec2 else 'AWS_MOCK_GATEWAY_REMOTE_CLOUDMAP_BINARY' if request.param else 'AWS_MOCK_GATEWAY_DISCOVERY_BINARY')
     process, endpoint, database = emulator(*args, executable=source)
-    services.endpoints.update(ec2=endpoint, apigatewayv2=endpoint, sts=endpoint)
+    services.endpoints['apigatewayv2'] = endpoint
+    if not services.ec2: services.endpoints.update(ec2=endpoint, sts=endpoint)
     if not request.param: services.endpoints["servicediscovery"] = endpoint
     publish(tmp_path, services.endpoints)
     return process, endpoint, database, rp, route53(re), rd, source, args
@@ -46,7 +49,7 @@ def association(r53, ns, vpc, present=True):
 
 def test_live_associations_traffic_import_scope_and_restart(independent_gateway, emulator, services, tmp_path):
     process, endpoint, database, rp, r53, rd, source, args = independent_gateway
-    ec2, cloud, api = ec2_client(endpoint), cloud_client(services.endpoints['servicediscovery']), client(endpoint, 'apigatewayv2')
+    ec2, cloud, api = ec2_client(services.endpoints['ec2']), cloud_client(services.endpoints['servicediscovery']), client(endpoint, 'apigatewayv2')
     vpc, subnets = network(ec2)
     original = ec2.create_vpc(CidrBlock='10.97.0.0/16')['Vpc']['VpcId']
     ns, service = registry(cloud, original)
@@ -143,7 +146,7 @@ def test_live_associations_traffic_import_scope_and_restart(independent_gateway,
 @pytest.mark.parametrize('change', ['description','target','delete','failed_write'])
 def test_concurrent_mutations_and_failed_commit(independent_gateway, services, tmp_path, change):
     _, endpoint, database, _, _, _, _, _ = independent_gateway
-    ec2, cloud = ec2_client(endpoint), cloud_client(services.endpoints['servicediscovery'])
+    ec2, cloud = ec2_client(services.endpoints['ec2']), cloud_client(services.endpoints['servicediscovery'])
     vpc, subnets = network(ec2)
     ns, service = registry(cloud, vpc)
     _, other = registry(cloud, vpc, 'other.internal')
@@ -188,7 +191,7 @@ def test_legacy_local_namespace_stays_local(independent_gateway, emulator, servi
     legacy = binary('AWS_MOCK_GATEWAY_DISCOVERY_LEGACY_BINARY')
     process.kill(); process.wait(timeout=15)
     process, _, _ = emulator('--endpoint', endpoint, executable=legacy)
-    ec2, cloud = ec2_client(endpoint), cloud_client(services.endpoints['servicediscovery'])
+    ec2, cloud = ec2_client(services.endpoints['ec2']), cloud_client(services.endpoints['servicediscovery'])
     vpc, subnets = network(ec2)
     ns, service = registry(cloud, vpc, 'legacy.internal')
     with backend('preserved') as (port, _):

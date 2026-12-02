@@ -15,8 +15,16 @@ pub async fn handle(
     let checked = async {
         ctx.resolve_credentials(store, headers, uri)?;
         let input = input(&body)?;
+        let path = control::path(uri)?;
+        if *method == Method::POST
+            && path.len() == 2
+            && path[1] == "vpclinks"
+            && let Some(value) =
+                vpc_links::network::create_remote(store, &ctx, &input, services).await?
+        {
+            return Ok((vec![], Some(value)));
+        }
         let integrations = {
-            let path = control::path(uri)?;
             let db = store.lock()?;
             if *method == Method::PUT
                 && path.get(1).is_some_and(|v| v == "apis")
@@ -44,11 +52,19 @@ pub async fn handle(
                 vec![]
             }
         };
-        zones(store, &ctx, &integrations, services).await
+        Ok((zones(store, &ctx, &integrations, services).await?, None))
     }
     .await;
     match checked {
-        Ok(zones) => handle_checked(store, &ctx, method, uri, headers, body, &zones),
+        Ok((zones, None)) => handle_checked(store, &ctx, method, uri, headers, body, &zones),
+        Ok((_, Some(value))) => {
+            let mut response = (StatusCode::CREATED, axum::Json(value)).into_response();
+            response.headers_mut().insert(
+                "x-amzn-requestid",
+                uuid::Uuid::new_v4().to_string().parse().expect("UUID"),
+            );
+            response
+        }
         Err(error) => {
             let mut response = error_response(error);
             response.headers_mut().insert(
