@@ -113,6 +113,28 @@ fn unit(input: &Value) -> Result<Option<&str>, Error> {
         .transpose()
 }
 
+/// Bind new alarm SNS actions to discovery when SNS is not compiled in.
+#[cfg(feature = "discovery")]
+pub fn handle_discovered(
+    store: &Store,
+    services: Option<&crate::discovery::Discovery>,
+    ctx: &Context,
+    action: &str,
+    input: &Value,
+) -> Result<Value, Error> {
+    if action != "PutMetricAlarm" {
+        return handle(store, ctx, action, input);
+    }
+    if !input.is_object() {
+        return Err(invalid("Input must be an object"));
+    }
+    let mut db = store.lock()?;
+    let tx = db.transaction()?;
+    let value = alarms::put_bound(&tx, ctx, input, services.is_some())?;
+    tx.commit()?;
+    Ok(value)
+}
+
 pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
     if !input.is_object() {
         return Err(invalid("Input must be an object"));

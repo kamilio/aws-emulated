@@ -1297,6 +1297,15 @@ impl Store {
                 FOREIGN KEY(account,region,name) REFERENCES cloudwatch_alarms(account,region,name) ON DELETE CASCADE
             );",
         )?;
+        #[cfg(feature = "cloudwatch")]
+        if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('cloudwatch_alarms') WHERE name='remote_sns')", [], |r|r.get::<_,bool>(0))? {
+            connection.execute_batch("BEGIN;
+                ALTER TABLE cloudwatch_alarms ADD COLUMN remote_sns INTEGER NOT NULL DEFAULT 0;
+                ALTER TABLE cloudwatch_alarm_actions ADD COLUMN remote_sns INTEGER NOT NULL DEFAULT 0;
+                ALTER TABLE cloudwatch_alarm_actions ADD COLUMN event_id TEXT NOT NULL DEFAULT '';
+                CREATE INDEX cloudwatch_alarm_remote_order ON cloudwatch_alarm_actions(account,region,name,target,id) WHERE remote_sns=1;
+                COMMIT;")?;
+        }
         #[cfg(feature = "stepfunctions")]
         connection.execute_batch(
             "CREATE TABLE IF NOT EXISTS stepfunctions_machines (

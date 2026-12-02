@@ -3,6 +3,10 @@ use super::{
     invalid, json, now, number, params, required, scope, text, token, unit,
 };
 use std::collections::{BTreeMap, HashSet};
+#[cfg(feature = "discovery")]
+mod discovered;
+#[cfg(feature = "discovery")]
+pub use discovered::deliver as deliver_discovered;
 const STATES: [&str; 3] = ["OK", "ALARM", "INSUFFICIENT_DATA"];
 const COMPARISONS: [&str; 4] = [
     "GreaterThanThreshold",
@@ -73,7 +77,12 @@ fn iso(time: f64) -> String {
         .expect("current timestamp")
         .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
-fn put(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
+pub(super) fn put_bound(
+    db: &Connection,
+    ctx: &Context,
+    input: &Value,
+    discovery: bool,
+) -> Result<Value, Error> {
     let name = text(input, "AlarmName", 255)?;
     for field in [
         "Metrics",
@@ -228,7 +237,7 @@ fn put(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
         alarm["StateUpdatedTimestamp"] = json!(now());
         alarm["StateTransitionedTimestamp"] = alarm["StateUpdatedTimestamp"].clone();
     }
-    db.execute("INSERT INTO cloudwatch_alarms(account,region,name,document,tags) VALUES (?1,?2,?3,?4,?5) ON CONFLICT(account,region,name) DO UPDATE SET document=excluded.document,evaluated_boundary=0,evaluated_sample=0",params![ctx.account,ctx.region,name,alarm.to_string(),serde_json::to_string(&tags)?])?;
+    db.execute("INSERT INTO cloudwatch_alarms(account,region,name,document,tags,remote_sns) VALUES (?1,?2,?3,?4,?5,?6) ON CONFLICT(account,region,name) DO UPDATE SET document=excluded.document,evaluated_boundary=0,evaluated_sample=0",params![ctx.account,ctx.region,name,alarm.to_string(),serde_json::to_string(&tags)?,discovery && !cfg!(feature = "sns")])?;
     history(
         db,
         ctx,
@@ -251,7 +260,7 @@ pub(crate) fn handle(
     input: &Value,
 ) -> Result<Value, Error> {
     match action {
-        "PutMetricAlarm" => put(db, ctx, input),
+        "PutMetricAlarm" => put_bound(db, ctx, input, false),
         "DescribeAlarms" | "DescribeAlarmsForMetric" => describe(db, ctx, action, input),
         "DescribeAlarmHistory" => describe_history(db, ctx, input),
         "DeleteAlarms" | "EnableAlarmActions" | "DisableAlarmActions" => {
@@ -663,6 +672,7 @@ fn enqueue(
         .chars()
         .take(100)
         .collect::<String>();
+    let remote_sns: bool = db.query_row("SELECT remote_sns FROM cloudwatch_alarms WHERE account=?1 AND region=?2 AND name=?3",params![ctx.account,ctx.region,name],|r|r.get(0))?;
     let mut targets = HashSet::new();
     let event = uuid::Uuid::new_v4().to_string();
     let mut scaled = false;
@@ -679,7 +689,7 @@ fn enqueue(
             } else {
                 message.clone()
             };
-            db.execute("INSERT INTO cloudwatch_alarm_actions(account,region,name,target,message,subject,available) VALUES (?1,?2,?3,?4,?5,?6,?7)",params![ctx.account,ctx.region,name,target,payload,subject,now()])?;
+            db.execute("INSERT INTO cloudwatch_alarm_actions(account,region,name,target,message,subject,available,remote_sns,event_id) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",params![ctx.account,ctx.region,name,target,payload,subject,now(),remote_sns && !scaling,uuid::Uuid::new_v4().to_string()])?;
             scaled |= scaling;
         }
     }
@@ -875,10 +885,8 @@ pub fn tick(store: &Store) -> Result<(), Error> {
     feature = "autoscaling"
 ))]
 fn deliver(db: &Connection) -> Result<(), Error> {
-    #[cfg(feature = "sns")]
-    use sha2::{Digest, Sha256};
     let rows = {
-        let mut statement=db.prepare("SELECT id,account,region,name,target,message,subject,attempts,last_error FROM cloudwatch_alarm_actions WHERE available<=?1 ORDER BY id LIMIT 100")?;
+        let mut statement=db.prepare("SELECT id,account,region,name,target,message,subject,attempts,last_error,event_id FROM cloudwatch_alarm_actions WHERE remote_sns=0 AND available<=?1 ORDER BY id LIMIT 100")?;
         statement
             .query_map([now()], |r| {
                 Ok((
@@ -891,13 +899,14 @@ fn deliver(db: &Connection) -> Result<(), Error> {
                     r.get::<_, String>(6)?,
                     r.get::<_, u32>(7)?,
                     r.get::<_, Option<String>>(8)?,
+                    r.get::<_, String>(9)?,
                 ))
             })?
             .collect::<Result<Vec<_>, _>>()?
     };
     #[cfg(any(feature = "applicationautoscaling", feature = "autoscaling"))]
     let batch = uuid::Uuid::new_v4().to_string();
-    for (id, account, region, name, target, message, subject, attempts, previous_error) in rows {
+    for (id, account, region, name, target, message, subject, attempts, previous_error, _event_id) in rows {
         let ctx = Context {
             account,
             region,
@@ -950,14 +959,10 @@ fn deliver(db: &Connection) -> Result<(), Error> {
         } else {
             #[cfg(feature = "sns")]
             {
-                let mut input = json!({"TopicArn":target,"Message":message,"Subject":subject});
-                if target.ends_with(".fifo") {
-                    input["MessageGroupId"] = json!(format!(
-                        "{:x}",
-                        Sha256::digest(format!("{}:{}:{name}", ctx.account, ctx.region).as_bytes())
-                    ));
-                    input["MessageDeduplicationId"] = json!(format!("cloudwatch-alarm-{id}"));
-                }
+                let input = notification(
+                    &ctx, &name, &target, &message, &subject,
+                    if _event_id.is_empty() { format!("cloudwatch-alarm-{id}") } else { _event_id },
+                );
                 crate::sns::publish(db, &ctx, &input, 0).map(|_| ())
             }
             #[cfg(not(feature = "sns"))]
@@ -997,6 +1002,27 @@ fn deliver(db: &Connection) -> Result<(), Error> {
         }
     }
     Ok(())
+}
+
+#[cfg(any(feature = "sns", feature = "discovery"))]
+fn notification(
+    ctx: &Context,
+    name: &str,
+    target: &str,
+    message: &str,
+    subject: &str,
+    event: String,
+) -> Value {
+    use sha2::{Digest, Sha256};
+    let mut input = json!({"TopicArn":target,"Message":message,"Subject":subject});
+    if target.ends_with(".fifo") {
+        input["MessageGroupId"] = json!(format!(
+            "{:x}",
+            Sha256::digest(format!("{}:{}:{name}", ctx.account, ctx.region).as_bytes())
+        ));
+        input["MessageDeduplicationId"] = json!(event);
+    }
+    input
 }
 
 #[cfg(test)]

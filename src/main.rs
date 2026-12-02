@@ -747,6 +747,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         })
     };
     #[cfg(feature = "cloudwatch")]
+    let alarm_delivery = {
+        let app = Arc::downgrade(&app);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_millis(100));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                let Some(app) = app.upgrade() else { break };
+                if let Err(error) = aws_mock::cloudwatch::alarms::deliver_discovered(&app.store, app.services.as_ref()).await {
+                    tracing::warn!(%error,"CloudWatch alarm notification will retry");
+                }
+            }
+        })
+    };
+    #[cfg(feature = "cloudwatch")]
     let alarm_monitor = {
         let app = Arc::downgrade(&app);
         tokio::spawn(async move {
@@ -1158,6 +1173,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(feature = "cloudwatch")]
     alarm_monitor.abort();
     #[cfg(feature = "cloudwatch")]
+    {
+        alarm_delivery.abort();
+        let _ = alarm_delivery.await;
+    }
+    #[cfg(feature = "cloudwatch")]
     let _ = alarm_monitor.await;
     #[cfg(feature = "msk")]
     scram_monitor.abort();
@@ -1439,7 +1459,7 @@ async fn dispatch(
         let result = context
             .resolve_credentials(&app.store, &headers, &uri)
             .and_then(|()| {
-                aws_mock::cloudwatch::handle(&app.store, &context, &request.action, &request.input)
+                aws_mock::cloudwatch::handle_discovered(&app.store, app.services.as_ref(), &context, &request.action, &request.input)
             });
         return protocol::respond("cloudwatch", &request.action, true, result);
     }
@@ -1592,7 +1612,7 @@ async fn dispatch(
         }
         #[cfg(feature = "cloudwatch")]
         "cloudwatch" => {
-            aws_mock::cloudwatch::handle(&app.store, &context, &request.action, &request.input)
+            aws_mock::cloudwatch::handle_discovered(&app.store, app.services.as_ref(), &context, &request.action, &request.input)
         }
         #[cfg(feature = "logs")]
         "logs" => logs::handle_discovered(&app.store, app.services.as_ref(), &context, &request.action, &request.input).await,
