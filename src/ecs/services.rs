@@ -84,6 +84,8 @@ pub(crate) fn handle(
             }
             deploy(&mut doc);
             let internal = json!({"createParameters":parameters,"pending":null,"retryAt":0,"endpoint":ctx.endpoint});
+            // A recreated service must not inherit the previous lifetime's metric destination.
+            metrics::remove(db, ctx, &service_arn)?;
             save(db, ctx, &doc, &internal)?;
             Ok(json!({"service":doc}))
         }
@@ -196,6 +198,7 @@ pub(crate) fn handle(
             if doc["desiredCount"].as_u64().unwrap_or(0) > 0 && input["force"] != true {
                 return Err(invalid("Scale the service to zero or set force=true"));
             }
+            metrics::remove(db, ctx, required(&doc, "serviceArn")?)?;
             if doc["status"] != "INACTIVE" {
                 doc["desiredCount"] = json!(0);
                 doc["status"] = json!("DRAINING");

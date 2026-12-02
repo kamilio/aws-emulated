@@ -42,7 +42,7 @@ impl Tasks {
             owner: format!("{:x}", Sha256::digest(path.as_os_str().as_encoded_bytes())),
         })
     }
-    /// Discover independent services used by ECS networking and log delivery.
+    /// Discover independent services used by ECS networking, logs and metrics.
     #[cfg(feature = "discovery")]
     pub fn discovery(mut self, services: crate::discovery::Discovery) -> Self {
         self.discovered = Some(services);

@@ -17,7 +17,6 @@ mod forward;
 mod health;
 mod images;
 mod logs;
-#[cfg(feature = "cloudwatch")]
 mod metrics;
 mod network;
 mod restart;
@@ -28,7 +27,7 @@ mod volumes;
 pub use runtime::Tasks;
 
 pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
-    handle_checked(store, ctx, action, input, &[])
+    handle_checked(store, ctx, action, input, &[], false)
 }
 #[cfg(feature = "discovery")]
 pub async fn handle_discovered(
@@ -39,7 +38,7 @@ pub async fn handle_discovered(
     services: Option<&crate::discovery::Discovery>,
 ) -> Result<Value, Error> {
     let zones = discovery::check(store, ctx, action, input, services).await?;
-    handle_checked(store, ctx, action, input, &zones)
+    handle_checked(store, ctx, action, input, &zones, services.is_some())
 }
 fn handle_checked(
     store: &Store,
@@ -47,6 +46,7 @@ fn handle_checked(
     action: &str,
     input: &Value,
     zones: &[Value],
+    discovery: bool,
 ) -> Result<Value, Error> {
     if !input.is_object() {
         return Err(invalid("Expected a JSON object"));
@@ -347,6 +347,14 @@ fn handle_checked(
         }
         _ => return Err(Error::unsupported(action)),
     };
+    if action == "CreateService" {
+        metrics::bind(
+            &tx,
+            ctx,
+            required(&result["service"], "serviceArn")?,
+            discovery,
+        )?;
+    }
     tx.commit()?;
     Ok(result)
 }

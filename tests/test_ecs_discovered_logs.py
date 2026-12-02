@@ -150,9 +150,11 @@ def test_failed_checkpoint_survives_crash_and_disabled_discovery(independent, se
 
 
 @pytest.mark.parametrize('version', ['6.74.0', '5.100.0'])
-def test_terraform_service_uses_independent_ecs_logs_and_sts(independent, services, tmp_path, version):
+def test_terraform_service_uses_independent_ecs_logs_metrics_and_sts(independent, services, tmp_path, version):
     source, api, database, owner, target, logs = independent
     identity, _, _ = services('sts')
+    metric_process, metric_endpoint, metric_database = services('cloudwatch')
+    cw = aws_client(metric_endpoint, 'cloudwatch')
     terraform = shutil.which('terraform') or str(Path('.tools/terraform').resolve())
     if not Path(terraform).is_file(): pytest.skip('Terraform is required')
     work = tmp_path / 'terraform'; work.mkdir()
@@ -178,10 +180,17 @@ def test_terraform_service_uses_independent_ecs_logs_and_sts(independent, servic
     settled(api, 'app', cluster='local-service')
     original, = tasks()
     assert original['healthStatus'] == 'HEALTHY'
+    def alarm():
+        return cw.describe_alarms(AlarmNames=['local-service-memory'])['MetricAlarms'][0]
+    until(lambda: alarm()['StateValue']=='ALARM', timeout=100)
+    from test_ecs_metrics import samples
+    assert {row[1] for row in samples(metric_database)}=={'CPUUtilization','MemoryUtilization'}
+    with sqlite3.connect(database) as db:
+        assert not db.execute("SELECT name FROM sqlite_master WHERE name='cloudwatch_samples'").fetchone()
     group = '/ecs/local-service'
     until(lambda: any(e['message'].strip() == 'development' for e in events(logs, group)))
     output = json.loads(run('output', '-json'))
-    for address, identifier in [('aws_ecs_cluster.app', 'local-service'), ('aws_ecs_task_definition.app', output['definition_arn']['value']), ('aws_ecs_service.app', 'local-service/app'), ('aws_cloudwatch_log_group.app', group)]:
+    for address, identifier in [('aws_ecs_cluster.app', 'local-service'), ('aws_ecs_task_definition.app', output['definition_arn']['value']), ('aws_ecs_service.app', 'local-service/app'), ('aws_cloudwatch_log_group.app', group), ('aws_cloudwatch_metric_alarm.memory', 'local-service-memory')]:
         run('state', 'rm', address)
         run('import', '-input=false', '-no-color', address, identifier)
     run('plan', '-input=false', '-no-color', '-out=import.plan')
@@ -210,11 +219,13 @@ def test_terraform_service_uses_independent_ecs_logs_and_sts(independent, servic
     for task in deployed:
         assert task['healthStatus'] == 'HEALTHY'
         assert docker('exec', task['containers'][0]['runtimeId'], 'python3', '-c', "import urllib.request;print(urllib.request.urlopen('http://127.0.0.1:8080').status)").strip() == '200'
+    assert alarm()['Threshold']==1
+    until(lambda: alarm()['StateValue']=='ALARM', timeout=100)
     native_ids = {task['containers'][0]['runtimeId'] for task in deployed}
     source.kill(); source.wait(timeout=10)
-    for process in (target, identity):
+    for process in (target, identity, metric_process):
         process.terminate(); assert process.wait(timeout=20) == 0
-    services('logs'); services('sts'); services('ecs')
+    services('logs'); services('sts'); services('cloudwatch'); services('ecs')
     settled(api, 'app', cluster='local-service')
     assert {task['containers'][0]['runtimeId'] for task in tasks()} == native_ids
     assert 'No changes' in run('plan', '-input=false', '-no-color', '-detailed-exitcode')
@@ -224,6 +235,10 @@ def test_terraform_service_uses_independent_ecs_logs_and_sts(independent, servic
     run('destroy', '-input=false', '-no-color', '-auto-approve')
     empty(owner)
     assert logs.describe_log_groups()['logGroups'] == []
+    assert cw.describe_alarms()['MetricAlarms'] == []
+    with sqlite3.connect(database) as db:
+        assert db.execute('SELECT count(*) FROM ecs_metric_pending').fetchone()[0]==0
+        assert db.execute('SELECT count(*) FROM ecs_metric_checkpoints').fetchone()[0]==0
     assert api.describe_clusters(clusters=['local-service'])['clusters'][0]['status'] == 'INACTIVE'
     assert api.list_task_definitions()['taskDefinitionArns'] == []
 

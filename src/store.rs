@@ -79,8 +79,19 @@ impl Store {
             account TEXT NOT NULL, region TEXT NOT NULL, slot INTEGER NOT NULL, document TEXT NOT NULL,
             available INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0
         );")?;
-        #[cfg(all(feature = "ecs", feature = "cloudwatch"))]
+        #[cfg(feature = "ecs")]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS ecs_metric_checkpoints(account TEXT NOT NULL,region TEXT NOT NULL,service TEXT NOT NULL,slot INTEGER NOT NULL,PRIMARY KEY(account,region,service));")?;
+        #[cfg(feature = "ecs")]
+        if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('ecs_metric_checkpoints') WHERE name='owner')", [], |r| r.get::<_,bool>(0))? {
+            connection.execute("ALTER TABLE ecs_metric_checkpoints ADD COLUMN owner TEXT", [])?;
+        }
+        #[cfg(feature = "ecs")]
+        connection.execute_batch("CREATE TABLE IF NOT EXISTS ecs_metric_pending (
+            id TEXT PRIMARY KEY, account TEXT NOT NULL, region TEXT NOT NULL, service TEXT NOT NULL,
+            slot INTEGER NOT NULL, document TEXT NOT NULL, available INTEGER NOT NULL DEFAULT 0,
+            attempts INTEGER NOT NULL DEFAULT 0,
+            FOREIGN KEY(account,region,service) REFERENCES ecs_metric_checkpoints(account,region,service) ON DELETE CASCADE
+        );")?;
         #[cfg(feature = "ecs")]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS ecs_clusters (account TEXT NOT NULL,region TEXT NOT NULL,arn TEXT NOT NULL,document TEXT NOT NULL,PRIMARY KEY(account,region,arn));
             CREATE TABLE IF NOT EXISTS ecs_task_definitions (account TEXT NOT NULL,region TEXT NOT NULL,arn TEXT NOT NULL,family TEXT NOT NULL,revision INTEGER NOT NULL,document TEXT NOT NULL,deleted INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(account,region,arn),UNIQUE(account,region,family,revision));

@@ -18,6 +18,7 @@ provider "aws" {
     ecs            = local.endpoints.ecs
     sts            = local.endpoints.sts
     cloudwatchlogs = local.endpoints.logs
+    cloudwatch     = local.endpoints.cloudwatch
   }
   default_tags { tags = { ManagedBy = "Terraform" } }
 }
@@ -85,3 +86,20 @@ resource "aws_ecs_service" "app" {
 output "cluster_arn" { value = aws_ecs_cluster.app.arn }
 output "definition_arn" { value = aws_ecs_task_definition.app.arn }
 output "service_arn" { value = aws_ecs_service.app.id }
+
+resource "aws_cloudwatch_metric_alarm" "memory" {
+  alarm_name          = "local-service-memory"
+  namespace           = "AWS/ECS"
+  metric_name         = "MemoryUtilization"
+  statistic           = "Average"
+  period              = 60
+  evaluation_periods  = 1
+  comparison_operator = "GreaterThanThreshold"
+  threshold           = var.environment == "development" ? 0 : 1
+  treat_missing_data  = "notBreaching"
+  dimensions = {
+    ClusterName = aws_ecs_cluster.app.name
+    ServiceName = aws_ecs_service.app.name
+  }
+  tags = { Environment = var.environment }
+}

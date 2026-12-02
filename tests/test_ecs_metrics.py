@@ -1,4 +1,5 @@
 import datetime as dt
+import hashlib
 import os
 import sqlite3
 import time
@@ -10,6 +11,7 @@ from test_ecs_runtime import IMAGE, docker, empty, runtime, wait
 from test_ecs_services import settled
 from test_ecs_service_runtime import running
 from test_cloudwatch_metrics import client as cloudwatch
+from test_discovered_logs import services
 
 pytestmark = pytest.mark.skipif(os.environ.get('AWS_MOCK_TEST_ECS') != '1', reason='Requires Docker and cached Python 3.11 Lambda image')
 
@@ -57,12 +59,29 @@ def measured(database, after=0, predicate=lambda values: True):
     raise AssertionError((values, database.with_name('server.log').read_text()))
 
 
-def test_native_load_metrics_sdk_scope_restart_and_zero_tasks(runtime, emulator):
-    process, endpoint, database, owner = runtime
-    ecs = client(endpoint); cw = cloudwatch(endpoint, account='000000000000')
+@pytest.fixture(params=['combined', 'independent'])
+def metrics_runtime(request, emulator, services):
+    if request.param == 'combined':
+        process, endpoint, database, owner = request.getfixturevalue('runtime')
+        yield process, endpoint, database, owner, endpoint, database, lambda: start(emulator)
+        return
+    _, destination, metrics_database = services('cloudwatch')
+    process, endpoint, database = services('ecs')
+    owner = hashlib.sha256(str(database.resolve()).encode()).hexdigest()
+    try:
+        yield process, endpoint, database, owner, destination, metrics_database, lambda: services('ecs')
+    finally:
+        services.stop()
+        ids = docker('ps', '-aq', '--filter', 'label=aws-emulated.ecs.owner=' + owner).split()
+        if ids: docker('rm', '-fv', *ids)
+
+
+def test_native_load_metrics_sdk_scope_restart_and_zero_tasks(metrics_runtime):
+    process, endpoint, database, owner, destination, metrics_database, restart = metrics_runtime
+    ecs = client(endpoint); cw = cloudwatch(destination, account='000000000000')
     native = service(ecs)
     docker('exec', native, 'touch', '/load-high')
-    high = measured(database, time.time(), lambda v: v['CPUUtilization'] > 40 and v['MemoryUtilization'] > 25)
+    high = measured(metrics_database, time.time(), lambda v: v['CPUUtilization'] > 40 and v['MemoryUtilization'] > 25)
     assert high['CPUUtilization'] < 120 and high['MemoryUtilization'] < 100
     metrics = cw.list_metrics(Namespace='AWS/ECS')['Metrics']
     assert {m['MetricName'] for m in metrics} == {'CPUUtilization', 'MemoryUtilization'}
@@ -73,37 +92,37 @@ def test_native_load_metrics_sdk_scope_restart_and_zero_tasks(runtime, emulator)
             EndTime=dt.datetime.now(dt.timezone.utc)+dt.timedelta(minutes=1), Period=60,
             Statistics=['Average', 'Minimum', 'Maximum', 'SampleCount'], Unit='Percent')['Datapoints']
         assert points and all(p['Minimum'] <= p['Average'] <= p['Maximum'] for p in points)
-    for other in [cloudwatch(endpoint, account='111111111111'), cloudwatch(endpoint, region='eu-west-1', account='000000000000')]:
+    for other in [cloudwatch(destination, account='111111111111'), cloudwatch(destination, region='eu-west-1', account='000000000000')]:
         assert other.list_metrics(Namespace='AWS/ECS')['Metrics'] == []
     docker('exec', native, 'rm', '/load-high')
-    low = measured(database, time.time(), lambda v: v['CPUUtilization'] < 10 and v['MemoryUtilization'] < 20)
+    low = measured(metrics_database, time.time(), lambda v: v['CPUUtilization'] < 10 and v['MemoryUtilization'] < 20)
     assert low['MemoryUtilization'] < high['MemoryUtilization'] / 2
     # Start early in a slot, publish once, then crash and restart in that slot.
     process.terminate(); process.wait(timeout=15)
     while time.time() % 20 > 2: time.sleep(.1)
     after = time.time()
-    process, _, _ = start(emulator)
-    measured(database, after)
-    before = samples(database)
-    process.kill(); process.wait(timeout=15); start(emulator)
+    process, _, _ = restart()
+    measured(metrics_database, after)
+    before = samples(metrics_database)
+    process.kill(); process.wait(timeout=15); restart()
     time.sleep(1)
-    assert samples(database) == before
+    assert samples(metrics_database) == before
     assert running(ecs)[0]['containers'][0]['runtimeId'] == native
     # A standalone task can spoof the group label but must never enter service metrics.
     standalone = ecs.run_task(cluster='app', taskDefinition='app', group='service:web')['tasks'][0]['taskArn']
     wait(ecs, standalone, 'RUNNING')
     ecs.update_service(cluster='app', service='web', desiredCount=0); settled(ecs)
-    before = samples(database)
+    before = samples(metrics_database)
     time.sleep(22)
-    assert samples(database) == before
+    assert samples(metrics_database) == before
     ecs.stop_task(cluster='app', task=standalone); wait(ecs, standalone, 'STOPPED'); empty(owner)
 
 
-def test_failed_checkpoint_rolls_back_metrics_then_recovers_and_preserves_module_state(runtime, emulator):
+def test_failed_checkpoint_rolls_back_metrics_then_recovers_and_preserves_module_state(runtime, emulator, services, tmp_path):
     process, endpoint, database, owner = runtime
     ecs = client(endpoint)
     with sqlite3.connect(database) as db:
-        db.execute("""CREATE TRIGGER fail_metric_checkpoint BEFORE INSERT ON ecs_metric_checkpoints
+        db.execute("""CREATE TRIGGER fail_metric_checkpoint BEFORE INSERT ON ecs_metric_checkpoints WHEN NEW.slot>=0
             BEGIN SELECT RAISE(FAIL,'injected metric checkpoint failure'); END""")
     native = service(ecs)
     deadline = time.monotonic()+45
@@ -114,7 +133,7 @@ def test_failed_checkpoint_rolls_back_metrics_then_recovers_and_preserves_module
     with sqlite3.connect(database) as db:
         assert db.execute('SELECT count(*) FROM cloudwatch_metrics').fetchone()[0] == 0
         assert db.execute('SELECT count(*) FROM cloudwatch_samples').fetchone()[0] == 0
-        assert db.execute('SELECT count(*) FROM ecs_metric_checkpoints').fetchone()[0] == 0
+        assert db.execute('SELECT count(*) FROM ecs_metric_checkpoints WHERE slot>=0').fetchone()[0] == 0
         db.execute('DROP TRIGGER fail_metric_checkpoint')
     process.kill(); process.wait(timeout=15); process, _, _ = start(emulator)
     measured(database)
@@ -122,11 +141,18 @@ def test_failed_checkpoint_rolls_back_metrics_then_recovers_and_preserves_module
     if reduced:
         process.terminate(); process.wait(timeout=15)
         before = samples(database)
-        process, _, _ = emulator(executable=reduced)
+        # Migrate a legacy checkpoint, then remove CloudWatch with a remote destination available.
+        with sqlite3.connect(database) as db:
+            db.execute('ALTER TABLE ecs_metric_checkpoints DROP COLUMN owner')
+        _, _, remote_database = services('cloudwatch')
+        process, _, _ = emulator('--service-endpoints', str(tmp_path/'endpoints.json'), executable=reduced)
         settled(ecs)
         assert running(ecs)[0]['containers'][0]['runtimeId'] == native
         time.sleep(22)
         assert samples(database) == before
+        assert samples(remote_database) == []
+        with sqlite3.connect(database) as db:
+            assert db.execute('SELECT owner FROM ecs_metric_checkpoints').fetchone()[0]=='local'
         process.terminate(); process.wait(timeout=15); start(emulator)
         measured(database, time.time())
         assert running(ecs)[0]['containers'][0]['runtimeId'] == native

@@ -1,6 +1,51 @@
 use super::*;
 use std::{collections::BTreeMap, time::Duration};
 
+// Keep the destination stable through feature changes and independent restarts.
+pub(super) fn bind(
+    db: &Connection,
+    ctx: &Context,
+    service: &str,
+    discovery: bool,
+) -> Result<bool, Error> {
+    let saved: Option<Option<String>> = db.query_row(
+        "SELECT owner FROM ecs_metric_checkpoints WHERE account=?1 AND region=?2 AND service=?3",
+        params![ctx.account,ctx.region,service], |r| r.get(0),
+    ).optional()?;
+    let owner = match saved.flatten() {
+        Some(owner) => owner,
+        None => {
+            let local: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='cloudwatch_metrics')",
+                [],
+                |r| r.get(0),
+            )?;
+            let owner = if local {
+                "local"
+            } else if discovery {
+                "remote"
+            } else {
+                return Ok(false);
+            };
+            db.execute("INSERT INTO ecs_metric_checkpoints(account,region,service,slot,owner) VALUES(?1,?2,?3,-1,?4) ON CONFLICT(account,region,service) DO UPDATE SET owner=excluded.owner",params![ctx.account,ctx.region,service,owner])?;
+            owner.to_owned()
+        }
+    };
+    Ok(owner == "remote" || (cfg!(feature = "cloudwatch") && owner == "local"))
+}
+
+pub(super) fn remove(db: &Connection, ctx: &Context, service: &str) -> Result<(), Error> {
+    db.execute(
+        "DELETE FROM ecs_metric_checkpoints WHERE account=?1 AND region=?2 AND service=?3",
+        params![ctx.account, ctx.region, service],
+    )?;
+    Ok(())
+}
+
+fn active(db: &Connection, ctx: &Context, service: &str, document: &Value) -> Result<bool, Error> {
+    Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM ecs_services WHERE account=?1 AND region=?2 AND arn=?3 AND json_extract(document,'$.status')='ACTIVE' AND json_extract(document,'$.createdAt')=?4)",params![ctx.account,ctx.region,service,document["createdAt"].as_f64()],|r|r.get(0))?)
+}
+
 fn resources(task: &Value, field: &str) -> f64 {
     if let Some(value) = task[field]
         .as_str()
@@ -95,8 +140,8 @@ fn identities(tasks: &[Value]) -> BTreeMap<String, Vec<String>> {
 }
 
 impl Tasks {
-    /// Sample actual service containers and atomically publish standard AWS/ECS metrics.
-    /// A durable twenty-second checkpoint prevents duplicate samples after restart.
+    /// Sample service containers and commit AWS/ECS metrics with a twenty-second checkpoint.
+    /// Remote batches remain queued through CloudWatch outages and missing discovery.
     pub async fn publish_metrics(&self) -> Result<(), Error> {
         let slot = now() as i64 / 20 * 20;
         let services = {
@@ -133,7 +178,25 @@ impl Tasks {
         service: &str,
         document: &Value,
     ) -> Result<(), Error> {
-        let tasks = running(&*self.store.lock()?, ctx, service)?;
+        let tasks = {
+            let mut db = self.store.lock()?;
+            let tx = db.transaction()?;
+            if !active(&tx, ctx, service, document)? {
+                return Ok(());
+            }
+            #[cfg(feature = "discovery")]
+            let discovery = self.discovered.is_some();
+            #[cfg(not(feature = "discovery"))]
+            let discovery = false;
+            let enabled = bind(&tx, ctx, service, discovery)?;
+            let tasks = if enabled {
+                running(&tx, ctx, service)?
+            } else {
+                vec![]
+            };
+            tx.commit()?;
+            tasks
+        };
         if tasks.is_empty() {
             return Ok(());
         }
@@ -235,22 +298,96 @@ impl Tasks {
         }
         let mut db = self.store.lock()?;
         let tx = db.transaction()?;
-        let active: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM ecs_services WHERE account=?1 AND region=?2 AND arn=?3 AND json_extract(document,'$.status')='ACTIVE')",params![ctx.account,ctx.region,service],|r|r.get(0))?;
         let previous: Option<i64> = tx.query_row("SELECT slot FROM ecs_metric_checkpoints WHERE account=?1 AND region=?2 AND service=?3",params![ctx.account,ctx.region,service],|r|r.get(0)).optional()?;
-        if !active
+        if !active(&tx, ctx, service, document)?
             || previous.is_some_and(|v| v >= slot)
             || identities(&running(&tx, ctx, service)?) != ids
         {
             return Ok(());
         }
-        crate::cloudwatch::put(
-            &tx,
-            ctx,
-            &json!({"Namespace":"AWS/ECS","MetricData":metrics}),
-        )?;
+        let input = json!({"Namespace":"AWS/ECS","MetricData":metrics});
+        let owner: String = tx.query_row("SELECT owner FROM ecs_metric_checkpoints WHERE account=?1 AND region=?2 AND service=?3",params![ctx.account,ctx.region,service],|r|r.get(0))?;
+        if owner == "remote" {
+            tx.execute("INSERT INTO ecs_metric_pending(id,account,region,service,slot,document) VALUES(?1,?2,?3,?4,?5,?6)",params![uuid::Uuid::new_v4().to_string(),ctx.account,ctx.region,service,slot,input.to_string()])?;
+        } else {
+            #[cfg(feature = "cloudwatch")]
+            crate::cloudwatch::put(&tx, ctx, &input)?;
+        }
         tx.execute("INSERT INTO ecs_metric_checkpoints(account,region,service,slot) VALUES(?1,?2,?3,?4) ON CONFLICT(account,region,service) DO UPDATE SET slot=excluded.slot",params![ctx.account,ctx.region,service,slot])?;
         tx.commit()?;
         Ok(())
+    }
+    /// Deliver queued measurements without blocking the container sampler or reconciler.
+    #[cfg(feature = "discovery")]
+    pub async fn deliver_metrics(&self) -> Result<usize, Error> {
+        let now = chrono::Utc::now().timestamp();
+        self.store.lock()?.execute(
+            "DELETE FROM ecs_metric_pending WHERE slot<=?1",
+            [now - 14 * 86400],
+        )?;
+        let Some(services) = self.discovered.as_ref() else {
+            return Ok(0);
+        };
+        let rows = {
+            let db = self.store.lock()?;
+            let mut stmt = db.prepare("SELECT id,account,region,document,attempts FROM ecs_metric_pending WHERE available<=?1 ORDER BY slot,id LIMIT 128")?;
+            stmt.query_map([now], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, u32>(4)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?
+        };
+        let mut count = 0;
+        for (id, account, region, raw, attempts) in rows {
+            if !self.store.lock()?.query_row(
+                "SELECT EXISTS(SELECT 1 FROM ecs_metric_pending WHERE id=?1)",
+                [&id],
+                |r| r.get::<_, bool>(0),
+            )? {
+                continue;
+            }
+            let ctx = Context {
+                account,
+                region,
+                endpoint: String::new(),
+                identity: None,
+                access_key: String::new(),
+            };
+            let metrics: Value = serde_json::from_str(&raw)?;
+            match services
+                .json(
+                    &ctx,
+                    "cloudwatch",
+                    "AwsEmulatedCloudWatch.PublishMetricBatch",
+                    &json!({"Id":id,"Metrics":metrics}),
+                )
+                .await
+            {
+                Ok(_) => {
+                    self.store
+                        .lock()?
+                        .execute("DELETE FROM ecs_metric_pending WHERE id=?1", [id])?;
+                    count += 1;
+                }
+                Err(error) => {
+                    self.store.lock()?.execute(
+                        "UPDATE ecs_metric_pending SET attempts=?2,available=?3 WHERE id=?1",
+                        params![
+                            id,
+                            attempts.saturating_add(1),
+                            chrono::Utc::now().timestamp() + (1_i64 << attempts.min(6)).min(60)
+                        ],
+                    )?;
+                    return Err(error);
+                }
+            }
+        }
+        Ok(count)
     }
 }
 

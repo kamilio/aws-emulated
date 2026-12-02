@@ -767,7 +767,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         })
     };
-    #[cfg(all(feature = "ecs", feature = "cloudwatch"))]
+    #[cfg(feature = "ecs")]
     let ecs_metrics_monitor = {
         let app = Arc::downgrade(&app);
         tokio::spawn(async move {
@@ -778,6 +778,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let Some(app) = app.upgrade() else { break };
                 if let Err(error) = app.tasks.publish_metrics().await {
                     tracing::warn!(%error,"ECS utilization metrics will retry");
+                }
+            }
+        })
+    };
+    #[cfg(feature = "ecs")]
+    let ecs_metrics_delivery = {
+        let app = Arc::downgrade(&app);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_millis(100));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                let Some(app) = app.upgrade() else { break };
+                if let Err(error) = app.tasks.deliver_metrics().await {
+                    tracing::warn!(%error,"ECS metric delivery will retry");
                 }
             }
         })
@@ -1240,10 +1255,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ec2_metrics_monitor.abort();
         let _ = ec2_metrics_monitor.await;
     }
-    #[cfg(all(feature = "ecs", feature = "cloudwatch"))]
+    #[cfg(feature = "ecs")]
     {
         ecs_metrics_monitor.abort();
+        ecs_metrics_delivery.abort();
         let _ = ecs_metrics_monitor.await;
+        let _ = ecs_metrics_delivery.await;
     }
     #[cfg(feature = "cloudwatch")]
     alarm_monitor.abort();
