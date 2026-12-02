@@ -191,3 +191,79 @@ pub(in crate::lambda::mappings) async fn read(
     }
     Ok(Some(observed))
 }
+
+#[cfg(feature = "kinesis")]
+pub(in crate::lambda::mappings) async fn local_decryption(
+    job: &Mapping,
+    store: &Store,
+    services: Option<&Discovery>,
+) -> Result<Option<crate::stream_source::Decryption>, Error> {
+    let selected = {
+        let mut db = store.lock()?;
+        let tx = db.transaction()?;
+        if !queue::current(&tx, job)?
+            || !required(&job.document, "EventSourceArn")?.contains(":kinesis:")
+        {
+            return Ok(None);
+        }
+        let owner: Option<String> = tx.query_row(
+            "SELECT remote_source FROM lambda_stream_sources WHERE mapping=?1",
+            [&job.id],
+            |r| r.get(0),
+        )?;
+        if owner.is_some() {
+            return Ok(None);
+        }
+        let pending:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM lambda_stream_shards WHERE mapping=?1 AND discard IS NOT NULL)",[&job.id],|r|r.get(0))?;
+        if pending {
+            return Ok(None);
+        }
+        let (source, description) = Source::load(
+            &tx,
+            &job.ctx,
+            required(&job.document, "EventSourceArn")?,
+            None,
+        )?;
+        source.refresh(&tx, &job.id, &description)?;
+        let selected = streams::select_shard(&tx, job, &source)?;
+        let result = if let Some((shard, after, _, end, _, _)) = selected {
+            let through:i64=tx.query_row("SELECT max(checkpoint,filter_checkpoint) FROM lambda_stream_shards WHERE mapping=?1 AND shard=?2",params![job.id,shard],|r|r.get(0))?;
+            let limit = job.document["BatchSize"].as_u64().expect("batch size");
+            let admitted = source
+                .positions(
+                    &tx,
+                    &shard,
+                    after,
+                    Some(through),
+                    limit as i64,
+                    Some(&job.id),
+                )?
+                .into_iter()
+                .map(|v| v.0)
+                .collect::<Vec<_>>();
+            Some((source.id(), shard, after, end, through, admitted, limit))
+        } else {
+            None
+        };
+        tx.commit()?;
+        result
+    };
+    let Some((stream, shard, after, end, through, admitted, limit)) = selected else {
+        return Ok(None);
+    };
+    crate::kinesis::discovered::prepare_decryption(
+        store,
+        &job.ctx,
+        stream,
+        Some(&shard),
+        after,
+        end,
+        through,
+        &admitted,
+        limit,
+        6 * 1024 * 1024,
+        services,
+    )
+    .await
+    .map(Some)
+}

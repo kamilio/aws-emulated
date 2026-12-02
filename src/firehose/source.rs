@@ -65,6 +65,14 @@ pub(super) fn poll(db: &mut Connection) -> Result<(), Error> {
 
 #[cfg(feature = "kinesis")]
 fn ingest(db: &Connection, id: i64) -> Result<(), Error> {
+    ingest_prepared(db, id, None)
+}
+#[cfg(feature = "kinesis")]
+fn ingest_prepared(
+    db: &Connection,
+    id: i64,
+    prepared: Option<&crate::stream_source::Decryption>,
+) -> Result<(), Error> {
     let (source,after,account,region):(i64,i64,String,String)=db.query_row("SELECT s.source,s.after_seq,f.account,f.region FROM firehose_kinesis_sources s JOIN firehose_streams f ON f.id=s.delivery WHERE s.delivery=?1",[id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
     let ctx = Context {
         account,
@@ -73,7 +81,7 @@ fn ingest(db: &Connection, id: i64) -> Result<(), Error> {
         identity: None,
         access_key: String::new(),
     };
-    let records = crate::kinesis::source_records(db, &ctx, source, after)?;
+    let records = crate::kinesis::source_records_prepared(db, &ctx, source, after, prepared)?;
     let position = append(db, id, records, after)?;
     if position != after {
         db.execute(
@@ -193,3 +201,65 @@ fn append(
 mod discovered;
 #[cfg(feature = "discovery")]
 pub(super) use discovered::{poll as poll_discovered, prepare};
+
+#[cfg(all(feature = "kinesis", feature = "discovery"))]
+pub(super) async fn poll_local_discovered(
+    store: &Store,
+    services: Option<&crate::discovery::Discovery>,
+) -> Result<(), Error> {
+    let rows = {
+        let db = store.lock()?;
+        let mut stmt=db.prepare("SELECT s.delivery,s.source,s.after_seq,f.account,f.region FROM firehose_kinesis_sources s JOIN firehose_streams f ON f.id=s.delivery WHERE s.remote_source IS NULL AND s.next_poll<=?1 ORDER BY s.delivery")?;
+        stmt.query_map([now()], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?
+    };
+    for (id, source, after, account, region) in rows {
+        let ctx = Context {
+            account,
+            region,
+            endpoint: String::new(),
+            identity: None,
+            access_key: String::new(),
+        };
+        let prepared = crate::kinesis::discovered::prepare_decryption(
+            store,
+            &ctx,
+            source,
+            None,
+            after,
+            None,
+            after,
+            &[],
+            1000,
+            10 * 1024 * 1024,
+            services,
+        )
+        .await;
+        let mut db = store.lock()?;
+        let tx = db.transaction()?;
+        let current:Option<(i64,i64)>=tx.query_row("SELECT source,after_seq FROM firehose_kinesis_sources WHERE delivery=?1 AND remote_source IS NULL",[id],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+        if current != Some((source, after)) {
+            continue;
+        }
+        let result = prepared.and_then(|p| ingest_prepared(&tx, id, Some(&p)));
+        match result {
+            Ok(()) => {
+                tx.execute("UPDATE firehose_kinesis_sources SET next_poll=?2,last_error=NULL WHERE delivery=?1",params![id,now()+1.0])?;
+                tx.commit()?;
+            }
+            Err(error) => {
+                drop(tx);
+                db.execute("UPDATE firehose_kinesis_sources SET next_poll=?2,last_error=?3 WHERE delivery=?1",params![id,now()+1.0,error.to_string()])?;
+            }
+        }
+    }
+    Ok(())
+}

@@ -4,6 +4,14 @@ use base64::Engine;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
+/// Plaintext exists only for this read, paired with the exact authenticated bytes.
+#[derive(Default)]
+pub(crate) struct Decryption {
+    #[cfg(feature = "kinesis")]
+    pub(crate) records:
+        std::collections::HashMap<i64, (String, Value, Vec<u8>, Result<Vec<u8>, Error>)>,
+}
+
 fn invalid(message: &str) -> Error {
     Error::new("InvalidParameterValueException", message)
 }
@@ -71,7 +79,7 @@ impl Source {
             Self::Kinesis(id) | Self::DynamoDb(id) => *id,
         }
     }
-    pub(crate) fn record(
+    pub(crate) fn record_prepared(
         &self,
         db: &Connection,
         row: &rusqlite::Row<'_>,
@@ -79,6 +87,7 @@ impl Source {
         ctx: &Context,
         arn: &str,
         role: &Value,
+        prepared: Option<&Decryption>,
     ) -> Result<Value, Error> {
         match self {
             Self::DynamoDb(_) => {
@@ -96,7 +105,7 @@ impl Source {
                 let key = row.get::<_, String>(2)?;
                 let data = row.get::<_, Vec<u8>>(3)?;
                 #[cfg(feature = "kinesis")]
-                let data = crate::kinesis::decrypt_record(
+                let data = crate::kinesis::encryption::decrypt_prepared(
                     db,
                     ctx,
                     arn.split("/consumer/").next().expect("source"),
@@ -105,9 +114,10 @@ impl Source {
                     &key,
                     data,
                     row.get::<_, Option<String>>(4)?.as_deref(),
+                    prepared,
                 )?;
                 #[cfg(not(feature = "kinesis"))]
-                let _ = db;
+                let _ = (db, prepared);
                 Ok(
                     json!({"kinesis":{"kinesisSchemaVersion":"1.0","partitionKey":key,"sequenceNumber":format!("{seq:056}"),"data":base64::engine::general_purpose::STANDARD.encode(data),"approximateArrivalTimestamp":arrival},"eventSource":"aws:kinesis","eventVersion":"1.0","eventID":format!("{shard}:{seq:056}"),"eventName":"aws:kinesis:record","invokeIdentityArn":role,"awsRegion":ctx.region,"eventSourceARN":arn.split("/consumer/").next().expect("source")}),
                 )
@@ -123,6 +133,16 @@ pub fn handle(
     service: &str,
     action: &str,
     input: &Value,
+) -> Result<Value, Error> {
+    handle_prepared(store, ctx, service, action, input, None)
+}
+pub(crate) fn handle_prepared(
+    store: &Store,
+    ctx: &Context,
+    service: &str,
+    action: &str,
+    input: &Value,
+    prepared: Option<&Decryption>,
 ) -> Result<Value, Error> {
     let arn = required(input, "SourceARN")?;
     if arn.split(':').nth(2) != Some(service) || !matches!(service, "kinesis" | "dynamodb") {
@@ -302,7 +322,8 @@ pub fn handle(
                 next = json!({"Sequence":seq,"Arrival":arrival});
                 break;
             }
-            let record = source.record(&tx, row, shard, ctx, arn, &Value::Null)?;
+            let record =
+                source.record_prepared(&tx, row, shard, ctx, arn, &Value::Null, prepared)?;
             size += serde_json::to_vec(&record)?.len() + 1;
             records.push(json!({"Sequence":seq,"Arrival":arrival,"Record":record}));
         }
@@ -310,4 +331,71 @@ pub fn handle(
     };
     tx.commit()?;
     Ok(result)
+}
+
+#[cfg(feature = "discovery")]
+pub async fn handle_discovered(
+    store: &Store,
+    ctx: &Context,
+    service: &str,
+    action: &str,
+    input: &Value,
+    services: Option<&crate::discovery::Discovery>,
+) -> Result<Value, Error> {
+    #[cfg(feature = "kinesis")]
+    if service == "kinesis" && action == "ReadLambdaSource" {
+        let metadata = handle(
+            store,
+            ctx,
+            service,
+            "GetLambdaSource",
+            &json!({"SourceARN":input["SourceARN"],"Source":input["Source"]}),
+        )?;
+        let after = input["After"]
+            .as_i64()
+            .filter(|v| *v >= 0)
+            .ok_or_else(|| invalid("Invalid source checkpoint"))?;
+        let end = input
+            .get("End")
+            .filter(|v| !v.is_null())
+            .map(|v| {
+                v.as_i64()
+                    .filter(|v| *v >= after)
+                    .ok_or_else(|| invalid("Invalid source end"))
+            })
+            .transpose()?;
+        let through = input["FilterThrough"]
+            .as_i64()
+            .filter(|v| *v >= 0)
+            .ok_or_else(|| invalid("Invalid filter checkpoint"))?;
+        let admitted: Vec<i64> = serde_json::from_value(input["Admitted"].clone())
+            .map_err(|_| invalid("Invalid admitted records"))?;
+        if admitted.len() > 10000 || admitted.iter().any(|v| *v < 0) {
+            return Err(invalid("Invalid admitted records"));
+        }
+        let limit = input["Limit"]
+            .as_u64()
+            .filter(|v| (1..=10000).contains(v))
+            .ok_or_else(|| invalid("Invalid source batch size"))?;
+        let prepared = crate::kinesis::discovered::prepare_decryption(
+            store,
+            ctx,
+            metadata["StreamId"]
+                .as_i64()
+                .ok_or_else(|| Error::internal("Invalid source identity"))?,
+            Some(required(input, "ShardId")?),
+            after,
+            end,
+            through,
+            &admitted,
+            limit,
+            6 * 1024 * 1024,
+            services,
+        )
+        .await?;
+        return handle_prepared(store, ctx, service, action, input, Some(&prepared));
+    }
+    #[cfg(not(feature = "kinesis"))]
+    let _ = services;
+    handle(store, ctx, service, action, input)
 }

@@ -1,7 +1,7 @@
 use super::*;
 
-#[cfg(feature = "kms")]
-fn kms_error(error: Error) -> Error {
+#[cfg(any(feature = "kms", feature = "discovery"))]
+pub(super) fn kms_error(error: Error) -> Error {
     let code = match error.code.as_str() {
         "NotFoundException" => "KMSNotFoundException",
         "DisabledException" => "KMSDisabledException",
@@ -43,6 +43,12 @@ pub(super) fn configure(
     if required(input, "EncryptionType")? != "KMS" {
         return Err(invalid("EncryptionType must be KMS"));
     }
+    if stream.kms_remote {
+        return Err(Error::new(
+            "ServiceDisabled",
+            "Independent stream encryption requires the asynchronous Kinesis handler",
+        ));
+    }
     let id = required(input, "KeyId")?;
     if id.len() > 2048 {
         return Err(invalid("KeyId exceeds 2048 characters"));
@@ -82,6 +88,12 @@ pub(super) fn key(
     if stream.doc["EncryptionType"] != "KMS" {
         return Ok(None);
     }
+    if stream.kms_remote {
+        return Err(Error::new(
+            "ServiceDisabled",
+            "Independent stream encryption requires the asynchronous Kinesis handler",
+        ));
+    }
     #[cfg(feature = "kms")]
     {
         resolve(db, ctx, required(&stream.doc, "KeyId")?).map(Some)
@@ -95,8 +107,7 @@ pub(super) fn key(
     }
 }
 
-#[cfg(feature = "kms")]
-fn context(arn: &str, shard: &str, seq: i64, partition: &str) -> Value {
+pub(crate) fn context(arn: &str, shard: &str, seq: i64, partition: &str) -> Value {
     json!({"aws:kinesis:arn":arn,"ShardId":shard,"SequenceNumber":records::sequence(seq),"PartitionKey":partition})
 }
 
@@ -124,7 +135,7 @@ pub(super) fn encrypt(
     }
 }
 
-pub(crate) fn decrypt(
+fn decrypt_local(
     db: &Connection,
     ctx: &Context,
     arn: &str,
@@ -149,4 +160,46 @@ pub(crate) fn decrypt(
             "Reading encrypted Kinesis records requires the kms feature",
         ))
     }
+}
+
+pub(crate) use crate::stream_source::Decryption;
+
+pub(crate) fn decrypt_prepared(
+    db: &Connection,
+    ctx: &Context,
+    arn: &str,
+    shard: &str,
+    seq: i64,
+    partition: &str,
+    data: Vec<u8>,
+    key: Option<&str>,
+    prepared: Option<&Decryption>,
+) -> Result<Vec<u8>, Error> {
+    let Some(key) = key else {
+        return Ok(data);
+    };
+    let remote: bool = db.query_row(
+        "SELECT kms_remote FROM kinesis_records WHERE seq=?1",
+        [seq],
+        |r| r.get(0),
+    )?;
+    if remote {
+        let record = prepared
+            .and_then(|p| p.records.get(&seq))
+            .filter(|(k, c, cipher, _)| {
+                k == key && c == &context(arn, shard, seq, partition) && cipher == &data
+            })
+            .ok_or_else(|| {
+                Error::new(
+                    "ResourceInUseException",
+                    "Independent KMS record needs decryption; retry the read",
+                )
+            })?;
+        return record.3.as_ref().map(Clone::clone).map_err(|error| {
+            let mut result = Error::new(&error.code, &error.message);
+            result.status = error.status;
+            result
+        });
+    }
+    decrypt_local(db, ctx, arn, shard, seq, partition, data, Some(key))
 }

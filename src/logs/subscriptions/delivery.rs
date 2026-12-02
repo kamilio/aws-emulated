@@ -4,7 +4,19 @@ use base64::engine::general_purpose::STANDARD;
 
 /// Admit subscription batches and acknowledge their queue entries in one transaction.
 pub fn tick(store: &Store) -> Result<usize, Error> {
-    let mut db = store.lock()?;
+    let mut count = 0;
+    for id in pending(store)? {
+        count += deliver_one(
+            store,
+            id,
+            #[cfg(all(feature = "kinesis", feature = "discovery"))]
+            Ok(None),
+        )?;
+    }
+    Ok(count)
+}
+fn pending(store: &Store) -> Result<Vec<i64>, Error> {
+    let db = store.lock()?;
     db.execute(
         "DELETE FROM logs_subscription_pending WHERE created<?1",
         [now() - 86400000],
@@ -14,59 +26,69 @@ pub fn tick(store: &Store) -> Result<usize, Error> {
         stmt.query_map([now()], |r| r.get::<_, i64>(0))?
             .collect::<Result<Vec<_>, _>>()?
     };
-    let mut count = 0;
-    for id in ids {
-        let tx = db.transaction()?;
-        let row=tx.query_row("SELECT p.group_id,p.name,p.destination,p.partition_key,p.payload,g.account,g.region,p.attempts,p.revision FROM logs_subscription_pending p JOIN logs_groups g ON g.id=p.group_id WHERE p.id=?1",[id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,Vec<u8>>(4)?,r.get::<_,String>(5)?,r.get::<_,String>(6)?,r.get::<_,i64>(7)?,r.get::<_,String>(8)?))).optional()?;
-        let Some((
-            group,
-            name,
-            destination,
-            partition,
-            payload,
-            account,
-            region,
-            attempts,
-            revision,
-        )) = row
-        else {
-            continue;
-        };
-        let ctx = Context {
-            account,
-            region,
-            endpoint: String::new(),
-            identity: None,
-            access_key: String::new(),
-        };
-        let result = deliver(&tx, &ctx, &destination, &partition, &payload).and_then(|()| {
-            tx.execute("DELETE FROM logs_subscription_pending WHERE id=?1", [id])?;
-            Ok(())
-        });
-        match result {
-            Ok(()) => {
-                tx.commit()?;
-                count += 1;
-            }
-            Err(error) => {
-                drop(tx);
-                let tx = db.transaction()?;
-                failed(
-                    &tx,
-                    id,
-                    &group,
-                    &name,
-                    &destination,
-                    &revision,
-                    attempts,
-                    &error,
-                )?;
-                tx.commit()?;
-            }
+    Ok(ids)
+}
+fn deliver_one(
+    store: &Store,
+    id: i64,
+    #[cfg(all(feature = "kinesis", feature = "discovery"))] prepared: Result<
+        Option<crate::kinesis::discovered::PreparedPut>,
+        Error,
+    >,
+) -> Result<usize, Error> {
+    let mut db = store.lock()?;
+    let tx = db.transaction()?;
+    let row=tx.query_row("SELECT p.group_id,p.name,p.destination,p.partition_key,p.payload,g.account,g.region,p.attempts,p.revision FROM logs_subscription_pending p JOIN logs_groups g ON g.id=p.group_id WHERE p.id=?1",[id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,Vec<u8>>(4)?,r.get::<_,String>(5)?,r.get::<_,String>(6)?,r.get::<_,i64>(7)?,r.get::<_,String>(8)?))).optional()?;
+    let Some((group, name, destination, partition, payload, account, region, attempts, revision)) =
+        row
+    else {
+        return Ok(0);
+    };
+    let ctx = Context {
+        account,
+        region,
+        endpoint: String::new(),
+        identity: None,
+        access_key: String::new(),
+    };
+    #[cfg(all(feature = "kinesis", feature = "discovery"))]
+    let result = prepared.and_then(|prepared| {
+        if let Some(prepared) = prepared {
+            prepared.commit(&tx, &ctx).map(|_| ())
+        } else {
+            deliver(&tx, &ctx, &destination, &partition, &payload)
+        }
+    });
+    #[cfg(not(all(feature = "kinesis", feature = "discovery")))]
+    let result = deliver(&tx, &ctx, &destination, &partition, &payload);
+    let result = result.and_then(|()| {
+        tx.execute("DELETE FROM logs_subscription_pending WHERE id=?1", [id])?;
+        Ok(())
+    });
+    match result {
+        Ok(()) => {
+            tx.commit()?;
+            return Ok(1);
+        }
+        Err(error) => {
+            drop(tx);
+            let tx = db.transaction()?;
+            failed(
+                &tx,
+                id,
+                &group,
+                &name,
+                &destination,
+                &revision,
+                attempts,
+                &error,
+            )?;
+            tx.commit()?;
         }
     }
-    Ok(count)
+    Ok(0)
 }
+
 fn deliver(
     _db: &Connection,
     ctx: &Context,
@@ -123,6 +145,7 @@ pub(super) fn failed(
         || matches!(
             error.code.as_str(),
             "ServiceDisabled"
+                | "ResourceInUseException"
                 | "ThrottlingException"
                 | "TooManyRequestsException"
                 | "ProvisionedThroughputExceededException"
@@ -136,4 +159,26 @@ pub(super) fn failed(
         tx.execute("UPDATE logs_subscription_pending SET available=?2,attempts=attempts+1,last_error=?3 WHERE id=?1",params![id,now()+delay,error.to_string()])?;
     }
     Ok(())
+}
+
+#[cfg(all(feature = "kinesis", feature = "discovery"))]
+pub(super) async fn tick_discovered(
+    store: &Store,
+    services: Option<&crate::discovery::Discovery>,
+) -> Result<usize, Error> {
+    let mut count = 0;
+    for id in pending(store)? {
+        let prepared=async {
+            let selected={
+                let db=store.lock()?;
+                db.query_row("SELECT p.destination,p.partition_key,p.payload,g.account,g.region FROM logs_subscription_pending p JOIN logs_groups g ON g.id=p.group_id WHERE p.id=?1",[id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Vec<u8>>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?))).optional()?
+            };
+            let Some((arn,partition,payload,account,region))=selected else {return Ok(None);};
+            let ctx=Context{account,region,endpoint:String::new(),identity:None,access_key:String::new()};
+            if target(&ctx,&arn)?.0!="kinesis" {return Ok(None);}
+            crate::kinesis::discovered::prepare_put(store,&ctx,"PutRecord",&json!({"StreamARN":arn,"PartitionKey":partition,"Data":STANDARD.encode(payload)}),services).await
+        }.await;
+        count += deliver_one(store, id, prepared)?;
+    }
+    Ok(count)
 }

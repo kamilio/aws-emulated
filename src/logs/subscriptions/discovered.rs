@@ -111,6 +111,9 @@ pub async fn deliver_discovered(
     store: &Store,
     services: Option<&Discovery>,
 ) -> Result<usize, Error> {
+    #[cfg(feature = "kinesis")]
+    let mut count = delivery::tick_discovered(store, services).await?;
+    #[cfg(not(feature = "kinesis"))]
     let mut count = delivery::tick(store)?;
     let Some(services) = services else {
         return Ok(count);

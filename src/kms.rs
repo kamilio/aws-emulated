@@ -5,6 +5,8 @@ mod encryption;
 mod grants;
 mod import;
 mod listing;
+mod kinesis;
+pub use kinesis::records as stream_records;
 mod mac;
 mod managed;
 mod mldsa;
@@ -108,7 +110,7 @@ pub fn router(
                         .get("x-amz-target")
                         .and_then(|h| h.to_str().ok())
                         .and_then(|target| target.strip_prefix("TrentService.").or_else(|| {
-                            matches!(target, "AwsEmulatedKms.DecryptSecretValue" | "AwsEmulatedKms.EncryptSecretValue").then_some(target)
+                            matches!(target, "AwsEmulatedKms.DecryptSecretValue" | "AwsEmulatedKms.EncryptSecretValue" | "AwsEmulatedKms.EncryptKinesisRecords" | "AwsEmulatedKms.DecryptKinesisRecords").then_some(target)
                         }))
                         .ok_or_else(|| Error::new("InvalidAction", "Missing KMS action"))?;
                     let input: Value = serde_json::from_slice(&body)?;
@@ -131,6 +133,7 @@ pub fn router(
                 response
             },
         )
+        .layer(axum::extract::DefaultBodyLimit::max(48 * 1024 * 1024))
         .with_state(store))
 }
 
@@ -141,6 +144,9 @@ pub async fn dispatch(
     action: String,
     input: Value,
 ) -> Result<Value, Error> {
+    if let Some(action)=action.strip_prefix("AwsEmulatedKms.").filter(|v|matches!(*v,"EncryptKinesisRecords"|"DecryptKinesisRecords")) {
+        return stream_records(&store,&ctx,action,&input);
+    }
     if action == "AwsEmulatedKms.DecryptSecretValue" {
         return decrypt_secret_value(&store, &ctx, &input);
     }

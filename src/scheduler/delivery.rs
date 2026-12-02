@@ -350,11 +350,18 @@ fn dead_letter(_db: &Connection, target: &Value, terminal: &Value) -> Result<(),
 }
 
 /// Commit each occurrence and its next checkpoint together, then deliver accepted work.
-pub fn tick(
-    store: &Store,
-    endpoint: &str,
-    #[cfg(feature = "ecs")] tasks: &crate::ecs::Tasks,
-) -> Result<usize, Error> {
+type PendingDelivery = (
+    String,
+    String,
+    String,
+    String,
+    f64,
+    f64,
+    i64,
+    Option<String>,
+);
+
+fn accept_due(store: &Store) -> Result<Vec<PendingDelivery>, Error> {
     let mut db = store.lock()?;
     let tx = db.transaction()?;
     let clock = now();
@@ -407,28 +414,64 @@ pub fn tick(
         })?
         .collect::<Result<Vec<_>, _>>()?
     };
+    tx.commit()?;
+    Ok(rows)
+}
+
+fn cleanup(store: &Store) -> Result<(), Error> {
+    store.lock()?.execute("DELETE FROM scheduler_schedules WHERE completed=1 AND json_extract(document,'$.ActionAfterCompletion')='DELETE' AND NOT EXISTS(SELECT 1 FROM scheduler_deliveries d WHERE d.schedule=scheduler_schedules.arn)",[])?;
+    Ok(())
+}
+
+fn deliver_one(
+    store: &Store,
+    row: PendingDelivery,
+    endpoint: &str,
+    #[cfg(feature = "ecs")] tasks: &crate::ecs::Tasks,
+    #[cfg(all(feature = "kinesis", feature = "discovery"))] mut prepared: Option<(
+        String,
+        Result<Option<crate::kinesis::discovered::PreparedPut>, Error>,
+    )>,
+) -> Result<usize, Error> {
+    let (id, account, region, raw, scheduled, created, attempts, terminal) = row;
+    let mut db = store.lock()?;
+    let tx = db.transaction()?;
+    if !tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM scheduler_deliveries WHERE id=?1 AND attempts=?2)",
+        params![id, attempts],
+        |r| r.get::<_, bool>(0),
+    )? {
+        return Ok(0);
+    }
+    let clock = now();
     let mut count = 0;
-    for (id, account, region, raw, scheduled, created, attempts, terminal) in rows {
-        let mut ctx = context(account, region);
-        ctx.endpoint = endpoint.to_owned();
-        let document: Value = serde_json::from_str(&raw)?;
-        let target = &document["Target"];
-        let mut terminal: Option<Value> = terminal.map(|v| serde_json::from_str(&v)).transpose()?;
-        if terminal.is_none() {
-            let execution = uuid::Uuid::new_v4().simple().to_string()[..16].to_owned();
-            let payload = payload(&ctx, &document, &id, scheduled, attempts + 1, &execution)?;
-            let request = request(&ctx, target, &payload)?;
-            let expired = clock - created
-                >= target["RetryPolicy"]["MaximumEventAgeInSeconds"]
-                    .as_f64()
-                    .unwrap_or(86400.0);
-            tx.execute_batch("SAVEPOINT scheduler_delivery")?;
-            let result = if expired {
-                Err(Error::new(
-                    "EventAgeExceeded",
-                    "Event exceeded MaximumEventAgeInSeconds",
-                ))
-            } else {
+    let mut ctx = context(account, region);
+    ctx.endpoint = endpoint.to_owned();
+    let document: Value = serde_json::from_str(&raw)?;
+    let target = &document["Target"];
+    let mut terminal: Option<Value> = terminal.map(|v| serde_json::from_str(&v)).transpose()?;
+    if terminal.is_none() {
+        #[cfg(all(feature = "kinesis", feature = "discovery"))]
+        let execution = prepared
+            .as_ref()
+            .map(|v| v.0.clone())
+            .unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string()[..16].to_owned());
+        #[cfg(not(all(feature = "kinesis", feature = "discovery")))]
+        let execution = uuid::Uuid::new_v4().simple().to_string()[..16].to_owned();
+        let payload = payload(&ctx, &document, &id, scheduled, attempts + 1, &execution)?;
+        let request = request(&ctx, target, &payload)?;
+        let expired = clock - created
+            >= target["RetryPolicy"]["MaximumEventAgeInSeconds"]
+                .as_f64()
+                .unwrap_or(86400.0);
+        tx.execute_batch("SAVEPOINT scheduler_delivery")?;
+        let result = if expired {
+            Err(Error::new(
+                "EventAgeExceeded",
+                "Event exceeded MaximumEventAgeInSeconds",
+            ))
+        } else {
+            let local = || {
                 send(
                     &tx,
                     &ctx,
@@ -438,50 +481,136 @@ pub fn tick(
                     tasks,
                 )
             };
-            match result {
-                Ok(()) => {
-                    tx.execute_batch("RELEASE scheduler_delivery")?;
-                    tx.execute("DELETE FROM scheduler_deliveries WHERE id=?1", [&id])?;
-                    count += 1;
-                    continue;
-                }
-                Err(error) => {
-                    tx.execute_batch("ROLLBACK TO scheduler_delivery; RELEASE scheduler_delivery")?;
-                    if error.code == "ServiceDisabled" {
-                        tx.execute("UPDATE scheduler_deliveries SET available=?2,last_error=?3 WHERE id=?1",params![id,clock+1.0,error.to_string()])?;
-                        continue;
-                    }
-                    if expired
-                        || attempts
-                            >= target["RetryPolicy"]["MaximumRetryAttempts"]
-                                .as_i64()
-                                .unwrap_or(185)
-                    {
-                        terminal = Some(
-                            json!({"Request":request,"Attributes":{"ERROR_CODE":error.code,"ERROR_MESSAGE":error.message,"EXECUTION_ID":execution,"EXHAUSTED_RETRY_CONDITION":if expired {"MaximumEventAgeInSeconds"} else {"MaximumRetryAttempts"},"IS_PAYLOAD_TRUNCATED":"false","RETRY_ATTEMPTS":attempts.to_string(),"SCHEDULED_TIME":stamp(scheduled)?,"SCHEDULE_ARN":document["Arn"],"TARGET_ARN":target["Arn"]}}),
-                        );
-                    } else {
-                        tx.execute("UPDATE scheduler_deliveries SET attempts=?2,available=?3,last_error=?4 WHERE id=?1",params![id,attempts+1,clock+(1i64<<attempts.min(6)).min(60) as f64,error.to_string()])?;
-                        continue;
-                    }
+            #[cfg(all(feature = "kinesis", feature = "discovery"))]
+            {
+                match prepared.take() {
+                    Some((_, prepared)) => prepared.and_then(|p| {
+                        if let Some(p) = p {
+                            p.commit(&tx, &ctx).map(|_| ())
+                        } else {
+                            local()
+                        }
+                    }),
+                    None => local(),
                 }
             }
-        }
-        let terminal = terminal.expect("exhausted delivery");
-        tx.execute_batch("SAVEPOINT scheduler_deadletter")?;
-        match dead_letter(&tx, target, &terminal) {
+            #[cfg(not(all(feature = "kinesis", feature = "discovery")))]
+            local()
+        };
+        match result {
             Ok(()) => {
-                tx.execute_batch("RELEASE scheduler_deadletter")?;
+                tx.execute_batch("RELEASE scheduler_delivery")?;
                 tx.execute("DELETE FROM scheduler_deliveries WHERE id=?1", [&id])?;
                 count += 1;
+                tx.commit()?;
+                return Ok(count);
             }
             Err(error) => {
-                tx.execute_batch("ROLLBACK TO scheduler_deadletter; RELEASE scheduler_deadletter")?;
-                tx.execute("UPDATE scheduler_deliveries SET terminal=?2,available=?3,last_error=?4 WHERE id=?1",params![id,terminal.to_string(),clock+1.0,error.to_string()])?;
+                tx.execute_batch("ROLLBACK TO scheduler_delivery; RELEASE scheduler_delivery")?;
+                if error.code == "ServiceDisabled" {
+                    tx.execute(
+                        "UPDATE scheduler_deliveries SET available=?2,last_error=?3 WHERE id=?1",
+                        params![id, clock + 1.0, error.to_string()],
+                    )?;
+                    tx.commit()?;
+                    return Ok(count);
+                }
+                if expired
+                    || attempts
+                        >= target["RetryPolicy"]["MaximumRetryAttempts"]
+                            .as_i64()
+                            .unwrap_or(185)
+                {
+                    terminal = Some(
+                        json!({"Request":request,"Attributes":{"ERROR_CODE":error.code,"ERROR_MESSAGE":error.message,"EXECUTION_ID":execution,"EXHAUSTED_RETRY_CONDITION":if expired {"MaximumEventAgeInSeconds"} else {"MaximumRetryAttempts"},"IS_PAYLOAD_TRUNCATED":"false","RETRY_ATTEMPTS":attempts.to_string(),"SCHEDULED_TIME":stamp(scheduled)?,"SCHEDULE_ARN":document["Arn"],"TARGET_ARN":target["Arn"]}}),
+                    );
+                } else {
+                    tx.execute("UPDATE scheduler_deliveries SET attempts=?2,available=?3,last_error=?4 WHERE id=?1",params![id,attempts+1,clock+(1i64<<attempts.min(6)).min(60) as f64,error.to_string()])?;
+                    tx.commit()?;
+                    return Ok(count);
+                }
             }
         }
     }
-    tx.execute("DELETE FROM scheduler_schedules WHERE completed=1 AND json_extract(document,'$.ActionAfterCompletion')='DELETE' AND NOT EXISTS(SELECT 1 FROM scheduler_deliveries d WHERE d.schedule=scheduler_schedules.arn)",[])?;
+    let terminal = terminal.expect("exhausted delivery");
+    tx.execute_batch("SAVEPOINT scheduler_deadletter")?;
+    match dead_letter(&tx, target, &terminal) {
+        Ok(()) => {
+            tx.execute_batch("RELEASE scheduler_deadletter")?;
+            tx.execute("DELETE FROM scheduler_deliveries WHERE id=?1", [&id])?;
+            count += 1;
+        }
+        Err(error) => {
+            tx.execute_batch("ROLLBACK TO scheduler_deadletter; RELEASE scheduler_deadletter")?;
+            tx.execute("UPDATE scheduler_deliveries SET terminal=?2,available=?3,last_error=?4 WHERE id=?1",params![id,terminal.to_string(),clock+1.0,error.to_string()])?;
+        }
+    }
     tx.commit()?;
+    Ok(count)
+}
+
+pub fn tick(
+    store: &Store,
+    endpoint: &str,
+    #[cfg(feature = "ecs")] tasks: &crate::ecs::Tasks,
+) -> Result<usize, Error> {
+    let mut count = 0;
+    for row in accept_due(store)? {
+        count += deliver_one(
+            store,
+            row,
+            endpoint,
+            #[cfg(feature = "ecs")]
+            tasks,
+            #[cfg(all(feature = "kinesis", feature = "discovery"))]
+            None,
+        )?;
+    }
+    cleanup(store)?;
+    Ok(count)
+}
+
+#[cfg(all(feature = "kinesis", feature = "discovery"))]
+pub async fn tick_discovered(
+    store: &Store,
+    endpoint: &str,
+    services: Option<&crate::discovery::Discovery>,
+    #[cfg(feature = "ecs")] tasks: &crate::ecs::Tasks,
+) -> Result<usize, Error> {
+    let mut count = 0;
+    for row in accept_due(store)? {
+        let mut ctx = context(row.1.clone(), row.2.clone());
+        ctx.endpoint = endpoint.to_owned();
+        let document: Value = serde_json::from_str(&row.3)?;
+        let target = &document["Target"];
+        let prepared = if row.7.is_none() && service(&ctx, required(target, "Arn")?)? == "kinesis" {
+            let execution = uuid::Uuid::new_v4().simple().to_string()[..16].to_owned();
+            let prepared = async {
+                let payload = payload(&ctx, &document, &row.0, row.4, row.6 + 1, &execution)?;
+                let request = request(&ctx, target, &payload)?;
+                crate::kinesis::discovered::prepare_put(
+                    store,
+                    &ctx,
+                    "PutRecord",
+                    &request,
+                    services,
+                )
+                .await
+            }
+            .await;
+            Some((execution, prepared))
+        } else {
+            None
+        };
+        count += deliver_one(
+            store,
+            row,
+            endpoint,
+            #[cfg(feature = "ecs")]
+            tasks,
+            prepared,
+        )?;
+    }
+    cleanup(store)?;
     Ok(count)
 }

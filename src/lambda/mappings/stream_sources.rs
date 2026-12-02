@@ -266,6 +266,7 @@ impl Source {
         limit: i64,
         mapping: Option<&str>,
         role: &Value,
+        prepared: Option<&crate::stream_source::Decryption>,
     ) -> Result<Vec<(i64, f64, Value)>, Error> {
         if let Self::Remote(value) = self {
             let excluded = excluded(db, mapping, shard, &value["Batch"]["Records"])?;
@@ -304,13 +305,14 @@ impl Source {
         let mut records = Vec::new();
         let mut size = 0;
         while let Some(row) = rows.next()? {
-            let record = source.record(
+            let record = source.record_prepared(
                 db,
                 row,
                 shard,
                 &job.ctx,
                 required(&job.document, "EventSourceArn")?,
                 role,
+                prepared,
             )?;
             size += serde_json::to_vec(&record)?.len() + 1;
             records.push((row.get(0)?, row.get(1)?, record));

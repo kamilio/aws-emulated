@@ -180,6 +180,12 @@ impl Store {
         if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('kinesis_records') WHERE name='kms_key')",[],|r|r.get::<_,bool>(0))? {
             connection.execute_batch("ALTER TABLE kinesis_records ADD COLUMN kms_key TEXT;")?;
         }
+        #[cfg(feature = "kinesis")]
+        for table in ["kinesis_streams", "kinesis_records"] {
+            if !connection.query_row(&format!("SELECT EXISTS(SELECT 1 FROM pragma_table_info('{table}') WHERE name='kms_remote')"), [], |r|r.get::<_,bool>(0))? {
+                connection.execute(&format!("ALTER TABLE {table} ADD COLUMN kms_remote INTEGER NOT NULL DEFAULT 0"), [])?;
+            }
+        }
         #[cfg(feature = "route53")]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS route53_zones (id TEXT PRIMARY KEY,account TEXT NOT NULL,name TEXT NOT NULL,reference TEXT NOT NULL,document TEXT NOT NULL,internal TEXT NOT NULL,UNIQUE(account,reference));
             CREATE TABLE IF NOT EXISTS route53_records (zone TEXT NOT NULL REFERENCES route53_zones(id) ON DELETE CASCADE,name TEXT NOT NULL,kind TEXT NOT NULL,identifier TEXT NOT NULL DEFAULT '',document TEXT NOT NULL,PRIMARY KEY(zone,name,kind,identifier));

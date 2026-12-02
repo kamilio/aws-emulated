@@ -190,6 +190,7 @@ fn expired_payload(
     source: &Source,
     shard: &str,
     expired: &[(i64, f64)],
+    prepared: Option<&crate::stream_source::Decryption>,
 ) -> Result<(usize, String), Error> {
     let version = match aliases::version(db, &job.ctx, &job.name, &job.version, false) {
         Ok(version) => version,
@@ -209,6 +210,7 @@ fn expired_payload(
         expired.len() as i64,
         Some(&job.id),
         &role,
+        prepared,
     )? {
         size += serde_json::to_vec(&value)?.len() + 1;
         if size > 6 * 1024 * 1024 && !records.is_empty() {
@@ -227,6 +229,7 @@ fn screen(
     shard: &str,
     checkpoint: i64,
     end: Option<i64>,
+    prepared: Option<&crate::stream_source::Decryption>,
 ) -> Result<i64, Error> {
     let mut through:i64=db.query_row("SELECT max(filter_checkpoint,checkpoint) FROM lambda_stream_shards WHERE mapping=?1 AND shard=?2",params![job.id,shard],|r|r.get(0))?;
     let batch = job.document["BatchSize"].as_i64().expect("batch");
@@ -264,6 +267,7 @@ fn screen(
         batch - selected,
         None,
         &Value::Null,
+        prepared,
     )? {
         through = seq;
         // Age limits apply before filtering, without consuming an invocation attempt.
@@ -391,6 +395,13 @@ pub(super) async fn run(job: &Mapping, store: &Store, runtimes: &Runtimes) -> Re
         super::stream_sources::discovered::read(job, store, runtimes.services.as_ref()).await?;
     #[cfg(not(feature = "discovery"))]
     let observed: Option<Value> = None;
+    #[cfg(all(feature = "discovery", feature = "kinesis"))]
+    let prepared =
+        super::stream_sources::discovered::local_decryption(job, store, runtimes.services.as_ref())
+            .await?;
+    #[cfg(not(all(feature = "discovery", feature = "kinesis")))]
+    let prepared: Option<crate::stream_source::Decryption> = None;
+    let prepared = prepared.as_ref();
     let (shard, checkpoint, failures, mut pending, records, function, code) = {
         let mut db = store.lock()?;
         let tx = db.transaction()?;
@@ -443,7 +454,7 @@ pub(super) async fn run(job: &Mapping, store: &Store, runtimes: &Runtimes) -> Re
             "DELETE FROM lambda_stream_filtered WHERE mapping=?1 AND shard=?2 AND seq<=?3",
             params![job.id, shard, checkpoint],
         )?;
-        let filtered = screen(&tx, job, &source, &shard, checkpoint, batch_end)?;
+        let filtered = screen(&tx, job, &source, &shard, checkpoint, batch_end, prepared)?;
         let read_end = batch_end.unwrap_or(filtered).min(filtered);
         let (failures, pending): (i64, String) = tx.query_row(
             "SELECT failures,pending FROM lambda_stream_shards WHERE mapping=?1 AND shard=?2",
@@ -497,7 +508,8 @@ pub(super) async fn run(job: &Mapping, store: &Store, runtimes: &Runtimes) -> Re
                 .take_while(|(_, arrival)| *arrival < cutoff)
                 .count()];
             let payload = if !expired.is_empty() && destinations::is_s3(job) {
-                let (count, payload) = expired_payload(&tx, job, &source, &shard, expired)?;
+                let (count, payload) =
+                    expired_payload(&tx, job, &source, &shard, expired, prepared)?;
                 expired = &expired[..count];
                 Some(payload)
             } else {
@@ -551,6 +563,7 @@ pub(super) async fn run(job: &Mapping, store: &Store, runtimes: &Runtimes) -> Re
             batch,
             Some(&job.id),
             &function["Role"],
+            prepared,
         )? {
             // Preserve order even if the wall clock moved backwards between writes.
             if age >= 0 && arrival < cutoff {

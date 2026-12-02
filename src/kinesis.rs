@@ -1,13 +1,18 @@
 //! Persistent Kinesis streams and ordered shard records.
 pub mod cbor;
 mod consumers;
-mod encryption;
-pub(crate) use encryption::decrypt as decrypt_record;
+#[cfg(feature = "discovery")]
+pub(crate) mod discovered;
+pub(crate) mod encryption;
+#[cfg(feature = "discovery")]
+pub use discovered::handle as handle_discovered;
 mod records;
 mod source;
 pub use source::handle as service_source;
+#[cfg(feature = "discovery")]
+pub use source::handle_discovered as service_source_discovered;
 #[cfg(feature = "firehose")]
-pub(crate) use source::records as source_records;
+pub(crate) use source::records_prepared as source_records_prepared;
 mod resharding;
 mod subscription;
 use crate::{Context, Error, Store};
@@ -17,6 +22,23 @@ use serde_json::{Map, Value, json};
 pub fn router(
     data: impl AsRef<std::path::Path>,
 ) -> Result<axum::Router, Box<dyn std::error::Error>> {
+    router_bound(
+        data,
+        #[cfg(feature = "discovery")]
+        None,
+    )
+}
+#[cfg(feature = "discovery")]
+pub fn router_discovered(
+    data: impl AsRef<std::path::Path>,
+    services: crate::discovery::Discovery,
+) -> Result<axum::Router, Box<dyn std::error::Error>> {
+    router_bound(data, Some(services))
+}
+fn router_bound(
+    data: impl AsRef<std::path::Path>,
+    #[cfg(feature = "discovery")] services: Option<crate::discovery::Discovery>,
+) -> Result<axum::Router, Box<dyn std::error::Error>> {
     use axum::{
         body::Bytes,
         extract::State,
@@ -25,13 +47,33 @@ pub fn router(
     let store = std::sync::Arc::new(Store::open(data.as_ref())?);
     Ok(axum::Router::new()
         .fallback(
-            |State(store): State<std::sync::Arc<Store>>,
-             method: Method,
-             uri: Uri,
-             headers: HeaderMap,
-             body: Bytes| async move {
-                let ctx = Context::from_request(&headers, &uri, "");
-                http(&store, &ctx, &method, &uri, &headers, body)
+            move |State(store): State<std::sync::Arc<Store>>,
+                  method: Method,
+                  uri: Uri,
+                  headers: HeaderMap,
+                  body: Bytes| {
+                #[cfg(feature = "discovery")]
+                let services = services.clone();
+                async move {
+                    let ctx = Context::from_request(&headers, &uri, "");
+                    #[cfg(feature = "discovery")]
+                    {
+                        http_discovered(
+                            &store,
+                            &ctx,
+                            &method,
+                            &uri,
+                            &headers,
+                            body,
+                            services.as_ref(),
+                        )
+                        .await
+                    }
+                    #[cfg(not(feature = "discovery"))]
+                    {
+                        http(&store, &ctx, &method, &uri, &headers, body)
+                    }
+                }
             },
         )
         .layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024))
@@ -82,7 +124,14 @@ pub fn http(
             ));
         }
         if action == "SubscribeToShard" {
-            return subscription::subscribe(store.clone(), &ctx, &input, binary);
+            return subscription::subscribe(
+                store.clone(),
+                &ctx,
+                &input,
+                binary,
+                #[cfg(feature = "discovery")]
+                None,
+            );
         }
         let value = handle(store, &ctx, action, &input)?;
         Ok(if binary {
@@ -197,6 +246,7 @@ struct Stream {
     id: i64,
     doc: Value,
     tags: Map<String, Value>,
+    kms_remote: bool,
 }
 fn load(db: &Connection, ctx: &Context, input: &Value) -> Result<Stream, Error> {
     if input.get("StreamId").is_some() {
@@ -224,8 +274,8 @@ fn load(db: &Connection, ctx: &Context, input: &Value) -> Result<Stream, Error> 
     if input.get("StreamName").is_some_and(|v| v != name) {
         return Err(invalid("StreamName and StreamARN disagree"));
     }
-    let row: Option<(i64, String, String)> = db.query_row("SELECT id,document,tags FROM kinesis_streams WHERE account=?1 AND region=?2 AND name=?3", params![ctx.account,ctx.region,name], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
-    let (id, doc, tags) =
+    let row: Option<(i64, String, String, bool)> = db.query_row("SELECT id,document,tags,kms_remote FROM kinesis_streams WHERE account=?1 AND region=?2 AND name=?3", params![ctx.account,ctx.region,name], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
+    let (id, doc, tags, kms_remote) =
         row.ok_or_else(|| Error::new("ResourceNotFoundException", "Stream not found"))?;
     let mut doc: Value = serde_json::from_str(&doc)?;
     doc["ConsumerCount"] = json!(db.query_row(
@@ -237,15 +287,17 @@ fn load(db: &Connection, ctx: &Context, input: &Value) -> Result<Stream, Error> 
         id,
         doc,
         tags: serde_json::from_str(&tags)?,
+        kms_remote,
     })
 }
 fn save(db: &Connection, stream: &Stream) -> Result<(), Error> {
     db.execute(
-        "UPDATE kinesis_streams SET document=?1,tags=?2 WHERE id=?3",
+        "UPDATE kinesis_streams SET document=?1,tags=?2,kms_remote=?4 WHERE id=?3",
         params![
             stream.doc.to_string(),
             serde_json::to_string(&stream.tags)?,
-            stream.id
+            stream.id,
+            stream.kms_remote
         ],
     )?;
     Ok(())
@@ -306,7 +358,7 @@ pub(crate) fn put_record(db: &Connection, ctx: &Context, input: &Value) -> Resul
     records::put(db, ctx, &load(db, ctx, input)?, "PutRecord", input)
 }
 
-pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
+fn validate_request(input: &Value) -> Result<(), Error> {
     if !input.is_object() {
         return Err(invalid("Expected an object"));
     }
@@ -319,6 +371,20 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
             return Err(Error::unsupported(&format!("Kinesis {field}")));
         }
     }
+    Ok(())
+}
+
+pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
+    handle_prepared(store, ctx, action, input, None)
+}
+fn handle_prepared(
+    store: &Store,
+    ctx: &Context,
+    action: &str,
+    input: &Value,
+    decryption: Option<&encryption::Decryption>,
+) -> Result<Value, Error> {
+    validate_request(input)?;
     let mut db = store.lock()?;
     let tx = db.transaction()?;
     tx.execute(
@@ -430,7 +496,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
         {
             consumers::handle(&tx, ctx, action, input)?
         }
-        "GetRecords" => records::get(&tx, ctx, input)?,
+        "GetRecords" => records::get(&tx, ctx, input, decryption)?,
         "ListShards" => list_shards(&tx, ctx, input)?,
         _ => {
             let mut stream = load(&tx, ctx, input)?;
@@ -656,4 +722,67 @@ fn list_shards(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, E
         )?);
     }
     Ok(result)
+}
+
+#[cfg(feature = "discovery")]
+pub async fn http_discovered(
+    store: &std::sync::Arc<Store>,
+    ctx: &Context,
+    method: &axum::http::Method,
+    uri: &axum::http::Uri,
+    headers: &axum::http::HeaderMap,
+    body: axum::body::Bytes,
+    services: Option<&crate::discovery::Discovery>,
+) -> axum::response::Response {
+    let binary = cbor::requested(headers);
+    let target = headers
+        .get("x-amz-target")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    let private = target.starts_with("AwsEmulatedKinesis.");
+    let action = target
+        .strip_prefix("Kinesis_20131202.")
+        .or_else(|| target.strip_prefix("AwsEmulatedKinesis."))
+        .unwrap_or_default();
+    let result = async {
+        if method != axum::http::Method::POST || action.is_empty() {
+            return Err(invalid("Kinesis requires POST with an action"));
+        }
+        let input = if binary {
+            cbor::decode(&body)?
+        } else {
+            serde_json::from_slice(&body)
+                .map_err(|_| Error::new("SerializationException", "Invalid JSON"))?
+        };
+        let mut ctx = ctx.clone();
+        ctx.resolve_credentials_discovered(store, services, headers, uri).await?;
+        if private {
+            let value = if matches!(action, "GetLambdaSource" | "ReadLambdaSource") {
+                crate::stream_source::handle_discovered(
+                    store, &ctx, "kinesis", action, &input, services,
+                )
+                .await
+            } else {
+                service_source_discovered(store, &ctx, action, &input, services).await
+            };
+            return Ok(respond(value));
+        }
+        if action == "SubscribeToShard" {
+            return subscription::subscribe(store.clone(), &ctx, &input, binary, services.cloned());
+        }
+        let value = handle_discovered(store, &ctx, action, &input, services).await?;
+        Ok(if binary {
+            cbor::respond(action, Ok(value))
+        } else {
+            respond(Ok(value))
+        })
+    }
+    .await;
+    result.unwrap_or_else(|error| {
+        if binary {
+            cbor::respond(action, Err(error))
+        } else {
+            respond(Err(error))
+        }
+    })
 }

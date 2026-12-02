@@ -626,7 +626,7 @@ impl Delivery {
         let retryable = error.status.is_server_error()
             || matches!(
                 error.code.as_str(),
-                "ThrottlingException" | "TooManyRequestsException"
+                "ThrottlingException" | "TooManyRequestsException" | "ResourceInUseException"
             );
         if self.terminal.is_some() || expired || !retryable || self.attempts >= limit {
             let condition = self

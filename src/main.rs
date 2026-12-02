@@ -695,12 +695,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let Some(app) = app.upgrade() else {
                     break;
                 };
-                match aws_mock::scheduler::tick(
-                    &app.store,
-                    &app.endpoint,
-                    #[cfg(feature = "ecs")]
-                    &app.tasks,
-                ) {
+                #[cfg(feature="kinesis")]
+                let result=aws_mock::scheduler::tick_discovered(&app.store,&app.endpoint,app.services.as_ref(),#[cfg(feature="ecs")] &app.tasks).await;
+                #[cfg(not(feature="kinesis"))]
+                let result=aws_mock::scheduler::tick(&app.store,&app.endpoint,#[cfg(feature="ecs")] &app.tasks);
+                match result {
                     #[cfg(feature = "sqs")]
                     Ok(count) if count > 0 => app.messages.notify_waiters(),
                     Ok(_) => {}
@@ -1676,7 +1675,7 @@ async fn dispatch(
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.starts_with("Kinesis_20131202."))
     {
-        return aws_mock::kinesis::http(&app.store, &context, &method, &uri, &headers, body);
+        return aws_mock::kinesis::http_discovered(&app.store, &context, &method, &uri, &headers, body, app.services.as_ref()).await;
     }
     #[cfg(feature = "ses")]
     if aws_mock::ses::is_request(&method, &uri, &headers, &body) {
@@ -1887,11 +1886,11 @@ async fn dispatch(
         #[cfg(feature = "route53")]
         "AwsEmulatedRoute53" if request.action == "ApplyCloudMap" => aws_mock::route53::apply_cloudmap(&app.store, &context, &request.input, app.services.as_ref()).await,
         #[cfg(feature = "kinesis")]
-        "AwsEmulatedKinesis" if matches!(request.action.as_str(), "GetLambdaSource" | "ReadLambdaSource") => aws_mock::stream_source::handle(&app.store, &context, "kinesis", &request.action, &request.input),
+        "AwsEmulatedKinesis" if matches!(request.action.as_str(), "GetLambdaSource" | "ReadLambdaSource") => aws_mock::stream_source::handle_discovered(&app.store, &context, "kinesis", &request.action, &request.input, app.services.as_ref()).await,
         #[cfg(feature = "dynamodb")]
         "AwsEmulatedDynamoDb" => aws_mock::stream_source::handle(&app.store, &context, "dynamodb", &request.action, &request.input),
         #[cfg(feature = "kinesis")]
-        "AwsEmulatedKinesis" => aws_mock::kinesis::service_source(&app.store, &context, &request.action, &request.input),
+        "AwsEmulatedKinesis" => aws_mock::kinesis::service_source_discovered(&app.store, &context, &request.action, &request.input, app.services.as_ref()).await,
         #[cfg(feature = "eventbridge")]
         "AwsEmulatedEvents" if request.action == "PutS3Event" => aws_mock::eventbridge::put_s3_event(&app.store, &context, &request.input),
         #[cfg(feature = "acm")]
@@ -1908,6 +1907,8 @@ async fn dispatch(
         "AwsEmulatedEc2" if matches!(request.action.as_str(), "DescribeAutoScalingResources" | "ExecuteAutoScalingInstance") => ec2::autoscaling::handle(&app, &context, &request.action, &request.input).await,
         #[cfg(feature = "ec2")]
         "AwsEmulatedEc2" => ec2::msk_network::handle(&app, &context, &request.action, &request.input).await,
+        #[cfg(feature = "kms")]
+        "AwsEmulatedKms" if matches!(request.action.as_str(),"EncryptKinesisRecords"|"DecryptKinesisRecords") => aws_mock::kms::stream_records(&app.store,&context,&request.action,&request.input),
         #[cfg(feature = "kms")]
         "AwsEmulatedKms" if request.action == "DecryptSecretValue" => aws_mock::kms::decrypt_secret_value(&app.store, &context, &request.input),
         #[cfg(feature = "kms")]

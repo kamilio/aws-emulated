@@ -95,28 +95,12 @@ pub async fn tick(store: &Store, services: &Discovery) -> Result<usize, Error> {
                     &delivery.ctx,
                     required(&delivery.target, "Arn")?,
                 )?) {
-                    // Compiled services remain authoritative, with admission and
-                    // acknowledgement in one transaction. No fallback on errors.
-                    let mut db = store.lock()?;
-                    let tx = db.transaction()?;
-                    match targets::send(
-                        &tx,
-                        &delivery.ctx,
-                        &delivery.target,
-                        &payload,
-                        &delivery.event,
-                        delivery.chain_depth,
-                    ) {
+                    match send_local(store, services, &delivery, &payload).await {
                         Ok(()) => {
-                            delivery.acknowledge(&tx)?;
-                            tx.commit()?;
                             sent += 1;
                             continue;
                         }
-                        Err(error) => {
-                            tx.rollback()?;
-                            Err(error)
-                        }
+                        Err(error) => Err(error),
                     }
                 } else {
                     send(services, &delivery, &payload).await
@@ -174,4 +158,42 @@ pub async fn tick(store: &Store, services: &Discovery) -> Result<usize, Error> {
         }
     }
     Ok(sent)
+}
+
+async fn send_local(
+    store: &Store,
+    services: &Discovery,
+    delivery: &Delivery,
+    payload: &str,
+) -> Result<(), Error> {
+    #[cfg(feature = "kinesis")]
+    let prepared = if targets::service(&delivery.ctx, required(&delivery.target, "Arn")?)?
+        == "kinesis"
+    {
+        crate::kinesis::discovered::prepare_put(store,&delivery.ctx,"PutRecord",&json!({"StreamARN":delivery.target["Arn"],"PartitionKey":targets::partition_key(&delivery.target,&delivery.event)?,"Data":base64::engine::general_purpose::STANDARD.encode(payload)}),Some(services)).await?
+    } else {
+        None
+    };
+    #[cfg(not(feature = "kinesis"))]
+    let _ = services;
+    let mut db = store.lock()?;
+    let tx = db.transaction()?;
+    #[cfg(feature = "kinesis")]
+    if let Some(prepared) = prepared {
+        prepared.commit(&tx, &delivery.ctx)?;
+        delivery.acknowledge(&tx)?;
+        tx.commit()?;
+        return Ok(());
+    }
+    targets::send(
+        &tx,
+        &delivery.ctx,
+        &delivery.target,
+        payload,
+        &delivery.event,
+        delivery.chain_depth,
+    )?;
+    delivery.acknowledge(&tx)?;
+    tx.commit()?;
+    Ok(())
 }

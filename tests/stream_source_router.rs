@@ -153,3 +153,173 @@ async fn kinesis_embedded_source_preserves_identity_and_payload_across_restart()
 async fn dynamodb_embedded_source_preserves_identity_and_payload_across_restart() {
     independent_source("dynamodb").await;
 }
+
+#[cfg(all(feature = "kinesis", feature = "kms", feature = "discovery"))]
+#[tokio::test]
+async fn discovered_encryption_uses_embedded_kms_without_copying_keys() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let directory = std::env::current_dir()
+        .unwrap()
+        .join(".work")
+        .join(format!("stream-kms-router-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let database = directory.join("stream.sqlite");
+    let key_database = directory.join("keys.sqlite");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let key_address = listener.local_addr().unwrap();
+    let router = aws_mock::kms::router(&key_database).unwrap();
+    let keys = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let key =
+        successful(key_address, "TrentService.CreateKey", json!({})).await["KeyMetadata"]["Arn"]
+            .clone();
+    let publication = directory.join("endpoints.json");
+    std::fs::write(
+        &publication,
+        json!({"services":{"kms":format!("http://{key_address}")}}).to_string(),
+    )
+    .unwrap();
+    // Model a remotely owned stream reopened by a build that now includes KMS.
+    // Its existing ownership must win over the newly available local catalog.
+    {
+        let store = aws_mock::Store::open(&database).unwrap();
+        let ctx = aws_mock::Context::from_request(&Default::default(), &"/".parse().unwrap(), "");
+        aws_mock::kinesis::handle(
+            &store,
+            &ctx,
+            "CreateStream",
+            &json!({"StreamName":"events","ShardCount":1}),
+        )
+        .unwrap();
+    }
+    rusqlite::Connection::open(&database)
+        .unwrap()
+        .execute("UPDATE kinesis_streams SET kms_remote=1", [])
+        .unwrap();
+    let payload = STANDARD.encode(vec![42; 8192]);
+    assert_eq!(
+        request(
+            key_address,
+            "TrentService.Encrypt",
+            json!({"KeyId":key,"Plaintext":payload})
+        )
+        .await
+        .0,
+        400
+    );
+    for restart in [false, true] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let router = aws_mock::kinesis::router_discovered(
+            &database,
+            aws_mock::discovery::Discovery::new(&publication).unwrap(),
+        )
+        .unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let rejected:Value=reqwest::Client::new().post(format!("http://{address}"))
+            .header("X-Amz-Target","Kinesis_20131202.ListStreams")
+            .header("Authorization","AWS4-HMAC-SHA256 Credential=AKIAUNKNOWNISSUEDKEY/20260101/us-east-1/kinesis/aws4_request, SignedHeaders=host, Signature=local")
+            .json(&json!({})).send().await.unwrap().json().await.unwrap();
+        assert_eq!(rejected["__type"], "ServiceDisabled");
+        if !restart {
+            successful(
+                address,
+                "Kinesis_20131202.StartStreamEncryption",
+                json!({"StreamName":"events","EncryptionType":"KMS","KeyId":key}),
+            )
+            .await;
+            successful(
+                address,
+                "Kinesis_20131202.PutRecord",
+                json!({"StreamName":"events","PartitionKey":"same","Data":payload}),
+            )
+            .await;
+        }
+        let source = successful(
+            address,
+            "AwsEmulatedKinesis.GetSource",
+            json!({"StreamName":"events"}),
+        )
+        .await;
+        let page = successful(
+            address,
+            "AwsEmulatedKinesis.ReadSource",
+            json!({"StreamName":"events","Source":source["Source"],"AfterSequenceNumber":"0"}),
+        )
+        .await;
+        assert_eq!(page["Records"][0]["Data"], payload);
+        let arn = successful(
+            address,
+            "Kinesis_20131202.DescribeStreamSummary",
+            json!({"StreamName":"events"}),
+        )
+        .await["StreamDescriptionSummary"]["StreamARN"]
+            .clone();
+        let source = successful(
+            address,
+            "AwsEmulatedKinesis.GetLambdaSource",
+            json!({"SourceARN":arn,"StartingPosition":"TRIM_HORIZON"}),
+        )
+        .await;
+        let page=successful(address,"AwsEmulatedKinesis.ReadLambdaSource",json!({"SourceARN":arn,"Source":source["Source"],"ShardId":source["Shards"][0]["Document"]["ShardId"],"After":0,"Limit":1,"FilterThrough":0,"Admitted":[]})).await;
+        assert_eq!(page["Records"][0]["Record"]["kinesis"]["data"], payload);
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
+    }
+    let db = rusqlite::Connection::open(&database).unwrap();
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM kms_keys", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    let (seq, shard, partition, ciphertext): (i64, String, String, Vec<u8>) = db
+        .query_row(
+            "SELECT seq,shard,partition_key,data FROM kinesis_records",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap();
+    assert!(ciphertext.starts_with(b"AMK2"));
+    let context = json!({"aws:kinesis:arn":"arn:aws:kinesis:us-east-1:000000000000:stream/events","ShardId":shard,"SequenceNumber":format!("{seq:056}"),"PartitionKey":partition});
+    let entry = json!({"KeyId":key,"CiphertextBlob":STANDARD.encode(ciphertext),"EncryptionContext":context});
+    assert_eq!(
+        successful(
+            key_address,
+            "AwsEmulatedKms.DecryptKinesisRecords",
+            json!({"Records":[entry]})
+        )
+        .await["Records"][0]["Plaintext"],
+        payload
+    );
+    for (field, value) in [
+        (
+            "aws:kinesis:arn",
+            "arn:aws:kinesis:us-east-1:111111111111:stream/events",
+        ),
+        ("ShardId", "shardId-000000000001"),
+        ("SequenceNumber", "2"),
+        ("PartitionKey", "other"),
+    ] {
+        let mut altered = entry.clone();
+        altered["EncryptionContext"][field] = json!(value);
+        let (status, response) = request(
+            key_address,
+            "AwsEmulatedKms.DecryptKinesisRecords",
+            json!({"Records":[altered]}),
+        )
+        .await;
+        if field == "aws:kinesis:arn" {
+            assert_eq!(status, 400);
+        } else {
+            assert_eq!(status, 200);
+            assert_eq!(
+                response["Records"][0]["Error"]["Code"],
+                "InvalidCiphertextException"
+            );
+            assert!(response["Records"][0].get("Plaintext").is_none());
+        }
+    }
+    drop(db);
+    keys.abort();
+    assert!(keys.await.unwrap_err().is_cancelled());
+    std::fs::remove_dir_all(directory).unwrap();
+}

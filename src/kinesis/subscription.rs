@@ -6,6 +6,8 @@ use axum::{
 use std::{convert::Infallible, sync::Arc, time::Duration};
 
 struct Subscription {
+    #[cfg(feature = "discovery")]
+    services: Option<crate::discovery::Discovery>,
     store: Arc<Store>,
     ctx: Context,
     consumer: String,
@@ -37,6 +39,7 @@ pub(super) fn subscribe(
     ctx: &Context,
     input: &Value,
     binary: bool,
+    #[cfg(feature = "discovery")] services: Option<crate::discovery::Discovery>,
 ) -> Result<Response, Error> {
     if store
         .kinesis_shutting_down
@@ -78,6 +81,8 @@ pub(super) fn subscribe(
         after
     };
     let subscription = Subscription {
+        #[cfg(feature = "discovery")]
+        services,
         store,
         ctx: ctx.clone(),
         consumer: consumer_arn,
@@ -105,6 +110,7 @@ pub(super) fn subscribe(
             state.next = tokio::time::Instant::now() + Duration::from_secs(1);
             state
                 .read()
+                .await
                 .and_then(|event| frame("SubscribeToShardEvent", false, event, state.binary))
         };
         let bytes = match result {
@@ -133,7 +139,37 @@ pub(super) fn subscribe(
 }
 
 impl Subscription {
-    fn read(&mut self) -> Result<Value, Error> {
+    async fn read(&mut self) -> Result<Value, Error> {
+        #[cfg(feature = "discovery")]
+        let prepared = {
+            let id = {
+                let db = self.store.lock()?;
+                consumers::load_consumer(&db, &self.ctx, &json!({"ConsumerARN":self.consumer}))?
+                    .stream
+                    .id
+            };
+            discovered::prepare_decryption(
+                &self.store,
+                &self.ctx,
+                id,
+                Some(&self.shard),
+                self.after,
+                None,
+                self.after,
+                &[],
+                10000,
+                1024 * 1024,
+                self.services.as_ref(),
+            )
+            .await?
+        };
+        #[cfg(feature = "discovery")]
+        let prepared = Some(&prepared);
+        #[cfg(not(feature = "discovery"))]
+        let prepared = None;
+        self.read_prepared(prepared)
+    }
+    fn read_prepared(&mut self, prepared: Option<&encryption::Decryption>) -> Result<Value, Error> {
         if self
             .store
             .kinesis_shutting_down
@@ -161,7 +197,7 @@ impl Subscription {
                 "Another subscription has taken over this shard",
             ));
         }
-        let (mut event, after) = records::read(
+        let (mut event, after) = records::read_prepared(
             &tx,
             &self.ctx,
             &consumer.stream,
@@ -169,6 +205,7 @@ impl Subscription {
             self.after,
             10000,
             1024 * 1024,
+            prepared,
         )?;
         tx.commit()?;
         self.after = after;

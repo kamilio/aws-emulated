@@ -20,6 +20,52 @@ pub(super) fn put(
     action: &str,
     input: &Value,
 ) -> Result<Value, Error> {
+    let entries = entries(db, stream, action, input)?;
+    let kms_key = encryption::key(db, ctx, stream)?;
+    let mut result = vec![];
+    for (key, data, shard) in entries {
+        // Reserve the sequence without ever writing plaintext for an encrypted record.
+        let stored = if kms_key.is_some() {
+            &[][..]
+        } else {
+            data.as_slice()
+        };
+        db.execute("INSERT INTO kinesis_records(stream,shard,partition_key,data,arrival,kms_key) VALUES(?1,?2,?3,?4,?5,?6)",params![stream.id,shard,key,stored,now(),kms_key])?;
+        let seq = db.last_insert_rowid();
+        if let Some(kms_key) = &kms_key {
+            let encrypted = encryption::encrypt(
+                db,
+                ctx,
+                required(&stream.doc, "StreamARN")?,
+                &shard,
+                seq,
+                &key,
+                &data,
+                kms_key,
+            )?;
+            db.execute(
+                "UPDATE kinesis_records SET data=?1 WHERE seq=?2",
+                params![encrypted, seq],
+            )?;
+        }
+        result.push(json!({"ShardId":shard,"SequenceNumber":sequence(seq)}));
+    }
+    if action == "PutRecord" {
+        let mut value = result.remove(0);
+        value["EncryptionType"] = stream.doc["EncryptionType"].clone();
+        Ok(value)
+    } else {
+        Ok(
+            json!({"Records":result,"FailedRecordCount":0,"EncryptionType":stream.doc["EncryptionType"]}),
+        )
+    }
+}
+pub(super) fn entries(
+    db: &Connection,
+    stream: &Stream,
+    action: &str,
+    input: &Value,
+) -> Result<Vec<(String, Vec<u8>, String)>, Error> {
     let batch = if action == "PutRecords" {
         input["Records"]
             .as_array()
@@ -91,7 +137,7 @@ pub(super) fn put(
                     .as_str()
                     .ok_or_else(|| invalid("Invalid SequenceNumberForOrdering"))?,
             )?;
-            let exists:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM kinesis_records WHERE stream=?1 AND shard=?2 AND seq=?3)",params![stream.id,shard,seq],|r|r.get(0))?;
+            let exists:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM kinesis_records WHERE stream=?1 AND shard=?2 AND seq=?3 AND arrival>=?4)",params![stream.id,shard,seq,now()-stream.doc["RetentionPeriodHours"].as_f64().unwrap_or(24.0)*3600.0],|r|r.get(0))?;
             if !exists {
                 return Err(invalid(
                     "SequenceNumberForOrdering belongs to no retained record in this shard",
@@ -105,45 +151,9 @@ pub(super) fn put(
             "PutRecords exceeds 10 MiB including partition keys",
         ));
     }
-    let kms_key = encryption::key(db, ctx, stream)?;
-    let mut result = vec![];
-    for (key, data, shard) in entries {
-        // Reserve the sequence without ever writing plaintext for an encrypted record.
-        let stored = if kms_key.is_some() {
-            &[][..]
-        } else {
-            data.as_slice()
-        };
-        db.execute("INSERT INTO kinesis_records(stream,shard,partition_key,data,arrival,kms_key) VALUES(?1,?2,?3,?4,?5,?6)",params![stream.id,shard,key,stored,now(),kms_key])?;
-        let seq = db.last_insert_rowid();
-        if let Some(kms_key) = &kms_key {
-            let encrypted = encryption::encrypt(
-                db,
-                ctx,
-                required(&stream.doc, "StreamARN")?,
-                &shard,
-                seq,
-                &key,
-                &data,
-                kms_key,
-            )?;
-            db.execute(
-                "UPDATE kinesis_records SET data=?1 WHERE seq=?2",
-                params![encrypted, seq],
-            )?;
-        }
-        result.push(json!({"ShardId":shard,"SequenceNumber":sequence(seq)}));
-    }
-    if action == "PutRecord" {
-        let mut value = result.remove(0);
-        value["EncryptionType"] = stream.doc["EncryptionType"].clone();
-        Ok(value)
-    } else {
-        Ok(
-            json!({"Records":result,"FailedRecordCount":0,"EncryptionType":stream.doc["EncryptionType"]}),
-        )
-    }
+    Ok(entries)
 }
+
 pub(super) fn iterator(
     db: &Connection,
     ctx: &Context,
@@ -219,7 +229,12 @@ pub(super) fn starting_position(
     };
     Ok(after)
 }
-pub(super) fn get(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
+pub(super) fn get(
+    db: &Connection,
+    ctx: &Context,
+    input: &Value,
+    decryption: Option<&encryption::Decryption>,
+) -> Result<Value, Error> {
     let mut saved = untoken(db, ctx, "iterator", required(input, "ShardIterator")?)?;
     let stream = load(db, ctx, &saved)?;
     if stream.id != saved["id"].as_i64().unwrap_or(-1) {
@@ -236,7 +251,16 @@ pub(super) fn get(db: &Connection, ctx: &Context, input: &Value) -> Result<Value
         .as_i64()
         .ok_or_else(|| Error::internal("Invalid saved iterator"))?;
     let shard = required(&saved, "shard")?.to_owned();
-    let (mut result, position) = read(db, ctx, &stream, &shard, after, limit, 10 * 1024 * 1024)?;
+    let (mut result, position) = read_prepared(
+        db,
+        ctx,
+        &stream,
+        &shard,
+        after,
+        limit,
+        10 * 1024 * 1024,
+        decryption,
+    )?;
     saved["after"] = json!(position);
     result["NextShardIterator"] = if result.get("ChildShards").is_some() {
         Value::Null
@@ -246,7 +270,7 @@ pub(super) fn get(db: &Connection, ctx: &Context, input: &Value) -> Result<Value
     Ok(result)
 }
 
-pub(super) fn read(
+pub(super) fn read_prepared(
     db: &Connection,
     ctx: &Context,
     stream: &Stream,
@@ -254,6 +278,7 @@ pub(super) fn read(
     after: i64,
     limit: u64,
     max_bytes: usize,
+    decryption: Option<&encryption::Decryption>,
 ) -> Result<(Value, i64), Error> {
     let cutoff = now() - stream.doc["RetentionPeriodHours"].as_f64().unwrap_or(24.0) * 3600.0;
     db.execute(
@@ -270,7 +295,7 @@ pub(super) fn read(
         let data: Vec<u8> = row.get(2)?;
         let key: String = row.get(1)?;
         let kms_key: Option<String> = row.get(4)?;
-        let data = decrypt_record(
+        let data = encryption::decrypt_prepared(
             db,
             ctx,
             required(&stream.doc, "StreamARN")?,
@@ -279,6 +304,7 @@ pub(super) fn read(
             &key,
             data,
             kms_key.as_deref(),
+            decryption,
         )?;
         size += data.len() + key.len();
         if size > max_bytes && !records.is_empty() {
