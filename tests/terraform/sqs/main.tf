@@ -13,6 +13,11 @@ variable "endpoint" {
   default = "http://127.0.0.1:4566"
 }
 
+variable "kms_endpoint" {
+  type    = string
+  default = ""
+}
+
 provider "aws" {
   region                      = "us-east-1"
   access_key                  = "test"
@@ -24,7 +29,7 @@ provider "aws" {
     ec2   = var.endpoint
     kafka = var.endpoint
     sqs   = var.endpoint
-    kms   = var.endpoint
+    kms   = var.kms_endpoint == "" ? var.endpoint : var.kms_endpoint
     sts   = var.endpoint
   }
   default_tags {
@@ -98,7 +103,7 @@ resource "aws_sqs_queue_policy" "jobs" {
 
 data "aws_sqs_queues" "application" {
   queue_name_prefix = "rust-terraform-"
-  depends_on = [aws_sqs_queue.jobs, aws_sqs_queue.dead_letter, aws_sqs_queue.default_kms]
+  depends_on        = [aws_sqs_queue.jobs, aws_sqs_queue.dead_letter, aws_sqs_queue.default_kms]
 }
 
 output "discovered_queue_urls" {

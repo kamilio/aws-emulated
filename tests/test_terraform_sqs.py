@@ -9,20 +9,33 @@ import boto3
 import pytest
 import requests
 from test_sqs_redrive import wait_task
+from test_stepfunctions_discovered_events import status_services
 
 
-@pytest.mark.parametrize("kms_encryption", [False, True], ids=["managed", "kms"])
-def test_terraform_queue_encryption_import_redrive_updates_and_restart(emulator, tmp_path, kms_encryption):
+@pytest.mark.parametrize("mode", ["managed", "kms", "independent-kms"])
+@pytest.mark.parametrize("version", ["5.100.0", "6.74.0"])
+def test_terraform_queue_encryption_import_redrive_updates_and_restart(emulator, status_services, tmp_path, monkeypatch, mode, version):
+    temporary=tmp_path.parent/'terraform-tmp';temporary.mkdir(exist_ok=True);monkeypatch.setenv('TMPDIR',str(temporary))
+    kms_encryption=mode!='managed'
+    independent=mode=='independent-kms'
     terraform = shutil.which("terraform") or str(Path(".tools/terraform").resolve())
     if not Path(terraform).is_file():
         pytest.skip("Terraform is required")
     binary = None if kms_encryption else os.environ.get("AWS_MOCK_SQS_BINARY")
-    process, endpoint, database = emulator(executable=binary)
-    if kms_encryption and "kms" not in requests.get(endpoint + "/health", timeout=5).json()["services"]:
+    if independent:
+        key_process,key_endpoint,_=status_services('kms')
+        process,endpoint,database=status_services('sqs')
+    else:
+        process, endpoint, database = emulator(executable=binary)
+        key_endpoint=endpoint
+    if kms_encryption and not independent and "kms" not in requests.get(endpoint + "/health", timeout=5).json()["services"]:
         pytest.skip("KMS feature is required")
     sqs = boto3.client("sqs", endpoint_url=endpoint, aws_access_key_id="test", aws_secret_access_key="test", region_name="us-east-1")
     work = tmp_path / "terraform"
     shutil.copytree("tests/terraform/sqs", work, ignore=shutil.ignore_patterns(".terraform", "terraform.tfstate*"))
+
+    config=work/'main.tf';config.write_text(config.read_text().replace('= 6.70.0','= '+version))
+    shutil.copyfile(f'tests/terraform/provider-compatibility/{version}.lock.hcl',work/'.terraform.lock.hcl')
 
     def run(*arguments):
         result = subprocess.run([terraform, *arguments, "-input=false", "-no-color"], cwd=work, capture_output=True, text=True, timeout=120)
@@ -30,7 +43,7 @@ def test_terraform_queue_encryption_import_redrive_updates_and_restart(emulator,
         return result.stdout + result.stderr
 
     run("init", "-lockfile=readonly")
-    variables = ["-var=endpoint=" + endpoint, "-var=enable_kms=" + str(kms_encryption).lower()]
+    variables = ["-var=endpoint=" + endpoint, "-var=enable_kms=" + str(kms_encryption).lower(),"-var=kms_endpoint="+key_endpoint]
     run("apply", "-auto-approve", *variables)
     assert "No changes" in run("plan", "-detailed-exitcode", *variables)
     outputs = json.loads(subprocess.check_output([terraform, "output", "-json"], cwd=work))
@@ -67,7 +80,10 @@ def test_terraform_queue_encryption_import_redrive_updates_and_restart(emulator,
         assert all(body != "terraform encrypted traffic" and encryption for body, encryption in rows)
     process.kill()
     process.wait(timeout=10)
-    emulator(executable=binary)
+    if independent:
+        key_process.kill();key_process.wait(timeout=10)
+        status_services('kms');status_services('sqs')
+    else: emulator(executable=binary)
     assert "No changes" in run("plan", "-detailed-exitcode", *variables)
     variables += ["-var=visibility=45", "-var=key_reuse_seconds=600"]
     run("apply", "-auto-approve", *variables)
