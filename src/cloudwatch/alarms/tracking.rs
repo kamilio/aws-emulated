@@ -8,8 +8,7 @@ fn scoped(ctx: &Context, arn: &str) -> Result<(), Error> {
         ctx.account
     );
     if !arn.starts_with(&prefix)
-        || !arn.contains(":autoScalingGroupName/")
-        || !arn.contains(":policyName/")
+        || super::scaling_policy::resource(arn).is_none()
     {
         return Err(invalid("Invalid scoped Auto Scaling policy ARN"));
     }
@@ -85,6 +84,7 @@ fn put(db: &Connection, ctx: &Context, arn: &str, input: &Value) -> Result<Value
     if db.query_row("SELECT EXISTS(SELECT 1 FROM cloudwatch_deleted_scaling_policies WHERE account=?1 AND region=?2 AND policy=?3)",params![ctx.account,ctx.region,arn],|r|r.get::<_,bool>(0))? {
         return Err(Error::new("ResourceContention","The scaling policy was deleted"));
     }
+    let column = if super::scaling_policy::resource(arn).expect("scoped ARN").0 { "remote_applicationautoscaling" } else { "remote_autoscaling" };
     let desired = input["Alarms"]
         .as_array()
         .filter(|a| a.len() <= 2)
@@ -134,11 +134,11 @@ fn put(db: &Connection, ctx: &Context, arn: &str, input: &Value) -> Result<Value
         let name = required(alarm, "AlarmName")?;
         put_bound(db, ctx, alarm, true)?;
         // Explicit remote ownership survives adding local Auto Scaling later.
-        db.execute("UPDATE cloudwatch_alarms SET remote_autoscaling=1 WHERE account=?1 AND region=?2 AND name=?3",params![ctx.account,ctx.region,name])?;
+        db.execute(&format!("UPDATE cloudwatch_alarms SET {column}=1 WHERE account=?1 AND region=?2 AND name=?3"),params![ctx.account,ctx.region,name])?;
         db.execute("INSERT INTO cloudwatch_remote_tracking_alarms(account,region,name,policy,direction,revision) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(account,region,name) DO UPDATE SET policy=excluded.policy,direction=excluded.direction,revision=excluded.revision",params![ctx.account,ctx.region,name,arn,required(entry,"Direction")?,required(input,"UpdateId")?])?;
         result.push(json!({"AlarmName":name,"AlarmARN":load(db,ctx,name)?["AlarmArn"]}));
     }
-    db.execute("DELETE FROM cloudwatch_alarm_actions WHERE remote_autoscaling=1 AND account=?1 AND region=?2 AND target=?3",params![ctx.account,ctx.region,arn])?;
+    db.execute(&format!("DELETE FROM cloudwatch_alarm_actions WHERE {column}=1 AND account=?1 AND region=?2 AND target=?3"),params![ctx.account,ctx.region,arn])?;
     Ok(json!(result))
 }
 

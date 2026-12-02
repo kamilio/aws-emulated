@@ -690,7 +690,7 @@ fn enqueue(
             // Scaling actions retain evaluated datapoints without changing SNS's wire payload.
             let payload = if scaling {
                 let mut payload=json!({"Alarm":alarm,"EventId":event});
-                if remote_autoscaling {
+                if remote_autoscaling || remote_applicationautoscaling {
                     let revision:Option<String>=db.query_row("SELECT revision FROM cloudwatch_remote_tracking_alarms WHERE account=?1 AND region=?2 AND name=?3 AND policy=?4",params![ctx.account,ctx.region,name,target],|r|r.get(0)).optional()?;
                     if let Some(revision)=revision.filter(|v|!v.is_empty()) { payload["TrackingRevision"]=json!(revision); }
                 }
@@ -958,6 +958,7 @@ fn deliver(db: &Connection) -> Result<(), Error> {
                     &serde_json::from_str(&message)?,
                     &batch,
                     false,
+                    None,
                 )
             }
             #[cfg(not(feature = "applicationautoscaling"))]

@@ -1,6 +1,5 @@
 mod execution;
-#[cfg(feature = "cloudwatch")]
-mod tracking;
+pub(super) mod tracking;
 use super::*;
 pub(crate) use execution::execute_policy;
 
@@ -200,7 +199,7 @@ pub(super) fn handle(
     let policy_name = required(input, "PolicyName")?;
     name(policy_name)?;
     load(db, ctx, resource)?;
-    let previous: Option<String> = db.query_row("SELECT document FROM application_scaling_policies WHERE account=?1 AND region=?2 AND resource=?3 AND name=?4",params![ctx.account,ctx.region,resource,policy_name],|r|r.get(0)).optional()?;
+    let previous: Option<String> = db.query_row("SELECT document FROM application_scaling_policies WHERE account=?1 AND region=?2 AND resource=?3 AND name=?4 UNION ALL SELECT document FROM application_scaling_alarm_updates WHERE account=?1 AND region=?2 AND resource=?3 AND name=?4 LIMIT 1",params![ctx.account,ctx.region,resource,policy_name],|r|r.get(0)).optional()?;
     if action == "DeleteScalingPolicy" {
         if previous.is_none() {
             return Err(Error::new(
@@ -213,9 +212,13 @@ pub(super) fn handle(
         db.execute("DELETE FROM application_scaling_policies WHERE account=?1 AND region=?2 AND resource=?3 AND name=?4",params![ctx.account,ctx.region,resource,policy_name])?;
         return Ok(json!({}));
     }
+    if db.query_row("SELECT EXISTS(SELECT 1 FROM application_scaling_alarm_updates WHERE account=?1 AND region=?2 AND resource=?3)",params![ctx.account,ctx.region,resource],|r|r.get::<_,bool>(0))? {
+        return Err(Error::new("ResourceContention","A target tracking policy update is pending"));
+    }
     if input.get("PredictiveScalingPolicyConfiguration").is_some() {
         return Err(Error::unsupported("Predictive scaling"));
     }
+    let existed = previous.is_some();
     let mut document: Value = match previous {
         Some(previous) => serde_json::from_str(&previous)?,
         None => {
@@ -264,17 +267,10 @@ pub(super) fn handle(
         if input.get("StepScalingPolicyConfiguration").is_some() {
             return Err(invalid("Step configuration requires StepScaling"));
         }
-        #[cfg(not(feature = "cloudwatch"))]
-        return Err(Error::unsupported(
-            "Target tracking requires the CloudWatch module",
-        ));
-        #[cfg(feature = "cloudwatch")]
-        {
-            document["TargetTrackingScalingPolicyConfiguration"] = tracking::configuration(
-                document.get("TargetTrackingScalingPolicyConfiguration"),
-                input.get("TargetTrackingScalingPolicyConfiguration"),
-            )?;
-        }
+        document["TargetTrackingScalingPolicyConfiguration"] = tracking::configuration(
+            document.get("TargetTrackingScalingPolicyConfiguration"),
+            input.get("TargetTrackingScalingPolicyConfiguration"),
+        )?;
     }
     let arn = required(&document, "PolicyARN")?;
     let local: bool = db.query_row(
@@ -282,11 +278,20 @@ pub(super) fn handle(
         [],
         |r| r.get(0),
     )?;
-    let remote = db.query_row("SELECT remote_cloudwatch FROM application_scaling_policies WHERE account=?1 AND region=?2 AND arn=?3",params![ctx.account,ctx.region,arn],|r|r.get::<_,bool>(0)).optional()?.unwrap_or(false) || (discovery && !local);
-    if remote && policy_type == "TargetTrackingScaling" {
-        return Err(Error::unsupported(
-            "Independent target tracking alarm management",
-        ));
+    // Keep all newly created policies for a remotely tracked resource on the same
+    // alarm owner after a module upgrade; scale-in requires all their measurements.
+    let resource_remote: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM application_scaling_policies WHERE account=?1 AND region=?2 AND resource=?3 AND remote_cloudwatch=1)",params![ctx.account,ctx.region,resource],|r|r.get(0))?;
+    let remote = db.query_row("SELECT remote_cloudwatch FROM application_scaling_policies WHERE account=?1 AND region=?2 AND arn=?3",params![ctx.account,ctx.region,arn],|r|r.get::<_,bool>(0)).optional()?.unwrap_or(false) || (discovery && !local) || (!existed && resource_remote);
+    if policy_type == "TargetTrackingScaling" {
+        tracking::validate(db, ctx, &document)?;
+        if remote {
+            if !discovery { return Err(Error::unsupported("Target tracking requires discovered CloudWatch")); }
+            let token = uuid::Uuid::new_v4().to_string();
+            db.execute("INSERT INTO application_scaling_alarm_updates(account,region,resource,name,policy,token,document) VALUES(?1,?2,?3,?4,?5,?6,?7)",params![ctx.account,ctx.region,resource,policy_name,arn,token,document.to_string()])?;
+            return Ok(json!({"PolicyARN":arn,"_AlarmUpdate":token}));
+        }
+        #[cfg(not(feature = "cloudwatch"))]
+        return Err(Error::unsupported("Target tracking requires the CloudWatch module"));
     }
     db.execute("INSERT INTO application_scaling_policies(account,region,resource,name,arn,document) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(account,region,resource,name) DO UPDATE SET document=excluded.document",params![ctx.account,ctx.region,resource,policy_name,arn,document.to_string()])?;
     db.execute("UPDATE application_scaling_policies SET remote_cloudwatch=?4 WHERE account=?1 AND region=?2 AND arn=?3",params![ctx.account,ctx.region,arn,remote])?;
@@ -300,7 +305,9 @@ pub(super) fn handle(
 fn remove_actions(db: &Connection, ctx: &Context, arns: &[String]) -> Result<(), Error> {
     let mut local_arns = Vec::new();
     for arn in arns {
-        if db.query_row("SELECT remote_cloudwatch FROM application_scaling_policies WHERE account=?1 AND region=?2 AND arn=?3",params![ctx.account,ctx.region,arn],|r|r.get::<_,bool>(0)).optional()?.unwrap_or(false) {
+        let pending: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM application_scaling_alarm_updates WHERE account=?1 AND region=?2 AND policy=?3)",params![ctx.account,ctx.region,arn],|r|r.get(0))?;
+        db.execute("DELETE FROM application_scaling_alarm_updates WHERE account=?1 AND region=?2 AND policy=?3",params![ctx.account,ctx.region,arn])?;
+        if pending || db.query_row("SELECT remote_cloudwatch FROM application_scaling_policies WHERE account=?1 AND region=?2 AND arn=?3",params![ctx.account,ctx.region,arn],|r|r.get::<_,bool>(0)).optional()?.unwrap_or(false) {
             db.execute("INSERT OR IGNORE INTO application_scaling_alarm_cleanup(account,region,policy) VALUES(?1,?2,?3)",params![ctx.account,ctx.region,arn])?;
         } else { local_arns.push(arn.clone()); }
     }
@@ -353,7 +360,7 @@ pub(super) fn remove_target_actions(
     ctx: &Context,
     resource: &str,
 ) -> Result<(), Error> {
-    let mut stmt = db.prepare("SELECT arn FROM application_scaling_policies WHERE account=?1 AND region=?2 AND resource=?3")?;
+    let mut stmt = db.prepare("SELECT arn FROM application_scaling_policies WHERE account=?1 AND region=?2 AND resource=?3 UNION SELECT policy FROM application_scaling_alarm_updates WHERE account=?1 AND region=?2 AND resource=?3")?;
     let arns = stmt
         .query_map(params![ctx.account, ctx.region, resource], |r| {
             r.get::<_, String>(0)

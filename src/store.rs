@@ -68,6 +68,17 @@ impl Store {
         #[cfg(feature = "applicationautoscaling")]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS application_scaling_alarm_receipts(account TEXT NOT NULL,region TEXT NOT NULL,id TEXT NOT NULL,batch TEXT NOT NULL,document TEXT NOT NULL,PRIMARY KEY(account,region,id));
             CREATE TABLE IF NOT EXISTS application_scaling_alarm_cleanup(account TEXT NOT NULL,region TEXT NOT NULL,policy TEXT NOT NULL,PRIMARY KEY(account,region,policy));")?;
+        #[cfg(feature = "applicationautoscaling")]
+        connection.execute_batch("CREATE TABLE IF NOT EXISTS application_scaling_alarm_updates (
+            account TEXT NOT NULL,region TEXT NOT NULL,resource TEXT NOT NULL,name TEXT NOT NULL,
+            policy TEXT NOT NULL,token TEXT NOT NULL,document TEXT NOT NULL,
+            PRIMARY KEY(account,region,resource),UNIQUE(token),
+            FOREIGN KEY(account,region,resource) REFERENCES application_scaling_targets(account,region,resource) ON DELETE CASCADE
+        );")?;
+        #[cfg(feature = "applicationautoscaling")]
+        if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('application_scaling_policies') WHERE name='cloudwatch_revision')", [], |r|r.get::<_,bool>(0))? {
+            connection.execute("ALTER TABLE application_scaling_policies ADD COLUMN cloudwatch_revision TEXT NOT NULL DEFAULT ''", [])?;
+        }
         #[cfg(all(feature = "applicationautoscaling", feature = "cloudwatch"))]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS application_scaling_alarms(account TEXT NOT NULL,region TEXT NOT NULL,name TEXT NOT NULL,policy TEXT NOT NULL,direction TEXT NOT NULL,PRIMARY KEY(account,region,name),UNIQUE(policy,direction),FOREIGN KEY(policy) REFERENCES application_scaling_policies(arn) ON DELETE CASCADE,FOREIGN KEY(account,region,name) REFERENCES cloudwatch_alarms(account,region,name) ON DELETE CASCADE);")?;
         #[cfg(feature = "msk")]

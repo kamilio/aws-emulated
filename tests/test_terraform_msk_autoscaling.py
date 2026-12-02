@@ -10,16 +10,27 @@ import time
 import pytest
 
 from test_iam_service_linked import client
+from test_discovered_logs import services, until
+from test_service_discovery import publish
 from test_msk_autoscaling import scope, volume, wait
 from test_msk_configuration_updates import broker_state, send
 from test_msk_tls import active, kafka_roundtrip, settings
 
 
 @pytest.mark.parametrize('version', ['6.70.0', '6.74.0'])
-def test_published_module_storage_autoscaling_import_update_restart_destroy(emulator, tmp_path, version):
+@pytest.mark.parametrize('independent',[False,True],ids=['combined','independent'])
+def test_published_module_storage_autoscaling_import_update_restart_destroy(emulator, tmp_path, version, independent, services):
     binary = os.environ.get('AWS_MOCK_MSK_SCALING_BINARY')
-    process, endpoint, database = emulator(executable=binary)
+    arguments=[]
+    if independent:
+        cp,ce,cd=services('cloudwatch')
+        arguments=['--service-endpoints',str(tmp_path/'endpoints.json')]
+    process, endpoint, database = emulator(*arguments,executable=binary)
+    if independent:
+        services.endpoints.update({'application-autoscaling':endpoint,'kafka':endpoint,'ec2':endpoint})
+        publish(tmp_path,services.endpoints)
     kafka, scaling, cw = [client(endpoint, service) for service in ['kafka', 'application-autoscaling', 'cloudwatch']]
+    if independent:cw=client(ce,'cloudwatch')
     terraform = str(Path('.tools/terraform').resolve())
     work = tmp_path / 'terraform'
     shutil.copytree('tests/terraform/msk-module', work, ignore=shutil.ignore_patterns('.terraform', 'terraform.tfstate*'))
@@ -49,7 +60,7 @@ def test_published_module_storage_autoscaling_import_update_restart_destroy(emul
     assert target['ResourceId'] == arn and target['MaxCapacity'] == 30
     assert scaling.list_tags_for_resource(ResourceARN=target['ScalableTargetARN'])['Tags'] == {'Environment': 'development', 'ManagedBy': 'Terraform'}
     cw.put_metric_data(Namespace='AWS/Kafka', MetricData=[{'MetricName': 'KafkaDataLogsDiskUsed',
-        'Dimensions': [{'Name': 'Cluster Name', 'Value': 'kafka-module'}], 'Value': 10000,
+        'Dimensions': [{'Name': 'Cluster Name', 'Value': 'kafka-module'}], 'Value': 10000, 'Unit': 'Percent',
         'Timestamp': dt.datetime.fromtimestamp(int(time.time() // 60) * 60 - 60, dt.timezone.utc)}])
     wait(lambda: volume(kafka, arn) == 20)
     assert broker_state(database) == before
@@ -68,7 +79,10 @@ def test_published_module_storage_autoscaling_import_update_restart_destroy(emul
     assert 'No changes' in run('plan', '-detailed-exitcode')
     assert scaling.list_tags_for_resource(ResourceARN=target['ScalableTargetARN'])['Tags']['Environment'] == 'staging'
     assert cw.describe_alarms()['MetricAlarms'][0]['Threshold'] == 60
-    process.kill(); process.wait(timeout=15); emulator(executable=binary); active(kafka, arn)
+    process.kill(); process.wait(timeout=15)
+    if independent:
+        cp.kill();cp.wait(timeout=15);services('cloudwatch')
+    emulator(executable=binary); active(kafka, arn)
     assert 'No changes' in run('plan', '-detailed-exitcode')
     assert volume(kafka, arn) == 20
     send(config, 'terraform-autoscale', b'after restart')
@@ -76,4 +90,4 @@ def test_published_module_storage_autoscaling_import_update_restart_destroy(emul
     assert kafka.list_clusters()['ClusterInfoList'] == []
     assert scaling.describe_scalable_targets(ServiceNamespace='kafka')['ScalableTargets'] == []
     assert scaling.describe_scaling_policies(ServiceNamespace='kafka')['ScalingPolicies'] == []
-    assert cw.describe_alarms()['MetricAlarms'] == []
+    until(lambda:not cw.describe_alarms()['MetricAlarms'])

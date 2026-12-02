@@ -31,6 +31,7 @@ pub(crate) fn execute_policy(
     event: &Value,
     batch: &str,
     remote: bool,
+    alarms: Option<&Value>,
 ) -> Result<(), Error> {
     let alarm = &event["Alarm"];
     let saved: Option<(String,String)> = db.query_row("SELECT document,movement FROM application_scaling_policies WHERE account=?1 AND region=?2 AND arn=?3",params![ctx.account,ctx.region,arn],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
@@ -47,17 +48,11 @@ pub(crate) fn execute_policy(
     let movement: Value = serde_json::from_str(&movement)?;
     let resource = required(&policy, "ResourceId")?;
     let target = load(db, ctx, resource)?;
-    #[cfg(feature = "cloudwatch")]
     if policy["ServiceNamespace"] == "kafka" {
-        return kafka_policy(db, ctx, &policy, &target, event, batch);
+        return kafka_policy(db, ctx, &policy, &target, event, batch, alarms);
     }
     let current = service(db, ctx, resource)?;
     let tracking = policy["PolicyType"] == "TargetTrackingScaling";
-    if tracking && remote {
-        return Err(Error::unsupported(
-            "Independent target tracking alarm execution",
-        ));
-    }
     let configuration = &policy[if tracking {
         "TargetTrackingScalingPolicyConfiguration"
     } else {
@@ -146,14 +141,7 @@ pub(crate) fn execute_policy(
     };
     let requested_capacity = |base| {
         if tracking {
-            #[cfg(feature = "cloudwatch")]
-            {
-                tracking::requested(db, ctx, &policy, alarm, base)
-            }
-            #[cfg(not(feature = "cloudwatch"))]
-            {
-                Err(Error::unsupported("Target tracking requires CloudWatch"))
-            }
+            tracking::requested(db, ctx, &policy, alarm, base, alarms)
         } else {
             Ok(Some(desired(configuration, base, adjustment)))
         }
@@ -236,7 +224,6 @@ pub(crate) fn execute_policy(
     Ok(())
 }
 
-#[cfg(feature = "cloudwatch")]
 fn kafka_policy(
     db: &Connection,
     ctx: &Context,
@@ -244,6 +231,7 @@ fn kafka_policy(
     target: &Value,
     event: &Value,
     batch: &str,
+    alarms: Option<&Value>,
 ) -> Result<(), Error> {
     let resource = required(policy, "ResourceId")?;
     let current = kafka::capacity(db, ctx, resource)?;
@@ -269,7 +257,7 @@ fn kafka_policy(
             "TargetServicePutResourceAsUnscalable",
         );
     }
-    let Some(requested) = tracking::requested(db, ctx, policy, &event["Alarm"], current)? else {
+    let Some(requested) = tracking::requested(db, ctx, policy, &event["Alarm"], current, alarms)? else {
         return skip(
             "The managed storage alarm is not breached",
             "AlreadyAtDesiredCapacity",

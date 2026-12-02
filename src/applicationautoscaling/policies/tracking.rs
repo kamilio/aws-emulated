@@ -154,7 +154,7 @@ pub(super) fn metric(resource: &str, configuration: &Value) -> Result<Value, Err
     Ok(metric)
 }
 
-pub(super) fn put_alarms(db: &Connection, ctx: &Context, policy: &Value) -> Result<(), Error> {
+pub(super) fn validate(db: &Connection, ctx: &Context, policy: &Value) -> Result<(), Error> {
     let configuration = &policy["TargetTrackingScalingPolicyConfiguration"];
     let arn = required(policy, "PolicyARN")?;
     let resource = required(policy, "ResourceId")?;
@@ -170,6 +170,16 @@ pub(super) fn put_alarms(db: &Connection, ctx: &Context, policy: &Value) -> Resu
             ));
         }
     }
+    Ok(())
+}
+
+#[cfg(any(feature = "cloudwatch", feature = "discovery"))]
+pub(crate) fn definitions(policy: &Value) -> Result<Value, Error> {
+    let configuration = &policy["TargetTrackingScalingPolicyConfiguration"];
+    let arn = required(policy, "PolicyARN")?;
+    let resource = required(policy, "ResourceId")?;
+    let metric = metric(resource, configuration)?;
+    let mut result = Vec::new();
     let id = arn
         .split(":scalingPolicy:")
         .nth(1)
@@ -187,34 +197,41 @@ pub(super) fn put_alarms(db: &Connection, ctx: &Context, policy: &Value) -> Resu
         if direction == "Low"
             && (configuration["DisableScaleIn"] == true || policy["ServiceNamespace"] == "kafka")
         {
-            let owned:bool = db.query_row("SELECT EXISTS(SELECT 1 FROM application_scaling_alarms WHERE account=?1 AND region=?2 AND name=?3 AND policy=?4)",params![ctx.account,ctx.region,name,arn],|r|r.get(0))?;
-            if owned {
-                crate::cloudwatch::alarms::handle(
-                    db,
-                    ctx,
-                    "DeleteAlarms",
-                    &json!({"AlarmNames":[name]}),
-                )?;
-            }
             continue;
-        }
-        let collision:bool = db.query_row("SELECT EXISTS(SELECT 1 FROM cloudwatch_alarms a WHERE a.account=?1 AND a.region=?2 AND a.name=?3 AND NOT EXISTS(SELECT 1 FROM application_scaling_alarms m WHERE m.account=a.account AND m.region=a.region AND m.name=a.name AND m.policy=?4))",params![ctx.account,ctx.region,name,arn],|r|r.get(0))?;
-        if collision {
-            return Err(invalid(
-                "A user alarm already uses the target tracking alarm name",
-            ));
         }
         let kafka = policy["ServiceNamespace"] == "kafka";
         let periods = if kafka { 1 } else { periods };
         let mut alarm = metric.clone();
         alarm.as_object_mut().expect("metric").extend(json!({"AlarmName":name,"AlarmDescription":format!("DO NOT EDIT OR DELETE. For TargetTrackingScaling policy {} of scalable target {resource}.",required(policy,"PolicyName")?),"Period":60,"EvaluationPeriods":periods,"Threshold":configuration["TargetValue"].as_f64().expect("target")*buffer,"ComparisonOperator":if kafka {"GreaterThanOrEqualToThreshold"} else if direction=="High" {"GreaterThanThreshold"} else {"LessThanThreshold"},"TreatMissingData":"missing","AlarmActions":[arn]}).as_object().expect("alarm").clone());
-        crate::cloudwatch::alarms::handle(db, ctx, "PutMetricAlarm", &alarm)?;
-        db.execute("INSERT INTO application_scaling_alarms(account,region,name,policy,direction) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(account,region,name) DO UPDATE SET policy=excluded.policy,direction=excluded.direction",params![ctx.account,ctx.region,name,arn,direction])?;
+        result.push(json!({"Direction":direction,"Alarm":alarm}));
     }
-    db.execute(
-        "DELETE FROM cloudwatch_alarm_actions WHERE account=?1 AND region=?2 AND target=?3",
-        params![ctx.account, ctx.region, arn],
-    )?;
+    Ok(json!(result))
+}
+
+#[cfg(feature = "cloudwatch")]
+pub(super) fn put_alarms(db: &Connection, ctx: &Context, policy: &Value) -> Result<(), Error> {
+    validate(db, ctx, policy)?;
+    let arn = required(policy, "PolicyARN")?;
+    let definitions = definitions(policy)?;
+    let desired = definitions.as_array().expect("alarm definitions");
+    let owned = {
+        let mut stmt = db.prepare("SELECT name FROM application_scaling_alarms WHERE account=?1 AND region=?2 AND policy=?3")?;
+        stmt.query_map(params![ctx.account,ctx.region,arn], |r|r.get::<_,String>(0))?.collect::<Result<Vec<_>,_>>()?
+    };
+    for name in owned {
+        if !desired.iter().any(|entry|entry["Alarm"]["AlarmName"]==name) {
+            crate::cloudwatch::alarms::handle(db,ctx,"DeleteAlarms",&json!({"AlarmNames":[name]}))?;
+        }
+    }
+    for entry in desired {
+        let alarm = &entry["Alarm"];
+        let name = required(alarm,"AlarmName")?;
+        let collision:bool = db.query_row("SELECT EXISTS(SELECT 1 FROM cloudwatch_alarms a WHERE a.account=?1 AND a.region=?2 AND a.name=?3 AND NOT EXISTS(SELECT 1 FROM application_scaling_alarms m WHERE m.account=a.account AND m.region=a.region AND m.name=a.name AND m.policy=?4))",params![ctx.account,ctx.region,name,arn],|r|r.get(0))?;
+        if collision { return Err(invalid("A user alarm already uses the target tracking alarm name")); }
+        crate::cloudwatch::alarms::handle(db,ctx,"PutMetricAlarm",alarm)?;
+        db.execute("INSERT INTO application_scaling_alarms(account,region,name,policy,direction) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(account,region,name) DO UPDATE SET policy=excluded.policy,direction=excluded.direction",params![ctx.account,ctx.region,name,arn,required(entry,"Direction")?])?;
+    }
+    db.execute("DELETE FROM cloudwatch_alarm_actions WHERE account=?1 AND region=?2 AND target=?3",params![ctx.account,ctx.region,arn])?;
     Ok(())
 }
 
@@ -244,12 +261,20 @@ fn alarm(
     ctx: &Context,
     policy: &Value,
     direction: &str,
+    remote: Option<&Value>,
 ) -> Result<Option<Value>, Error> {
-    let saved:Option<String> = db.query_row("SELECT a.document FROM cloudwatch_alarms a JOIN application_scaling_alarms m ON a.account=m.account AND a.region=m.region AND a.name=m.name WHERE m.account=?1 AND m.region=?2 AND m.policy=?3 AND m.direction=?4",params![ctx.account,ctx.region,required(policy,"PolicyARN")?,direction],|r|r.get(0)).optional()?;
-    let Some(saved) = saved else {
-        return Ok(None);
+    let arn = required(policy,"PolicyARN")?;
+    let binding: bool = db.query_row("SELECT remote_cloudwatch FROM application_scaling_policies WHERE account=?1 AND region=?2 AND arn=?3",params![ctx.account,ctx.region,arn],|r|r.get(0))?;
+    let alarm: Value = if binding {
+        let alarm = &remote.ok_or_else(||Error::unsupported("Target tracking requires discovered CloudWatch"))?[arn][direction];
+        if !alarm.is_object() { return Ok(None); }
+        alarm.clone()
+    } else {
+        if !db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='application_scaling_alarms')",[],|r|r.get::<_,bool>(0))? { return Ok(None); }
+        let saved:Option<String> = db.query_row("SELECT a.document FROM cloudwatch_alarms a JOIN application_scaling_alarms m ON a.account=m.account AND a.region=m.region AND a.name=m.name WHERE m.account=?1 AND m.region=?2 AND m.policy=?3 AND m.direction=?4",params![ctx.account,ctx.region,arn,direction],|r|r.get(0)).optional()?;
+        let Some(saved) = saved else { return Ok(None); };
+        serde_json::from_str(&saved)?
     };
-    let alarm: Value = serde_json::from_str(&saved)?;
     let configuration = &policy["TargetTrackingScalingPolicyConfiguration"];
     let expected = metric(required(policy, "ResourceId")?, configuration)?;
     let kafka = policy["ServiceNamespace"] == "kafka";
@@ -294,14 +319,15 @@ pub(super) fn requested(
     policy: &Value,
     event: &Value,
     base: u64,
+    remote: Option<&Value>,
 ) -> Result<Option<u64>, Error> {
-    let direction:Option<String>=db.query_row("SELECT direction FROM application_scaling_alarms WHERE account=?1 AND region=?2 AND name=?3 AND policy=?4",params![ctx.account,ctx.region,required(event,"AlarmName")?,required(policy,"PolicyARN")?],|r|r.get(0)).optional()?;
-    let Some(direction) = direction else {
-        return Ok(None);
-    };
-    let Some(current) = alarm(db, ctx, policy, &direction)? else {
-        return Ok(None);
-    };
+    let mut selected = None;
+    for direction in ["High","Low"] {
+        if let Some(current) = alarm(db,ctx,policy,direction,remote)? {
+            if current["AlarmName"] == event["AlarmName"] { selected=Some((direction,current)); break; }
+        }
+    }
+    let Some((direction,current)) = selected else { return Ok(None); };
     let Some(measured) = measurement(&current) else {
         return Ok(None);
     };
@@ -324,7 +350,7 @@ pub(super) fn requested(
         |r| r.get::<_, String>(0),
     )? {
         let other: Value = serde_json::from_str(&row?)?;
-        let Some(low) = alarm(db, ctx, &other, "Low")? else {
+        let Some(low) = alarm(db, ctx, &other, "Low", remote)? else {
             return Ok(None);
         };
         let Some(measured) = measurement(&low) else {

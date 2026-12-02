@@ -6,7 +6,10 @@ pub(crate) use policies::execute_policy;
 mod alarms;
 pub use alarms::execute as execute_alarm_actions;
 #[cfg(feature = "discovery")]
-pub use alarms::{cleanup as cleanup_alarms, handle as handle_discovered};
+pub use alarms::{
+    cleanup as cleanup_alarms, execute_discovered as execute_alarm_actions_discovered,
+    handle as handle_discovered, updates as update_alarms,
+};
 mod schedules;
 use crate::{Context, Error, Store};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};

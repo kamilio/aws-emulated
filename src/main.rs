@@ -532,6 +532,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             loop {
                 interval.tick().await;
                 let Some(app) = app.upgrade() else { break };
+                if let Err(error) = aws_mock::applicationautoscaling::update_alarms(&app.store, app.services.as_ref()).await {
+                    tracing::warn!(%error,"Application Auto Scaling alarm update will retry");
+                }
                 if let Err(error) = aws_mock::applicationautoscaling::cleanup_alarms(&app.store, app.services.as_ref()).await {
                     tracing::warn!(%error,"Application Auto Scaling alarm cleanup will retry");
                 }
@@ -1760,7 +1763,7 @@ async fn dispatch(
             app.services.as_ref(),
         ).await,
         #[cfg(feature = "applicationautoscaling")]
-        "AwsEmulatedApplicationAutoScaling" if request.action == "ExecuteAlarmActions" => aws_mock::applicationautoscaling::execute_alarm_actions(&app.store, &context, &request.input),
+        "AwsEmulatedApplicationAutoScaling" if request.action == "ExecuteAlarmActions" => aws_mock::applicationautoscaling::execute_alarm_actions_discovered(&app.store, app.services.as_ref(), &context, &request.input).await,
         #[cfg(feature = "ecs")]
         "ecs" => app.tasks.handle_discovered(&context, &request.action, &request.input).await,
         #[cfg(feature = "dynamodb")]

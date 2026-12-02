@@ -1,4 +1,5 @@
 import os
+import json
 import shutil
 import subprocess
 from pathlib import Path
@@ -14,14 +15,28 @@ from test_applicationautoscaling_schedule import wait
 from test_applicationautoscaling_policy import repeat
 from test_applicationautoscaling_policy_runtime import expire
 from test_applicationautoscaling_tracking import points, alarms
+from test_discovered_logs import services, until
+from test_service_discovery import publish
 
 pytestmark = pytest.mark.skipif(os.environ.get('AWS_MOCK_TEST_ECS') != '1', reason='Requires Docker and cached Python 3.11 Lambda image')
 
 
-def test_terraform_tracking_managed_alarms_real_scaling_import_update_restart_and_destroy(runtime, emulator, tmp_path):
+@pytest.mark.parametrize('version',['6.74.0','5.100.0'])
+@pytest.mark.parametrize('independent',[False,True],ids=['combined','independent'])
+def test_terraform_tracking_managed_alarms_real_scaling_import_update_restart_and_destroy(runtime, emulator, tmp_path, services, version, independent):
     process, endpoint, database, owner = runtime
-    ecs = client(endpoint, 'ecs'); api = client(endpoint, 'application-autoscaling'); cw = client(endpoint, 'cloudwatch')
+    cloudwatch_endpoint=endpoint;cloudwatch_database=database
+    if independent:
+        cp,cloudwatch_endpoint,cloudwatch_database=services('cloudwatch')
+        services.endpoints.update({'ecs':endpoint,'application-autoscaling':endpoint})
+        publish(tmp_path,services.endpoints)
+        process.terminate();process.wait(timeout=15)
+        process,_,_=emulator('--service-endpoints',str(tmp_path/'endpoints.json'),executable=os.environ.get('AWS_MOCK_ECS_BINARY'))
+    ecs = client(endpoint, 'ecs'); api = client(endpoint, 'application-autoscaling'); cw = client(cloudwatch_endpoint, 'cloudwatch')
     work = tmp_path/'terraform'; shutil.copytree('tests/terraform/applicationautoscaling-tracking', work)
+    main=work/'main.tf';main.write_text(main.read_text().replace('= 6.70.0','= '+version))
+    shutil.copyfile('tests/terraform/provider-compatibility/'+version+'.lock.hcl',work/'.terraform.lock.hcl')
+    if independent:(work/'endpoints.auto.tfvars.json').write_text(json.dumps({'service_endpoints':{'cloudwatch':cloudwatch_endpoint}}))
     terraform = str(Path('.tools/terraform').resolve())
     def run(*args):
         result = subprocess.run([terraform, args[0], '-input=false', '-no-color', *args[1:]], cwd=work,
@@ -40,14 +55,17 @@ def test_terraform_tracking_managed_alarms_real_scaling_import_update_restart_an
     variables += ['-var=target=25', '-var=disable_scale_in=true']
     run('apply', '-auto-approve', *variables)
     assert len(alarms(cw)) == 1 and alarms(cw)[0]['Threshold'] == 25
-    expire(database); repeat(database); wait(lambda: count(ecs) == 3); settled(ecs)
+    expire(database); repeat(cloudwatch_database); wait(lambda: count(ecs) == 3); settled(ecs)
     assert len(running(ecs)) == 3
     before = {v['taskArn']: v['containers'][0]['runtimeId'] for v in running(ecs)}
-    process.kill(); process.wait(timeout=15); emulator(executable=os.environ.get('AWS_MOCK_ECS_BINARY'))
+    process.kill(); process.wait(timeout=15)
+    if independent:
+        cp.kill();cp.wait(timeout=15);services('cloudwatch')
+    emulator(executable=os.environ.get('AWS_MOCK_ECS_BINARY'))
     settled(ecs)
     assert {v['taskArn']: v['containers'][0]['runtimeId'] for v in running(ecs)} == before
     assert 'No changes' in run('plan', '-detailed-exitcode', *variables)
     run('destroy', '-auto-approve', *variables)
     empty(owner)
     assert api.describe_scaling_policies(ServiceNamespace='ecs')['ScalingPolicies'] == []
-    assert alarms(cw) == []
+    until(lambda:not alarms(cw))

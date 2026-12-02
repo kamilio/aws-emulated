@@ -15,6 +15,8 @@ from test_ecs_runtime import runtime, docker, empty
 from test_ecs_service_runtime import running
 from test_ecs_services import settled
 from test_iam_service_linked import client
+from test_discovered_logs import services
+from test_service_discovery import publish
 
 pytestmark = pytest.mark.skipif(os.environ.get('AWS_MOCK_TEST_ECS') != '1', reason='Requires Docker and cached Python 3.11 Lambda image')
 
@@ -78,10 +80,18 @@ def test_real_tasks_multiple_tracking_policies_agreement_rounding_cooldowns_and_
     ecs.delete_service(cluster='app', service='web', force=True); settled(ecs, inactive=True); empty(owner)
 
 
-def test_predefined_memory_metric_scales_from_real_container_load_over_three_minutes(runtime):
+@pytest.mark.parametrize('independent',[False,True],ids=['combined','independent'])
+def test_predefined_memory_metric_scales_from_real_container_load_over_three_minutes(runtime,emulator,services,tmp_path,independent):
     from test_ecs_metrics import service as workload
-    _, endpoint, _, owner = runtime
-    ecs = client(endpoint, 'ecs'); api = client(endpoint, 'application-autoscaling'); cw = client(endpoint, 'cloudwatch')
+    process, endpoint, _, owner = runtime
+    cloudwatch_endpoint=endpoint
+    if independent:
+        _,cloudwatch_endpoint,_=services('cloudwatch')
+        services.endpoints.update({'ecs':endpoint,'application-autoscaling':endpoint})
+        publish(tmp_path,services.endpoints)
+        process.terminate();process.wait(timeout=15)
+        emulator('--service-endpoints',str(tmp_path/'endpoints.json'),executable=os.environ.get('AWS_MOCK_ECS_BINARY'))
+    ecs = client(endpoint, 'ecs'); api = client(endpoint, 'application-autoscaling'); cw = client(cloudwatch_endpoint, 'cloudwatch')
     native = workload(ecs)
     api.register_scalable_target(**SCOPE, MinCapacity=1, MaxCapacity=2)
     arn = tracking(api, TargetValue=20, DisableScaleIn=True,
