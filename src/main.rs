@@ -725,10 +725,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let Some(app) = app.upgrade() else {
                     break;
                 };
-                #[cfg(any(feature="kinesis", feature="ecs"))]
                 let result=aws_mock::scheduler::tick_discovered(&app.store,&app.endpoint,app.services.as_ref(),#[cfg(feature="ecs")] &app.tasks).await;
-                #[cfg(not(any(feature="kinesis", feature="ecs")))]
-                let result=aws_mock::scheduler::tick(&app.store,&app.endpoint,#[cfg(feature="ecs")] &app.tasks);
                 match result {
                     #[cfg(feature = "sqs")]
                     Ok(count) if count > 0 => app.messages.notify_waiters(),

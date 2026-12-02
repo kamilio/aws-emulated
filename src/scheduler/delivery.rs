@@ -1,3 +1,6 @@
+#[cfg(feature = "discovery")]
+mod discovered;
+
 use super::*;
 use chrono::{DateTime, SecondsFormat, Utc};
 
@@ -148,6 +151,55 @@ pub(super) fn validate_target(ctx: &Context, target: &Value) -> Result<(), Error
     }
     Ok(())
 }
+// Bind at configuration time. Catalogs retained after a module is removed still
+// own their resources; adding a module must not redirect saved remote schedules.
+pub(super) fn sources(
+    db: &Connection,
+    ctx: &Context,
+    document: &Value,
+    previous: Option<&Value>,
+) -> Result<(String, String), Error> {
+    let saved: Option<(String, String)> = db
+        .query_row(
+            "SELECT target_source,dead_letter_source FROM scheduler_schedules WHERE arn=?1",
+            [required(document, "Arn")?],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let owns = |table: &str| {
+        db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+            [table],
+            |r| r.get::<_, bool>(0),
+        )
+        .map_err(Error::from)
+    };
+    let target = service(ctx, required(&document["Target"], "Arn")?)?;
+    let same_service = previous
+        .and_then(|p| p["Target"]["Arn"].as_str())
+        .is_some_and(|arn| service(ctx, arn).ok() == Some(target));
+    let target_source = if same_service {
+        saved.as_ref().expect("existing schedule").0.clone()
+    } else if target == "ecs" && !owns("ecs_clusters")? {
+        "ecs".into()
+    } else {
+        "local".into()
+    };
+    let dead_letter_source = if document["Target"]["DeadLetterConfig"]["Arn"]
+        .as_str()
+        .is_none()
+    {
+        "local".into()
+    } else if previous.is_some_and(|p| p["Target"]["DeadLetterConfig"]["Arn"].as_str().is_some()) {
+        saved.as_ref().expect("existing schedule").1.clone()
+    } else if !owns("queues")? {
+        "sqs".into()
+    } else {
+        "local".into()
+    };
+    Ok((target_source, dead_letter_source))
+}
+
 fn service_for_queue(ctx: &Context, arn: &str) -> Result<(), Error> {
     if service(ctx, arn)? != "sqs" {
         return Err(invalid("Expected SQS queue ARN"));
@@ -392,7 +444,7 @@ fn accept_due(store: &Store) -> Result<Vec<PendingDelivery>, Error> {
         };
         let available = clock + delay as f64;
         let next = timing::next(&document, due, clock)?;
-        tx.execute("INSERT INTO scheduler_deliveries(id,schedule,document,scheduled,created,available) VALUES(?1,?2,?3,?4,?5,?6)",params![id,required(&document,"Arn")?,raw,due,available,available])?;
+        tx.execute("INSERT INTO scheduler_deliveries(id,schedule,document,scheduled,created,available,target_source,dead_letter_source) SELECT ?1,?2,?3,?4,?5,?6,target_source,dead_letter_source FROM scheduler_schedules WHERE arn=?2",params![id,required(&document,"Arn")?,raw,due,available,available])?;
         tx.execute(
             "UPDATE scheduler_schedules SET due=?2,completed=?3 WHERE arn=?1",
             params![required(&document, "Arn")?, next, next.is_none()],
@@ -436,10 +488,8 @@ fn deliver_one(
     row: PendingDelivery,
     endpoint: &str,
     #[cfg(feature = "ecs")] tasks: &crate::ecs::Tasks,
-    #[cfg(all(any(feature = "kinesis", feature = "ecs"), feature = "discovery"))] mut prepared: Option<(
-        String,
-        Result<Option<PreparedDelivery>, Error>,
-    )>,
+    #[cfg(all(any(feature = "kinesis", feature = "ecs"), feature = "discovery"))]
+    mut prepared: Option<(String, Result<Option<PreparedDelivery>, Error>)>,
 ) -> Result<usize, Error> {
     let (id, account, region, raw, scheduled, created, attempts, terminal) = row;
     let mut db = store.lock()?;
@@ -451,6 +501,11 @@ fn deliver_one(
     )? {
         return Ok(0);
     }
+    let (target_source, dead_letter_source): (String, String) = tx.query_row(
+        "SELECT target_source,dead_letter_source FROM scheduler_deliveries WHERE id=?1",
+        [&id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
     let clock = now();
     let mut count = 0;
     let mut ctx = context(account, region);
@@ -478,6 +533,11 @@ fn deliver_one(
                 "EventAgeExceeded",
                 "Event exceeded MaximumEventAgeInSeconds",
             ))
+        } else if target_source != "local" {
+            Err(Error::new(
+                "ServiceDisabled",
+                "Independent Scheduler targets require discovered delivery",
+            ))
         } else {
             let local = || {
                 send(
@@ -498,7 +558,16 @@ fn deliver_one(
                                 #[cfg(feature = "kinesis")]
                                 PreparedDelivery::Kinesis(p) => p.commit(&tx, &ctx).map(|_| ()),
                                 #[cfg(feature = "ecs")]
-                                PreparedDelivery::Ecs(p) => tasks.request_prepared(&tx, &ctx, "RunTask", &request, false, Some(&p)).map(|_| ()),
+                                PreparedDelivery::Ecs(p) => tasks
+                                    .request_prepared(
+                                        &tx,
+                                        &ctx,
+                                        "RunTask",
+                                        &request,
+                                        false,
+                                        Some(&p),
+                                    )
+                                    .map(|_| ()),
                             }
                         } else {
                             local()
@@ -547,7 +616,15 @@ fn deliver_one(
     }
     let terminal = terminal.expect("exhausted delivery");
     tx.execute_batch("SAVEPOINT scheduler_deadletter")?;
-    match dead_letter(&tx, target, &terminal) {
+    let result = if dead_letter_source == "local" {
+        dead_letter(&tx, target, &terminal)
+    } else {
+        Err(Error::new(
+            "ServiceDisabled",
+            "Independent Scheduler dead letters require discovered delivery",
+        ))
+    };
+    match result {
         Ok(()) => {
             tx.execute_batch("RELEASE scheduler_deadletter")?;
             tx.execute("DELETE FROM scheduler_deliveries WHERE id=?1", [&id])?;
@@ -583,42 +660,63 @@ pub fn tick(
     Ok(count)
 }
 
-#[cfg(all(any(feature = "kinesis", feature = "ecs"), feature = "discovery"))]
+#[cfg(feature = "discovery")]
 pub async fn tick_discovered(
     store: &Store,
     endpoint: &str,
     services: Option<&crate::discovery::Discovery>,
     #[cfg(feature = "ecs")] tasks: &crate::ecs::Tasks,
 ) -> Result<usize, Error> {
-    #[cfg(not(feature = "kinesis"))]
-    let _ = services;
     let mut count = 0;
     for row in accept_due(store)? {
-        let mut ctx = context(row.1.clone(), row.2.clone());
-        ctx.endpoint = endpoint.to_owned();
-        let document: Value = serde_json::from_str(&row.3)?;
-        let target = &document["Target"];
-        let prepared = if row.7.is_none() {
-            let execution = uuid::Uuid::new_v4().simple().to_string()[..16].to_owned();
-            let prepared = async {
-                let payload = payload(&ctx, &document, &row.0, row.4, row.6 + 1, &execution)?;
-                let request = request(&ctx, target, &payload)?;
-                match service(&ctx, required(target, "Arn")?)? {
-                    #[cfg(feature = "kinesis")]
-                    "kinesis" => crate::kinesis::discovered::prepare_put(store, &ctx, "PutRecord", &request, services).await.map(|p|p.map(PreparedDelivery::Kinesis)),
-                    #[cfg(feature = "ecs")]
-                    "ecs" => tasks.prepare_run(&ctx, &request).await.map(|p|p.map(PreparedDelivery::Ecs)),
-                    _ => Ok(None),
+        if let Some(delivered) = discovered::deliver(store, &row, services).await? {
+            count += delivered;
+            continue;
+        }
+        #[cfg(any(feature = "kinesis", feature = "ecs"))]
+        let prepared = {
+            let mut ctx = context(row.1.clone(), row.2.clone());
+            ctx.endpoint = endpoint.to_owned();
+            let document: Value = serde_json::from_str(&row.3)?;
+            let target = &document["Target"];
+            let prepared = if row.7.is_none() {
+                let execution = uuid::Uuid::new_v4().simple().to_string()[..16].to_owned();
+                let prepared = async {
+                    let payload = payload(&ctx, &document, &row.0, row.4, row.6 + 1, &execution)?;
+                    let request = request(&ctx, target, &payload)?;
+                    match service(&ctx, required(target, "Arn")?)? {
+                        #[cfg(feature = "kinesis")]
+                        "kinesis" => crate::kinesis::discovered::prepare_put(
+                            store,
+                            &ctx,
+                            "PutRecord",
+                            &request,
+                            services,
+                        )
+                        .await
+                        .map(|p| p.map(PreparedDelivery::Kinesis)),
+                        #[cfg(feature = "ecs")]
+                        "ecs" => tasks
+                            .prepare_run(&ctx, &request)
+                            .await
+                            .map(|p| p.map(PreparedDelivery::Ecs)),
+                        _ => Ok(None),
+                    }
                 }
-            }.await;
-            Some((execution, prepared))
-        } else { None };
+                .await;
+                Some((execution, prepared))
+            } else {
+                None
+            };
+            prepared
+        };
         count += deliver_one(
             store,
             row,
             endpoint,
             #[cfg(feature = "ecs")]
             tasks,
+            #[cfg(any(feature = "kinesis", feature = "ecs"))]
             prepared,
         )?;
     }

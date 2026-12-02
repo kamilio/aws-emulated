@@ -1,0 +1,162 @@
+use super::*;
+use crate::discovery::Discovery;
+
+// Network calls never hold the Scheduler database lock. ECS's client token and
+// the saved request bridge a lost response or a failed source acknowledgement.
+pub(super) async fn deliver(
+    store: &Store,
+    row: &PendingDelivery,
+    services: Option<&Discovery>,
+) -> Result<Option<usize>, Error> {
+    let (id, account, region, raw, scheduled, created, attempts, terminal) = row;
+    let sources: Option<(String, String)> = store.lock()?.query_row(
+        "SELECT target_source,dead_letter_source FROM scheduler_deliveries WHERE id=?1 AND attempts=?2 AND terminal IS ?3",
+        params![id,attempts,terminal], |r|Ok((r.get(0)?,r.get(1)?)),
+    ).optional()?;
+    let Some((source, dead_letter_source)) = sources else {
+        return Ok(Some(0));
+    };
+    if terminal.is_some() {
+        if dead_letter_source == "local" {
+            return Ok(None);
+        }
+        let terminal: Value = serde_json::from_str(terminal.as_ref().expect("terminal"))?;
+        let document: Value = serde_json::from_str(raw)?;
+        let arn = required(&document["Target"]["DeadLetterConfig"], "Arn")?;
+        let mut attributes = json!({});
+        for (key, value) in terminal["Attributes"].as_object().expect("attributes") {
+            attributes[key] = json!({"DataType":"String","StringValue":value});
+        }
+        let result = async {
+            discovery(services)?.send_queue(arn, &json!({"MessageBody":terminal["Request"].to_string(),"MessageAttributes":attributes})).await
+        }.await;
+        let db = store.lock()?;
+        return match result {
+            Ok(_) => Ok(Some(db.execute(
+                "DELETE FROM scheduler_deliveries WHERE id=?1 AND attempts=?2 AND terminal IS ?3",
+                params![id, attempts, row.7],
+            )?)),
+            Err(error) => {
+                db.execute("UPDATE scheduler_deliveries SET available=?4,last_error=?5 WHERE id=?1 AND attempts=?2 AND terminal IS ?3", params![id,attempts,row.7,now()+1.0,error.to_string()])?;
+                Ok(Some(0))
+            }
+        };
+    }
+    if source != "ecs" {
+        return Ok(None);
+    }
+    let ctx = context(account.clone(), region.clone());
+    let document: Value = serde_json::from_str(raw)?;
+    let target = &document["Target"];
+    let (execution, request) = {
+        let mut db = store.lock()?;
+        let tx = db.transaction()?;
+        if !tx.query_row("SELECT EXISTS(SELECT 1 FROM scheduler_deliveries WHERE id=?1 AND attempts=?2 AND terminal IS NULL)", params![id,attempts], |r|r.get::<_,bool>(0))? { return Ok(Some(0)); }
+        let previous: Option<(String, String)> = tx
+            .query_row(
+                "SELECT execution,request FROM scheduler_remote_requests WHERE delivery=?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let (execution, request) = if let Some((execution, raw)) = previous {
+            (execution, serde_json::from_str::<Value>(&raw)?)
+        } else {
+            let execution = uuid::Uuid::new_v4().simple().to_string()[..16].to_owned();
+            let payload = payload(&ctx, &document, id, *scheduled, attempts + 1, &execution)?;
+            let mut request = request(&ctx, target, &payload)?;
+            request["clientToken"] = json!(format!("{id}-{attempts}"));
+            tx.execute("INSERT INTO scheduler_remote_requests(delivery,execution,request) VALUES(?1,?2,?3)", params![id,execution,request.to_string()])?;
+            (execution, request)
+        };
+        tx.commit()?;
+        (execution, request)
+    };
+    let expired = now() - created
+        >= target["RetryPolicy"]["MaximumEventAgeInSeconds"]
+            .as_f64()
+            .unwrap_or(86400.0);
+    let result = if expired {
+        Err(Error::new(
+            "EventAgeExceeded",
+            "Event exceeded MaximumEventAgeInSeconds",
+        ))
+    } else {
+        async {
+            let response = discovery(services)?
+                .json(
+                    &ctx,
+                    "ecs",
+                    "AmazonEC2ContainerServiceV20141113.RunTask",
+                    &request,
+                )
+                .await?;
+            if response["failures"]
+                .as_array()
+                .is_some_and(|v| !v.is_empty())
+            {
+                return Err(Error::new(
+                    "TaskAdmissionFailed",
+                    response["failures"].to_string(),
+                ));
+            }
+            if !response["tasks"]
+                .as_array()
+                .is_some_and(|v| v.len() as u64 == request["count"].as_u64().unwrap_or(1))
+            {
+                return Err(Error::internal("ECS did not return the requested tasks"));
+            }
+            Ok(())
+        }
+        .await
+    };
+    let mut db = store.lock()?;
+    let tx = db.transaction()?;
+    if !tx.query_row("SELECT EXISTS(SELECT 1 FROM scheduler_deliveries WHERE id=?1 AND attempts=?2 AND terminal IS NULL)", params![id,attempts], |r|r.get::<_,bool>(0))? { return Ok(Some(0)); }
+    let mut count = 0;
+    match result {
+        Ok(()) => {
+            count = tx.execute("DELETE FROM scheduler_deliveries WHERE id=?1", [id])?;
+        }
+        Err(error) if error.code == "ServiceDisabled" => {
+            tx.execute(
+                "UPDATE scheduler_deliveries SET available=?2,last_error=?3 WHERE id=?1",
+                params![id, now() + 1.0, error.to_string()],
+            )?;
+        }
+        Err(error) => {
+            if expired
+                || *attempts
+                    >= target["RetryPolicy"]["MaximumRetryAttempts"]
+                        .as_i64()
+                        .unwrap_or(185)
+            {
+                let terminal = json!({"Request":request,"Attributes":{"ERROR_CODE":error.code,"ERROR_MESSAGE":error.message,"EXECUTION_ID":execution,"EXHAUSTED_RETRY_CONDITION":if expired {"MaximumEventAgeInSeconds"} else {"MaximumRetryAttempts"},"IS_PAYLOAD_TRUNCATED":"false","RETRY_ATTEMPTS":attempts.to_string(),"SCHEDULED_TIME":stamp(*scheduled)?,"SCHEDULE_ARN":document["Arn"],"TARGET_ARN":target["Arn"]}});
+                // Persist terminal state before any dead-letter call. A retry of
+                // that call must never admit another ECS task.
+                tx.execute("UPDATE scheduler_deliveries SET terminal=?2,available=?3,last_error=?4 WHERE id=?1",params![id,terminal.to_string(),now(),error.to_string()])?;
+            } else {
+                tx.execute("UPDATE scheduler_deliveries SET attempts=?2,available=?3,last_error=?4 WHERE id=?1",params![id,attempts+1,now()+(1i64<<(*attempts).min(6)).min(60) as f64,error.to_string()])?;
+                // An explicit rejection permits a new attempt and fresh context
+                // tokens. An ambiguous transport/server failure replays exactly.
+                if error.code != "InternalError" && !error.status.is_server_error() {
+                    tx.execute(
+                        "DELETE FROM scheduler_remote_requests WHERE delivery=?1",
+                        [id],
+                    )?;
+                }
+            }
+        }
+    }
+    tx.commit()?;
+    Ok(Some(count))
+}
+
+fn discovery(services: Option<&Discovery>) -> Result<&Discovery, Error> {
+    services.ok_or_else(|| {
+        Error::new(
+            "ServiceDisabled",
+            "Scheduler requires service discovery for this destination",
+        )
+    })
+}

@@ -304,7 +304,7 @@ impl Discovery {
         Err(error)
     }
 
-    #[cfg(any(feature = "s3", feature = "sns", feature = "eventbridge"))]
+    #[cfg(any(feature = "s3", feature = "sns", feature = "eventbridge", feature = "scheduler"))]
     pub(crate) async fn queue(&self, arn: &str) -> Result<(Context, String), Error> {
         let parts: Vec<_> = arn.split(':').collect();
         if parts.len() != 6
@@ -342,7 +342,7 @@ impl Discovery {
         Ok((ctx, url))
     }
 
-    #[cfg(any(feature = "s3", feature = "sns", feature = "eventbridge"))]
+    #[cfg(any(feature = "s3", feature = "sns", feature = "eventbridge", feature = "scheduler"))]
     pub(crate) async fn send_queue(&self, arn: &str, input: &Value) -> Result<Value, Error> {
         let (ctx, url) = self.queue(arn).await?;
         let mut input = input.clone();

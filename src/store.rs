@@ -1398,6 +1398,21 @@ impl Store {
             request TEXT NOT NULL, response TEXT NOT NULL, expires REAL NOT NULL,
             PRIMARY KEY(account,region,action,token)
         );")?;
+        #[cfg(feature = "scheduler")]
+        {
+            // Existing schedules retain their original local service ownership.
+            for table in ["scheduler_schedules", "scheduler_deliveries"] {
+                for column in ["target_source", "dead_letter_source"] {
+                    if !connection.query_row(&format!("SELECT EXISTS(SELECT 1 FROM pragma_table_info('{table}') WHERE name=?1)"), [column], |r| r.get::<_,bool>(0))? {
+                        connection.execute(&format!("ALTER TABLE {table} ADD COLUMN {column} TEXT NOT NULL DEFAULT 'local'"), [])?;
+                    }
+                }
+            }
+            connection.execute_batch("CREATE TABLE IF NOT EXISTS scheduler_remote_requests (
+                delivery TEXT PRIMARY KEY REFERENCES scheduler_deliveries(id) ON DELETE CASCADE,
+                execution TEXT NOT NULL, request TEXT NOT NULL
+            );")?;
+        }
         #[cfg(feature = "eventbridge")]
         connection.execute_batch(
             "CREATE TABLE IF NOT EXISTS eventbridge_buses (

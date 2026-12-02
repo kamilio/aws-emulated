@@ -154,7 +154,9 @@ pub(super) fn dispatch(
             } else {
                 initial
             };
-            db.execute("INSERT INTO scheduler_schedules(arn,account,region,group_name,name,document,due) VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(arn) DO UPDATE SET document=excluded.document,due=excluded.due,completed=CASE WHEN ?8 THEN scheduler_schedules.completed ELSE 0 END",params![required(&document,"Arn")?,ctx.account,ctx.region,group_name,name,document.to_string(),due,unchanged])?;
+            let (target_source, dead_letter_source) =
+                delivery::sources(db, ctx, &document, previous.as_ref())?;
+            db.execute("INSERT INTO scheduler_schedules(arn,account,region,group_name,name,document,due,target_source,dead_letter_source) VALUES(?1,?2,?3,?4,?5,?6,?7,?9,?10) ON CONFLICT(arn) DO UPDATE SET document=excluded.document,due=excluded.due,target_source=excluded.target_source,dead_letter_source=excluded.dead_letter_source,completed=CASE WHEN ?8 THEN scheduler_schedules.completed ELSE 0 END",params![required(&document,"Arn")?,ctx.account,ctx.region,group_name,name,document.to_string(),due,unchanged,target_source,dead_letter_source])?;
             json!({"ScheduleArn":document["Arn"]})
         }
         "GetSchedule" | "DeleteSchedule" => {

@@ -12,7 +12,7 @@ use axum::{
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 pub use delivery::tick;
-#[cfg(all(any(feature = "kinesis", feature = "ecs"), feature = "discovery"))]
+#[cfg(feature = "discovery")]
 pub use delivery::tick_discovered;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
