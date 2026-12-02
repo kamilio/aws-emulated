@@ -164,7 +164,7 @@ pub mod ec2_catalog;
 #[cfg(feature = "ec2")]
 mod ec2_dns;
 
-#[cfg(all(feature = "ec2", feature = "cloudwatch"))]
+#[cfg(feature = "ec2")]
 pub mod ec2_metrics;
 
 #[cfg(any(feature = "elbv2", feature = "ecs"))]

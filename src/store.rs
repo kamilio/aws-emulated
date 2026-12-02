@@ -213,12 +213,17 @@ impl Store {
             FOREIGN KEY(account,region,lb_kind,load_balancer) REFERENCES elbv2_resources(account,region,kind,arn) ON DELETE CASCADE,
             FOREIGN KEY(account,region,tg_kind,target_group) REFERENCES elbv2_resources(account,region,kind,arn) ON DELETE CASCADE
         );")?;
-        #[cfg(all(feature = "ec2", feature = "cloudwatch"))]
+        #[cfg(feature = "ec2")]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS ec2_metric_samples (
             account TEXT NOT NULL,region TEXT NOT NULL,instance TEXT NOT NULL,
             kind TEXT NOT NULL DEFAULT 'instance' CHECK(kind='instance'),document TEXT NOT NULL,published TEXT NOT NULL DEFAULT '{}',
             PRIMARY KEY(account,region,instance),
             FOREIGN KEY(account,region,kind,instance) REFERENCES ec2_resources(account,region,kind,id) ON DELETE CASCADE
+        );
+        CREATE TABLE IF NOT EXISTS ec2_metric_pending (
+            id TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,instance TEXT NOT NULL,
+            slot INTEGER NOT NULL,document TEXT NOT NULL,available INTEGER NOT NULL DEFAULT 0,attempts INTEGER NOT NULL DEFAULT 0,
+            FOREIGN KEY(account,region,instance) REFERENCES ec2_metric_samples(account,region,instance) ON DELETE CASCADE
         );
         CREATE TABLE IF NOT EXISTS ec2_metric_buckets (
             account TEXT NOT NULL,region TEXT NOT NULL,instance TEXT NOT NULL,period INTEGER NOT NULL,slot INTEGER NOT NULL,dimensions TEXT NOT NULL,

@@ -149,44 +149,204 @@ fn group_warmup(db: &Connection, ctx: &Context, id: &str, sets: &Value) -> Resul
         .unwrap_or(0) as f64)
 }
 
-/// The private guest transport uses the same per-instance capability as cloud-init.
-/// It is independent of IMDS being enabled and cannot be reached through IMDS paths.
-pub fn request(store: &Store, method: &Method, uri: &Uri, body: &[u8]) -> Option<Response> {
-    let path = uri.path().strip_prefix("/__aws_mock/ec2/")?;
-    let parts: Vec<_> = path.split('/').collect();
-    if parts.len() != 3 || parts[2] != "metrics" {
-        return None;
+/// Choose once, retaining an existing local CloudWatch catalog across module changes.
+#[doc(hidden)]
+pub fn default_owner(db: &Connection, discovery: bool) -> Result<Option<&'static str>, Error> {
+    let local: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='cloudwatch_metrics')",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(if local {
+        Some("local")
+    } else if discovery {
+        Some("remote")
+    } else {
+        None
+    })
+}
+#[doc(hidden)]
+pub fn owner<'a>(
+    db: &Connection,
+    attrs: &'a Value,
+    discovery: bool,
+) -> Result<Option<&'a str>, Error> {
+    Ok(attrs["metricsOwner"]
+        .as_str()
+        .or(default_owner(db, discovery)?))
+}
+#[doc(hidden)]
+pub fn enabled(owner: Option<&str>) -> bool {
+    owner == Some("remote") || (cfg!(feature = "cloudwatch") && owner == Some("local"))
+}
+
+struct Report {
+    ctx: Context,
+    instance: Value,
+    attrs: Value,
+    input: Value,
+    previous: Option<String>,
+    at: f64,
+}
+fn instance(db: &Connection, id: &str, token: &str) -> Result<(Context, Value, Value), Error> {
+    let row: Option<(String,String,String,String)> = db.query_row("SELECT account,region,document,attributes FROM ec2_resources WHERE kind='instance' AND id=?1",[id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
+    let (account, region, document, attributes) = row.ok_or_else(denied)?;
+    let instance: Value = serde_json::from_str(&document)?;
+    let attrs: Value = serde_json::from_str(&attributes)?;
+    if attrs["seedToken"] != token || instance["instanceState"]["name"] != "running" {
+        return Err(denied());
     }
-    let result = (|| {
-        let mut db = store.lock()?;
-        let tx = db.transaction()?;
-        let row: Option<(String,String,String,String)> = tx.query_row("SELECT account,region,document,attributes FROM ec2_resources WHERE kind='instance' AND id=?1",[parts[0]],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
-        let (account, region, document, attributes) = row.ok_or_else(denied)?;
-        let instance: Value = serde_json::from_str(&document)?;
-        let attributes: Value = serde_json::from_str(&attributes)?;
-        if attributes["seedToken"] != parts[1] || instance["instanceState"]["name"] != "running" {
-            return Err(denied());
-        }
-        if *method != Method::POST {
-            return Ok((StatusCode::METHOD_NOT_ALLOWED, [("allow", "POST")]).into_response());
-        }
-        if body.len() > 65536 {
-            return Ok(StatusCode::PAYLOAD_TOO_LARGE.into_response());
-        }
-        let input: Value =
-            serde_json::from_slice(body).map_err(|_| invalid("Invalid metric sample JSON"))?;
-        let ctx = Context {
+    Ok((
+        Context {
             account,
             region,
             endpoint: String::new(),
             identity: None,
             access_key: String::new(),
-        };
-        ingest(&tx, &ctx, &instance, &input, clock())?;
-        tx.commit()?;
-        Ok(StatusCode::NO_CONTENT.into_response())
+        },
+        instance,
+        attrs,
+    ))
+}
+fn previous(db: &Connection, ctx: &Context, id: &str) -> Result<Option<String>, Error> {
+    Ok(db.query_row("SELECT document FROM ec2_metric_samples WHERE account=?1 AND region=?2 AND instance=?3", params![ctx.account,ctx.region,id], |r| r.get(0)).optional()?)
+}
+fn prepare(
+    store: &Store,
+    method: &Method,
+    uri: &Uri,
+    body: &[u8],
+    discovery: bool,
+) -> Option<Result<Report, Response>> {
+    let path = uri.path().strip_prefix("/__aws_mock/ec2/")?;
+    let parts: Vec<_> = path.split('/').collect();
+    if parts.len() != 3 || parts[2] != "metrics" {
+        return None;
+    }
+    let result = (|| -> Result<Result<Report, Response>, Error> {
+        let db = store.lock()?;
+        let (ctx, instance, mut attrs) = instance(&db, parts[0], parts[1])?;
+        let selected = owner(&db, &attrs, discovery)?;
+        if !enabled(selected) {
+            return Err(denied());
+        }
+        if *method != Method::POST {
+            return Ok(Err(
+                (StatusCode::METHOD_NOT_ALLOWED, [("allow", "POST")]).into_response()
+            ));
+        }
+        if body.len() > 65536 {
+            return Ok(Err(StatusCode::PAYLOAD_TOO_LARGE.into_response()));
+        }
+        let input: Value =
+            serde_json::from_slice(body).map_err(|_| invalid("Invalid metric sample JSON"))?;
+        counters(&input)?;
+        if attrs["metricsOwner"].is_null() {
+            db.execute("UPDATE ec2_resources SET attributes=json_set(attributes,'$.metricsOwner',?4) WHERE account=?1 AND region=?2 AND kind='instance' AND id=?3", params![ctx.account,ctx.region,parts[0],selected])?;
+            attrs["metricsOwner"] = json!(selected);
+        }
+        let previous = previous(&db, &ctx, parts[0])?;
+        Ok(Ok(Report {
+            ctx,
+            instance,
+            attrs,
+            input,
+            previous,
+            at: clock(),
+        }))
     })();
-    Some(result.unwrap_or_else(|e: Error| (e.status, e.message).into_response()))
+    Some(result.unwrap_or_else(|e| Err((e.status, e.message).into_response())))
+}
+fn accept(store: &Store, report: Report, checked: Option<&Value>) -> Result<Response, Error> {
+    let mut db = store.lock()?;
+    let tx = db.transaction()?;
+    let id = report.instance["instanceId"].as_str().expect("instance id");
+    let (ctx, current, attrs) = instance(
+        &tx,
+        id,
+        report.attrs["seedToken"].as_str().expect("seed token"),
+    )?;
+    // Remote lookups never hold the database lock. Discard observations made
+    // obsolete by another report, lifecycle change, or monitoring/ownership edit.
+    if current != report.instance
+        || ctx.account != report.ctx.account
+        || ctx.region != report.ctx.region
+        || attrs["metricsOwner"] != report.attrs["metricsOwner"]
+        || attrs["autoScalingOwner"] != report.attrs["autoScalingOwner"]
+        || previous(&tx, &ctx, id)? != report.previous
+    {
+        return Ok(StatusCode::NO_CONTENT.into_response());
+    }
+    let remote = attrs["autoScalingOwner"].as_str().map(|owner| {
+        let warmup = checked
+            .filter(|v| {
+                v["Eligible"] == true
+                    && v["AutoScalingGroupARN"] == owner
+                    && v["InstanceId"] == id
+                    && current["tagSet"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .any(|tag| {
+                            tag["key"] == "aws:autoscaling:groupName"
+                                && tag["value"] == v["AutoScalingGroupName"]
+                        })
+            })
+            .and_then(|v| v["WarmupUntil"].as_i64())
+            .map(|v| v as f64)
+            .unwrap_or(f64::INFINITY);
+        (owner, warmup)
+    });
+    ingest(&tx, &ctx, &current, &report.input, report.at, remote)?;
+    tx.commit()?;
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+/// The private guest transport uses the same per-instance capability as cloud-init.
+/// It is independent of IMDS being enabled and cannot be reached through IMDS paths.
+pub fn request(store: &Store, method: &Method, uri: &Uri, body: &[u8]) -> Option<Response> {
+    Some(match prepare(store, method, uri, body, false)? {
+        Err(response) => response,
+        Ok(report) => {
+            accept(store, report, None).unwrap_or_else(|e| (e.status, e.message).into_response())
+        }
+    })
+}
+
+/// Resolve the remote group's current membership before admitting its measurements.
+#[cfg(feature = "discovery")]
+pub async fn request_discovered(
+    store: &Store,
+    services: Option<&crate::discovery::Discovery>,
+    method: &Method,
+    uri: &Uri,
+    body: &[u8],
+) -> Option<Response> {
+    let report = match prepare(store, method, uri, body, services.is_some())? {
+        Err(response) => return Some(response),
+        Ok(report) => report,
+    };
+    let mut checked = None;
+    if let (Some(owner), Some(services)) = (report.attrs["autoScalingOwner"].as_str(), services) {
+        match services
+            .json(
+                &report.ctx,
+                "autoscaling",
+                "AwsEmulatedAutoScaling.GetInstanceMetricState",
+                &json!({"AutoScalingGroupARN":owner,"InstanceId":report.instance["instanceId"]}),
+            )
+            .await
+        {
+            Ok(value) => checked = Some(value),
+            Err(error) => {
+                tracing::warn!(%error,"EC2 group metrics await Auto Scaling; instance metrics continue")
+            }
+        }
+    }
+    Some(
+        accept(store, report, checked.as_ref())
+            .unwrap_or_else(|e| (e.status, e.message).into_response()),
+    )
 }
 
 fn ingest(
@@ -195,6 +355,7 @@ fn ingest(
     instance: &Value,
     input: &Value,
     now: f64,
+    remote: Option<(&str, f64)>,
 ) -> Result<(), Error> {
     let id = instance["instanceId"]
         .as_str()
@@ -218,6 +379,10 @@ fn ingest(
             .is_some_and(|v| v >= sample["uptime"].as_f64().expect("uptime"))
     {
         return Ok(());
+    }
+    if let Some((owner, warmup)) = remote {
+        sample["groupOwner"] = json!(owner);
+        sample["groupReady"] = json!(warmup.is_finite());
     }
     sample["at"] = json!(now);
     sample["period"] = json!(period);
@@ -266,7 +431,16 @@ fn ingest(
         return Ok(());
     };
     let until = published[period.to_string()].as_f64().unwrap_or(0.0);
-    let warmup = group_warmup(db, ctx, id, &sets)?;
+    let warmup = if let Some((owner, warmup)) = remote {
+        // Do not backfill group observations across missing authority or a new owner.
+        if previous["groupOwner"] == owner && previous["groupReady"] == true {
+            warmup
+        } else {
+            f64::INFINITY
+        }
+    } else {
+        group_warmup(db, ctx, id, &sets)?
+    };
     let mut cursor = start;
     while cursor < now {
         let slot = (cursor / period as f64).floor() as i64 * period;
@@ -294,16 +468,26 @@ fn ingest(
 /// Publish completed observed windows with their durable acknowledgement. Basic
 /// monitoring reports five-minute windows; detailed monitoring reports each minute.
 pub fn publish(store: &Store) -> Result<(), Error> {
+    collect(store, false)
+}
+fn collect(store: &Store, discovery: bool) -> Result<(), Error> {
     let now = clock();
     let mut db = store.lock()?;
     let tx = db.transaction()?;
+    if let Some(owner) = default_owner(&tx, discovery)? {
+        tx.execute("UPDATE ec2_resources SET attributes=json_set(attributes,'$.metricsOwner',?1) WHERE kind='instance' AND json_extract(attributes,'$.metricsOwner') IS NULL", [owner])?;
+    }
+    tx.execute(
+        "DELETE FROM ec2_metric_pending WHERE slot<=?1",
+        [now - 14.0 * 86400.0],
+    )?;
     tx.execute(
         "DELETE FROM ec2_metric_buckets WHERE slot<=?1",
         [now - 14.0 * 86400.0],
     )?;
     let rows = {
-        let mut stmt=tx.prepare("WITH due AS (SELECT b.account,b.region,b.instance,b.period,b.slot FROM ec2_metric_buckets b JOIN ec2_metric_samples s ON s.account=b.account AND s.region=b.region AND s.instance=b.instance JOIN ec2_resources i ON i.account=b.account AND i.region=b.region AND i.kind='instance' AND i.id=b.instance WHERE b.slot+b.period<=?1 AND (json_extract(s.document,'$.at')>=b.slot+b.period OR json_extract(i.document,'$.instanceState.name')!='running' OR json_extract(s.document,'$.at')<?1-120) GROUP BY b.account,b.region,b.instance,b.period,b.slot ORDER BY b.slot LIMIT 128) SELECT b.account,b.region,b.instance,b.period,b.slot,b.dimensions,b.weight,b.cpu_sum,b.cpu_min,b.cpu_max,b.bytes_in,b.bytes_out FROM ec2_metric_buckets b JOIN due USING(account,region,instance,period,slot)")?;
-        stmt.query_map([now], |r| {
+        let mut stmt=tx.prepare("WITH due AS (SELECT b.account,b.region,b.instance,b.period,b.slot FROM ec2_metric_buckets b JOIN ec2_metric_samples s ON s.account=b.account AND s.region=b.region AND s.instance=b.instance JOIN ec2_resources i ON i.account=b.account AND i.region=b.region AND i.kind='instance' AND i.id=b.instance WHERE (json_extract(i.attributes,'$.metricsOwner')='remote' OR (?2 AND json_extract(i.attributes,'$.metricsOwner')='local')) AND b.slot+b.period<=?1 AND (json_extract(s.document,'$.at')>=b.slot+b.period OR json_extract(i.document,'$.instanceState.name')!='running' OR json_extract(s.document,'$.at')<?1-120) GROUP BY b.account,b.region,b.instance,b.period,b.slot ORDER BY b.slot LIMIT 128) SELECT b.account,b.region,b.instance,b.period,b.slot,b.dimensions,b.weight,b.cpu_sum,b.cpu_min,b.cpu_max,b.bytes_in,b.bytes_out FROM ec2_metric_buckets b JOIN due USING(account,region,instance,period,slot)")?;
+        stmt.query_map(params![now, cfg!(feature = "cloudwatch")], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
@@ -372,7 +556,14 @@ pub fn publish(store: &Store) -> Result<(), Error> {
                 data.push(point);
             }
         }
-        crate::cloudwatch::put(&tx, &ctx, &json!({"Namespace":"AWS/EC2","MetricData":data}))?;
+        let input = json!({"Namespace":"AWS/EC2","MetricData":data});
+        let owner: String = tx.query_row("SELECT json_extract(attributes,'$.metricsOwner') FROM ec2_resources WHERE account=?1 AND region=?2 AND kind='instance' AND id=?3",params![ctx.account,ctx.region,id],|r|r.get(0))?;
+        if owner == "remote" {
+            tx.execute("INSERT INTO ec2_metric_pending(id,account,region,instance,slot,document) VALUES(?1,?2,?3,?4,?5,?6)", params![uuid::Uuid::new_v4().to_string(),ctx.account,ctx.region,id,slot,input.to_string()])?;
+        } else {
+            #[cfg(feature = "cloudwatch")]
+            crate::cloudwatch::put(&tx, &ctx, &input)?;
+        }
         let path = format!("$.\"{period}\"");
         tx.execute("UPDATE ec2_metric_samples SET published=json_set(published,?4,MAX(COALESCE(json_extract(published,?4),0),?5)) WHERE account=?1 AND region=?2 AND instance=?3",params![ctx.account,ctx.region,id,path,slot+period])?;
         tx.execute("DELETE FROM ec2_metric_buckets WHERE account=?1 AND region=?2 AND instance=?3 AND period=?4 AND slot=?5",params![ctx.account,ctx.region,id,period,slot])?;
@@ -381,7 +572,80 @@ pub fn publish(store: &Store) -> Result<(), Error> {
     Ok(())
 }
 
-#[cfg(test)]
+/// Stage observed windows before performing retryable network delivery.
+#[cfg(feature = "discovery")]
+pub async fn publish_discovered(
+    store: &Store,
+    services: Option<&crate::discovery::Discovery>,
+) -> Result<usize, Error> {
+    collect(store, services.is_some())?;
+    let Some(services) = services else {
+        return Ok(0);
+    };
+    let now = chrono::Utc::now().timestamp();
+    let rows = {
+        let db = store.lock()?;
+        let mut stmt = db.prepare("SELECT id,account,region,document,attempts FROM ec2_metric_pending WHERE available<=?1 ORDER BY slot,id LIMIT 128")?;
+        stmt.query_map([now], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, u32>(4)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?
+    };
+    let mut count = 0;
+    for (id, account, region, raw, attempts) in rows {
+        if !store.lock()?.query_row(
+            "SELECT EXISTS(SELECT 1 FROM ec2_metric_pending WHERE id=?1)",
+            [&id],
+            |r| r.get::<_, bool>(0),
+        )? {
+            continue;
+        }
+        let ctx = Context {
+            account,
+            region,
+            endpoint: String::new(),
+            identity: None,
+            access_key: String::new(),
+        };
+        let metrics: Value = serde_json::from_str(&raw)?;
+        match services
+            .json(
+                &ctx,
+                "cloudwatch",
+                "AwsEmulatedCloudWatch.PublishMetricBatch",
+                &json!({"Id":id,"Metrics":metrics}),
+            )
+            .await
+        {
+            Ok(_) => {
+                store
+                    .lock()?
+                    .execute("DELETE FROM ec2_metric_pending WHERE id=?1", [id])?;
+                count += 1;
+            }
+            Err(error) => {
+                store.lock()?.execute(
+                    "UPDATE ec2_metric_pending SET attempts=?2,available=?3 WHERE id=?1",
+                    params![
+                        id,
+                        attempts.saturating_add(1),
+                        chrono::Utc::now().timestamp() + (1_i64 << attempts.min(6)).min(60)
+                    ],
+                )?;
+                return Err(error);
+            }
+        }
+    }
+    Ok(count)
+}
+
+#[cfg(all(test, feature = "cloudwatch"))]
 mod tests {
     use super::*;
 
@@ -407,7 +671,7 @@ mod tests {
     fn add(store: &Store, ctx: &Context, instance: &Value, input: &Value, at: f64) {
         let mut db = store.lock().unwrap();
         let tx = db.transaction().unwrap();
-        ingest(&tx, ctx, instance, input, at).unwrap();
+        ingest(&tx, ctx, instance, input, at, None).unwrap();
         tx.commit().unwrap();
     }
     fn points(store: &Store, ctx: &Context, anchor: i64, name: &str, dimensions: Value) -> Value {
@@ -642,6 +906,54 @@ mod tests {
     }
 
     #[test]
+    fn remote_warmup_outage_and_owner_changes_preserve_instance_totals() {
+        let (store, ctx, instance, root) = setup(true);
+        let anchor = (clock() as i64 / 300) * 300 - 900;
+        for (at, bytes, owner, warmup) in [
+            (10, 1000, "first", (anchor + 30) as f64),
+            (50, 3000, "first", (anchor + 30) as f64),
+            (70, 5000, "first", f64::INFINITY),
+            (90, 7000, "first", 0.0),
+            (110, 9000, "second", 0.0),
+            (130, 11000, "second", 0.0),
+        ] {
+            let mut db = store.lock().unwrap();
+            let tx = db.transaction().unwrap();
+            ingest(
+                &tx,
+                &ctx,
+                &instance,
+                &sample(at, at * 5, at * 5, bytes, bytes * 2),
+                (anchor + at as i64) as f64,
+                Some((owner, warmup)),
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+        publish(&store).unwrap();
+        let own = json!([{"Name":"InstanceId","Value":"i-test"}]);
+        let group = json!([{"Name":"AutoScalingGroupName","Value":"workers"}]);
+        assert_eq!(
+            points(&store, &ctx, anchor, "NetworkIn", own.clone())[0]["Sum"],
+            10000.0
+        );
+        assert_eq!(
+            points(&store, &ctx, anchor, "NetworkIn", group.clone())[0]["Sum"],
+            3000.0
+        );
+        assert_eq!(
+            points(&store, &ctx, anchor, "CPUUtilization", own)[0]["SampleCount"],
+            6.0
+        );
+        assert_eq!(
+            points(&store, &ctx, anchor, "CPUUtilization", group)[0]["SampleCount"],
+            2.0
+        );
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn reboot_counter_reset_outage_and_monitoring_changes_establish_baselines() {
         let (store, ctx, mut instance, root) = setup(true);
         let anchor = (clock() as i64 / 300) * 300 - 900;
@@ -731,7 +1043,8 @@ mod tests {
                     &ctx,
                     &instance,
                     &sample(30, 200, 1000, 3000, 5000),
-                    (anchor + 30) as f64
+                    (anchor + 30) as f64,
+                    None,
                 )
                 .is_err()
             );

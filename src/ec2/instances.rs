@@ -856,6 +856,9 @@ async fn run(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<Value, Erro
             aws_mock::ec2_catalog::refresh_dns(&tx, ctx, "instance", &mut instance)?;
         }
         let mut attrs = json!({"cpuOptionsSpecified":input.get("CpuOptions.CoreCount").is_some(),"createdInterfaceId":if created {interface["networkInterfaceId"].clone()} else {Value::Null},"clientToken":input["ClientToken"],"request":request,"userData":user_data,"sshPublicKey":key_pair.as_ref().map(|key| key["publicKey"].clone()),"seedToken":uuid::Uuid::new_v4().simple().to_string(),"network":subnet["cidrBlock"],"gateway":std::net::Ipv4Addr::from(u32::from(cidr(text(&subnet,"cidrBlock"))?.network())+1).to_string(),"dns":std::net::Ipv4Addr::from(u32::from(cidr(text(&subnet,"cidrBlock"))?.network())+2).to_string(),"qmpPort":qmp_port,"localAddress":local_address,"ports":ports,"disableApiTermination":input["DisableApiTermination"].as_str().map(boolean).transpose()?.unwrap_or(false),"disableApiStop":input["DisableApiStop"].as_str().map(boolean).transpose()?.unwrap_or(false),"instanceInitiatedShutdownBehavior":"stop"});
+        if let Some(owner) = aws_mock::ec2_metrics::default_owner(&tx, app.services.is_some())? {
+            attrs["metricsOwner"] = json!(owner);
+        }
         attrs["autoPublicIp"] = json!(public);
         super::addresses::bind_instance(&tx, ctx, &interface)?;
         attrs["secondaryForwards"] =
@@ -1929,7 +1932,7 @@ pub async fn seed(
                 String::new()
             }
             "user-data" => text(&attrs, "userData").to_owned(),
-            "vendor-data" => super::metadata::vendor(app, &instance, &attrs)?,
+            "vendor-data" => super::metadata::vendor(app, &db, &instance, &attrs)?,
             "resolver-config" => {
                 let addresses = if attrs["dnsResolver"] == true {
                     super::metadata::resolver_addresses(&attrs)

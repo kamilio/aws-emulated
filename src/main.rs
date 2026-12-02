@@ -752,7 +752,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         })
     };
-    #[cfg(all(feature = "ec2", feature = "cloudwatch"))]
+    #[cfg(feature = "ec2")]
     let ec2_metrics_monitor = {
         let app = Arc::downgrade(&app);
         tokio::spawn(async move {
@@ -761,7 +761,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             loop {
                 interval.tick().await;
                 let Some(app) = app.upgrade() else { break };
-                if let Err(error) = aws_mock::ec2_metrics::publish(&app.store) {
+                if let Err(error) = aws_mock::ec2_metrics::publish_discovered(&app.store, app.services.as_ref()).await {
                     tracing::warn!(%error,"EC2 metric publication will retry");
                 }
             }
@@ -1231,7 +1231,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     ttl_monitor.abort();
     #[cfg(feature = "dynamodb")]
     let _ = ttl_monitor.await;
-    #[cfg(all(feature = "ec2", feature = "cloudwatch"))]
+    #[cfg(feature = "ec2")]
     {
         ec2_metrics_monitor.abort();
         let _ = ec2_metrics_monitor.await;
@@ -1440,8 +1440,8 @@ async fn dispatch(
     if let Some(response) = app.tasks.credentials_request(&method, &uri, &headers) {
         return response;
     }
-    #[cfg(all(feature = "ec2", feature = "cloudwatch"))]
-    if let Some(response) = aws_mock::ec2_metrics::request(&app.store, &method, &uri, &body) {
+    #[cfg(feature = "ec2")]
+    if let Some(response) = aws_mock::ec2_metrics::request_discovered(&app.store, app.services.as_ref(), &method, &uri, &body).await {
         return response;
     }
     #[cfg(feature = "ec2")]
@@ -1801,6 +1801,8 @@ async fn dispatch(
         "AwsEmulatedCloudWatch" if matches!(request.action.as_str(), "PutAutoScalingPolicyAlarms" | "GetAutoScalingTrackingAlarms") => aws_mock::cloudwatch::alarms::service_tracking(&app.store, &context, &request.action, &request.input),
         #[cfg(feature = "cloudwatch")]
         "AwsEmulatedCloudWatch" if matches!(request.action.as_str(), "GetAutoScalingPolicyAlarms" | "DeleteAutoScalingPolicyActions") => aws_mock::cloudwatch::alarms::service_scaling_policy(&app.store, &context, &request.action, &request.input),
+        #[cfg(feature = "autoscaling")]
+        "AwsEmulatedAutoScaling" if request.action == "GetInstanceMetricState" => autoscaling::instance_metric_state(&app.store, &context, &request.input),
         #[cfg(feature = "autoscaling")]
         "AwsEmulatedAutoScaling" if request.action == "ExecuteAlarmActions" => aws_mock::autoscaling_policy::execute_discovered_alarm_actions(&app.store, app.services.as_ref(), &context, &request.input).await,
         #[cfg(feature = "lambda")]

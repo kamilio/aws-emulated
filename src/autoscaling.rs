@@ -907,3 +907,46 @@ fn handle_checked(
     tx.commit()?;
     Ok(result)
 }
+
+/// Authoritative membership for native guest metrics, scoped to a group incarnation.
+pub(crate) fn instance_metric_state(
+    store: &aws_mock::Store,
+    ctx: &Context,
+    input: &Value,
+) -> Result<Value, Error> {
+    let owner = required(input, "AutoScalingGroupARN")?;
+    let id = required(input, "InstanceId")?;
+    let db = store.lock()?;
+    let row: Option<(String,String)> = db.query_row(
+        "SELECT document,internal FROM autoscaling_groups WHERE account=?1 AND region=?2 AND json_extract(document,'$.AutoScalingGroupARN')=?3",
+        params![ctx.account,ctx.region,owner], |r| Ok((r.get(0)?,r.get(1)?)),
+    ).optional()?;
+    let mut result = json!({"AutoScalingGroupARN":owner,"InstanceId":id,"Eligible":false});
+    if let Some((document, internal)) = row {
+        let group: Value = serde_json::from_str(&document)?;
+        let internal: Value = serde_json::from_str(&internal)?;
+        if internal["deleting"] != true
+            && group["Instances"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|m| m["InstanceId"] == id && m["LifecycleState"] == "InService")
+        {
+            result["Eligible"] = json!(true);
+            result["AutoScalingGroupName"] = group["AutoScalingGroupName"].clone();
+            result["WarmupUntil"] = json!(
+                internal["memberWarmups"][id]
+                    .as_i64()
+                    .or_else(|| {
+                        Some(
+                            internal["memberTimes"][id]
+                                .as_i64()?
+                                .saturating_add(group["DefaultInstanceWarmup"].as_i64()?),
+                        )
+                    })
+                    .unwrap_or(0)
+            );
+        }
+    }
+    Ok(result)
+}

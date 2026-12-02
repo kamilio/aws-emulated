@@ -1,4 +1,5 @@
 import json
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -10,13 +11,22 @@ from test_autoscaling import wait_for
 from test_cloudwatch_metrics import client as cloudwatch
 from test_ec2_metrics import binary, points, ready, sample
 from test_instances import AMI, ec2_client, vm_tools
+from test_discovered_logs import services
 
 
+@pytest.mark.parametrize('independent', [False, True], ids=['combined', 'independent'])
 @pytest.mark.parametrize('version', ['5.100.0', '6.70.0', '6.74.0'])
-def test_terraform_monitoring_update_import_restart_destroy(emulator, vm_tools, tmp_path, version):
+def test_terraform_monitoring_update_import_restart_destroy(emulator, vm_tools, tmp_path, version, independent, services):
     qemu, qemu_img, image = vm_tools
-    process, endpoint, database = emulator('--qemu', qemu, '--qemu-img', qemu_img, '--ec2-image', f'{AMI}={image}', executable=binary())
-    ec2, cw = ec2_client(endpoint), cloudwatch(endpoint)
+    selected = binary()
+    arguments = ()
+    if independent:
+        cp, ce, _ = services('cloudwatch')
+        selected = os.environ.get('AWS_MOCK_EC2_BINARY')
+        if not selected: pytest.skip('Set AWS_MOCK_EC2_BINARY')
+        arguments = ('--service-endpoints', str(tmp_path / 'endpoints.json'))
+    process, endpoint, database = emulator('--qemu', qemu, '--qemu-img', qemu_img, '--ec2-image', f'{AMI}={image}', *arguments, executable=selected)
+    ec2, cw = ec2_client(endpoint), cloudwatch(ce if independent else endpoint)
     work = tmp_path / 'terraform'
     shutil.copytree('tests/terraform/ec2-metrics', work)
     if version != '6.70.0':
@@ -62,7 +72,9 @@ def test_terraform_monitoring_update_import_restart_destroy(emulator, vm_tools, 
     assert output() == original
     assert ready(session, instance)['boot'] == first['boot']
     assert 'No changes' in run('plan', '-detailed-exitcode')
-    process.kill(); process.wait(timeout=10); emulator(executable=binary())
+    process.kill(); process.wait(timeout=10); emulator(executable=selected)
+    if independent:
+        cp.kill(); cp.wait(timeout=10); services('cloudwatch')
     second = ready(session, instance)
     assert second['boot'] != first['boot']
     wait_for(lambda: sample(database, iid), lambda v: v and v['boot'] == second['boot'] and v['period'] == 60)

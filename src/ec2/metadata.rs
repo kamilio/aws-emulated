@@ -245,7 +245,7 @@ pub(super) fn resolver_addresses(attrs: &Value) -> Vec<&str> {
     addresses
 }
 
-pub(super) fn vendor(app: &App, instance: &Value, attrs: &Value) -> Result<String, Error> {
+pub(super) fn vendor(app: &App, db: &Connection, instance: &Value, attrs: &Value) -> Result<String, Error> {
     let host = if app.api_address.ip().is_loopback() || app.api_address.ip().is_unspecified() {
         text(attrs, "gateway")
             .parse()
@@ -260,8 +260,12 @@ pub(super) fn vendor(app: &App, instance: &Value, attrs: &Value) -> Result<Strin
         text(attrs, "seedToken")
     );
     let proxy = include_str!("imds_proxy.py").replace("__BACKEND__", &serde_json::to_string(&url)?);
-    #[cfg(feature = "cloudwatch")]
-    let proxy = proxy.replace("# __METRICS__", include_str!("metrics_guest.py"));
+    let owner = aws_mock::ec2_metrics::owner(db, attrs, app.services.is_some())?;
+    let proxy = if aws_mock::ec2_metrics::enabled(owner) {
+        proxy.replace("# __METRICS__", include_str!("metrics_guest.py"))
+    } else {
+        proxy
+    };
     let encoded = base64::engine::general_purpose::STANDARD.encode(proxy);
     let ready_url = serde_json::to_string(&url.replace("/imds", "/boot-ready"))?;
     let dns = include_str!("dns_guest.py").replace(

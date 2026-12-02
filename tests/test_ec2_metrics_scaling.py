@@ -1,6 +1,7 @@
 import base64
 import datetime as dt
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -11,13 +12,27 @@ from test_applicationautoscaling_tracking import pair
 from test_cloudwatch_metrics import client as cloudwatch
 from test_ec2_metrics import binary, ready, sample
 from test_instances import AMI, ec2_client, vm_tools
+from test_discovered_logs import services
+from test_service_discovery import publish
 
 
+@pytest.mark.parametrize('independent', [False, True], ids=['combined', 'independent'])
 @pytest.mark.parametrize('monitoring,metric', [(False, 'CPUUtilization'), (True, 'CPUUtilization'), (False, 'NetworkOut'), (False, 'NetworkIn')], ids=['basic-cpu', 'detailed-cpu', 'basic-network', 'basic-network-in'])
-def test_actual_guest_measurements_drive_predefined_target_tracking(emulator, vm_tools, monitoring, metric):
+def test_actual_guest_measurements_drive_predefined_target_tracking(emulator, vm_tools, monitoring, metric, independent, services, tmp_path):
     qemu, qemu_img, image = vm_tools
-    process, endpoint, database = emulator('--qemu', qemu, '--qemu-img', qemu_img, '--ec2-image', f'{AMI}={image}', executable=binary())
-    ec2, api, cw = ec2_client(endpoint), scaling(endpoint), cloudwatch(endpoint)
+    args=('--qemu',qemu,'--qemu-img',qemu_img,'--ec2-image',f'{AMI}={image}')
+    selected=binary()
+    if independent:
+        ep,ee,ed=services('ec2',*args)
+        cp,ce,cd=services('cloudwatch')
+        selected=os.environ.get('AWS_MOCK_AUTOSCALING_BINARY')
+        if not selected:pytest.skip('Set AWS_MOCK_AUTOSCALING_BINARY')
+        process,endpoint,database=emulator('--service-endpoints',str(tmp_path/'endpoints.json'),executable=selected)
+        services.endpoints['autoscaling']=endpoint;publish(tmp_path,services.endpoints)
+    else:
+        process,endpoint,database=emulator(*args,executable=selected)
+        ee=ce=endpoint;ed=cd=database
+    ec2, api, cw = ec2_client(ee), scaling(endpoint), cloudwatch(ce)
     vpc = ec2.create_vpc(CidrBlock='10.93.0.0/16')['Vpc']['VpcId']
     subnet = ec2.create_subnet(VpcId=vpc, CidrBlock='10.93.0.0/24')['Subnet']['SubnetId']
     security = ec2.create_security_group(GroupName='cpu-scaling', Description='CPU workload', VpcId=vpc)['GroupId']
@@ -37,7 +52,7 @@ def test_actual_guest_measurements_drive_predefined_target_tracking(emulator, vm
         if metric == 'CPUUtilization':
             assert session.get(url + '/busy', timeout=5).json()['busy']
         else:
-            wait_for(lambda: sample(database, first), bool)
+            wait_for(lambda: sample(ed, first), bool)
             def transfer(count):
                 for _ in range(count):
                     if metric == 'NetworkOut':
@@ -64,7 +79,10 @@ def test_actual_guest_measurements_drive_predefined_target_tracking(emulator, vm
         high = pair(cw, arn)['high']['AlarmName']
         history = cw.describe_alarm_history(AlarmName=high, HistoryItemType='StateUpdate')['AlarmHistoryItems']
         assert any(json.loads(h['HistoryData'])['newState']['stateValue'] == 'ALARM' for h in history)
-        process.kill(); process.wait(timeout=10); emulator(executable=binary())
+        process.kill(); process.wait(timeout=10); emulator(executable=selected)
+        if independent:
+            cp.kill();cp.wait(timeout=15);services('cloudwatch')
+            ep.kill();ep.wait(timeout=15);services('ec2',*args)
         for guest in guests: ready(session, guest)
         assert group()['DesiredCapacity'] == 2
         assert {r['InstanceId'] for r in group()['Instances']} == {g['InstanceId'] for g in guests}
@@ -76,6 +94,6 @@ def test_actual_guest_measurements_drive_predefined_target_tracking(emulator, vm
         ec2.delete_subnet(SubnetId=subnet)
         ec2.delete_vpc(VpcId=vpc)
         session.close()
-    assert not cw.describe_alarms()['MetricAlarms']
+    wait_for(lambda:cw.describe_alarms()['MetricAlarms'],lambda rows:not rows)
     assert not ec2.describe_volumes()['Volumes'] and not ec2.describe_network_interfaces()['NetworkInterfaces']
-    assert not list(database.with_suffix('.ec2').iterdir())
+    assert not list(ed.with_suffix('.ec2').iterdir())

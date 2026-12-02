@@ -13,15 +13,16 @@ from test_autoscaling import wait_for
 from test_cloudwatch_metrics import client as cloudwatch
 from test_instances import AMI, ec2_client, vm_tools
 from test_launch_templates import error
+from test_discovered_logs import services
 
 
 def binary(): return os.environ.get('AWS_MOCK_EC2_METRICS_BINARY')
 
 
 @contextmanager
-def guest(emulator, tools, monitoring=True, executable=None):
+def guest(emulator, tools, monitoring=True, executable=None, arguments=()):
     qemu, qemu_img, image = tools
-    process, endpoint, database = emulator('--qemu', qemu, '--qemu-img', qemu_img, '--ec2-image', f'{AMI}={image}', executable=executable or binary())
+    process, endpoint, database = emulator('--qemu', qemu, '--qemu-img', qemu_img, '--ec2-image', f'{AMI}={image}', *arguments, executable=executable or binary())
     ec2 = ec2_client(endpoint)
     vpc = ec2.create_vpc(CidrBlock='10.92.0.0/16')['Vpc']['VpcId']
     subnet = ec2.create_subnet(VpcId=vpc, CidrBlock='10.92.0.0/24')['Subnet']['SubnetId']
@@ -60,9 +61,17 @@ def sample(database, iid):
         return json.loads(row[0]) if row else None
 
 
-def test_native_cpu_and_network_metrics_with_imds_disabled_and_crash_recovery(emulator, vm_tools):
-    with guest(emulator, vm_tools) as (process, endpoint, database, ec2, instance, session):
-        iid = instance['InstanceId']; cw = cloudwatch(endpoint)
+@pytest.mark.parametrize('independent', [False, True], ids=['combined', 'independent'])
+def test_native_cpu_and_network_metrics_with_imds_disabled_and_crash_recovery(emulator, vm_tools, services, tmp_path, independent):
+    selected = binary()
+    arguments = ()
+    if independent:
+        cp, ce, _ = services('cloudwatch')
+        selected = os.environ.get('AWS_MOCK_EC2_BINARY')
+        if not selected: pytest.skip('Set AWS_MOCK_EC2_BINARY')
+        arguments = ('--service-endpoints', str(tmp_path / 'endpoints.json'))
+    with guest(emulator, vm_tools, executable=selected, arguments=arguments) as (process, endpoint, database, ec2, instance, session):
+        iid = instance['InstanceId']; cw = cloudwatch(ce if independent else endpoint)
         first = ready(session, instance)
         assert instance['Monitoring']['State'] == 'enabled'
         assert instance['MetadataOptions']['HttpEndpoint'] == 'disabled'
@@ -78,10 +87,12 @@ def test_native_cpu_and_network_metrics_with_imds_disabled_and_crash_recovery(em
         wait_for(lambda: sum(p['Sum'] for p in points(cw, iid, 'NetworkIn')), lambda value: value >= 3 * 1048576)
         wait_for(lambda: sum(p['Sum'] for p in points(cw, iid, 'NetworkOut')), lambda value: value >= 4 * 1048576)
         assert all(0 <= p['Minimum'] <= p['Average'] <= p['Maximum'] <= 100 for p in points(cw, iid, 'CPUUtilization'))
-        assert not points(cloudwatch(endpoint, region='eu-west-1'), iid, 'CPUUtilization')
-        assert not points(cloudwatch(endpoint, account='111122223333'), iid, 'CPUUtilization')
+        assert not points(cloudwatch(cw.meta.endpoint_url, region='eu-west-1'), iid, 'CPUUtilization')
+        assert not points(cloudwatch(cw.meta.endpoint_url, account='111122223333'), iid, 'CPUUtilization')
         saved = {p['Timestamp']: p for p in points(cw, iid, 'NetworkOut')}
-        process.kill(); process.wait(timeout=10); emulator(executable=binary())
+        process.kill(); process.wait(timeout=10); emulator(executable=selected)
+        if independent:
+            cp.kill(); cp.wait(timeout=10); services('cloudwatch')
         second = ready(session, instance)
         assert second['boot'] != first['boot']
         wait_for(lambda: sample(database, iid), lambda value: value and value['boot'] == second['boot'])
@@ -139,7 +150,7 @@ def test_guest_transport_tracks_cloudwatch_module_removal_and_restoration(emulat
             wait_for(lambda: sample(database, iid), lambda value: value and value['boot'] == first['boot'])
         else:
             with sqlite3.connect(database) as db:
-                assert not db.execute("SELECT name FROM sqlite_master WHERE name='ec2_metric_samples'").fetchall()
+                assert not db.execute("SELECT instance FROM ec2_metric_samples").fetchall()
         # First add collection to an existing guest if it was initially absent.
         if not initial_metrics:
             process.kill(); process.wait(timeout=10)
