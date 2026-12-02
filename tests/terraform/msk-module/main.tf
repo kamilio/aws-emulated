@@ -6,6 +6,10 @@ terraform {
   }
 }
 variable "endpoint" { type = string }
+variable "service_endpoints" {
+  type = map(string)
+  default = {}
+}
 variable "environment" { default = "development" }
 variable "auto_create_topics" { default = true }
 variable "broker_count" { default = 2 }
@@ -32,11 +36,11 @@ provider "aws" {
   skip_metadata_api_check     = true
   skip_requesting_account_id  = true
   endpoints {
-    ec2                    = var.endpoint
-    kafka                  = var.endpoint
-    applicationautoscaling = var.endpoint
-    cloudwatchlogs         = var.endpoint
-    sts                    = var.endpoint
+    ec2                    = lookup(var.service_endpoints, "ec2", var.endpoint)
+    kafka                  = lookup(var.service_endpoints, "kafka", var.endpoint)
+    applicationautoscaling = lookup(var.service_endpoints, "application-autoscaling", var.endpoint)
+    cloudwatchlogs         = lookup(var.service_endpoints, "logs", var.endpoint)
+    sts                    = lookup(var.service_endpoints, "sts", var.endpoint)
   }
   default_tags { tags = { ManagedBy = "Terraform" } }
 }

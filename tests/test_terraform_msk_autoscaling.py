@@ -15,22 +15,30 @@ from test_service_discovery import publish
 from test_msk_autoscaling import scope, volume, wait
 from test_msk_configuration_updates import broker_state, send
 from test_msk_tls import active, kafka_roundtrip, settings
+from test_msk_discovered_logs import start
 
 
 @pytest.mark.parametrize('version', ['6.70.0', '6.74.0'])
-@pytest.mark.parametrize('independent',[False,True],ids=['combined','independent'])
-def test_published_module_storage_autoscaling_import_update_restart_destroy(emulator, tmp_path, version, independent, services):
+@pytest.mark.parametrize('mode',['combined','independent','services'])
+def test_published_module_storage_autoscaling_import_update_restart_destroy(emulator, tmp_path, version, mode, services):
     binary = os.environ.get('AWS_MOCK_MSK_SCALING_BINARY')
+    independent=mode!='combined'
     arguments=[]
     if independent:
         cp,ce,cd=services('cloudwatch')
         arguments=['--service-endpoints',str(tmp_path/'endpoints.json')]
-    process, endpoint, database = emulator(*arguments,executable=binary)
-    if independent:
+    if mode=='services':
+        ep,ee,_=services('ec2')
+        process,endpoint,database=start(services)
+        sp,se,_=services('application-autoscaling')
+    else:
+        process, endpoint, database = emulator(*arguments,executable=binary)
+    if mode=='independent':
         services.endpoints.update({'application-autoscaling':endpoint,'kafka':endpoint,'ec2':endpoint})
         publish(tmp_path,services.endpoints)
     kafka, scaling, cw = [client(endpoint, service) for service in ['kafka', 'application-autoscaling', 'cloudwatch']]
     if independent:cw=client(ce,'cloudwatch')
+    if mode=='services':scaling=client(se,'application-autoscaling')
     terraform = str(Path('.tools/terraform').resolve())
     work = tmp_path / 'terraform'
     shutil.copytree('tests/terraform/msk-module', work, ignore=shutil.ignore_patterns('.terraform', 'terraform.tfstate*'))
@@ -40,6 +48,7 @@ def test_published_module_storage_autoscaling_import_update_restart_destroy(emul
         lock = work / '.terraform.lock.hcl'
         random = re.search(r'provider "registry.terraform.io/hashicorp/random" \{.*?\n\}', lock.read_text(), re.S).group()
         lock.write_text((Path('tests/terraform/provider-compatibility') / (version + '.lock.hcl')).read_text() + '\n\n' + random + '\n')
+    if mode=='services':(work/'endpoints.auto.tfvars.json').write_text(json.dumps({'service_endpoints':services.endpoints}))
     variables = ['-var=endpoint=' + endpoint, '-var=enable_storage_autoscaling=true']
 
     def run(*args, configured=True):
@@ -82,7 +91,12 @@ def test_published_module_storage_autoscaling_import_update_restart_destroy(emul
     process.kill(); process.wait(timeout=15)
     if independent:
         cp.kill();cp.wait(timeout=15);services('cloudwatch')
-    emulator(executable=binary); active(kafka, arn)
+    if mode=='services':
+        sp.kill();sp.wait(timeout=15);services('application-autoscaling')
+        ep.kill();ep.wait(timeout=15);services('ec2')
+        start(services)
+    else:emulator(executable=binary)
+    active(kafka, arn)
     assert 'No changes' in run('plan', '-detailed-exitcode')
     assert volume(kafka, arn) == 20
     send(config, 'terraform-autoscale', b'after restart')

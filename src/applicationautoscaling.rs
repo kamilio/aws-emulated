@@ -205,7 +205,7 @@ fn handle_bound(
     action: &str,
     input: &Value,
     discovery: bool,
-    ecs: Option<&Value>,
+    observation: Option<&Value>,
 ) -> Result<Value, Error> {
     if !input.is_object() {
         return Err(invalid("Expected a JSON object"));
@@ -225,10 +225,10 @@ fn handle_bound(
             let namespace = required(input, "ServiceNamespace")?;
             validate_resource(namespace, resource)?;
             let is_kafka = namespace == "kafka";
-            let desired = if is_kafka {
+            let desired = if let Some(view)=observation {
+                (if is_kafka {&view["VolumeSize"]} else {&view["Service"]["desiredCount"]}).as_u64().ok_or_else(||Error::internal("Invalid capacity observation"))?
+            } else if is_kafka {
                 kafka::capacity(&tx, ctx, resource)?
-            } else if let Some(view)=ecs {
-                view["Service"]["desiredCount"].as_u64().ok_or_else(||Error::internal("Invalid ECS capacity"))?
             } else {
                 service(&tx, ctx, resource)?["desiredCount"]
                     .as_u64()
@@ -301,14 +301,14 @@ fn handle_bound(
                 ));
             }
             tx.execute("INSERT INTO application_scaling_targets(account,region,resource,arn,document,tags) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(account,region,resource) DO UPDATE SET document=excluded.document,tags=excluded.tags",params![ctx.account,ctx.region,resource,required(&document,"ScalableTargetARN")?,document.to_string(),saved_tags.to_string()])?;
-            if let Some(view)=ecs {
+            if let Some(view)=observation {
                 capacity::bind(&tx,ctx,resource,required(&document,"ScalableTargetARN")?,exists,view)?;
             }
             let bounded = desired.clamp(min, max);
             if desired != bounded {
                 let cause = "RegisterScalableTarget adjusted the service to its capacity bounds";
                 if is_kafka {
-                    kafka::resize(&tx, ctx, resource, bounded, cause)?;
+                    kafka::resize(&tx, ctx, resource, bounded, cause, 0.0)?;
                 } else {
                     scale(&tx, ctx, resource, bounded, cause)?;
                 }
@@ -428,7 +428,7 @@ fn handle_bound(
 }
 
 fn scale(db: &Connection,ctx: &Context,resource: &str,desired: u64,cause: &str) -> Result<(),Error> {
-    if capacity::scale(db,ctx,resource,desired,cause)? {return Ok(())};
+    if capacity::scale(db,ctx,resource,desired,cause,0.0)? {return Ok(())};
     local_scale(db,ctx,resource,desired,cause)
 }
 

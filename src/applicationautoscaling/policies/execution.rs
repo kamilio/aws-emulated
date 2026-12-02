@@ -270,17 +270,12 @@ fn kafka_policy(
             "AlreadyAtMaxCapacity",
         );
     }
-    let last: Option<String> = db.query_row("SELECT json_extract(info,'$.endTime') FROM msk_operations WHERE account=?1 AND region=?2 AND cluster_arn=?3 AND json_extract(info,'$.operationState')='UPDATE_COMPLETE' AND json_extract(info,'$.operationType') IN ('UPDATE_BROKER_STORAGE','UPDATE_STORAGE') AND json_extract(info,'$.targetClusterInfo.brokerEBSVolumeInfo[0].volumeSizeGB')>json_extract(info,'$.sourceClusterInfo.brokerEBSVolumeInfo[0].volumeSizeGB') ORDER BY rowid DESC LIMIT 1",
-        params![ctx.account,ctx.region,resource],|row| row.get(0)).optional()?;
+    let last = kafka::last_expansion(db, ctx, resource)?;
     let cooldown = policy["TargetTrackingScalingPolicyConfiguration"]["ScaleOutCooldown"]
         .as_f64()
         .unwrap_or(300.0)
         .max(21600.0);
     if let Some(last) = last {
-        let last = chrono::DateTime::parse_from_rfc3339(&last)
-            .map_err(|e| Error::internal(e.to_string()))?
-            .timestamp_millis() as f64
-            / 1000.0;
         if last + cooldown > now() {
             return skip(
                 "MSK storage expansion is in its six-hour minimum cooldown",
@@ -288,7 +283,7 @@ fn kafka_policy(
             );
         }
     }
-    kafka::resize(db, ctx, resource, requested, &cause)?;
+    kafka::resize(db, ctx, resource, requested, &cause, cooldown)?;
     let decision = json!({"policy":policy["PolicyARN"],"from":current,"to":requested,"until":now()+cooldown,"event":event["EventId"],"batch":batch});
     db.execute("INSERT INTO application_scaling_decisions(account,region,resource,document) VALUES(?1,?2,?3,?4) ON CONFLICT(account,region,resource) DO UPDATE SET document=excluded.document",params![ctx.account,ctx.region,resource,decision.to_string()])?;
     Ok(())

@@ -35,8 +35,49 @@ pub(super) fn name(resource: &str) -> Result<&str, Error> {
     Ok(parts[1])
 }
 
-#[cfg(feature = "msk")]
 pub(super) fn capacity(db: &Connection, ctx: &Context, resource: &str) -> Result<u64, Error> {
+    if let Some(view) = super::capacity::observation(db, ctx, resource)? {
+        return view["VolumeSize"]
+            .as_u64()
+            .ok_or_else(|| Error::internal("Invalid MSK capacity"));
+    }
+    local_capacity(db, ctx, resource)
+}
+
+pub(super) fn last_expansion(
+    db: &Connection,
+    ctx: &Context,
+    resource: &str,
+) -> Result<Option<f64>, Error> {
+    if let Some(view) = super::capacity::observation(db, ctx, resource)? {
+        return Ok(view["LastExpansion"].as_f64());
+    }
+    #[cfg(feature = "msk")]
+    {
+        crate::msk_storage::last_expansion(db, ctx, resource)
+    }
+    #[cfg(not(feature = "msk"))]
+    {
+        Err(Error::unsupported("Kafka scaling requires an MSK endpoint"))
+    }
+}
+
+pub(super) fn resize(
+    db: &Connection,
+    ctx: &Context,
+    resource: &str,
+    size: u64,
+    cause: &str,
+    cooldown: f64,
+) -> Result<(), Error> {
+    if super::capacity::scale(db, ctx, resource, size, cause, cooldown)? {
+        return Ok(());
+    }
+    local_resize(db, ctx, resource, size, cause)
+}
+
+#[cfg(feature = "msk")]
+fn local_capacity(db: &Connection, ctx: &Context, resource: &str) -> Result<u64, Error> {
     let cluster = crate::msk_storage::cluster(db, ctx, resource).map_err(|error| {
         if error.status.is_server_error() {
             error
@@ -52,12 +93,12 @@ pub(super) fn capacity(db: &Connection, ctx: &Context, resource: &str) -> Result
     crate::msk_storage::volume(&cluster)
 }
 #[cfg(not(feature = "msk"))]
-pub(super) fn capacity(_db: &Connection, _ctx: &Context, _resource: &str) -> Result<u64, Error> {
+fn local_capacity(_db: &Connection, _ctx: &Context, _resource: &str) -> Result<u64, Error> {
     Err(Error::unsupported("Kafka scaling requires the MSK module"))
 }
 
 #[cfg(feature = "msk")]
-pub(super) fn resize(
+fn local_resize(
     db: &Connection,
     ctx: &Context,
     resource: &str,
@@ -80,7 +121,7 @@ pub(super) fn resize(
     ).map(|_| ())
 }
 #[cfg(not(feature = "msk"))]
-pub(super) fn resize(
+fn local_resize(
     _db: &Connection,
     _ctx: &Context,
     _resource: &str,

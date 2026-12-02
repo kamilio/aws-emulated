@@ -1911,6 +1911,8 @@ async fn dispatch(
         #[cfg(feature = "kms")]
         "AwsEmulatedKms" if request.action == "EncryptSecretValue" => aws_mock::kms::encrypt_secret_value(&app.store, &context, &request.input),
         #[cfg(feature = "msk")]
+        "AwsEmulatedKafka" if matches!(request.action.as_str(), "ReadScalingCluster" | "ApplyScalingCapacity" | "ReleaseScalingTarget") => aws_mock::msk_storage::scaling::handle(&app.store, &context, &request.action, &request.input),
+        #[cfg(feature = "msk")]
         "AwsEmulatedKafka" if request.action == "GetFirehoseSource" => aws_mock::kafka_wire::source::handle(&app.store, &context, &request.input),
         #[cfg(feature = "msk")]
         "kafka" => msk::handle(&app, &context, &request.action, request.input).await,

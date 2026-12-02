@@ -1,4 +1,5 @@
 //! Persistent MSK storage settings shared by the API and Application Auto Scaling.
+pub mod scaling;
 use crate::{Context, Error};
 use axum::http::StatusCode;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -36,6 +37,21 @@ pub(crate) fn volume(info: &Value) -> Result<u64, Error> {
     info["brokerNodeGroupInfo"]["storageInfo"]["ebsStorageInfo"]
         .get("volumeSize")
         .map_or(Ok(1000), size)
+}
+
+/// Most recent completed storage increase, including manual updates.
+pub(crate) fn last_expansion(
+    db: &Connection,
+    ctx: &Context,
+    resource: &str,
+) -> Result<Option<f64>, Error> {
+    let last: Option<String> = db.query_row("SELECT json_extract(info,'$.endTime') FROM msk_operations WHERE account=?1 AND region=?2 AND cluster_arn=?3 AND json_extract(info,'$.operationState')='UPDATE_COMPLETE' AND json_extract(info,'$.operationType') IN ('UPDATE_BROKER_STORAGE','UPDATE_STORAGE') AND json_extract(info,'$.targetClusterInfo.brokerEBSVolumeInfo[0].volumeSizeGB')>json_extract(info,'$.sourceClusterInfo.brokerEBSVolumeInfo[0].volumeSizeGB') ORDER BY rowid DESC LIMIT 1",
+        params![ctx.account,ctx.region,resource],|row| row.get(0)).optional()?;
+    last.map(|last| {
+        chrono::DateTime::parse_from_rfc3339(&last)
+            .map(|value| value.timestamp_millis() as f64 / 1000.0)
+            .map_err(|error| Error::internal(error.to_string()))
+    }).transpose()
 }
 
 fn size(value: &Value) -> Result<u64, Error> {

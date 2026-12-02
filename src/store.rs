@@ -87,6 +87,13 @@ impl Store {
             account TEXT NOT NULL,region TEXT NOT NULL,resource TEXT NOT NULL,id TEXT NOT NULL,document TEXT NOT NULL,activity TEXT NOT NULL,attempts INTEGER NOT NULL DEFAULT 0,available REAL NOT NULL DEFAULT 0,last_error TEXT,
             PRIMARY KEY(account,region,resource),UNIQUE(id),FOREIGN KEY(account,region,resource) REFERENCES application_scaling_targets(account,region,resource) ON DELETE CASCADE);
             CREATE TABLE IF NOT EXISTS application_scaling_capacity_cleanup(account TEXT NOT NULL,region TEXT NOT NULL,resource TEXT NOT NULL,owner TEXT NOT NULL,PRIMARY KEY(account,region,owner));")?;
+        #[cfg(feature = "applicationautoscaling")]
+        connection.execute_batch("CREATE TABLE IF NOT EXISTS application_scaling_kafka (
+            account TEXT NOT NULL,region TEXT NOT NULL,resource TEXT NOT NULL,owner TEXT NOT NULL,lifetime TEXT NOT NULL,document TEXT NOT NULL,observed REAL NOT NULL,
+            PRIMARY KEY(account,region,resource),FOREIGN KEY(account,region,resource) REFERENCES application_scaling_targets(account,region,resource) ON DELETE CASCADE);")?;
+        #[cfg(feature = "msk")]
+        connection.execute_batch("CREATE TABLE IF NOT EXISTS msk_scaling_receipts(account TEXT NOT NULL,region TEXT NOT NULL,id TEXT NOT NULL,document TEXT NOT NULL,result TEXT NOT NULL,PRIMARY KEY(account,region,id));
+            CREATE TABLE IF NOT EXISTS msk_scaling_releases(account TEXT NOT NULL,region TEXT NOT NULL,owner TEXT NOT NULL,PRIMARY KEY(account,region,owner));")?;
         #[cfg(feature = "ecs")]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS ecs_scaling_receipts(account TEXT NOT NULL,region TEXT NOT NULL,id TEXT NOT NULL,document TEXT NOT NULL,result TEXT NOT NULL,PRIMARY KEY(account,region,id));
             CREATE TABLE IF NOT EXISTS ecs_scaling_releases(account TEXT NOT NULL,region TEXT NOT NULL,owner TEXT NOT NULL,PRIMARY KEY(account,region,owner));")?;

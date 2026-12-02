@@ -125,10 +125,10 @@ pub async fn handle(
     input: &Value,
     services: Option<&crate::discovery::Discovery>,
 ) -> Result<Value, Error> {
-    let ecs=if action=="RegisterScalableTarget" {capacity::registration(store,services,ctx,input).await?} else {None};
-    let mut response = handle_bound(store, ctx, action, input, services.is_some(), ecs.as_ref())?;
-    if action=="RegisterScalableTarget" && ecs.is_some() {
-        capacity::deliver(store,services.expect("remote ECS discovery"),ctx,required(input,"ResourceId")?).await?;
+    let observation=if action=="RegisterScalableTarget" {capacity::registration(store,services,ctx,input).await?} else {None};
+    let mut response = handle_bound(store, ctx, action, input, services.is_some(), observation.as_ref())?;
+    if action=="RegisterScalableTarget" && observation.is_some() {
+        capacity::deliver(store,services.expect("remote capacity discovery"),ctx,required(input,"ResourceId")?).await?;
     }
     if let Some(token) = response["_AlarmUpdate"].as_str() {
         return update(store,services,ctx,token).await;
