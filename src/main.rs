@@ -1891,6 +1891,8 @@ async fn dispatch(
         "AwsEmulatedEks" if request.action == "GetSigningKeys" => aws_mock::eks::signing_keys(&app.store, &request.input),
         #[cfg(feature = "iam")]
         "AwsEmulatedIam" if request.action == "GetWebIdentityProvider" => aws_mock::iam::web_identity_provider(&app.store, &context, &request.input),
+        #[cfg(feature = "sts")]
+        "AwsEmulatedSts" => aws_mock::sts::ecs_credentials(&app.store, &context, &request.action, &request.input, app.services.as_ref()).await,
         #[cfg(any(feature = "iam", feature = "sts"))]
         "AwsEmulatedCredentials" if request.action == "Resolve" => aws_mock::discovery::resolve_credential(&app.store, &context, &request.input),
         #[cfg(any(feature = "iam", feature = "sts"))]

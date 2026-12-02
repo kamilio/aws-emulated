@@ -34,7 +34,7 @@ pub(super) fn uses_remote_catalog(db: &Connection, arn: &str) -> Result<bool, Er
     Ok(remote_role(db, arn)? || !catalog)
 }
 
-async fn role(services: &Discovery, ctx: &Context, arn: &str) -> Result<Value, Error> {
+pub(super) async fn role(services: &Discovery, ctx: &Context, arn: &str) -> Result<Value, Error> {
     let (account, name) = role_name(ctx.partition(), arn)?;
     // Cross-account assumption looks up the destination's role but evaluates trust
     // against the original caller. No database lock crosses this network request.

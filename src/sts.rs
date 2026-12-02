@@ -5,6 +5,10 @@ mod web_identity;
 mod discovered;
 #[cfg(all(feature = "sts", feature = "discovery"))]
 pub use discovered::handle as handle_discovered;
+#[cfg(all(feature = "sts", feature = "discovery"))]
+mod ecs;
+#[cfg(all(feature = "sts", feature = "discovery"))]
+pub use ecs::handle as ecs_credentials;
 use crate::{Context, Error, Store};
 use axum::http::StatusCode;
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -345,10 +349,27 @@ pub(crate) fn service_credentials(
     session_name: &str,
 ) -> Result<Value, Error> {
     let role = role(db, ctx.partition(), role_arn)?;
+    let mut session = service_session(ctx, &role, service, source_arn, session_name)?;
+    issue(db, &mut session, 21600)
+}
+
+#[cfg(any(
+    feature = "ec2",
+    feature = "ecs",
+    all(feature = "sts", feature = "discovery")
+))]
+fn service_session(
+    ctx: &Context,
+    role: &Value,
+    service: &str,
+    source_arn: &str,
+    session_name: &str,
+) -> Result<Value, Error> {
+    let role_arn = required(role, "Arn")?;
     let source = json!({"Service":service,"SourceArn":source_arn,"SourceAccount":ctx.account});
     let identity = json!({"Account":ctx.account});
     trust(
-        &role,
+        role,
         ctx,
         &identity,
         &source,
@@ -356,7 +377,7 @@ pub(crate) fn service_credentials(
         "sts:AssumeRole",
         None,
     )?;
-    let name = required(&role, "RoleName")?;
+    let name = required(role, "RoleName")?;
     let tags = role["Tags"]
         .as_array()
         .into_iter()
@@ -368,8 +389,9 @@ pub(crate) fn service_credentials(
             ))
         })
         .collect::<BTreeMap<_, _>>();
-    let mut session = json!({"Account":ctx.account,"Partition":ctx.partition(),"Status":"Active","Arn":format!("arn:{}:sts::{}:assumed-role/{name}/{session_name}",ctx.partition(),ctx.account),"UserId":format!("{}:{session_name}",required(&role,"RoleId")?),"RoleArn":role_arn,"SessionType":"Role","SessionSourceArn":source_arn,"ServicePrincipal":service,"PrincipalTags":tags,"SessionTags":{},"TransitiveTagKeys":[]});
-    issue(db, &mut session, 21600)
+    Ok(
+        json!({"Account":ctx.account,"Partition":ctx.partition(),"Status":"Active","Arn":format!("arn:{}:sts::{}:assumed-role/{name}/{session_name}",ctx.partition(),ctx.account),"UserId":format!("{}:{session_name}",required(role,"RoleId")?),"RoleArn":role_arn,"SessionType":"Role","SessionSourceArn":source_arn,"ServicePrincipal":service,"PrincipalTags":tags,"SessionTags":{},"TransitiveTagKeys":[]}),
+    )
 }
 
 #[cfg(feature = "sts")]
