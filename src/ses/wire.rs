@@ -298,11 +298,23 @@ pub fn http(
     body: &[u8],
     endpoint: &str,
 ) -> Response {
+    let ctx = Context::from_request(headers, uri, endpoint);
+    http_context(store, &ctx, method, uri, headers, body)
+}
+
+pub fn http_context(
+    store: &Store,
+    ctx: &Context,
+    method: &Method,
+    uri: &Uri,
+    headers: &HeaderMap,
+    body: &[u8],
+) -> Response {
     let v2 = uri.path().starts_with("/v2/email/");
     let inbox = uri.path() == "/_aws/ses";
     let mut action = String::new();
     let result = (|| {
-        let mut ctx = Context::from_request(headers, uri, endpoint);
+        let mut ctx = ctx.clone();
         ctx.resolve_credentials(store, headers, uri)?;
         if inbox {
             return inspect(store, &ctx, method, uri);

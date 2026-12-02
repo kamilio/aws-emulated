@@ -1470,6 +1470,9 @@ async fn dispatch(
         .await;
     }
     let mut context = protocol::Context::from_request(&headers, &uri, &app.endpoint);
+    if let Err(error) = context.resolve_credentials_discovered(&app.store, app.services.as_ref(), &headers, &uri).await {
+        return credential_error(&method, &uri, &headers, &body, error);
+    }
     #[cfg(feature = "cloudwatch")]
     if aws_mock::cloudwatch::is_query_get(&method, &uri, &headers) {
         let request = match protocol::Request::parse(&method, &uri, &headers, &body) {
@@ -1547,7 +1550,7 @@ async fn dispatch(
     }
     #[cfg(feature = "ses")]
     if aws_mock::ses::is_request(&method, &uri, &headers, &body) {
-        return aws_mock::ses::http(&app.store, &method, &uri, &headers, &body, &app.endpoint);
+        return aws_mock::ses::http_context(&app.store, &context, &method, &uri, &headers, &body);
     }
     #[cfg(feature = "s3")]
     if s3::is_request(&method, &uri, &headers) {
@@ -1710,6 +1713,8 @@ async fn dispatch(
         "autoscaling" => autoscaling::handle(&app, &context, &request.action, &request.input),
         #[cfg(feature = "ec2")]
         "ec2" => ec2::handle(&app, &context, &request.action, &request.input).await,
+        #[cfg(any(feature = "iam", feature = "sts"))]
+        "AwsEmulatedCredentials" if request.action == "Resolve" => aws_mock::discovery::resolve_credential(&app.store, &context, &request.input),
         #[cfg(feature = "sns")]
         "AwsEmulatedSns" if request.action == "PublishServiceEvent" => aws_mock::sns::publish_service_event(&app.store, &context, &request.input),
         #[cfg(feature = "cloudwatch")]
@@ -1743,4 +1748,71 @@ async fn dispatch(
         _ => Err(protocol::Error::unsupported(&request.action)),
     };
     respond(result)
+}
+
+// Credential failures must use the same wire encoding as the addressed service.
+fn credential_error(
+    method: &Method,
+    uri: &Uri,
+    headers: &HeaderMap,
+    body: &[u8],
+    error: aws_mock::Error,
+) -> Response {
+    #[cfg(feature = "cloudwatch")]
+    if let Some(action) = aws_mock::cloudwatch::cbor::action(uri) {
+        return aws_mock::cloudwatch::cbor::respond(action, Err(error));
+    }
+    #[cfg(feature = "servicediscovery")]
+    if aws_mock::servicediscovery::is_request(uri, headers) {
+        return aws_mock::servicediscovery::respond(
+            Err(error),
+            uri.path()
+                .starts_with("/service/Route53AutoNaming_v20170314/operation/"),
+        );
+    }
+    #[cfg(feature = "kinesis")]
+    if aws_mock::kinesis::cbor::requested(headers) {
+        return aws_mock::kinesis::cbor::respond("", Err(error));
+    }
+    #[cfg(feature = "route53")]
+    if aws_mock::route53::is_request(uri, headers) {
+        return aws_mock::route53::respond(Err(error));
+    }
+    #[cfg(feature = "s3")]
+    if headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.starts_with("AWS ") || v.contains("/s3/aws4_request"))
+        || uri.query().is_some_and(|q| {
+            url::form_urlencoded::parse(q.as_bytes()).any(|(k, v)| {
+                k == "AWSAccessKeyId"
+                    || k == "X-Amz-Credential" && v.split('/').nth(3) == Some("s3")
+            })
+        })
+    {
+        let mut response = s3::error_response(error);
+        if *method == Method::HEAD {
+            *response.body_mut() = axum::body::Body::empty();
+        }
+        return response;
+    }
+    #[cfg(feature = "ses")]
+    if aws_mock::ses::is_request(method, uri, headers, body) {
+        if uri.path().starts_with("/v2/email/") || uri.path() == "/_aws/ses" {
+            return error.json_response();
+        }
+        return protocol::respond("ses", "", true, Err(error));
+    }
+    if let Ok(request) = protocol::Request::parse(method, uri, headers, body) {
+        #[cfg(feature = "ec2")]
+        if request.service == "ec2" {
+            return ec2::respond(
+                &request.action,
+                &uuid::Uuid::new_v4().to_string(),
+                Err(error),
+            );
+        }
+        return protocol::respond(&request.service, &request.action, request.query, Err(error));
+    }
+    error.json_response()
 }

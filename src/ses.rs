@@ -7,7 +7,7 @@ use base64::{
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
-pub use wire::{http, is_request, router};
+pub use wire::{http, http_context, is_request, router};
 
 fn invalid(message: impl Into<String>) -> Error {
     Error::new("InvalidParameterValue", message)

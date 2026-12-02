@@ -2,6 +2,8 @@
 use crate::{Context, Error};
 use serde_json::Value;
 use std::{path::PathBuf, time::Duration};
+mod credentials;
+pub use credentials::resolve as resolve_credential;
 
 #[cfg(any(
     feature = "lambda",

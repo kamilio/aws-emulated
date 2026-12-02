@@ -149,7 +149,7 @@ pub fn handle(
     response
 }
 
-fn error_response(error: Error) -> Response {
+pub fn error_response(error: Error) -> Response {
     xml_response(
         error.status,
         "Error",

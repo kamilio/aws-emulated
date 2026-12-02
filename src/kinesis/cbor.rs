@@ -7,7 +7,7 @@ use axum::{
 use base64::{Engine, engine::general_purpose::STANDARD};
 use ciborium::Value as Cbor;
 
-pub(super) fn requested(headers: &HeaderMap) -> bool {
+pub fn requested(headers: &HeaderMap) -> bool {
     headers
         .get("content-type")
         .and_then(|v| v.to_str().ok())
@@ -127,7 +127,7 @@ pub(super) fn encode(value: Value, key: &str, records: bool) -> Result<Cbor, Err
         ),
     })
 }
-pub(super) fn respond(action: &str, result: Result<Value, Error>) -> Response {
+pub fn respond(action: &str, result: Result<Value, Error>) -> Response {
     let (status, value) = match result {
         Ok(v) => (axum::http::StatusCode::OK, v),
         Err(e) => (e.status, json!({"__type":e.code,"message":e.message})),

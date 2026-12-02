@@ -25,6 +25,11 @@ impl Context {
             .nth(1)
             .map(|s| s.split(',').next().unwrap_or_default().to_string())
             .or_else(|| {
+                auth.strip_prefix("AWS ")
+                    .and_then(|v| v.split_once(':'))
+                    .map(|(key, _)| key.to_owned())
+            })
+            .or_else(|| {
                 uri.query().and_then(|q| {
                     url::form_urlencoded::parse(q.as_bytes())
                         .find(|(k, _)| k == "X-Amz-Credential" || k == "AWSAccessKeyId")
@@ -59,6 +64,38 @@ impl Context {
         headers: &HeaderMap,
         uri: &Uri,
     ) -> Result<(), Error> {
+        if !self.resolve_local_credentials(store, headers, uri)?
+            && self.identity.is_none()
+            && self.is_remote_credential(store)?
+        {
+            return Err(Error::new(
+                "ServiceDisabled",
+                "This credential requires its independent identity service",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn is_remote_credential(&self, store: &crate::Store) -> Result<bool, Error> {
+        if !self.access_key.starts_with("AKIA") && !self.access_key.starts_with("ASIA") {
+            return Ok(false);
+        }
+        let db = store.lock()?;
+        let exists: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='discovered_credentials')", [], |r| r.get(0))?;
+        Ok(exists
+            && db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM discovered_credentials WHERE id=?1)",
+                [&self.access_key],
+                |r| r.get(0),
+            )?)
+    }
+
+    pub(crate) fn resolve_local_credentials(
+        &mut self,
+        store: &crate::Store,
+        headers: &HeaderMap,
+        uri: &Uri,
+    ) -> Result<bool, Error> {
         use rusqlite::OptionalExtension;
         let auth = headers
             .get("authorization")
@@ -66,7 +103,7 @@ impl Context {
             .unwrap_or_default();
         let key = &self.access_key;
         if !key.starts_with("AKIA") && !key.starts_with("ASIA") {
-            return Ok(());
+            return Ok(false);
         }
         let rejected = |code: &str, message: &str| Error {
             code: code.into(),
@@ -87,7 +124,7 @@ impl Context {
             None
         };
         let Some(document) = document else {
-            return Ok(());
+            return Ok(false);
         };
         let mut credential: serde_json::Value = serde_json::from_str(&document)?;
         if credential["Status"] != "Active"
@@ -175,7 +212,7 @@ impl Context {
                 rusqlite::params![key, credential.to_string()],
             )?;
         }
-        Ok(())
+        Ok(true)
     }
 
     pub fn partition(&self) -> &str {

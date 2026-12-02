@@ -405,6 +405,7 @@ pub fn respond(service: &str, action: &str, query: bool, result: Result<Value, E
             "cloudwatch" => "http://monitoring.amazonaws.com/doc/2010-08-01/",
             "sts" => "https://sts.amazonaws.com/doc/2011-06-15/",
             "sns" => "http://sns.amazonaws.com/doc/2010-03-31/",
+            "ses" => "http://ses.amazonaws.com/doc/2010-12-01/",
             "autoscaling" => "http://autoscaling.amazonaws.com/doc/2011-01-01/",
             "elbv2" => "http://elasticloadbalancing.amazonaws.com/doc/2015-12-01/",
             "iam" => "https://iam.amazonaws.com/doc/2010-05-08/",

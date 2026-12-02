@@ -122,7 +122,7 @@ pub async fn http(
         let input = serde_json::from_slice(&body)
             .map_err(|_| Error::new("SerializationException", "Invalid JSON"))?;
         let mut ctx = ctx.clone();
-        ctx.resolve_credentials(store, headers, uri)?;
+        ctx.resolve_credentials_discovered(store, services, headers, uri).await?;
         handle(store, &ctx, action, &input, services).await
     }
     .await;

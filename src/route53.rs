@@ -267,6 +267,9 @@ pub fn handle(
         tx.commit()?;
         Ok((status, action, output))
     })();
+    respond(result)
+}
+pub fn respond(result: Result<(StatusCode, &'static str, Value), Error>) -> Response {
     let (status, root, output) = match result {
         Ok((status, action, output)) => (status, format!("{action}Response"), output),
         Err(error) => (

@@ -1,5 +1,5 @@
 //! Persistent Kinesis streams and ordered shard records.
-mod cbor;
+pub mod cbor;
 mod consumers;
 mod encryption;
 pub(crate) use encryption::decrypt as decrypt_record;

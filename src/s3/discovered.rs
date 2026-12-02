@@ -12,6 +12,13 @@ pub async fn handle(
     headers: &HeaderMap,
     body: Bytes,
 ) -> Response {
+    let mut resolved = ctx.clone();
+    if let Err(error) = resolved.resolve_credentials_discovered(store, Some(services), headers, uri).await {
+        let mut response = error_response(error);
+        if *method == Method::HEAD { *response.body_mut() = axum::body::Body::empty(); }
+        return response;
+    }
+    let ctx = &resolved;
     let query: BTreeMap<String, String> =
         url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes())
             .into_owned()

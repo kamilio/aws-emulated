@@ -120,7 +120,7 @@ fn encode(value: Value, timestamp: bool) -> Result<Cbor, Error> {
     })
 }
 
-fn respond(result: Result<Value, Error>, cbor: bool) -> Response {
+pub fn respond(result: Result<Value, Error>, cbor: bool) -> Response {
     let (status, body) = match result {
         Ok(value) => (StatusCode::OK, value),
         Err(error) => {

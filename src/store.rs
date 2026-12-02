@@ -1123,6 +1123,8 @@ impl Store {
                 FOREIGN KEY(account,region,name) REFERENCES ssm_parameters(account,region,name) ON DELETE CASCADE
             );",
         )?;
+        #[cfg(feature = "discovery")]
+        connection.execute_batch("CREATE TABLE IF NOT EXISTS discovered_credentials(id TEXT PRIMARY KEY);")?;
         #[cfg(any(feature = "iam", feature = "sts"))]
         connection.execute_batch(
             "CREATE TABLE IF NOT EXISTS local_credentials (

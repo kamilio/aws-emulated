@@ -8,7 +8,7 @@ use crate::{Context, Error, Store};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
-pub use wire::{http, is_request, router};
+pub use wire::{http, is_request, respond, router};
 
 fn invalid(message: impl Into<String>) -> Error {
     Error::new("InvalidInput", message)
