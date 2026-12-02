@@ -573,7 +573,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             loop {
                 interval.tick().await;
                 let Some(app) = app.upgrade() else { break };
-                if let Err(error) = aws_mock::firehose::poll_msk(&app.store).await {
+                if let Err(error) = aws_mock::firehose::poll_msk_discovered(&app.store, app.services.as_ref()).await {
                     tracing::error!(%error, "Firehose MSK ingestion failed");
                 }
             }
@@ -1665,6 +1665,8 @@ async fn dispatch(
         "AwsEmulatedKms" if request.action == "DecryptSecretValue" => aws_mock::kms::decrypt_secret_value(&app.store, &context, &request.input),
         #[cfg(feature = "kms")]
         "AwsEmulatedKms" if request.action == "EncryptSecretValue" => aws_mock::kms::encrypt_secret_value(&app.store, &context, &request.input),
+        #[cfg(feature = "msk")]
+        "AwsEmulatedKafka" if request.action == "GetFirehoseSource" => aws_mock::kafka_wire::source::handle(&app.store, &context, &request.input),
         #[cfg(feature = "msk")]
         "kafka" => msk::handle(&app, &context, &request.action, request.input).await,
         #[cfg(feature = "sts")]

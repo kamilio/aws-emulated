@@ -3,8 +3,10 @@
 pub(crate) mod client;
 #[cfg(any(feature = "lambda", feature = "firehose"))]
 pub(crate) mod codec;
-#[cfg(any(feature = "lambda", feature = "firehose"))]
+#[cfg(all(feature = "msk", any(feature = "lambda", feature = "firehose")))]
 mod scram;
+#[cfg(feature = "msk")]
+pub mod source;
 use crate::Error;
 use bytes::{Buf, BytesMut};
 use kafka_protocol::{

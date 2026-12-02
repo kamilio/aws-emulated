@@ -13,9 +13,12 @@ pub async fn handle(
     let remote_source = action == "CreateDeliveryStream"
         && input["DeliveryStreamType"] == "KinesisStreamAsSource"
         && !cfg!(feature = "kinesis");
+    let remote_msk = action == "CreateDeliveryStream"
+        && input["DeliveryStreamType"] == "MSKAsSource"
+        && !cfg!(feature = "msk");
     if services.is_none()
         || !matches!(action, "CreateDeliveryStream" | "UpdateDestination")
-        || cfg!(feature = "s3") && !remote_source
+        || cfg!(feature = "s3") && !remote_source && !remote_msk
     {
         return super::handle(store, ctx, action, input);
     }
@@ -30,6 +33,9 @@ pub async fn handle(
         if action == "CreateDeliveryStream" {
             let config = create_destination(ctx, input)?;
             tags(input.get("Tags").unwrap_or(&json!([])))?;
+            if remote_msk {
+                msk::validate(ctx, &input["MSKSourceConfiguration"])?;
+            }
             if remote_source {
                 source::validate(ctx, &input["KinesisStreamSourceConfiguration"])?;
             }
@@ -61,6 +67,15 @@ pub async fn handle(
     } else {
         None
     };
+    if remote_msk {
+        msk::remote_ports(
+            ctx,
+            required(&input["MSKSourceConfiguration"], "MSKClusterARN")?,
+            true,
+            services,
+        )
+        .await?;
+    }
     let mut db = store.lock()?;
     let tx = db.transaction()?;
     if let Some(identity) = identity {
@@ -79,6 +94,7 @@ pub async fn handle(
         remote_source
             .as_ref()
             .map(|(identity, after, started)| (identity.as_str(), *after, *started)),
+        remote_msk,
     )?;
     tx.commit()?;
     Ok(output)

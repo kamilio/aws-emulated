@@ -8,6 +8,8 @@ mod destination;
 mod msk;
 mod source;
 pub use msk::poll as poll_msk;
+#[cfg(feature = "discovery")]
+pub use msk::poll_discovered as poll_msk_discovered;
 
 use crate::{Context, Error, Store};
 use axum::{
@@ -192,9 +194,10 @@ pub(crate) fn dispatch(
     action: &str,
     input: &Value,
 ) -> Result<Value, Error> {
-    dispatch_validated(db, ctx, action, input, None, None)
+    dispatch_validated(db, ctx, action, input, None, None, false)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn dispatch_validated(
     db: &Connection,
     ctx: &Context,
@@ -202,6 +205,7 @@ fn dispatch_validated(
     input: &Value,
     validated_bucket: Option<&str>,
     remote_source: Option<(&str, i64, f64)>,
+    remote_msk: bool,
 ) -> Result<Value, Error> {
     if action == "ListDeliveryStreams" {
         let limit = number(input, "Limit", 10, 1, 10000)? as usize;
@@ -260,7 +264,7 @@ fn dispatch_validated(
             let id = db.last_insert_rowid();
             doc["Source"] = if kind == "MSKAsSource" {
                 doc["DeliveryStreamStatus"] = json!("CREATING");
-                msk::configure(db, ctx, id, &input["MSKSourceConfiguration"])?
+                msk::configure(db, ctx, id, &input["MSKSourceConfiguration"], remote_msk)?
             } else if let Some((identity, after, started)) = remote_source {
                 let config = &input["KinesisStreamSourceConfiguration"];
                 db.execute("INSERT INTO firehose_kinesis_sources(delivery,source,after_seq,remote_source) VALUES(?1,0,?2,?3)", params![id,after,identity])?;

@@ -86,6 +86,10 @@ impl Store {
         if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('firehose_kinesis_sources') WHERE name='remote_source')", [], |r| r.get::<_,bool>(0))? {
             connection.execute_batch("ALTER TABLE firehose_kinesis_sources ADD COLUMN remote_source TEXT;")?;
         }
+        #[cfg(feature = "firehose")]
+        if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('firehose_msk_sources') WHERE name='remote_source')", [], |r| r.get::<_,bool>(0))? {
+            connection.execute_batch("ALTER TABLE firehose_msk_sources ADD COLUMN remote_source TEXT;")?;
+        }
         #[cfg(feature = "kinesis")]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS kinesis_streams (id INTEGER PRIMARY KEY AUTOINCREMENT,account TEXT NOT NULL,region TEXT NOT NULL,name TEXT NOT NULL,document TEXT NOT NULL,tags TEXT NOT NULL,UNIQUE(account,region,name));
             CREATE TABLE IF NOT EXISTS kinesis_source_identities(stream INTEGER PRIMARY KEY REFERENCES kinesis_streams(id) ON DELETE CASCADE,identity TEXT NOT NULL UNIQUE);

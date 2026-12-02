@@ -1,18 +1,8 @@
 use super::*;
-#[cfg(feature = "msk")]
+#[cfg(any(feature = "msk", feature = "discovery"))]
 use crate::kafka_wire::client::Client;
 
-pub(super) fn configure(
-    db: &Connection,
-    ctx: &Context,
-    id: i64,
-    config: &Value,
-) -> Result<Value, Error> {
-    if !cfg!(feature = "msk") {
-        return Err(Error::unsupported(
-            "Firehose MSK sources require the MSK module",
-        ));
-    }
+pub(super) fn validate(ctx: &Context, config: &Value) -> Result<(), Error> {
     let arn = required(config, "MSKClusterARN")?;
     let prefix = format!(
         "arn:{}:kafka:{}:{}:cluster/",
@@ -60,36 +50,93 @@ pub(super) fn configure(
             ));
         }
     }
-    let info: Option<String> = db
-        .query_row(
-            "SELECT info FROM msk_clusters WHERE arn=?1 AND account=?2 AND region=?3",
-            params![arn, ctx.account, ctx.region],
-            |r| r.get(0),
-        )
-        .optional()?;
-    let info: Value =
-        serde_json::from_str(&info.ok_or_else(|| invalid("Create an active MSK cluster first"))?)?;
-    if info["state"] != "ACTIVE" {
-        return Err(invalid("The MSK cluster must be active"));
+    Ok(())
+}
+
+pub(super) fn configure(
+    db: &Connection,
+    ctx: &Context,
+    id: i64,
+    config: &Value,
+    remote: bool,
+) -> Result<Value, Error> {
+    validate(ctx, config)?;
+    let arn = required(config, "MSKClusterARN")?;
+    let topic = required(config, "TopicName")?;
+    if !remote {
+        #[cfg(feature = "msk")]
+        crate::kafka_wire::source::ports(db, ctx, arn, true)?;
+        #[cfg(not(feature = "msk"))]
+        return Err(Error::unsupported(
+            "Firehose MSK sources require the MSK module",
+        ));
     }
-    let auth = if info["clusterType"] == "SERVERLESS" {
-        &info["serverless"]["clientAuthentication"]
-    } else {
-        &info["clientAuthentication"]
-    };
-    if auth["sasl"]["iam"]["enabled"] != true {
-        return Err(invalid("Firehose MSK sources require IAM authentication"));
-    }
+    // Separate Firehose databases can have the same stream name and numeric ID.
+    // Give each remote reader a durable group identity; preserve existing groups.
+    let identity = remote.then(|| uuid::Uuid::new_v4().to_string());
     db.execute(
-        "INSERT INTO firehose_msk_sources(delivery,cluster_arn,topic) VALUES(?1,?2,?3)",
-        params![id, arn, topic],
+        "INSERT INTO firehose_msk_sources(delivery,cluster_arn,topic,remote_source) VALUES(?1,?2,?3,?4)",
+        params![id, arn, topic, identity],
     )?;
     Ok(json!({"MSKSourceDescription":config}))
+}
+
+#[cfg(feature = "discovery")]
+pub(super) async fn remote_ports(
+    ctx: &Context,
+    arn: &str,
+    creating: bool,
+    services: &crate::discovery::Discovery,
+) -> Result<Vec<u16>, Error> {
+    let result = services
+        .json(
+            ctx,
+            "kafka",
+            "AwsEmulatedKafka.GetFirehoseSource",
+            &json!({"ClusterARN":arn,"Creating":creating}),
+        )
+        .await?;
+    if result["ClusterARN"] != arn {
+        return Err(Error::internal("MSK source identity mismatch"));
+    }
+    let ports = result["Ports"]
+        .as_array()
+        .filter(|p| !p.is_empty() && p.len() <= 30)
+        .ok_or_else(|| Error::internal("Invalid MSK source listeners"))?;
+    ports
+        .iter()
+        .map(|p| {
+            p.as_u64()
+                .and_then(|p| u16::try_from(p).ok())
+                .filter(|p| *p != 0)
+                .ok_or_else(|| Error::internal("Invalid MSK source listener"))
+        })
+        .collect()
 }
 
 /// Ingest Kafka independently of the synchronous S3/Kinesis delivery worker.
 /// No SQLite lock is held during native network requests.
 pub async fn poll(store: &Store) -> Result<(), Error> {
+    poll_sources(
+        store,
+        #[cfg(feature = "discovery")]
+        None,
+    )
+    .await
+}
+
+#[cfg(feature = "discovery")]
+pub async fn poll_discovered(
+    store: &Store,
+    services: Option<&crate::discovery::Discovery>,
+) -> Result<(), Error> {
+    poll_sources(store, services).await
+}
+
+async fn poll_sources(
+    store: &Store,
+    #[cfg(feature = "discovery")] services: Option<&crate::discovery::Discovery>,
+) -> Result<(), Error> {
     let ids = {
         let db = store.lock()?;
         let mut stmt = db.prepare("SELECT delivery FROM firehose_msk_sources WHERE next_poll<=?1 ORDER BY next_poll,delivery")?;
@@ -97,7 +144,13 @@ pub async fn poll(store: &Store) -> Result<(), Error> {
             .collect::<Result<Vec<_>, _>>()?
     };
     for id in ids {
-        let result = ingest(store, id).await;
+        let result = ingest(
+            store,
+            id,
+            #[cfg(feature = "discovery")]
+            services,
+        )
+        .await;
         store.lock()?.execute(
             "UPDATE firehose_msk_sources SET next_poll=?2,last_error=?3 WHERE delivery=?1",
             params![
@@ -110,50 +163,59 @@ pub async fn poll(store: &Store) -> Result<(), Error> {
     Ok(())
 }
 
-#[cfg(not(feature = "msk"))]
+#[cfg(not(any(feature = "msk", feature = "discovery")))]
 async fn ingest(_store: &Store, _id: i64) -> Result<(), Error> {
     Err(Error::unsupported(
-        "Firehose MSK sources require the MSK module",
+        "MSK source requires the MSK module or service discovery",
     ))
 }
 
-#[cfg(feature = "msk")]
-async fn ingest(store: &Store, id: i64) -> Result<(), Error> {
-    let (topic, document, brokers, saved_topic, started) = {
+#[cfg(any(feature = "msk", feature = "discovery"))]
+async fn ingest(
+    store: &Store,
+    id: i64,
+    #[cfg(feature = "discovery")] services: Option<&crate::discovery::Discovery>,
+) -> Result<(), Error> {
+    let saved = {
         let db = store.lock()?;
-        let row: Option<(String,String,Option<String>,Option<f64>,Option<String>,Option<String>)> = db.query_row(
-            "SELECT s.topic,f.document,s.topic_id,s.started,c.info,c.brokers FROM firehose_msk_sources s JOIN firehose_streams f ON f.id=s.delivery LEFT JOIN msk_clusters c ON c.arn=s.cluster_arn AND c.account=f.account AND c.region=f.region WHERE s.delivery=?1", [id],
-            |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?))).optional()?;
-        let Some((topic, doc, topic_id, started, info, brokers)) = row else {
-            return Ok(());
-        };
-        let info: Value = serde_json::from_str(
-            &info.ok_or_else(|| invalid("MSK source cluster was deleted or replaced"))?,
-        )?;
-        if !matches!(info["state"].as_str(), Some("ACTIVE" | "UPDATING")) {
-            return Err(invalid("MSK source cluster is unavailable"));
-        }
-        (
-            topic,
-            serde_json::from_str::<Value>(&doc)?,
-            serde_json::from_str::<Vec<Value>>(
-                &brokers.ok_or_else(|| invalid("MSK brokers are unavailable"))?,
-            )?,
-            topic_id,
-            started,
-        )
+        db.query_row(
+            "SELECT s.topic,f.document,s.topic_id,s.started,s.cluster_arn,s.remote_source,f.account,f.region FROM firehose_msk_sources s JOIN firehose_streams f ON f.id=s.delivery WHERE s.delivery=?1", [id],
+            |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,Option<f64>>(3)?,r.get::<_,String>(4)?,r.get::<_,Option<String>>(5)?,r.get::<_,String>(6)?,r.get::<_,String>(7)?))).optional()?
     };
-    // The IAM listener's native backend is loopback-only. Application clients
-    // authenticate through the public Rust proxy; local service workers use it directly.
-    let ports = brokers
-        .iter()
-        .map(|b| {
-            b["backend_iam"]
-                .as_u64()
-                .and_then(|p| u16::try_from(p).ok())
-                .ok_or_else(|| invalid("MSK source requires an IAM listener"))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+    let Some((topic, document, saved_topic, started, arn, remote_source, account, region)) = saved
+    else {
+        return Ok(());
+    };
+    let document: Value = serde_json::from_str(&document)?;
+    let ctx = Context {
+        account,
+        region,
+        endpoint: String::new(),
+        identity: None,
+        access_key: String::new(),
+    };
+    let ports = if remote_source.is_some() {
+        #[cfg(feature = "discovery")]
+        {
+            let services = services.ok_or_else(|| {
+                Error::new("ServiceDisabled", "Restore discovery for the MSK source")
+            })?;
+            remote_ports(&ctx, &arn, false, services).await?
+        }
+        #[cfg(not(feature = "discovery"))]
+        return Err(Error::unsupported("MSK source requires service discovery"));
+    } else {
+        #[cfg(feature = "msk")]
+        {
+            crate::kafka_wire::source::ports(&*store.lock()?, &ctx, &arn, false)?
+        }
+        #[cfg(not(feature = "msk"))]
+        return Err(Error::unsupported(
+            "Firehose MSK sources require the MSK module",
+        ));
+    };
+    // The native IAM backend is loopback-only. Application clients use the
+    // authenticating TLS proxy; local service readers use the discovered backend.
     let client = Client {
         ports: &ports,
         credentials: None,
@@ -238,10 +300,13 @@ async fn ingest(store: &Store, id: i64) -> Result<(), Error> {
             .await?
         }
     };
-    let group = format!(
-        "firehose-{}-{id}",
-        required(&document, "DeliveryStreamName")?
-    );
+    let group = match remote_source {
+        Some(identity) => format!("firehose-{identity}"),
+        None => format!(
+            "firehose-{}-{id}",
+            required(&document, "DeliveryStreamName")?
+        ),
+    };
     // Repeat the native commit from durable state before fetching. A crash between
     // buffering and this acknowledgement cannot cause records to be buffered twice.
     client.commit(&group, &topic, index, offset).await?;
@@ -267,7 +332,7 @@ async fn ingest(store: &Store, id: i64) -> Result<(), Error> {
     Ok(())
 }
 
-#[cfg(feature = "msk")]
+#[cfg(any(feature = "msk", feature = "discovery"))]
 fn timestamp(value: f64) -> i64 {
     if value == 0.0 {
         -2
@@ -276,7 +341,7 @@ fn timestamp(value: f64) -> i64 {
     }
 }
 
-#[cfg(feature = "msk")]
+#[cfg(any(feature = "msk", feature = "discovery"))]
 async fn initial_offset(
     client: &Client<'_>,
     topic: &str,
@@ -291,7 +356,7 @@ async fn initial_offset(
     }
 }
 
-#[cfg(feature = "msk")]
+#[cfg(any(feature = "msk", feature = "discovery"))]
 fn records(
     partition: &kafka_protocol::messages::fetch_response::PartitionData,
     start: i64,

@@ -98,7 +98,7 @@ pub mod rds;
 #[cfg(any(feature = "rds", feature = "msk", feature = "elasticache"))]
 pub mod tls;
 
-#[cfg(feature = "msk")]
+#[cfg(any(feature = "msk", all(feature = "firehose", feature = "discovery")))]
 pub mod kafka_wire;
 #[cfg(feature = "msk")]
 pub mod msk_storage;

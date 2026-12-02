@@ -41,7 +41,13 @@ impl Client<'_> {
                 .await
                 .map_err(failure)?;
             if let Some((username, password)) = &self.credentials {
+                #[cfg(feature = "msk")]
                 super::scram::authenticate(&mut socket, username, password).await?;
+                #[cfg(not(feature = "msk"))]
+                {
+                    let _ = (username, password);
+                    return Err(failure("SCRAM requires the MSK module"));
+                }
             }
             exchange(&mut socket, "aws-emulated", version, value).await
         })
