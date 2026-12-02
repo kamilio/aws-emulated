@@ -19,7 +19,7 @@ def test_terraform_s3_firehose_logging_import_update_restart_and_destroy(emulato
     terraform=str(Path('.tools/terraform').resolve());work=tmp_path/'terraform'
     shutil.copytree('tests/terraform/msk-tls',work,ignore=shutil.ignore_patterns('.terraform','terraform.tfstate*'))
     main=work/'main.tf';source=main.read_text().replace('= 6.70.0','= '+version)
-    source=source.replace('    sts   = var.endpoint','    sts   = var.endpoint\n    s3 = var.endpoint\n    firehose = var.endpoint\n    iam = var.endpoint')
+    source=source.replace('  endpoints {','  endpoints {\n    s3 = lookup(var.service_endpoints, "s3", var.endpoint)\n    firehose = lookup(var.service_endpoints, "firehose", var.endpoint)\n    iam = lookup(var.service_endpoints, "iam", var.endpoint)')
     source=source.replace('  skip_requesting_account_id  = true','  skip_requesting_account_id  = true\n  s3_use_path_style = true')
     source=source.replace('  tags = { Environment = var.environment }','''  logging_info {
     broker_logs {

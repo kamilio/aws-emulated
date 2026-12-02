@@ -19,7 +19,7 @@ def test_terraform_enhanced_monitoring_and_native_alarm(emulator,tmp_path,versio
     api=client(endpoint,'kafka');cw=client(endpoint,'cloudwatch')
     terraform=str(Path('.tools/terraform').resolve());work=tmp_path/'terraform'
     shutil.copytree('tests/terraform/msk-tls',work,ignore=shutil.ignore_patterns('.terraform','terraform.tfstate*'))
-    main=work/'main.tf';main.write_text(main.read_text().replace('= 6.70.0','= '+version).replace('    sts   = var.endpoint','    sts   = var.endpoint\n    cloudwatch = var.endpoint'))
+    main=work/'main.tf';main.write_text(main.read_text().replace('= 6.70.0','= '+version).replace('  endpoints {','  endpoints {\n    cloudwatch = lookup(var.service_endpoints, "cloudwatch", var.endpoint)'))
     shutil.copyfile(Path('tests/terraform/provider-compatibility')/(version+'.lock.hcl'),work/'.terraform.lock.hcl')
     (work/'monitoring.tf').write_text('''resource "aws_cloudwatch_metric_alarm" "partitions" {
   alarm_name = "native-kafka-partitions"
