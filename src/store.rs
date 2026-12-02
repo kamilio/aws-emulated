@@ -219,6 +219,14 @@ impl Store {
         );")?;
         #[cfg(feature = "autoscaling")]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS autoscaling_target_references(token TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,owner TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS autoscaling_alarm_receipts (
+            account TEXT NOT NULL,region TEXT NOT NULL,id TEXT NOT NULL,batch TEXT NOT NULL,document TEXT NOT NULL,
+            PRIMARY KEY(account,region,id)
+        );
+        CREATE TABLE IF NOT EXISTS autoscaling_alarm_cleanup (
+            account TEXT NOT NULL,region TEXT NOT NULL,policy TEXT NOT NULL,
+            PRIMARY KEY(account,region,policy)
+        );
         CREATE TABLE IF NOT EXISTS autoscaling_groups (
             account TEXT NOT NULL,region TEXT NOT NULL,name TEXT NOT NULL,document TEXT NOT NULL,internal TEXT NOT NULL,
             PRIMARY KEY(account,region,name)
@@ -242,6 +250,10 @@ impl Store {
             PRIMARY KEY(account,region,group_name,name),
             FOREIGN KEY(account,region,group_name) REFERENCES autoscaling_groups(account,region,name) ON DELETE CASCADE
         );")?;
+        #[cfg(feature = "autoscaling")]
+        if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('autoscaling_policies') WHERE name='remote_cloudwatch')", [], |r|r.get::<_,bool>(0))? {
+            connection.execute_batch("ALTER TABLE autoscaling_policies ADD COLUMN remote_cloudwatch INTEGER NOT NULL DEFAULT 0;")?;
+        }
         #[cfg(all(feature = "autoscaling", feature = "cloudwatch"))]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS autoscaling_policy_alarms (
             account TEXT NOT NULL,region TEXT NOT NULL,name TEXT NOT NULL,policy TEXT NOT NULL,direction TEXT NOT NULL,
@@ -1353,6 +1365,15 @@ impl Store {
                 CREATE INDEX cloudwatch_alarm_remote_order ON cloudwatch_alarm_actions(account,region,name,target,id) WHERE remote_sns=1;
                 COMMIT;")?;
         }
+        #[cfg(feature = "cloudwatch")]
+        if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('cloudwatch_alarms') WHERE name='remote_autoscaling')", [], |r|r.get::<_,bool>(0))? {
+            connection.execute_batch("BEGIN; ALTER TABLE cloudwatch_alarms ADD COLUMN remote_autoscaling INTEGER NOT NULL DEFAULT 0;
+                ALTER TABLE cloudwatch_alarm_actions ADD COLUMN remote_autoscaling INTEGER NOT NULL DEFAULT 0;
+                ALTER TABLE cloudwatch_alarm_actions ADD COLUMN scaling_batch TEXT;
+                ALTER TABLE cloudwatch_alarm_actions ADD COLUMN scaling_group TEXT NOT NULL DEFAULT '';
+                CREATE INDEX cloudwatch_alarm_remote_scaling ON cloudwatch_alarm_actions(account,region,scaling_group,id) WHERE remote_autoscaling=1; COMMIT;")?;
+        }
+
         #[cfg(feature = "cloudwatch")]
         if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('cloudwatch_metric_streams') WHERE name='remote_firehose')", [], |r|r.get::<_,bool>(0))? {
             connection.execute_batch("BEGIN;

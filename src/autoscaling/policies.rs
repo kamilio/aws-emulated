@@ -80,6 +80,9 @@ fn steps(input: &Value, exact: bool) -> Result<Value, Error> {
 }
 
 fn alarms(db: &Connection, ctx: &Context, arn: &str) -> Result<Value, Error> {
+    if db.query_row("SELECT remote_cloudwatch FROM autoscaling_policies WHERE account=?1 AND region=?2 AND arn=?3",params![ctx.account,ctx.region,arn],|r|r.get::<_,bool>(0)).optional()?.unwrap_or(false) {
+        return Ok(json!([]));
+    }
     if !db.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='cloudwatch_alarms')",
         [],
@@ -121,42 +124,47 @@ fn remove_managed_alarms(db: &Connection, ctx: &Context, arn: &str) -> Result<()
 }
 
 fn remove(db: &Connection, ctx: &Context, arn: &str) -> Result<(), Error> {
-    remove_managed_alarms(db, ctx, arn)?;
-    if db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='cloudwatch_alarms')",
-        [],
-        |r| r.get::<_, bool>(0),
-    )? {
-        let rows = {
-            let mut statement = db.prepare(
-                "SELECT name,document FROM cloudwatch_alarms WHERE account=?1 AND region=?2",
-            )?;
-            statement
-                .query_map(params![ctx.account, ctx.region], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                })?
-                .collect::<Result<Vec<_>, _>>()?
-        };
-        for (name, raw) in rows {
-            let mut doc: Value = serde_json::from_str(&raw)?;
-            let mut changed = false;
-            for key in ["AlarmActions", "OKActions", "InsufficientDataActions"] {
-                if let Some(actions) = doc[key].as_array_mut() {
-                    let before = actions.len();
-                    actions.retain(|v| v != arn);
-                    changed |= before != actions.len();
+    let remote = db.query_row("SELECT remote_cloudwatch FROM autoscaling_policies WHERE account=?1 AND region=?2 AND arn=?3",params![ctx.account,ctx.region,arn],|r|r.get::<_,bool>(0))?;
+    if remote {
+        db.execute("INSERT OR IGNORE INTO autoscaling_alarm_cleanup(account,region,policy) VALUES(?1,?2,?3)",params![ctx.account,ctx.region,arn])?;
+    } else {
+        remove_managed_alarms(db, ctx, arn)?;
+        if db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='cloudwatch_alarms')",
+            [],
+            |r| r.get::<_, bool>(0),
+        )? {
+            let rows = {
+                let mut statement = db.prepare(
+                    "SELECT name,document FROM cloudwatch_alarms WHERE account=?1 AND region=?2",
+                )?;
+                statement
+                    .query_map(params![ctx.account, ctx.region], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?
+            };
+            for (name, raw) in rows {
+                let mut doc: Value = serde_json::from_str(&raw)?;
+                let mut changed = false;
+                for key in ["AlarmActions", "OKActions", "InsufficientDataActions"] {
+                    if let Some(actions) = doc[key].as_array_mut() {
+                        let before = actions.len();
+                        actions.retain(|v| v != arn);
+                        changed |= before != actions.len();
+                    }
+                }
+                if changed {
+                    doc["AlarmConfigurationUpdatedTimestamp"] =
+                        json!(chrono::Utc::now().timestamp_millis() as f64 / 1000.0);
+                    db.execute("UPDATE cloudwatch_alarms SET document=?4 WHERE account=?1 AND region=?2 AND name=?3",params![ctx.account,ctx.region,name,doc.to_string()])?;
                 }
             }
-            if changed {
-                doc["AlarmConfigurationUpdatedTimestamp"] =
-                    json!(chrono::Utc::now().timestamp_millis() as f64 / 1000.0);
-                db.execute("UPDATE cloudwatch_alarms SET document=?4 WHERE account=?1 AND region=?2 AND name=?3",params![ctx.account,ctx.region,name,doc.to_string()])?;
-            }
+            db.execute(
+                "DELETE FROM cloudwatch_alarm_actions WHERE account=?1 AND region=?2 AND target=?3",
+                params![ctx.account, ctx.region, arn],
+            )?;
         }
-        db.execute(
-            "DELETE FROM cloudwatch_alarm_actions WHERE account=?1 AND region=?2 AND target=?3",
-            params![ctx.account, ctx.region, arn],
-        )?;
     }
     db.execute(
         "DELETE FROM autoscaling_policies WHERE account=?1 AND region=?2 AND arn=?3",
@@ -198,6 +206,7 @@ pub(super) fn handle(
     ctx: &Context,
     action: &str,
     input: &Value,
+    discovery: bool,
 ) -> Result<Value, Error> {
     if action == "DescribePolicies" {
         let names = strings(input, "PolicyNames");
@@ -298,6 +307,12 @@ pub(super) fn handle(
             ))
         }
     };
+    let local: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='cloudwatch_alarms')",
+        [],
+        |r| r.get(0),
+    )?;
+    let remote = db.query_row("SELECT remote_cloudwatch FROM autoscaling_policies WHERE account=?1 AND region=?2 AND group_name=?3 AND name=?4",params![ctx.account,ctx.region,group,name],|r|r.get::<_,bool>(0)).optional()?.unwrap_or(false) || (discovery && !local);
     let kind = input["PolicyType"].as_str().unwrap_or("SimpleScaling");
     let step = kind == "StepScaling";
     let tracked = kind == "TargetTrackingScaling";
@@ -319,6 +334,11 @@ pub(super) fn handle(
         }
     }
     if tracked {
+        if remote {
+            return Err(Error::unsupported(
+                "Independent target-tracking alarm ownership is not yet supported",
+            ));
+        }
         #[cfg(not(feature = "cloudwatch"))]
         return Err(Error::unsupported(
             "Target tracking requires the CloudWatch module",
@@ -404,11 +424,11 @@ pub(super) fn handle(
     if input.get("Enabled").is_some() {
         doc["Enabled"] = json!(boolean(input, "Enabled", true)?);
     }
-    db.execute("INSERT INTO autoscaling_policies(account,region,group_name,name,arn,document) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(account,region,group_name,name) DO UPDATE SET document=excluded.document",params![ctx.account,ctx.region,group,name,required(&doc,"PolicyARN")?,doc.to_string()])?;
+    db.execute("INSERT INTO autoscaling_policies(account,region,group_name,name,arn,document,remote_cloudwatch) VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(account,region,group_name,name) DO UPDATE SET document=excluded.document,remote_cloudwatch=excluded.remote_cloudwatch",params![ctx.account,ctx.region,group,name,required(&doc,"PolicyARN")?,doc.to_string(),remote])?;
     if tracked {
         #[cfg(feature = "cloudwatch")]
         aws_mock::autoscaling_policy::tracking::put_alarms(db, ctx, &doc)?;
-    } else {
+    } else if !remote {
         remove_managed_alarms(db, ctx, required(&doc, "PolicyARN")?)?;
     }
     Ok(json!({"PolicyARN":doc["PolicyARN"],"Alarms":alarms(db,ctx,required(&doc,"PolicyARN")?)?}))

@@ -6,6 +6,10 @@ use std::collections::{BTreeMap, HashSet};
 #[cfg(feature = "discovery")]
 mod discovered;
 #[cfg(feature = "discovery")]
+mod scaling;
+mod scaling_policy;
+pub use scaling_policy::handle as service_scaling_policy;
+#[cfg(feature = "discovery")]
 pub use discovered::deliver as deliver_discovered;
 const STATES: [&str; 3] = ["OK", "ALARM", "INSUFFICIENT_DATA"];
 const COMPARISONS: [&str; 4] = [
@@ -237,7 +241,8 @@ pub(super) fn put_bound(
         alarm["StateUpdatedTimestamp"] = json!(now());
         alarm["StateTransitionedTimestamp"] = alarm["StateUpdatedTimestamp"].clone();
     }
-    db.execute("INSERT INTO cloudwatch_alarms(account,region,name,document,tags,remote_sns) VALUES (?1,?2,?3,?4,?5,?6) ON CONFLICT(account,region,name) DO UPDATE SET document=excluded.document,evaluated_boundary=0,evaluated_sample=0",params![ctx.account,ctx.region,name,alarm.to_string(),serde_json::to_string(&tags)?,discovery && !cfg!(feature = "sns")])?;
+    let local_scaling: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='autoscaling_groups')", [], |r|r.get(0))?;
+    db.execute("INSERT INTO cloudwatch_alarms(account,region,name,document,tags,remote_sns,remote_autoscaling) VALUES (?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(account,region,name) DO UPDATE SET document=excluded.document,evaluated_boundary=0,evaluated_sample=0",params![ctx.account,ctx.region,name,alarm.to_string(),serde_json::to_string(&tags)?,discovery && !cfg!(feature = "sns"),discovery && !local_scaling])?;
     history(
         db,
         ctx,
@@ -672,7 +677,7 @@ fn enqueue(
         .chars()
         .take(100)
         .collect::<String>();
-    let remote_sns: bool = db.query_row("SELECT remote_sns FROM cloudwatch_alarms WHERE account=?1 AND region=?2 AND name=?3",params![ctx.account,ctx.region,name],|r|r.get(0))?;
+    let (remote_sns, remote_autoscaling): (bool, bool) = db.query_row("SELECT remote_sns,remote_autoscaling FROM cloudwatch_alarms WHERE account=?1 AND region=?2 AND name=?3",params![ctx.account,ctx.region,name],|r|Ok((r.get(0)?,r.get(1)?)))?;
     let mut targets = HashSet::new();
     let event = uuid::Uuid::new_v4().to_string();
     let mut scaled = false;
@@ -689,7 +694,7 @@ fn enqueue(
             } else {
                 message.clone()
             };
-            db.execute("INSERT INTO cloudwatch_alarm_actions(account,region,name,target,message,subject,available,remote_sns,event_id) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",params![ctx.account,ctx.region,name,target,payload,subject,now(),remote_sns && !scaling,uuid::Uuid::new_v4().to_string()])?;
+            db.execute("INSERT INTO cloudwatch_alarm_actions(account,region,name,target,message,subject,available,remote_sns,event_id,remote_autoscaling,scaling_group) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",params![ctx.account,ctx.region,name,target,payload,subject,now(),remote_sns && !scaling,uuid::Uuid::new_v4().to_string(),remote_autoscaling && scaling && target.contains(":autoScalingGroupName/"),target.split_once(":autoScalingGroupName/").and_then(|(_,v)|v.rsplit_once(":policyName/")).map(|(group,_)|group).unwrap_or_default()])?;
             scaled |= scaling;
         }
     }
@@ -886,7 +891,7 @@ pub fn tick(store: &Store) -> Result<(), Error> {
 ))]
 fn deliver(db: &Connection) -> Result<(), Error> {
     let rows = {
-        let mut statement=db.prepare("SELECT id,account,region,name,target,message,subject,attempts,last_error,event_id FROM cloudwatch_alarm_actions WHERE remote_sns=0 AND available<=?1 ORDER BY id LIMIT 100")?;
+        let mut statement=db.prepare("SELECT id,account,region,name,target,message,subject,attempts,last_error,event_id FROM cloudwatch_alarm_actions WHERE remote_sns=0 AND remote_autoscaling=0 AND available<=?1 ORDER BY id LIMIT 100")?;
         statement
             .query_map([now()], |r| {
                 Ok((

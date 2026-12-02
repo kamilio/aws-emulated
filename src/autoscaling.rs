@@ -1,3 +1,4 @@
+mod alarms;
 mod catalog;
 mod policies;
 mod refreshes;
@@ -5,6 +6,7 @@ mod runtime;
 mod schedules;
 mod target_catalog;
 mod targets;
+pub(crate) use alarms::monitor as monitor_alarm_cleanup;
 pub(crate) use runtime::{monitor, recover};
 
 use crate::App;
@@ -474,7 +476,12 @@ pub(crate) async fn handle(
     };
     let mut checked = catalog::prepare(app, ctx, action, input).await?;
     target_catalog::prepare(app, ctx, action, input, &mut checked).await?;
-    handle_checked(app, ctx, action, input, &checked)
+    let result = handle_checked(app, ctx, action, input, &checked)?;
+    if action == "DescribePolicies" {
+        alarms::describe(app, ctx, result).await
+    } else {
+        Ok(result)
+    }
 }
 fn handle_checked(
     app: &App,
@@ -501,7 +508,15 @@ fn handle_checked(
             refreshes::handle(&tx, ctx, action, input, checked)?
         }
         "PutScalingPolicy" | "DescribePolicies" | "DeletePolicy" | "ExecutePolicy" => {
-            policies::handle(&tx, ctx, action, input)?
+            policies::handle(
+                &tx,
+                ctx,
+                action,
+                input,
+                app.services
+                    .as_ref()
+                    .is_some_and(|s| s.endpoint("cloudwatch").is_ok()),
+            )?
         }
         "DescribeAdjustmentTypes" => {
             json!({"AdjustmentTypes":[{"AdjustmentType":"ChangeInCapacity"},{"AdjustmentType":"ExactCapacity"},{"AdjustmentType":"PercentChangeInCapacity"}]})

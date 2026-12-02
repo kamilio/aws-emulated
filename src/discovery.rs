@@ -63,8 +63,8 @@ impl Discovery {
         Ok(serde_json::from_slice(&bytes)?)
     }
 
-    // Resolve each request again: independently restarted services can change ports.
-    pub(crate) fn endpoint(&self, service: &str) -> Result<url::Url, Error> {
+    /// Resolve the current validated local endpoint from the discovery publication.
+    pub fn endpoint(&self, service: &str) -> Result<url::Url, Error> {
         let publication = self.publication()?;
         let endpoint = publication["services"][service]
             .as_str()

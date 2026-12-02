@@ -25,7 +25,7 @@ pub async fn deliver(store: &Store, services: Option<&Discovery>) -> Result<usiz
         })?
         .collect::<Result<Vec<_>, _>>()?
     };
-    let mut count = 0;
+    let mut count = super::scaling::deliver(store, services).await?;
     for (id, account, region, name, target, message, subject, attempts, previous_error, event) in
         rows
     {

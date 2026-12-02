@@ -1,6 +1,8 @@
 //! Capacity changes shared by EC2 Auto Scaling's API and CloudWatch actions.
 #[cfg(feature = "cloudwatch")]
 pub mod tracking;
+mod discovered;
+pub use discovered::execute as execute_alarm_actions;
 use crate::{Context, Error};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
