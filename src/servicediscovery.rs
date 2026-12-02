@@ -1,5 +1,9 @@
 //! Persistent Cloud Map namespaces, service registrations and DNS discovery.
 mod dns;
+#[cfg(feature = "discovery")]
+mod gateway;
+#[cfg(feature = "discovery")]
+pub use gateway::instances as gateway_instances;
 pub(crate) mod remote;
 #[cfg(feature = "discovery")]
 pub use remote::deliver;

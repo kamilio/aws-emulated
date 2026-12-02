@@ -200,7 +200,7 @@ fn parse(uri: &Uri, input: &Value) -> Result<Definition, Error> {
     })
 }
 
-#[cfg(all(feature = "discovery", feature = "servicediscovery"))]
+#[cfg(feature = "discovery")]
 pub(super) fn integrations(uri: &Uri, input: &Value) -> Result<Vec<Value>, Error> {
     Ok(parse(uri, input)?
         .imported

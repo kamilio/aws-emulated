@@ -1,5 +1,4 @@
 use super::*;
-#[cfg(feature = "servicediscovery")]
 pub(super) mod discovery;
 
 pub(super) fn load(db: &Connection, ctx: &Context, id: &str) -> Result<(Value, String), Error> {
@@ -163,7 +162,7 @@ pub(super) fn dispatch(
     }
 }
 
-fn cloud_map(integration: &Value) -> bool {
+pub(super) fn cloud_map(integration: &Value) -> bool {
     integration["integrationUri"]
         .as_str()
         .is_some_and(|uri| uri.split(':').nth(2) == Some("servicediscovery"))
@@ -175,16 +174,7 @@ pub(super) fn validate(
     _zones: &[Value],
 ) -> Result<(), Error> {
     if cloud_map(integration) {
-        #[cfg(feature = "servicediscovery")]
-        {
-            return discovery::discover(db, ctx, integration, _zones).map(|_| ());
-        }
-        #[cfg(not(feature = "servicediscovery"))]
-        {
-            return Err(Error::unsupported(
-                "Private discovery integrations require the Cloud Map module",
-            ));
-        }
+        return discovery::discover(db, ctx, integration, _zones).map(|_| ());
     }
     listener(db, ctx, integration).map(|_| ())
 }
@@ -196,25 +186,16 @@ pub(super) async fn target(
     #[cfg(feature = "discovery")] _services: Option<&crate::discovery::Discovery>,
 ) -> Result<String, Error> {
     if cloud_map(integration) {
-        #[cfg(feature = "servicediscovery")]
-        {
-            return discovery::target(
-                store,
-                #[cfg(feature = "ecs")]
-                _tasks,
-                ctx,
-                integration,
-                #[cfg(feature = "discovery")]
-                _services,
-            )
-            .await;
-        }
-        #[cfg(not(feature = "servicediscovery"))]
-        {
-            return Err(Error::unsupported(
-                "Private discovery integrations require the Cloud Map module",
-            ));
-        }
+        return discovery::target(
+            store,
+            #[cfg(feature = "ecs")]
+            _tasks,
+            ctx,
+            integration,
+            #[cfg(feature = "discovery")]
+            _services,
+        )
+        .await;
     }
     listener(&*store.lock()?, ctx, integration)
 }

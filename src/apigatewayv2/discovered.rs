@@ -15,7 +15,6 @@ pub async fn handle(
     let checked = async {
         ctx.resolve_credentials(store, headers, uri)?;
         let input = input(&body)?;
-        #[cfg(feature = "servicediscovery")]
         let integrations = {
             let path = control::path(uri)?;
             let db = store.lock()?;
@@ -45,11 +44,6 @@ pub async fn handle(
                 vec![]
             }
         };
-        #[cfg(not(feature = "servicediscovery"))]
-        let integrations = {
-            let _ = input;
-            vec![]
-        };
         zones(store, &ctx, &integrations, services).await
     }
     .await;
@@ -67,33 +61,56 @@ pub async fn handle(
 }
 
 pub(super) async fn zones(
-    _store: &Store,
-    _ctx: &Context,
-    _integrations: &[Value],
-    _services: Option<&Discovery>,
+    store: &Store,
+    ctx: &Context,
+    integrations: &[Value],
+    services: Option<&Discovery>,
 ) -> Result<Vec<Value>, Error> {
-    #[cfg(feature = "servicediscovery")]
-    {
-        let requests = {
-            let db = _store.lock()?;
-            let mut requests = vec![];
-            for integration in _integrations {
-                if let Some(request) = vpc_links::discovery::zone_request(&db, _ctx, integration)? {
-                    if !requests.contains(&request) {
-                        requests.push(request);
-                    }
-                }
-            }
-            requests
+    let mut checked = vec![];
+    for integration in integrations {
+        if integration["connectionType"] != "VPC_LINK" || !vpc_links::cloud_map(integration) {
+            continue;
+        }
+        let uri = required(integration, "integrationUri")?;
+        let (arn, parameters) = vpc_links::discovery::request(ctx, integration)?;
+        let (remote, request) = {
+            let db = store.lock()?;
+            let remote = vpc_links::discovery::remote(&db, arn)?;
+            let request = if remote {
+                None
+            } else {
+                vpc_links::discovery::zone_request(&db, ctx, integration)?
+            };
+            (remote, request)
         };
-        let mut checked = vec![];
-        for request in requests {
-            let services = _services.ok_or_else(|| {
+        if remote {
+            let services = services.ok_or_else(|| {
+                Error::unsupported("Cloud Map integration requires discovered Cloud Map")
+            })?;
+            let value = services
+                .json(
+                    ctx,
+                    "servicediscovery",
+                    "AwsEmulatedCloudMap.DiscoverGatewayInstances",
+                    &json!({"ServiceArn":arn,"QueryParameters":parameters}),
+                )
+                .await?;
+            if value["ServiceArn"] != arn
+                || value["QueryParameters"] != parameters
+                || value.get("VPCs").is_none()
+                || !value["Instances"].is_array()
+                || !(value["VPCs"].is_null() || value["VPCs"].is_array())
+            {
+                return Err(Error::internal("Invalid discovered Cloud Map response"));
+            }
+            checked.push(json!({"IntegrationUri":uri,"Discovery":value}));
+        } else if let Some(request) = request {
+            let services = services.ok_or_else(|| {
                 Error::unsupported("Private namespace requires discovered Route 53")
             })?;
             let value = services
                 .json(
-                    _ctx,
+                    ctx,
                     "route53",
                     "AwsEmulatedRoute53.GetCloudMapZone",
                     &request,
@@ -109,10 +126,6 @@ pub(super) async fn zones(
             }
             checked.push(value);
         }
-        Ok(checked)
     }
-    #[cfg(not(feature = "servicediscovery"))]
-    {
-        Ok(vec![])
-    }
+    Ok(checked)
 }

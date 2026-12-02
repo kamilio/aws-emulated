@@ -1,27 +1,61 @@
 use super::*;
 use std::net::{IpAddr, SocketAddr};
 
+pub(in crate::apigatewayv2) fn request<'a>(
+    ctx: &Context,
+    integration: &'a Value,
+) -> Result<(&'a str, Value), Error> {
+    let uri = required(integration, "integrationUri")?;
+    let (arn, query) = uri.split_once('?').unwrap_or((uri, ""));
+    let prefix = format!(
+        "arn:{}:servicediscovery:{}:{}:service/",
+        ctx.partition(),
+        ctx.region,
+        ctx.account
+    );
+    if !arn
+        .strip_prefix(&prefix)
+        .is_some_and(|id| !id.is_empty() && !id.contains('/'))
+    {
+        return Err(invalid(
+            "Cloud Map service must belong to this account and region",
+        ));
+    }
+    let mut parameters = serde_json::Map::new();
+    for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
+        if parameters.insert(key.into_owned(), json!(value)).is_some() {
+            return Err(invalid("Duplicate discovery query parameter"));
+        }
+    }
+    Ok((arn, Value::Object(parameters)))
+}
+
+pub(in crate::apigatewayv2) fn remote(db: &Connection, arn: &str) -> Result<bool, Error> {
+    let bound: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM apigateway_remote_cloudmap WHERE arn=?1)",
+        [arn],
+        |r| r.get(0),
+    )?;
+    let local: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='discovery_services')", [], |r| r.get(0))?;
+    Ok(bound || !local)
+}
+
+fn link(db: &Connection, ctx: &Context, integration: &Value) -> Result<String, Error> {
+    let (link, vpc) = load(db, ctx, required(integration, "connectionId")?)?;
+    if link["vpcLinkStatus"] != "AVAILABLE" {
+        return Err(invalid("VPC link is unavailable"));
+    }
+    Ok(vpc)
+}
+
+#[cfg(feature = "servicediscovery")]
 fn catalog(
     db: &Connection,
     ctx: &Context,
     integration: &Value,
 ) -> Result<(String, Value, Value), Error> {
-    let (link, vpc) = load(db, ctx, required(integration, "connectionId")?)?;
-    if link["vpcLinkStatus"] != "AVAILABLE" {
-        return Err(invalid("VPC link is unavailable"));
-    }
-    let uri = required(integration, "integrationUri")?;
-    let (arn, _) = uri.split_once('?').unwrap_or((uri, ""));
-    if !arn.starts_with(&format!(
-        "arn:{}:servicediscovery:{}:{}:service/",
-        ctx.partition(),
-        ctx.region,
-        ctx.account
-    )) {
-        return Err(invalid(
-            "Cloud Map service must belong to this account and region",
-        ));
-    }
+    let vpc = link(db, ctx, integration)?;
+    let (arn, _) = request(ctx, integration)?;
     let service = crate::servicediscovery::service(db, ctx, arn).map_err(|e| invalid(e.message))?;
     let namespace =
         crate::servicediscovery::namespace(db, ctx, required(&service, "NamespaceId")?)?;
@@ -37,15 +71,25 @@ pub(in crate::apigatewayv2) fn zone_request(
     if integration["connectionType"] != "VPC_LINK" || !super::cloud_map(integration) {
         return Ok(None);
     }
-    let (_, _, namespace) = catalog(db, ctx, integration)?;
-    if namespace["Type"] != "DNS_PRIVATE"
-        || !crate::servicediscovery::remote::is_remote(db, required(&namespace, "Id")?)?
+    #[cfg(feature = "servicediscovery")]
     {
-        return Ok(None);
+        let (_, _, namespace) = catalog(db, ctx, integration)?;
+        if namespace["Type"] != "DNS_PRIVATE"
+            || !crate::servicediscovery::remote::is_remote(db, required(&namespace, "Id")?)?
+        {
+            return Ok(None);
+        }
+        Ok(Some(
+            json!({"NamespaceArn":required(&namespace,"Arn")?,"HostedZoneId":required(&namespace["Properties"]["DnsProperties"],"HostedZoneId")?}),
+        ))
     }
-    Ok(Some(
-        json!({"NamespaceArn":required(&namespace,"Arn")?,"HostedZoneId":required(&namespace["Properties"]["DnsProperties"],"HostedZoneId")?}),
-    ))
+    #[cfg(not(feature = "servicediscovery"))]
+    {
+        let _ = (db, ctx);
+        Err(Error::unsupported(
+            "Restore Cloud Map to use its saved local catalog",
+        ))
+    }
 }
 
 pub(super) fn discover(
@@ -54,47 +98,79 @@ pub(super) fn discover(
     integration: &Value,
     zones: &[Value],
 ) -> Result<(String, Value), Error> {
-    let (vpc, service, namespace) = catalog(db, ctx, integration)?;
-    if namespace["Type"] == "DNS_PRIVATE" {
-        let zone = required(&namespace["Properties"]["DnsProperties"], "HostedZoneId")?;
-        let data = if crate::servicediscovery::remote::is_remote(db, required(&namespace, "Id")?)? {
-            zones.iter().find(|value| value["NamespaceArn"] == namespace["Arn"] && value["HostedZoneId"] == zone)
-                .cloned().ok_or_else(|| if zones.is_empty() { Error::unsupported("Private namespace requires current associations from discovered Route 53") } else { conflict("Private namespace changed during validation; retry the request") })?
-        } else {
-            let raw: String = db.query_row(
-                "SELECT internal FROM route53_zones WHERE id=?1",
-                [zone],
-                |r| r.get(0),
-            )?;
-            serde_json::from_str(&raw)?
-        };
-        if !data["VPCs"].as_array().is_some_and(|values| {
-            values
-                .iter()
-                .any(|v| v["VPCId"] == vpc && v["VPCRegion"] == ctx.region)
-        }) {
+    let (arn, parameters) = request(ctx, integration)?;
+    if remote(db, arn)? {
+        let vpc = link(db, ctx, integration)?;
+        let proof = zones
+            .iter()
+            .find(|v| v["IntegrationUri"] == integration["integrationUri"])
+            .ok_or_else(|| {
+                conflict("Cloud Map integration requires current discovery; retry the request")
+            })?;
+        let value = &proof["Discovery"];
+        if !value["VPCs"].is_null()
+            && !value["VPCs"].as_array().is_some_and(|values| {
+                values
+                    .iter()
+                    .any(|v| v["VPCId"] == vpc && v["VPCRegion"] == ctx.region)
+            })
+        {
             return Err(invalid("Cloud Map namespace and VPC link must share a VPC"));
         }
+        // This write participates in the caller's integration/import transaction.
+        // Only ownership is retained; backend addresses are fetched for every request.
+        db.execute(
+            "INSERT OR IGNORE INTO apigateway_remote_cloudmap(arn) VALUES(?1)",
+            [arn],
+        )?;
+        return Ok((vpc, value.clone()));
     }
-    let uri = required(integration, "integrationUri")?;
-    let query = uri.split_once('?').map(|(_, query)| query).unwrap_or("");
-    let mut parameters = serde_json::Map::new();
-    for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
-        if parameters.insert(key.into_owned(), json!(value)).is_some() {
-            return Err(invalid("Duplicate discovery query parameter"));
+    #[cfg(not(feature = "servicediscovery"))]
+    {
+        let _ = parameters;
+        Err(Error::unsupported(
+            "Restore Cloud Map to use its saved local catalog",
+        ))
+    }
+    #[cfg(feature = "servicediscovery")]
+    {
+        let (vpc, service, namespace) = catalog(db, ctx, integration)?;
+        if namespace["Type"] == "DNS_PRIVATE" {
+            let zone = required(&namespace["Properties"]["DnsProperties"], "HostedZoneId")?;
+            let data = if crate::servicediscovery::remote::is_remote(
+                db,
+                required(&namespace, "Id")?,
+            )? {
+                zones.iter().find(|value| value["NamespaceArn"] == namespace["Arn"] && value["HostedZoneId"] == zone)
+                .cloned().ok_or_else(|| if zones.is_empty() { Error::unsupported("Private namespace requires current associations from discovered Route 53") } else { conflict("Private namespace changed during validation; retry the request") })?
+            } else {
+                let raw: String = db.query_row(
+                    "SELECT internal FROM route53_zones WHERE id=?1",
+                    [zone],
+                    |r| r.get(0),
+                )?;
+                serde_json::from_str(&raw)?
+            };
+            if !data["VPCs"].as_array().is_some_and(|values| {
+                values
+                    .iter()
+                    .any(|v| v["VPCId"] == vpc && v["VPCRegion"] == ctx.region)
+            }) {
+                return Err(invalid("Cloud Map namespace and VPC link must share a VPC"));
+            }
         }
+        let discovered = crate::servicediscovery::instances::handle(
+            db,
+            ctx,
+            "DiscoverInstances",
+            &json!({
+                "NamespaceName":namespace["Properties"]["HttpProperties"]["HttpName"],
+                "ServiceName":service["Name"],"QueryParameters":parameters,"HealthStatus":"HEALTHY"
+            }),
+        )
+        .map_err(|e| invalid(e.message))?;
+        Ok((vpc, discovered))
     }
-    let discovered = crate::servicediscovery::instances::handle(
-        db,
-        ctx,
-        "DiscoverInstances",
-        &json!({
-            "NamespaceName":namespace["Properties"]["HttpProperties"]["HttpName"],
-            "ServiceName":service["Name"],"QueryParameters":parameters,"HealthStatus":"HEALTHY"
-        }),
-    )
-    .map_err(|e| invalid(e.message))?;
-    Ok((vpc, discovered))
 }
 
 pub(super) async fn target(

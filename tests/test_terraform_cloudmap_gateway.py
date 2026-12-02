@@ -51,8 +51,13 @@ def test_terraform_private_gateway_lifecycle(independent_gateway, emulator, serv
         assert requests.get(first['endpoint'], timeout=8).status_code == 502
         _, re, _ = services('route53'); r53 = route53(re)
         variables[0] = '-var=service_endpoints='+json.dumps(services.endpoints)
+        if services.cloudmap:
+            cp, _, _ = services.cloudmap
+            cp.kill(); cp.wait(timeout=15)
+            assert requests.get(first['endpoint'], timeout=8).status_code == 502
+            services('servicediscovery')
         check('two'); assert 'No changes' in run('plan','-detailed-exitcode')
         run('destroy','-auto-approve')
         assert client(endpoint,'apigatewayv2').get_apis()['Items'] == []
-        assert cloud_client(endpoint).list_namespaces()['Namespaces'] == []
+        assert cloud_client(services.endpoints['servicediscovery']).list_namespaces()['Namespaces'] == []
         assert r53.list_hosted_zones()['HostedZones'] == []
