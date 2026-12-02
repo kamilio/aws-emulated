@@ -136,8 +136,10 @@ def test_lost_ack_replays_original_id_without_overtaking_and_other_workflows_pro
         db.execute("CREATE TRIGGER reject_ack BEFORE DELETE ON stepfunctions_events WHEN json_extract(OLD.document,'$.detail.name')='held' BEGIN SELECT RAISE(ABORT,'lost source acknowledgement'); END")
     execution=start(api,arn,{'immutable':True},name='held');finished(api,execution)
     until(lambda:pending(database,True))
-    first=status_events(sqs,url,1)[0]
-    assert first['detail']['status']=='RUNNING'
+    initial=[json.loads(v['Body']) for v in messages(sqs,url,wait=1)]
+    assert initial
+    first=initial[0]
+    assert first['detail']['status']=='RUNNING' and all(v==first for v in initial)
     other=start(api,arn,name='other');finished(api,other)
     seen=[]
     deadline=time.monotonic()+10
@@ -280,3 +282,24 @@ def test_binding_failure_cannot_publish_an_uncommitted_destination(status_servic
         assert db.execute('SELECT count(*) FROM stepfunctions_events').fetchone()==(2,)
         db.execute('DROP TRIGGER fail_binding')
     assert [v['detail']['status'] for v in status_events(sqs,url,2)]==['RUNNING','SUCCEEDED']
+
+
+def test_terminal_statuses_and_large_payload_flags_survive_remote_handoff(status_services):
+    _,_,api,ev,sqs,_=stack(status_services)
+    url=status_target(ev,sqs,pattern={'source':['aws.states'],'detail':{'status':['FAILED','ABORTED','TIMED_OUT','SUCCEEDED']}})
+    failed=machine(api,{'Fail':{'Type':'Fail','Error':'Rejected','Cause':'bad order 界'}},name='failed')['stateMachineArn']
+    execution=start(api,failed);finished(api,execution,'FAILED')
+    waiting=machine(api,{'Wait':{'Type':'Wait','Seconds':60,'End':True}},name='waiting')['stateMachineArn']
+    aborted=start(api,waiting);api.stop_execution(executionArn=aborted,error='Cancelled',cause='user stopped')
+    definition={'StartAt':'Wait','TimeoutSeconds':1,'States':{'Wait':{'Type':'Wait','Seconds':60,'End':True}}}
+    timed=api.create_state_machine(name='timed',definition=json.dumps(definition),roleArn='arn:aws:iam::000000000000:role/workflows')['stateMachineArn']
+    execution=start(api,timed);finished(api,execution,'TIMED_OUT')
+    value='"'*70000
+    execution=start(api,machine(api)['stateMachineArn'],value);result=finished(api,execution)
+    received={v['detail']['status']:v['detail'] for v in status_events(sqs,url,4)}
+    assert received['FAILED']['error']=='Rejected' and received['FAILED']['cause']=='bad order 界'
+    assert received['ABORTED']['error']=='Cancelled' and received['ABORTED']['cause']=='user stopped'
+    assert received['TIMED_OUT']['error']=='States.Timeout'
+    assert received['SUCCEEDED']['input'] is None and received['SUCCEEDED']['output'] is None
+    assert received['SUCCEEDED']['inputDetails']=={'included':False} and received['SUCCEEDED']['outputDetails']=={'included':False}
+    assert json.loads(result['input'])==json.loads(result['output'])==value

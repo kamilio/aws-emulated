@@ -4,20 +4,35 @@ import shutil
 import subprocess
 from pathlib import Path
 
+import pytest
+from test_stepfunctions_discovered_events import status_services
+
 from test_stepfunctions import client, start
 from test_stepfunctions_eventbridge import status_events, executions
 from test_eventbridge import client as events, event
 from test_sns import client as service
 
 
-def test_terraform_event_workflows_import_alias_update_restart_destroy(emulator, tmp_path):
+@pytest.mark.parametrize('independent', [False, True], ids=['combined','independent'])
+@pytest.mark.parametrize('version', ['5.100.0','6.74.0'])
+def test_terraform_event_workflows_import_alias_update_restart_destroy(emulator, status_services, tmp_path, monkeypatch, independent, version):
+    temporary=tmp_path.parent/'terraform-tmp';temporary.mkdir(exist_ok=True);monkeypatch.setenv('TMPDIR',str(temporary))
     binary=os.environ.get('AWS_MOCK_STEPFUNCTIONS_EVENTS_BINARY')
-    process,endpoint,_=emulator(executable=binary)
-    api,ev,sqs=client(endpoint),events(endpoint),service(endpoint,'sqs')
+    processes=[]
+    if independent:
+        for name in ['sqs','events','states']:
+            process,_,_=status_services(name);processes.append(process)
+        endpoints=status_services.endpoints;endpoint=endpoints['states']
+    else:
+        process,endpoint,_=emulator(executable=binary)
+        endpoints={name:endpoint for name in ['sqs','events','states']}
+    api,ev,sqs=client(endpoints['states']),events(endpoints['events']),service(endpoints['sqs'],'sqs')
     terraform=str(Path('.tools/terraform').resolve())
     work=tmp_path/'terraform'
     shutil.copytree('tests/terraform/stepfunctions-eventbridge',work,ignore=shutil.ignore_patterns('.terraform','terraform.tfstate*'))
-    variables=['-var=endpoint='+endpoint]
+    config=work/'main.tf';config.write_text(config.read_text().replace('= 6.70.0','= '+version))
+    shutil.copyfile(f'tests/terraform/provider-compatibility/{version}.lock.hcl',work/'.terraform.lock.hcl')
+    variables=['-var=endpoint='+endpoint,'-var=service_endpoints='+json.dumps(endpoints)]
     def run(*args,variables=variables):
         result=subprocess.run([terraform,args[0],'-input=false','-no-color',*variables,*args[1:]],cwd=work,capture_output=True,text=True,timeout=180)
         assert result.returncode==0,result.stdout+result.stderr
@@ -49,7 +64,11 @@ def test_terraform_event_workflows_import_alias_update_restart_destroy(emulator,
     event(ev,detail={'order':9});record=received(9,'staging')
     assert record['detail']['stateMachineVersionArn']==updated['version']
     event(ev,detail={'order':10});executions(api,resources['machine'],count=4)
-    process.kill();process.wait(timeout=15);emulator(executable=binary)
+    if independent:
+        for process in processes: process.kill();process.wait(timeout=15)
+        for name in ['sqs','events','states']: status_services(name)
+    else:
+        process.kill();process.wait(timeout=15);emulator(executable=binary)
     received(10,'staging')
     assert 'No changes' in run('plan','-detailed-exitcode') and output()==updated
     run('destroy','-auto-approve')
