@@ -181,6 +181,7 @@ def test_awsvpc_request_validation_and_partial_batch_allocation_are_atomic(runti
 
 
 def test_running_network_tasks_can_be_stopped_with_ec2_module_disabled(runtime, emulator):
+    # Omit EC2, retaining Logs (cli,ecs,logs) for the full build's saved writers.
     binary = os.environ.get('AWS_MOCK_ECS_ONLY_BINARY')
     if not binary: pytest.skip('Set AWS_MOCK_ECS_ONLY_BINARY to verify network cleanup without EC2')
     process, endpoint, database, owner = runtime
