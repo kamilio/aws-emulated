@@ -8,6 +8,9 @@ use std::collections::{BTreeMap, HashSet};
 pub mod alarms;
 pub mod cbor;
 mod dashboards;
+mod logs;
+#[doc(hidden)]
+pub use logs::publish as publish_log_sample;
 mod protocol;
 mod streams;
 pub use protocol::{is_query_get, query, query_get, query_timestamps};

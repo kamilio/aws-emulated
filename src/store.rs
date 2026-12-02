@@ -478,6 +478,18 @@ impl Store {
             );",
         )?;
         #[cfg(feature = "logs")]
+        if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('logs_metric_filters') WHERE name='remote')", [], |r| r.get::<_,bool>(0))? {
+            connection.execute_batch("BEGIN;
+                ALTER TABLE logs_metric_filters ADD COLUMN remote INTEGER NOT NULL DEFAULT 0;
+                ALTER TABLE logs_metric_windows ADD COLUMN remote_sample TEXT;
+                ALTER TABLE logs_metric_pending ADD COLUMN remote_sample TEXT;
+                ALTER TABLE logs_metric_pending ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0;
+                ALTER TABLE logs_metric_pending ADD COLUMN available INTEGER NOT NULL DEFAULT 0;
+                ALTER TABLE logs_metric_pending ADD COLUMN last_error TEXT;
+                CREATE INDEX logs_metric_remote_order ON logs_metric_pending(account,region,id) WHERE remote_sample IS NOT NULL;
+                COMMIT;")?;
+        }
+        #[cfg(feature = "logs")]
         for table in ["logs_subscription_filters", "logs_subscription_pending"] {
             if !connection.query_row(&format!("SELECT EXISTS(SELECT 1 FROM pragma_table_info('{table}') WHERE name='remote')"), [], |r| r.get::<_,bool>(0))? {
                 connection.execute_batch(&format!("BEGIN; ALTER TABLE {table} ADD COLUMN remote INTEGER NOT NULL DEFAULT 0; ALTER TABLE {table} ADD COLUMN revision TEXT NOT NULL DEFAULT ''; COMMIT;"))?;
@@ -1217,6 +1229,12 @@ impl Store {
                 maximum REAL NOT NULL
             );
             CREATE INDEX IF NOT EXISTS cloudwatch_samples_time ON cloudwatch_samples(metric,timestamp);
+            CREATE TABLE IF NOT EXISTS cloudwatch_log_samples (
+                account TEXT NOT NULL,region TEXT NOT NULL,id TEXT NOT NULL,
+                sample INTEGER REFERENCES cloudwatch_samples(id) ON DELETE SET NULL,
+                document TEXT,
+                PRIMARY KEY(account,region,id)
+            );
             CREATE TABLE IF NOT EXISTS cloudwatch_metric_streams (
                 account TEXT NOT NULL, region TEXT NOT NULL, name TEXT NOT NULL,
                 document TEXT NOT NULL, tags TEXT NOT NULL,

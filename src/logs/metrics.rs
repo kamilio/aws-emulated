@@ -1,4 +1,8 @@
+#[cfg(feature = "discovery")]
+mod discovered;
 use super::*;
+#[cfg(feature = "discovery")]
+pub use discovered::publish as publish_discovered;
 
 fn numeric(value: &str) -> Option<f64> {
     value
@@ -112,6 +116,16 @@ pub(super) fn handle(
     action: &str,
     input: &Value,
 ) -> Result<Value, Error> {
+    handle_bound(db, ctx, action, input, false)
+}
+
+pub(super) fn handle_bound(
+    db: &Connection,
+    ctx: &Context,
+    action: &str,
+    input: &Value,
+    discovery: bool,
+) -> Result<Value, Error> {
     if action == "DescribeMetricFilters" {
         let selected = optional(input, "logGroupName")?
             .map(|name| group(db, ctx, name))
@@ -223,7 +237,7 @@ pub(super) fn handle(
         document["applyOnTransformedLogs"] = json!(false);
     }
     db.execute("DELETE FROM logs_metric_windows WHERE group_id=?1 AND name=?2 AND EXISTS(SELECT 1 FROM logs_metric_filters WHERE group_id=?1 AND name=?2 AND document<>?3)",params![id,name,document.to_string()])?;
-    db.execute("INSERT INTO logs_metric_filters(group_id,name,document) VALUES(?1,?2,?3) ON CONFLICT(group_id,name) DO UPDATE SET document=excluded.document",params![id,name,document.to_string()])?;
+    db.execute("INSERT INTO logs_metric_filters(group_id,name,document,remote) VALUES(?1,?2,?3,?4) ON CONFLICT(group_id,name) DO UPDATE SET document=excluded.document",params![id,name,document.to_string(),discovery && !cfg!(feature = "cloudwatch")])?;
     Ok(json!({}))
 }
 
@@ -237,12 +251,15 @@ pub(super) fn ingest(
         "DELETE FROM logs_metric_windows WHERE minute<?1",
         [now() / 60000 - 14 * 24 * 60 - 1],
     )?;
-    let mut stmt =
-        db.prepare("SELECT document FROM logs_metric_filters WHERE group_id=?1 ORDER BY name")?;
+    let mut stmt = db.prepare(
+        "SELECT document,remote FROM logs_metric_filters WHERE group_id=?1 ORDER BY name",
+    )?;
     let filters = stmt
-        .query_map([group], |r| r.get::<_, String>(0))?
+        .query_map([group], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?))
+        })?
         .collect::<Result<Vec<_>, _>>()?;
-    for document in filters {
+    for (document, remote) in filters {
         let config: Value = serde_json::from_str(&document)?;
         let name = required(&config, "filterName")?;
         let pattern = filter::Pattern::parse(optional(&config, "filterPattern")?.unwrap_or(""))?;
@@ -291,13 +308,15 @@ pub(super) fn ingest(
                 continue;
             }
             let minute = timestamp / 60000;
+            let mut remove_remote = None;
             if default.is_some() {
-                let window: Option<(Option<i64>,Option<i64>)> = db.query_row("SELECT pending_id,sample_id FROM logs_metric_windows WHERE group_id=?1 AND name=?2 AND minute=?3",params![group,name,minute],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+                let window: Option<(Option<i64>,Option<i64>,Option<String>)> = db.query_row("SELECT pending_id,sample_id,remote_sample FROM logs_metric_windows WHERE group_id=?1 AND name=?2 AND minute=?3",params![group,name,minute],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
                 if is_default && window.is_some() {
                     continue;
                 }
                 if !is_default {
-                    if let Some((pending, sample)) = window {
+                    if let Some((pending, sample, remote_sample)) = window {
+                        remove_remote = remote_sample;
                         if let Some(pending) = pending {
                             db.execute("DELETE FROM logs_metric_pending WHERE id=?1", [pending])?;
                         }
@@ -305,17 +324,21 @@ pub(super) fn ingest(
                             db.execute("INSERT INTO logs_metric_pending(account,region,document) VALUES(?1,?2,?3)",params![ctx.account,ctx.region,json!({"RemoveSample":sample}).to_string()])?;
                         }
                     }
-                    db.execute("INSERT INTO logs_metric_windows(group_id,name,minute) VALUES(?1,?2,?3) ON CONFLICT(group_id,name,minute) DO UPDATE SET pending_id=NULL,sample_id=NULL",params![group,name,minute])?;
+                    db.execute("INSERT INTO logs_metric_windows(group_id,name,minute) VALUES(?1,?2,?3) ON CONFLICT(group_id,name,minute) DO UPDATE SET pending_id=NULL,sample_id=NULL,remote_sample=NULL",params![group,name,minute])?;
                 }
             }
-            let datum = json!({"Namespace":t["metricNamespace"],"MetricName":t["metricName"],"Value":value,"Unit":t["unit"].as_str().unwrap_or("None"),"Dimensions":dimensions,"Timestamp":*timestamp as f64 / 1000.0});
+            let mut datum = json!({"Namespace":t["metricNamespace"],"MetricName":t["metricName"],"Value":value,"Unit":t["unit"].as_str().unwrap_or("None"),"Dimensions":dimensions,"Timestamp":*timestamp as f64 / 1000.0});
+            if let Some(sample) = remove_remote {
+                datum["RemoveRemoteSample"] = json!(sample);
+            }
+            let remote_sample = remote.then(|| uuid::Uuid::new_v4().to_string());
             db.execute(
-                "INSERT INTO logs_metric_pending(account,region,document) VALUES(?1,?2,?3)",
-                params![ctx.account, ctx.region, datum.to_string()],
+                "INSERT INTO logs_metric_pending(account,region,document,remote_sample) VALUES(?1,?2,?3,?4)",
+                params![ctx.account, ctx.region, datum.to_string(),remote_sample],
             )?;
             if is_default && default.is_some() {
                 let pending = db.last_insert_rowid();
-                db.execute("INSERT INTO logs_metric_windows(group_id,name,minute,pending_id) VALUES(?1,?2,?3,?4)",params![group,name,minute,pending])?;
+                db.execute("INSERT INTO logs_metric_windows(group_id,name,minute,pending_id,remote_sample) VALUES(?1,?2,?3,?4,?5)",params![group,name,minute,pending,remote_sample])?;
             }
         }
     }
@@ -329,7 +352,7 @@ pub(super) fn ingest(
 #[cfg(feature = "cloudwatch")]
 pub(super) fn publish(db: &Connection) -> Result<(), Error> {
     let mut stmt =
-        db.prepare("SELECT id,account,region,document FROM logs_metric_pending ORDER BY id")?;
+        db.prepare("SELECT id,account,region,document FROM logs_metric_pending WHERE remote_sample IS NULL ORDER BY id")?;
     let rows = stmt
         .query_map([], |r| {
             Ok((

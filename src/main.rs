@@ -565,6 +565,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         })
     };
+    #[cfg(feature = "logs")]
+    let log_metrics = {
+        let app = Arc::downgrade(&app);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_millis(100));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                let Some(app) = app.upgrade() else { break };
+                if let Err(error) = aws_mock::logs::publish_metrics_discovered(&app.store, app.services.as_ref()).await {
+                    tracing::warn!(%error, "Log metric publication will retry");
+                }
+            }
+        })
+    };
     #[cfg(feature = "firehose")]
     let firehose_msk_worker = {
         let app = Arc::downgrade(&app);
@@ -741,10 +756,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let Some(app) = app.upgrade() else {
                     break;
                 };
-                #[cfg(feature = "logs")]
-                if let Err(error) = aws_mock::logs::publish_metrics(&app.store) {
-                    tracing::error!(%error,"Log metric publication failed");
-                }
                 if let Err(error) = aws_mock::cloudwatch::deliver_streams(&app.store) {
                     tracing::error!(%error,"CloudWatch metric stream delivery failed");
                 }
@@ -1098,6 +1109,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     #[cfg(feature = "logs")]
     {
+        log_metrics.abort();
+        let _ = log_metrics.await;
         log_subscriptions.abort();
         let _ = log_subscriptions.await;
     }
@@ -1659,6 +1672,8 @@ async fn dispatch(
         "ec2" => ec2::handle(&app, &context, &request.action, &request.input).await,
         #[cfg(feature = "sns")]
         "AwsEmulatedSns" if request.action == "PublishServiceEvent" => aws_mock::sns::publish_service_event(&app.store, &context, &request.input),
+        #[cfg(feature = "cloudwatch")]
+        "AwsEmulatedCloudWatch" if request.action == "PublishLogSample" => aws_mock::cloudwatch::publish_log_sample(&app.store, &context, &request.input),
         #[cfg(feature = "lambda")]
         "AwsEmulatedLambda" if request.action == "EnqueueServiceEvent" => aws_mock::lambda::enqueue_service_event(&app.store, &context, &request.input),
         #[cfg(feature = "lambda")]

@@ -12,7 +12,28 @@ pub use crate::native_logs::reclaim_output;
 mod subscriptions;
 pub use subscriptions::tick as deliver_subscriptions;
 #[cfg(feature = "discovery")]
-pub use subscriptions::{handle_discovered, deliver_discovered as deliver_subscriptions_discovered};
+pub use subscriptions::deliver_discovered as deliver_subscriptions_discovered;
+#[cfg(feature = "discovery")]
+pub use metrics::publish_discovered as publish_metrics_discovered;
+
+/// Handle Logs requests with separately running destinations.
+#[cfg(feature = "discovery")]
+pub async fn handle_discovered(
+    store: &Store,
+    services: Option<&crate::discovery::Discovery>,
+    ctx: &Context,
+    action: &str,
+    input: &Value,
+) -> Result<Value, Error> {
+    if action == "PutMetricFilter" {
+        let mut db = store.lock()?;
+        let tx = db.transaction()?;
+        let value = metrics::handle_bound(&tx, ctx, action, input, services.is_some())?;
+        tx.commit()?;
+        return Ok(value);
+    }
+    subscriptions::handle_discovered(store, services, ctx, action, input).await
+}
 
 /// Open CloudWatch Logs without enabling other service modules.
 pub fn router(
