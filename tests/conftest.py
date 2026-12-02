@@ -83,7 +83,7 @@ def network(aws):
 @pytest.fixture
 def emulator(tmp_path):
     metadata = json.loads(subprocess.check_output(["cargo", "metadata", "--no-deps", "--format-version", "1"]))
-    binary = Path(metadata["target_directory"]) / "debug" / "aws-mock"
+    binary = Path(os.environ.get("AWS_MOCK_BINARY", str(Path(metadata["target_directory"]) / "debug" / "aws-mock")))
     database = tmp_path / "state.sqlite"
     log = tmp_path / "server.log"
     processes = []

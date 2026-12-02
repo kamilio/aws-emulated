@@ -1,11 +1,14 @@
 //! Durable failure records for stream event-source mappings.
 use super::*;
+#[cfg(feature = "discovery")]
+pub(super) mod discovered;
 
 pub(super) fn configuration(
     db: &Connection,
     ctx: &Context,
     input: &Value,
     doc: &mut Value,
+    observed: Option<&Value>,
 ) -> Result<(), Error> {
     let Some(destinations) = input.get("DestinationConfig") else {
         return Ok(());
@@ -32,7 +35,7 @@ pub(super) fn configuration(
         let arn = arn
             .as_str()
             .ok_or_else(|| invalid("Destination ARN must be a string"))?;
-        if !arn.is_empty() {
+        if !arn.is_empty() && !observed.is_some_and(|v| v["Destination"] == arn) {
             validate(db, ctx, arn)?;
         }
         if doc.get("DestinationConfig").is_none() {
@@ -151,6 +154,7 @@ pub(super) fn save(
     record: Value,
 ) -> Result<(), Error> {
     progress["record"] = record;
+    progress["remote"] = json!(job.stream_destination_remote);
     if is_s3(job) {
         let at = chrono::Utc::now();
         progress["key"] = json!(format!(
@@ -180,6 +184,12 @@ pub(super) fn finish(db: &Connection, job: &Mapping) -> Result<bool, Error> {
         return Ok(false);
     };
     let document: Value = serde_json::from_str(&document)?;
+    if document["remote"] == true {
+        return Err(Error::new(
+            "ServiceDisabled",
+            "Independent failure destination requires discovery",
+        ));
+    }
     let arn = required(&document, "destination")?;
     db.execute_batch("SAVEPOINT stream_destination")?;
     let result = send(db, job, arn, &document["record"], &document["key"]);
@@ -196,9 +206,19 @@ pub(super) fn finish(db: &Connection, job: &Mapping) -> Result<bool, Error> {
         );
     }
     db.execute_batch("RELEASE stream_destination")?;
+    advance(db, job, &shard, &document, &status)?;
+    Ok(true)
+}
+fn advance(
+    db: &Connection,
+    job: &Mapping,
+    shard: &str,
+    document: &Value,
+    status: &str,
+) -> Result<(), Error> {
     db.execute("UPDATE lambda_stream_shards SET checkpoint=max(checkpoint,?3),batch_end=?4,pending=?5,failures=?6,window_started=NULL,discard=NULL,next_poll=?7 WHERE mapping=?1 AND shard=?2",params![job.id,shard,document["checkpoint"].as_i64(),document["end"].as_i64(),document["pending"].to_string(),document["failures"].as_i64(),now()+0.1])?;
     db.execute("UPDATE lambda_mappings SET claimed=0,next_poll=?2,document=json_set(document,'$.LastProcessingResult',?3) WHERE id=?1",params![job.id,now()+0.1,status])?;
-    Ok(true)
+    Ok(())
 }
 fn send(
     _db: &Connection,
@@ -242,4 +262,19 @@ fn send(
         }
         _ => Err(Error::unsupported("Stream destination service is disabled")),
     }
+}
+
+pub(super) fn bind(
+    db: &Connection,
+    id: &str,
+    input: &Value,
+    observed: Option<&Value>,
+) -> Result<(), Error> {
+    if let Some(arn) = input["DestinationConfig"]["OnFailure"].get("Destination") {
+        db.execute(
+            "UPDATE lambda_stream_sources SET remote_destination=?2 WHERE mapping=?1",
+            params![id, observed.is_some_and(|v| &v["Destination"] == arn)],
+        )?;
+    }
+    Ok(())
 }

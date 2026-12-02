@@ -658,11 +658,7 @@ fn load_object(
     .transpose()
 }
 
-#[cfg(any(
-    feature = "msk",
-    feature = "firehose",
-    all(feature = "lambda", feature = "kinesis")
-))]
+#[cfg(any(feature = "msk", feature = "firehose", feature = "lambda"))]
 pub(crate) fn destination_bucket(
     db: &Connection,
     ctx: &Context,
@@ -693,7 +689,7 @@ pub(crate) fn destination_bucket(
 }
 
 // Reuse ordinary PUT behavior within the caller's checkpoint transaction.
-#[cfg(all(feature = "lambda", feature = "kinesis"))]
+#[cfg(feature = "lambda")]
 pub(crate) fn put_lambda_failure(
     db: &Connection,
     ctx: &Context,

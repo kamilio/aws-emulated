@@ -94,7 +94,6 @@ fn non_json_matches(pattern: &Value, event: &Value, field: &str, plain_text: boo
     event_pattern::matches(pattern, event)
 }
 
-#[cfg(any(feature = "kinesis", feature = "dynamodb"))]
 pub(super) fn stream(patterns: &[Value], event: &Value) -> bool {
     if patterns.is_empty() {
         return true;

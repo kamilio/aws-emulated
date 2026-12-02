@@ -11,18 +11,30 @@ from test_lambda_kinesis_bisection import POISON
 from test_lambda_kinesis_s3 import objects, read
 from test_lambda_sqs import receive
 from test_sns import client as service
+from test_discovered_logs import services
 
 
-@pytest.mark.parametrize('version,consumer',[('6.70.0',False),('5.100.0',True),('6.74.0',True)])
-def test_terraform_kinesis_lambda_execution_import_update_reshard_restart_destroy(emulator,tmp_path,version,consumer):
+@pytest.mark.parametrize('version,consumer,independent',[('6.70.0',False,False),('5.100.0',True,False),('6.74.0',True,False),('5.100.0',True,True),('6.74.0',True,True)],ids=['combined-6.70','combined-5.100','combined-6.74','independent-5.100','independent-6.74'])
+def test_terraform_kinesis_lambda_execution_import_update_reshard_restart_destroy(emulator,tmp_path,services,version,consumer,independent):
     terraform=shutil.which('terraform') or str(Path('.tools/terraform').resolve())
     if not Path(terraform).is_file():pytest.skip('Terraform is required')
-    process,endpoint,database=emulator(executable=os.environ.get("AWS_MOCK_LAMBDA_EFO_BINARY"))
-    api,kinesis,sqs=client(endpoint),service(endpoint,'kinesis'),service(endpoint,'sqs')
+    if independent:
+        source_process,_,_=services('kinesis')
+        for destination in ['sqs','sns','s3','logs']:services(destination)
+        process,endpoint,database=services('lambda','--docker','/usr/bin/false')
+        endpoints=dict(services.endpoints)
+    else:
+        process,endpoint,database=emulator(executable=os.environ.get("AWS_MOCK_LAMBDA_EFO_BINARY"))
+        endpoints={}
+    native=independent or os.environ.get('AWS_MOCK_TEST_LAMBDA')=='1'
+    api,kinesis,sqs=client(endpoint),service(endpoints.get('kinesis',endpoint),'kinesis'),service(endpoints.get('sqs',endpoint),'sqs')
     work=tmp_path/'terraform'
     shutil.copytree('tests/terraform/lambda-kinesis',work,ignore=shutil.ignore_patterns('.terraform','terraform.tfstate*'))
     main=work/'main.tf';text=main.read_text().replace('= 6.70.0','= '+version)
     if consumer:text=text.replace('variable "consumer_name" { default = null }','variable "consumer_name" { default = "application" }')
+    if independent:
+        text=text.replace('python3.11','python3.12')
+        (work/'endpoints.auto.tfvars.json').write_text(json.dumps({'service_endpoints':endpoints}))
     main.write_text(text)
     if version!='6.70.0':shutil.copyfile(Path('tests/terraform/provider-compatibility')/(version+'.lock.hcl'),work/'.terraform.lock.hcl')
     (work/'function.zip').write_bytes(deployment(POISON))
@@ -34,7 +46,7 @@ def test_terraform_kinesis_lambda_execution_import_update_reshard_restart_destro
     def output():
         return {k:v['value'] for k,v in json.loads(subprocess.check_output([terraform,'output','-json'],cwd=work)).items()}
     def consume(values,label):
-        if os.environ.get('AWS_MOCK_TEST_LAMBDA')!='1':return
+        if not native:return
         kinesis.put_record(StreamName=values['stream'],PartitionKey=values['filter_excluded'],Data=b'filtered-out')
         seq=write(kinesis,values['stream'],label.encode())
         result=receive(sqs,values['audit_url'])
@@ -65,18 +77,22 @@ def test_terraform_kinesis_lambda_execution_import_update_reshard_restart_destro
     assert mapping['BisectBatchOnFunctionError'] is True
     assert mapping['MaximumRetryAttempts']==2 and mapping['MaximumRecordAgeInSeconds']==120
     assert api.list_tags(Resource=mapping['EventSourceMappingArn'])['Tags']=={'Environment':'local','Team':'staging'}
-    if os.environ.get('AWS_MOCK_TEST_LAMBDA')=='1':pending=write(kinesis,updated['stream'],b'waiting-for-enable')
-    process.kill();process.wait(timeout=10);emulator(executable=os.environ.get("AWS_MOCK_LAMBDA_EFO_BINARY"))
+    if native:pending=write(kinesis,updated['stream'],b'waiting-for-enable')
+    process.kill();process.wait(timeout=10)
+    if independent:
+        source_process.kill();source_process.wait(timeout=10);services('kinesis')
+        services('lambda','--docker','/usr/bin/false')
+    else:emulator(executable=os.environ.get("AWS_MOCK_LAMBDA_EFO_BINARY"))
     assert 'No changes' in run('plan','-detailed-exitcode')
     variables[1]='-var=enabled=true'
     run('apply','-auto-approve');assert 'No changes' in run('plan','-detailed-exitcode')
-    if os.environ.get('AWS_MOCK_TEST_LAMBDA')=='1':
+    if native:
         result=receive(sqs,updated['audit_url'])
         assert [r['kinesis']['sequenceNumber'] for r in result['records']]==[pending]
         assert result['version']==updated['version']
         settled(database,updated['mapping_id'],pending)
     consume(updated,'after-restart-and-reshard')
-    if os.environ.get('AWS_MOCK_TEST_LAMBDA')=='1':
+    if native:
         variables+=['-var=mode=poison','-var=retries=0']
         run('apply','-auto-approve');assert 'No changes' in run('plan','-detailed-exitcode')
         current=output()
@@ -93,7 +109,7 @@ def test_terraform_kinesis_lambda_execution_import_update_reshard_restart_destro
         run('apply','-auto-approve');assert 'No changes' in run('plan','-detailed-exitcode')
         bad=write(kinesis,current['stream'],b'poison')
         invoked=receive(sqs,current['audit_url'])
-        s3=service(endpoint,'s3');obj=objects(s3,current['dead_bucket'])[0]
+        s3=service(endpoints.get('s3',endpoint),'s3');obj=objects(s3,current['dead_bucket'])[0]
         record,response=read(s3,current['dead_bucket'],obj)
         assert json.loads(record['payload'])=={'Records':invoked['records']}
         assert record['KinesisBatchInfo']['startSequenceNumber']==bad
@@ -103,7 +119,7 @@ def test_terraform_kinesis_lambda_execution_import_update_reshard_restart_destro
     variables+=['-var=filter_enabled=false']
     run('apply','-auto-approve');assert 'No changes' in run('plan','-detailed-exitcode')
     assert 'FilterCriteria' not in api.get_event_source_mapping(UUID=updated['mapping_id'])
-    if os.environ.get('AWS_MOCK_TEST_LAMBDA')=='1':
+    if native:
         seq=kinesis.put_record(StreamName=updated['stream'],PartitionKey=updated['filter_excluded'],Data=b'no-longer-filtered')['SequenceNumber']
         assert [r['kinesis']['sequenceNumber'] for r in receive(sqs,updated['audit_url'])['records']]==[seq]
         settled(database,updated['mapping_id'],seq)
@@ -114,5 +130,5 @@ def test_terraform_kinesis_lambda_execution_import_update_reshard_restart_destro
     assert kinesis.list_streams()['StreamNames']==[]
     assert sqs.list_queues().get('QueueUrls',[])==[]
 
-    assert service(endpoint,'sns').list_topics()['Topics']==[]
-    assert service(endpoint,'s3').list_buckets()['Buckets']==[]
+    assert service(endpoints.get('sns',endpoint),'sns').list_topics()['Topics']==[]
+    assert service(endpoints.get('s3',endpoint),'s3').list_buckets()['Buckets']==[]

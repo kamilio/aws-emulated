@@ -9,6 +9,7 @@ pub(super) fn configuration(
     id: &str,
     input: &Value,
     previous: Option<&Value>,
+    observed: Option<&Value>,
 ) -> Result<(Value, String, String), Error> {
     for key in [
         "Topics",
@@ -64,7 +65,7 @@ pub(super) fn configuration(
         }
     }
     filters::configure(input, &mut doc)?;
-    destinations::configuration(db, ctx, input, &mut doc)?;
+    destinations::configuration(db, ctx, input, &mut doc, observed)?;
     if previous.is_none() {
         let position = required(input, "StartingPosition")?;
         if !matches!(position, "TRIM_HORIZON" | "LATEST" | "AT_TIMESTAMP")
@@ -147,7 +148,12 @@ pub(super) fn configuration(
             "Disabled"
         });
     }
-    let (_, description) = Source::load(db, ctx, required(&doc, "EventSourceArn")?)?;
+    let (_, description) = Source::load(
+        db,
+        ctx,
+        required(&doc, "EventSourceArn")?,
+        observed.filter(|v| v.get("Source").is_some()),
+    )?;
     if previous.is_none() && description["StreamStatus"] == "DISABLED" {
         return Err(invalid("Source stream is disabled"));
     }
@@ -167,9 +173,16 @@ pub(super) fn initialize(
     ctx: &Context,
     id: &str,
     doc: &Value,
+    observed: Option<&Value>,
 ) -> Result<(), Error> {
-    let (source, description) = Source::load(db, ctx, required(doc, "EventSourceArn")?)?;
-    source.initialize(db, id, doc, &description)
+    let (source, description) = Source::load(
+        db,
+        ctx,
+        required(doc, "EventSourceArn")?,
+        observed.filter(|v| v.get("Source").is_some()),
+    )?;
+    source.initialize(db, id, doc, &description)?;
+    destinations::bind(db, id, doc, observed)
 }
 fn expired_payload(
     db: &Connection,
@@ -185,21 +198,19 @@ fn expired_payload(
     };
     let role:Option<String>=db.query_row("SELECT json_extract(configuration,'$.Role') FROM lambda_functions WHERE account=?1 AND region=?2 AND name=?3 AND version=?4",params![job.ctx.account,job.ctx.region,job.name,version],|r|r.get(0)).optional()?;
     let role = json!(role);
-    let mut stmt = db.prepare(source.records_sql())?;
-    let mut rows = stmt.query(params![
-        source.id(),
-        shard,
-        expired.first().expect("expired records").0 - 1,
-        expired.last().expect("expired records").0,
-        expired.len() as i64,
-        job.id
-    ])?;
     let mut records = Vec::new();
     let mut size = 14;
-    while let Some(row) = rows.next()? {
-        let value = source.record(db, row, shard, job, &role)?;
+    for (_, _, value) in source.records(
+        db,
+        job,
+        shard,
+        expired.first().expect("expired records").0 - 1,
+        Some(expired.last().expect("expired records").0),
+        expired.len() as i64,
+        Some(&job.id),
+        &role,
+    )? {
         size += serde_json::to_vec(&value)?.len() + 1;
-        // Even a single record too large for invocation can be retained in S3.
         if size > 6 * 1024 * 1024 && !records.is_empty() {
             break;
         }
@@ -219,22 +230,16 @@ fn screen(
 ) -> Result<i64, Error> {
     let mut through:i64=db.query_row("SELECT max(filter_checkpoint,checkpoint) FROM lambda_stream_shards WHERE mapping=?1 AND shard=?2",params![job.id,shard],|r|r.get(0))?;
     let batch = job.document["BatchSize"].as_i64().expect("batch");
-    let selected = {
-        let mut stmt = db.prepare(source.positions_sql())?;
-        stmt.query_map(
-            params![
-                source.id(),
-                shard,
-                checkpoint,
-                end.unwrap_or(through).min(through),
-                batch,
-                job.id
-            ],
-            |r| r.get::<_, i64>(0),
+    let selected = source
+        .positions(
+            db,
+            shard,
+            checkpoint,
+            Some(end.unwrap_or(through).min(through)),
+            batch,
+            Some(&job.id),
         )?
-        .collect::<Result<Vec<_>, _>>()?
-        .len() as i64
-    };
+        .len() as i64;
     if selected >= batch {
         return Ok(through);
     }
@@ -243,30 +248,43 @@ fn screen(
         .as_i64()
         .unwrap_or(-1);
     let cutoff = now() - age as f64;
-    let mut stmt = db.prepare(source.records_sql())?;
-    let mut rows = stmt.query(params![
-        source.id(),
+    let mut admitted: Vec<i64> = if let Source::Remote(value) = source {
+        serde_json::from_value(value["Batch"]["Admitted"].clone())?
+    } else {
+        Vec::new()
+    };
+    admitted.retain(|seq| *seq > checkpoint);
+    let mut bytes = 0;
+    for (seq, arrival, record) in source.records(
+        db,
+        job,
         shard,
         through,
         end,
         batch - selected,
-        Option::<&str>::None
-    ])?;
-    let mut bytes = 0;
-    while let Some(row) = rows.next()? {
-        let record = source.record(db, row, shard, job, &Value::Null)?;
-        through = row.get(0)?;
+        None,
+        &Value::Null,
+    )? {
+        through = seq;
         // Age limits apply before filtering, without consuming an invocation attempt.
-        if !(age >= 0 && row.get::<_, f64>(1)? < cutoff) && !filters::stream(&patterns, &record) {
+        if !(age >= 0 && arrival < cutoff) && !filters::stream(&patterns, &record) {
             db.execute(
                 "INSERT OR IGNORE INTO lambda_stream_filtered(mapping,shard,seq) VALUES(?1,?2,?3)",
                 params![job.id, shard, through],
             )?;
+        } else if source.remote().is_some() {
+            admitted.push(through);
         }
         bytes += serde_json::to_vec(&record)?.len();
         if bytes >= 6 * 1024 * 1024 {
             break;
         }
+    }
+    if source.remote().is_some() {
+        db.execute(
+            "UPDATE lambda_stream_shards SET admitted=?3 WHERE mapping=?1 AND shard=?2",
+            params![job.id, shard, serde_json::to_string(&admitted)?],
+        )?;
     }
     db.execute(
         "UPDATE lambda_stream_shards SET filter_checkpoint=?3 WHERE mapping=?1 AND shard=?2",
@@ -315,8 +333,64 @@ fn acknowledged(
         records[first - 1].0
     }
 }
+pub(super) fn select_shard(
+    db: &Connection,
+    job: &Mapping,
+    source: &Source,
+) -> Result<Option<super::stream_sources::Shard>, Error> {
+    for candidate in source.shards(db, &job.id)? {
+        let doc: Value = serde_json::from_str(&candidate.4)?;
+        let mut blocked = false;
+        for key in ["ParentShardId", "AdjacentParentShardId"] {
+            if let Some(parent) = doc[key].as_str() {
+                let done:bool=db.query_row("SELECT COALESCE((SELECT done FROM lambda_stream_shards WHERE mapping=?1 AND shard=?2),0)",params![job.id,parent],|r|r.get(0))?;
+                if !done {
+                    blocked = true;
+                    break;
+                }
+            }
+        }
+        #[cfg(feature = "kinesis")]
+        if !blocked
+            && source.remote().is_none()
+            && let Some(consumer) = job.document["EventSourceArn"]
+                .as_str()
+                .filter(|v| v.contains(":kinesis:") && v.contains("/consumer/"))
+        {
+            match crate::kinesis::claim_subscription(
+                db,
+                consumer,
+                source.id(),
+                &candidate.0,
+                &format!("lambda:{}", job.id),
+            ) {
+                Ok(()) => {}
+                Err(error) if error.code == "ResourceInUseException" => {
+                    db.execute("UPDATE lambda_stream_shards SET next_poll=?3 WHERE mapping=?1 AND shard=?2",params![job.id,candidate.0,now()+1.0])?;
+                    db.execute("UPDATE lambda_mappings SET document=json_set(document,'$.LastProcessingResult',?2) WHERE id=?1",params![job.id,format!("PROBLEM: {}",error.message)])?;
+                    blocked = true;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        if !blocked {
+            return Ok(Some(candidate));
+        }
+    }
+    Ok(None)
+}
+
 pub(super) async fn run(job: &Mapping, store: &Store, runtimes: &Runtimes) -> Result<(), Error> {
     let source = required(&job.document, "EventSourceArn")?;
+    #[cfg(feature = "discovery")]
+    if destinations::discovered::finish(store, job, runtimes.services.as_ref()).await? {
+        return Ok(());
+    }
+    #[cfg(feature = "discovery")]
+    let observed =
+        super::stream_sources::discovered::read(job, store, runtimes.services.as_ref()).await?;
+    #[cfg(not(feature = "discovery"))]
+    let observed: Option<Value> = None;
     let (shard, checkpoint, failures, mut pending, records, function, code) = {
         let mut db = store.lock()?;
         let tx = db.transaction()?;
@@ -344,67 +418,19 @@ pub(super) async fn run(job: &Mapping, store: &Store, runtimes: &Runtimes) -> Re
             [&job.id],
             |r| r.get(0),
         )?;
-        let (source, description) = Source::load(&tx, &job.ctx, source)?;
-        if source.id() != stream {
+        let (source, description) = Source::load(&tx, &job.ctx, source, observed.as_ref())?;
+        let owner: Option<String> = tx.query_row(
+            "SELECT remote_source FROM lambda_stream_sources WHERE mapping=?1",
+            [&job.id],
+            |r| r.get(0),
+        )?;
+        if source.id() != stream || source.remote() != owner.as_deref() {
             return Err(invalid(
                 "Source stream was replaced; recreate the event-source mapping",
             ));
         }
         source.refresh(&tx, &job.id, &description)?;
-        let mut stmt = tx.prepare(source.shards_sql())?;
-        let candidates = stmt
-            .query_map(params![job.id, stream, now()], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, Option<f64>>(2)?,
-                    r.get::<_, Option<i64>>(3)?,
-                    r.get::<_, String>(4)?,
-                    r.get::<_, bool>(5)?,
-                ))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        drop(stmt);
-        let mut selected = None;
-        for candidate in candidates {
-            let doc: Value = serde_json::from_str(&candidate.4)?;
-            let mut blocked = false;
-            for key in ["ParentShardId", "AdjacentParentShardId"] {
-                if let Some(parent) = doc[key].as_str() {
-                    let done:bool=tx.query_row("SELECT COALESCE((SELECT done FROM lambda_stream_shards WHERE mapping=?1 AND shard=?2),0)",params![job.id,parent],|r|r.get(0))?;
-                    if !done {
-                        blocked = true;
-                        break;
-                    }
-                }
-            }
-            #[cfg(feature = "kinesis")]
-            if !blocked
-                && let Some(consumer) = job.document["EventSourceArn"]
-                    .as_str()
-                    .filter(|v| v.contains(":kinesis:") && v.contains("/consumer/"))
-            {
-                match crate::kinesis::claim_subscription(
-                    &tx,
-                    consumer,
-                    stream,
-                    &candidate.0,
-                    &format!("lambda:{}", job.id),
-                ) {
-                    Ok(()) => {}
-                    Err(error) if error.code == "ResourceInUseException" => {
-                        tx.execute("UPDATE lambda_stream_shards SET next_poll=?3 WHERE mapping=?1 AND shard=?2",params![job.id,candidate.0,now()+1.0])?;
-                        tx.execute("UPDATE lambda_mappings SET document=json_set(document,'$.LastProcessingResult',?2) WHERE id=?1",params![job.id,format!("PROBLEM: {}",error.message)])?;
-                        blocked = true;
-                    }
-                    Err(error) => return Err(error),
-                }
-            }
-            if !blocked {
-                selected = Some(candidate);
-                break;
-            }
-        }
+        let selected = select_shard(&tx, job, &source)?;
         let Some((shard, checkpoint, window, batch_end, _, closed)) = selected else {
             tx.execute(
                 "UPDATE lambda_mappings SET claimed=0,next_poll=?2 WHERE id=?1",
@@ -425,30 +451,20 @@ pub(super) async fn run(job: &Mapping, store: &Store, runtimes: &Runtimes) -> Re
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         let mut pending: Vec<i64> = serde_json::from_str(&pending)?;
-        let has_data = tx
-            .query_row(
-                source.positions_sql(),
-                params![stream, shard, checkpoint, read_end, 1, job.id],
-                |r| r.get::<_, i64>(0),
-            )
-            .optional()?
-            .is_some();
+        let has_data = !source
+            .positions(&tx, &shard, checkpoint, Some(read_end), 1, Some(&job.id))?
+            .is_empty();
         if !has_data {
             let checkpoint = read_end.max(checkpoint);
-            let remaining = tx
-                .query_row(
-                    source.positions_sql(),
-                    params![stream, shard, checkpoint, Option::<i64>::None, 1, job.id],
-                    |r| r.get::<_, i64>(0),
-                )
-                .optional()?
-                .is_some();
+            let remaining = !source
+                .positions(&tx, &shard, checkpoint, None, 1, Some(&job.id))?
+                .is_empty();
             if !remaining {
                 pending.clear();
             }
             let end = pending.pop();
             #[cfg(feature = "kinesis")]
-            if closed && !remaining {
+            if closed && !remaining && source.remote().is_none() {
                 tx.execute(
                     "DELETE FROM kinesis_subscriptions WHERE token=?1 AND shard=?2",
                     params![format!("lambda:{}", job.id), shard],
@@ -468,14 +484,14 @@ pub(super) async fn run(job: &Mapping, store: &Store, runtimes: &Runtimes) -> Re
             .unwrap_or(-1);
         let cutoff = now() - age as f64;
         if age >= 0 {
-            let mut stmt = tx.prepare(source.positions_sql())?;
-            let rows = stmt
-                .query_map(
-                    params![stream, shard, checkpoint, read_end, batch, job.id],
-                    |r| Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)?)),
-                )?
-                .collect::<Result<Vec<_>, _>>()?;
-            drop(stmt);
+            let rows = source.positions(
+                &tx,
+                &shard,
+                checkpoint,
+                Some(read_end),
+                batch,
+                Some(&job.id),
+            )?;
             let mut expired = &rows[..rows
                 .iter()
                 .take_while(|(_, arrival)| *arrival < cutoff)
@@ -523,19 +539,24 @@ pub(super) async fn run(job: &Mapping, store: &Store, runtimes: &Runtimes) -> Re
         if version != job.version {
             function["FunctionArn"] = json!(function_arn(&job.ctx, &job.name, &job.version));
         }
-        let mut stmt = tx.prepare(source.records_sql())?;
-        let mut rows = stmt.query(params![stream, shard, checkpoint, read_end, batch, job.id])?;
         let mut records = Vec::new();
         let mut size = 14;
         let mut full = false;
-        while let Some(row) = rows.next()? {
+        for (seq, arrival, record) in source.records(
+            &tx,
+            job,
+            &shard,
+            checkpoint,
+            Some(read_end),
+            batch,
+            Some(&job.id),
+            &function["Role"],
+        )? {
             // Preserve order even if the wall clock moved backwards between writes.
-            if age >= 0 && row.get::<_, f64>(1)? < cutoff {
+            if age >= 0 && arrival < cutoff {
                 full = true;
                 break;
             }
-            let seq: i64 = row.get(0)?;
-            let record = source.record(&tx, row, &shard, job, &function["Role"])?;
             size += serde_json::to_vec(&record)?.len() + 1;
             if size > 6 * 1024 * 1024 {
                 full = true;
@@ -543,8 +564,6 @@ pub(super) async fn run(job: &Mapping, store: &Store, runtimes: &Runtimes) -> Re
             }
             records.push((seq, record));
         }
-        drop(rows);
-        drop(stmt);
         if records.is_empty() {
             tx.execute(
                 "UPDATE lambda_stream_shards SET next_poll=?3 WHERE mapping=?1 AND shard=?2",

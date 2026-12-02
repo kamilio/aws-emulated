@@ -51,7 +51,10 @@ pub fn http(
     let action = headers
         .get("x-amz-target")
         .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Kinesis_20131202."))
+        .and_then(|v| {
+            v.strip_prefix("Kinesis_20131202.")
+                .or_else(|| v.strip_prefix("AwsEmulatedKinesis."))
+        })
         .unwrap_or_default();
     let result = (|| {
         if method != axum::http::Method::POST || action.is_empty() {
@@ -65,6 +68,19 @@ pub fn http(
         };
         let mut ctx = ctx.clone();
         ctx.resolve_credentials(store, headers, uri)?;
+        if headers
+            .get("x-amz-target")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.starts_with("AwsEmulatedKinesis."))
+        {
+            return Ok(respond(
+                if matches!(action, "GetLambdaSource" | "ReadLambdaSource") {
+                    crate::stream_source::handle(store, &ctx, "kinesis", action, &input)
+                } else {
+                    source::handle(store, &ctx, action, &input)
+                },
+            ));
+        }
         if action == "SubscribeToShard" {
             return subscription::subscribe(store.clone(), &ctx, &input, binary);
         }

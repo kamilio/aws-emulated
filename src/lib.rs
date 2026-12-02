@@ -35,6 +35,8 @@ mod docker;
 mod iam_catalog;
 #[cfg(any(feature = "sqs", all(feature = "lambda", feature = "discovery")))]
 mod sqs_event;
+#[cfg(any(feature = "lambda", feature = "kinesis", feature = "dynamodb"))]
+pub mod stream_source;
 mod store;
 
 pub use context::{Context, Error};

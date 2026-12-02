@@ -52,6 +52,9 @@ pub fn router(
                     let mut ctx = Context::from_request(&headers, &uri, endpoint);
                     ctx.resolve_credentials(&store, &headers, &uri)?;
                     match prefix {
+                        "AwsEmulatedDynamoDb" => {
+                            crate::stream_source::handle(&store, &ctx, "dynamodb", action, &input)
+                        }
                         "DynamoDB_20120810" => handle(&store, &ctx, action, &input),
                         "DynamoDBStreams_20120810" => streams::handle(&store, &ctx, action, &input),
                         _ => Err(invalid("Invalid DynamoDB target")),

@@ -50,13 +50,35 @@ impl Discovery {
         encoding: Option<&str>,
         kms: Option<&str>,
     ) -> Result<(), Error> {
+        self.s3_object_typed(
+            ctx,
+            bucket,
+            key,
+            data,
+            encoding,
+            kms,
+            "application/octet-stream",
+        )
+        .await
+    }
+
+    pub(crate) async fn s3_object_typed(
+        &self,
+        ctx: &Context,
+        bucket: &str,
+        key: &str,
+        data: Vec<u8>,
+        encoding: Option<&str>,
+        kms: Option<&str>,
+        content_type: &str,
+    ) -> Result<(), Error> {
         let mut builder = self
             .request(ctx, "s3")?
             .header("x-amz-expected-bucket-owner", &ctx.account)
             // The receiver checks region in the same transaction as the write,
             // including when a bucket was deleted and recreated after validation.
             .header("x-aws-emulated-source-region", &ctx.region)
-            .header("content-type", "application/octet-stream")
+            .header("content-type", content_type)
             .header("x-amz-checksum-algorithm", "CRC32")
             .body(data);
         if let Some(encoding) = encoding {

@@ -26,7 +26,7 @@ mod logs;
 ))]
 pub use logs::deliver as deliver_logs;
 
-#[cfg(any(feature = "firehose", feature = "msk"))]
+#[cfg(any(feature = "firehose", feature = "msk", feature = "lambda"))]
 mod s3;
 
 #[derive(Clone)]

@@ -18,11 +18,8 @@ pub(super) struct Observation {
     pub document: Value,
     pub revision: Option<i64>,
 }
-#[cfg(any(feature = "kinesis", feature = "dynamodb"))]
 mod stream_destinations;
-#[cfg(any(feature = "kinesis", feature = "dynamodb"))]
 mod stream_sources;
-#[cfg(any(feature = "kinesis", feature = "dynamodb"))]
 mod streams;
 
 fn now() -> f64 {
@@ -102,12 +99,11 @@ fn handle_bound(
                     params![id, observed.is_some()],
                 )?;
             }
-            #[cfg(any(feature = "kinesis", feature = "dynamodb"))]
             if document["EventSourceArn"]
                 .as_str()
                 .is_some_and(|v| v.contains(":kinesis:") || v.contains(":dynamodb:"))
             {
-                streams::initialize(&tx, ctx, &id, &document)?;
+                streams::initialize(&tx, ctx, &id, &document, observed.map(|v| &v.document))?;
             }
             (StatusCode::ACCEPTED, axum::Json(document)).into_response()
         }
@@ -168,6 +164,12 @@ fn handle_bound(
                     discovery,
                 )?;
             }
+            if document["EventSourceArn"]
+                .as_str()
+                .is_some_and(|v| v.contains(":kinesis:") || v.contains(":dynamodb:"))
+            {
+                stream_destinations::bind(&tx, id, input, observed.map(|v| &v.document))?;
+            }
             (StatusCode::ACCEPTED, axum::Json(document)).into_response()
         }
         ("DELETE", Some(id)) => {
@@ -197,6 +199,12 @@ pub(super) async fn handle_discovered(
     let observed = match observed {
         Some(value) => Some(value),
         None => queue::discovered::observation(store, ctx, method, id, input, services).await?,
+    };
+    let observed = match observed {
+        Some(value) => Some(value),
+        None => {
+            stream_sources::discovered::observation(store, ctx, method, id, input, services).await?
+        }
     };
     handle_bound(
         &mut *store.lock()?,
@@ -271,12 +279,7 @@ fn configuration(
         );
     }
     if source.contains(":kinesis:") || source.contains(":dynamodb:") {
-        #[cfg(any(feature = "kinesis", feature = "dynamodb"))]
-        return streams::configuration(db, ctx, id, input, previous);
-        #[cfg(not(any(feature = "kinesis", feature = "dynamodb")))]
-        return Err(Error::unsupported(
-            "Stream event sources require the corresponding service feature",
-        ));
+        return streams::configuration(db, ctx, id, input, previous, observed.map(|v| &v.document));
     }
     queue_configuration(db, ctx, id, input, previous, observed.map(|v| &v.document))
 }
@@ -533,20 +536,23 @@ pub struct Mapping {
     window_started: Option<f64>,
     revision: i64,
     queue_remote: bool,
+    stream_destination_remote: bool,
 }
 
 pub fn claim_mapping(store: &Store, endpoint: &str) -> Result<Option<Mapping>, Error> {
     let mut db = store.lock()?;
     let tx = db.transaction()?;
-    let row=tx.query_row("SELECT id,account,region,name,version,document,pending,window_started,revision FROM lambda_mappings WHERE claimed=0 AND next_poll<=?1 AND json_extract(document,'$.State')='Enabled' AND NOT EXISTS(SELECT 1 FROM lambda_sqs_settlements a WHERE a.mapping=lambda_mappings.id) AND (((?2 OR EXISTS(SELECT 1 FROM lambda_sqs_sources q WHERE q.mapping=lambda_mappings.id AND q.remote=1)) AND source LIKE 'arn:%:sqs:%') OR (?3 AND source LIKE 'arn:%:kinesis:%') OR (?4 AND source LIKE 'arn:%:dynamodb:%') OR source LIKE 'arn:%:kafka:%') ORDER BY next_poll,id LIMIT 1",params![now(),cfg!(feature="sqs"),cfg!(feature="kinesis"),cfg!(feature="dynamodb")],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?,r.get::<_,String>(6)?,r.get::<_,Option<f64>>(7)?,r.get::<_,i64>(8)?))).optional()?;
+    let row=tx.query_row("SELECT id,account,region,name,version,document,pending,window_started,revision FROM lambda_mappings WHERE claimed=0 AND next_poll<=?1 AND json_extract(document,'$.State')='Enabled' AND NOT EXISTS(SELECT 1 FROM lambda_sqs_settlements a WHERE a.mapping=lambda_mappings.id) AND (((?2 OR EXISTS(SELECT 1 FROM lambda_sqs_sources q WHERE q.mapping=lambda_mappings.id AND q.remote=1)) AND source LIKE 'arn:%:sqs:%') OR ((?3 OR EXISTS(SELECT 1 FROM lambda_stream_sources s WHERE s.mapping=lambda_mappings.id AND s.remote_source IS NOT NULL)) AND source LIKE 'arn:%:kinesis:%') OR ((?4 OR EXISTS(SELECT 1 FROM lambda_stream_sources s WHERE s.mapping=lambda_mappings.id AND s.remote_source IS NOT NULL)) AND source LIKE 'arn:%:dynamodb:%') OR source LIKE 'arn:%:kafka:%') ORDER BY next_poll,id LIMIT 1",params![now(),cfg!(feature="sqs"),cfg!(feature="kinesis"),cfg!(feature="dynamodb")],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?,r.get::<_,String>(6)?,r.get::<_,Option<f64>>(7)?,r.get::<_,i64>(8)?))).optional()?;
     let Some((id, account, region, name, version, document, _pending, _window_started, revision)) =
         row
     else {
         return Ok(None);
     };
     let queue_remote = queue::remote(&tx, &id)?;
+    let stream_destination_remote=tx.query_row("SELECT COALESCE((SELECT remote_destination FROM lambda_stream_sources WHERE mapping=?1),0)",[&id],|r|r.get(0))?;
     let job = Mapping {
         queue_remote,
+        stream_destination_remote,
         ctx: Context {
             account,
             region,
@@ -603,7 +609,6 @@ impl Mapping {
         {
             return kafka::run(self, store, runtimes).await;
         }
-        #[cfg(any(feature = "kinesis", feature = "dynamodb"))]
         if self.document["EventSourceArn"]
             .as_str()
             .is_some_and(|v| v.contains(":kinesis:") || v.contains(":dynamodb:"))

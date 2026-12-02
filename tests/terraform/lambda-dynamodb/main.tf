@@ -5,6 +5,10 @@ terraform {
   }
 }
 variable "endpoint" { type = string }
+variable "service_endpoints" {
+  type = map(string)
+  default = {}
+}
 variable "value" { default = "development" }
 variable "enabled" { default = true }
 variable "batch_size" { default = 2 }
@@ -25,12 +29,12 @@ provider "aws" {
   skip_requesting_account_id  = true
   s3_use_path_style           = true
   endpoints {
-    dynamodb = var.endpoint
-    lambda   = var.endpoint
-    sqs      = var.endpoint
-    s3       = var.endpoint
-    sns      = var.endpoint
-    sts      = var.endpoint
+    dynamodb = lookup(var.service_endpoints, "dynamodb", var.endpoint)
+    lambda   = lookup(var.service_endpoints, "lambda", var.endpoint)
+    sqs      = lookup(var.service_endpoints, "sqs", var.endpoint)
+    s3       = lookup(var.service_endpoints, "s3", var.endpoint)
+    sns      = lookup(var.service_endpoints, "sns", var.endpoint)
+    sts      = lookup(var.service_endpoints, "sts", var.endpoint)
   }
   default_tags { tags = { Environment = "local" } }
 }
@@ -80,7 +84,7 @@ resource "aws_lambda_function" "app" {
   description      = var.value
   timeout          = 10
   memory_size      = 256
-  environment { variables = { GREETING = var.value, AUDIT = aws_sqs_queue.audit.url, MODE = var.mode } }
+  environment { variables = { GREETING = var.value, AUDIT = aws_sqs_queue.audit.url, MODE = var.mode, AWS_ENDPOINT_URL_SQS = lookup(var.service_endpoints, "sqs", var.endpoint) } }
   tags = { Team = var.value }
 }
 resource "aws_lambda_alias" "live" {
