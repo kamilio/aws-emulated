@@ -226,6 +226,7 @@ impl Store {
             CREATE TABLE IF NOT EXISTS discovery_services(id TEXT PRIMARY KEY,namespace TEXT NOT NULL REFERENCES discovery_namespaces(id),name TEXT NOT NULL,document TEXT NOT NULL,tags TEXT NOT NULL,attributes TEXT NOT NULL DEFAULT '{}',revision INTEGER NOT NULL DEFAULT 1,UNIQUE(namespace,name));
             CREATE TABLE IF NOT EXISTS discovery_instances(service TEXT NOT NULL REFERENCES discovery_services(id) ON DELETE CASCADE,id TEXT NOT NULL,document TEXT NOT NULL,health TEXT NOT NULL,PRIMARY KEY(service,id));
             CREATE TABLE IF NOT EXISTS discovery_ecs_instances(service TEXT NOT NULL,id TEXT NOT NULL,task TEXT NOT NULL,PRIMARY KEY(service,id),FOREIGN KEY(service,id) REFERENCES discovery_instances(service,id) ON DELETE CASCADE);
+            CREATE TABLE IF NOT EXISTS discovery_ecs_tasks(account TEXT NOT NULL,region TEXT NOT NULL,task TEXT NOT NULL,request TEXT NOT NULL,released INTEGER NOT NULL,PRIMARY KEY(account,region,task));
             CREATE TABLE IF NOT EXISTS discovery_operations(id TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,document TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS discovery_requests(account TEXT NOT NULL,region TEXT NOT NULL,action TEXT NOT NULL,token TEXT NOT NULL,input TEXT NOT NULL,output TEXT NOT NULL,PRIMARY KEY(account,region,action,token));")?;
         #[cfg(feature = "servicediscovery")]

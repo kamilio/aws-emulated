@@ -1917,6 +1917,10 @@ async fn dispatch(
         #[cfg(feature = "route53")]
         "AwsEmulatedRoute53" if matches!(request.action.as_str(), "GetVpcDnsZones" | "ResolveVpcDns") => aws_mock::route53::dns::service(&app.store, &context, &request.action, &request.input),
         #[cfg(feature = "servicediscovery")]
+        "AwsEmulatedCloudMap" if request.action == "GetEcsRegistry" => aws_mock::servicediscovery::ecs_registry(&app.store, &context, &request.input, app.services.as_ref()).await,
+        #[cfg(feature = "servicediscovery")]
+        "AwsEmulatedCloudMap" if matches!(request.action.as_str(), "SyncEcsInstance" | "ReleaseEcsInstance") => aws_mock::servicediscovery::ecs::handle(&app.store, &context, &request.action, &request.input),
+        #[cfg(feature = "servicediscovery")]
         "AwsEmulatedCloudMap" if request.action == "DiscoverGatewayInstances" => aws_mock::servicediscovery::gateway_instances(&app.store, &context, &request.input, app.services.as_ref()).await,
         #[cfg(feature = "route53")]
         "AwsEmulatedRoute53" if request.action == "GetCloudMapZone" => aws_mock::route53::get_cloudmap_zone(&app.store, &context, &request.input),

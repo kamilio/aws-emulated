@@ -258,6 +258,7 @@ impl Tasks {
                 let mut balancer_source = json!("local");
                 let mut balancer_token = Value::Null;
                 let mut service_registries = json!([]);
+                let mut registry_source = json!("local");
                 if service {
                     let service_name = required(input, "group")?
                         .strip_prefix("service:")
@@ -281,6 +282,7 @@ impl Tasks {
                     balancer_token=private["balancerToken"].clone();
                     service_balancers = doc["loadBalancers"].clone();
                     service_registries = doc["serviceRegistries"].clone();
+                    registry_source=json!(private["registrySource"].as_str().unwrap_or("local"));
                     if doc["status"] != "ACTIVE"
                         || doc["desiredCount"] == 0
                         || doc["deployments"][0]["id"] != input["startedBy"]
@@ -376,7 +378,7 @@ impl Tasks {
                             task_tags.push(json!({"key":"aws:ecs:serviceName","value":name}));
                         }
                     }
-                    let mut internal = json!({"balancerSource":balancer_source,"balancerToken":balancer_token,"definition":definition,"names":names,"cleaned":false,"loadBalancers":service_balancers,"serviceRegistries":service_registries});
+                    let mut internal = json!({"registrySource":registry_source,"balancerSource":balancer_source,"balancerToken":balancer_token,"definition":definition,"names":names,"cleaned":false,"loadBalancers":service_balancers,"serviceRegistries":service_registries});
                     if let Some(service) = &service_arn {
                         internal["serviceArn"] = json!(service);
                     }
@@ -660,6 +662,7 @@ impl Tasks {
             ));
         }
         if discovery::configured(&internal)
+            && !discovery::remote(&internal)
             && !cfg!(feature = "servicediscovery")
             && task["desiredStatus"] == "RUNNING"
         {
@@ -978,6 +981,11 @@ impl Tasks {
         let draining = balancers::discovered::drain(self, &task, &internal).await?;
         #[cfg(not(feature = "discovery"))]
         let draining = balancers::drain(self, &task, &internal)?;
+        #[cfg(feature="discovery")]
+        let registry_pending=discovery::discovered::release(self,&task,&internal).await?;
+        #[cfg(not(feature="discovery"))]
+        let registry_pending=discovery::remote(&internal) && discovery::configured(&internal) && task["desiredStatus"]=="STOPPED" && internal["registryReleased"]!=true;
+        let draining=draining || registry_pending;
         let stopping = task["desiredStatus"] == "STOPPED" && !draining;
         for &index in order.iter().rev() {
             if stopping
@@ -1128,6 +1136,10 @@ impl Tasks {
         #[cfg(feature = "discovery")]
         if let Err(error)=balancers::discovered::register(self,&task,&internal).await {
             tracing::warn!(%arn,%error,"ECS target registration will retry");
+        }
+        #[cfg(feature="discovery")]
+        if let Err(error)=discovery::discovered::sync(self,&task,&internal).await {
+            tracing::warn!(%arn,%error,"ECS Cloud Map registration will retry");
         }
         for ((name, state), container) in names.iter().zip(&states).zip(definitions) {
             if let Some(value) = state

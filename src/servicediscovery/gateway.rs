@@ -1,7 +1,7 @@
 //! Resolve a gateway's service ARN without copying the Cloud Map catalog.
 use super::*;
 
-pub async fn instances(
+pub async fn registry(
     store: &Store,
     ctx: &Context,
     input: &Value,
@@ -77,8 +77,31 @@ pub async fn instances(
     } else {
         Value::Null
     };
+    Ok(json!({"Service":service,"Namespace":ns,"VPCs":vpcs}))
+}
+
+pub async fn instances(
+    store: &Store,
+    ctx: &Context,
+    input: &Value,
+    endpoints: Option<&crate::discovery::Discovery>,
+) -> Result<Value, Error> {
+    let snapshot = registry(store, ctx, input, endpoints).await?;
+    let db = store.lock()?;
+    let service = service(&db, ctx, required(input, "ServiceArn")?)?;
+    let ns = namespace(&db, ctx, required(&service, "NamespaceId")?)?;
+    if ns["Arn"] != snapshot["Namespace"]["Arn"]
+        || ns["Properties"]["DnsProperties"]["HostedZoneId"]
+            != snapshot["Namespace"]["Properties"]["DnsProperties"]["HostedZoneId"]
+    {
+        return Err(Error::new(
+            "ResourceInUse",
+            "Namespace changed during discovery",
+        ));
+    }
+    let vpcs = &snapshot["VPCs"];
     let parameters = input.get("QueryParameters").cloned().unwrap_or(json!({}));
-    let discovered = super::instances::handle(
+    let mut discovered = super::instances::handle(
         &db,
         ctx,
         "DiscoverInstances",
@@ -87,6 +110,18 @@ pub async fn instances(
             "QueryParameters":parameters,"HealthStatus":"HEALTHY"
         }),
     )?;
+    for instance in discovered["Instances"].as_array_mut().expect("instances") {
+        let owner: Option<String> = db
+            .query_row(
+                "SELECT task FROM discovery_ecs_instances WHERE service=?1 AND id=?2",
+                params![required(&service, "Id")?, required(instance, "InstanceId")?],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(owner) = owner {
+            instance["EcsTaskArn"] = json!(owner);
+        }
+    }
     Ok(
         json!({"ServiceArn":service["Arn"],"QueryParameters":parameters,"VPCs":vpcs,"Instances":discovered["Instances"]}),
     )

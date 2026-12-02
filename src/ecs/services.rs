@@ -82,7 +82,8 @@ pub(crate) fn handle(
             let network = network::checked(db, &definition, network)?;
             let balancer_binding = json!({"balancerSource":balancers::source(db,None)?});
             let balancer_token = balancers::validate(db, ctx, &doc, &definition, network, &balancer_binding, balancers)?;
-            discovery::validate(db, ctx, &doc, &definition, zones, true, network)?;
+            let registry_binding=json!({"registrySource":discovery::source(db,None)?});
+            discovery::validate(db, ctx, &doc, &definition, zones, true, network, &registry_binding)?;
             if definition["networkMode"] == "awsvpc" {
                 network::resources(db, ctx, &request(&doc), network)?;
             }
@@ -90,7 +91,7 @@ pub(crate) fn handle(
                 doc["tags"] = tags(value)?;
             }
             deploy(&mut doc);
-            let internal = json!({"balancerSource":balancer_binding["balancerSource"],"balancerToken":balancer_token,"scalingLifetime":uuid::Uuid::new_v4().to_string(),"scalingRevision":uuid::Uuid::new_v4().to_string(),"createParameters":parameters,"pending":null,"retryAt":0,"endpoint":ctx.endpoint});
+            let internal = json!({"registrySource":registry_binding["registrySource"],"balancerSource":balancer_binding["balancerSource"],"balancerToken":balancer_token,"scalingLifetime":uuid::Uuid::new_v4().to_string(),"scalingRevision":uuid::Uuid::new_v4().to_string(),"createParameters":parameters,"pending":null,"retryAt":0,"endpoint":ctx.endpoint});
             // A recreated service must not inherit the previous lifetime's metric destination.
             metrics::remove(db, ctx, &service_arn)?;
             save(db, ctx, &doc, &internal)?;
@@ -173,7 +174,7 @@ pub(crate) fn handle(
                 let network = network::checked(db, &definition, network)?;
                 let token = balancers::validate(db, ctx, &doc, &definition, network, &internal, balancers)?;
                 internal["balancerToken"] = json!(token);
-                discovery::validate(db, ctx, &doc, &definition, zones, true, network)?;
+                discovery::validate(db, ctx, &doc, &definition, zones, true, network, &internal)?;
                 if definition["networkMode"] == "awsvpc" {
                     network::resources(db, ctx, &request(&doc), network)?;
                 }
@@ -487,6 +488,7 @@ async fn reconcile_one(tasks: &Tasks, ctx: &Context, cluster: &str, arn: &str) -
             ));
         }
         if !cfg!(feature = "servicediscovery")
+            && !discovery::remote(&internal)
             && discovery::configured(&doc)
             && doc["status"] == "ACTIVE"
             && doc["desiredCount"].as_u64().unwrap_or(0) > 0

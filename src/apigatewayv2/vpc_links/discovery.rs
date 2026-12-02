@@ -159,7 +159,7 @@ pub(super) fn discover(
                 return Err(invalid("Cloud Map namespace and VPC link must share a VPC"));
             }
         }
-        let discovered = crate::servicediscovery::instances::handle(
+        let mut discovered = crate::servicediscovery::instances::handle(
             db,
             ctx,
             "DiscoverInstances",
@@ -169,6 +169,18 @@ pub(super) fn discover(
             }),
         )
         .map_err(|e| invalid(e.message))?;
+        // Remote ECS receipts remain authoritative when Cloud Map and Gateway
+        // share a store. Local ECS registrations retain their native path.
+        for instance in discovered["Instances"].as_array_mut().expect("instances") {
+            let task: Option<String> = db.query_row(
+                "SELECT o.task FROM discovery_ecs_instances o JOIN discovery_ecs_tasks t ON t.task=o.task WHERE o.service=?1 AND o.id=?2",
+                params![required(&service, "Id")?, required(instance, "InstanceId")?],
+                |r| r.get(0),
+            ).optional()?;
+            if let Some(task) = task {
+                instance["EcsTaskArn"] = json!(task);
+            }
+        }
         Ok((vpc, discovered))
     }
 }
@@ -187,7 +199,7 @@ pub(super) async fn target(
     #[cfg(not(feature = "discovery"))]
     let zones = vec![];
     let (vpc, discovered) = discover(&*store.lock()?, ctx, integration, &zones)?;
-    let (ip, port) = discovered["Instances"]
+    let (ip, port, _task) = discovered["Instances"]
         .as_array()
         .into_iter()
         .flatten()
@@ -203,13 +215,41 @@ pub(super) async fn target(
                 .parse::<u16>()
                 .ok()
                 .filter(|p| *p > 0)?;
-            Some((ip, port))
+            Some((ip, port, instance["EcsTaskArn"].as_str()))
         })
         .ok_or_else(|| invalid("No healthy Cloud Map instance has an IP address and port"))?;
     #[cfg(feature = "discovery")]
-    let remote = super::network::forward(store, ctx, integration, ip, port, services).await?;
+    let remote = if let Some(task) = _task {
+        let endpoints =
+            services.ok_or_else(|| Error::unsupported("ECS target requires service discovery"))?;
+        let response = endpoints
+            .json(
+                ctx,
+                "ecs",
+                "AwsEmulatedEcs.ResolveLoadBalancerTarget",
+                &json!({"task":task,"vpc":vpc,"ip":ip.to_string(),"port":port}),
+            )
+            .await?;
+        if response["task"] != task {
+            return Err(Error::internal("ECS returned another task"));
+        }
+        let address = required(&response, "address")?
+            .parse::<std::net::Ipv4Addr>()
+            .map_err(|_| Error::internal("Invalid ECS forwarding address"))?;
+        if !address.is_loopback() {
+            return Err(Error::internal("ECS forwarding must be local"));
+        }
+        Some(IpAddr::V4(address))
+    } else {
+        super::network::forward(store, ctx, integration, ip, port, services).await?
+    };
     #[cfg(not(feature = "discovery"))]
-    let remote: Option<IpAddr> = None;
+    let remote: Option<IpAddr> = {
+        if _task.is_some() {
+            return Err(Error::unsupported("ECS target requires service discovery"));
+        }
+        None
+    };
     let ip = if let Some(address) = remote {
         address
     } else {
