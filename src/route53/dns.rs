@@ -1,7 +1,5 @@
 //! Authoritative UDP and TCP DNS over the same persisted Route 53 records.
 use super::*;
-#[cfg(feature = "ecs")]
-pub(crate) use crate::dns::bind_scoped;
 pub use crate::dns::{Server, bind, resolve};
 use hickory_proto::{
     op::{Message, ResponseCode},
@@ -60,33 +58,20 @@ impl Resolver<'_> {
         name: &str,
         forced: Option<&str>,
     ) -> Result<Option<(String, Vec<Value>)>, Error> {
-        let mut zones = vec![];
-        for (id, zone, doc) in visible_zones(self.db, self.account, self.vpc)? {
-            if (self.private_zones || doc["Config"]["PrivateZone"] != true)
-                && (name == zone || name.ends_with(&format!(".{zone}")))
-                && forced.is_none_or(|f| f == id)
-            {
-                zones.push((id, zone, doc))
-            }
-        }
-        zones.sort_by_key(|(_, name, doc)| {
-            (
-                std::cmp::Reverse(self.vpc.is_some() && doc["Config"]["PrivateZone"] == true),
-                std::cmp::Reverse(name.len()),
-                std::cmp::Reverse(doc["Config"]["PrivateZone"] == true),
-            )
-        });
-        let Some((id, name, doc)) = zones.first() else {
+        let Some((id, name, _)) = selected_zone(
+            self.db,
+            self.account,
+            self.vpc,
+            self.private_zones,
+            name,
+            forced,
+        )?
+        else {
             return Ok(None);
         };
-        if zones.iter().skip(1).any(|(_, other, private)| {
-            other == name && private["Config"]["PrivateZone"] == doc["Config"]["PrivateZone"]
-        }) {
-            return Err(Error::internal("DNS zone selection is ambiguous"));
-        }
         let mut records = Vec::new();
         let mut weighted = BTreeMap::<(String, String), Vec<Value>>::new();
-        for record in super::records(self.db, id)? {
+        for record in super::records(self.db, &id)? {
             if record.get("Weight").is_some() {
                 weighted
                     .entry((
@@ -121,7 +106,7 @@ impl Resolver<'_> {
                 ticket -= weight;
             }
         }
-        for (policy, group) in discovery_records(self.db, id)? {
+        for (policy, group) in discovery_records(self.db, &id)? {
             let group = group
                 .as_array()
                 .ok_or_else(|| Error::internal("Invalid Cloud Map DNS records"))?;
@@ -141,7 +126,7 @@ impl Resolver<'_> {
             selected.truncate(if policy == "MULTIVALUE" { 8 } else { 1 });
             records.extend(selected.into_iter().map(|v| v["record"].clone()));
         }
-        Ok(Some((name.clone(), records)))
+        Ok(Some((name, records)))
     }
     fn negative(&self, zone: &str, records: &[Value], response: &mut Message) -> Result<(), Error> {
         if let Some(soa) = records
@@ -355,20 +340,100 @@ impl Resolver<'_> {
     }
 }
 pub(crate) fn lookup(
-    store: &Store,
+    db: &Connection,
     account: &str,
     vpc: Option<&(String, String)>,
     private_zones: bool,
     request: &Message,
     response: &mut Message,
 ) -> Result<(), Error> {
-    let db = store.lock()?;
     let resolver = Resolver {
-        db: &db,
+        db,
         account,
         vpc,
         private_zones,
     };
     let query = &request.queries[0];
     resolver.resolve(&query.name, query.query_type, None, response, 0)
+}
+
+pub(crate) fn selected_zone(
+    db: &Connection,
+    account: &str,
+    vpc: Option<&(String, String)>,
+    private_zones: bool,
+    name: &str,
+    forced: Option<&str>,
+) -> Result<Option<(String, String, Value)>, Error> {
+    let mut zones = vec![];
+    for (id, zone, doc) in visible_zones(db, account, vpc)? {
+        if (private_zones || doc["Config"]["PrivateZone"] != true)
+            && (name == zone || name.ends_with(&format!(".{zone}")))
+            && forced.is_none_or(|f| f == id)
+        {
+            zones.push((id, zone, doc))
+        }
+    }
+    zones.sort_by_key(|(_, name, doc)| {
+        (
+            std::cmp::Reverse(vpc.is_some() && doc["Config"]["PrivateZone"] == true),
+            std::cmp::Reverse(name.len()),
+            std::cmp::Reverse(doc["Config"]["PrivateZone"] == true),
+        )
+    });
+    let Some((_, name, doc)) = zones.first() else {
+        return Ok(None);
+    };
+    if zones.iter().skip(1).any(|(_, other, private)| {
+        other == name && private["Config"]["PrivateZone"] == doc["Config"]["PrivateZone"]
+    }) {
+        return Err(Error::internal("DNS zone selection is ambiguous"));
+    }
+    Ok(zones.into_iter().next())
+}
+
+/// Internal authoritative DNS, scoped by the caller account and explicit VPC.
+#[cfg(feature = "discovery")]
+pub fn service(store: &Store, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
+    let vpc = required(input, "VpcId")?;
+    if vpc
+        .strip_prefix("vpc-")
+        .is_none_or(|v| !matches!(v.len(), 8 | 17) || !v.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return Err(invalid("Invalid VPC ID"));
+    }
+    let scope = (ctx.region.clone(), vpc.to_owned());
+    let db = store.lock()?;
+    match action {
+        "GetVpcDnsZones" => Ok(
+            json!({"Zones":visible_zones(&db,&ctx.account,Some(&scope))?.into_iter().map(|(_,name,doc)| json!({"Name":name,"PrivateZone":doc["Config"]["PrivateZone"]})).collect::<Vec<_>>()}),
+        ),
+        "ResolveVpcDns" => {
+            let packet: Vec<u8> = serde_json::from_value(input["Packet"].clone())
+                .map_err(|_| invalid("Invalid DNS packet"))?;
+            if packet.len() > 65535 {
+                return Err(invalid("DNS packet exceeds 65535 bytes"));
+            }
+            let request = Message::from_vec(&packet).map_err(|_| invalid("Invalid DNS packet"))?;
+            let zone = if request.queries.len() == 1 {
+                selected_zone(
+                    &db,
+                    &ctx.account,
+                    Some(&scope),
+                    true,
+                    &request.queries[0].name.to_ascii().to_ascii_lowercase(),
+                    None,
+                )?
+            } else {
+                None
+            };
+            let response =
+                crate::dns::answer_db(&db, &ctx.account, Some(&scope), true, &packet, true)
+                    .ok_or_else(|| invalid("DNS packet is not a query"))?;
+            Ok(
+                json!({"Packet":response,"Zone":zone.map(|(_,name,doc)| json!({"Name":name,"PrivateZone":doc["Config"]["PrivateZone"]}))}),
+            )
+        }
+        _ => Err(Error::unsupported(action)),
+    }
 }

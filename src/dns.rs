@@ -1,5 +1,7 @@
 //! DNS packet handling and VPC recursive resolution, shared by EC2 and Route 53.
 use crate::Store;
+#[cfg(feature = "discovery")]
+pub(crate) mod discovered;
 use hickory_proto::{
     op::{Edns, Message, MessageType, OpCode, ResponseCode},
     rr::{DNSClass, RData, RecordType},
@@ -30,13 +32,22 @@ pub async fn bind(
     address: SocketAddr,
     account: String,
 ) -> Result<Server, Box<dyn std::error::Error>> {
-    bind_scoped(store, address, account, None).await
+    bind_scoped(
+        store,
+        address,
+        account,
+        None,
+        #[cfg(feature = "discovery")]
+        None,
+    )
+    .await
 }
 pub(crate) async fn bind_scoped(
     store: Arc<Store>,
     address: SocketAddr,
     account: String,
     vpc: Option<(String, String)>,
+    #[cfg(feature = "discovery")] services: Option<crate::discovery::Discovery>,
 ) -> Result<Server, Box<dyn std::error::Error>> {
     let tcp = TcpListener::bind(address).await?;
     let address = tcp.local_addr()?;
@@ -44,25 +55,31 @@ pub(crate) async fn bind_scoped(
     let udp_store = store.clone();
     let udp_account = account.clone();
     let udp_vpc = vpc.clone();
+    #[cfg(feature = "discovery")]
+    let udp_services = services.clone();
     let udp_task = tokio::spawn(async move {
+        let udp = Arc::new(udp);
+        let mut requests = tokio::task::JoinSet::new();
         let mut packet = vec![0; 65535];
         loop {
-            let (length, peer) = match udp.recv_from(&mut packet).await {
-                Ok(value) => value,
-                Err(error) => {
-                    tracing::error!(%error,"DNS receive failed");
-                    break;
+            tokio::select! {
+                _ = requests.join_next(), if !requests.is_empty() => {},
+                received = udp.recv_from(&mut packet) => {
+                    let (length, peer) = match received {
+                        Ok(value) => value,
+                        Err(error) => { tracing::error!(%error,"DNS receive failed"); break; }
+                    };
+                    if requests.len() >= 256 { continue; }
+                    let packet = packet[..length].to_vec();
+                    let udp = udp.clone(); let store = udp_store.clone(); let account = udp_account.clone(); let vpc = udp_vpc.clone();
+                    #[cfg(feature = "discovery")]
+                    let services = udp_services.clone();
+                    requests.spawn(async move {
+                        if let Some(reply) = bound_answer(&store, &account, vpc.as_ref(), &packet, false, #[cfg(feature = "discovery")] services.as_ref()).await {
+                            let _ = udp.send_to(&reply, peer).await;
+                        }
+                    });
                 }
-            };
-            if let Some(reply) = answer(
-                &udp_store,
-                &udp_account,
-                udp_vpc.as_ref(),
-                true,
-                &packet[..length],
-                false,
-            ) {
-                let _ = udp.send_to(&reply, peer).await;
             }
         }
     });
@@ -74,13 +91,14 @@ pub(crate) async fn bind_scoped(
                 accepted=tcp.accept()=>{
                     let (mut stream,_)=match accepted{Ok(value)=>value,Err(error)=>{tracing::error!(%error,"DNS accept failed");tokio::time::sleep(Duration::from_millis(100)).await;continue}};
                     let store=store.clone();let account=account.clone();let vpc=vpc.clone();
+                    #[cfg(feature = "discovery")] let services=services.clone();
                     connections.spawn(async move{
                         loop{
                             let read=async{
                                 let length=stream.read_u16().await?;let mut packet=vec![0;length as usize];stream.read_exact(&mut packet).await?;Ok::<_,std::io::Error>(packet)
                             };
                             let packet=match tokio::time::timeout(Duration::from_secs(30),read).await{Ok(Ok(packet))=>packet,_=>break};
-                            let Some(reply)=answer(&store,&account,vpc.as_ref(),true,&packet,true)else{break};
+                            let Some(reply)=bound_answer(&store,&account,vpc.as_ref(),&packet,true,#[cfg(feature = "discovery")] services.as_ref()).await else{break};
                             let write=async{stream.write_u16(reply.len() as u16).await?;stream.write_all(&reply).await};
                             if !matches!(tokio::time::timeout(Duration::from_secs(30),write).await,Ok(Ok(()))){break}
                         }
@@ -93,6 +111,21 @@ pub(crate) async fn bind_scoped(
         address,
         tasks: vec![udp_task, tcp_task],
     })
+}
+
+async fn bound_answer(
+    store: &Store,
+    account: &str,
+    vpc: Option<&(String, String)>,
+    packet: &[u8],
+    tcp: bool,
+    #[cfg(feature = "discovery")] services: Option<&crate::discovery::Discovery>,
+) -> Option<Vec<u8>> {
+    #[cfg(feature = "discovery")]
+    if let Some(vpc) = vpc {
+        return discovered::answer(store, services, account, vpc, packet, tcp).await;
+    }
+    answer(store, account, vpc, true, packet, tcp)
 }
 
 async fn upstream(request: &Message) -> Option<Message> {
@@ -259,6 +292,18 @@ pub(crate) fn answer(
     packet: &[u8],
     tcp: bool,
 ) -> Option<Vec<u8>> {
+    let db = store.lock().ok()?;
+    answer_db(&db, account, vpc, private_zones, packet, tcp)
+}
+
+pub(crate) fn answer_db(
+    db: &rusqlite::Connection,
+    account: &str,
+    vpc: Option<&(String, String)>,
+    private_zones: bool,
+    packet: &[u8],
+    tcp: bool,
+) -> Option<Vec<u8>> {
     if packet.len() < 2 {
         return None;
     }
@@ -307,24 +352,18 @@ pub(crate) fn answer(
         response.metadata.response_code = ResponseCode::BADVERS;
     } else {
         #[cfg(feature = "route53")]
-        let result = crate::route53::dns::lookup(
-            store,
-            account,
-            vpc,
-            private_zones,
-            &request,
-            &mut response,
-        );
+        let result =
+            crate::route53::dns::lookup(db, account, vpc, private_zones, &request, &mut response);
         #[cfg(not(feature = "route53"))]
         let result: Result<(), crate::Error> = {
-            let _ = (store, account, vpc, private_zones);
+            let _ = (db, account, vpc, private_zones);
             response.metadata.response_code = ResponseCode::Refused;
             Ok(())
         };
         #[cfg(feature = "ec2")]
         let result = result.and_then(|()| {
             if response.metadata.response_code == ResponseCode::Refused
-                && let Some(answer) = crate::ec2_dns::lookup(store, account, vpc, &request)?
+                && let Some(answer) = crate::ec2_dns::lookup(db, account, vpc, &request)?
             {
                 response = answer;
             }

@@ -407,8 +407,9 @@ fn scale(
     crate::ecs::services::handle(
         db,
         ctx,
-        "UpdateService",
+        "ScaleService",
         &json!({"cluster":cluster,"service":name,"desiredCount":desired}),
+        &[],
     )?;
     activity(
         db,

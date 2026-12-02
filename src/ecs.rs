@@ -28,6 +28,26 @@ mod volumes;
 pub use runtime::Tasks;
 
 pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
+    handle_checked(store, ctx, action, input, &[])
+}
+#[cfg(feature = "discovery")]
+pub async fn handle_discovered(
+    store: &Store,
+    ctx: &Context,
+    action: &str,
+    input: &Value,
+    services: Option<&crate::discovery::Discovery>,
+) -> Result<Value, Error> {
+    let zones = discovery::check(store, ctx, action, input, services).await?;
+    handle_checked(store, ctx, action, input, &zones)
+}
+fn handle_checked(
+    store: &Store,
+    ctx: &Context,
+    action: &str,
+    input: &Value,
+    zones: &[Value],
+) -> Result<Value, Error> {
     if !input.is_object() {
         return Err(invalid("Expected a JSON object"));
     }
@@ -230,7 +250,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
             json!({"cluster":cluster})
         }
         "CreateService" | "DescribeServices" | "ListServices" | "UpdateService"
-        | "DeleteService" => services::handle(&tx, ctx, action, input)?,
+        | "DeleteService" => services::handle(&tx, ctx, action, input, zones)?,
         "ListServiceDeployments" | "DescribeServiceDeployments" | "DescribeServiceRevisions" => {
             deployments::handle(&tx, ctx, action, input)?
         }

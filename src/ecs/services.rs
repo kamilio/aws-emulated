@@ -6,6 +6,7 @@ pub(crate) fn handle(
     ctx: &Context,
     action: &str,
     input: &Value,
+    zones: &[Value],
 ) -> Result<Value, Error> {
     let selected = input
         .get("cluster")
@@ -74,7 +75,7 @@ pub(crate) fn handle(
             settings["capacityProviderStrategy"] = capacity::resolve(&cluster, input)?;
             update(&mut doc, &settings, &definition)?;
             balancers::validate(db, ctx, &doc, &definition)?;
-            discovery::validate(db, ctx, &doc, &definition)?;
+            discovery::validate(db, ctx, &doc, &definition, zones, true)?;
             if definition["networkMode"] == "awsvpc" {
                 network::resources(db, ctx, &request(&doc))?;
             }
@@ -130,7 +131,7 @@ pub(crate) fn handle(
             }
             page(ctx, action, input, "serviceArns", values)
         }
-        "UpdateService" => {
+        "UpdateService" | "ScaleService" => {
             let (mut doc, mut internal) = load(db, ctx, cluster_arn, required(input, "service")?)?;
             if doc["status"] != "ACTIVE" {
                 return Err(Error::new(
@@ -158,7 +159,7 @@ pub(crate) fn handle(
             }
             update(&mut doc, input, &definition)?;
             balancers::validate(db, ctx, &doc, &definition)?;
-            discovery::validate(db, ctx, &doc, &definition)?;
+            discovery::validate(db, ctx, &doc, &definition, zones, action != "ScaleService")?;
             if definition["networkMode"] == "awsvpc" {
                 network::resources(db, ctx, &request(&doc))?;
             }
@@ -389,7 +390,7 @@ fn event(doc: &mut Value, message: &str) {
     );
     events.truncate(100);
 }
-fn load_optional(
+pub(super) fn load_optional(
     db: &Connection,
     ctx: &Context,
     cluster: &str,

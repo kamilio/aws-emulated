@@ -92,7 +92,7 @@ pub(super) async fn prepare(
     #[cfg(any(feature = "logs", feature = "discovery"))]
     {
         #[cfg(feature = "discovery")]
-        let discovered = tasks.discovered_logs.is_some();
+        let discovered = tasks.discovered.is_some();
         #[cfg(not(feature = "discovery"))]
         let discovered = false;
         let arn = required(task, "taskArn")?;
@@ -155,7 +155,7 @@ pub(super) async fn prepare(
             required(native, "Id")?.into()
         };
         #[cfg(feature = "discovery")]
-        if let Some(services) = &tasks.discovered_logs
+        if let Some(services) = &tasks.discovered
             && container.get("logConfiguration").is_some()
         {
             if options["awslogs-create-group"] == "true" {
@@ -274,7 +274,7 @@ pub(super) async fn sync(
     #[cfg(any(feature = "logs", feature = "discovery"))]
     {
         #[cfg(feature = "discovery")]
-        let discovered = tasks.discovered_logs.is_some();
+        let discovered = tasks.discovered.is_some();
         #[cfg(not(feature = "discovery"))]
         let discovered = false;
         if container.get("logConfiguration").is_none() {

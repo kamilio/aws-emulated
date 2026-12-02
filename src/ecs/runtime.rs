@@ -13,16 +13,14 @@ pub struct Tasks {
     pub(super) store: Arc<Store>,
     pub(super) docker: PathBuf,
     #[cfg(feature = "discovery")]
-    pub(super) discovered_logs: Option<crate::discovery::Discovery>,
+    pub(super) discovered: Option<crate::discovery::Discovery>,
     pub(super) owner: String,
     stops: tokio::sync::Mutex<std::collections::BTreeMap<String, StopRequest>>,
     pub(super) forwarders: forward::Forwarders,
     pub(super) images: tokio::sync::Mutex<std::collections::BTreeMap<String, String>>,
-    #[cfg(feature = "route53")]
     pub(super) dns_bind: Option<std::net::IpAddr>,
-    #[cfg(feature = "route53")]
     pub(super) dns_servers:
-        tokio::sync::Mutex<std::collections::BTreeMap<String, crate::route53::dns::Server>>,
+        tokio::sync::Mutex<std::collections::BTreeMap<String, crate::dns::Server>>,
 }
 impl Tasks {
     pub fn new(
@@ -35,10 +33,8 @@ impl Tasks {
             store,
             docker,
             #[cfg(feature = "discovery")]
-            discovered_logs: None,
-            #[cfg(feature = "route53")]
+            discovered: None,
             dns_bind: None,
-            #[cfg(feature = "route53")]
             dns_servers: tokio::sync::Mutex::new(std::collections::BTreeMap::new()),
             stops: tokio::sync::Mutex::new(std::collections::BTreeMap::new()),
             forwarders: forward::Forwarders::default(),
@@ -46,21 +42,39 @@ impl Tasks {
             owner: format!("{:x}", Sha256::digest(path.as_os_str().as_encoded_bytes())),
         })
     }
-    /// Deliver container output to the Logs endpoint in service discovery.
+    /// Discover independent services used by ECS networking and log delivery.
     #[cfg(feature = "discovery")]
-    pub fn discovered_logs(mut self, services: crate::discovery::Discovery) -> Self {
-        self.discovered_logs = Some(services);
+    pub fn discovery(mut self, services: crate::discovery::Discovery) -> Self {
+        self.discovered = Some(services);
         self
+    }
+    /// Deliver container output through discovery; retained for existing callers.
+    #[cfg(feature = "discovery")]
+    pub fn discovered_logs(self, services: crate::discovery::Discovery) -> Self {
+        self.discovery(services)
+    }
+    #[cfg(feature = "discovery")]
+    pub async fn handle_discovered(
+        &self,
+        ctx: &Context,
+        action: &str,
+        input: &Value,
+    ) -> Result<Value, Error> {
+        if matches!(action, "CreateService" | "UpdateService") {
+            super::handle_discovered(&self.store, ctx, action, input, self.discovered.as_ref())
+                .await
+        } else {
+            self.handle(ctx, action, input)
+        }
     }
     pub(super) fn logging_enabled(&self) -> bool {
         #[cfg(feature = "discovery")]
-        if self.discovered_logs.is_some() {
+        if self.discovered.is_some() {
             return true;
         }
         cfg!(feature = "logs")
     }
     /// Enable VPC-scoped DNS for newly allocated awsvpc tasks.
-    #[cfg(feature = "route53")]
     pub fn enable_dns(&mut self, bind: std::net::IpAddr) {
         self.dns_bind = Some(bind);
     }
@@ -578,11 +592,11 @@ impl Tasks {
             ));
         }
         if internal["network"]["dns"] == true
-            && !cfg!(feature = "route53")
+            && !cfg!(any(feature = "route53", feature = "discovery"))
             && task["desiredStatus"] == "RUNNING"
         {
             return Err(Error::unsupported(
-                "ECS task DNS requires the Route 53 module",
+                "ECS task DNS requires local or discovered Route 53",
             ));
         }
         if discovery::configured(&internal)
@@ -894,7 +908,6 @@ impl Tasks {
             if let Err(error) = credentials::prepare(self, &task, &internal).await {
                 tracing::warn!(%arn,%error,"ECS shutdown credential helper will retry");
             }
-            #[cfg(feature = "route53")]
             if self.dns_bind.is_some()
                 && let Err(error) = dns::prepare(self, &internal).await
             {

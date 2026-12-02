@@ -1,19 +1,14 @@
 use super::*;
-#[cfg(feature = "route53")]
 use sha2::{Digest, Sha256};
-#[cfg(feature = "route53")]
 const IMAGE: &str = "aws-emulated-ecs-dns:1";
 
 pub(super) fn allocate(tasks: &Tasks, ctx: &Context, internal: &mut Value) -> Result<(), Error> {
-    #[cfg(feature = "route53")]
     if tasks.dns_bind.is_some() {
         upstream(ctx.endpoint.as_str())?;
         internal["network"]["dns"] = json!(true);
     }
-    let _ = (tasks, ctx, internal);
     Ok(())
 }
-#[cfg(feature = "route53")]
 fn upstream(endpoint: &str) -> Result<std::net::Ipv4Addr, Error> {
     url::Url::parse(endpoint)
         .ok()
@@ -44,14 +39,6 @@ pub(super) async fn prepare(tasks: &Tasks, internal: &Value) -> Result<(), Error
     if network["dns"] != true {
         return Ok(());
     }
-    #[cfg(not(feature = "route53"))]
-    {
-        let _ = tasks;
-        Err(Error::unsupported(
-            "ECS task DNS requires the Route 53 module",
-        ))
-    }
-    #[cfg(feature = "route53")]
     {
         let bind = tasks
             .dns_bind
@@ -66,11 +53,13 @@ pub(super) async fn prepare(tasks: &Tasks, internal: &Value) -> Result<(), Error
         let port = {
             let mut servers = tasks.dns_servers.lock().await;
             if !servers.contains_key(key) {
-                let server = crate::route53::dns::bind_scoped(
+                let server = crate::dns::bind_scoped(
                     tasks.store.clone(),
                     std::net::SocketAddr::new(bind, 0),
                     account.to_owned(),
                     Some(scope.clone()),
+                    #[cfg(feature = "discovery")]
+                    tasks.discovered.clone(),
                 )
                 .await
                 .map_err(|e| Error::internal(e.to_string()))?;
@@ -78,11 +67,48 @@ pub(super) async fn prepare(tasks: &Tasks, internal: &Value) -> Result<(), Error
             }
             servers[key].address.port()
         };
-        let mut names =
-            crate::route53::dns::visible_zones(&*tasks.store.lock()?, account, Some(&scope))?
-                .into_iter()
-                .map(|(_, name, _)| name.trim_end_matches('.').to_owned())
-                .collect::<Vec<_>>();
+        let name = name(network)?;
+        let owner = owner(network)?;
+        let mut state = tasks.inspect(&name, &owner).await?;
+        #[cfg(feature = "discovery")]
+        let fetched =
+            crate::dns::discovered::zones(&tasks.store, tasks.discovered.as_ref(), account, &scope)
+                .await;
+        #[cfg(all(not(feature = "discovery"), feature = "route53"))]
+        let fetched =
+            crate::route53::dns::visible_zones(&*tasks.store.lock()?, account, Some(&scope)).map(
+                |zones| {
+                    zones
+                        .into_iter()
+                        .map(|(_, name, _)| name.trim_end_matches('.').to_owned())
+                        .collect::<Vec<_>>()
+                },
+            );
+        #[cfg(not(any(feature = "discovery", feature = "route53")))]
+        let fetched: Result<Vec<String>, Error> = Err(Error::unsupported(
+            "ECS task DNS requires local or discovered Route 53",
+        ));
+        let mut names = match fetched {
+            Ok(names) => names,
+            Err(error) => {
+                // Keep private names directed at the scoped resolver during an
+                // outage, including after its listening port changes on restart.
+                let saved = state.as_ref().and_then(|v| v["Config"]["Cmd"].as_array());
+                let Some(saved) = saved else {
+                    return Err(error);
+                };
+                let names = saved
+                    .iter()
+                    .map(|v| {
+                        v.as_str()
+                            .and_then(|v| v.strip_prefix("--server=/"))
+                            .and_then(|v| v.split_once('/'))
+                            .map(|(name, _)| name.to_owned())
+                    })
+                    .collect::<Option<Vec<_>>>();
+                names.ok_or(error)?
+            }
+        };
         names.sort();
         names.dedup();
         let forward = names
@@ -93,9 +119,6 @@ pub(super) async fn prepare(tasks: &Tasks, internal: &Value) -> Result<(), Error
             "{:x}",
             Sha256::digest(json!([IMAGE, forward]).to_string().as_bytes())
         );
-        let name = name(network)?;
-        let owner = owner(network)?;
-        let mut state = tasks.inspect(&name, &owner).await?;
         if state
             .as_ref()
             .is_some_and(|v| v["Config"]["Labels"]["aws-emulated.ecs.dns-config"] != configuration)
@@ -157,7 +180,6 @@ pub(super) async fn cleanup(tasks: &Tasks, network: &Value) -> Result<(), Error>
         Err(error) if error.code == "ContainerOwnershipConflict" => {}
         Err(error) => return Err(error),
     }
-    #[cfg(feature = "route53")]
     tasks
         .dns_servers
         .lock()

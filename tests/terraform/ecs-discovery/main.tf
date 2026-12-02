@@ -5,6 +5,10 @@ terraform {
   }
 }
 variable "endpoint" { type = string }
+variable "service_endpoints" {
+  type    = map(string)
+  default = {}
+}
 variable "environment" { default = "development" }
 variable "desired_count" { default = 1 }
 variable "port" {
@@ -18,11 +22,11 @@ provider "aws" {
   skip_credentials_validation = true
   skip_metadata_api_check     = true
   endpoints {
-    apigatewayv2     = var.endpoint
-    ec2              = var.endpoint
-    ecs              = var.endpoint
-    sts              = var.endpoint
-    servicediscovery = var.endpoint
+    apigatewayv2     = lookup(var.service_endpoints, "apigatewayv2", var.endpoint)
+    ec2              = lookup(var.service_endpoints, "ec2", var.endpoint)
+    ecs              = lookup(var.service_endpoints, "ecs", var.endpoint)
+    sts              = lookup(var.service_endpoints, "sts", var.endpoint)
+    servicediscovery = lookup(var.service_endpoints, "servicediscovery", var.endpoint)
   }
   default_tags { tags = { ManagedBy = "Terraform" } }
 }

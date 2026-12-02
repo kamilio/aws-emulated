@@ -1,6 +1,6 @@
 //! Amazon-provided instance names in the querying VPC and its direct peers.
 use crate::{
-    Error, Store,
+    Error,
     ec2_catalog::{dns_enabled, private_dns, public_dns},
 };
 use hickory_proto::{
@@ -32,7 +32,7 @@ fn peers(db: &Connection, account: &str, vpc: &(String, String)) -> Result<Vec<V
 }
 
 pub(crate) fn lookup(
-    store: &Store,
+    db: &Connection,
     account: &str,
     vpc: Option<&(String, String)>,
     request: &Message,
@@ -63,7 +63,6 @@ pub(crate) fn lookup(
     if !private && public.is_none() {
         return Ok(None);
     }
-    let db = store.lock()?;
     let source_enabled = match vpc {
         Some(vpc) => dns_enabled(&db, account, &vpc.0, &vpc.1)?,
         None => false,

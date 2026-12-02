@@ -68,11 +68,11 @@ struct Args {
     #[arg(long, env = "AWS_MOCK_SERVICE_ENDPOINTS")]
     service_endpoints: Option<PathBuf>,
     /// Serve authoritative DNS on this UDP and TCP address.
-    #[cfg(any(feature = "ec2", feature = "route53"))]
+    #[cfg(any(feature = "ec2", feature = "route53", feature = "ecs"))]
     #[arg(long, env = "AWS_MOCK_DNS_BIND")]
     dns_bind: Option<SocketAddr>,
     /// Account whose Route 53 zones are visible through the DNS listener.
-    #[cfg(any(feature = "ec2", feature = "route53"))]
+    #[cfg(any(feature = "ec2", feature = "route53", feature = "ecs"))]
     #[arg(long, env = "AWS_MOCK_DNS_ACCOUNT", default_value = "000000000000")]
     dns_account: String,
     #[cfg(feature = "elasticache")]
@@ -137,7 +137,7 @@ struct App {
         allow(dead_code)
     )]
     services: Option<aws_mock::discovery::Discovery>,
-    #[cfg(any(feature = "ec2", feature = "route53"))]
+    #[cfg(any(feature = "ec2", feature = "route53", feature = "ecs"))]
     dns_address: Option<SocketAddr>,
     #[cfg(feature = "elbv2")]
     load_balancers: elbv2::Listeners,
@@ -231,7 +231,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .docker_for_zip(args.lambda_docker)
         .discovered_logs(args.service_endpoints.is_some()),
     );
-    #[cfg(any(feature = "ec2", feature = "route53"))]
+    #[cfg(any(feature = "ec2", feature = "route53", feature = "ecs"))]
     let dns_server = if let Some(bind) = args.dns_bind {
         if args.dns_account.len() != 12 || !args.dns_account.bytes().all(|b| b.is_ascii_digit()) {
             return Err("--dns-account must be a 12-digit account ID".into());
@@ -244,9 +244,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let tasks = {
         let mut tasks = aws_mock::ecs::Tasks::new(store.clone(), args.docker.clone(), &args.data)?;
         if let Some(path) = &args.service_endpoints {
-            tasks = tasks.discovered_logs(aws_mock::discovery::Discovery::new(path)?);
+            tasks = tasks.discovery(aws_mock::discovery::Discovery::new(path)?);
         }
-        #[cfg(feature = "route53")]
         if let Some(bind) = args.dns_bind {
             tasks.enable_dns(bind.ip());
         }
@@ -300,7 +299,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         clusters,
         #[cfg(feature = "ecs")]
         tasks,
-        #[cfg(any(feature = "ec2", feature = "route53"))]
+        #[cfg(any(feature = "ec2", feature = "route53", feature = "ecs"))]
         dns_address: dns_server.as_ref().map(|server| server.address),
         #[cfg(feature = "elbv2")]
         load_balancers: elbv2::Listeners::new()?,
@@ -1018,7 +1017,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .map(|name| (name, "running"))
                     .collect::<std::collections::BTreeMap<_, _>>();
                 let response = serde_json::json!({"status":"running", "services":services});
-                #[cfg(any(feature = "ec2", feature = "route53"))]
+                #[cfg(any(feature = "ec2", feature = "route53", feature = "ecs"))]
                 let response = if let Some(address) = _app.dns_address {
                     let mut response = response;
                     response["dns_address"] = serde_json::json!(address.to_string());
@@ -1073,7 +1072,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             Ok(())
         }
     };
-    #[cfg(any(feature = "ec2", feature = "route53"))]
+    #[cfg(any(feature = "ec2", feature = "route53", feature = "ecs"))]
     drop(dns_server);
     #[cfg(all(
         feature = "lambda",
@@ -1684,7 +1683,7 @@ async fn dispatch(
             &request.input,
         ),
         #[cfg(feature = "ecs")]
-        "ecs" => app.tasks.handle(&context, &request.action, &request.input),
+        "ecs" => app.tasks.handle_discovered(&context, &request.action, &request.input).await,
         #[cfg(feature = "dynamodb")]
         "dynamodb" => dynamodb::handle(&app.store, &context, &request.action, &request.input),
         #[cfg(feature = "dynamodb")]
@@ -1770,6 +1769,8 @@ async fn dispatch(
         "AwsEmulatedLambda" => aws_mock::lambda::service_log_subscription(&app.store, &context, &request.action, &request.input),
         #[cfg(feature = "firehose")]
         "AwsEmulatedFirehose" => aws_mock::firehose::service_msk_logs(&app.store, &context, &request.action, &request.input),
+        #[cfg(feature = "route53")]
+        "AwsEmulatedRoute53" if matches!(request.action.as_str(), "GetVpcDnsZones" | "ResolveVpcDns") => aws_mock::route53::dns::service(&app.store, &context, &request.action, &request.input),
         #[cfg(feature = "route53")]
         "AwsEmulatedRoute53" if request.action == "GetCloudMapZone" => aws_mock::route53::get_cloudmap_zone(&app.store, &context, &request.input),
         #[cfg(feature = "route53")]

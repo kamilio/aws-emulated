@@ -11,6 +11,8 @@ pub(super) fn validate(
     ctx: &Context,
     service: &Value,
     definition: &Value,
+    zones: &[Value],
+    check_vpc: bool,
 ) -> Result<(), Error> {
     let bindings = service["serviceRegistries"]
         .as_array()
@@ -21,7 +23,7 @@ pub(super) fn validate(
     }
     #[cfg(not(feature = "servicediscovery"))]
     {
-        let _ = (db, ctx, definition);
+        let _ = (db, ctx, definition, zones, check_vpc);
         Err(Error::unsupported(
             "ECS service discovery requires the Cloud Map module",
         ))
@@ -52,19 +54,24 @@ pub(super) fn validate(
         let subnets = network::resources(db, ctx, service)?;
         let namespace =
             crate::servicediscovery::namespace(db, ctx, required(&registry, "NamespaceId")?)?;
-        if namespace["Type"] == "DNS_PRIVATE" {
-            if crate::servicediscovery::remote::is_remote(db, required(&namespace, "Id")?)? {
-                return Err(Error::unsupported(
-                    "ECS private namespaces backed by independent Route 53",
-                ));
-            }
+        // Automatic scaling retains the already accepted registry/network binding.
+        // Its caller runs inside a scaling transaction and never changes either.
+        if namespace["Type"] == "DNS_PRIVATE" && check_vpc {
             let zone = required(&namespace["Properties"]["DnsProperties"], "HostedZoneId")?;
-            let saved: String = db.query_row(
-                "SELECT internal FROM route53_zones WHERE id=?1",
-                [zone],
-                |r| r.get(0),
-            )?;
-            let saved: Value = serde_json::from_str(&saved)?;
+            let saved = if crate::servicediscovery::remote::is_remote(
+                db,
+                required(&namespace, "Id")?,
+            )? {
+                zones.iter().find(|v|v["NamespaceArn"]==namespace["Arn"] && v["HostedZoneId"]==zone).cloned()
+                    .ok_or_else(|| Error::new("ConflictException","Private namespace requires current Route 53 associations; retry through service discovery"))?
+            } else {
+                let raw: String = db.query_row(
+                    "SELECT internal FROM route53_zones WHERE id=?1",
+                    [zone],
+                    |r| r.get(0),
+                )?;
+                serde_json::from_str(&raw)?
+            };
             if !saved["VPCs"].as_array().is_some_and(|v| {
                 v.iter()
                     .any(|v| v["VPCId"] == subnets[0]["vpcId"] && v["VPCRegion"] == ctx.region)
@@ -302,5 +309,101 @@ pub(super) fn sync(db: &Connection, task: &Value, internal: &Value) -> Result<()
             )?;
         }
         Ok(())
+    }
+}
+
+#[cfg(feature = "discovery")]
+pub(super) async fn check(
+    store: &Store,
+    ctx: &Context,
+    action: &str,
+    input: &Value,
+    endpoints: Option<&crate::discovery::Discovery>,
+) -> Result<Vec<Value>, Error> {
+    if !input.is_object() {
+        return Err(invalid("Expected a JSON object"));
+    }
+    #[cfg(feature = "servicediscovery")]
+    {
+        let request = {
+            let db = store.lock()?;
+            if !matches!(action, "CreateService" | "UpdateService") {
+                return Ok(vec![]);
+            }
+            let cluster = cluster(
+                &db,
+                ctx,
+                input
+                    .get("cluster")
+                    .map_or(Ok("default"), |_| required(input, "cluster"))?,
+            )?;
+            let selected = required(
+                input,
+                if action == "CreateService" {
+                    "serviceName"
+                } else {
+                    "service"
+                },
+            )?;
+            let current =
+                services::load_optional(&db, ctx, required(&cluster, "clusterArn")?, selected)?;
+            if action == "CreateService"
+                && current
+                    .as_ref()
+                    .is_some_and(|(doc, _)| doc["status"] != "INACTIVE")
+            {
+                // The transaction checks the original idempotent creation request.
+                return Ok(vec![]);
+            }
+            let mut value = current
+                .map(|(doc, _)| doc)
+                .unwrap_or_else(|| json!({"serviceRegistries":[]}));
+            if let Some(bindings) = input.get("serviceRegistries") {
+                value["serviceRegistries"] = bindings.clone();
+            }
+            let bindings = value["serviceRegistries"]
+                .as_array()
+                .filter(|v| v.len() <= 1)
+                .ok_or_else(|| invalid("Specify at most one Cloud Map service registry"))?;
+            let Some(binding) = bindings.first() else {
+                return Ok(vec![]);
+            };
+            let registry =
+                crate::servicediscovery::service(&db, ctx, required(binding, "registryArn")?)
+                    .map_err(|e| invalid(e.message))?;
+            let namespace =
+                crate::servicediscovery::namespace(&db, ctx, required(&registry, "NamespaceId")?)?;
+            if namespace["Type"] != "DNS_PRIVATE"
+                || !crate::servicediscovery::remote::is_remote(&db, required(&namespace, "Id")?)?
+            {
+                return Ok(vec![]);
+            }
+            json!({"NamespaceArn":required(&namespace,"Arn")?,"HostedZoneId":required(&namespace["Properties"]["DnsProperties"],"HostedZoneId")?})
+        };
+        let endpoints = endpoints.ok_or_else(|| {
+            Error::unsupported("ECS private namespaces require discovered Route 53")
+        })?;
+        let response = endpoints
+            .json(
+                ctx,
+                "route53",
+                "AwsEmulatedRoute53.GetCloudMapZone",
+                &request,
+            )
+            .await?;
+        if response["NamespaceArn"] != request["NamespaceArn"]
+            || response["HostedZoneId"] != request["HostedZoneId"]
+            || !response["VPCs"].is_array()
+        {
+            return Err(Error::internal(
+                "Invalid discovered Cloud Map zone response",
+            ));
+        }
+        Ok(vec![response])
+    }
+    #[cfg(not(feature = "servicediscovery"))]
+    {
+        let _ = (store, ctx, action, endpoints);
+        Ok(vec![])
     }
 }
