@@ -1,6 +1,6 @@
 use super::*;
 pub(super) use aws_mock::elbv2_catalog::associations;
-use aws_mock::elbv2_catalog::targets;
+use aws_mock::elbv2_catalog::targets_checked;
 use std::net::TcpListener;
 
 fn tag_set(value: &Value) -> BTreeSet<(&str, &str)> {
@@ -55,7 +55,7 @@ fn action_settings(actions: &Value) -> Value {
     }
     actions
 }
-fn name(input: &Value) -> Result<&str, Error> {
+pub(super) fn name(input: &Value) -> Result<&str, Error> {
     let name = required(input, "Name")?;
     if name.len() > 32
         || name.starts_with('-')
@@ -66,57 +66,87 @@ fn name(input: &Value) -> Result<&str, Error> {
     }
     Ok(name)
 }
-fn network(db: &Connection, ctx: &Context, input: &Value, lb: &mut Value) -> Result<(), Error> {
-    if input.get("SubnetMappings").is_some() {
-        return Err(Error::unsupported("Subnet mappings"));
+fn network(
+    db: &Connection,
+    ctx: &Context,
+    input: &Value,
+    lb: &mut Value,
+    checked: &Value,
+) -> Result<(), Error> {
+    if checked["network"].is_object() {
+        if lb.get("VpcId").is_some() && lb["VpcId"] != checked["network"]["VpcId"] {
+            return Err(Error::new("InvalidConfigurationRequest", "A load balancer cannot move to another VPC"));
+        }
+        for key in ["VpcId", "AvailabilityZones", "SecurityGroups"] {
+            lb[key] = checked["network"][key].clone();
+        }
+        return Ok(());
     }
-    let subnets = strings(input, "Subnets");
-    if !subnets.is_empty() {
-        let mut zones = BTreeSet::new();
-        let mut vpc = None;
-        let mut placements = vec![];
-        for id in subnets {
-            let subnet = ec2::load(db, ctx, "subnet", &id).map_err(|e| invalid(e.message))?;
-            if !zones.insert(text(&subnet, "availabilityZone").to_owned()) {
-                return Err(invalid("Only one subnet per Availability Zone is allowed"));
+    #[cfg(not(feature = "ec2"))]
+    {
+        let _ = (db, ctx, input, lb);
+        return Err(Error::unsupported(
+            "Restore EC2 to use the saved local network catalog",
+        ));
+    }
+    #[cfg(feature = "ec2")]
+    {
+        if input.get("SubnetMappings").is_some() {
+            return Err(Error::unsupported("Subnet mappings"));
+        }
+        let subnets = strings(input, "Subnets");
+        if !subnets.is_empty() {
+            let mut zones = BTreeSet::new();
+            let mut vpc = None;
+            let mut placements = vec![];
+            for id in subnets {
+                let subnet = ec2::load(db, ctx, "subnet", &id).map_err(|e| invalid(e.message))?;
+                if !zones.insert(text(&subnet, "availabilityZone").to_owned()) {
+                    return Err(invalid("Only one subnet per Availability Zone is allowed"));
+                }
+                if vpc.as_ref().is_some_and(|id| id != &subnet["vpcId"]) {
+                    return Err(invalid("Subnets must belong to one VPC"));
+                }
+                vpc = Some(subnet["vpcId"].clone());
+                placements.push(json!({"ZoneName":subnet["availabilityZone"],"SubnetId":id,"LoadBalancerAddresses":[]}));
             }
-            if vpc.as_ref().is_some_and(|id| id != &subnet["vpcId"]) {
-                return Err(invalid("Subnets must belong to one VPC"));
+            if zones.len() < 2 && lb["Type"] != "network" {
+                return Err(invalid(
+                    "An application load balancer requires at least two Availability Zones",
+                ));
             }
-            vpc = Some(subnet["vpcId"].clone());
-            placements.push(json!({"ZoneName":subnet["availabilityZone"],"SubnetId":id,"LoadBalancerAddresses":[]}));
+            let vpc = vpc.expect("subnets");
+            if lb.get("VpcId").is_some() && lb["VpcId"] != vpc {
+                return Err(Error::new("InvalidConfigurationRequest", "A load balancer cannot move to another VPC"));
+            }
+            lb["VpcId"] = vpc;
+            lb["AvailabilityZones"] = json!(placements);
         }
-        if zones.len() < 2 && lb["Type"] != "network" {
-            return Err(invalid(
-                "An application load balancer requires at least two Availability Zones",
-            ));
+        if !lb["AvailabilityZones"].is_array() {
+            return Err(invalid("Subnets are required"));
         }
-        lb["VpcId"] = vpc.expect("subnets");
-        lb["AvailabilityZones"] = json!(placements);
-    }
-    if !lb["AvailabilityZones"].is_array() {
-        return Err(invalid("Subnets are required"));
-    }
-    if input.get("SecurityGroups").is_some() {
-        lb["SecurityGroups"] = input["SecurityGroups"].clone();
-    }
-    if !lb["SecurityGroups"].is_array() && lb["Type"] == "network" {
-        lb["SecurityGroups"] = json!([]);
-    }
-    if !lb["SecurityGroups"].is_array() {
-        let group = ec2::list(db, ctx, "security-group")?
-            .into_iter()
-            .find(|g| g["vpcId"] == lb["VpcId"] && g["groupName"] == "default")
-            .ok_or_else(|| invalid("Default security group is missing"))?;
-        lb["SecurityGroups"] = json!([group["groupId"]]);
-    }
-    for id in strings(lb, "SecurityGroups") {
-        let group = ec2::load(db, ctx, "security-group", &id).map_err(|e| invalid(e.message))?;
-        if group["vpcId"] != lb["VpcId"] {
-            return Err(invalid("Security group belongs to a different VPC"));
+        if input.get("SecurityGroups").is_some() {
+            lb["SecurityGroups"] = input["SecurityGroups"].clone();
         }
+        if !lb["SecurityGroups"].is_array() && lb["Type"] == "network" {
+            lb["SecurityGroups"] = json!([]);
+        }
+        if !lb["SecurityGroups"].is_array() {
+            let group = ec2::list(db, ctx, "security-group")?
+                .into_iter()
+                .find(|g| g["vpcId"] == lb["VpcId"] && g["groupName"] == "default")
+                .ok_or_else(|| invalid("Default security group is missing"))?;
+            lb["SecurityGroups"] = json!([group["groupId"]]);
+        }
+        for id in strings(lb, "SecurityGroups") {
+            let group =
+                ec2::load(db, ctx, "security-group", &id).map_err(|e| invalid(e.message))?;
+            if group["vpcId"] != lb["VpcId"] {
+                return Err(invalid("Security group belongs to a different VPC"));
+            }
+        }
+        Ok(())
     }
-    Ok(())
 }
 fn defaults(kind: &str, resource: &Value) -> Value {
     if kind == "targetgroup" && resource["TargetType"] == "lambda" {
@@ -599,6 +629,7 @@ pub(super) fn handle(
     ctx: &Context,
     action: &str,
     input: &Value,
+    checked: &Value,
 ) -> Result<Value, Error> {
     let _operation = app
         .load_balancers
@@ -646,7 +677,10 @@ pub(super) fn handle(
                 let kind = input["Type"].as_str().unwrap_or("application");
                 let prefix = if kind == "network" { "net" } else { "app" };
                 let mut lb = json!({"LoadBalancerArn":arn(ctx,&format!("loadbalancer/{prefix}/{name}/{}",&id[..16])),"LoadBalancerName":name,"DNSName":address,"CanonicalHostedZoneId":"Z35SXDOTRQ7X7K","CreatedTime":chrono::Utc::now().to_rfc3339(),"Scheme":scheme,"Type":kind,"IpAddressType":"ipv4","State":{"Code":"active"}});
-                network(&tx, ctx, input, &mut lb)?;
+                if checked["network"].is_object() {
+                    lb["LoadBalancerArn"] = checked["network"]["owner"].clone();
+                }
+                network(&tx, ctx, input, &mut lb, checked)?;
                 let requested_tags = tags(input)?;
                 if let Some((existing, private)) = resources(&tx, ctx, "loadbalancer")?
                     .into_iter()
@@ -695,7 +729,7 @@ pub(super) fn handle(
                     ctx,
                     "loadbalancer",
                     &lb,
-                    &json!({"tags":requested_tags,"attributes":defaults("loadbalancer", &lb)}),
+                    &json!({"tags":requested_tags,"attributes":defaults("loadbalancer", &lb),"network":checked["network"]["token"]}),
                 )?;
                 json!({"LoadBalancers":[lb]})
             }
@@ -796,7 +830,7 @@ pub(super) fn handle(
                 json!({})
             }
             "SetSecurityGroups" | "SetSubnets" | "SetIpAddressType" => {
-                let (mut lb, private) = load(
+                let (mut lb, mut private) = load(
                     &tx,
                     ctx,
                     "loadbalancer",
@@ -817,7 +851,10 @@ pub(super) fn handle(
                         return Err(Error::unsupported("IPv6 load balancing"));
                     }
                 } else {
-                    network(&tx, ctx, input, &mut lb)?;
+                    network(&tx, ctx, input, &mut lb, checked)?;
+                    if checked["network"].is_object() {
+                        private["network"] = checked["network"]["token"].clone();
+                    }
                 }
                 save(&tx, ctx, "loadbalancer", &lb, &private)?;
                 let key = match action {
@@ -874,7 +911,19 @@ pub(super) fn handle(
                         return Err(Error::unsupported("Target protocol"));
                     }
                     let vpc = required(input, "VpcId")?;
-                    ec2::load(&tx, ctx, "vpc", vpc)?;
+                    if checked["network"].is_object() {
+                        if checked["network"]["VpcId"] != vpc {
+                            return Err(invalid("Target group VPC changed"));
+                        }
+                        group["TargetGroupArn"] = checked["network"]["owner"].clone();
+                    } else {
+                        #[cfg(feature = "ec2")]
+                        ec2::load(&tx, ctx, "vpc", vpc)?;
+                        #[cfg(not(feature = "ec2"))]
+                        return Err(Error::unsupported(
+                            "Restore EC2 to use the saved local network catalog",
+                        ));
+                    }
                     group["Protocol"] = json!(protocol);
                     group["ProtocolVersion"] = json!("HTTP1");
                     group["Port"] = json!(integer(input, "Port", 0, 1, 65535)?);
@@ -926,7 +975,7 @@ pub(super) fn handle(
                     ctx,
                     "targetgroup",
                     &group,
-                    &json!({"tags":requested_tags,"attributes":defaults("targetgroup", &group),"targets":[]}),
+                    &json!({"tags":requested_tags,"attributes":defaults("targetgroup", &group),"targets":[],"network":checked["network"]["token"]}),
                 )?;
                 json!({"TargetGroups":[group]})
             }
@@ -1187,7 +1236,7 @@ pub(super) fn handle(
                 json!({"Rules":result})
             }
             "RegisterTargets" | "DeregisterTargets" | "DescribeTargetHealth" => {
-                targets(&tx, ctx, action, input)?
+                targets_checked(&tx, ctx, action, input, &checked["targets"])?
             }
 
             "DescribeLoadBalancerAttributes"

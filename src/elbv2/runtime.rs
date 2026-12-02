@@ -17,6 +17,7 @@ const LIMIT: usize = 128 * 1024 * 1024;
 
 pub(crate) struct Listeners {
     pub(super) operations: Mutex<()>,
+    pub(super) network_operations: tokio::sync::Mutex<()>,
     tasks: Mutex<BTreeMap<String, JoinHandle<()>>>,
     client: reqwest::Client,
     requests: super::selection::Requests,
@@ -32,6 +33,7 @@ impl Listeners {
             .map_err(|e| Error::internal(e.to_string()))?;
         Ok(Self {
             operations: Mutex::new(()),
+            network_operations: tokio::sync::Mutex::new(()),
             tasks: Mutex::new(BTreeMap::new()),
             client,
             requests: super::selection::Requests::default(),
@@ -227,45 +229,55 @@ pub(super) async fn address(
     target: &Value,
     port: u16,
 ) -> Result<String, Error> {
-    let id = required(target, "Id")?;
-    if group["TargetType"] == "instance" {
-        return aws_mock::ec2_catalog::forward_port(&app.store, ctx, id, port).await;
-    }
-    let instance = {
-        let db = app.store.lock()?;
-        ec2::list(&db, ctx, "instance")?.into_iter().find(|i| {
-            i["vpcId"] == group["VpcId"]
-                && i["privateIpAddress"] == id
-                && i["instanceState"]["name"] != "terminated"
-        })
-    };
-    if let Some(instance) = instance {
-        return aws_mock::ec2_catalog::forward_port(
-            &app.store,
-            ctx,
-            required(&instance, "instanceId")?,
-            port,
-        )
-        .await;
-    }
-    #[cfg(feature = "ecs")]
-    if let Some(address) = app
-        .tasks
-        .forward_port(ctx, required(group, "VpcId")?, id, port)?
-    {
+    if let Some(address) = super::network_catalog::address(app, ctx, group, target, port).await? {
         return Ok(address);
     }
-    #[cfg(not(feature = "ecs"))]
+    #[cfg(not(feature = "ec2"))]
+    return Err(Error::unsupported(
+        "Restore EC2 to use the saved local network catalog",
+    ));
+    #[cfg(feature = "ec2")]
     {
-        let managed: bool = app.store.lock()?.query_row("SELECT EXISTS(SELECT 1 FROM ec2_resources WHERE account=?1 AND region=?2 AND kind='network-interface' AND json_extract(document,'$.vpcId')=?3 AND json_extract(document,'$.privateIpAddress')=?4 AND json_extract(attributes,'$.ecsTask') IS NOT NULL)",params![ctx.account,ctx.region,required(group,"VpcId")?,id],|r|r.get(0))?;
-        if managed {
-            return Err(Error::new(
-                "EcsTargetModuleUnavailable",
-                "ECS module is required to reach this target",
-            ));
+        let id = required(target, "Id")?;
+        if group["TargetType"] == "instance" {
+            return aws_mock::ec2_catalog::forward_port(&app.store, ctx, id, port).await;
         }
+        let instance = {
+            let db = app.store.lock()?;
+            ec2::list(&db, ctx, "instance")?.into_iter().find(|i| {
+                i["vpcId"] == group["VpcId"]
+                    && i["privateIpAddress"] == id
+                    && i["instanceState"]["name"] != "terminated"
+            })
+        };
+        if let Some(instance) = instance {
+            return aws_mock::ec2_catalog::forward_port(
+                &app.store,
+                ctx,
+                required(&instance, "instanceId")?,
+                port,
+            )
+            .await;
+        }
+        #[cfg(feature = "ecs")]
+        if let Some(address) = app
+            .tasks
+            .forward_port(ctx, required(group, "VpcId")?, id, port)?
+        {
+            return Ok(address);
+        }
+        #[cfg(not(feature = "ecs"))]
+        {
+            let managed: bool = app.store.lock()?.query_row("SELECT EXISTS(SELECT 1 FROM ec2_resources WHERE account=?1 AND region=?2 AND kind='network-interface' AND json_extract(document,'$.vpcId')=?3 AND json_extract(document,'$.privateIpAddress')=?4 AND json_extract(attributes,'$.ecsTask') IS NOT NULL)",params![ctx.account,ctx.region,required(group,"VpcId")?,id],|r|r.get(0))?;
+            if managed {
+                return Err(Error::new(
+                    "EcsTargetModuleUnavailable",
+                    "ECS module is required to reach this target",
+                ));
+            }
+        }
+        Ok(id.to_owned())
     }
-    Ok(id.to_owned())
 }
 fn wildcard(pattern: &str, value: &str, ignore_case: bool) -> bool {
     let (pattern, value) = if ignore_case {

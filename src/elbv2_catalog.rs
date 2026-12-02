@@ -152,6 +152,17 @@ pub fn targets(
     action: &str,
     input: &Value,
 ) -> Result<Value, Error> {
+    targets_checked(db, ctx, action, input, &Value::Null)
+}
+
+/// Apply target changes with current validation from the target group's EC2 owner.
+pub fn targets_checked(
+    db: &Connection,
+    ctx: &Context,
+    action: &str,
+    input: &Value,
+    checked: &Value,
+) -> Result<Value, Error> {
     let (group, mut private) = load(db, ctx, "targetgroup", required(input, "TargetGroupArn")?)?;
     let selected = list(input, "Targets")
         .iter()
@@ -196,25 +207,41 @@ pub fn targets(
                     "Lambda targets require the Lambda module",
                 ));
             } else if group["TargetType"] == "instance" {
-                #[cfg(not(feature = "ec2"))]
-                return Err(Error::unsupported(
-                    "Instance targets require the EC2 module",
-                ));
-                #[cfg(feature = "ec2")]
-                {
-                    let instance = crate::ec2_catalog::load(db, ctx, "instance", id)
-                        .map_err(|e| Error::new("InvalidTarget", e.message))?;
-                    if instance["vpcId"] != group["VpcId"]
-                        || matches!(
-                            text(&instance["instanceState"], "name"),
-                            "terminated" | "shutting-down"
-                        )
-                    {
+                let instance = if let Some(token) = private["network"].as_str() {
+                    if checked["owner"] != group["TargetGroupArn"] || checked["token"] != token {
                         return Err(Error::new(
                             "InvalidTarget",
-                            "Instance is unavailable or belongs to another VPC",
+                            "Target group requires current EC2 validation",
                         ));
                     }
+                    checked["Instances"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .find(|v| v["instanceId"] == id)
+                        .cloned()
+                        .ok_or_else(|| {
+                            Error::new("InvalidTarget", "Instance was not validated by EC2")
+                        })?
+                } else {
+                    #[cfg(not(feature = "ec2"))]
+                    return Err(Error::unsupported(
+                        "Instance targets require the local EC2 module",
+                    ));
+                    #[cfg(feature = "ec2")]
+                    crate::ec2_catalog::load(db, ctx, "instance", id)
+                        .map_err(|e| Error::new("InvalidTarget", e.message))?
+                };
+                if instance["vpcId"] != group["VpcId"]
+                    || matches!(
+                        text(&instance["instanceState"], "name"),
+                        "terminated" | "shutting-down"
+                    )
+                {
+                    return Err(Error::new(
+                        "InvalidTarget",
+                        "Instance is unavailable or belongs to another VPC",
+                    ));
                 }
             } else if id.parse::<std::net::Ipv4Addr>().is_err() {
                 return Err(Error::new(
@@ -285,7 +312,11 @@ pub fn targets(
 
 /// Resolve a scoped private gateway listener, exposing only its public trust root.
 #[cfg(feature = "elbv2")]
-pub fn gateway_listener(store: &crate::Store, ctx: &Context, input: &Value) -> Result<Value, Error> {
+pub fn gateway_listener(
+    store: &crate::Store,
+    ctx: &Context,
+    input: &Value,
+) -> Result<Value, Error> {
     let arn = required(input, "ListenerArn")?;
     let prefix = format!(
         "arn:{}:elasticloadbalancing:{}:{}:listener/",
@@ -297,7 +328,9 @@ pub fn gateway_listener(store: &crate::Store, ctx: &Context, input: &Value) -> R
         .strip_prefix(&prefix)
         .is_some_and(|v| v.starts_with("app/") || v.starts_with("net/"))
     {
-        return Err(invalid("Listener ARN must match the caller account and region"));
+        return Err(invalid(
+            "Listener ARN must match the caller account and region",
+        ));
     }
     let db = store.lock()?;
     let (listener, _) = load(&db, ctx, "listener", arn)?;

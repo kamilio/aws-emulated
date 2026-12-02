@@ -5,6 +5,10 @@ terraform {
   }
 }
 variable "endpoint" { default = "http://127.0.0.1:4566" }
+variable "service_endpoints" {
+  type    = map(string)
+  default = {}
+}
 variable "listener_port" { default = 8081 }
 variable "message" { default = "initial response" }
 variable "health_path" { default = "/" }
@@ -16,9 +20,9 @@ provider "aws" {
   skip_metadata_api_check     = true
   skip_requesting_account_id  = true
   endpoints {
-    ec2   = var.endpoint
-    elbv2 = var.endpoint
-    sts   = var.endpoint
+    ec2   = lookup(var.service_endpoints, "ec2", var.endpoint)
+    elbv2 = lookup(var.service_endpoints, "elbv2", var.endpoint)
+    sts   = lookup(var.service_endpoints, "sts", var.endpoint)
   }
   default_tags { tags = { Environment = "local" } }
 }

@@ -4,6 +4,7 @@ mod forwarding;
 pub(crate) use aws_mock::elbv2_catalog::targets as update_targets;
 mod lambda;
 mod network;
+pub(crate) mod network_catalog;
 mod runtime;
 mod selection;
 mod stickiness;
@@ -11,7 +12,9 @@ mod tls;
 mod websocket;
 pub(crate) use runtime::{Listeners, monitor, restore};
 
-use crate::{App, ec2};
+use crate::App;
+#[cfg(feature = "ec2")]
+use crate::ec2;
 pub(crate) use aws_mock::elbv2_catalog::load;
 use aws_mock::elbv2_catalog::{key, missing, resources, save};
 use aws_mock::{Context, Error};
@@ -183,5 +186,11 @@ pub(crate) async fn handle(
     input: &Value,
 ) -> Result<Value, Error> {
     let input = decode(input)?;
-    control::handle(app, ctx, action, &input)
+    let _network = if action.starts_with("Describe") {
+        None
+    } else {
+        Some(app.load_balancers.network_operations.lock().await)
+    };
+    let checked = network_catalog::prepare(app, ctx, action, &input).await?;
+    control::handle(app, ctx, action, &input, &checked)
 }

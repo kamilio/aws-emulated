@@ -164,7 +164,8 @@ impl Store {
             CREATE TABLE IF NOT EXISTS acm_authority (id INTEGER PRIMARY KEY CHECK(id=1),material TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS acm_requests (account TEXT NOT NULL,region TEXT NOT NULL,token TEXT NOT NULL,fingerprint TEXT NOT NULL,arn TEXT NOT NULL,expires INTEGER NOT NULL,PRIMARY KEY(account,region,token,fingerprint),FOREIGN KEY(account,region,arn) REFERENCES acm_certificates(account,region,arn) ON DELETE CASCADE);")?;
         #[cfg(feature = "elbv2")]
-        connection.execute_batch("CREATE TABLE IF NOT EXISTS elbv2_resources (
+        connection.execute_batch("CREATE TABLE IF NOT EXISTS elbv2_networks(token TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,owner TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS elbv2_resources (
             account TEXT NOT NULL,region TEXT NOT NULL,kind TEXT NOT NULL,arn TEXT NOT NULL,document TEXT NOT NULL,internal TEXT NOT NULL,
             PRIMARY KEY(account,region,kind,arn)
         );
@@ -959,6 +960,7 @@ impl Store {
                 attributes TEXT NOT NULL DEFAULT '{}',
                 PRIMARY KEY(account, region, kind, id)
             );
+            CREATE TABLE IF NOT EXISTS ec2_elbv2_networks(account TEXT NOT NULL,region TEXT NOT NULL,token TEXT NOT NULL,owner TEXT NOT NULL,request TEXT NOT NULL,response TEXT NOT NULL,released INTEGER NOT NULL,PRIMARY KEY(account,region,token));
             CREATE TABLE IF NOT EXISTS ec2_gateway_networks(account TEXT NOT NULL,region TEXT NOT NULL,owner TEXT NOT NULL,request TEXT NOT NULL,response TEXT NOT NULL,released INTEGER NOT NULL,PRIMARY KEY(account,region,owner));
             CREATE TABLE IF NOT EXISTS ec2_msk_networks (
                 account TEXT NOT NULL, region TEXT NOT NULL, owner TEXT NOT NULL,

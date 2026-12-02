@@ -19,6 +19,7 @@ mod keypairs;
 mod metadata;
 pub(crate) mod msk_network;
 pub(crate) mod gateway_network;
+pub(crate) mod elbv2_network;
 mod nat;
 mod network;
 mod peering;
@@ -376,6 +377,7 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
         "DeleteVpc" => {
             let vpc = required(input, "VpcId")?;
             load(&tx, ctx, "vpc", vpc)?;
+            check_elbv2_dependency(&tx, ctx, "$.VpcId", "$", vpc)?;
             if list(&tx, ctx, "subnet")?
                 .iter()
                 .any(|s| text(s, "vpcId") == vpc)

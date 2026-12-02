@@ -10,7 +10,7 @@ import requests
 
 from test_elbv2 import backend, free_port
 from test_sns import client
-from test_gateway_discovered_elb import private_gateway
+from test_gateway_discovered_elb import services, private_gateway
 
 
 @pytest.mark.parametrize('version', ['5.100.0', '6.70.0', '6.74.0'])
@@ -61,6 +61,10 @@ def test_terraform_private_tls_traffic_update_import_clear_restart_destroy(emula
             remote, _, _ = private_gateway.destination
             remote.kill(); remote.wait(timeout=15); private_gateway.start_destination()
             check(); assert 'No changes' in run('plan', '-detailed-exitcode')
+            if private_gateway.ec2:
+                remote, _, _ = private_gateway.ec2
+                remote.kill(); remote.wait(timeout=15); private_gateway.start_ec2()
+                check(); assert 'No changes' in run('plan', '-detailed-exitcode')
         variables += ['-var=tls_enabled=false']; run('apply', '-auto-approve'); check()
         assert 'TlsConfig' not in api.get_integration(ApiId=saved['api'], IntegrationId=saved['integration'])
         assert 'No changes' in run('plan', '-detailed-exitcode')

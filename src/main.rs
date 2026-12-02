@@ -373,6 +373,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     elbv2::restore(&app)?;
     #[cfg(feature = "elbv2")]
     let load_balancer_monitor = tokio::spawn(elbv2::monitor(Arc::downgrade(&app)));
+    #[cfg(feature = "elbv2")]
+    let load_balancer_network_monitor = tokio::spawn(elbv2::network_catalog::reconcile(Arc::downgrade(&app)));
     #[cfg(feature = "rds")]
     let rds_restore_monitor = {
         let app = Arc::downgrade(&app);
@@ -1129,7 +1131,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(feature = "elbv2")]
     {
         load_balancer_monitor.abort();
+        load_balancer_network_monitor.abort();
         let _ = load_balancer_monitor.await;
+        let _ = load_balancer_network_monitor.await;
         app.load_balancers.stop_all();
     }
     #[cfg(feature = "autoscaling")]
@@ -1805,6 +1809,8 @@ async fn dispatch(
         "AwsEmulatedElbv2" if request.action == "GetGatewayListener" => aws_mock::elbv2_catalog::gateway_listener(&app.store, &context, &request.input),
         #[cfg(feature = "ec2")]
         "AwsEmulatedEc2" if matches!(request.action.as_str(), "AcquireGatewayNetwork" | "ReleaseGatewayNetwork" | "ResolveGatewayTarget") => ec2::gateway_network::handle(&app, &context, &request.action, &request.input).await,
+        #[cfg(feature = "ec2")]
+        "AwsEmulatedEc2" if matches!(request.action.as_str(), "AcquireLoadBalancerNetwork" | "ReleaseLoadBalancerNetwork" | "ValidateLoadBalancerTargets" | "ResolveLoadBalancerTarget") => ec2::elbv2_network::handle(&app, &context, &request.action, &request.input).await,
         #[cfg(feature = "ec2")]
         "AwsEmulatedEc2" => ec2::msk_network::handle(&app, &context, &request.action, &request.input).await,
         #[cfg(feature = "kms")]

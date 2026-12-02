@@ -559,18 +559,12 @@ pub fn check_elbv2_dependency(
 ) -> Result<(), Error> {
     let table: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='elbv2_resources')",
-        [],
-        |r| r.get(0),
+        [], |r| r.get(0),
     )?;
-    if !table {
-        return Ok(());
-    }
-    let used: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM elbv2_resources, json_each(json_extract(document,?3)) WHERE account=?1 AND region=?2 AND kind='loadbalancer' AND CASE WHEN ?4='$' THEN json_each.value ELSE json_extract(json_each.value,?4) END = ?5)",params![ctx.account,ctx.region,path,field,id],|r|r.get(0))?;
-    if used {
-        return Err(Error::new(
-            "DependencyViolation",
-            "Resource is in use by a load balancer",
-        ));
+    let local = table && db.query_row("SELECT EXISTS(SELECT 1 FROM elbv2_resources,json_each(document,?3) WHERE account=?1 AND region=?2 AND kind IN ('loadbalancer','targetgroup') AND CASE WHEN ?4='$' THEN json_each.value ELSE json_extract(json_each.value,?4) END=?5)",params![ctx.account,ctx.region,path,field,id],|r|r.get::<_,bool>(0))?;
+    let remote: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM ec2_elbv2_networks,json_each(response,?3) WHERE account=?1 AND region=?2 AND released=0 AND CASE WHEN ?4='$' THEN json_each.value ELSE json_extract(json_each.value,?4) END=?5)",params![ctx.account,ctx.region,path,field,id],|r|r.get(0))?;
+    if local || remote {
+        return Err(Error::new("DependencyViolation", "Resource is in use by a load balancer or target group"));
     }
     Ok(())
 }

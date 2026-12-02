@@ -10,29 +10,40 @@ import requests
 from botocore.exceptions import ClientError
 
 from test_apigatewayv2_vpc_links import create_link
-from test_discovered_logs import until
+from test_discovered_logs import until, services
 from test_elbv2 import backend, free_port, network
 from test_service_discovery import publish
 from test_sns import client
 
 
-@pytest.fixture(params=['combined', 'independent'])
-def private_gateway(request, emulator, tmp_path):
-    independent = request.param == 'independent'
+@pytest.fixture(params=['combined', 'independent', 'independent-network'])
+def private_gateway(request, emulator, tmp_path, services):
+    remote_network = request.param == 'independent-network'
+    independent = request.param != 'combined'
     source = os.environ.get('AWS_MOCK_GATEWAY_ELB_SOURCE_BINARY') if independent else os.environ.get('AWS_MOCK_GATEWAY_TLS_BINARY')
-    destination = os.environ.get('AWS_MOCK_GATEWAY_ELB_DESTINATION_BINARY')
+    destination = os.environ.get('AWS_MOCK_GATEWAY_ELB_REMOTE_NETWORK_BINARY' if remote_network else 'AWS_MOCK_GATEWAY_ELB_DESTINATION_BINARY')
     if independent and not (source and destination):
         pytest.skip('Set AWS_MOCK_GATEWAY_ELB_SOURCE_BINARY and AWS_MOCK_GATEWAY_ELB_DESTINATION_BINARY')
     state = SimpleNamespace(independent=independent, binary=source, destination=None, endpoints={})
     processes = []
+    state.ec2 = None
+
+    def start_ec2(*arguments):
+        state.ec2 = services('ec2', *arguments)
+        state.endpoints.update(services.endpoints)
+        publish(tmp_path, state.endpoints)
+        return state.ec2
+
+    state.start_ec2 = start_ec2
 
     def start_destination():
         directory = tmp_path / 'elb'
         directory.mkdir(exist_ok=True)
         announcement = directory / 'endpoint.json'
         database = directory / 'state.sqlite'
+        arguments = ['--service-endpoints', str(tmp_path / 'endpoints.json')] if remote_network else []
         with (directory / 'server.log').open('a') as output:
-            process = subprocess.Popen([destination, '--bind', '127.0.0.1:0', '--data', str(database), '--endpoint-file', str(announcement)], stdout=output, stderr=output)
+            process = subprocess.Popen([destination, '--bind', '127.0.0.1:0', '--data', str(database), '--endpoint-file', str(announcement), *arguments], stdout=output, stderr=output)
         processes.append(process)
         def ready():
             assert process.poll() is None, (directory / 'server.log').read_text()
@@ -40,7 +51,7 @@ def private_gateway(request, emulator, tmp_path):
                 document = json.loads(announcement.read_text())
                 if document['pid'] == process.pid: return document['services']
         found = until(ready)
-        assert set(found) == {'elasticloadbalancing', 'acm', 'ec2'}, found
+        assert set(found) == ({'elasticloadbalancing', 'acm'} if remote_network else {'elasticloadbalancing', 'acm', 'ec2'}), found
         state.endpoints.update(found)
         publish(tmp_path, state.endpoints)
         state.destination = process, found['elasticloadbalancing'], database
@@ -49,6 +60,7 @@ def private_gateway(request, emulator, tmp_path):
     state.start_destination = start_destination
     try:
         if independent:
+            if remote_network: start_ec2()
             start_destination()
             state.source = emulator('--service-endpoints', str(tmp_path / 'endpoints.json'), executable=source)
         else:

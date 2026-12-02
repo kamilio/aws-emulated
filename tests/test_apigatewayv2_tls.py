@@ -11,7 +11,7 @@ from test_apigatewayv2_vpc_links import create_link
 from test_ecs_network import ec2_client
 from test_elbv2 import backend, client as elb_client, free_port, network
 from test_sns import client
-from test_gateway_discovered_elb import private_gateway, count
+from test_gateway_discovered_elb import services, private_gateway, count
 from test_discovered_logs import until
 from test_service_discovery import publish
 
@@ -22,7 +22,7 @@ def test_private_tls_sni_verification_updates_snapshots_and_recovery(emulator, n
     process, endpoint, database = private_gateway.source
     destination = private_gateway.endpoints['elasticloadbalancing']
     api, elb, acm = client(endpoint, 'apigatewayv2'), elb_client(destination), acm_client(destination)
-    ec2 = ec2_client(destination)
+    ec2 = ec2_client(private_gateway.endpoints['ec2'])
     vpc, subnets = network(ec2)
     link = create_link(api, subnets)['VpcLinkId']
     lb = elb.create_load_balancer(Name='private-tls', Type='network' if network_balancer else 'application', Subnets=subnets)['LoadBalancers'][0]['LoadBalancerArn']
@@ -114,6 +114,8 @@ def test_private_tls_sni_verification_updates_snapshots_and_recovery(emulator, n
         api.delete_vpc_link(VpcLinkId=link)
         if private_gateway.independent: until(lambda: count(database, 'apigateway_networks') == 0)
         elb.delete_load_balancer(LoadBalancerArn=lb); elb.delete_target_group(TargetGroupArn=group)
+    if private_gateway.ec2:
+        until(lambda: count(private_gateway.destination[2], 'elbv2_networks') == 0)
     for arn in [*issued, foreign]: acm.delete_certificate(CertificateArn=arn)
     for subnet in subnets: ec2.delete_subnet(SubnetId=subnet)
     ec2.delete_vpc(VpcId=vpc)
@@ -147,7 +149,7 @@ def test_private_tls_passes_through_tcp_listener_to_application(emulator, tmp_pa
     server.socket = tls.wrap_socket(server.socket, server_side=True)
     thread = threading.Thread(target=server.serve_forever, daemon=True); thread.start()
     try:
-        vpc, subnets = network(ec2_client(destination))
+        vpc, subnets = network(ec2_client(private_gateway.endpoints['ec2']))
         link = create_link(api, subnets)['VpcLinkId']
         lb = elb.create_load_balancer(Name='passthrough', Type='network', Subnets=subnets)['LoadBalancers'][0]['LoadBalancerArn']
         group = elb.create_target_group(Name='passthrough', VpcId=vpc, TargetType='ip', Protocol='TCP', Port=server.server_port)['TargetGroups'][0]['TargetGroupArn']
@@ -166,7 +168,8 @@ def test_private_tls_passes_through_tcp_listener_to_application(emulator, tmp_pa
         if private_gateway.independent: until(lambda: count(database, 'apigateway_networks') == 0)
         elb.delete_load_balancer(LoadBalancerArn=lb); elb.delete_target_group(TargetGroupArn=group)
         acm.delete_certificate(CertificateArn=arn)
-        ec2 = ec2_client(destination)
+        if private_gateway.ec2: until(lambda: count(private_gateway.destination[2], 'elbv2_networks') == 0)
+        ec2 = ec2_client(private_gateway.endpoints['ec2'])
         for subnet in subnets: ec2.delete_subnet(SubnetId=subnet)
         ec2.delete_vpc(VpcId=vpc)
     finally:
