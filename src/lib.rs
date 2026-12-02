@@ -56,7 +56,7 @@ pub mod cognito;
 ))]
 mod cognito_catalog;
 
-#[cfg(feature = "sts")]
+#[cfg(any(feature = "sts", feature = "eks"))]
 mod eks_catalog;
 
 #[cfg(feature = "s3")]

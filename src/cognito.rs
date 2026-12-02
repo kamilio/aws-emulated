@@ -2,6 +2,11 @@
 use crate::{Context, Error, Store};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
+
+/// Private local IPC returns only this issuer's published verification keys.
+pub fn signing_keys(store: &Store, input: &Value) -> Result<Value, Error> {
+    Ok(crate::cognito_catalog::keys(store, required(input, "Issuer")?)?.unwrap_or(Value::Null))
+}
 mod auth;
 mod clients;
 mod crypto;

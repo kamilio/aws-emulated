@@ -188,7 +188,14 @@ async fn assume_inner(
             "DurationSeconds exceeds the role maximum session duration",
         ));
     }
-    let keys = keys(store, issuer).await?;
+    let (keys, key_source) = keys(
+        store,
+        ctx,
+        issuer,
+        #[cfg(feature = "discovery")]
+        services,
+    )
+    .await?;
     verify(
         &header,
         &keys,
@@ -275,6 +282,12 @@ async fn assume_inner(
         tx.execute(
             "INSERT OR IGNORE INTO sts_remote_roles(arn) VALUES(?1)",
             [role_arn],
+        )?;
+    }
+    if let Some(service) = key_source {
+        tx.execute(
+            "INSERT OR IGNORE INTO sts_issuer_sources(issuer,service) VALUES(?1,?2)",
+            params![issuer, service],
         )?;
     }
     let credentials = issue(&tx, &mut session, duration)?;
@@ -437,12 +450,44 @@ fn verify(header: &Value, keys: &Value, message: &[u8], signature: &[u8]) -> Res
     }
     Ok(())
 }
-async fn keys(store: &Store, issuer: &str) -> Result<Value, Error> {
-    if let Some(keys) = crate::cognito_catalog::keys(store, issuer)? {
-        return Ok(keys);
+async fn keys(
+    store: &Store,
+    _ctx: &Context,
+    issuer: &str,
+    #[cfg(feature = "discovery")] services: Option<&crate::discovery::Discovery>,
+) -> Result<(Value, Option<String>), Error> {
+    let source: Option<String> = store
+        .lock()?
+        .query_row(
+            "SELECT service FROM sts_issuer_sources WHERE issuer=?1",
+            [issuer],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if source.as_deref().is_none_or(|value| value == "local") {
+        if let Some(keys) = crate::cognito_catalog::keys(store, issuer)? {
+            return Ok((keys, Some("local".into())));
+        }
+        if let Some(keys) = crate::eks_catalog::keys(store, issuer)? {
+            return Ok((keys, Some("local".into())));
+        }
+        if source.is_some() {
+            return Err(bad_token("The local signing-key issuer no longer exists"));
+        }
     }
-    if let Some(keys) = crate::eks_catalog::keys(store, issuer)? {
-        return Ok(keys);
+    #[cfg(feature = "discovery")]
+    if let Some(services) = services {
+        if let Some((keys, service)) =
+            discovered::signing_keys(store, services, _ctx, issuer, source.as_deref()).await?
+        {
+            return Ok((keys, Some(service)));
+        }
+    }
+    if source.is_some() {
+        return Err(Error::new(
+            "ServiceDisabled",
+            "This signing-key issuer requires service discovery",
+        ));
     }
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
@@ -471,7 +516,7 @@ async fn keys(store: &Store, issuer: &str) -> Result<Value, Error> {
     {
         return Err(bad_token("Invalid signing key set"));
     }
-    Ok(keys)
+    Ok((keys, None))
 }
 async fn fetch(client: &reqwest::Client, raw: &str) -> Result<Value, Error> {
     let url = url::Url::parse(raw).map_err(|_| bad_token("Invalid identity endpoint"))?;

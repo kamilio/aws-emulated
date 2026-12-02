@@ -1,9 +1,24 @@
 //! Public Cognito issuer keys shared with JWT consumers, including reduced builds.
-#[cfg(any(feature = "apigatewayv2", feature = "apigateway", feature = "sts"))]
+#[cfg(any(
+    feature = "cognito",
+    feature = "apigatewayv2",
+    feature = "apigateway",
+    feature = "sts"
+))]
 use crate::{Error, Store};
-#[cfg(any(feature = "apigatewayv2", feature = "apigateway", feature = "sts"))]
+#[cfg(any(
+    feature = "cognito",
+    feature = "apigatewayv2",
+    feature = "apigateway",
+    feature = "sts"
+))]
 use rusqlite::{OptionalExtension, params};
-#[cfg(any(feature = "apigatewayv2", feature = "apigateway", feature = "sts"))]
+#[cfg(any(
+    feature = "cognito",
+    feature = "apigatewayv2",
+    feature = "apigateway",
+    feature = "sts"
+))]
 use serde_json::{Value, json};
 
 pub(crate) fn issuer(region: &str, pool: &str) -> String {
@@ -13,7 +28,12 @@ pub(crate) fn issuer(region: &str, pool: &str) -> String {
     )
 }
 
-#[cfg(any(feature = "apigatewayv2", feature = "apigateway", feature = "sts"))]
+#[cfg(any(
+    feature = "cognito",
+    feature = "apigatewayv2",
+    feature = "apigateway",
+    feature = "sts"
+))]
 pub(crate) fn keys(store: &Store, issuer_url: &str) -> Result<Option<Value>, Error> {
     let db = store.lock()?;
     let exists: bool = db.query_row(
@@ -53,4 +73,11 @@ pub(crate) fn keys(store: &Store, issuer_url: &str) -> Result<Option<Value>, Err
         }
     }
     Ok(None)
+}
+
+#[cfg(all(feature = "sts", feature = "discovery"))]
+pub(crate) fn native_issuer(raw: &str) -> bool {
+    let pool = raw.rsplit('/').next().unwrap_or("");
+    pool.split_once('_')
+        .is_some_and(|(region, _)| issuer(region, pool) == raw)
 }

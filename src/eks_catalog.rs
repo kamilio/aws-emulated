@@ -26,3 +26,15 @@ pub(crate) fn keys(store: &Store, issuer: &str) -> Result<Option<Value>, Error> 
     })
     .transpose()
 }
+
+#[cfg(all(feature = "sts", feature = "discovery"))]
+pub(crate) fn native_issuer(raw: &str) -> bool {
+    let Ok(url) = url::Url::parse(raw) else {
+        return false;
+    };
+    // EKS advertises persistent loopback endpoints from this reserved local range.
+    url.scheme() == "https"
+        && url.port() == Some(6443)
+        && matches!(url.host(), Some(url::Host::Ipv4(ip)) if ip.octets()[..2] == [127, 208])
+        && url.origin().ascii_serialization() == raw
+}

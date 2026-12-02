@@ -1126,7 +1126,8 @@ impl Store {
         #[cfg(feature = "discovery")]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS discovered_credentials(id TEXT PRIMARY KEY);")?;
         #[cfg(feature = "sts")]
-        connection.execute_batch("CREATE TABLE IF NOT EXISTS sts_remote_roles(arn TEXT PRIMARY KEY);")?;
+        connection.execute_batch("CREATE TABLE IF NOT EXISTS sts_remote_roles(arn TEXT PRIMARY KEY);
+            CREATE TABLE IF NOT EXISTS sts_issuer_sources(issuer TEXT PRIMARY KEY,service TEXT NOT NULL);")?;
         #[cfg(any(feature = "iam", feature = "sts"))]
         connection.execute_batch(
             "CREATE TABLE IF NOT EXISTS local_credentials (

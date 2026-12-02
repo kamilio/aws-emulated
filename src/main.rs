@@ -1501,7 +1501,9 @@ async fn dispatch(
         .await;
     }
     #[cfg(feature = "eks")]
-    if aws_mock::eks::is_request(&uri, &headers) {
+    if aws_mock::eks::is_request(&uri, &headers)
+        && headers.get("x-amz-target").and_then(|v| v.to_str().ok()) != Some("AwsEmulatedEks.GetSigningKeys")
+    {
         return aws_mock::eks::http(&app.clusters, &context, &method, &uri, &headers, body).await;
     }
     #[cfg(feature = "xray")]
@@ -1713,6 +1715,10 @@ async fn dispatch(
         "autoscaling" => autoscaling::handle(&app, &context, &request.action, &request.input),
         #[cfg(feature = "ec2")]
         "ec2" => ec2::handle(&app, &context, &request.action, &request.input).await,
+        #[cfg(feature = "cognito")]
+        "AwsEmulatedCognito" if request.action == "GetSigningKeys" => aws_mock::cognito::signing_keys(&app.store, &request.input),
+        #[cfg(feature = "eks")]
+        "AwsEmulatedEks" if request.action == "GetSigningKeys" => aws_mock::eks::signing_keys(&app.store, &request.input),
         #[cfg(feature = "iam")]
         "AwsEmulatedIam" if request.action == "GetWebIdentityProvider" => aws_mock::iam::web_identity_provider(&app.store, &context, &request.input),
         #[cfg(any(feature = "iam", feature = "sts"))]

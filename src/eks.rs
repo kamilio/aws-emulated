@@ -3,6 +3,11 @@ use crate::{Context, Error, Store};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
+
+/// Private local IPC returns only this issuer's published verification keys.
+pub fn signing_keys(store: &Store, input: &Value) -> Result<Value, Error> {
+    Ok(crate::eks_catalog::keys(store, required(input, "Issuer")?)?.unwrap_or(Value::Null))
+}
 use std::collections::BTreeSet;
 
 mod access;

@@ -1,5 +1,7 @@
+mod keys;
 use super::*;
 use crate::discovery::Discovery;
+pub(super) use keys::signing_keys;
 
 /// Assume roles from independent IAM while keeping local catalogs authoritative.
 pub async fn handle(
