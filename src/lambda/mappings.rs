@@ -6,7 +6,6 @@ use std::{
 #[cfg(feature = "sqs")]
 use std::{collections::HashSet, time::Duration};
 mod filters;
-#[cfg(feature = "msk")]
 mod kafka;
 #[cfg(any(feature = "kinesis", feature = "dynamodb"))]
 mod stream_destinations;
@@ -30,21 +29,56 @@ pub(super) fn handle(
     query: &BTreeMap<String, String>,
     input: &Value,
 ) -> Result<Response, Error> {
+    handle_bound(db, ctx, method, id, query, input, None, false)
+}
+
+fn handle_bound(
+    db: &mut Connection,
+    ctx: &Context,
+    method: &Method,
+    id: Option<&str>,
+    query: &BTreeMap<String, String>,
+    input: &Value,
+    observed: Option<&kafka::Observation>,
+    discovery: bool,
+) -> Result<Response, Error> {
     let tx = db.transaction()?;
+    if let Some(observed) = observed {
+        if let Some(id) = id {
+            let revision: Option<i64> = tx
+                .query_row(
+                    "SELECT revision FROM lambda_mappings WHERE id=?1 AND account=?2 AND region=?3",
+                    params![id, ctx.account, ctx.region],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if revision.is_none() || revision != observed.revision {
+                return Err(conflict("Event source mapping changed during MSK lookup"));
+            }
+        }
+    }
     let response = match (method.as_str(), id) {
         ("POST", None) => {
             let id = uuid::Uuid::new_v4().to_string();
-            let (document, name, version) = configuration(&tx, ctx, &id, input, None)?;
+            let (document, name, version) =
+                configuration(&tx, ctx, &id, input, None, observed, discovery)?;
             let tags = input.get("Tags").cloned().unwrap_or(json!({}));
             validate_tags(&tags)?;
             duplicate(&tx, ctx, &id, &document, &name, &version)?;
             tx.execute("INSERT INTO lambda_mappings(id,account,region,source,name,version,document,tags) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",params![id,ctx.account,ctx.region,document["EventSourceArn"].as_str(),name,version,document.to_string(),tags.to_string()])?;
-            #[cfg(feature = "msk")]
             if document["EventSourceArn"]
                 .as_str()
                 .is_some_and(|v| v.contains(":kafka:"))
             {
-                kafka::configure(&tx, &id, input)?;
+                kafka::configure(
+                    &tx,
+                    &id,
+                    input,
+                    &document,
+                    None,
+                    observed.is_some(),
+                    discovery,
+                )?;
             }
             #[cfg(any(feature = "kinesis", feature = "dynamodb"))]
             if document["EventSourceArn"]
@@ -93,16 +127,24 @@ pub(super) fn handle(
         ("GET", Some(id)) => axum::Json(get(&tx, ctx, id)?).into_response(),
         ("PUT", Some(id)) => {
             let previous = get(&tx, ctx, id)?;
-            let (document, name, version) = configuration(&tx, ctx, id, input, Some(&previous))?;
+            let (document, name, version) =
+                configuration(&tx, ctx, id, input, Some(&previous), observed, discovery)?;
             duplicate(&tx, ctx, id, &document, &name, &version)?;
             release_pending(&tx, id, &previous)?;
             tx.execute("UPDATE lambda_mappings SET name=?1,version=?2,document=?3,pending='[]',window_started=NULL,next_poll=0,revision=revision+1 WHERE id=?4",params![name,version,document.to_string(),id])?;
-            #[cfg(feature = "msk")]
             if document["EventSourceArn"]
                 .as_str()
                 .is_some_and(|v| v.contains(":kafka:"))
             {
-                kafka::configure(&tx, id, input)?;
+                kafka::configure(
+                    &tx,
+                    id,
+                    input,
+                    &document,
+                    Some(&previous),
+                    observed.is_some(),
+                    discovery,
+                )?;
             }
             (StatusCode::ACCEPTED, axum::Json(document)).into_response()
         }
@@ -117,6 +159,29 @@ pub(super) fn handle(
     };
     tx.commit()?;
     Ok(response)
+}
+
+#[cfg(feature = "discovery")]
+pub(super) async fn handle_discovered(
+    store: &Store,
+    ctx: &Context,
+    method: &Method,
+    id: Option<&str>,
+    query: &BTreeMap<String, String>,
+    input: &Value,
+    services: Option<&crate::discovery::Discovery>,
+) -> Result<Response, Error> {
+    let observed = kafka::discovered::observation(store, ctx, method, id, input, services).await?;
+    handle_bound(
+        &mut *store.lock()?,
+        ctx,
+        method,
+        id,
+        query,
+        input,
+        observed.as_ref(),
+        services.is_some(),
+    )
 }
 
 fn get(db: &Connection, ctx: &Context, id: &str) -> Result<Value, Error> {
@@ -155,6 +220,8 @@ fn configuration(
     id: &str,
     input: &Value,
     previous: Option<&Value>,
+    observed: Option<&kafka::Observation>,
+    discovery: bool,
 ) -> Result<(Value, String, String), Error> {
     if previous.is_some() && input.get("EventSourceArn").is_some() {
         return Err(invalid(
@@ -167,12 +234,15 @@ fn configuration(
         .and_then(Value::as_str)
         .unwrap_or_default();
     if source.contains(":kafka:") {
-        #[cfg(feature = "msk")]
-        return kafka::configuration(db, ctx, id, input, previous);
-        #[cfg(not(feature = "msk"))]
-        return Err(Error::unsupported(
-            "MSK event sources require the msk feature",
-        ));
+        return kafka::configuration(
+            db,
+            ctx,
+            id,
+            input,
+            previous,
+            observed.map(|v| &v.document),
+            discovery,
+        );
     }
     if source.contains(":kinesis:") || source.contains(":dynamodb:") {
         #[cfg(any(feature = "kinesis", feature = "dynamodb"))]
@@ -453,7 +523,7 @@ pub struct Mapping {
 pub fn claim_mapping(store: &Store, endpoint: &str) -> Result<Option<Mapping>, Error> {
     let mut db = store.lock()?;
     let tx = db.transaction()?;
-    let row=tx.query_row("SELECT id,account,region,name,version,document,pending,window_started,revision FROM lambda_mappings WHERE claimed=0 AND next_poll<=?1 AND json_extract(document,'$.State')='Enabled' AND ((?2 AND source LIKE 'arn:%:sqs:%') OR (?3 AND source LIKE 'arn:%:kinesis:%') OR (?4 AND source LIKE 'arn:%:dynamodb:%') OR (?5 AND source LIKE 'arn:%:kafka:%')) ORDER BY next_poll,id LIMIT 1",params![now(),cfg!(feature="sqs"),cfg!(feature="kinesis"),cfg!(feature="dynamodb"),cfg!(feature="msk")],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?,r.get::<_,String>(6)?,r.get::<_,Option<f64>>(7)?,r.get::<_,i64>(8)?))).optional()?;
+    let row=tx.query_row("SELECT id,account,region,name,version,document,pending,window_started,revision FROM lambda_mappings WHERE claimed=0 AND next_poll<=?1 AND json_extract(document,'$.State')='Enabled' AND ((?2 AND source LIKE 'arn:%:sqs:%') OR (?3 AND source LIKE 'arn:%:kinesis:%') OR (?4 AND source LIKE 'arn:%:dynamodb:%') OR source LIKE 'arn:%:kafka:%') ORDER BY next_poll,id LIMIT 1",params![now(),cfg!(feature="sqs"),cfg!(feature="kinesis"),cfg!(feature="dynamodb")],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?,r.get::<_,String>(6)?,r.get::<_,Option<f64>>(7)?,r.get::<_,i64>(8)?))).optional()?;
     let Some((id, account, region, name, version, document, _pending, _window_started, revision)) =
         row
     else {
@@ -507,7 +577,6 @@ impl Mapping {
         result
     }
     async fn run(&mut self, store: &Store, runtimes: &Runtimes) -> Result<(), Error> {
-        #[cfg(feature = "msk")]
         if self.document["EventSourceArn"]
             .as_str()
             .is_some_and(|v| v.contains(":kafka:"))

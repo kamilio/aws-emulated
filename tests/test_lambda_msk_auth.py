@@ -17,7 +17,7 @@ from test_msk_tls import active
 
 @pytest.mark.parametrize('anonymous', [False, True])
 def test_scram_source_rotation_bad_credentials_recovery_and_restart(emulator, name, runtime, anonymous):
-    process, endpoint, database = emulator()
+    process, endpoint, database = emulator(executable=os.environ.get("AWS_MOCK_LAMBDA_MSK_BINARY"))
     kafka, source = cluster(endpoint, anonymous)
     endpoints, _ = active(kafka, source)
     secret = create_secret(endpoint)
@@ -52,7 +52,7 @@ def test_scram_source_rotation_bad_credentials_recovery_and_restart(emulator, na
     assert values(receive(sqs, audit)) == [b'wait for credentials']; settled(database, item['UUID'], {0:3})
     api.update_event_source_mapping(UUID=item['UUID'], Enabled=False)
     producer.produce(name, partition=0, value=b'after restart'); assert producer.flush(10) == 0
-    process.kill(); process.wait(timeout=15); emulator(); active(kafka, source)
+    process.kill(); process.wait(timeout=15); emulator(executable=os.environ.get("AWS_MOCK_LAMBDA_MSK_BINARY")); active(kafka, source)
     api.update_event_source_mapping(UUID=item['UUID'], Enabled=True)
     assert values(receive(sqs, audit)) == [b'after restart']; settled(database, item['UUID'], {0:4})
     for path in [database, database.with_name(database.name+'-wal'), database.with_name('server.log')]:
@@ -71,7 +71,7 @@ def test_tls_and_iam_sources_use_native_records_and_restore_offsets(emulator, na
     from test_msk_tls import cluster as tls_cluster, settings
     from test_msk_iam import create as iam_cluster, oauth_config
     from test_msk_serverless import network, create as serverless_cluster, active as serverless_active
-    process, endpoint, database = emulator()
+    process, endpoint, database = emulator(executable=os.environ.get("AWS_MOCK_LAMBDA_MSK_BINARY"))
     if transport == 'tls':
         kafka, source, *_ = tls_cluster(endpoint)
         endpoints, _ = active(kafka, source)
@@ -87,8 +87,9 @@ def test_tls_and_iam_sources_use_native_records_and_restore_offsets(emulator, na
             _, endpoints = serverless_active(kafka, source)
         bootstrap = endpoints['BootstrapBrokerStringSaslIam']
         config = oauth_config(endpoints, database)
-    admin = AdminClient(config)
-    admin.create_topics([NewTopic(name, num_partitions=2, replication_factor=2)])[name].result(20)
+    # Initial serverless partition elections can exceed the ordinary five-second socket timeout.
+    admin = AdminClient(dict(config, **{"socket.timeout.ms": 20000}))
+    admin.create_topics([NewTopic(name, num_partitions=2, replication_factor=2)], request_timeout=20, operation_timeout=15)[name].result(25)
     api, sqs = client(endpoint), sqs_client(endpoint)
     audit = sqs.create_queue(QueueName=name+'-audit')['QueueUrl']
     create(api, name, SOURCE, Environment={'Variables':{'AUDIT':audit}})
@@ -103,7 +104,7 @@ def test_tls_and_iam_sources_use_native_records_and_restore_offsets(emulator, na
         delivered += values(event)
     assert sorted(delivered) == [b'partition 0', b'partition 1']
     settled(database, item['UUID'], {0:1, 1:1})
-    process.kill(); process.wait(timeout=15); emulator()
+    process.kill(); process.wait(timeout=15); emulator(executable=os.environ.get("AWS_MOCK_LAMBDA_MSK_BINARY"))
     if transport == 'serverless': serverless_active(kafka, source)
     else: active(kafka, source)
     assert sqs.receive_message(QueueUrl=audit, WaitTimeSeconds=1).get('Messages', []) == []
@@ -115,7 +116,7 @@ def test_tls_and_iam_sources_use_native_records_and_restore_offsets(emulator, na
 def test_unreadable_credentials_and_removing_secrets_module_preserve_offsets(emulator, name, runtime):
     binary = os.environ.get('AWS_MOCK_LAMBDA_MSK_ONLY_BINARY')
     if not binary: pytest.skip('Set AWS_MOCK_LAMBDA_MSK_ONLY_BINARY')
-    process, endpoint, database = emulator()
+    process, endpoint, database = emulator(executable=os.environ.get("AWS_MOCK_LAMBDA_MSK_BINARY"))
     kafka, source = cluster(endpoint); endpoints, _ = active(kafka, source)
     secret = create_secret(endpoint)
     assert kafka.batch_associate_scram_secret(ClusterArn=source, SecretArnList=[secret])['UnprocessedScramSecrets'] == []
@@ -139,7 +140,7 @@ def test_unreadable_credentials_and_removing_secrets_module_preserve_offsets(emu
     with pytest.raises(ClientError, match='Secrets Manager'):
         api.update_event_source_mapping(UUID=item['UUID'], SourceAccessConfigurations=access)
     with sqlite3.connect(database) as db: assert db.execute('SELECT count(*) FROM lambda_kafka_partitions').fetchone()[0] == 0
-    process.terminate(); process.wait(timeout=20); emulator(); active(kafka, source)
+    process.terminate(); process.wait(timeout=20); emulator(executable=os.environ.get("AWS_MOCK_LAMBDA_MSK_BINARY")); active(kafka, source)
     kms.enable_key(KeyId=key)
     assert values(receive(sqs, audit)) == [b'wait for key']; settled(database, item['UUID'], {0:1})
     api.update_event_source_mapping(UUID=item['UUID'], Enabled=False)

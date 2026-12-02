@@ -40,20 +40,23 @@ pub(in crate::lambda::mappings) async fn run(
     store: &Store,
     runtimes: &Runtimes,
 ) -> Result<(), Error> {
-    let source = required(&job.document, "EventSourceArn")?;
     let topic = job.document["Topics"][0].as_str().expect("topic");
     let group = required(
         &job.document["AmazonManagedKafkaEventSourceConfig"],
         "ConsumerGroupId",
     )?;
-    let (info, brokers) = {
+    {
         let db = store.lock()?;
         if !current(&db, job)? {
             return Ok(());
         }
-        cluster(&db, &job.ctx, source)?
-    };
-    let credentials = auth::credentials(store, &job.ctx, &job.document)?;
+    }
+    let source = super::source(store, &job.ctx, &job.id, &job.document, runtimes).await?;
+    let info = &source["Info"];
+    let brokers = source["Brokers"]
+        .as_array()
+        .ok_or_else(|| Error::internal("Invalid MSK brokers"))?;
+    let credentials = auth::credentials(store, &job.ctx, &job.id, &job.document, runtimes).await?;
     let fields: &[&str] = if credentials.is_some() {
         &["backend_scram"]
     } else {
@@ -167,7 +170,8 @@ pub(in crate::lambda::mappings) async fn run(
     }
     let checkpoint = checkpoint.expect("checkpoint");
     let earliest = client.offset(topic, partition, -2).await?;
-    let url = url::Url::parse(&job.ctx.endpoint).map_err(|e| Error::internal(e.to_string()))?;
+    let url = url::Url::parse(required(&source, "Endpoint")?)
+        .map_err(|e| Error::internal(e.to_string()))?;
     let host = url.host_str().unwrap_or("127.0.0.1");
     let host = if host.contains(':') && !host.starts_with('[') {
         format!("[{host}]")

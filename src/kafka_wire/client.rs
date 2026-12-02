@@ -41,9 +41,9 @@ impl Client<'_> {
                 .await
                 .map_err(failure)?;
             if let Some((username, password)) = &self.credentials {
-                #[cfg(feature = "msk")]
+                #[cfg(any(feature = "msk", feature = "lambda"))]
                 super::scram::authenticate(&mut socket, username, password).await?;
-                #[cfg(not(feature = "msk"))]
+                #[cfg(not(any(feature = "msk", feature = "lambda")))]
                 {
                     let _ = (username, password);
                     return Err(failure("SCRAM requires the MSK module"));

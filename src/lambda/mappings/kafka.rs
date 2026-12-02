@@ -5,26 +5,26 @@ mod records;
 mod worker;
 pub(super) use worker::run;
 
-fn cluster(db: &Connection, ctx: &Context, arn: &str) -> Result<(Value, Vec<Value>), Error> {
-    let saved: Option<(String, String)> = db
-        .query_row(
-            "SELECT info,brokers FROM msk_clusters WHERE account=?1 AND region=?2 AND arn=?3",
-            params![ctx.account, ctx.region, arn],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
-    let (info, brokers) = saved.ok_or_else(|| {
-        invalid("MSK source cluster does not exist in the function account and region")
-    })?;
-    let info: Value = serde_json::from_str(&info)?;
-    if !matches!(info["state"].as_str(), Some("ACTIVE" | "UPDATING")) {
-        return Err(invalid("MSK source cluster is not active"));
+#[cfg(feature = "discovery")]
+pub(super) mod discovered;
+
+pub(super) struct Observation {
+    pub document: Value,
+    pub revision: Option<i64>,
+}
+
+fn cluster(db: &Connection, ctx: &Context, arn: &str) -> Result<Value, Error> {
+    #[cfg(feature = "msk")]
+    {
+        crate::kafka_wire::source::lambda_source(db, ctx, arn)
     }
-    let brokers: Vec<Value> = serde_json::from_str(&brokers)?;
-    if brokers.is_empty() {
-        return Err(invalid("MSK cluster has no brokers"));
+    #[cfg(not(feature = "msk"))]
+    {
+        let _ = (db, ctx, arn);
+        Err(Error::unsupported(
+            "Locally bound MSK source requires the MSK module",
+        ))
     }
-    Ok((info, brokers))
 }
 
 pub(super) fn configuration(
@@ -33,6 +33,8 @@ pub(super) fn configuration(
     id: &str,
     input: &Value,
     previous: Option<&Value>,
+    observed: Option<&Value>,
+    discovery: bool,
 ) -> Result<(Value, String, String), Error> {
     for key in [
         "Queues",
@@ -183,8 +185,22 @@ pub(super) fn configuration(
             "Disabled"
         });
     }
-    let (_, brokers) = cluster(db, ctx, required(&doc, "EventSourceArn")?)?;
-    auth::validate(ctx, &doc, &brokers)?;
+    let local;
+    let source = if let Some(source) = observed {
+        source
+    } else {
+        local = cluster(db, ctx, required(&doc, "EventSourceArn")?)?;
+        &local
+    };
+    let brokers = source["Brokers"]
+        .as_array()
+        .ok_or_else(|| Error::internal("Invalid MSK source brokers"))?;
+    auth::validate(
+        ctx,
+        &doc,
+        brokers,
+        auth::remote(db, id, &doc, previous, discovery)?,
+    )?;
     let target = input
         .get("FunctionName")
         .and_then(Value::as_str)
@@ -202,8 +218,46 @@ pub(super) fn configuration(
     doc["StateTransitionReason"] = json!("USER_INITIATED");
     Ok((doc, name, version))
 }
-pub(super) fn configure(db: &Connection, id: &str, input: &Value) -> Result<(), Error> {
+pub(super) fn configure(
+    db: &Connection,
+    id: &str,
+    input: &Value,
+    document: &Value,
+    previous: Option<&Value>,
+    remote: bool,
+    discovery: bool,
+) -> Result<(), Error> {
     let window = input["MaximumBatchingWindowInSeconds"].as_f64();
-    db.execute("INSERT INTO lambda_kafka_sources(mapping,window) VALUES(?1,?2) ON CONFLICT(mapping) DO UPDATE SET window=COALESCE(?3,window)",params![id,window.unwrap_or(0.5),window])?;
+    let secret = auth::remote(db, id, document, previous, discovery)?;
+    db.execute("INSERT INTO lambda_kafka_sources(mapping,window,remote_source,remote_secret) VALUES(?1,?2,?4,?5) ON CONFLICT(mapping) DO UPDATE SET window=COALESCE(?3,window),remote_secret=excluded.remote_secret",params![id,window.unwrap_or(0.5),window,remote,secret])?;
     Ok(())
+}
+
+async fn source(
+    store: &Store,
+    ctx: &Context,
+    id: &str,
+    doc: &Value,
+    runtimes: &Runtimes,
+) -> Result<Value, Error> {
+    let arn = required(doc, "EventSourceArn")?;
+    let remote: bool = store.lock()?.query_row(
+        "SELECT remote_source FROM lambda_kafka_sources WHERE mapping=?1",
+        [id],
+        |r| r.get(0),
+    )?;
+    if !remote {
+        return cluster(&*store.lock()?, ctx, arn);
+    }
+    #[cfg(feature = "discovery")]
+    {
+        discovered::read(ctx, arn, runtimes.services.as_ref()).await
+    }
+    #[cfg(not(feature = "discovery"))]
+    {
+        let _ = runtimes;
+        Err(Error::unsupported(
+            "Independent MSK sources require discovery",
+        ))
+    }
 }

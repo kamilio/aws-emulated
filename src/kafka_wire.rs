@@ -3,7 +3,7 @@
 pub(crate) mod client;
 #[cfg(any(feature = "lambda", feature = "firehose"))]
 pub(crate) mod codec;
-#[cfg(all(feature = "msk", any(feature = "lambda", feature = "firehose")))]
+#[cfg(any(feature = "lambda", all(feature = "msk", feature = "firehose")))]
 mod scram;
 #[cfg(feature = "msk")]
 pub mod source;

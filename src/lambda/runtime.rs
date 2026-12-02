@@ -25,6 +25,8 @@ pub struct Runtimes {
     docker: PathBuf,
     docker_zip: bool,
     discovered_logs: bool,
+    #[cfg(feature = "discovery")]
+    pub(super) services: Option<crate::discovery::Discovery>,
     stopping: watch::Sender<bool>,
     provisioned: Mutex<BTreeMap<String, Arc<provisioned::Pool>>>,
     active: concurrency::Active,
@@ -90,6 +92,8 @@ impl Runtimes {
             docker,
             docker_zip: false,
             discovered_logs: false,
+            #[cfg(feature = "discovery")]
+            services: None,
             stopping: watch::channel(false).0,
             provisioned: Mutex::new(BTreeMap::new()),
             active: Arc::new(StdMutex::new(BTreeMap::new())),
@@ -113,6 +117,12 @@ impl Runtimes {
     #[cfg(feature = "discovery")]
     pub fn discovered_logs(mut self, enabled: bool) -> Self {
         self.discovered_logs = enabled;
+        self
+    }
+    /// Resolve independent event sources and their credentials through local discovery.
+    #[cfg(feature = "discovery")]
+    pub fn discovery(mut self, services: Option<crate::discovery::Discovery>) -> Self {
+        self.services = services;
         self
     }
     fn logging_enabled(&self) -> bool {

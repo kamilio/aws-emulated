@@ -1,4 +1,4 @@
-//! Private loopback broker discovery for local Firehose workers.
+//! Private loopback broker discovery for local stream consumers.
 use crate::{Context, Error, Store};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
@@ -14,7 +14,12 @@ pub fn handle(store: &Store, ctx: &Context, input: &Value) -> Result<Value, Erro
     Ok(serde_json::json!({"ClusterARN":arn,"Ports":ports}))
 }
 
-pub(crate) fn ports(db: &Connection, ctx: &Context, arn: &str, creating: bool) -> Result<Vec<u16>, Error> {
+pub(crate) fn ports(
+    db: &Connection,
+    ctx: &Context,
+    arn: &str,
+    creating: bool,
+) -> Result<Vec<u16>, Error> {
     let invalid = |message| Error::new("InvalidArgumentException", message);
     let row: Option<(String, String)> = db
         .query_row(
@@ -55,4 +60,58 @@ pub(crate) fn ports(db: &Connection, ctx: &Context, arn: &str, creating: bool) -
                 .ok_or_else(|| invalid("MSK source requires an IAM listener"))
         })
         .collect()
+}
+
+/// Private broker metadata for an independent Lambda event-source consumer.
+pub fn lambda(store: &Store, ctx: &Context, input: &Value) -> Result<Value, Error> {
+    let arn = input["ClusterARN"]
+        .as_str()
+        .ok_or_else(|| Error::new("InvalidParameterValueException", "ClusterARN is required"))?;
+    lambda_source(&*store.lock()?, ctx, arn)
+}
+
+pub(crate) fn lambda_source(db: &Connection, ctx: &Context, arn: &str) -> Result<Value, Error> {
+    let invalid = |message| Error::new("InvalidParameterValueException", message);
+    let saved: Option<(String, String)> = db
+        .query_row(
+            "SELECT info,brokers FROM msk_clusters WHERE account=?1 AND region=?2 AND arn=?3",
+            params![ctx.account, ctx.region, arn],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let (info, brokers) = saved.ok_or_else(|| {
+        invalid("MSK source cluster does not exist in the function account and region")
+    })?;
+    let info: Value = serde_json::from_str(&info)?;
+    if !matches!(info["state"].as_str(), Some("ACTIVE" | "UPDATING")) {
+        return Err(invalid("MSK source cluster is not active"));
+    }
+    let brokers: Vec<Value> = serde_json::from_str(&brokers)?;
+    if brokers.is_empty() {
+        return Err(invalid("MSK cluster has no brokers"));
+    }
+    let brokers: Vec<Value> = brokers
+        .into_iter()
+        .map(|broker| {
+            let mut value = serde_json::Map::new();
+            for field in [
+                "backend",
+                "backend_tls",
+                "backend_iam",
+                "backend_scram",
+                "kafka",
+                "kafka_tls",
+                "kafka_iam",
+                "kafka_scram",
+            ] {
+                if let Some(port) = broker.get(field) {
+                    value.insert(field.into(), port.clone());
+                }
+            }
+            Value::Object(value)
+        })
+        .collect();
+    Ok(
+        serde_json::json!({"ClusterARN":arn,"Endpoint":ctx.endpoint,"Info":{"state":info["state"],"clusterType":info["clusterType"],"brokerNodeGroupInfo":{"clientSubnets":info["brokerNodeGroupInfo"]["clientSubnets"]}},"Brokers":brokers}),
+    )
 }

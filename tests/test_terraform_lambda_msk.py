@@ -14,22 +14,42 @@ from test_lambda_msk import SOURCE, settled, values
 from test_lambda_sqs import receive
 from test_msk_lifecycle import client as service
 from test_msk_tls import active
+from test_discovered_logs import services
+from test_msk_discovered_logs import start
 
 
 @pytest.mark.parametrize("scram", [False, True])
-def test_terraform_msk_mapping_delivery_import_update_restart_destroy(emulator, tmp_path, scram):
+@pytest.mark.parametrize("independent", [False, True], ids=["combined", "independent"])
+@pytest.mark.parametrize("version", ["6.74.0", "5.100.0"])
+def test_terraform_msk_mapping_delivery_import_update_restart_destroy(emulator, tmp_path, scram, independent, version, services):
     terraform = shutil.which('terraform') or str(Path('.tools/terraform').resolve())
-    process, endpoint, database = emulator()
-    api, sqs, kafka = client(endpoint), sqs_client(endpoint), service('kafka', endpoint)
+    binary=os.environ.get('AWS_MOCK_LAMBDA_MSK_BINARY')
+    if independent:
+        if scram:
+            services('kms');services('secretsmanager')
+        services('logs');_,qe,_=services('sqs')
+        kp,ke,broker_database=start(services)
+        process,endpoint,database=services('lambda','--docker','/usr/bin/false')
+        api,sqs,kafka=client(endpoint),sqs_client(qe),service('kafka',ke)
+    else:
+        process, endpoint, database = emulator(executable=binary)
+        broker_database=database
+        api, sqs, kafka = client(endpoint), sqs_client(endpoint), service('kafka', endpoint)
     work = tmp_path/'terraform'
     shutil.copytree('tests/terraform/lambda-msk', work, ignore=shutil.ignore_patterns('.terraform', 'terraform.tfstate*'))
+    main=work/'main.tf';text=main.read_text().replace('= 6.70.0','= '+version)
+    if independent:
+        text=text.replace('python3.11','python3.12')
+        (work/'endpoints.auto.tfvars.json').write_text(json.dumps({'service_endpoints':services.endpoints}))
+    main.write_text(text)
+    shutil.copyfile('tests/terraform/provider-compatibility/'+version+'.lock.hcl',work/'.terraform.lock.hcl')
     (work/'function.zip').write_bytes(deployment(SOURCE))
     variables = ['-var=endpoint='+endpoint]
     password = 'terraform-scram-password'
     def config(data):
         if not scram: return {'bootstrap.servers':data['bootstrap']}
         from test_msk_scram import authenticated
-        return authenticated({'BootstrapBrokerStringSaslScram':data['bootstrap']}, database, username='terraform', password=password)
+        return authenticated({'BootstrapBrokerStringSaslScram':data['bootstrap']}, broker_database, username='terraform', password=password)
     def run(*args, variable=True):
         result = subprocess.run([terraform, *args, '-input=false', '-no-color', *(variables if variable else [])], cwd=work, text=True, capture_output=True, timeout=150)
         assert result.returncode == 0, result.stdout+result.stderr
@@ -45,7 +65,7 @@ def test_terraform_msk_mapping_delivery_import_update_restart_destroy(emulator, 
     data = output()
     admin = AdminClient(config(data))
     admin.create_topics([NewTopic('lambda-source', num_partitions=1, replication_factor=1)])['lambda-source'].result(15)
-    native = os.environ.get('AWS_MOCK_TEST_LAMBDA') == '1'
+    native = independent or os.environ.get('AWS_MOCK_TEST_LAMBDA') == '1'
     if native:
         produce(data, [b'{"action":"drop"}', b'{"action":"development"}'])
         assert values(receive(sqs, data['audit_url'])) == [b'{"action":"development"}']
@@ -66,7 +86,12 @@ def test_terraform_msk_mapping_delivery_import_update_restart_destroy(emulator, 
         from test_msk_scram import wait_access
         wait_access(config(data))
     if native: produce(data, [b'{"action":"development"}', b'{"action":"staging"}'])
-    process.kill(); process.wait(timeout=15); emulator(); active(kafka, data['cluster_arn'])
+    process.kill(); process.wait(timeout=15)
+    if independent:
+        services('lambda','--docker','/usr/bin/false')
+        kp.kill();kp.wait(timeout=15);start(services)
+    else:emulator(executable=binary)
+    active(kafka, data['cluster_arn'])
     assert 'No changes' in run('plan', '-detailed-exitcode')
     variables[variables.index('-var=enabled=false')] = '-var=enabled=true'
     run('apply', '-auto-approve'); assert 'No changes' in run('plan', '-detailed-exitcode')

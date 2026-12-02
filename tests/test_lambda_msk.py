@@ -355,10 +355,19 @@ def handler(event,context):
     api.update_event_source_mapping(UUID=item['UUID'], Enabled=False)
     producer.produce(name, value=b'after restoration'); assert producer.flush(10) == 0
     process.terminate(); process.wait(timeout=20)
-    process, _, _ = emulator(executable=other)
+    # Upgrade the pre-discovery schema while its locally owned source module is absent.
+    with sqlite3.connect(database) as db:
+        db.execute('ALTER TABLE lambda_kafka_sources DROP COLUMN remote_source')
+        db.execute('ALTER TABLE lambda_kafka_sources DROP COLUMN remote_secret')
+    publication=database.with_name('endpoints.json')
+    publication.write_text(json.dumps({'services':{'kafka':endpoint}}))
+    process, _, _ = emulator('--service-endpoints',str(publication),executable=other)
     with sqlite3.connect(database) as db:
         assert db.execute('SELECT checkpoint FROM lambda_kafka_partitions').fetchone()[0] == 1
+        assert db.execute('SELECT remote_source,remote_secret FROM lambda_kafka_sources').fetchone() == (0,0)
         assert db.execute('PRAGMA foreign_key_check').fetchall() == []
+    with pytest.raises(ClientError,match='Locally bound MSK'):
+        api.update_event_source_mapping(UUID=item['UUID'],Enabled=True)
     process.terminate(); process.wait(timeout=20)
     emulator(executable=binary); wait_active(kafka, source)
     api.update_event_source_mapping(UUID=item['UUID'], Enabled=True)

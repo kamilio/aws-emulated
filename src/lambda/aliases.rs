@@ -194,7 +194,6 @@ pub(super) fn protects(
     Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM lambda_aliases a WHERE account=?1 AND region=?2 AND name=?3 AND (json_extract(document,'$.FunctionVersion')=?4 OR EXISTS(SELECT 1 FROM json_each(a.document,'$.RoutingConfig.AdditionalVersionWeights') WHERE key=?4)))", params![ctx.account,ctx.region,name,version], |r|r.get(0))?)
 }
 
-#[cfg(any(feature = "sqs", feature = "msk"))]
 pub(super) fn timeout(
     db: &Connection,
     ctx: &Context,

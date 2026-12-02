@@ -733,9 +733,15 @@ impl Store {
         lambda_targets(&connection)?;
         #[cfg(feature = "lambda")]
         lambda_mapping_topics(&connection)?;
-        #[cfg(all(feature = "lambda", feature = "msk"))]
+        #[cfg(feature = "lambda")]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS lambda_kafka_sources(mapping TEXT PRIMARY KEY REFERENCES lambda_mappings(id) ON DELETE CASCADE,topic_id TEXT,window REAL NOT NULL);
             CREATE TABLE IF NOT EXISTS lambda_kafka_partitions(mapping TEXT NOT NULL REFERENCES lambda_kafka_sources(mapping) ON DELETE CASCADE,partition INTEGER NOT NULL,checkpoint INTEGER,next_poll REAL NOT NULL DEFAULT 0,pending TEXT NOT NULL DEFAULT '{}',PRIMARY KEY(mapping,partition));")?;
+        #[cfg(feature = "lambda")]
+        for column in ["remote_source", "remote_secret"] {
+            if !connection.query_row(&format!("SELECT EXISTS(SELECT 1 FROM pragma_table_info('lambda_kafka_sources') WHERE name='{column}')"), [], |r| r.get::<_,bool>(0))? {
+                connection.execute(&format!("ALTER TABLE lambda_kafka_sources ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0"), [])?;
+            }
+        }
         #[cfg(all(feature = "lambda", any(feature = "kinesis", feature = "dynamodb")))]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS lambda_stream_sources (mapping TEXT PRIMARY KEY REFERENCES lambda_mappings(id) ON DELETE CASCADE,stream INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS lambda_stream_shards (mapping TEXT NOT NULL REFERENCES lambda_stream_sources(mapping) ON DELETE CASCADE,shard TEXT NOT NULL,checkpoint INTEGER NOT NULL DEFAULT 0,window_started REAL,batch_end INTEGER,next_poll REAL NOT NULL DEFAULT 0,done INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(mapping,shard));")?;
@@ -1619,22 +1625,6 @@ fn lambda_targets(connection: &Connection) -> rusqlite::Result<()> {
             "id TEXT PRIMARY KEY, account TEXT NOT NULL, region TEXT NOT NULL, source TEXT NOT NULL, name TEXT NOT NULL, version TEXT NOT NULL, document TEXT NOT NULL, tags TEXT NOT NULL, pending TEXT NOT NULL DEFAULT '[]', window_started REAL, claimed INTEGER NOT NULL DEFAULT 0, next_poll REAL NOT NULL DEFAULT 0, revision INTEGER NOT NULL DEFAULT 0",
         ),
     ] {
-        let exists: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
-            [table],
-            |r| r.get(0),
-        )?;
-        if table == "lambda_mappings"
-            && !cfg!(any(
-                feature = "sqs",
-                feature = "kinesis",
-                feature = "dynamodb",
-                feature = "msk"
-            ))
-            && !exists
-        {
-            continue;
-        }
         let constrained: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_foreign_key_list(?1))",
             [table],

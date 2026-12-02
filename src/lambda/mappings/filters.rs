@@ -123,7 +123,6 @@ pub(super) fn stream(patterns: &[Value], event: &Value) -> bool {
     })
 }
 
-#[cfg(feature = "msk")]
 pub(super) fn kafka(patterns: &[Value], event: &Value) -> bool {
     if patterns.is_empty() {
         return true;

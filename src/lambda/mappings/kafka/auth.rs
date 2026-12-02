@@ -1,6 +1,11 @@
 use super::*;
 
-pub(super) fn validate(ctx: &Context, doc: &Value, brokers: &[Value]) -> Result<(), Error> {
+pub(super) fn validate(
+    ctx: &Context,
+    doc: &Value,
+    brokers: &[Value],
+    remote: bool,
+) -> Result<(), Error> {
     let access = match doc.get("SourceAccessConfigurations") {
         None => &[][..],
         Some(value) => value
@@ -14,7 +19,7 @@ pub(super) fn validate(ctx: &Context, doc: &Value, brokers: &[Value]) -> Result<
         ));
     }
     if let Some(access) = access.first() {
-        if !cfg!(feature = "secretsmanager") {
+        if !remote && !cfg!(feature = "secretsmanager") {
             return Err(Error::unsupported(
                 "MSK SCRAM source authentication requires Secrets Manager",
             ));
@@ -48,22 +53,108 @@ pub(super) fn validate(ctx: &Context, doc: &Value, brokers: &[Value]) -> Result<
     Ok(())
 }
 
-pub(super) fn credentials(
+pub(super) fn remote(
+    db: &Connection,
+    id: &str,
+    doc: &Value,
+    previous: Option<&Value>,
+    discovery: bool,
+) -> Result<bool, Error> {
+    let secret = &doc["SourceAccessConfigurations"][0]["URI"];
+    if secret.is_null() {
+        return Ok(false);
+    }
+    if previous.is_some_and(|old| old["SourceAccessConfigurations"][0]["URI"] == *secret) {
+        return Ok(db.query_row(
+            "SELECT remote_secret FROM lambda_kafka_sources WHERE mapping=?1",
+            [id],
+            |r| r.get(0),
+        )?);
+    }
+    let local: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='secrets')",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(!local && discovery)
+}
+
+pub(super) async fn credentials(
     store: &Store,
     ctx: &Context,
+    id: &str,
     doc: &Value,
+    runtimes: &Runtimes,
 ) -> Result<Option<(String, String)>, Error> {
     let Some(secret) = doc["SourceAccessConfigurations"][0]["URI"].as_str() else {
         return Ok(None);
     };
-    #[cfg(feature = "secretsmanager")]
+    #[cfg(not(any(feature = "discovery", feature = "secretsmanager")))]
     {
-        let value = crate::secretsmanager::handle(
-            store,
-            ctx,
-            "GetSecretValue",
-            &json!({"SecretId":secret}),
+        let _ = (store, ctx, id, runtimes, secret);
+        Err(Error::unsupported(
+            "MSK SCRAM source authentication requires Secrets Manager or discovery",
+        ))
+    }
+    #[cfg(any(feature = "discovery", feature = "secretsmanager"))]
+    {
+        let remote: bool = store.lock()?.query_row(
+            "SELECT remote_secret FROM lambda_kafka_sources WHERE mapping=?1",
+            [id],
+            |r| r.get(0),
         )?;
+        let input = json!({"SecretId":secret});
+        let value = if remote {
+            #[cfg(feature = "discovery")]
+            {
+                runtimes
+                    .services
+                    .as_ref()
+                    .ok_or_else(|| {
+                        Error::new(
+                            "ServiceUnavailableException",
+                            "Independent SCRAM secret requires discovery",
+                        )
+                    })?
+                    .json(
+                        ctx,
+                        "secretsmanager",
+                        "secretsmanager.GetSecretValue",
+                        &input,
+                    )
+                    .await?
+            }
+            #[cfg(not(feature = "discovery"))]
+            {
+                let _ = runtimes;
+                return Err(Error::unsupported(
+                    "Independent SCRAM secret requires discovery",
+                ));
+            }
+        } else {
+            #[cfg(all(feature = "secretsmanager", feature = "discovery"))]
+            {
+                crate::secretsmanager::handle_discovered(
+                    store,
+                    ctx,
+                    "GetSecretValue",
+                    &input,
+                    runtimes.services.as_ref(),
+                )
+                .await?
+            }
+            #[cfg(all(feature = "secretsmanager", not(feature = "discovery")))]
+            {
+                crate::secretsmanager::handle(store, ctx, "GetSecretValue", &input)?
+            }
+            #[cfg(not(feature = "secretsmanager"))]
+            {
+                let _ = (ctx, input);
+                return Err(Error::unsupported(
+                    "Locally bound SCRAM secret requires Secrets Manager",
+                ));
+            }
+        };
         let invalid_secret =
             || invalid("SCRAM secret must contain nonempty username and password fields");
         let data: Value =
@@ -86,12 +177,5 @@ pub(super) fn credentials(
             return Err(invalid_secret());
         }
         Ok(Some((username, password)))
-    }
-    #[cfg(not(feature = "secretsmanager"))]
-    {
-        let _ = (store, ctx, secret);
-        Err(Error::unsupported(
-            "MSK SCRAM source authentication requires Secrets Manager",
-        ))
     }
 }

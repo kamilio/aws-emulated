@@ -100,7 +100,11 @@ pub mod rds;
 #[cfg(any(feature = "rds", feature = "msk", feature = "elasticache"))]
 pub mod tls;
 
-#[cfg(any(feature = "msk", all(feature = "firehose", feature = "discovery")))]
+#[cfg(any(
+    feature = "msk",
+    feature = "lambda",
+    all(feature = "firehose", feature = "discovery")
+))]
 pub mod kafka_wire;
 #[cfg(feature = "msk")]
 pub mod msk_storage;
@@ -142,18 +146,7 @@ pub mod elasticache;
 #[cfg(feature = "kinesis")]
 pub mod kinesis;
 
-#[cfg(any(
-    feature = "eventbridge",
-    all(
-        feature = "lambda",
-        any(
-            feature = "sqs",
-            feature = "kinesis",
-            feature = "dynamodb",
-            feature = "msk"
-        )
-    )
-))]
+#[cfg(any(feature = "eventbridge", feature = "lambda"))]
 mod event_pattern;
 
 #[cfg(feature = "ecs")]

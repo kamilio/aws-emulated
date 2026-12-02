@@ -5,6 +5,10 @@ terraform {
   }
 }
 variable "endpoint" { type = string }
+variable "service_endpoints" {
+  type = map(string)
+  default = {}
+}
 variable "enabled" { default = true }
 variable "batch_size" { default = 2 }
 variable "window" { default = 1 }
@@ -23,13 +27,13 @@ provider "aws" {
   skip_metadata_api_check     = true
   skip_requesting_account_id  = true
   endpoints {
-    kms            = var.endpoint
-    secretsmanager = var.endpoint
-    ec2            = var.endpoint
-    kafka          = var.endpoint
-    lambda         = var.endpoint
-    sqs            = var.endpoint
-    sts            = var.endpoint
+    kms            = lookup(var.service_endpoints, "kms", var.endpoint)
+    secretsmanager = lookup(var.service_endpoints, "secretsmanager", var.endpoint)
+    ec2            = lookup(var.service_endpoints, "ec2", var.endpoint)
+    kafka          = lookup(var.service_endpoints, "kafka", var.endpoint)
+    lambda         = lookup(var.service_endpoints, "lambda", var.endpoint)
+    sqs            = lookup(var.service_endpoints, "sqs", var.endpoint)
+    sts            = lookup(var.service_endpoints, "sts", var.endpoint)
   }
   default_tags { tags = { Environment = "local" } }
 }
@@ -95,7 +99,7 @@ resource "aws_lambda_function" "app" {
   description      = var.value
   timeout          = 10
   memory_size      = 256
-  environment { variables = { AUDIT = aws_sqs_queue.audit.url } }
+  environment { variables = { AUDIT = aws_sqs_queue.audit.url, AWS_ENDPOINT_URL_SQS = lookup(var.service_endpoints, "sqs", var.endpoint) } }
 }
 resource "aws_lambda_alias" "live" {
   name             = "live"

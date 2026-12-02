@@ -229,7 +229,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             store.clone(),
         )?
         .docker_for_zip(args.lambda_docker)
-        .discovered_logs(args.service_endpoints.is_some()),
+        .discovered_logs(args.service_endpoints.is_some())
+        .discovery(
+            args.service_endpoints
+                .as_ref()
+                .map(aws_mock::discovery::Discovery::new)
+                .transpose()?,
+        ),
     );
     #[cfg(any(feature = "ec2", feature = "route53", feature = "ecs"))]
     let dns_server = if let Some(bind) = args.dns_bind {
@@ -1024,25 +1030,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         })
     };
-    #[cfg(all(
-        feature = "lambda",
-        any(
-            feature = "sqs",
-            feature = "kinesis",
-            feature = "dynamodb",
-            feature = "msk"
-        )
-    ))]
+    #[cfg(feature = "lambda")]
     lambda::recover_mappings(&app.store)?;
-    #[cfg(all(
-        feature = "lambda",
-        any(
-            feature = "sqs",
-            feature = "kinesis",
-            feature = "dynamodb",
-            feature = "msk"
-        )
-    ))]
+    #[cfg(feature = "lambda")]
     let mapping_worker = {
         let app = Arc::downgrade(&app);
         tokio::spawn(async move {
@@ -1147,15 +1137,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     #[cfg(any(feature = "ec2", feature = "route53", feature = "ecs"))]
     drop(dns_server);
-    #[cfg(all(
-        feature = "lambda",
-        any(
-            feature = "sqs",
-            feature = "kinesis",
-            feature = "dynamodb",
-            feature = "msk"
-        )
-    ))]
+    #[cfg(feature = "lambda")]
     {
         mapping_worker.abort();
         let _ = mapping_worker.await;
@@ -1912,6 +1894,8 @@ async fn dispatch(
         "AwsEmulatedKms" if request.action == "EncryptSecretValue" => aws_mock::kms::encrypt_secret_value(&app.store, &context, &request.input),
         #[cfg(feature = "msk")]
         "AwsEmulatedKafka" if matches!(request.action.as_str(), "ReadScalingCluster" | "ApplyScalingCapacity" | "ReleaseScalingTarget") => aws_mock::msk_storage::scaling::handle(&app.store, &context, &request.action, &request.input),
+        #[cfg(feature = "msk")]
+        "AwsEmulatedKafka" if request.action == "GetLambdaSource" => aws_mock::kafka_wire::source::lambda(&app.store, &context, &request.input),
         #[cfg(feature = "msk")]
         "AwsEmulatedKafka" if request.action == "GetFirehoseSource" => aws_mock::kafka_wire::source::handle(&app.store, &context, &request.input),
         #[cfg(feature = "msk")]
