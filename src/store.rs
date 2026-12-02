@@ -477,6 +477,12 @@ impl Store {
                 document TEXT NOT NULL
             );",
         )?;
+        #[cfg(feature = "logs")]
+        for table in ["logs_subscription_filters", "logs_subscription_pending"] {
+            if !connection.query_row(&format!("SELECT EXISTS(SELECT 1 FROM pragma_table_info('{table}') WHERE name='remote')"), [], |r| r.get::<_,bool>(0))? {
+                connection.execute_batch(&format!("BEGIN; ALTER TABLE {table} ADD COLUMN remote INTEGER NOT NULL DEFAULT 0; ALTER TABLE {table} ADD COLUMN revision TEXT NOT NULL DEFAULT ''; COMMIT;"))?;
+            }
+        }
         #[cfg(all(feature = "ec2", any(feature = "logs", feature = "discovery")))]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS ec2_log_sources (
             account TEXT NOT NULL, region TEXT NOT NULL, instance TEXT NOT NULL,
@@ -500,6 +506,10 @@ impl Store {
                 container TEXT PRIMARY KEY, account TEXT NOT NULL, region TEXT NOT NULL,
                 log_group TEXT NOT NULL, log_stream TEXT NOT NULL, cursors TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS lambda_log_provenance (
+                account TEXT NOT NULL,region TEXT NOT NULL,log_group TEXT NOT NULL,log_stream TEXT NOT NULL,
+                PRIMARY KEY(account,region,log_group,log_stream)
+            );
             CREATE TABLE IF NOT EXISTS lambda_log_sources (
                 container TEXT PRIMARY KEY,
                 account TEXT NOT NULL,
@@ -507,7 +517,9 @@ impl Store {
                 log_group TEXT NOT NULL,
                 log_stream TEXT NOT NULL,
                 cursors TEXT NOT NULL
-            );",
+            );
+            INSERT OR IGNORE INTO lambda_log_provenance SELECT account,region,log_group,log_stream FROM lambda_log_sources;
+            INSERT OR IGNORE INTO lambda_log_provenance SELECT account,region,log_group,log_stream FROM lambda_native_log_sources;",
         )?;
         #[cfg(feature = "lambda")]
         connection.execute_batch(

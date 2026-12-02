@@ -559,7 +559,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             loop {
                 interval.tick().await;
                 let Some(app) = app.upgrade() else { break };
-                if let Err(error) = aws_mock::logs::deliver_subscriptions(&app.store) {
+                if let Err(error) = aws_mock::logs::deliver_subscriptions_discovered(&app.store, app.services.as_ref()).await {
                     tracing::error!(%error, "Log subscription delivery failed");
                 }
             }
@@ -1582,7 +1582,7 @@ async fn dispatch(
             aws_mock::cloudwatch::handle(&app.store, &context, &request.action, &request.input)
         }
         #[cfg(feature = "logs")]
-        "logs" => logs::handle(&app.store, &context, &request.action, &request.input),
+        "logs" => logs::handle_discovered(&app.store, app.services.as_ref(), &context, &request.action, &request.input).await,
         #[cfg(feature = "applicationautoscaling")]
         "application-autoscaling" => aws_mock::applicationautoscaling::handle(
             &app.store,
@@ -1661,6 +1661,8 @@ async fn dispatch(
         "AwsEmulatedSns" if request.action == "PublishServiceEvent" => aws_mock::sns::publish_service_event(&app.store, &context, &request.input),
         #[cfg(feature = "lambda")]
         "AwsEmulatedLambda" if request.action == "EnqueueServiceEvent" => aws_mock::lambda::enqueue_service_event(&app.store, &context, &request.input),
+        #[cfg(feature = "lambda")]
+        "AwsEmulatedLambda" => aws_mock::lambda::service_log_subscription(&app.store, &context, &request.action, &request.input),
         #[cfg(feature = "firehose")]
         "AwsEmulatedFirehose" => aws_mock::firehose::service_msk_logs(&app.store, &context, &request.action, &request.input),
         #[cfg(feature = "kinesis")]

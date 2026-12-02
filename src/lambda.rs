@@ -1177,7 +1177,7 @@ pub(crate) fn enqueue_event(
     events::enqueue(db, ctx, &name, &version, &executed, payload, chain_depth)
 }
 
-#[cfg(any(feature = "s3", feature = "logs", feature = "elbv2", feature = "ecs"))]
+#[cfg(any(feature = "s3", feature = "logs", feature = "elbv2", feature = "ecs", feature = "discovery"))]
 pub(crate) fn validate_event_target(
     db: &Connection,
     ctx: &Context,
@@ -1190,4 +1190,68 @@ pub(crate) fn validate_event_target(
     } else {
         Err(not_found("Function not found"))
     }
+}
+
+/// Local Logs handoff. The destination checks its own runtime log provenance before admission.
+#[cfg(any(feature = "logs", feature = "discovery"))]
+#[doc(hidden)]
+pub fn service_log_subscription(
+    store: &Store,
+    ctx: &Context,
+    action: &str,
+    input: &Value,
+) -> Result<Value, Error> {
+    let arn = input["FunctionArn"]
+        .as_str()
+        .ok_or_else(|| invalid("FunctionArn is required"))?;
+    let mut db = store.lock()?;
+    let tx = db.transaction()?;
+    validate_event_target(&tx, ctx, arn)?;
+    match action {
+        "ValidateLogSubscription" => {}
+        "EnqueueLogSubscription" => {
+            let group = input["LogGroup"]
+                .as_str()
+                .ok_or_else(|| invalid("LogGroup is required"))?;
+            let stream = input["LogStream"]
+                .as_str()
+                .ok_or_else(|| invalid("LogStream is required"))?;
+            let data = input["Data"]
+                .as_str()
+                .ok_or_else(|| invalid("Data is required"))?;
+            if !own_subscription_logs(&tx, ctx, arn, group, stream)? {
+                enqueue_event(
+                    &tx,
+                    ctx,
+                    arn,
+                    &serde_json::to_vec(&json!({"awslogs":{"data":data}}))?,
+                    0,
+                )?;
+            }
+        }
+        _ => return Err(Error::unsupported(action)),
+    }
+    tx.commit()?;
+    Ok(json!({}))
+}
+
+#[cfg(any(feature = "logs", feature = "discovery"))]
+pub(crate) fn own_subscription_logs(
+    db: &Connection,
+    ctx: &Context,
+    arn: &str,
+    group: &str,
+    stream: &str,
+) -> Result<bool, Error> {
+    if arn.split(':').nth(2) != Some("lambda") {
+        return Ok(false);
+    }
+    let (function, _) = resolve(ctx, arn, None)?;
+    let tail = stream.rsplit('/').next().unwrap_or(stream);
+    if !(group == format!("/aws/lambda/{function}") && tail.starts_with('['))
+        && !tail.starts_with(&format!("{function}["))
+    {
+        return Ok(false);
+    }
+    Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM lambda_log_provenance WHERE account=?1 AND region=?2 AND log_group=?3 AND log_stream=?4)",params![ctx.account,ctx.region,group,stream],|r|r.get(0))?)
 }

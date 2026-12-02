@@ -10,15 +10,25 @@ pub fn tick(store: &Store) -> Result<usize, Error> {
         [now() - 86400000],
     )?;
     let ids = {
-        let mut stmt=db.prepare("SELECT p.id FROM logs_subscription_pending p WHERE p.available<=?1 AND NOT EXISTS(SELECT 1 FROM logs_subscription_pending older WHERE older.group_id=p.group_id AND older.name=p.name AND older.destination=p.destination AND older.partition_key=p.partition_key AND older.id<p.id) ORDER BY p.id LIMIT 100")?;
+        let mut stmt=db.prepare("SELECT p.id FROM logs_subscription_pending p WHERE p.remote=0 AND p.available<=?1 AND NOT EXISTS(SELECT 1 FROM logs_subscription_pending older WHERE older.group_id=p.group_id AND older.name=p.name AND older.destination=p.destination AND older.partition_key=p.partition_key AND older.id<p.id) ORDER BY p.id LIMIT 100")?;
         stmt.query_map([now()], |r| r.get::<_, i64>(0))?
             .collect::<Result<Vec<_>, _>>()?
     };
     let mut count = 0;
     for id in ids {
         let tx = db.transaction()?;
-        let row=tx.query_row("SELECT p.group_id,p.name,p.destination,p.partition_key,p.payload,g.account,g.region,p.attempts FROM logs_subscription_pending p JOIN logs_groups g ON g.id=p.group_id WHERE p.id=?1",[id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,Vec<u8>>(4)?,r.get::<_,String>(5)?,r.get::<_,String>(6)?,r.get::<_,i64>(7)?))).optional()?;
-        let Some((group, name, destination, partition, payload, account, region, attempts)) = row
+        let row=tx.query_row("SELECT p.group_id,p.name,p.destination,p.partition_key,p.payload,g.account,g.region,p.attempts,p.revision FROM logs_subscription_pending p JOIN logs_groups g ON g.id=p.group_id WHERE p.id=?1",[id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,Vec<u8>>(4)?,r.get::<_,String>(5)?,r.get::<_,String>(6)?,r.get::<_,i64>(7)?,r.get::<_,String>(8)?))).optional()?;
+        let Some((
+            group,
+            name,
+            destination,
+            partition,
+            payload,
+            account,
+            region,
+            attempts,
+            revision,
+        )) = row
         else {
             continue;
         };
@@ -41,22 +51,16 @@ pub fn tick(store: &Store) -> Result<usize, Error> {
             Err(error) => {
                 drop(tx);
                 let tx = db.transaction()?;
-                let retryable = error.status.is_server_error()
-                    || error.status == axum::http::StatusCode::TOO_MANY_REQUESTS
-                    || matches!(
-                        error.code.as_str(),
-                        "ThrottlingException"
-                            | "TooManyRequestsException"
-                            | "ProvisionedThroughputExceededException"
-                            | "ServiceUnavailableException"
-                    );
-                if !retryable {
-                    tx.execute("UPDATE logs_subscription_filters SET disabled_until=?3,last_error=?4 WHERE group_id=?1 AND name=?2 AND json_extract(document,'$.destinationArn')=?5",params![group,name,now()+600000,error.to_string(),destination])?;
-                    tx.execute("DELETE FROM logs_subscription_pending WHERE group_id=?1 AND name=?2 AND destination=?3",params![group,name,destination])?;
-                } else {
-                    let delay = 1000 * (1_i64 << attempts.min(6));
-                    tx.execute("UPDATE logs_subscription_pending SET available=?2,attempts=attempts+1,last_error=?3 WHERE id=?1",params![id,now()+delay,error.to_string()])?;
-                }
+                failed(
+                    &tx,
+                    id,
+                    &group,
+                    &name,
+                    &destination,
+                    &revision,
+                    attempts,
+                    &error,
+                )?;
                 tx.commit()?;
             }
         }
@@ -102,4 +106,34 @@ fn deliver(
             "Logs subscription requires the {kind} module"
         ))),
     }
+}
+
+pub(super) fn failed(
+    tx: &Connection,
+    id: i64,
+    group: &str,
+    name: &str,
+    destination: &str,
+    revision: &str,
+    attempts: i64,
+    error: &Error,
+) -> Result<(), Error> {
+    let retryable = error.status.is_server_error()
+        || error.status == axum::http::StatusCode::TOO_MANY_REQUESTS
+        || matches!(
+            error.code.as_str(),
+            "ServiceDisabled"
+                | "ThrottlingException"
+                | "TooManyRequestsException"
+                | "ProvisionedThroughputExceededException"
+                | "ServiceUnavailableException"
+        );
+    if !retryable {
+        tx.execute("UPDATE logs_subscription_filters SET disabled_until=?3,last_error=?4 WHERE group_id=?1 AND name=?2 AND json_extract(document,'$.destinationArn')=?5 AND revision=?6",params![group,name,now()+600000,error.to_string(),destination,revision])?;
+        tx.execute("DELETE FROM logs_subscription_pending WHERE group_id=?1 AND name=?2 AND destination=?3 AND revision=?4",params![group,name,destination,revision])?;
+    } else {
+        let delay = 1000 * (1_i64 << attempts.min(6));
+        tx.execute("UPDATE logs_subscription_pending SET available=?2,attempts=attempts+1,last_error=?3 WHERE id=?1",params![id,now()+delay,error.to_string()])?;
+    }
+    Ok(())
 }

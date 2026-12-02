@@ -1,6 +1,10 @@
 use super::*;
 mod delivery;
 pub use delivery::tick;
+#[cfg(feature = "discovery")]
+mod discovered;
+#[cfg(feature = "discovery")]
+pub use discovered::{deliver_discovered, handle_discovered};
 
 fn target<'a>(ctx: &Context, arn: &'a str) -> Result<(&'a str, &'a str), Error> {
     let parts: Vec<_> = arn.splitn(6, ':').collect();
@@ -57,6 +61,16 @@ pub(super) fn handle(
     ctx: &Context,
     action: &str,
     input: &Value,
+) -> Result<Value, Error> {
+    handle_validated(db, ctx, action, input, None)
+}
+
+fn handle_validated(
+    db: &Connection,
+    ctx: &Context,
+    action: &str,
+    input: &Value,
+    remote: Option<bool>,
 ) -> Result<Value, Error> {
     let (group_id, _) = group(db, ctx, required(input, "logGroupName")?)?;
     if action == "DescribeSubscriptionFilters" {
@@ -128,7 +142,29 @@ pub(super) fn handle(
             "A local account roleArn is required for stream destinations",
         ));
     }
-    validate_destination(db, ctx, arn)?;
+    let remote = match remote {
+        Some(remote) => remote,
+        None => {
+            let saved: bool = db
+                .query_row(
+                    "SELECT remote FROM logs_subscription_filters WHERE group_id=?1 AND name=?2",
+                    params![group_id, name],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .unwrap_or(false);
+            if saved {
+                return Err(Error::new(
+                    "ServiceDisabled",
+                    "Subscription requires service discovery",
+                ));
+            }
+            false
+        }
+    };
+    if !remote {
+        validate_destination(db, ctx, arn)?;
+    }
     let old: Option<String> = db
         .query_row(
             "SELECT document FROM logs_subscription_filters WHERE group_id=?1 AND name=?2",
@@ -170,7 +206,7 @@ pub(super) fn handle(
     if input.get("applyOnTransformedLogs").is_some() {
         doc["applyOnTransformedLogs"] = json!(false);
     }
-    db.execute("INSERT INTO logs_subscription_filters(group_id,name,document) VALUES(?1,?2,?3) ON CONFLICT(group_id,name) DO UPDATE SET document=excluded.document,disabled_until=0,last_error=NULL",params![group_id,name,doc.to_string()])?;
+    db.execute("INSERT INTO logs_subscription_filters(group_id,name,document,remote,revision) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(group_id,name) DO UPDATE SET document=excluded.document,remote=excluded.remote,revision=excluded.revision,disabled_until=0,last_error=NULL",params![group_id,name,doc.to_string(),remote,uuid::Uuid::new_v4().to_string()])?;
     Ok(json!({}))
 }
 
@@ -185,20 +221,24 @@ pub(super) fn ingest(
     if events.is_empty() {
         return Ok(());
     }
-    let mut stmt=db.prepare("SELECT document FROM logs_subscription_filters WHERE group_id=?1 AND disabled_until<=?2 ORDER BY name")?;
+    let mut stmt=db.prepare("SELECT document,remote FROM logs_subscription_filters WHERE group_id=?1 AND disabled_until<=?2 ORDER BY name")?;
     let configs = stmt
-        .query_map(params![group_id, now()], |r| r.get::<_, String>(0))?
+        .query_map(params![group_id, now()], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?))
+        })?
         .collect::<Result<Vec<_>, _>>()?;
-    for raw in configs {
+    for (raw, _remote) in configs {
         let config: Value = serde_json::from_str(&raw)?;
         #[cfg(feature = "lambda")]
-        if own_lambda_output(
-            db,
-            ctx,
-            required(&config, "destinationArn")?,
-            group_name,
-            stream,
-        )? {
+        if !_remote
+            && crate::lambda::own_subscription_logs(
+                db,
+                ctx,
+                required(&config, "destinationArn")?,
+                group_name,
+                stream,
+            )?
+        {
             continue;
         }
 
@@ -275,28 +315,6 @@ fn queue(
             &events[middle..],
         );
     }
-    db.execute("INSERT INTO logs_subscription_pending(group_id,name,destination,partition_key,payload,created,available) VALUES(?1,?2,?3,?4,?5,?6,?6)",params![group,name,destination,partition,bytes,now()])?;
+    db.execute("INSERT INTO logs_subscription_pending(group_id,name,destination,partition_key,payload,created,available,remote,revision) SELECT ?1,?2,?3,?4,?5,?6,?6,remote,revision FROM logs_subscription_filters WHERE group_id=?1 AND name=?2",params![group,name,destination,partition,bytes,now()])?;
     Ok(())
-}
-
-#[cfg(feature = "lambda")]
-fn own_lambda_output(
-    db: &Connection,
-    ctx: &Context,
-    arn: &str,
-    group: &str,
-    stream: &str,
-) -> Result<bool, Error> {
-    let (kind, resource) = target(ctx, arn)?;
-    if kind != "lambda" {
-        return Ok(false);
-    }
-    let function = resource.split(':').next().expect("function name");
-    let tail = stream.rsplit('/').next().unwrap_or(stream);
-    if !(group == format!("/aws/lambda/{function}") && tail.starts_with('['))
-        && !tail.starts_with(&format!("{function}["))
-    {
-        return Ok(false);
-    }
-    Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM lambda_log_sources WHERE account=?1 AND region=?2 AND log_group=?3 AND log_stream=?4)",params![ctx.account,ctx.region,group,stream],|r|r.get(0))?)
 }

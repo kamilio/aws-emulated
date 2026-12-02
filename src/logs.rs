@@ -11,6 +11,8 @@ pub use crate::native_logs::read_output;
 pub use crate::native_logs::reclaim_output;
 mod subscriptions;
 pub use subscriptions::tick as deliver_subscriptions;
+#[cfg(feature = "discovery")]
+pub use subscriptions::{handle_discovered, deliver_discovered as deliver_subscriptions_discovered};
 
 /// Open CloudWatch Logs without enabling other service modules.
 pub fn router(

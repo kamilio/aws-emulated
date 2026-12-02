@@ -36,7 +36,13 @@ impl Source {
         table: &'static str,
         discovered: bool,
     ) -> Result<Arc<Self>, Error> {
-        store.lock()?.execute(&format!("INSERT INTO {table}(container,account,region,log_group,log_stream,cursors) VALUES(?1,?2,?3,?4,?5,'{{}}')"),params![container,ctx.account,ctx.region,group,stream])?;
+        {
+            let mut db = store.lock()?;
+            let tx = db.transaction()?;
+            tx.execute(&format!("INSERT INTO {table}(container,account,region,log_group,log_stream,cursors) VALUES(?1,?2,?3,?4,?5,'{{}}')"),params![container,ctx.account,ctx.region,group,stream])?;
+            tx.execute("INSERT OR IGNORE INTO lambda_log_provenance(account,region,log_group,log_stream) VALUES(?1,?2,?3,?4)",params![ctx.account,ctx.region,group,stream])?;
+            tx.commit()?;
+        }
         Ok(Arc::new(Self {
             table,
             docker,

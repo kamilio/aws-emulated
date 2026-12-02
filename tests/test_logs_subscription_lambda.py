@@ -1,4 +1,5 @@
 import os
+import json
 import time
 
 import pytest
@@ -18,19 +19,25 @@ def handler(event,context):
  if event.get('inspect'): return received
  payload=json.loads(gzip.decompress(base64.b64decode(event['awslogs']['data'])))
  received.append(payload)
- print('processor-output',flush=True)
+ print('processor-output '+json.dumps({'payload':payload,'version':context.function_version}),flush=True)
  return len(received)
 '''
     function=create(api,'subscription-processor',source,Publish=True,LoggingConfig={'LogGroup':'application'})
     alias=api.create_alias(FunctionName='subscription-processor',Name='live',FunctionVersion=function['Version'])['AliasArn']
     logs.put_subscription_filter(logGroupName='application',filterName='process',filterPattern='',destinationArn=alias)
     put(logs,'manual input 界')
+    def captured():
+        result=[]
+        for event in logs.filter_log_events(logGroupName='application')['events']:
+            if event['message'].startswith('processor-output '):
+                record=json.loads(event['message'].split('processor-output ',1)[1])
+                assert record['version']==function['Version']
+                result.append(record['payload'])
+        return result
     def received(message):
         deadline=time.monotonic()+20
         while time.monotonic()<deadline:
-            response,payloads=invoke(api,alias,{'inspect':True})
-            assert 'FunctionError' not in response
-            assert response['ExecutedVersion']==function['Version']
+            payloads=captured()
             if any(message in e['message'] for p in payloads for e in p['logEvents']):return payloads
             time.sleep(.2)
         raise AssertionError(payloads)
@@ -44,8 +51,8 @@ def handler(event,context):
     assert not any('subscription-processor[' in p['logStream'] for p in payloads)
     wait_sql(database,'SELECT count(*) FROM logs_subscription_pending',0)
     wait_sql(database,'SELECT count(*) FROM lambda_events',0)
-    _,before=invoke(api,alias,{'inspect':True});time.sleep(1.5)
-    _,after=invoke(api,alias,{'inspect':True})
+    before=captured();time.sleep(1.5)
+    after=captured()
     assert after==before
     stored=logs.filter_log_events(logGroupName='application')['events']
     assert any('processor-output' in v['message'] for v in stored)
