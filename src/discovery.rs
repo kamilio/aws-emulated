@@ -29,6 +29,7 @@ pub use logs::deliver as deliver_logs;
 #[cfg(any(feature = "firehose", feature = "msk"))]
 mod s3;
 
+#[derive(Clone)]
 pub struct Discovery {
     path: PathBuf,
     client: reqwest::Client,
@@ -48,8 +49,7 @@ impl Discovery {
         })
     }
 
-    // Resolve each request again: independently restarted services can change ports.
-    pub(crate) fn endpoint(&self, service: &str) -> Result<url::Url, Error> {
+    pub(crate) fn publication(&self) -> Result<Value, Error> {
         let bytes = std::fs::read(&self.path).map_err(|error| {
             if error.kind() == std::io::ErrorKind::NotFound {
                 Error::new(
@@ -60,12 +60,20 @@ impl Discovery {
                 Error::internal(format!("Reading service discovery: {error}"))
             }
         })?;
-        let publication: Value = serde_json::from_slice(&bytes)?;
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+
+    // Resolve each request again: independently restarted services can change ports.
+    pub(crate) fn endpoint(&self, service: &str) -> Result<url::Url, Error> {
+        let publication = self.publication()?;
         let endpoint = publication["services"][service]
             .as_str()
             .ok_or_else(|| Error::new("ServiceDisabled", format!("No local {service} endpoint")))?;
-        let endpoint =
-            url::Url::parse(endpoint).map_err(|error| Error::internal(error.to_string()))?;
+        Self::local_endpoint(endpoint)
+    }
+
+    pub(crate) fn local_endpoint(endpoint: &str) -> Result<url::Url, Error> {
+        let endpoint = url::Url::parse(endpoint).map_err(|error| Error::internal(error.to_string()))?;
         // Discovery is local IPC. Never fall through to AWS, a proxy or a redirect.
         if endpoint.scheme() != "http"
             || !matches!(endpoint.host(), Some(url::Host::Ipv4(ip)) if ip.is_loopback())

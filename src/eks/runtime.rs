@@ -212,7 +212,6 @@ impl Clusters {
         doc: &Value,
         internal: &mut Value,
     ) -> Result<Option<(Value, Value)>, Error> {
-        let admission = self.admission(internal).await?;
         let name = self.container(internal);
         let volume = format!("{name}-data");
         let forward = format!("{name}-forward");
@@ -387,6 +386,8 @@ impl Clusters {
             self.command(&["start", &forward]).await?;
         }
         self.forward(internal, &forward)?;
+        let admission = self.admission(internal).await?;
+        let id = required(internal, "id")?;
         // Docker cp does not exec inside the k3s cgroup during its startup reorganization.
         let raw = match self
             .command(&["cp", &format!("{name}:/etc/rancher/k3s/k3s.yaml"), "-"])

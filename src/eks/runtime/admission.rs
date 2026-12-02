@@ -13,6 +13,8 @@ struct Admission {
     store: Arc<Store>,
     cluster: String,
     endpoint: String,
+    #[cfg(feature = "discovery")]
+    services: Option<crate::discovery::Discovery>,
 }
 
 impl Clusters {
@@ -43,6 +45,49 @@ impl Clusters {
             .get(&id)
             .is_some_and(|task| !task.is_finished());
         if !running {
+            let mut pod_endpoint = url.clone();
+            if host == "host.docker.internal" {
+                // Docker's host-gateway alias exists in the node's hosts file,
+                // but Kubernetes pods do not inherit that file. Read the actual
+                // daemon-selected address; the daemon may be remote.
+                let raw = self
+                    .command(&[
+                        "cp",
+                        &format!("{}:/etc/hosts", self.container(internal)),
+                        "-",
+                    ])
+                    .await?;
+                let mut archive = tar::Archive::new(raw.as_slice());
+                let mut hosts = String::new();
+                for file in archive
+                    .entries()
+                    .map_err(|e| Error::internal(e.to_string()))?
+                {
+                    let mut file = file.map_err(|e| Error::internal(e.to_string()))?;
+                    if file
+                        .path()
+                        .map_err(|e| Error::internal(e.to_string()))?
+                        .file_name()
+                        == Some(std::ffi::OsStr::new("hosts"))
+                    {
+                        file.read_to_string(&mut hosts)
+                            .map_err(|e| Error::internal(e.to_string()))?;
+                    }
+                }
+                let address = hosts
+                    .lines()
+                    .find_map(|line| {
+                        let mut fields = line.split('#').next()?.split_whitespace();
+                        let address = fields.next()?.parse::<std::net::IpAddr>().ok()?;
+                        fields.any(|name| name == host).then_some(address)
+                    })
+                    .ok_or_else(|| {
+                        Error::internal("Docker node has no host.docker.internal address")
+                    })?;
+                pod_endpoint
+                    .set_ip_host(address)
+                    .map_err(|_| Error::internal("Invalid Docker host address"))?;
+            }
             let port = internal["admission"]["port"].as_u64().unwrap_or(0) as u16;
             let listener = tokio::net::TcpListener::bind(("0.0.0.0", port))
                 .await
@@ -81,7 +126,9 @@ impl Clusters {
                 .with_state(Admission {
                     store: self.store.clone(),
                     cluster: id.clone(),
-                    endpoint: self.callback.clone(),
+                    endpoint: pod_endpoint.as_str().trim_end_matches('/').to_owned(),
+                    #[cfg(feature = "discovery")]
+                    services: self.services.clone(),
                 });
             let task = tokio::spawn(async move {
                 let mut connections = JoinSet::new();
@@ -245,20 +292,28 @@ async fn patch(state: &Admission, request: &Value) -> Result<Vec<Value>, Error> 
         .json()
         .await
         .map_err(|e| Error::internal(e.to_string()))?;
-    Ok(inject(
+    inject(
         pod,
         &sa["metadata"]["annotations"],
         &region,
         &state.endpoint,
-    ))
+        #[cfg(feature = "discovery")]
+        state.services.as_ref(),
+    )
 }
 
-fn inject(pod: &Value, annotations: &Value, region: &str, endpoint: &str) -> Vec<Value> {
+fn inject(
+    pod: &Value,
+    annotations: &Value,
+    region: &str,
+    endpoint: &str,
+    #[cfg(feature = "discovery")] services: Option<&crate::discovery::Discovery>,
+) -> Result<Vec<Value>, Error> {
     let Some(role) = annotations["eks.amazonaws.com/role-arn"]
         .as_str()
         .filter(|role| !role.is_empty())
     else {
-        return vec![];
+        return Ok(vec![]);
     };
     let audience = annotations["eks.amazonaws.com/audience"]
         .as_str()
@@ -282,6 +337,7 @@ fn inject(pod: &Value, annotations: &Value, region: &str, endpoint: &str) -> Vec
         .map(str::trim)
         .collect::<Vec<_>>();
     let mut patch = vec![];
+    let mut endpoint_values = None;
     let mut needs_token_volume = false;
     for field in ["initContainers", "containers"] {
         for (index, container) in pod["spec"][field]
@@ -294,7 +350,29 @@ fn inject(pod: &Value, annotations: &Value, region: &str, endpoint: &str) -> Vec
                 continue;
             }
             let mut env = container["env"].as_array().cloned().unwrap_or_default();
-            let mut values = vec![("AWS_ENDPOINT_URL", endpoint)];
+            let mut values = vec![];
+            // Explicit endpoint choices, including envFrom, belong to the workload.
+            if !env.iter().any(|entry| entry["name"] == "AWS_ENDPOINT_URL")
+                && !container["envFrom"]
+                    .as_array()
+                    .is_some_and(|sources| !sources.is_empty())
+            {
+                if endpoint_values.is_none() {
+                    endpoint_values = Some(endpoints(
+                        endpoint,
+                        #[cfg(feature = "discovery")]
+                        services,
+                    )?);
+                }
+                values.push(("AWS_ENDPOINT_URL", endpoint));
+                values.extend(
+                    endpoint_values
+                        .as_ref()
+                        .expect("endpoints")
+                        .iter()
+                        .map(|(key, value)| (key.as_str(), value.as_str())),
+                );
+            }
             if !env
                 .iter()
                 .any(|entry| entry["name"] == "AWS_REGION" || entry["name"] == "AWS_DEFAULT_REGION")
@@ -351,5 +429,83 @@ fn inject(pod: &Value, annotations: &Value, region: &str, endpoint: &str) -> Vec
         volumes.push(json!({"name":"aws-iam-token","projected":{"defaultMode":420,"sources":[{"serviceAccountToken":{"audience":audience,"expirationSeconds":expiration,"path":"token"}}]}}));
         patch.push(json!({"op":"add","path":"/spec/volumes","value":volumes}));
     }
-    patch
+    Ok(patch)
+}
+
+fn endpoints(
+    endpoint: &str,
+    #[cfg(feature = "discovery")] services: Option<&crate::discovery::Discovery>,
+) -> Result<BTreeMap<String, String>, Error> {
+    // Some SDK credential providers construct STS before reading the global URL.
+    let values = BTreeMap::from([("AWS_ENDPOINT_URL_STS".into(), endpoint.into())]);
+    #[cfg(feature = "discovery")]
+    if let Some(services) = services {
+        let mut values = values;
+        let publication = services.publication()?;
+        let records = publication["services"]
+            .as_object()
+            .ok_or_else(|| Error::internal("Invalid service discovery publication"))?;
+        let callback =
+            url::Url::parse(endpoint).map_err(|error| Error::internal(error.to_string()))?;
+        let host = callback
+            .host_str()
+            .ok_or_else(|| Error::internal("Missing EKS callback host"))?;
+        for (service, value) in records {
+            // SDK environment names use Smithy service IDs, not signing names.
+            let ids: &[&str] = match service.as_str() {
+                "s3" => &["S3"],
+                "sqs" => &["SQS"],
+                "sts" => &["STS"],
+                "iam" => &["IAM"],
+                "ec2" => &["EC2"],
+                "eks" => &["EKS"],
+                "ecs" => &["ECS"],
+                "ecr" => &["ECR"],
+                "autoscaling" => &["AUTO_SCALING"],
+                "application-autoscaling" => &["APPLICATION_AUTO_SCALING"],
+                "elasticloadbalancing" => &["ELASTIC_LOAD_BALANCING_V2"],
+                "cognito-idp" => &["COGNITO_IDENTITY_PROVIDER"],
+                "logs" => &["CLOUDWATCH_LOGS"],
+                "cloudwatch" => &["CLOUDWATCH"],
+                "events" => &["EVENTBRIDGE"],
+                "states" => &["SFN"],
+                "scheduler" => &["SCHEDULER"],
+                "dynamodb" => &["DYNAMODB", "DYNAMODB_STREAMS"],
+                "kinesis" => &["KINESIS"],
+                "firehose" => &["FIREHOSE"],
+                "lambda" => &["LAMBDA"],
+                "sns" => &["SNS"],
+                "ssm" => &["SSM"],
+                "secretsmanager" => &["SECRETS_MANAGER"],
+                "kms" => &["KMS"],
+                "rds" => &["RDS"],
+                "elasticache" => &["ELASTICACHE"],
+                "kafka" => &["KAFKA"],
+                "route53" => &["ROUTE_53"],
+                "acm" => &["ACM"],
+                "servicediscovery" => &["SERVICEDISCOVERY"],
+                "apigateway" => &["API_GATEWAY"],
+                "apigatewayv2" => &["APIGATEWAYV2"],
+                "ses" => &["SES", "SESV2"],
+                "xray" => &["XRAY"],
+                _ => continue,
+            };
+            let raw = value
+                .as_str()
+                .ok_or_else(|| Error::internal("Invalid discovered service endpoint"))?;
+            let mut url = crate::discovery::Discovery::local_endpoint(raw)?;
+            // Pods reach the emulator host through the existing EKS runtime address.
+            // Each service must listen on an interface reachable from that network.
+            url.set_host(Some(host))
+                .map_err(|_| Error::internal("Invalid EKS callback host"))?;
+            for id in ids {
+                values.insert(
+                    format!("AWS_ENDPOINT_URL_{id}"),
+                    url.as_str().trim_end_matches('/').to_owned(),
+                );
+            }
+        }
+        return Ok(values);
+    }
+    Ok(values)
 }
