@@ -5,6 +5,10 @@ terraform {
   }
 }
 variable "endpoint" { type = string }
+variable "service_endpoints" {
+  type    = map(string)
+  default = {}
+}
 variable "retention" { default = 3 }
 variable "environment" { default = "development" }
 variable "protected" { default = false }
@@ -16,9 +20,9 @@ provider "aws" {
   skip_metadata_api_check     = true
   skip_requesting_account_id  = true
   endpoints {
-    cloudwatchlogs = var.endpoint
-    cloudwatch     = var.endpoint
-    sts            = var.endpoint
+    cloudwatchlogs = lookup(var.service_endpoints, "logs", var.endpoint)
+    cloudwatch     = lookup(var.service_endpoints, "cloudwatch", var.endpoint)
+    sts            = lookup(var.service_endpoints, "sts", var.endpoint)
   }
   default_tags { tags = { ManagedBy = "Terraform" } }
 }
