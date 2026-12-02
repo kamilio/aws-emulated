@@ -1,4 +1,4 @@
-//! SNS fan-out to separately running SQS destinations.
+//! SNS fan-out to independently running SQS, Lambda and Firehose destinations.
 use super::*;
 use crate::discovery::Discovery;
 
@@ -12,7 +12,7 @@ pub async fn deliver(
     signing::initialize(store)?;
     let rows = {
         let db = store.lock()?;
-        let mut statement=db.prepare("SELECT d.id,d.endpoint,d.document,d.attempts,s.document FROM sns_deliveries d JOIN sns_subscriptions s ON d.subscription=s.arn WHERE d.available<=?1 AND (d.group_id IS NULL OR NOT EXISTS(SELECT 1 FROM sns_deliveries older WHERE older.subscription=d.subscription AND older.group_id=d.group_id AND older.id<d.id)) ORDER BY d.id LIMIT 100")?;
+        let mut statement=db.prepare("SELECT d.id,d.endpoint,d.document,d.attempts,s.document,d.chain_depth FROM sns_deliveries d JOIN sns_subscriptions s ON d.subscription=s.arn WHERE d.available<=?1 AND (d.group_id IS NULL OR NOT EXISTS(SELECT 1 FROM sns_deliveries older WHERE older.subscription=d.subscription AND older.group_id=d.group_id AND older.id<d.id)) ORDER BY d.id LIMIT 100")?;
         statement
             .query_map([now()], |row| {
                 Ok((
@@ -21,22 +21,38 @@ pub async fn deliver(
                     row.get::<_, String>(2)?,
                     row.get::<_, u32>(3)?,
                     row.get::<_, String>(4)?,
+                    row.get::<_, u32>(5)?,
                 ))
             })?
             .collect::<Result<Vec<_>, _>>()?
     };
     let mut count = 0;
-    for (id, endpoint, document, attempts, subscription) in rows {
+    for (id, endpoint, document, attempts, subscription, chain_depth) in rows {
         let subscription: Value = serde_json::from_str(&subscription)?;
         let mut input: Value = serde_json::from_str(&document)?;
         sign_delivery(&*store.lock()?, endpoint_url, &mut input, &subscription)?;
-        let result = if subscription["Protocol"] == "sqs" {
-            services.send_queue(&endpoint, &input).await.map(|_| ())
+        let protocol = required(&subscription, "Protocol")?;
+        let local = (protocol == "lambda" && cfg!(feature = "lambda"))
+            || (protocol == "firehose" && cfg!(feature = "firehose"));
+        let result = if local {
+            // Keep compiled destinations authoritative and commit their admission
+            // with the source acknowledgement. Storage failures roll back both.
+            let mut db = store.lock()?;
+            let tx = db.transaction()?;
+            match super::send(&tx, &endpoint, &input, &subscription, chain_depth) {
+                Ok(()) => {
+                    tx.execute("DELETE FROM sns_deliveries WHERE id=?1", [id])?;
+                    tx.commit()?;
+                    count += 1;
+                    continue;
+                }
+                Err(error) => {
+                    tx.rollback()?;
+                    Err(error)
+                }
+            }
         } else {
-            Err(Error::new(
-                "ServiceDisabled",
-                "Remote SNS delivery currently requires SQS",
-            ))
+            send(services, &endpoint, &input, &subscription, chain_depth).await
         };
         match result {
             Ok(()) => {
@@ -82,4 +98,58 @@ pub async fn deliver(
         }
     }
     Ok(count)
+}
+
+async fn send(
+    services: &Discovery,
+    endpoint: &str,
+    input: &Value,
+    subscription: &Value,
+    chain_depth: u32,
+) -> Result<(), Error> {
+    if subscription["Protocol"] == "sqs" {
+        services.send_queue(endpoint, input).await?;
+        return Ok(());
+    }
+    let topic = required(subscription, "TopicArn")?;
+    let parts: Vec<_> = topic.split(':').collect();
+    let ctx = Context {
+        account: parts[4].into(),
+        region: parts[3].into(),
+        endpoint: String::new(),
+        identity: None,
+        access_key: String::new(),
+    };
+    match required(subscription, "Protocol")? {
+        "lambda" => {
+            validate_lambda_arn(endpoint, &ctx)?;
+            services.json(&ctx, "lambda", "AwsEmulatedLambda.EnqueueServiceEvent",
+                &json!({"FunctionArn":endpoint,"Payload":lambda_event(input, subscription)?,"ChainDepth":chain_depth})).await?;
+        }
+        "firehose" => {
+            validate_firehose_arn(endpoint, &ctx)?;
+            let name = endpoint
+                .rsplit_once("deliverystream/")
+                .expect("validated stream ARN")
+                .1;
+            let body = input["MessageBody"]
+                .as_str()
+                .ok_or_else(|| invalid("Invalid Firehose message body"))?;
+            services
+                .json(
+                    &ctx,
+                    "firehose",
+                    "Firehose_20150804.PutRecord",
+                    &json!({"DeliveryStreamName":name,"Record":{"Data":STANDARD.encode(body)}}),
+                )
+                .await?;
+        }
+        _ => {
+            return Err(Error::new(
+                "ServiceDisabled",
+                "Unsupported remote SNS destination",
+            ));
+        }
+    }
+    Ok(())
 }

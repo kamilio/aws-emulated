@@ -9,6 +9,7 @@ from test_firehose_fanout import start
 from test_sns import client
 from test_sns_http import wait
 from test_eventbridge import event
+from test_discovered_logs import services
 import gzip
 
 
@@ -20,14 +21,26 @@ def records(s3,prefix):
     return values
 
 
+@pytest.mark.parametrize('deployment',['combined','independent'])
 @pytest.mark.parametrize('version',['5.100.0','6.74.0'])
-def test_terraform_sns_eventbridge_firehose_import_updates_restart_and_destroy(emulator,tmp_path,version):
-    process,endpoint,database=start(emulator)
-    s3,sns,events=[client(endpoint,s) for s in ['s3','sns','events']]
+def test_terraform_sns_eventbridge_firehose_import_updates_restart_and_destroy(emulator,tmp_path,version,deployment,services):
+    independent=deployment=='independent'
+    children={}
+    if independent:
+        binary=os.environ.get('AWS_MOCK_FIREHOSE_S3_BINARY')
+        if not binary:pytest.skip('Set AWS_MOCK_FIREHOSE_S3_BINARY with cli,firehose,s3,iam,sts')
+        process,endpoint,database=emulator(executable=binary)
+        services.endpoints['firehose']=endpoint
+        for kind in ['sns','events']:children[kind]=services(kind)
+        sns_endpoint,events_endpoint=services.endpoints['sns'],services.endpoints['events']
+    else:
+        process,endpoint,database=start(emulator)
+        sns_endpoint=events_endpoint=endpoint
+    s3,sns,events=client(endpoint,'s3'),client(sns_endpoint,'sns'),client(events_endpoint,'events')
     terraform=str(Path('.tools/terraform').resolve());work=tmp_path/'terraform'
     shutil.copytree('tests/terraform/firehose',work,ignore=shutil.ignore_patterns('.terraform','terraform.tfstate*'))
     main=work/'main.tf';text=main.read_text().replace('= 6.70.0','= '+version)
-    text=text.replace('  endpoints {','  endpoints {\n    sns = var.endpoint\n    cloudwatchevents = var.endpoint')
+    text=text.replace('  endpoints {','  endpoints {\n    sns = '+json.dumps(sns_endpoint)+'\n    cloudwatchevents = '+json.dumps(events_endpoint))
     main.write_text(text)
     shutil.copyfile(Path('tests/terraform/provider-compatibility')/(version+'.lock.hcl'),work/'.terraform.lock.hcl')
     (work/'fanout.tf').write_text('''variable "raw" { default = false }
@@ -95,7 +108,12 @@ output "subscription" { value = aws_sns_topic_subscription.archive.arn }
     run('apply','-auto-approve');(work/'import.tfplan').unlink()
     assert 'No changes' in run('plan','-detailed-exitcode')
     variables[1]='-var=environment=staging';variables[2]='-var=raw=true';run('apply','-auto-approve')
-    process.kill();process.wait(timeout=15);start(emulator)
+    process.kill();process.wait(timeout=15)
+    if independent:
+        for child,_,_ in children.values():child.kill();child.wait(timeout=10)
+        emulator(executable=binary)
+        for kind in children:services(kind)
+    else:start(emulator)
     assert 'No changes' in run('plan','-detailed-exitcode')
     publish('development');publish('staging');wait(lambda:len(records(s3,'staging/'))==2)
     assert sorted(records(s3,'staging/'),key=lambda v:v['origin'])==[{'origin':'events','environment':'staging','order':42},{'origin':'sns','environment':'staging'}]

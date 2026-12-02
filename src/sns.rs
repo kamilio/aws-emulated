@@ -724,11 +724,7 @@ fn send(
                 identity: None,
                 access_key: String::new(),
             };
-            let mut envelope: Value = serde_json::from_str(required(_input, "MessageBody")?)?;
-            if envelope.get("Subject").is_none() {
-                envelope["Subject"] = Value::Null;
-            }
-            let event = json!({"Records":[{"EventSource":"aws:sns","EventVersion":"1.0","EventSubscriptionArn":subscription["SubscriptionArn"],"Sns":envelope}]}).to_string();
+            let event = lambda_event(_input, subscription)?;
             crate::lambda::enqueue_event(_db, &ctx, _endpoint, event.as_bytes(), _chain_depth)
         }
         _ => Err(Error::new(
@@ -736,6 +732,15 @@ fn send(
             "The SNS destination service is not enabled in this build",
         )),
     }
+}
+
+#[cfg(any(feature = "lambda", feature = "discovery"))]
+fn lambda_event(input: &Value, subscription: &Value) -> Result<String, Error> {
+    let mut envelope: Value = serde_json::from_str(required(input, "MessageBody")?)?;
+    if envelope.get("Subject").is_none() {
+        envelope["Subject"] = Value::Null;
+    }
+    Ok(json!({"Records":[{"EventSource":"aws:sns","EventVersion":"1.0","EventSubscriptionArn":subscription["SubscriptionArn"],"Sns":envelope}]}).to_string())
 }
 
 fn load_topic(db: &Connection, ctx: &Context, arn: &str) -> Result<Value, Error> {
