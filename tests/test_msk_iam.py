@@ -41,8 +41,8 @@ def oauth_config(endpoints, state, credentials=None):
         **{'security.protocol': 'SASL_SSL', 'sasl.mechanism': 'OAUTHBEARER', 'oauth_cb': token})
 
 
-def create(endpoint, mixed=False):
-    ec2 = client('ec2', endpoint)
+def create(endpoint, mixed=False, ec2_endpoint=None):
+    ec2 = client('ec2', ec2_endpoint or endpoint)
     vpc = ec2.create_vpc(CidrBlock='10.247.0.0/16')['Vpc']['VpcId']
     subnets = [ec2.create_subnet(VpcId=vpc, CidrBlock=f'10.247.{i}.0/24', AvailabilityZone=f'us-east-1{zone}')['Subnet']['SubnetId'] for i, zone in enumerate(['a', 'b'])]
     api = client('kafka', endpoint)
