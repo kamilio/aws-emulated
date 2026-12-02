@@ -1,6 +1,12 @@
 //! Optional HTTP API Gateway control plane and local HTTP proxy integrations.
 mod authorizers;
 mod control;
+#[cfg(feature = "discovery")]
+mod discovered;
+#[cfg(feature = "discovery")]
+pub use discovered::handle as handle_discovered;
+#[cfg(feature = "discovery")]
+pub use runtime::invoke_discovered;
 mod openapi;
 mod runtime;
 mod validation;
@@ -52,17 +58,23 @@ pub fn handle(
     headers: &HeaderMap,
     body: Bytes,
 ) -> Response {
+    handle_checked(store, ctx, method, uri, headers, body, &[])
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_checked(
+    store: &Store,
+    ctx: &Context,
+    method: &Method,
+    uri: &Uri,
+    headers: &HeaderMap,
+    body: Bytes,
+    zones: &[Value],
+) -> Response {
     let mut ctx = ctx.clone();
     let result = (|| {
         ctx.resolve_credentials(store, headers, uri)?;
-        let input = if body.is_empty() {
-            json!({})
-        } else {
-            serde_json::from_slice(&body).map_err(|_| invalid("Invalid JSON"))?
-        };
-        if !input.is_object() {
-            return Err(invalid("Expected a JSON object"));
-        }
+        let input = input(&body)?;
         let mut db = store.lock()?;
         let tx = db.transaction()?;
         let output = if *method == Method::GET
@@ -71,7 +83,7 @@ pub fn handle(
         {
             openapi::export(&tx, &ctx, uri)?
         } else {
-            let (status, value) = control::dispatch(&tx, &ctx, method, uri, &input)?;
+            let (status, value) = control::dispatch(&tx, &ctx, method, uri, &input, zones)?;
             if status == StatusCode::NO_CONTENT {
                 status.into_response()
             } else {
@@ -159,4 +171,16 @@ fn resources(db: &Connection, api: &str, kind: &str) -> Result<Vec<(String, Valu
 fn save(db: &Connection, api: &str, kind: &str, id: &str, value: &Value) -> Result<(), Error> {
     db.execute("INSERT INTO apigateway_resources(api,kind,id,document) VALUES(?1,?2,?3,?4) ON CONFLICT(api,kind,id) DO UPDATE SET document=excluded.document", params![api,kind,id,value.to_string()])?;
     Ok(())
+}
+
+fn input(body: &[u8]) -> Result<Value, Error> {
+    let input: Value = if body.is_empty() {
+        json!({})
+    } else {
+        serde_json::from_slice(body).map_err(|_| invalid("Invalid JSON"))?
+    };
+    if !input.is_object() {
+        return Err(invalid("Expected a JSON object"));
+    }
+    Ok(input)
 }

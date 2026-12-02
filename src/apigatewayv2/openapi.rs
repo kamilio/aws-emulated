@@ -3,16 +3,14 @@ use super::*;
 pub(super) use export::export;
 use std::collections::{BTreeMap, BTreeSet};
 
-pub(super) fn import(
-    db: &Connection,
-    ctx: &Context,
-    uri: &Uri,
-    api_id: Option<&str>,
-    input: &Value,
-) -> Result<(StatusCode, Value), Error> {
-    if let Some(api_id) = api_id {
-        api(db, ctx, api_id)?;
-    }
+struct Definition {
+    api_input: Value,
+    imported: Vec<(Value, Option<(Option<String>, Value)>)>,
+    authorizers: BTreeMap<String, Value>,
+    warnings: Vec<String>,
+}
+
+fn parse(uri: &Uri, input: &Value) -> Result<Definition, Error> {
     let body = required(input, "body")?;
     if body.len() > 6 * 1024 * 1024 {
         return Err(invalid("OpenAPI definition exceeds 6 MiB"));
@@ -194,6 +192,40 @@ pub(super) fn import(
     if fail && !warnings.is_empty() {
         return Err(invalid(format!("Import warnings: {}", warnings.join("; "))));
     }
+    Ok(Definition {
+        api_input,
+        imported,
+        authorizers,
+        warnings,
+    })
+}
+
+#[cfg(all(feature = "discovery", feature = "servicediscovery"))]
+pub(super) fn integrations(uri: &Uri, input: &Value) -> Result<Vec<Value>, Error> {
+    Ok(parse(uri, input)?
+        .imported
+        .into_iter()
+        .filter_map(|(_, integration)| integration.map(|(_, value)| value))
+        .collect())
+}
+
+pub(super) fn import(
+    db: &Connection,
+    ctx: &Context,
+    uri: &Uri,
+    api_id: Option<&str>,
+    input: &Value,
+    zones: &[Value],
+) -> Result<(StatusCode, Value), Error> {
+    if let Some(api_id) = api_id {
+        api(db, ctx, api_id)?;
+    }
+    let Definition {
+        mut api_input,
+        imported,
+        authorizers,
+        warnings,
+    } = parse(uri, input)?;
     // Reimport replaces the definition, but stages and their immutable deployments survive.
     // Suspend auto-deployment inside this transaction to publish only the final definition.
     let stages = if let Some(api) = api_id {
@@ -229,6 +261,7 @@ pub(super) fn import(
         },
         &path.parse().expect("API path"),
         &api_input,
+        zones,
     )?;
     let api_id = required(&created, "apiId")?;
     let mut authorizer_ids = BTreeMap::new();
@@ -241,6 +274,7 @@ pub(super) fn import(
                 .parse()
                 .expect("authorizer path"),
             &configuration,
+            zones,
         )?;
         authorizer_ids.insert(name, created["authorizerId"].clone());
     }
@@ -261,6 +295,7 @@ pub(super) fn import(
                         .parse()
                         .expect("integration path"),
                     &integration,
+                    zones,
                 )?;
                 let id = required(&result, "integrationId")?.to_owned();
                 if let Some(reference) = reference {
@@ -278,6 +313,7 @@ pub(super) fn import(
                 .parse()
                 .expect("route path"),
             &route,
+            zones,
         )?;
     }
     for (id, stage) in stages {

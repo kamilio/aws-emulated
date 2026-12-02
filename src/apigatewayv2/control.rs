@@ -6,24 +6,14 @@ pub(super) fn dispatch(
     method: &Method,
     uri: &Uri,
     input: &Value,
+    zones: &[Value],
 ) -> Result<(StatusCode, Value), Error> {
-    let path = uri
-        .path()
-        .trim_end_matches('/')
-        .split('/')
-        .skip(1)
-        .map(|v| {
-            percent_encoding::percent_decode_str(v)
-                .decode_utf8()
-                .map(|v| v.into_owned())
-                .map_err(|_| invalid("Invalid path"))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+    let path = path(uri)?;
     if path.get(1).is_some_and(|v| v == "vpclinks") {
         return vpc_links::dispatch(db, ctx, method, uri, &path, input);
     }
     if *method == Method::PUT && matches!(path.len(), 2 | 3) {
-        return super::openapi::import(db, ctx, uri, path.get(2).map(String::as_str), input);
+        return super::openapi::import(db, ctx, uri, path.get(2).map(String::as_str), input, zones);
     }
     if path.get(1).is_some_and(|v| v == "tags") {
         return tags(db, ctx, method, uri, &path[2..].join("/"), input);
@@ -134,7 +124,7 @@ pub(super) fn dispatch(
                         }
                         if let Some(key) = input.get("routeKey") {
                             route["routeKey"] = key.clone();
-                            relations(db, ctx, api_id, "routes", &route_id, &route, input)?;
+                            relations(db, ctx, api_id, "routes", &route_id, &route, input, zones)?;
                             save(db, api_id, "routes", &route_id, &route)?;
                         }
                     }
@@ -217,7 +207,7 @@ pub(super) fn dispatch(
                 };
                 merge(&mut value, input);
                 value[key] = json!(id);
-                relations(db, ctx, api_id, kind, &id, &value, input)?;
+                relations(db, ctx, api_id, kind, &id, &value, input, zones)?;
                 if kind == "deployments" {
                     let snapshot = snapshot(db, api_id)?;
                     if snapshot["routes"].as_array().is_none_or(Vec::is_empty) {
@@ -257,7 +247,7 @@ pub(super) fn dispatch(
                             patch["jwtConfiguration"] = merged;
                         }
                         merge(&mut value, &patch);
-                        relations(db, ctx, api_id, kind, id, &value, input)?;
+                        relations(db, ctx, api_id, kind, id, &value, input, zones)?;
                         if kind == "stages" {
                             value["lastUpdatedDate"] = json!(now());
                         }
@@ -320,7 +310,7 @@ fn quick_target(value: &mut Value, target: &Value) -> Result<(), Error> {
     value["apiGatewayManaged"] = json!(true);
     validation::validate("integrations", value)
 }
-fn merge(value: &mut Value, input: &Value) {
+pub(super) fn merge(value: &mut Value, input: &Value) {
     for (k, v) in input.as_object().expect("input object") {
         if k == "tlsConfig" && v["serverNameToVerify"].as_str().is_none_or(str::is_empty) {
             value.as_object_mut().expect("object").remove(k);
@@ -345,10 +335,11 @@ fn relations(
     id: &str,
     value: &Value,
     input: &Value,
+    zones: &[Value],
 ) -> Result<(), Error> {
     validation::validate(kind, value)?;
     if kind == "integrations" && value["connectionType"] == "VPC_LINK" {
-        vpc_links::validate(db, ctx, value)?;
+        vpc_links::validate(db, ctx, value, zones)?;
     }
     if kind == "authorizers" {
         authorizers::configuration(value)?;
@@ -616,4 +607,18 @@ fn reset_authorizers(db: &Connection, api: &str, stage: &str) -> Result<(), Erro
         params![api, stage],
     )?;
     Ok(())
+}
+
+pub(super) fn path(uri: &Uri) -> Result<Vec<String>, Error> {
+    uri.path()
+        .trim_end_matches('/')
+        .split('/')
+        .skip(1)
+        .map(|v| {
+            percent_encoding::percent_decode_str(v)
+                .decode_utf8()
+                .map(|v| v.into_owned())
+                .map_err(|_| invalid("Invalid path"))
+        })
+        .collect::<Result<Vec<_>, _>>()
 }

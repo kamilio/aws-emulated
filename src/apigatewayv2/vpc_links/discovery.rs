@@ -1,17 +1,17 @@
 use super::*;
 use std::net::{IpAddr, SocketAddr};
 
-pub(super) fn discover(
+fn catalog(
     db: &Connection,
     ctx: &Context,
     integration: &Value,
-) -> Result<(String, Value), Error> {
+) -> Result<(String, Value, Value), Error> {
     let (link, vpc) = load(db, ctx, required(integration, "connectionId")?)?;
     if link["vpcLinkStatus"] != "AVAILABLE" {
         return Err(invalid("VPC link is unavailable"));
     }
     let uri = required(integration, "integrationUri")?;
-    let (arn, query) = uri.split_once('?').unwrap_or((uri, ""));
+    let (arn, _) = uri.split_once('?').unwrap_or((uri, ""));
     if !arn.starts_with(&format!(
         "arn:{}:servicediscovery:{}:{}:service/",
         ctx.partition(),
@@ -25,17 +25,49 @@ pub(super) fn discover(
     let service = crate::servicediscovery::service(db, ctx, arn).map_err(|e| invalid(e.message))?;
     let namespace =
         crate::servicediscovery::namespace(db, ctx, required(&service, "NamespaceId")?)?;
+    Ok((vpc, service, namespace))
+}
+
+#[cfg(feature = "discovery")]
+pub(in crate::apigatewayv2) fn zone_request(
+    db: &Connection,
+    ctx: &Context,
+    integration: &Value,
+) -> Result<Option<Value>, Error> {
+    if integration["connectionType"] != "VPC_LINK" || !super::cloud_map(integration) {
+        return Ok(None);
+    }
+    let (_, _, namespace) = catalog(db, ctx, integration)?;
+    if namespace["Type"] != "DNS_PRIVATE"
+        || !crate::servicediscovery::remote::is_remote(db, required(&namespace, "Id")?)?
+    {
+        return Ok(None);
+    }
+    Ok(Some(
+        json!({"NamespaceArn":required(&namespace,"Arn")?,"HostedZoneId":required(&namespace["Properties"]["DnsProperties"],"HostedZoneId")?}),
+    ))
+}
+
+pub(super) fn discover(
+    db: &Connection,
+    ctx: &Context,
+    integration: &Value,
+    zones: &[Value],
+) -> Result<(String, Value), Error> {
+    let (vpc, service, namespace) = catalog(db, ctx, integration)?;
     if namespace["Type"] == "DNS_PRIVATE" {
-        if crate::servicediscovery::remote::is_remote(db, required(&namespace,"Id")?)? {
-            return Err(Error::unsupported("API Gateway private namespaces backed by independent Route 53"));
-        }
         let zone = required(&namespace["Properties"]["DnsProperties"], "HostedZoneId")?;
-        let raw: String = db.query_row(
-            "SELECT internal FROM route53_zones WHERE id=?1",
-            [zone],
-            |r| r.get(0),
-        )?;
-        let data: Value = serde_json::from_str(&raw)?;
+        let data = if crate::servicediscovery::remote::is_remote(db, required(&namespace, "Id")?)? {
+            zones.iter().find(|value| value["NamespaceArn"] == namespace["Arn"] && value["HostedZoneId"] == zone)
+                .cloned().ok_or_else(|| if zones.is_empty() { Error::unsupported("Private namespace requires current associations from discovered Route 53") } else { conflict("Private namespace changed during validation; retry the request") })?
+        } else {
+            let raw: String = db.query_row(
+                "SELECT internal FROM route53_zones WHERE id=?1",
+                [zone],
+                |r| r.get(0),
+            )?;
+            serde_json::from_str(&raw)?
+        };
         if !data["VPCs"].as_array().is_some_and(|values| {
             values
                 .iter()
@@ -44,6 +76,8 @@ pub(super) fn discover(
             return Err(invalid("Cloud Map namespace and VPC link must share a VPC"));
         }
     }
+    let uri = required(integration, "integrationUri")?;
+    let query = uri.split_once('?').map(|(_, query)| query).unwrap_or("");
     let mut parameters = serde_json::Map::new();
     for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
         if parameters.insert(key.into_owned(), json!(value)).is_some() {
@@ -68,8 +102,15 @@ pub(super) async fn target(
     #[cfg(feature = "ecs")] tasks: &std::sync::Arc<crate::ecs::Tasks>,
     ctx: &Context,
     integration: &Value,
+    #[cfg(feature = "discovery")] services: Option<&crate::discovery::Discovery>,
 ) -> Result<String, Error> {
-    let (vpc, discovered) = discover(&*store.lock()?, ctx, integration)?;
+    #[cfg(feature = "discovery")]
+    let zones =
+        super::super::discovered::zones(store, ctx, std::slice::from_ref(integration), services)
+            .await?;
+    #[cfg(not(feature = "discovery"))]
+    let zones = vec![];
+    let (vpc, discovered) = discover(&*store.lock()?, ctx, integration, &zones)?;
     let (ip, port) = discovered["Instances"]
         .as_array()
         .into_iter()

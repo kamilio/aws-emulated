@@ -289,20 +289,7 @@ pub async fn apply(
     services: Option<&crate::discovery::Discovery>,
 ) -> Result<Value, Error> {
     let namespace = required(input, "NamespaceArn")?;
-    let prefix = format!(
-        "arn:{}:servicediscovery:{}:{}:namespace/ns-",
-        ctx.partition(),
-        ctx.region,
-        ctx.account
-    );
-    if namespace
-        .strip_prefix(&prefix)
-        .is_none_or(|v| v.len() != 16 || !v.bytes().all(|b| b.is_ascii_hexdigit()))
-    {
-        return Err(invalid(
-            "Namespace ARN does not belong to this account and region",
-        ));
-    }
+    validate_namespace(ctx, namespace)?;
     let revision = input["Revision"]
         .as_i64()
         .filter(|v| *v > 0)
@@ -415,4 +402,33 @@ pub async fn apply(
     tx.execute("INSERT INTO route53_cloudmap_requests(namespace,revision,request,response,zone) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(namespace) DO UPDATE SET revision=excluded.revision,request=excluded.request,response=excluded.response,zone=excluded.zone",params![namespace,revision,input.to_string(),response.to_string(),zone])?;
     tx.commit()?;
     Ok(response)
+}
+
+#[cfg(feature = "discovery")]
+fn validate_namespace(ctx: &Context, namespace: &str) -> Result<(), Error> {
+    let prefix = format!(
+        "arn:{}:servicediscovery:{}:{}:namespace/ns-",
+        ctx.partition(),
+        ctx.region,
+        ctx.account
+    );
+    if namespace
+        .strip_prefix(&prefix)
+        .is_none_or(|v| v.len() != 16 || !v.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return Err(invalid(
+            "Namespace ARN does not belong to this account and region",
+        ));
+    }
+    Ok(())
+}
+
+/// Read live associations only after verifying the namespace owns this zone.
+#[cfg(feature = "discovery")]
+pub fn get_zone(store: &Store, ctx: &Context, input: &Value) -> Result<Value, Error> {
+    let namespace = required(input, "NamespaceArn")?;
+    validate_namespace(ctx, namespace)?;
+    let zone = required(input, "HostedZoneId")?;
+    let (_, internal) = owned(&*store.lock()?, ctx, zone, namespace)?;
+    Ok(json!({"NamespaceArn":namespace,"HostedZoneId":zone,"VPCs":internal["VPCs"]}))
 }

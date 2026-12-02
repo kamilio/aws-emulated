@@ -42,6 +42,23 @@ pub async fn invoke(
     headers: &HeaderMap,
     body: Bytes,
 ) -> Response {
+    invoke_discovered(store, #[cfg(feature = "ecs")] tasks, #[cfg(feature = "lambda")] runtimes,
+        endpoint, peer, method, uri, headers, body, #[cfg(feature = "discovery")] None).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn invoke_discovered(
+    store: &Store,
+    #[cfg(feature = "ecs")] tasks: &std::sync::Arc<crate::ecs::Tasks>,
+    #[cfg(feature = "lambda")] runtimes: &std::sync::Arc<crate::lambda::Runtimes>,
+    endpoint: &str,
+    peer: SocketAddr,
+    method: &Method,
+    uri: &Uri,
+    headers: &HeaderMap,
+    body: Bytes,
+    #[cfg(feature = "discovery")] services: Option<&crate::discovery::Discovery>,
+) -> Response {
     let id = uuid::Uuid::new_v4().to_string();
     let result = async {
         if body.len()>LIMIT { return Err(failure(StatusCode::PAYLOAD_TOO_LARGE,"Request exceeds 10 MiB")); }
@@ -97,7 +114,7 @@ pub async fn invoke(
             match integration["integrationType"].as_str() {
                 Some("HTTP_PROXY") => {
                     if integration["connectionType"] == "VPC_LINK" {
-                        let target = vpc_links::target(store, #[cfg(feature = "ecs")] tasks, &request.ctx, &integration).await.map_err(|_|gateway())?;
+                        let target = vpc_links::target(store, #[cfg(feature = "ecs")] tasks, &request.ctx, &integration, #[cfg(feature = "discovery")] services).await.map_err(|_|gateway())?;
                         let path = if integration["requestParameters"]["overwrite:path"] == "$request.path" { request.route_path } else { request.raw_path };
                         integration["integrationUri"] = json!(format!("{target}{path}"));
                     }

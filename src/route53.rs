@@ -6,7 +6,7 @@ mod discovered;
 #[cfg(feature = "discovery")]
 pub use discovered::handle as handle_discovered;
 #[cfg(feature = "discovery")]
-pub use cloudmap::apply as apply_cloudmap;
+pub use cloudmap::{apply as apply_cloudmap, get_zone as get_cloudmap_zone};
 pub mod dns;
 use crate::{Context, Error, Store};
 use axum::{

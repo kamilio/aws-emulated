@@ -1479,7 +1479,7 @@ async fn dispatch(
         || floci_api == Some(true)
         || cfg!(not(feature = "apigateway")) && floci_api.is_some()
     {
-        return aws_mock::apigatewayv2::invoke(
+        return aws_mock::apigatewayv2::invoke_discovered(
             &app.store,
             #[cfg(feature = "ecs")]
             &app.tasks,
@@ -1491,6 +1491,7 @@ async fn dispatch(
             &uri,
             &headers,
             body,
+            app.services.as_ref(),
         )
         .await;
     }
@@ -1545,7 +1546,7 @@ async fn dispatch(
     }
     #[cfg(feature = "apigatewayv2")]
     if aws_mock::apigatewayv2::is_request(&uri, &headers) {
-        return aws_mock::apigatewayv2::handle(&app.store, &context, &method, &uri, &headers, body);
+        return aws_mock::apigatewayv2::handle_discovered(&app.store, &context, &method, &uri, &headers, body, app.services.as_ref()).await;
     }
     #[cfg(feature = "servicediscovery")]
     if aws_mock::servicediscovery::is_request(&uri, &headers) {
@@ -1769,6 +1770,8 @@ async fn dispatch(
         "AwsEmulatedLambda" => aws_mock::lambda::service_log_subscription(&app.store, &context, &request.action, &request.input),
         #[cfg(feature = "firehose")]
         "AwsEmulatedFirehose" => aws_mock::firehose::service_msk_logs(&app.store, &context, &request.action, &request.input),
+        #[cfg(feature = "route53")]
+        "AwsEmulatedRoute53" if request.action == "GetCloudMapZone" => aws_mock::route53::get_cloudmap_zone(&app.store, &context, &request.input),
         #[cfg(feature = "route53")]
         "AwsEmulatedRoute53" if request.action == "ApplyCloudMap" => aws_mock::route53::apply_cloudmap(&app.store, &context, &request.input, app.services.as_ref()).await,
         #[cfg(feature = "kinesis")]

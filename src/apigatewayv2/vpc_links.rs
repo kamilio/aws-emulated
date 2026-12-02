@@ -1,6 +1,6 @@
 use super::*;
 #[cfg(feature = "servicediscovery")]
-mod discovery;
+pub(super) mod discovery;
 
 pub(super) fn load(db: &Connection, ctx: &Context, id: &str) -> Result<(Value, String), Error> {
     let row: Option<(String, String)> = db.query_row(
@@ -168,11 +168,16 @@ fn cloud_map(integration: &Value) -> bool {
         .as_str()
         .is_some_and(|uri| uri.split(':').nth(2) == Some("servicediscovery"))
 }
-pub(super) fn validate(db: &Connection, ctx: &Context, integration: &Value) -> Result<(), Error> {
+pub(super) fn validate(
+    db: &Connection,
+    ctx: &Context,
+    integration: &Value,
+    _zones: &[Value],
+) -> Result<(), Error> {
     if cloud_map(integration) {
         #[cfg(feature = "servicediscovery")]
         {
-            return discovery::discover(db, ctx, integration).map(|_| ());
+            return discovery::discover(db, ctx, integration, _zones).map(|_| ());
         }
         #[cfg(not(feature = "servicediscovery"))]
         {
@@ -188,6 +193,7 @@ pub(super) async fn target(
     #[cfg(feature = "ecs")] _tasks: &std::sync::Arc<crate::ecs::Tasks>,
     ctx: &Context,
     integration: &Value,
+    #[cfg(feature = "discovery")] _services: Option<&crate::discovery::Discovery>,
 ) -> Result<String, Error> {
     if cloud_map(integration) {
         #[cfg(feature = "servicediscovery")]
@@ -198,6 +204,8 @@ pub(super) async fn target(
                 _tasks,
                 ctx,
                 integration,
+                #[cfg(feature = "discovery")]
+                _services,
             )
             .await;
         }
