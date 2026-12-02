@@ -1,6 +1,10 @@
 //! Persistent local STS role, session, and federation credentials.
 #[cfg(feature = "sts")]
 mod web_identity;
+#[cfg(all(feature = "sts", feature = "discovery"))]
+mod discovered;
+#[cfg(all(feature = "sts", feature = "discovery"))]
+pub use discovered::handle as handle_discovered;
 use crate::{Context, Error, Store};
 use axum::http::StatusCode;
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -12,6 +16,16 @@ pub use web_identity::assume_role_with_web_identity;
 
 /// Handle an STS Query action using locally resolved caller credentials.
 pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
+    handle_inner(store, ctx, action, input, None)
+}
+
+fn handle_inner(
+    store: &Store,
+    ctx: &Context,
+    action: &str,
+    input: &Value,
+    discovered_role: Option<&Value>,
+) -> Result<Value, Error> {
     let identity=ctx.identity.clone().unwrap_or_else(||json!({"Account":ctx.account,"Arn":format!("arn:{}:iam::{}:root",ctx.partition(),ctx.account),"UserId":ctx.account}));
     if action == "GetCallerIdentity" {
         return Ok(identity);
@@ -59,7 +73,18 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                 return Err(denied("Federation credentials cannot assume roles"));
             }
             let role_arn = required(input, "RoleArn")?;
-            let role = role(&tx, ctx.partition(), role_arn)?;
+            let role = if let Some(role) = discovered_role {
+                role.clone()
+            } else {
+                #[cfg(feature = "sts")]
+                if remote_role(&tx, role_arn)? {
+                    return Err(Error::new(
+                        "ServiceDisabled",
+                        "This role requires IAM service discovery",
+                    ));
+                }
+                role(&tx, ctx.partition(), role_arn)?
+            };
             let name = required(input, "RoleSessionName")?;
             valid_name(name, 64)?;
             let duration = duration(input, 3600, 43200)?;
@@ -241,6 +266,14 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
         }
         _ => unreachable!(),
     };
+    #[cfg(feature = "sts")]
+    if discovered_role.is_some() {
+        // Binding and credentials commit together. Store no IAM role snapshots.
+        tx.execute(
+            "INSERT OR IGNORE INTO sts_remote_roles(arn) VALUES(?1)",
+            [required(input, "RoleArn")?],
+        )?;
+    }
     result["Credentials"] = issue(&tx, &mut session, duration)?;
     tx.commit()?;
     Ok(result)
@@ -337,7 +370,16 @@ pub(crate) fn service_credentials(
     issue(db, &mut session, 21600)
 }
 
-pub(crate) fn role(db: &Connection, partition: &str, arn: &str) -> Result<Value, Error> {
+#[cfg(feature = "sts")]
+fn remote_role(db: &Connection, arn: &str) -> Result<bool, Error> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sts_remote_roles WHERE arn=?1)",
+        [arn],
+        |row| row.get(0),
+    )?)
+}
+
+fn role_name<'a>(partition: &str, arn: &'a str) -> Result<(&'a str, &'a str), Error> {
     let fields: Vec<_> = arn.splitn(6, ':').collect();
     if fields.len() != 6
         || fields[0] != "arn"
@@ -350,13 +392,18 @@ pub(crate) fn role(db: &Connection, partition: &str, arn: &str) -> Result<Value,
     {
         return Err(invalid("Invalid RoleArn"));
     }
+    Ok((fields[4], fields[5].rsplit('/').next().expect("role name")))
+}
+
+pub(crate) fn role(db: &Connection, partition: &str, arn: &str) -> Result<Value, Error> {
+    let (account, name) = role_name(partition, arn)?;
     let exists: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='iam_resources')",
         [],
         |row| row.get(0),
     )?;
     let document: Option<String> = if exists {
-        db.query_row("SELECT document FROM iam_resources WHERE account=?1 AND partition=?2 AND kind='Role' AND name=?3",params![fields[4],partition,fields[5].rsplit('/').next().expect("role name")],|row|row.get(0)).optional()?
+        db.query_row("SELECT document FROM iam_resources WHERE account=?1 AND partition=?2 AND kind='Role' AND name=?3",params![account,partition,name],|row|row.get(0)).optional()?
     } else {
         None
     };

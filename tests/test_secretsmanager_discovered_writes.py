@@ -10,6 +10,7 @@ import subprocess
 import threading
 import time
 import uuid
+from urllib.parse import parse_qs
 
 import pytest
 import requests
@@ -38,7 +39,8 @@ def delayed_kms(services, tmp_path, endpoint, action='Encrypt', service='kms'):
             with requests.Session() as http:
                 http.trust_env = False
                 response = http.post(endpoint, data=body, headers={k:v for k,v in self.headers.items() if k.lower()!='host'}, timeout=5)
-            if self.headers.get('x-amz-target','').endswith('.'+action) and not accepted.is_set():
+            query_action = parse_qs(body.decode()).get('Action', [None])[0] if self.headers.get('content-type', '').startswith('application/x-www-form-urlencoded') else None
+            if (self.headers.get('x-amz-target','').endswith('.'+action) or query_action == action) and not accepted.is_set():
                 accepted.set(); release.wait(10)
             try:
                 self.send_response(response.status_code)

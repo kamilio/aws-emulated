@@ -1744,7 +1744,7 @@ async fn dispatch(
             sts::assume_role_with_web_identity(&app.store, &context, &request.input).await
         }
         #[cfg(feature = "sts")]
-        "sts" => sts::handle(&app.store, &context, &request.action, &request.input),
+        "sts" => sts::handle_discovered(&app.store, &context, &request.action, &request.input, app.services.as_ref()).await,
         _ => Err(protocol::Error::unsupported(&request.action)),
     };
     respond(result)
