@@ -1,0 +1,462 @@
+use super::*;
+use std::sync::{Arc, Weak};
+mod query;
+use query::{Query, Results, Row};
+const RETENTION: i64 = 7 * 86400000;
+
+pub(super) fn handle(
+    db: &Connection,
+    ctx: &Context,
+    action: &str,
+    input: &Value,
+) -> Result<Value, Error> {
+    expire(db)?;
+    match action {
+        "StartQuery" => start(db, ctx, input),
+        "GetQueryResults" => results(db, ctx, input),
+        "StopQuery" => {
+            let id = query_id(input)?;
+            let status = status(db, ctx, id)?;
+            if !matches!(status.as_str(), "Scheduled" | "Running") {
+                return Err(invalid("The query you are trying to stop is not running"));
+            }
+            db.execute(
+                "UPDATE logs_queries SET status='Cancelled' WHERE id=?1",
+                [id],
+            )?;
+            Ok(json!({"success":true}))
+        }
+        "DescribeQueries" => describe(db, ctx, input),
+        "GetLogRecord" => record(db, ctx, input),
+        _ => Err(Error::unsupported(action)),
+    }
+}
+fn expire(db: &Connection) -> Result<(), Error> {
+    db.execute("DELETE FROM logs_queries WHERE expires<?1", [now()])?;
+    Ok(())
+}
+fn query_id(input: &Value) -> Result<&str, Error> {
+    let id = required(input, "queryId")?;
+    if id.len() > 256 {
+        return Err(invalid("Invalid queryId"));
+    }
+    Ok(id)
+}
+fn missing() -> Error {
+    Error::new(
+        "ResourceNotFoundException",
+        "The specified query or log record does not exist",
+    )
+}
+fn status(db: &Connection, ctx: &Context, id: &str) -> Result<String, Error> {
+    db.query_row(
+        "SELECT status FROM logs_queries WHERE id=?1 AND account=?2 AND region=?3",
+        params![id, ctx.account, ctx.region],
+        |r| r.get(0),
+    )
+    .optional()?
+    .ok_or_else(missing)
+}
+fn language(input: &Value) -> Result<Option<&str>, Error> {
+    let language = optional(input, "queryLanguage")?;
+    if language.is_some_and(|v| !matches!(v, "CWLI" | "SQL" | "PPL")) {
+        return Err(invalid("Invalid queryLanguage"));
+    }
+    Ok(language)
+}
+fn start(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
+    if language(input)?.is_some_and(|v| v != "CWLI") {
+        return Err(Error::unsupported("SQL/PPL Logs Insights execution"));
+    }
+    let source =
+        optional(input, "queryString")?.ok_or_else(|| invalid("queryString is required"))?;
+    if source.chars().count() > 10000 {
+        return Err(invalid("queryString must contain at most 10000 characters"));
+    }
+    let time = |field| {
+        input[field]
+            .as_i64()
+            .filter(|v| *v >= 0)
+            .and_then(|v| v.checked_mul(1000))
+            .ok_or_else(|| invalid(format!("Invalid {field}")))
+    };
+    let start = time("startTime")?;
+    let end = time("endTime")?;
+    if end < start {
+        return Err(invalid("endTime must not precede startTime"));
+    }
+    let limit = if input.get("limit").is_some() {
+        limit(input, 100000)?
+    } else {
+        10000
+    };
+    let selectors: Vec<_> = ["logGroupName", "logGroupNames", "logGroupIdentifiers"]
+        .into_iter()
+        .filter(|field| input.get(*field).is_some())
+        .collect();
+    if selectors.len() != 1 {
+        return Err(invalid(
+            "Specify exactly one logGroupName, logGroupNames or logGroupIdentifiers",
+        ));
+    }
+    let selector = selectors[0];
+    let names: Vec<_> = if selector == "logGroupName" {
+        vec![required(input, selector)?]
+    } else {
+        input[selector]
+            .as_array()
+            .ok_or_else(|| invalid("Log group selectors must be arrays"))?
+            .iter()
+            .map(|v| {
+                v.as_str()
+                    .ok_or_else(|| invalid("Invalid log group selector"))
+            })
+            .collect::<Result<_, _>>()?
+    };
+    if names.is_empty() || names.len() > 50 {
+        return Err(invalid("Specify between 1 and 50 log groups"));
+    }
+    let mut ids = Vec::new();
+    let mut groups = Vec::new();
+    for name in names {
+        if name.is_empty() || name.trim().is_empty() {
+            return Err(invalid("Invalid log group selector"));
+        }
+        let name = if selector == "logGroupIdentifiers" && name.starts_with("arn:") {
+            name.strip_suffix(':').unwrap_or(name)
+        } else {
+            name
+        };
+        if !name.starts_with("arn:") {
+            valid_group(name)?;
+        }
+        let (id, document) = group(db, ctx, name)?;
+        if !ids.contains(&id) {
+            ids.push(id);
+            groups.push(document["logGroupName"].clone());
+        }
+    }
+    let active: i64 = db.query_row("SELECT COUNT(*) FROM logs_queries WHERE account=?1 AND region=?2 AND status IN ('Scheduled','Running')", params![ctx.account,ctx.region], |r|r.get(0))?;
+    if active >= 100 {
+        return Err(Error::new(
+            "LimitExceededException",
+            "At most 100 queries may be active per account and region",
+        ));
+    }
+    let maximum: i64 = db.query_row("SELECT COALESCE(MAX(id),0) FROM logs_events", [], |r| {
+        r.get(0)
+    })?;
+    let request = json!({"queryString":source,"logGroupNames":groups,"groups":ids,"start":start,"end":end,"limit":limit,"maximum":maximum});
+    let id = uuid::Uuid::new_v4().to_string();
+    db.execute("INSERT INTO logs_queries(id,account,region,created,expires,status,request,statistics) VALUES(?1,?2,?3,?4,?5,'Scheduled',?6,?7)",
+        params![id,ctx.account,ctx.region,now(),now()+RETENTION,request.to_string(),statistics(0,0,0).to_string()])?;
+    Ok(json!({"queryId":id}))
+}
+fn statistics(matched: usize, scanned: u64, bytes: u64) -> Value {
+    json!({"recordsMatched":matched,"recordsScanned":scanned,"bytesScanned":bytes})
+}
+fn page_scope(ctx: &Context, action: &str, input: &Value) -> Value {
+    let mut filters = input.clone();
+    for key in ["maxResults", "maxItems"] {
+        filters.as_object_mut().expect("input").remove(key);
+    }
+    scope(ctx, action, &filters, "")
+}
+fn results(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
+    let id = query_id(input)?;
+    let status = status(db, ctx, id)?;
+    let max = input
+        .get("maxItems")
+        .map(|v| {
+            v.as_u64()
+                .filter(|v| *v <= 10000)
+                .ok_or_else(|| invalid("Invalid maxItems"))
+        })
+        .transpose()?
+        .unwrap_or(10000) as usize;
+    let scope = page_scope(ctx, "GetQueryResults", input);
+    let cursor = token(input, &scope)?;
+    let start = match cursor {
+        None => 0,
+        Some(cursor) => cursor["position"]
+            .as_u64()
+            .filter(|v| *v <= 100000)
+            .ok_or_else(|| invalid("Invalid nextToken"))?,
+    };
+    let stats: String = db.query_row(
+        "SELECT statistics FROM logs_queries WHERE id=?1",
+        [id],
+        |r| r.get(0),
+    )?;
+    let mut response = json!({"status":status,"queryLanguage":"CWLI","statistics":serde_json::from_str::<Value>(&stats)?,"results":[]});
+    if status == "Complete" {
+        let mut statement = db.prepare("SELECT document FROM logs_query_results WHERE query_id=?1 AND position>=?2 ORDER BY position LIMIT ?3")?;
+        let rows = statement.query_map(params![id, start as i64, (max + 1) as i64], |r| {
+            r.get::<_, String>(0)
+        })?;
+        let mut values = Vec::new();
+        for row in rows {
+            values.push(serde_json::from_str::<Value>(&row?)?);
+        }
+        if values.len() > max {
+            values.truncate(max);
+            response["nextToken"] = json!(encode(&scope, json!({"position":start+max as u64})));
+        }
+        response["results"] = json!(values);
+    } else if start != 0 {
+        return Err(invalid("Query results are not available"));
+    }
+    Ok(response)
+}
+fn describe(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
+    let language = language(input)?;
+    let selected = optional(input, "logGroupName")?;
+    if let Some(name) = selected {
+        valid_group(name)?;
+    }
+    let status = optional(input, "status")?;
+    if status.is_some_and(|v| {
+        !matches!(
+            v,
+            "Scheduled" | "Running" | "Complete" | "Failed" | "Cancelled" | "Timeout" | "Unknown"
+        )
+    }) {
+        return Err(invalid("Invalid status"));
+    }
+    let max = input
+        .get("maxResults")
+        .map(|v| {
+            v.as_u64()
+                .filter(|v| (1..=1000).contains(v))
+                .ok_or_else(|| invalid("Invalid maxResults"))
+        })
+        .transpose()?
+        .unwrap_or(1000) as usize;
+    let scope = page_scope(ctx, "DescribeQueries", input);
+    let cursor = token(input, &scope)?;
+    let (created, id) = match &cursor {
+        None => (i64::MAX, ""),
+        Some(value) => (
+            value["created"]
+                .as_i64()
+                .ok_or_else(|| invalid("Invalid nextToken"))?,
+            required(value, "id")?,
+        ),
+    };
+    let mut statement = db.prepare("SELECT id,created,status,request FROM logs_queries WHERE account=?1 AND region=?2 AND (created<?3 OR (created=?3 AND id<?4)) AND (?5 IS NULL OR status=?5) ORDER BY created DESC,id DESC")?;
+    let rows = statement.query_map(params![ctx.account, ctx.region, created, id, status], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, i64>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+        ))
+    })?;
+    let mut values = Vec::new();
+    let mut last = Value::Null;
+    let mut next = None;
+    for row in rows {
+        let (id, created, status, request) = row?;
+        let request: Value = serde_json::from_str(&request)?;
+        let groups = request["logGroupNames"]
+            .as_array()
+            .ok_or_else(|| Error::internal("Invalid saved query groups"))?;
+        if language.is_some_and(|v| v != "CWLI")
+            || selected.is_some_and(|v| !groups.iter().any(|group| group == v))
+        {
+            continue;
+        }
+        if values.len() == max {
+            next = Some(encode(&scope, last));
+            break;
+        }
+        let mut value = json!({"queryId":id,"queryString":request["queryString"],"status":status,"createTime":created/1000,"queryLanguage":"CWLI"});
+        if groups.len() == 1 {
+            value["logGroupName"] = groups[0].clone();
+        }
+        values.push(value);
+        last = json!({"id":id,"created":created});
+    }
+    let mut response = json!({"queries":values});
+    if let Some(next) = next {
+        response["nextToken"] = json!(next);
+    }
+    Ok(response)
+}
+fn record(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
+    boolean(input, "unmask", false)?;
+    let pointer = required(input, "logRecordPointer")?;
+    let pointer: (String, i64) = serde_json::from_slice(
+        &URL_SAFE_NO_PAD
+            .decode(pointer)
+            .map_err(|_| invalid("Invalid logRecordPointer"))?,
+    )
+    .map_err(|_| invalid("Invalid logRecordPointer"))?;
+    let row = db.query_row("SELECT e.id,e.stream_id,e.timestamp,e.ingested,e.message,g.name,s.name,g.account FROM logs_events e JOIN logs_streams s ON s.id=e.stream_id JOIN logs_groups g ON g.id=s.group_id WHERE e.id=?1 AND e.stream_id=?2 AND g.account=?3 AND g.region=?4",
+        params![pointer.1,pointer.0,ctx.account,ctx.region], read_row).optional()?.ok_or_else(missing)?;
+    Ok(json!({"logRecord":row.record()}))
+}
+fn read_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
+    Ok(Row {
+        id: r.get(0)?,
+        stream_id: r.get(1)?,
+        timestamp: r.get(2)?,
+        ingested: r.get(3)?,
+        message: r.get(4)?,
+        group: r.get(5)?,
+        stream: r.get(6)?,
+        account: r.get(7)?,
+    })
+}
+
+/// Start one Insights worker per store, inside a Tokio runtime. The CLI and Logs router
+/// start this automatically. Direct `handle`/`dispatch` users must keep this worker running.
+/// Aborting it leaves unfinished work durable for the next worker; it does not own the store.
+pub fn start_worker(store: &Arc<Store>) -> tokio::task::JoinHandle<()> {
+    let store = Arc::downgrade(store);
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_millis(100));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            interval.tick().await;
+            if store.strong_count() == 0 {
+                break;
+            }
+            if let Err(error) = tick(&store).await {
+                tracing::warn!(%error,"Logs Insights query will retry");
+            }
+        }
+    })
+}
+async fn tick(store: &Weak<Store>) -> Result<(), Error> {
+    let pending = {
+        let Some(store) = store.upgrade() else {
+            return Ok(());
+        };
+        let mut db = store.lock()?;
+        let tx = db.transaction()?;
+        expire(&tx)?;
+        let pending: Option<(String,String)> = tx.query_row("SELECT id,request FROM logs_queries WHERE status IN ('Scheduled','Running') ORDER BY created,id LIMIT 1",[],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+        if let Some((id, _)) = &pending {
+            tx.execute(
+                "UPDATE logs_queries SET status='Running',started=COALESCE(started,?2) WHERE id=?1",
+                params![id, now()],
+            )?;
+        }
+        tx.commit()?;
+        pending
+    };
+    let Some((id, request)) = pending else {
+        return Ok(());
+    };
+    let request: Value = serde_json::from_str(&request)?;
+    let query = Query::parse(
+        request["queryString"]
+            .as_str()
+            .ok_or_else(|| Error::internal("Invalid saved query string"))?,
+        request["limit"].as_u64().unwrap_or(10000) as usize,
+    );
+    if let Err(reason) = &query {
+        return finish(store, &id, "Failed", Vec::new(), 0, 0, Some(reason));
+    }
+    let query = query.expect("checked parser result");
+    let mut results = Results::default();
+    let mut position = 0i64;
+    let mut scanned = 0u64;
+    let mut bytes = 0u64;
+    loop {
+        let batch = {
+            let Some(owner) = store.upgrade() else {
+                return Ok(());
+            };
+            let db = owner.lock()?;
+            let state: Option<(String, i64)> = db
+                .query_row(
+                    "SELECT status,started FROM logs_queries WHERE id=?1",
+                    [&id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let Some((status, started)) = state else {
+                return Ok(());
+            };
+            if status != "Running" {
+                return Ok(());
+            }
+            if now() - started >= 3600000 {
+                drop(db);
+                drop(owner);
+                return finish(store, &id, "Timeout", Vec::new(), scanned, bytes, None);
+            }
+            // Walk a bounded primary-key range. Filtering before LIMIT lets SQLite repeatedly
+            // sort every remaining matching event, holding the store lock during that work.
+            // Unselected events advance the cursor without loading their message into Rust.
+            let mut statement = db.prepare("SELECT e.id,e.stream_id,e.timestamp,e.ingested,CASE WHEN s.group_id IN (SELECT value FROM json_each(?1)) AND e.timestamp>=?4 AND e.timestamp<=?5 AND (json_extract(g.document,'$.retentionInDays') IS NULL OR e.timestamp>=?6-json_extract(g.document,'$.retentionInDays')*86400000) THEN e.message END,g.name,s.name,g.account FROM logs_events e CROSS JOIN logs_streams s ON s.id=e.stream_id CROSS JOIN logs_groups g ON g.id=s.group_id WHERE e.id>?2 AND e.id<=?3 ORDER BY e.id LIMIT 256")?;
+            let rows = statement.query_map(
+                params![
+                    request["groups"].to_string(),
+                    position,
+                    request["maximum"].as_i64(),
+                    request["start"].as_i64(),
+                    request["end"].as_i64(),
+                    now()
+                ],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        if matches!(r.get_ref(4)?, rusqlite::types::ValueRef::Null) {
+                            None
+                        } else {
+                            Some(read_row(r)?)
+                        },
+                    ))
+                },
+            )?;
+            let mut batch = Vec::new();
+            let mut size = 0usize;
+            for row in rows {
+                let row = row?;
+                size += row.1.as_ref().map_or(0, |row| row.message.len());
+                batch.push(row);
+                if size >= 1024 * 1024 {
+                    break;
+                }
+            }
+            batch
+        };
+        if batch.is_empty() {
+            break;
+        }
+        for (id, row) in batch {
+            position = id;
+            let Some(row) = row else { continue };
+            scanned += 1;
+            bytes += row.message.len() as u64;
+            query.consider(row, &mut results);
+        }
+        tokio::task::yield_now().await;
+    }
+    finish(store, &id, "Complete", results.rows(), scanned, bytes, None)
+}
+fn finish(
+    store: &Weak<Store>,
+    id: &str,
+    status: &str,
+    rows: Vec<Vec<Value>>,
+    scanned: u64,
+    bytes: u64,
+    failure: Option<&str>,
+) -> Result<(), Error> {
+    let Some(store) = store.upgrade() else {
+        return Ok(());
+    };
+    let mut db = store.lock()?;
+    let tx = db.transaction()?;
+    if tx.execute("UPDATE logs_queries SET status=?2,statistics=?3,error=?4,expires=?5 WHERE id=?1 AND status='Running'",
+        params![id,status,statistics(rows.len(),scanned,bytes).to_string(),failure,now()+RETENTION])?!=0 {
+        let mut statement = tx.prepare("INSERT INTO logs_query_results(query_id,position,document) VALUES(?1,?2,?3)")?;
+        for (position,row) in rows.into_iter().enumerate() { statement.execute(params![id,position as i64,serde_json::to_string(&row)?])?; }
+    }
+    tx.commit()?;
+    Ok(())
+}

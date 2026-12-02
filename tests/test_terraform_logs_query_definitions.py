@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 from test_logs import client
+from test_logs_insights import put, start, wait, rows
 
 
 @pytest.mark.parametrize('version', ['6.74.0', '5.100.0'])
@@ -32,6 +33,10 @@ def test_terraform_query_definition_lifecycle(emulator, tmp_path, monkeypatch, v
     saved = api.describe_query_definitions()['queryDefinitions'][0]
     assert saved['queryDefinitionId'] == identifier and saved['name'] == 'Application/one'
     assert saved['logGroupNames'] == ['/local/query-definition']
+    api.create_log_stream(logGroupName='/local/query-definition',logStreamName='app')
+    put(api,'/local/query-definition',[{'revision':'one','message':'first'},{'revision':'other'}])
+    first_query=start(api,'/local/query-definition',saved['queryString'])
+    assert [json.loads(v['@message'])['message'] for v in rows(wait(api,first_query))]==['first']
     resource = 'aws_cloudwatch_query_definition.app'
     subprocess.run([terraform, 'state', 'rm', resource], cwd=work, capture_output=True, check=True)
     import_id = 'arn:aws:logs:us-east-1:000000000000:query-definition:'+identifier if version == '5.100.0' else identifier
@@ -41,8 +46,12 @@ def test_terraform_query_definition_lifecycle(emulator, tmp_path, monkeypatch, v
     updated = api.describe_query_definitions()['queryDefinitions'][0]
     assert updated['queryDefinitionId'] == identifier and updated['name'] == 'Application/two'
     assert "revision = 'two'" in updated['queryString']
+    put(api,'/local/query-definition',[{'revision':'two','message':'updated'}])
+    updated_query=start(api,'/local/query-definition',updated['queryString'])
+    assert [json.loads(v['@message'])['message'] for v in rows(wait(api,updated_query))]==['updated']
     process.kill(); process.wait(timeout=10); emulator()
     assert api.describe_query_definitions()['queryDefinitions'] == [updated]
+    assert [json.loads(v['@message'])['message'] for v in rows(wait(api,updated_query))]==['updated']
     assert 'No changes' in run('plan', '-detailed-exitcode')
     run('destroy', '-auto-approve')
     assert api.describe_query_definitions()['queryDefinitions'] == []

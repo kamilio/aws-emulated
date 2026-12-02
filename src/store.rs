@@ -432,6 +432,18 @@ impl Store {
                 tags TEXT NOT NULL,
                 UNIQUE(account,region,name)
             );
+            CREATE TABLE IF NOT EXISTS logs_queries (
+                id TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,
+                created INTEGER NOT NULL,started INTEGER,expires INTEGER NOT NULL,
+                status TEXT NOT NULL,request TEXT NOT NULL,statistics TEXT NOT NULL,error TEXT
+            );
+            CREATE INDEX IF NOT EXISTS logs_query_scope ON logs_queries(account,region,created,id);
+            CREATE INDEX IF NOT EXISTS logs_query_pending ON logs_queries(created,id) WHERE status IN ('Scheduled','Running');
+            CREATE INDEX IF NOT EXISTS logs_query_expiration ON logs_queries(expires);
+            CREATE TABLE IF NOT EXISTS logs_query_results (
+                query_id TEXT NOT NULL REFERENCES logs_queries(id) ON DELETE CASCADE,
+                position INTEGER NOT NULL,document TEXT NOT NULL,PRIMARY KEY(query_id,position)
+            );
             CREATE TABLE IF NOT EXISTS logs_query_definitions (
                 id TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,document TEXT NOT NULL
             );

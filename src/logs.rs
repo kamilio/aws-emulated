@@ -6,16 +6,18 @@ use serde_json::{Value, json};
 mod definitions;
 mod events;
 mod filter;
+mod insights;
 mod metrics;
 pub use crate::native_logs::read_output;
 #[cfg(any(feature = "ec2", feature = "rds", feature = "elasticache"))]
 pub use crate::native_logs::reclaim_output;
+pub use insights::start_worker as start_query_worker;
 mod subscriptions;
-pub use subscriptions::tick as deliver_subscriptions;
-#[cfg(feature = "discovery")]
-pub use subscriptions::deliver_discovered as deliver_subscriptions_discovered;
 #[cfg(feature = "discovery")]
 pub use metrics::publish_discovered as publish_metrics_discovered;
+#[cfg(feature = "discovery")]
+pub use subscriptions::deliver_discovered as deliver_subscriptions_discovered;
+pub use subscriptions::tick as deliver_subscriptions;
 
 /// Handle Logs requests with separately running destinations.
 #[cfg(feature = "discovery")]
@@ -47,48 +49,60 @@ pub fn router(
         response::IntoResponse,
     };
     let store = std::sync::Arc::new(Store::open(data.as_ref())?);
+    let queries = std::sync::Arc::new(std::sync::Once::new());
+    if tokio::runtime::Handle::try_current().is_ok() {
+        queries.call_once(|| {
+            start_query_worker(&store);
+        });
+    }
     #[cfg(feature = "cloudwatch")]
     publish_metrics(&store)?;
     Ok(axum::Router::new()
         .fallback(
-            |State(store): State<std::sync::Arc<Store>>,
-             method: Method,
-             uri: Uri,
-             headers: HeaderMap,
-             body: Bytes| async move {
-                let result = (|| {
-                    if method != Method::POST {
-                        return Err(Error::unsupported("Logs HTTP method"));
-                    }
-                    let action = headers
-                        .get("x-amz-target")
-                        .and_then(|v| v.to_str().ok())
-                        .and_then(|v| {
-                            v.strip_prefix("Logs_20140328.")
-                                .or_else(|| v.strip_prefix("Logs."))
-                        })
-                        .ok_or_else(|| invalid("Missing Logs action"))?;
-                    let input: Value = serde_json::from_slice(&body)?;
-                    let mut ctx = Context::from_request(&headers, &uri, "");
-                    ctx.resolve_credentials(&store, &headers, &uri)?;
-                    handle(&store, &ctx, action, &input)
-                })();
-                let mut response = match result {
-                    Ok(value) => axum::Json(value).into_response(),
-                    Err(error) => error.json_response(),
-                };
-                response.headers_mut().insert(
-                    "content-type",
-                    "application/x-amz-json-1.1".parse().expect("content type"),
-                );
-                response.headers_mut().insert(
-                    "x-amzn-requestid",
-                    uuid::Uuid::new_v4()
-                        .to_string()
-                        .parse()
-                        .expect("request ID"),
-                );
-                response
+            move |State(store): State<std::sync::Arc<Store>>,
+                  method: Method,
+                  uri: Uri,
+                  headers: HeaderMap,
+                  body: Bytes| {
+                let queries = queries.clone();
+                async move {
+                    queries.call_once(|| {
+                        start_query_worker(&store);
+                    });
+                    let result = (|| {
+                        if method != Method::POST {
+                            return Err(Error::unsupported("Logs HTTP method"));
+                        }
+                        let action = headers
+                            .get("x-amz-target")
+                            .and_then(|v| v.to_str().ok())
+                            .and_then(|v| {
+                                v.strip_prefix("Logs_20140328.")
+                                    .or_else(|| v.strip_prefix("Logs."))
+                            })
+                            .ok_or_else(|| invalid("Missing Logs action"))?;
+                        let input: Value = serde_json::from_slice(&body)?;
+                        let mut ctx = Context::from_request(&headers, &uri, "");
+                        ctx.resolve_credentials(&store, &headers, &uri)?;
+                        handle(&store, &ctx, action, &input)
+                    })();
+                    let mut response = match result {
+                        Ok(value) => axum::Json(value).into_response(),
+                        Err(error) => error.json_response(),
+                    };
+                    response.headers_mut().insert(
+                        "content-type",
+                        "application/x-amz-json-1.1".parse().expect("content type"),
+                    );
+                    response.headers_mut().insert(
+                        "x-amzn-requestid",
+                        uuid::Uuid::new_v4()
+                            .to_string()
+                            .parse()
+                            .expect("request ID"),
+                    );
+                    response
+                }
             },
         )
         .layer(DefaultBodyLimit::max(8 * 1024 * 1024))
@@ -290,6 +304,9 @@ pub fn dispatch(
         }
         "PutSubscriptionFilter" | "DescribeSubscriptionFilters" | "DeleteSubscriptionFilter" => {
             subscriptions::handle(db, ctx, action, input)?
+        }
+        "StartQuery" | "GetQueryResults" | "StopQuery" | "DescribeQueries" | "GetLogRecord" => {
+            insights::handle(db, ctx, action, input)?
         }
         "PutQueryDefinition" | "DescribeQueryDefinitions" | "DeleteQueryDefinition" => {
             definitions::handle(db, ctx, action, input)?

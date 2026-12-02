@@ -568,6 +568,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         })
     };
     #[cfg(feature = "logs")]
+    let log_queries = aws_mock::logs::start_query_worker(&app.store);
+    #[cfg(feature = "logs")]
     let log_subscriptions = {
         let app = Arc::downgrade(&app);
         tokio::spawn(async move {
@@ -1160,6 +1162,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     #[cfg(feature = "logs")]
     {
+        log_queries.abort();
+        let _ = log_queries.await;
         log_metrics.abort();
         let _ = log_metrics.await;
         log_subscriptions.abort();
