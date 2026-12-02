@@ -557,14 +557,14 @@ async fn serve(
                     "No registered targets",
                 ));
             }
-            #[cfg(feature = "cloudwatch")]
             if group["TargetType"] != "lambda"
-                && let Err(error) = aws_mock::elbv2_catalog::metrics::record(
+                && let Err(error) = aws_mock::elbv2_catalog::metrics::record_bound(
                     &app.store,
                     &endpoint.ctx,
                     required(&listener, "LoadBalancerArn")?,
                     required(&group, "TargetGroupArn")?,
                     candidates.len(),
+                    app.services.is_some(),
                 )
             {
                 // A metric-store failure must not prevent client traffic from reaching a target.
@@ -1079,23 +1079,11 @@ async fn probe(app: &Arc<App>, job: Probe) -> Result<(), Error> {
 pub(crate) async fn monitor(app: Weak<App>) {
     let mut interval = tokio::time::interval(Duration::from_millis(200));
     let mut tasks = tokio::task::JoinSet::new();
-    #[cfg(feature = "cloudwatch")]
-    let mut metric_check = -1;
     loop {
         tokio::select! {_=interval.tick()=>{},result=tasks.join_next(),if !tasks.is_empty()=>{if let Some(Err(error))=result{tracing::error!(%error,"Load balancer health check task failed");}}}
         let Some(app) = app.upgrade() else {
             return;
         };
-        #[cfg(feature = "cloudwatch")]
-        {
-            let now = chrono::Utc::now().timestamp();
-            if now != metric_check {
-                metric_check = now;
-                if let Err(error) = aws_mock::elbv2_catalog::metrics::publish(&app.store) {
-                    tracing::warn!(%error, "Load balancer metric publication will retry");
-                }
-            }
-        }
         match probes(&app, 32usize.saturating_sub(tasks.len())) {
             Ok(jobs) => {
                 for job in jobs {
@@ -1108,6 +1096,25 @@ pub(crate) async fn monitor(app: Weak<App>) {
                 }
             }
             Err(error) => tracing::error!(%error,"Cannot schedule load balancer health checks"),
+        }
+    }
+}
+
+pub(crate) async fn monitor_metrics(app: Weak<App>) {
+    let mut interval = tokio::time::interval(Duration::from_secs(1));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        interval.tick().await;
+        let Some(app) = app.upgrade() else {
+            return;
+        };
+        if let Err(error) = aws_mock::elbv2_catalog::metrics::publish_discovered(
+            &app.store,
+            app.services.as_ref(),
+        )
+        .await
+        {
+            tracing::warn!(%error, "Load balancer metric publication will retry");
         }
     }
 }

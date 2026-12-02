@@ -374,6 +374,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(feature = "elbv2")]
     let load_balancer_monitor = tokio::spawn(elbv2::monitor(Arc::downgrade(&app)));
     #[cfg(feature = "elbv2")]
+    let load_balancer_metrics_monitor = tokio::spawn(elbv2::monitor_metrics(Arc::downgrade(&app)));
+    #[cfg(feature = "elbv2")]
     let load_balancer_network_monitor = tokio::spawn(elbv2::network_catalog::reconcile(Arc::downgrade(&app)));
     #[cfg(feature = "rds")]
     let rds_restore_monitor = {
@@ -1133,8 +1135,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(feature = "elbv2")]
     {
         load_balancer_monitor.abort();
+        load_balancer_metrics_monitor.abort();
         load_balancer_network_monitor.abort();
         let _ = load_balancer_monitor.await;
+        let _ = load_balancer_metrics_monitor.await;
         let _ = load_balancer_network_monitor.await;
         app.load_balancers.stop_all();
     }
@@ -1789,6 +1793,8 @@ async fn dispatch(
         "AwsEmulatedCredentials" if request.action == "VerifyEksToken" => aws_mock::discovery::verify_eks_token(&app.store, &context, &request.input).await,
         #[cfg(feature = "sns")]
         "AwsEmulatedSns" if request.action == "PublishServiceEvent" => aws_mock::sns::publish_service_event(&app.store, &context, &request.input),
+        #[cfg(feature = "cloudwatch")]
+        "AwsEmulatedCloudWatch" if request.action == "PublishMetricBatch" => aws_mock::cloudwatch::publish_metric_batch(&app.store, &context, &request.input),
         #[cfg(feature = "cloudwatch")]
         "AwsEmulatedCloudWatch" if request.action == "PublishLogSample" => aws_mock::cloudwatch::publish_log_sample(&app.store, &context, &request.input),
         #[cfg(feature = "cloudwatch")]

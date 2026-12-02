@@ -194,13 +194,22 @@ impl Store {
             FOREIGN KEY(account,region,tg_kind,target_group) REFERENCES elbv2_resources(account,region,kind,arn) ON DELETE CASCADE
         );
         CREATE INDEX IF NOT EXISTS elbv2_target_cookie_expiry ON elbv2_target_cookies(expires);")?;
-        #[cfg(all(feature = "elbv2", feature = "cloudwatch"))]
+        #[cfg(feature = "elbv2")]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS elbv2_request_counts (
             account TEXT NOT NULL,region TEXT NOT NULL,load_balancer TEXT NOT NULL,target_group TEXT NOT NULL,
             lb_kind TEXT NOT NULL DEFAULT 'loadbalancer' CHECK(lb_kind='loadbalancer'),
             tg_kind TEXT NOT NULL DEFAULT 'targetgroup' CHECK(tg_kind='targetgroup'),
             slot INTEGER NOT NULL,value REAL NOT NULL,
             PRIMARY KEY(account,region,load_balancer,target_group,slot),
+            FOREIGN KEY(account,region,lb_kind,load_balancer) REFERENCES elbv2_resources(account,region,kind,arn) ON DELETE CASCADE,
+            FOREIGN KEY(account,region,tg_kind,target_group) REFERENCES elbv2_resources(account,region,kind,arn) ON DELETE CASCADE
+        );")?;
+        #[cfg(feature = "elbv2")]
+        connection.execute_batch("CREATE TABLE IF NOT EXISTS elbv2_metric_pending (
+            id TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,load_balancer TEXT NOT NULL,target_group TEXT NOT NULL,
+            lb_kind TEXT NOT NULL DEFAULT 'loadbalancer' CHECK(lb_kind='loadbalancer'),
+            tg_kind TEXT NOT NULL DEFAULT 'targetgroup' CHECK(tg_kind='targetgroup'),
+            slot INTEGER NOT NULL,document TEXT NOT NULL,available INTEGER NOT NULL DEFAULT 0,attempts INTEGER NOT NULL DEFAULT 0,
             FOREIGN KEY(account,region,lb_kind,load_balancer) REFERENCES elbv2_resources(account,region,kind,arn) ON DELETE CASCADE,
             FOREIGN KEY(account,region,tg_kind,target_group) REFERENCES elbv2_resources(account,region,kind,arn) ON DELETE CASCADE
         );")?;
@@ -1298,6 +1307,10 @@ impl Store {
                 maximum REAL NOT NULL
             );
             CREATE INDEX IF NOT EXISTS cloudwatch_samples_time ON cloudwatch_samples(metric,timestamp);
+            CREATE TABLE IF NOT EXISTS cloudwatch_metric_receipts (
+                account TEXT NOT NULL,region TEXT NOT NULL,id TEXT NOT NULL,document TEXT NOT NULL,
+                PRIMARY KEY(account,region,id)
+            );
             CREATE TABLE IF NOT EXISTS cloudwatch_log_samples (
                 account TEXT NOT NULL,region TEXT NOT NULL,id TEXT NOT NULL,
                 sample INTEGER REFERENCES cloudwatch_samples(id) ON DELETE SET NULL,

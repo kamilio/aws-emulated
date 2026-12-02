@@ -16,14 +16,35 @@ from test_instances import AMI, ec2_client, vm_tools
 from test_cloudwatch_metrics import client as cloudwatch
 from test_applicationautoscaling_tracking import pair
 from test_applicationautoscaling_policy import repeat
+from test_discovered_logs import services
+from test_service_discovery import publish
 
 
+@pytest.mark.parametrize('independent',[False,True],ids=['combined','independent'])
 @pytest.mark.parametrize('version,idle', [('5.100.0', False), ('6.70.0', False), ('6.74.0', False), ('6.74.0', True)])
-def test_terraform_actual_alb_requests_scale_guests_import_restart_destroy(emulator, vm_tools, tmp_path, version, idle):
+def test_terraform_actual_alb_requests_scale_guests_import_restart_destroy(emulator, vm_tools, tmp_path, version, idle, independent, services):
     binary = os.environ.get('AWS_MOCK_ELBV2_CLOUDWATCH_BINARY')
     qemu, qemu_img, image = vm_tools
-    process, endpoint, database = emulator('--qemu', qemu, '--qemu-img', qemu_img, '--ec2-image', f'{AMI}={image}', executable=binary)
-    api, asg, cw, ec2 = client(endpoint), scaling(endpoint), cloudwatch(endpoint), ec2_client(endpoint)
+    args=('--qemu',qemu,'--qemu-img',qemu_img,'--ec2-image',f'{AMI}={image}')
+    if independent:
+        binary=os.environ.get('AWS_MOCK_AUTOSCALING_BINARY')
+        if not binary:pytest.skip('Set AWS_MOCK_AUTOSCALING_BINARY')
+        ep,ee,ed=services('ec2',*args)
+        cp,ce,cd=services('cloudwatch')
+        lp,le,ld=services('elasticloadbalancing')
+        process,endpoint,database=emulator('--service-endpoints',str(tmp_path/'endpoints.json'),executable=binary)
+        services.endpoints['autoscaling']=endpoint;publish(tmp_path,services.endpoints)
+    else:
+        process,endpoint,database=emulator(*args,executable=binary)
+        ee=ce=le=endpoint;ed=cd=ld=database
+    api,asg,cw,ec2=client(le),scaling(endpoint),cloudwatch(ce),ec2_client(ee)
+    def restart():
+        nonlocal process,ep,lp,cp
+        process.kill();process.wait(timeout=15);process,_,_=emulator(executable=binary)
+        if independent:
+            cp.kill();cp.wait(timeout=15);cp,_,_=services('cloudwatch')
+            lp.kill();lp.wait(timeout=15);lp,_,_=services('elasticloadbalancing')
+            ep.kill();ep.wait(timeout=15);ep,_,_=services('ec2',*args)
     terraform = str(Path('.tools/terraform').resolve())
     work = tmp_path / 'terraform'
     shutil.copytree('tests/terraform/autoscaling-alb-tracking', work)
@@ -31,6 +52,7 @@ def test_terraform_actual_alb_requests_scale_guests_import_restart_destroy(emula
         path = work / 'main.tf'; path.write_text(path.read_text().replace('= 6.70.0', '= ' + version))
         shutil.copyfile(Path('tests/terraform/provider-compatibility') / (version + '.lock.hcl'), work / '.terraform.lock.hcl')
     port = free_port(); variables = ['-var=endpoint=' + endpoint, f'-var=listener_port={port}']
+    if independent:variables+=['-var=service_endpoints='+json.dumps({'ec2':ee,'cloudwatch':ce,'autoscaling':endpoint,'elasticloadbalancing':le})]
     def run(*args, configured=True):
         result = subprocess.run([terraform, args[0], '-input=false', '-no-color', *(variables if configured else []), *args[1:]], cwd=work, text=True, capture_output=True, timeout=300)
         assert result.returncode == 0, (result.stdout + result.stderr)[-12000:]
@@ -63,24 +85,24 @@ def test_terraform_actual_alb_requests_scale_guests_import_restart_destroy(emula
             for _ in range(requests_per_period):
                 response = session.get(url, timeout=10)
                 assert response.status_code == 200 and response.text.strip() == 'version-one'
-            with sqlite3.connect(database) as db:
+            with sqlite3.connect(ld) as db:
                 db.execute('UPDATE elbv2_request_counts SET slot=? WHERE target_group=? AND slot>=?', (anchor - period * 60, tg, anchor))
     if idle:
         # Every bucket was staged by the running collector with no client traffic.
         # Compress fifteen idle minutes without inserting CloudWatch measurements.
         anchor = int(time.time() // 60) * 60
         def staged():
-            with sqlite3.connect(database) as db:
+            with sqlite3.connect(ld) as db:
                 return db.execute('SELECT COUNT(*) FROM elbv2_request_counts WHERE target_group=? AND slot>=?', (tg, anchor)).fetchone()[0]
         for period in range(15, 0, -1):
             wait_for(staged, bool)
-            with sqlite3.connect(database) as db:
+            with sqlite3.connect(ld) as db:
                 db.execute('UPDATE elbv2_request_counts SET slot=? WHERE target_group=? AND slot>=?', (anchor - period * 60, tg, anchor))
         wait_for(group, lambda g: g['DesiredCapacity'] == 0 and not g['Instances'], timeout=180)
         assert pair(cw, arn)['low']['StateValue'] == 'ALARM'
         assert total(cw, dims) == 0
         assert 'No changes' in run('plan', '-detailed-exitcode')
-        process.kill(); process.wait(timeout=10); emulator(executable=binary)
+        restart()
         assert group()['DesiredCapacity'] == 0 and not group()['Instances']
         assert 'No changes' in run('plan', '-detailed-exitcode')
     else:
@@ -100,8 +122,7 @@ def test_terraform_actual_alb_requests_scale_guests_import_restart_destroy(emula
         variables += ['-var=target=100', '-var=warmup=0', '-var=enabled=false']
         run('apply', '-auto-approve')
         assert output() == values and group()['DesiredCapacity'] == 2
-        process.kill(); process.wait(timeout=10)
-        emulator(executable=binary)
+        restart()
         ready(2)
         assert {i['InstanceId'] for i in group()['Instances']} == ids
         assert 'No changes' in run('plan', '-detailed-exitcode')
@@ -124,16 +145,18 @@ def test_terraform_actual_alb_requests_scale_guests_import_restart_destroy(emula
             db.execute("UPDATE autoscaling_groups SET internal=json_set(internal,'$.memberWarmups',json(?)) WHERE name=?", (json.dumps({iid: 0 for iid in ids}), group_name))
         variables[-1] = '-var=enabled=true'
         run('apply', '-auto-approve')
-        repeat(database)
+        repeat(cd)
         wait_for(group, lambda g: g['DesiredCapacity'] == 1 and len(g['Instances']) == 1, timeout=180)
         ready(1)
         assert 'No changes' in run('plan', '-detailed-exitcode')
         assert session.get(url, timeout=10).text.strip() == 'version-one'
     run('destroy', '-auto-approve')
     assert not asg.describe_auto_scaling_groups()['AutoScalingGroups']
-    assert not cw.describe_alarms()['MetricAlarms']
+    wait_for(lambda:cw.describe_alarms()['MetricAlarms'],lambda rows:not rows)
     assert not api.describe_load_balancers()['LoadBalancers'] and not api.describe_target_groups()['TargetGroups']
     assert not ec2.describe_network_interfaces()['NetworkInterfaces'] and not ec2.describe_volumes()['Volumes']
-    with sqlite3.connect(database) as db: assert db.execute('SELECT COUNT(*) FROM elbv2_request_counts').fetchone()[0] == 0
-    assert not list(database.with_suffix('.ec2').iterdir())
+    with sqlite3.connect(ld) as db:
+        assert db.execute('SELECT COUNT(*) FROM elbv2_request_counts').fetchone()[0] == 0
+        assert db.execute('SELECT COUNT(*) FROM elbv2_metric_pending').fetchone()[0] == 0
+    assert not list(ed.with_suffix('.ec2').iterdir())
     session.close()

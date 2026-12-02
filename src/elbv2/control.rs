@@ -724,13 +724,16 @@ pub(super) fn handle(
                     "elasticloadbalancing.amazonaws.com",
                     None,
                 )?;
-                save(
-                    &tx,
-                    ctx,
-                    "loadbalancer",
-                    &lb,
-                    &json!({"tags":requested_tags,"attributes":defaults("loadbalancer", &lb),"network":checked["network"]["token"]}),
-                )?;
+                let mut private=json!({"tags":requested_tags,"attributes":defaults("loadbalancer", &lb),"network":checked["network"]["token"]});
+                if kind == "application"
+                    && let Some(owner) = aws_mock::elbv2_catalog::metrics::default_owner(
+                        &tx,
+                        app.services.is_some(),
+                    )?
+                {
+                    private["metricsOwner"] = json!(owner);
+                }
+                save(&tx, ctx, "loadbalancer", &lb, &private)?;
                 json!({"LoadBalancers":[lb]})
             }
             "DescribeLoadBalancers"

@@ -9,6 +9,9 @@ pub mod alarms;
 pub mod cbor;
 mod dashboards;
 mod logs;
+mod service_metrics;
+#[doc(hidden)]
+pub use service_metrics::publish as publish_metric_batch;
 #[doc(hidden)]
 pub use logs::publish as publish_log_sample;
 mod protocol;

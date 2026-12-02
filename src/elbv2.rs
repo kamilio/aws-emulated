@@ -12,7 +12,7 @@ mod stickiness;
 mod tls;
 mod certificate_catalog;
 mod websocket;
-pub(crate) use runtime::{Listeners, monitor, restore};
+pub(crate) use runtime::{Listeners, monitor, monitor_metrics, restore};
 
 use crate::App;
 #[cfg(feature = "ec2")]

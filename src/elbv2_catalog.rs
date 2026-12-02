@@ -1,5 +1,5 @@
 //! Persistent load-balancer targets shared by service schedulers and the ELB API.
-#[cfg(all(feature = "elbv2", feature = "cloudwatch"))]
+#[cfg(feature = "elbv2")]
 pub mod metrics;
 
 #[cfg(feature = "elbv2")]
