@@ -18,23 +18,28 @@ from test_service_discovery import publish
 pytestmark=pytest.mark.skipif(os.environ.get('AWS_MOCK_TEST_ECS')!='1',reason='Requires Docker')
 
 
-@pytest.mark.parametrize('version,independent', [('6.70.0',False),('6.74.0',False),('5.100.0',True),('6.74.0',True)])
+@pytest.mark.parametrize('version,independent', [('6.70.0',False),('6.74.0',False),('5.100.0',True),('6.74.0',True),('5.100.0','services'),('6.74.0','services')])
 def test_terraform_ecs_cloud_map_registers_native_tasks_import_update_restart_destroy(runtime,emulator,services,tmp_path,monkeypatch,version,independent):
     process,endpoint,_,owner=runtime
     temporary=tmp_path.parent/'tf-tmp';temporary.mkdir(exist_ok=True);monkeypatch.setenv('TMPDIR',str(temporary))
     selected=os.environ.get('AWS_MOCK_ECS_BINARY')
     process.terminate();process.wait(timeout=15)
     dns_endpoint=endpoint
+    peers={}
     if independent:
-        if not selected:pytest.skip('Set AWS_MOCK_ECS_BINARY to an ECS/EC2/Cloud Map/API Gateway/STS executable without Route 53')
+        if not selected:pytest.skip('Set AWS_MOCK_ECS_BINARY for the selected service layout')
         rp,dns_endpoint,_=services('route53','--dns-bind','127.0.0.1:0')
-        services.endpoints.update(ec2=endpoint,ecs=endpoint,servicediscovery=endpoint,apigatewayv2=endpoint,sts=endpoint)
+        if independent=='services':
+            peers={name:services(name) for name in ['ec2','servicediscovery','apigatewayv2','sts','logs']}
+            services.endpoints['ecs']=endpoint
+        else:
+            services.endpoints.update(ec2=endpoint,ecs=endpoint,servicediscovery=endpoint,apigatewayv2=endpoint,sts=endpoint)
         publish(tmp_path,services.endpoints)
         args=('--endpoint',endpoint.replace('127.0.0.1',os.environ['AWS_MOCK_TEST_ECS_HOST']),'--dns-bind','127.0.0.1:0','--service-endpoints',str(tmp_path/'endpoints.json'))
         process,_,_=emulator(*args,executable=selected)
     else:
         process,_,_=enable_dns(emulator,endpoint)
-    api,cloud=client(endpoint),discovery(endpoint)
+    api,cloud=client(endpoint),discovery(services.endpoints["servicediscovery"] if independent=="services" else endpoint)
     terraform=str(Path('.tools/terraform').resolve());work=tmp_path/'terraform'
     shutil.copytree('tests/terraform/ecs-discovery',work,ignore=shutil.ignore_patterns('.terraform','terraform.tfstate*'))
     if version != '6.70.0':
@@ -73,7 +78,15 @@ def test_terraform_ecs_cloud_map_registers_native_tasks_import_update_restart_de
     variables+=['-var=environment=staging','-var=desired_count=2','-var=port=9090']
     run('apply','-auto-approve');assert output()==first;native=check(2,9090)
     assert 'No changes' in run('plan','-detailed-exitcode')
-    for resource,ident in [('aws_ecs_service.app','local-discovery/app'),('aws_apigatewayv2_vpc_link.app',first['vpc_link']),('aws_apigatewayv2_integration.app',first['api_id']+'/'+first['integration'])]:
+    imports=[('aws_ecs_service.app','local-discovery/app'),('aws_apigatewayv2_vpc_link.app',first['vpc_link']),('aws_apigatewayv2_integration.app',first['api_id']+'/'+first['integration'])]
+    if independent=='services':
+        namespace_id=cloud.get_service(Id=first['registry'])['Service']['NamespaceId']
+        imports += [('aws_service_discovery_private_dns_namespace.app',namespace_id+':'+first['vpc']),('aws_service_discovery_service.app',first['registry'])]
+        from test_discovered_logs import events,until
+        from test_sns import client as aws_client
+        logs=aws_client(services.endpoints['logs'],'logs')
+        until(lambda:all(any(arn.rsplit('/',1)[1] in e['logStreamName'] for e in events(logs,'/aws/ecs/local-discovery')) for arn in native))
+    for resource,ident in imports:
         subprocess.run([terraform,'state','rm',resource],cwd=work,capture_output=True,check=True)
         run('import',resource,ident)
     run('apply','-auto-approve')
@@ -81,6 +94,7 @@ def test_terraform_ecs_cloud_map_registers_native_tasks_import_update_restart_de
     process.kill();process.wait(timeout=15);emulator(executable=selected);settled(api,'app',cluster='local-discovery')
     if independent:
         rp.kill();rp.wait(timeout=15);services('route53','--dns-bind','127.0.0.1:0')
+        for name,(peer,_,_) in peers.items():peer.kill();peer.wait(timeout=15);services(name)
     assert check(2,9090)==native and 'No changes' in run('plan','-detailed-exitcode')
     run('destroy','-auto-approve');empty(owner)
     assert api.list_clusters()['clusterArns']==[] and cloud.list_namespaces()['Namespaces']==[] and cloud.list_services()['Services']==[]

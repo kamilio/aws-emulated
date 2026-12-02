@@ -100,6 +100,7 @@ resource "aws_ecs_service" "app" {
     delete = "2m"
   }
 }
+output "vpc" { value = aws_vpc.app.id }
 output "registry" { value = aws_service_discovery_service.app.id }
 output "service" { value = aws_ecs_service.app.id }
 
