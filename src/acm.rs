@@ -1,6 +1,8 @@
 //! Persistent imported certificates, independently selectable from other services.
 mod export;
 mod issuance;
+mod elbv2;
+pub use elbv2::service as service_load_balancer;
 use crate::{Context, Error, Store};
 use base64::{
     Engine,
@@ -240,6 +242,11 @@ fn in_use(db: &Connection, ctx: &Context, arn: &str) -> Result<Vec<String>, Erro
                 result.push(lb.to_owned())
             }
         }
+    }
+    let mut stmt = db.prepare("SELECT DISTINCT json_extract(request,'$.loadBalancerArn') FROM acm_elbv2_references, json_each(request,'$.certificates') WHERE account=?1 AND region=?2 AND released=0 AND json_each.value=?3")?;
+    for row in stmt.query_map(params![ctx.account,ctx.region,arn], |r| r.get::<_,String>(0))? {
+        let lb = row?;
+        if !result.contains(&lb) { result.push(lb); }
     }
     Ok(result)
 }

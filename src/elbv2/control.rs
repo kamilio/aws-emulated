@@ -1050,7 +1050,8 @@ pub(super) fn handle(
                 if creating || (lb["Type"] == "network" && old_protocol != listener["Protocol"]) {
                     private["attributes"] = defaults("listener", &listener);
                 }
-                super::tls::validate(&tx, ctx, &mut listener, input)?;
+                super::tls::validate(&tx, ctx, &mut listener, input, &checked["certificates"])?;
+                super::certificate_catalog::save(&mut private, &checked["certificates"]);
                 if creating || input.get("Port").is_some() {
                     listener["Port"] = json!(integer(input, "Port", 0, 1, 65535)?);
                 }
@@ -1080,6 +1081,9 @@ pub(super) fn handle(
                             &uuid::Uuid::new_v4().simple().to_string()[..16]
                         )
                     ));
+                }
+                if creating && checked["certificates"].is_object() {
+                    listener["ListenerArn"] = checked["certificates"]["owner"].clone();
                 }
                 for (other, _) in resources(&tx, ctx, "listener")? {
                     if other["LoadBalancerArn"] == listener["LoadBalancerArn"]
@@ -1330,7 +1334,7 @@ pub(super) fn handle(
             "AddListenerCertificates"
             | "RemoveListenerCertificates"
             | "DescribeListenerCertificates" => {
-                super::tls::update_certificates(&tx, ctx, action, input)?
+                super::tls::update_certificates(&tx, ctx, action, input, &checked["certificates"])?
             }
             "DescribeAccountLimits" => {
                 json!({"Limits":[{"Name":"application-load-balancers","Max":"50"},{"Name":"target-groups","Max":"3000"},{"Name":"listeners-per-application-load-balancer","Max":"50"},{"Name":"rules-per-application-load-balancer","Max":"100"}]})

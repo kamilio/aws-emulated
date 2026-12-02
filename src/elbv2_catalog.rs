@@ -2,6 +2,9 @@
 #[cfg(all(feature = "elbv2", feature = "cloudwatch"))]
 pub mod metrics;
 
+#[cfg(feature = "elbv2")]
+pub use crate::certificates::certified_key;
+
 use crate::{Context, Error};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
@@ -333,20 +336,19 @@ pub fn gateway_listener(
         ));
     }
     let db = store.lock()?;
-    let (listener, _) = load(&db, ctx, "listener", arn)?;
+    let (listener, private) = load(&db, ctx, "listener", arn)?;
     let (balancer, _) = load(
         &db,
         ctx,
         "loadbalancer",
         required(&listener, "LoadBalancerArn")?,
     )?;
-    let root: Option<String> = db
-        .query_row(
-            "SELECT json_extract(material,'$.Certificate') FROM acm_authority WHERE id=1",
-            [],
-            |r| r.get(0),
-        )
-        .optional()?;
+    let local: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='acm_authority')", [], |r| r.get(0))?;
+    let root: Option<String> = if private["certificateOwner"] == "remote" {
+        private["certificateAuthority"].as_str().map(str::to_owned)
+    } else if local {
+        db.query_row("SELECT json_extract(material,'$.Certificate') FROM acm_authority WHERE id=1", [], |r| r.get(0)).optional()?
+    } else { None };
     Ok(json!({
         "ListenerArn":arn,
         "VpcId":balancer["VpcId"],
@@ -355,4 +357,22 @@ pub fn gateway_listener(
         "Protocol":listener["Protocol"],
         "CertificateAuthority":root,
     }))
+}
+
+/// Resolve a listener and optional public trust root for private gateway TLS.
+#[cfg(all(feature = "elbv2", feature = "discovery"))]
+pub async fn gateway_listener_discovered(store: &crate::Store, ctx: &Context, input: &Value, services: Option<&crate::discovery::Discovery>) -> Result<Value, Error> {
+    let mut listener = gateway_listener(store, ctx, input)?;
+    if input["VerifyTls"] == true && listener["CertificateAuthority"].is_null() {
+        let remote = {
+            let db = store.lock()?;
+            let local: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='acm_authority')",[],|r|r.get(0))?;
+            let (_, private) = load(&db,ctx,"listener",required(input,"ListenerArn")?)?;
+            !local || private["certificateOwner"] == "remote"
+        };
+        if remote && let Some(services) = services && services.endpoint("acm").is_ok() {
+            listener["CertificateAuthority"] = services.json(ctx,"acm","AwsEmulatedAcm.GetCertificateAuthority",&json!({})).await?["CertificateAuthority"].clone();
+        }
+    }
+    Ok(listener)
 }

@@ -21,7 +21,7 @@ def test_private_tls_sni_verification_updates_snapshots_and_recovery(emulator, n
     binary = private_gateway.binary
     process, endpoint, database = private_gateway.source
     destination = private_gateway.endpoints['elasticloadbalancing']
-    api, elb, acm = client(endpoint, 'apigatewayv2'), elb_client(destination), acm_client(destination)
+    api, elb, acm = client(endpoint, 'apigatewayv2'), elb_client(destination), acm_client(private_gateway.endpoints['acm'])
     ec2 = ec2_client(private_gateway.endpoints['ec2'])
     vpc, subnets = network(ec2)
     link = create_link(api, subnets)['VpcLinkId']
@@ -99,6 +99,11 @@ def test_private_tls_sni_verification_updates_snapshots_and_recovery(emulator, n
             assert requests.get(url, timeout=5).status_code == 502
             process.kill(); process.wait(timeout=15); emulator(executable=binary)
             check()
+        if private_gateway.acm:
+            remote, _, _ = private_gateway.acm
+            remote.kill(); remote.wait(timeout=15)
+            assert requests.get(url, timeout=5).status_code == 502
+            private_gateway.start_acm(); check()
         api.update_integration(ApiId=aid, IntegrationId=integration, IntegrationType='HTTP_PROXY', IntegrationUri=plain, TlsConfig={})
         assert 'TlsConfig' not in api.get_integration(ApiId=aid, IntegrationId=integration)
         check(); check('/pinned/still-tls')
@@ -116,6 +121,8 @@ def test_private_tls_sni_verification_updates_snapshots_and_recovery(emulator, n
         elb.delete_load_balancer(LoadBalancerArn=lb); elb.delete_target_group(TargetGroupArn=group)
     if private_gateway.ec2:
         until(lambda: count(private_gateway.destination[2], 'elbv2_networks') == 0)
+    if private_gateway.acm:
+        until(lambda: count(private_gateway.destination[2], 'elbv2_certificates') == 0)
     for arn in [*issued, foreign]: acm.delete_certificate(CertificateArn=arn)
     for subnet in subnets: ec2.delete_subnet(SubnetId=subnet)
     ec2.delete_vpc(VpcId=vpc)
@@ -129,7 +136,7 @@ def test_private_tls_passes_through_tcp_listener_to_application(emulator, tmp_pa
     binary = private_gateway.binary
     process, endpoint, database = private_gateway.source
     destination = private_gateway.endpoints['elasticloadbalancing']
-    acm, elb, api = acm_client(destination), elb_client(destination), client(endpoint, 'apigatewayv2')
+    acm, elb, api = acm_client(private_gateway.endpoints['acm']), elb_client(destination), client(endpoint, 'apigatewayv2')
     hostname = 'passthrough.example.com'
     arn = acm.request_certificate(DomainName=hostname, KeyAlgorithm='EC_prime256v1', ValidationMethod='DNS', Options={'Export':'ENABLED'})['CertificateArn']
     exported = acm.export_certificate(CertificateArn=arn, Passphrase=b'backend-password')

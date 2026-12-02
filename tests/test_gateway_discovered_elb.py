@@ -16,17 +16,19 @@ from test_service_discovery import publish
 from test_sns import client
 
 
-@pytest.fixture(params=['combined', 'independent', 'independent-network'])
+@pytest.fixture(params=['combined', 'independent', 'independent-network', 'independent-certificates'])
 def private_gateway(request, emulator, tmp_path, services):
-    remote_network = request.param == 'independent-network'
+    remote_certificates = request.param == 'independent-certificates'
+    remote_network = remote_certificates or request.param == 'independent-network'
     independent = request.param != 'combined'
     source = os.environ.get('AWS_MOCK_GATEWAY_ELB_SOURCE_BINARY') if independent else os.environ.get('AWS_MOCK_GATEWAY_TLS_BINARY')
-    destination = os.environ.get('AWS_MOCK_GATEWAY_ELB_REMOTE_NETWORK_BINARY' if remote_network else 'AWS_MOCK_GATEWAY_ELB_DESTINATION_BINARY')
+    destination = os.environ.get('AWS_MOCK_GATEWAY_ELB_CERTIFICATE_BINARY' if remote_certificates else 'AWS_MOCK_GATEWAY_ELB_REMOTE_NETWORK_BINARY' if remote_network else 'AWS_MOCK_GATEWAY_ELB_DESTINATION_BINARY')
     if independent and not (source and destination):
         pytest.skip('Set AWS_MOCK_GATEWAY_ELB_SOURCE_BINARY and AWS_MOCK_GATEWAY_ELB_DESTINATION_BINARY')
     state = SimpleNamespace(independent=independent, binary=source, destination=None, endpoints={})
     processes = []
     state.ec2 = None
+    state.acm = None
 
     def start_ec2(*arguments):
         state.ec2 = services('ec2', *arguments)
@@ -35,6 +37,14 @@ def private_gateway(request, emulator, tmp_path, services):
         return state.ec2
 
     state.start_ec2 = start_ec2
+
+    def start_acm():
+        state.acm = services('acm')
+        state.endpoints.update(services.endpoints)
+        publish(tmp_path, state.endpoints)
+        return state.acm
+
+    state.start_acm = start_acm
 
     def start_destination():
         directory = tmp_path / 'elb'
@@ -51,7 +61,7 @@ def private_gateway(request, emulator, tmp_path, services):
                 document = json.loads(announcement.read_text())
                 if document['pid'] == process.pid: return document['services']
         found = until(ready)
-        assert set(found) == ({'elasticloadbalancing', 'acm'} if remote_network else {'elasticloadbalancing', 'acm', 'ec2'}), found
+        assert set(found) == ({'elasticloadbalancing'} if remote_certificates else {'elasticloadbalancing', 'acm'} if remote_network else {'elasticloadbalancing', 'acm', 'ec2'}), found
         state.endpoints.update(found)
         publish(tmp_path, state.endpoints)
         state.destination = process, found['elasticloadbalancing'], database
@@ -61,6 +71,7 @@ def private_gateway(request, emulator, tmp_path, services):
     try:
         if independent:
             if remote_network: start_ec2()
+            if remote_certificates: start_acm()
             start_destination()
             state.source = emulator('--service-endpoints', str(tmp_path / 'endpoints.json'), executable=source)
         else:

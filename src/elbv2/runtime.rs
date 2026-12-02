@@ -79,15 +79,18 @@ impl Listeners {
                         let state = state.clone();
                         let router = router.clone();
                         connections.spawn(async move {
-                            let config = (|| {
+                            let config = async {
                                 let app = state.app.upgrade().ok_or_else(|| Error::internal("Load balancer stopped"))?;
-                                let db = app.store.lock()?;
-                                let (listener, _) = load(&db, &state.ctx, "listener", &state.listener)?;
-                                let (_, lb) = load(&db, &state.ctx, "loadbalancer", required(&listener,"LoadBalancerArn")?)?;
-                                let http2 = lb["attributes"]["routing.http2.enabled"] != "false";
-                                let tls = if matches!(listener["Protocol"].as_str(),Some("HTTPS"|"TLS")) {Some(super::tls::configuration(&db,&state.ctx,&listener,http2)?)} else {None};
+                                let (listener,private,http2) = {
+                                    let db = app.store.lock()?;
+                                    let (listener,private) = load(&db, &state.ctx, "listener", &state.listener)?;
+                                    let (_, lb) = load(&db, &state.ctx, "loadbalancer", required(&listener,"LoadBalancerArn")?)?;
+                                    let http2 = lb["attributes"]["routing.http2.enabled"] != "false";
+                                    (listener,private,http2)
+                                };
+                                let tls = if matches!(listener["Protocol"].as_str(),Some("HTTPS"|"TLS")) {Some(super::certificate_catalog::configuration(&app,&state.ctx,&listener,&private,http2).await?)} else {None};
                                 Ok::<_,Error>((tls,http2,super::network::is_network(&listener)))
-                            })();
+                            }.await;
                             let (tls,http2,network) = match config {Ok(config)=>config,Err(error)=>{tracing::debug!(%error,"Listener configuration failed");return}};
                             if network {
                                 if let Some(app)=state.app.upgrade()

@@ -302,7 +302,7 @@ fn listener(
         }
         #[cfg(feature = "elbv2")]
         {
-            let (listener, _) = crate::elbv2_catalog::load(db, ctx, "listener", uri)
+            let (listener, private) = crate::elbv2_catalog::load(db, ctx, "listener", uri)
                 .map_err(|_| invalid("Private integration listener does not exist"))?;
             let (balancer, _) = crate::elbv2_catalog::load(
                 db,
@@ -310,7 +310,7 @@ fn listener(
                 "loadbalancer",
                 required(&listener, "LoadBalancerArn")?,
             )?;
-            json!({"VpcId":balancer["VpcId"],"Address":balancer["DNSName"],"Protocol":listener["Protocol"],"Port":listener["Port"]})
+            json!({"VpcId":balancer["VpcId"],"Address":balancer["DNSName"],"Protocol":listener["Protocol"],"Port":listener["Port"],"CertificateAuthority":checks.iter().find(|v| v["ListenerArn"]==uri).map(|v|v["CertificateAuthority"].clone()).unwrap_or(private["certificateAuthority"].clone())})
         }
     };
     if data["VpcId"] != vpc {

@@ -99,13 +99,16 @@ pub(super) async fn zones(
                         ctx,
                         "elasticloadbalancing",
                         "AwsEmulatedElbv2.GetGatewayListener",
-                        &json!({"ListenerArn":arn}),
+                        &json!({"ListenerArn":arn,"VerifyTls":integration["tlsConfig"]["serverNameToVerify"].is_string()}),
                     )
                     .await?;
                 if listener["ListenerArn"] != arn {
                     return Err(Error::internal("Invalid discovered listener ARN"));
                 }
                 checked.push(listener);
+            } else {
+                #[cfg(feature = "elbv2")]
+                checked.push(crate::elbv2_catalog::gateway_listener_discovered(store,ctx,&json!({"ListenerArn":arn,"VerifyTls":integration["tlsConfig"]["serverNameToVerify"].is_string()}),services).await?);
             }
             continue;
         }

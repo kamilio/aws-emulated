@@ -9,6 +9,7 @@ mod runtime;
 mod selection;
 mod stickiness;
 mod tls;
+mod certificate_catalog;
 mod websocket;
 pub(crate) use runtime::{Listeners, monitor, restore};
 
@@ -191,6 +192,11 @@ pub(crate) async fn handle(
     } else {
         Some(app.load_balancers.network_operations.lock().await)
     };
-    let checked = network_catalog::prepare(app, ctx, action, &input).await?;
+    let mut checked = network_catalog::prepare(app, ctx, action, &input).await?;
+    let certificates = certificate_catalog::prepare(app, ctx, action, &input).await?;
+    if certificates.is_object() {
+        if checked.is_null() { checked = json!({}); }
+        checked["certificates"] = certificates;
+    }
     control::handle(app, ctx, action, &input, &checked)
 }

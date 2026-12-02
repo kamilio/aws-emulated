@@ -65,6 +65,10 @@ def test_terraform_private_tls_traffic_update_import_clear_restart_destroy(emula
                 remote, _, _ = private_gateway.ec2
                 remote.kill(); remote.wait(timeout=15); private_gateway.start_ec2()
                 check(); assert 'No changes' in run('plan', '-detailed-exitcode')
+        if private_gateway.acm:
+            remote, _, _ = private_gateway.acm
+            remote.kill(); remote.wait(timeout=15); private_gateway.start_acm()
+            check(); assert 'No changes' in run('plan', '-detailed-exitcode')
         variables += ['-var=tls_enabled=false']; run('apply', '-auto-approve'); check()
         assert 'TlsConfig' not in api.get_integration(ApiId=saved['api'], IntegrationId=saved['integration'])
         assert 'No changes' in run('plan', '-detailed-exitcode')

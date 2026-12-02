@@ -27,7 +27,7 @@ def independent(services, emulator, tmp_path):
     ep, ee, ed = services('ec2')
     args = ('--service-endpoints',str(tmp_path/'endpoints.json'))
     process, endpoint, database = emulator(*args,executable=binary)
-    services.endpoints.update({'elasticloadbalancing':endpoint,'acm':endpoint})
+    services.endpoints.update({'elasticloadbalancing':endpoint})
     publish(tmp_path,services.endpoints)
     return process,endpoint,database,ep,ee,ed,binary,args
 

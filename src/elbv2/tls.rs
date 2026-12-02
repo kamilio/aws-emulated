@@ -77,7 +77,7 @@ pub(super) fn policies(ctx: &Context, input: &Value) -> Result<Value, Error> {
     }).collect::<Result<Vec<_>,Error>>()?;
     page(ctx, "DescribeSSLPolicies", input, "SslPolicies", rows)
 }
-fn identity(db: &Connection, ctx: &Context, arn: &str) -> Result<CertifiedKey, Error> {
+fn identity(db: &Connection, ctx: &Context, arn: &str, checked: &Value) -> Result<CertifiedKey, Error> {
     let missing = || Error::new("CertificateNotFound", "The specified certificate does not exist.");
     if arn.starts_with(&format!("arn:{}:iam::{}:server-certificate/", ctx.partition(), ctx.account)) {
         let exists: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='iam_resources')", [], |row| row.get(0))?;
@@ -85,24 +85,36 @@ fn identity(db: &Connection, ctx: &Context, arn: &str) -> Result<CertifiedKey, E
         let row: Option<String> = db.query_row("SELECT document FROM iam_resources WHERE account=?1 AND partition=?2 AND kind='ServerCertificate' AND name=?3", params![ctx.account, ctx.partition(), arn.rsplit('/').next().unwrap_or_default()], |row| row.get(0)).optional()?;
         let document: Value = serde_json::from_str(&row.ok_or_else(missing)?)?;
         if document["ServerCertificateMetadata"]["Arn"] != arn { return Err(missing()); }
-        let key = aws_mock::acm::certified_key(&document["Material"])
+        let key = aws_mock::elbv2_catalog::certified_key(&document["Material"])
             .map_err(|e| Error::new("UnsupportedCertificate", e.message))?;
         let (_, leaf) = X509Certificate::from_der(&key.cert[0])
             .map_err(|_| Error::new("UnsupportedCertificate", "Invalid stored certificate"))?;
         if !leaf.validity().is_valid() { return Err(Error::new("UnsupportedCertificate", "Certificate is expired or not yet valid")); }
         return Ok(key);
     }
-    aws_mock::acm::identity(db, ctx, arn).map_err(|e| match e.code.as_str() {
-        "ResourceNotFoundException" => missing(),
+    if checked.is_object() {
+        let material = checked["materials"].get(arn).ok_or_else(missing)?;
+        return aws_mock::elbv2_catalog::certified_key(material).map_err(certificate_error);
+    }
+    #[cfg(feature = "acm")]
+    { aws_mock::acm::identity(db, ctx, arn).map_err(certificate_error) }
+    #[cfg(not(feature = "acm"))]
+    { Err(Error::unsupported("Restore ACM to use the saved local certificate catalog")) }
+}
+pub(super) fn certificate_error(e: Error) -> Error {
+    match e.code.as_str() {
+        "ResourceNotFoundException" => Error::new("CertificateNotFound", "The specified certificate does not exist."),
         "ValidationException" => Error::new("UnsupportedCertificate", e.message),
         _ => e,
-    })
+    }
 }
+
 pub(super) fn validate(
     db: &Connection,
     ctx: &Context,
     listener: &mut Value,
     input: &Value,
+    checked: &Value,
 ) -> Result<(), Error> {
     if listener["Protocol"] != "TLS" && input.get("AlpnPolicy").is_some() {
         return Err(invalid("ALPN policies require a TLS listener"));
@@ -143,7 +155,7 @@ pub(super) fn validate(
             .filter(|c| c.len() == 1)
             .ok_or_else(|| invalid("Exactly one default certificate is required"))?;
         let arn = required(&certs[0], "CertificateArn")?;
-        identity(db, ctx, arn)?;
+        identity(db, ctx, arn, checked)?;
         // Additional SNI certificates are retained when the default is replaced.
         let old = list(listener, "Certificates");
         let mut updated = vec![json!({"CertificateArn":arn})];
@@ -161,7 +173,7 @@ pub(super) fn validate(
     }
     versions(required(listener, "SslPolicy")?)?;
     for cert in list(listener, "Certificates") {
-        identity(db, ctx, required(&cert, "CertificateArn")?)?;
+        identity(db, ctx, required(&cert, "CertificateArn")?, checked)?;
     }
     Ok(())
 }
@@ -170,8 +182,9 @@ pub(super) fn update_certificates(
     ctx: &Context,
     action: &str,
     input: &Value,
+    checked: &Value,
 ) -> Result<Value, Error> {
-    let (mut listener, private) = load(db, ctx, "listener", required(input, "ListenerArn")?)?;
+    let (mut listener, mut private) = load(db, ctx, "listener", required(input, "ListenerArn")?)?;
     if !matches!(listener["Protocol"].as_str(), Some("HTTPS" | "TLS")) {
         return Err(Error::new(
             "InvalidConfigurationRequest",
@@ -191,7 +204,7 @@ pub(super) fn update_certificates(
     }
     let arn = required(&selected[0], "CertificateArn")?;
     if action == "AddListenerCertificates" {
-        identity(db, ctx, arn)?;
+        identity(db, ctx, arn, checked)?;
         if !certs.iter().skip(1).any(|c| c["CertificateArn"] == arn) {
             if certs.len() >= 26 {
                 return Err(Error::new(
@@ -217,6 +230,7 @@ pub(super) fn update_certificates(
             .collect();
     }
     listener["Certificates"] = json!(certs);
+    super::certificate_catalog::save(&mut private, checked);
     save(db, ctx, "listener", &listener, &private)?;
     if action == "AddListenerCertificates" {
         Ok(json!({"Certificates":[{"CertificateArn":arn,"IsDefault":false}]}))
@@ -266,13 +280,14 @@ pub(super) fn configuration(
     ctx: &Context,
     listener: &Value,
     http2: bool,
+    checked: &Value,
 ) -> Result<Arc<ServerConfig>, Error> {
     let policy = required(listener, "SslPolicy")?;
     let mut provider = rustls::crypto::ring::default_provider();
     provider.cipher_suites = suites(policy)?;
     let mut entries = vec![];
     for cert in list(listener, "Certificates") {
-        let key = identity(db, ctx, required(&cert, "CertificateArn")?)?;
+        let key = identity(db, ctx, required(&cert, "CertificateArn")?, checked)?;
         let (_, parsed) = X509Certificate::from_der(&key.cert[0])
             .map_err(|_| Error::internal("Invalid stored certificate"))?;
         let mut names = vec![];

@@ -205,6 +205,7 @@ pub(super) async fn cleanup(app: &Arc<App>) -> Result<(), Error> {
             tracing::warn!(%owner,%error,"Load balancer network cleanup will retry");
         }
     }
+    super::certificate_catalog::cleanup(app).await?;
     Ok(())
 }
 

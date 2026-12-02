@@ -22,7 +22,7 @@ mod eks_identity;
 pub mod native_logs;
 #[cfg(feature = "discovery")]
 pub mod discovery;
-#[cfg(any(feature = "acm", feature = "iam"))]
+#[cfg(any(feature = "acm", feature = "iam", feature = "elbv2"))]
 mod certificates;
 #[cfg(any(feature = "ec2", feature = "route53", feature = "ecs"))]
 pub mod dns;

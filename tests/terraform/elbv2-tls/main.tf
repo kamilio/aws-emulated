@@ -5,6 +5,10 @@ terraform {
   }
 }
 variable "endpoint" { default = "http://127.0.0.1:4566" }
+variable "service_endpoints" {
+  type = map(string)
+  default = {}
+}
 variable "listener_port" { default = 8443 }
 variable "revision" { default = "one" }
 variable "ssl_policy" { default = "ELBSecurityPolicy-TLS13-1-2-Res-2021-06" }
@@ -16,9 +20,9 @@ provider "aws" {
   skip_metadata_api_check     = true
   skip_requesting_account_id  = true
   endpoints {
-    acm   = var.endpoint
-    ec2   = var.endpoint
-    elbv2 = var.endpoint
+    acm   = lookup(var.service_endpoints, "acm", var.endpoint)
+    ec2   = lookup(var.service_endpoints, "ec2", var.endpoint)
+    elbv2 = lookup(var.service_endpoints, "elbv2", var.endpoint)
   }
   default_tags { tags = { Environment = "local" } }
 }
