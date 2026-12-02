@@ -5,6 +5,10 @@ terraform {
   }
 }
 variable "endpoint" { type = string }
+variable "service_endpoints" {
+  type    = map(string)
+  default = {}
+}
 variable "destination" { default = "kinesis" }
 variable "pattern" { default = "ERROR" }
 variable "distribution" { default = "ByLogStream" }
@@ -17,12 +21,13 @@ provider "aws" {
   skip_requesting_account_id  = true
   s3_use_path_style           = true
   endpoints {
-    cloudwatchlogs = var.endpoint
-    kinesis        = var.endpoint
-    firehose       = var.endpoint
-    s3             = var.endpoint
-    iam            = var.endpoint
-    sts            = var.endpoint
+    cloudwatchlogs = lookup(var.service_endpoints, "logs", var.endpoint)
+    kinesis        = lookup(var.service_endpoints, "kinesis", var.endpoint)
+    firehose       = lookup(var.service_endpoints, "firehose", var.endpoint)
+    s3             = lookup(var.service_endpoints, "s3", var.endpoint)
+    iam            = lookup(var.service_endpoints, "iam", var.endpoint)
+    sts            = lookup(var.service_endpoints, "sts", var.endpoint)
+    lambda         = lookup(var.service_endpoints, "lambda", var.endpoint)
   }
 }
 resource "aws_cloudwatch_log_group" "app" { name = "application" }
@@ -44,7 +49,7 @@ resource "aws_iam_role" "delivery" {
   name = "terraform-log-subscriptions"
   assume_role_policy = jsonencode({
     Version   = "2012-10-17"
-    Statement = [{ Action = "sts:AssumeRole", Effect = "Allow", Principal = { Service = ["logs.amazonaws.com", "firehose.amazonaws.com"] } }]
+    Statement = [{ Action = "sts:AssumeRole", Effect = "Allow", Principal = { Service = ["logs.amazonaws.com", "firehose.amazonaws.com", "lambda.amazonaws.com"] } }]
   })
 }
 resource "aws_kinesis_firehose_delivery_stream" "events" {
@@ -63,9 +68,9 @@ resource "aws_iam_role_policy" "delivery" {
   policy = jsonencode({
     Version = "2012-10-17"
     Statement = [{
-      Action = var.destination == "kinesis" ? ["kinesis:PutRecord"] : ["firehose:PutRecord", "s3:GetBucketLocation", "s3:ListBucket", "s3:PutObject"]
+      Action = var.destination == "kinesis" ? ["kinesis:PutRecord"] : var.destination == "lambda" ? ["lambda:InvokeFunction"] : ["firehose:PutRecord", "s3:GetBucketLocation", "s3:ListBucket", "s3:PutObject"]
       Effect = "Allow"
-      Resource = var.destination == "kinesis" ? [aws_kinesis_stream.events[0].arn] : [
+      Resource = var.destination == "kinesis" ? [aws_kinesis_stream.events[0].arn] : var.destination == "lambda" ? [aws_lambda_alias.events[0].arn] : [
         aws_kinesis_firehose_delivery_stream.events[0].arn,
         aws_s3_bucket.events[0].arn, "${aws_s3_bucket.events[0].arn}/*"
       ]
@@ -76,8 +81,39 @@ resource "aws_cloudwatch_log_subscription_filter" "events" {
   name            = "forward-events"
   log_group_name  = aws_cloudwatch_log_group.app.name
   filter_pattern  = var.pattern
-  destination_arn = var.destination == "kinesis" ? aws_kinesis_stream.events[0].arn : aws_kinesis_firehose_delivery_stream.events[0].arn
+  destination_arn = var.destination == "kinesis" ? aws_kinesis_stream.events[0].arn : var.destination == "lambda" ? aws_lambda_alias.events[0].arn : aws_kinesis_firehose_delivery_stream.events[0].arn
   role_arn        = aws_iam_role.delivery.arn
   distribution    = var.distribution
-  depends_on      = [aws_iam_role_policy.delivery]
+  depends_on      = [aws_iam_role_policy.delivery, aws_lambda_permission.logs]
+}
+
+resource "aws_lambda_function" "events" {
+  count            = var.destination == "lambda" ? 1 : 0
+  function_name    = "log-processor"
+  role             = aws_iam_role.delivery.arn
+  runtime          = "python3.12"
+  handler          = "app.handler"
+  filename         = "function.zip"
+  source_code_hash = fileexists("function.zip") ? filebase64sha256("function.zip") : null
+  timeout          = 5
+  publish          = true
+  logging_config {
+    log_format = "Text"
+    log_group  = aws_cloudwatch_log_group.app.name
+  }
+}
+resource "aws_lambda_alias" "events" {
+  count            = var.destination == "lambda" ? 1 : 0
+  name             = "live"
+  function_name    = aws_lambda_function.events[0].function_name
+  function_version = aws_lambda_function.events[0].version
+}
+resource "aws_lambda_permission" "logs" {
+  count         = var.destination == "lambda" ? 1 : 0
+  statement_id  = "AllowLogs"
+  action        = "lambda:InvokeFunction"
+  principal     = "logs.amazonaws.com"
+  function_name = aws_lambda_function.events[0].function_name
+  qualifier     = aws_lambda_alias.events[0].name
+  source_arn    = "${aws_cloudwatch_log_group.app.arn}:*"
 }
