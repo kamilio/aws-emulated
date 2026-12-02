@@ -13,16 +13,26 @@ from test_service_discovery import publish
 from test_sns import client as service, queue, messages
 
 
-def target(emulator, services, tmp_path, account='111122223333', region='eu-west-1'):
-    binary = os.environ['AWS_MOCK_EVENTS_SQS_BINARY']
-    process, endpoint, database = emulator(executable=binary)
-    services.endpoints['events'] = endpoint
-    publish(tmp_path, services.endpoints)
-    events, sqs = client(endpoint, account, region), service(endpoint, 'sqs', account=account, region=region)
+def target(emulator, services, tmp_path, deployment, account='111122223333', region='eu-west-1'):
+    if deployment == 'combined':
+        process, endpoint, database = emulator(executable=os.environ.get('AWS_MOCK_EVENTS_FULL_BINARY'))
+        sqs_endpoint = endpoint
+        services.endpoints['events'] = endpoint
+        publish(tmp_path, services.endpoints)
+    else:
+        process, endpoint, database = services('events')
+        _, sqs_endpoint, _ = services('sqs')
+    events = client(endpoint, account, region)
+    sqs = service(sqs_endpoint, 'sqs', account=account, region=region)
     rule(events, pattern={'source': ['aws.s3']})
     url, arn = queue(sqs, 'events')
     assert events.put_targets(Rule='orders', Targets=[{'Id': 'queue', 'Arn': arn}])['FailedEntryCount'] == 0
     return process, events, sqs, url, database
+
+
+@pytest.fixture(params=['combined', 'independent'])
+def deployment(request):
+    return request.param
 
 
 def pending(database):
@@ -30,8 +40,8 @@ def pending(database):
         return db.execute('SELECT document FROM s3_notifications ORDER BY id').fetchall()
 
 
-def test_s3_eventbridge_versioned_events_scope_and_public_source_rejection(emulator, services, tmp_path):
-    process, events, sqs, url, _ = target(emulator, services, tmp_path)
+def test_s3_eventbridge_versioned_events_scope_and_public_source_rejection(emulator, services, tmp_path, deployment):
+    process, events, sqs, url, _ = target(emulator, services, tmp_path, deployment)
     _, endpoint, database = services('s3')
     s3 = service(endpoint, 's3', account='111122223333', region='eu-west-1')
     s3.create_bucket(Bucket='service-events', CreateBucketConfiguration={'LocationConstraint': 'eu-west-1'})
@@ -60,8 +70,8 @@ def test_s3_eventbridge_versioned_events_scope_and_public_source_rejection(emula
         assert not db.execute("SELECT 1 FROM sqlite_master WHERE name='eventbridge_deliveries'").fetchone()
 
 
-def test_s3_eventbridge_outage_source_deletion_restart_and_atomic_enqueue(emulator, services, tmp_path):
-    process, events, sqs, url, target_db = target(emulator, services, tmp_path)
+def test_s3_eventbridge_outage_source_deletion_restart_and_atomic_enqueue(emulator, services, tmp_path, deployment):
+    process, events, sqs, url, target_db = target(emulator, services, tmp_path, deployment)
     source, endpoint, source_db = services('s3')
     s3 = service(endpoint, 's3', account='111122223333', region='eu-west-1')
     s3.create_bucket(Bucket='durable-events', CreateBucketConfiguration={'LocationConstraint': 'eu-west-1'})
@@ -78,7 +88,8 @@ def test_s3_eventbridge_outage_source_deletion_restart_and_atomic_enqueue(emulat
     s3.delete_bucket(Bucket='durable-events')
     source.kill(); source.wait(timeout=10)
     with sqlite3.connect(target_db) as db: db.execute('DROP TRIGGER reject_event')
-    emulator(executable=os.environ['AWS_MOCK_EVENTS_SQS_BINARY'])
+    if deployment == 'combined': emulator(executable=os.environ.get('AWS_MOCK_EVENTS_FULL_BINARY'))
+    else: services('events')
     services('s3')
     received = [json.loads(m['Body']) for m in messages(sqs, url, count=2, wait=10)]
     assert envelope in received
@@ -86,8 +97,8 @@ def test_s3_eventbridge_outage_source_deletion_restart_and_atomic_enqueue(emulat
     until(lambda: not pending(source_db))
 
 
-def test_internal_ingress_rejects_invalid_scope_source_and_envelope(emulator, services, tmp_path):
-    _, events, sqs, url, database = target(emulator, services, tmp_path)
+def test_internal_ingress_rejects_invalid_scope_source_and_envelope(emulator, services, tmp_path, deployment):
+    _, events, sqs, url, database = target(emulator, services, tmp_path, deployment)
     envelope = {'version': '0', 'id': '7a252408-a6fd-45c3-b88f-4e8b18550760',
         'source': 'aws.s3', 'detail-type': 'Object Created', 'account': '111122223333',
         'region': 'eu-west-1', 'time': '2026-12-02T00:00:00Z',

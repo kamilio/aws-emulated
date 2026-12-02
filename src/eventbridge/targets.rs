@@ -10,7 +10,7 @@ pub(super) fn role(ctx: &Context, value: &Value) -> Result<(), Error> {
     }
     Ok(())
 }
-fn service<'a>(ctx: &Context, resource: &'a str) -> Result<&'a str, Error> {
+pub(super) fn service<'a>(ctx: &Context, resource: &'a str) -> Result<&'a str, Error> {
     let parts: Vec<_> = resource.split(':').collect();
     if resource.len() > 1600
         || parts.len() < 6
@@ -323,7 +323,20 @@ pub(super) fn enqueue(
     Ok(())
 }
 
-fn send(
+#[cfg(any(feature = "kinesis", feature = "discovery"))]
+pub(super) fn partition_key(target: &Value, event: &Value) -> Result<String, Error> {
+    if let Some(path) = target["KinesisParameters"]["PartitionKeyPath"].as_str() {
+        Ok(super::input::select(path, event)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| json!({}))
+            .to_string())
+    } else {
+        Ok(required(event, "id")?.to_owned())
+    }
+}
+
+pub(super) fn send(
     _db: &Connection,
     ctx: &Context,
     target: &Value,
@@ -371,16 +384,7 @@ fn send(
         }
         #[cfg(feature = "kinesis")]
         "kinesis" => {
-            let partition =
-                if let Some(path) = target["KinesisParameters"]["PartitionKeyPath"].as_str() {
-                    super::input::select(path, _event)
-                        .ok()
-                        .flatten()
-                        .unwrap_or_else(|| json!({}))
-                        .to_string()
-                } else {
-                    required(_event, "id")?.to_owned()
-                };
+            let partition = partition_key(target, _event)?;
             crate::kinesis::put_record(
                 _db,
                 ctx,
@@ -421,84 +425,102 @@ fn send(
         )),
     }
 }
-#[allow(clippy::too_many_arguments)]
+#[cfg(any(feature = "sqs", feature = "discovery"))]
+pub(super) fn dead_letter_input(
+    target: &Value,
+    rule: &Value,
+    event: &Value,
+    error: &Error,
+    attempts: i64,
+    condition: &str,
+) -> Result<Value, Error> {
+    let mut attrs = json!({});
+    for (key, value) in [
+        ("RULE_ARN", required(rule, "Arn")?.to_owned()),
+        ("TARGET_ARN", required(target, "Arn")?.to_owned()),
+        (
+            "ERROR_CODE",
+            if error.code.contains("NotFound")
+                || error.code.contains("NonExistent")
+                || matches!(
+                    error.code.as_str(),
+                    "QueueDoesNotExist" | "StateMachineDoesNotExist"
+                )
+            {
+                "NO_RESOURCE"
+            } else if error.code.contains("AccessDenied") {
+                "NO_PERMISSIONS"
+            } else if error.code.contains("Throttl") || error.code == "TooManyRequestsException" {
+                "THROTTLING"
+            } else if error.status.is_server_error() {
+                "INTERNAL_ERROR"
+            } else {
+                "INVALID_PARAMETER"
+            }
+            .into(),
+        ),
+        ("ERROR_MESSAGE", error.message.clone()),
+        ("RETRY_ATTEMPTS", attempts.to_string()),
+        ("EXHAUSTED_RETRY_CONDITION", condition.into()),
+    ] {
+        if key == "EXHAUSTED_RETRY_CONDITION" && value.is_empty() {
+            continue;
+        }
+        attrs[key] = json!({"DataType":"String","StringValue":value});
+    }
+    Ok(json!({"MessageBody":event.to_string(),"MessageAttributes":attrs}))
+}
 fn dead_letter(
-    _db: &Connection,
-    _ctx: &Context,
-    _target: &Value,
-    _rule: &Value,
-    _event: &Value,
-    _error: &Error,
-    _attempts: i64,
-    _condition: &str,
+    db: &Connection,
+    delivery: &Delivery,
+    error: &Error,
+    condition: &str,
 ) -> Result<(), Error> {
+    let Some(_arn) = delivery.target["DeadLetterConfig"]["Arn"].as_str() else {
+        return Ok(());
+    };
     #[cfg(feature = "sqs")]
     {
-        let Some(arn) = _target["DeadLetterConfig"]["Arn"].as_str() else {
-            return Ok(());
-        };
-        let mut attrs = json!({});
-        for (key, value) in [
-            ("RULE_ARN", required(_rule, "Arn")?.to_owned()),
-            ("TARGET_ARN", required(_target, "Arn")?.to_owned()),
-            (
-                "ERROR_CODE",
-                if _error.code.contains("NotFound")
-                    || _error.code.contains("NonExistent")
-                    || matches!(
-                        _error.code.as_str(),
-                        "QueueDoesNotExist" | "StateMachineDoesNotExist"
-                    )
-                {
-                    "NO_RESOURCE"
-                } else if _error.code.contains("AccessDenied") {
-                    "NO_PERMISSIONS"
-                } else if _error.code.contains("Throttl")
-                    || _error.code == "TooManyRequestsException"
-                {
-                    "THROTTLING"
-                } else if _error.status.is_server_error() {
-                    "INTERNAL_ERROR"
-                } else {
-                    "INVALID_PARAMETER"
-                }
-                .into(),
-            ),
-            ("ERROR_MESSAGE", _error.message.clone()),
-            ("RETRY_ATTEMPTS", _attempts.to_string()),
-            ("EXHAUSTED_RETRY_CONDITION", _condition.into()),
-        ] {
-            if key == "EXHAUSTED_RETRY_CONDITION" && value.is_empty() {
-                continue;
-            }
-            attrs[key] = json!({"DataType":"String","StringValue":value});
-        }
         crate::sqs::send_to_arn(
-            _db,
-            arn,
-            &json!({"MessageBody":_event.to_string(),"MessageAttributes":attrs}),
+            db,
+            _arn,
+            &dead_letter_input(
+                &delivery.target,
+                &delivery.rule,
+                &delivery.event,
+                error,
+                delivery.attempts,
+                condition,
+            )?,
         )?;
         Ok(())
     }
     #[cfg(not(feature = "sqs"))]
-    if _target["DeadLetterConfig"]["Arn"].is_string() {
+    {
+        let _ = (db, error, condition);
         Err(Error::new(
             "ServiceDisabled",
             "EventBridge dead letters require SQS",
         ))
-    } else {
-        Ok(())
     }
 }
-/// Transfer accepted events into target outboxes atomically with delivery acknowledgements.
-pub fn tick(store: &Store) -> Result<usize, Error> {
-    let mut db = store.lock()?;
-    let tx = db.transaction()?;
-    let clock = now();
-    super::schedule::tick(&tx, clock)?;
-    let rows = {
-        let mut stmt=tx.prepare("SELECT id,account,region,rule,target,event,created,attempts,terminal_error,chain_depth FROM eventbridge_deliveries WHERE available<=?1 ORDER BY id LIMIT 100")?;
-        stmt.query_map([clock], |r| {
+
+pub(super) struct Delivery {
+    pub id: i64,
+    pub ctx: Context,
+    pub rule: Value,
+    pub target: Value,
+    pub event: Value,
+    pub created: f64,
+    pub attempts: i64,
+    pub terminal: Option<Value>,
+    pub chain_depth: u32,
+}
+
+pub(super) fn due(db: &Connection, clock: f64) -> Result<Vec<Delivery>, Error> {
+    let mut stmt = db.prepare("SELECT id,account,region,rule,target,event,created,attempts,terminal_error,chain_depth FROM eventbridge_deliveries WHERE available<=?1 ORDER BY id LIMIT 100")?;
+    let rows = stmt
+        .query_map([clock], |r| {
             Ok((
                 r.get::<_, i64>(0)?,
                 r.get::<_, String>(1)?,
@@ -512,93 +534,175 @@ pub fn tick(store: &Store) -> Result<usize, Error> {
                 r.get::<_, u32>(9)?,
             ))
         })?
-        .collect::<Result<Vec<_>, _>>()?
-    };
-    let mut sent = 0;
-    for (id, account, region, rule, target, event, created, attempts, terminal, chain_depth) in rows
-    {
-        let ctx = Context {
-            account,
-            region,
-            endpoint: String::new(),
-            identity: None,
-            access_key: String::new(),
-        };
-        let rule: Value = serde_json::from_str(&rule)?;
-        let target: Value = serde_json::from_str(&target)?;
-        let event: Value = serde_json::from_str(&event)?;
-        let age = target["RetryPolicy"]["MaximumEventAgeInSeconds"]
-            .as_f64()
-            .unwrap_or(86400.0);
-        tx.execute_batch("SAVEPOINT eventbridge_delivery")?;
-        let terminal: Option<Value> = terminal.map(|v| serde_json::from_str(&v)).transpose()?;
-        let outcome = if let Some(terminal) = &terminal {
-            Err(Error::new(
-                required(terminal, "Code")?,
-                required(terminal, "Message")?,
-            ))
-        } else if clock - created >= age {
+        .collect::<Result<Vec<_>, _>>()?;
+    rows.into_iter()
+        .map(
+            |(
+                id,
+                account,
+                region,
+                rule,
+                target,
+                event,
+                created,
+                attempts,
+                terminal,
+                chain_depth,
+            )| {
+                Ok(Delivery {
+                    id,
+                    ctx: Context {
+                        account,
+                        region,
+                        endpoint: String::new(),
+                        identity: None,
+                        access_key: String::new(),
+                    },
+                    rule: serde_json::from_str(&rule)?,
+                    target: serde_json::from_str(&target)?,
+                    event: serde_json::from_str(&event)?,
+                    created,
+                    attempts,
+                    terminal: terminal.map(|s| serde_json::from_str(&s)).transpose()?,
+                    chain_depth,
+                })
+            },
+        )
+        .collect()
+}
+
+impl Delivery {
+    pub fn payload(&self, clock: f64) -> Result<String, Error> {
+        if let Some(terminal) = &self.terminal {
+            let mut error = Error::new(required(terminal, "Code")?, required(terminal, "Message")?);
+            if let Some(status) = terminal["Status"]
+                .as_u64()
+                .and_then(|v| u16::try_from(v).ok())
+                .and_then(|v| axum::http::StatusCode::from_u16(v).ok())
+            {
+                error.status = status;
+            }
+            Err(error)
+        } else if self.expired(clock) {
             Err(Error::new(
                 "EventAgeExceeded",
                 "Event exceeded MaximumEventAgeInSeconds",
             ))
         } else {
-            super::input::apply(&target, &event, &rule, created)
-                .and_then(|payload| send(&tx, &ctx, &target, &payload, &event, chain_depth))
-        };
+            super::input::apply(&self.target, &self.event, &self.rule, self.created)
+        }
+    }
+
+    fn expired(&self, clock: f64) -> bool {
+        clock - self.created
+            >= self.target["RetryPolicy"]["MaximumEventAgeInSeconds"]
+                .as_f64()
+                .unwrap_or(86400.0)
+    }
+
+    pub fn acknowledge(&self, db: &Connection) -> Result<(), Error> {
+        db.execute("DELETE FROM eventbridge_deliveries WHERE id=?1", [self.id])?;
+        Ok(())
+    }
+
+    /// Persist retry or terminal intent before attempting a dead-letter handoff.
+    pub fn failed(
+        &self,
+        db: &Connection,
+        error: &Error,
+        clock: f64,
+    ) -> Result<Option<String>, Error> {
+        if error.code == "ServiceDisabled" {
+            db.execute(
+                "UPDATE eventbridge_deliveries SET available=?2,last_error=?3 WHERE id=?1",
+                params![self.id, clock + 1.0, error.to_string()],
+            )?;
+            return Ok(None);
+        }
+        let expired = self.expired(clock);
+        let limit = self.target["RetryPolicy"]["MaximumRetryAttempts"]
+            .as_i64()
+            .unwrap_or(185);
+        let retryable = error.status.is_server_error()
+            || matches!(
+                error.code.as_str(),
+                "ThrottlingException" | "TooManyRequestsException"
+            );
+        if self.terminal.is_some() || expired || !retryable || self.attempts >= limit {
+            let condition = self
+                .terminal
+                .as_ref()
+                .and_then(|v| v["Condition"].as_str())
+                .unwrap_or(if expired {
+                    "MaximumEventAgeInSeconds"
+                } else if self.attempts >= limit {
+                    "MaximumRetryAttempts"
+                } else {
+                    ""
+                });
+            db.execute("UPDATE eventbridge_deliveries SET terminal_error=?2 WHERE id=?1", params![self.id, json!({"Code":error.code,"Message":error.message,"Status":error.status.as_u16(),"Condition":condition}).to_string()])?;
+            Ok(Some(condition.into()))
+        } else {
+            db.execute("UPDATE eventbridge_deliveries SET attempts=?2,available=?3,last_error=?4 WHERE id=?1",params![self.id,self.attempts+1,clock+(1i64<<self.attempts.min(6)).min(60) as f64,error.to_string()])?;
+            Ok(None)
+        }
+    }
+
+    pub fn defer_dead_letter(
+        &self,
+        db: &Connection,
+        error: &Error,
+        clock: f64,
+    ) -> Result<(), Error> {
+        db.execute(
+            "UPDATE eventbridge_deliveries SET available=?2,last_error=?3 WHERE id=?1",
+            params![self.id, clock + 60.0, error.to_string()],
+        )?;
+        tracing::warn!(%error,id=self.id,"EventBridge dead-letter delivery will retry");
+        Ok(())
+    }
+}
+
+/// Transfer accepted events into target outboxes atomically with delivery acknowledgements.
+pub fn tick(store: &Store) -> Result<usize, Error> {
+    let mut db = store.lock()?;
+    let tx = db.transaction()?;
+    let clock = now();
+    super::schedule::tick(&tx, clock)?;
+    let mut sent = 0;
+    for delivery in due(&tx, clock)? {
+        tx.execute_batch("SAVEPOINT eventbridge_delivery")?;
+        let outcome = delivery.payload(clock).and_then(|payload| {
+            send(
+                &tx,
+                &delivery.ctx,
+                &delivery.target,
+                &payload,
+                &delivery.event,
+                delivery.chain_depth,
+            )
+        });
         match outcome {
             Ok(()) => {
                 tx.execute_batch("RELEASE eventbridge_delivery")?;
-                tx.execute("DELETE FROM eventbridge_deliveries WHERE id=?1", [id])?;
+                delivery.acknowledge(&tx)?;
                 sent += 1;
             }
             Err(error) => {
                 tx.execute_batch("ROLLBACK TO eventbridge_delivery; RELEASE eventbridge_delivery")?;
-                if error.code == "ServiceDisabled" {
-                    tx.execute(
-                        "UPDATE eventbridge_deliveries SET available=?2,last_error=?3 WHERE id=?1",
-                        params![id, clock + 1.0, error.to_string()],
-                    )?;
-                    continue;
-                }
-                let expired = clock - created >= age;
-                let limit = target["RetryPolicy"]["MaximumRetryAttempts"]
-                    .as_i64()
-                    .unwrap_or(185);
-                let retryable = error.status.is_server_error()
-                    || matches!(
-                        error.code.as_str(),
-                        "ThrottlingException" | "TooManyRequestsException"
-                    );
-                if terminal.is_some() || expired || !retryable || attempts >= limit {
-                    let condition = terminal
-                        .as_ref()
-                        .and_then(|v| v["Condition"].as_str())
-                        .unwrap_or(if expired {
-                            "MaximumEventAgeInSeconds"
-                        } else if attempts >= limit {
-                            "MaximumRetryAttempts"
-                        } else {
-                            ""
-                        });
+                if let Some(condition) = delivery.failed(&tx, &error, clock)? {
                     tx.execute_batch("SAVEPOINT eventbridge_dead_letter")?;
-                    match dead_letter(
-                        &tx, &ctx, &target, &rule, &event, &error, attempts, condition,
-                    ) {
+                    match dead_letter(&tx, &delivery, &error, &condition) {
                         Ok(()) => {
                             tx.execute_batch("RELEASE eventbridge_dead_letter")?;
-                            tx.execute("DELETE FROM eventbridge_deliveries WHERE id=?1", [id])?;
+                            delivery.acknowledge(&tx)?;
                             sent += 1;
                         }
-                        Err(dlq_error) => {
+                        Err(error) => {
                             tx.execute_batch("ROLLBACK TO eventbridge_dead_letter; RELEASE eventbridge_dead_letter")?;
-                            // Retain failed dead letters locally so a temporarily unavailable queue can recover.
-                            tx.execute("UPDATE eventbridge_deliveries SET available=?2,last_error=?3,terminal_error=?4 WHERE id=?1",params![id,clock+60.0,dlq_error.to_string(),json!({"Code":error.code,"Message":error.message,"Condition":condition}).to_string()])?;
-                            tracing::warn!(%dlq_error,id,"EventBridge dead-letter delivery will retry");
+                            delivery.defer_dead_letter(&tx, &error, clock)?;
                         }
                     }
-                } else {
-                    tx.execute("UPDATE eventbridge_deliveries SET attempts=?2,available=?3,last_error=?4 WHERE id=?1",params![id,attempts+1,clock+(1i64<<attempts.min(6)).min(60) as f64,error.to_string()])?;
                 }
             }
         }

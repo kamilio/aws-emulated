@@ -627,7 +627,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let Some(app) = app.upgrade() else {
                     break;
                 };
-                match aws_mock::eventbridge::tick(&app.store) {
+                let result = if let Some(services) = &app.services {
+                    aws_mock::eventbridge::tick_discovered(&app.store, services).await
+                } else {
+                    aws_mock::eventbridge::tick(&app.store)
+                };
+                match result {
                     #[cfg(feature = "sqs")]
                     Ok(count) if count > 0 => app.messages.notify_waiters(),
                     Ok(_) => {}
@@ -1642,6 +1647,10 @@ async fn dispatch(
         "autoscaling" => autoscaling::handle(&app, &context, &request.action, &request.input),
         #[cfg(feature = "ec2")]
         "ec2" => ec2::handle(&app, &context, &request.action, &request.input).await,
+        #[cfg(feature = "sns")]
+        "AwsEmulatedSns" if request.action == "PublishServiceEvent" => aws_mock::sns::publish_service_event(&app.store, &context, &request.input),
+        #[cfg(feature = "lambda")]
+        "AwsEmulatedLambda" if request.action == "EnqueueServiceEvent" => aws_mock::lambda::enqueue_service_event(&app.store, &context, &request.input),
         #[cfg(feature = "eventbridge")]
         "AwsEmulatedEvents" if request.action == "PutS3Event" => aws_mock::eventbridge::put_s3_event(&app.store, &context, &request.input),
         #[cfg(feature = "ec2")]

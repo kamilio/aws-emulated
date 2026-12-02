@@ -5,8 +5,12 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+#[cfg(feature = "discovery")]
+mod discovered;
 mod input;
 use crate::event_pattern as pattern;
+#[cfg(feature = "discovery")]
+pub use discovered::tick as tick_discovered;
 mod schedule;
 mod targets;
 #[cfg(any(feature = "s3", feature = "stepfunctions"))]

@@ -13,6 +13,20 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Local service handoff preserving Lambda recursion depth across processes.
+#[doc(hidden)]
+pub fn publish_service_event(store: &Store, ctx: &Context, input: &Value) -> Result<Value, Error> {
+    let depth = input["ChainDepth"]
+        .as_u64()
+        .and_then(|v| u32::try_from(v).ok())
+        .ok_or_else(|| invalid("Invalid service event chain depth"))?;
+    let mut db = store.lock()?;
+    let tx = db.transaction()?;
+    let result = publish(&tx, ctx, input, depth)?;
+    tx.commit()?;
+    Ok(result)
+}
+
 /// Handle SNS Query parameters. Pending fan-out is drained by `deliver`.
 pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
     let mut db = store.lock()?;

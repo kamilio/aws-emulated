@@ -1,0 +1,177 @@
+//! Durable EventBridge delivery across independent service databases.
+use super::*;
+use crate::discovery::Discovery;
+use targets::Delivery;
+
+fn local(service: &str) -> bool {
+    match service {
+        "events" => true,
+        "sqs" => cfg!(feature = "sqs"),
+        "sns" => cfg!(feature = "sns"),
+        "lambda" => cfg!(feature = "lambda"),
+        "kinesis" => cfg!(feature = "kinesis"),
+        "firehose" => cfg!(feature = "firehose"),
+        "states" => cfg!(feature = "stepfunctions"),
+        _ => false,
+    }
+}
+
+async fn send(services: &Discovery, delivery: &Delivery, payload: &str) -> Result<(), Error> {
+    let ctx = &delivery.ctx;
+    let target = &delivery.target;
+    let arn = required(target, "Arn")?;
+    match targets::service(ctx, arn)? {
+        "sqs" => {
+            let mut input = json!({"MessageBody":payload});
+            if let Some(group) = target["SqsParameters"].get("MessageGroupId") {
+                input["MessageGroupId"] = group.clone();
+            }
+            services.send_queue(arn, &input).await?;
+        }
+        "sns" => {
+            services
+                .json(
+                    ctx,
+                    "sns",
+                    "AwsEmulatedSns.PublishServiceEvent",
+                    &json!({"TopicArn":arn,"Message":payload,"ChainDepth":delivery.chain_depth}),
+                )
+                .await?;
+        }
+        "lambda" => {
+            services
+                .json(
+                    ctx,
+                    "lambda",
+                    "AwsEmulatedLambda.EnqueueServiceEvent",
+                    &json!({"FunctionArn":arn,"Payload":payload,"ChainDepth":delivery.chain_depth}),
+                )
+                .await?;
+        }
+        "states" => {
+            services
+                .json(
+                    ctx,
+                    "states",
+                    "AWSStepFunctions.StartExecution",
+                    &json!({"stateMachineArn":arn,"input":payload}),
+                )
+                .await?;
+        }
+        "kinesis" => {
+            services.json(ctx, "kinesis", "Kinesis_20131202.PutRecord", &json!({"StreamARN":arn,"PartitionKey":targets::partition_key(target, &delivery.event)?,"Data":base64::engine::general_purpose::STANDARD.encode(payload)})).await?;
+        }
+        "firehose" => {
+            let name = arn
+                .rsplit_once("deliverystream/")
+                .expect("validated Firehose ARN")
+                .1;
+            services.json(ctx, "firehose", "Firehose_20150804.PutRecord", &json!({"DeliveryStreamName":name,"Record":{"Data":base64::engine::general_purpose::STANDARD.encode(payload)}})).await?;
+        }
+        _ => return Err(invalid("Unsupported remote EventBridge target")),
+    }
+    Ok(())
+}
+
+/// Run one worker per store. Remote handoffs are at least once: an acknowledgement
+/// lost after destination admission can replay the same immutable delivery.
+pub async fn tick(store: &Store, services: &Discovery) -> Result<usize, Error> {
+    let rows = {
+        let mut db = store.lock()?;
+        let tx = db.transaction()?;
+        let clock = now();
+        super::schedule::tick(&tx, clock)?;
+        let rows = targets::due(&tx, clock)?;
+        tx.commit()?;
+        rows
+    };
+    let mut sent = 0;
+    for delivery in rows {
+        let clock = now();
+        let outcome = match delivery.payload(clock) {
+            Err(error) => Err(error),
+            Ok(payload) => {
+                if local(targets::service(
+                    &delivery.ctx,
+                    required(&delivery.target, "Arn")?,
+                )?) {
+                    // Compiled services remain authoritative, with admission and
+                    // acknowledgement in one transaction. No fallback on errors.
+                    let mut db = store.lock()?;
+                    let tx = db.transaction()?;
+                    match targets::send(
+                        &tx,
+                        &delivery.ctx,
+                        &delivery.target,
+                        &payload,
+                        &delivery.event,
+                        delivery.chain_depth,
+                    ) {
+                        Ok(()) => {
+                            delivery.acknowledge(&tx)?;
+                            tx.commit()?;
+                            sent += 1;
+                            continue;
+                        }
+                        Err(error) => {
+                            tx.rollback()?;
+                            Err(error)
+                        }
+                    }
+                } else {
+                    send(services, &delivery, &payload).await
+                }
+            }
+        };
+        let error = match outcome {
+            Ok(()) => {
+                delivery.acknowledge(&*store.lock()?)?;
+                sent += 1;
+                continue;
+            }
+            Err(error) => error,
+        };
+        let condition = delivery.failed(&*store.lock()?, &error, now())?;
+        let Some(condition) = condition else {
+            continue;
+        };
+        let Some(arn) = delivery.target["DeadLetterConfig"]["Arn"].as_str() else {
+            delivery.acknowledge(&*store.lock()?)?;
+            sent += 1;
+            continue;
+        };
+        let input = targets::dead_letter_input(
+            &delivery.target,
+            &delivery.rule,
+            &delivery.event,
+            &error,
+            delivery.attempts,
+            &condition,
+        )?;
+        #[cfg(feature = "sqs")]
+        {
+            let mut db = store.lock()?;
+            let tx = db.transaction()?;
+            match crate::sqs::send_to_arn(&tx, arn, &input) {
+                Ok(_) => {
+                    delivery.acknowledge(&tx)?;
+                    tx.commit()?;
+                    sent += 1;
+                }
+                Err(error) => {
+                    tx.rollback()?;
+                    delivery.defer_dead_letter(&db, &error, now())?;
+                }
+            }
+        }
+        #[cfg(not(feature = "sqs"))]
+        match services.send_queue(arn, &input).await {
+            Ok(_) => {
+                delivery.acknowledge(&*store.lock()?)?;
+                sent += 1;
+            }
+            Err(error) => delivery.defer_dead_letter(&*store.lock()?, &error, now())?,
+        }
+    }
+    Ok(sent)
+}

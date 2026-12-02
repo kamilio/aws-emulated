@@ -1139,6 +1139,26 @@ fn precondition(message: &str) -> Error {
     error
 }
 
+/// Local service handoff preserving recursion depth across independent workers.
+#[doc(hidden)]
+pub fn enqueue_service_event(store: &Store, ctx: &Context, input: &Value) -> Result<Value, Error> {
+    let depth = input["ChainDepth"]
+        .as_u64()
+        .and_then(|v| u32::try_from(v).ok())
+        .ok_or_else(|| invalid("Invalid service event chain depth"))?;
+    let arn = input["FunctionArn"]
+        .as_str()
+        .ok_or_else(|| invalid("FunctionArn is required"))?;
+    let payload = input["Payload"]
+        .as_str()
+        .ok_or_else(|| invalid("Payload is required"))?;
+    let mut db = store.lock()?;
+    let tx = db.transaction()?;
+    enqueue_event(&tx, ctx, arn, payload.as_bytes(), depth)?;
+    tx.commit()?;
+    Ok(json!({}))
+}
+
 /// Queue a service-triggered invocation inside the caller's transaction.
 pub(crate) fn enqueue_event(
     db: &Connection,
