@@ -18,6 +18,7 @@ mod ipv6;
 mod keypairs;
 mod metadata;
 pub(crate) mod msk_network;
+pub(crate) mod ecs_network;
 pub(crate) mod gateway_network;
 pub(crate) mod elbv2_network;
 pub(crate) mod autoscaling;

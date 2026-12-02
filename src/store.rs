@@ -144,6 +144,14 @@ impl Store {
         if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('ecs_task_definitions') WHERE name='credential_source')", [], |r| r.get::<_, bool>(0))? {
             connection.execute("ALTER TABLE ecs_task_definitions ADD COLUMN credential_source TEXT NOT NULL DEFAULT 'local'", [])?;
         }
+        #[cfg(feature = "ecs")]
+        {
+            if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('ecs_task_definitions') WHERE name='network_source')", [], |r|r.get::<_,bool>(0))? {
+                connection.execute("ALTER TABLE ecs_task_definitions ADD COLUMN network_source TEXT NOT NULL DEFAULT 'local'", [])?;
+            }
+            connection.execute_batch("CREATE TABLE IF NOT EXISTS ecs_network_requests(task TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,released INTEGER NOT NULL DEFAULT 0);")?;
+        }
+
         #[cfg(feature = "firehose")]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS firehose_streams(id INTEGER PRIMARY KEY AUTOINCREMENT,account TEXT NOT NULL,region TEXT NOT NULL,name TEXT NOT NULL,document TEXT NOT NULL,tags TEXT NOT NULL,retry_at REAL NOT NULL DEFAULT 0,last_error TEXT,UNIQUE(account,region,name));
             CREATE TABLE IF NOT EXISTS firehose_records(id INTEGER PRIMARY KEY AUTOINCREMENT,stream INTEGER NOT NULL REFERENCES firehose_streams(id) ON DELETE CASCADE,data BLOB NOT NULL,arrived REAL NOT NULL);
@@ -1146,6 +1154,7 @@ impl Store {
             );
             CREATE TABLE IF NOT EXISTS ec2_elbv2_networks(account TEXT NOT NULL,region TEXT NOT NULL,token TEXT NOT NULL,owner TEXT NOT NULL,request TEXT NOT NULL,response TEXT NOT NULL,released INTEGER NOT NULL,PRIMARY KEY(account,region,token));
             CREATE TABLE IF NOT EXISTS ec2_gateway_networks(account TEXT NOT NULL,region TEXT NOT NULL,owner TEXT NOT NULL,request TEXT NOT NULL,response TEXT NOT NULL,released INTEGER NOT NULL,PRIMARY KEY(account,region,owner));
+            CREATE TABLE IF NOT EXISTS ec2_ecs_networks(account TEXT NOT NULL,region TEXT NOT NULL,task TEXT NOT NULL,request TEXT NOT NULL,response TEXT NOT NULL,released INTEGER NOT NULL,PRIMARY KEY(account,region,task));
             CREATE TABLE IF NOT EXISTS ec2_msk_networks (
                 account TEXT NOT NULL, region TEXT NOT NULL, owner TEXT NOT NULL,
                 request TEXT NOT NULL, response TEXT NOT NULL, released INTEGER NOT NULL,

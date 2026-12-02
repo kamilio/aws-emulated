@@ -1,5 +1,45 @@
 use super::*;
 use runtime::Tasks;
+#[cfg(feature = "discovery")]
+mod discovered;
+#[cfg(feature = "discovery")]
+pub(super) use discovered::{acquire, check, recover, release_discovered};
+
+pub(super) fn bind(db: &Connection, definition: &Value) -> Result<(), Error> {
+    if definition["networkMode"] == "awsvpc" {
+        let local: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='ec2_resources')",
+            [],
+            |r| r.get(0),
+        )?;
+        db.execute(
+            "UPDATE ecs_task_definitions SET network_source=?1 WHERE arn=?2",
+            params![
+                if local { "local" } else { "ec2" },
+                required(definition, "taskDefinitionArn")?
+            ],
+        )?;
+    }
+    Ok(())
+}
+pub(super) fn source(db: &Connection, definition: &Value) -> Result<String, Error> {
+    Ok(db.query_row(
+        "SELECT network_source FROM ecs_task_definitions WHERE arn=?1",
+        [required(definition, "taskDefinitionArn")?],
+        |r| r.get(0),
+    )?)
+}
+pub(super) fn checked<'a>(
+    db: &Connection,
+    definition: &Value,
+    network: Option<&'a Value>,
+) -> Result<Option<&'a Value>, Error> {
+    if definition["networkMode"] != "awsvpc" || source(db, definition)? == "local" {
+        return Ok(None);
+    }
+    network.filter(|v|v["Definition"]==definition["taskDefinitionArn"]).map(Some)
+        .ok_or_else(||Error::new("ServiceDisabled","This task definition requires current EC2 network validation through service discovery"))
+}
 
 const PAUSE: &str =
     "registry.k8s.io/pause@sha256:ee6521f290b2168b6e0935a181d4cff9be1ac3f505666ef0e3c98fae8199917a";
@@ -32,8 +72,21 @@ pub(super) fn resources(
     db: &Connection,
     ctx: &Context,
     input: &Value,
+    checked: Option<&Value>,
 ) -> Result<Vec<Value>, Error> {
     validate(input)?;
+    if let Some(checked) = checked {
+        if checked["Configuration"] != input["networkConfiguration"]["awsvpcConfiguration"] {
+            return Err(Error::new(
+                "ConflictException",
+                "The service network changed during validation; retry the request",
+            ));
+        }
+        return checked["Subnets"]
+            .as_array()
+            .cloned()
+            .ok_or_else(|| Error::internal("EC2 did not return network subnets"));
+    }
     #[cfg(not(feature = "ec2"))]
     {
         let _ = (db, ctx);
@@ -77,8 +130,33 @@ pub(super) fn allocate(
     input: &Value,
     task: &mut Value,
     owner: &str,
+    definition: &Value,
+    prepared: Option<&credentials::PreparedRun>,
 ) -> Result<Value, Error> {
-    let subnets = resources(db, ctx, input)?;
+    if source(db, definition)? == "ec2" {
+        let binding = prepared
+            .and_then(|p| p.networks.as_ref())
+            .and_then(|v| v["Bindings"].as_array())
+            .and_then(|v| v.iter().find(|v| v["TaskArn"] == task["taskArn"]))
+            .ok_or_else(|| {
+                Error::new(
+                    "ServiceDisabled",
+                    "This task definition requires prepared EC2 network ownership",
+                )
+            })?;
+        let mut result = attach(
+            db,
+            ctx,
+            task,
+            owner,
+            &binding["Subnet"],
+            &binding["Interface"],
+            &binding["Vpc"],
+        )?;
+        result["source"] = json!("ec2");
+        return Ok(result);
+    }
+    let subnets = resources(db, ctx, input, None)?;
     #[cfg(not(feature = "ec2"))]
     {
         let _ = (subnets, task, owner);
@@ -132,38 +210,48 @@ pub(super) fn allocate(
         let id = required(&interface, "networkInterfaceId")?;
         crate::ec2_catalog::save(db, ctx, "network-interface", id, &interface)?;
         db.execute("UPDATE ec2_resources SET attributes=?1 WHERE account=?2 AND region=?3 AND kind='network-interface' AND id=?4",params![json!({"ecsTask":task["taskArn"]}).to_string(),ctx.account,ctx.region,id])?;
-        let mut details = vec![];
-        for (name, value) in [
-            ("networkInterfaceId", &interface["networkInterfaceId"]),
-            ("subnetId", &subnet["subnetId"]),
-            ("privateIPv4Address", &interface["privateIpAddress"]),
-            ("macAddress", &interface["macAddress"]),
-        ] {
-            details.push(json!({"name":name,"value":value}));
-        }
-        task["attachments"] = json!([{"id":uuid::Uuid::new_v4().to_string(),"type":"ElasticNetworkInterface","status":"PRECREATED","details":details}]);
-        task["availabilityZone"] = subnet["availabilityZone"].clone();
-        let attachment = task["attachments"][0]["id"].clone();
-        for container in task["containers"].as_array_mut().expect("containers") {
-            container["networkInterfaces"] = json!([{"attachmentId":attachment,"privateIpv4Address":interface["privateIpAddress"]}]);
-        }
-        let task_id = required(task, "taskArn")?
-            .rsplit('/')
-            .next()
-            .expect("task ID");
-        // Keep existing subnet bridges until their last task has been cleaned up.
-        // Mixing a VPC bridge with those networks would overlap Docker's IP pools.
-        let legacy: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM ecs_tasks WHERE account=?1 AND region=?2 AND json_extract(internal,'$.network.vpc')=?3 AND json_extract(internal,'$.cleaned')=0 AND coalesce(json_extract(internal,'$.network.vpcBridge'),0)=0)",params![ctx.account,ctx.region,required(&subnet,"vpcId")?],|r|r.get(0))?;
-        let bridge = if legacy {
-            subnet.clone()
-        } else {
-            crate::ec2_catalog::load(db, ctx, "vpc", required(&subnet, "vpcId")?)?
-        };
-        let bridge_id = required(&subnet, if legacy { "subnetId" } else { "vpcId" })?;
-        Ok(
-            json!({"account":ctx.account,"region":ctx.region,"vpc":subnet["vpcId"],"vpcBridge":!legacy,"interface":id,"subnet":subnet["subnetId"],"cidr":bridge["cidrBlock"],"privateIp":interface["privateIpAddress"],"mac":interface["macAddress"],"publicIp":public,"name":format!("aws-emulated-ecs-{}-{bridge_id}",&owner[..12]),"anchor":format!("aws-emulated-ecs-{}-{task_id}-net",&owner[..12])}),
-        )
+        let vpc = crate::ec2_catalog::load(db, ctx, "vpc", required(&subnet, "vpcId")?)?;
+        attach(db, ctx, task, owner, &subnet, &interface, &vpc)
     }
+}
+
+fn attach(
+    db: &Connection,
+    ctx: &Context,
+    task: &mut Value,
+    owner: &str,
+    subnet: &Value,
+    interface: &Value,
+    vpc: &Value,
+) -> Result<Value, Error> {
+    let mut details = vec![];
+    for (name, value) in [
+        ("networkInterfaceId", &interface["networkInterfaceId"]),
+        ("subnetId", &subnet["subnetId"]),
+        ("privateIPv4Address", &interface["privateIpAddress"]),
+        ("macAddress", &interface["macAddress"]),
+    ] {
+        details.push(json!({"name":name,"value":value}));
+    }
+    task["attachments"] = json!([{"id":uuid::Uuid::new_v4().to_string(),"type":"ElasticNetworkInterface","status":"PRECREATED","details":details}]);
+    task["availabilityZone"] = subnet["availabilityZone"].clone();
+    let attachment = task["attachments"][0]["id"].clone();
+    for container in task["containers"].as_array_mut().expect("containers") {
+        container["networkInterfaces"] =
+            json!([{"attachmentId":attachment,"privateIpv4Address":interface["privateIpAddress"]}]);
+    }
+    let task_id = required(task, "taskArn")?
+        .rsplit('/')
+        .next()
+        .expect("task ID");
+    // Keep existing subnet bridges until their last task has been cleaned up.
+    // Mixing a VPC bridge with those networks would overlap Docker's IP pools.
+    let legacy: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM ecs_tasks WHERE account=?1 AND region=?2 AND json_extract(internal,'$.network.vpc')=?3 AND json_extract(internal,'$.cleaned')=0 AND coalesce(json_extract(internal,'$.network.vpcBridge'),0)=0)",params![ctx.account,ctx.region,required(&subnet,"vpcId")?],|r|r.get(0))?;
+    let bridge = if legacy { subnet.clone() } else { vpc.clone() };
+    let bridge_id = required(&subnet, if legacy { "subnetId" } else { "vpcId" })?;
+    Ok(
+        json!({"account":ctx.account,"region":ctx.region,"vpc":subnet["vpcId"],"vpcBridge":!legacy,"interface":interface["networkInterfaceId"],"subnet":subnet["subnetId"],"cidr":bridge["cidrBlock"],"privateIp":interface["privateIpAddress"],"mac":interface["macAddress"],"publicIp":interface["association"].get("publicIp").cloned().unwrap_or(Value::Null),"name":format!("aws-emulated-ecs-{}-{bridge_id}",&owner[..12]),"anchor":format!("aws-emulated-ecs-{}-{task_id}-net",&owner[..12])}),
+    )
 }
 
 async fn native_network(tasks: &Tasks, network: &Value) -> Result<Option<Value>, Error> {
@@ -245,7 +333,12 @@ pub(super) async fn prepare(tasks: &Tasks, task: &Value, internal: &Value) -> Re
         }
     }
     if let Err(error) = credentials::prepare(tasks, task, internal).await {
-        if pending && !matches!(error.code.as_str(), "DockerOperationTimedOut" | "TaskCredentialStateUnavailable") {
+        if pending
+            && !matches!(
+                error.code.as_str(),
+                "DockerOperationTimedOut" | "TaskCredentialStateUnavailable"
+            )
+        {
             return Err(Error::new("TaskNetworkSetupFailed", error.message));
         }
         return Err(error);
@@ -377,6 +470,24 @@ pub(super) async fn cleanup(tasks: &Tasks, task: &Value, network: &Value) -> Res
 }
 
 pub(super) fn release(db: &Connection, task: &Value, network: &Value) -> Result<(), Error> {
+    if network["source"] == "ec2" {
+        let released: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM ecs_network_requests WHERE task=?1 AND released=1)",
+            [required(task, "taskArn")?],
+            |r| r.get(0),
+        )?;
+        if !released {
+            return Err(Error::new(
+                "ServiceDisabled",
+                "Task network release requires EC2 service discovery",
+            ));
+        }
+        db.execute(
+            "DELETE FROM ecs_network_requests WHERE task=?1",
+            [required(task, "taskArn")?],
+        )?;
+        return Ok(());
+    }
     let removed = db.execute("DELETE FROM ec2_resources WHERE account=?1 AND region=?2 AND kind='network-interface' AND id=?3 AND json_extract(attributes,'$.ecsTask')=?4",params![required(network,"account")?,required(network,"region")?,required(network,"interface")?,required(task,"taskArn")?])?;
     if removed > 0 {
         db.execute("UPDATE ec2_resources SET document=json_set(document,'$.availableIpAddressCount',json_extract(document,'$.availableIpAddressCount')+1) WHERE account=?1 AND region=?2 AND kind='subnet' AND id=?3",params![required(network,"account")?,required(network,"region")?,required(network,"subnet")?])?;

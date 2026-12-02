@@ -19,6 +19,9 @@ pub(crate) struct PreparedRun {
     pub(super) definition: String,
     pub(super) cluster: String,
     pub(super) tasks: Vec<String>,
+    pub(super) networks: Option<Value>,
+    #[cfg(feature = "discovery")]
+    network_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
     source: String,
     role: String,
     role_id: String,

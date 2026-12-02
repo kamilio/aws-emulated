@@ -1945,6 +1945,8 @@ async fn dispatch(
         #[cfg(feature = "ec2")]
         "AwsEmulatedEc2" if matches!(request.action.as_str(), "DescribeAutoScalingResources" | "ExecuteAutoScalingInstance") => ec2::autoscaling::handle(&app, &context, &request.action, &request.input).await,
         #[cfg(feature = "ec2")]
+        "AwsEmulatedEc2" if matches!(request.action.as_str(), "ValidateEcsNetwork" | "AcquireEcsNetwork" | "ReleaseEcsNetwork") => ec2::ecs_network::handle(&app, &context, &request.action, &request.input).await,
+        #[cfg(feature = "ec2")]
         "AwsEmulatedEc2" => ec2::msk_network::handle(&app, &context, &request.action, &request.input).await,
         #[cfg(feature = "kms")]
         "AwsEmulatedKms" if matches!(request.action.as_str(),"EncryptKinesisRecords"|"DecryptKinesisRecords"|"EncryptLogEvents"|"DecryptLogEvents"|"EncryptSqsMessages"|"DecryptSqsMessages") => aws_mock::kms::stream_records(&app.store,&context,&request.action,&request.input),

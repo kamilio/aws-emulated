@@ -448,6 +448,7 @@ fn local_scale(
         &json!({"cluster":cluster,"service":name,"desiredCount":desired}),
         &[],
         true, // Task admission checks discovery before starting new containers.
+        None,
     )?;
     activity(
         db,

@@ -32,7 +32,7 @@ mod volumes;
 pub use runtime::Tasks;
 
 pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
-    handle_checked(store, ctx, action, input, &[], false)
+    handle_checked(store, ctx, action, input, &[], false, None)
 }
 #[cfg(feature = "discovery")]
 pub async fn handle_discovered(
@@ -43,7 +43,8 @@ pub async fn handle_discovered(
     services: Option<&crate::discovery::Discovery>,
 ) -> Result<Value, Error> {
     let zones = discovery::check(store, ctx, action, input, services).await?;
-    handle_checked(store, ctx, action, input, &zones, services.is_some())
+    let network = network::check(store, ctx, action, input, services).await?;
+    handle_checked(store, ctx, action, input, &zones, services.is_some(), network.as_ref())
 }
 fn handle_checked(
     store: &Store,
@@ -52,6 +53,7 @@ fn handle_checked(
     input: &Value,
     zones: &[Value],
     discovery: bool,
+    network: Option<&Value>,
 ) -> Result<Value, Error> {
     if !input.is_object() {
         return Err(invalid("Expected a JSON object"));
@@ -256,7 +258,7 @@ fn handle_checked(
         }
         "UpdateTaskProtection" | "GetTaskProtection" => protection::handle(&tx, ctx, action, input)?,
         "CreateService" | "DescribeServices" | "ListServices" | "UpdateService"
-        | "DeleteService" => services::handle(&tx, ctx, action, input, zones, discovery)?,
+        | "DeleteService" => services::handle(&tx, ctx, action, input, zones, discovery, network)?,
         "ListServiceDeployments" | "DescribeServiceDeployments" | "DescribeServiceRevisions" => {
             deployments::handle(&tx, ctx, action, input)?
         }

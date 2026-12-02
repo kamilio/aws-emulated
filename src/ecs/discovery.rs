@@ -13,6 +13,7 @@ pub(super) fn validate(
     definition: &Value,
     zones: &[Value],
     check_vpc: bool,
+    network: Option<&Value>,
 ) -> Result<(), Error> {
     let bindings = service["serviceRegistries"]
         .as_array()
@@ -23,7 +24,7 @@ pub(super) fn validate(
     }
     #[cfg(not(feature = "servicediscovery"))]
     {
-        let _ = (db, ctx, definition, zones, check_vpc);
+        let _ = (db, ctx, definition, zones, check_vpc, network);
         Err(Error::unsupported(
             "ECS service discovery requires the Cloud Map module",
         ))
@@ -51,7 +52,7 @@ pub(super) fn validate(
         if registry["Arn"] != binding["registryArn"] {
             return Err(invalid("registryArn must be a service ARN"));
         }
-        let subnets = network::resources(db, ctx, service)?;
+        let subnets = network::resources(db, ctx, service, network)?;
         let namespace =
             crate::servicediscovery::namespace(db, ctx, required(&registry, "NamespaceId")?)?;
         // Automatic scaling retains the already accepted registry/network binding.

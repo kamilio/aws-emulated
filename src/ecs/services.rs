@@ -8,6 +8,7 @@ pub(crate) fn handle(
     input: &Value,
     zones: &[Value],
     discovered: bool,
+    network: Option<&Value>,
 ) -> Result<Value, Error> {
     let selected = input
         .get("cluster")
@@ -77,10 +78,11 @@ pub(crate) fn handle(
             update(&mut doc, &settings, &definition)?;
             secrets::validate_sources(db, &definition, discovered)?;
             credentials::validate_source(db, &definition, discovered)?;
-            balancers::validate(db, ctx, &doc, &definition)?;
-            discovery::validate(db, ctx, &doc, &definition, zones, true)?;
+            let network = network::checked(db, &definition, network)?;
+            balancers::validate(db, ctx, &doc, &definition, network)?;
+            discovery::validate(db, ctx, &doc, &definition, zones, true, network)?;
             if definition["networkMode"] == "awsvpc" {
-                network::resources(db, ctx, &request(&doc))?;
+                network::resources(db, ctx, &request(&doc), network)?;
             }
             if let Some(value) = input.get("tags") {
                 doc["tags"] = tags(value)?;
@@ -166,10 +168,11 @@ pub(crate) fn handle(
             secrets::validate_sources(db, &definition, discovered)?;
             credentials::validate_source(db, &definition, discovered)?;
             if action != "ScaleService" {
-                balancers::validate(db, ctx, &doc, &definition)?;
-                discovery::validate(db, ctx, &doc, &definition, zones, true)?;
+                let network = network::checked(db, &definition, network)?;
+                balancers::validate(db, ctx, &doc, &definition, network)?;
+                discovery::validate(db, ctx, &doc, &definition, zones, true, network)?;
                 if definition["networkMode"] == "awsvpc" {
-                    network::resources(db, ctx, &request(&doc))?;
+                    network::resources(db, ctx, &request(&doc), network)?;
                 }
             }
             internal["scalingRevision"] = json!(uuid::Uuid::new_v4().to_string());

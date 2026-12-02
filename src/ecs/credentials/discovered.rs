@@ -1,7 +1,7 @@
 use super::*;
 
 impl Tasks {
-    /// Validate remote role ownership before the caller's task admission transaction.
+    /// Validate role ownership and reserve networks before task admission.
     pub(crate) async fn prepare_run(
         &self,
         ctx: &Context,
@@ -10,7 +10,7 @@ impl Tasks {
         if !input.is_object() {
             return Err(invalid("Expected a JSON object"));
         }
-        let plan = {
+        let mut plan = {
             let db = self.store.lock()?;
             let cluster = cluster(
                 &db,
@@ -28,11 +28,15 @@ impl Tasks {
                 }
             }
             let definition = definitions::load(&db, ctx, required(input, "taskDefinition")?)?;
-            let Some(role) = definition["taskRoleArn"].as_str() else {
-                return Ok(None);
+            let role = definition["taskRoleArn"].as_str().unwrap_or("");
+            let source = if role.is_empty() {
+                "local".to_owned()
+            } else {
+                source(&db, &definition)?
             };
-            let source = source(&db, &definition)?;
-            if source == "local" {
+            let remote_network = definition["networkMode"] == "awsvpc"
+                && network::source(&db, &definition)? == "ec2";
+            if source == "local" && !remote_network {
                 return Ok(None);
             }
             let count = input
@@ -57,23 +61,35 @@ impl Tasks {
                 definition: required(&definition, "taskDefinitionArn")?.into(),
                 cluster: cluster_arn.into(),
                 tasks,
+                networks: remote_network.then_some(Value::Null),
+                network_guard: None,
                 source,
                 role: role.into(),
                 role_id: String::new(),
             }
         };
-        let role = issuer(
-            self,
-            ctx,
-            &plan.source,
-            "ValidateEcsTaskRole",
-            &json!({"RoleArn":plan.role,"TaskArns":plan.tasks}),
-        )
-        .await?;
-        Ok(Some(PreparedRun {
-            role_id: required(&role, "RoleId")?.into(),
-            ..plan
-        }))
+        if plan.source != "local" {
+            let role = issuer(
+                self,
+                ctx,
+                &plan.source,
+                "ValidateEcsTaskRole",
+                &json!({"RoleArn":plan.role,"TaskArns":plan.tasks}),
+            )
+            .await?;
+            plan.role_id = required(&role, "RoleId")?.into();
+        }
+        if plan.networks.is_some() {
+            let guard = self.network_operations.clone().lock_owned().await;
+            // Another request with this token may have committed while waiting
+            // for network preparation. Let admission replay/conflict handling decide.
+            if let Some(token) = input["clientToken"].as_str() {
+                if self.store.lock()?.query_row("SELECT EXISTS(SELECT 1 FROM ecs_requests WHERE account=?1 AND region=?2 AND cluster=?3 AND token=?4 AND expires>?5)",params![ctx.account,ctx.region,plan.cluster,token,now()],|r|r.get::<_,bool>(0))? { return Ok(None); }
+            }
+            plan.networks = Some(network::acquire(self, ctx, input, &plan.tasks).await?);
+            plan.network_guard = Some(guard);
+        }
+        Ok(Some(plan))
     }
 
     /// Serve both local and independently issued SDK container credentials.

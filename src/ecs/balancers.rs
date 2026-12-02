@@ -12,6 +12,7 @@ pub(super) fn validate(
     ctx: &Context,
     service: &Value,
     definition: &Value,
+    network: Option<&Value>,
 ) -> Result<(), Error> {
     let bindings = service["loadBalancers"]
         .as_array()
@@ -30,7 +31,7 @@ pub(super) fn validate(
             "ECS load balancers currently require awsvpc IP targets",
         ));
     }
-    let subnets = network::resources(db, ctx, service)?;
+    let subnets = network::resources(db, ctx, service, network)?;
     let mut groups = BTreeSet::new();
     for binding in bindings {
         if !binding.is_object()

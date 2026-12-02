@@ -15,6 +15,8 @@ pub struct Tasks {
     #[cfg(feature = "discovery")]
     pub(super) discovered: Option<crate::discovery::Discovery>,
     pub(super) owner: String,
+    #[cfg(feature = "discovery")]
+    pub(super) network_operations: Arc<tokio::sync::Mutex<()>>,
     stops: tokio::sync::Mutex<std::collections::BTreeMap<String, StopRequest>>,
     pub(super) forwarders: forward::Forwarders,
     pub(super) images: tokio::sync::Mutex<std::collections::BTreeMap<String, String>>,
@@ -34,6 +36,8 @@ impl Tasks {
             docker,
             #[cfg(feature = "discovery")]
             discovered: None,
+            #[cfg(feature = "discovery")]
+            network_operations: Arc::new(tokio::sync::Mutex::new(())),
             dns_bind: None,
             dns_servers: tokio::sync::Mutex::new(std::collections::BTreeMap::new()),
             stops: tokio::sync::Mutex::new(std::collections::BTreeMap::new()),
@@ -374,7 +378,7 @@ impl Tasks {
                     }
                     if definition["networkMode"] == "awsvpc" {
                         internal["network"] =
-                            network::allocate(tx, ctx, input, &mut task, &self.owner)?;
+                            network::allocate(tx, ctx, input, &mut task, &self.owner, &definition, prepared)?;
                         dns::allocate(self, ctx, &mut internal)?;
                     }
                     if definition.get("taskRoleArn").is_some() {
@@ -600,6 +604,8 @@ impl Tasks {
         }
         #[cfg(feature = "discovery")]
         credentials::release_stopped(self).await?;
+        #[cfg(feature = "discovery")]
+        network::recover(self).await?;
         services::reconcile(self).await?;
         definitions::purge(&*self.store.lock()?)?;
         let rows = {
@@ -1140,6 +1146,8 @@ impl Tasks {
             }
             credentials::cleanup_bridge(self, &task, &internal).await?;
             images::cleanup(self, &task).await?;
+            #[cfg(feature = "discovery")]
+            network::release_discovered(self, &task, &internal["network"]).await?;
             let mut db = self.store.lock()?;
             let tx = db.transaction()?;
             if internal["network"].is_object() {
