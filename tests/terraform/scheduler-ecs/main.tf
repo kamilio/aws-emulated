@@ -4,6 +4,10 @@ terraform {
   }
 }
 variable "endpoint" { type = string }
+variable "service_endpoints" {
+  type    = map(string)
+  default = {}
+}
 variable "environment" { default = "development" }
 variable "enabled" { default = false }
 variable "start_date" {
@@ -18,8 +22,9 @@ provider "aws" {
   skip_metadata_api_check     = true
   skip_requesting_account_id  = true
   endpoints {
-    scheduler = var.endpoint
-    ecs       = var.endpoint
+    scheduler = lookup(var.service_endpoints, "scheduler", var.endpoint)
+    ecs       = lookup(var.service_endpoints, "ecs", var.endpoint)
+    sts       = lookup(var.service_endpoints, "sts", var.endpoint)
   }
 }
 resource "aws_ecs_cluster" "jobs" { name = "app" }
