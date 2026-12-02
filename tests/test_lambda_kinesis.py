@@ -235,13 +235,9 @@ def test_lambda_kinesis_independent_build_runs_without_sqs(emulator,name,runtime
     arn=stream(kinesis,name,count=1)['StreamARN'];function(api,name,SOURCE)
     mapping=api.create_event_source_mapping(FunctionName=name,EventSourceArn=arn,StartingPosition='TRIM_HORIZON')
     seq=write(kinesis,name,b'embedded')
-    deadline=time.monotonic()+40
-    while time.monotonic()<deadline:
-        _,result=invoke(api,name)
-        if result['history']:break
-        time.sleep(.1)
-    assert result['history'][0]['ids']==[seq]
     settled(database,mapping['UUID'],seq)
+    _,result=invoke(api,name)
+    assert result['history'][0]['ids']==[seq]
     with sqlite3.connect(database) as db:
         tables={r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         assert 'queues' not in tables and 's3_buckets' not in tables

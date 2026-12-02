@@ -188,12 +188,9 @@ def test_lambda_dynamodb_independent_build_and_source_module_switch(emulator,nam
     mapping=api.create_event_source_mapping(FunctionName=name,EventSourceArn=arn,StartingPosition='TRIM_HORIZON')
     write(ddb,name,'independent')
     seq=stream_records(streams,arn,shard)[0]['dynamodb']['SequenceNumber']
-    deadline=time.monotonic()+40
-    while time.monotonic()<deadline:
-        _,history=invoke(api,name)
-        if history:break
-        time.sleep(.1)
-    assert history[0]['ids']==[seq];settled(database,mapping['UUID'],seq)
+    settled(database,mapping['UUID'],seq)
+    _,history=invoke(api,name)
+    assert history[0]['ids']==[seq]
     with sqlite3.connect(database) as db:
         tables={r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         assert not {'queues','s3_buckets','kinesis_streams'} & tables
@@ -206,10 +203,7 @@ def test_lambda_dynamodb_independent_build_and_source_module_switch(emulator,nam
         assert db.execute('SELECT checkpoint FROM lambda_stream_shards WHERE mapping=?',[mapping['UUID']]).fetchone()[0]==int(seq)
     process.terminate();process.wait(timeout=20);emulator(executable=binary)
     api.update_event_source_mapping(UUID=mapping['UUID'],Enabled=True)
-    deadline=time.monotonic()+40
-    while time.monotonic()<deadline:
-        _,history=invoke(api,name)
-        if history:break
-        time.sleep(.1)
-    assert history[0]['ids']==[next_seq];settled(database,mapping['UUID'],next_seq)
+    settled(database,mapping['UUID'],next_seq)
+    _,history=invoke(api,name)
+    assert history[0]['ids']==[next_seq]
     api.delete_event_source_mapping(UUID=mapping['UUID'])
