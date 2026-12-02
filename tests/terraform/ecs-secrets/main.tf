@@ -5,6 +5,10 @@ terraform {
   }
 }
 variable "endpoint" { type = string }
+variable "service_endpoints" {
+  type    = map(string)
+  default = {}
+}
 variable "environment" { default = "development" }
 variable "desired_count" { default = 1 }
 provider "aws" {
@@ -14,12 +18,12 @@ provider "aws" {
   skip_credentials_validation = true
   skip_metadata_api_check     = true
   endpoints {
-    ecs            = var.endpoint
-    sts            = var.endpoint
-    cloudwatchlogs = var.endpoint
-    secretsmanager = var.endpoint
-    ssm            = var.endpoint
-    kms            = var.endpoint
+    ecs            = lookup(var.service_endpoints, "ecs", var.endpoint)
+    sts            = lookup(var.service_endpoints, "sts", var.endpoint)
+    cloudwatchlogs = lookup(var.service_endpoints, "logs", var.endpoint)
+    secretsmanager = lookup(var.service_endpoints, "secretsmanager", var.endpoint)
+    ssm            = lookup(var.service_endpoints, "ssm", var.endpoint)
+    kms            = lookup(var.service_endpoints, "kms", var.endpoint)
   }
   default_tags { tags = { ManagedBy = "Terraform" } }
 }
