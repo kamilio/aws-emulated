@@ -762,6 +762,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         })
     };
     #[cfg(feature = "cloudwatch")]
+    let metric_delivery = {
+        let app = Arc::downgrade(&app);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_millis(100));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                let Some(app) = app.upgrade() else { break };
+                if let Err(error) = aws_mock::cloudwatch::deliver_streams_discovered(&app.store, app.services.as_ref()).await {
+                    tracing::warn!(%error,"CloudWatch metric stream will retry");
+                }
+            }
+        })
+    };
+    #[cfg(feature = "cloudwatch")]
     let alarm_monitor = {
         let app = Arc::downgrade(&app);
         tokio::spawn(async move {
@@ -1176,6 +1191,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         alarm_delivery.abort();
         let _ = alarm_delivery.await;
+    }
+    #[cfg(feature = "cloudwatch")]
+    {
+        metric_delivery.abort();
+        let _ = metric_delivery.await;
     }
     #[cfg(feature = "cloudwatch")]
     let _ = alarm_monitor.await;

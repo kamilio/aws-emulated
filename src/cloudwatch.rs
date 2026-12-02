@@ -15,6 +15,8 @@ mod protocol;
 mod streams;
 pub use protocol::{is_query_get, query, query_get, query_timestamps};
 pub use streams::deliver as deliver_streams;
+#[cfg(feature = "discovery")]
+pub use streams::deliver_discovered as deliver_streams_discovered;
 pub(crate) use streams::enqueue as enqueue_streams;
 
 const STATISTICS: [&str; 5] = ["Average", "Sum", "Minimum", "Maximum", "SampleCount"];
@@ -113,7 +115,7 @@ fn unit(input: &Value) -> Result<Option<&str>, Error> {
         .transpose()
 }
 
-/// Bind new alarm SNS actions to discovery when SNS is not compiled in.
+/// Bind new alarm and metric stream destinations through discovery when not compiled in.
 #[cfg(feature = "discovery")]
 pub fn handle_discovered(
     store: &Store,
@@ -122,7 +124,7 @@ pub fn handle_discovered(
     action: &str,
     input: &Value,
 ) -> Result<Value, Error> {
-    if action != "PutMetricAlarm" {
+    if !matches!(action, "PutMetricAlarm" | "PutMetricStream") {
         return handle(store, ctx, action, input);
     }
     if !input.is_object() {
@@ -130,7 +132,10 @@ pub fn handle_discovered(
     }
     let mut db = store.lock()?;
     let tx = db.transaction()?;
-    let value = alarms::put_bound(&tx, ctx, input, services.is_some())?;
+    let value = match action {
+        "PutMetricAlarm" => alarms::put_bound(&tx, ctx, input, services.is_some()),
+        _ => streams::put_bound(&tx, ctx, input, services.is_some()),
+    }?;
     tx.commit()?;
     Ok(value)
 }

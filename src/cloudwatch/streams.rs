@@ -1,6 +1,10 @@
+#[cfg(feature = "discovery")]
+mod discovered;
 mod export;
 mod otel;
 mod statistics;
+#[cfg(feature = "discovery")]
+pub use discovered::deliver as deliver_discovered;
 pub use export::deliver;
 pub(crate) use export::enqueue;
 
@@ -103,6 +107,60 @@ fn statistics(input: &Value, format: &str) -> Result<Value, Error> {
     Ok(value.clone())
 }
 
+pub(super) fn put_bound(
+    db: &Connection,
+    ctx: &Context,
+    input: &Value,
+    discovery: bool,
+) -> Result<Value, Error> {
+    let name = name(input)?;
+    let firehose = required(input, "FirehoseArn")?;
+    let role = required(input, "RoleArn")?;
+    let format = required(input, "OutputFormat")?;
+    if !matches!(format, "json" | "opentelemetry0.7" | "opentelemetry1.0") {
+        return Err(invalid("Invalid OutputFormat"));
+    }
+    let include = filters(input, "IncludeFilters")?;
+    let exclude = filters(input, "ExcludeFilters")?;
+    if !include.as_array().expect("filters").is_empty()
+        && !exclude.as_array().expect("filters").is_empty()
+    {
+        return Err(Error::new(
+            "InvalidParameterCombination",
+            "IncludeFilters and ExcludeFilters cannot both be specified",
+        ));
+    }
+    let statistics = statistics(input, format)?;
+    let linked = input
+        .get("IncludeLinkedAccountsMetrics")
+        .map(|v| {
+            v.as_bool()
+                .ok_or_else(|| invalid("IncludeLinkedAccountsMetrics must be a boolean"))
+        })
+        .transpose()?
+        .unwrap_or(false);
+    let saved = load(db, ctx, name)?;
+    let tags = if saved.is_none() {
+        super::dashboards::tags(input.get("Tags"))?
+    } else {
+        BTreeMap::new()
+    };
+    let clock = now();
+    let arn = format!(
+        "arn:{}:cloudwatch:{}:{}:metric-stream/{name}",
+        ctx.partition(),
+        ctx.region,
+        ctx.account
+    );
+    let doc = json!({"Name":name,"Arn":arn,"FirehoseArn":firehose,"RoleArn":role,"OutputFormat":format,
+        "IncludeFilters":include,"ExcludeFilters":exclude,"StatisticsConfigurations":statistics,
+        "IncludeLinkedAccountsMetrics":linked,"CreationDate":saved.as_ref().map(|v| v["CreationDate"].clone()).unwrap_or(json!(clock)),
+        "State":saved.as_ref().map(|v| v["State"].clone()).unwrap_or(json!("running")),"LastUpdateDate":clock});
+    db.execute("INSERT INTO cloudwatch_metric_streams(account,region,name,document,tags,remote_firehose) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(account,region,name) DO UPDATE SET document=excluded.document",
+        params![ctx.account,ctx.region,name,doc.to_string(),serde_json::to_string(&tags)?,discovery && !cfg!(feature = "firehose")])?;
+    Ok(json!({"Arn":arn}))
+}
+
 pub(super) fn handle(
     db: &Connection,
     ctx: &Context,
@@ -110,54 +168,7 @@ pub(super) fn handle(
     input: &Value,
 ) -> Result<Value, Error> {
     match action {
-        "PutMetricStream" => {
-            let name = name(input)?;
-            let firehose = required(input, "FirehoseArn")?;
-            let role = required(input, "RoleArn")?;
-            let format = required(input, "OutputFormat")?;
-            if !matches!(format, "json" | "opentelemetry0.7" | "opentelemetry1.0") {
-                return Err(invalid("Invalid OutputFormat"));
-            }
-            let include = filters(input, "IncludeFilters")?;
-            let exclude = filters(input, "ExcludeFilters")?;
-            if !include.as_array().expect("filters").is_empty()
-                && !exclude.as_array().expect("filters").is_empty()
-            {
-                return Err(Error::new(
-                    "InvalidParameterCombination",
-                    "IncludeFilters and ExcludeFilters cannot both be specified",
-                ));
-            }
-            let statistics = statistics(input, format)?;
-            let linked = input
-                .get("IncludeLinkedAccountsMetrics")
-                .map(|v| {
-                    v.as_bool()
-                        .ok_or_else(|| invalid("IncludeLinkedAccountsMetrics must be a boolean"))
-                })
-                .transpose()?
-                .unwrap_or(false);
-            let saved = load(db, ctx, name)?;
-            let tags = if saved.is_none() {
-                super::dashboards::tags(input.get("Tags"))?
-            } else {
-                BTreeMap::new()
-            };
-            let clock = now();
-            let arn = format!(
-                "arn:{}:cloudwatch:{}:{}:metric-stream/{name}",
-                ctx.partition(),
-                ctx.region,
-                ctx.account
-            );
-            let doc = json!({"Name":name,"Arn":arn,"FirehoseArn":firehose,"RoleArn":role,"OutputFormat":format,
-                "IncludeFilters":include,"ExcludeFilters":exclude,"StatisticsConfigurations":statistics,
-                "IncludeLinkedAccountsMetrics":linked,"CreationDate":saved.as_ref().map(|v| v["CreationDate"].clone()).unwrap_or(json!(clock)),
-                "State":saved.as_ref().map(|v| v["State"].clone()).unwrap_or(json!("running")),"LastUpdateDate":clock});
-            db.execute("INSERT INTO cloudwatch_metric_streams(account,region,name,document,tags) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(account,region,name) DO UPDATE SET document=excluded.document",
-                params![ctx.account,ctx.region,name,doc.to_string(),serde_json::to_string(&tags)?])?;
-            Ok(json!({"Arn":arn}))
-        }
+        "PutMetricStream" => put_bound(db, ctx, input, false),
         "GetMetricStream" => load(db, ctx, name(input)?)?.ok_or_else(missing),
         "DeleteMetricStream" => {
             db.execute(

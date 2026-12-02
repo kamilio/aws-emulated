@@ -23,9 +23,9 @@ pub(crate) fn enqueue(
     if touched.is_empty() {
         return Ok(());
     }
-    let streams = db.prepare("SELECT document FROM cloudwatch_metric_streams WHERE account=?1 AND region=?2 AND json_extract(document,'$.State')='running'")?
-        .query_map(params![ctx.account,ctx.region], |r| r.get::<_,String>(0))?
-        .map(|row| Ok(serde_json::from_str::<Value>(&row?)?))
+    let streams = db.prepare("SELECT document,remote_firehose FROM cloudwatch_metric_streams WHERE account=?1 AND region=?2 AND json_extract(document,'$.State')='running'")?
+        .query_map(params![ctx.account,ctx.region], |r| Ok((r.get::<_,String>(0)?,r.get::<_,bool>(1)?)))?
+        .map(|row| { let (document,remote) = row?; Ok((serde_json::from_str::<Value>(&document)?,remote)) })
         .collect::<Result<Vec<_>,Error>>()?;
     if streams.is_empty() {
         return Ok(());
@@ -36,7 +36,7 @@ pub(crate) fn enqueue(
             params![metric,ctx.account,ctx.region], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
         let selected: Vec<_> = streams
             .iter()
-            .filter(|stream| {
+            .filter(|(stream, _)| {
                 (stream["IncludeFilters"]
                     .as_array()
                     .is_none_or(Vec::is_empty)
@@ -66,7 +66,7 @@ pub(crate) fn enqueue(
         for (unit, basic) in aggregates {
             let requested: Vec<Vec<_>> = selected
                 .iter()
-                .map(|stream| {
+                .map(|(stream, _)| {
                     stream["StatisticsConfigurations"]
                         .as_array()
                         .into_iter()
@@ -116,7 +116,7 @@ pub(crate) fn enqueue(
             } else {
                 None
             };
-            for (stream, requested) in selected.iter().zip(requested) {
+            for ((stream, remote), requested) in selected.iter().zip(requested) {
                 let mut values = basic.clone();
                 for name in requested {
                     if let Some(value) = super::statistics::Statistic::parse(name)
@@ -134,8 +134,8 @@ pub(crate) fn enqueue(
                 } else {
                     super::otel::encode(&record, stream)
                 };
-                db.execute("INSERT INTO cloudwatch_stream_records(account,region,name,target,payload,available) VALUES(?1,?2,?3,?4,?5,?6)",
-                    params![ctx.account,ctx.region,stream["Name"].as_str(),stream["FirehoseArn"].as_str(),payload,now()])?;
+                db.execute("INSERT INTO cloudwatch_stream_records(account,region,name,target,payload,available,remote_firehose) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                    params![ctx.account,ctx.region,stream["Name"].as_str(),stream["FirehoseArn"].as_str(),payload,now(),remote])?;
             }
         }
     }
@@ -143,7 +143,7 @@ pub(crate) fn enqueue(
 }
 
 /// Delivery and acknowledgement share a transaction with Firehose's durable input buffer.
-/// Standalone CloudWatch retains its outbox until Firehose is enabled in the same store.
+/// Locally bound streams retain their outbox until Firehose is enabled in the same store.
 pub fn deliver(store: &Store) -> Result<(), Error> {
     #[cfg(not(feature = "firehose"))]
     {
@@ -158,7 +158,7 @@ pub fn deliver(store: &Store) -> Result<(), Error> {
         let rows = {
             let mut statement=db.prepare("SELECT r.id,r.account,r.region,r.target,r.payload,r.attempts FROM cloudwatch_stream_records r WHERE r.id IN (
                 SELECT candidate.id FROM cloudwatch_metric_streams s JOIN cloudwatch_stream_records candidate ON candidate.id IN (
-                    SELECT id FROM cloudwatch_stream_records WHERE account=s.account AND region=s.region AND name=s.name AND available<=?1 ORDER BY available,id LIMIT 100
+                    SELECT id FROM cloudwatch_stream_records WHERE account=s.account AND region=s.region AND name=s.name AND remote_firehose=0 AND available<=?1 ORDER BY available,id LIMIT 100
                 ) WHERE json_extract(s.document,'$.State')='running' ORDER BY candidate.available,candidate.id LIMIT 100
             ) ORDER BY r.available,r.id")?;
             statement
