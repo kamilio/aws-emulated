@@ -231,7 +231,7 @@ def test_disk_metrics_rollback_checkpoint_and_restart_without_duplicates(emulato
         db.execute('DROP TRIGGER fail_checkpoint')
     def sampled():
         with sqlite3.connect(database) as db:
-            return db.execute('SELECT count(*) FROM msk_metric_checkpoints').fetchone()[0] == 1
+            return db.execute('SELECT count(*) FROM msk_metric_checkpoints WHERE slot>=0').fetchone()[0] == 1
     wait(sampled)
     process.kill(); process.wait(timeout=15); emulator(executable=os.environ.get('AWS_MOCK_MSK_SCALING_BINARY'))
     wait_active(kafka, arn)

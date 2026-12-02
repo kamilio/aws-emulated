@@ -12,6 +12,7 @@ from test_rds import client, error
 from test_msk_logging import create, update
 from test_msk_tls import active, settings, kafka_roundtrip
 from test_msk_configuration_updates import broker_state, complete, send
+from test_discovered_logs import services
 
 
 def wait(check, timeout=80):
@@ -25,14 +26,21 @@ def wait(check, timeout=80):
 
 def checkpoint(database):
     with sqlite3.connect(database) as db:
-        row=db.execute('SELECT slot,sample FROM msk_metric_checkpoints').fetchone()
+        row=db.execute('SELECT slot,sample FROM msk_metric_checkpoints WHERE slot>=0').fetchone()
     return (row[0],json.loads(row[1])) if row else None
 
 
-def sample(database):
+def sample(database, delivery=True):
     previous=checkpoint(database)
     with sqlite3.connect(database) as db:db.execute('UPDATE msk_metric_checkpoints SET slot=?',[int(time.time())//60*60-60])
-    return wait(lambda:(current:=checkpoint(database)) and current[1]!=previous[1] and current)
+    current=wait(lambda:(current:=checkpoint(database)) and current[1]!=previous[1] and current)
+    if delivery:wait(lambda:pending(database)==0)
+    return current
+
+
+def pending(database):
+    with sqlite3.connect(database) as db:
+        return db.execute('SELECT count(*) FROM msk_metric_pending').fetchone()[0]
 
 
 def metrics(cw, name, dimensions):
@@ -43,11 +51,19 @@ def metrics(cw, name, dimensions):
         Statistics=['Maximum','SampleCount'])['Datapoints']
 
 
-def test_native_metrics_levels_rates_updates_scopes_and_restart(emulator):
+@pytest.mark.parametrize('independent',[False,True],ids=['combined','independent'])
+def test_native_metrics_levels_rates_updates_scopes_and_restart(emulator,services,tmp_path,independent):
     binary=os.environ.get('AWS_MOCK_MSK_BINARY')
-    process,endpoint,database=emulator(executable=binary)
-    api,arn=create(endpoint);endpoints,initial=active(api,arn)
-    cw=client(endpoint,'cloudwatch');config=settings(endpoints['BootstrapBrokerStringTls'],database.with_suffix('.msk')/'ca.crt')
+    arguments=()
+    if independent:
+        ep,ee,_=services('ec2');cp,ce,cd=services('cloudwatch')
+        binary=os.environ.get('AWS_MOCK_KAFKA_BINARY')
+        if not binary:pytest.skip('Set AWS_MOCK_KAFKA_BINARY')
+        arguments=('--service-endpoints',str(tmp_path/'endpoints.json'))
+    process,endpoint,database=emulator(*arguments,executable=binary)
+    if not independent:ee=ce=endpoint;cd=database
+    api,arn=create(endpoint,ec2_endpoint=ee);endpoints,initial=active(api,arn)
+    cw=client(ce,'cloudwatch');config=settings(endpoints['BootstrapBrokerStringTls'],database.with_suffix('.msk')/'ca.crt')
     kafka_roundtrip(config,'measurements',b'baseline')
     wait(lambda:checkpoint(database));baseline=sample(database)
     initial_runtime=broker_state(database)
@@ -62,6 +78,7 @@ def test_native_metrics_levels_rates_updates_scopes_and_restart(emulator):
     finally:consumer.close()
     # Observe a real minute boundary; no synthetic data drives these rate samples.
     recorded=wait(lambda:(current:=checkpoint(database)) and current[0]>baseline[0] and current)
+    wait(lambda:pending(database)==0)
     base={'Cluster Name':'logged'}
     topics=AdminClient(config).list_topics(timeout=10).topics
     assert metrics(cw,'GlobalPartitionCount',base)[-1]['Maximum']==sum(len(t.partitions) for t in topics.values())
@@ -72,7 +89,7 @@ def test_native_metrics_levels_rates_updates_scopes_and_restart(emulator):
     assert all(metrics(cw,'MemoryUsed',dict(base,**{'Broker ID':str(broker)}))[-1]['Maximum']>0 for broker in range(2))
     assert not cw.list_metrics(Namespace='AWS/Kafka',MetricName='VolumeWriteBytes')['Metrics']
     assert not any(len(m['Dimensions'])==3 for m in cw.list_metrics(Namespace='AWS/Kafka',MetricName='MessagesInPerSec')['Metrics'])
-    for other in [client(endpoint,'cloudwatch',region='eu-west-1'),client(endpoint,'cloudwatch',account='111111111111')]:
+    for other in [client(ce,'cloudwatch',region='eu-west-1'),client(ce,'cloudwatch',account='111111111111')]:
         assert other.list_metrics(Namespace='AWS/Kafka')['Metrics']==[]
     operation=complete(api,update(api,arn,EnhancedMonitoring='PER_BROKER'))
     assert operation['SourceClusterInfo']['EnhancedMonitoring']=='DEFAULT'
@@ -89,7 +106,10 @@ def test_native_metrics_levels_rates_updates_scopes_and_restart(emulator):
     # A new native process establishes a baseline instead of subtracting the previous process's counters.
     with sqlite3.connect(database) as db:db.execute('UPDATE msk_metric_checkpoints SET slot=?',[int(time.time())+600])
     process.kill();process.wait(timeout=15);process,_,_=emulator(executable=binary);active(api,arn)
-    with sqlite3.connect(database) as db:db.execute('DELETE FROM cloudwatch_samples')
+    if independent:
+        ep.kill();ep.wait(timeout=15);services('ec2')
+        cp.kill();cp.wait(timeout=15);services('cloudwatch')
+    with sqlite3.connect(cd) as db:db.execute('DELETE FROM cloudwatch_samples')
     resumed=sample(database)
     assert resumed[1]['brokers'][0]['identity']!=recorded[1]['brokers'][0]['identity']
     assert metrics(cw,'MemoryUsed',dict(base,**{'Broker ID':'0'}))
@@ -130,7 +150,8 @@ def test_metric_schema_upgrade_and_cloudwatch_module_removal(emulator):
     binary=os.environ.get('AWS_MOCK_MSK_BINARY')
     process,endpoint,database=emulator(executable=reduced)
     with sqlite3.connect(database) as db:
-        assert db.execute("SELECT name FROM sqlite_master WHERE name LIKE 'cloudwatch_%' OR name='msk_metric_checkpoints'").fetchall()==[]
+        assert db.execute("SELECT name FROM sqlite_master WHERE name LIKE 'cloudwatch_%'").fetchall()==[]
+        assert db.execute('SELECT cluster FROM msk_metric_checkpoints').fetchall()==[]
     api,arn=create(endpoint,EnhancedMonitoring='PER_TOPIC_PER_BROKER');endpoints,_=active(api,arn)
     config=settings(endpoints['BootstrapBrokerStringTls'],database.with_suffix('.msk')/'ca.crt')
     kafka_roundtrip(config,'module-metrics',b'without CloudWatch')

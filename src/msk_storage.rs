@@ -187,8 +187,39 @@ pub fn update(tx: &Connection, ctx: &Context, action: &str, input: &Value) -> Re
     Ok(json!({"clusterArn":arn,"clusterOperationArn":operation}))
 }
 
+/// Persist each cluster's metric destination without rebinding it on feature changes.
+#[doc(hidden)]
+pub fn bind_metric_owner(db: &Connection, arn: &str, discovery: bool) -> Result<bool, Error> {
+    let saved: Option<Option<String>> = db
+        .query_row(
+            "SELECT owner FROM msk_metric_checkpoints WHERE cluster=?1",
+            [arn],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let owner = match saved.flatten() {
+        Some(owner) => owner,
+        None => {
+            let local: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='cloudwatch_metrics')",
+                [],
+                |r| r.get(0),
+            )?;
+            let owner = if local {
+                "local"
+            } else if discovery {
+                "remote"
+            } else {
+                return Ok(false);
+            };
+            db.execute("INSERT INTO msk_metric_checkpoints(cluster,slot,owner) VALUES(?1,-1,?2) ON CONFLICT(cluster) DO UPDATE SET owner=excluded.owner",params![arn,owner])?;
+            owner.to_owned()
+        }
+    };
+    Ok(owner == "remote" || (cfg!(feature = "cloudwatch") && owner == "local"))
+}
+
 /// Commit one minute's broker measurements with its rate baselines and replay checkpoint.
-#[cfg(feature = "cloudwatch")]
 pub fn publish_metrics(
     store: &crate::Store,
     ctx: &Context,
@@ -200,6 +231,14 @@ pub fn publish_metrics(
     let mut db = store.lock()?;
     let tx = db.transaction()?;
     let info = cluster(&tx, ctx, arn)?;
+    if !bind_metric_owner(&tx, arn, false)? {
+        return Ok(());
+    }
+    let owner: String = tx.query_row(
+        "SELECT owner FROM msk_metric_checkpoints WHERE cluster=?1",
+        [arn],
+        |r| r.get(0),
+    )?;
     let used_bytes = sample["bytes"]
         .as_array()
         .ok_or_else(|| bad("Missing broker disk samples"))?
@@ -242,13 +281,200 @@ pub fn publish_metrics(
         datum["StorageResolution"] = json!(60);
     }
     for batch in data.chunks(1000) {
-        crate::cloudwatch::put(
-            &tx,
-            ctx,
-            &json!({"Namespace":"AWS/Kafka","MetricData":batch}),
-        )?;
+        let input = json!({"Namespace":"AWS/Kafka","MetricData":batch});
+        if owner == "remote" {
+            tx.execute("INSERT INTO msk_metric_pending(id,cluster,account,region,slot,document) VALUES(?1,?2,?3,?4,?5,?6)",params![uuid::Uuid::new_v4().to_string(),arn,ctx.account,ctx.region,slot,input.to_string()])?;
+        } else {
+            #[cfg(feature = "cloudwatch")]
+            crate::cloudwatch::put(&tx, ctx, &input)?;
+        }
     }
     tx.execute("INSERT INTO msk_metric_checkpoints(cluster,slot,sample) VALUES(?1,?2,?3) ON CONFLICT(cluster) DO UPDATE SET slot=excluded.slot,sample=excluded.sample",params![arn,slot,json!({"brokers":sample["brokers"],"lag":sample["lag"]}).to_string()])?;
     tx.commit()?;
     Ok(())
+}
+
+/// Deliver immutable metric batches independently of native broker sampling.
+#[cfg(feature = "discovery")]
+pub async fn deliver_metrics(
+    store: &crate::Store,
+    services: Option<&crate::discovery::Discovery>,
+) -> Result<usize, Error> {
+    let now = chrono::Utc::now().timestamp();
+    store.lock()?.execute(
+        "DELETE FROM msk_metric_pending WHERE slot<=?1",
+        [now - 14 * 86400],
+    )?;
+    let Some(services) = services else {
+        return Ok(0);
+    };
+    let rows = {
+        let db = store.lock()?;
+        let mut stmt = db.prepare("SELECT id,account,region,document,attempts FROM msk_metric_pending WHERE available<=?1 ORDER BY slot,id LIMIT 128")?;
+        stmt.query_map([now], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, u32>(4)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?
+    };
+    let mut count = 0;
+    for (id, account, region, raw, attempts) in rows {
+        if !store.lock()?.query_row(
+            "SELECT EXISTS(SELECT 1 FROM msk_metric_pending WHERE id=?1)",
+            [&id],
+            |r| r.get::<_, bool>(0),
+        )? {
+            continue;
+        }
+        let ctx = Context {
+            account,
+            region,
+            endpoint: String::new(),
+            identity: None,
+            access_key: String::new(),
+        };
+        let metrics: Value = serde_json::from_str(&raw)?;
+        match services
+            .json(
+                &ctx,
+                "cloudwatch",
+                "AwsEmulatedCloudWatch.PublishMetricBatch",
+                &json!({"Id":id,"Metrics":metrics}),
+            )
+            .await
+        {
+            Ok(_) => {
+                store
+                    .lock()?
+                    .execute("DELETE FROM msk_metric_pending WHERE id=?1", [id])?;
+                count += 1;
+            }
+            Err(error) => {
+                store.lock()?.execute(
+                    "UPDATE msk_metric_pending SET attempts=?2,available=?3 WHERE id=?1",
+                    params![
+                        id,
+                        attempts.saturating_add(1),
+                        chrono::Utc::now().timestamp() + (1_i64 << attempts.min(6)).min(60)
+                    ],
+                )?;
+                return Err(error);
+            }
+        }
+    }
+    Ok(count)
+}
+
+#[cfg(test)]
+mod metric_tests {
+    use super::*;
+
+    #[test]
+    fn remote_chunks_checkpoint_and_deletion_are_atomic() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(".work/msk-metric-units")
+            .join(uuid::Uuid::new_v4().to_string());
+        let store = crate::Store::open(&root.join("state.sqlite")).unwrap();
+        let ctx = Context {
+            account: "000000000000".into(),
+            region: "us-east-1".into(),
+            endpoint: String::new(),
+            identity: None,
+            access_key: String::new(),
+        };
+        let arn = "arn:aws:kafka:us-east-1:000000000000:cluster/metrics/unit";
+        let info = json!({"clusterName":"metrics","state":"ACTIVE","clusterType":"PROVISIONED","currentVersion":"1","numberOfBrokerNodes":2});
+        {
+            let db = store.lock().unwrap();
+            db.execute("INSERT INTO msk_clusters(account,region,arn,name,info,brokers) VALUES(?1,?2,?3,'metrics',?4,'[]')",params![ctx.account,ctx.region,arn,info.to_string()]).unwrap();
+            db.execute(
+                "INSERT INTO msk_metric_checkpoints(cluster,slot,owner) VALUES(?1,-1,'remote')",
+                [arn],
+            )
+            .unwrap();
+            db.execute_batch("CREATE TRIGGER fail_second_batch BEFORE INSERT ON msk_metric_pending WHEN (SELECT COUNT(*) FROM msk_metric_pending)>0 BEGIN SELECT RAISE(ABORT,'second batch failed'); END;").unwrap();
+        }
+        let data: Vec<Value> = (0..1500).map(|i| json!({"MetricName":"MemoryUsed","Unit":"Bytes","Value":i,"Dimensions":[{"Name":"Broker ID","Value":i.to_string()}]})).collect();
+        let input = json!({"bytes":[1024,2048],"data":data,"brokers":[{"identity":"first"}],"lag":{"group":{"offset":10}}});
+        let slot = chrono::Utc::now().timestamp() / 60 * 60;
+        assert!(publish_metrics(&store, &ctx, arn, "1", slot, &input).is_err());
+        {
+            let db = store.lock().unwrap();
+            assert_eq!(
+                db.query_row("SELECT COUNT(*) FROM msk_metric_pending", [], |r| r
+                    .get::<_, i64>(0))
+                    .unwrap(),
+                0
+            );
+            assert_eq!(
+                db.query_row("SELECT slot FROM msk_metric_checkpoints", [], |r| r
+                    .get::<_, i64>(0))
+                    .unwrap(),
+                -1
+            );
+            assert_eq!(
+                db.query_row("SELECT sample FROM msk_metric_checkpoints", [], |r| r
+                    .get::<_, String>(0))
+                    .unwrap(),
+                "{}"
+            );
+            db.execute_batch("DROP TRIGGER fail_second_batch").unwrap();
+        }
+        publish_metrics(&store, &ctx, arn, "1", slot, &input).unwrap();
+        publish_metrics(&store, &ctx, arn, "1", slot, &input).unwrap();
+        publish_metrics(&store, &ctx, arn, "wrong-version", slot + 60, &input).unwrap();
+        let mut other = ctx.clone();
+        other.account = "111111111111".into();
+        assert!(publish_metrics(&store, &other, arn, "1", slot + 60, &input).is_err());
+        {
+            let db = store.lock().unwrap();
+            let mut stmt = db
+                .prepare("SELECT document FROM msk_metric_pending ORDER BY length(document) DESC")
+                .unwrap();
+            let batches = stmt
+                .query_map([], |r| r.get::<_, String>(0))
+                .unwrap()
+                .map(|r| serde_json::from_str::<Value>(&r.unwrap()).unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(batches.len(), 2);
+            assert_eq!(batches[0]["MetricData"].as_array().unwrap().len(), 1000);
+            assert_eq!(batches[1]["MetricData"].as_array().unwrap().len(), 503);
+            assert_eq!(
+                db.query_row("SELECT owner FROM msk_metric_checkpoints", [], |r| r
+                    .get::<_, String>(0))
+                    .unwrap(),
+                "remote"
+            );
+            let saved: String = db
+                .query_row("SELECT sample FROM msk_metric_checkpoints", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(&saved).unwrap(),
+                json!({"brokers":input["brokers"],"lag":input["lag"]})
+            );
+            db.execute("DELETE FROM msk_clusters WHERE arn=?1", [arn])
+                .unwrap();
+            assert_eq!(
+                db.query_row("SELECT COUNT(*) FROM msk_metric_pending", [], |r| r
+                    .get::<_, i64>(0))
+                    .unwrap(),
+                0
+            );
+            assert_eq!(
+                db.query_row("SELECT COUNT(*) FROM msk_metric_checkpoints", [], |r| r
+                    .get::<_, i64>(0))
+                    .unwrap(),
+                0
+            );
+        }
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }

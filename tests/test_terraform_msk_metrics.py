@@ -10,13 +10,22 @@ from test_msk_tls import active, kafka_roundtrip, settings
 from test_msk_configuration_updates import broker_state, send
 from test_msk_metrics import checkpoint, metrics, sample, wait
 from test_msk_lag import commit, value
+from test_discovered_logs import services
 
 
+@pytest.mark.parametrize('independent',[False,True],ids=['combined','independent'])
 @pytest.mark.parametrize('version',['5.100.0','6.74.0'])
-def test_terraform_enhanced_monitoring_and_native_alarm(emulator,tmp_path,version):
+def test_terraform_enhanced_monitoring_and_native_alarm(emulator,tmp_path,version,independent,services):
     binary=os.environ.get('AWS_MOCK_MSK_BINARY')
-    process,endpoint,database=emulator(executable=binary)
-    api=client(endpoint,'kafka');cw=client(endpoint,'cloudwatch')
+    arguments=()
+    if independent:
+        ep,ee,_=services('ec2');cp,ce,_=services('cloudwatch');sp,se,_=services('sts')
+        binary=os.environ.get('AWS_MOCK_KAFKA_BINARY')
+        if not binary:pytest.skip('Set AWS_MOCK_KAFKA_BINARY')
+        arguments=('--service-endpoints',str(tmp_path/'endpoints.json'))
+    process,endpoint,database=emulator(*arguments,executable=binary)
+    if not independent:ce=endpoint
+    api=client(endpoint,'kafka');cw=client(ce,'cloudwatch')
     terraform=str(Path('.tools/terraform').resolve());work=tmp_path/'terraform'
     shutil.copytree('tests/terraform/msk-tls',work,ignore=shutil.ignore_patterns('.terraform','terraform.tfstate*'))
     main=work/'main.tf';main.write_text(main.read_text().replace('= 6.70.0','= '+version).replace('  endpoints {','  endpoints {\n    cloudwatch = lookup(var.service_endpoints, "cloudwatch", var.endpoint)'))
@@ -59,6 +68,7 @@ resource "aws_cloudwatch_metric_alarm" "partition_lag" {
 }
 ''')
     variables=['-var=endpoint='+endpoint,'-var=enhanced_monitoring=PER_BROKER']
+    if independent:variables+=['-var=service_endpoints='+json.dumps({'ec2':ee,'cloudwatch':ce,'sts':se})]
     def run(*args):
         result=subprocess.run([terraform,args[0],'-input=false','-no-color',*(variables if args[0]!='init' else []),*args[1:]],cwd=work,text=True,capture_output=True,timeout=240)
         assert result.returncode==0,result.stdout+result.stderr
@@ -88,6 +98,10 @@ resource "aws_cloudwatch_metric_alarm" "partition_lag" {
     assert broker_state(database)==original
     assert 'No changes' in run('plan','-detailed-exitcode')
     process.kill();process.wait(timeout=15);emulator(executable=binary);active(api,arn)
+    if independent:
+        ep.kill();ep.wait(timeout=15);services('ec2')
+        cp.kill();cp.wait(timeout=15);services('cloudwatch')
+        sp.kill();sp.wait(timeout=15);services('sts')
     assert 'No changes' in run('plan','-detailed-exitcode')
     variables[1]='-var=enhanced_monitoring=DEFAULT';run('apply','-auto-approve')
     assert api.describe_cluster(ClusterArn=arn)['ClusterInfo']['EnhancedMonitoring']=='DEFAULT'

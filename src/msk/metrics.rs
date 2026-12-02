@@ -294,12 +294,12 @@ fn broker_metrics(
     )
 }
 
-pub(super) async fn tick(app: &App) -> Result<(), Error> {
+async fn tick(app: &App) -> Result<(), Error> {
     let slot = chrono::Utc::now().timestamp() / 60 * 60;
     let rows = {
         let db = app.store.lock()?;
-        let mut stmt = db.prepare("SELECT c.account,c.region,c.arn,c.info,c.brokers,COALESCE(m.sample,'{}') FROM msk_clusters c LEFT JOIN msk_metric_checkpoints m ON m.cluster=c.arn WHERE json_extract(c.info,'$.state')='ACTIVE' AND COALESCE(json_extract(c.info,'$.clusterType'),'PROVISIONED')='PROVISIONED' AND COALESCE(m.slot,-1)<?1 ORDER BY c.arn")?;
-        stmt.query_map(params![slot], |r| {
+        let mut stmt = db.prepare("SELECT c.account,c.region,c.arn,c.info,c.brokers,COALESCE(m.sample,'{}') FROM msk_clusters c LEFT JOIN msk_metric_checkpoints m ON m.cluster=c.arn WHERE json_extract(c.info,'$.state')='ACTIVE' AND COALESCE(json_extract(c.info,'$.clusterType'),'PROVISIONED')='PROVISIONED' AND COALESCE(m.slot,-1)<?1 AND (m.owner='remote' OR (?2 AND m.owner='local') OR m.owner IS NULL) ORDER BY c.arn")?;
+        stmt.query_map(params![slot,cfg!(feature="cloudwatch")], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
@@ -313,6 +313,12 @@ pub(super) async fn tick(app: &App) -> Result<(), Error> {
     };
     for (account, region, arn, document, brokers, previous) in rows {
         let result = async {
+            {
+                let db = app.store.lock()?;
+                if !aws_mock::msk_storage::bind_metric_owner(&db, &arn, app.services.is_some())? {
+                    return Ok(());
+                }
+            }
             let info: Value = serde_json::from_str(&document)?;
             let brokers: Vec<Broker> = serde_json::from_str(&brokers)?;
             let previous: Value = serde_json::from_str(&previous)?;
@@ -359,6 +365,36 @@ pub(super) async fn tick(app: &App) -> Result<(), Error> {
         }
     }
     Ok(())
+}
+
+pub(crate) async fn monitor(app: std::sync::Weak<App>) {
+    let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        interval.tick().await;
+        let Some(app) = app.upgrade() else {
+            return;
+        };
+        if let Err(error) = tick(&app).await {
+            tracing::warn!(%error,"Cannot collect MSK broker metrics");
+        }
+    }
+}
+
+pub(crate) async fn deliver(app: std::sync::Weak<App>) {
+    let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        interval.tick().await;
+        let Some(app) = app.upgrade() else {
+            return;
+        };
+        if let Err(error) =
+            aws_mock::msk_storage::deliver_metrics(&app.store, app.services.as_ref()).await
+        {
+            tracing::warn!(%error,"MSK metric delivery will retry");
+        }
+    }
 }
 
 #[cfg(test)]

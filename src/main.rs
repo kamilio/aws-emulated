@@ -864,6 +864,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(feature = "msk")]
     let broker_monitor = tokio::spawn(msk::monitor(Arc::downgrade(&app)));
     #[cfg(feature = "msk")]
+    let broker_metrics_monitor = tokio::spawn(msk::metrics::monitor(Arc::downgrade(&app)));
+    #[cfg(feature = "msk")]
+    let broker_metrics_delivery = tokio::spawn(msk::metrics::deliver(Arc::downgrade(&app)));
+    #[cfg(feature = "msk")]
     let broker_log_delivery = tokio::spawn(msk::logging::monitor(Arc::downgrade(&app)));
     #[cfg(feature = "msk")]
     let scram_monitor = tokio::spawn(msk::scram::monitor(Arc::downgrade(&app)));
@@ -1264,9 +1268,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(feature = "msk")]
     let _ = broker_log_delivery.await;
     #[cfg(feature = "msk")]
-    broker_monitor.abort();
-    #[cfg(feature = "msk")]
-    let _ = broker_monitor.await;
+    {
+        broker_monitor.abort();
+        broker_metrics_monitor.abort();
+        broker_metrics_delivery.abort();
+        let _ = broker_monitor.await;
+        let _ = broker_metrics_monitor.await;
+        let _ = broker_metrics_delivery.await;
+    }
     #[cfg(feature = "ec2")]
     app.instances.stop_all().await;
     #[cfg(feature = "msk")]

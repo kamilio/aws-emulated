@@ -27,8 +27,7 @@ use tokio::process::{Child, Command};
 
 pub(super) mod logging;
 mod network;
-#[cfg(feature = "cloudwatch")]
-mod metrics;
+pub(super) mod metrics;
 mod operations;
 mod policy;
 pub mod scram;
@@ -860,6 +859,9 @@ fn create_registered(
         aws_mock::iam::ensure_service_linked_role(&tx, ctx, "kafka.amazonaws.com", None)?;
         tx.execute("INSERT INTO msk_clusters(account,region,arn,name,info,brokers) VALUES (?1,?2,?3,?4,?5,?6)",params![ctx.account,ctx.region,arn,name,info.to_string(),serde_json::to_string(&brokers)?])?;
         logging::bind(&tx, &arn, remote_logs)?;
+        if !serverless {
+            aws_mock::msk_storage::bind_metric_owner(&tx, &arn, app.services.is_some())?;
+        }
         tx.commit()?;
         (brokers, properties, info)
     };
@@ -1834,10 +1836,6 @@ pub async fn monitor(app: std::sync::Weak<App>) {
         }
         if let Err(error) = logging::tick(&app) {
             tracing::warn!(%error,"Cannot collect MSK broker logs");
-        }
-        #[cfg(feature = "cloudwatch")]
-        if let Err(error) = metrics::tick(&app).await {
-            tracing::warn!(%error,"Cannot collect MSK broker metrics");
         }
     }
 }
