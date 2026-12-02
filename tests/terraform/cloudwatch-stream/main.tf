@@ -5,6 +5,10 @@ terraform {
   }
 }
 variable "endpoint" { type = string }
+variable "service_endpoints" {
+  type    = map(string)
+  default = {}
+}
 variable "metric" { default = "Requests" }
 variable "format" { default = "json" }
 provider "aws" {
@@ -16,10 +20,10 @@ provider "aws" {
   skip_requesting_account_id  = true
   s3_use_path_style           = true
   endpoints {
-    s3         = var.endpoint
-    firehose   = var.endpoint
-    cloudwatch = var.endpoint
-    sts        = var.endpoint
+    s3         = lookup(var.service_endpoints, "s3", var.endpoint)
+    firehose   = lookup(var.service_endpoints, "firehose", var.endpoint)
+    cloudwatch = lookup(var.service_endpoints, "cloudwatch", var.endpoint)
+    sts        = lookup(var.service_endpoints, "sts", var.endpoint)
   }
   default_tags { tags = { ManagedBy = "terraform" } }
 }
