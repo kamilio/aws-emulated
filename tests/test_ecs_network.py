@@ -26,7 +26,7 @@ def network(api):
 
 
 def app(api, **kwargs):
-    request = dict(networkMode='awsvpc', cpu='256', memory='512', requiresCompatibilities=['FARGATE'], containerDefinitions=[{'name': 'web', 'image': IMAGE, 'entryPoint': ['python3', '-u', '-c'], 'command': [SERVER], 'memory': 128, 'environment': [{'name': 'ENVIRONMENT', 'value': 'fargate'}], 'portMappings': [{'containerPort': 8080}]}])
+    request = dict(networkMode='awsvpc', cpu='256', memory='512', requiresCompatibilities=['FARGATE'], containerDefinitions=[{'name': 'web', 'image': IMAGE, 'entryPoint': ['python3', '-u', '-c'], 'command': [SERVER], 'memory': 128, 'stopTimeout': 2, 'environment': [{'name': 'ENVIRONMENT', 'value': 'fargate'}], 'portMappings': [{'containerPort': 8080}]}])
     request.update(kwargs)
     return definition(api, **request)
 
