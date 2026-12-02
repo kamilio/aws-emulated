@@ -725,9 +725,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let Some(app) = app.upgrade() else {
                     break;
                 };
-                #[cfg(feature="kinesis")]
+                #[cfg(any(feature="kinesis", feature="ecs"))]
                 let result=aws_mock::scheduler::tick_discovered(&app.store,&app.endpoint,app.services.as_ref(),#[cfg(feature="ecs")] &app.tasks).await;
-                #[cfg(not(feature="kinesis"))]
+                #[cfg(not(any(feature="kinesis", feature="ecs")))]
                 let result=aws_mock::scheduler::tick(&app.store,&app.endpoint,#[cfg(feature="ecs")] &app.tasks);
                 match result {
                     #[cfg(feature = "sqs")]
@@ -1535,7 +1535,7 @@ async fn dispatch(
         return response;
     }
     #[cfg(feature = "ecs")]
-    if let Some(response) = app.tasks.credentials_request(&method, &uri, &headers) {
+    if let Some(response) = app.tasks.credentials_request_discovered(&method, &uri, &headers).await {
         return response;
     }
     #[cfg(feature = "ec2")]

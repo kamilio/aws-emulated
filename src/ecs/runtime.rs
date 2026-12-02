@@ -64,8 +64,18 @@ impl Tasks {
             super::handle_discovered(&self.store, ctx, action, input, self.discovered.as_ref())
                 .await
         } else {
-            self.handle(ctx, action, input)
+            self.dispatch_discovered(ctx, action, input, false).await
         }
+    }
+    #[cfg(feature = "discovery")]
+    pub(super) async fn dispatch_discovered(&self, ctx: &Context, action: &str, input: &Value, service: bool) -> Result<Value, Error> {
+        if action != "RunTask" { return self.dispatch(ctx, action, input, service) }
+        let prepared = self.prepare_run(ctx, input).await?;
+        let mut db = self.store.lock()?;
+        let tx = db.transaction()?;
+        let result = self.request_prepared(&tx, ctx, action, input, service, prepared.as_ref())?;
+        tx.commit()?;
+        Ok(result)
     }
     pub(super) fn discovery_enabled(&self) -> bool {
         #[cfg(feature = "discovery")]
@@ -118,6 +128,13 @@ impl Tasks {
         input: &Value,
         service: bool,
     ) -> Result<Value, Error> {
+        self.request_prepared(tx, ctx, action, input, service, None)
+    }
+    pub(crate) fn request_prepared(
+        &self, tx: &Connection, ctx: &Context, action: &str, input: &Value,
+        service: bool, prepared: Option<&credentials::PreparedRun>,
+    ) -> Result<Value, Error> {
+        if !input.is_object() { return Err(invalid("Expected a JSON object")) }
         let selector = input
             .get("cluster")
             .map_or(Ok("default"), |_| required(input, "cluster"))?;
@@ -190,8 +207,15 @@ impl Tasks {
                 let strategy = strategy.as_array().expect("validated strategy");
                 let mut launch_request = input.clone();
                 launch_request["capacityProviderStrategy"] = json!(strategy);
-                let mut definition =
-                    definitions::load(tx, ctx, required(input, "taskDefinition")?)?;
+                if let Some(prepared) = prepared {
+                    if prepared.cluster != cluster_arn || prepared.tasks.len() != count as usize {
+                        return Err(invalid("The prepared task admission changed"));
+                    }
+                }
+                let mut definition = definitions::load(tx, ctx, match prepared {
+                    Some(p) => &p.definition,
+                    None => required(input,"taskDefinition")?,
+                })?;
                 if definition["status"] != "ACTIVE"
                     && !(service
                         && matches!(
@@ -225,6 +249,7 @@ impl Tasks {
                 }
                 validate_run(&launch_request, &definition)?;
                 secrets::validate_sources(tx, &definition, self.discovery_enabled())?;
+                credentials::validate_source(tx, &definition, self.discovery_enabled())?;
                 let mut service_balancers = json!([]);
                 let mut service_registries = json!([]);
                 if service {
@@ -266,8 +291,9 @@ impl Tasks {
                     }
                 }
                 let mut tasks = vec![];
-                for _ in 0..count {
-                    let id = uuid::Uuid::new_v4().simple().to_string();
+                for index in 0..count as usize {
+                    let id = prepared.map(|p| p.tasks[index].rsplit('/').next().expect("task ARN").to_owned())
+                        .unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
                     let task_arn = arn(
                         ctx,
                         "task",
@@ -353,7 +379,7 @@ impl Tasks {
                     }
                     if definition.get("taskRoleArn").is_some() {
                         internal["credentials"] =
-                            credentials::allocate(tx, ctx, &task, &internal, &self.owner)?;
+                            credentials::allocate(tx, ctx, &task, &internal, &self.owner, prepared)?;
                     }
                     if !ctx.endpoint.is_empty() {
                         internal["endpoint"] = json!(ctx.endpoint);
@@ -576,7 +602,9 @@ impl Tasks {
                 Err(error) => tracing::warn!(%id,%error,"ECS container stop worker failed"),
             }
         }
-        services::reconcile(self)?;
+        #[cfg(feature = "discovery")]
+        credentials::release_stopped(self).await?;
+        services::reconcile(self).await?;
         definitions::purge(&*self.store.lock()?)?;
         let rows = {
             let db = self.store.lock()?;
@@ -1292,6 +1320,16 @@ impl Tasks {
             ));
             defaults.push(("AWS_SECRET_ACCESS_KEY", "test".into()));
         }
+        #[cfg(feature = "discovery")]
+        if !environment.iter().any(|v|v["name"] == "AWS_ENDPOINT_URL") {
+            if let (Some(services), Some(endpoint)) = (&self.discovered, internal["endpoint"].as_str()) {
+                for (key,value) in services.environment(endpoint)? {
+                    if !environment.iter().any(|v|v["name"] == key) {
+                        environment.push(json!({"name":key,"value":value}));
+                    }
+                }
+            }
+        }
         for (key, value) in defaults {
             if !environment.iter().any(|v| v["name"] == key) {
                 environment.push(json!({"name":key,"value":value}));
@@ -1481,9 +1519,6 @@ pub(super) fn validate_run(input: &Value, definition: &Value) -> Result<(), Erro
         return Err(invalid("Invalid propagateTags"));
     }
     if definition.get("taskRoleArn").is_some() {
-        if !cfg!(feature = "sts") {
-            return Err(Error::unsupported("ECS task roles require the STS module"));
-        }
         if definition["networkMode"] == "none" {
             return Err(Error::unsupported("ECS task roles require network access"));
         }

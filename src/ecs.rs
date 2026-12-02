@@ -10,6 +10,8 @@ mod capacity;
 mod scaling;
 pub use scaling::handle as scaling_capacity;
 mod credentials;
+#[cfg(all(feature = "scheduler", feature = "discovery"))]
+pub(crate) use credentials::PreparedRun;
 mod definitions;
 mod dependencies;
 mod deployments;

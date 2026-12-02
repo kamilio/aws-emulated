@@ -441,70 +441,7 @@ fn endpoints(
     #[cfg(feature = "discovery")]
     if let Some(services) = services {
         let mut values = values;
-        let publication = services.publication()?;
-        let records = publication["services"]
-            .as_object()
-            .ok_or_else(|| Error::internal("Invalid service discovery publication"))?;
-        let callback =
-            url::Url::parse(endpoint).map_err(|error| Error::internal(error.to_string()))?;
-        let host = callback
-            .host_str()
-            .ok_or_else(|| Error::internal("Missing EKS callback host"))?;
-        for (service, value) in records {
-            // SDK environment names use Smithy service IDs, not signing names.
-            let ids: &[&str] = match service.as_str() {
-                "s3" => &["S3"],
-                "sqs" => &["SQS"],
-                "sts" => &["STS"],
-                "iam" => &["IAM"],
-                "ec2" => &["EC2"],
-                "eks" => &["EKS"],
-                "ecs" => &["ECS"],
-                "ecr" => &["ECR"],
-                "autoscaling" => &["AUTO_SCALING"],
-                "application-autoscaling" => &["APPLICATION_AUTO_SCALING"],
-                "elasticloadbalancing" => &["ELASTIC_LOAD_BALANCING_V2"],
-                "cognito-idp" => &["COGNITO_IDENTITY_PROVIDER"],
-                "logs" => &["CLOUDWATCH_LOGS"],
-                "cloudwatch" => &["CLOUDWATCH"],
-                "events" => &["EVENTBRIDGE"],
-                "states" => &["SFN"],
-                "scheduler" => &["SCHEDULER"],
-                "dynamodb" => &["DYNAMODB", "DYNAMODB_STREAMS"],
-                "kinesis" => &["KINESIS"],
-                "firehose" => &["FIREHOSE"],
-                "lambda" => &["LAMBDA"],
-                "sns" => &["SNS"],
-                "ssm" => &["SSM"],
-                "secretsmanager" => &["SECRETS_MANAGER"],
-                "kms" => &["KMS"],
-                "rds" => &["RDS"],
-                "elasticache" => &["ELASTICACHE"],
-                "kafka" => &["KAFKA"],
-                "route53" => &["ROUTE_53"],
-                "acm" => &["ACM"],
-                "servicediscovery" => &["SERVICEDISCOVERY"],
-                "apigateway" => &["API_GATEWAY"],
-                "apigatewayv2" => &["APIGATEWAYV2"],
-                "ses" => &["SES", "SESV2"],
-                "xray" => &["XRAY"],
-                _ => continue,
-            };
-            let raw = value
-                .as_str()
-                .ok_or_else(|| Error::internal("Invalid discovered service endpoint"))?;
-            let mut url = crate::discovery::Discovery::local_endpoint(raw)?;
-            // Pods reach the emulator host through the existing EKS runtime address.
-            // Each service must listen on an interface reachable from that network.
-            url.set_host(Some(host))
-                .map_err(|_| Error::internal("Invalid EKS callback host"))?;
-            for id in ids {
-                values.insert(
-                    format!("AWS_ENDPOINT_URL_{id}"),
-                    url.as_str().trim_end_matches('/').to_owned(),
-                );
-            }
-        }
+        values.extend(services.environment(endpoint)?);
         return Ok(values);
     }
     Ok(values)

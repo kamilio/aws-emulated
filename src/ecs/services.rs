@@ -76,6 +76,7 @@ pub(crate) fn handle(
             settings["capacityProviderStrategy"] = capacity::resolve(&cluster, input)?;
             update(&mut doc, &settings, &definition)?;
             secrets::validate_sources(db, &definition, discovered)?;
+            credentials::validate_source(db, &definition, discovered)?;
             balancers::validate(db, ctx, &doc, &definition)?;
             discovery::validate(db, ctx, &doc, &definition, zones, true)?;
             if definition["networkMode"] == "awsvpc" {
@@ -163,6 +164,7 @@ pub(crate) fn handle(
             }
             update(&mut doc, input, &definition)?;
             secrets::validate_sources(db, &definition, discovered)?;
+            credentials::validate_source(db, &definition, discovered)?;
             if action != "ScaleService" {
                 balancers::validate(db, ctx, &doc, &definition)?;
                 discovery::validate(db, ctx, &doc, &definition, zones, true)?;
@@ -434,7 +436,7 @@ fn save(db: &Connection, ctx: &Context, doc: &Value, internal: &Value) -> Result
     Ok(())
 }
 
-pub(super) fn reconcile(tasks: &Tasks) -> Result<(), Error> {
+pub(super) async fn reconcile(tasks: &Tasks) -> Result<(), Error> {
     let rows = {
         let db = tasks.store.lock()?;
         let mut stmt=db.prepare("SELECT account,region,cluster,arn,coalesce(json_extract(internal,'$.endpoint'),'') FROM ecs_services WHERE json_extract(document,'$.status')!='INACTIVE' ORDER BY arn")?;
@@ -457,13 +459,13 @@ pub(super) fn reconcile(tasks: &Tasks) -> Result<(), Error> {
             identity: None,
             endpoint,
         };
-        if let Err(error) = reconcile_one(tasks, &ctx, &cluster, &arn) {
+        if let Err(error) = reconcile_one(tasks, &ctx, &cluster, &arn).await {
             tracing::warn!(%arn,%error,"ECS service reconciliation will retry");
         }
     }
     Ok(())
 }
-fn reconcile_one(tasks: &Tasks, ctx: &Context, cluster: &str, arn: &str) -> Result<(), Error> {
+async fn reconcile_one(tasks: &Tasks, ctx: &Context, cluster: &str, arn: &str) -> Result<(), Error> {
     let pending = {
         let mut db = tasks.store.lock()?;
         let tx = db.transaction()?;
@@ -756,6 +758,9 @@ fn reconcile_one(tasks: &Tasks, ctx: &Context, cluster: &str, arn: &str) -> Resu
         return Ok(());
     }
     let action = required(&pending, "action")?;
+    #[cfg(feature = "discovery")]
+    let result = tasks.dispatch_discovered(ctx, action, &pending["request"], true).await;
+    #[cfg(not(feature = "discovery"))]
     let result = tasks.dispatch(ctx, action, &pending["request"], true);
     let mut db = tasks.store.lock()?;
     let tx = db.transaction()?;

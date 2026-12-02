@@ -423,14 +423,22 @@ fn cleanup(store: &Store) -> Result<(), Error> {
     Ok(())
 }
 
+#[cfg(all(any(feature = "kinesis", feature = "ecs"), feature = "discovery"))]
+enum PreparedDelivery {
+    #[cfg(feature = "kinesis")]
+    Kinesis(crate::kinesis::discovered::PreparedPut),
+    #[cfg(feature = "ecs")]
+    Ecs(crate::ecs::PreparedRun),
+}
+
 fn deliver_one(
     store: &Store,
     row: PendingDelivery,
     endpoint: &str,
     #[cfg(feature = "ecs")] tasks: &crate::ecs::Tasks,
-    #[cfg(all(feature = "kinesis", feature = "discovery"))] mut prepared: Option<(
+    #[cfg(all(any(feature = "kinesis", feature = "ecs"), feature = "discovery"))] mut prepared: Option<(
         String,
-        Result<Option<crate::kinesis::discovered::PreparedPut>, Error>,
+        Result<Option<PreparedDelivery>, Error>,
     )>,
 ) -> Result<usize, Error> {
     let (id, account, region, raw, scheduled, created, attempts, terminal) = row;
@@ -451,12 +459,12 @@ fn deliver_one(
     let target = &document["Target"];
     let mut terminal: Option<Value> = terminal.map(|v| serde_json::from_str(&v)).transpose()?;
     if terminal.is_none() {
-        #[cfg(all(feature = "kinesis", feature = "discovery"))]
+        #[cfg(all(any(feature = "kinesis", feature = "ecs"), feature = "discovery"))]
         let execution = prepared
             .as_ref()
             .map(|v| v.0.clone())
             .unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string()[..16].to_owned());
-        #[cfg(not(all(feature = "kinesis", feature = "discovery")))]
+        #[cfg(not(all(any(feature = "kinesis", feature = "ecs"), feature = "discovery")))]
         let execution = uuid::Uuid::new_v4().simple().to_string()[..16].to_owned();
         let payload = payload(&ctx, &document, &id, scheduled, attempts + 1, &execution)?;
         let request = request(&ctx, target, &payload)?;
@@ -481,12 +489,17 @@ fn deliver_one(
                     tasks,
                 )
             };
-            #[cfg(all(feature = "kinesis", feature = "discovery"))]
+            #[cfg(all(any(feature = "kinesis", feature = "ecs"), feature = "discovery"))]
             {
                 match prepared.take() {
                     Some((_, prepared)) => prepared.and_then(|p| {
                         if let Some(p) = p {
-                            p.commit(&tx, &ctx).map(|_| ())
+                            match p {
+                                #[cfg(feature = "kinesis")]
+                                PreparedDelivery::Kinesis(p) => p.commit(&tx, &ctx).map(|_| ()),
+                                #[cfg(feature = "ecs")]
+                                PreparedDelivery::Ecs(p) => tasks.request_prepared(&tx, &ctx, "RunTask", &request, false, Some(&p)).map(|_| ()),
+                            }
                         } else {
                             local()
                         }
@@ -494,7 +507,7 @@ fn deliver_one(
                     None => local(),
                 }
             }
-            #[cfg(not(all(feature = "kinesis", feature = "discovery")))]
+            #[cfg(not(all(any(feature = "kinesis", feature = "ecs"), feature = "discovery")))]
             local()
         };
         match result {
@@ -562,7 +575,7 @@ pub fn tick(
             endpoint,
             #[cfg(feature = "ecs")]
             tasks,
-            #[cfg(all(feature = "kinesis", feature = "discovery"))]
+            #[cfg(all(any(feature = "kinesis", feature = "ecs"), feature = "discovery"))]
             None,
         )?;
     }
@@ -570,38 +583,36 @@ pub fn tick(
     Ok(count)
 }
 
-#[cfg(all(feature = "kinesis", feature = "discovery"))]
+#[cfg(all(any(feature = "kinesis", feature = "ecs"), feature = "discovery"))]
 pub async fn tick_discovered(
     store: &Store,
     endpoint: &str,
     services: Option<&crate::discovery::Discovery>,
     #[cfg(feature = "ecs")] tasks: &crate::ecs::Tasks,
 ) -> Result<usize, Error> {
+    #[cfg(not(feature = "kinesis"))]
+    let _ = services;
     let mut count = 0;
     for row in accept_due(store)? {
         let mut ctx = context(row.1.clone(), row.2.clone());
         ctx.endpoint = endpoint.to_owned();
         let document: Value = serde_json::from_str(&row.3)?;
         let target = &document["Target"];
-        let prepared = if row.7.is_none() && service(&ctx, required(target, "Arn")?)? == "kinesis" {
+        let prepared = if row.7.is_none() {
             let execution = uuid::Uuid::new_v4().simple().to_string()[..16].to_owned();
             let prepared = async {
                 let payload = payload(&ctx, &document, &row.0, row.4, row.6 + 1, &execution)?;
                 let request = request(&ctx, target, &payload)?;
-                crate::kinesis::discovered::prepare_put(
-                    store,
-                    &ctx,
-                    "PutRecord",
-                    &request,
-                    services,
-                )
-                .await
-            }
-            .await;
+                match service(&ctx, required(target, "Arn")?)? {
+                    #[cfg(feature = "kinesis")]
+                    "kinesis" => crate::kinesis::discovered::prepare_put(store, &ctx, "PutRecord", &request, services).await.map(|p|p.map(PreparedDelivery::Kinesis)),
+                    #[cfg(feature = "ecs")]
+                    "ecs" => tasks.prepare_run(&ctx, &request).await.map(|p|p.map(PreparedDelivery::Ecs)),
+                    _ => Ok(None),
+                }
+            }.await;
             Some((execution, prepared))
-        } else {
-            None
-        };
+        } else { None };
         count += deliver_one(
             store,
             row,

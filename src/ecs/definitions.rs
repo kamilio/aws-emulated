@@ -31,6 +31,7 @@ pub(super) fn handle(
             };
             db.execute("INSERT INTO ecs_task_definitions(account,region,arn,family,revision,document) VALUES (?1,?2,?3,?4,?5,?6)",params![ctx.account,ctx.region,required(&value,"taskDefinitionArn")?,family,revision,value.to_string()])?;
             secrets::bind(db, &value)?;
+            credentials::bind(db, &value)?;
             let tags = value
                 .as_object_mut()
                 .expect("definition")

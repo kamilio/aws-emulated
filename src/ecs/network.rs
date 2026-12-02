@@ -245,7 +245,7 @@ pub(super) async fn prepare(tasks: &Tasks, task: &Value, internal: &Value) -> Re
         }
     }
     if let Err(error) = credentials::prepare(tasks, task, internal).await {
-        if pending && error.code != "DockerOperationTimedOut" {
+        if pending && !matches!(error.code.as_str(), "DockerOperationTimedOut" | "TaskCredentialStateUnavailable") {
             return Err(Error::new("TaskNetworkSetupFailed", error.message));
         }
         return Err(error);

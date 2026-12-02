@@ -10,78 +10,208 @@ const PROXY: &str =
     "alpine/socat@sha256:beb4a68d9e4fe6b0f21ea774a0fde6c31f580dde6368939ed70100c5385b015e";
 const PREFIX: &str = "/__aws-emulated/ecs/credentials/";
 
+#[cfg(feature = "discovery")]
+mod discovered;
+#[cfg(feature = "discovery")]
+pub(super) use discovered::release_stopped;
+
+pub(crate) struct PreparedRun {
+    pub(super) definition: String,
+    pub(super) cluster: String,
+    pub(super) tasks: Vec<String>,
+    source: String,
+    role: String,
+    role_id: String,
+}
+
+pub(super) fn bind(db: &Connection, definition: &Value) -> Result<(), Error> {
+    let Some(role) = definition["taskRoleArn"].as_str() else {
+        return Ok(());
+    };
+    // Credential tables also exist in IAM-only builds. The STS binding table
+    // identifies an issuer, including one whose API module was later removed.
+    let issuer: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='sts_remote_roles')",
+        [],
+        |r| r.get(0),
+    )?;
+    let catalog: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='iam_resources')",
+        [],
+        |r| r.get(0),
+    )?;
+    let source = if !issuer {
+        "sts"
+    } else if !catalog
+        || db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sts_remote_roles WHERE arn=?1)",
+            [role],
+            |r| r.get::<_, bool>(0),
+        )?
+    {
+        "sts-local"
+    } else {
+        "local"
+    };
+    db.execute(
+        "UPDATE ecs_task_definitions SET credential_source=?1 WHERE arn=?2",
+        params![source, required(definition, "taskDefinitionArn")?],
+    )?;
+    Ok(())
+}
+
+fn source(db: &Connection, definition: &Value) -> Result<String, Error> {
+    Ok(db.query_row(
+        "SELECT credential_source FROM ecs_task_definitions WHERE arn=?1",
+        [required(definition, "taskDefinitionArn")?],
+        |r| r.get(0),
+    )?)
+}
+
+pub(super) fn validate_source(db: &Connection, definition: &Value, discovery: bool) -> Result<(), Error> {
+    if definition.get("taskRoleArn").is_none() { return Ok(()) }
+    match source(db,definition)?.as_str() {
+        "local" | "sts-local" if !cfg!(feature = "sts") => Err(Error::new("ServiceDisabled","This task definition requires the local STS module")),
+        "sts" if !discovery => Err(Error::new("ServiceDisabled","This task definition requires STS service discovery")),
+        _ => Ok(()),
+    }
+}
+
+#[cfg(any(feature = "sts", feature = "discovery"))]
+fn denied() -> Error {
+    let mut error = Error::new("AccessDenied", "Task credentials are unavailable");
+    error.status = axum::http::StatusCode::FORBIDDEN;
+    error
+}
+
+#[cfg(any(feature = "sts", feature = "discovery"))]
+fn lookup(db: &Connection, id: &str, token: &str) -> Result<(Context, Value, Value), Error> {
+    let saved: Option<(String,String,String,String)> = db.query_row("SELECT account,region,document,internal FROM ecs_tasks WHERE json_extract(internal,'$.credentials.id')=?1", [id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
+    let (account, region, doc, internal) = saved.ok_or_else(denied)?;
+    let task: Value = serde_json::from_str(&doc)?;
+    let internal: Value = serde_json::from_str(&internal)?;
+    if task["lastStatus"] == "STOPPED"
+        || token.is_empty()
+        || internal["credentials"]["token"] != token
+    {
+        return Err(denied());
+    }
+    let ctx = Context {
+        account,
+        region,
+        endpoint: internal["endpoint"].as_str().unwrap_or_default().into(),
+        identity: None,
+        access_key: String::new(),
+    };
+    Ok((ctx, task, internal))
+}
+
+fn response(result: Result<Value, Error>) -> Response {
+    match result {
+        Ok(value) => ([("cache-control", "no-store")], axum::Json(value)).into_response(),
+        Err(error) => (
+            error.status,
+            [("cache-control", "no-store")],
+            axum::Json(json!({"Code":error.code,"Message":error.message})),
+        )
+            .into_response(),
+    }
+}
+
 pub(super) fn allocate(
     db: &Connection,
-    ctx: &Context,
+    _ctx: &Context,
     task: &Value,
     internal: &Value,
     owner: &str,
+    prepared: Option<&PreparedRun>,
 ) -> Result<Value, Error> {
-    #[cfg(not(feature = "sts"))]
-    {
-        let _ = (db, ctx, task, internal, owner);
-        Err(Error::unsupported("ECS task roles require the STS module"))
-    }
-    #[cfg(feature = "sts")]
-    {
-        let role_arn = required(&internal["definition"], "taskRoleArn")?;
-        let role = task_role(db, ctx, role_arn)?;
-        let arn = required(task, "taskArn")?;
-        let value = issue(db, ctx, role_arn, arn)?;
-        let separate = !internal["network"].is_object();
-        let network = if separate {
-            format!("aws-emulated-ecs-{}-roles", &owner[..12])
-        } else {
-            required(&internal["network"], "name")?.to_owned()
-        };
-        let mut stmt = db.prepare("SELECT json_extract(internal,'$.credentials') FROM ecs_tasks WHERE coalesce(json_extract(internal,'$.credentials.network.name'),json_extract(internal,'$.network.name'))=?1 AND json_extract(internal,'$.cleaned')=0 AND json_type(internal,'$.credentials')='object'")?;
-        let rows = stmt
-            .query_map([&network], |r| r.get::<_, String>(0))?
-            .collect::<Result<Vec<_>, _>>()?;
-        let mut used = BTreeSet::from(["169.254.170.2".to_owned()]);
-        for row in rows {
-            let value: Value = serde_json::from_str(&row)?;
-            if let Some(address) = value["linkLocal"].as_str() {
+    let role_arn = required(&internal["definition"], "taskRoleArn")?;
+    let source = source(db, &internal["definition"])?;
+    let mut credentials = if source == "local" {
+        #[cfg(feature = "sts")]
+        {
+            let role = task_role(db, _ctx, role_arn)?;
+            let value = issue(db, _ctx, role_arn, required(task, "taskArn")?)?;
+            json!({"role":role_arn,"roleId":role["RoleId"],"key":value["AccessKeyId"]})
+        }
+        #[cfg(not(feature = "sts"))]
+        return Err(Error::unsupported(
+            "This task definition requires the local STS module",
+        ));
+    } else {
+        let prepared = prepared
+            .filter(|p| {
+                p.source == source
+                    && p.role == role_arn
+                    && p.tasks.iter().any(|arn| task["taskArn"] == *arn)
+            })
+            .ok_or_else(|| {
+                Error::new(
+                    "ServiceDisabled",
+                    "This task role requires asynchronous STS preparation",
+                )
+            })?;
+        json!({"role":role_arn,"roleId":prepared.role_id,"source":source})
+    };
+    let separate = !internal["network"].is_object();
+    let network = if separate {
+        format!("aws-emulated-ecs-{}-roles", &owner[..12])
+    } else {
+        required(&internal["network"], "name")?.to_owned()
+    };
+    let mut stmt = db.prepare("SELECT json_extract(internal,'$.credentials') FROM ecs_tasks WHERE coalesce(json_extract(internal,'$.credentials.network.name'),json_extract(internal,'$.network.name'))=?1 AND json_extract(internal,'$.cleaned')=0 AND json_type(internal,'$.credentials')='object'")?;
+    let rows = stmt
+        .query_map([&network], |r| r.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut used = BTreeSet::from(["169.254.170.2".to_owned()]);
+    for row in rows {
+        let value: Value = serde_json::from_str(&row)?;
+        if let Some(address) = value["linkLocal"].as_str() {
+            used.insert(address.to_owned());
+        }
+        for address in value["containerAddresses"]
+            .as_object()
+            .into_iter()
+            .flat_map(|v| v.values())
+        {
+            if let Some(address) = address.as_str() {
                 used.insert(address.to_owned());
             }
-            for address in value["containerAddresses"]
-                .as_object()
-                .into_iter()
-                .flat_map(|v| v.values())
-            {
-                if let Some(address) = address.as_str() {
-                    used.insert(address.to_owned());
-                }
-            }
         }
-        let mut available = (256..65280u32)
-            .map(|suffix| format!("169.254.{}.{}", suffix / 256, suffix % 256))
-            .filter(|v| !used.contains(v));
-        let mut credentials = json!({"id":uuid::Uuid::new_v4().simple().to_string(),"token":format!("{}{}",uuid::Uuid::new_v4().simple(),uuid::Uuid::new_v4().simple()),"role":role_arn,"roleId":role["RoleId"],"key":value["AccessKeyId"]});
-        if separate {
-            credentials["network"] = json!({"name":network});
-        }
-        if internal["definition"]["networkMode"] == "bridge" {
-            credentials["containerAddresses"] = json!({});
-            for container in internal["definition"]["containerDefinitions"]
-                .as_array()
-                .expect("containers")
-            {
-                credentials["containerAddresses"][required(container, "name")?] = json!(
-                    available
-                        .next()
-                        .ok_or_else(|| invalid("No free ECS credential addresses"))?
-                );
-            }
-        } else if !separate {
-            credentials["linkLocal"] = json!(
+    }
+    let mut available = (256..65280u32)
+        .map(|suffix| format!("169.254.{}.{}", suffix / 256, suffix % 256))
+        .filter(|v| !used.contains(v));
+    credentials["id"] = json!(uuid::Uuid::new_v4().simple().to_string());
+    credentials["token"] = json!(format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    if separate {
+        credentials["network"] = json!({"name":network});
+    }
+    if internal["definition"]["networkMode"] == "bridge" {
+        credentials["containerAddresses"] = json!({});
+        for container in internal["definition"]["containerDefinitions"]
+            .as_array()
+            .expect("containers")
+        {
+            credentials["containerAddresses"][required(container, "name")?] = json!(
                 available
                     .next()
                     .ok_or_else(|| invalid("No free ECS credential addresses"))?
             );
         }
-        Ok(credentials)
+    } else if !separate {
+        credentials["linkLocal"] = json!(
+            available
+                .next()
+                .ok_or_else(|| invalid("No free ECS credential addresses"))?
+        );
     }
+    Ok(credentials)
 }
 
 #[cfg(feature = "sts")]
@@ -139,15 +269,7 @@ impl Tasks {
                 "Credential requests must use GET",
             ))
         };
-        Some(match result {
-            Ok(value) => ([("cache-control", "no-store")], axum::Json(value)).into_response(),
-            Err(error) => (
-                error.status,
-                [("cache-control", "no-store")],
-                axum::Json(json!({"Code":error.code,"Message":error.message})),
-            )
-                .into_response(),
-        })
+        Some(response(result))
     }
     fn credentials(&self, id: &str, token: &str) -> Result<Value, Error> {
         #[cfg(not(feature = "sts"))]
@@ -159,29 +281,16 @@ impl Tasks {
         }
         #[cfg(feature = "sts")]
         {
-            let denied = || {
-                let mut error = Error::new("AccessDenied", "Task credentials are unavailable");
-                error.status = axum::http::StatusCode::FORBIDDEN;
-                error
-            };
             let mut db = self.store.lock()?;
             let tx = db.transaction()?;
-            let saved:Option<(String,String,String,String)>=tx.query_row("SELECT account,region,document,internal FROM ecs_tasks WHERE json_extract(internal,'$.credentials.id')=?1",[id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
-            let (account, region, doc, internal) = saved.ok_or_else(denied)?;
-            let task: Value = serde_json::from_str(&doc)?;
-            let internal: Value = serde_json::from_str(&internal)?;
+            let (ctx, task, internal) = lookup(&tx, id, token)?;
             let credentials = &internal["credentials"];
-            if task["lastStatus"] == "STOPPED" || token.is_empty() || credentials["token"] != token
-            {
-                return Err(denied());
+            if credentials.get("source").is_some() {
+                return Err(Error::new(
+                    "ServiceDisabled",
+                    "Use the asynchronous ECS credential endpoint for this task",
+                ));
             }
-            let ctx = Context {
-                account,
-                region,
-                endpoint: internal["endpoint"].as_str().unwrap_or_default().into(),
-                identity: None,
-                access_key: String::new(),
-            };
             let role = task_role(&tx, &ctx, required(credentials, "role")?)?;
             if role["RoleId"] != credentials["roleId"] {
                 return Err(denied());
@@ -230,6 +339,28 @@ pub(super) async fn prepare(
 ) -> Result<Option<u16>, Error> {
     if !internal["credentials"].is_object() {
         return Ok(None);
+    }
+    #[cfg(feature = "discovery")]
+    if task["lastStatus"] == "PENDING"
+        && task["desiredStatus"] == "RUNNING"
+        && internal["credentials"].get("source").is_some()
+    {
+        tasks
+            .discovered_credentials(
+                required(&internal["credentials"], "id")?,
+                required(&internal["credentials"], "token")?,
+            )
+            .await
+            .map_err(|error| {
+                if matches!(error.code.as_str(), "AccessDenied" | "ValidationError") {
+                    error
+                } else {
+                    Error::new(
+                        "TaskCredentialStateUnavailable",
+                        "Task credential issuer is unavailable",
+                    )
+                }
+            })?;
     }
     let separate = internal["credentials"]["network"].is_object();
     let network = if separate {
