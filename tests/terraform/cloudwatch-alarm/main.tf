@@ -5,6 +5,10 @@ terraform {
   }
 }
 variable "endpoint" { type = string }
+variable "service_endpoints" {
+  type    = map(string)
+  default = {}
+}
 variable "threshold" { default = 5 }
 variable "environment" { default = "development" }
 provider "aws" {
@@ -15,10 +19,10 @@ provider "aws" {
   skip_metadata_api_check     = true
   skip_requesting_account_id  = true
   endpoints {
-    cloudwatch = var.endpoint
-    sns        = var.endpoint
-    sqs        = var.endpoint
-    sts        = var.endpoint
+    cloudwatch = lookup(var.service_endpoints, "cloudwatch", var.endpoint)
+    sns        = lookup(var.service_endpoints, "sns", var.endpoint)
+    sqs        = lookup(var.service_endpoints, "sqs", var.endpoint)
+    sts        = lookup(var.service_endpoints, "sts", var.endpoint)
   }
   default_tags { tags = { ManagedBy = "Terraform" } }
 }
