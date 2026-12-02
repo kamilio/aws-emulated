@@ -1447,7 +1447,8 @@ fn load_task(db: &Connection, ctx: &Context, cluster: &str, id: &str) -> Result<
     } else {
         format!("{}/{}", cluster.replacen(":cluster/", ":task/", 1), id)
     };
-    let saved:Option<String>=db.query_row("SELECT document FROM ecs_tasks WHERE account=?1 AND region=?2 AND cluster=?3 AND arn=?4",params![ctx.account,ctx.region,cluster,arn],|r|r.get(0)).optional()?;
+    let current = (!id.starts_with("arn:")).then(||super::arn(ctx,"task",&format!("{}/{id}",cluster.rsplit('/').next().expect("cluster name"))));
+    let saved:Option<String>=db.query_row("SELECT document FROM ecs_tasks WHERE account=?1 AND region=?2 AND cluster=?3 AND (arn=?4 OR arn=?5) ORDER BY arn=?4 DESC LIMIT 1",params![ctx.account,ctx.region,cluster,arn,current],|r|r.get(0)).optional()?;
     serde_json::from_str(&saved.ok_or_else(|| invalid("Task not found"))?).map_err(Into::into)
 }
 fn save_task(db: &Connection, task: &Value) -> Result<(), Error> {

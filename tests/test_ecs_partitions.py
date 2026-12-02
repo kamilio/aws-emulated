@@ -40,6 +40,13 @@ def test_partition_resources_and_legacy_name_references(emulator,monkeypatch,reg
     assert updated['registeredBy']==f'arn:{partition}:iam::111122223333:root'
     api.update_service(cluster='jobs',service='app',taskDefinition=updated['taskDefinitionArn'])
     assert api.describe_task_definition(taskDefinition='app')['taskDefinition']['taskDefinitionArn']==updated['taskDefinitionArn']
+    newer=api.run_task(cluster='jobs',taskDefinition='app',clientToken='after-upgrade')['tasks'][0]['taskArn']
+    assert newer.startswith(f'arn:{partition}:ecs:')
+    short=newer.rsplit('/',1)[1]
+    assert api.describe_tasks(cluster='jobs',tasks=[short])['tasks'][0]['taskArn']==newer
+    assert api.get_task_protection(cluster='jobs',tasks=[short])['failures'][0]['reason']=='TASK_NOT_VALID'
+    assert api.get_task_protection(cluster='jobs',tasks=[newer])['failures'][0]['reason']=='TASK_NOT_VALID'
+    api.stop_task(cluster='jobs',task=short)
     assert api.create_cluster(clusterName='new')['cluster']['clusterArn'].startswith(f'arn:{partition}:ecs:')
     assert records(database,'SELECT count(*) FROM ecs_clusters')==[(2,)]
     assert client(endpoint,account='111122223334',region=region).list_clusters()['clusterArns']==[]

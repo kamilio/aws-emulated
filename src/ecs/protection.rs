@@ -38,19 +38,22 @@ pub(super) fn handle(
         return Err(missing_cluster());
     }
     let cluster_arn = required(&cluster, "clusterArn")?;
+    let cluster_name = required(&cluster, "clusterName")?;
     let task_prefix = format!("{}/", cluster_arn.replacen(":cluster/", ":task/", 1));
-    let account_prefix = format!("{}:task/",cluster_arn.split(":cluster/").next().expect("cluster ARN"));
+    let account_prefix = format!(
+        "{}:task/",
+        cluster_arn.split(":cluster/").next().expect("cluster ARN")
+    );
     // Validate every supplied ARN before any update: a foreign scope refuses the whole request.
     let mut selected = Vec::new();
     let mut seen = BTreeSet::new();
     for reference in references {
         let id = if reference.starts_with("arn:") {
-            let tail = reference.strip_prefix(&account_prefix).ok_or_else(|| {
+            let tail = resource_name(ctx, "task", &reference).ok_or_else(|| {
                 invalid("Task ARN must belong to the caller's account and region")
             })?;
             if tail.contains('/') {
-                reference
-                    .strip_prefix(&task_prefix)
+                tail.strip_prefix(&format!("{cluster_name}/"))
                     .ok_or_else(|| invalid("Task ARN must belong to the requested cluster"))?
             } else {
                 tail
@@ -62,6 +65,8 @@ pub(super) fn handle(
             return Err(invalid("Invalid task identifier"));
         }
         let task = format!("{task_prefix}{id}");
+        let current = arn(ctx, "task", &format!("{cluster_name}/{id}"));
+        let task = db.query_row("SELECT arn FROM ecs_tasks WHERE account=?1 AND region=?2 AND cluster=?3 AND (arn=?4 OR arn=?5) ORDER BY arn=?4 DESC LIMIT 1",params![ctx.account,ctx.region,cluster_arn,task,current],|r|r.get::<_,String>(0)).optional()?.unwrap_or(task);
         if seen.insert(task.clone()) {
             selected.push((task, reference));
         }
