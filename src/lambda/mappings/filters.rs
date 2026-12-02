@@ -47,7 +47,7 @@ pub(super) fn parse(document: &Value) -> Result<Vec<Value>, Error> {
         })
         .collect()
 }
-#[cfg(feature = "sqs")]
+#[cfg(any(feature = "sqs", feature = "discovery"))]
 pub(super) fn sqs(patterns: &[Value], mut event: Value) -> bool {
     if patterns.is_empty() {
         return true;

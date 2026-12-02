@@ -1,4 +1,5 @@
 mod encryption;
+pub mod lambda;
 mod permissions;
 mod redrive;
 use crate::{Context, Error, Store};
@@ -79,10 +80,12 @@ pub fn router(
                     Err(error) => return error.json_response(),
                 };
                 let mut ctx = Context::from_request(&headers, &uri, &state.endpoint);
-                let result = if request.service != "sqs" {
+                let result = if !matches!(request.service.as_str(), "sqs" | "AwsEmulatedSqs") {
                     Err(Error::unsupported("Only SQS is enabled on this router"))
                 } else if let Err(error) = ctx.resolve_credentials(&state.store, &headers, &uri) {
                     Err(error)
+                } else if request.service == "AwsEmulatedSqs" {
+                    lambda::handle(&state.store, &ctx, &request.action, &request.input)
                 } else {
                     handle(
                         &state.store,
@@ -1451,7 +1454,6 @@ fn queue_from_arn(db: &Connection, arn: &str) -> Result<(Context, Queue), Error>
     Ok((ctx, queue))
 }
 
-#[cfg(feature = "lambda")]
 pub(crate) fn live_lambda_receipts(
     db: &Connection,
     arn: &str,
@@ -1483,7 +1485,6 @@ pub(crate) fn live_lambda_receipts(
 }
 
 /// Delete successes and release/extend retained receipts in the caller's transaction.
-#[cfg(feature = "lambda")]
 pub(crate) fn settle_lambda_batch(
     db: &Connection,
     arn: &str,

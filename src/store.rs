@@ -742,6 +742,10 @@ impl Store {
                 connection.execute(&format!("ALTER TABLE lambda_kafka_sources ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0"), [])?;
             }
         }
+        #[cfg(feature = "lambda")]
+        connection.execute_batch("CREATE TABLE IF NOT EXISTS lambda_sqs_sources(mapping TEXT PRIMARY KEY REFERENCES lambda_mappings(id) ON DELETE CASCADE,remote INTEGER NOT NULL DEFAULT 0);
+            CREATE TABLE IF NOT EXISTS lambda_sqs_settlements(sequence INTEGER PRIMARY KEY AUTOINCREMENT,id TEXT NOT NULL UNIQUE,mapping TEXT NOT NULL,account TEXT NOT NULL,region TEXT NOT NULL,input TEXT NOT NULL,next_poll REAL NOT NULL DEFAULT 0);
+            CREATE INDEX IF NOT EXISTS lambda_sqs_settlement_mapping ON lambda_sqs_settlements(mapping);")?;
         #[cfg(all(feature = "lambda", any(feature = "kinesis", feature = "dynamodb")))]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS lambda_stream_sources (mapping TEXT PRIMARY KEY REFERENCES lambda_mappings(id) ON DELETE CASCADE,stream INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS lambda_stream_shards (mapping TEXT NOT NULL REFERENCES lambda_stream_sources(mapping) ON DELETE CASCADE,shard TEXT NOT NULL,checkpoint INTEGER NOT NULL DEFAULT 0,window_started REAL,batch_end INTEGER,next_poll REAL NOT NULL DEFAULT 0,done INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(mapping,shard));")?;
@@ -885,6 +889,8 @@ impl Store {
             CREATE INDEX IF NOT EXISTS messages_receive ON messages(queue, sequence, available, group_id, receipt);
             CREATE INDEX IF NOT EXISTS messages_expiry ON messages(queue, expires);
             DROP INDEX IF EXISTS messages_queue;
+            CREATE TABLE IF NOT EXISTS sqs_lambda_settlements(id TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,fingerprint TEXT NOT NULL,applied INTEGER NOT NULL);
+            CREATE INDEX IF NOT EXISTS sqs_lambda_settlement_expiry ON sqs_lambda_settlements(applied);
             CREATE TABLE IF NOT EXISTS sqs_receive_attempts (
                 queue INTEGER NOT NULL REFERENCES queues(id) ON DELETE CASCADE,
                 token TEXT NOT NULL,

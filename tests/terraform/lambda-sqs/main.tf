@@ -5,6 +5,10 @@ terraform {
   }
 }
 variable "endpoint" { type = string }
+variable "service_endpoints" {
+  type = map(string)
+  default = {}
+}
 variable "value" { default = "development" }
 provider "aws" {
   region                      = "us-east-1"
@@ -14,9 +18,9 @@ provider "aws" {
   skip_metadata_api_check     = true
   skip_requesting_account_id  = true
   endpoints {
-    lambda = var.endpoint
-    sqs    = var.endpoint
-    sts    = var.endpoint
+    lambda = lookup(var.service_endpoints, "lambda", var.endpoint)
+    sqs    = lookup(var.service_endpoints, "sqs", var.endpoint)
+    sts    = lookup(var.service_endpoints, "sts", var.endpoint)
   }
   default_tags { tags = { Environment = "local" } }
 }
@@ -31,7 +35,7 @@ resource "aws_lambda_function" "app" {
   description      = var.value
   timeout          = 10
   memory_size      = 256
-  environment { variables = { GREETING = var.value, AUDIT = aws_sqs_queue.audit.url } }
+  environment { variables = { GREETING = var.value, AUDIT = aws_sqs_queue.audit.url, AWS_ENDPOINT_URL_SQS = lookup(var.service_endpoints, "sqs", var.endpoint) } }
   tags = { Team = var.value }
 }
 output "function_name" { value = aws_lambda_function.app.function_name }

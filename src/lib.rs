@@ -33,6 +33,8 @@ pub mod dns;
 mod docker;
 #[cfg(any(feature = "iam", feature = "lambda"))]
 mod iam_catalog;
+#[cfg(any(feature = "sqs", all(feature = "lambda", feature = "discovery")))]
+mod sqs_event;
 mod store;
 
 pub use context::{Context, Error};

@@ -1,12 +1,23 @@
 use super::*;
+#[cfg(any(feature = "sqs", feature = "discovery"))]
+use crate::sqs_event::record;
+use std::collections::HashSet;
+#[cfg(any(feature = "sqs", feature = "discovery"))]
+use std::time::Duration;
 use std::{
     collections::BTreeMap,
     time::{SystemTime, UNIX_EPOCH},
 };
-#[cfg(feature = "sqs")]
-use std::{collections::HashSet, time::Duration};
 mod filters;
 mod kafka;
+mod queue;
+#[cfg(feature = "discovery")]
+pub use queue::deliver_settlements;
+
+pub(super) struct Observation {
+    pub document: Value,
+    pub revision: Option<i64>,
+}
 #[cfg(any(feature = "kinesis", feature = "dynamodb"))]
 mod stream_destinations;
 #[cfg(any(feature = "kinesis", feature = "dynamodb"))]
@@ -39,7 +50,7 @@ fn handle_bound(
     id: Option<&str>,
     query: &BTreeMap<String, String>,
     input: &Value,
-    observed: Option<&kafka::Observation>,
+    observed: Option<&Observation>,
     discovery: bool,
 ) -> Result<Response, Error> {
     let tx = db.transaction()?;
@@ -53,7 +64,9 @@ fn handle_bound(
                 )
                 .optional()?;
             if revision.is_none() || revision != observed.revision {
-                return Err(conflict("Event source mapping changed during MSK lookup"));
+                return Err(conflict(
+                    "Event source mapping changed during source lookup",
+                ));
             }
         }
     }
@@ -78,6 +91,15 @@ fn handle_bound(
                     None,
                     observed.is_some(),
                     discovery,
+                )?;
+            }
+            if document["EventSourceArn"]
+                .as_str()
+                .is_some_and(|v| v.contains(":sqs:"))
+            {
+                tx.execute(
+                    "INSERT INTO lambda_sqs_sources(mapping,remote) VALUES(?1,?2)",
+                    params![id, observed.is_some()],
                 )?;
             }
             #[cfg(any(feature = "kinesis", feature = "dynamodb"))]
@@ -172,6 +194,10 @@ pub(super) async fn handle_discovered(
     services: Option<&crate::discovery::Discovery>,
 ) -> Result<Response, Error> {
     let observed = kafka::discovered::observation(store, ctx, method, id, input, services).await?;
+    let observed = match observed {
+        Some(value) => Some(value),
+        None => queue::discovered::observation(store, ctx, method, id, input, services).await?,
+    };
     handle_bound(
         &mut *store.lock()?,
         ctx,
@@ -220,7 +246,7 @@ fn configuration(
     id: &str,
     input: &Value,
     previous: Option<&Value>,
-    observed: Option<&kafka::Observation>,
+    observed: Option<&Observation>,
     discovery: bool,
 ) -> Result<(Value, String, String), Error> {
     if previous.is_some() && input.get("EventSourceArn").is_some() {
@@ -252,20 +278,15 @@ fn configuration(
             "Stream event sources require the corresponding service feature",
         ));
     }
-    #[cfg(feature = "sqs")]
-    return queue_configuration(db, ctx, id, input, previous);
-    #[cfg(not(feature = "sqs"))]
-    Err(Error::unsupported(
-        "SQS event sources require the sqs feature",
-    ))
+    queue_configuration(db, ctx, id, input, previous, observed.map(|v| &v.document))
 }
-#[cfg(feature = "sqs")]
 fn queue_configuration(
     db: &Connection,
     ctx: &Context,
     id: &str,
     input: &Value,
     previous: Option<&Value>,
+    observed: Option<&Value>,
 ) -> Result<(Value, String, String), Error> {
     for field in [
         "StartingPosition",
@@ -356,15 +377,7 @@ fn queue_configuration(
     let queue = arn.strip_prefix(&prefix).ok_or_else(|| {
         Error::unsupported("Only SQS sources in the function account and region are supported")
     })?;
-    let attributes: Option<String> = db
-        .query_row(
-            "SELECT attributes FROM queues WHERE account=?1 AND region=?2 AND name=?3",
-            params![ctx.account, ctx.region, queue],
-            |r| r.get(0),
-        )
-        .optional()?;
-    let attributes: Value =
-        serde_json::from_str(&attributes.ok_or_else(|| invalid("Source queue does not exist"))?)?;
+    let attributes = queue::attributes(db, ctx, queue, observed)?;
     let visibility = attributes["VisibilityTimeout"]
         .as_str()
         .and_then(|v| v.parse::<u64>().ok())
@@ -447,7 +460,6 @@ pub(super) fn tags(
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
-#[cfg(feature = "sqs")]
 fn ids(messages: &[Value]) -> HashSet<String> {
     messages
         .iter()
@@ -464,6 +476,9 @@ fn release_pending(_db: &Connection, _id: &str, document: &Value) -> Result<(), 
         v.contains(":kinesis:") || v.contains(":dynamodb:") || v.contains(":kafka:")
     }) {
         return Ok(());
+    }
+    if queue::remote(_db, _id)? {
+        return queue::release(_db, _id, document);
     }
     #[cfg(feature = "sqs")]
     return release_queue_pending(_db, _id, document);
@@ -513,23 +528,25 @@ pub struct Mapping {
     name: String,
     version: String,
     document: Value,
-    #[cfg(feature = "sqs")]
     pending: Vec<Value>,
-    #[cfg(feature = "sqs")]
+    #[cfg(any(feature = "sqs", feature = "discovery"))]
     window_started: Option<f64>,
     revision: i64,
+    queue_remote: bool,
 }
 
 pub fn claim_mapping(store: &Store, endpoint: &str) -> Result<Option<Mapping>, Error> {
     let mut db = store.lock()?;
     let tx = db.transaction()?;
-    let row=tx.query_row("SELECT id,account,region,name,version,document,pending,window_started,revision FROM lambda_mappings WHERE claimed=0 AND next_poll<=?1 AND json_extract(document,'$.State')='Enabled' AND ((?2 AND source LIKE 'arn:%:sqs:%') OR (?3 AND source LIKE 'arn:%:kinesis:%') OR (?4 AND source LIKE 'arn:%:dynamodb:%') OR source LIKE 'arn:%:kafka:%') ORDER BY next_poll,id LIMIT 1",params![now(),cfg!(feature="sqs"),cfg!(feature="kinesis"),cfg!(feature="dynamodb")],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?,r.get::<_,String>(6)?,r.get::<_,Option<f64>>(7)?,r.get::<_,i64>(8)?))).optional()?;
+    let row=tx.query_row("SELECT id,account,region,name,version,document,pending,window_started,revision FROM lambda_mappings WHERE claimed=0 AND next_poll<=?1 AND json_extract(document,'$.State')='Enabled' AND NOT EXISTS(SELECT 1 FROM lambda_sqs_settlements a WHERE a.mapping=lambda_mappings.id) AND (((?2 OR EXISTS(SELECT 1 FROM lambda_sqs_sources q WHERE q.mapping=lambda_mappings.id AND q.remote=1)) AND source LIKE 'arn:%:sqs:%') OR (?3 AND source LIKE 'arn:%:kinesis:%') OR (?4 AND source LIKE 'arn:%:dynamodb:%') OR source LIKE 'arn:%:kafka:%') ORDER BY next_poll,id LIMIT 1",params![now(),cfg!(feature="sqs"),cfg!(feature="kinesis"),cfg!(feature="dynamodb")],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?,r.get::<_,String>(6)?,r.get::<_,Option<f64>>(7)?,r.get::<_,i64>(8)?))).optional()?;
     let Some((id, account, region, name, version, document, _pending, _window_started, revision)) =
         row
     else {
         return Ok(None);
     };
+    let queue_remote = queue::remote(&tx, &id)?;
     let job = Mapping {
+        queue_remote,
         ctx: Context {
             account,
             region,
@@ -541,9 +558,8 @@ pub fn claim_mapping(store: &Store, endpoint: &str) -> Result<Option<Mapping>, E
         name,
         version,
         document: serde_json::from_str(&document)?,
-        #[cfg(feature = "sqs")]
         pending: serde_json::from_str(&_pending)?,
-        #[cfg(feature = "sqs")]
+        #[cfg(any(feature = "sqs", feature = "discovery"))]
         window_started: _window_started,
         revision,
     };
@@ -559,6 +575,10 @@ impl Mapping {
     pub async fn deliver(mut self, store: &Store, runtimes: &Runtimes) -> Result<(), Error> {
         let result = self.run(store, runtimes).await;
         if let Err(error) = &result {
+            if self.queue_remote {
+                queue::retry(store, &self, error)?;
+                return result;
+            }
             let mut db = store.lock()?;
             let tx = db.transaction()?;
             #[cfg(feature = "sqs")]
@@ -589,6 +609,14 @@ impl Mapping {
             .is_some_and(|v| v.contains(":kinesis:") || v.contains(":dynamodb:"))
         {
             return streams::run(self, store, runtimes).await;
+        }
+        if self.queue_remote {
+            #[cfg(feature = "discovery")]
+            return queue::discovered::run(self, store, runtimes).await;
+            #[cfg(not(feature = "discovery"))]
+            return Err(Error::unsupported(
+                "Independent SQS source requires discovery",
+            ));
         }
         #[cfg(feature = "sqs")]
         return self.run_queue(store, runtimes).await;
@@ -789,25 +817,7 @@ impl Mapping {
     }
 }
 
-#[cfg(feature = "sqs")]
-fn record(message: &Value, source: &str, region: &str) -> Value {
-    let mut attributes = serde_json::Map::new();
-    if let Some(values) = message["MessageAttributes"].as_object() {
-        for (name, value) in values {
-            let mut attribute =
-                json!({"dataType":value["DataType"],"stringListValues":[],"binaryListValues":[]});
-            if let Some(value) = value.get("StringValue") {
-                attribute["stringValue"] = value.clone();
-            }
-            if let Some(value) = value.get("BinaryValue") {
-                attribute["binaryValue"] = value.clone();
-            }
-            attributes.insert(name.clone(), attribute);
-        }
-    }
-    json!({"messageId":message["MessageId"],"receiptHandle":message["ReceiptHandle"],"body":message["Body"],"attributes":message.get("Attributes").cloned().unwrap_or(json!({})),"messageAttributes":attributes,"md5OfBody":message["MD5OfBody"],"eventSource":"aws:sqs","eventSourceARN":source,"awsRegion":region})
-}
-#[cfg(feature = "sqs")]
+#[cfg(any(feature = "sqs", feature = "discovery"))]
 fn partial_failures(messages: &[Value], body: &[u8]) -> HashSet<String> {
     let all = ids(messages);
     if body.is_empty() {

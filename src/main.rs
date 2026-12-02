@@ -1033,6 +1033,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(feature = "lambda")]
     lambda::recover_mappings(&app.store)?;
     #[cfg(feature = "lambda")]
+    let queue_settlement_worker = {
+        let app = Arc::downgrade(&app);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_millis(100));
+            loop {
+                interval.tick().await;
+                let Some(app) = app.upgrade() else { break };
+                if let Err(error) = lambda::deliver_settlements(&app.store, app.services.as_ref()).await {
+                    tracing::error!(%error,"Lambda queue acknowledgement failed");
+                }
+            }
+        })
+    };
+    #[cfg(feature = "lambda")]
     let mapping_worker = {
         let app = Arc::downgrade(&app);
         tokio::spawn(async move {
@@ -1140,7 +1154,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(feature = "lambda")]
     {
         mapping_worker.abort();
+        queue_settlement_worker.abort();
         let _ = mapping_worker.await;
+        let _ = queue_settlement_worker.await;
     }
     #[cfg(feature = "eks")]
     {
@@ -1894,6 +1910,8 @@ async fn dispatch(
         "AwsEmulatedKms" if request.action == "EncryptSecretValue" => aws_mock::kms::encrypt_secret_value(&app.store, &context, &request.input),
         #[cfg(feature = "msk")]
         "AwsEmulatedKafka" if matches!(request.action.as_str(), "ReadScalingCluster" | "ApplyScalingCapacity" | "ReleaseScalingTarget") => aws_mock::msk_storage::scaling::handle(&app.store, &context, &request.action, &request.input),
+        #[cfg(feature = "sqs")]
+        "AwsEmulatedSqs" => aws_mock::sqs::lambda::handle(&app.store, &context, &request.action, &request.input),
         #[cfg(feature = "msk")]
         "AwsEmulatedKafka" if request.action == "GetLambdaSource" => aws_mock::kafka_wire::source::lambda(&app.store, &context, &request.input),
         #[cfg(feature = "msk")]

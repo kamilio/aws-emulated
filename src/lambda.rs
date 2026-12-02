@@ -33,6 +33,8 @@ use axum::{
 };
 use base64::Engine;
 pub use mappings::{claim_mapping, recover_mappings};
+#[cfg(feature = "discovery")]
+pub use mappings::deliver_settlements;
 pub use runtime::Runtimes;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};

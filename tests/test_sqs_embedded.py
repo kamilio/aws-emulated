@@ -81,7 +81,7 @@ def test_embedded_sqs_json_query_long_poll_and_crash_persistence(embedded_sqs):
     assert response.status_code >= 400
     with sqlite3.connect(database) as db:
         tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        assert tables == {'queues', 'messages', 'deduplication', 'sqs_keys', 'sqs_move_tasks', 'sqs_receive_attempts', 'sqlite_sequence'}, tables
+        assert tables == {'queues', 'messages', 'deduplication', 'sqs_keys', 'sqs_move_tasks', 'sqs_receive_attempts', 'sqs_lambda_settlements', 'sqlite_sequence'}, tables
 
 
 def test_embedded_redrive_runs_without_http_traffic_and_resumes_after_crash(embedded_sqs):
@@ -138,3 +138,26 @@ def test_embedded_receive_attempts(embedded_sqs, check):
 def test_embedded_redrive_commit_failure(embedded_sqs, name):
     from test_sqs_redrive import test_redrive_commit_failure_preserves_all_messages_and_progress
     test_redrive_commit_failure_preserves_all_messages_and_progress(embedded_sqs, name)
+
+
+def test_embedded_queue_supports_independent_lambda_receipts(embedded_sqs):
+    _,endpoint,database=embedded_sqs()
+    api=client(endpoint,'sqs');queue=api.create_queue(QueueName='lambda-source')['QueueUrl'];source=arn(api,queue)
+    message=api.send_message(QueueUrl=queue,MessageBody='encrypted source body')['MessageId']
+    def rpc(operation,data):
+        return requests.post(endpoint,headers={'x-amz-target':'AwsEmulatedSqs.'+operation},json={'SourceARN':source}|data,timeout=5)
+    assert rpc('GetLambdaSource',{}).json()['SourceARN']==source
+    assert rpc('ReceiveLambdaMessages',{'Bytes':0}).json()=={'Full':True}
+    response=rpc('ReceiveLambdaMessages',{'MaxNumberOfMessages':1,'VisibilityTimeout':30,'Bytes':6291456})
+    assert response.status_code==200,response.text
+    record=response.json()['Messages'][0]
+    assert record['MessageId']==message and record['Attributes']['ApproximateReceiveCount']=='1'
+    reference={key:value for key,value in record.items() if key!='Body'}
+    assert rpc('ReadLambdaMessages',{'Messages':[reference]}).json()['Messages'][0]['Body']=='encrypted source body'
+    acknowledge={'RequestId':'embedded-completion','Messages':[reference],'Retained':[]}
+    assert rpc('SettleLambdaMessages',acknowledge).status_code==200
+    assert rpc('SettleLambdaMessages',acknowledge).status_code==200
+    assert not api.receive_message(QueueUrl=queue).get('Messages')
+    with sqlite3.connect(database) as db:
+        assert db.execute('SELECT count(*) FROM sqs_lambda_settlements').fetchone()[0]==1
+        assert not db.execute("SELECT name FROM sqlite_master WHERE name LIKE 'lambda_%'").fetchall()

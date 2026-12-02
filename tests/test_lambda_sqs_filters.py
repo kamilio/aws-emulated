@@ -14,7 +14,7 @@ def criteria(*patterns):return {'Filters':[{'Pattern':json.dumps(pattern)} for p
 
 
 def test_lambda_sqs_filter_configuration_validation_persistence_and_removal(emulator,name):
-    process,endpoint,_=emulator();api,sqs,queue,_=setup(endpoint,name)
+    process,endpoint,_=emulator(executable=os.environ.get("AWS_MOCK_LAMBDA_SQS_BINARY"));api,sqs,queue,_=setup(endpoint,name)
     filters=criteria({'body':{'kind':['order']}})
     mapping=api.create_event_source_mapping(FunctionName=name,EventSourceArn=arn(sqs,queue),Enabled=False,FilterCriteria=filters)
     mid=mapping['UUID'];assert mapping['FilterCriteria']==filters
@@ -24,7 +24,7 @@ def test_lambda_sqs_filter_configuration_validation_persistence_and_removal(emul
         assert response.status_code==400,response.text
         state=api.get_event_source_mapping(UUID=mid);assert state['BatchSize']==10 and state['FilterCriteria']==filters
     api.update_event_source_mapping(UUID=mid,BatchSize=3)
-    process.kill();process.wait(timeout=10);emulator()
+    process.kill();process.wait(timeout=10);emulator(executable=os.environ.get("AWS_MOCK_LAMBDA_SQS_BINARY"))
     assert api.get_event_source_mapping(UUID=mid)['FilterCriteria']==filters
     assert api.list_event_source_mappings()['EventSourceMappings'][0]['FilterCriteria']==filters
     assert 'FilterCriteria' not in api.update_event_source_mapping(UUID=mid,FilterCriteria={})
@@ -33,7 +33,7 @@ def test_lambda_sqs_filter_configuration_validation_persistence_and_removal(emul
 
 
 def test_lambda_sqs_filters_json_metadata_arrays_and_delete_unmatched(emulator,name,runtime):
-    _,endpoint,_=emulator();api,sqs,queue,audit=setup(endpoint,name)
+    _,endpoint,_=emulator(executable=os.environ.get("AWS_MOCK_LAMBDA_SQS_BINARY"));api,sqs,queue,audit=setup(endpoint,name)
     filters=criteria({'body':{'kind':['order'],'amount':[{'numeric':['>',10,'<=',20]}],'tags':['priority']},'attributes':{'SenderId':['000000000000']},'awsRegion':['us-east-1']},{'body':{'kind':['urgent']}})
     mapping=api.create_event_source_mapping(FunctionName=name,EventSourceArn=arn(sqs,queue),Enabled=False,FilterCriteria=filters)
     bodies=[json.dumps(v) for v in [{'kind':'order','amount':15,'tags':['ordinary','priority']},{'kind':'order','amount':25,'tags':['priority']},{'kind':'order','amount':15,'tags':['ordinary']},{'kind':'urgent'}]]+['not-json']
@@ -52,7 +52,7 @@ def test_lambda_sqs_filters_json_metadata_arrays_and_delete_unmatched(emulator,n
     ({'body':{'number':[300]}},['{"number":300}','{"number":300.0}','{"number":3.0e2}','{"number":"300"}'],[0]),
 ])
 def test_lambda_sqs_body_format_mismatch_and_or_branches(emulator,name,runtime,pattern,bodies,expected):
-    _,endpoint,_=emulator();api,sqs,queue,audit=setup(endpoint,name)
+    _,endpoint,_=emulator(executable=os.environ.get("AWS_MOCK_LAMBDA_SQS_BINARY"));api,sqs,queue,audit=setup(endpoint,name)
     mapping=api.create_event_source_mapping(FunctionName=name,EventSourceArn=arn(sqs,queue),Enabled=False,FilterCriteria=criteria(pattern))
     ids=[sqs.send_message(QueueUrl=queue,MessageBody=body,MessageAttributes={'keep':{'DataType':'String','StringValue':'yes' if i==0 else 'no'}})['MessageId'] for i,body in enumerate(bodies)]
     api.update_event_source_mapping(UUID=mapping['UUID'],Enabled=True)
@@ -61,7 +61,7 @@ def test_lambda_sqs_body_format_mismatch_and_or_branches(emulator,name,runtime,p
 
 
 def test_lambda_sqs_unmatched_deletion_rolls_back_with_mapping_checkpoint(emulator,name):
-    process,endpoint,database=emulator();api,sqs,queue,audit=setup(endpoint,name)
+    process,endpoint,database=emulator(executable=os.environ.get("AWS_MOCK_LAMBDA_SQS_BINARY"));api,sqs,queue,audit=setup(endpoint,name)
     mapping=api.create_event_source_mapping(FunctionName=name,EventSourceArn=arn(sqs,queue),Enabled=False,FilterCriteria=criteria({'body':['keep']}))
     sqs.send_message(QueueUrl=queue,MessageBody='discard')
     with sqlite3.connect(database) as db:
@@ -77,12 +77,12 @@ def test_lambda_sqs_unmatched_deletion_rolls_back_with_mapping_checkpoint(emulat
     with sqlite3.connect(database) as db:
         db.execute('DROP TRIGGER fail_filtered_checkpoint')
         db.execute('UPDATE messages SET available=0')
-    emulator();wait_empty(sqs,queue)
+    emulator(executable=os.environ.get("AWS_MOCK_LAMBDA_SQS_BINARY"));wait_empty(sqs,queue)
     api.delete_event_source_mapping(UUID=mapping['UUID'])
 
 
 def test_lambda_sqs_filter_window_survives_restart_and_updates_change_selection(emulator,name,runtime):
-    process,endpoint,database=emulator();api,sqs,queue,audit=setup(endpoint,name)
+    process,endpoint,database=emulator(executable=os.environ.get("AWS_MOCK_LAMBDA_SQS_BINARY"));api,sqs,queue,audit=setup(endpoint,name)
     mapping=api.create_event_source_mapping(FunctionName=name,EventSourceArn=arn(sqs,queue),BatchSize=10,MaximumBatchingWindowInSeconds=3,FilterCriteria=criteria({'body':['keep']}))
     first=sqs.send_message(QueueUrl=queue,MessageBody='keep')['MessageId']
     sqs.send_message(QueueUrl=queue,MessageBody='discard')
@@ -92,7 +92,7 @@ def test_lambda_sqs_filter_window_survives_restart_and_updates_change_selection(
         if pending:break
         time.sleep(.05)
     assert [m['MessageId'] for m in pending]==[first] and all('Body' not in m for m in pending)
-    process.kill();process.wait(timeout=10);emulator()
+    process.kill();process.wait(timeout=10);emulator(executable=os.environ.get("AWS_MOCK_LAMBDA_SQS_BINARY"))
     assert [r['messageId'] for r in receive(sqs,audit)['records']]==[first]
     wait_empty(sqs,queue)
     api.update_event_source_mapping(UUID=mapping['UUID'],Enabled=False,FilterCriteria=criteria({'body':['next']}),MaximumBatchingWindowInSeconds=0)
@@ -103,7 +103,7 @@ def test_lambda_sqs_filter_window_survives_restart_and_updates_change_selection(
 
 
 def test_lambda_sqs_filtered_messages_do_not_return_with_partial_batch_failures(emulator,name,runtime):
-    _,endpoint,_=emulator();api,sqs,queue,audit=setup(endpoint,name,mode='partial')
+    _,endpoint,_=emulator(executable=os.environ.get("AWS_MOCK_LAMBDA_SQS_BINARY"));api,sqs,queue,audit=setup(endpoint,name,mode='partial')
     mapping=api.create_event_source_mapping(FunctionName=name,EventSourceArn=arn(sqs,queue),Enabled=False,FilterCriteria=criteria({'body':['retry','healthy']}),FunctionResponseTypes=['ReportBatchItemFailures'])
     ids=[sqs.send_message(QueueUrl=queue,MessageBody=body)['MessageId'] for body in ['drop','retry','healthy','discard']]
     api.update_event_source_mapping(UUID=mapping['UUID'],Enabled=True)
@@ -114,7 +114,7 @@ def test_lambda_sqs_filtered_messages_do_not_return_with_partial_batch_failures(
 
 
 def test_lambda_sqs_fifo_filter_deletes_rejected_head_and_delivers_successor(emulator,name,runtime):
-    _,endpoint,_=emulator();api,sqs,queue,audit=setup(endpoint,name,fifo=True)
+    _,endpoint,_=emulator(executable=os.environ.get("AWS_MOCK_LAMBDA_SQS_BINARY"));api,sqs,queue,audit=setup(endpoint,name,fifo=True)
     mapping=api.create_event_source_mapping(FunctionName=name,EventSourceArn=arn(sqs,queue),Enabled=False,BatchSize=1,FilterCriteria=criteria({'body':[{'prefix':'keep'}]}))
     ids=[sqs.send_message(QueueUrl=queue,MessageBody=body,MessageGroupId='ordered')['MessageId'] for body in ['drop','keep-first','discard','keep-second']]
     api.update_event_source_mapping(UUID=mapping['UUID'],Enabled=True)
@@ -138,7 +138,7 @@ def test_lambda_sqs_filtering_works_without_eventbridge(emulator,name,runtime):
 
 
 def test_lambda_sqs_filtered_payload_bytes_do_not_end_batching_window(emulator,name,runtime):
-    _,endpoint,database=emulator();api,sqs,queue,audit=setup(endpoint,name,summary=True)
+    _,endpoint,database=emulator(executable=os.environ.get("AWS_MOCK_LAMBDA_SQS_BINARY"));api,sqs,queue,audit=setup(endpoint,name,summary=True)
     mapping=api.create_event_source_mapping(FunctionName=name,EventSourceArn=arn(sqs,queue),Enabled=False,BatchSize=10,MaximumBatchingWindowInSeconds=4,FilterCriteria=criteria({'body':[{'prefix':'keep'}]}))
     wanted=sqs.send_message(QueueUrl=queue,MessageBody='keep'+'x'*800000)['MessageId']
     for _ in range(8):sqs.send_message(QueueUrl=queue,MessageBody='drop'+'x'*800000)

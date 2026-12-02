@@ -8,11 +8,6 @@ pub(super) use worker::run;
 #[cfg(feature = "discovery")]
 pub(super) mod discovered;
 
-pub(super) struct Observation {
-    pub document: Value,
-    pub revision: Option<i64>,
-}
-
 fn cluster(db: &Connection, ctx: &Context, arn: &str) -> Result<Value, Error> {
     #[cfg(feature = "msk")]
     {

@@ -54,7 +54,7 @@ def wait_empty(sqs, queue):
 @pytest.fixture
 def runtime():
     if os.environ.get('AWS_MOCK_TEST_LAMBDA') != '1':
-        pytest.skip('Set AWS_MOCK_TEST_LAMBDA=1 with a reachable Docker daemon')
+        pytest.skip('Set AWS_MOCK_TEST_LAMBDA=1 with native Python or a reachable Docker daemon')
 
 
 def setup(endpoint, name, mode='success', fifo=False, summary=False, publish=False):
@@ -72,7 +72,7 @@ def setup(endpoint, name, mode='success', fifo=False, summary=False, publish=Fal
 
 
 def test_lambda_sqs_mapping_crud_tags_validation_and_isolation(emulator, name):
-    _, endpoint, _ = emulator()
+    _, endpoint, _ = emulator(executable=os.environ.get("AWS_MOCK_LAMBDA_SQS_BINARY"))
     api, sqs, queue, _ = setup(endpoint, name, publish=True)
     source = arn(sqs, queue)
     mapping = api.create_event_source_mapping(FunctionName=name, EventSourceArn=source, Enabled=False, BatchSize=5, Tags={'team':'local'})
@@ -116,7 +116,7 @@ def test_lambda_sqs_mapping_crud_tags_validation_and_isolation(emulator, name):
 
 
 def test_lambda_sqs_batch_envelope_and_published_version(emulator, name, runtime):
-    _, endpoint, database = emulator()
+    _, endpoint, database = emulator(executable=os.environ.get("AWS_MOCK_LAMBDA_SQS_BINARY"))
     api, sqs, queue, audit = setup(endpoint, name, publish=True)
     source = arn(sqs, queue)
     mapping = api.create_event_source_mapping(FunctionName=name + ':1', EventSourceArn=source, BatchSize=3, Enabled=False)
@@ -143,11 +143,14 @@ def test_lambda_sqs_batch_envelope_and_published_version(emulator, name, runtime
     wait_empty(sqs, queue)
     api.delete_event_source_mapping(UUID=mapping['UUID'])
     api.delete_function(FunctionName=name)
-    assert containers(database) == []
+    if os.environ.get("AWS_MOCK_LAMBDA_DOCKER") == "false":
+        assert not list(database.with_suffix(".lambda").iterdir())
+    else:
+        assert containers(database) == []
 
 
 def test_lambda_sqs_partial_batch_failure_retries_only_failed_record(emulator, name, runtime):
-    _, endpoint, _ = emulator()
+    _, endpoint, _ = emulator(executable=os.environ.get("AWS_MOCK_LAMBDA_SQS_BINARY"))
     api, sqs, queue, audit = setup(endpoint, name, mode='partial')
     mapping = api.create_event_source_mapping(FunctionName=name, EventSourceArn=arn(sqs, queue), Enabled=False, BatchSize=3, FunctionResponseTypes=['ReportBatchItemFailures'])
     sent = [sqs.send_message(QueueUrl=queue, MessageBody=body)['MessageId'] for body in ['one','retry','three']]
@@ -164,7 +167,7 @@ def test_lambda_sqs_partial_batch_failure_retries_only_failed_record(emulator, n
 
 @pytest.mark.parametrize('mode', ['fail','invalid'])
 def test_lambda_sqs_failed_batches_follow_queue_dead_letter_policy(emulator, name, runtime, mode):
-    _, endpoint, _ = emulator()
+    _, endpoint, _ = emulator(executable=os.environ.get("AWS_MOCK_LAMBDA_SQS_BINARY"))
     api, sqs, queue, audit = setup(endpoint, name, mode=mode)
     dlq = sqs.create_queue(QueueName=name + '-dlq')['QueueUrl']
     sqs.set_queue_attributes(QueueUrl=queue, Attributes={'RedrivePolicy':json.dumps({'deadLetterTargetArn':arn(sqs, dlq),'maxReceiveCount':2})})
@@ -184,7 +187,7 @@ def test_lambda_sqs_failed_batches_follow_queue_dead_letter_policy(emulator, nam
 
 
 def test_lambda_sqs_large_batches_and_window_expiry(emulator, name, runtime):
-    _, endpoint, _ = emulator()
+    _, endpoint, _ = emulator(executable=os.environ.get("AWS_MOCK_LAMBDA_SQS_BINARY"))
     api, sqs, queue, audit = setup(endpoint, name, summary=True)
     mapping = api.create_event_source_mapping(FunctionName=name, EventSourceArn=arn(sqs, queue), BatchSize=25, MaximumBatchingWindowInSeconds=1, Enabled=False)
     sent = [sqs.send_message(QueueUrl=queue, MessageBody=str(index))['MessageId'] for index in range(31)]
@@ -199,7 +202,7 @@ def test_lambda_sqs_large_batches_and_window_expiry(emulator, name, runtime):
 
 
 def test_lambda_sqs_six_mib_batches_do_not_consume_overflow_receipts(emulator, name, runtime):
-    _, endpoint, _ = emulator()
+    _, endpoint, _ = emulator(executable=os.environ.get("AWS_MOCK_LAMBDA_SQS_BINARY"))
     api, sqs, queue, audit = setup(endpoint, name, summary=True)
     mapping = api.create_event_source_mapping(FunctionName=name, EventSourceArn=arn(sqs, queue), BatchSize=10, MaximumBatchingWindowInSeconds=1, Enabled=False)
     body = 'x' * (1024 * 1024)
@@ -216,7 +219,7 @@ def test_lambda_sqs_six_mib_batches_do_not_consume_overflow_receipts(emulator, n
 
 
 def test_lambda_sqs_pending_window_survives_restart_and_disable_releases_it(emulator, name, runtime):
-    process, endpoint, database = emulator()
+    process, endpoint, database = emulator(executable=os.environ.get("AWS_MOCK_LAMBDA_SQS_BINARY"))
     api, sqs, queue, audit = setup(endpoint, name)
     mapping = api.create_event_source_mapping(FunctionName=name, EventSourceArn=arn(sqs, queue), BatchSize=10, MaximumBatchingWindowInSeconds=5)
     sent = sqs.send_message(QueueUrl=queue, MessageBody='buffered')['MessageId']
@@ -231,7 +234,7 @@ def test_lambda_sqs_pending_window_survives_restart_and_disable_releases_it(emul
     assert 'Body' not in pending[0]
     process.kill()
     process.wait(timeout=10)
-    emulator()
+    emulator(executable=os.environ.get("AWS_MOCK_LAMBDA_SQS_BINARY"))
     record = receive(sqs, audit)['records'][0]
     assert record['messageId'] == sent
     assert record['attributes']['ApproximateReceiveCount'] == '1'
@@ -253,7 +256,7 @@ def test_lambda_sqs_pending_window_survives_restart_and_disable_releases_it(emul
 
 
 def test_lambda_sqs_fifo_batch_order_and_validation(emulator, name, runtime):
-    _, endpoint, _ = emulator()
+    _, endpoint, _ = emulator(executable=os.environ.get("AWS_MOCK_LAMBDA_SQS_BINARY"))
     api, sqs, queue, audit = setup(endpoint, name, fifo=True)
     for options in [dict(BatchSize=11,MaximumBatchingWindowInSeconds=1), dict(MaximumBatchingWindowInSeconds=1)]:
         with pytest.raises(ClientError, match='InvalidParameterValueException'):
@@ -271,7 +274,7 @@ def test_lambda_sqs_fifo_batch_order_and_validation(emulator, name, runtime):
 
 
 def test_lambda_sqs_lease_heartbeat_protects_slow_cold_start(emulator, name, runtime):
-    _, endpoint, database = emulator()
+    _, endpoint, database = emulator(executable=os.environ.get("AWS_MOCK_LAMBDA_SQS_BINARY"))
     api, sqs, queue, audit = setup(endpoint, name)
     api.update_function_code(FunctionName=name, ZipFile=deployment('import time\ntime.sleep(36)\n' + SOURCE))
     mapping = api.create_event_source_mapping(FunctionName=name, EventSourceArn=arn(sqs, queue), BatchSize=1)
@@ -292,7 +295,7 @@ def test_lambda_sqs_lease_heartbeat_protects_slow_cold_start(emulator, name, run
 
 
 def test_lambda_sqs_buffer_does_not_persist_decrypted_body(emulator, name):
-    _, endpoint, database = emulator()
+    _, endpoint, database = emulator(executable=os.environ.get("AWS_MOCK_LAMBDA_SQS_BINARY"))
     api, sqs, queue, _ = setup(endpoint, name)
     mapping = api.create_event_source_mapping(FunctionName=name, EventSourceArn=arn(sqs, queue), BatchSize=10, MaximumBatchingWindowInSeconds=300)
     secret = 'unique-sensitive-body-' + name
@@ -315,7 +318,7 @@ def test_lambda_sqs_buffer_does_not_persist_decrypted_body(emulator, name):
 
 
 def test_lambda_sqs_ten_thousand_record_configuration_delivers_without_duplicates(emulator, name, runtime):
-    _, endpoint, _ = emulator()
+    _, endpoint, _ = emulator(executable=os.environ.get("AWS_MOCK_LAMBDA_SQS_BINARY"))
     api, sqs, queue, audit = setup(endpoint, name, summary=True)
     sqs.set_queue_attributes(QueueUrl=queue, Attributes={'VisibilityTimeout':'60'})
     api.update_function_configuration(FunctionName=name, Timeout=60)
