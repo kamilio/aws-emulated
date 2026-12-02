@@ -24,6 +24,10 @@ def test_terraform_ecs_service_steady_state_update_import_restart_and_destroy(ru
     terraform = str(Path('.tools/terraform').resolve())
     work = tmp_path / 'terraform'
     shutil.copytree('tests/terraform/' + fixture, work)
+    if fixture == 'ecs-balancer':
+        # Independent-service tests use the original CIDR on the same native daemon.
+        config = work / 'main.tf'
+        config.write_text(config.read_text().replace('10.242.', '10.245.'))
     def run(*args):
         # Unmonitored 50/100 rollouts need two 40-second readiness windows,
         # container startup, and the default 30-second stop grace.
