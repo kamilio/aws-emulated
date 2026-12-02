@@ -7,6 +7,7 @@ pub(crate) fn handle(
     action: &str,
     input: &Value,
     zones: &[Value],
+    discovered: bool,
 ) -> Result<Value, Error> {
     let selected = input
         .get("cluster")
@@ -74,6 +75,7 @@ pub(crate) fn handle(
             let mut settings = input.clone();
             settings["capacityProviderStrategy"] = capacity::resolve(&cluster, input)?;
             update(&mut doc, &settings, &definition)?;
+            secrets::validate_sources(db, &definition, discovered)?;
             balancers::validate(db, ctx, &doc, &definition)?;
             discovery::validate(db, ctx, &doc, &definition, zones, true)?;
             if definition["networkMode"] == "awsvpc" {
@@ -160,6 +162,7 @@ pub(crate) fn handle(
                 capacity::validate(&cluster, strategy)?;
             }
             update(&mut doc, input, &definition)?;
+            secrets::validate_sources(db, &definition, discovered)?;
             if action != "ScaleService" {
                 balancers::validate(db, ctx, &doc, &definition)?;
                 discovery::validate(db, ctx, &doc, &definition, zones, true)?;

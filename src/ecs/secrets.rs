@@ -19,28 +19,66 @@ pub(super) fn validate(container: &Value) -> Result<(), Error> {
     Ok(())
 }
 
-pub(super) fn validate_run(container: &Value) -> Result<(), Error> {
-    validate(container)?;
-    for secret in container["secrets"].as_array().into_iter().flatten() {
-        available(required(secret, "valueFrom")?)?;
+fn service(reference: &str) -> &'static str {
+    if reference.starts_with("arn:") && reference.split(':').nth(2) == Some("secretsmanager") {
+        "secretsmanager"
+    } else {
+        "ssm"
     }
+}
+
+pub(super) fn bind(db: &Connection, definition: &Value) -> Result<(), Error> {
+    let mut owners = json!({});
+    for container in definition["containerDefinitions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        for secret in container["secrets"].as_array().into_iter().flatten() {
+            let service = service(required(secret, "valueFrom")?);
+            let table = if service == "ssm" {
+                "ssm_parameters"
+            } else {
+                "secrets"
+            };
+            let local: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name=?1)",
+                [table],
+                |r| r.get(0),
+            )?;
+            owners[service] = json!(!local);
+        }
+    }
+    db.execute(
+        "UPDATE ecs_task_definitions SET secret_sources=?1 WHERE arn=?2",
+        params![
+            owners.to_string(),
+            required(definition, "taskDefinitionArn")?
+        ],
+    )?;
     Ok(())
 }
 
-fn available(reference: &str) -> Result<(), Error> {
-    if reference.starts_with("/aws/reference/secretsmanager/") && !cfg!(feature = "secretsmanager")
-    {
+fn owners(db: &Connection, arn: &str) -> Result<Value, Error> {
+    let saved: String = db.query_row(
+        "SELECT secret_sources FROM ecs_task_definitions WHERE arn=?1",
+        [arn],
+        |r| r.get(0),
+    )?;
+    Ok(serde_json::from_str(&saved)?)
+}
+
+fn available(reference: &str, remote: bool, discovery: bool) -> Result<(), Error> {
+    let service = service(reference);
+    if remote {
+        if discovery {
+            return Ok(());
+        }
         return Err(Error::new(
             "TaskSecretModuleUnavailable",
-            "ECS SSM secret references require the secretsmanager module",
+            format!("Independent ECS {service} secrets require service discovery"),
         ));
     }
-    let service =
-        if reference.starts_with("arn:") && reference.split(':').nth(2) == Some("secretsmanager") {
-            "secretsmanager"
-        } else {
-            "ssm"
-        };
     if (service == "secretsmanager" && !cfg!(feature = "secretsmanager"))
         || (service == "ssm" && !cfg!(feature = "ssm"))
     {
@@ -49,29 +87,62 @@ fn available(reference: &str) -> Result<(), Error> {
             format!("ECS secret injection requires the {service} module"),
         ));
     }
+    if reference.starts_with("/aws/reference/secretsmanager/")
+        && !cfg!(feature = "secretsmanager")
+        && !discovery
+    {
+        return Err(Error::new(
+            "TaskSecretModuleUnavailable",
+            "ECS SSM secret references require the secretsmanager module",
+        ));
+    }
     Ok(())
 }
 
-pub(super) fn resolve(
-    store: &Store,
+pub(super) fn validate_sources(
+    db: &Connection,
+    definition: &Value,
+    discovery: bool,
+) -> Result<(), Error> {
+    let owners = owners(db, required(definition, "taskDefinitionArn")?)?;
+    for container in definition["containerDefinitions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        for secret in container["secrets"].as_array().into_iter().flatten() {
+            let reference = required(secret, "valueFrom")?;
+            available(reference, owners[service(reference)] == true, discovery)?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) async fn resolve(
+    tasks: &Tasks,
     task: &Value,
     container: &Value,
     cache: &mut std::collections::BTreeMap<String, String>,
 ) -> Result<Vec<(String, String)>, Error> {
     let arn = required(task, "taskArn")?;
+    let owners = owners(&*tasks.store.lock()?, required(task, "taskDefinitionArn")?)?;
     let mut values = Vec::new();
     for secret in container["secrets"].as_array().into_iter().flatten() {
         let reference = required(secret, "valueFrom")?;
-        available(reference)?;
+        let remote = owners[service(reference)] == true;
+        available(reference, remote, tasks.discovery_enabled())?;
         let value = if let Some(value) = cache.get(reference) {
             value.clone()
         } else {
-            let value = read(store, arn, reference).map_err(|error| {
-                if error.code == "InternalError" {
+            let value = read(tasks, arn, reference, remote).await.map_err(|error| {
+                if !remote && !cfg!(feature = "kms") && error.code == "NotImplemented" {
+                    return Error::new("TaskSecretModuleUnavailable", "Encrypted ECS secrets require the kms module");
+                }
+                if error.code == "InternalError" || error.status.is_server_error() {
                     return Error::internal("ECS secret store read failed");
                 }
-                if !cfg!(feature = "kms") && error.code == "NotImplemented" {
-                    return Error::new("TaskSecretModuleUnavailable", "Encrypted ECS secrets require the kms module");
+                if matches!(error.code.as_str(), "ServiceDisabled" | "ThrottlingException" | "TooManyRequestsException") {
+                    return Error::new("TaskSecretModuleUnavailable", "ECS secret dependency is temporarily unavailable");
                 }
                 // The store or JSON parser may include source data in its diagnostic.
                 Error::new("ResourceInitializationError", format!("ResourceInitializationError: unable to retrieve ECS secret {reference}: {}", error.code))
@@ -90,7 +161,7 @@ pub(super) fn resolve(
     Ok(values)
 }
 
-fn read(store: &Store, task: &str, reference: &str) -> Result<String, Error> {
+async fn read(tasks: &Tasks, task: &str, reference: &str, remote: bool) -> Result<String, Error> {
     let task_parts: Vec<_> = task.split(':').collect();
     let mut ctx = Context {
         account: task_parts[4].into(),
@@ -119,71 +190,132 @@ fn read(store: &Store, task: &str, reference: &str) -> Result<String, Error> {
         }
         match parts[2] {
             "secretsmanager" => {
-                #[cfg(feature = "secretsmanager")]
+                let selector: Vec<_> = parts[5].split(':').collect();
+                if !matches!(selector.len(), 2 | 5)
+                    || selector[0] != "secret"
+                    || selector[1].is_empty()
                 {
-                    let selector: Vec<_> = parts[5].split(':').collect();
-                    if !matches!(selector.len(), 2 | 5)
-                        || selector[0] != "secret"
-                        || selector[1].is_empty()
+                    return Err(invalid("Invalid Secrets Manager reference"));
+                }
+                let mut input =
+                    json!({"SecretId":format!("{}:secret:{}",parts[..5].join(":"),selector[1])});
+                let mut key = "";
+                if selector.len() == 5 {
+                    key = selector[2];
+                    for (field, value) in
+                        [("VersionStage", selector[3]), ("VersionId", selector[4])]
                     {
-                        return Err(invalid("Invalid Secrets Manager reference"));
-                    }
-                    let mut input = json!({"SecretId":format!("{}:secret:{}",parts[..5].join(":"),selector[1])});
-                    let mut key = "";
-                    if selector.len() == 5 {
-                        key = selector[2];
-                        for (field, value) in
-                            [("VersionStage", selector[3]), ("VersionId", selector[4])]
-                        {
-                            if !value.is_empty() {
-                                input[field] = json!(value);
-                            }
+                        if !value.is_empty() {
+                            input[field] = json!(value);
                         }
                     }
-                    let result =
-                        crate::secretsmanager::handle(store, &ctx, "GetSecretValue", &input)?;
-                    let value = result["SecretString"]
-                        .as_str()
-                        .ok_or_else(|| invalid("Secret must have a string value"))?;
-                    if key.is_empty() {
-                        return Ok(value.into());
-                    }
-                    let value: Value = serde_json::from_str(value)
-                        .map_err(|_| invalid("Secret is not valid JSON"))?;
-                    let selected = value
-                        .as_object()
-                        .and_then(|object| object.get(key))
-                        .ok_or_else(|| invalid("Secret JSON key does not exist"))?;
-                    return json_value(selected);
                 }
-                #[cfg(not(feature = "secretsmanager"))]
-                return Err(Error::unsupported("Secrets Manager module"));
+                let result = request(
+                    tasks,
+                    &ctx,
+                    "secretsmanager",
+                    "GetSecretValue",
+                    &input,
+                    remote,
+                )
+                .await?;
+                let value = result["SecretString"]
+                    .as_str()
+                    .ok_or_else(|| invalid("Secret must have a string value"))?;
+                if key.is_empty() {
+                    return Ok(value.into());
+                }
+                let value: Value =
+                    serde_json::from_str(value).map_err(|_| invalid("Secret is not valid JSON"))?;
+                let selected = value
+                    .as_object()
+                    .and_then(|object| object.get(key))
+                    .ok_or_else(|| invalid("Secret JSON key does not exist"))?;
+                return json_value(selected);
             }
             "ssm" if parts[5].starts_with("parameter/") => {}
             _ => return Err(invalid("Invalid ECS secret ARN")),
         }
     }
-    #[cfg(feature = "ssm")]
-    {
-        let result = crate::ssm::handle(
-            store,
-            &ctx,
-            "GetParameter",
-            &json!({"Name":reference,"WithDecryption":true}),
-        )?;
-        Ok(result["Parameter"]["Value"]
-            .as_str()
-            .ok_or_else(|| invalid("Parameter must have a string value"))?
-            .into())
-    }
-    #[cfg(not(feature = "ssm"))]
-    {
-        let _ = store;
-        Err(Error::unsupported("SSM module"))
-    }
+    let result = request(
+        tasks,
+        &ctx,
+        "ssm",
+        "GetParameter",
+        &json!({"Name":reference,"WithDecryption":true}),
+        remote,
+    )
+    .await?;
+    Ok(result["Parameter"]["Value"]
+        .as_str()
+        .ok_or_else(|| invalid("Parameter must have a string value"))?
+        .into())
 }
 
-#[cfg(feature = "secretsmanager")]
+async fn request(
+    tasks: &Tasks,
+    ctx: &Context,
+    service: &str,
+    action: &str,
+    input: &Value,
+    remote: bool,
+) -> Result<Value, Error> {
+    #[cfg(feature = "discovery")]
+    {
+        if remote {
+            let services = tasks.discovered.as_ref().ok_or_else(|| {
+                Error::new("ServiceDisabled", "ECS secret discovery is unavailable")
+            })?;
+            let prefix = if service == "ssm" {
+                "AmazonSSM"
+            } else {
+                "secretsmanager"
+            };
+            return services
+                .json(ctx, service, &format!("{prefix}.{action}"), input)
+                .await;
+        }
+        #[cfg(feature = "secretsmanager")]
+        if service == "secretsmanager" {
+            return crate::secretsmanager::handle_discovered(
+                &tasks.store,
+                ctx,
+                action,
+                input,
+                tasks.discovered.as_ref(),
+            )
+            .await;
+        }
+        #[cfg(feature = "ssm")]
+        if service == "ssm" {
+            return crate::ssm::handle_discovered(
+                &tasks.store,
+                ctx,
+                action,
+                input,
+                tasks.discovered.as_ref(),
+            )
+            .await;
+        }
+    }
+    #[cfg(not(feature = "discovery"))]
+    if !remote {
+        #[cfg(feature = "secretsmanager")]
+        if service == "secretsmanager" {
+            return crate::secretsmanager::handle(&tasks.store, ctx, action, input);
+        }
+        #[cfg(feature = "ssm")]
+        if service == "ssm" {
+            return crate::ssm::handle(&tasks.store, ctx, action, input);
+        }
+    }
+    let _ = (tasks, ctx, action, input, remote);
+    Err(Error::new(
+        "TaskSecretModuleUnavailable",
+        format!("ECS secret injection requires the {service} module"),
+    ))
+}
+
 fn json_value(value: &Value) -> Result<String, Error> {
     // ECS's Go agent decodes JSON into interface{} and renders the selected value with %v.
     Ok(match value {

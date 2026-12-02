@@ -133,13 +133,17 @@ def test_created_container_recovery_keeps_values_without_secret_modules(runtime,
     sm.delete_secret(SecretId=secret, ForceDeleteWithoutRecovery=True)
     process.kill(); process.wait(timeout=15)
     with sqlite3.connect(database) as db: db.execute('DROP TRIGGER fail_running')
-    emulator(executable=binary)
+    process, _, _ = emulator(executable=binary)
     task = wait(api, task_arn, 'RUNNING')
     assert task['containers'][0]['runtimeId'].startswith(native)
     assert environment(task, ['PRIVATE']) == {'PRIVATE': 'original-private'}
     assert api.run_task(cluster='app', taskDefinition='app', clientToken='adopt')['tasks'][0]['taskArn'] == task_arn
     with pytest.raises(ClientError, match='secretsmanager module'): api.run_task(cluster='app', taskDefinition='app')
-    api.stop_task(cluster='app', task=task_arn); wait(api, task_arn, 'STOPPED'); empty(owner)
+    api.stop_task(cluster='app', task=task_arn); wait(api, task_arn, 'STOPPED')
+    # Removing Logs retains containers until their remaining output can be captured.
+    assert docker('ps', '-aq', '--filter', 'label=aws-emulated.ecs.owner=' + owner).strip()
+    process.kill(); process.wait(timeout=15); start(emulator)
+    empty(owner)
 
 
 @pytest.mark.parametrize('reference_kind',['direct','ssm'])

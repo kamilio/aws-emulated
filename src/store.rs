@@ -136,6 +136,10 @@ impl Store {
             CREATE TABLE IF NOT EXISTS ecs_tasks (account TEXT NOT NULL,region TEXT NOT NULL,cluster TEXT NOT NULL,arn TEXT PRIMARY KEY,document TEXT NOT NULL,internal TEXT NOT NULL);
             CREATE INDEX IF NOT EXISTS ecs_task_scope ON ecs_tasks(account,region,cluster);
             CREATE TABLE IF NOT EXISTS ecs_requests (account TEXT NOT NULL,region TEXT NOT NULL,cluster TEXT NOT NULL,token TEXT NOT NULL,fingerprint TEXT NOT NULL,tasks TEXT NOT NULL,expires REAL NOT NULL,PRIMARY KEY(account,region,cluster,token));")?;
+        #[cfg(feature = "ecs")]
+        if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('ecs_task_definitions') WHERE name='secret_sources')", [], |r| r.get::<_, bool>(0))? {
+            connection.execute("ALTER TABLE ecs_task_definitions ADD COLUMN secret_sources TEXT NOT NULL DEFAULT '{}'", [])?;
+        }
         #[cfg(feature = "firehose")]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS firehose_streams(id INTEGER PRIMARY KEY AUTOINCREMENT,account TEXT NOT NULL,region TEXT NOT NULL,name TEXT NOT NULL,document TEXT NOT NULL,tags TEXT NOT NULL,retry_at REAL NOT NULL DEFAULT 0,last_error TEXT,UNIQUE(account,region,name));
             CREATE TABLE IF NOT EXISTS firehose_records(id INTEGER PRIMARY KEY AUTOINCREMENT,stream INTEGER NOT NULL REFERENCES firehose_streams(id) ON DELETE CASCADE,data BLOB NOT NULL,arrived REAL NOT NULL);

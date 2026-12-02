@@ -252,7 +252,7 @@ fn handle_checked(
             json!({"cluster":cluster})
         }
         "CreateService" | "DescribeServices" | "ListServices" | "UpdateService"
-        | "DeleteService" => services::handle(&tx, ctx, action, input, zones)?,
+        | "DeleteService" => services::handle(&tx, ctx, action, input, zones, discovery)?,
         "ListServiceDeployments" | "DescribeServiceDeployments" | "DescribeServiceRevisions" => {
             deployments::handle(&tx, ctx, action, input)?
         }

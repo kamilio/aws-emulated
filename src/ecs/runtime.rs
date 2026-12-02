@@ -42,7 +42,7 @@ impl Tasks {
             owner: format!("{:x}", Sha256::digest(path.as_os_str().as_encoded_bytes())),
         })
     }
-    /// Discover independent services used by ECS networking, logs and metrics.
+    /// Discover independent services used by ECS secrets, networking, logs and metrics.
     #[cfg(feature = "discovery")]
     pub fn discovery(mut self, services: crate::discovery::Discovery) -> Self {
         self.discovered = Some(services);
@@ -66,6 +66,12 @@ impl Tasks {
         } else {
             self.handle(ctx, action, input)
         }
+    }
+    pub(super) fn discovery_enabled(&self) -> bool {
+        #[cfg(feature = "discovery")]
+        return self.discovered.is_some();
+        #[cfg(not(feature = "discovery"))]
+        false
     }
     pub(super) fn logging_enabled(&self) -> bool {
         #[cfg(feature = "discovery")]
@@ -218,6 +224,7 @@ impl Tasks {
                     ));
                 }
                 validate_run(&launch_request, &definition)?;
+                secrets::validate_sources(tx, &definition, self.discovery_enabled())?;
                 let mut service_balancers = json!([]);
                 let mut service_registries = json!([]);
                 if service {
@@ -631,7 +638,7 @@ impl Tasks {
                         }
                         Err(error) => return Err(error),
                     }
-                    match secrets::resolve(&self.store, &task, container, &mut secret_cache) {
+                    match secrets::resolve(self, &task, container, &mut secret_cache).await {
                         Ok(values) => {
                             secret_values.insert(name.clone(), values);
                         }
@@ -1497,7 +1504,7 @@ pub(super) fn validate_run(input: &Value, definition: &Value) -> Result<(), Erro
         .expect("containers")
     {
         logs::validate(container, launch)?;
-        secrets::validate_run(container)?;
+        secrets::validate(container)?;
         health::validate(container)?;
         dependencies::validate_timeouts(container)?;
         restart::validate(container)?;

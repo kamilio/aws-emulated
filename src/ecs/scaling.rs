@@ -129,6 +129,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
             "ScaleService",
             &json!({"cluster":cluster,"service":name,"desiredCount":desired}),
             &[],
+            true, // Task admission checks discovery before starting new containers.
         )?;
         read(&tx, ctx, input)
     })();
