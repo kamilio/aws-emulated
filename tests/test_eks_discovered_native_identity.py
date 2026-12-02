@@ -1,6 +1,5 @@
 """Actual Kubernetes authorization through independent IAM and STS processes."""
 import json
-import os
 import sqlite3
 
 import requests

@@ -5,6 +5,11 @@ terraform {
   }
 }
 variable "endpoint" { type = string }
+variable "service_endpoints" {
+  type    = map(string)
+  default = {}
+}
+variable "role_arn" { default = "" }
 variable "label" { default = "initial" }
 variable "mode" { default = "API_AND_CONFIG_MAP" }
 variable "group" { default = "initial" }
@@ -17,11 +22,18 @@ provider "aws" {
   skip_metadata_api_check     = true
   skip_requesting_account_id  = true
   default_tags { tags = { project = "local-kubernetes" } }
+  dynamic "assume_role" {
+    for_each = var.role_arn == "" ? [] : [var.role_arn]
+    content {
+      role_arn     = assume_role.value
+      session_name = "terraform-eks"
+    }
+  }
   endpoints {
-    ec2 = var.endpoint
-    eks = var.endpoint
-    sts = var.endpoint
-    iam = var.endpoint
+    ec2 = lookup(var.service_endpoints, "ec2", var.endpoint)
+    eks = lookup(var.service_endpoints, "eks", var.endpoint)
+    sts = lookup(var.service_endpoints, "sts", var.endpoint)
+    iam = lookup(var.service_endpoints, "iam", var.endpoint)
   }
 }
 resource "aws_vpc" "app" { cidr_block = "10.80.0.0/16" }

@@ -53,6 +53,11 @@ def test_independent_role_creator_preserves_original_role_path_and_id(independen
     iam, sts, eks, db, *_ = independent
     role = iam.create_role(RoleName='creator', Path='/teams/', AssumeRolePolicyDocument=json.dumps(trust()))['Role']
     key = sts.assume_role(RoleArn=role['Arn'], RoleSessionName='first')['Credentials']
+    identity = session_client(sts.meta.endpoint_url, 'sts', key)
+    bodies = []
+    identity.meta.events.register('after-call.sts.GetCallerIdentity', lambda http_response, **_: bodies.append(http_response.content))
+    assert identity.get_caller_identity()['Arn'].endswith('/creator/first')
+    assert b'<RoleArn>' not in bodies[0]
     creator = session_client(eks.meta.endpoint_url, 'eks', key)
     internal = active(creator, db, accessConfig={'authenticationMode':'API'})
     assert internal['creator'] == {'arn':role['Arn'], 'id':role['RoleId']}
@@ -232,4 +237,30 @@ def test_cross_account_partition_principals_and_tokens(independent, region, part
     eks.create_access_entry(clusterName='app',principalArn=user['Arn'])
     bearer=token(credentials=key,region=region,endpoint=f'https://sts.{region}.{suffix}')
     assert review(eks,internal,bearer)['authenticated']
+    assert not review(eks,internal,token(credentials=key))['authenticated']
+
+
+def test_legacy_local_principals_and_tokens_survive_removing_iam(emulator, tmp_path):
+    legacy=os.environ.get('AWS_MOCK_EKS_LEGACY_BINARY')
+    if not legacy:pytest.skip('Set AWS_MOCK_EKS_LEGACY_BINARY')
+    from test_service_discovery import publish
+    process,endpoint,db=emulator('--docker','/nonexistent/eks-identity-test',executable=legacy)
+    iam=client(endpoint,'iam');eks=client(endpoint)
+    internal=active(eks,db,accessConfig={'authenticationMode':'API'})
+    user=iam.create_user(UserName='legacy')['User'];key=iam.create_access_key(UserName='legacy')['AccessKey']
+    eks.create_access_entry(clusterName='app',principalArn=user['Arn'])
+    publish(tmp_path,{})
+    process.kill();process.wait(timeout=10)
+    process,_,_=emulator('--docker','/nonexistent/eks-identity-test','--service-endpoints',str(tmp_path/'endpoints.json'),executable=os.environ['AWS_MOCK_EKS_BINARY'])
+    assert review(eks,internal,token(credentials=key))['authenticated']
+    eks.delete_access_entry(clusterName='app',principalArn=user['Arn'])
+    eks.create_access_entry(clusterName='app',principalArn=user['Arn'])
+    assert review(eks,internal,token(credentials=key))['authenticated']
+    with sqlite3.connect(db) as sql:
+        assert not sql.execute('SELECT arn FROM eks_remote_principals').fetchall()
+    process.kill();process.wait(timeout=10)
+    process,_,_=emulator(executable=legacy)
+    iam.delete_access_key(UserName='legacy',AccessKeyId=key['AccessKeyId'])
+    process.kill();process.wait(timeout=10)
+    emulator(executable=os.environ['AWS_MOCK_EKS_BINARY'])
     assert not review(eks,internal,token(credentials=key))['authenticated']
