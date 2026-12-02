@@ -168,9 +168,13 @@ pub(super) fn plan(group: &Value, internal: &mut Value) {
     for arn in targets::ids(&group["TargetGroupARNs"]) {
         desired[arn] = json!(members);
     }
-    if internal["registeredTargets"] == desired {
+    if internal["registeredTargets"] == desired && internal["targetResync"] != true {
         return;
     }
+    internal
+        .as_object_mut()
+        .expect("internal")
+        .remove("targetResync");
     let revision = internal["targetRevision"].as_i64().unwrap_or(0) + 1;
     internal["targetRevision"] = json!(revision);
     internal["targetTask"] = json!({"kind":"targets","owner":group["AutoScalingGroupARN"],"token":internal["targetBinding"],"revision":revision,"targets":desired});
@@ -188,7 +192,21 @@ pub(super) async fn deliver(
             let tx = db.transaction()?;
             let (group, mut internal) = load(&tx, ctx, name)?;
             if internal["targetTask"] == *task {
-                internal["targetRetryAt"] = json!(chrono::Utc::now().timestamp() + 1);
+                let retry = chrono::Utc::now().timestamp() + 1;
+                if error.code == "InvalidTarget" {
+                    // ELB rejected the entire update before committing it. Refresh
+                    // EC2 membership, then send a newer revision even if the desired
+                    // registrations return to their last acknowledged state.
+                    internal
+                        .as_object_mut()
+                        .expect("internal")
+                        .remove("targetTask");
+                    internal["targetResync"] = json!(true);
+                    internal["nextAttempt"] =
+                        json!(internal["nextAttempt"].as_i64().unwrap_or(0).max(retry));
+                } else {
+                    internal["targetRetryAt"] = json!(retry);
+                }
                 save(&tx, ctx, &group, &internal)?;
                 tx.commit()?;
             }

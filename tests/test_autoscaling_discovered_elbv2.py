@@ -93,16 +93,19 @@ def test_creation_with_targets_and_failed_source_writes_release_references(attac
 
 
 @contextmanager
-def delayed(services,path,action,*,lose=False):
+def delayed(services,path,action,*,lose=False,before=False):
     entered,release=threading.Event(),threading.Event()
     destination=services.endpoints['elasticloadbalancing'];calls=[]
     class Handler(BaseHTTPRequestHandler):
         def log_message(self,*args):pass
         def do_POST(self):
             data=self.rfile.read(int(self.headers['content-length']))
-            response=requests.post(destination,data=data,headers={k:v for k,v in self.headers.items() if k.lower() not in ['host','content-length']},timeout=20)
-            if self.headers.get('x-amz-target','').endswith(action):
+            selected=self.headers.get('x-amz-target','').endswith(action)
+            if selected and before:
                 calls.append(json.loads(data));entered.set();release.wait(15)
+            response=requests.post(destination,data=data,headers={k:v for k,v in self.headers.items() if k.lower() not in ['host','content-length']},timeout=20)
+            if selected:
+                if not before:calls.append(json.loads(data));entered.set();release.wait(15)
                 if lose:self.close_connection=True;return
             self.send_response(response.status_code);self.send_header('content-length',str(len(response.content)));self.end_headers()
             try:self.wfile.write(response.content)
@@ -314,3 +317,32 @@ def test_detaching_all_targets_releases_elb_dependency(attached):
     assert s.api.describe_load_balancer_target_groups(AutoScalingGroupName='workers')['LoadBalancerTargetGroups']==[]
     s.api.delete_auto_scaling_group(AutoScalingGroupName='workers')
     until(lambda:not s.api.describe_auto_scaling_groups()['AutoScalingGroups'])
+
+
+def test_instance_terminated_before_registration_does_not_stall_replacement(attached,services,vm_tools):
+    from test_autoscaling_discovered_ec2 import native
+    from test_instances import ec2_client
+    from test_autoscaling import wait_for
+    s=attached
+    def private():
+        with sqlite3.connect(s.database) as db:return json.loads(db.execute('SELECT internal FROM autoscaling_groups').fetchone()[0])
+    generation=private().get('ec2Generation')
+    native(s,services,vm_tools)
+    until(lambda:private().get('ec2Generation')!=generation and 'targetTask' not in private())
+    ec2=ec2_client(s.ee)
+    with delayed(services,s.root,'SyncAutoScalingTargets',before=True) as (entered,release,calls),ThreadPoolExecutor() as pool:
+        s.api.update_auto_scaling_group(AutoScalingGroupName='workers',HealthCheckType='EC2',DesiredCapacity=1)
+        assert entered.wait(15)
+        original=calls[0]['targets'][s.tg][0]
+        stopped=pool.submit(ec2.terminate_instances,InstanceIds=[original])
+        until(lambda:ec2.describe_instances(InstanceIds=[original])['Reservations'][0]['Instances'][0]['State']['Name']!='running')
+        release.set();stopped.result(timeout=65)
+    replacement=wait_for(lambda:group(s.api)['Instances'],lambda rows:len(rows)==1 and rows[0]['InstanceId']!=original and rows[0]['LifecycleState']=='InService',timeout=60)[0]['InstanceId']
+    wait_for(lambda:s.elb.describe_target_health(TargetGroupArn=s.tg)['TargetHealthDescriptions'],lambda rows:len(rows)==1 and rows[0]['Target']['Id']==replacement)
+    assert private()['targetRevision']>calls[0]['revision']
+    s.elb.modify_target_group_attributes(TargetGroupArn=s.tg,Attributes=[{'Key':'deregistration_delay.timeout_seconds','Value':'1'}])
+    s.api.delete_auto_scaling_group(AutoScalingGroupName='workers',ForceDelete=True)
+    until(lambda:not s.api.describe_auto_scaling_groups()['AutoScalingGroups'],timeout=120)
+    until(lambda:count(s.database,'autoscaling_target_references')==0)
+    s.elb.delete_target_group(TargetGroupArn=s.tg)
+    assert not ec2.describe_volumes()['Volumes']

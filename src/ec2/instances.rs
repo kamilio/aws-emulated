@@ -2060,7 +2060,7 @@ pub async fn restore(app: &Arc<App>) -> Result<(), Error> {
 async fn pending_launches(app: &Arc<App>) -> Result<(), Error> {
     let rows = {
         let db = app.store.lock()?;
-        let mut stmt = db.prepare("SELECT account,region,document,attributes FROM ec2_resources WHERE kind='instance' AND json_extract(document,'$.instanceState.name')='pending' AND json_extract(attributes,'$.asyncLaunch')=true")?;
+        let mut stmt = db.prepare("SELECT account,region,document,attributes FROM ec2_resources WHERE kind='instance' AND json_extract(document,'$.instanceState.name')='pending' AND COALESCE(json_extract(attributes,'$.runtime'),'')!='eks'")?;
         stmt.query_map([], |r| {
             Ok((
                 r.get::<_, String>(0)?,
@@ -2082,6 +2082,11 @@ async fn pending_launches(app: &Arc<App>) -> Result<(), Error> {
         let instance: Value = serde_json::from_str(&document)?;
         let attrs: Value = serde_json::from_str(&attrs)?;
         let id = text(&instance, "instanceId").to_owned();
+        // A disconnected synchronous caller can leave an accepted launch pending.
+        // The EC2 operation lock prevents competing with an in-flight launch.
+        if images::defer_restore(&*app.store.lock()?, &ctx, &id)? {
+            continue;
+        }
         if let Err(error) = complete_launch(app, &ctx, instance, &attrs).await {
             tracing::error!(%id,%error,"Could not complete EC2 launch");
         }
