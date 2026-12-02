@@ -148,6 +148,8 @@ pub fn query(form: &BTreeMap<String, String>) -> Result<Value, Error> {
                     | "MaxRecords"
                     | "MaxResults"
                     | "EvaluationPeriods"
+                    | "ActionsSuppressorWaitPeriod"
+                    | "ActionsSuppressorExtensionPeriod"
                     | "DatapointsToAlarm"
                     | "Threshold"
                     | "StartDate"

@@ -10,7 +10,7 @@ pub(super) fn alarm_type(alarm: &Value) -> &'static str {
 fn invalid(message: impl Into<String>) -> Error {
     Error::new("ValidationError", message)
 }
-fn reference(ctx: &Context, value: &str) -> String {
+pub(super) fn reference(ctx: &Context, value: &str) -> String {
     value
         .strip_prefix(&format!(
             "arn:{}:cloudwatch:{}:{}:alarm:",
@@ -21,7 +21,7 @@ fn reference(ctx: &Context, value: &str) -> String {
         .unwrap_or(value)
         .to_owned()
 }
-fn all(db: &Connection, ctx: &Context) -> Result<BTreeMap<String, Value>, Error> {
+pub(super) fn all(db: &Connection, ctx: &Context) -> Result<BTreeMap<String, Value>, Error> {
     let mut stmt = db.prepare(
         "SELECT name,document FROM cloudwatch_alarms WHERE account=?1 AND region=?2 ORDER BY name",
     )?;
@@ -123,6 +123,9 @@ pub(super) fn validate_delete(
     let mut referenced = HashSet::new();
     for alarm in alarms.values() {
         referenced.extend(references(ctx, alarm)?);
+        if let Some(suppressor) = alarm["ActionsSuppressor"].as_str() {
+            referenced.insert(reference(ctx,suppressor));
+        }
     }
     let blocked: Vec<_> = names
         .iter()
@@ -146,12 +149,7 @@ pub(in crate::cloudwatch) fn put(
         .as_str()
         .ok_or_else(|| invalid("AlarmRule is required"))?;
     let parsed = rule::parse(rule_text)?;
-    for field in [
-        "ActionsSuppressor",
-        "ActionsSuppressorWaitPeriod",
-        "ActionsSuppressorExtensionPeriod",
-        "ActionConfiguration",
-    ] {
+    for field in ["ActionConfiguration"] {
         if input.get(field).is_some() {
             return Err(Error::unsupported(&format!("CloudWatch composite {field}")));
         }
@@ -204,6 +202,7 @@ pub(in crate::cloudwatch) fn put(
         .transpose()?
         .unwrap_or(true);
     let mut alarm = json!({"AlarmName":name,"AlarmArn":format!("arn:{}:cloudwatch:{}:{}:alarm:{name}",ctx.partition(),ctx.region,ctx.account),"AlarmRule":rule_text,"ActionsEnabled":enabled,"AlarmConfigurationUpdatedTimestamp":now()});
+    suppression::validate(ctx,input,&alarms,&mut alarm)?;
     if let Some(description) = input.get("AlarmDescription") {
         if !description
             .as_str()
@@ -245,6 +244,8 @@ pub(in crate::cloudwatch) fn put(
             "StateReasonData",
             "StateUpdatedTimestamp",
             "StateTransitionedTimestamp",
+            "ActionsSuppressedBy",
+            "ActionsSuppressedReason",
         ] {
             if let Some(value) = existing.get(field) {
                 alarm[field] = value.clone();
@@ -257,6 +258,7 @@ pub(in crate::cloudwatch) fn put(
         alarm["StateTransitionedTimestamp"] = alarm["StateUpdatedTimestamp"].clone();
     }
     db.execute("INSERT INTO cloudwatch_alarms(account,region,name,document,tags,remote_sns) VALUES (?1,?2,?3,?4,?5,?6) ON CONFLICT(account,region,name) DO UPDATE SET document=excluded.document",params![ctx.account,ctx.region,name,alarm.to_string(),serde_json::to_string(&tags)?,discovery && !cfg!(feature="sns")])?;
+    suppression::configure(db,ctx,&alarm,existing)?;
     history(
         db,
         ctx,
@@ -340,7 +342,7 @@ pub(super) fn propagate(
         })
         .collect::<Result<BTreeMap<_, _>, Error>>()?;
     if rules.is_empty() {
-        return Ok(());
+        return suppression::settle(db,ctx);
     }
     let names: Vec<_> = rules.keys().cloned().collect();
     let indices: BTreeMap<_, _> = names
@@ -470,5 +472,5 @@ pub(super) fn propagate(
         sequences.insert(name.clone(),db.query_row("SELECT MAX(id) FROM cloudwatch_alarm_history WHERE account=?1 AND region=?2 AND name=?3 AND kind='StateUpdate'",params![ctx.account,ctx.region,name],|r|r.get(0))?);
         changed.insert(name.clone());
     }
-    Ok(())
+    suppression::settle(db,ctx)
 }

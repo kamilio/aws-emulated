@@ -9,6 +9,7 @@ mod discovered;
 mod scaling;
 mod scaling_policy;
 mod rule;
+mod suppression;
 pub(super) mod composite;
 mod tracking;
 pub use tracking::handle as service_tracking;
@@ -321,6 +322,7 @@ pub(crate) fn handle(
                     )?;
                 }
             }
+            suppression::settle(db,ctx)?;
             Ok(json!({}))
         }
         "SetAlarmState" => {
@@ -636,7 +638,9 @@ fn transition_inner(
         ),
         json!({"version":"1.0","oldState":old,"newState":{"stateValue":state,"stateReason":reason,"stateReasonData":alarm.get("StateReasonData").and_then(Value::as_str).and_then(|v|serde_json::from_str::<Value>(v).ok())}}),
     )?;
-    enqueue(db, ctx, alarm, &old["stateValue"], false)
+    if composite::alarm_type(alarm)=="CompositeAlarm" {
+        suppression::transition(db,ctx,alarm,&old["stateValue"])
+    } else { enqueue(db, ctx, alarm, &old["stateValue"], false) }
 }
 fn enqueue(
     db: &Connection,
@@ -683,7 +687,7 @@ fn enqueue(
             .map(|v| json!({"name":v["Name"],"value":v["Value"]}))
             .collect::<Vec<_>>()
     );
-    let mut message=json!({"AlarmName":name,"AlarmDescription":alarm["AlarmDescription"],"AWSAccountId":ctx.account,"AlarmArn":alarm["AlarmArn"],"NewStateValue":state,"NewStateReason":reason,"StateChangeTime":iso(now()),"Region":ctx.region,"OldStateValue":old_state,"OKActions":alarm["OKActions"],"AlarmActions":alarm["AlarmActions"],"InsufficientDataActions":alarm["InsufficientDataActions"],"Trigger":trigger});
+    let mut message=json!({"AlarmName":name,"AlarmDescription":alarm["AlarmDescription"],"AWSAccountId":ctx.account,"AlarmArn":alarm["AlarmArn"],"NewStateValue":state,"NewStateReason":reason,"StateChangeTime":iso(alarm["StateTransitionedTimestamp"].as_f64().unwrap_or_else(now)),"Region":ctx.region,"OldStateValue":old_state,"OKActions":alarm["OKActions"],"AlarmActions":alarm["AlarmActions"],"InsufficientDataActions":alarm["InsufficientDataActions"],"Trigger":trigger});
     if let Some(rule) = alarm.get("AlarmRule") {
         message.as_object_mut().expect("notification").remove("Trigger");
         message["AlarmRule"] = rule.clone();
@@ -908,6 +912,7 @@ pub fn tick(store: &Store) -> Result<(), Error> {
         let ctx = Context { account,region,endpoint:String::new(),identity:None,access_key:String::new() };
         composite::propagate(&tx,&ctx,names,None)?;
     }
+    suppression::tick(&tx)?;
     #[cfg(any(
         feature = "sns",
         feature = "applicationautoscaling",
