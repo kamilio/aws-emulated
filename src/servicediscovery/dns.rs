@@ -2,17 +2,13 @@ use super::*;
 use std::collections::BTreeMap;
 
 pub(super) fn clear(db: &Connection, service: &str) -> Result<(), Error> {
-    db.execute(
-        "DELETE FROM discovery_dns_records WHERE service=?1",
-        [service],
-    )?;
-    Ok(())
+    crate::route53::cloudmap::clear_records(db, service)
 }
+
 pub(super) fn sync(db: &Connection, ctx: &Context, service: &Value) -> Result<(), Error> {
     let sid = required(service, "Id")?;
-    clear(db, sid)?;
     let Some(records) = service["DnsConfig"]["DnsRecords"].as_array() else {
-        return Ok(());
+        return clear(db, sid);
     };
     let ns = namespace(db, ctx, required(service, "NamespaceId")?)?;
     let zone = required(&ns["Properties"]["DnsProperties"], "HostedZoneId")?;
@@ -101,15 +97,5 @@ pub(super) fn sync(db: &Connection, ctx: &Context, service: &Value) -> Result<()
             }
         }
     }
-    for ((name, kind), (policy, records)) in groups {
-        let conflict:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM route53_records WHERE zone=?1 AND name=?2 AND (kind=?3 OR kind='CNAME' OR ?3='CNAME')) OR EXISTS(SELECT 1 FROM discovery_dns_records WHERE zone=?1 AND name=?2 AND (kind=?3 OR kind='CNAME' OR ?3='CNAME'))",params![zone,name,kind],|r|r.get(0))?;
-        if conflict {
-            return Err(Error::new(
-                "ResourceInUse",
-                "DNS record name conflicts with another owner",
-            ));
-        }
-        db.execute("INSERT INTO discovery_dns_records(service,zone,name,kind,policy,document) VALUES(?1,?2,?3,?4,?5,?6)",params![sid,zone,name,kind,policy,json!(records).to_string()])?;
-    }
-    Ok(())
+    crate::route53::cloudmap::replace_records(db, ctx, zone, required(&ns, "Arn")?, sid, groups)
 }

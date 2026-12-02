@@ -1,4 +1,5 @@
 //! Modular Route 53 hosted zones and DNS record management.
+pub(crate) mod cloudmap;
 pub(crate) mod control;
 #[cfg(feature = "discovery")]
 mod discovered;
@@ -89,12 +90,8 @@ fn save(db: &Connection, zone: &Value, private: &Value) -> Result<(), Error> {
     Ok(())
 }
 fn discovery_records(db: &Connection, zone: &str) -> Result<Vec<(String, Value)>, Error> {
-    let exists: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='discovery_dns_records')", [], |r|r.get(0))?;
-    if !exists {
-        return Ok(vec![]);
-    }
     let mut statement =
-        db.prepare("SELECT policy,document FROM discovery_dns_records WHERE zone=?1")?;
+        db.prepare("SELECT policy,document FROM route53_service_records WHERE zone=?1")?;
     statement
         .query_map([id(zone)], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))

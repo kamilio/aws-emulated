@@ -141,7 +141,7 @@ def test_weighted_cname_srv_glue_and_registration_rollback(emulator,name):
     assert values(answer)=={'1 1 5432 database._db._tcp.'+ns['Name']+'.'}
     assert {v.to_text() for row in answer.additional for v in row}=={'192.0.2.10','2001:db8::10'}
     before=api.get_instance(ServiceId=srv['Id'],InstanceId='database')['Instance']
-    with sqlite3.connect(database) as db:db.execute("CREATE TRIGGER reject_registration BEFORE INSERT ON discovery_dns_records BEGIN SELECT RAISE(ABORT,'injected registration failure'); END")
+    with sqlite3.connect(database) as db:db.execute("CREATE TRIGGER reject_registration BEFORE INSERT ON route53_service_records BEGIN SELECT RAISE(ABORT,'injected registration failure'); END")
     with pytest.raises(ClientError):api.register_instance(**(args|{'Attributes':args['Attributes']|{'AWS_INSTANCE_PORT':'6432'}}))
     assert api.get_instance(ServiceId=srv['Id'],InstanceId='database')['Instance']==before
     assert values(query(host,port,'_db._tcp.'+ns['Name'],'SRV'))==values(answer)

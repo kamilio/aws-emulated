@@ -451,15 +451,8 @@ pub(crate) fn dispatch(
             ("GetHostedZone", result)
         }
         ("DELETE", ["hostedzone", identifier]) => {
-            let (zone, _) = load(db, ctx, identifier)?;
-            let exists:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='discovery_namespaces')",[],|r|r.get(0))?;
-            if exists
-                && db.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM discovery_namespaces WHERE zone=?1)",
-                    [identifier],
-                    |r| r.get::<_, bool>(0),
-                )?
-            {
+            let (zone, private) = load(db, ctx, identifier)?;
+            if private.get("CloudMapNamespace").is_some() {
                 return Err(invalid(
                     "Delete the owning Cloud Map namespace to remove this hosted zone",
                 ));

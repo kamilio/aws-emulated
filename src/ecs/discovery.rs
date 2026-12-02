@@ -128,10 +128,18 @@ pub(super) fn remove(db: &Connection, task: &Value) -> Result<(), Error> {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
         })?
         .collect::<Result<Vec<_>, _>>()?;
+    // ECS-only builds can clean registrations from either side of the Route 53
+    // storage migration without creating or compiling the DNS service.
+    let migrated: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='route53_service_records')", [], |r| r.get(0))?;
+    let table = if migrated {
+        "route53_service_records"
+    } else {
+        "discovery_dns_records"
+    };
     for (service, id) in rows {
-        let mut statement = db.prepare(
-            "SELECT zone,name,kind,document FROM discovery_dns_records WHERE service=?1",
-        )?;
+        let mut statement = db.prepare(&format!(
+            "SELECT zone,name,kind,document FROM {table} WHERE service=?1"
+        ))?;
         let groups = statement
             .query_map([&service], |r| {
                 Ok((
@@ -147,11 +155,11 @@ pub(super) fn remove(db: &Connection, task: &Value) -> Result<(), Error> {
             records.retain(|v| v["instance"] != id);
             if records.is_empty() {
                 db.execute(
-                    "DELETE FROM discovery_dns_records WHERE zone=?1 AND name=?2 AND kind=?3",
+                    &format!("DELETE FROM {table} WHERE zone=?1 AND name=?2 AND kind=?3"),
                     params![zone, name, kind],
                 )?;
             } else {
-                db.execute("UPDATE discovery_dns_records SET document=?4 WHERE zone=?1 AND name=?2 AND kind=?3",params![zone,name,kind,json!(records).to_string()])?;
+                db.execute(&format!("UPDATE {table} SET document=?4 WHERE zone=?1 AND name=?2 AND kind=?3"),params![zone,name,kind,json!(records).to_string()])?;
             }
         }
         db.execute(

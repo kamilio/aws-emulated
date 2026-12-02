@@ -1,5 +1,4 @@
 use super::*;
-use axum::http::Method;
 
 fn kind(action: &str) -> &str {
     if action.contains("PrivateDns") {
@@ -19,16 +18,6 @@ fn ttl(input: &Value) -> Result<Option<u64>, Error> {
                 .ok_or_else(|| invalid("Invalid SOA TTL"))
         })
         .transpose()
-}
-fn soa(db: &Connection, zone: &str, ttl: u64) -> Result<(), Error> {
-    let saved: String = db.query_row(
-        "SELECT document FROM route53_records WHERE zone=?1 AND kind='SOA'",
-        [zone],
-        |r| r.get(0),
-    )?;
-    let mut record: Value = serde_json::from_str(&saved)?;
-    record["TTL"] = json!(ttl);
-    crate::route53::control::put_record(db, zone, &record)
 }
 pub(super) fn handle(
     db: &Connection,
@@ -81,24 +70,20 @@ pub(super) fn handle(
             description(input, &mut doc)?;
             let tags = tags(&input["Tags"])?;
             let zone = if kind != "HTTP" {
-                let mut request = json!({"Name":name,"CallerReference":id,"HostedZoneConfig":{"Comment":"Created by Cloud Map","PrivateZone":kind=="DNS_PRIVATE"}});
-                if kind == "DNS_PRIVATE" {
-                    request["VPC"] = json!({"VPCId":required(input,"Vpc")?,"VPCRegion":ctx.region});
-                }
-                let (_, _, created) = crate::route53::control::dispatch(
+                let ttl = ttl(input)?.unwrap_or(900);
+                let vpc = if kind == "DNS_PRIVATE" {
+                    Some(required(input, "Vpc")?)
+                } else {
+                    None
+                };
+                let zone = crate::route53::cloudmap::create_zone(
                     db,
                     ctx,
-                    &Method::POST,
-                    "/2013-04-01/hostedzone",
-                    &json!({}),
-                    &request,
-                    None,
+                    required(&doc, "Arn")?,
+                    &name,
+                    vpc,
+                    ttl,
                 )?;
-                let zone = required(&created["HostedZone"], "Id")?
-                    .trim_start_matches("/hostedzone/")
-                    .to_owned();
-                let ttl = ttl(input)?.unwrap_or(900);
-                soa(db, &zone, ttl)?;
                 doc["Properties"]["DnsProperties"] = json!({"HostedZoneId":zone,"SOA":{"TTL":ttl}});
                 Some(zone)
             } else {
@@ -119,15 +104,7 @@ pub(super) fn handle(
             let id = required(&doc, "Id")?;
             db.execute("DELETE FROM discovery_namespaces WHERE id=?1", [id])?;
             if let Some(zone) = doc["Properties"]["DnsProperties"]["HostedZoneId"].as_str() {
-                crate::route53::control::dispatch(
-                    db,
-                    ctx,
-                    &Method::DELETE,
-                    &format!("/2013-04-01/hostedzone/{zone}"),
-                    &json!({}),
-                    &json!({}),
-                    None,
-                )?;
+                crate::route53::cloudmap::delete_zone(db, ctx, zone, required(&doc, "Arn")?)?;
             }
             operation(db, ctx, "DELETE_NAMESPACE", json!({"NAMESPACE":id}))
         }
@@ -145,7 +122,7 @@ pub(super) fn handle(
             description(update, &mut doc)?;
             if let Some(ttl) = ttl(update)? {
                 let zone = required(&doc["Properties"]["DnsProperties"], "HostedZoneId")?;
-                soa(db, zone, ttl)?;
+                crate::route53::cloudmap::update_soa(db, ctx, zone, required(&doc, "Arn")?, ttl)?;
                 doc["Properties"]["DnsProperties"]["SOA"]["TTL"] = json!(ttl);
             }
             let id = required(&doc, "Id")?;
