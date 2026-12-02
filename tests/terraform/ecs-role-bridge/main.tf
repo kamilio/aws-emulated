@@ -5,6 +5,10 @@ terraform {
   }
 }
 variable "endpoint" { type = string }
+variable "service_endpoints" {
+  type    = map(string)
+  default = {}
+}
 variable "environment" { default = "development" }
 variable "desired_count" { default = 1 }
 provider "aws" {
@@ -14,9 +18,9 @@ provider "aws" {
   skip_credentials_validation = true
   skip_metadata_api_check     = true
   endpoints {
-    ecs = var.endpoint
-    iam = var.endpoint
-    sts = var.endpoint
+    ecs = lookup(var.service_endpoints, "ecs", var.endpoint)
+    iam = lookup(var.service_endpoints, "iam", var.endpoint)
+    sts = lookup(var.service_endpoints, "sts", var.endpoint)
   }
   default_tags { tags = { ManagedBy = "Terraform" } }
 }
