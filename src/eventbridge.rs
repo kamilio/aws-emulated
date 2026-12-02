@@ -13,6 +13,35 @@ mod targets;
 pub(crate) use targets::route;
 pub use targets::tick;
 
+/// Accept an S3 service envelope without changing the public PutEvents contract.
+#[doc(hidden)]
+pub fn put_s3_event(store: &Store, ctx: &Context, event: &Value) -> Result<Value, Error> {
+    if event["source"] != "aws.s3"
+        || event["version"] != "0"
+        || event["account"] != ctx.account
+        || event["region"] != ctx.region
+        || !matches!(
+            event["detail-type"].as_str(),
+            Some("Object Created" | "Object Deleted")
+        )
+        || uuid::Uuid::parse_str(required(event, "id")?).is_err()
+        || chrono::DateTime::parse_from_rfc3339(required(event, "time")?).is_err()
+        || !event["detail"]["object"].is_object()
+    {
+        return Err(invalid("Invalid S3 service event envelope"));
+    }
+    let bucket = required(&event["detail"]["bucket"], "name")?;
+    if event["resources"] != json!([format!("arn:{}:s3:::{bucket}", ctx.partition())]) {
+        return Err(invalid("Invalid S3 service event resource"));
+    }
+    let mut db = store.lock()?;
+    let tx = db.transaction()?;
+    default_bus(&tx, ctx)?;
+    targets::route(&tx, ctx, "default", event, false, 0)?;
+    tx.commit()?;
+    Ok(json!({}))
+}
+
 fn invalid(message: impl Into<String>) -> Error {
     Error::new("ValidationException", message)
 }

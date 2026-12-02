@@ -1642,6 +1642,8 @@ async fn dispatch(
         "autoscaling" => autoscaling::handle(&app, &context, &request.action, &request.input),
         #[cfg(feature = "ec2")]
         "ec2" => ec2::handle(&app, &context, &request.action, &request.input).await,
+        #[cfg(feature = "eventbridge")]
+        "AwsEmulatedEvents" if request.action == "PutS3Event" => aws_mock::eventbridge::put_s3_event(&app.store, &context, &request.input),
         #[cfg(feature = "ec2")]
         "AwsEmulatedEc2" => ec2::msk_network::handle(&app, &context, &request.action, &request.input).await,
         #[cfg(feature = "kms")]

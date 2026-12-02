@@ -122,14 +122,16 @@ pub async fn handle(
 
 fn destination<'a>(ctx: &Context, arn: &'a str) -> Result<&'a str, Error> {
     let parts: Vec<_> = arn.split(':').collect();
-    if !matches!(parts.get(2), Some(&"sqs" | &"sns" | &"lambda")) {
+    if !matches!(parts.get(2), Some(&"sqs" | &"sns" | &"lambda" | &"events")) {
         return Err(Error::new(
             "ServiceDisabled",
-            "Remote notification delivery currently requires SQS, SNS or Lambda",
+            "Unsupported remote notification destination",
         ));
     }
     let resource = if parts[2] == "lambda" {
         matches!(parts.len(), 7 | 8) && parts[5] == "function" && !parts[6].is_empty()
+    } else if parts[2] == "events" {
+        parts.len() == 6 && parts[5] == "event-bus/default"
     } else {
         parts.len() == 6 && !parts[5].is_empty()
     };
@@ -186,6 +188,15 @@ async fn send(
     document: &str,
 ) -> Result<(), Error> {
     match destination(ctx, arn)? {
+        "events" => {
+            let event = serde_json::from_str(document)?;
+            #[cfg(feature = "eventbridge")]
+            crate::eventbridge::put_s3_event(_store, ctx, &event)?;
+            #[cfg(not(feature = "eventbridge"))]
+            services
+                .json(ctx, "events", "AwsEmulatedEvents.PutS3Event", &event)
+                .await?;
+        }
         "lambda" => {
             #[cfg(feature = "lambda")]
             crate::lambda::enqueue_event(&*_store.lock()?, ctx, arn, document.as_bytes(), 0)?;
