@@ -94,5 +94,6 @@ def test_terraform_tracking_import_metric_change_restart_repair_destroy(emulator
     assert len(pair(cw, output()['arn'])) == 2
     assert 'No changes' in run('plan', '-detailed-exitcode')
     run('destroy', '-auto-approve')
-    assert not policies(api) and not api.describe_auto_scaling_groups()['AutoScalingGroups'] and not cw.describe_alarms()['MetricAlarms']
+    assert not policies(api) and not api.describe_auto_scaling_groups()['AutoScalingGroups']
+    wait_for(lambda: cw.describe_alarms()['MetricAlarms'], lambda alarms: not alarms)
     assert not ec2_client(ee).describe_vpcs(Filters=[{'Name':'is-default','Values':['false']}])['Vpcs']
