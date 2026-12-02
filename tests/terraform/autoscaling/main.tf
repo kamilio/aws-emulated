@@ -5,6 +5,10 @@ terraform {
   }
 }
 variable "endpoint" { default = "http://127.0.0.1:4566" }
+variable "service_endpoints" {
+  type = map(string)
+  default = {}
+}
 variable "greeting" { default = "version-one" }
 variable "capacity" { default = 1 }
 provider "aws" {
@@ -15,9 +19,9 @@ provider "aws" {
   skip_metadata_api_check     = true
   skip_requesting_account_id  = true
   endpoints {
-    autoscaling = var.endpoint
-    ec2         = var.endpoint
-    sts         = var.endpoint
+    autoscaling = lookup(var.service_endpoints, "autoscaling", var.endpoint)
+    ec2         = lookup(var.service_endpoints, "ec2", var.endpoint)
+    sts         = lookup(var.service_endpoints, "sts", var.endpoint)
   }
   default_tags { tags = { Environment = "local" } }
 }
