@@ -226,7 +226,23 @@ pub async fn http_discovered(
         ctx.resolve_credentials_discovered(store, services, headers, uri)
             .await?;
         let (action, input) = request(method, uri, headers, &body)?;
-        handle(store, &ctx, action, &input)
+        // Terraform submits registrations concurrently and does not retry
+        // ResourceInUse. Wait for admission without retaining a database lock.
+        // Dependency outages still produce a bounded response; accepted work
+        // remains in the durable queue independently of the waiting request.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            match handle(store, &ctx, action, &input) {
+                Err(error)
+                    if error.code == "ResourceInUse"
+                        && error.message == remote::PENDING
+                        && tokio::time::Instant::now() < deadline =>
+                {
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                }
+                result => break result,
+            }
+        }
     }
     .await;
     respond(result, uri.path().starts_with(PATH))

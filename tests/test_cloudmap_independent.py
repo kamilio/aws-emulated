@@ -6,6 +6,7 @@ import subprocess
 import threading
 import time
 from contextlib import contextmanager
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
@@ -117,7 +118,6 @@ def test_independent_outages_pending_serialization_and_restart(independent,servi
     pending=api.get_operation(OperationId=result['OperationId'])['Operation']
     assert pending['Status']=='PENDING'
     nid=pending['Targets']['NAMESPACE']
-    error('ResourceInUse',api.create_service,Name='api',NamespaceId=nid)
     assert api.create_public_dns_namespace(Name='outage.test',CreatorRequestId='retry-create')['OperationId']==result['OperationId']
     # Unrelated HTTP discovery stays available while DNS is unavailable.
     http=api.create_http_namespace(Name='http');operation(api,http)
@@ -131,7 +131,6 @@ def test_independent_outages_pending_serialization_and_restart(independent,servi
     pending=api.register_instance(ServiceId=service['Id'],InstanceId='two',Attributes={'AWS_INSTANCE_IPV4':'192.0.2.2'})
     time.sleep(.25)
     assert api.get_operation(OperationId=pending['OperationId'])['Operation']['Status']=='PENDING'
-    error('ResourceInUse',api.deregister_instance,ServiceId=service['Id'],InstanceId='one')
     assert values(query(host,port,'api.outage.test'))=={'192.0.2.1'}
     cp.kill();cp.wait(timeout=15);services('servicediscovery')
     operation(api,pending)
@@ -243,12 +242,17 @@ def test_delayed_delivery_releases_lock_and_serializes_namespace_mutations(indep
         assert accepted.wait(5)
         assert api.get_operation(OperationId=result['OperationId'])['Operation']['Status']=='PENDING'
         assert values(query(host,port,'api.concurrent.test'))=={'192.0.2.1'}
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            waiting=executor.submit(api.tag_resource,ResourceARN=ns['Arn'],Tags=[{'Key':'waiting','Value':'admitted'}])
+            try:
+                other=api.create_http_namespace(Name='unrelated');operation(api,other)
+                time.sleep(.2);assert not waiting.done()
+            finally:release.set()
+            operation(api,result);waiting.result(timeout=5)
+        assert api.list_tags_for_resource(ResourceARN=ns['Arn'])['Tags']==[{'Key':'waiting','Value':'admitted'}]
         error('ResourceInUse',api.delete_service,Id=service['Id'])
-        error('ResourceInUse',api.tag_resource,ResourceARN=ns['Arn'],Tags=[{'Key':'blocked','Value':'pending'}])
-        other=api.create_http_namespace(Name='unrelated');operation(api,other)
-        release.set();operation(api,result)
-    api.tag_resource(ResourceARN=ns['Arn'],Tags=[{'Key':'after','Value':'committed'}])
-    assert api.list_tags_for_resource(ResourceARN=ns['Arn'])['Tags']==[{'Key':'after','Value':'committed'}]
+    api.tag_resource(ResourceARN=ns['Arn'],Tags=[{'Key':'waiting','Value':'committed'}])
+    assert api.list_tags_for_resource(ResourceARN=ns['Arn'])['Tags']==[{'Key':'waiting','Value':'committed'}]
 
 
 def test_failed_replacement_restores_attributes_and_revision(independent):
@@ -381,3 +385,18 @@ def test_launcher_wires_independent_cloudmap_route53_and_ec2_without_docker(tmp_
         ec2.delete_vpc(VpcId=vpc)
     finally:
         process.terminate();process.wait(timeout=30)
+
+
+def test_admission_wait_is_bounded_during_dependency_outage(independent,services,tmp_path):
+    api,_,_,_,database,_,_,_=independent
+    ns=namespace(api,'bounded.test')
+    service=api.create_service(Name='api',NamespaceId=ns['Id'],DnsConfig={'DnsRecords':[{'Type':'A','TTL':30}]})['Service']
+    publish(tmp_path,{'servicediscovery':services.endpoints['servicediscovery']})
+    accepted=api.register_instance(ServiceId=service['Id'],InstanceId='one',Attributes={'AWS_INSTANCE_IPV4':'192.0.2.1'})
+    start=time.monotonic()
+    error('ResourceInUse',api.register_instance,ServiceId=service['Id'],InstanceId='two',Attributes={'AWS_INSTANCE_IPV4':'192.0.2.2'})
+    assert 19<=time.monotonic()-start<30
+    assert api.get_operation(OperationId=accepted['OperationId'])['Operation']['Status']=='PENDING'
+    assert [i['Id'] for i in api.list_instances(ServiceId=service['Id'])['Instances']]==['one']
+    with sqlite3.connect(database) as db:
+        assert db.execute('SELECT count(*) FROM discovery_dns_jobs').fetchone()[0]==1

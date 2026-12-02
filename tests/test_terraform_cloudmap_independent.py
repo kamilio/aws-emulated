@@ -18,7 +18,18 @@ def test_cloudmap_independent_terraform_lifecycle(independent,services,tmp_path,
     monkeypatch.setenv('TMPDIR',str(temporary))
     work=tmp_path/'terraform'
     shutil.copytree('tests/terraform/servicediscovery',work,ignore=shutil.ignore_patterns('.terraform','terraform.tfstate*'))
-    config=work/'main.tf';config.write_text(config.read_text().replace('= 6.70.0','= '+version))
+    config=work/'main.tf'
+    config.write_text(config.read_text().replace('= 6.70.0','= '+version)+'''
+resource "aws_service_discovery_instance" "parallel" {
+  count       = 3
+  instance_id = "parallel-${count.index}"
+  service_id  = aws_service_discovery_service.private.id
+  attributes = {
+    AWS_INSTANCE_IPV4 = "192.0.2.${30 + count.index}"
+    revision         = var.revision
+  }
+}
+''')
     lock='tests/terraform/route53-private/.terraform.lock.hcl' if version=='6.74.0' else 'tests/terraform/provider-compatibility/5.100.0.lock.hcl'
     shutil.copyfile(lock,work/'.terraform.lock.hcl')
     terraform=str(Path('.tools/terraform').resolve())
@@ -32,7 +43,7 @@ def test_cloudmap_independent_terraform_lifecycle(independent,services,tmp_path,
     first=output()
     def check(address,ttl):
         answer=query(host,port,'api.terraform.internal',tcp=True)
-        assert values(answer)=={address} and answer.answer[0].ttl==ttl
+        assert values(answer)=={address,'192.0.2.30','192.0.2.31','192.0.2.32'} and answer.answer[0].ttl==ttl
         assert values(query(host,port,'db.terraform.example.test','SRV'))=={'1 1 5432 db-one.db.terraform.example.test.'}
     check('192.0.2.10',60)
     assert 'No changes' in run('plan','-detailed-exitcode')
@@ -41,6 +52,10 @@ def test_cloudmap_independent_terraform_lifecycle(independent,services,tmp_path,
         for resource,identifier in [(resource,first['namespaces'][kind]+(':'+first['vpc'] if kind=='private' else '')),('aws_service_discovery_service.'+kind,first['services'][kind]),('aws_service_discovery_instance.'+kind,first['services'][kind]+'/'+first['instances'][kind])]:
             subprocess.run([terraform,'state','rm',resource],cwd=work,capture_output=True,check=True)
             run('import',resource,identifier)
+    for index in range(3):
+        resource=f'aws_service_discovery_instance.parallel[{index}]'
+        subprocess.run([terraform,'state','rm',resource],cwd=work,capture_output=True,check=True)
+        run('import',resource,first['services']['private']+f'/parallel-{index}')
     assert 'No changes' in run('plan','-detailed-exitcode')
     variables+=['-var=revision=two','-var=ttl=120','-var=address=192.0.2.20']
     run('apply','-auto-approve');check('192.0.2.20',120)

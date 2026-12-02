@@ -1,5 +1,7 @@
 use super::*;
 
+pub(super) const PENDING: &str = "A DNS operation is still pending for this namespace";
+
 pub(crate) fn migrate(db: &Connection) -> Result<(), Error> {
     let linked: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_foreign_key_list('discovery_namespaces') WHERE \"table\"='route53_zones')",[],|r|r.get(0))?;
     if linked {
@@ -106,10 +108,7 @@ pub(super) fn before(
         [nid],
         |r| r.get::<_, bool>(0),
     )? {
-        return Err(Error::new(
-            "ResourceInUse",
-            "A DNS operation is still pending for this namespace",
-        ));
+        return Err(Error::new("ResourceInUse", PENDING));
     }
     if !matches!(
         action,
@@ -393,7 +392,11 @@ pub async fn deliver(
 #[cfg(all(test, not(feature = "route53"), not(feature = "discovery")))]
 #[test]
 fn bare_library_keeps_http_available_without_accepting_undeliverable_dns() {
-    let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+    let directory = std::env::current_dir()
+        .unwrap()
+        .join(".work")
+        .join(format!("cloudmap-bare-{}", uuid::Uuid::new_v4()));
+    let store = Store::open(&directory.join("state.sqlite")).unwrap();
     let ctx = Context::from_request(&Default::default(), &"/".parse().unwrap(), "");
     let http = super::handle(&store, &ctx, "CreateHttpNamespace", &json!({"Name":"http"})).unwrap();
     let result = super::handle(
@@ -426,4 +429,6 @@ fn bare_library_keeps_http_available_without_accepting_undeliverable_dns() {
             .unwrap(),
         0
     );
+    drop(store);
+    std::fs::remove_dir_all(directory).unwrap();
 }
