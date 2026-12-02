@@ -114,14 +114,25 @@ impl Tasks {
         ip: &str,
         port: u16,
     ) -> Result<Option<String>, Error> {
+        self.forward_selected(ctx,vpc,ip,port,None)
+    }
+    /// Resolve only the named task; an address reused by another task cannot match.
+    pub fn resolve_load_balancer_target(self: &Arc<Self>, ctx: &Context, input: &Value) -> Result<Value,Error> {
+        let task=required(input,"task")?;
+        let port=input["port"].as_u64().filter(|p|*p>0 && *p<=65535).ok_or_else(||invalid("Invalid target port"))? as u16;
+        let address=self.forward_selected(ctx,required(input,"vpc")?,required(input,"ip")?,port,Some(task))?
+            .ok_or_else(||Error::new("InvalidTarget","ECS task target is unavailable"))?;
+        Ok(json!({"task":task,"address":address}))
+    }
+    fn forward_selected(self: &Arc<Self>,ctx:&Context,vpc:&str,ip:&str,port:u16,task:Option<&str>)->Result<Option<String>,Error>{
         let mut listeners = self
             .forwarders
             .0
             .lock()
             .map_err(|_| Error::internal("ECS forwarders are poisoned"))?;
         let row: Option<(String, String)> = self.store.lock()?.query_row(
-            "SELECT arn,internal FROM ecs_tasks WHERE account=?1 AND region=?2 AND json_extract(internal,'$.network.vpc')=?3 AND json_extract(internal,'$.network.privateIp')=?4 AND json_extract(internal,'$.cleaned')=0 AND json_extract(document,'$.lastStatus') IN ('RUNNING','DEACTIVATING','STOPPING') AND (json_array_length(internal,'$.loadBalancers')>0 OR json_extract(internal,'$.serviceRegistries[0].port') IS NOT NULL OR json_extract(internal,'$.serviceRegistries[0].containerPort') IS NOT NULL)",
-            params![ctx.account,ctx.region,vpc,ip], |r| Ok((r.get(0)?,r.get(1)?))).optional()?;
+            "SELECT arn,internal FROM ecs_tasks WHERE account=?1 AND region=?2 AND (?5 IS NULL OR arn=?5) AND json_extract(internal,'$.network.vpc')=?3 AND json_extract(internal,'$.network.privateIp')=?4 AND json_extract(internal,'$.cleaned')=0 AND json_extract(document,'$.lastStatus') IN ('RUNNING','DEACTIVATING','STOPPING') AND (json_array_length(internal,'$.loadBalancers')>0 OR json_extract(internal,'$.serviceRegistries[0].port') IS NOT NULL OR json_extract(internal,'$.serviceRegistries[0].containerPort') IS NOT NULL)",
+            params![ctx.account,ctx.region,vpc,ip,task], |r| Ok((r.get(0)?,r.get(1)?))).optional()?;
         let Some((arn, internal)) = row else {
             return Ok(None);
         };

@@ -1936,6 +1936,10 @@ async fn dispatch(
         "AwsEmulatedAcm" => aws_mock::acm::service_load_balancer(&app.store, &context, &request.action, &request.input),
         #[cfg(feature = "elbv2")]
         "AwsEmulatedElbv2" if matches!(request.action.as_str(), "AcquireAutoScalingTargets" | "GetAutoScalingTargets" | "SyncAutoScalingTargets" | "ReleaseAutoScalingTargets") => elbv2::autoscaling::handle(&app, &context, &request.action, &request.input).await,
+        #[cfg(feature = "ecs")]
+        "AwsEmulatedEcs" if request.action == "ResolveLoadBalancerTarget" => app.tasks.resolve_load_balancer_target(&context, &request.input),
+        #[cfg(feature = "elbv2")]
+        "AwsEmulatedElbv2" if matches!(request.action.as_str(), "AcquireEcsTargets" | "GetEcsTargets" | "ReleaseEcsTargets" | "RegisterEcsTaskTargets" | "GetEcsTaskTargets" | "ReleaseEcsTaskTargets") => elbv2::ecs::handle(&app, &context, &request.action, &request.input),
         #[cfg(feature = "elbv2")]
         "AwsEmulatedElbv2" if request.action == "GetGatewayListener" => aws_mock::elbv2_catalog::gateway_listener_discovered(&app.store, &context, &request.input, app.services.as_ref()).await,
         #[cfg(feature = "ec2")]

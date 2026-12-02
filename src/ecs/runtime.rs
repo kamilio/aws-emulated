@@ -255,6 +255,8 @@ impl Tasks {
                 secrets::validate_sources(tx, &definition, self.discovery_enabled())?;
                 credentials::validate_source(tx, &definition, self.discovery_enabled())?;
                 let mut service_balancers = json!([]);
+                let mut balancer_source = json!("local");
+                let mut balancer_token = Value::Null;
                 let mut service_registries = json!([]);
                 if service {
                     let service_name = required(input, "group")?
@@ -265,16 +267,18 @@ impl Tasks {
                         cluster_arn.replacen(":cluster/", ":service/", 1),
                         service_name
                     );
-                    let doc: Option<String> = tx
+                    let doc: Option<(String,String)> = tx
                         .query_row(
-                            "SELECT document FROM ecs_services WHERE arn=?1",
+                            "SELECT document,internal FROM ecs_services WHERE arn=?1",
                             [&service_arn],
-                            |r| r.get(0),
+                            |r| Ok((r.get(0)?,r.get(1)?)),
                         )
                         .optional()?;
-                    let doc: Value = serde_json::from_str(
-                        &doc.ok_or_else(|| invalid("Service no longer exists"))?,
-                    )?;
+                    let (doc,private)=doc.ok_or_else(||invalid("Service no longer exists"))?;
+                    let doc:Value=serde_json::from_str(&doc)?;
+                    let private:Value=serde_json::from_str(&private)?;
+                    balancer_source=json!(private["balancerSource"].as_str().unwrap_or("local"));
+                    balancer_token=private["balancerToken"].clone();
                     service_balancers = doc["loadBalancers"].clone();
                     service_registries = doc["serviceRegistries"].clone();
                     if doc["status"] != "ACTIVE"
@@ -372,7 +376,7 @@ impl Tasks {
                             task_tags.push(json!({"key":"aws:ecs:serviceName","value":name}));
                         }
                     }
-                    let mut internal = json!({"definition":definition,"names":names,"cleaned":false,"loadBalancers":service_balancers,"serviceRegistries":service_registries});
+                    let mut internal = json!({"balancerSource":balancer_source,"balancerToken":balancer_token,"definition":definition,"names":names,"cleaned":false,"loadBalancers":service_balancers,"serviceRegistries":service_registries});
                     if let Some(service) = &service_arn {
                         internal["serviceArn"] = json!(service);
                     }
@@ -606,6 +610,11 @@ impl Tasks {
         credentials::release_stopped(self).await?;
         #[cfg(feature = "discovery")]
         network::recover(self).await?;
+        #[cfg(feature = "discovery")]
+        {
+            balancers::discovered::recover(self).await?;
+            balancers::discovered::refresh(self).await?;
+        }
         services::reconcile(self).await?;
         definitions::purge(&*self.store.lock()?)?;
         let rows = {
@@ -634,6 +643,7 @@ impl Tasks {
         let names: Vec<String> = serde_json::from_value(internal["names"].clone())?;
         let pending = task["lastStatus"] == "PENDING";
         if balancers::configured(&internal)
+            && !balancers::remote(&internal)
             && !cfg!(feature = "elbv2")
             && task["desiredStatus"] == "RUNNING"
         {
@@ -964,6 +974,9 @@ impl Tasks {
                 tracing::warn!(%arn,%error,"ECS shutdown DNS helper will retry");
             }
         }
+        #[cfg(feature = "discovery")]
+        let draining = balancers::discovered::drain(self, &task, &internal).await?;
+        #[cfg(not(feature = "discovery"))]
         let draining = balancers::drain(self, &task, &internal)?;
         let stopping = task["desiredStatus"] == "STOPPED" && !draining;
         for &index in order.iter().rev() {
@@ -1111,6 +1124,10 @@ impl Tasks {
                 save_task(&tx, &task)?;
             }
             tx.commit()?;
+        }
+        #[cfg(feature = "discovery")]
+        if let Err(error)=balancers::discovered::register(self,&task,&internal).await {
+            tracing::warn!(%arn,%error,"ECS target registration will retry");
         }
         for ((name, state), container) in names.iter().zip(&states).zip(definitions) {
             if let Some(value) = state

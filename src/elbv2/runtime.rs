@@ -232,6 +232,9 @@ pub(super) async fn address(
     target: &Value,
     port: u16,
 ) -> Result<String, Error> {
+    if let Some(address) = super::ecs::address(app, ctx, group, target, port).await? {
+        return Ok(address);
+    }
     if let Some(address) = super::network_catalog::address(app, ctx, group, target, port).await? {
         return Ok(address);
     }
@@ -673,10 +676,7 @@ async fn serve(
                     .await
                     .map_err(|error| {
                         if error.code == "EcsTargetModuleUnavailable" {
-                            failure(
-                                StatusCode::SERVICE_UNAVAILABLE,
-                                "ECS module is required to reach this target",
-                            )
+                            failure(StatusCode::SERVICE_UNAVAILABLE, &error.message)
                         } else {
                             failure(StatusCode::BAD_GATEWAY, "Target instance is unavailable")
                         }

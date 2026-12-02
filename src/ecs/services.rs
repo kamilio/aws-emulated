@@ -9,6 +9,7 @@ pub(crate) fn handle(
     zones: &[Value],
     discovered: bool,
     network: Option<&Value>,
+    balancers: Option<&Value>,
 ) -> Result<Value, Error> {
     let selected = input
         .get("cluster")
@@ -79,7 +80,8 @@ pub(crate) fn handle(
             secrets::validate_sources(db, &definition, discovered)?;
             credentials::validate_source(db, &definition, discovered)?;
             let network = network::checked(db, &definition, network)?;
-            balancers::validate(db, ctx, &doc, &definition, network)?;
+            let balancer_binding = json!({"balancerSource":balancers::source(db,None)?});
+            let balancer_token = balancers::validate(db, ctx, &doc, &definition, network, &balancer_binding, balancers)?;
             discovery::validate(db, ctx, &doc, &definition, zones, true, network)?;
             if definition["networkMode"] == "awsvpc" {
                 network::resources(db, ctx, &request(&doc), network)?;
@@ -88,7 +90,7 @@ pub(crate) fn handle(
                 doc["tags"] = tags(value)?;
             }
             deploy(&mut doc);
-            let internal = json!({"scalingLifetime":uuid::Uuid::new_v4().to_string(),"scalingRevision":uuid::Uuid::new_v4().to_string(),"createParameters":parameters,"pending":null,"retryAt":0,"endpoint":ctx.endpoint});
+            let internal = json!({"balancerSource":balancer_binding["balancerSource"],"balancerToken":balancer_token,"scalingLifetime":uuid::Uuid::new_v4().to_string(),"scalingRevision":uuid::Uuid::new_v4().to_string(),"createParameters":parameters,"pending":null,"retryAt":0,"endpoint":ctx.endpoint});
             // A recreated service must not inherit the previous lifetime's metric destination.
             metrics::remove(db, ctx, &service_arn)?;
             save(db, ctx, &doc, &internal)?;
@@ -169,7 +171,8 @@ pub(crate) fn handle(
             credentials::validate_source(db, &definition, discovered)?;
             if action != "ScaleService" {
                 let network = network::checked(db, &definition, network)?;
-                balancers::validate(db, ctx, &doc, &definition, network)?;
+                let token = balancers::validate(db, ctx, &doc, &definition, network, &internal, balancers)?;
+                internal["balancerToken"] = json!(token);
                 discovery::validate(db, ctx, &doc, &definition, zones, true, network)?;
                 if definition["networkMode"] == "awsvpc" {
                     network::resources(db, ctx, &request(&doc), network)?;
@@ -474,6 +477,7 @@ async fn reconcile_one(tasks: &Tasks, ctx: &Context, cluster: &str, arn: &str) -
         let tx = db.transaction()?;
         let (mut doc, mut internal) = load(&tx, ctx, cluster, arn)?;
         if !cfg!(feature = "elbv2")
+            && !balancers::remote(&internal)
             && balancers::configured(&doc)
             && doc["status"] == "ACTIVE"
             && doc["desiredCount"].as_u64().unwrap_or(0) > 0

@@ -449,6 +449,7 @@ fn local_scale(
         &[],
         true, // Task admission checks discovery before starting new containers.
         None,
+        None,
     )?;
     activity(
         db,

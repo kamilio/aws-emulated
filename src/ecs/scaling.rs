@@ -131,6 +131,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
             &[],
             true, // Task admission checks discovery before starting new containers.
             None,
+            None,
         )?;
         read(&tx, ctx, input)
     })();

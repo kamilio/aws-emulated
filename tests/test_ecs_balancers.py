@@ -241,7 +241,8 @@ def test_service_requires_both_container_and_target_health_and_honors_grace(runt
 
 
 def test_service_targets_survive_module_removal_and_ecs_only_can_drain_and_clean(runtime, emulator):
-    ecs_binary, s3_binary = os.environ.get('AWS_MOCK_ECS_ONLY_BINARY'), os.environ.get('AWS_MOCK_S3_BINARY')
+    ecs_logs = os.environ.get('AWS_MOCK_ECS_NO_ELBV2_LOGS_BINARY')
+    ecs_binary, s3_binary = ecs_logs or os.environ.get('AWS_MOCK_ECS_ONLY_BINARY'), os.environ.get('AWS_MOCK_S3_BINARY')
     if not ecs_binary or not s3_binary: pytest.skip('Set ECS-only and S3-only executables')
     process, endpoint, database, owner = runtime
     state = setup(endpoint)
@@ -253,7 +254,7 @@ def test_service_targets_survive_module_removal_and_ecs_only_can_drain_and_clean
     assert json.loads(docker('inspect', native))[0]['State']['Running']
     process.kill(); process.wait(timeout=15)
     process, _, _ = emulator(executable=ecs_binary)
-    assert requests.get(endpoint+'/health',timeout=5).json()['services'] == {'ecs':'running'}
+    assert requests.get(endpoint+'/health',timeout=5).json()['services'] == ({'ecs':'running','logs':'running'} if ecs_logs else {'ecs':'running'})
     assert tasks(api)[0]['containers'][0]['runtimeId'] == native
     api.delete_service(cluster='app',service='web',force=True)
     settled(api,inactive=True)

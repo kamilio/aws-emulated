@@ -1012,7 +1012,8 @@ pub(super) fn handle(
                 let ecs_attached = ecs_table && (tx.query_row("SELECT EXISTS(SELECT 1 FROM ecs_services s, json_each(s.document,'$.loadBalancers') b WHERE s.account=?1 AND s.region=?2 AND json_extract(s.document,'$.status')!='INACTIVE' AND json_extract(b.value,'$.targetGroupArn')=?3)",params![ctx.account,ctx.region,id],|r|r.get::<_,bool>(0))?
                     || tx.query_row("SELECT EXISTS(SELECT 1 FROM ecs_tasks t, json_each(t.internal,'$.loadBalancers') b WHERE t.account=?1 AND t.region=?2 AND json_extract(t.internal,'$.cleaned')=0 AND json_extract(b.value,'$.targetGroupArn')=?3)",params![ctx.account,ctx.region,id],|r|r.get::<_,bool>(0))?);
                 let remote_asg_attached = tx.query_row("SELECT EXISTS(SELECT 1 FROM elbv2_autoscaling_references r, json_each(r.request,'$.groups') g WHERE r.account=?1 AND r.region=?2 AND r.released=0 AND g.value=?3)",params![ctx.account,ctx.region,id],|r|r.get::<_,bool>(0))?;
-                if asg_attached || remote_asg_attached || ecs_attached || !associations(&tx, ctx, id)?.is_empty() {
+                let remote_ecs_attached = tx.query_row("SELECT EXISTS(SELECT 1 FROM elbv2_ecs_references r, json_each(r.request,'$.groups') g WHERE r.account=?1 AND r.region=?2 AND r.released=0 AND g.value=?3)",params![ctx.account,ctx.region,id],|r|r.get::<_,bool>(0))?;
+                if asg_attached || remote_asg_attached || ecs_attached || remote_ecs_attached || !associations(&tx, ctx, id)?.is_empty() {
                     return Err(Error::new(
                         "ResourceInUse",
                         "Target group is referenced by a listener, rule or service",

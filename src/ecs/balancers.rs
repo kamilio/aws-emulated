@@ -1,5 +1,22 @@
 use super::*;
 use crate::elbv2_catalog as catalog;
+#[cfg(feature = "discovery")]
+pub(super) mod discovered;
+
+pub(super) fn remote(internal: &Value) -> bool {
+    internal["balancerSource"] == "elbv2"
+}
+pub(super) fn source(db: &Connection, saved: Option<&Value>) -> Result<String, Error> {
+    if let Some(saved) = saved {
+        return Ok(saved["balancerSource"].as_str().unwrap_or("local").into());
+    }
+    let local: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='elbv2_resources')",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(if local { "local" } else { "elbv2" }.into())
+}
 
 pub(super) const FAILED: &str = "Task failed load balancer health checks";
 pub(super) fn configured(value: &Value) -> bool {
@@ -13,15 +30,17 @@ pub(super) fn validate(
     service: &Value,
     definition: &Value,
     network: Option<&Value>,
-) -> Result<(), Error> {
+    binding: &Value,
+    checked: Option<&Value>,
+) -> Result<Option<String>, Error> {
     let bindings = service["loadBalancers"]
         .as_array()
         .filter(|v| v.len() <= 5)
         .ok_or_else(|| invalid("Specify at most five service load balancers"))?;
     if bindings.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
-    if !cfg!(feature = "elbv2") {
+    if !remote(binding) && !cfg!(feature = "elbv2") {
         return Err(Error::unsupported(
             "ECS load balancers require the ELBv2 module",
         ));
@@ -32,6 +51,25 @@ pub(super) fn validate(
         ));
     }
     let subnets = network::resources(db, ctx, service, network)?;
+    let checked = if remote(binding) {
+        Some(
+            checked
+                .filter(|v| {
+                    v["bindings"] == service["loadBalancers"]
+                        && v["definition"] == definition["taskDefinitionArn"]
+                        && v["networkConfiguration"] == service["networkConfiguration"]
+                        && v["lifetime"] == binding["scalingLifetime"]
+                })
+                .ok_or_else(|| {
+                    Error::new(
+                        "ConflictException",
+                        "ECS load balancer configuration changed or requires discovered validation",
+                    )
+                })?,
+        )
+    } else {
+        None
+    };
     let mut groups = BTreeSet::new();
     for binding in bindings {
         if !binding.is_object()
@@ -50,14 +88,26 @@ pub(super) fn validate(
         if !groups.insert(arn) {
             return Err(invalid("Duplicate target group"));
         }
-        let (group, _) =
-            catalog::load(db, ctx, "targetgroup", arn).map_err(|e| invalid(e.message))?;
+        let group = if let Some(checked) = checked {
+            checked["groups"][arn].clone()
+        } else {
+            catalog::load(db, ctx, "targetgroup", arn)
+                .map_err(|e| invalid(e.message))?
+                .0
+        };
         if group["TargetType"] != "ip" || group["VpcId"] != subnets[0]["vpcId"] {
             return Err(invalid(
                 "awsvpc services require an IP target group in the task VPC",
             ));
         }
-        if catalog::associations(db, ctx, arn)?.is_empty() {
+        if checked.map_or_else(
+            || catalog::associations(db, ctx, arn).map(|v| v.is_empty()),
+            |v| {
+                Ok(v["groups"][arn]["LoadBalancerArns"]
+                    .as_array()
+                    .is_none_or(Vec::is_empty))
+            },
+        )? {
             return Err(invalid("The target group has no associated load balancer"));
         }
         let name = required(binding, "containerName")?;
@@ -82,7 +132,9 @@ pub(super) fn validate(
             ));
         }
     }
-    Ok(())
+    checked
+        .map(|v| required(v, "token").map(str::to_owned))
+        .transpose()
 }
 fn context(task: &Value) -> Context {
     let arn = task["taskArn"].as_str().expect("task ARN");
@@ -98,7 +150,8 @@ fn request(binding: &Value, internal: &Value) -> Value {
     json!({"TargetGroupArn":binding["targetGroupArn"],"Targets":[{"Id":internal["network"]["privateIp"],"Port":binding["containerPort"].as_u64().expect("port").to_string()}]})
 }
 pub(super) fn register(db: &Connection, task: &Value, internal: &Value) -> Result<(), Error> {
-    if !configured(internal)
+    if remote(internal)
+        || !configured(internal)
         || task["lastStatus"] != "RUNNING"
         || task["desiredStatus"] != "RUNNING"
     {
@@ -117,6 +170,13 @@ pub(super) fn status(
 ) -> Result<Option<&'static str>, Error> {
     if !configured(internal) {
         return Ok(None);
+    }
+    if remote(internal) {
+        return Ok(Some(match internal["balancerHealth"].as_str() {
+            Some("HEALTHY") => "HEALTHY",
+            Some("UNHEALTHY") => "UNHEALTHY",
+            _ => "UNKNOWN",
+        }));
     }
     if !cfg!(feature = "elbv2") {
         return Ok(Some("UNKNOWN"));

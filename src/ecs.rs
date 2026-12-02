@@ -32,7 +32,7 @@ mod volumes;
 pub use runtime::Tasks;
 
 pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
-    handle_checked(store, ctx, action, input, &[], false, None)
+    handle_checked(store, ctx, action, input, &[], false, None, None)
 }
 #[cfg(feature = "discovery")]
 pub async fn handle_discovered(
@@ -44,7 +44,8 @@ pub async fn handle_discovered(
 ) -> Result<Value, Error> {
     let zones = discovery::check(store, ctx, action, input, services).await?;
     let network = network::check(store, ctx, action, input, services).await?;
-    handle_checked(store, ctx, action, input, &zones, services.is_some(), network.as_ref())
+    let balancers = balancers::discovered::check(store, ctx, action, input, network.as_ref(), services).await?;
+    handle_checked(store, ctx, action, input, &zones, services.is_some(), network.as_ref(), balancers.as_ref().map(|v| &v.checked))
 }
 fn handle_checked(
     store: &Store,
@@ -54,6 +55,7 @@ fn handle_checked(
     zones: &[Value],
     discovery: bool,
     network: Option<&Value>,
+    balancers: Option<&Value>,
 ) -> Result<Value, Error> {
     if !input.is_object() {
         return Err(invalid("Expected a JSON object"));
@@ -258,7 +260,7 @@ fn handle_checked(
         }
         "UpdateTaskProtection" | "GetTaskProtection" => protection::handle(&tx, ctx, action, input)?,
         "CreateService" | "DescribeServices" | "ListServices" | "UpdateService"
-        | "DeleteService" => services::handle(&tx, ctx, action, input, zones, discovery, network)?,
+        | "DeleteService" => services::handle(&tx, ctx, action, input, zones, discovery, network, balancers)?,
         "ListServiceDeployments" | "DescribeServiceDeployments" | "DescribeServiceRevisions" => {
             deployments::handle(&tx, ctx, action, input)?
         }

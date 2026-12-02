@@ -5,6 +5,8 @@ use std::{
 };
 
 pub struct Store {
+    #[cfg(all(feature = "ecs", feature = "discovery"))]
+    pub(crate) ecs_balancers: tokio::sync::Mutex<()>,
     #[cfg(feature = "autoscaling")]
     pub autoscaling_targets: tokio::sync::Mutex<()>,
     #[cfg(feature = "kinesis")]
@@ -149,7 +151,7 @@ impl Store {
             if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('ecs_task_definitions') WHERE name='network_source')", [], |r|r.get::<_,bool>(0))? {
                 connection.execute("ALTER TABLE ecs_task_definitions ADD COLUMN network_source TEXT NOT NULL DEFAULT 'local'", [])?;
             }
-            connection.execute_batch("CREATE TABLE IF NOT EXISTS ecs_network_requests(task TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,released INTEGER NOT NULL DEFAULT 0);")?;
+            connection.execute_batch("CREATE TABLE IF NOT EXISTS ecs_network_requests(task TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,released INTEGER NOT NULL DEFAULT 0);CREATE TABLE IF NOT EXISTS ecs_balancer_requests(token TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,owner TEXT NOT NULL,request TEXT NOT NULL);")?;
         }
 
         #[cfg(feature = "firehose")]
@@ -247,6 +249,8 @@ impl Store {
             CREATE TABLE IF NOT EXISTS acm_requests (account TEXT NOT NULL,region TEXT NOT NULL,token TEXT NOT NULL,fingerprint TEXT NOT NULL,arn TEXT NOT NULL,expires INTEGER NOT NULL,PRIMARY KEY(account,region,token,fingerprint),FOREIGN KEY(account,region,arn) REFERENCES acm_certificates(account,region,arn) ON DELETE CASCADE);")?;
         #[cfg(feature = "elbv2")]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS elbv2_autoscaling_references(account TEXT NOT NULL,region TEXT NOT NULL,token TEXT NOT NULL,owner TEXT NOT NULL,request TEXT NOT NULL,released INTEGER NOT NULL,PRIMARY KEY(account,region,token));
+        CREATE TABLE IF NOT EXISTS elbv2_ecs_references(account TEXT NOT NULL,region TEXT NOT NULL,token TEXT NOT NULL,owner TEXT NOT NULL,request TEXT NOT NULL,released INTEGER NOT NULL,PRIMARY KEY(account,region,token));
+        CREATE TABLE IF NOT EXISTS elbv2_ecs_tasks(account TEXT NOT NULL,region TEXT NOT NULL,task TEXT NOT NULL,request TEXT NOT NULL,targets TEXT NOT NULL,released INTEGER NOT NULL,PRIMARY KEY(account,region,task));
         CREATE TABLE IF NOT EXISTS elbv2_autoscaling_updates(account TEXT NOT NULL,region TEXT NOT NULL,owner TEXT NOT NULL,revision INTEGER NOT NULL,request TEXT NOT NULL,response TEXT NOT NULL,targets TEXT NOT NULL,PRIMARY KEY(account,region,owner));
         CREATE TABLE IF NOT EXISTS elbv2_certificates(token TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,owner TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS elbv2_networks(token TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,owner TEXT NOT NULL);
@@ -1725,6 +1729,8 @@ impl Store {
         }
 
         Ok(Self {
+            #[cfg(all(feature = "ecs", feature = "discovery"))]
+            ecs_balancers: tokio::sync::Mutex::new(()),
             #[cfg(feature = "kinesis")]
             kinesis_shutting_down: std::sync::atomic::AtomicBool::new(false),
             #[cfg(all(feature = "apigatewayv2", feature = "discovery"))]

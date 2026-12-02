@@ -1,4 +1,5 @@
 pub(crate) mod autoscaling;
+pub(crate) mod ecs;
 mod control;
 mod forwarding;
 #[cfg(feature = "autoscaling")]
