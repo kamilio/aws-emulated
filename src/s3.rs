@@ -238,7 +238,7 @@ fn dispatch(
             } else {
                 &location
             };
-            let mut configuration = json!({});
+            let mut configuration = json!({"identity":uuid::Uuid::new_v4().to_string()});
             if !body.is_empty() {
                 let document = xml(body)?;
                 if document.descendants().any(|n| n.has_tag_name("Tags")) {

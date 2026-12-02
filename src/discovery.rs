@@ -151,6 +151,68 @@ impl Discovery {
         Ok(body)
     }
 
+    /// Validate a Lambda destination, or durably enqueue an asynchronous invocation.
+    #[cfg(all(feature = "s3", not(feature = "lambda")))]
+    pub(crate) async fn lambda(
+        &self,
+        ctx: &Context,
+        arn: &str,
+        document: Option<&str>,
+    ) -> Result<(), Error> {
+        let mut builder = self.request(ctx, "lambda")?;
+        if let Some(document) = document {
+            builder = builder
+                .header("x-amz-invocation-type", "Event")
+                .header("content-type", "application/json")
+                .body(document.to_owned());
+        }
+        let mut request = builder
+            .build()
+            .map_err(|error| Error::internal(error.to_string()))?;
+        let (operation, expected) = if document.is_some() {
+            ("invocations", reqwest::StatusCode::ACCEPTED)
+        } else {
+            *request.method_mut() = reqwest::Method::GET;
+            ("configuration", reqwest::StatusCode::OK)
+        };
+        request
+            .url_mut()
+            .path_segments_mut()
+            .map_err(|_| Error::internal("Invalid Lambda endpoint"))?
+            .clear()
+            .extend(["2015-03-31", "functions", arn, operation]);
+        let response = self
+            .client
+            .execute(request)
+            .await
+            .map_err(|error| Error::internal(format!("Calling local lambda: {error}")))?;
+        let status = response.status();
+        if status == expected {
+            return Ok(());
+        }
+        if status.is_success() {
+            return Err(Error::internal("Unexpected Lambda response status"));
+        }
+        let body: Value = response
+            .json()
+            .await
+            .map_err(|error| Error::internal(format!("Reading local lambda response: {error}")))?;
+        let mut error = Error::new(
+            body["__type"]
+                .as_str()
+                .unwrap_or("InternalError")
+                .rsplit('#')
+                .next()
+                .unwrap_or("InternalError"),
+            body["message"]
+                .as_str()
+                .or_else(|| body["Message"].as_str())
+                .unwrap_or("Local Lambda request failed"),
+        );
+        error.status = status;
+        Err(error)
+    }
+
     #[cfg(any(feature = "s3", feature = "sns"))]
     pub(crate) async fn queue(&self, arn: &str) -> Result<(Context, String), Error> {
         let parts: Vec<_> = arn.split(':').collect();

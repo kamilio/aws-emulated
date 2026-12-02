@@ -54,9 +54,9 @@ pub async fn handle(
         Ok(prepared) => prepared,
         Err(error) => return error_response(error),
     };
-    let failed = |error| {
+    let failed = |error, headers: &HeaderMap| {
         let mut response = error_response(error);
-        match cors::apply(&config, method, &headers, &mut response) {
+        match cors::apply(&config, method, headers, &mut response) {
             Ok(()) => response,
             Err(error) => error_response(error),
         }
@@ -65,18 +65,21 @@ pub async fn handle(
         .and_then(|(targets, _)| Ok((targets, notifications::skip_validation(&headers)?)));
     let (targets, skip) = match parsed {
         Ok(parsed) => parsed,
-        Err(error) => return failed(error),
+        Err(error) => return failed(error, &headers),
     };
     if !skip {
         let validation = async {
             // Resolve every destination before sending any test messages. A missing
             // second queue must not alter the bucket or send a test to the first.
             for target in &targets {
-                validate(services, &ctx, &target.arn).await?;
+                validate(store, services, &ctx, &target.arn).await?;
             }
             let test = json!({"Service":"Amazon S3","Event":"s3:TestEvent","Time":timestamp(now()),"Bucket":bucket,"RequestId":uuid::Uuid::new_v4().to_string(),"HostId":"local"}).to_string();
             for target in &targets {
-                send(services, &ctx, &target.arn, &test).await?;
+                // AWS validates a Lambda destination without executing user code.
+                if destination(&ctx, &target.arn)? != "lambda" {
+                    send(store, services, &ctx, &target.arn, &test).await?;
+                }
             }
             Ok::<_, Error>(())
         }.await;
@@ -86,27 +89,51 @@ pub async fn handle(
             } else {
                 invalid("Unable to validate the destination configuration")
             };
-            return failed(error);
+            return failed(error, &headers);
         }
     }
-    // Re-read bucket ownership and configuration inside the normal transaction,
-    // preserving concurrent changes to tags, policies and other bucket settings.
+    // Re-read ownership, identity and settings in the committing transaction.
+    // A deleted/recreated bucket must not inherit this request's configuration.
+    // Legacy buckets have no identity; new creations always receive a fresh one.
     headers.insert(
         "x-amz-skip-destination-validation",
         "true".parse().expect("header"),
     );
-    dispatch(store, &ctx, method, uri, &headers, &body).unwrap_or_else(error_response)
+    let result = (|| {
+        let mut db = store.lock()?;
+        let tx = db.transaction()?;
+        let (region, current) = bucket_configuration(&tx, &ctx, bucket, &headers)?;
+        if current.get("identity") != config.get("identity") {
+            return Err(s3_error(
+                StatusCode::NOT_FOUND,
+                "NoSuchBucket",
+                "The original bucket no longer exists",
+            ));
+        }
+        let mut response = notifications::configuration(
+            &tx, &ctx, method, bucket, &region, &headers, &current, &body,
+        )?;
+        cors::apply(&current, method, &headers, &mut response)?;
+        tx.commit()?;
+        Ok(response)
+    })();
+    result.unwrap_or_else(|error| failed(error, &headers))
 }
 
 fn destination<'a>(ctx: &Context, arn: &'a str) -> Result<&'a str, Error> {
     let parts: Vec<_> = arn.split(':').collect();
-    if !matches!(parts.get(2), Some(&"sqs" | &"sns")) {
+    if !matches!(parts.get(2), Some(&"sqs" | &"sns" | &"lambda")) {
         return Err(Error::new(
             "ServiceDisabled",
-            "Remote notification delivery currently requires SQS or SNS",
+            "Remote notification delivery currently requires SQS, SNS or Lambda",
         ));
     }
-    if parts.len() != 6
+    let resource = if parts[2] == "lambda" {
+        matches!(parts.len(), 7 | 8) && parts[5] == "function" && !parts[6].is_empty()
+    } else {
+        parts.len() == 6 && !parts[5].is_empty()
+    };
+    if !resource
         || parts[0] != "arn"
         || parts[1] != ctx.partition()
         || parts[3] != ctx.region
@@ -117,8 +144,19 @@ fn destination<'a>(ctx: &Context, arn: &'a str) -> Result<&'a str, Error> {
     Ok(parts[2])
 }
 
-async fn validate(services: &Discovery, ctx: &Context, arn: &str) -> Result<(), Error> {
+async fn validate(
+    _store: &Store,
+    services: &Discovery,
+    ctx: &Context,
+    arn: &str,
+) -> Result<(), Error> {
     match destination(ctx, arn)? {
+        "lambda" => {
+            #[cfg(feature = "lambda")]
+            crate::lambda::validate_event_target(&*_store.lock()?, ctx, arn)?;
+            #[cfg(not(feature = "lambda"))]
+            services.lambda(ctx, arn, None).await?;
+        }
         "sqs" => {
             services.queue(arn).await?;
         }
@@ -140,8 +178,20 @@ async fn validate(services: &Discovery, ctx: &Context, arn: &str) -> Result<(), 
     Ok(())
 }
 
-async fn send(services: &Discovery, ctx: &Context, arn: &str, document: &str) -> Result<(), Error> {
+async fn send(
+    _store: &Store,
+    services: &Discovery,
+    ctx: &Context,
+    arn: &str,
+    document: &str,
+) -> Result<(), Error> {
     match destination(ctx, arn)? {
+        "lambda" => {
+            #[cfg(feature = "lambda")]
+            crate::lambda::enqueue_event(&*_store.lock()?, ctx, arn, document.as_bytes(), 0)?;
+            #[cfg(not(feature = "lambda"))]
+            services.lambda(ctx, arn, Some(document)).await?;
+        }
         "sqs" => {
             services
                 .send_queue(arn, &json!({"MessageBody":document}))
@@ -195,7 +245,7 @@ pub async fn deliver(store: &Store, services: &Discovery) -> Result<usize, Error
             identity: None,
             access_key: String::new(),
         };
-        let result = send(services, &ctx, &target, &document).await;
+        let result = send(store, services, &ctx, &target, &document).await;
         match result {
             Ok(()) => {
                 store
