@@ -1,5 +1,8 @@
 //! Persistent Application Auto Scaling for ECS services and MSK broker storage.
 mod kafka;
+mod capacity;
+#[cfg(feature="discovery")]
+pub use capacity::tick as tick_capacity;
 mod policies;
 #[cfg(feature = "cloudwatch")]
 pub(crate) use policies::execute_policy;
@@ -87,7 +90,7 @@ fn parts(resource: &str) -> Result<(&str, &str), Error> {
     Ok((fields[1], fields[2]))
 }
 #[cfg(feature = "ecs")]
-fn service(db: &Connection, ctx: &Context, resource: &str) -> Result<Value, Error> {
+fn local_service(db: &Connection, ctx: &Context, resource: &str) -> Result<Value, Error> {
     let (cluster, name) = parts(resource)?;
     let cluster = format!(
         "arn:{}:ecs:{}:{}:cluster/{cluster}",
@@ -108,8 +111,12 @@ fn service(db: &Connection, ctx: &Context, resource: &str) -> Result<Value, Erro
     Ok(document)
 }
 #[cfg(not(feature = "ecs"))]
-fn service(_db: &Connection, _ctx: &Context, _resource: &str) -> Result<Value, Error> {
+fn local_service(_db: &Connection, _ctx: &Context, _resource: &str) -> Result<Value, Error> {
     Err(Error::unsupported("ECS scaling requires the ECS module"))
+}
+fn service(db: &Connection,ctx: &Context,resource: &str) -> Result<Value,Error> {
+    if let Some(service)=capacity::service(db,ctx,resource)? {return Ok(service)};
+    local_service(db,ctx,resource)
 }
 fn load(db: &Connection, ctx: &Context, resource: &str) -> Result<Value, Error> {
     let value:Option<String>=db.query_row("SELECT document FROM application_scaling_targets WHERE account=?1 AND region=?2 AND resource=?3",params![ctx.account,ctx.region,resource],|r|r.get(0)).optional()?;
@@ -189,7 +196,7 @@ fn page(
 
 /// Handle the AWS JSON Application Auto Scaling API.
 pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
-    handle_bound(store, ctx, action, input, false)
+    handle_bound(store, ctx, action, input, false, None)
 }
 
 fn handle_bound(
@@ -198,6 +205,7 @@ fn handle_bound(
     action: &str,
     input: &Value,
     discovery: bool,
+    ecs: Option<&Value>,
 ) -> Result<Value, Error> {
     if !input.is_object() {
         return Err(invalid("Expected a JSON object"));
@@ -219,6 +227,8 @@ fn handle_bound(
             let is_kafka = namespace == "kafka";
             let desired = if is_kafka {
                 kafka::capacity(&tx, ctx, resource)?
+            } else if let Some(view)=ecs {
+                view["Service"]["desiredCount"].as_u64().ok_or_else(||Error::internal("Invalid ECS capacity"))?
             } else {
                 service(&tx, ctx, resource)?["desiredCount"]
                     .as_u64()
@@ -290,6 +300,10 @@ fn handle_bound(
                     "MaxCapacity cannot be smaller than the current MSK storage size",
                 ));
             }
+            tx.execute("INSERT INTO application_scaling_targets(account,region,resource,arn,document,tags) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(account,region,resource) DO UPDATE SET document=excluded.document,tags=excluded.tags",params![ctx.account,ctx.region,resource,required(&document,"ScalableTargetARN")?,document.to_string(),saved_tags.to_string()])?;
+            if let Some(view)=ecs {
+                capacity::bind(&tx,ctx,resource,required(&document,"ScalableTargetARN")?,exists,view)?;
+            }
             let bounded = desired.clamp(min, max);
             if desired != bounded {
                 let cause = "RegisterScalableTarget adjusted the service to its capacity bounds";
@@ -299,7 +313,7 @@ fn handle_bound(
                     scale(&tx, ctx, resource, bounded, cause)?;
                 }
             }
-            tx.execute("INSERT INTO application_scaling_targets(account,region,resource,arn,document,tags) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(account,region,resource) DO UPDATE SET document=excluded.document,tags=excluded.tags",params![ctx.account,ctx.region,resource,required(&document,"ScalableTargetARN")?,document.to_string(),saved_tags.to_string()])?;
+
             json!({"ScalableTargetARN":document["ScalableTargetARN"]})
         }
         "DeregisterScalableTarget" => {
@@ -308,6 +322,7 @@ fn handle_bound(
             validate_resource(required(input, "ServiceNamespace")?, resource)?;
             load(&tx, ctx, resource)?;
             policies::remove_target_actions(&tx, ctx, resource)?;
+            capacity::remove(&tx,ctx,resource)?;
             tx.execute("DELETE FROM application_scaling_targets WHERE account=?1 AND region=?2 AND resource=?3",params![ctx.account,ctx.region,resource])?;
             json!({})
         }
@@ -412,8 +427,13 @@ fn handle_bound(
     Ok(result)
 }
 
+fn scale(db: &Connection,ctx: &Context,resource: &str,desired: u64,cause: &str) -> Result<(),Error> {
+    if capacity::scale(db,ctx,resource,desired,cause)? {return Ok(())};
+    local_scale(db,ctx,resource,desired,cause)
+}
+
 #[cfg(feature = "ecs")]
-fn scale(
+fn local_scale(
     db: &Connection,
     ctx: &Context,
     resource: &str,
@@ -433,11 +453,11 @@ fn scale(
         ctx,
         resource,
         json!({"Description":format!("Setting desired count to {desired}."),"Cause":cause,"StatusCode":"Successful","StatusMessage":"ECS desired count updated"}),
-    )
+    ).map(|_| ())
 }
 
 #[cfg(not(feature = "ecs"))]
-fn scale(
+fn local_scale(
     _db: &Connection,
     _ctx: &Context,
     _resource: &str,
@@ -452,11 +472,12 @@ fn activity(
     ctx: &Context,
     resource: &str,
     mut document: Value,
-) -> Result<(), Error> {
+) -> Result<String, Error> {
     let id = uuid::Uuid::new_v4().to_string();
     let time = now();
     let (namespace, dimension) = resource_scope(resource);
     document.as_object_mut().expect("activity").extend(json!({"ActivityId":id,"ServiceNamespace":namespace,"ResourceId":resource,"ScalableDimension":dimension,"StartTime":time,"EndTime":time}).as_object().expect("fields").clone());
+    if document["StatusCode"]=="InProgress" {document.as_object_mut().expect("activity").remove("EndTime");}
     db.execute("INSERT INTO application_scaling_activities(id,account,region,resource,document) VALUES(?1,?2,?3,?4,?5)",params![id,ctx.account,ctx.region,resource,document.to_string()])?;
-    Ok(())
+    Ok(id)
 }

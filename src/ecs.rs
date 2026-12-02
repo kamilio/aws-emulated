@@ -7,6 +7,8 @@ use std::collections::BTreeSet;
 
 mod balancers;
 mod capacity;
+mod scaling;
+pub use scaling::handle as scaling_capacity;
 mod credentials;
 mod definitions;
 mod dependencies;

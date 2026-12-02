@@ -5,6 +5,10 @@ terraform {
   }
 }
 variable "endpoint" { type = string }
+variable "service_endpoints" {
+  type = map(string)
+  default = {}
+}
 variable "capacity" { default = 2 }
 variable "environment" { default = "development" }
 provider "aws" {
@@ -15,7 +19,7 @@ provider "aws" {
   skip_metadata_api_check     = true
   skip_requesting_account_id  = true
   endpoints {
-    applicationautoscaling = var.endpoint
+    applicationautoscaling = lookup(var.service_endpoints, "application-autoscaling", var.endpoint)
     ecs                    = var.endpoint
   }
   default_tags { tags = { ManagedBy = "Terraform" } }

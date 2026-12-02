@@ -36,14 +36,14 @@ def cw_rpc(s, operation, data, account='000000000000', region='us-east-1'):
 
 
 @contextmanager
-def cw_delay(s, services, operation='PutAutoScalingPolicyAlarms', *, before=False, lose=False, first_only=False):
+def cw_delay(s, services, operation='PutAutoScalingPolicyAlarms', *, before=False, lose=False, first_only=False, service='cloudwatch', resource=None):
     entered,release=threading.Event(),threading.Event()
-    destination=services.endpoints['cloudwatch'];calls=[]
+    destination=services.endpoints[service];calls=[]
     class Handler(BaseHTTPRequestHandler):
         def log_message(self,*args):pass
         def do_POST(self):
             data=self.rfile.read(int(self.headers['content-length']))
-            selected=self.headers.get('x-amz-target','').endswith(operation)
+            selected=self.headers.get('x-amz-target','').endswith(operation) and (resource is None or json.loads(data).get('ResourceId')==resource)
             if selected:
                 calls.append(json.loads(data))
                 selected = not first_only or len(calls)==1
@@ -56,7 +56,7 @@ def cw_delay(s, services, operation='PutAutoScalingPolicyAlarms', *, before=Fals
             except (BrokenPipeError,ConnectionResetError):pass
     server=ThreadingHTTPServer(('127.0.0.1',0),Handler)
     thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
-    publish(s.root,dict(services.endpoints,cloudwatch=f'http://127.0.0.1:{server.server_port}'))
+    publish(s.root,dict(services.endpoints,**{service:f'http://127.0.0.1:{server.server_port}'}))
     try:yield entered,release,calls
     finally:
         release.set();server.shutdown();server.server_close();thread.join(timeout=5)

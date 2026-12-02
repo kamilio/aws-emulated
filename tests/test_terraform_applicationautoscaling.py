@@ -1,4 +1,5 @@
 import os
+import json
 import shutil
 import subprocess
 from pathlib import Path
@@ -9,14 +10,24 @@ from test_ecs_services import settled
 from test_ecs_service_runtime import running
 from test_iam_service_linked import client
 from test_applicationautoscaling import SCOPE
+from test_discovered_logs import services
 
 pytestmark=pytest.mark.skipif(os.environ.get('AWS_MOCK_TEST_ECS')!='1',reason='Requires Docker and cached Python 3.11 Lambda image')
 
 
-def test_terraform_scalable_target_actual_capacity_import_tags_restart_and_destroy(runtime,emulator,tmp_path):
+@pytest.mark.parametrize('independent',[False,True],ids=['combined','independent'])
+@pytest.mark.parametrize('version',['6.74.0','5.100.0'])
+def test_terraform_scalable_target_actual_capacity_import_tags_restart_and_destroy(runtime,emulator,tmp_path,services,independent,version):
     process,endpoint,database,owner=runtime
-    ecs=client(endpoint,'ecs');api=client(endpoint,'application-autoscaling')
+    scaling_endpoint=endpoint
+    if independent:
+        services.endpoints['ecs']=endpoint
+        sp,scaling_endpoint,_=services('application-autoscaling')
+    ecs=client(endpoint,'ecs');api=client(scaling_endpoint,'application-autoscaling')
     work=tmp_path/'terraform';shutil.copytree('tests/terraform/applicationautoscaling',work)
+    main=work/'main.tf';main.write_text(main.read_text().replace('= 6.70.0','= '+version))
+    shutil.copyfile('tests/terraform/provider-compatibility/'+version+'.lock.hcl',work/'.terraform.lock.hcl')
+    if independent:(work/'endpoints.auto.tfvars.json').write_text(json.dumps({'service_endpoints':{'application-autoscaling':scaling_endpoint}}))
     terraform=str(Path('.tools/terraform').resolve())
     def run(*args):
         result=subprocess.run([terraform,args[0],'-input=false','-no-color',*args[1:]],cwd=work,text=True,capture_output=True,timeout=180)
@@ -42,6 +53,8 @@ def test_terraform_scalable_target_actual_capacity_import_tags_restart_and_destr
     assert api.list_tags_for_resource(ResourceARN=target['ScalableTargetARN'])['Tags']=={'Environment':'staging','ManagedBy':'Terraform'}
     before=running(ecs)[0]['containers'][0]['runtimeId']
     process.kill();process.wait(timeout=15);emulator(executable=os.environ.get('AWS_MOCK_ECS_BINARY'))
+    if independent:
+        sp.kill();sp.wait(timeout=15);services('application-autoscaling')
     settled(ecs);assert running(ecs)[0]['containers'][0]['runtimeId']==before
     assert 'No changes' in run('plan','-detailed-exitcode',*variables)
     run('destroy','-auto-approve',*variables)

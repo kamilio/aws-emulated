@@ -524,6 +524,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         })
     };
     #[cfg(feature = "applicationautoscaling")]
+    let application_scaling_capacity = {
+        let app = Arc::downgrade(&app);
+        tokio::spawn(async move {
+            let mut interval=tokio::time::interval(std::time::Duration::from_secs(1));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                let Some(app)=app.upgrade() else {break};
+                if let Err(error)=aws_mock::applicationautoscaling::tick_capacity(&app.store,app.services.as_ref()).await {
+                    tracing::warn!(%error,"Independent Application Auto Scaling capacity will retry");
+                }
+            }
+        })
+    };
+    #[cfg(feature = "applicationautoscaling")]
     let application_scaling_alarm_cleanup = {
         let app = Arc::downgrade(&app);
         tokio::spawn(async move {
@@ -1254,8 +1269,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         application_scaling_worker.abort();
         application_scaling_alarm_cleanup.abort();
+        application_scaling_capacity.abort();
         let _ = application_scaling_worker.await;
         let _ = application_scaling_alarm_cleanup.await;
+        let _ = application_scaling_capacity.await;
     }
     #[cfg(feature = "eventbridge")]
     let _ = event_worker.await;
@@ -1764,6 +1781,8 @@ async fn dispatch(
         ).await,
         #[cfg(feature = "applicationautoscaling")]
         "AwsEmulatedApplicationAutoScaling" if request.action == "ExecuteAlarmActions" => aws_mock::applicationautoscaling::execute_alarm_actions_discovered(&app.store, app.services.as_ref(), &context, &request.input).await,
+        #[cfg(feature = "ecs")]
+        "AwsEmulatedEcs" if matches!(request.action.as_str(), "ReadScalingService" | "ApplyScalingCapacity" | "ReleaseScalingTarget") => aws_mock::ecs::scaling_capacity(&app.store, &context, &request.action, &request.input),
         #[cfg(feature = "ecs")]
         "ecs" => app.tasks.handle_discovered(&context, &request.action, &request.input).await,
         #[cfg(feature = "dynamodb")]

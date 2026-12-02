@@ -32,7 +32,7 @@ def services(tmp_path):
     endpoints = {}
 
     def start(service, *arguments, discovery=True, bind="127.0.0.1"):
-        binary = os.environ.get('AWS_MOCK_' + service.upper() + '_BINARY')
+        binary = os.environ.get('AWS_MOCK_' + service.upper().replace('-', '_') + '_BINARY')
         if not binary: pytest.skip('Set AWS_MOCK_' + service.upper() + '_BINARY to a standalone executable')
         directory = tmp_path / service
         directory.mkdir(exist_ok=True)

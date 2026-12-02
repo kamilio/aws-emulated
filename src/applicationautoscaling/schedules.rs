@@ -306,43 +306,54 @@ pub fn tick(store: &Store) -> Result<(), Error> {
             identity: None,
             access_key: String::new(),
         };
-        let mut target = load(&tx, &ctx, &resource)?;
-        if target["SuspendedState"]["ScheduledScalingSuspended"] != true
-            && document["EndTime"].as_f64().is_none_or(|end| clock <= end)
-        {
-            for field in ["MinCapacity", "MaxCapacity"] {
-                if let Some(value) = document["ScalableTargetAction"].get(field) {
-                    target[field] = value.clone();
+        tx.execute_batch("SAVEPOINT scheduled_capacity")?;
+        let result = (|| -> Result<(), Error> {
+            let mut target = load(&tx, &ctx, &resource)?;
+            if target["SuspendedState"]["ScheduledScalingSuspended"] != true
+                && document["EndTime"].as_f64().is_none_or(|end| clock <= end)
+            {
+                for field in ["MinCapacity", "MaxCapacity"] {
+                    if let Some(value) = document["ScalableTargetAction"].get(field) {
+                        target[field] = value.clone();
+                    }
+                }
+                let min = capacity(&target, "MinCapacity")?;
+                let max = capacity(&target, "MaxCapacity")?;
+                let current = if min > max {
+                    Err(invalid("Scheduled MinCapacity exceeds MaxCapacity"))
+                } else {
+                    service(&tx, &ctx, &resource)
+                };
+                let cause = format!("Scheduled action {name}");
+                match current {
+                    Err(error) if error.status.is_server_error() => return Err(error),
+                    Err(error) => activity(
+                        &tx,
+                        &ctx,
+                        &resource,
+                        json!({"Description":cause,"Cause":cause,"StatusCode":"Failed","StatusMessage":error.to_string()}),
+                    ).map(|_| ())?,
+                    Ok(current) => {
+                        let desired = current["desiredCount"].as_u64().expect("capacity");
+                        let bounded = desired.clamp(min, max);
+                        if desired != bounded {
+                            scale(&tx, &ctx, &resource, bounded, &cause)?;
+                        }
+                        tx.execute("UPDATE application_scaling_targets SET document=?4 WHERE account=?1 AND region=?2 AND resource=?3",params![ctx.account,ctx.region,resource,target.to_string()])?;
+                    }
                 }
             }
-            let min = capacity(&target, "MinCapacity")?;
-            let max = capacity(&target, "MaxCapacity")?;
-            let current = if min > max {
-                Err(invalid("Scheduled MinCapacity exceeds MaxCapacity"))
-            } else {
-                service(&tx, &ctx, &resource)
-            };
-            let cause = format!("Scheduled action {name}");
-            match current {
-                Err(error) if error.status.is_server_error() => return Err(error),
-                Err(error) => activity(
-                    &tx,
-                    &ctx,
-                    &resource,
-                    json!({"Description":cause,"Cause":cause,"StatusCode":"Failed","StatusMessage":error.to_string()}),
-                )?,
-                Ok(current) => {
-                    let desired = current["desiredCount"].as_u64().expect("capacity");
-                    let bounded = desired.clamp(min, max);
-                    if desired != bounded {
-                        scale(&tx, &ctx, &resource, bounded, &cause)?;
-                    }
-                    tx.execute("UPDATE application_scaling_targets SET document=?4 WHERE account=?1 AND region=?2 AND resource=?3",params![ctx.account,ctx.region,resource,target.to_string()])?;
-                }
+            let next = following(&document, due, clock)?;
+            tx.execute("UPDATE application_scaling_schedules SET due=?5 WHERE account=?1 AND region=?2 AND resource=?3 AND name=?4",params![ctx.account,ctx.region,resource,name,next])?;
+            Ok(())
+        })();
+        match result {
+            Ok(()) => tx.execute_batch("RELEASE scheduled_capacity")?,
+            Err(error) => {
+                tx.execute_batch("ROLLBACK TO scheduled_capacity; RELEASE scheduled_capacity")?;
+                tracing::warn!(%error,%resource,%name,"Scheduled capacity change will retry");
             }
         }
-        let next = following(&document, due, clock)?;
-        tx.execute("UPDATE application_scaling_schedules SET due=?5 WHERE account=?1 AND region=?2 AND resource=?3 AND name=?4",params![ctx.account,ctx.region,resource,name,next])?;
     }
     tx.commit()?;
     Ok(())

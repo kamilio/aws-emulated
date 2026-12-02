@@ -19,7 +19,7 @@ provider "aws" {
   skip_metadata_api_check     = true
   skip_requesting_account_id  = true
   endpoints {
-    applicationautoscaling = var.endpoint
+    applicationautoscaling = lookup(var.service_endpoints, "application-autoscaling", var.endpoint)
     ecs                    = var.endpoint
     cloudwatch             = lookup(var.service_endpoints, "cloudwatch", var.endpoint)
   }

@@ -77,7 +77,7 @@ pub(super) fn resize(
         ctx,
         resource,
         json!({"Description":format!("Setting broker storage to {size} GiB."),"Cause":cause,"StatusCode":"Successful","StatusMessage":"MSK broker storage updated"}),
-    )
+    ).map(|_| ())
 }
 #[cfg(not(feature = "msk"))]
 pub(super) fn resize(

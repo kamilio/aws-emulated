@@ -83,7 +83,7 @@ pub(crate) fn handle(
                 doc["tags"] = tags(value)?;
             }
             deploy(&mut doc);
-            let internal = json!({"createParameters":parameters,"pending":null,"retryAt":0,"endpoint":ctx.endpoint});
+            let internal = json!({"scalingLifetime":uuid::Uuid::new_v4().to_string(),"scalingRevision":uuid::Uuid::new_v4().to_string(),"createParameters":parameters,"pending":null,"retryAt":0,"endpoint":ctx.endpoint});
             // A recreated service must not inherit the previous lifetime's metric destination.
             metrics::remove(db, ctx, &service_arn)?;
             save(db, ctx, &doc, &internal)?;
@@ -160,11 +160,14 @@ pub(crate) fn handle(
                 capacity::validate(&cluster, strategy)?;
             }
             update(&mut doc, input, &definition)?;
-            balancers::validate(db, ctx, &doc, &definition)?;
-            discovery::validate(db, ctx, &doc, &definition, zones, action != "ScaleService")?;
-            if definition["networkMode"] == "awsvpc" {
-                network::resources(db, ctx, &request(&doc))?;
+            if action != "ScaleService" {
+                balancers::validate(db, ctx, &doc, &definition)?;
+                discovery::validate(db, ctx, &doc, &definition, zones, true)?;
+                if definition["networkMode"] == "awsvpc" {
+                    network::resources(db, ctx, &request(&doc))?;
+                }
             }
+            internal["scalingRevision"] = json!(uuid::Uuid::new_v4().to_string());
             if input["forceNewDeployment"] == true
                 || [
                     "taskDefinition",

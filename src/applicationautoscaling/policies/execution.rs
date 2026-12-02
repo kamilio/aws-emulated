@@ -126,7 +126,7 @@ pub(crate) fn execute_policy(
             ctx,
             resource,
             json!({"Description":cause,"Cause":cause,"StatusCode":"Unfulfilled","StatusMessage":message,"NotScaledReasons":[{"Code":code,"CurrentCapacity":desired_count,"MinCapacity":min,"MaxCapacity":max}]}),
-        )
+        ).map(|_| ())
     };
     let adjustment = if tracking {
         0
@@ -249,7 +249,7 @@ fn kafka_policy(
             resource,
             json!({"Description":cause,"Cause":cause,"StatusCode":"Unfulfilled","StatusMessage":message,
         "NotScaledReasons":[{"Code":code,"CurrentCapacity":current,"MinCapacity":min,"MaxCapacity":max}]}),
-        )
+        ).map(|_| ())
     };
     if target["SuspendedState"]["DynamicScalingOutSuspended"] == true {
         return skip(
