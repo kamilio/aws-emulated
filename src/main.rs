@@ -625,7 +625,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         })
     };
     #[cfg(feature = "logs")]
-    let log_queries = aws_mock::logs::start_query_worker(&app.store);
+    let log_queries = aws_mock::logs::start_query_worker_discovered(&app.store, app.services.clone());
     #[cfg(feature = "logs")]
     let log_subscriptions = {
         let app = Arc::downgrade(&app);
@@ -1908,7 +1908,7 @@ async fn dispatch(
         #[cfg(feature = "ec2")]
         "AwsEmulatedEc2" => ec2::msk_network::handle(&app, &context, &request.action, &request.input).await,
         #[cfg(feature = "kms")]
-        "AwsEmulatedKms" if matches!(request.action.as_str(),"EncryptKinesisRecords"|"DecryptKinesisRecords") => aws_mock::kms::stream_records(&app.store,&context,&request.action,&request.input),
+        "AwsEmulatedKms" if matches!(request.action.as_str(),"EncryptKinesisRecords"|"DecryptKinesisRecords"|"EncryptLogEvents"|"DecryptLogEvents") => aws_mock::kms::stream_records(&app.store,&context,&request.action,&request.input),
         #[cfg(feature = "kms")]
         "AwsEmulatedKms" if request.action == "DecryptSecretValue" => aws_mock::kms::decrypt_secret_value(&app.store, &context, &request.input),
         #[cfg(feature = "kms")]

@@ -1,7 +1,7 @@
 use super::*;
 
-#[cfg(feature = "kms")]
-fn kms_error(error: Error) -> Error {
+#[cfg(any(feature = "kms", feature = "discovery"))]
+pub(super) fn kms_error(error: Error) -> Error {
     match error.code.as_str() {
         "NotFoundException"
         | "DisabledException"
@@ -16,7 +16,12 @@ fn kms_error(error: Error) -> Error {
     }
 }
 
-pub(super) fn key(db: &Connection, ctx: &Context, key: &str) -> Result<String, Error> {
+pub(super) struct ValidatedKey {
+    pub arn: String,
+    pub remote: bool,
+}
+
+pub(super) fn validate_key(ctx: &Context, key: &str) -> Result<(), Error> {
     let prefix = format!(
         "arn:{}:kms:{}:{}:key/",
         ctx.partition(),
@@ -32,6 +37,22 @@ pub(super) fn key(db: &Connection, ctx: &Context, key: &str) -> Result<String, E
             "kmsKeyId must be a key ARN in this account and region",
         ));
     }
+    Ok(())
+}
+
+pub(super) fn key(
+    db: &Connection,
+    ctx: &Context,
+    key: &str,
+    validated: Option<&ValidatedKey>,
+) -> Result<String, Error> {
+    validate_key(ctx, key)?;
+    if let Some(validated) = validated {
+        if validated.arn != key {
+            return Err(changed());
+        }
+        return Ok(validated.arn.clone());
+    }
     #[cfg(feature = "kms")]
     {
         crate::kms::key_arn(db, ctx, key).map_err(kms_error)
@@ -45,12 +66,7 @@ pub(super) fn key(db: &Connection, ctx: &Context, key: &str) -> Result<String, E
     }
 }
 
-pub(super) fn associate(
-    db: &Connection,
-    ctx: &Context,
-    action: &str,
-    input: &Value,
-) -> Result<Value, Error> {
+pub(super) fn selector(input: &Value) -> Result<&str, Error> {
     let name = match (
         input.get("logGroupName").filter(|v| !v.is_null()),
         input.get("resourceIdentifier").filter(|v| !v.is_null()),
@@ -75,26 +91,41 @@ pub(super) fn associate(
     if name.trim().is_empty() {
         return Err(invalid("Log group selector must not be blank"));
     }
+    Ok(name)
+}
+
+pub(super) fn associate(
+    db: &Connection,
+    ctx: &Context,
+    action: &str,
+    input: &Value,
+    validated: Option<&ValidatedKey>,
+) -> Result<Value, Error> {
+    let name = selector(input)?;
     let (id, mut document) = group(db, ctx, name)?;
     if action == "AssociateKmsKey" {
-        document["kmsKeyId"] = json!(key(db, ctx, required(input, "kmsKeyId")?)?);
+        if binding(db, &id)?.0 && validated.is_none() {
+            return Err(unavailable());
+        }
+        document["kmsKeyId"] = json!(key(db, ctx, required(input, "kmsKeyId")?, validated)?);
     } else {
         document.as_object_mut().expect("group").remove("kmsKeyId");
     }
     db.execute(
-        "UPDATE logs_groups SET document=?2 WHERE id=?1",
-        params![id, document.to_string()],
+        "UPDATE logs_groups SET document=?2,kms_remote=COALESCE(?3,kms_remote),kms_revision=?4 WHERE id=?1",
+        params![id, document.to_string(), validated.map(|v| v.remote), uuid::Uuid::new_v4().to_string()],
     )?;
     Ok(json!({}))
 }
 
 // Plain events from existing databases have no encryption columns populated.
-#[derive(Default)]
+#[derive(Clone, Default, PartialEq)]
 pub(super) struct Stored {
     pub key: Option<String>,
     pub ciphertext: Option<Vec<u8>>,
     pub id: Option<String>,
     pub bytes: Option<u32>,
+    pub remote: bool,
 }
 impl Stored {
     pub fn read(row: &rusqlite::Row<'_>, offset: usize) -> rusqlite::Result<Self> {
@@ -103,6 +134,7 @@ impl Stored {
             ciphertext: row.get(offset + 1)?,
             id: row.get(offset + 2)?,
             bytes: row.get(offset + 3)?,
+            remote: row.get(offset + 4)?,
         })
     }
     pub fn size(&self, message: &str) -> usize {
@@ -110,8 +142,7 @@ impl Stored {
     }
 }
 
-#[cfg(feature = "kms")]
-fn context(group: &str, stream: &str, id: &str, timestamp: i64, ingested: i64) -> Value {
+pub(super) fn context(group: &str, stream: &str, id: &str, timestamp: i64, ingested: i64) -> Value {
     json!({"aws:logs:arn":group,"StreamId":stream,"EventId":id,"Timestamp":timestamp.to_string(),"Ingested":ingested.to_string()})
 }
 
@@ -149,6 +180,7 @@ pub(super) fn encrypt(
             ciphertext: Some(ciphertext),
             id: Some(id),
             bytes: Some(message.len() as u32),
+            remote: false,
         })
     }
     #[cfg(not(feature = "kms"))]
@@ -169,15 +201,32 @@ pub(super) fn decrypt(
     ingested: i64,
     message: String,
     stored: &Stored,
+    prepared: Option<&Decryption>,
 ) -> Result<String, Error> {
     let Some(key) = &stored.key else {
-        if stored.ciphertext.is_some() || stored.id.is_some() || stored.bytes.is_some() {
+        if stored.ciphertext.is_some()
+            || stored.id.is_some()
+            || stored.bytes.is_some()
+            || stored.remote
+        {
             return Err(invalid("Invalid encrypted log event"));
         }
         return Ok(message);
     };
     if !message.is_empty() {
         return Err(invalid("Invalid encrypted log event"));
+    }
+    if stored.remote {
+        let id = stored
+            .id
+            .as_deref()
+            .ok_or_else(|| invalid("Missing log encryption identity"))?;
+        let context = context(group, stream, id, timestamp, ingested);
+        let value = prepared
+            .and_then(|p| p.records.get(id))
+            .filter(|(saved, scope, _)| saved == stored && scope == &context)
+            .ok_or_else(changed)?;
+        return value.2.as_ref().cloned().map_err(copy_error);
     }
     #[cfg(feature = "kms")]
     {
@@ -209,4 +258,35 @@ pub(super) fn decrypt(
             "Reading encrypted logs requires the kms feature",
         ))
     }
+}
+
+pub(super) fn binding(db: &Connection, group: &str) -> Result<(bool, String), Error> {
+    Ok(db.query_row(
+        "SELECT kms_remote,kms_revision FROM logs_groups WHERE id=?1",
+        [group],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?)
+}
+
+pub(super) fn unavailable() -> Error {
+    Error::new(
+        "ServiceDisabled",
+        "Independent Logs encryption requires KMS discovery",
+    )
+}
+pub(super) fn changed() -> Error {
+    Error::new(
+        "OperationAbortedException",
+        "Logs changed during KMS processing; retry the request",
+    )
+}
+pub(super) fn copy_error(error: &Error) -> Error {
+    let mut copied = Error::new(&error.code, &error.message);
+    copied.status = error.status;
+    copied
+}
+
+#[derive(Default)]
+pub(super) struct Decryption {
+    pub records: std::collections::HashMap<String, (Stored, Value, Result<String, Error>)>,
 }

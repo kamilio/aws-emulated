@@ -4,6 +4,10 @@ terraform {
   }
 }
 variable "endpoint" { type = string }
+variable "service_endpoints" {
+  type = map(string)
+  default = {}
+}
 variable "encryption" { default = "first" }
 provider "aws" {
   region                      = "us-east-1"
@@ -13,8 +17,8 @@ provider "aws" {
   skip_metadata_api_check     = true
   skip_requesting_account_id  = true
   endpoints {
-    cloudwatchlogs = var.endpoint
-    kms            = var.endpoint
+    cloudwatchlogs = lookup(var.service_endpoints, "logs", var.endpoint)
+    kms            = lookup(var.service_endpoints, "kms", var.endpoint)
   }
 }
 resource "aws_kms_key" "first" {

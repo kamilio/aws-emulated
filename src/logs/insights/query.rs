@@ -330,7 +330,7 @@ fn disjunction(source: &str) -> Result<Vec<Comparison>, String> {
     }
 }
 
-pub(super) struct Row {
+pub(in crate::logs) struct Row {
     pub id: i64,
     pub stream_id: String,
     pub timestamp: i64,

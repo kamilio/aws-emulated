@@ -4,6 +4,8 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 mod definitions;
+#[cfg(feature = "discovery")]
+mod discovered;
 mod encryption;
 mod events;
 mod filter;
@@ -13,6 +15,8 @@ pub use crate::native_logs::read_output;
 #[cfg(any(feature = "ec2", feature = "rds", feature = "elasticache"))]
 pub use crate::native_logs::reclaim_output;
 pub use insights::start_worker as start_query_worker;
+#[cfg(feature = "discovery")]
+pub use insights::start_worker_discovered as start_query_worker_discovered;
 mod subscriptions;
 #[cfg(feature = "discovery")]
 pub use metrics::publish_discovered as publish_metrics_discovered;
@@ -29,6 +33,17 @@ pub async fn handle_discovered(
     action: &str,
     input: &Value,
 ) -> Result<Value, Error> {
+    if matches!(
+        action,
+        "CreateLogGroup"
+            | "AssociateKmsKey"
+            | "PutLogEvents"
+            | "GetLogEvents"
+            | "FilterLogEvents"
+            | "GetLogRecord"
+    ) {
+        return discovered::handle(store, services, ctx, action, input).await;
+    }
     if action == "PutMetricFilter" {
         let mut db = store.lock()?;
         let tx = db.transaction()?;
@@ -43,6 +58,25 @@ pub async fn handle_discovered(
 pub fn router(
     data: impl AsRef<std::path::Path>,
 ) -> Result<axum::Router, Box<dyn std::error::Error>> {
+    router_bound(
+        data,
+        #[cfg(feature = "discovery")]
+        None,
+    )
+}
+
+#[cfg(feature = "discovery")]
+pub fn router_discovered(
+    data: impl AsRef<std::path::Path>,
+    services: crate::discovery::Discovery,
+) -> Result<axum::Router, Box<dyn std::error::Error>> {
+    router_bound(data, Some(services))
+}
+
+fn router_bound(
+    data: impl AsRef<std::path::Path>,
+    #[cfg(feature = "discovery")] services: Option<crate::discovery::Discovery>,
+) -> Result<axum::Router, Box<dyn std::error::Error>> {
     use axum::{
         body::Bytes,
         extract::{DefaultBodyLimit, State},
@@ -53,7 +87,11 @@ pub fn router(
     let queries = std::sync::Arc::new(std::sync::Once::new());
     if tokio::runtime::Handle::try_current().is_ok() {
         queries.call_once(|| {
-            start_query_worker(&store);
+            insights::start_worker_bound(
+                &store,
+                #[cfg(feature = "discovery")]
+                services.clone(),
+            );
         });
     }
     #[cfg(feature = "cloudwatch")]
@@ -66,11 +104,17 @@ pub fn router(
                   headers: HeaderMap,
                   body: Bytes| {
                 let queries = queries.clone();
+                #[cfg(feature = "discovery")]
+                let services = services.clone();
                 async move {
                     queries.call_once(|| {
-                        start_query_worker(&store);
+                        insights::start_worker_bound(
+                            &store,
+                            #[cfg(feature = "discovery")]
+                            services.clone(),
+                        );
                     });
-                    let result = (|| {
+                    let result = async {
                         if method != Method::POST {
                             return Err(Error::unsupported("Logs HTTP method"));
                         }
@@ -84,9 +128,24 @@ pub fn router(
                             .ok_or_else(|| invalid("Missing Logs action"))?;
                         let input: Value = serde_json::from_slice(&body)?;
                         let mut ctx = Context::from_request(&headers, &uri, "");
-                        ctx.resolve_credentials(&store, &headers, &uri)?;
-                        handle(&store, &ctx, action, &input)
-                    })();
+                        #[cfg(feature = "discovery")]
+                        {
+                            ctx.resolve_credentials_discovered(
+                                &store,
+                                services.as_ref(),
+                                &headers,
+                                &uri,
+                            )
+                            .await?;
+                            handle_discovered(&store, services.as_ref(), &ctx, action, &input).await
+                        }
+                        #[cfg(not(feature = "discovery"))]
+                        {
+                            ctx.resolve_credentials(&store, &headers, &uri)?;
+                            handle(&store, &ctx, action, &input)
+                        }
+                    }
+                    .await;
                     let mut response = match result {
                         Ok(value) => axum::Json(value).into_response(),
                         Err(error) => error.json_response(),
@@ -125,11 +184,21 @@ pub fn dispatch(
     action: &str,
     input: &Value,
 ) -> Result<Value, Error> {
+    dispatch_prepared(db, ctx, action, input, None, None)
+}
+
+fn dispatch_prepared(
+    db: &Connection,
+    ctx: &Context,
+    action: &str,
+    input: &Value,
+    validated: Option<&encryption::ValidatedKey>,
+    prepared: Option<&encryption::Decryption>,
+) -> Result<Value, Error> {
     if !input.is_object() {
         return Err(invalid("Input must be an object"));
     }
-    // Expiration is immediate locally; AWS can retain expired storage for up to 72 hours.
-    db.execute("DELETE FROM logs_events WHERE id IN (SELECT e.id FROM logs_events e JOIN logs_streams s ON s.id=e.stream_id JOIN logs_groups g ON g.id=s.group_id WHERE g.account=?1 AND g.region=?2 AND json_extract(g.document,'$.retentionInDays') IS NOT NULL AND e.timestamp < ?3-json_extract(g.document,'$.retentionInDays')*86400000)",params![ctx.account,ctx.region,now()])?;
+    expire_events(db, ctx)?;
     let result = match action {
         "CreateLogGroup" => {
             let name = required(input, "logGroupName")?;
@@ -144,6 +213,7 @@ pub fn dispatch(
                         value
                             .as_str()
                             .ok_or_else(|| invalid("kmsKeyId must be a string"))?,
+                        validated,
                     )
                 })
                 .transpose()?;
@@ -166,10 +236,12 @@ pub fn dispatch(
             if let Some(key) = key {
                 document["kmsKeyId"] = json!(key);
             }
-            if db.execute("INSERT OR IGNORE INTO logs_groups(id,account,region,name,document,tags) VALUES(?1,?2,?3,?4,?5,?6)",params![uuid::Uuid::new_v4().to_string(),ctx.account,ctx.region,name,document.to_string(),tags.to_string()])?==0 {return Err(Error::new("ResourceAlreadyExistsException","Log group already exists"));}
+            if db.execute("INSERT OR IGNORE INTO logs_groups(id,account,region,name,document,tags,kms_remote) VALUES(?1,?2,?3,?4,?5,?6,?7)",params![uuid::Uuid::new_v4().to_string(),ctx.account,ctx.region,name,document.to_string(),tags.to_string(),validated.is_some_and(|v|v.remote)])?==0 {return Err(Error::new("ResourceAlreadyExistsException","Log group already exists"));}
             json!({})
         }
-        "AssociateKmsKey" | "DisassociateKmsKey" => encryption::associate(db, ctx, action, input)?,
+        "AssociateKmsKey" | "DisassociateKmsKey" => {
+            encryption::associate(db, ctx, action, input, validated)?
+        }
         "DescribeLogGroups" => describe_groups(db, ctx, input)?,
         "DeleteLogGroup" => {
             let (id, group) = group(db, ctx, required(input, "logGroupName")?)?;
@@ -320,16 +392,23 @@ pub fn dispatch(
         "PutSubscriptionFilter" | "DescribeSubscriptionFilters" | "DeleteSubscriptionFilter" => {
             subscriptions::handle(db, ctx, action, input)?
         }
-        "StartQuery" | "GetQueryResults" | "StopQuery" | "DescribeQueries" | "GetLogRecord" => {
+        "StartQuery" | "GetQueryResults" | "StopQuery" | "DescribeQueries" => {
             insights::handle(db, ctx, action, input)?
         }
         "PutQueryDefinition" | "DescribeQueryDefinitions" | "DeleteQueryDefinition" => {
             definitions::handle(db, ctx, action, input)?
         }
-        "GetLogEvents" | "FilterLogEvents" => events::read(db, ctx, action, input)?,
+        "GetLogRecord" => insights::record(db, ctx, input, prepared)?,
+        "GetLogEvents" | "FilterLogEvents" => events::read(db, ctx, action, input, prepared)?,
         _ => return Err(Error::unsupported(action)),
     };
     Ok(result)
+}
+
+fn expire_events(db: &Connection, ctx: &Context) -> Result<(), Error> {
+    // Expiration is immediate locally; AWS can retain expired storage for up to 72 hours.
+    db.execute("DELETE FROM logs_events WHERE id IN (SELECT e.id FROM logs_events e JOIN logs_streams s ON s.id=e.stream_id JOIN logs_groups g ON g.id=s.group_id WHERE g.account=?1 AND g.region=?2 AND json_extract(g.document,'$.retentionInDays') IS NOT NULL AND e.timestamp < ?3-json_extract(g.document,'$.retentionInDays')*86400000)",params![ctx.account,ctx.region,now()])?;
+    Ok(())
 }
 
 fn describe_groups(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {

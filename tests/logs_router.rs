@@ -191,3 +191,109 @@ async fn embedded_encrypted_logs_retain_their_key_after_disassociation() {
     assert!(server.await.unwrap_err().is_cancelled());
     std::fs::remove_dir_all(directory).unwrap();
 }
+
+#[cfg(all(feature = "kms", feature = "discovery"))]
+#[tokio::test]
+async fn embedded_logs_uses_independent_kms_for_reads_and_queries() {
+    let directory = std::env::current_dir()
+        .unwrap()
+        .join(".work")
+        .join(format!("logs-discovered-kms-{}", uuid::Uuid::new_v4()));
+    let database = directory.join("logs.sqlite");
+    let key_database = directory.join("kms.sqlite");
+    let ctx =
+        aws_mock::Context::from_request(&axum::http::HeaderMap::new(), &"/".parse().unwrap(), "");
+    let key = {
+        let store = aws_mock::Store::open(&key_database).unwrap();
+        aws_mock::kms::handle(&store, &ctx, "CreateKey", &json!({})).unwrap()["KeyMetadata"]["Arn"]
+            .clone()
+    };
+    let key_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let key_address = key_listener.local_addr().unwrap();
+    let key_router = aws_mock::kms::router(&key_database).unwrap();
+    let key_server =
+        tokio::spawn(async move { axum::serve(key_listener, key_router).await.unwrap() });
+    let publication = directory.join("endpoints.json");
+    std::fs::write(
+        &publication,
+        json!({"services":{"kms":format!("http://{key_address}")}}).to_string(),
+    )
+    .unwrap();
+    {
+        let store = aws_mock::Store::open(&database).unwrap();
+        aws_mock::logs::handle(
+            &store,
+            &ctx,
+            "CreateLogGroup",
+            &json!({"logGroupName":"remote"}),
+        )
+        .unwrap();
+        // A previously remote group keeps that ownership when the library gains KMS.
+        store
+            .lock()
+            .unwrap()
+            .execute("UPDATE logs_groups SET kms_remote=1", [])
+            .unwrap();
+    }
+    let router = aws_mock::logs::router_discovered(
+        &database,
+        aws_mock::discovery::Discovery::new(&publication).unwrap(),
+    )
+    .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    request(
+        address,
+        "AssociateKmsKey",
+        json!({"logGroupName":"remote","kmsKeyId":key}),
+    )
+    .await;
+    request(
+        address,
+        "CreateLogStream",
+        json!({"logGroupName":"remote","logStreamName":"app"}),
+    )
+    .await;
+    let now = chrono::Utc::now().timestamp_millis();
+    request(address,"PutLogEvents",json!({"logGroupName":"remote","logStreamName":"app","logEvents":[{"timestamp":now,"message":"independent embedded key"}]})).await;
+    let result = request(
+        address,
+        "GetLogEvents",
+        json!({"logGroupName":"remote","logStreamName":"app"}),
+    )
+    .await;
+    assert_eq!(result["events"][0]["message"], "independent embedded key");
+    let id = request(address,"StartQuery",json!({"logGroupName":"remote","startTime":now/1000-1,"endTime":now/1000+1,"queryString":"fields @message"})).await["queryId"].clone();
+    let result = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let result = request(address, "GetQueryResults", json!({"queryId":id})).await;
+            if result["status"] == "Complete" {
+                break result;
+            }
+            assert!(
+                result["status"] == "Scheduled" || result["status"] == "Running",
+                "{result}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(result["results"][0][0]["value"], "independent embedded key");
+    let db = rusqlite::Connection::open(&database).unwrap();
+    assert_eq!(
+        db.query_row("SELECT message,kms_remote FROM logs_events", [], |r| Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, bool>(1)?
+        )))
+        .unwrap(),
+        (String::new(), true)
+    );
+    drop(db);
+    server.abort();
+    key_server.abort();
+    assert!(server.await.unwrap_err().is_cancelled());
+    assert!(key_server.await.unwrap_err().is_cancelled());
+    std::fs::remove_dir_all(directory).unwrap();
+}

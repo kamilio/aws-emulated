@@ -1,4 +1,4 @@
-//! Scoped full-size stream cryptography for independently running Kinesis.
+//! Scoped full-size record cryptography for independently running Kinesis and Logs.
 use super::*;
 
 pub fn records(store: &Store, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
@@ -6,8 +6,9 @@ pub fn records(store: &Store, ctx: &Context, action: &str, input: &Value) -> Res
         .as_array()
         .filter(|v| !v.is_empty() && v.len() <= 10001)
         .ok_or_else(|| validation("Expected a bounded stream record batch"))?;
-    let decrypt = action == "DecryptKinesisRecords";
-    if !decrypt && action != "EncryptKinesisRecords" {
+    let logs = matches!(action, "EncryptLogEvents" | "DecryptLogEvents");
+    let decrypt = matches!(action, "DecryptKinesisRecords" | "DecryptLogEvents");
+    if !decrypt && !matches!(action, "EncryptKinesisRecords" | "EncryptLogEvents") {
         return Err(Error::unsupported(action));
     }
     let mut total = 0;
@@ -15,27 +16,59 @@ pub fn records(store: &Store, ctx: &Context, action: &str, input: &Value) -> Res
     let db = store.lock()?;
     for entry in entries {
         let context = &entry["EncryptionContext"];
-        let arn = required(context, "aws:kinesis:arn")?;
-        let prefix = format!(
-            "arn:{}:kinesis:{}:{}:stream/",
-            ctx.partition(),
-            ctx.region,
-            ctx.account
-        );
-        if arn
-            .strip_prefix(&prefix)
-            .is_none_or(|name| name.is_empty() || name.contains('/'))
-            || context.as_object().is_none_or(|v| v.len() != 4)
-            || !required(context, "ShardId")?.starts_with("shardId-")
-            || required(context, "SequenceNumber")?
-                .parse::<i64>()
-                .ok()
-                .is_none_or(|n| n < 1)
-            || required(context, "PartitionKey")?.chars().count() > 256
-        {
-            return Err(validation(
-                "Stream encryption context must match the caller and record",
-            ));
+        if logs {
+            let prefix = format!(
+                "arn:{}:logs:{}:{}:log-group:",
+                ctx.partition(),
+                ctx.region,
+                ctx.account
+            );
+            let group = required(context, "aws:logs:arn")?;
+            if group.strip_prefix(&prefix).is_none_or(|name| {
+                name.is_empty()
+                    || name.len() > 512
+                    || !name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"._-/#".contains(&b))
+            }) || context.as_object().is_none_or(|v| v.len() != 5)
+                || uuid::Uuid::parse_str(required(context, "StreamId")?).is_err()
+                || uuid::Uuid::parse_str(required(context, "EventId")?).is_err()
+                || required(context, "Timestamp")?
+                    .parse::<i64>()
+                    .ok()
+                    .is_none_or(|v| v < 0)
+                || required(context, "Ingested")?
+                    .parse::<i64>()
+                    .ok()
+                    .is_none_or(|v| v < 0)
+            {
+                return Err(validation(
+                    "Logs encryption context must match the caller and event",
+                ));
+            }
+        } else {
+            let arn = required(context, "aws:kinesis:arn")?;
+            let prefix = format!(
+                "arn:{}:kinesis:{}:{}:stream/",
+                ctx.partition(),
+                ctx.region,
+                ctx.account
+            );
+            if arn
+                .strip_prefix(&prefix)
+                .is_none_or(|name| name.is_empty() || name.contains('/'))
+                || context.as_object().is_none_or(|v| v.len() != 4)
+                || !required(context, "ShardId")?.starts_with("shardId-")
+                || required(context, "SequenceNumber")?
+                    .parse::<i64>()
+                    .ok()
+                    .is_none_or(|n| n < 1)
+                || required(context, "PartitionKey")?.chars().count() > 256
+            {
+                return Err(validation(
+                    "Stream encryption context must match the caller and record",
+                ));
+            }
         }
         let bytes = decode(
             entry,
@@ -46,7 +79,19 @@ pub fn records(store: &Store, ctx: &Context, action: &str, input: &Value) -> Res
             },
         )?;
         total += bytes.len();
-        if bytes.len() > 10 * 1024 * 1024 + 128 || total > 32 * 1024 * 1024 {
+        let maximum = if logs {
+            1024 * 1024 + 128
+        } else {
+            10 * 1024 * 1024 + 128
+        };
+        if bytes.len() > maximum
+            || total
+                > if logs {
+                    8 * 1024 * 1024
+                } else {
+                    32 * 1024 * 1024
+                }
+        {
             return Err(validation(
                 "Stream cryptography batch exceeds its byte limit",
             ));

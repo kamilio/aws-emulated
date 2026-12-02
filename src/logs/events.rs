@@ -1,12 +1,26 @@
 use super::*;
 const MAX_BYTES: usize = 1_048_576;
 
-pub(super) fn put(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
+pub(super) struct Put<'a> {
+    pub group_id: String,
+    pub group: Value,
+    pub stream: String,
+    pub now: i64,
+    pub accepted: Vec<(i64, &'a str)>,
+    pub binding: (bool, String),
+    rejected: Value,
+}
+
+pub(super) fn prepare_put<'a>(
+    db: &Connection,
+    ctx: &Context,
+    input: &'a Value,
+) -> Result<Put<'a>, Error> {
     if input.get("entity").is_some() {
         return Err(Error::unsupported("Logs entity associations"));
     }
     let (group_id, group) = group(db, ctx, required(input, "logGroupName")?)?;
-    let (id, mut metadata) = stream(db, &group_id, required(input, "logStreamName")?)?;
+    let (id, _) = stream(db, &group_id, required(input, "logStreamName")?)?;
     let events = input["logEvents"]
         .as_array()
         .filter(|v| !v.is_empty() && v.len() <= 10000)
@@ -56,12 +70,74 @@ pub(super) fn put(db: &Connection, ctx: &Context, input: &Value) -> Result<Value
     {
         return Err(invalid("Valid log events cannot span more than 24 hours"));
     }
+    let binding = encryption::binding(db, &group_id)?;
+    Ok(Put {
+        group_id,
+        group,
+        stream: id,
+        now,
+        accepted,
+        binding,
+        rejected,
+    })
+}
+
+pub(super) fn put(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
+    let pending = prepare_put(db, ctx, input)?;
+    if pending.binding.0 && pending.group["kmsKeyId"].is_string() {
+        return Err(encryption::unavailable());
+    }
+    let stored = pending
+        .accepted
+        .iter()
+        .map(|(time, message)| {
+            encryption::encrypt(
+                db,
+                ctx,
+                &pending.group,
+                &pending.stream,
+                *time,
+                pending.now,
+                message,
+            )
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    commit_put(db, ctx, input, pending, stored)
+}
+
+pub(super) fn commit_put(
+    db: &Connection,
+    ctx: &Context,
+    input: &Value,
+    pending: Put<'_>,
+    stored: Vec<encryption::Stored>,
+) -> Result<Value, Error> {
+    let (current_id, current) = group(db, ctx, required(input, "logGroupName")?)?;
+    let (id, mut metadata) = stream(db, &current_id, required(input, "logStreamName")?)?;
+    if current_id != pending.group_id
+        || id != pending.stream
+        || encryption::binding(db, &current_id)? != pending.binding
+        || current["retentionInDays"] != pending.group["retentionInDays"]
+        || current["kmsKeyId"] != pending.group["kmsKeyId"]
+    {
+        return Err(encryption::changed());
+    }
+    if stored.len() != pending.accepted.len() {
+        return Err(Error::internal("Invalid encrypted Logs batch"));
+    }
+    let Put {
+        group_id,
+        group,
+        now,
+        accepted,
+        rejected,
+        ..
+    } = pending;
     let mut subscription_events = Vec::with_capacity(accepted.len());
     let mut insert = db.prepare(
-        "INSERT INTO logs_events(stream_id,timestamp,ingested,message,kms_key,ciphertext,encryption_id,message_bytes) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+        "INSERT INTO logs_events(stream_id,timestamp,ingested,message,kms_key,ciphertext,encryption_id,message_bytes,kms_remote) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
     )?;
-    for (time, message) in &accepted {
-        let stored = encryption::encrypt(db, ctx, &group, &id, *time, now, message)?;
+    for ((time, message), stored) in accepted.iter().zip(stored) {
         insert.execute(params![
             id,
             time,
@@ -70,7 +146,8 @@ pub(super) fn put(db: &Connection, ctx: &Context, input: &Value) -> Result<Value
             stored.key,
             stored.ciphertext,
             stored.id,
-            stored.bytes
+            stored.bytes,
+            stored.remote
         ])?;
         subscription_events.push(
             json!({"id":db.last_insert_rowid().to_string(),"timestamp":time,"message":message}),
@@ -111,12 +188,64 @@ pub(super) fn put(db: &Connection, ctx: &Context, input: &Value) -> Result<Value
     Ok(result)
 }
 
+type Event = ((i64, i64, i64, String, String), encryption::Stored, String);
+pub(super) struct Read {
+    group: Value,
+    filter: bool,
+    pattern: Option<filter::Pattern>,
+    limit: usize,
+    scope: Value,
+    cursor: Option<Value>,
+    position: Option<[i64; 3]>,
+    forward: bool,
+    next_token: Value,
+    rows: Vec<Event>,
+}
+impl Read {
+    #[cfg(feature = "discovery")]
+    pub fn pending(&self) -> Vec<(encryption::Stored, Value)> {
+        let mut bytes = 0;
+        self.rows
+            .iter()
+            .take(if self.filter { 10000 } else { self.limit })
+            .take_while(|(row, stored, _)| {
+                bytes += stored.size(&row.3) + 26;
+                bytes <= MAX_BYTES
+            })
+            .filter(|(_, stored, _)| stored.remote)
+            .map(|(row, stored, stream)| {
+                (
+                    stored.clone(),
+                    encryption::context(
+                        self.group["logGroupArn"].as_str().expect("group ARN"),
+                        stream,
+                        stored.id.as_deref().unwrap_or(""),
+                        row.1,
+                        row.2,
+                    ),
+                )
+            })
+            .collect()
+    }
+}
+
 pub(super) fn read(
     db: &Connection,
     ctx: &Context,
     action: &str,
     input: &Value,
+    prepared: Option<&encryption::Decryption>,
 ) -> Result<Value, Error> {
+    let selected = prepare_read(db, ctx, action, input)?;
+    selected.render(db, ctx, prepared)
+}
+
+pub(super) fn prepare_read(
+    db: &Connection,
+    ctx: &Context,
+    action: &str,
+    input: &Value,
+) -> Result<Read, Error> {
     let filter = action == "FilterLogEvents";
     let (group_id, group) = selected_group(db, ctx, input)?;
     if boolean(input, "unmask", false)? {
@@ -161,7 +290,7 @@ pub(super) fn read(
             "Descending filtering requires startTime on or after 2024-01-01",
         ));
     }
-    let mut sql="SELECT e.id,e.timestamp,e.ingested,e.message,s.name,e.kms_key,e.ciphertext,e.encryption_id,e.message_bytes,s.id FROM logs_events e JOIN logs_streams s ON s.id=e.stream_id WHERE s.group_id=? AND e.timestamp>=? AND e.timestamp".to_owned();
+    let mut sql="SELECT e.id,e.timestamp,e.ingested,e.message,s.name,e.kms_key,e.ciphertext,e.encryption_id,e.message_bytes,e.kms_remote,s.id FROM logs_events e JOIN logs_streams s ON s.id=e.stream_id WHERE s.group_id=? AND e.timestamp>=? AND e.timestamp".to_owned();
     sql.push_str(if filter { "<=?" } else { "<?" });
     let mut args: Vec<rusqlite::types::Value> = vec![group_id.into(), start.into(), end.into()];
     if let Some(id) = &stream_id {
@@ -232,93 +361,137 @@ pub(super) fn read(
                 r.get::<_, String>(4)?,
             ),
             encryption::Stored::read(r, 5)?,
-            r.get::<_, String>(9)?,
+            r.get::<_, String>(10)?,
         ))
     })?;
-    let mut accepted = Vec::new();
+    let mut selected = Vec::new();
     let mut size = 0;
-    let mut more = false;
-    let mut scanned_bytes = 0;
-    let mut last_scanned = None;
-    for (scanned, row) in rows.enumerate() {
-        let (mut row, stored, stream) = row?;
-        let bytes = stored.size(&row.3);
-        if accepted.len() == limit
-            || size + bytes + 26 > MAX_BYTES
-            || (filter && (scanned == 10000 || scanned_bytes + bytes + 26 > MAX_BYTES))
-        {
-            more = true;
+    for row in rows {
+        let row = row?;
+        size += row.1.size(&row.0.3) + 26;
+        selected.push(row);
+        if size > MAX_BYTES {
             break;
         }
-        row.3 = encryption::decrypt(
-            db,
-            ctx,
-            required(&group, "logGroupArn")?,
-            &stream,
-            row.1,
-            row.2,
-            row.3,
-            &stored,
-        )?;
-        scanned_bytes += bytes + 26;
-        last_scanned = Some([row.1, row.2, row.0]);
-        if pattern
-            .as_ref()
-            .is_none_or(|pattern| pattern.matches(&row.3))
-        {
-            size += bytes + 26;
-            accepted.push(row);
+    }
+    Ok(Read {
+        group,
+        filter,
+        pattern,
+        limit,
+        scope,
+        cursor,
+        position,
+        forward,
+        next_token: input["nextToken"].clone(),
+        rows: selected,
+    })
+}
+
+impl Read {
+    fn render(
+        self,
+        db: &Connection,
+        ctx: &Context,
+        prepared: Option<&encryption::Decryption>,
+    ) -> Result<Value, Error> {
+        let Read {
+            group,
+            filter,
+            pattern,
+            limit,
+            scope,
+            cursor,
+            position,
+            forward,
+            next_token,
+            rows,
+        } = self;
+        let mut accepted = Vec::new();
+        let mut size = 0;
+        let mut more = false;
+        let mut scanned_bytes = 0;
+        let mut last_scanned = None;
+        for (scanned, (mut row, stored, stream)) in rows.into_iter().enumerate() {
+            let bytes = stored.size(&row.3);
+            if accepted.len() == limit
+                || size + bytes + 26 > MAX_BYTES
+                || (filter && (scanned == 10000 || scanned_bytes + bytes + 26 > MAX_BYTES))
+            {
+                more = true;
+                break;
+            }
+            row.3 = encryption::decrypt(
+                db,
+                ctx,
+                required(&group, "logGroupArn")?,
+                &stream,
+                row.1,
+                row.2,
+                row.3,
+                &stored,
+                prepared,
+            )?;
+            scanned_bytes += bytes + 26;
+            last_scanned = Some([row.1, row.2, row.0]);
+            if pattern
+                .as_ref()
+                .is_none_or(|pattern| pattern.matches(&row.3))
+            {
+                size += bytes + 26;
+                accepted.push(row);
+            }
         }
-    }
-    if !filter && !forward {
-        accepted.reverse();
-    }
-    let key = |row: &(i64, i64, i64, String, String)| [row.1, row.2, row.0];
-    let make = |direction: &str, position: [i64; 3], inclusive: bool| {
-        encode(
-            &scope,
-            json!({"direction":direction,"position":position,"inclusive":inclusive}),
-        )
-    };
-    let mut result = json!({"events":accepted.iter().map(|row| {
+        if !filter && !forward {
+            accepted.reverse();
+        }
+        let key = |row: &(i64, i64, i64, String, String)| [row.1, row.2, row.0];
+        let make = |direction: &str, position: [i64; 3], inclusive: bool| {
+            encode(
+                &scope,
+                json!({"direction":direction,"position":position,"inclusive":inclusive}),
+            )
+        };
+        let mut result = json!({"events":accepted.iter().map(|row| {
         let mut value=json!({"timestamp":row.1,"ingestionTime":row.2,"message":row.3});
         if filter {value["logStreamName"]=json!(row.4);value["eventId"]=json!(row.0.to_string());}value
     }).collect::<Vec<_>>()});
-    if filter {
-        result["searchedLogStreams"] = json!([]);
-        if more {
-            result["nextToken"] = json!(make(
-                if forward { "f" } else { "b" },
-                last_scanned.expect("nonempty scan"),
-                false
+        if filter {
+            result["searchedLogStreams"] = json!([]);
+            if more {
+                result["nextToken"] = json!(make(
+                    if forward { "f" } else { "b" },
+                    last_scanned.expect("nonempty scan"),
+                    false
+                ));
+            }
+        } else if let (Some(first), Some(last)) = (accepted.first(), accepted.last()) {
+            result["nextForwardToken"] = json!(make("f", key(last), false));
+            result["nextBackwardToken"] = json!(make("b", key(first), false));
+        } else if let Some(position) = position {
+            let reverse_inclusive = !cursor.as_ref().expect("cursor")["inclusive"]
+                .as_bool()
+                .expect("validated boundary");
+            result[if forward {
+                "nextForwardToken"
+            } else {
+                "nextBackwardToken"
+            }] = next_token;
+            result[if forward {
+                "nextBackwardToken"
+            } else {
+                "nextForwardToken"
+            }] = json!(make(
+                if forward { "b" } else { "f" },
+                position,
+                reverse_inclusive
             ));
+        } else {
+            result["nextForwardToken"] = json!(make("f", [0, 0, 0], false));
+            result["nextBackwardToken"] = json!(make("b", [i64::MAX, i64::MAX, i64::MAX], false));
         }
-    } else if let (Some(first), Some(last)) = (accepted.first(), accepted.last()) {
-        result["nextForwardToken"] = json!(make("f", key(last), false));
-        result["nextBackwardToken"] = json!(make("b", key(first), false));
-    } else if let Some(position) = position {
-        let reverse_inclusive = !cursor.as_ref().expect("cursor")["inclusive"]
-            .as_bool()
-            .expect("validated boundary");
-        result[if forward {
-            "nextForwardToken"
-        } else {
-            "nextBackwardToken"
-        }] = input["nextToken"].clone();
-        result[if forward {
-            "nextBackwardToken"
-        } else {
-            "nextForwardToken"
-        }] = json!(make(
-            if forward { "b" } else { "f" },
-            position,
-            reverse_inclusive
-        ));
-    } else {
-        result["nextForwardToken"] = json!(make("f", [0, 0, 0], false));
-        result["nextBackwardToken"] = json!(make("b", [i64::MAX, i64::MAX, i64::MAX], false));
+        Ok(result)
     }
-    Ok(result)
 }
 fn timestamp(input: &Value, key: &str, default: i64) -> Result<i64, Error> {
     input

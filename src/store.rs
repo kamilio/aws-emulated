@@ -626,6 +626,14 @@ impl Store {
                 COMMIT;")?;
         }
         #[cfg(feature = "logs")]
+        if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('logs_groups') WHERE name='kms_remote')", [], |r| r.get::<_,bool>(0))? {
+            connection.execute_batch("BEGIN;
+                ALTER TABLE logs_groups ADD COLUMN kms_remote INTEGER NOT NULL DEFAULT 0;
+                ALTER TABLE logs_groups ADD COLUMN kms_revision TEXT NOT NULL DEFAULT '';
+                ALTER TABLE logs_events ADD COLUMN kms_remote INTEGER NOT NULL DEFAULT 0;
+                COMMIT;")?;
+        }
+        #[cfg(feature = "logs")]
         if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('logs_metric_filters') WHERE name='remote')", [], |r| r.get::<_,bool>(0))? {
             connection.execute_batch("BEGIN;
                 ALTER TABLE logs_metric_filters ADD COLUMN remote INTEGER NOT NULL DEFAULT 0;

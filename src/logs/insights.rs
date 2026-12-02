@@ -1,7 +1,8 @@
 use super::*;
 use std::sync::{Arc, Weak};
 mod query;
-use query::{Query, Results, Row};
+pub(super) use query::Row;
+use query::{Query, Results};
 const RETENTION: i64 = 7 * 86400000;
 
 pub(super) fn handle(
@@ -27,7 +28,6 @@ pub(super) fn handle(
             Ok(json!({"success":true}))
         }
         "DescribeQueries" => describe(db, ctx, input),
-        "GetLogRecord" => record(db, ctx, input),
         _ => Err(Error::unsupported(action)),
     }
 }
@@ -283,7 +283,11 @@ fn describe(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Erro
     }
     Ok(response)
 }
-fn record(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
+pub(super) fn select_record(
+    db: &Connection,
+    ctx: &Context,
+    input: &Value,
+) -> Result<(Row, encryption::Stored), Error> {
     boolean(input, "unmask", false)?;
     let pointer = required(input, "logRecordPointer")?;
     let pointer: (String, i64) = serde_json::from_slice(
@@ -292,8 +296,18 @@ fn record(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error>
             .map_err(|_| invalid("Invalid logRecordPointer"))?,
     )
     .map_err(|_| invalid("Invalid logRecordPointer"))?;
-    let (mut row, stored) = db.query_row("SELECT e.id,e.stream_id,e.timestamp,e.ingested,e.message,g.name,s.name,g.account,e.kms_key,e.ciphertext,e.encryption_id,e.message_bytes FROM logs_events e JOIN logs_streams s ON s.id=e.stream_id JOIN logs_groups g ON g.id=s.group_id WHERE e.id=?1 AND e.stream_id=?2 AND g.account=?3 AND g.region=?4",
+    let selected = db.query_row("SELECT e.id,e.stream_id,e.timestamp,e.ingested,e.message,g.name,s.name,g.account,e.kms_key,e.ciphertext,e.encryption_id,e.message_bytes,e.kms_remote FROM logs_events e JOIN logs_streams s ON s.id=e.stream_id JOIN logs_groups g ON g.id=s.group_id WHERE e.id=?1 AND e.stream_id=?2 AND g.account=?3 AND g.region=?4",
         params![pointer.1,pointer.0,ctx.account,ctx.region], |r| Ok((read_row(r)?, encryption::Stored::read(r, 8)?))).optional()?.ok_or_else(missing)?;
+    Ok(selected)
+}
+
+pub(super) fn record(
+    db: &Connection,
+    ctx: &Context,
+    input: &Value,
+    prepared: Option<&encryption::Decryption>,
+) -> Result<Value, Error> {
+    let (mut row, stored) = select_record(db, ctx, input)?;
     row.message = encryption::decrypt(
         db,
         ctx,
@@ -303,6 +317,7 @@ fn record(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error>
         row.ingested,
         row.message,
         &stored,
+        prepared,
     )?;
     Ok(json!({"logRecord":row.record()}))
 }
@@ -323,6 +338,25 @@ fn read_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
 /// start this automatically. Direct `handle`/`dispatch` users must keep this worker running.
 /// Aborting it leaves unfinished work durable for the next worker; it does not own the store.
 pub fn start_worker(store: &Arc<Store>) -> tokio::task::JoinHandle<()> {
+    start_worker_bound(
+        store,
+        #[cfg(feature = "discovery")]
+        None,
+    )
+}
+
+#[cfg(feature = "discovery")]
+pub fn start_worker_discovered(
+    store: &Arc<Store>,
+    services: Option<crate::discovery::Discovery>,
+) -> tokio::task::JoinHandle<()> {
+    start_worker_bound(store, services)
+}
+
+pub(super) fn start_worker_bound(
+    store: &Arc<Store>,
+    #[cfg(feature = "discovery")] services: Option<crate::discovery::Discovery>,
+) -> tokio::task::JoinHandle<()> {
     let store = Arc::downgrade(store);
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_millis(100));
@@ -332,13 +366,22 @@ pub fn start_worker(store: &Arc<Store>) -> tokio::task::JoinHandle<()> {
             if store.strong_count() == 0 {
                 break;
             }
-            if let Err(error) = tick(&store).await {
+            if let Err(error) = tick(
+                &store,
+                #[cfg(feature = "discovery")]
+                services.as_ref(),
+            )
+            .await
+            {
                 tracing::warn!(%error,"Logs Insights query will retry");
             }
         }
     })
 }
-async fn tick(store: &Weak<Store>) -> Result<(), Error> {
+async fn tick(
+    store: &Weak<Store>,
+    #[cfg(feature = "discovery")] services: Option<&crate::discovery::Discovery>,
+) -> Result<(), Error> {
     let pending = {
         let Some(store) = store.upgrade() else {
             return Ok(());
@@ -401,7 +444,7 @@ async fn tick(store: &Weak<Store>) -> Result<(), Error> {
             // Walk a bounded primary-key range. Filtering before LIMIT lets SQLite repeatedly
             // sort every remaining matching event, holding the store lock during that work.
             // Unselected events advance the cursor without loading their message into Rust.
-            let mut statement = db.prepare("SELECT e.id,e.stream_id,e.timestamp,e.ingested,CASE WHEN s.group_id IN (SELECT value FROM json_each(?1)) AND e.timestamp>=?4 AND e.timestamp<=?5 AND (json_extract(g.document,'$.retentionInDays') IS NULL OR e.timestamp>=?6-json_extract(g.document,'$.retentionInDays')*86400000) THEN e.message END,g.name,s.name,g.account,e.kms_key,e.ciphertext,e.encryption_id,e.message_bytes,g.region FROM logs_events e CROSS JOIN logs_streams s ON s.id=e.stream_id CROSS JOIN logs_groups g ON g.id=s.group_id WHERE e.id>?2 AND e.id<=?3 ORDER BY e.id LIMIT 256")?;
+            let mut statement = db.prepare("SELECT e.id,e.stream_id,e.timestamp,e.ingested,CASE WHEN s.group_id IN (SELECT value FROM json_each(?1)) AND e.timestamp>=?4 AND e.timestamp<=?5 AND (json_extract(g.document,'$.retentionInDays') IS NULL OR e.timestamp>=?6-json_extract(g.document,'$.retentionInDays')*86400000) THEN e.message END,g.name,s.name,g.account,e.kms_key,e.ciphertext,e.encryption_id,e.message_bytes,e.kms_remote,g.region FROM logs_events e CROSS JOIN logs_streams s ON s.id=e.stream_id CROSS JOIN logs_groups g ON g.id=s.group_id WHERE e.id>?2 AND e.id<=?3 ORDER BY e.id LIMIT 256")?;
             let rows = statement.query_map(
                 params![
                     request["groups"].to_string(),
@@ -420,7 +463,7 @@ async fn tick(store: &Weak<Store>) -> Result<(), Error> {
                             Some((
                                 read_row(r)?,
                                 encryption::Stored::read(r, 8)?,
-                                r.get::<_, String>(12)?,
+                                r.get::<_, String>(13)?,
                             ))
                         },
                     ))
@@ -444,6 +487,40 @@ async fn tick(store: &Weak<Store>) -> Result<(), Error> {
         if batch.is_empty() {
             break;
         }
+        #[cfg(feature = "discovery")]
+        let prepared = if let Some((row, _, region)) = batch
+            .iter()
+            .filter_map(|(_, row)| row.as_ref())
+            .find(|(_, stored, _)| stored.remote)
+        {
+            let ctx = Context {
+                account: row.account.clone(),
+                region: region.clone(),
+                endpoint: String::new(),
+                identity: None,
+                access_key: String::new(),
+            };
+            let pending = batch
+                .iter()
+                .filter_map(|(_, row)| row.as_ref())
+                .filter(|(_, stored, _)| stored.remote)
+                .map(|(row, stored, _)| {
+                    (
+                        stored.clone(),
+                        encryption::context(
+                            &arn(&ctx, &row.group),
+                            &row.stream_id,
+                            stored.id.as_deref().unwrap_or(""),
+                            row.timestamp,
+                            row.ingested,
+                        ),
+                    )
+                })
+                .collect();
+            super::discovered::decrypt(services, &ctx, pending).await
+        } else {
+            encryption::Decryption::default()
+        };
         for (event_id, row) in batch {
             position = event_id;
             let Some((mut row, stored, region)) = row else {
@@ -470,11 +547,17 @@ async fn tick(store: &Weak<Store>) -> Result<(), Error> {
                     row.ingested,
                     row.message,
                     &stored,
+                    #[cfg(feature = "discovery")]
+                    Some(&prepared),
+                    #[cfg(not(feature = "discovery"))]
+                    None,
                 )
             };
             row.message = match message {
                 Ok(message) => message,
-                Err(error) if error.code == "InternalError" => return Err(error),
+                Err(error) if error.status.is_server_error() || error.code == "ServiceDisabled" => {
+                    return Err(error);
+                }
                 Err(error) => {
                     return finish(
                         store,

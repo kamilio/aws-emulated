@@ -9,19 +9,27 @@ import pytest
 from test_logs_encryption import start, put, read
 from test_logs import client, messages
 from test_sns import client as service
+from test_discovered_logs import services
 
 
+@pytest.mark.parametrize('independent', [False, True])
 @pytest.mark.parametrize('version', ['5.100.0', '6.74.0'])
-def test_terraform_logs_key_import_changes_restart_and_destroy(emulator, tmp_path, version):
-    process, endpoint, database = start(emulator)
-    api, kms = client(endpoint), service(endpoint, 'kms')
+def test_terraform_logs_key_import_changes_restart_and_destroy(emulator, services, tmp_path, version, independent):
+    if independent:
+        key_process, key_endpoint, _ = services('kms')
+        process, endpoint, database = services('logs')
+    else:
+        process, endpoint, database = start(emulator)
+        key_endpoint = endpoint
+    api, kms = client(endpoint), service(key_endpoint, 'kms')
     work = tmp_path / 'terraform'
     shutil.copytree('tests/terraform/logs-encryption', work)
     main = work / 'main.tf'
     main.write_text(main.read_text().replace('= 6.74.0', '= '+version))
     shutil.copyfile(Path('tests/terraform/provider-compatibility') / (version+'.lock.hcl'), work / '.terraform.lock.hcl')
     terraform = str(Path('.tools/terraform').resolve())
-    variables = ['-var=endpoint='+endpoint]
+    base_variables = ['-var=endpoint='+endpoint, '-var=service_endpoints='+json.dumps({'logs':endpoint,'kms':key_endpoint})]
+    variables = base_variables.copy()
 
     def run(*args):
         result = subprocess.run([terraform, args[0], '-input=false', '-no-color', *(variables if args[0] != 'init' else []), *args[1:]], cwd=work, text=True, capture_output=True, timeout=180)
@@ -42,7 +50,7 @@ def test_terraform_logs_key_import_changes_restart_and_destroy(emulator, tmp_pat
     used_keys = set()
     stamp = int(time.time()*1000)-10000
     for index, mode in enumerate(['first', 'second', 'none', 'first']):
-        variables[:] = ['-var=endpoint='+endpoint, '-var=encryption='+mode]
+        variables[:] = [*base_variables, '-var=encryption='+mode]
         run('apply', '-auto-approve')
         assert 'No changes' in run('plan', '-detailed-exitcode')
         key = output().get('key')
@@ -57,7 +65,11 @@ def test_terraform_logs_key_import_changes_restart_and_destroy(emulator, tmp_pat
             assert stored[0] == '' and stored[1] == key and value.encode() not in stored[2]
         else:
             assert stored == (value, None, None)
-    process.kill(); process.wait(timeout=10); start(emulator)
+    process.kill(); process.wait(timeout=10)
+    if independent:
+        services('logs')
+        key_process.kill(); key_process.wait(timeout=10); services('kms')
+    else: start(emulator)
     assert 'No changes' in run('plan', '-detailed-exitcode')
     assert messages(read(api, name)) == expected
     run('destroy', '-auto-approve')
