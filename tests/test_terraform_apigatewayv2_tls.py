@@ -10,13 +10,15 @@ import requests
 
 from test_elbv2 import backend, free_port
 from test_sns import client
+from test_gateway_discovered_elb import private_gateway
 
 
 @pytest.mark.parametrize('version', ['5.100.0', '6.70.0', '6.74.0'])
 @pytest.mark.parametrize('network_balancer', [False, True])
-def test_terraform_private_tls_traffic_update_import_clear_restart_destroy(emulator, tmp_path, version, network_balancer):
-    binary = os.environ.get('AWS_MOCK_GATEWAY_TLS_BINARY')
-    process, endpoint, _ = emulator(executable=binary)
+def test_terraform_private_tls_traffic_update_import_clear_restart_destroy(emulator, tmp_path, version, network_balancer, private_gateway):
+    binary = private_gateway.binary
+    process, endpoint, _ = private_gateway.source
+    env = dict(os.environ, TMPDIR=str(tmp_path.parent.resolve()))
     api = client(endpoint, 'apigatewayv2')
     terraform = str(Path('.tools/terraform').resolve())
     work = tmp_path / 'terraform'
@@ -26,8 +28,11 @@ def test_terraform_private_tls_traffic_update_import_clear_restart_destroy(emula
         shutil.copyfile(Path('tests/terraform/provider-compatibility') / (version + '.lock.hcl'), work / '.terraform.lock.hcl')
     with backend('terraform-tls') as (port, _):
         variables = ['-var=endpoint=' + endpoint, f'-var=backend_port={port}', f'-var=tls_port={free_port()}', f'-var=plain_port={free_port()}', '-var=network_balancer=' + str(network_balancer).lower()]
+        if private_gateway.independent:
+            endpoints = dict(private_gateway.endpoints, elbv2=private_gateway.endpoints['elasticloadbalancing'])
+            variables += ['-var=service_endpoints=' + json.dumps(endpoints)]
         def run(*args, configured=True):
-            result = subprocess.run([terraform, args[0], '-input=false', '-no-color', *args[1:], *(variables if configured else [])], cwd=work, text=True, capture_output=True, timeout=240)
+            result = subprocess.run([terraform, args[0], '-input=false', '-no-color', *args[1:], *(variables if configured else [])], cwd=work, env=env, text=True, capture_output=True, timeout=240)
             assert result.returncode == 0, (result.stdout + result.stderr)[-9000:]
             return result.stdout
         def outputs():
@@ -43,7 +48,7 @@ def test_terraform_private_tls_traffic_update_import_clear_restart_destroy(emula
         assert 'No changes' in run('plan', '-detailed-exitcode')
         for address, value in [('aws_apigatewayv2_vpc_link.app', saved['link']), ('aws_apigatewayv2_integration.app', saved['api'] + '/' + saved['integration'])]:
             subprocess.run([terraform, 'state', 'rm', address], cwd=work, check=True, capture_output=True)
-            result = subprocess.run([terraform, 'import', '-input=false', '-no-color', *variables, address, value], cwd=work, text=True, capture_output=True, timeout=180)
+            result = subprocess.run([terraform, 'import', '-input=false', '-no-color', *variables, address, value], cwd=work, env=env, text=True, capture_output=True, timeout=180)
             assert result.returncode == 0, (result.stdout + result.stderr)[-6000:]
         assert 'No changes' in run('plan', '-detailed-exitcode')
         variables += ['-var=domain=replacement.example.com']; run('apply', '-auto-approve'); check()
@@ -52,6 +57,10 @@ def test_terraform_private_tls_traffic_update_import_clear_restart_destroy(emula
         assert 'No changes' in run('plan', '-detailed-exitcode')
         process.kill(); process.wait(timeout=15); emulator(executable=binary)
         check(); assert 'No changes' in run('plan', '-detailed-exitcode')
+        if private_gateway.independent:
+            remote, _, _ = private_gateway.destination
+            remote.kill(); remote.wait(timeout=15); private_gateway.start_destination()
+            check(); assert 'No changes' in run('plan', '-detailed-exitcode')
         variables += ['-var=tls_enabled=false']; run('apply', '-auto-approve'); check()
         assert 'TlsConfig' not in api.get_integration(ApiId=saved['api'], IntegrationId=saved['integration'])
         assert 'No changes' in run('plan', '-detailed-exitcode')

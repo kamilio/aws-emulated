@@ -4,6 +4,10 @@ terraform {
   }
 }
 variable "endpoint" { type = string }
+variable "service_endpoints" {
+  type    = map(string)
+  default = {}
+}
 variable "backend_port" { type = number }
 variable "tls_port" { type = number }
 variable "plain_port" { type = number }
@@ -18,10 +22,10 @@ provider "aws" {
   skip_metadata_api_check     = true
   skip_requesting_account_id  = true
   endpoints {
-    acm          = var.endpoint
-    ec2          = var.endpoint
-    elbv2        = var.endpoint
-    apigatewayv2 = var.endpoint
+    acm          = lookup(var.service_endpoints, "acm", var.endpoint)
+    ec2          = lookup(var.service_endpoints, "ec2", var.endpoint)
+    elbv2        = lookup(var.service_endpoints, "elbv2", var.endpoint)
+    apigatewayv2 = lookup(var.service_endpoints, "apigatewayv2", var.endpoint)
   }
 }
 resource "aws_vpc" "app" { cidr_block = "10.86.0.0/16" }

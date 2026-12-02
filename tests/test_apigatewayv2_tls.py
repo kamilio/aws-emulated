@@ -11,14 +11,18 @@ from test_apigatewayv2_vpc_links import create_link
 from test_ecs_network import ec2_client
 from test_elbv2 import backend, client as elb_client, free_port, network
 from test_sns import client
+from test_gateway_discovered_elb import private_gateway, count
+from test_discovered_logs import until
+from test_service_discovery import publish
 
 
 @pytest.mark.parametrize('network_balancer', [False, True])
-def test_private_tls_sni_verification_updates_snapshots_and_recovery(emulator, network_balancer):
-    binary = os.environ.get('AWS_MOCK_GATEWAY_TLS_BINARY')
-    process, endpoint, database = emulator(executable=binary)
-    api, elb, acm = client(endpoint, 'apigatewayv2'), elb_client(endpoint), acm_client(endpoint)
-    ec2 = ec2_client(endpoint)
+def test_private_tls_sni_verification_updates_snapshots_and_recovery(emulator, network_balancer, private_gateway, tmp_path):
+    binary = private_gateway.binary
+    process, endpoint, database = private_gateway.source
+    destination = private_gateway.endpoints['elasticloadbalancing']
+    api, elb, acm = client(endpoint, 'apigatewayv2'), elb_client(destination), acm_client(destination)
+    ec2 = ec2_client(destination)
     vpc, subnets = network(ec2)
     link = create_link(api, subnets)['VpcLinkId']
     lb = elb.create_load_balancer(Name='private-tls', Type='network' if network_balancer else 'application', Subnets=subnets)['LoadBalancers'][0]['LoadBalancerArn']
@@ -68,15 +72,28 @@ def test_private_tls_sni_verification_updates_snapshots_and_recovery(emulator, n
         elb.modify_listener(ListenerArn=listener, Certificates=[{'CertificateArn':issued[0]}])
         elb.add_listener_certificates(ListenerArn=listener, Certificates=[{'CertificateArn':issued[1]}])
         check()
+        elb.modify_listener(ListenerArn=listener, Port=free_port())
+        check(); check('/pinned/new-port')
         exported = api.export_api(ApiId=aid, Specification='OAS30', OutputType='JSON', IncludeExtensions=True)['body'].read().decode()
         clone = api.import_api(Body=exported)['ApiId']
         assert api.get_integrations(ApiId=clone)['Items'][0]['TlsConfig'] == config
         api.create_stage(ApiId=clone, StageName='$default', AutoDeploy=True)
         assert requests.get(api.get_api(ApiId=clone)['ApiEndpoint'], timeout=5).status_code == 200
+        api.reimport_api(ApiId=clone, Body=exported)
+        assert requests.get(api.get_api(ApiId=clone)['ApiEndpoint'], timeout=5).status_code == 200
         api.delete_api(ApiId=clone)
         process.kill(); process.wait(timeout=15); process, _, _ = emulator(executable=binary)
         check()
-        if gateway_binary := os.environ.get('AWS_MOCK_APIGATEWAY_ONLY_BINARY'):
+        if private_gateway.independent:
+            remote, _, _ = private_gateway.destination
+            remote.kill(); remote.wait(timeout=15)
+            assert requests.get(url, timeout=5).status_code == 502
+            assert requests.get(url + '/pinned/outage', timeout=5).status_code == 502
+            private_gateway.start_destination(); check(); check('/pinned/recovered')
+            publish(tmp_path, {'ec2':destination})
+            assert requests.get(url, timeout=5).status_code == 502
+            publish(tmp_path, private_gateway.endpoints); check()
+        elif gateway_binary := os.environ.get('AWS_MOCK_APIGATEWAY_ONLY_BINARY'):
             process.kill(); process.wait(timeout=15); process, _, _ = emulator(executable=gateway_binary)
             assert api.get_integration(ApiId=aid, IntegrationId=integration)['TlsConfig'] == config
             assert requests.get(url, timeout=5).status_code == 502
@@ -87,22 +104,30 @@ def test_private_tls_sni_verification_updates_snapshots_and_recovery(emulator, n
         check(); check('/pinned/still-tls')
         api.update_integration(ApiId=aid, IntegrationId=integration, IntegrationType='HTTP_PROXY', IntegrationUri=listener, TlsConfig=config)
         check()
+        if private_gateway.independent and (combined := os.environ.get('AWS_MOCK_GATEWAY_TLS_BINARY')):
+            process.kill(); process.wait(timeout=15); process, _, _ = emulator(executable=combined)
+            assert elb_client(endpoint).describe_load_balancers()['LoadBalancers'] == []
+            check(); check('/pinned/upgraded')
+            api.update_integration(ApiId=aid, IntegrationId=integration, IntegrationUri=plain, TlsConfig={})
+            check(); check('/pinned/still-remote')
         api.delete_api(ApiId=aid)
         api.delete_vpc_link(VpcLinkId=link)
+        if private_gateway.independent: until(lambda: count(database, 'apigateway_networks') == 0)
         elb.delete_load_balancer(LoadBalancerArn=lb); elb.delete_target_group(TargetGroupArn=group)
     for arn in [*issued, foreign]: acm.delete_certificate(CertificateArn=arn)
     for subnet in subnets: ec2.delete_subnet(SubnetId=subnet)
     ec2.delete_vpc(VpcId=vpc)
 
 
-def test_private_tls_passes_through_tcp_listener_to_application(emulator, tmp_path):
+def test_private_tls_passes_through_tcp_listener_to_application(emulator, tmp_path, private_gateway):
     import ssl
     import threading
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-    binary = os.environ.get('AWS_MOCK_GATEWAY_TLS_BINARY')
-    process, endpoint, _ = emulator(executable=binary)
-    acm, elb, api = acm_client(endpoint), elb_client(endpoint), client(endpoint, 'apigatewayv2')
+    binary = private_gateway.binary
+    process, endpoint, database = private_gateway.source
+    destination = private_gateway.endpoints['elasticloadbalancing']
+    acm, elb, api = acm_client(destination), elb_client(destination), client(endpoint, 'apigatewayv2')
     hostname = 'passthrough.example.com'
     arn = acm.request_certificate(DomainName=hostname, KeyAlgorithm='EC_prime256v1', ValidationMethod='DNS', Options={'Export':'ENABLED'})['CertificateArn']
     exported = acm.export_certificate(CertificateArn=arn, Passphrase=b'backend-password')
@@ -122,7 +147,7 @@ def test_private_tls_passes_through_tcp_listener_to_application(emulator, tmp_pa
     server.socket = tls.wrap_socket(server.socket, server_side=True)
     thread = threading.Thread(target=server.serve_forever, daemon=True); thread.start()
     try:
-        vpc, subnets = network(ec2_client(endpoint))
+        vpc, subnets = network(ec2_client(destination))
         link = create_link(api, subnets)['VpcLinkId']
         lb = elb.create_load_balancer(Name='passthrough', Type='network', Subnets=subnets)['LoadBalancers'][0]['LoadBalancerArn']
         group = elb.create_target_group(Name='passthrough', VpcId=vpc, TargetType='ip', Protocol='TCP', Port=server.server_port)['TargetGroups'][0]['TargetGroupArn']
@@ -138,9 +163,10 @@ def test_private_tls_passes_through_tcp_listener_to_application(emulator, tmp_pa
         assert requests.get(created['ApiEndpoint'], timeout=5).text == 'encrypted application'
         assert names == [hostname, hostname]
         api.delete_api(ApiId=aid); api.delete_vpc_link(VpcLinkId=link)
+        if private_gateway.independent: until(lambda: count(database, 'apigateway_networks') == 0)
         elb.delete_load_balancer(LoadBalancerArn=lb); elb.delete_target_group(TargetGroupArn=group)
         acm.delete_certificate(CertificateArn=arn)
-        ec2 = ec2_client(endpoint)
+        ec2 = ec2_client(destination)
         for subnet in subnets: ec2.delete_subnet(SubnetId=subnet)
         ec2.delete_vpc(VpcId=vpc)
     finally:

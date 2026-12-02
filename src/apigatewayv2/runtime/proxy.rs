@@ -5,6 +5,7 @@ pub(super) async fn invoke(
     store: &Store,
     request: &Request<'_>,
     integration: &Value,
+    authority: Option<&str>,
 ) -> Result<Response, Error> {
     let mut target = required(integration, "integrationUri")?.to_owned();
     for (key, value) in &request.parameters {
@@ -83,7 +84,7 @@ pub(super) async fn invoke(
                 None
             }
         };
-        if let Some(root) = root {
+        for root in root.as_deref().into_iter().chain(authority) {
             client = client.add_root_certificate(
                 reqwest::Certificate::from_pem(root.as_bytes()).map_err(|_| gateway())?,
             );

@@ -209,7 +209,7 @@ pub(super) fn validate(
     if cloud_map(integration) {
         return discovery::discover(db, ctx, integration, _zones).map(|_| ());
     }
-    listener(db, ctx, integration).map(|_| ())
+    listener(db, ctx, integration, _zones).map(|_| ())
 }
 pub(super) async fn target(
     store: &Store,
@@ -217,7 +217,7 @@ pub(super) async fn target(
     ctx: &Context,
     integration: &Value,
     #[cfg(feature = "discovery")] _services: Option<&crate::discovery::Discovery>,
-) -> Result<String, Error> {
+) -> Result<(String, Option<String>), Error> {
     if cloud_map(integration) {
         return discovery::target(
             store,
@@ -228,17 +228,32 @@ pub(super) async fn target(
             #[cfg(feature = "discovery")]
             _services,
         )
-        .await;
+        .await
+        .map(|target| (target, None));
     }
-    listener(&*store.lock()?, ctx, integration)
+    #[cfg(feature = "discovery")]
+    let checks =
+        super::discovered::zones(store, ctx, std::slice::from_ref(integration), _services).await?;
+    #[cfg(not(feature = "discovery"))]
+    let checks = vec![];
+    listener(&*store.lock()?, ctx, integration, &checks)
 }
 
-// Resolve through the scoped catalog, never through caller-supplied hostnames.
-fn listener(db: &Connection, ctx: &Context, integration: &Value) -> Result<String, Error> {
-    let (link, vpc) = load(db, ctx, required(integration, "connectionId")?)?;
-    if link["vpcLinkStatus"] != "AVAILABLE" {
-        return Err(invalid("VPC link is unavailable"));
-    }
+pub(super) fn remote_listener(db: &Connection, arn: &str) -> Result<bool, Error> {
+    let remote: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM apigateway_remote_listeners WHERE arn=?1)",
+        [arn],
+        |r| r.get(0),
+    )?;
+    let local: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='elbv2_resources')",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(remote || !local)
+}
+
+pub(super) fn listener_arn<'a>(ctx: &Context, integration: &'a Value) -> Result<&'a str, Error> {
     let uri = required(integration, "integrationUri")?;
     let prefix = format!(
         "arn:{}:elasticloadbalancing:{}:{}:listener/",
@@ -254,48 +269,95 @@ fn listener(db: &Connection, ctx: &Context, integration: &Value) -> Result<Strin
             "Private integration requires an ALB or NLB listener in this account and region",
         ));
     }
-    #[cfg(not(feature = "elbv2"))]
-    {
-        let _ = vpc;
-        Err(Error::unsupported(
-            "Private load balancer integrations require the ELBv2 module",
-        ))
+    Ok(uri)
+}
+
+// Resolve through the scoped catalog, never through caller-supplied hostnames.
+fn listener(
+    db: &Connection,
+    ctx: &Context,
+    integration: &Value,
+    checks: &[Value],
+) -> Result<(String, Option<String>), Error> {
+    let (link, vpc) = load(db, ctx, required(integration, "connectionId")?)?;
+    if link["vpcLinkStatus"] != "AVAILABLE" {
+        return Err(invalid("VPC link is unavailable"));
     }
-    #[cfg(feature = "elbv2")]
-    {
-        let (listener, _) = crate::elbv2_catalog::load(db, ctx, "listener", uri)
-            .map_err(|_| invalid("Private integration listener does not exist"))?;
-        let (balancer, _) = crate::elbv2_catalog::load(
-            db,
-            ctx,
-            "loadbalancer",
-            required(&listener, "LoadBalancerArn")?,
-        )?;
-        if balancer["VpcId"] != vpc {
-            return Err(invalid("Listener and VPC link must belong to the same VPC"));
-        }
-        if !matches!(
-            listener["Protocol"].as_str(),
-            Some("HTTP" | "HTTPS" | "TCP" | "TLS")
-        ) {
+    let uri = listener_arn(ctx, integration)?;
+    let remote = remote_listener(db, uri)?;
+    let data = if remote {
+        checks
+            .iter()
+            .find(|v| v["ListenerArn"] == uri)
+            .cloned()
+            .ok_or_else(|| {
+                conflict("Private listener requires current discovery; retry the request")
+            })?
+    } else {
+        #[cfg(not(feature = "elbv2"))]
+        {
             return Err(Error::unsupported(
-                "Private integrations require an HTTP/HTTPS ALB or TCP/TLS NLB listener",
+                "Restore ELBv2 to use its saved local listener catalog",
             ));
         }
-        let port = listener["Port"]
-            .as_u64()
-            .ok_or_else(|| Error::internal("Invalid listener port"))?;
-        let scheme = if integration["tlsConfig"]["serverNameToVerify"]
-            .as_str()
-            .is_some_and(|v| !v.is_empty())
+        #[cfg(feature = "elbv2")]
         {
-            "https"
-        } else {
-            "http"
-        };
-        Ok(format!(
-            "{scheme}://{}:{port}",
-            required(&balancer, "DNSName")?
-        ))
+            let (listener, _) = crate::elbv2_catalog::load(db, ctx, "listener", uri)
+                .map_err(|_| invalid("Private integration listener does not exist"))?;
+            let (balancer, _) = crate::elbv2_catalog::load(
+                db,
+                ctx,
+                "loadbalancer",
+                required(&listener, "LoadBalancerArn")?,
+            )?;
+            json!({"VpcId":balancer["VpcId"],"Address":balancer["DNSName"],"Protocol":listener["Protocol"],"Port":listener["Port"]})
+        }
+    };
+    if data["VpcId"] != vpc {
+        return Err(invalid("Listener and VPC link must belong to the same VPC"));
     }
+    if !matches!(
+        data["Protocol"].as_str(),
+        Some("HTTP" | "HTTPS" | "TCP" | "TLS")
+    ) {
+        return Err(Error::unsupported(
+            "Private integrations require an HTTP/HTTPS ALB or TCP/TLS NLB listener",
+        ));
+    }
+    let address = required(&data, "Address")?
+        .parse::<std::net::IpAddr>()
+        .ok()
+        .filter(|v| v.is_loopback())
+        .ok_or_else(|| Error::internal("Invalid private listener address"))?;
+    let port = data["Port"]
+        .as_u64()
+        .filter(|v| *v > 0 && *v <= 65535)
+        .ok_or_else(|| Error::internal("Invalid listener port"))? as u16;
+    let root = data
+        .get("CertificateAuthority")
+        .filter(|v| !v.is_null())
+        .map(|v| {
+            v.as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| Error::internal("Invalid listener certificate authority"))
+        })
+        .transpose()?;
+    if remote {
+        db.execute(
+            "INSERT OR IGNORE INTO apigateway_remote_listeners(arn) VALUES(?1)",
+            [uri],
+        )?;
+    }
+    let scheme = if integration["tlsConfig"]["serverNameToVerify"]
+        .as_str()
+        .is_some_and(|v| !v.is_empty())
+    {
+        "https"
+    } else {
+        "http"
+    };
+    Ok((
+        format!("{scheme}://{}", std::net::SocketAddr::new(address, port)),
+        root,
+    ))
 }

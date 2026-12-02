@@ -282,3 +282,44 @@ pub fn targets(
     };
     Ok(result)
 }
+
+/// Resolve a scoped private gateway listener, exposing only its public trust root.
+#[cfg(feature = "elbv2")]
+pub fn gateway_listener(store: &crate::Store, ctx: &Context, input: &Value) -> Result<Value, Error> {
+    let arn = required(input, "ListenerArn")?;
+    let prefix = format!(
+        "arn:{}:elasticloadbalancing:{}:{}:listener/",
+        ctx.partition(),
+        ctx.region,
+        ctx.account
+    );
+    if !arn
+        .strip_prefix(&prefix)
+        .is_some_and(|v| v.starts_with("app/") || v.starts_with("net/"))
+    {
+        return Err(invalid("Listener ARN must match the caller account and region"));
+    }
+    let db = store.lock()?;
+    let (listener, _) = load(&db, ctx, "listener", arn)?;
+    let (balancer, _) = load(
+        &db,
+        ctx,
+        "loadbalancer",
+        required(&listener, "LoadBalancerArn")?,
+    )?;
+    let root: Option<String> = db
+        .query_row(
+            "SELECT json_extract(material,'$.Certificate') FROM acm_authority WHERE id=1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(json!({
+        "ListenerArn":arn,
+        "VpcId":balancer["VpcId"],
+        "Address":balancer["DNSName"],
+        "Port":listener["Port"],
+        "Protocol":listener["Protocol"],
+        "CertificateAuthority":root,
+    }))
+}

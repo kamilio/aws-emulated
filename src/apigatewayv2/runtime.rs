@@ -113,12 +113,14 @@ pub async fn invoke_discovered(
         let result = tokio::time::timeout(timeout, async {
             match integration["integrationType"].as_str() {
                 Some("HTTP_PROXY") => {
+                    let mut root = None;
                     if integration["connectionType"] == "VPC_LINK" {
-                        let target = vpc_links::target(store, #[cfg(feature = "ecs")] tasks, &request.ctx, &integration, #[cfg(feature = "discovery")] services).await.map_err(|_|gateway())?;
+                        let (target, authority) = vpc_links::target(store, #[cfg(feature = "ecs")] tasks, &request.ctx, &integration, #[cfg(feature = "discovery")] services).await.map_err(|_|gateway())?;
+                        root = authority;
                         let path = if integration["requestParameters"]["overwrite:path"] == "$request.path" { request.route_path } else { request.raw_path };
                         integration["integrationUri"] = json!(format!("{target}{path}"));
                     }
-                    proxy::invoke(store,&request,&integration).await
+                    proxy::invoke(store,&request,&integration,root.as_deref()).await
                 },
                 Some("AWS_PROXY") => {
                     #[cfg(feature = "lambda")]

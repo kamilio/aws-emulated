@@ -84,7 +84,29 @@ pub(super) async fn zones(
 ) -> Result<Vec<Value>, Error> {
     let mut checked = vec![];
     for integration in integrations {
-        if integration["connectionType"] != "VPC_LINK" || !vpc_links::cloud_map(integration) {
+        if integration["connectionType"] != "VPC_LINK" {
+            continue;
+        }
+        if !vpc_links::cloud_map(integration) {
+            let arn = vpc_links::listener_arn(ctx, integration)?;
+            let remote = vpc_links::remote_listener(&*store.lock()?, arn)?;
+            if remote {
+                let services = services.ok_or_else(|| {
+                    Error::unsupported("Private listener requires discovered ELBv2")
+                })?;
+                let listener = services
+                    .json(
+                        ctx,
+                        "elasticloadbalancing",
+                        "AwsEmulatedElbv2.GetGatewayListener",
+                        &json!({"ListenerArn":arn}),
+                    )
+                    .await?;
+                if listener["ListenerArn"] != arn {
+                    return Err(Error::internal("Invalid discovered listener ARN"));
+                }
+                checked.push(listener);
+            }
             continue;
         }
         let uri = required(integration, "integrationUri")?;
