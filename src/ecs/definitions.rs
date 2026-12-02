@@ -23,7 +23,7 @@ pub(super) fn handle(
                 .as_ref()
                 .and_then(|v| v.get("Arn"))
                 .cloned()
-                .unwrap_or(json!(format!("arn:aws:iam::{}:root", ctx.account)));
+                .unwrap_or(json!(format!("arn:{}:iam::{}:root", ctx.partition(), ctx.account)));
             value["tags"] = if let Some(value) = input.get("tags") {
                 tags(value)?
             } else {
@@ -168,8 +168,7 @@ pub(super) fn purge(db: &Connection) -> Result<(), Error> {
 
 pub(super) fn load(db: &Connection, ctx: &Context, name: &str) -> Result<Value, Error> {
     let name = if name.starts_with("arn:") {
-        name.strip_prefix(&arn(ctx, "task-definition", ""))
-            .ok_or_else(missing)?
+        resource_name(ctx, "task-definition", name).ok_or_else(missing)?
     } else {
         name
     };

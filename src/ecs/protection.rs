@@ -39,7 +39,7 @@ pub(super) fn handle(
     }
     let cluster_arn = required(&cluster, "clusterArn")?;
     let task_prefix = format!("{}/", cluster_arn.replacen(":cluster/", ":task/", 1));
-    let account_prefix = arn(ctx, "task", "");
+    let account_prefix = format!("{}:task/",cluster_arn.split(":cluster/").next().expect("cluster ARN"));
     // Validate every supplied ARN before any update: a foreign scope refuses the whole request.
     let mut selected = Vec::new();
     let mut seen = BTreeSet::new();

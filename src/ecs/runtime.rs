@@ -467,12 +467,8 @@ impl Tasks {
                         continue;
                     }
                     if let Some(family) = input.get("family") {
-                        let wanted = format!(
-                            "{}/{}:",
-                            arn(ctx, "task-definition", "").trim_end_matches('/'),
-                            family.as_str().ok_or_else(|| invalid("Invalid family"))?
-                        );
-                        if !required(&task, "taskDefinitionArn")?.starts_with(&wanted) {
+                        let wanted = format!("{}:", family.as_str().ok_or_else(|| invalid("Invalid family"))?);
+                        if !resource_name(ctx, "task-definition", required(&task,"taskDefinitionArn")?).is_some_and(|name|name.starts_with(&wanted)) {
                             continue;
                         }
                     }

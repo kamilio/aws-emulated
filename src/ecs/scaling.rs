@@ -29,9 +29,9 @@ fn owner(ctx: &Context, input: &Value) -> Result<(), Error> {
     Ok(())
 }
 fn read(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
-    let (cluster, name) = resource(input)?;
-    let cluster = arn(ctx, "cluster", cluster);
-    let (doc, mut internal) = services::load(db, ctx, &cluster, name)?;
+    let (cluster_name, name) = resource(input)?;
+    let cluster = cluster(db, ctx, cluster_name)?;
+    let (doc, mut internal) = services::load(db, ctx, required(&cluster,"clusterArn")?, name)?;
     if doc["status"] != "ACTIVE" {
         return Err(Error::new(
             "ServiceNotActiveException",

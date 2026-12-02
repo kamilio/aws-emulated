@@ -75,7 +75,7 @@ fn handle_checked(
             let arn = arn(ctx, "cluster", name);
             #[cfg(feature = "iam")]
             crate::iam::ensure_service_linked_role(&tx, ctx, "ecs.amazonaws.com", None)?;
-            if let Some(existing) = load_cluster(&tx, ctx, &arn)?
+            if let Some(existing) = load_cluster(&tx, ctx, name)?
                 && existing["status"] == "ACTIVE"
             {
                 json!({"cluster":existing})
@@ -271,9 +271,9 @@ fn handle_checked(
             if !resource.starts_with("arn:") {
                 return Err(invalid("resourceArn must be an ARN"));
             }
-            let is_cluster = resource.starts_with(&arn(ctx, "cluster", ""));
-            let is_task = resource.starts_with(&arn(ctx, "task", ""));
-            let is_service = resource.starts_with(&arn(ctx, "service", ""));
+            let is_cluster = resource_name(ctx, "cluster", resource).is_some();
+            let is_task = resource_name(ctx, "task", resource).is_some();
+            let is_service = resource_name(ctx, "service", resource).is_some();
             let mut value = if is_cluster {
                 cluster(&tx, ctx, resource)?
             } else if is_service {
@@ -417,10 +417,13 @@ fn load_cluster(db: &Connection, ctx: &Context, name: &str) -> Result<Option<Val
     } else {
         arn(ctx, "cluster", name)
     };
+    // Older nonstandard-region catalogs used arn:aws. Keep those identities
+    // reachable by name without rewriting saved references or Terraform state.
+    let legacy = (!name.starts_with("arn:")).then(||format!("arn:aws:ecs:{}:{}:cluster/{name}",ctx.region,ctx.account));
     let saved: Option<String> = db
         .query_row(
-            "SELECT document FROM ecs_clusters WHERE account=?1 AND region=?2 AND arn=?3",
-            params![ctx.account, ctx.region, id],
+            "SELECT document FROM ecs_clusters WHERE account=?1 AND region=?2 AND (arn=?3 OR arn=?4) ORDER BY arn=?3 DESC LIMIT 1",
+            params![ctx.account, ctx.region, id, legacy],
             |r| r.get(0),
         )
         .optional()?;
@@ -441,7 +444,10 @@ fn save_cluster(db: &Connection, ctx: &Context, value: &Value) -> Result<(), Err
     Ok(())
 }
 fn arn(ctx: &Context, kind: &str, name: &str) -> String {
-    format!("arn:aws:ecs:{}:{}:{kind}/{name}", ctx.region, ctx.account)
+    format!("arn:{}:ecs:{}:{}:{kind}/{name}", ctx.partition(), ctx.region, ctx.account)
+}
+fn resource_name<'a>(ctx: &Context, kind: &str, reference: &'a str) -> Option<&'a str> {
+    reference.strip_prefix(&arn(ctx, kind, "")).or_else(||reference.strip_prefix(&format!("arn:aws:ecs:{}:{}:{kind}/",ctx.region,ctx.account)))
 }
 fn invalid(message: impl Into<String>) -> Error {
     Error::new("InvalidParameterException", message)
