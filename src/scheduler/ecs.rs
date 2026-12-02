@@ -122,6 +122,15 @@ pub(super) fn validate(ctx: &Context, parameters: &Value) -> Result<(), Error> {
         {
             return Err(invalid("Invalid AssignPublicIp"));
         }
+        if config["AssignPublicIp"] == "ENABLED"
+            && parameters["LaunchType"]
+                .as_str()
+                .is_some_and(|launch| launch != "FARGATE")
+        {
+            return Err(invalid(
+                "AssignPublicIp=ENABLED requires the FARGATE launch type",
+            ));
+        }
     }
     task_tags(parameters)?;
     Ok(())

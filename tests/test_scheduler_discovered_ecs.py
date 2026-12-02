@@ -266,3 +266,26 @@ def test_independent_scheduler_runs_role_backed_tasks_with_sdk_traffic_and_logs(
     released(s,arns)
     assert not records(database,"SELECT name FROM sqlite_master WHERE name IN ('ecs_tasks','iam_resources','local_credentials','queues')")
     s.sqs.delete_queue(QueueUrl=queue)
+
+
+def test_public_ip_requires_fargate_on_create_and_update(scheduled):
+    from botocore.exceptions import ClientError
+    s=scheduled;request=target(s);request['State']='DISABLED'
+    parameters=request['Target']['EcsParameters']
+    parameters['LaunchType']='EC2'
+    parameters['NetworkConfiguration']={'awsvpcConfiguration':{'Subnets':['subnet-local'],'AssignPublicIp':'ENABLED'}}
+    with pytest.raises(ClientError,match='ValidationException'):
+        s.api.create_schedule(**request)
+    assert not s.api.list_schedules()['Schedules']
+    parameters['NetworkConfiguration']['awsvpcConfiguration']['AssignPublicIp']='DISABLED'
+    s.api.create_schedule(**request)
+    before=s.api.get_schedule(Name='job');before.pop('ResponseMetadata')
+    parameters['NetworkConfiguration']['awsvpcConfiguration']['AssignPublicIp']='ENABLED'
+    with pytest.raises(ClientError,match='ValidationException'):
+        s.api.update_schedule(**request)
+    after=s.api.get_schedule(Name='job');after.pop('ResponseMetadata');assert after==before
+    parameters['LaunchType']='FARGATE';s.api.update_schedule(**request)
+    assert s.api.get_schedule(Name='job')['Target']['EcsParameters']['LaunchType']=='FARGATE'
+    # Omitted launch type delegates to the cluster capacity-provider strategy.
+    parameters.pop('LaunchType');s.api.update_schedule(**request)
+    assert 'LaunchType' not in s.api.get_schedule(Name='job')['Target']['EcsParameters']
