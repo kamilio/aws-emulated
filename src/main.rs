@@ -1655,6 +1655,8 @@ async fn dispatch(
         "AwsEmulatedSns" if request.action == "PublishServiceEvent" => aws_mock::sns::publish_service_event(&app.store, &context, &request.input),
         #[cfg(feature = "lambda")]
         "AwsEmulatedLambda" if request.action == "EnqueueServiceEvent" => aws_mock::lambda::enqueue_service_event(&app.store, &context, &request.input),
+        #[cfg(feature = "kinesis")]
+        "AwsEmulatedKinesis" => aws_mock::kinesis::service_source(&app.store, &context, &request.action, &request.input),
         #[cfg(feature = "eventbridge")]
         "AwsEmulatedEvents" if request.action == "PutS3Event" => aws_mock::eventbridge::put_s3_event(&app.store, &context, &request.input),
         #[cfg(feature = "ec2")]

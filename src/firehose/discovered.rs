@@ -1,8 +1,8 @@
 use super::*;
 use crate::discovery::Discovery;
 
-/// Compile-time S3 remains authoritative. Otherwise validate and deliver through
-/// the discovered S3 service, with no network calls under the Firehose DB lock.
+/// Compile-time dependencies remain authoritative for new bindings. Otherwise
+/// validate through discovery without holding the Firehose database lock.
 pub async fn handle(
     store: &Store,
     ctx: &Context,
@@ -10,12 +10,16 @@ pub async fn handle(
     input: &Value,
     services: Option<&Discovery>,
 ) -> Result<Value, Error> {
-    if cfg!(feature = "s3")
-        || services.is_none()
+    let remote_source = action == "CreateDeliveryStream"
+        && input["DeliveryStreamType"] == "KinesisStreamAsSource"
+        && !cfg!(feature = "kinesis");
+    if services.is_none()
         || !matches!(action, "CreateDeliveryStream" | "UpdateDestination")
+        || cfg!(feature = "s3") && !remote_source
     {
         return super::handle(store, ctx, action, input);
     }
+    let services = services.expect("discovery checked");
     if !input.is_object() {
         return Err(invalid("Expected a JSON object"));
     }
@@ -26,6 +30,10 @@ pub async fn handle(
         if action == "CreateDeliveryStream" {
             let config = create_destination(ctx, input)?;
             tags(input.get("Tags").unwrap_or(&json!([])))?;
+            if remote_source {
+                source::validate(ctx, &input["KinesisStreamSourceConfiguration"])?;
+            }
+
             if db.query_row("SELECT EXISTS(SELECT 1 FROM firehose_streams WHERE account=?1 AND region=?2 AND name=?3)", params![ctx.account,ctx.region,stream_name], |r| r.get::<_,bool>(0))? {
                 return Err(Error::new("ResourceInUseException", "Delivery stream already exists"));
             }
@@ -37,17 +45,22 @@ pub async fn handle(
     };
     let bucket_arn = required(&config, "BucketARN")?;
     let bucket = bucket_arn.rsplit(':').next().expect("bucket ARN");
-    services
-        .expect("discovery checked")
-        .s3_bucket(ctx, bucket)
-        .await
-        .map_err(|error| {
+    if cfg!(feature = "s3") {
+        destination::bucket(&*store.lock()?, ctx, &config)?;
+    } else {
+        services.s3_bucket(ctx, bucket).await.map_err(|error| {
             if error.status.is_client_error() && error.code != "ServiceDisabled" {
                 invalid("Create the destination bucket in this account and region first")
             } else {
                 error
             }
         })?;
+    }
+    let remote_source = if remote_source {
+        Some(source::prepare(ctx, &input["KinesisStreamSourceConfiguration"], services).await?)
+    } else {
+        None
+    };
     let mut db = store.lock()?;
     let tx = db.transaction()?;
     if let Some(identity) = identity {
@@ -55,9 +68,18 @@ pub async fn handle(
             return Err(missing());
         }
     }
-    // Dispatch rechecks the current version, source, tags and name uniqueness.
-    // Only the bucket lookup already performed above is substituted.
-    let output = dispatch_validated(&tx, ctx, action, input, Some(bucket_arn))?;
+    // Dispatch rechecks the current version, local resources, tags and name
+    // uniqueness. Remote lookups above bind the validated resource identities.
+    let output = dispatch_validated(
+        &tx,
+        ctx,
+        action,
+        input,
+        (!cfg!(feature = "s3")).then_some(bucket_arn),
+        remote_source
+            .as_ref()
+            .map(|(identity, after, started)| (identity.as_str(), *after, *started)),
+    )?;
     tx.commit()?;
     Ok(output)
 }
@@ -92,6 +114,9 @@ pub async fn http(
 }
 
 pub async fn tick(store: &Store, services: Option<&Discovery>) -> Result<usize, Error> {
+    if let Some(services) = services {
+        source::poll_discovered(store, services).await?;
+    }
     if cfg!(feature = "s3") || services.is_none() {
         return super::tick(store);
     }

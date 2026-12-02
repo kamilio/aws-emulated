@@ -4,6 +4,10 @@ mod consumers;
 mod encryption;
 pub(crate) use encryption::decrypt as decrypt_record;
 mod records;
+mod source;
+pub use source::handle as service_source;
+#[cfg(feature = "firehose")]
+pub(crate) use source::records as source_records;
 mod resharding;
 mod subscription;
 use crate::{Context, Error, Store};

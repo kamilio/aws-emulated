@@ -82,8 +82,13 @@ impl Store {
             CREATE TABLE IF NOT EXISTS firehose_kinesis_sources(delivery INTEGER PRIMARY KEY REFERENCES firehose_streams(id) ON DELETE CASCADE,source INTEGER NOT NULL,after_seq INTEGER NOT NULL,next_poll REAL NOT NULL DEFAULT 0,last_error TEXT);
             CREATE TABLE IF NOT EXISTS firehose_msk_sources(delivery INTEGER PRIMARY KEY REFERENCES firehose_streams(id) ON DELETE CASCADE,cluster_arn TEXT NOT NULL,topic TEXT NOT NULL,topic_id TEXT,started REAL,next_poll REAL NOT NULL DEFAULT 0,last_error TEXT);
             CREATE TABLE IF NOT EXISTS firehose_msk_partitions(delivery INTEGER NOT NULL REFERENCES firehose_msk_sources(delivery) ON DELETE CASCADE,partition INTEGER NOT NULL,checkpoint INTEGER,next_poll REAL NOT NULL DEFAULT 0,PRIMARY KEY(delivery,partition));")?;
+        #[cfg(feature = "firehose")]
+        if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('firehose_kinesis_sources') WHERE name='remote_source')", [], |r| r.get::<_,bool>(0))? {
+            connection.execute_batch("ALTER TABLE firehose_kinesis_sources ADD COLUMN remote_source TEXT;")?;
+        }
         #[cfg(feature = "kinesis")]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS kinesis_streams (id INTEGER PRIMARY KEY AUTOINCREMENT,account TEXT NOT NULL,region TEXT NOT NULL,name TEXT NOT NULL,document TEXT NOT NULL,tags TEXT NOT NULL,UNIQUE(account,region,name));
+            CREATE TABLE IF NOT EXISTS kinesis_source_identities(stream INTEGER PRIMARY KEY REFERENCES kinesis_streams(id) ON DELETE CASCADE,identity TEXT NOT NULL UNIQUE);
             CREATE TABLE IF NOT EXISTS kinesis_shards (stream INTEGER NOT NULL REFERENCES kinesis_streams(id) ON DELETE CASCADE,shard TEXT NOT NULL,document TEXT NOT NULL,PRIMARY KEY(stream,shard));
             CREATE TABLE IF NOT EXISTS kinesis_records (seq INTEGER PRIMARY KEY AUTOINCREMENT,stream INTEGER NOT NULL,shard TEXT NOT NULL,partition_key TEXT NOT NULL,data BLOB NOT NULL,arrival REAL NOT NULL,FOREIGN KEY(stream,shard) REFERENCES kinesis_shards(stream,shard) ON DELETE CASCADE);
             CREATE INDEX IF NOT EXISTS kinesis_records_stream_shard ON kinesis_records(stream,shard,seq);

@@ -8,25 +8,9 @@ pub(super) fn configure(
     config: &Value,
     started: f64,
 ) -> Result<Value, Error> {
+    let name = validate(ctx, config)?;
     let arn = required(config, "KinesisStreamARN")?;
-    let name = arn
-        .strip_prefix(&format!(
-            "arn:{}:kinesis:{}:{}:stream/",
-            ctx.partition(),
-            ctx.region,
-            ctx.account
-        ))
-        .filter(|v| !v.is_empty())
-        .ok_or_else(|| invalid("Kinesis source must belong to this account and region"))?;
     let role = required(config, "RoleARN")?;
-    if !role.starts_with(&format!(
-        "arn:{}:iam::{}:role/",
-        ctx.partition(),
-        ctx.account
-    )) || role.ends_with('/')
-    {
-        return Err(invalid("Source role must belong to this account"));
-    }
     let source:Option<i64>=db.query_row("SELECT id FROM kinesis_streams WHERE account=?1 AND region=?2 AND name=?3 AND json_extract(document,'$.StreamStatus')='ACTIVE'",params![ctx.account,ctx.region,name],|r|r.get(0)).optional()?;
     let source = source.ok_or_else(|| invalid("Create an active Kinesis source stream first"))?;
     let after: i64 = db.query_row(
@@ -58,7 +42,7 @@ pub(super) fn configure(
 pub(super) fn poll(db: &mut Connection) -> Result<(), Error> {
     let ids = {
         let mut stmt = db.prepare(
-            "SELECT delivery FROM firehose_kinesis_sources WHERE next_poll<=?1 ORDER BY delivery",
+            "SELECT delivery FROM firehose_kinesis_sources WHERE next_poll<=?1 AND remote_source IS NULL ORDER BY delivery",
         )?;
         stmt.query_map([now()], |r| r.get::<_, i64>(0))?
             .collect::<Result<Vec<_>, _>>()?
@@ -82,16 +66,6 @@ pub(super) fn poll(db: &mut Connection) -> Result<(), Error> {
 #[cfg(feature = "kinesis")]
 fn ingest(db: &Connection, id: i64) -> Result<(), Error> {
     let (source,after,account,region):(i64,i64,String,String)=db.query_row("SELECT s.source,s.after_seq,f.account,f.region FROM firehose_kinesis_sources s JOIN firehose_streams f ON f.id=s.delivery WHERE s.delivery=?1",[id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
-    // Source IDs survive neither deletion nor recreation; never bind by name here.
-    let retention:Option<f64>=db.query_row("SELECT json_extract(document,'$.RetentionPeriodHours') FROM kinesis_streams WHERE id=?1 AND account=?2 AND region=?3",params![source,account,region],|r|r.get(0)).optional()?;
-    let retention = retention.ok_or_else(|| {
-        Error::new(
-            "ResourceNotFoundException",
-            "Kinesis source was deleted or replaced",
-        )
-    })?;
-    let mut stmt=db.prepare("SELECT seq,data,arrival,shard,partition_key,kms_key FROM kinesis_records WHERE stream=?1 AND seq>?2 AND arrival>=?3 ORDER BY seq LIMIT 1000")?;
-    let mut rows = stmt.query(params![source, after, now() - retention * 3600.0])?;
     let ctx = Context {
         account,
         region,
@@ -99,38 +73,8 @@ fn ingest(db: &Connection, id: i64) -> Result<(), Error> {
         identity: None,
         access_key: String::new(),
     };
-    let arn: String = db.query_row(
-        "SELECT json_extract(document,'$.StreamARN') FROM kinesis_streams WHERE id=?1",
-        [source],
-        |r| r.get(0),
-    )?;
-    let mut size = 0;
-    let mut position = after;
-    while let Some(row) = rows.next()? {
-        let seq: i64 = row.get(0)?;
-        let data = crate::kinesis::decrypt_record(
-            db,
-            &ctx,
-            &arn,
-            &row.get::<_, String>(3)?,
-            seq,
-            &row.get::<_, String>(4)?,
-            row.get(1)?,
-            row.get::<_, Option<String>>(5)?.as_deref(),
-        )?;
-        let arrival: f64 = row.get(2)?;
-        if size > 0 && size + data.len() > 10 * 1024 * 1024 {
-            break;
-        }
-        size += data.len();
-        for record in aggregate::records(data) {
-            db.execute(
-                "INSERT INTO firehose_records(stream,data,arrived) VALUES(?1,?2,?3)",
-                params![id, record, arrival],
-            )?;
-        }
-        position = seq;
-    }
+    let records = crate::kinesis::source_records(db, &ctx, source, after)?;
+    let position = append(db, id, records, after)?;
     if position != after {
         db.execute(
             "UPDATE firehose_kinesis_sources SET after_seq=?2 WHERE delivery=?1",
@@ -139,6 +83,7 @@ fn ingest(db: &Connection, id: i64) -> Result<(), Error> {
     }
     Ok(())
 }
+
 #[cfg(not(feature = "kinesis"))]
 fn ingest(_db: &Connection, _id: i64) -> Result<(), Error> {
     Err(Error::unsupported(
@@ -146,7 +91,7 @@ fn ingest(_db: &Connection, _id: i64) -> Result<(), Error> {
     ))
 }
 
-#[cfg(feature = "kinesis")]
+#[cfg(any(feature = "kinesis", feature = "discovery"))]
 mod aggregate {
     use md5::{Digest, Md5};
     use prost::Message;
@@ -199,3 +144,52 @@ mod aggregate {
         records.unwrap_or_else(|| vec![data])
     }
 }
+
+#[cfg(any(feature = "kinesis", feature = "discovery"))]
+pub(super) fn validate<'a>(ctx: &Context, config: &'a Value) -> Result<&'a str, Error> {
+    let arn = required(config, "KinesisStreamARN")?;
+    let name = arn
+        .strip_prefix(&format!(
+            "arn:{}:kinesis:{}:{}:stream/",
+            ctx.partition(),
+            ctx.region,
+            ctx.account
+        ))
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| invalid("Kinesis source must belong to this account and region"))?;
+    let role = required(config, "RoleARN")?;
+    if !role.starts_with(&format!(
+        "arn:{}:iam::{}:role/",
+        ctx.partition(),
+        ctx.account
+    )) || role.ends_with('/')
+    {
+        return Err(invalid("Source role must belong to this account"));
+    }
+    Ok(name)
+}
+
+#[cfg(any(feature = "kinesis", feature = "discovery"))]
+fn append(
+    db: &Connection,
+    id: i64,
+    records: Vec<(i64, Vec<u8>, f64)>,
+    after: i64,
+) -> Result<i64, Error> {
+    let mut position = after;
+    for (seq, data, arrival) in records {
+        for record in aggregate::records(data) {
+            db.execute(
+                "INSERT INTO firehose_records(stream,data,arrived) VALUES(?1,?2,?3)",
+                params![id, record, arrival],
+            )?;
+        }
+        position = seq;
+    }
+    Ok(position)
+}
+
+#[cfg(feature = "discovery")]
+mod discovered;
+#[cfg(feature = "discovery")]
+pub(super) use discovered::{poll as poll_discovered, prepare};

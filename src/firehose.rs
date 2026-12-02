@@ -192,7 +192,7 @@ pub(crate) fn dispatch(
     action: &str,
     input: &Value,
 ) -> Result<Value, Error> {
-    dispatch_validated(db, ctx, action, input, None)
+    dispatch_validated(db, ctx, action, input, None, None)
 }
 
 fn dispatch_validated(
@@ -201,6 +201,7 @@ fn dispatch_validated(
     action: &str,
     input: &Value,
     validated_bucket: Option<&str>,
+    remote_source: Option<(&str, i64, f64)>,
 ) -> Result<Value, Error> {
     if action == "ListDeliveryStreams" {
         let limit = number(input, "Limit", 10, 1, 10000)? as usize;
@@ -260,6 +261,10 @@ fn dispatch_validated(
             doc["Source"] = if kind == "MSKAsSource" {
                 doc["DeliveryStreamStatus"] = json!("CREATING");
                 msk::configure(db, ctx, id, &input["MSKSourceConfiguration"])?
+            } else if let Some((identity, after, started)) = remote_source {
+                let config = &input["KinesisStreamSourceConfiguration"];
+                db.execute("INSERT INTO firehose_kinesis_sources(delivery,source,after_seq,remote_source) VALUES(?1,0,?2,?3)", params![id,after,identity])?;
+                json!({"KinesisStreamSourceDescription":{"KinesisStreamARN":config["KinesisStreamARN"],"RoleARN":config["RoleARN"],"DeliveryStartTimestamp":started}})
             } else {
                 source::configure(
                     db,

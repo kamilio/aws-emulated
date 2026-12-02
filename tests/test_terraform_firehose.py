@@ -7,19 +7,35 @@ from pathlib import Path
 import pytest
 from test_firehose import start, objects, decode, description
 from test_sns import client
+from test_discovered_logs import services
 
 
 @pytest.mark.parametrize('version',['5.100.0','6.70.0','6.74.0'])
 @pytest.mark.parametrize('kinesis_source',[False,True])
 def test_terraform_firehose_traffic_import_update_restart_and_destroy(emulator,tmp_path,version,kinesis_source):
-    process,endpoint,_=start(emulator)
-    api,s3,kinesis=[client(endpoint,v) for v in ['firehose','s3','kinesis']]
+    lifecycle(emulator,tmp_path,version,kinesis_source)
+
+
+@pytest.mark.parametrize('version',['5.100.0','6.74.0'])
+def test_terraform_independent_kinesis_source_import_update_restart_destroy(emulator,tmp_path,version,services):
+    lifecycle(emulator,tmp_path,version,True,services)
+
+
+def lifecycle(emulator,tmp_path,version,kinesis_source,services=None):
+    if services:
+        children={kind:services(kind) for kind in ['kinesis','firehose','s3','iam','sts']}
+        endpoint=services.endpoints['firehose']
+        api,s3,kinesis=[client(services.endpoints[v],v) for v in ['firehose','s3','kinesis']]
+    else:
+        process,endpoint,_=start(emulator)
+        api,s3,kinesis=[client(endpoint,v) for v in ['firehose','s3','kinesis']]
     terraform=str(Path('.tools/terraform').resolve());work=tmp_path/'terraform'
     shutil.copytree('tests/terraform/firehose',work)
     if version!='6.70.0':
         path=work/'main.tf';path.write_text(path.read_text().replace('= 6.70.0','= '+version))
         shutil.copyfile(Path('tests/terraform/provider-compatibility')/(version+'.lock.hcl'),work/'.terraform.lock.hcl')
     variables=['-var=endpoint='+endpoint,'-var=kinesis_source='+str(kinesis_source).lower()]
+    if services:variables.append('-var=service_endpoints='+json.dumps(services.endpoints))
     def run(*args,configured=True):
         result=subprocess.run([terraform,args[0],'-input=false','-no-color',*args[1:],*(variables if configured else [])],cwd=work,text=True,capture_output=True,timeout=180)
         assert result.returncode==0,(result.stdout+result.stderr)[-10000:]
@@ -46,7 +62,11 @@ def test_terraform_firehose_traffic_import_update_restart_and_destroy(emulator,t
     if kinesis_source:
         assert description(api,saved['stream'])['DeliveryStreamType']=='KinesisStreamAsSource'
         assert kinesis.describe_stream_summary(StreamName=saved['source'])['StreamDescriptionSummary']['OpenShardCount']==2
-    process.kill();process.wait(timeout=15);start(emulator)
+    if services:
+        for child,_,_ in children.values():child.kill();child.wait(timeout=15)
+        for kind in children:services(kind)
+    else:
+        process.kill();process.wait(timeout=15);start(emulator)
     check('staging/','ZIP',2)
     assert 'No changes' in run('plan','-detailed-exitcode')
     run('destroy','-auto-approve')
