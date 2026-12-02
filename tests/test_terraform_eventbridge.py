@@ -1,4 +1,5 @@
 import json
+import os
 import shutil
 import sqlite3
 import time
@@ -8,18 +9,34 @@ from pathlib import Path
 import pytest
 from test_eventbridge import client, event
 from test_sns import client as service, messages
+from test_discovered_logs import services
 
 
-def test_terraform_eventbridge_import_updates_delivery_restart_and_destroy(emulator,tmp_path):
+@pytest.mark.parametrize('deployment,provider_version', [('combined','6.70.0'),('independent','5.100.0'),('independent','6.74.0')])
+def test_terraform_eventbridge_import_updates_delivery_restart_and_destroy(emulator,tmp_path,services,deployment,provider_version):
     terraform=shutil.which('terraform') or str(Path('.tools/terraform').resolve())
     if not Path(terraform).is_file():pytest.skip('Terraform is required')
-    process,endpoint,state_file=emulator();api,sqs=client(endpoint),service(endpoint,'sqs')
+    independent = deployment == 'independent'
+    children = {}
+    if independent:
+        for kind in ['events','sqs','sns','sts']:
+            children[kind] = services(kind)
+        process,endpoint,state_file = children['events']
+        sqs_endpoint = children['sqs'][1]
+    else:
+        process,endpoint,state_file=emulator(executable=os.environ.get('AWS_MOCK_EVENTS_FULL_BINARY'))
+        sqs_endpoint=endpoint
+    api,sqs=client(endpoint),service(sqs_endpoint,'sqs')
     work=tmp_path/'terraform';shutil.copytree('tests/terraform/eventbridge',work)
+    if provider_version != '6.70.0':
+        config=work/'main.tf';config.write_text(config.read_text().replace('= 6.70.0','= '+provider_version))
+        shutil.copyfile(Path('tests/terraform/provider-compatibility')/(provider_version+'.lock.hcl'),work/'.terraform.lock.hcl')
     def run(*args):
         result=subprocess.run([terraform,*args,'-input=false','-no-color'],cwd=work,text=True,capture_output=True,timeout=120)
         assert result.returncode==0,result.stdout+result.stderr
         return result.stdout+result.stderr
     run('init','-lockfile=readonly');variables=['-var=endpoint='+endpoint]
+    if independent: variables+=['-var=service_endpoints='+json.dumps(services.endpoints)]
     run('apply','-auto-approve',*variables)
     assert 'No changes' in run('plan','-detailed-exitcode',*variables)
     outputs={k:v['value'] for k,v in json.loads(subprocess.check_output([terraform,'output','-json'],cwd=work)).items()}
@@ -46,7 +63,12 @@ def test_terraform_eventbridge_import_updates_delivery_restart_and_destroy(emula
     assert messages(sqs,outputs['forwarded_queue_url'],wait=1)==[]
     for arn in [outputs['bus_arn'],outputs['rule_arn']]:
         assert {t['Key']:t['Value'] for t in api.list_tags_for_resource(ResourceARN=arn)['Tags']}=={'ManagedBy':'Terraform','Environment':'staging'}
-    process.kill();process.wait(timeout=10);emulator()
+    if independent:
+        for kind, (child, _, _) in children.items():
+            child.kill(); child.wait(timeout=10)
+            services(kind)
+    else:
+        process.kill();process.wait(timeout=10);emulator(executable=os.environ.get('AWS_MOCK_EVENTS_FULL_BINARY'))
     assert 'No changes' in run('plan','-detailed-exitcode',*variables)
     assert messages(sqs,outputs['queue_url'],wait=1)==[]
     run('destroy','-auto-approve',*variables)

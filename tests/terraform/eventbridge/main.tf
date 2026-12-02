@@ -5,6 +5,10 @@ terraform {
   }
 }
 variable "endpoint" { type = string }
+variable "service_endpoints" {
+  type    = map(string)
+  default = {}
+}
 variable "environment" { default = "development" }
 variable "event_source" { default = "application" }
 variable "state" { default = "ENABLED" }
@@ -17,10 +21,10 @@ provider "aws" {
   skip_metadata_api_check     = true
   skip_requesting_account_id  = true
   endpoints {
-    cloudwatchevents = var.endpoint
-    sqs              = var.endpoint
-    sns              = var.endpoint
-    sts              = var.endpoint
+    cloudwatchevents = lookup(var.service_endpoints, "events", var.endpoint)
+    sqs              = lookup(var.service_endpoints, "sqs", var.endpoint)
+    sns              = lookup(var.service_endpoints, "sns", var.endpoint)
+    sts              = lookup(var.service_endpoints, "sts", var.endpoint)
   }
   default_tags { tags = { ManagedBy = "Terraform" } }
 }
