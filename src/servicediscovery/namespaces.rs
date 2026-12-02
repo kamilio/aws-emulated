@@ -92,6 +92,7 @@ pub(super) fn handle(
                     "/2013-04-01/hostedzone",
                     &json!({}),
                     &request,
+                    None,
                 )?;
                 let zone = required(&created["HostedZone"], "Id")?
                     .trim_start_matches("/hostedzone/")
@@ -125,6 +126,7 @@ pub(super) fn handle(
                     &format!("/2013-04-01/hostedzone/{zone}"),
                     &json!({}),
                     &json!({}),
+                    None,
                 )?;
             }
             operation(db, ctx, "DELETE_NAMESPACE", json!({"NAMESPACE":id}))

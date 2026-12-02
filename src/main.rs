@@ -1531,7 +1531,16 @@ async fn dispatch(
     }
     #[cfg(feature = "route53")]
     if aws_mock::route53::is_request(&uri, &headers) {
-        return aws_mock::route53::handle(&app.store, &context, &method, &uri, &headers, body);
+        return aws_mock::route53::handle_discovered(
+            &app.store,
+            &context,
+            &method,
+            &uri,
+            &headers,
+            body,
+            app.services.as_ref(),
+        )
+        .await;
     }
     #[cfg(feature = "firehose")]
     if headers

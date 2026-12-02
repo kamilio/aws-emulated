@@ -1,5 +1,9 @@
 //! Modular Route 53 hosted zones and DNS record management.
 pub(crate) mod control;
+#[cfg(feature = "discovery")]
+mod discovered;
+#[cfg(feature = "discovery")]
+pub use discovered::handle as handle_discovered;
 pub mod dns;
 use crate::{Context, Error, Store};
 use axum::{
@@ -262,8 +266,15 @@ pub fn handle(
             .collect::<serde_json::Map<_, _>>();
         let mut db = store.lock()?;
         let tx = db.transaction()?;
-        let (status, action, output) =
-            control::dispatch(&tx, &ctx, method, uri.path(), &Value::Object(query), &input)?;
+        let (status, action, output) = control::dispatch(
+            &tx,
+            &ctx,
+            method,
+            uri.path(),
+            &Value::Object(query),
+            &input,
+            None,
+        )?;
         tx.commit()?;
         Ok((status, action, output))
     })();

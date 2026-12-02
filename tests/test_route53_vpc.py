@@ -18,7 +18,10 @@ def test_private_zone_vpc_associations_conflicts_and_restart(emulator):
     assert len(api.get_hosted_zone(Id=zone)['VPCs'])==2
     process.kill();process.wait(timeout=10);emulator()
     assert len(api.get_hosted_zone(Id=zone)['VPCs'])==2
+    assert api.list_hosted_zones_by_vpc(**vpc(second))['HostedZoneSummaries']==[
+        {'HostedZoneId':zone.split('/')[-1],'Name':'private.example.test.','Owner':{'OwningAccount':'000000000000'}}]
     api.disassociate_vpc_from_hosted_zone(HostedZoneId=zone,VPC=vpc(first))
+    assert api.list_hosted_zones_by_vpc(**vpc(first))['HostedZoneSummaries']==[]
     error('LastVPCAssociation',api.disassociate_vpc_from_hosted_zone,HostedZoneId=zone,VPC=vpc(second))
     public=api.create_hosted_zone(Name='public.example.test',CallerReference='public')['HostedZone']['Id']
     error('PublicZoneVPCAssociation',api.associate_vpc_with_hosted_zone,HostedZoneId=public,VPC=vpc(second))

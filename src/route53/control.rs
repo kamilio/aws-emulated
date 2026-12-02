@@ -29,7 +29,10 @@ fn zones(db: &Connection, ctx: &Context) -> Result<Vec<(Value, Value)>, Error> {
     })
     .collect()
 }
-fn vpc(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
+pub(super) fn vpc_reference(input: &Value) -> Result<Value, Error> {
+    Ok(json!({"VPCId":required(input,"VPCId")?,"VPCRegion":required(input,"VPCRegion")?}))
+}
+pub(super) fn local_vpc(db: &Connection, ctx: &Context, input: &Value) -> Result<bool, Error> {
     let vpc = required(input, "VPCId")?;
     let region = required(input, "VPCRegion")?;
     let exists: bool = db.query_row(
@@ -37,14 +40,22 @@ fn vpc(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
         [],
         |r| r.get(0),
     )?;
-    let found=exists && db.query_row("SELECT EXISTS(SELECT 1 FROM ec2_resources WHERE account=?1 AND region=?2 AND kind='vpc' AND id=?3)",params![ctx.account,region,vpc],|r|r.get::<_,bool>(0))?;
-    if !found {
+    Ok(exists && db.query_row("SELECT EXISTS(SELECT 1 FROM ec2_resources WHERE account=?1 AND region=?2 AND kind='vpc' AND id=?3)",params![ctx.account,region,vpc],|r|r.get::<_,bool>(0))?)
+}
+fn vpc(
+    db: &Connection,
+    ctx: &Context,
+    input: &Value,
+    validated: Option<&Value>,
+) -> Result<Value, Error> {
+    let reference = vpc_reference(input)?;
+    if validated != Some(&reference) && !local_vpc(db, ctx, &reference)? {
         return Err(Error::new(
             "InvalidVPCId",
             "The VPC does not exist in this account and region",
         ));
     }
-    Ok(json!({"VPCId":vpc,"VPCRegion":region}))
+    Ok(reference)
 }
 fn associate_conflict(
     db: &Connection,
@@ -335,6 +346,20 @@ fn max_items(query: &Value) -> Result<usize, Error> {
     }
     Ok(n as usize)
 }
+pub(super) fn path_parts(path: &str) -> Result<Vec<String>, Error> {
+    let path = path
+        .strip_prefix("/2013-04-01/")
+        .ok_or_else(|| invalid("Invalid Route 53 path"))?
+        .trim_end_matches('/');
+    path.split('/')
+        .map(|part| {
+            percent_encoding::percent_decode_str(part)
+                .decode_utf8()
+                .map(|s| s.into_owned())
+                .map_err(|_| invalid("Invalid path encoding"))
+        })
+        .collect::<Result<Vec<_>, _>>()
+}
 pub(crate) fn dispatch(
     db: &Connection,
     ctx: &Context,
@@ -342,20 +367,9 @@ pub(crate) fn dispatch(
     path: &str,
     query: &Value,
     input: &Value,
+    validated_vpc: Option<&Value>,
 ) -> Result<(StatusCode, &'static str, Value), Error> {
-    let path = path
-        .strip_prefix("/2013-04-01/")
-        .ok_or_else(|| invalid("Invalid Route 53 path"))?
-        .trim_end_matches('/');
-    let decoded = path
-        .split('/')
-        .map(|part| {
-            percent_encoding::percent_decode_str(part)
-                .decode_utf8()
-                .map(|s| s.into_owned())
-                .map_err(|_| invalid("Invalid path encoding"))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+    let decoded = path_parts(path)?;
     let parts = decoded.iter().map(|s| id(s)).collect::<Vec<_>>();
     let mut status = StatusCode::OK;
     let (action, result) = match (method.as_str(), parts.as_slice()) {
@@ -376,7 +390,7 @@ pub(crate) fn dispatch(
             }
             let vpc = input
                 .get("VPC")
-                .map(|v| self::vpc(db, ctx, v))
+                .map(|v| self::vpc(db, ctx, v, validated_vpc))
                 .transpose()?;
             if input["HostedZoneConfig"].get("PrivateZone").is_some()
                 && boolean(&input["HostedZoneConfig"], "PrivateZone", false)? != vpc.is_some()
@@ -480,6 +494,57 @@ pub(crate) fn dispatch(
             "GetHostedZoneCount",
             json!({"HostedZoneCount":zones(db,ctx)?.len()}),
         ),
+        ("GET", ["hostedzonesbyvpc"]) => {
+            let vpc = required(query, "vpcid")?;
+            let region = required(query, "vpcregion")?;
+            let max = integer(query, "maxitems", 100, i32::MAX as u64)?;
+            if max == 0 {
+                return Err(invalid("maxitems must be positive"));
+            }
+            let invalid_token = || Error::new("InvalidPaginationToken", "Invalid pagination token");
+            let after = match query["nexttoken"].as_str().filter(|s| !s.is_empty()) {
+                None => String::new(),
+                Some(token) => {
+                    if token.len() > 1024 {
+                        return Err(invalid_token());
+                    }
+                    let (account, scope_vpc, scope_region, last): (String, String, String, String) =
+                        serde_json::from_str(token).map_err(|_| invalid_token())?;
+                    if account != ctx.account
+                        || scope_vpc != vpc
+                        || scope_region != region
+                        || !last.starts_with('Z')
+                        || last.len() != 21
+                        || !last[1..]
+                            .bytes()
+                            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_lowercase())
+                    {
+                        return Err(invalid_token());
+                    }
+                    last
+                }
+            };
+            // Associations belong to Route 53. Reading them remains possible
+            // while EC2 is unavailable, just like GetHostedZone.
+            let reference = json!({"VPCId":vpc,"VPCRegion":region});
+            let rows = zones(db, ctx)?.into_iter()
+                .filter(|(zone, private)| zone["Config"]["PrivateZone"] == true
+                    && id(text(zone, "Id")) > after.as_str()
+                    && list(private, "VPCs").contains(&reference))
+                .map(|(zone, _)| json!({"HostedZoneId":id(text(&zone,"Id")),"Name":zone["Name"],"Owner":{"OwningAccount":ctx.account}}))
+                .collect::<Vec<_>>();
+            let end = rows.len().min(max.min(100) as usize);
+            let mut result = json!({"HostedZoneSummaries":rows[..end],"MaxItems":max.to_string()});
+            if end < rows.len() {
+                result["NextToken"] = json!(serde_json::to_string(&(
+                    &ctx.account,
+                    vpc,
+                    region,
+                    text(&rows[end - 1], "HostedZoneId")
+                ))?);
+            }
+            ("ListHostedZonesByVPC", result)
+        }
         ("GET", ["hostedzone"]) | ("GET", ["hostedzonesbyname"]) => {
             let byname = parts[0] == "hostedzonesbyname";
             let max = max_items(query)?;
@@ -658,9 +723,15 @@ pub(crate) fn dispatch(
                     "Public zones cannot be associated with VPCs",
                 ));
             }
-            let vpc = vpc(db, ctx, &input["VPC"])?;
-            let mut vpcs = list(&private, "VPCs");
             let adding = parts[2] == "associatevpc";
+            let vpc = if adding {
+                vpc(db, ctx, &input["VPC"], validated_vpc)?
+            } else {
+                // Removing a saved association must remain possible during an
+                // EC2 outage or after that VPC has been deleted.
+                vpc_reference(&input["VPC"])?
+            };
+            let mut vpcs = list(&private, "VPCs");
             if adding {
                 associate_conflict(db, ctx, text(&zone, "Name"), &vpc, text(&zone, "Id"))?;
                 if !vpcs.contains(&vpc) {
