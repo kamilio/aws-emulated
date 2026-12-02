@@ -64,7 +64,7 @@ fn required<'a>(value: &'a Value, key: &str) -> Result<&'a str, Error> {
 }
 fn text(value: &Value, key: &str, maximum: usize) -> Result<String, Error> {
     let value = required(value, key)?;
-    if value.len() > maximum || value.chars().any(char::is_control) {
+    if value.chars().count() > maximum || value.chars().any(char::is_control) {
         return Err(invalid(format!("Invalid {key}")));
     }
     Ok(value.to_owned())
@@ -127,7 +127,7 @@ pub fn handle_discovered(
     action: &str,
     input: &Value,
 ) -> Result<Value, Error> {
-    if !matches!(action, "PutMetricAlarm" | "PutMetricStream") {
+    if !matches!(action, "PutMetricAlarm" | "PutCompositeAlarm" | "PutMetricStream") {
         return handle(store, ctx, action, input);
     }
     if !input.is_object() {
@@ -137,6 +137,7 @@ pub fn handle_discovered(
     let tx = db.transaction()?;
     let value = match action {
         "PutMetricAlarm" => alarms::put_bound(&tx, ctx, input, services.is_some()),
+        "PutCompositeAlarm" => alarms::composite::put(&tx, ctx, input, services.is_some()),
         _ => streams::put_bound(&tx, ctx, input, services.is_some()),
     }?;
     tx.commit()?;
@@ -155,6 +156,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
         "GetMetricStatistics" => statistics(&tx, ctx, input),
         "GetMetricData" => data(&tx, ctx, input),
         "PutMetricAlarm"
+        | "PutCompositeAlarm"
         | "DescribeAlarms"
         | "DescribeAlarmsForMetric"
         | "DeleteAlarms"

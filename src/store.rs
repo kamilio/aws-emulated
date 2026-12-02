@@ -1538,6 +1538,11 @@ impl Store {
         }
 
         #[cfg(feature = "cloudwatch")]
+        if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('cloudwatch_alarm_history') WHERE name='alarm_type')", [], |r|r.get::<_,bool>(0))? {
+            connection.execute_batch("ALTER TABLE cloudwatch_alarm_history ADD COLUMN alarm_type TEXT NOT NULL DEFAULT 'MetricAlarm';")?;
+        }
+
+        #[cfg(feature = "cloudwatch")]
         if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('cloudwatch_metric_streams') WHERE name='remote_firehose')", [], |r|r.get::<_,bool>(0))? {
             connection.execute_batch("BEGIN;
                 ALTER TABLE cloudwatch_metric_streams ADD COLUMN remote_firehose INTEGER NOT NULL DEFAULT 0;
