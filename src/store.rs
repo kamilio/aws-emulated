@@ -617,6 +617,15 @@ impl Store {
             );",
         )?;
         #[cfg(feature = "logs")]
+        if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('logs_events') WHERE name='kms_key')", [], |r| r.get::<_,bool>(0))? {
+            connection.execute_batch("BEGIN;
+                ALTER TABLE logs_events ADD COLUMN kms_key TEXT;
+                ALTER TABLE logs_events ADD COLUMN ciphertext BLOB;
+                ALTER TABLE logs_events ADD COLUMN encryption_id TEXT;
+                ALTER TABLE logs_events ADD COLUMN message_bytes INTEGER;
+                COMMIT;")?;
+        }
+        #[cfg(feature = "logs")]
         if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('logs_metric_filters') WHERE name='remote')", [], |r| r.get::<_,bool>(0))? {
             connection.execute_batch("BEGIN;
                 ALTER TABLE logs_metric_filters ADD COLUMN remote INTEGER NOT NULL DEFAULT 0;

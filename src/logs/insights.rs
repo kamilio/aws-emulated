@@ -292,8 +292,18 @@ fn record(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error>
             .map_err(|_| invalid("Invalid logRecordPointer"))?,
     )
     .map_err(|_| invalid("Invalid logRecordPointer"))?;
-    let row = db.query_row("SELECT e.id,e.stream_id,e.timestamp,e.ingested,e.message,g.name,s.name,g.account FROM logs_events e JOIN logs_streams s ON s.id=e.stream_id JOIN logs_groups g ON g.id=s.group_id WHERE e.id=?1 AND e.stream_id=?2 AND g.account=?3 AND g.region=?4",
-        params![pointer.1,pointer.0,ctx.account,ctx.region], read_row).optional()?.ok_or_else(missing)?;
+    let (mut row, stored) = db.query_row("SELECT e.id,e.stream_id,e.timestamp,e.ingested,e.message,g.name,s.name,g.account,e.kms_key,e.ciphertext,e.encryption_id,e.message_bytes FROM logs_events e JOIN logs_streams s ON s.id=e.stream_id JOIN logs_groups g ON g.id=s.group_id WHERE e.id=?1 AND e.stream_id=?2 AND g.account=?3 AND g.region=?4",
+        params![pointer.1,pointer.0,ctx.account,ctx.region], |r| Ok((read_row(r)?, encryption::Stored::read(r, 8)?))).optional()?.ok_or_else(missing)?;
+    row.message = encryption::decrypt(
+        db,
+        ctx,
+        &arn(ctx, &row.group),
+        &row.stream_id,
+        row.timestamp,
+        row.ingested,
+        row.message,
+        &stored,
+    )?;
     Ok(json!({"logRecord":row.record()}))
 }
 fn read_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
@@ -391,7 +401,7 @@ async fn tick(store: &Weak<Store>) -> Result<(), Error> {
             // Walk a bounded primary-key range. Filtering before LIMIT lets SQLite repeatedly
             // sort every remaining matching event, holding the store lock during that work.
             // Unselected events advance the cursor without loading their message into Rust.
-            let mut statement = db.prepare("SELECT e.id,e.stream_id,e.timestamp,e.ingested,CASE WHEN s.group_id IN (SELECT value FROM json_each(?1)) AND e.timestamp>=?4 AND e.timestamp<=?5 AND (json_extract(g.document,'$.retentionInDays') IS NULL OR e.timestamp>=?6-json_extract(g.document,'$.retentionInDays')*86400000) THEN e.message END,g.name,s.name,g.account FROM logs_events e CROSS JOIN logs_streams s ON s.id=e.stream_id CROSS JOIN logs_groups g ON g.id=s.group_id WHERE e.id>?2 AND e.id<=?3 ORDER BY e.id LIMIT 256")?;
+            let mut statement = db.prepare("SELECT e.id,e.stream_id,e.timestamp,e.ingested,CASE WHEN s.group_id IN (SELECT value FROM json_each(?1)) AND e.timestamp>=?4 AND e.timestamp<=?5 AND (json_extract(g.document,'$.retentionInDays') IS NULL OR e.timestamp>=?6-json_extract(g.document,'$.retentionInDays')*86400000) THEN e.message END,g.name,s.name,g.account,e.kms_key,e.ciphertext,e.encryption_id,e.message_bytes,g.region FROM logs_events e CROSS JOIN logs_streams s ON s.id=e.stream_id CROSS JOIN logs_groups g ON g.id=s.group_id WHERE e.id>?2 AND e.id<=?3 ORDER BY e.id LIMIT 256")?;
             let rows = statement.query_map(
                 params![
                     request["groups"].to_string(),
@@ -407,7 +417,11 @@ async fn tick(store: &Weak<Store>) -> Result<(), Error> {
                         if matches!(r.get_ref(4)?, rusqlite::types::ValueRef::Null) {
                             None
                         } else {
-                            Some(read_row(r)?)
+                            Some((
+                                read_row(r)?,
+                                encryption::Stored::read(r, 8)?,
+                                r.get::<_, String>(12)?,
+                            ))
                         },
                     ))
                 },
@@ -416,7 +430,10 @@ async fn tick(store: &Weak<Store>) -> Result<(), Error> {
             let mut size = 0usize;
             for row in rows {
                 let row = row?;
-                size += row.1.as_ref().map_or(0, |row| row.message.len());
+                size += row
+                    .1
+                    .as_ref()
+                    .map_or(0, |(row, stored, _)| stored.size(&row.message));
                 batch.push(row);
                 if size >= 1024 * 1024 {
                     break;
@@ -427,9 +444,49 @@ async fn tick(store: &Weak<Store>) -> Result<(), Error> {
         if batch.is_empty() {
             break;
         }
-        for (id, row) in batch {
-            position = id;
-            let Some(row) = row else { continue };
+        for (event_id, row) in batch {
+            position = event_id;
+            let Some((mut row, stored, region)) = row else {
+                continue;
+            };
+            let message = {
+                let Some(owner) = store.upgrade() else {
+                    return Ok(());
+                };
+                let db = owner.lock()?;
+                let ctx = Context {
+                    account: row.account.clone(),
+                    region,
+                    endpoint: String::new(),
+                    identity: None,
+                    access_key: String::new(),
+                };
+                encryption::decrypt(
+                    &db,
+                    &ctx,
+                    &arn(&ctx, &row.group),
+                    &row.stream_id,
+                    row.timestamp,
+                    row.ingested,
+                    row.message,
+                    &stored,
+                )
+            };
+            row.message = match message {
+                Ok(message) => message,
+                Err(error) if error.code == "InternalError" => return Err(error),
+                Err(error) => {
+                    return finish(
+                        store,
+                        &id,
+                        "Failed",
+                        Vec::new(),
+                        scanned,
+                        bytes,
+                        Some(&error.message),
+                    );
+                }
+            };
             scanned += 1;
             bytes += row.message.len() as u64;
             query.consider(row, &mut results);

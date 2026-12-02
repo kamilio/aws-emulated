@@ -58,10 +58,20 @@ pub(super) fn put(db: &Connection, ctx: &Context, input: &Value) -> Result<Value
     }
     let mut subscription_events = Vec::with_capacity(accepted.len());
     let mut insert = db.prepare(
-        "INSERT INTO logs_events(stream_id,timestamp,ingested,message) VALUES(?1,?2,?3,?4)",
+        "INSERT INTO logs_events(stream_id,timestamp,ingested,message,kms_key,ciphertext,encryption_id,message_bytes) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
     )?;
     for (time, message) in &accepted {
-        insert.execute(params![id, time, now, message])?;
+        let stored = encryption::encrypt(db, ctx, &group, &id, *time, now, message)?;
+        insert.execute(params![
+            id,
+            time,
+            now,
+            if stored.key.is_some() { "" } else { message },
+            stored.key,
+            stored.ciphertext,
+            stored.id,
+            stored.bytes
+        ])?;
         subscription_events.push(
             json!({"id":db.last_insert_rowid().to_string(),"timestamp":time,"message":message}),
         );
@@ -108,7 +118,7 @@ pub(super) fn read(
     input: &Value,
 ) -> Result<Value, Error> {
     let filter = action == "FilterLogEvents";
-    let (group_id, _) = selected_group(db, ctx, input)?;
+    let (group_id, group) = selected_group(db, ctx, input)?;
     if boolean(input, "unmask", false)? {
         return Err(Error::unsupported("Unmasked log events"));
     }
@@ -151,7 +161,7 @@ pub(super) fn read(
             "Descending filtering requires startTime on or after 2024-01-01",
         ));
     }
-    let mut sql="SELECT e.id,e.timestamp,e.ingested,e.message,s.name FROM logs_events e JOIN logs_streams s ON s.id=e.stream_id WHERE s.group_id=? AND e.timestamp>=? AND e.timestamp".to_owned();
+    let mut sql="SELECT e.id,e.timestamp,e.ingested,e.message,s.name,e.kms_key,e.ciphertext,e.encryption_id,e.message_bytes,s.id FROM logs_events e JOIN logs_streams s ON s.id=e.stream_id WHERE s.group_id=? AND e.timestamp>=? AND e.timestamp".to_owned();
     sql.push_str(if filter { "<=?" } else { "<?" });
     let mut args: Vec<rusqlite::types::Value> = vec![group_id.into(), start.into(), end.into()];
     if let Some(id) = &stream_id {
@@ -214,11 +224,15 @@ pub(super) fn read(
     let mut statement = db.prepare(&sql)?;
     let rows = statement.query_map(rusqlite::params_from_iter(args), |r| {
         Ok((
-            r.get::<_, i64>(0)?,
-            r.get::<_, i64>(1)?,
-            r.get::<_, i64>(2)?,
-            r.get::<_, String>(3)?,
-            r.get::<_, String>(4)?,
+            (
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+            ),
+            encryption::Stored::read(r, 5)?,
+            r.get::<_, String>(9)?,
         ))
     })?;
     let mut accepted = Vec::new();
@@ -227,21 +241,32 @@ pub(super) fn read(
     let mut scanned_bytes = 0;
     let mut last_scanned = None;
     for (scanned, row) in rows.enumerate() {
-        let row = row?;
+        let (mut row, stored, stream) = row?;
+        let bytes = stored.size(&row.3);
         if accepted.len() == limit
-            || size + row.3.len() + 26 > MAX_BYTES
-            || (filter && (scanned == 10000 || scanned_bytes + row.3.len() + 26 > MAX_BYTES))
+            || size + bytes + 26 > MAX_BYTES
+            || (filter && (scanned == 10000 || scanned_bytes + bytes + 26 > MAX_BYTES))
         {
             more = true;
             break;
         }
-        scanned_bytes += row.3.len() + 26;
+        row.3 = encryption::decrypt(
+            db,
+            ctx,
+            required(&group, "logGroupArn")?,
+            &stream,
+            row.1,
+            row.2,
+            row.3,
+            &stored,
+        )?;
+        scanned_bytes += bytes + 26;
         last_scanned = Some([row.1, row.2, row.0]);
         if pattern
             .as_ref()
             .is_none_or(|pattern| pattern.matches(&row.3))
         {
-            size += row.3.len() + 26;
+            size += bytes + 26;
             accepted.push(row);
         }
     }

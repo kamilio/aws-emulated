@@ -4,6 +4,7 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 mod definitions;
+mod encryption;
 mod events;
 mod filter;
 mod insights;
@@ -133,9 +134,19 @@ pub fn dispatch(
         "CreateLogGroup" => {
             let name = required(input, "logGroupName")?;
             valid_group(name)?;
-            if input.get("kmsKeyId").is_some() {
-                return Err(Error::unsupported("CloudWatch Logs KMS encryption"));
-            }
+            let key = input
+                .get("kmsKeyId")
+                .filter(|v| !v.is_null())
+                .map(|value| {
+                    encryption::key(
+                        db,
+                        ctx,
+                        value
+                            .as_str()
+                            .ok_or_else(|| invalid("kmsKeyId must be a string"))?,
+                    )
+                })
+                .transpose()?;
             let class = input
                 .get("logGroupClass")
                 .map(|v| v.as_str().ok_or_else(|| invalid("Invalid logGroupClass")))
@@ -151,10 +162,14 @@ pub fn dispatch(
             let tags = input.get("tags").cloned().unwrap_or(json!({}));
             valid_tags(&tags)?;
             let arn = arn(ctx, name);
-            let document = json!({"logGroupName":name,"creationTime":now(),"arn":format!("{arn}:*"),"logGroupArn":arn,"metricFilterCount":0,"storedBytes":0,"logGroupClass":class,"deletionProtectionEnabled":protected});
+            let mut document = json!({"logGroupName":name,"creationTime":now(),"arn":format!("{arn}:*"),"logGroupArn":arn,"metricFilterCount":0,"storedBytes":0,"logGroupClass":class,"deletionProtectionEnabled":protected});
+            if let Some(key) = key {
+                document["kmsKeyId"] = json!(key);
+            }
             if db.execute("INSERT OR IGNORE INTO logs_groups(id,account,region,name,document,tags) VALUES(?1,?2,?3,?4,?5,?6)",params![uuid::Uuid::new_v4().to_string(),ctx.account,ctx.region,name,document.to_string(),tags.to_string()])?==0 {return Err(Error::new("ResourceAlreadyExistsException","Log group already exists"));}
             json!({})
         }
+        "AssociateKmsKey" | "DisassociateKmsKey" => encryption::associate(db, ctx, action, input)?,
         "DescribeLogGroups" => describe_groups(db, ctx, input)?,
         "DeleteLogGroup" => {
             let (id, group) = group(db, ctx, required(input, "logGroupName")?)?;
@@ -383,7 +398,7 @@ fn describe_groups(db: &Connection, ctx: &Context, input: &Value) -> Result<Valu
     if pattern.is_none() {
         for value in result["logGroups"].as_array_mut().expect("log groups") {
             let (id, _) = group(db, ctx, required(value, "logGroupName")?)?;
-            let size:i64=db.query_row("SELECT COALESCE(SUM(length(CAST(message AS BLOB))),0) FROM logs_events e JOIN logs_streams s ON s.id=e.stream_id WHERE s.group_id=?1",[&id],|r|r.get(0))?;
+            let size:i64=db.query_row("SELECT COALESCE(SUM(COALESCE(message_bytes,length(CAST(message AS BLOB)))),0) FROM logs_events e JOIN logs_streams s ON s.id=e.stream_id WHERE s.group_id=?1",[&id],|r|r.get(0))?;
             value["storedBytes"] = json!(size);
             value["metricFilterCount"] = json!(db.query_row(
                 "SELECT count(*) FROM logs_metric_filters WHERE group_id=?1",

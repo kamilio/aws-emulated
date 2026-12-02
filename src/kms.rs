@@ -980,7 +980,8 @@ fn add_tags(tags: &mut BTreeMap<String, String>, input: Option<&Value>) -> Resul
     feature = "secretsmanager",
     feature = "ssm",
     feature = "sqs",
-    feature = "kinesis"
+    feature = "kinesis",
+    feature = "logs"
 ))]
 pub(crate) fn key_arn(db: &Connection, ctx: &Context, id: &str) -> Result<String, Error> {
     let key = load(db, ctx, id)?;
@@ -994,7 +995,8 @@ pub(crate) fn key_arn(db: &Connection, ctx: &Context, id: &str) -> Result<String
     feature = "secretsmanager",
     feature = "ssm",
     feature = "sqs",
-    feature = "kinesis"
+    feature = "kinesis",
+    feature = "logs"
 ))]
 pub(crate) fn encrypt_data(
     db: &Connection,
@@ -1016,7 +1018,8 @@ pub(crate) fn encrypt_data(
     feature = "secretsmanager",
     feature = "ssm",
     feature = "sqs",
-    feature = "kinesis"
+    feature = "kinesis",
+    feature = "logs"
 ))]
 pub(crate) fn decrypt_data(
     db: &Connection,

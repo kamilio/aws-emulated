@@ -128,3 +128,66 @@ fn logs_router_can_be_constructed_before_starting_a_runtime() {
     drop(router);
     std::fs::remove_dir_all(directory).unwrap();
 }
+
+#[cfg(feature = "kms")]
+#[tokio::test]
+async fn embedded_encrypted_logs_retain_their_key_after_disassociation() {
+    let directory = std::env::current_dir()
+        .unwrap()
+        .join(".work")
+        .join(format!("logs-encryption-{}", uuid::Uuid::new_v4()));
+    let database = directory.join("state.sqlite");
+    let key = {
+        let store = aws_mock::Store::open(&database).unwrap();
+        let ctx = aws_mock::Context::from_request(
+            &axum::http::HeaderMap::new(),
+            &"/".parse().unwrap(),
+            "",
+        );
+        aws_mock::kms::handle(&store, &ctx, "CreateKey", &json!({})).unwrap()["KeyMetadata"]["Arn"]
+            .clone()
+    };
+    let router = aws_mock::logs::router(&database).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    request(
+        address,
+        "CreateLogGroup",
+        json!({"logGroupName":"encrypted","kmsKeyId":key}),
+    )
+    .await;
+    request(
+        address,
+        "CreateLogStream",
+        json!({"logGroupName":"encrypted","logStreamName":"app"}),
+    )
+    .await;
+    let now = chrono::Utc::now().timestamp_millis();
+    request(address, "PutLogEvents", json!({"logGroupName":"encrypted","logStreamName":"app","logEvents":[{"timestamp":now,"message":"protected embedded event"}]})).await;
+    request(
+        address,
+        "DisassociateKmsKey",
+        json!({"logGroupName":"encrypted"}),
+    )
+    .await;
+    let result = request(
+        address,
+        "GetLogEvents",
+        json!({"logGroupName":"encrypted","logStreamName":"app"}),
+    )
+    .await;
+    assert_eq!(result["events"][0]["message"], "protected embedded event");
+    let db = rusqlite::Connection::open(&database).unwrap();
+    let (message, ciphertext): (String, Vec<u8>) = db
+        .query_row("SELECT message,ciphertext FROM logs_events", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap();
+    assert!(message.is_empty());
+    assert!(ciphertext.starts_with(b"AMK2"));
+    drop(db);
+    server.abort();
+    assert!(server.await.unwrap_err().is_cancelled());
+    std::fs::remove_dir_all(directory).unwrap();
+}
