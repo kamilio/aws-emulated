@@ -5,6 +5,10 @@ terraform {
   }
 }
 variable "endpoint" { type = string }
+variable "service_endpoints" {
+  type    = map(string)
+  default = {}
+}
 variable "environment" { default = "development" }
 variable "compression" { default = "GZIP" }
 variable "kinesis_source" { default = false }
@@ -18,11 +22,13 @@ provider "aws" {
   skip_requesting_account_id  = true
   s3_use_path_style           = true
   endpoints {
-    s3       = var.endpoint
-    firehose = var.endpoint
-    kinesis  = var.endpoint
-    iam      = var.endpoint
-    sts      = var.endpoint
+    sns              = lookup(var.service_endpoints, "sns", var.endpoint)
+    cloudwatchevents = lookup(var.service_endpoints, "events", var.endpoint)
+    s3               = lookup(var.service_endpoints, "s3", var.endpoint)
+    firehose         = lookup(var.service_endpoints, "firehose", var.endpoint)
+    kinesis          = lookup(var.service_endpoints, "kinesis", var.endpoint)
+    iam              = lookup(var.service_endpoints, "iam", var.endpoint)
+    sts              = lookup(var.service_endpoints, "sts", var.endpoint)
   }
   default_tags { tags = { ManagedBy = "Terraform" } }
 }
