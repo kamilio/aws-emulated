@@ -22,7 +22,7 @@ mod logs;
 ))]
 pub use logs::deliver as deliver_logs;
 
-#[cfg(feature = "firehose")]
+#[cfg(any(feature = "firehose", feature = "msk"))]
 mod s3;
 
 pub struct Discovery {

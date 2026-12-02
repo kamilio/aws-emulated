@@ -25,7 +25,7 @@ use std::{
 
 use tokio::process::{Child, Command};
 
-mod logging;
+pub(super) mod logging;
 mod network;
 #[cfg(feature = "cloudwatch")]
 mod metrics;
@@ -714,7 +714,7 @@ async fn create_cluster(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<
         uuid::Uuid::new_v4(),
         if serverless { "s2" } else { "1" }
     );
-    logging::validate_discovered(app, ctx, input).await?;
+    let remote_logs = logging::validate_discovered(app, ctx, input, None).await?;
     let _network = app.brokers.scram_changes.lock().await;
     let exists: bool = app.store.lock()?.query_row(
         "SELECT EXISTS(SELECT 1 FROM msk_clusters WHERE account=?1 AND region=?2 AND name=?3)",
@@ -731,7 +731,7 @@ async fn create_cluster(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<
     }
     let mut prepared = input.clone();
     let result = match network::prepare(app, ctx, &arn, &mut prepared).await {
-        Ok(()) => create_registered(app, ctx, &prepared, &arn, count, encryption),
+        Ok(()) => create_registered(app, ctx, &prepared, &arn, count, encryption, &remote_logs),
         Err(error) => Err(error),
     };
     if result.is_err()
@@ -742,6 +742,7 @@ async fn create_cluster(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<
     result
 }
 
+#[allow(clippy::too_many_arguments)]
 fn create_registered(
     app: &Arc<App>,
     ctx: &Context,
@@ -749,6 +750,7 @@ fn create_registered(
     arn: &str,
     count: usize,
     encryption: Value,
+    remote_logs: &[&str],
 ) -> Result<Value, Error> {
     let name = required(input, "clusterName")?;
     let serverless = input.get("serverless").is_some();
@@ -762,7 +764,7 @@ fn create_registered(
         let mut db = app.store.lock()?;
         let tx = db.transaction()?;
         let mut info = input.clone();
-        logging::validate(&tx, ctx, input, app.services.is_some())?;
+        logging::validate(&tx, ctx, input, app.services.is_some(), remote_logs)?;
         if cfg!(feature = "ec2") || app.services.is_none() {
             #[cfg(feature = "ec2")]
             if serverless {
@@ -857,6 +859,7 @@ fn create_registered(
         #[cfg(feature = "iam")]
         aws_mock::iam::ensure_service_linked_role(&tx, ctx, "kafka.amazonaws.com", None)?;
         tx.execute("INSERT INTO msk_clusters(account,region,arn,name,info,brokers) VALUES (?1,?2,?3,?4,?5,?6)",params![ctx.account,ctx.region,arn,name,info.to_string(),serde_json::to_string(&brokers)?])?;
+        logging::bind(&tx, &arn, remote_logs)?;
         tx.commit()?;
         (brokers, properties, info)
     };

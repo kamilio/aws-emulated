@@ -785,6 +785,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(feature = "msk")]
     let broker_monitor = tokio::spawn(msk::monitor(Arc::downgrade(&app)));
     #[cfg(feature = "msk")]
+    let broker_log_delivery = tokio::spawn(msk::logging::monitor(Arc::downgrade(&app)));
+    #[cfg(feature = "msk")]
     let scram_monitor = tokio::spawn(msk::scram::monitor(Arc::downgrade(&app)));
     #[cfg(feature = "sns")]
     let notification_worker = {
@@ -1148,6 +1150,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     scram_monitor.abort();
     #[cfg(feature = "msk")]
     let _ = scram_monitor.await;
+    #[cfg(feature = "msk")]
+    broker_log_delivery.abort();
+    #[cfg(feature = "msk")]
+    let _ = broker_log_delivery.await;
     #[cfg(feature = "msk")]
     broker_monitor.abort();
     #[cfg(feature = "msk")]
@@ -1655,6 +1661,8 @@ async fn dispatch(
         "AwsEmulatedSns" if request.action == "PublishServiceEvent" => aws_mock::sns::publish_service_event(&app.store, &context, &request.input),
         #[cfg(feature = "lambda")]
         "AwsEmulatedLambda" if request.action == "EnqueueServiceEvent" => aws_mock::lambda::enqueue_service_event(&app.store, &context, &request.input),
+        #[cfg(feature = "firehose")]
+        "AwsEmulatedFirehose" => aws_mock::firehose::service_msk_logs(&app.store, &context, &request.action, &request.input),
         #[cfg(feature = "kinesis")]
         "AwsEmulatedKinesis" => aws_mock::kinesis::service_source(&app.store, &context, &request.action, &request.input),
         #[cfg(feature = "eventbridge")]

@@ -6,6 +6,8 @@ import subprocess
 
 import pytest
 from test_rds import client
+from test_discovered_logs import services
+from test_msk_discovered_logs import arguments
 from test_msk_tls import active, kafka_roundtrip, settings
 from test_msk_configuration_updates import broker_state
 from test_msk_log_destinations import append, wait_s3
@@ -13,9 +15,28 @@ from test_msk_log_destinations import append, wait_s3
 
 @pytest.mark.parametrize('version',['5.100.0','6.74.0'])
 def test_terraform_s3_firehose_logging_import_update_restart_and_destroy(emulator,tmp_path,version):
-    binary=os.environ.get('AWS_MOCK_MSK_BINARY')
-    process,endpoint,database=emulator(executable=binary)
-    api=client(endpoint,'kafka');s3=client(endpoint,'s3')
+    lifecycle(emulator, tmp_path, version)
+
+
+@pytest.mark.parametrize('version', ['5.100.0', '6.74.0'])
+def test_terraform_independent_log_destinations_import_update_restart_destroy(emulator, tmp_path, version, services):
+    lifecycle(emulator, tmp_path, version, services)
+
+
+def lifecycle(emulator, tmp_path, version, services=None):
+    binary = os.environ.get('AWS_MOCK_MSK_BINARY')
+    processes = {}
+    if services:
+        for service in ['ec2', 'kafka', 's3', 'firehose', 'logs', 'iam', 'sts']:
+            process, endpoint, database = services(service, *(arguments() if service == 'kafka' else []))
+            processes[service] = process
+            if service == 'kafka': kafka_database = database
+        database = kafka_database
+        endpoints = services.endpoints
+    else:
+        process, endpoint, database = emulator(executable=binary)
+        endpoints = dict.fromkeys(['kafka', 's3', 'firehose'], endpoint)
+    api = client(endpoints['kafka'], 'kafka'); s3 = client(endpoints['s3'], 's3')
     terraform=str(Path('.tools/terraform').resolve());work=tmp_path/'terraform'
     shutil.copytree('tests/terraform/msk-tls',work,ignore=shutil.ignore_patterns('.terraform','terraform.tfstate*'))
     main=work/'main.tf';source=main.read_text().replace('= 6.70.0','= '+version)
@@ -69,15 +90,16 @@ resource "aws_kinesis_firehose_delivery_stream" "logs" {
 }
 ''')
     variables=['-var=endpoint='+endpoint,'-var=log_prefix=initial','-var=logging_enabled=true']
+    if services: variables.append('-var=service_endpoints='+json.dumps(services.endpoints))
     def run(*args):
         result=subprocess.run([terraform,args[0],'-input=false','-no-color',*(variables if args[0]!='init' else []),*args[1:]],cwd=work,text=True,capture_output=True,timeout=240)
         assert result.returncode==0,result.stdout+result.stderr
         return result.stdout
     run('init','-lockfile=readonly');run('apply','-auto-approve')
     output=json.loads(subprocess.check_output([terraform,'output','-json'],cwd=work));arn=output['cluster_arn']['value']
-    endpoints,info=active(api,arn)
+    brokers,info=active(api,arn)
     assert info['LoggingInfo']['BrokerLogs']['S3']['Prefix']=='initial'
-    config=settings(endpoints['BootstrapBrokerStringTls'],database.with_suffix('.msk')/'ca.crt')
+    config=settings(brokers['BootstrapBrokerStringTls'],database.with_suffix('.msk')/'ca.crt')
     kafka_roundtrip(config,'logged-terraform',b'Terraform native logging')
     original=broker_state(database)
     append(database,arn,b'from Terraform logging\n')
@@ -89,7 +111,13 @@ resource "aws_kinesis_firehose_delivery_stream" "logs" {
     assert broker_state(database)==original
     append(database,arn,b'new Terraform prefix\n');wait_s3(s3,'broker-direct',b'new Terraform prefix\n',prefix='changed/')
     assert 'No changes' in run('plan','-detailed-exitcode')
-    process.kill();process.wait(timeout=15);emulator(executable=binary);active(api,arn)
+    if services:
+        for service, process in processes.items():
+            process.kill(); process.wait(timeout=15)
+            services(service, *(arguments() if service == 'kafka' else []))
+    else:
+        process.kill(); process.wait(timeout=15); emulator(executable=binary)
+    active(api, arn)
     assert 'No changes' in run('plan','-detailed-exitcode')
     append(database,arn,b'after Terraform restart\n')
     for bucket in ['broker-direct','broker-firehose']:wait_s3(s3,bucket,b'after Terraform restart\n')
@@ -99,4 +127,4 @@ resource "aws_kinesis_firehose_delivery_stream" "logs" {
     run('destroy','-auto-approve')
     assert not api.list_clusters()['ClusterInfoList']
     assert not s3.list_buckets()['Buckets']
-    assert not client(endpoint,'firehose').list_delivery_streams()['DeliveryStreamNames']
+    assert not client(endpoints['firehose'],'firehose').list_delivery_streams()['DeliveryStreamNames']

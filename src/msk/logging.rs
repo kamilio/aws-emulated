@@ -3,6 +3,9 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::os::unix::fs::MetadataExt;
 
+mod discovered;
+pub(crate) use discovered::monitor;
+
 const KINDS: &[&str] = &["cloudWatchLogs", "s3", "firehose"];
 
 fn destination(app: &App, info: &Value, kind: &str) -> Option<String> {
@@ -28,8 +31,8 @@ fn destination(app: &App, info: &Value, kind: &str) -> Option<String> {
 fn available(app: &App, kind: &str) -> bool {
     match kind {
         "cloudWatchLogs" => cfg!(feature = "logs") || app.services.is_some(),
-        "s3" => cfg!(feature = "s3"),
-        "firehose" => cfg!(feature = "firehose"),
+        "s3" => cfg!(feature = "s3") || app.services.is_some(),
+        "firehose" => cfg!(feature = "firehose") || app.services.is_some(),
         _ => false,
     }
 }
@@ -39,6 +42,7 @@ pub(super) fn validate(
     _ctx: &Context,
     input: &Value,
     discovered: bool,
+    remote: &[&str],
 ) -> Result<(), Error> {
     if let Some(mode) = input.get("enhancedMonitoring") {
         match mode.as_str() {
@@ -92,32 +96,40 @@ pub(super) fn validate(
                 }
                 let _ = group;
             }
-            #[cfg(feature = "s3")]
             "s3" => {
                 let bucket = required(value, "bucket")?;
                 if value.get("prefix").is_some_and(|value| !value.is_string()) {
                     return Err(bad("S3 prefix must be a string"));
                 }
-                let exists: bool = _db.query_row("SELECT EXISTS(SELECT 1 FROM s3_buckets WHERE account=?1 AND region=?2 AND name=?3)",params![_ctx.account,_ctx.region,bucket],|r|r.get(0))?;
-                if !exists {
-                    return Err(bad(
-                        "The S3 bucket does not exist in this account and Region",
+                if !remote.contains(&"s3") {
+                    #[cfg(feature = "s3")]
+                    {
+                        let exists: bool = _db.query_row("SELECT EXISTS(SELECT 1 FROM s3_buckets WHERE account=?1 AND region=?2 AND name=?3)",params![_ctx.account,_ctx.region,bucket],|r|r.get(0))?;
+                        if !exists {
+                            return Err(bad(
+                                "The S3 bucket does not exist in this account and Region",
+                            ));
+                        }
+                    }
+                    #[cfg(not(feature = "s3"))]
+                    return Err(Error::unsupported(
+                        "MSK broker logging requires the s3 module",
                     ));
                 }
+                let _ = bucket;
             }
-            #[cfg(feature = "firehose")]
             "firehose" => {
-                aws_mock::firehose::validate_msk_logs(
-                    _db,
-                    _ctx,
-                    required(value, "deliveryStream")?,
-                )
-                .map_err(|error| bad(error.message))?;
-            }
-            kind if KINDS.contains(&kind) => {
-                return Err(Error::unsupported(&format!(
-                    "MSK broker logging requires the {kind} module"
-                )));
+                let stream = required(value, "deliveryStream")?;
+                if !remote.contains(&"firehose") {
+                    #[cfg(feature = "firehose")]
+                    aws_mock::firehose::validate_msk_logs(_db, _ctx, stream)
+                        .map_err(|error| bad(error.message))?;
+                    #[cfg(not(feature = "firehose"))]
+                    return Err(Error::unsupported(
+                        "MSK broker logging requires the firehose module",
+                    ));
+                }
+                let _ = stream;
             }
             _ => return Err(bad("Unknown broker log destination")),
         }
@@ -129,7 +141,8 @@ pub(super) async fn validate_discovered(
     app: &App,
     ctx: &Context,
     input: &Value,
-) -> Result<(), Error> {
+    arn: Option<&str>,
+) -> Result<Vec<&'static str>, Error> {
     if let Some(services) = &app.services
         && input["loggingInfo"]["brokerLogs"]["cloudWatchLogs"]["enabled"] == true
     {
@@ -154,12 +167,81 @@ pub(super) async fn validate_discovered(
             ));
         }
     }
+    let remote = {
+        let db = app.store.lock()?;
+        let previous = arn.map(|arn| cluster(&db, ctx, arn)).transpose()?;
+        let mut remote = Vec::new();
+        for kind in ["s3", "firehose"] {
+            if input["loggingInfo"]["brokerLogs"][kind]["enabled"] != true {
+                continue;
+            }
+            let existing = arn
+                .map(|arn| is_remote(&db, arn, kind))
+                .transpose()?
+                .unwrap_or(false);
+            let local = previous
+                .as_ref()
+                .is_some_and(|info| destination(app, info, kind).is_some());
+            let compiled = match kind {
+                "s3" => cfg!(feature = "s3"),
+                _ => cfg!(feature = "firehose"),
+            };
+            if existing || !local && !compiled && app.services.is_some() {
+                remote.push(kind);
+            }
+        }
+        remote
+    };
+    for kind in &remote {
+        let services = app.services.as_ref().ok_or_else(|| {
+            Error::new("ServiceDisabled", "Restore discovery for MSK broker logs")
+        })?;
+        let value = &input["loggingInfo"]["brokerLogs"][*kind];
+        let result = if *kind == "s3" {
+            services.s3_bucket(ctx, required(value, "bucket")?).await
+        } else {
+            services
+                .json(
+                    ctx,
+                    "firehose",
+                    "AwsEmulatedFirehose.ValidateMskLogs",
+                    &json!({"DeliveryStreamName":required(value, "deliveryStream")?}),
+                )
+                .await
+                .map(|_| ())
+        };
+        result.map_err(|error| {
+            if error.status.is_client_error() && error.code != "ServiceDisabled" {
+                bad(error.message)
+            } else {
+                error
+            }
+        })?;
+    }
+    Ok(remote)
+}
+
+fn is_remote(db: &Connection, arn: &str, kind: &str) -> Result<bool, Error> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM msk_log_bindings WHERE cluster_arn=?1 AND kind=?2)",
+        params![arn, kind],
+        |r| r.get(0),
+    )?)
+}
+
+pub(super) fn bind(db: &Connection, arn: &str, kinds: &[&str]) -> Result<(), Error> {
+    for kind in kinds {
+        db.execute(
+            "INSERT OR IGNORE INTO msk_log_bindings(cluster_arn,kind) VALUES(?1,?2)",
+            params![arn, kind],
+        )?;
+    }
     Ok(())
 }
 
 pub(super) async fn update(app: &App, ctx: &Context, input: &Value) -> Result<Value, Error> {
-    validate_discovered(app, ctx, input).await?;
     let arn = required(input, "clusterArn")?;
+    let remote = validate_discovered(app, ctx, input, Some(arn)).await?;
     let mut db = app.store.lock()?;
     let tx = db.transaction()?;
     let mut info = cluster(&tx, ctx, arn)?;
@@ -172,7 +254,8 @@ pub(super) async fn update(app: &App, ctx: &Context, input: &Value) -> Result<Va
             "The supplied currentVersion does not match the cluster",
         ));
     }
-    validate(&tx, ctx, input, app.services.is_some())?;
+    validate(&tx, ctx, input, app.services.is_some(), &remote)?;
+    bind(&tx, arn, &remote)?;
     let previous = info.clone();
     let mut source = json!({});
     let mut target = json!({});
@@ -353,6 +436,13 @@ fn sync(app: &App, arn: &str, kind: &str, finalize: bool) -> Result<bool, Error>
     let Some(target) = destination(app, &info, kind) else {
         return Ok(false);
     };
+    let remote = is_remote(&tx, arn, kind)?;
+    if remote && app.services.is_none() {
+        return Err(Error::new(
+            "ServiceDisabled",
+            "Restore discovery for MSK broker logs",
+        ));
+    }
     let brokers: Vec<Broker> = serde_json::from_str(&brokers)?;
     let ctx = Context {
         account,
@@ -432,98 +522,111 @@ fn sync(app: &App, arn: &str, kind: &str, finalize: bool) -> Result<bool, Error>
         }
         changed = true;
         if kind != "cloudWatchLogs" || !events.is_empty() {
-            match kind {
-                "cloudWatchLogs" => {
-                    let stream = format!(
-                        "{}/broker-{broker}",
-                        arn.split(":cluster/")
-                            .nth(1)
-                            .ok_or_else(|| bad("Invalid cluster ARN"))?
-                    );
-                    if app.services.is_some() {
-                        tx.execute("INSERT INTO native_log_deliveries(account,region,log_group,log_stream,events,recreate_destination,create_stream) VALUES(?1,?2,?3,?4,?5,?6,1)",
+            if remote {
+                discovered::enqueue(&tx, &ctx, arn, broker, kind, &target, &bytes[..consumed])?;
+            } else {
+                match kind {
+                    "cloudWatchLogs" => {
+                        let stream = format!(
+                            "{}/broker-{broker}",
+                            arn.split(":cluster/")
+                                .nth(1)
+                                .ok_or_else(|| bad("Invalid cluster ARN"))?
+                        );
+                        if app.services.is_some() {
+                            tx.execute("INSERT INTO native_log_deliveries(account,region,log_group,log_stream,events,recreate_destination,create_stream) VALUES(?1,?2,?3,?4,?5,?6,1)",
                             params![ctx.account,ctx.region,target,stream,serde_json::to_string(&events)?,info["loggingInfo"]["brokerLogs"][kind].is_null()])?;
-                    } else {
-                        #[cfg(feature = "logs")]
-                        {
-                            if info["loggingInfo"]["brokerLogs"]
-                                .get("cloudWatchLogs")
-                                .is_none()
+                        } else {
+                            #[cfg(feature = "logs")]
                             {
+                                if info["loggingInfo"]["brokerLogs"]
+                                    .get("cloudWatchLogs")
+                                    .is_none()
+                                {
+                                    match aws_mock::logs::dispatch(
+                                        &tx,
+                                        &ctx,
+                                        "CreateLogGroup",
+                                        &json!({"logGroupName":target}),
+                                    ) {
+                                        Ok(_) => {}
+                                        Err(error)
+                                            if error.code == "ResourceAlreadyExistsException" => {}
+                                        Err(error) => return Err(error),
+                                    }
+                                }
                                 match aws_mock::logs::dispatch(
                                     &tx,
                                     &ctx,
-                                    "CreateLogGroup",
-                                    &json!({"logGroupName":target}),
+                                    "CreateLogStream",
+                                    &json!({"logGroupName":target,"logStreamName":stream}),
                                 ) {
                                     Ok(_) => {}
                                     Err(error)
                                         if error.code == "ResourceAlreadyExistsException" => {}
                                     Err(error) => return Err(error),
                                 }
+                                aws_mock::logs::dispatch(
+                                    &tx,
+                                    &ctx,
+                                    "PutLogEvents",
+                                    &json!({"logGroupName":target,"logStreamName":stream,"logEvents":events}),
+                                )?;
                             }
-                            match aws_mock::logs::dispatch(
-                                &tx,
-                                &ctx,
-                                "CreateLogStream",
-                                &json!({"logGroupName":target,"logStreamName":stream}),
-                            ) {
-                                Ok(_) => {}
-                                Err(error) if error.code == "ResourceAlreadyExistsException" => {}
-                                Err(error) => return Err(error),
-                            }
-                            aws_mock::logs::dispatch(
-                                &tx,
-                                &ctx,
-                                "PutLogEvents",
-                                &json!({"logGroupName":target,"logStreamName":stream,"logEvents":events}),
-                            )?;
+                            #[cfg(not(feature = "logs"))]
+                            return Err(Error::unsupported(
+                                "MSK broker logging requires the cloudWatchLogs module",
+                            ));
                         }
-                        #[cfg(not(feature = "logs"))]
-                        return Err(Error::unsupported(
-                            "MSK broker logging requires the cloudWatchLogs module",
-                        ));
+                    }
+                    #[cfg(feature = "s3")]
+                    "s3" => {
+                        let config = &info["loggingInfo"]["brokerLogs"][kind];
+                        let key =
+                            s3_key(&ctx, arn, broker, config["prefix"].as_str().unwrap_or(""))?;
+                        aws_mock::s3::put_msk_logs(
+                            &tx,
+                            &ctx,
+                            required(config, "bucket")?,
+                            &key,
+                            &bytes[..consumed],
+                        )?;
+                    }
+                    #[cfg(feature = "firehose")]
+                    "firehose" => {
+                        aws_mock::firehose::put_msk_logs(&tx, &ctx, &target, &bytes[..consumed])?
+                    }
+                    _ => {
+                        return Err(Error::unsupported(&format!(
+                            "MSK broker logging requires the {kind} module"
+                        )));
                     }
                 }
-                #[cfg(feature = "s3")]
-                "s3" => {
-                    let config = &info["loggingInfo"]["brokerLogs"][kind];
-                    let prefix = config["prefix"].as_str().unwrap_or("");
-                    let prefix = if prefix.is_empty() {
-                        String::new()
-                    } else {
-                        format!("{}/", prefix.trim_end_matches('/'))
-                    };
-                    let cluster = arn
-                        .split(":cluster/")
-                        .nth(1)
-                        .ok_or_else(|| bad("Invalid cluster ARN"))?
-                        .replace('/', "-");
-                    let key = format!(
-                        "{prefix}AWSLogs/{}/KafkaBrokerLogs/{}/{}/{}-broker-{broker}-{}.log.gz",
-                        ctx.account,
-                        ctx.region,
-                        cluster,
-                        chrono::Utc::now().format("%Y-%m-%d-%H-%M-%S"),
-                        uuid::Uuid::new_v4()
-                    );
-                    aws_mock::s3::put_msk_logs(
-                        &tx,
-                        &ctx,
-                        required(config, "bucket")?,
-                        &key,
-                        &bytes[..consumed],
-                    )?;
-                }
-                #[cfg(feature = "firehose")]
-                "firehose" => {
-                    aws_mock::firehose::put_msk_logs(&tx, &ctx, &target, &bytes[..consumed])?
-                }
-                _ => return Ok(false),
             }
         }
         tx.execute("INSERT INTO msk_log_sources(cluster_arn,broker,kind,destination,file_identity,offset) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(cluster_arn,broker,kind) DO UPDATE SET destination=excluded.destination,file_identity=excluded.file_identity,offset=excluded.offset",params![arn,broker as i64,kind,target,identity,offset+consumed as i64])?;
     }
     tx.commit()?;
     Ok(changed)
+}
+
+fn s3_key(ctx: &Context, arn: &str, broker: usize, prefix: &str) -> Result<String, Error> {
+    let prefix = if prefix.is_empty() {
+        String::new()
+    } else {
+        format!("{}/", prefix.trim_end_matches('/'))
+    };
+    let cluster = arn
+        .split(":cluster/")
+        .nth(1)
+        .ok_or_else(|| bad("Invalid cluster ARN"))?
+        .replace('/', "-");
+    Ok(format!(
+        "{prefix}AWSLogs/{}/KafkaBrokerLogs/{}/{}/{}-broker-{broker}-{}.log.gz",
+        ctx.account,
+        ctx.region,
+        cluster,
+        chrono::Utc::now().format("%Y-%m-%d-%H-%M-%S"),
+        uuid::Uuid::new_v4()
+    ))
 }

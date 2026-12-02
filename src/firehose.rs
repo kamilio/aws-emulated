@@ -448,7 +448,6 @@ pub(crate) fn put_to_arn(
 }
 
 /// MSK broker logs use only an explicitly opted-in DirectPut stream.
-#[cfg(feature = "msk")]
 pub fn validate_msk_logs(db: &Connection, ctx: &Context, name: &str) -> Result<(), Error> {
     let stream = load(db, ctx, name)?;
     if stream.doc["DeliveryStreamType"] != "DirectPut"
@@ -462,7 +461,6 @@ pub fn validate_msk_logs(db: &Connection, ctx: &Context, name: &str) -> Result<(
 }
 
 /// Buffer broker output atomically with its source checkpoint.
-#[cfg(feature = "msk")]
 pub fn put_msk_logs(db: &Connection, ctx: &Context, name: &str, body: &[u8]) -> Result<(), Error> {
     validate_msk_logs(db, ctx, name)?;
     dispatch(
@@ -472,6 +470,30 @@ pub fn put_msk_logs(db: &Connection, ctx: &Context, name: &str, body: &[u8]) -> 
         &json!({"DeliveryStreamName":name,"Record":{"Data":STANDARD.encode(body)}}),
     )?;
     Ok(())
+}
+
+/// Private local IPC: validate opt-in and admission in the same transaction.
+pub fn service_msk_logs(
+    store: &Store,
+    ctx: &Context,
+    action: &str,
+    input: &Value,
+) -> Result<Value, Error> {
+    let mut db = store.lock()?;
+    let tx = db.transaction()?;
+    let name = required(input, "DeliveryStreamName")?;
+    match action {
+        "ValidateMskLogs" => validate_msk_logs(&tx, ctx, name)?,
+        "PutMskLogs" => {
+            let bytes = STANDARD
+                .decode(required(input, "Data")?)
+                .map_err(|_| invalid("Invalid broker log data"))?;
+            put_msk_logs(&tx, ctx, name, &bytes)?;
+        }
+        _ => return Err(Error::unsupported(action)),
+    }
+    tx.commit()?;
+    Ok(json!({}))
 }
 
 fn check_bucket(

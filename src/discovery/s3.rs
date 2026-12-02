@@ -1,7 +1,7 @@
 use super::*;
 
 impl Discovery {
-    pub(crate) async fn s3_bucket(&self, ctx: &Context, bucket: &str) -> Result<(), Error> {
+    pub async fn s3_bucket(&self, ctx: &Context, bucket: &str) -> Result<(), Error> {
         let mut request = self
             .request(ctx, "s3")?
             .header("x-amz-expected-bucket-owner", &ctx.account)
@@ -41,7 +41,7 @@ impl Discovery {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn s3_object(
+    pub async fn s3_object(
         &self,
         ctx: &Context,
         bucket: &str,

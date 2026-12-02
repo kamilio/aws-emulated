@@ -834,6 +834,18 @@ impl Store {
                 offset INTEGER NOT NULL,
                 PRIMARY KEY(cluster_arn, broker, kind)
             );
+            CREATE TABLE IF NOT EXISTS msk_log_bindings (
+                cluster_arn TEXT NOT NULL REFERENCES msk_clusters(arn) ON DELETE CASCADE,
+                kind TEXT NOT NULL, PRIMARY KEY(cluster_arn,kind)
+            );
+            CREATE TABLE IF NOT EXISTS msk_log_deliveries (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                cluster_arn TEXT NOT NULL,broker INTEGER NOT NULL,kind TEXT NOT NULL,
+                account TEXT NOT NULL,region TEXT NOT NULL,destination TEXT NOT NULL,
+                object_key TEXT NOT NULL,data BLOB NOT NULL,
+                attempts INTEGER NOT NULL DEFAULT 0,available INTEGER NOT NULL DEFAULT 0,last_error TEXT
+            );
+            CREATE INDEX IF NOT EXISTS msk_log_delivery_source ON msk_log_deliveries(cluster_arn,broker,kind,destination,id);
             CREATE TABLE IF NOT EXISTS msk_scram (
                 cluster_arn TEXT NOT NULL REFERENCES msk_clusters(arn) ON DELETE CASCADE,
                 secret_arn TEXT NOT NULL,
