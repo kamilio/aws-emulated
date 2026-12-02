@@ -7,26 +7,27 @@ import time
 import requests
 
 from test_autoscaling import client as scaling, wait_for
-from test_autoscaling_elbv2 import SCRIPT, delete_subnet
+from test_autoscaling_elbv2 import SCRIPT, delete_subnet, delete_target_group
 from test_autoscaling_refresh import record, refresh, start
 from test_elbv2 import client, free_port, network
 from test_instances import AMI, ec2_client, vm_tools
 from test_discovered_logs import services
 
 
-@pytest.mark.parametrize('independent',[False,True],ids=['combined','independent-ec2'])
+@pytest.mark.parametrize('independent',[False,True,'services'],ids=['combined','independent-ec2','independent-services'])
 def test_refresh_waits_for_real_target_health_before_draining_old_guest(emulator, vm_tools, services, tmp_path, independent):
     qemu, qemu_img, image = vm_tools
     args = ('--qemu', qemu, '--qemu-img', qemu_img, '--ec2-image', f'{AMI}={image}')
     if independent:
-        binary = os.environ.get('AWS_MOCK_AUTOSCALING_ELBV2_BINARY')
+        binary = os.environ.get('AWS_MOCK_AUTOSCALING_BINARY' if independent=='services' else 'AWS_MOCK_AUTOSCALING_ELBV2_BINARY')
         if not binary: pytest.skip('Set AWS_MOCK_AUTOSCALING_ELBV2_BINARY to cli,autoscaling,elbv2')
         _, ec2_endpoint, _ = services('ec2', *args)
+        if independent=='services': _, elb_endpoint, _ = services('elasticloadbalancing')
         _, endpoint, _ = emulator('--service-endpoints', str(tmp_path/'endpoints.json'), executable=binary)
     else:
         _, endpoint, _ = start(emulator, *args)
         ec2_endpoint = endpoint
-    ec2, api, asg = ec2_client(ec2_endpoint), client(endpoint), scaling(endpoint)
+    ec2, api, asg = ec2_client(ec2_endpoint), client(elb_endpoint if independent=='services' else endpoint), scaling(endpoint)
     vpc, subnets = network(ec2)
     lb = api.create_load_balancer(Name='refresh', Subnets=subnets)['LoadBalancers'][0]
     tg = api.create_target_group(Name='refresh', Protocol='HTTP', Port=8080, VpcId=vpc, HealthCheckPath='/health', HealthCheckIntervalSeconds=5, HealthCheckTimeoutSeconds=2, HealthyThresholdCount=2, UnhealthyThresholdCount=2)['TargetGroups'][0]['TargetGroupArn']
@@ -68,7 +69,7 @@ def test_refresh_waits_for_real_target_health_before_draining_old_guest(emulator
         api.modify_target_group_attributes(TargetGroupArn=tg, Attributes=[{'Key': 'deregistration_delay.timeout_seconds', 'Value': '0'}])
         asg.delete_auto_scaling_group(AutoScalingGroupName='workers', ForceDelete=True)
         wait_for(lambda: asg.describe_auto_scaling_groups()['AutoScalingGroups'], lambda rows: not rows, timeout=180)
-        api.delete_load_balancer(LoadBalancerArn=lb['LoadBalancerArn']); api.delete_target_group(TargetGroupArn=tg)
+        api.delete_load_balancer(LoadBalancerArn=lb['LoadBalancerArn']); wait_for(lambda:delete_target_group(api,tg),bool)
         ec2.delete_launch_template(LaunchTemplateId=template)
         for subnet in subnets: wait_for(lambda: delete_subnet(ec2,subnet), bool)
         ec2.delete_vpc(VpcId=vpc)

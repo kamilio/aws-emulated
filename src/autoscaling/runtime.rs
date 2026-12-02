@@ -224,8 +224,26 @@ async fn claim(app: &App) -> Result<Option<Job>, Error> {
         if internal["nextAttempt"].as_i64().unwrap_or(0) > now {
             continue;
         }
+        if let Some(task) = internal.get("targetTask") {
+            if internal["targetRetryAt"].as_i64().unwrap_or(0) > now {
+                continue;
+            }
+            return Ok(Some(Job {
+                ctx,
+                name,
+                task: task.clone(),
+                owner: required(&group, "AutoScalingGroupARN")?.to_owned(),
+                remote: false,
+            }));
+        }
         let checked = if internal.get("task").is_some() {
-            Value::Null
+            match target_catalog::fetch(app, &ctx, &group, &internal).await {
+                Ok(targets) => json!({"targets":targets}),
+                Err(error) => {
+                    tracing::warn!(%name,%error,"Auto Scaling target lookup will retry");
+                    continue;
+                }
+            }
         } else {
             match catalog::fetch(app, &ctx, &group, &internal, None).await {
                 Ok(checked) => checked,
@@ -273,6 +291,20 @@ async fn claim(app: &App) -> Result<Option<Job>, Error> {
         if ec2_restarted {
             internal["ec2Generation"] = checked["generation"].clone();
         }
+        if internal.get("task").is_some() && internal["elbv2Owner"] == "remote" {
+            targets::reconcile(&tx, &ctx, &group, &mut internal, &checked)?;
+            if let Some(task) = internal.get("targetTask").cloned() {
+                save(&tx, &ctx, &group, &internal)?;
+                tx.commit()?;
+                return Ok(Some(Job {
+                    ctx,
+                    name,
+                    task,
+                    owner,
+                    remote: false,
+                }));
+            }
+        }
         if let Some(task) = internal.get("task") {
             if task["readyAt"].as_i64().unwrap_or(0) > chrono::Utc::now().timestamp_millis() {
                 continue;
@@ -302,13 +334,10 @@ async fn claim(app: &App) -> Result<Option<Job>, Error> {
                     removed.insert(id.to_owned());
                 }
                 Ok(instance) => {
-                    #[cfg(feature = "elbv2")]
                     let target_unhealthy = group["HealthCheckType"] == "ELB"
                         && now - health_start(&internal, id)
                             >= group["HealthCheckGracePeriod"].as_i64().unwrap_or(0)
-                        && targets::unhealthy(&tx, &ctx, &group, id)?;
-                    #[cfg(not(feature = "elbv2"))]
-                    let target_unhealthy = false;
+                        && targets::unhealthy(&tx, &ctx, &group, id, &checked)?;
                     if instance["instanceState"]["name"] == "stopped" || target_unhealthy {
                         member["HealthStatus"] = json!("Unhealthy");
                     }
@@ -343,8 +372,18 @@ async fn claim(app: &App) -> Result<Option<Job>, Error> {
         if let Some(launches) = internal["stepLaunches"].as_array_mut() {
             launches.retain(|l| l["to"].as_i64().is_some_and(|to| to > members.len() as i64));
         }
-        #[cfg(feature = "elbv2")]
         targets::reconcile(&tx, &ctx, &group, &mut internal, &checked)?;
+        if let Some(task) = internal.get("targetTask").cloned() {
+            save(&tx, &ctx, &group, &internal)?;
+            tx.commit()?;
+            return Ok(Some(Job {
+                ctx,
+                name,
+                task,
+                owner,
+                remote: false,
+            }));
+        }
         if deleting && members.is_empty() {
             tx.execute(
                 "DELETE FROM autoscaling_groups WHERE account=?1 AND region=?2 AND name=?3",
@@ -441,7 +480,6 @@ async fn claim(app: &App) -> Result<Option<Job>, Error> {
             None
         };
         if let Some(task) = task {
-            #[cfg(feature = "elbv2")]
             let task = {
                 let mut task = task;
                 targets::reconcile(&tx, &ctx, &group, &mut internal, &checked)?;
@@ -451,7 +489,8 @@ async fn claim(app: &App) -> Result<Option<Job>, Error> {
                         &ctx,
                         &group,
                         &internal,
-                        required(&task, "instance")?
+                        required(&task, "instance")?,
+                        &checked
                     )?);
                 }
                 task
@@ -460,7 +499,17 @@ async fn claim(app: &App) -> Result<Option<Job>, Error> {
             activity(&tx, &ctx, &name, &id, &doc)?;
             internal["task"] = task.clone();
             save(&tx, &ctx, &group, &internal)?;
+            let target_task = internal.get("targetTask").cloned();
             tx.commit()?;
+            if let Some(task) = target_task {
+                return Ok(Some(Job {
+                    ctx,
+                    name,
+                    task,
+                    owner,
+                    remote: false,
+                }));
+            }
             if task["readyAt"].as_i64().unwrap_or(0) > chrono::Utc::now().timestamp_millis() {
                 return Ok(None);
             }
@@ -478,6 +527,9 @@ async fn claim(app: &App) -> Result<Option<Job>, Error> {
     Ok(None)
 }
 async fn deliver(app: &Arc<App>, job: Job) -> Result<(), Error> {
+    if job.task["kind"] == "targets" {
+        return target_catalog::deliver(app, &job.ctx, &job.name, &job.task).await;
+    }
     let result = if job.remote {
         match app.services.as_ref() {
             Some(services) => {
@@ -676,8 +728,7 @@ async fn deliver(app: &Arc<App>, job: Job) -> Result<(), Error> {
     doc["EndTime"] = json!(chrono::Utc::now().to_rfc3339());
     activity(&tx, &job.ctx, &job.name, text(&job.task, "id"), &doc)?;
     internal.as_object_mut().expect("internal").remove("task");
-    #[cfg(feature = "elbv2")]
-    if !job.remote {
+    if !job.remote && internal["elbv2Owner"] != "remote" {
         targets::reconcile(&tx, &job.ctx, &group, &mut internal, &Value::Null)?;
     }
     save(&tx, &job.ctx, &group, &internal)?;
@@ -691,6 +742,9 @@ pub(crate) async fn monitor(app: Weak<App>) {
         let Some(app) = app.upgrade() else {
             return;
         };
+        if let Err(error) = target_catalog::cleanup(&app).await {
+            tracing::warn!(%error,"Auto Scaling target reference cleanup will retry");
+        }
         match claim(&app).await {
             Ok(Some(job)) => {
                 if let Err(error) = deliver(&app, job).await {

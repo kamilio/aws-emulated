@@ -258,12 +258,7 @@ fn ready(
     if catalog::resource(db, ctx, "instance", id, checked)?["instanceState"]["name"] != "running" {
         return Ok(false);
     }
-    #[cfg(feature = "elbv2")]
-    if group["HealthCheckType"] == "ELB" && !targets::ready(db, ctx, group, id)? {
-        return Ok(false);
-    }
-    #[cfg(not(feature = "elbv2"))]
-    if group["HealthCheckType"] == "ELB" {
+    if group["HealthCheckType"] == "ELB" && !targets::ready(db, ctx, group, id, checked)? {
         return Ok(false);
     }
     Ok(true)

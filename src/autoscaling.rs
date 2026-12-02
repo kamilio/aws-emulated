@@ -3,7 +3,7 @@ mod policies;
 mod refreshes;
 mod runtime;
 mod schedules;
-#[cfg(feature = "elbv2")]
+mod target_catalog;
 mod targets;
 pub(crate) use runtime::{monitor, recover};
 
@@ -204,7 +204,7 @@ fn configure(
     }
     if create || input.get("HealthCheckType").is_some() {
         let health = input["HealthCheckType"].as_str().unwrap_or("EC2");
-        if !matches!(health, "EC2" | "ELB") || (health == "ELB" && !cfg!(feature = "elbv2")) {
+        if !matches!(health, "EC2" | "ELB") {
             return Err(Error::unsupported("HealthCheckType"));
         }
         group["HealthCheckType"] = json!(health);
@@ -363,16 +363,8 @@ fn configure(
     }
     let target_groups = strings(input, "TargetGroupARNs");
     if !target_groups.is_empty() {
-        #[cfg(feature = "elbv2")]
         targets::validate(db, ctx, group, &target_groups, checked)?;
-        #[cfg(not(feature = "elbv2"))]
-        return Err(Error::unsupported(
-            "Load-balancer target groups require the elbv2 module",
-        ));
-        #[cfg(feature = "elbv2")]
-        {
-            group["TargetGroupARNs"] = json!(target_groups.into_iter().collect::<BTreeSet<_>>());
-        }
+        group["TargetGroupARNs"] = json!(target_groups.into_iter().collect::<BTreeSet<_>>());
     }
     if let Some(role) = input.get("ServiceLinkedRoleARN") {
         group["ServiceLinkedRoleARN"] = role.clone();
@@ -469,7 +461,19 @@ pub(crate) async fn handle(
     action: &str,
     input: &Value,
 ) -> Result<Value, Error> {
-    let checked = catalog::prepare(app, ctx, action, input).await?;
+    let _targets = if matches!(
+        action,
+        "CreateAutoScalingGroup"
+            | "UpdateAutoScalingGroup"
+            | "AttachLoadBalancerTargetGroups"
+            | "DetachLoadBalancerTargetGroups"
+    ) {
+        Some(app.store.autoscaling_targets.lock().await)
+    } else {
+        None
+    };
+    let mut checked = catalog::prepare(app, ctx, action, input).await?;
+    target_catalog::prepare(app, ctx, action, input, &mut checked).await?;
     handle_checked(app, ctx, action, input, &checked)
 }
 fn handle_checked(
@@ -481,7 +485,11 @@ fn handle_checked(
 ) -> Result<Value, Error> {
     let mut db = app.store.lock()?;
     let tx = db.transaction()?;
-    if action != "CreateAutoScalingGroup" && !catalog::unchanged(&tx, ctx, checked)? {
+    if !matches!(
+        action,
+        "CreateAutoScalingGroup" | "DescribeLoadBalancerTargetGroups"
+    ) && !catalog::unchanged(&tx, ctx, checked)?
+    {
         return Err(Error::new(
             "ResourceContention",
             "Auto Scaling group changed during EC2 lookup; retry the request",
@@ -512,7 +520,7 @@ fn handle_checked(
                     "Auto Scaling group already exists",
                 ));
             }
-            let mut group = json!({"AutoScalingGroupName":name,"AutoScalingGroupARN":format!("arn:{}:autoscaling:{}:{}:autoScalingGroup:{}:autoScalingGroupName/{name}",ctx.partition(),ctx.region,ctx.account,uuid::Uuid::new_v4()),"CreatedTime":chrono::Utc::now().to_rfc3339(),"Instances":[],"SuspendedProcesses":[],"EnabledMetrics":[],"LoadBalancerNames":[],"TargetGroupARNs":[],"TerminationPolicies":["Default"],"Tags":[],"CapacityRebalance":false,"ServiceLinkedRoleARN":format!("arn:{}:iam::{}:role/aws-service-role/autoscaling.amazonaws.com/AWSServiceRoleForAutoScaling",ctx.partition(),ctx.account)});
+            let mut group = json!({"AutoScalingGroupName":name,"AutoScalingGroupARN":checked["current"]["AutoScalingGroupARN"],"CreatedTime":chrono::Utc::now().to_rfc3339(),"Instances":[],"SuspendedProcesses":[],"EnabledMetrics":[],"LoadBalancerNames":[],"TargetGroupARNs":[],"TerminationPolicies":["Default"],"Tags":[],"CapacityRebalance":false,"ServiceLinkedRoleARN":format!("arn:{}:iam::{}:role/aws-service-role/autoscaling.amazonaws.com/AWSServiceRoleForAutoScaling",ctx.partition(),ctx.account)});
             configure(&tx, ctx, &mut group, input, true, checked)?;
             group["Tags"] = json!(
                 members(input, "Tags")
@@ -520,12 +528,9 @@ fn handle_checked(
                     .map(|v| tag(v, name))
                     .collect::<Result<Vec<_>, _>>()?
             );
-            save(
-                &tx,
-                ctx,
-                &group,
-                &json!({"memberTimes":{},"nextAttempt":0,"createdWithTargets":group["TargetGroupARNs"],"ec2Generation":checked["generation"],"ec2Owner":if checked["remote"]==true {json!("remote")} else {Value::Null}}),
-            )?;
+            let mut internal = json!({"memberTimes":{},"nextAttempt":0,"createdWithTargets":group["TargetGroupARNs"],"ec2Generation":checked["generation"],"ec2Owner":if checked["remote"]==true {json!("remote")} else {Value::Null}});
+            target_catalog::bind(&mut internal, checked);
+            save(&tx, ctx, &group, &internal)?;
             json!({})
         }
         "DescribeAutoScalingGroups" => {
@@ -578,6 +583,7 @@ fn handle_checked(
                 "UpdateAutoScalingGroup" => {
                     refreshes::validate_update(&tx, ctx, name, input)?;
                     configure(&tx, ctx, &mut group, input, false, checked)?;
+                    target_catalog::bind(&mut internal, checked);
                 }
                 "SetDesiredCapacity" => {
                     required(input, "DesiredCapacity")?;
@@ -685,19 +691,27 @@ fn handle_checked(
             save(&tx, ctx, &group, &internal)?;
             json!({})
         }
-        #[cfg(feature = "elbv2")]
         "AttachLoadBalancerTargetGroups"
         | "DetachLoadBalancerTargetGroups"
         | "DescribeLoadBalancerTargetGroups" => {
             let name = required(input, "AutoScalingGroupName")?;
-            let (mut group, mut internal) = load(&tx, ctx, name)?;
+            let (mut group, mut internal) = if action == "DescribeLoadBalancerTargetGroups" {
+                (checked["current"].clone(), checked["internal"].clone())
+            } else {
+                load(&tx, ctx, name)?
+            };
+            if !cfg!(feature = "elbv2") && !target_catalog::remote(&tx, &internal)? {
+                return Err(Error::unsupported(
+                    "Restore the local ELB module to use saved target groups",
+                ));
+            }
             if action == "DescribeLoadBalancerTargetGroups" {
                 paginate(
                     ctx,
                     action,
                     input,
                     "LoadBalancerTargetGroups",
-                    targets::describe(&tx, ctx, &group, &internal)?,
+                    targets::describe(&tx, ctx, &group, &internal, checked)?,
                 )?
             } else {
                 if internal["deleting"] == true {
@@ -725,6 +739,7 @@ fn handle_checked(
                     }
                 }
                 group["TargetGroupARNs"] = json!(existing);
+                target_catalog::bind(&mut internal, checked);
                 targets::reconcile(&tx, ctx, &group, &mut internal, checked)?;
                 save(&tx, ctx, &group, &internal)?;
                 json!({})

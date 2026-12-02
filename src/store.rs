@@ -5,6 +5,8 @@ use std::{
 };
 
 pub struct Store {
+    #[cfg(feature = "autoscaling")]
+    pub autoscaling_targets: tokio::sync::Mutex<()>,
     #[cfg(feature = "kinesis")]
     pub(crate) kinesis_shutting_down: std::sync::atomic::AtomicBool,
     #[cfg(feature = "ec2")]
@@ -165,7 +167,9 @@ impl Store {
             CREATE TABLE IF NOT EXISTS acm_authority (id INTEGER PRIMARY KEY CHECK(id=1),material TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS acm_requests (account TEXT NOT NULL,region TEXT NOT NULL,token TEXT NOT NULL,fingerprint TEXT NOT NULL,arn TEXT NOT NULL,expires INTEGER NOT NULL,PRIMARY KEY(account,region,token,fingerprint),FOREIGN KEY(account,region,arn) REFERENCES acm_certificates(account,region,arn) ON DELETE CASCADE);")?;
         #[cfg(feature = "elbv2")]
-        connection.execute_batch("CREATE TABLE IF NOT EXISTS elbv2_certificates(token TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,owner TEXT NOT NULL);
+        connection.execute_batch("CREATE TABLE IF NOT EXISTS elbv2_autoscaling_references(account TEXT NOT NULL,region TEXT NOT NULL,token TEXT NOT NULL,owner TEXT NOT NULL,request TEXT NOT NULL,released INTEGER NOT NULL,PRIMARY KEY(account,region,token));
+        CREATE TABLE IF NOT EXISTS elbv2_autoscaling_updates(account TEXT NOT NULL,region TEXT NOT NULL,owner TEXT NOT NULL,revision INTEGER NOT NULL,request TEXT NOT NULL,response TEXT NOT NULL,targets TEXT NOT NULL,PRIMARY KEY(account,region,owner));
+        CREATE TABLE IF NOT EXISTS elbv2_certificates(token TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,owner TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS elbv2_networks(token TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,owner TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS elbv2_resources (
             account TEXT NOT NULL,region TEXT NOT NULL,kind TEXT NOT NULL,arn TEXT NOT NULL,document TEXT NOT NULL,internal TEXT NOT NULL,
@@ -214,7 +218,8 @@ impl Store {
             FOREIGN KEY(account,region,instance) REFERENCES ec2_metric_samples(account,region,instance) ON DELETE CASCADE
         );")?;
         #[cfg(feature = "autoscaling")]
-        connection.execute_batch("CREATE TABLE IF NOT EXISTS autoscaling_groups (
+        connection.execute_batch("CREATE TABLE IF NOT EXISTS autoscaling_target_references(token TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,owner TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS autoscaling_groups (
             account TEXT NOT NULL,region TEXT NOT NULL,name TEXT NOT NULL,document TEXT NOT NULL,internal TEXT NOT NULL,
             PRIMARY KEY(account,region,name)
         );
@@ -1448,6 +1453,8 @@ impl Store {
             kinesis_shutting_down: std::sync::atomic::AtomicBool::new(false),
             #[cfg(all(feature = "apigatewayv2", feature = "discovery"))]
             gateway_networks: tokio::sync::Mutex::new(()),
+            #[cfg(feature = "autoscaling")]
+            autoscaling_targets: tokio::sync::Mutex::new(()),
             connection: Mutex::new(connection),
             _lock: lock,
             #[cfg(feature = "ec2")]

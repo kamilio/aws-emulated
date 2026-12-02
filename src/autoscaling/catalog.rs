@@ -38,7 +38,7 @@ fn proposed(group: &Value, input: &Value, prefix: &str) -> Value {
     }
     group
 }
-pub(super) async fn fetch(
+async fn fetch_ec2(
     app: &App,
     ctx: &Context,
     group: &Value,
@@ -47,10 +47,11 @@ pub(super) async fn fetch(
 ) -> Result<Value, Error> {
     let refresh = {
         let db = app.store.lock()?;
+        let refresh = refreshes::active(&db, ctx, text(group, "AutoScalingGroupName"))?;
         if !remote(&db, internal)? {
-            return Ok(Value::Null);
+            return Ok(json!({"current":group,"internal":internal,"refresh":refresh}));
         }
-        refreshes::active(&db, ctx, text(group, "AutoScalingGroupName"))?
+        refresh
     };
     let mut selected = vec![group.clone()];
     if let Some(proposed) = proposed {
@@ -118,6 +119,17 @@ pub(super) async fn fetch(
     facts["refresh"] = json!(refresh);
     Ok(facts)
 }
+pub(super) async fn fetch(
+    app: &App,
+    ctx: &Context,
+    group: &Value,
+    internal: &Value,
+    proposed: Option<Value>,
+) -> Result<Value, Error> {
+    let mut checked = fetch_ec2(app, ctx, group, internal, proposed).await?;
+    checked["targets"] = target_catalog::fetch(app, ctx, group, internal).await?;
+    Ok(checked)
+}
 pub(super) async fn prepare(
     app: &App,
     ctx: &Context,
@@ -131,6 +143,7 @@ pub(super) async fn prepare(
             | "StartInstanceRefresh"
             | "AttachLoadBalancerTargetGroups"
             | "DetachLoadBalancerTargetGroups"
+            | "DescribeLoadBalancerTargetGroups"
     ) {
         return Ok(Value::Null);
     }
@@ -138,11 +151,25 @@ pub(super) async fn prepare(
         let db = app.store.lock()?;
         let name = required(input, "AutoScalingGroupName")?;
         if action == "CreateAutoScalingGroup" {
-            (json!({"AutoScalingGroupName":name}), Value::Null)
+            (
+                json!({"AutoScalingGroupName":name,"AutoScalingGroupARN":format!("arn:{}:autoscaling:{}:{}:autoScalingGroup:{}:autoScalingGroupName/{name}",ctx.partition(),ctx.region,ctx.account,uuid::Uuid::new_v4())}),
+                Value::Null,
+            )
         } else {
             load(&db, ctx, name)?
         }
     };
+    if action == "DescribeLoadBalancerTargetGroups" {
+        let refresh = refreshes::active(
+            &*app.store.lock()?,
+            ctx,
+            text(&group, "AutoScalingGroupName"),
+        )?;
+        let targets = target_catalog::fetch(app, ctx, &group, &internal).await?;
+        return Ok(
+            json!({"current":group,"internal":internal,"refresh":refresh,"targets":targets}),
+        );
+    }
     let prefix = if action == "StartInstanceRefresh" {
         "DesiredConfiguration.LaunchTemplate."
     } else {
@@ -152,7 +179,7 @@ pub(super) async fn prepare(
     fetch(app, ctx, &group, &internal, Some(selected)).await
 }
 pub(super) fn unchanged(db: &Connection, ctx: &Context, checked: &Value) -> Result<bool, Error> {
-    if checked["remote"] != true {
+    if !checked["current"].is_object() {
         return Ok(true);
     }
     let name = required(&checked["current"], "AutoScalingGroupName")?;

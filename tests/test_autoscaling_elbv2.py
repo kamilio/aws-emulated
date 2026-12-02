@@ -48,18 +48,19 @@ systemctl start local-app.service
 '''
 
 
-@pytest.mark.parametrize('independent',[False,True],ids=['combined','independent-ec2'])
+@pytest.mark.parametrize('independent',[False,True,'services'],ids=['combined','independent-ec2','independent-services'])
 def test_autoscaling_registers_drains_recovers_and_replaces_unhealthy_app(emulator,vm_tools,services,tmp_path,independent):
     qemu,qemu_img,image=vm_tools
     args=('--qemu',qemu,'--qemu-img',qemu_img,'--ec2-image',f'{AMI}={image}')
     binary=None
     if independent:
-        binary=os.environ.get('AWS_MOCK_AUTOSCALING_ELBV2_BINARY')
+        binary=os.environ.get('AWS_MOCK_AUTOSCALING_BINARY' if independent=='services' else 'AWS_MOCK_AUTOSCALING_ELBV2_BINARY')
         if not binary:pytest.skip('Set AWS_MOCK_AUTOSCALING_ELBV2_BINARY to cli,autoscaling,elbv2')
         ep,ee,_=services('ec2',*args)
+        if independent=='services': lp,le,_=services('elasticloadbalancing')
         args=('--service-endpoints',str(tmp_path/'endpoints.json'))
     process,endpoint,database=emulator(*args,executable=binary)
-    ec2=ec2_client(ee if independent else endpoint);api=client(endpoint);asg=scaling_client(endpoint)
+    ec2=ec2_client(ee if independent else endpoint);api=client(le if independent=='services' else endpoint);asg=scaling_client(endpoint)
     vpc,subnets=network(ec2)
     lb=api.create_load_balancer(Name='scaling-app',Subnets=subnets)['LoadBalancers'][0]
     tg=api.create_target_group(Name='scaling-app',Protocol='HTTP',Port=8080,VpcId=vpc,HealthCheckPath='/health',HealthCheckIntervalSeconds=5,HealthCheckTimeoutSeconds=2,HealthyThresholdCount=2,UnhealthyThresholdCount=2)['TargetGroups'][0]['TargetGroupArn']
@@ -76,12 +77,24 @@ def test_autoscaling_registers_drains_recovers_and_replaces_unhealthy_app(emulat
     try:
         first=members(1)[0]['InstanceId'];ready(1)
         assert session.get(url,timeout=5).json()['instance']==first and 'PublicIpAddress' not in instance(first)
+        if independent=='services':
+            lp.kill();lp.wait(timeout=15);services('elasticloadbalancing');ready(1)
+            process.kill();process.wait(timeout=15);process,_,_=emulator(*args,executable=binary)
+            assert members(1)[0]['InstanceId']==first
+            assert session.get(url,timeout=5).json()['instance']==first
+            with sqlite3.connect(database) as db:
+                assert not db.execute("SELECT name FROM sqlite_master WHERE name IN ('ec2_resources','elbv2_resources')").fetchall()
         asg.set_desired_capacity(AutoScalingGroupName=name,DesiredCapacity=2)
         two={i['InstanceId'] for i in members(2)};ready(2)
         assert {session.get(url,timeout=5).json()['instance'] for _ in range(4)}==two
         asg.detach_load_balancer_target_groups(AutoScalingGroupName=name,TargetGroupARNs=[tg])
-        assert asg.describe_load_balancer_target_groups(AutoScalingGroupName=name)['LoadBalancerTargetGroups'][0]['State']=='Removing'
+        wait_for(lambda:asg.describe_load_balancer_target_groups(AutoScalingGroupName=name)['LoadBalancerTargetGroups'],lambda rows:any(r['State']=='Removing' for r in rows))
         assert session.get(url,timeout=5).status_code==503
+        if independent=='services':
+            wait_for(lambda:asg.describe_load_balancer_target_groups(AutoScalingGroupName=name)['LoadBalancerTargetGroups'],lambda rows:not rows)
+            def released():
+                with sqlite3.connect(database) as db:return db.execute('SELECT count(*) FROM autoscaling_target_references').fetchone()[0]==0
+            wait_for(released,bool)
         asg.attach_load_balancer_target_groups(AutoScalingGroupName=name,TargetGroupARNs=[tg]);ready(2)
         assert asg.describe_load_balancer_target_groups(AutoScalingGroupName=name)['LoadBalancerTargetGroups'][0]['State']=='InService'
         asg.set_instance_protection(AutoScalingGroupName=name,InstanceIds=[first],ProtectedFromScaleIn=True)
@@ -123,11 +136,18 @@ def test_autoscaling_registers_drains_recovers_and_replaces_unhealthy_app(emulat
         api.modify_target_group_attributes(TargetGroupArn=tg,Attributes=[{'Key':'deregistration_delay.timeout_seconds','Value':'0'}])
         asg.delete_auto_scaling_group(AutoScalingGroupName=name,ForceDelete=True)
         wait_for(groups,lambda rows:not rows,timeout=120)
-        api.delete_load_balancer(LoadBalancerArn=lb['LoadBalancerArn']);api.delete_target_group(TargetGroupArn=tg)
+        api.delete_load_balancer(LoadBalancerArn=lb['LoadBalancerArn']);wait_for(lambda:delete_target_group(api,tg),bool)
         ec2.delete_launch_template(LaunchTemplateId=template)
         for subnet in subnets:wait_for(lambda:delete_subnet(ec2,subnet),bool)
         ec2.delete_vpc(VpcId=vpc)
 
+
+
+def delete_target_group(api,arn):
+    try:api.delete_target_group(TargetGroupArn=arn);return True
+    except ClientError as error:
+        if error.response['Error']['Code']!='ResourceInUse':raise
+        return False
 
 
 def delete_subnet(ec2,subnet):
@@ -152,6 +172,8 @@ def test_target_group_references_survive_disabled_modules(emulator):
     process.kill();process.wait(timeout=10);process,_,_=emulator(executable=asg_binary)
     assert asg.describe_auto_scaling_groups()['AutoScalingGroups'][0]['TargetGroupARNs']==[tg]
     error('NotImplemented',asg.attach_load_balancer_target_groups,AutoScalingGroupName='module-group',TargetGroupARNs=[tg])
+    error('NotImplemented',asg.detach_load_balancer_target_groups,AutoScalingGroupName='module-group',TargetGroupARNs=[tg])
+    assert asg.describe_auto_scaling_groups()['AutoScalingGroups'][0]['TargetGroupARNs']==[tg]
     asg.set_desired_capacity(AutoScalingGroupName='module-group',DesiredCapacity=1)
     wait_for(lambda:asg.describe_scaling_activities(AutoScalingGroupName='module-group')['Activities'],lambda rows:rows and rows[0]['StatusCode']=='Failed')
     asg.set_desired_capacity(AutoScalingGroupName='module-group',DesiredCapacity=0)
