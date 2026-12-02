@@ -13,6 +13,8 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 #[cfg(feature = "sts")]
 pub use web_identity::assume_role_with_web_identity;
+#[cfg(all(feature = "sts", feature = "discovery"))]
+pub use web_identity::assume_role_with_web_identity_discovered;
 
 /// Handle an STS Query action using locally resolved caller credentials.
 pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {

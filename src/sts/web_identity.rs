@@ -9,6 +9,32 @@ pub async fn assume_role_with_web_identity(
     ctx: &Context,
     input: &Value,
 ) -> Result<Value, Error> {
+    assume_inner(
+        store,
+        ctx,
+        input,
+        #[cfg(feature = "discovery")]
+        None,
+    )
+    .await
+}
+
+#[cfg(feature = "discovery")]
+pub async fn assume_role_with_web_identity_discovered(
+    store: &Store,
+    ctx: &Context,
+    input: &Value,
+    services: Option<&crate::discovery::Discovery>,
+) -> Result<Value, Error> {
+    assume_inner(store, ctx, input, services).await
+}
+
+async fn assume_inner(
+    store: &Store,
+    ctx: &Context,
+    input: &Value,
+    #[cfg(feature = "discovery")] services: Option<&crate::discovery::Discovery>,
+) -> Result<Value, Error> {
     for (key, _) in input
         .as_object()
         .ok_or_else(|| invalid("Invalid Query parameters"))?
@@ -100,19 +126,63 @@ pub async fn assume_role_with_web_identity(
     if claims.get("https://aws.amazon.com/tags").is_some() {
         return Err(Error::unsupported("Web identity session tags"));
     }
-    let role = {
+    let (account, _) = role_name(partition, role_arn)?;
+    let provider_arn = format!("arn:{partition}:iam::{account}:oidc-provider/{provider_name}");
+    #[cfg(feature = "discovery")]
+    let remote_iam = {
         let db = store.lock()?;
-        role(&db, partition, role_arn)?
+        if remote_role(&db, role_arn)? && services.is_none() {
+            return Err(Error::new(
+                "ServiceDisabled",
+                "This role requires IAM service discovery",
+            ));
+        }
+        if discovered::uses_remote_catalog(&db, role_arn)? {
+            services
+        } else {
+            None
+        }
     };
-    let account = role_arn.split(':').nth(4).expect("validated role ARN");
-    let provider_arn = format!(
-        "arn:{}:iam::{account}:oidc-provider/{provider_name}",
-        partition
-    );
-    let provider = {
+    #[cfg(not(feature = "discovery"))]
+    if remote_role(&*store.lock()?, role_arn)? {
+        return Err(Error::new(
+            "ServiceDisabled",
+            "This role requires IAM service discovery",
+        ));
+    }
+    #[cfg(feature = "discovery")]
+    let mut owner = ctx.clone();
+    #[cfg(feature = "discovery")]
+    {
+        owner.account = account.into();
+        // Unsigned STS calls have no signing region. IAM is global within each partition.
+        if owner.partition() != partition {
+            owner.region = match partition {
+                "aws-cn" => "cn-north-1",
+                "aws-us-gov" => "us-gov-west-1",
+                _ => "us-east-1",
+            }
+            .into();
+        }
+    }
+    #[cfg(feature = "discovery")]
+    let snapshot = if let Some(services) = remote_iam {
+        Some(discovered::web_identity(services, &owner, role_arn, &provider_arn).await?)
+    } else {
+        None
+    };
+    #[cfg(not(feature = "discovery"))]
+    let snapshot: Option<(Value, Value)> = None;
+    let (role, provider) = if let Some(snapshot) = snapshot {
+        snapshot
+    } else {
         let db = store.lock()?;
-        provider(&db, &provider_arn, issuer, audience)?
+        (
+            role(&db, partition, role_arn)?,
+            provider(&db, &provider_arn, issuer, audience)?,
+        )
     };
+    validate_provider(&provider, issuer, audience)?;
     if duration > role["MaxSessionDuration"].as_i64().unwrap_or(3600) {
         return Err(invalid(
             "DurationSeconds exceeds the role maximum session duration",
@@ -126,13 +196,30 @@ pub async fn assume_role_with_web_identity(
         &decode(parts[2])?,
     )?;
     valid_time(&claims)?;
+    // Read IAM again after potentially slow discovery/signature verification.
+    #[cfg(feature = "discovery")]
+    let current = if let Some(services) = remote_iam {
+        Some(discovered::web_identity(services, &owner, role_arn, &provider_arn).await?)
+    } else {
+        None
+    };
+    #[cfg(not(feature = "discovery"))]
+    let current: Option<(Value, Value)> = None;
+    valid_time(&claims)?;
     let mut db = store.lock()?;
     let tx = db.transaction()?;
-    let current_provider = self::provider(&tx, &provider_arn, issuer, audience)?;
+    let (role, current_provider) = if let Some(current) = current {
+        current
+    } else {
+        (
+            super::role(&tx, partition, role_arn)?,
+            self::provider(&tx, &provider_arn, issuer, audience)?,
+        )
+    };
+    validate_provider(&current_provider, issuer, audience)?;
     if current_provider != provider {
         return Err(bad_token("Provider changed during token validation; retry"));
     }
-    let role = super::role(&tx, partition, role_arn)?;
     if duration > role["MaxSessionDuration"].as_i64().unwrap_or(3600) {
         return Err(invalid(
             "DurationSeconds exceeds the role maximum session duration",
@@ -183,6 +270,13 @@ pub async fn assume_role_with_web_identity(
     if let Some(source) = source_identity {
         session["SourceIdentity"] = json!(source);
     }
+    #[cfg(feature = "discovery")]
+    if remote_iam.is_some() {
+        tx.execute(
+            "INSERT OR IGNORE INTO sts_remote_roles(arn) VALUES(?1)",
+            [role_arn],
+        )?;
+    }
     let credentials = issue(&tx, &mut session, duration)?;
     tx.commit()?;
     let mut result = json!({"Credentials":credentials,"AssumedRoleUser":{"Arn":arn,"AssumedRoleId":user_id},"SubjectFromWebIdentityToken":subject,"Audience":audience,"Provider":issuer,"PackedPolicySize":0});
@@ -206,6 +300,10 @@ fn provider(db: &Connection, arn: &str, issuer: &str, audience: &str) -> Result<
     let doc: Value = serde_json::from_str(&doc.ok_or_else(|| {
         bad_token("No registered OpenID Connect provider for this role account")
     })?)?;
+    validate_provider(&doc, issuer, audience)?;
+    Ok(doc)
+}
+fn validate_provider(doc: &Value, issuer: &str, audience: &str) -> Result<(), Error> {
     if doc["Issuer"] != issuer
         || !doc["ClientIDList"]
             .as_array()
@@ -215,7 +313,7 @@ fn provider(db: &Connection, arn: &str, issuer: &str, audience: &str) -> Result<
             "Issuer or audience does not match the registered provider",
         ));
     }
-    Ok(doc)
+    Ok(())
 }
 fn valid_time(claims: &Value) -> Result<(), Error> {
     let now = chrono::Utc::now().timestamp_millis() as f64 / 1000.0;

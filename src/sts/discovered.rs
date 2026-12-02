@@ -13,19 +13,27 @@ pub async fn handle(
         return super::handle(store, ctx, action, input);
     };
     let arn = required(input, "RoleArn")?;
-    let (account, name) = role_name(ctx.partition(), arn)?;
-    let remote = {
-        let db = store.lock()?;
-        let catalog: bool = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='iam_resources')",
-            [],
-            |row| row.get(0),
-        )?;
-        remote_role(&db, arn)? || !catalog
-    };
+    role_name(ctx.partition(), arn)?;
+    let remote = uses_remote_catalog(&*store.lock()?, arn)?;
     if !remote {
         return super::handle(store, ctx, action, input);
     }
+    let role = role(services, ctx, arn).await?;
+    // This is a fresh IAM snapshot for this request, not a distributed transaction.
+    handle_inner(store, ctx, action, input, Some(&role))
+}
+
+pub(super) fn uses_remote_catalog(db: &Connection, arn: &str) -> Result<bool, Error> {
+    let catalog: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='iam_resources')",
+        [],
+        |row| row.get(0),
+    )?;
+    Ok(remote_role(db, arn)? || !catalog)
+}
+
+async fn role(services: &Discovery, ctx: &Context, arn: &str) -> Result<Value, Error> {
+    let (account, name) = role_name(ctx.partition(), arn)?;
     // Cross-account assumption looks up the destination's role but evaluates trust
     // against the original caller. No database lock crosses this network request.
     let mut owner = ctx.clone();
@@ -89,7 +97,33 @@ pub async fn handle(
         "MaxSessionDuration":field("MaxSessionDuration")?.parse::<i64>().map_err(|_| Error::internal("Invalid IAM role duration"))?,
         "AssumeRolePolicyDocument":policy, "Tags":tags,
     });
-    // This is a fresh IAM snapshot for this request, not a distributed transaction.
-    // Subsequent requests always fetch current trust, tags and duration from IAM.
-    handle_inner(store, ctx, action, input, Some(&role))
+    Ok(role)
+}
+
+pub(super) async fn web_identity(
+    services: &Discovery,
+    ctx: &Context,
+    arn: &str,
+    provider_arn: &str,
+) -> Result<(Value, Value), Error> {
+    let role = role(services, ctx, arn).await?;
+    let provider = services
+        .json(
+            ctx,
+            "iam",
+            "AwsEmulatedIam.GetWebIdentityProvider",
+            &json!({"OpenIDConnectProviderArn":provider_arn}),
+        )
+        .await
+        .map_err(|error| {
+            if error.code == "NoSuchEntity" {
+                Error::new(
+                    "InvalidIdentityToken",
+                    "No registered OpenID Connect provider for this role account",
+                )
+            } else {
+                error
+            }
+        })?;
+    Ok((role, provider))
 }

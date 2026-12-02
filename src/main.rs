@@ -1713,6 +1713,8 @@ async fn dispatch(
         "autoscaling" => autoscaling::handle(&app, &context, &request.action, &request.input),
         #[cfg(feature = "ec2")]
         "ec2" => ec2::handle(&app, &context, &request.action, &request.input).await,
+        #[cfg(feature = "iam")]
+        "AwsEmulatedIam" if request.action == "GetWebIdentityProvider" => aws_mock::iam::web_identity_provider(&app.store, &context, &request.input),
         #[cfg(any(feature = "iam", feature = "sts"))]
         "AwsEmulatedCredentials" if request.action == "Resolve" => aws_mock::discovery::resolve_credential(&app.store, &context, &request.input),
         #[cfg(feature = "sns")]
@@ -1741,7 +1743,7 @@ async fn dispatch(
         "kafka" => msk::handle(&app, &context, &request.action, request.input).await,
         #[cfg(feature = "sts")]
         "sts" if request.action == "AssumeRoleWithWebIdentity" => {
-            sts::assume_role_with_web_identity(&app.store, &context, &request.input).await
+            sts::assume_role_with_web_identity_discovered(&app.store, &context, &request.input, app.services.as_ref()).await
         }
         #[cfg(feature = "sts")]
         "sts" => sts::handle_discovered(&app.store, &context, &request.action, &request.input, app.services.as_ref()).await,

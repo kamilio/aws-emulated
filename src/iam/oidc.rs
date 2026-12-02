@@ -73,6 +73,7 @@ pub(super) fn handle(
         )
     })?;
     match action {
+        "GetWebIdentityProvider" => return Ok(doc),
         "GetOpenIDConnectProvider" => {
             // Local ports/IPv6 are allowed here, but a scheme-less authority with
             // colons cannot round-trip through Terraform's URL parser on import.

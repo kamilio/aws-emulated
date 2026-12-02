@@ -15,6 +15,12 @@ pub use service_linked::ensure_service_linked_role;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
+/// Private IPC preserves the registered issuer's scheme for web-identity validation.
+pub fn web_identity_provider(store: &Store, ctx: &Context, input: &Value) -> Result<Value, Error> {
+    let db = store.lock()?;
+    oidc::handle(&db, ctx, "GetWebIdentityProvider", input)
+}
+
 /// Handle an IAM Query action. Input retains the form field names sent by AWS clients.
 pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
     let mut db = store.lock()?;
