@@ -76,20 +76,34 @@ pub(super) fn handle(
                 } else {
                     None
                 };
-                let zone = crate::route53::cloudmap::create_zone(
-                    db,
-                    ctx,
-                    required(&doc, "Arn")?,
-                    &name,
-                    vpc,
-                    ttl,
-                )?;
-                doc["Properties"]["DnsProperties"] = json!({"HostedZoneId":zone,"SOA":{"TTL":ttl}});
-                Some(zone)
+                doc["Properties"]["DnsProperties"] = json!({"SOA":{"TTL":ttl}});
+                #[cfg(feature = "route53")]
+                {
+                    let zone = crate::route53::cloudmap::create_zone(
+                        db,
+                        ctx,
+                        required(&doc, "Arn")?,
+                        &name,
+                        vpc,
+                        ttl,
+                        None,
+                    )?;
+                    doc["Properties"]["DnsProperties"]["HostedZoneId"] = json!(zone);
+                    Some(zone)
+                }
+                #[cfg(not(feature = "route53"))]
+                {
+                    let _ = vpc;
+                    None::<String>
+                }
             } else {
                 None
             };
             db.execute("INSERT INTO discovery_namespaces(id,account,region,name,document,tags,zone) VALUES(?1,?2,?3,?4,?5,?6,?7)",params![id,ctx.account,ctx.region,name,doc.to_string(),tags.to_string(),zone])?;
+            #[cfg(not(feature = "route53"))]
+            if kind != "HTTP" {
+                db.execute("INSERT INTO discovery_remote_namespaces(namespace,vpc,revision) VALUES(?1,?2,0)", params![id,if kind == "DNS_PRIVATE" { input["Vpc"].as_str() } else { None }])?;
+            }
             operation(db, ctx, "CREATE_NAMESPACE", json!({"NAMESPACE":id}))
         }
         "GetNamespace" => Ok(json!({"Namespace":namespace(db,ctx,required(input,"Id")?)?})),
@@ -102,9 +116,20 @@ pub(super) fn handle(
                 ));
             }
             let id = required(&doc, "Id")?;
-            db.execute("DELETE FROM discovery_namespaces WHERE id=?1", [id])?;
-            if let Some(zone) = doc["Properties"]["DnsProperties"]["HostedZoneId"].as_str() {
-                crate::route53::cloudmap::delete_zone(db, ctx, zone, required(&doc, "Arn")?)?;
+            if !remote::is_remote(db, id)? {
+                if let Some(zone) = doc["Properties"]["DnsProperties"]["HostedZoneId"].as_str() {
+                    #[cfg(feature = "route53")]
+                    crate::route53::cloudmap::delete_zone(db, ctx, zone, required(&doc, "Arn")?)?;
+                    #[cfg(not(feature = "route53"))]
+                    {
+                        let _ = zone;
+                        return Err(Error::new(
+                            "ServiceDisabled",
+                            "Restore Route 53 to delete this locally owned namespace",
+                        ));
+                    }
+                }
+                db.execute("DELETE FROM discovery_namespaces WHERE id=?1", [id])?;
             }
             operation(db, ctx, "DELETE_NAMESPACE", json!({"NAMESPACE":id}))
         }
@@ -122,7 +147,24 @@ pub(super) fn handle(
             description(update, &mut doc)?;
             if let Some(ttl) = ttl(update)? {
                 let zone = required(&doc["Properties"]["DnsProperties"], "HostedZoneId")?;
-                crate::route53::cloudmap::update_soa(db, ctx, zone, required(&doc, "Arn")?, ttl)?;
+                if !remote::is_remote(db, required(&doc, "Id")?)? {
+                    #[cfg(feature = "route53")]
+                    crate::route53::cloudmap::update_soa(
+                        db,
+                        ctx,
+                        zone,
+                        required(&doc, "Arn")?,
+                        ttl,
+                    )?;
+                    #[cfg(not(feature = "route53"))]
+                    {
+                        let _ = zone;
+                        return Err(Error::new(
+                            "ServiceDisabled",
+                            "Restore Route 53 to update this locally owned namespace",
+                        ));
+                    }
+                }
                 doc["Properties"]["DnsProperties"]["SOA"]["TTL"] = json!(ttl);
             }
             let id = required(&doc, "Id")?;

@@ -1,5 +1,8 @@
 //! Persistent Cloud Map namespaces, service registrations and DNS discovery.
 mod dns;
+pub(crate) mod remote;
+#[cfg(feature = "discovery")]
+pub use remote::deliver;
 pub(crate) mod instances;
 mod namespaces;
 mod services;
@@ -9,6 +12,8 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 pub use wire::{http, is_request, respond, router};
+#[cfg(feature = "discovery")]
+pub use wire::http_discovered;
 
 fn invalid(message: impl Into<String>) -> Error {
     Error::new("InvalidInput", message)
@@ -236,6 +241,24 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
             return Ok(serde_json::from_str(&output)?);
         }
     }
+    let output = dispatch(&tx, ctx, action, input)?;
+    if action == "RegisterInstance" {
+        // An explicit API replacement takes ownership from the ECS scheduler.
+        let sid = resource_id(ctx, "service", required(input, "ServiceId")?)?;
+        tx.execute(
+            "DELETE FROM discovery_ecs_instances WHERE service=?1 AND id=?2",
+            params![sid, required(input, "InstanceId")?],
+        )?;
+    }
+    if let Some(token) = token {
+        tx.execute("INSERT INTO discovery_requests(account,region,action,token,input,output) VALUES(?1,?2,?3,?4,?5,?6)",params![ctx.account,ctx.region,action,token,input.to_string(),output.to_string()])?;
+    }
+    tx.commit()?;
+    Ok(output)
+}
+
+pub(crate) fn dispatch(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
+    let before = remote::before(db, ctx, action, input)?;
     let output = match action {
         "CreateHttpNamespace"
         | "CreatePrivateDnsNamespace"
@@ -245,7 +268,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
         | "ListNamespaces"
         | "UpdateHttpNamespace"
         | "UpdatePrivateDnsNamespace"
-        | "UpdatePublicDnsNamespace" => namespaces::handle(&tx, ctx, action, input)?,
+        | "UpdatePublicDnsNamespace" => namespaces::handle(db, ctx, action, input)?,
         "CreateService"
         | "GetService"
         | "DeleteService"
@@ -253,7 +276,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
         | "ListServices"
         | "GetServiceAttributes"
         | "UpdateServiceAttributes"
-        | "DeleteServiceAttributes" => services::handle(&tx, ctx, action, input)?,
+        | "DeleteServiceAttributes" => services::handle(db, ctx, action, input)?,
         "RegisterInstance"
         | "DeregisterInstance"
         | "GetInstance"
@@ -261,13 +284,13 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
         | "GetInstancesHealthStatus"
         | "UpdateInstanceCustomHealthStatus"
         | "DiscoverInstances"
-        | "DiscoverInstancesRevision" => instances::handle(&tx, ctx, action, input)?,
+        | "DiscoverInstancesRevision" => instances::handle(db, ctx, action, input)?,
         "GetOperation" => {
-            let value:Option<String>=tx.query_row("SELECT document FROM discovery_operations WHERE account=?1 AND region=?2 AND id=?3",params![ctx.account,ctx.region,required(input,"OperationId")?],|r|r.get(0)).optional()?;
+            let value:Option<String>=db.query_row("SELECT document FROM discovery_operations WHERE account=?1 AND region=?2 AND id=?3",params![ctx.account,ctx.region,required(input,"OperationId")?],|r|r.get(0)).optional()?;
             json!({"Operation":serde_json::from_str::<Value>(&value.ok_or_else(||missing("Operation"))?)?})
         }
         "ListOperations" => {
-            let mut statement=tx.prepare("SELECT document FROM discovery_operations WHERE account=?1 AND region=?2 ORDER BY id")?;
+            let mut statement=db.prepare("SELECT document FROM discovery_operations WHERE account=?1 AND region=?2 ORDER BY id")?;
             let values = statement
                 .query_map(params![ctx.account, ctx.region], |r| r.get::<_, String>(0))?
                 .map(|r| Ok(serde_json::from_str::<Value>(&r?)?))
@@ -294,12 +317,12 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
         "ListTagsForResource" | "TagResource" | "UntagResource" => {
             let resource = required(input, "ResourceARN")?;
             let (table, doc) = if resource.starts_with(&arn(ctx, "namespace", "")) {
-                ("discovery_namespaces", namespace(&tx, ctx, resource)?)
+                ("discovery_namespaces", namespace(db, ctx, resource)?)
             } else {
-                ("discovery_services", service(&tx, ctx, resource)?)
+                ("discovery_services", service(db, ctx, resource)?)
             };
             let id = required(&doc, "Id")?;
-            let saved: String = tx.query_row(
+            let saved: String = db.query_row(
                 &format!("SELECT tags FROM {table} WHERE id=?1"),
                 [id],
                 |r| r.get(0),
@@ -321,7 +344,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                     current.retain(|v| !keys.contains(&v["Key"]));
                 }
                 let tags = tags(&json!(current))?;
-                tx.execute(
+                db.execute(
                     &format!("UPDATE {table} SET tags=?2 WHERE id=?1"),
                     params![id, tags.to_string()],
                 )?;
@@ -330,20 +353,10 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
         }
         _ => return Err(Error::unsupported(action)),
     };
-    if action == "RegisterInstance" {
-        // An explicit API replacement takes ownership from the ECS scheduler.
-        let sid = resource_id(ctx, "service", required(input, "ServiceId")?)?;
-        tx.execute(
-            "DELETE FROM discovery_ecs_instances WHERE service=?1 AND id=?2",
-            params![sid, required(input, "InstanceId")?],
-        )?;
-    }
-    if let Some(token) = token {
-        tx.execute("INSERT INTO discovery_requests(account,region,action,token,input,output) VALUES(?1,?2,?3,?4,?5,?6)",params![ctx.account,ctx.region,action,token,input.to_string(),output.to_string()])?;
-    }
-    tx.commit()?;
+    remote::after(db, ctx, action, &output, before)?;
     Ok(output)
 }
+
 fn filter(
     mut values: Vec<Value>,
     input: &Value,

@@ -166,6 +166,34 @@ pub fn respond(result: Result<Value, Error>, cbor: bool) -> Response {
     );
     response
 }
+fn request<'a>(
+    method: &Method,
+    uri: &'a Uri,
+    headers: &'a HeaderMap,
+    body: &[u8],
+) -> Result<(&'a str, Value), Error> {
+    if method != Method::POST {
+        return Err(Error::unsupported("Cloud Map HTTP method"));
+    }
+    let cbor = uri.path().starts_with(PATH);
+    let action = if cbor {
+        uri.path().strip_prefix(PATH)
+    } else {
+        headers
+            .get("x-amz-target")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Route53AutoNaming_v20170314."))
+    }
+    .filter(|v| !v.is_empty() && !v.contains('/'))
+    .ok_or_else(|| invalid("Invalid Cloud Map operation"))?;
+    let input = if cbor {
+        decode(body)?
+    } else {
+        serde_json::from_slice(body)?
+    };
+    Ok((action, input))
+}
+
 pub fn http(
     store: &Store,
     ctx: &Context,
@@ -174,33 +202,36 @@ pub fn http(
     headers: &HeaderMap,
     body: Bytes,
 ) -> Response {
-    let cbor = uri.path().starts_with(PATH);
     let result = (|| {
-        if method != Method::POST {
-            return Err(Error::unsupported("Cloud Map HTTP method"));
-        }
-        let action = if cbor {
-            uri.path().strip_prefix(PATH)
-        } else {
-            headers
-                .get("x-amz-target")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.strip_prefix("Route53AutoNaming_v20170314."))
-        }
-        .filter(|v| !v.is_empty() && !v.contains('/'))
-        .ok_or_else(|| invalid("Invalid Cloud Map operation"))?;
         let mut ctx = ctx.clone();
         ctx.resolve_credentials(store, headers, uri)?;
-        let input = if cbor {
-            decode(&body)?
-        } else {
-            serde_json::from_slice(&body)?
-        };
+        let (action, input) = request(method, uri, headers, &body)?;
         handle(store, &ctx, action, &input)
     })();
-    respond(result, cbor)
+    respond(result, uri.path().starts_with(PATH))
 }
-/// Embed the Cloud Map API. Its Route 53 DNS server can be bound separately.
+
+#[cfg(feature = "discovery")]
+pub async fn http_discovered(
+    store: &Store,
+    ctx: &Context,
+    method: &Method,
+    uri: &Uri,
+    headers: &HeaderMap,
+    body: Bytes,
+    services: Option<&crate::discovery::Discovery>,
+) -> Response {
+    let result = async {
+        let mut ctx = ctx.clone();
+        ctx.resolve_credentials_discovered(store, services, headers, uri)
+            .await?;
+        let (action, input) = request(method, uri, headers, &body)?;
+        handle(store, &ctx, action, &input)
+    }
+    .await;
+    respond(result, uri.path().starts_with(PATH))
+}
+/// Embed Cloud Map HTTP namespaces. DNS requires Route 53 or a discovery delivery worker.
 pub fn router(
     data: impl AsRef<std::path::Path>,
 ) -> Result<axum::Router, Box<dyn std::error::Error>> {

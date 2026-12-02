@@ -552,6 +552,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         })
     };
+    #[cfg(feature = "servicediscovery")]
+    let cloudmap_dns = {
+        let app = Arc::downgrade(&app);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_millis(100));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                let Some(app) = app.upgrade() else { break };
+                if let Err(error) = aws_mock::servicediscovery::deliver(&app.store, app.services.as_ref()).await {
+                    tracing::warn!(%error, "Cloud Map DNS delivery will retry");
+                }
+            }
+        })
+    };
     #[cfg(feature = "logs")]
     let log_subscriptions = {
         let app = Arc::downgrade(&app);
@@ -1138,6 +1153,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         secret_replication.abort();
         let _ = secret_replication.await;
     }
+    #[cfg(feature = "servicediscovery")]
+    {
+        cloudmap_dns.abort();
+        let _ = cloudmap_dns.await;
+    }
     #[cfg(feature = "logs")]
     {
         log_metrics.abort();
@@ -1525,9 +1545,9 @@ async fn dispatch(
     }
     #[cfg(feature = "servicediscovery")]
     if aws_mock::servicediscovery::is_request(&uri, &headers) {
-        return aws_mock::servicediscovery::http(
-            &app.store, &context, &method, &uri, &headers, body,
-        );
+        return aws_mock::servicediscovery::http_discovered(
+            &app.store, &context, &method, &uri, &headers, body, app.services.as_ref(),
+        ).await;
     }
     #[cfg(feature = "route53")]
     if aws_mock::route53::is_request(&uri, &headers) {
@@ -1745,6 +1765,8 @@ async fn dispatch(
         "AwsEmulatedLambda" => aws_mock::lambda::service_log_subscription(&app.store, &context, &request.action, &request.input),
         #[cfg(feature = "firehose")]
         "AwsEmulatedFirehose" => aws_mock::firehose::service_msk_logs(&app.store, &context, &request.action, &request.input),
+        #[cfg(feature = "route53")]
+        "AwsEmulatedRoute53" if request.action == "ApplyCloudMap" => aws_mock::route53::apply_cloudmap(&app.store, &context, &request.input, app.services.as_ref()).await,
         #[cfg(feature = "kinesis")]
         "AwsEmulatedKinesis" => aws_mock::kinesis::service_source(&app.store, &context, &request.action, &request.input),
         #[cfg(feature = "eventbridge")]

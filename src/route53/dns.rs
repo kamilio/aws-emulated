@@ -232,7 +232,7 @@ impl Resolver<'_> {
         if depth > 16 {
             return Err(Error::internal("DNS alias or CNAME chain exceeds 16 links"));
         }
-        let query = name.to_lowercase().to_ascii();
+        let query = format!("{}.", name.to_lowercase().to_ascii().trim_end_matches('.'));
         let Some((zone, records)) = self.zone(&query, forced)? else {
             if forced.is_some() {
                 return Err(Error::internal("Missing alias target zone"));

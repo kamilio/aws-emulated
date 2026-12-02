@@ -53,6 +53,11 @@ pub(super) fn validate(
         let namespace =
             crate::servicediscovery::namespace(db, ctx, required(&registry, "NamespaceId")?)?;
         if namespace["Type"] == "DNS_PRIVATE" {
+            if crate::servicediscovery::remote::is_remote(db, required(&namespace, "Id")?)? {
+                return Err(Error::unsupported(
+                    "ECS private namespaces backed by independent Route 53",
+                ));
+            }
             let zone = required(&namespace["Properties"]["DnsProperties"], "HostedZoneId")?;
             let saved: String = db.query_row(
                 "SELECT internal FROM route53_zones WHERE id=?1",
@@ -136,30 +141,50 @@ pub(super) fn remove(db: &Connection, task: &Value) -> Result<(), Error> {
     } else {
         "discovery_dns_records"
     };
+    let remote: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='discovery_remote_namespaces')", [], |r|r.get(0))?;
+    let records: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+        [table],
+        |r| r.get(0),
+    )?;
     for (service, id) in rows {
-        let mut statement = db.prepare(&format!(
-            "SELECT zone,name,kind,document FROM {table} WHERE service=?1"
-        ))?;
-        let groups = statement
-            .query_map([&service], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                ))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        for (zone, name, kind, document) in groups {
-            let mut records: Vec<Value> = serde_json::from_str(&document)?;
-            records.retain(|v| v["instance"] != id);
-            if records.is_empty() {
-                db.execute(
-                    &format!("DELETE FROM {table} WHERE zone=?1 AND name=?2 AND kind=?3"),
-                    params![zone, name, kind],
-                )?;
-            } else {
-                db.execute(&format!("UPDATE {table} SET document=?4 WHERE zone=?1 AND name=?2 AND kind=?3"),params![zone,name,kind,json!(records).to_string()])?;
+        if remote {
+            let namespace: Option<String> = db.query_row("SELECT r.namespace FROM discovery_remote_namespaces r JOIN discovery_services s ON s.namespace=r.namespace WHERE s.id=?1",[&service],|r|r.get(0)).optional()?;
+            if let Some(namespace) = namespace {
+                db.execute("INSERT OR IGNORE INTO discovery_remote_cleanup(namespace,service,instance,task) VALUES(?1,?2,?3,?4)",params![namespace,service,id,required(task,"taskArn")?])?;
+                continue;
+            }
+        }
+        if records {
+            let mut statement = db.prepare(&format!(
+                "SELECT zone,name,kind,document FROM {table} WHERE service=?1"
+            ))?;
+            let groups = statement
+                .query_map([&service], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            for (zone, name, kind, document) in groups {
+                let mut records: Vec<Value> = serde_json::from_str(&document)?;
+                records.retain(|v| v["instance"] != id);
+                if records.is_empty() {
+                    db.execute(
+                        &format!("DELETE FROM {table} WHERE zone=?1 AND name=?2 AND kind=?3"),
+                        params![zone, name, kind],
+                    )?;
+                } else {
+                    db.execute(
+                        &format!(
+                            "UPDATE {table} SET document=?4 WHERE zone=?1 AND name=?2 AND kind=?3"
+                        ),
+                        params![zone, name, kind, json!(records).to_string()],
+                    )?;
+                }
             }
         }
         db.execute(
@@ -233,13 +258,28 @@ pub(super) fn sync(db: &Connection, task: &Value, internal: &Value) -> Result<()
         } else {
             "UNHEALTHY"
         };
+        let remote =
+            crate::servicediscovery::remote::is_remote(db, required(&registry, "NamespaceId")?)?;
         let changed = existing
             .as_ref()
-            .map(|(doc, _, _)| serde_json::from_str::<Value>(doc).map(|v| v["Attributes"] != attrs))
+            .map(|(doc, _, _)| {
+                serde_json::from_str::<Value>(doc).map(|mut v| {
+                    if remote {
+                        v["Attributes"]
+                            .as_object_mut()
+                            .expect("instance attributes")
+                            .remove("AWS_INIT_HEALTH_STATUS");
+                    }
+                    v["Attributes"] != attrs
+                })
+            })
             .transpose()?
             .unwrap_or(true);
         if changed {
-            crate::servicediscovery::instances::handle(
+            if remote && health != "UNKNOWN" {
+                attrs["AWS_INIT_HEALTH_STATUS"] = json!(health);
+            }
+            crate::servicediscovery::dispatch(
                 db,
                 &ctx,
                 "RegisterInstance",
@@ -248,12 +288,13 @@ pub(super) fn sync(db: &Connection, task: &Value, internal: &Value) -> Result<()
             db.execute("INSERT INTO discovery_ecs_instances(service,id,task) VALUES(?1,?2,?3) ON CONFLICT(service,id) DO UPDATE SET task=excluded.task",params![sid,id,task_arn])?;
         }
         if health != "UNKNOWN"
+            && !(remote && changed)
             && (changed
                 || existing
                     .as_ref()
                     .is_some_and(|(_, previous, _)| previous != health))
         {
-            crate::servicediscovery::instances::handle(
+            crate::servicediscovery::dispatch(
                 db,
                 &ctx,
                 "UpdateInstanceCustomHealthStatus",

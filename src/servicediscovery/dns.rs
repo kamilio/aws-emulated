@@ -2,16 +2,56 @@ use super::*;
 use std::collections::BTreeMap;
 
 pub(super) fn clear(db: &Connection, service: &str) -> Result<(), Error> {
-    crate::route53::cloudmap::clear_records(db, service)
+    #[cfg(feature = "route53")]
+    {
+        crate::route53::cloudmap::clear_records(db, service)
+    }
+    #[cfg(not(feature = "route53"))]
+    {
+        let _ = (db, service);
+        Ok(())
+    }
 }
 
 pub(super) fn sync(db: &Connection, ctx: &Context, service: &Value) -> Result<(), Error> {
+    let ns = namespace(db, ctx, required(service, "NamespaceId")?)?;
+    let groups = groups(db, service, &ns)?;
+    if remote::is_remote(db, required(&ns, "Id")?)? {
+        return Ok(());
+    }
+    if ns["Type"] == "HTTP" {
+        return Ok(());
+    }
+    #[cfg(feature = "route53")]
+    {
+        crate::route53::cloudmap::replace_records(
+            db,
+            ctx,
+            required(&ns["Properties"]["DnsProperties"], "HostedZoneId")?,
+            required(&ns, "Arn")?,
+            required(service, "Id")?,
+            groups,
+        )
+    }
+    #[cfg(not(feature = "route53"))]
+    {
+        let _ = groups;
+        Err(Error::new(
+            "ServiceDisabled",
+            "Restore Route 53 to update this locally owned namespace",
+        ))
+    }
+}
+
+pub(super) fn groups(
+    db: &Connection,
+    service: &Value,
+    ns: &Value,
+) -> Result<BTreeMap<(String, String), (String, Vec<Value>)>, Error> {
     let sid = required(service, "Id")?;
     let Some(records) = service["DnsConfig"]["DnsRecords"].as_array() else {
-        return clear(db, sid);
+        return Ok(BTreeMap::new());
     };
-    let ns = namespace(db, ctx, required(service, "NamespaceId")?)?;
-    let zone = required(&ns["Properties"]["DnsProperties"], "HostedZoneId")?;
     let zone_name = format!("{}.", required(&ns, "Name")?);
     let name = format!("{}.{}", required(service, "Name")?, zone_name);
     let policy = required(&service["DnsConfig"], "RoutingPolicy")?;
@@ -25,7 +65,21 @@ pub(super) fn sync(db: &Connection, ctx: &Context, service: &Value) -> Result<()
                    routing: &str|
      -> Result<(), Error> {
         let record = json!({"Name":name,"Type":kind,"TTL":ttl,"ResourceRecords":[{"Value":value}]});
-        let mut record = crate::route53::control::canonical_record(&record, &zone_name)?;
+        use std::str::FromStr;
+        let parsed = hickory_proto::rr::Name::from_ascii(name)
+            .map_err(|_| invalid("Invalid service DNS name"))?;
+        let record_type = hickory_proto::rr::RecordType::from_str(kind)
+            .map_err(|_| invalid("Invalid DNS type"))?;
+        hickory_proto::rr::RData::try_from_str(
+            record_type,
+            required(&record["ResourceRecords"][0], "Value")?,
+        )
+        .map_err(|_| invalid("Invalid service DNS value"))?;
+        let mut record = record;
+        record["Name"] = json!(format!(
+            "{}.",
+            parsed.to_lowercase().to_ascii().trim_end_matches('.')
+        ));
         if routing != "SIMPLE" {
             record["SetIdentifier"] = json!(id);
             if routing == "WEIGHTED" {
@@ -97,5 +151,5 @@ pub(super) fn sync(db: &Connection, ctx: &Context, service: &Value) -> Result<()
             }
         }
     }
-    crate::route53::cloudmap::replace_records(db, ctx, zone, required(&ns, "Arn")?, sid, groups)
+    Ok(groups)
 }

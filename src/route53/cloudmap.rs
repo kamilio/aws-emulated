@@ -1,6 +1,6 @@
 //! Route 53 owns Cloud Map hosted zones and their managed DNS records.
 use super::*;
-#[cfg(feature = "servicediscovery")]
+#[cfg(any(feature = "servicediscovery", feature = "discovery"))]
 use axum::http::Method;
 
 pub(crate) fn migrate(db: &Connection) -> Result<(), Error> {
@@ -29,7 +29,7 @@ pub(crate) fn migrate(db: &Connection) -> Result<(), Error> {
     }
 }
 
-#[cfg(feature = "servicediscovery")]
+#[cfg(any(feature = "servicediscovery", feature = "discovery"))]
 fn owned(
     db: &Connection,
     ctx: &Context,
@@ -46,7 +46,7 @@ fn owned(
     Ok((doc, private))
 }
 
-#[cfg(feature = "servicediscovery")]
+#[cfg(any(feature = "servicediscovery", feature = "discovery"))]
 pub(crate) fn create_zone(
     db: &Connection,
     ctx: &Context,
@@ -54,6 +54,7 @@ pub(crate) fn create_zone(
     name: &str,
     vpc: Option<&str>,
     ttl: u64,
+    validated_vpc: Option<&Value>,
 ) -> Result<String, Error> {
     let mut input = json!({"Name":name,"CallerReference":namespace.rsplit('/').next().unwrap_or(namespace),"HostedZoneConfig":{"Comment":"Created by Cloud Map","PrivateZone":vpc.is_some()}});
     if let Some(vpc) = vpc {
@@ -66,7 +67,7 @@ pub(crate) fn create_zone(
         "/2013-04-01/hostedzone",
         &json!({}),
         &input,
-        None,
+        validated_vpc,
     )?;
     let zone = id(required(&created["HostedZone"], "Id")?).to_owned();
     let (doc, mut private) = load(db, ctx, &zone)?;
@@ -76,7 +77,7 @@ pub(crate) fn create_zone(
     Ok(zone)
 }
 
-#[cfg(feature = "servicediscovery")]
+#[cfg(any(feature = "servicediscovery", feature = "discovery"))]
 pub(crate) fn update_soa(
     db: &Connection,
     ctx: &Context,
@@ -95,7 +96,7 @@ pub(crate) fn update_soa(
     control::put_record(db, zone, &record)
 }
 
-#[cfg(feature = "servicediscovery")]
+#[cfg(any(feature = "servicediscovery", feature = "discovery"))]
 pub(crate) fn delete_zone(
     db: &Connection,
     ctx: &Context,
@@ -129,7 +130,7 @@ pub(crate) fn clear_records(db: &Connection, service: &str) -> Result<(), Error>
     Ok(())
 }
 
-#[cfg(feature = "servicediscovery")]
+#[cfg(any(feature = "servicediscovery", feature = "discovery"))]
 pub(crate) fn replace_records(
     db: &Connection,
     ctx: &Context,
@@ -139,7 +140,10 @@ pub(crate) fn replace_records(
     groups: BTreeMap<(String, String), (String, Vec<Value>)>,
 ) -> Result<(), Error> {
     owned(db, ctx, zone, namespace)?;
-    clear_records(db, service)?;
+    db.execute(
+        "DELETE FROM route53_service_records WHERE zone=?1 AND service=?2",
+        params![id(zone), service],
+    )?;
     for ((name, kind), (policy, records)) in groups {
         let conflict: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM route53_records WHERE zone=?1 AND name=?2 AND (kind=?3 OR kind='CNAME' OR ?3='CNAME')) OR EXISTS(SELECT 1 FROM route53_service_records WHERE zone=?1 AND name=?2 AND (kind=?3 OR kind='CNAME' OR ?3='CNAME'))", params![id(zone), name, kind], |r| r.get(0))?;
         if conflict {
@@ -151,4 +155,264 @@ pub(crate) fn replace_records(
         db.execute("INSERT INTO route53_service_records(service,zone,name,kind,policy,document) VALUES(?1,?2,?3,?4,?5,?6)", params![service, id(zone), name, kind, policy, json!(records).to_string()])?;
     }
     Ok(())
+}
+
+#[cfg(feature = "discovery")]
+fn receipt(
+    db: &Connection,
+    namespace: &str,
+    revision: i64,
+    input: &Value,
+) -> Result<Option<Value>, Error> {
+    let previous: Option<(i64, String, String)> = db
+        .query_row(
+            "SELECT revision,request,response FROM route53_cloudmap_requests WHERE namespace=?1",
+            [namespace],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    if let Some((saved, request, response)) = previous {
+        if saved == revision {
+            if serde_json::from_str::<Value>(&request)? != *input {
+                return Err(invalid(
+                    "A namespace revision cannot be reused for a different request",
+                ));
+            }
+            return Ok(Some(serde_json::from_str(&response)?));
+        }
+        if saved > revision {
+            return Ok(Some(
+                json!({"Revision":revision,"Error":{"Code":"StaleOperation","Message":"A newer namespace revision is already committed"}}),
+            ));
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(feature = "discovery")]
+fn apply_records(
+    db: &Connection,
+    ctx: &Context,
+    zone: &str,
+    namespace: &str,
+    input: &Value,
+) -> Result<(), Error> {
+    let (doc, _) = owned(db, ctx, zone, namespace)?;
+    db.execute("DELETE FROM route53_service_records WHERE zone=?1", [zone])?;
+    let services = input["Services"]
+        .as_array()
+        .ok_or_else(|| invalid("Services must be an array"))?;
+    let mut seen = std::collections::BTreeSet::new();
+    for service in services {
+        let sid = required(service, "ServiceId")?;
+        if !sid.starts_with("srv-") || !seen.insert(sid) {
+            return Err(invalid("Invalid or duplicate service ID"));
+        }
+        let mut groups = BTreeMap::new();
+        for group in service["Groups"]
+            .as_array()
+            .ok_or_else(|| invalid("Groups must be an array"))?
+        {
+            let name = required(group, "Name")?;
+            let kind = required(group, "Type")?;
+            let policy = required(group, "Policy")?;
+            if !matches!(kind, "A" | "AAAA" | "CNAME" | "SRV")
+                || !matches!(policy, "SIMPLE" | "WEIGHTED" | "MULTIVALUE")
+            {
+                return Err(invalid("Invalid managed DNS type or routing policy"));
+            }
+            let entries = group["Records"]
+                .as_array()
+                .filter(|r| !r.is_empty())
+                .ok_or_else(|| invalid("Records must not be empty"))?;
+            if policy == "SIMPLE" && entries.len() != 1 {
+                return Err(invalid("Simple DNS groups require one record"));
+            }
+            let mut records = vec![];
+            let mut ids = std::collections::BTreeSet::new();
+            for entry in entries {
+                let instance = required(entry, "instance")?;
+                let health = required(entry, "health")?;
+                if !matches!(health, "HEALTHY" | "UNHEALTHY" | "UNKNOWN") || !ids.insert(instance) {
+                    return Err(invalid("Invalid instance health or duplicate instance"));
+                }
+                let mut raw = entry["record"].clone();
+                let map = raw
+                    .as_object_mut()
+                    .ok_or_else(|| invalid("Invalid managed DNS record"))?;
+                for key in ["Weight", "SetIdentifier", "MultiValueAnswer"] {
+                    map.remove(key);
+                }
+                let mut record = control::canonical_record(&raw, required(&doc, "Name")?)?;
+                if record["Name"] != name
+                    || record["Type"] != kind
+                    || record["Name"] == doc["Name"]
+                    || record["ResourceRecords"]
+                        .as_array()
+                        .is_none_or(|r| r.len() != 1)
+                {
+                    return Err(invalid("Invalid managed record name, type or value count"));
+                }
+                if policy != "SIMPLE" {
+                    record["SetIdentifier"] = json!(instance);
+                }
+                if policy == "WEIGHTED" {
+                    record["Weight"] = json!(1);
+                }
+                if policy == "MULTIVALUE" {
+                    record["MultiValueAnswer"] = json!(true);
+                }
+                records.push(json!({"record":record,"instance":instance,"health":health}));
+            }
+            if groups
+                .insert(
+                    (name.to_owned(), kind.to_owned()),
+                    (policy.to_owned(), records),
+                )
+                .is_some()
+            {
+                return Err(invalid("Duplicate managed record group"));
+            }
+        }
+        replace_records(db, ctx, zone, namespace, sid, groups)?;
+    }
+    Ok(())
+}
+
+/// Local inter-service DNS admission. The owning namespace and revision are
+/// checked and committed with the response, including permanent rejections.
+#[cfg(feature = "discovery")]
+pub async fn apply(
+    store: &Store,
+    ctx: &Context,
+    input: &Value,
+    services: Option<&crate::discovery::Discovery>,
+) -> Result<Value, Error> {
+    let namespace = required(input, "NamespaceArn")?;
+    let prefix = format!(
+        "arn:{}:servicediscovery:{}:{}:namespace/ns-",
+        ctx.partition(),
+        ctx.region,
+        ctx.account
+    );
+    if namespace
+        .strip_prefix(&prefix)
+        .is_none_or(|v| v.len() != 16 || !v.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return Err(invalid(
+            "Namespace ARN does not belong to this account and region",
+        ));
+    }
+    let revision = input["Revision"]
+        .as_i64()
+        .filter(|v| *v > 0)
+        .ok_or_else(|| invalid("Revision must be positive"))?;
+    if let Some(response) = receipt(&*store.lock()?, namespace, revision, input)? {
+        return Ok(response);
+    }
+    let action = required(input, "Action")?;
+    let checked = if action == "CREATE" && !cfg!(feature = "ec2") {
+        if let Some(vpc) = input["Vpc"].as_str() {
+            super::discovered::validate_vpc(
+                store,
+                ctx,
+                &json!({"VPCId":vpc,"VPCRegion":ctx.region}),
+                services,
+            )
+            .await
+            .map(Some)
+        } else {
+            Ok(None)
+        }
+    } else {
+        Ok(None)
+    };
+    if let Err(error) = &checked {
+        if error.status.is_server_error() || error.code == "ServiceDisabled" {
+            return Err(Error::new(&error.code, error.message.clone()));
+        }
+    }
+    let mut db = store.lock()?;
+    let tx = db.transaction()?;
+    if let Some(response) = receipt(&tx, namespace, revision, input)? {
+        return Ok(response);
+    }
+    let previous: Option<Option<String>> = tx
+        .query_row(
+            "SELECT zone FROM route53_cloudmap_requests WHERE namespace=?1",
+            [namespace],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let old_zone = previous.clone().flatten();
+    tx.execute_batch("SAVEPOINT cloudmap_dns")?;
+    let applied = (|| {
+        let checked = checked?;
+        let ttl = input["TTL"]
+            .as_u64()
+            .filter(|v| *v <= 2147483647)
+            .ok_or_else(|| invalid("Invalid namespace TTL"))?;
+        if input
+            .get("Vpc")
+            .is_some_and(|v| !v.is_null() && !v.is_string())
+        {
+            return Err(invalid("Invalid VPC ID"));
+        }
+        match action {
+            "CREATE" => {
+                if previous.is_some() {
+                    return Err(invalid("This namespace identity has already been used"));
+                }
+                let zone = create_zone(
+                    &tx,
+                    ctx,
+                    namespace,
+                    required(input, "Name")?,
+                    input["Vpc"].as_str(),
+                    ttl,
+                    checked.as_ref(),
+                )?;
+                apply_records(&tx, ctx, &zone, namespace, input)?;
+                Ok(Some(zone))
+            }
+            "UPDATE" => {
+                let zone = old_zone
+                    .as_deref()
+                    .ok_or_else(|| invalid("Namespace has no hosted zone"))?;
+                update_soa(&tx, ctx, zone, namespace, ttl)?;
+                apply_records(&tx, ctx, zone, namespace, input)?;
+                Ok(Some(zone.to_owned()))
+            }
+            "DELETE" => {
+                let zone = old_zone
+                    .as_deref()
+                    .ok_or_else(|| invalid("Namespace has no hosted zone"))?;
+                delete_zone(&tx, ctx, zone, namespace)?;
+                Ok(None)
+            }
+            _ => Err(invalid("Invalid namespace operation")),
+        }
+    })();
+    let (zone, response) = match applied {
+        Ok(zone) => {
+            tx.execute_batch("RELEASE cloudmap_dns")?;
+            (
+                zone.clone(),
+                json!({"Revision":revision,"HostedZoneId":zone}),
+            )
+        }
+        Err(error) => {
+            tx.execute_batch("ROLLBACK TO cloudmap_dns; RELEASE cloudmap_dns")?;
+            if error.status.is_server_error() || error.code == "ServiceDisabled" {
+                return Err(error);
+            }
+            (
+                old_zone,
+                json!({"Revision":revision,"Error":{"Code":error.code,"Message":error.message}}),
+            )
+        }
+    };
+    tx.execute("INSERT INTO route53_cloudmap_requests(namespace,revision,request,response,zone) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(namespace) DO UPDATE SET revision=excluded.revision,request=excluded.request,response=excluded.response,zone=excluded.zone",params![namespace,revision,input.to_string(),response.to_string(),zone])?;
+    tx.commit()?;
+    Ok(response)
 }

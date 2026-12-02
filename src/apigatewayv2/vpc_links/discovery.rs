@@ -26,6 +26,9 @@ pub(super) fn discover(
     let namespace =
         crate::servicediscovery::namespace(db, ctx, required(&service, "NamespaceId")?)?;
     if namespace["Type"] == "DNS_PRIVATE" {
+        if crate::servicediscovery::remote::is_remote(db, required(&namespace,"Id")?)? {
+            return Err(Error::unsupported("API Gateway private namespaces backed by independent Route 53"));
+        }
         let zone = required(&namespace["Properties"]["DnsProperties"], "HostedZoneId")?;
         let raw: String = db.query_row(
             "SELECT internal FROM route53_zones WHERE id=?1",

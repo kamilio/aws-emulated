@@ -123,6 +123,7 @@ impl Store {
         connection.execute_batch("CREATE TABLE IF NOT EXISTS route53_zones (id TEXT PRIMARY KEY,account TEXT NOT NULL,name TEXT NOT NULL,reference TEXT NOT NULL,document TEXT NOT NULL,internal TEXT NOT NULL,UNIQUE(account,reference));
             CREATE TABLE IF NOT EXISTS route53_records (zone TEXT NOT NULL REFERENCES route53_zones(id) ON DELETE CASCADE,name TEXT NOT NULL,kind TEXT NOT NULL,identifier TEXT NOT NULL DEFAULT '',document TEXT NOT NULL,PRIMARY KEY(zone,name,kind,identifier));
             CREATE TABLE IF NOT EXISTS route53_changes (id TEXT PRIMARY KEY,account TEXT NOT NULL,document TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS route53_cloudmap_requests(namespace TEXT PRIMARY KEY,revision INTEGER NOT NULL,request TEXT NOT NULL,response TEXT NOT NULL,zone TEXT);
             CREATE TABLE IF NOT EXISTS route53_service_records(service TEXT NOT NULL,zone TEXT NOT NULL REFERENCES route53_zones(id) ON DELETE CASCADE,name TEXT NOT NULL,kind TEXT NOT NULL,policy TEXT NOT NULL,document TEXT NOT NULL,PRIMARY KEY(zone,name,kind));")?;
         #[cfg(feature = "route53")]
         if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('route53_records') WHERE name='identifier')", [], |r| r.get::<_, bool>(0))? {
@@ -136,12 +137,14 @@ impl Store {
         #[cfg(feature = "route53")]
         crate::route53::cloudmap::migrate(&connection)?;
         #[cfg(feature = "servicediscovery")]
-        connection.execute_batch("CREATE TABLE IF NOT EXISTS discovery_namespaces(id TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,name TEXT NOT NULL,document TEXT NOT NULL,tags TEXT NOT NULL,zone TEXT UNIQUE REFERENCES route53_zones(id),UNIQUE(account,region,name));
+        connection.execute_batch("CREATE TABLE IF NOT EXISTS discovery_namespaces(id TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,name TEXT NOT NULL,document TEXT NOT NULL,tags TEXT NOT NULL,zone TEXT UNIQUE,UNIQUE(account,region,name));
             CREATE TABLE IF NOT EXISTS discovery_services(id TEXT PRIMARY KEY,namespace TEXT NOT NULL REFERENCES discovery_namespaces(id),name TEXT NOT NULL,document TEXT NOT NULL,tags TEXT NOT NULL,attributes TEXT NOT NULL DEFAULT '{}',revision INTEGER NOT NULL DEFAULT 1,UNIQUE(namespace,name));
             CREATE TABLE IF NOT EXISTS discovery_instances(service TEXT NOT NULL REFERENCES discovery_services(id) ON DELETE CASCADE,id TEXT NOT NULL,document TEXT NOT NULL,health TEXT NOT NULL,PRIMARY KEY(service,id));
             CREATE TABLE IF NOT EXISTS discovery_ecs_instances(service TEXT NOT NULL,id TEXT NOT NULL,task TEXT NOT NULL,PRIMARY KEY(service,id),FOREIGN KEY(service,id) REFERENCES discovery_instances(service,id) ON DELETE CASCADE);
             CREATE TABLE IF NOT EXISTS discovery_operations(id TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,document TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS discovery_requests(account TEXT NOT NULL,region TEXT NOT NULL,action TEXT NOT NULL,token TEXT NOT NULL,input TEXT NOT NULL,output TEXT NOT NULL,PRIMARY KEY(account,region,action,token));")?;
+        #[cfg(feature = "servicediscovery")]
+        crate::servicediscovery::remote::migrate(&connection)?;
         #[cfg(feature = "xray")]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS xray_traces(account TEXT NOT NULL,region TEXT NOT NULL,id TEXT NOT NULL,start REAL NOT NULL,end REAL NOT NULL,PRIMARY KEY(account,region,id));
             CREATE INDEX IF NOT EXISTS xray_trace_window ON xray_traces(account,region,start DESC,id);

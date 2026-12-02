@@ -5,6 +5,10 @@ terraform {
   }
 }
 variable "endpoint" { default = "http://127.0.0.1:4566" }
+variable "service_endpoints" {
+  type    = map(string)
+  default = {}
+}
 variable "revision" { default = "one" }
 variable "ttl" { default = 60 }
 variable "address" { default = "192.0.2.10" }
@@ -16,8 +20,8 @@ provider "aws" {
   skip_metadata_api_check     = true
   skip_requesting_account_id  = true
   endpoints {
-    ec2              = var.endpoint
-    servicediscovery = var.endpoint
+    ec2              = lookup(var.service_endpoints, "ec2", var.endpoint)
+    servicediscovery = lookup(var.service_endpoints, "servicediscovery", var.endpoint)
   }
   default_tags { tags = { Environment = "local" } }
 }

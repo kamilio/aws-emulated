@@ -209,8 +209,8 @@ def test_pagination_filter_scope_validation_and_failed_mutations(emulator,name):
 
 def test_module_switch_preserves_dns_ownership_and_restores_registration(emulator,name):
     route53_binary=os.environ.get('AWS_MOCK_ROUTE53_ONLY_BINARY')
-    discovery_binary=os.environ.get('AWS_MOCK_DISCOVERY_ONLY_BINARY')
-    if not route53_binary or not discovery_binary:pytest.skip('Route 53-only and Cloud Map-only binaries are required')
+    discovery_binary=os.environ.get('AWS_MOCK_DISCOVERY_ROUTE53_BINARY')
+    if not route53_binary or not discovery_binary:pytest.skip('Route 53-only and combined Cloud Map/Route 53 binaries are required')
     process,endpoint,database,host,port=start(emulator);api=client(endpoint);r53=route53(endpoint)
     ns=namespace(api,name+'.test','DNS_PUBLIC');zone=ns['Properties']['DnsProperties']['HostedZoneId']
     svc=api.create_service(Name='api',NamespaceId=ns['Id'],DnsConfig={'DnsRecords':[{'Type':'A','TTL':40}]},HealthCheckCustomConfig={'FailureThreshold':1})['Service']
