@@ -9,6 +9,7 @@ variable "service_endpoints" {
   default = {}
 }
 variable "revision" { default = "first" }
+variable "suppression" { default = true }
 provider "aws" {
   region                      = "us-east-1"
   access_key                  = "test"
@@ -40,6 +41,17 @@ resource "aws_cloudwatch_metric_alarm" "child" {
   threshold           = 0
   treat_missing_data  = "ignore"
 }
+resource "aws_cloudwatch_metric_alarm" "maintenance" {
+  alarm_name          = "composite-maintenance"
+  namespace           = "CompositeTerraform"
+  metric_name         = "Maintenance"
+  statistic           = "Maximum"
+  period              = 60
+  evaluation_periods  = 1
+  comparison_operator = "GreaterThanThreshold"
+  threshold           = 0
+  treat_missing_data  = "ignore"
+}
 resource "aws_cloudwatch_composite_alarm" "parent" {
   alarm_name        = "composite-parent"
   alarm_description = "Local application health"
@@ -47,7 +59,15 @@ resource "aws_cloudwatch_composite_alarm" "parent" {
   alarm_actions     = [aws_sns_topic.events.arn]
   ok_actions        = [aws_sns_topic.events.arn]
   tags              = { Revision = var.revision }
-  depends_on        = [aws_sns_topic_subscription.events]
+  dynamic "actions_suppressor" {
+    for_each = var.suppression ? [1] : []
+    content {
+      alarm            = aws_cloudwatch_metric_alarm.maintenance.arn
+      wait_period      = var.revision == "first" ? 2 : 1
+      extension_period = var.revision == "first" ? 3 : 2
+    }
+  }
+  depends_on = [aws_sns_topic_subscription.events]
 }
 resource "aws_cloudwatch_composite_alarm" "root" {
   alarm_name = "composite-root"

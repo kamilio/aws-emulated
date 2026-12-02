@@ -232,3 +232,17 @@ def test_failed_suppression_history_rolls_back_child_and_parent_transition(emula
         assert sql.execute('SELECT pending_old FROM cloudwatch_alarm_suppression WHERE name="parent"').fetchone()[0] is None
         sql.execute('DROP TRIGGER refuse')
     set_state(s.api,'leaf','ALARM');assert phase(s,'WaitPeriod')['StateValue']=='ALARM';assert_empty(s)
+
+
+def test_aws_cli_configures_and_reads_suppression(emulator):
+    from test_logs_cli import cli
+    _,endpoint,_=emulator();s=setup(endpoint,wait=0,extension=0)
+    config=dict(s.config,ActionsSuppressorWaitPeriod=1,ActionsSuppressorExtensionPeriod=1)
+    cli(endpoint,'cloudwatch','put-composite-alarm','--cli-input-json',json.dumps(config))
+    cli(endpoint,'cloudwatch','set-alarm-state','--alarm-name','mute','--state-value','ALARM','--state-reason','maintenance')
+    alarms=json.loads(cli(endpoint,'cloudwatch','describe-alarms','--alarm-names','parent','--alarm-types','CompositeAlarm'))['CompositeAlarms']
+    assert len(alarms)==1 and alarms[0]['ActionsSuppressedBy']=='Alarm'
+    assert alarms[0]['ActionsSuppressorWaitPeriod']==1 and alarms[0]['ActionsSuppressorExtensionPeriod']==1
+    set_state(s.api,'leaf','ALARM');assert_empty(s)
+    cli(endpoint,'cloudwatch','set-alarm-state','--alarm-name','mute','--state-value','OK','--state-reason','maintenance complete')
+    phase(s,None);assert payload(s)['NewStateValue']=='ALARM'

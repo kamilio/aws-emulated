@@ -41,17 +41,31 @@ def test_terraform_composite_lifecycle(emulator,services,tmp_path,independent,ve
     set_state(api,'composite-child','ALARM')
     assert json.loads(decoded(sqs,url)[0]['Message'])['NewStateValue']=='ALARM'
     assert info(api,'composite-root')['StateValue']=='ALARM'
+    assert info(api,'composite-parent')['ActionsSuppressorWaitPeriod']==2
+    set_state(api,'composite-maintenance','ALARM')
+    assert info(api,'composite-parent')['ActionsSuppressedBy']=='Alarm'
+    set_state(api,'composite-child','OK')
+    assert info(api,'composite-parent')['StateValue']=='OK'
     variables[:]=[*base,'-var=revision=second'];run('apply','-auto-approve')
     assert 'No changes' in run('plan','-detailed-exitcode')
     assert info(api,'composite-parent')['AlarmRule'].startswith('NOT OK(')
     assert api.list_tags_for_resource(ResourceARN=info(api,'composite-parent')['AlarmArn'])['Tags']==[{'Key':'Revision','Value':'second'}]
+    assert info(api,'composite-parent')['ActionsSuppressorWaitPeriod']==1
+    assert info(api,'composite-parent')['ActionsSuppressorExtensionPeriod']==2
     process.kill();process.wait(timeout=10)
     if independent:
         sns_process.kill();sns_process.wait(timeout=10);services('sns');services('cloudwatch')
     else:emulator()
     assert 'No changes' in run('plan','-detailed-exitcode')
-    set_state(api,'composite-child','OK')
+    assert info(api,'composite-parent')['ActionsSuppressedBy']=='Alarm'
+    set_state(api,'composite-maintenance','OK')
+    assert info(api,'composite-parent')['ActionsSuppressedBy']=='ExtensionPeriod'
     assert json.loads(decoded(sqs,url)[0]['Message'])['NewStateValue']=='OK'
+    variables.append('-var=suppression=false');run('apply','-auto-approve')
+    assert 'No changes' in run('plan','-detailed-exitcode')
+    assert 'ActionsSuppressor' not in info(api,'composite-parent')
+    set_state(api,'composite-child','ALARM')
+    assert json.loads(decoded(sqs,url)[0]['Message'])['NewStateValue']=='ALARM'
     run('destroy','-auto-approve')
     assert api.describe_alarms(AlarmTypes=['MetricAlarm','CompositeAlarm'])['CompositeAlarms']==[]
     assert api.describe_alarms()['MetricAlarms']==[]
