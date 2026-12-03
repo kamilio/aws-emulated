@@ -9,6 +9,7 @@ pub mod msk_roles;
 pub mod ecs_roles;
 pub mod elbv2_roles;
 pub mod autoscaling_roles;
+pub mod application_scaling_roles;
 pub mod listener_certificates;
 mod policies;
 mod service_linked;

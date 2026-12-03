@@ -19,6 +19,8 @@ pub struct Store {
     pub(crate) ecs_roles: tokio::sync::Mutex<()>,
     #[cfg(feature = "autoscaling")]
     pub autoscaling_targets: tokio::sync::Mutex<()>,
+    #[cfg(all(feature = "applicationautoscaling", feature = "discovery"))]
+    pub(crate) application_scaling_roles: tokio::sync::Mutex<()>,
     #[cfg(feature = "kinesis")]
     pub(crate) kinesis_shutting_down: std::sync::atomic::AtomicBool,
     #[cfg(feature = "ec2")]
@@ -125,7 +127,8 @@ impl Store {
             CREATE TABLE IF NOT EXISTS ecr_image_tags (repository INTEGER NOT NULL,tag TEXT NOT NULL,digest TEXT NOT NULL,PRIMARY KEY(repository,tag),FOREIGN KEY(repository,digest) REFERENCES ecr_images(repository,digest) ON DELETE CASCADE);
             CREATE TABLE IF NOT EXISTS ecr_downloads (token TEXT PRIMARY KEY,repository INTEGER NOT NULL,digest TEXT NOT NULL,expires REAL NOT NULL,FOREIGN KEY(repository,digest) REFERENCES ecr_blobs(repository,digest) ON DELETE CASCADE);")?;
         #[cfg(feature = "applicationautoscaling")]
-        connection.execute_batch("CREATE TABLE IF NOT EXISTS application_scaling_targets (account TEXT NOT NULL,region TEXT NOT NULL,resource TEXT NOT NULL,arn TEXT NOT NULL UNIQUE,document TEXT NOT NULL,tags TEXT NOT NULL,PRIMARY KEY(account,region,resource));
+        connection.execute_batch("CREATE TABLE IF NOT EXISTS application_scaling_roles(arn TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,namespace TEXT NOT NULL,role_id TEXT);
+            CREATE TABLE IF NOT EXISTS application_scaling_targets (account TEXT NOT NULL,region TEXT NOT NULL,resource TEXT NOT NULL,arn TEXT NOT NULL UNIQUE,document TEXT NOT NULL,tags TEXT NOT NULL,PRIMARY KEY(account,region,resource));
             CREATE TABLE IF NOT EXISTS application_scaling_activities (id TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,resource TEXT NOT NULL,document TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS application_scaling_schedules (account TEXT NOT NULL,region TEXT NOT NULL,resource TEXT NOT NULL,name TEXT NOT NULL,document TEXT NOT NULL,due REAL,PRIMARY KEY(account,region,resource,name),FOREIGN KEY(account,region,resource) REFERENCES application_scaling_targets(account,region,resource) ON DELETE CASCADE);
             CREATE TABLE IF NOT EXISTS application_scaling_policies (account TEXT NOT NULL,region TEXT NOT NULL,resource TEXT NOT NULL,name TEXT NOT NULL,arn TEXT NOT NULL UNIQUE,document TEXT NOT NULL,movement TEXT NOT NULL DEFAULT '{}',PRIMARY KEY(account,region,resource,name),FOREIGN KEY(account,region,resource) REFERENCES application_scaling_targets(account,region,resource) ON DELETE CASCADE);
@@ -1520,6 +1523,7 @@ impl Store {
                 document TEXT NOT NULL,
                 PRIMARY KEY(account,partition,kind,name)
             );
+            CREATE TABLE IF NOT EXISTS iam_application_scaling_roles(partition TEXT NOT NULL,account TEXT NOT NULL,region TEXT NOT NULL,owner TEXT NOT NULL,namespace TEXT NOT NULL,role_id TEXT NOT NULL,role_arn TEXT NOT NULL,released INTEGER NOT NULL,PRIMARY KEY(partition,account,region,owner));
             CREATE TABLE IF NOT EXISTS iam_autoscaling_roles(partition TEXT NOT NULL,account TEXT NOT NULL,region TEXT NOT NULL,token TEXT NOT NULL,owner TEXT NOT NULL,role_id TEXT NOT NULL,role_arn TEXT NOT NULL,released INTEGER NOT NULL,PRIMARY KEY(partition,account,region,token));
             CREATE TABLE IF NOT EXISTS iam_ecs_roles(partition TEXT NOT NULL,account TEXT NOT NULL,region TEXT NOT NULL,token TEXT NOT NULL,owner TEXT NOT NULL,role_id TEXT NOT NULL,role_arn TEXT NOT NULL,released INTEGER NOT NULL,PRIMARY KEY(partition,account,region,token));
             CREATE TABLE IF NOT EXISTS iam_elbv2_roles(partition TEXT NOT NULL, account TEXT NOT NULL, region TEXT NOT NULL, owner TEXT NOT NULL, role_id TEXT NOT NULL, role_arn TEXT NOT NULL, released INTEGER NOT NULL, PRIMARY KEY(partition,account,region,owner));
@@ -1907,6 +1911,8 @@ impl Store {
             gateway_networks: tokio::sync::Mutex::new(()),
             #[cfg(feature = "autoscaling")]
             autoscaling_targets: tokio::sync::Mutex::new(()),
+            #[cfg(all(feature = "applicationautoscaling", feature = "discovery"))]
+            application_scaling_roles: tokio::sync::Mutex::new(()),
             connection: Mutex::new(connection),
             _lock: lock,
             #[cfg(feature = "ec2")]

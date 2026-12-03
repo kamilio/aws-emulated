@@ -574,6 +574,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         })
     };
     #[cfg(feature = "applicationautoscaling")]
+    let application_scaling_roles = {
+        let app = Arc::downgrade(&app);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                let Some(app) = app.upgrade() else { break };
+                if let Err(error) = aws_mock::applicationautoscaling::reconcile_roles(&app.store,app.services.as_ref()).await {
+                    tracing::warn!(%error,"Application Auto Scaling IAM ownership will retry");
+                }
+            }
+        })
+    };
+    #[cfg(feature = "applicationautoscaling")]
     let application_scaling_capacity = {
         let app = Arc::downgrade(&app);
         tokio::spawn(async move {
@@ -1379,9 +1394,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(feature = "applicationautoscaling")]
     {
         application_scaling_worker.abort();
+        application_scaling_roles.abort();
         application_scaling_alarm_cleanup.abort();
         application_scaling_capacity.abort();
         let _ = application_scaling_worker.await;
+        let _ = application_scaling_roles.await;
         let _ = application_scaling_alarm_cleanup.await;
         let _ = application_scaling_capacity.await;
     }
@@ -1998,6 +2015,8 @@ async fn dispatch(
         "AwsEmulatedEks" if request.action == "GetSigningKeys" => aws_mock::eks::signing_keys(&app.store, &request.input),
         #[cfg(feature = "iam")]
         "AwsEmulatedIam" if matches!(request.action.as_str(), "AcquireListenerCertificates" | "GetListenerCertificates" | "GetListenerCertificateNames" | "ReleaseListenerCertificates") => aws_mock::iam::listener_certificates::handle(&app.store, &context, &request.action, &request.input),
+        #[cfg(feature = "iam")]
+        "AwsEmulatedIam" if matches!(request.action.as_str(), "AcquireApplicationScalingServiceRole" | "ReleaseApplicationScalingServiceRole") => aws_mock::iam::application_scaling_roles::handle(&app.store, &context, &request.action, &request.input),
         #[cfg(feature = "iam")]
         "AwsEmulatedIam" if matches!(request.action.as_str(), "AcquireAutoScalingServiceRole" | "ReleaseAutoScalingServiceRole") => aws_mock::iam::autoscaling_roles::handle(&app.store, &context, &request.action, &request.input),
         #[cfg(feature = "iam")]

@@ -125,8 +125,10 @@ pub async fn handle(
     input: &Value,
     services: Option<&crate::discovery::Discovery>,
 ) -> Result<Value, Error> {
+    let _admission = if action == "RegisterScalableTarget" { Some(store.application_scaling_roles.lock().await) } else { None };
     let observation=if action=="RegisterScalableTarget" {capacity::registration(store,services,ctx,input).await?} else {None};
-    let mut response = handle_bound(store, ctx, action, input, services.is_some(), observation.as_ref())?;
+    let role = if action == "RegisterScalableTarget" { role::prepare(store, ctx, input, observation.as_ref(), services).await? } else { None };
+    let mut response = handle_bound(store, ctx, action, input, services.is_some(), observation.as_ref(), role.as_ref())?;
     if action=="RegisterScalableTarget" && observation.is_some() {
         capacity::deliver(store,services.expect("remote capacity discovery"),ctx,required(input,"ResourceId")?).await?;
     }

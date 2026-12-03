@@ -265,6 +265,7 @@ fn usage(db: &Connection, ctx: &Context, role: &Value) -> Result<Vec<Value>, Err
         Some("kafka.amazonaws.com") => Some("iam_msk_roles"),
         Some("ecs.amazonaws.com") => Some("iam_ecs_roles"),
         Some("autoscaling.amazonaws.com") => Some("iam_autoscaling_roles"),
+        Some("ecs.application-autoscaling.amazonaws.com" | "kafka.application-autoscaling.amazonaws.com") => Some("iam_application_scaling_roles"),
         Some("elasticloadbalancing.amazonaws.com") => Some("iam_elbv2_roles"),
         _ => None,
     };
@@ -286,6 +287,7 @@ fn usage(db: &Connection, ctx: &Context, role: &Value) -> Result<Vec<Value>, Err
         )?;
     let elbv2_roles = table == "elbv2_resources" && db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='elbv2_roles')",[],|r|r.get::<_,bool>(0))?;
     let autoscaling_roles = table == "autoscaling_groups" && db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('autoscaling_groups') WHERE name='role_token')",[],|r|r.get::<_,bool>(0))?;
+    let application_scaling_roles = table == "application_scaling_targets" && db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='application_scaling_roles')",[],|r|r.get::<_,bool>(0))?;
     let ecs_roles = table == "ecs_clusters" && db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('ecs_clusters') WHERE name='role_token')",[],|r|r.get::<_,bool>(0))?;
     if exists {
         let mut statement = db.prepare(query)?;
@@ -323,6 +325,7 @@ fn usage(db: &Connection, ctx: &Context, role: &Value) -> Result<Vec<Value>, Err
             if table == "autoscaling_groups" && document["ServiceLinkedRoleARN"] != role["Arn"] {
                 continue;
             }
+            if application_scaling_roles && db.query_row("SELECT EXISTS(SELECT 1 FROM application_scaling_roles WHERE arn=?1)",[required(&document,"ScalableTargetARN")?],|r|r.get::<_,bool>(0))? {continue;}
             if table == "application_scaling_targets" && document["RoleARN"] != role["Arn"] {
                 continue;
             }

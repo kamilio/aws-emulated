@@ -1,5 +1,9 @@
 //! Persistent Application Auto Scaling for ECS services and MSK broker storage.
 mod kafka;
+#[cfg(feature = "discovery")]
+mod role;
+#[cfg(feature = "discovery")]
+pub use role::reconcile as reconcile_roles;
 mod capacity;
 #[cfg(feature="discovery")]
 pub use capacity::tick as tick_capacity;
@@ -196,7 +200,107 @@ fn page(
 
 /// Handle the AWS JSON Application Auto Scaling API.
 pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
-    handle_bound(store, ctx, action, input, false, None)
+    handle_bound(store, ctx, action, input, false, None, None)
+}
+
+fn registration(
+    db: &Connection,
+    ctx: &Context,
+    input: &Value,
+    observation: Option<&Value>,
+    owner: Option<&str>,
+) -> Result<(Value, Value, u64, Option<(String, String)>), Error> {
+    if !input.is_object() {
+        return Err(invalid("Expected a JSON object"));
+    }
+    scope(input, true)?;
+    let resource = required(input, "ResourceId")?;
+    let namespace = required(input, "ServiceNamespace")?;
+    validate_resource(namespace, resource)?;
+    let is_kafka = namespace == "kafka";
+    let desired = if let Some(view) = observation {
+        (if is_kafka {
+            &view["VolumeSize"]
+        } else {
+            &view["Service"]["desiredCount"]
+        })
+        .as_u64()
+        .ok_or_else(|| Error::internal("Invalid capacity observation"))?
+    } else if is_kafka {
+        kafka::capacity(db, ctx, resource)?
+    } else {
+        service(db, ctx, resource)?["desiredCount"]
+            .as_u64()
+            .expect("service capacity")
+    };
+    let (principal, role_name) = if is_kafka {
+        (kafka::PRINCIPAL, kafka::ROLE)
+    } else {
+        (PRINCIPAL, ROLE)
+    };
+    let previous:Option<(String,String)>=db.query_row("SELECT document,tags FROM application_scaling_targets WHERE account=?1 AND region=?2 AND resource=?3",params![ctx.account,ctx.region,resource],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+    let exists = previous.is_some();
+    let role = format!(
+        "arn:{}:iam::{}:role/aws-service-role/{principal}/{role_name}",
+        ctx.partition(),
+        ctx.account
+    );
+    let (mut document, mut saved_tags) = match previous.as_ref() {
+        Some((document, tags)) => (
+            serde_json::from_str::<Value>(document)?,
+            serde_json::from_str::<Value>(tags)?,
+        ),
+        None => (
+            json!({"ServiceNamespace":namespace,"ResourceId":resource,"ScalableDimension":input["ScalableDimension"],"RoleARN":role,"CreationTime":now(),"ScalableTargetARN":format!("arn:{}:application-autoscaling:{}:{}:scalable-target/{}",ctx.partition(),ctx.region,ctx.account,uuid::Uuid::new_v4().simple()),"SuspendedState":{"DynamicScalingInSuspended":false,"DynamicScalingOutSuspended":false,"ScheduledScalingSuspended":false}}),
+            json!({}),
+        ),
+    };
+    if !exists && let Some(owner) = owner {
+        document["ScalableTargetARN"] = json!(owner);
+    }
+    for field in ["MinCapacity", "MaxCapacity"] {
+        if let Some(value) = input.get(field) {
+            document[field] = value.clone();
+        }
+    }
+    let min = capacity(&document, "MinCapacity")?;
+    let max = capacity(&document, "MaxCapacity")?;
+    if min > max {
+        return Err(invalid("MinCapacity cannot exceed MaxCapacity"));
+    }
+    if input.get("RoleARN").is_some_and(|v| v != &role) {
+        return Err(invalid(
+            "Scaling uses its Application Auto Scaling service-linked role",
+        ));
+    }
+    if let Some(state) = input.get("SuspendedState") {
+        let state = state
+            .as_object()
+            .ok_or_else(|| invalid("Invalid SuspendedState"))?;
+        for (key, value) in state {
+            if document["SuspendedState"].get(key).is_none() || !value.is_boolean() {
+                return Err(invalid("Invalid SuspendedState"));
+            }
+            document["SuspendedState"][key] = value.clone();
+        }
+    }
+    if let Some(value) = input.get("Tags") {
+        let value = tags(value)?;
+        if exists && value != saved_tags && !value.as_object().expect("tags").is_empty() {
+            return Err(invalid(
+                "Use TagResource to update an existing target's tags",
+            ));
+        }
+        if !exists {
+            saved_tags = value;
+        }
+    }
+    if is_kafka && max < desired {
+        return Err(invalid(
+            "MaxCapacity cannot be smaller than the current MSK storage size",
+        ));
+    }
+    Ok((document, saved_tags, desired, previous))
 }
 
 fn handle_bound(
@@ -206,6 +310,7 @@ fn handle_bound(
     input: &Value,
     discovery: bool,
     observation: Option<&Value>,
+    role: Option<&(String, Option<(String, String)>)>,
 ) -> Result<Value, Error> {
     if !input.is_object() {
         return Err(invalid("Expected a JSON object"));
@@ -220,85 +325,24 @@ fn handle_bound(
             schedules::handle(&tx, ctx, action, input)?
         }
         "RegisterScalableTarget" => {
-            scope(input, true)?;
-            let resource = required(input, "ResourceId")?;
-            let namespace = required(input, "ServiceNamespace")?;
-            validate_resource(namespace, resource)?;
-            let is_kafka = namespace == "kafka";
-            let desired = if let Some(view)=observation {
-                (if is_kafka {&view["VolumeSize"]} else {&view["Service"]["desiredCount"]}).as_u64().ok_or_else(||Error::internal("Invalid capacity observation"))?
-            } else if is_kafka {
-                kafka::capacity(&tx, ctx, resource)?
-            } else {
-                service(&tx, ctx, resource)?["desiredCount"]
-                    .as_u64()
-                    .expect("service capacity")
-            };
-            let (principal, role_name) = if is_kafka {
-                (kafka::PRINCIPAL, kafka::ROLE)
-            } else {
-                (PRINCIPAL, ROLE)
-            };
-            let previous:Option<(String,String)>=tx.query_row("SELECT document,tags FROM application_scaling_targets WHERE account=?1 AND region=?2 AND resource=?3",params![ctx.account,ctx.region,resource],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
-            let exists = previous.is_some();
-            let role = format!(
-                "arn:{}:iam::{}:role/aws-service-role/{principal}/{role_name}",
-                ctx.partition(),
-                ctx.account
-            );
-            let (mut document, mut saved_tags) = match previous {
-                Some((document, tags)) => (
-                    serde_json::from_str::<Value>(&document)?,
-                    serde_json::from_str::<Value>(&tags)?,
-                ),
-                None => (
-                    json!({"ServiceNamespace":namespace,"ResourceId":resource,"ScalableDimension":input["ScalableDimension"],"RoleARN":role,"CreationTime":now(),"ScalableTargetARN":format!("arn:{}:application-autoscaling:{}:{}:scalable-target/{}",ctx.partition(),ctx.region,ctx.account,uuid::Uuid::new_v4().simple()),"SuspendedState":{"DynamicScalingInSuspended":false,"DynamicScalingOutSuspended":false,"ScheduledScalingSuspended":false}}),
-                    json!({}),
-                ),
-            };
-            for field in ["MinCapacity", "MaxCapacity"] {
-                if let Some(value) = input.get(field) {
-                    document[field] = value.clone();
-                }
+            let (document, saved_tags, desired, previous) =
+                registration(&tx, ctx, input, observation, role.map(|v| v.0.as_str()))?;
+            if let Some((_, expected)) = role
+                && &previous != expected
+            {
+                return Err(Error::new(
+                    "ConcurrentUpdateException",
+                    "The scaling target changed during IAM admission; retry registration",
+                ));
             }
+            let exists = previous.is_some();
+            let resource = required(input, "ResourceId")?;
+            let is_kafka = input["ServiceNamespace"] == "kafka";
             let min = capacity(&document, "MinCapacity")?;
             let max = capacity(&document, "MaxCapacity")?;
-            if min > max {
-                return Err(invalid("MinCapacity cannot exceed MaxCapacity"));
-            }
-            if input.get("RoleARN").is_some_and(|v| v != &role) {
-                return Err(invalid(
-                    "Scaling uses its Application Auto Scaling service-linked role",
-                ));
-            }
-            if let Some(state) = input.get("SuspendedState") {
-                let state = state
-                    .as_object()
-                    .ok_or_else(|| invalid("Invalid SuspendedState"))?;
-                for (key, value) in state {
-                    if document["SuspendedState"].get(key).is_none() || !value.is_boolean() {
-                        return Err(invalid("Invalid SuspendedState"));
-                    }
-                    document["SuspendedState"][key] = value.clone();
-                }
-            }
-            if let Some(value) = input.get("Tags") {
-                let value = tags(value)?;
-                if exists && value != saved_tags && !value.as_object().expect("tags").is_empty() {
-                    return Err(invalid(
-                        "Use TagResource to update an existing target's tags",
-                    ));
-                }
-                if !exists {
-                    saved_tags = value;
-                }
-            }
             #[cfg(feature = "iam")]
-            crate::iam::ensure_service_linked_role(&tx, ctx, principal, None)?;
-            if is_kafka && max < desired {
-                return Err(invalid(
-                    "MaxCapacity cannot be smaller than the current MSK storage size",
-                ));
+            if !tx.query_row("SELECT EXISTS(SELECT 1 FROM application_scaling_roles WHERE arn=?1)",[required(&document,"ScalableTargetARN")?],|r|r.get::<_,bool>(0))? {
+                crate::iam::ensure_service_linked_role(&tx, ctx, if is_kafka {kafka::PRINCIPAL} else {PRINCIPAL}, None)?;
             }
             tx.execute("INSERT INTO application_scaling_targets(account,region,resource,arn,document,tags) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(account,region,resource) DO UPDATE SET document=excluded.document,tags=excluded.tags",params![ctx.account,ctx.region,resource,required(&document,"ScalableTargetARN")?,document.to_string(),saved_tags.to_string()])?;
             if let Some(view)=observation {
