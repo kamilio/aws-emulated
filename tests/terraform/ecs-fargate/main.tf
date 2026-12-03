@@ -18,6 +18,7 @@ provider "aws" {
   skip_credentials_validation = true
   skip_metadata_api_check     = true
   endpoints {
+    iam            = lookup(var.service_endpoints, "iam", var.endpoint)
     ec2            = lookup(var.service_endpoints, "ec2", var.endpoint)
     ecs            = lookup(var.service_endpoints, "ecs", var.endpoint)
     sts            = lookup(var.service_endpoints, "sts", var.endpoint)
@@ -119,3 +120,11 @@ resource "aws_security_group" "app" {
     cidr_blocks = ["0.0.0.0/0"]
   }
 }
+
+
+data "aws_iam_role" "ecs" {
+  count      = contains(keys(var.service_endpoints), "iam") ? 1 : 0
+  name       = "AWSServiceRoleForECS"
+  depends_on = [aws_ecs_cluster.app]
+}
+output "service_role_arn" { value = try(data.aws_iam_role.ecs[0].arn, null) }

@@ -5,6 +5,11 @@ terraform {
   }
 }
 variable "endpoint" { type = string }
+variable "service_endpoints" {
+  type    = map(string)
+  default = {}
+}
+variable "environment" { default = "development" }
 provider "aws" {
   region                      = "us-east-1"
   access_key                  = "test"
@@ -12,12 +17,15 @@ provider "aws" {
   skip_credentials_validation = true
   skip_metadata_api_check     = true
   endpoints {
-    iam = var.endpoint
+    iam = lookup(var.service_endpoints, "iam", var.endpoint)
     ecs = var.endpoint
-    sts = var.endpoint
+    sts = lookup(var.service_endpoints, "sts", var.endpoint)
   }
 }
-resource "aws_ecs_cluster" "app" { name = "automatic-role" }
+resource "aws_ecs_cluster" "app" {
+  name = "automatic-role"
+  tags = { Environment = var.environment }
+}
 data "aws_iam_role" "service" {
   name       = "AWSServiceRoleForECS"
   depends_on = [aws_ecs_cluster.app]

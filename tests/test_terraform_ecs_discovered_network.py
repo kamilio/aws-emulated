@@ -13,6 +13,8 @@ from test_ecs_runtime import docker, empty
 from test_ecs_services import settled
 from test_scheduler import records
 from test_sns import client
+from test_iam_service_linked import delete
+from test_rds_discovered_network import count
 
 pytestmark=pytest.mark.skipif(os.environ.get('AWS_MOCK_TEST_ECS')!='1' or not os.environ.get('AWS_MOCK_TEST_ECS_HOST'),reason='Requires native ECS test runtime and reachable host address')
 
@@ -49,6 +51,12 @@ def test_fargate_independent_network_apply_import_rollout_restart_destroy(indepe
         return {v['taskArn']:v['containers'][0]['runtimeId'] for v in current}
     run('init','-lockfile=readonly');run('apply','-auto-approve',*variables)
     settled(s.api,'app',cluster='local-service');before=verify(1,'development');original=outputs()
+    service_role=s.iam.get_role(RoleName='AWSServiceRoleForECS')['Role']
+    assert original['service_role_arn']==service_role['Arn']
+    result=delete(s.iam,'AWSServiceRoleForECS')[1]
+    assert result['Status']=='FAILED' and result['Reason']['RoleUsageList']==[{'Region':'us-east-1','Resources':[
+        'arn:aws:ecs:us-east-1:000000000000:cluster/app','arn:aws:ecs:us-east-1:000000000000:cluster/local-service']}]
+
     assert 'No changes' in run('plan','-detailed-exitcode',*variables)
     vpc=next(v['VpcId'] for v in ec2.describe_vpcs()['Vpcs'] if v['CidrBlock']=='10.244.0.0/16')
     subnet=ec2.describe_subnets(Filters=[{'Name':'vpc-id','Values':[vpc]}])['Subnets'][0]['SubnetId']
@@ -67,13 +75,21 @@ def test_fargate_independent_network_apply_import_rollout_restart_destroy(indepe
     before=verify(2,'staging');assert outputs()['definition_arn']!=original['definition_arn']
     until(lambda:any('GET / HTTP/1.1' in e['message'] for e in events(s.logs,'/ecs/local-service')))
     s.restart();ec2_process.kill();ec2_process.wait(timeout=10);services('ec2')
+    s.peers['iam'][0].kill();s.peers['iam'][0].wait(timeout=10);services('iam')
+    assert s.iam.get_role(RoleName='AWSServiceRoleForECS')['Role']['RoleId']==service_role['RoleId']
     s.peers['logs'][0].kill();s.peers['logs'][0].wait(timeout=10);services('logs')
     settled(s.api,'app',cluster='local-service');assert verify(2,'staging')==before
     assert 'No changes' in run('plan','-detailed-exitcode',*variables)
-    assert not records(s.database,"SELECT name FROM sqlite_master WHERE name='ec2_resources'")
+    assert not records(s.database,"SELECT name FROM sqlite_master WHERE name IN ('ec2_resources','iam_resources')")
     run('destroy','-auto-approve',*variables)
     until(lambda:not ec2.describe_network_interfaces()['NetworkInterfaces'] and not records(s.database,'SELECT task FROM ecs_network_requests'))
     empty(s.owner)
     assert not ec2.describe_subnets(Filters=[{'Name':'vpc-id','Values':[vpc]}])['Subnets']
     assert all(v['VpcId']!=vpc for v in ec2.describe_vpcs()['Vpcs'])
     assert not s.logs.describe_log_groups(logGroupNamePrefix='/ecs/local-service')['logGroups']
+    # The fixture's pre-existing cluster still owns the shared role after Terraform destruction.
+    until(lambda:count(s.database,'ecs_cluster_roles')==1)
+    result=delete(s.iam,'AWSServiceRoleForECS')[1]
+    assert result['Status']=='FAILED' and result['Reason']['RoleUsageList']==[{'Region':'us-east-1','Resources':['arn:aws:ecs:us-east-1:000000000000:cluster/app']}]
+    s.api.delete_cluster(cluster='app');until(lambda:count(s.database,'ecs_cluster_roles')==0)
+    assert delete(s.iam,'AWSServiceRoleForECS')[1]['Status']=='SUCCEEDED'
