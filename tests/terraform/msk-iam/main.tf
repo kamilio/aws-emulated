@@ -66,3 +66,11 @@ resource "aws_msk_cluster" "app" {
 }
 output "bootstrap_brokers_sasl_iam" { value = aws_msk_cluster.app.bootstrap_brokers_sasl_iam }
 output "cluster_arn" { value = aws_msk_cluster.app.arn }
+
+
+data "aws_iam_role" "kafka" {
+  count      = contains(keys(var.service_endpoints), "iam") ? 1 : 0
+  name       = "AWSServiceRoleForKafka"
+  depends_on = [aws_msk_cluster.app]
+}
+output "service_role_arn" { value = try(data.aws_iam_role.kafka[0].arn, null) }

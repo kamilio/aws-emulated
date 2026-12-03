@@ -285,8 +285,9 @@ def test_failed_source_release_checkpoint_retries_after_restart(services):
 
 @pytest.mark.parametrize('initial_local',[False,True])
 def test_module_changes_preserve_original_iam_owner(emulator,services,tmp_path,initial_local):
-    combined=os.environ['AWS_MOCK_MSK_IAM_BINARY']
-    reduced=os.environ['AWS_MOCK_KAFKA_BINARY']
+    combined=os.environ.get('AWS_MOCK_MSK_IAM_BINARY')
+    reduced=os.environ.get('AWS_MOCK_KAFKA_BINARY')
+    if not combined or not reduced:pytest.skip('Set combined MSK/IAM and standalone Kafka binaries')
     _,ee,_=services('ec2');subnets,sg=network(client(ee,'ec2'))
     _,ie,idb=services('iam');remote=client(ie,'iam')
     process,endpoint,kd=emulator('--service-endpoints',str(tmp_path/'endpoints.json'),executable=combined if initial_local else reduced)
@@ -337,8 +338,10 @@ def test_broker_growth_and_regional_dependencies_keep_one_reference(services):
 
 
 def test_local_network_is_rechecked_after_independent_iam_lookup(emulator,services,tmp_path):
+    binary=os.environ.get('AWS_MOCK_MSK_EC2_BINARY')
+    if not binary:pytest.skip('Set AWS_MOCK_MSK_EC2_BINARY to a Kafka/EC2 executable without IAM')
     _,ie,idb=services('iam');iam=client(ie,'iam')
-    _,endpoint,kd=emulator('--service-endpoints',str(tmp_path/'endpoints.json'),executable=os.environ['AWS_MOCK_MSK_EC2_BINARY'])
+    _,endpoint,kd=emulator('--service-endpoints',str(tmp_path/'endpoints.json'),executable=binary)
     api=client(endpoint,'kafka');ec2=client(endpoint,'ec2');subnets,sg=network(ec2)
     with intercepted(services,tmp_path,'AcquireMskServiceRole','delay','iam') as (accepted,release),ThreadPoolExecutor() as pool:
         future=pool.submit(create,api,subnets,sg);assert accepted.wait(10)
@@ -351,8 +354,9 @@ def test_local_network_is_rechecked_after_independent_iam_lookup(emulator,servic
 
 
 def test_upgrade_adds_role_ownership_without_changing_existing_broker_data(services,monkeypatch):
-    current=os.environ['AWS_MOCK_KAFKA_BINARY']
-    previous=os.environ['AWS_MOCK_MSK_PRE_ROLE_BINARY']
+    current=os.environ.get('AWS_MOCK_KAFKA_BINARY')
+    previous=os.environ.get('AWS_MOCK_MSK_PRE_ROLE_BINARY')
+    if not current or not previous:pytest.skip('Set current and pre-role standalone Kafka binaries')
     monkeypatch.setenv('AWS_MOCK_KAFKA_BINARY',previous)
     (_,iam,idb),(kp,api,kd),(_,subnets,sg)=owners(services)
     arn=create(api,subnets,sg);endpoints,_=active(api,arn)

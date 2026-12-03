@@ -5,7 +5,10 @@ import shutil
 import subprocess
 
 import pytest
-from test_discovered_logs import services
+from test_discovered_logs import services, until
+from test_iam_service_linked import delete
+from test_rds_discovered_network import count
+import sqlite3
 from test_discovered_credentials import api as signed_client
 from test_msk_discovered_logs import start
 from test_msk_iam import LocalCredentials, oauth_config
@@ -39,6 +42,13 @@ output "client_credentials" {
     run('init','-lockfile=readonly');run('apply','-auto-approve',*variables)
     values=output();arn=values['cluster_arn'];kafka=client(endpoint,'kafka')
     endpoints,_=active(kafka,arn);assert set(endpoints['BootstrapBrokerStringSaslIam'].split(','))==set(values['bootstrap_brokers_sasl_iam'].split(','))
+    iam=client(owners['iam'][1],'iam');role=iam.get_role(RoleName='AWSServiceRoleForKafka')['Role']
+    assert values['service_role_arn']==role['Arn']
+    result=delete(iam,'AWSServiceRoleForKafka')[1]
+    assert result['Status']=='FAILED' and result['Reason']['RoleUsageList']==[{'Region':'us-east-1','Resources':[arn]}]
+    with sqlite3.connect(database) as db:
+        assert not db.execute("SELECT 1 FROM sqlite_master WHERE name IN ('iam_resources','ec2_resources')").fetchone()
+
     issued=values['client_credentials'];user=LocalCredentials(issued['AccessKeyId'],issued['SecretAccessKey'])
     session=signed_client('sts',owners['sts'][1],issued).get_session_token()['Credentials']
     temporary=LocalCredentials(session['AccessKeyId'],session['SecretAccessKey'],session['SessionToken'])
@@ -56,9 +66,13 @@ output "client_credentials" {
     for service,(process,_,_) in owners.items():
         process.kill();process.wait(timeout=15);services(service)
     assert active(kafka,arn)[0]['BootstrapBrokerStringSaslIam']==endpoints['BootstrapBrokerStringSaslIam']
+    assert iam.get_role(RoleName='AWSServiceRoleForKafka')['Role']['RoleId']==role['RoleId']
     kafka_roundtrip(oauth_config(endpoints,database,temporary),'terraform-restart',b'Credentials and broker data persist')
     assert 'No changes' in run('plan','-detailed-exitcode',*variables)
     run('destroy','-auto-approve',*variables)
     assert kafka.list_clusters()['ClusterInfoList']==[]
     assert client(owners['iam'][1],'iam').list_users()['Users']==[]
     assert client(owners['ec2'][1],'ec2').describe_subnets(Filters=[{'Name':'default-for-az','Values':['false']}])['Subnets']==[]
+    until(lambda:count(database,'msk_roles')==0)
+    assert iam.get_role(RoleName='AWSServiceRoleForKafka')['Role']['RoleId']==role['RoleId']
+    assert delete(iam,'AWSServiceRoleForKafka')[1]['Status']=='SUCCEEDED'
