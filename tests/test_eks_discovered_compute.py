@@ -1,5 +1,6 @@
 """Managed Kubernetes workers use an EC2 owner with no EKS/ASG database."""
 import sqlite3
+import pytest
 from test_discovered_logs import services
 from test_eks import runtime, start
 from test_eks_compute import lifecycle
@@ -39,7 +40,6 @@ def independent(runtime,emulator,services,tmp_path):
 
 
 def test_admission_allocation_and_cleanup_checkpoints_recover(runtime,emulator,services,tmp_path):
-    import json
     import os
     from test_eks import client, rejects, wait
     from test_eks_nodegroups import group_wait, eventually
@@ -108,8 +108,6 @@ def test_admission_allocation_and_cleanup_checkpoints_recover(runtime,emulator,s
     api.delete_cluster(name='app');wait(api,'DELETED')
 
 
-import pytest
-
 @pytest.mark.parametrize('action',['AcquireEksCompute','AllocateEksWorker','ReleaseEksCompute'])
 def test_lost_owner_replies_recover_without_resource_leaks(runtime,emulator,services,tmp_path,action):
     from concurrent.futures import ThreadPoolExecutor
@@ -130,7 +128,8 @@ def test_lost_owner_replies_recover_without_resource_leaks(runtime,emulator,serv
             assert accepted.wait(20)
             if action!='AcquireEksCompute':
                 group=api.describe_nodegroup(clusterName='app',nodegroupName='workers')['nodegroup']
-                api.tag_resource(resourceArn=group['nodegroupArn'],tags={'during-owner-call':'preserved'})
+                resource=group['nodegroupArn'] if action=='AllocateEksWorker' else api.describe_cluster(name='app')['cluster']['arn']
+                api.tag_resource(resourceArn=resource,tags={'during-owner-call':'preserved'})
             else:assert api.list_nodegroups(clusterName='app')['nodegroups']==[]
             allocated=[i['InstanceId'] for r in ec2.describe_instances()['Reservations'] for i in r['Instances']]
             process.kill();process.wait(timeout=15);release.set()
