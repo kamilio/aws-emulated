@@ -1,3 +1,4 @@
+mod acl;
 mod chunked;
 pub mod cloudfront;
 mod control;
@@ -263,6 +264,7 @@ fn dispatch(
                 &location
             };
             let mut configuration = json!({"identity":uuid::Uuid::new_v4().to_string(), "kms_source":encryption::owner(&tx)?});
+            acl::create(&ctx.account, headers, &mut configuration)?;
             if !body.is_empty() {
                 let document = xml(body)?;
                 if document.descendants().any(|n| n.has_tag_name("Tags")) {
@@ -467,16 +469,17 @@ fn bucket_operation(
     .into_iter()
     .find(|name| query.contains_key(*name));
     if let Some(operation) = operation {
-        if operation == "acl" && method == Method::GET {
-            return Ok(xml_response(
-                StatusCode::OK,
-                "AccessControlPolicy",
-                &format!(
-                    "<Owner>{}</Owner><AccessControlList><Grant><Grantee xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xsi:type=\"CanonicalUser\">{}</Grantee><Permission>FULL_CONTROL</Permission></Grant></AccessControlList>",
-                    field("ID", &ctx.account),
-                    field("ID", &ctx.account)
-                ),
-            ));
+        if operation == "acl" {
+            if method == Method::GET {
+                return acl::get(&ctx.account, config);
+            }
+            if method != Method::PUT {
+                return Err(Error::unsupported("S3 bucket ACL method"));
+            }
+            let mut changed = config.clone();
+            changed["acl"] = json!(acl::put(&ctx.account, config, headers, body)?);
+            db.execute("UPDATE s3_buckets SET configuration=?2 WHERE name=?1", params![bucket, changed.to_string()])?;
+            return response(StatusCode::OK, &[], Vec::new());
         }
         if method == Method::GET {
             if let Some(saved) = config[operation].as_str() {
@@ -585,14 +588,7 @@ fn bucket_operation(
                             return Err(Error::unsupported("S3 encryption algorithm"));
                         }
                     }
-                    "ownershipControls" => {
-                        if !matches!(
-                            text(&document, "ObjectOwnership"),
-                            Some("BucketOwnerEnforced" | "BucketOwnerPreferred" | "ObjectWriter")
-                        ) {
-                            return Err(invalid("Invalid object ownership"));
-                        }
-                    }
+                    "ownershipControls" => acl::ownership(&ctx.account, &config, body)?,
                     "publicAccessBlock" => {}
                     _ => return Err(Error::unsupported(&format!("S3 {operation} configuration"))),
                 }
