@@ -25,6 +25,7 @@ impl Drop for Claim<'_> {
 }
 
 pub(super) struct Client<'a> {
+    store: &'a Store,
     http: reqwest::Client,
     services: Option<&'a Discovery>,
     endpoint: &'a str,
@@ -62,29 +63,69 @@ impl Client<'_> {
         target: &str,
         input: &Value,
     ) -> Result<Value, Error> {
-        let response = self
-            .request(b, slot)?
-            .header("content-type", "application/x-amz-json-1.0")
-            .header("x-amz-target", target)
-            .json(input)
-            .timeout(Duration::from_secs(
-                if target == "AWSStepFunctions.StartSyncExecution" {
-                    310
-                } else if target.starts_with("AwsEmulatedKafka.") {
-                    60
-                } else {
-                    5
-                },
-            ))
-            .send()
-            .await
-            .map_err(network)?;
-        let status = response.status();
-        let body: Value = response.json().await.map_err(network)?;
-        if !status.is_success() {
-            return Err(remote(status, &body));
+        let logged = slot == "Target" && target != "AmazonSQS.GetQueueUrl";
+        if logged {
+            logging::record(self.store, b, "TargetInvocationStarted", &json!({}))?;
         }
-        Ok(body)
+        let mut reply = None;
+        let mut request_id = None;
+        let result = async {
+            let response = self
+                .request(b, slot)?
+                .header("content-type", "application/x-amz-json-1.0")
+                .header("x-amz-target", target)
+                .json(input)
+                .timeout(Duration::from_secs(
+                    if target == "AWSStepFunctions.StartSyncExecution" {
+                        310
+                    } else if target.starts_with("AwsEmulatedKafka.") {
+                        60
+                    } else {
+                        5
+                    },
+                ))
+                .send()
+                .await
+                .map_err(network)?;
+            let status = response.status();
+            request_id = response
+                .headers()
+                .get("x-amzn-requestid")
+                .or_else(|| response.headers().get("x-amz-request-id"))
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+            let body: Value = response.json().await.map_err(network)?;
+            reply = Some(body.clone());
+            if !status.is_success() {
+                return Err(remote(status, &body));
+            }
+            if target == "AWSStepFunctions.StartSyncExecution" && body["status"] != "SUCCEEDED" {
+                let mut error =
+                    Error::new("TargetInvocationFailed", "State machine execution failed");
+                error.status = status;
+                return Err(error);
+            }
+            if target == "AWSEvents.PutEvents" && body["FailedEntryCount"].as_u64().unwrap_or(0) > 0
+            {
+                let mut error = Error::new("TargetInvocationFailed", body["Entries"].to_string());
+                error.status = status;
+                return Err(error);
+            }
+            Ok(body)
+        }
+        .await;
+        if logged {
+            logging::invocation(
+                self.store,
+                b,
+                slot,
+                input,
+                reply.as_ref(),
+                request_id.as_deref(),
+                &result,
+            )?;
+        }
+        result
     }
     async fn source(&self, b: &Batch, action: &str, mut input: Value) -> Result<Value, Error> {
         input["SourceARN"] = b.document["config"]["Source"].clone();
@@ -191,6 +232,7 @@ impl Client<'_> {
         let arn = dead_letter(&b.document["config"])
             .ok_or_else(|| invalid("Pipe has no dead-letter queue"))?;
         let mut target = b.clone();
+        target.document.as_object_mut().unwrap().remove("execution");
         target.document["config"]["Target"] = json!(arn);
         target.document["config"]["TargetParameters"] = json!({});
         target.document["bindings"]["Target"] = b.document["bindings"]["DeadLetter"].clone();
@@ -204,157 +246,144 @@ impl Client<'_> {
         asynchronous: bool,
     ) -> Result<Value, Error> {
         let arn = required(&b.document["config"], slot)?;
-        let mut url = self.endpoint(b, slot)?;
-        url.set_path(&format!(
-            "/2015-03-31/functions/{}/invocations",
-            percent_encoding::utf8_percent_encode(arn, percent_encoding::NON_ALPHANUMERIC)
-        ));
-        let mut request = self.request(b, slot)?.build().map_err(network)?;
-        *request.url_mut() = url;
-        let response = self
-            .http
-            .execute({
-                *request.body_mut() = Some(payload.into());
-                request
-                    .headers_mut()
-                    .insert("content-type", "application/json".parse().unwrap());
-                request.headers_mut().insert(
-                    "x-amz-invocation-type",
-                    if asynchronous {
-                        "Event"
-                    } else {
-                        "RequestResponse"
-                    }
-                    .parse()
-                    .unwrap(),
-                );
-                *request.timeout_mut() = Some(Duration::from_secs(910));
-                request
-            })
-            .await
-            .map_err(network)?;
-        let status = response.status();
-        let failed = response.headers().contains_key("x-amz-function-error");
-        let body = response.bytes().await.map_err(network)?;
-        if !status.is_success() {
-            return Err(remote(
-                status,
-                &serde_json::from_slice(&body).unwrap_or(json!({})),
-            ));
-        }
-        if failed {
-            return Err(Error::new(
-                "TargetInvocationFailed",
-                "Lambda returned FunctionError",
-            ));
-        }
-        if body.is_empty() {
-            Ok(Value::Null)
+        let invocation = if asynchronous {
+            "Event"
         } else {
-            Ok(serde_json::from_slice(&body)
-                .unwrap_or_else(|_| json!(String::from_utf8_lossy(&body))))
+            "RequestResponse"
+        };
+        let input = json!({"FunctionName":arn,"InvocationType":invocation,"Payload":payload});
+        logging::record(
+            self.store,
+            b,
+            &format!("{slot}InvocationStarted"),
+            &json!({}),
+        )?;
+        let mut reply = None;
+        let mut request_id = None;
+        let result = async {
+            let mut url = self.endpoint(b, slot)?;
+            url.set_path(&format!(
+                "/2015-03-31/functions/{}/invocations",
+                percent_encoding::utf8_percent_encode(arn, percent_encoding::NON_ALPHANUMERIC)
+            ));
+            let mut request = self.request(b, slot)?.build().map_err(network)?;
+            *request.url_mut() = url;
+            *request.body_mut() = Some(payload.into());
+            request
+                .headers_mut()
+                .insert("content-type", "application/json".parse().unwrap());
+            request
+                .headers_mut()
+                .insert("x-amz-invocation-type", invocation.parse().unwrap());
+            *request.timeout_mut() = Some(Duration::from_secs(910));
+            let response = self.http.execute(request).await.map_err(network)?;
+            let status = response.status();
+            request_id = response
+                .headers()
+                .get("x-amzn-requestid")
+                .or_else(|| response.headers().get("x-amz-request-id"))
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+            let failed = response.headers().contains_key("x-amz-function-error");
+            let body = response.bytes().await.map_err(network)?;
+            let value = if body.is_empty() {
+                Value::Null
+            } else {
+                serde_json::from_slice(&body)
+                    .unwrap_or_else(|_| json!(String::from_utf8_lossy(&body)))
+            };
+            reply = Some(value.clone());
+            if !status.is_success() {
+                return Err(remote(status, &value));
+            }
+            if failed {
+                let mut error =
+                    Error::new("TargetInvocationFailed", "Lambda returned FunctionError");
+                error.status = status;
+                return Err(error);
+            }
+            Ok(value)
         }
+        .await;
+        logging::invocation(
+            self.store,
+            b,
+            slot,
+            &input,
+            reply.as_ref(),
+            request_id.as_deref(),
+            &result,
+        )?;
+        result
     }
     pub(super) async fn target(&self, b: &Batch, event: &Value) -> Result<(), Error> {
         let config = &b.document["config"];
         let arn = required(config, "Target")?;
         let params = &config["TargetParameters"];
+        logging::record(self.store, b, "TargetTransformationStarted", &json!({}))?;
         let payload = transform::input(
             params,
             event,
             b.document["started"].as_f64().unwrap_or_else(now),
         );
-        match service(&b.ctx, arn)? {
-            "sqs" => {
-                let url=self.json(b,"Target","AmazonSQS.GetQueueUrl",&json!({"QueueName":arn.rsplit(':').next().unwrap(),"QueueOwnerAWSAccountId":b.ctx.account})).await?;
-                let mut input = json!({"QueueUrl":url["QueueUrl"],"MessageBody":payload});
-                for key in ["MessageGroupId", "MessageDeduplicationId"] {
-                    if let Some(v) = params["SqsQueueParameters"].get(key) {
-                        input[key] = transform::dynamic(v, event)?;
+        let transformed=async {
+            Ok::<_,Error>(match service(&b.ctx,arn)? {
+                "sqs"=>{
+                    let url=self.json(b,"Target","AmazonSQS.GetQueueUrl",&json!({"QueueName":arn.rsplit(':').next().unwrap(),"QueueOwnerAWSAccountId":b.ctx.account})).await?;
+                    let mut input=json!({"QueueUrl":url["QueueUrl"],"MessageBody":payload});
+                    for key in ["MessageGroupId","MessageDeduplicationId"] {
+                        if let Some(v)=params["SqsQueueParameters"].get(key) { input[key]=transform::dynamic(v,event)?; }
                     }
+                    ("AmazonSQS.SendMessage",input)
                 }
-                self.json(b, "Target", "AmazonSQS.SendMessage", &input)
-                    .await?;
-            }
-            "sns" => {
-                self.json(
-                    b,
-                    "Target",
-                    "AwsEmulatedSns.PublishServiceEvent",
-                    &json!({"TopicArn":arn,"Message":payload,"ChainDepth":0}),
-                )
-                .await?;
-            }
-            "lambda" => {
-                self.lambda(
-                    b,
-                    "Target",
-                    payload,
-                    params["LambdaFunctionParameters"]["InvocationType"] == "FIRE_AND_FORGET",
-                )
-                .await?;
-            }
-            "states" => {
-                let sync = params["StepFunctionStateMachineParameters"]["InvocationType"]
-                    == "REQUEST_RESPONSE";
-                let result = self
-                    .json(
-                        b,
-                        "Target",
-                        if sync {
-                            "AWSStepFunctions.StartSyncExecution"
-                        } else {
-                            "AWSStepFunctions.StartExecution"
-                        },
-                        &json!({"stateMachineArn":arn,"input":payload}),
-                    )
-                    .await?;
-                if sync && result["status"] != "SUCCEEDED" {
-                    return Err(Error::new(
-                        "TargetInvocationFailed",
-                        "State machine execution failed",
-                    ));
+                "sns"=>("AwsEmulatedSns.PublishServiceEvent",json!({"TopicArn":arn,"Message":payload,"ChainDepth":0})),
+                "lambda"=>("lambda",Value::Null),
+                "states"=>(if params["StepFunctionStateMachineParameters"]["InvocationType"]=="REQUEST_RESPONSE" { "AWSStepFunctions.StartSyncExecution" } else { "AWSStepFunctions.StartExecution" },json!({"stateMachineArn":arn,"input":payload})),
+                "kinesis"=>{
+                    let key=transform::dynamic(&params["KinesisStreamParameters"]["PartitionKey"],event)?;
+                    ("Kinesis_20131202.PutRecord",json!({"StreamARN":arn,"PartitionKey":key,"Data":STANDARD.encode(&payload)}))
                 }
-            }
-            "kinesis" => {
-                let key =
-                    transform::dynamic(&params["KinesisStreamParameters"]["PartitionKey"], event)?;
-                self.json(
-                    b,
-                    "Target",
-                    "Kinesis_20131202.PutRecord",
-                    &json!({"StreamARN":arn,"PartitionKey":key,"Data":STANDARD.encode(payload)}),
-                )
-                .await?;
-            }
-            "events" => {
-                let mut entry = json!({"EventBusName":arn,"Detail":payload,"Source":"aws.pipes","DetailType":"PipeEvent"});
-                for key in ["Source", "DetailType"] {
-                    if let Some(v) = params["EventBridgeEventBusParameters"].get(key) {
-                        entry[key] = transform::dynamic(v, event)?;
+                "events"=>{
+                    let mut entry=json!({"EventBusName":arn,"Detail":payload,"Source":"aws.pipes","DetailType":"PipeEvent"});
+                    for key in ["Source","DetailType"] {
+                        if let Some(v)=params["EventBridgeEventBusParameters"].get(key) { entry[key]=transform::dynamic(v,event)?; }
                     }
-                }
-                for key in ["Resources", "Time"] {
-                    if let Some(v) = params["EventBridgeEventBusParameters"].get(key) {
-                        entry[key] = v.clone();
+                    for key in ["Resources","Time"] {
+                        if let Some(v)=params["EventBridgeEventBusParameters"].get(key) { entry[key]=v.clone(); }
                     }
+                    ("AWSEvents.PutEvents",json!({"Entries":[entry]}))
                 }
-                let result = self
-                    .json(
-                        b,
-                        "Target",
-                        "AWSEvents.PutEvents",
-                        &json!({"Entries":[entry]}),
-                    )
-                    .await?;
-                if result["FailedEntryCount"].as_u64().unwrap_or(0) > 0 {
-                    return Err(Error::new(
-                        "TargetInvocationFailed",
-                        result["Entries"].to_string(),
-                    ));
-                }
+                _=>return Err(invalid("Unsupported target")),
+            })
+        }.await;
+        let (action, input) = match transformed {
+            Ok(v) => v,
+            Err(error) => {
+                logging::record(
+                    self.store,
+                    b,
+                    "TargetTransformationFailed",
+                    &logging::failure(&error, service(&b.ctx, arn)?),
+                )?;
+                return Err(error);
             }
-            _ => return Err(invalid("Unsupported target")),
+        };
+        logging::record(
+            self.store,
+            b,
+            "TargetTransformationSucceeded",
+            &json!({"payload":payload}),
+        )?;
+        if action == "lambda" {
+            self.lambda(
+                b,
+                "Target",
+                payload,
+                params["LambdaFunctionParameters"]["InvocationType"] == "FIRE_AND_FORGET",
+            )
+            .await?;
+        } else {
+            self.json(b, "Target", action, &input).await?;
         }
         Ok(())
     }
@@ -525,6 +554,24 @@ async fn run(store: &Store, client: &Client<'_>, b: &mut Batch) -> Result<(), Er
         let result=client.source(b,"ReceiveLambdaMessages",json!({"Bytes":(6*1024*1024usize).saturating_sub(bytes),"MaxNumberOfMessages":(batch-messages.len()).min(10),"VisibilityTimeout":window as u64+30})).await?;
         full = result["Full"] == true;
         let received = result["Messages"].as_array().cloned().unwrap_or_default();
+        if messages.is_empty() {
+            let revision: Option<f64> = store
+                .lock()?
+                .query_row(
+                    "SELECT json_extract(document,'$.LastModifiedTime') FROM pipes WHERE id=?1",
+                    [&b.pipe],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if revision != config["LastModifiedTime"].as_f64() {
+                // No batch has been admitted yet. Return these receipts before
+                // retrying under the new target/filter/logging configuration.
+                b.document["messages"] = receipts(&received);
+                b.document["release"] = json!(true);
+                save(store, b)?;
+                return release(store, client, b).await;
+            }
+        }
         let empty = received.is_empty();
         for m in received {
             let event =
@@ -566,6 +613,7 @@ async fn run(store: &Store, client: &Client<'_>, b: &mut Batch) -> Result<(), Er
         .iter()
         .map(|m| crate::sqs_event::record(m, config["Source"].as_str().unwrap(), &b.ctx.region))
         .collect();
+    logging::begin(store, b, &json!(events))?;
     let outcome = {
         let heartbeat = b.clone();
         let send = deliver(store, client, b, &events);
@@ -582,10 +630,21 @@ async fn run(store: &Store, client: &Client<'_>, b: &mut Batch) -> Result<(), Er
         }
     };
     if let Err(error) = outcome {
+        logging::record(
+            store,
+            b,
+            if b.document["partial"] == true {
+                "ExecutionPartiallyFailed"
+            } else {
+                "ExecutionFailed"
+            },
+            &logging::failure(&error, "pipes"),
+        )?;
         b.document["release"] = json!(true);
         save(store, b)?;
         return Err(error);
     }
+    logging::record(store, b, "ExecutionSucceeded", &json!({}))?;
     let ids: Vec<_> = messages.iter().map(|m| m["MessageId"].clone()).collect();
     done(store, b, &ids)?;
     settle_done(store, client, b).await?;
@@ -606,18 +665,42 @@ pub(super) async fn payloads(
     let config = &b.document["config"];
     let target = service(&b.ctx, required(config, "Target")?)?;
     if config["Enrichment"].as_str().is_some_and(|s| !s.is_empty()) {
-        let v = client
-            .lambda(
-                b,
-                "Enrichment",
-                transform::input(
-                    &config["EnrichmentParameters"],
-                    &json!(events),
-                    b.document["started"].as_f64().unwrap(),
-                ),
-                false,
-            )
-            .await?;
+        logging::record(client.store, b, "EnrichmentStageEntered", &json!({}))?;
+        logging::record(
+            client.store,
+            b,
+            "EnrichmentTransformationStarted",
+            &json!({}),
+        )?;
+        let payload = transform::input(
+            &config["EnrichmentParameters"],
+            &json!(events),
+            b.document["started"].as_f64().unwrap(),
+        );
+        logging::record(
+            client.store,
+            b,
+            "EnrichmentTransformationSucceeded",
+            &json!({"payload":payload}),
+        )?;
+        let v = match client.lambda(b, "Enrichment", payload, false).await {
+            Ok(v) => v,
+            Err(error) => {
+                logging::record(
+                    client.store,
+                    b,
+                    "EnrichmentStageFailed",
+                    &logging::failure(&error, "lambda"),
+                )?;
+                return Err(error);
+            }
+        };
+        logging::record(
+            client.store,
+            b,
+            "EnrichmentStageSucceeded",
+            &json!({"payload":v.to_string()}),
+        )?;
         if v.is_null()
             || v.as_str() == Some("")
             || v.as_array().is_some_and(Vec::is_empty)
@@ -655,16 +738,42 @@ async fn deliver(
 ) -> Result<(), Error> {
     let batched = batched(&b.document["config"]);
     let events = payloads(client, b, events).await?;
-    for event in events {
-        if !active(store, b)? {
-            return Err(Error::new("PipeStopped", "Pipe stopped during delivery"));
+    if events.is_empty() {
+        logging::record(store, b, "TargetStageSkipped", &json!({}))?;
+        return Ok(());
+    }
+    logging::record(store, b, "TargetStageEntered", &json!({}))?;
+    for (completed, event) in events.iter().enumerate() {
+        let result = if !active(store, b)? {
+            Err(Error::new("PipeStopped", "Pipe stopped during delivery"))
+        } else {
+            client.target(b, event).await
+        };
+        if let Err(error) = result {
+            b.document["partial"] = json!(completed > 0);
+            logging::record(
+                store,
+                b,
+                if b.document["partial"] == true {
+                    "TargetStagePartiallyFailed"
+                } else {
+                    "TargetStageFailed"
+                },
+                &logging::failure(&error, "pipes"),
+            )?;
+            return Err(error);
         }
-        client.target(b, &event).await?;
         if !batched {
             done(store, b, &[event["messageId"].clone()])?;
             settle_done(store, client, b).await?;
         }
     }
+    logging::record(
+        store,
+        b,
+        "TargetStageSucceeded",
+        &json!({"payload":json!(events).to_string()}),
+    )?;
     Ok(())
 }
 /// Process unclaimed due batches once. Concurrent ticks never own the same pipe.
@@ -675,6 +784,7 @@ pub async fn tick(
     services: Option<&Discovery>,
 ) -> Result<usize, Error> {
     let client = Client {
+        store,
         http: reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
@@ -786,6 +896,21 @@ pub fn worker(
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_millis(100));
         let mut running = tokio::task::JoinSet::new();
+        let logs_store = store.clone();
+        let logs_services = services.clone();
+        running.spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_millis(200));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                let Some(store) = logs_store.upgrade() else {
+                    return Ok(0);
+                };
+                if let Err(error) = super::logging::deliver(&store, logs_services.as_ref()).await {
+                    tracing::warn!(%error,"Pipes log delivery will retry");
+                }
+            }
+        });
         loop {
             tokio::select! {
                 _=interval.tick()=>{

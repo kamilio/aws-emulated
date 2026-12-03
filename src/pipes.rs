@@ -1,6 +1,7 @@
 //! EventBridge Pipes with durable SQS consumption and independent target services.
 mod control;
 mod delivery;
+mod logging;
 mod streams;
 mod transform;
 use crate::{Context, Error, Store};
@@ -10,6 +11,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 pub use delivery::{tick, worker};
+pub use logging::deliver as deliver_logs;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 

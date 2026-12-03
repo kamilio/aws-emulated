@@ -53,7 +53,25 @@ impl Store {
             CREATE TABLE IF NOT EXISTS pipe_batches(id TEXT PRIMARY KEY,pipe TEXT NOT NULL UNIQUE,
             account TEXT NOT NULL,region TEXT NOT NULL,document TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS pipe_stream_shards(pipe TEXT NOT NULL REFERENCES pipes(id) ON DELETE CASCADE,
-            shard TEXT NOT NULL,document TEXT NOT NULL,PRIMARY KEY(pipe,shard));")?;
+            shard TEXT NOT NULL,document TEXT NOT NULL,PRIMARY KEY(pipe,shard));
+            CREATE TABLE IF NOT EXISTS pipe_log_events(id INTEGER PRIMARY KEY AUTOINCREMENT,
+            account TEXT NOT NULL,region TEXT NOT NULL,log_group TEXT NOT NULL,log_stream TEXT NOT NULL,
+            remote INTEGER NOT NULL,automatic INTEGER NOT NULL,event TEXT NOT NULL,
+            attempts INTEGER NOT NULL DEFAULT 0,available REAL NOT NULL DEFAULT 0);
+            CREATE INDEX IF NOT EXISTS pipe_log_stream ON pipe_log_events(account,region,log_group,log_stream,id);")?;
+        #[cfg(feature = "pipes")]
+        {
+            let tx = connection.unchecked_transaction()?;
+            let owner = if cfg!(feature = "logs") {
+                "local"
+            } else {
+                "remote"
+            };
+            tx.execute("UPDATE pipes SET bindings=json_set(bindings,'$.Logs',?1) WHERE json_type(bindings,'$.Logs') IS NULL",[owner])?;
+            tx.execute("UPDATE pipe_batches SET document=json_set(document,'$.bindings.Logs',?1) WHERE json_type(document,'$.bindings.Logs') IS NULL",[owner])?;
+            tx.execute("UPDATE pipe_stream_shards SET document=json_set(document,'$.pending.bindings.Logs',?1) WHERE json_type(document,'$.pending')='object' AND json_type(document,'$.pending.bindings.Logs') IS NULL",[owner])?;
+            tx.commit()?;
+        }
         #[cfg(any(feature="kinesis",feature="dynamodb"))]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS stream_source_pins(reader TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,arn TEXT NOT NULL,request TEXT NOT NULL,snapshot TEXT);")?;
         #[cfg(feature = "appconfigdata")]

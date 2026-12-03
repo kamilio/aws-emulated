@@ -306,10 +306,35 @@ fn validate(ctx: &Context, v: &Value) -> Result<(), Error> {
     if let Some(v) = v.get("Tags") {
         tags(v)?;
     }
-    for key in ["LogConfiguration", "KmsKeyIdentifier"] {
-        if v.get(key).is_some() {
-            return Err(invalid(format!("{key} is not implemented for Pipes")));
+    if let Some(log) = v.get("LogConfiguration") {
+        fields(
+            log,
+            &[
+                "Level",
+                "IncludeExecutionData",
+                "CloudwatchLogsLogDestination",
+            ],
+        )?;
+        if log
+            .get("Level")
+            .is_some_and(|v| !matches!(v.as_str(), Some("OFF" | "ERROR" | "INFO" | "TRACE")))
+        {
+            return Err(invalid("Invalid Pipes log level"));
         }
+        if log.get("IncludeExecutionData").is_some_and(|v| {
+            v.as_array()
+                .is_none_or(|v| v.len() > 1 || v.iter().any(|v| v != "ALL"))
+        }) {
+            return Err(invalid("IncludeExecutionData must be empty or contain ALL"));
+        }
+        if let Some(destination) = log.get("CloudwatchLogsLogDestination") {
+            fields(destination, &["LogGroupArn"])?;
+            required(destination, "LogGroupArn")?;
+        }
+        logging::destination(ctx, v)?;
+    }
+    if v.get("KmsKeyIdentifier").is_some() {
+        return Err(invalid("KmsKeyIdentifier is not implemented for Pipes"));
     }
     Ok(())
 }
@@ -323,6 +348,28 @@ fn template(v: &Value) -> Result<(), Error> {
 }
 fn bindings(ctx: &Context, v: &Value, old: Option<(&Value, &Value)>) -> Result<Value, Error> {
     let mut b = json!({});
+    let destination = logging::destination(ctx, v)?;
+    b["Logs"] = if let Some((_, bindings)) = old.filter(|(previous, _)| {
+        logging::destination(ctx, previous)
+            .ok()
+            .flatten()
+            .map(|(group, _)| group)
+            == destination.as_ref().map(|(group, _)| group.clone())
+    }) {
+        bindings.get("Logs").cloned().unwrap_or_else(|| {
+            json!(if !ctx.endpoint.is_empty() && cfg!(feature = "logs") {
+                "local"
+            } else {
+                "remote"
+            })
+        })
+    } else {
+        json!(if !ctx.endpoint.is_empty() && cfg!(feature = "logs") {
+            "local"
+        } else {
+            "remote"
+        })
+    };
     for key in ["Source", "Target", "Enrichment"] {
         if let Some(arn) = v[key].as_str().filter(|s| !s.is_empty()) {
             b[key] = if let Some((_, bindings)) = old.filter(|(old, _)| old[key] == v[key]) {

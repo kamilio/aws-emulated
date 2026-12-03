@@ -398,25 +398,69 @@ async fn shard_tick(
         save(store, driver, shard, doc)?;
         discard(store, client, &b, shard, doc, &mut selected).await?;
     }
-    if !selected.is_empty() && batched(&config) {
-        let events: Vec<_> = selected.iter().map(|(_, _, event)| event.clone()).collect();
+    if selected.is_empty() {
+        finish(doc);
+        return save(store, driver, shard, doc);
+    }
+    let events: Vec<_> = selected.iter().map(|(_, _, event)| event.clone()).collect();
+    logging::begin(store, &mut b, &json!(events))?;
+    if batched(&config) {
         let delivered = match payloads(client, &b, &events).await {
             Err(error) => Err(error),
             Ok(payloads) => {
+                logging::record(
+                    store,
+                    &b,
+                    if payloads.is_empty() {
+                        "TargetStageSkipped"
+                    } else {
+                        "TargetStageEntered"
+                    },
+                    &json!({}),
+                )?;
                 let mut result = Ok(());
-                for value in payloads {
+                for value in &payloads {
                     if !active(store, driver)? {
                         return Ok(());
                     }
-                    if let Err(error) = client.target(&b, &value).await {
+                    if let Err(error) = client.target(&b, value).await {
+                        logging::record(
+                            store,
+                            &b,
+                            if b.document["partial"] == true {
+                                "TargetStagePartiallyFailed"
+                            } else {
+                                "TargetStageFailed"
+                            },
+                            &logging::failure(&error, "pipes"),
+                        )?;
                         result = Err(error);
                         break;
                     }
+                    b.document["partial"] = json!(true);
+                }
+                if result.is_ok() && !payloads.is_empty() {
+                    logging::record(
+                        store,
+                        &b,
+                        "TargetStageSucceeded",
+                        &json!({"payload":json!(payloads).to_string()}),
+                    )?;
                 }
                 result
             }
         };
         if let Err(error) = delivered {
+            logging::record(
+                store,
+                &b,
+                if b.document["partial"] == true {
+                    "ExecutionPartiallyFailed"
+                } else {
+                    "ExecutionFailed"
+                },
+                &logging::failure(&error, "pipes"),
+            )?;
             failed(
                 store,
                 &b,
@@ -428,20 +472,36 @@ async fn shard_tick(
             return Err(error);
         }
     } else {
+        logging::record(store, &b, "TargetStageEntered", &json!({}))?;
         for (seq, _, value) in &selected {
             if !active(store, driver)? {
                 return Ok(());
             }
             if let Err(error) = client.target(&b, value).await {
+                for kind in if b.document["partial"] == true {
+                    ["TargetStagePartiallyFailed", "ExecutionPartiallyFailed"]
+                } else {
+                    ["TargetStageFailed", "ExecutionFailed"]
+                } {
+                    logging::record(store, &b, kind, &logging::failure(&error, "pipes"))?;
+                }
                 failed(store, &b, shard, doc, &[*seq], false)?;
                 return Err(error);
             }
+            b.document["partial"] = json!(true);
             advance(doc, *seq);
             doc["pending"]["attempts"] = json!(0);
             doc["pending"]["retry_at"] = json!(0);
             save(store, driver, shard, doc)?;
         }
+        logging::record(
+            store,
+            &b,
+            "TargetStageSucceeded",
+            &json!({"payload":json!(events).to_string()}),
+        )?;
     }
+    logging::record(store, &b, "ExecutionSucceeded", &json!({}))?;
     finish(doc);
     save(store, driver, shard, doc)
 }

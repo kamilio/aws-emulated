@@ -28,6 +28,20 @@ async fn embedded_pipes_use_independent_queues_and_release_their_store() {
     let source = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let publication = root.join("endpoints.json");
     std::fs::write(&publication, json!({"services":{"sqs":sqs}}).to_string()).unwrap();
+    #[cfg(feature = "logs")]
+    let (logs, logs_server) = {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let router = aws_mock::logs::router(root.join("logs.sqlite")).unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        std::fs::write(
+            &publication,
+            json!({"services":{"sqs":sqs,"logs":endpoint}}).to_string(),
+        )
+        .unwrap();
+        (endpoint, server)
+    };
+
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
     let from = rpc(
         &client,
@@ -94,6 +108,39 @@ async fn embedded_pipes_use_independent_queues_and_release_their_store() {
             tokio::time::sleep(std::time::Duration::from_millis(30)).await;
         }
         assert!(received, "embedded pipe did not deliver");
+        #[cfg(feature = "logs")]
+        {
+            let mut completed = false;
+            for _ in 0..100 {
+                let response = client
+                    .post(&logs)
+                    .header("x-amz-target", "Logs_20140328.FilterLogEvents")
+                    .json(&json!({"logGroupName":"/aws/vendedlogs/pipes/embedded"}))
+                    .send()
+                    .await
+                    .unwrap();
+                if response.status().is_success() {
+                    let document: Value = response.json().await.unwrap();
+                    let count = document["events"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .filter(|event| {
+                            serde_json::from_str::<Value>(event["message"].as_str().unwrap())
+                                .unwrap()["messageType"]
+                                == "ExecutionSucceeded"
+                        })
+                        .count();
+                    if count >= if restart { 2 } else { 1 } {
+                        completed = true;
+                        break;
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            assert!(completed, "embedded Pipes log worker did not deliver");
+        }
+
         server.abort();
         let _ = server.await;
         let mut released = false;
@@ -106,6 +153,11 @@ async fn embedded_pipes_use_independent_queues_and_release_their_store() {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         assert!(released, "Pipes worker retained the store");
+    }
+    #[cfg(feature = "logs")]
+    {
+        logs_server.abort();
+        let _ = logs_server.await;
     }
     source.abort();
     let _ = source.await;
