@@ -23,6 +23,15 @@ pub fn web_identity_provider(store: &Store, ctx: &Context, input: &Value) -> Res
     oidc::handle(&db, ctx, "GetWebIdentityProvider", input)
 }
 
+/// Private IPC returns policy inputs for one stable identity, never credentials.
+pub fn function_url_policies(store: &Store, ctx: &Context, input: &Value) -> Result<Value, Error> {
+    let id = required(input, "IdentityId")?;
+    if id.len() > 128 || !id.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return Err(invalid("Invalid IAM identity ID"));
+    }
+    crate::lambda_url_identity::snapshot(&*store.lock()?, ctx, id)
+}
+
 /// Handle an IAM Query action. Input retains the form field names sent by AWS clients.
 pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
     let mut db = store.lock()?;

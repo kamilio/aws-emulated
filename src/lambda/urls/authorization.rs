@@ -8,7 +8,7 @@ pub(super) fn authorize(
     name: &str,
     qualifier: &str,
     auth_type: &str,
-    caller: Option<&Context>,
+    caller: Option<&(Context, Value)>,
     source_ip: IpAddr,
 ) -> Result<(), Error> {
     if auth_type == "AWS_IAM" && caller.is_none() {
@@ -51,24 +51,10 @@ pub(super) fn authorize(
     let mut root = false;
     let mut identity_exists = false;
     let mut federation = false;
-    if let Some(caller) = caller {
+    if let Some((caller, evidence)) = caller {
         let identity = caller.identity.as_ref().ok_or_else(http::forbidden)?;
         principal_arn = required(identity, "Arn")?.into();
-        let has_credentials = table(db, "local_credentials")?;
-        let stored: Option<String> = if has_credentials {
-            db.query_row(
-                "SELECT document FROM local_credentials WHERE id=?1",
-                [&caller.access_key],
-                |r| r.get(0),
-            )
-            .optional()?
-        } else {
-            None
-        };
-        let credential = stored
-            .map(|s| serde_json::from_str::<Value>(&s))
-            .transpose()?
-            .unwrap_or(json!({}));
+        let credential = &evidence["Credential"];
         federation = credential["SessionType"] == "Federation";
         identity_arn = if federation {
             credential["IssuerArn"]
@@ -109,7 +95,7 @@ pub(super) fn authorize(
             }
             .into(),
         );
-        if credential.get("SessionToken").is_some() && !federation {
+        if credential["Temporary"] == true && !federation {
             context.insert("aws:multifactorauthpresent".into(), "false".into());
         }
         if let Some(value) = credential["SourceIdentity"].as_str() {
@@ -125,9 +111,15 @@ pub(super) fn authorize(
                 .next()
                 .expect("principal ID")
         };
-        if let Some(entity) = entity(db, caller, identity_id)? {
+        let snapshot = if let Some(value) = evidence.get("Policies").filter(|v| !v.is_null()) {
+            value.clone()
+        } else {
+            crate::lambda_url_identity::snapshot(db, caller, identity_id)?
+        };
+        if snapshot["Entity"].is_object() {
+            let entity = &snapshot["Entity"];
             identity_exists = true;
-            identity_arn = required(&entity, "Arn")?.into();
+            identity_arn = required(entity, "Arn")?.into();
             if !federation {
                 context.insert("aws:principalarn".into(), identity_arn.clone());
                 if entity.get("UserId").is_some() {
@@ -137,26 +129,14 @@ pub(super) fn authorize(
             if !federation && let Some(username) = entity["UserName"].as_str() {
                 context.insert("aws:username".into(), username.into());
             }
-            collect(db, caller, &entity, &mut identity_policies)?;
-            if let Some(groups) = entity["Groups"].as_array() {
-                for group in groups {
-                    let name = group
-                        .as_str()
-                        .ok_or_else(|| Error::internal("Invalid IAM group"))?;
-                    let value:Option<String>=db.query_row("SELECT document FROM iam_resources WHERE account=?1 AND partition=?2 AND kind='Group' AND name=?3",params![caller.account,caller.partition(),name],|r|r.get(0)).optional()?;
-                    if let Some(value) = value {
-                        collect(
-                            db,
-                            caller,
-                            &serde_json::from_str(&value)?,
-                            &mut identity_policies,
-                        )?;
-                    }
-                }
-            }
-            if let Some(arn) = entity["PermissionsBoundary"]["PermissionsBoundaryArn"].as_str() {
-                boundary = Some(managed(db, caller, arn)?);
-            }
+            identity_policies = snapshot["Policies"]
+                .as_array()
+                .expect("policy snapshot")
+                .clone();
+            boundary = snapshot
+                .get("Boundary")
+                .filter(|value| !value.is_null())
+                .cloned();
             if let Some(tags) = entity["Tags"].as_array() {
                 for tag in tags {
                     if let (Some(key), Some(value)) = (tag["Key"].as_str(), tag["Value"].as_str()) {
@@ -226,7 +206,7 @@ pub(super) fn authorize(
             };
             let mut matched = false;
             for principal in principals {
-                let account_grant = caller.is_some_and(|caller| {
+                let account_grant = caller.is_some_and(|(caller, _)| {
                     principal == caller.account
                         || principal
                             == format!("arn:{}:iam::{}:root", caller.partition(), caller.account)
@@ -252,7 +232,7 @@ pub(super) fn authorize(
                 resource_allow |= matched;
             }
         }
-        let same_account = caller.is_some_and(|caller| caller.account == target.account);
+        let same_account = caller.is_some_and(|(caller, _)| caller.account == target.account);
         let granted = if caller.is_none() {
             resource_allow
         } else if same_account {
@@ -267,64 +247,6 @@ pub(super) fn authorize(
     Ok(())
 }
 
-fn table(db: &Connection, name: &str) -> Result<bool, Error> {
-    Ok(db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
-        [name],
-        |r| r.get(0),
-    )?)
-}
-fn entity(db: &Connection, caller: &Context, id: &str) -> Result<Option<Value>, Error> {
-    if !table(db, "iam_resources")? {
-        return Ok(None);
-    }
-    let value:Option<String>=db.query_row("SELECT document FROM iam_resources WHERE account=?1 AND partition=?2 AND kind IN ('User','Role') AND (json_extract(document,'$.UserId')=?3 OR json_extract(document,'$.RoleId')=?3)",params![caller.account,caller.partition(),id],|r|r.get(0)).optional()?;
-    Ok(value.map(|s| serde_json::from_str(&s)).transpose()?)
-}
-fn managed(db: &Connection, caller: &Context, arn: &str) -> Result<Value, Error> {
-    if let Some(path) = arn.strip_prefix(&format!("arn:{}:iam::aws:policy/", caller.partition())) {
-        return crate::iam_catalog::catalog()
-            .get(path)
-            .and_then(|v| v.get("Document"))
-            .cloned()
-            .ok_or_else(|| Error::unsupported("Unknown AWS managed policy"));
-    }
-    let value:Option<String>=db.query_row("SELECT document FROM iam_resources WHERE account=?1 AND partition=?2 AND kind='Policy' AND json_extract(document,'$.Arn')=?3",params![caller.account,caller.partition(),arn],|r|r.get(0)).optional()?;
-    let value: Value =
-        serde_json::from_str(&value.ok_or_else(|| Error::internal("Missing attached policy"))?)?;
-    let version = required(&value, "DefaultVersionId")?;
-    Ok(serde_json::from_str(required(
-        &value["Versions"][version],
-        "Document",
-    )?)?)
-}
-fn collect(
-    db: &Connection,
-    caller: &Context,
-    entity: &Value,
-    policies: &mut Vec<Value>,
-) -> Result<(), Error> {
-    if let Some(inline) = entity["InlinePolicies"].as_object() {
-        for value in inline.values() {
-            policies.push(serde_json::from_str(
-                value
-                    .as_str()
-                    .ok_or_else(|| Error::internal("Invalid inline policy"))?,
-            )?);
-        }
-    }
-    if let Some(attached) = entity["AttachedPolicies"].as_array() {
-        for arn in attached {
-            policies.push(managed(
-                db,
-                caller,
-                arn.as_str()
-                    .ok_or_else(|| Error::internal("Invalid policy ARN"))?,
-            )?);
-        }
-    }
-    Ok(())
-}
 fn statements(policy: &Value) -> Result<Vec<&Value>, Error> {
     match &policy["Statement"] {
         Value::Array(values) => Ok(values.iter().collect()),

@@ -6,7 +6,6 @@ use std::{
 };
 mod authorization;
 mod http;
-mod signature;
 
 /// Persistent, dedicated HTTP endpoints for buffered Lambda Function URLs.
 pub struct Urls {

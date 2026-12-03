@@ -1899,6 +1899,8 @@ async fn dispatch(
         "AwsEmulatedIam" if matches!(request.action.as_str(), "AcquireEksNodeRole" | "ReleaseEksNodeRole") => aws_mock::iam::eks_node_roles::handle(&app.store, &context, &request.action, &request.input),
         #[cfg(feature = "iam")]
         "AwsEmulatedIam" if request.action == "GetWebIdentityProvider" => aws_mock::iam::web_identity_provider(&app.store, &context, &request.input),
+        #[cfg(feature = "iam")]
+        "AwsEmulatedIam" if request.action == "GetFunctionUrlPolicies" => aws_mock::iam::function_url_policies(&app.store, &context, &request.input),
         #[cfg(feature = "sts")]
         "AwsEmulatedSts" if matches!(request.action.as_str(), "GetEc2InstanceCredentials" | "ReleaseEc2InstanceCredentials") => aws_mock::sts::ec2_credentials(&app.store, &context, &request.action, &request.input, app.services.as_ref()).await,
         #[cfg(feature = "sts")]
@@ -1909,6 +1911,8 @@ async fn dispatch(
         "AwsEmulatedCredentials" if request.action == "VerifyEksToken" => aws_mock::discovery::verify_eks_token(&app.store, &context, &request.input).await,
         #[cfg(any(feature = "iam", feature = "sts"))]
         "AwsEmulatedCredentials" if request.action == "VerifyMskToken" => aws_mock::discovery::verify_msk_token(&app.store, &context, &request.input).await,
+        #[cfg(any(feature = "iam", feature = "sts"))]
+        "AwsEmulatedCredentials" if request.action == "VerifyFunctionUrlRequest" => aws_mock::discovery::verify_function_url_request(&app.store, &context, &request.input).await,
         #[cfg(feature = "sns")]
         "AwsEmulatedSns" if request.action == "PublishServiceEvent" => aws_mock::sns::publish_service_event(&app.store, &context, &request.input),
         #[cfg(feature = "cloudwatch")]

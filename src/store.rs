@@ -763,6 +763,7 @@ impl Store {
                 policy TEXT, revision TEXT,
                 PRIMARY KEY(account,region,name,version)
             );
+            CREATE TABLE IF NOT EXISTS lambda_url_identities(account TEXT NOT NULL,partition TEXT NOT NULL,id TEXT NOT NULL,source TEXT NOT NULL,PRIMARY KEY(account,partition,id));
             CREATE TABLE IF NOT EXISTS lambda_urls (
                 id TEXT PRIMARY KEY,
                 account TEXT NOT NULL,

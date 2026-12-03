@@ -5,7 +5,7 @@ use std::{path::PathBuf, time::Duration};
 mod credentials;
 pub use credentials::resolve as resolve_credential;
 #[cfg(any(feature = "iam", feature = "sts"))]
-pub use credentials::{verify_eks_token,verify_msk_token};
+pub use credentials::{verify_eks_token, verify_function_url_request, verify_msk_token};
 
 #[cfg(any(
     feature = "eks",

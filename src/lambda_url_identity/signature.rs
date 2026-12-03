@@ -1,19 +1,26 @@
-use super::*;
+use crate::{Context, Error, Store};
+use axum::http::{HeaderMap, Method, Uri};
 use hmac::{Hmac, Mac};
+use rusqlite::OptionalExtension;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+#[cfg(feature = "discovery")]
+use std::collections::BTreeSet;
 
 type HmacSha256 = Hmac<Sha256>;
 
 /// Verify a presented SigV4 credential before a URL evaluates its grants.
-pub(super) fn verify(
+pub(crate) async fn verify(
     store: &Store,
     target: &Context,
     method: &Method,
     uri: &Uri,
     headers: &HeaderMap,
-    body: &[u8],
-) -> Result<Option<Context>, Error> {
-    let denied = http::forbidden;
+    hash: &str,
+    #[cfg(feature = "discovery")] services: Option<&crate::discovery::Discovery>,
+) -> Result<Option<(Context, Value)>, Error> {
+    let denied = super::denied;
     let query: Vec<_> = uri
         .query()
         .unwrap_or_default()
@@ -159,7 +166,9 @@ pub(super) fn verify(
         canonical_headers.push_str(&format!("{name}:{}\n", values.join(",")));
     }
     // The URL is plain HTTP: authenticate its body even when the caller supplies a hash.
-    let hash = format!("{:x}", Sha256::digest(body));
+    if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(denied());
+    }
     if let Some(supplied) = one_header(headers, "x-amz-content-sha256")?
         && supplied != hash
     {
@@ -182,6 +191,65 @@ pub(super) fn verify(
             None
         }
     };
+    #[cfg(feature = "discovery")]
+    if stored.is_none()
+        && let Some(services) = services
+    {
+        let owner = if key.starts_with("AKIA") {
+            Some("iam")
+        } else if key.starts_with("ASIA") {
+            Some("sts")
+        } else {
+            None
+        };
+        if let Some(owner) = owner {
+            let mut selected = names.iter().copied().collect::<BTreeSet<_>>();
+            selected.extend(["x-amz-security-token", "x-amz-content-sha256"]);
+            if header_signed {
+                selected.insert("authorization");
+            }
+            let mut values = Vec::new();
+            for name in selected {
+                for value in headers.get_all(name) {
+                    values.push((name, value.to_str().map_err(|_| denied())?));
+                }
+            }
+            let evidence=services.json(target,owner,"AwsEmulatedCredentials.VerifyFunctionUrlRequest",
+                &json!({"Method":method.as_str(),"Uri":uri.to_string(),"Headers":values,"PayloadHash":hash})).await.map_err(|_|denied())?;
+            let identity = &evidence["Identity"];
+            let account = identity["Account"]
+                .as_str()
+                .filter(|v| v.len() == 12 && v.bytes().all(|b| b.is_ascii_digit()))
+                .ok_or_else(denied)?;
+            let expiration = evidence["Expiration"].as_f64().ok_or_else(denied)?;
+            if evidence["AccessKeyId"] != key
+                || !evidence["Credential"].is_object()
+                || identity["UserId"].as_str().is_none()
+                || identity["Arn"]
+                    .as_str()
+                    .is_none_or(|v| !v.starts_with(&format!("arn:{}:", target.partition())))
+                || !expiration.is_finite()
+                || expiration > (signed_at.timestamp() + expires) as f64
+                || expiration <= chrono::Utc::now().timestamp_millis() as f64 / 1000.0
+            {
+                return Err(denied());
+            }
+            store.lock()?.execute(
+                "INSERT OR IGNORE INTO discovered_credentials(id) VALUES(?1)",
+                [key],
+            )?;
+            return Ok(Some((
+                Context {
+                    account: account.into(),
+                    region: target.region.clone(),
+                    endpoint: target.endpoint.clone(),
+                    identity: Some(identity.clone()),
+                    access_key: key.into(),
+                },
+                evidence,
+            )));
+        }
+    }
     let secret = if let Some(stored) = &stored {
         if stored["Status"] != "Active"
             || stored["Partition"].as_str() != Some(target.partition())
@@ -264,17 +332,43 @@ pub(super) fn verify(
             json!({"Account":caller.account,"Arn":format!("arn:{}:iam::{}:root",caller.partition(),caller.account),"UserId":caller.account}),
         );
     }
-    Ok(Some(caller))
+    let mut credential =
+        json!({"Temporary":stored.as_ref().is_some_and(|v|v.get("SessionToken").is_some())});
+    if let Some(stored) = &stored {
+        for field in [
+            "SessionType",
+            "IssuerArn",
+            "IssuerId",
+            "RoleArn",
+            "SourceIdentity",
+            "PrincipalTags",
+            "SessionTags",
+        ] {
+            if let Some(value) = stored.get(field) {
+                credential[field] = value.clone();
+            }
+        }
+    }
+    let expiration = stored
+        .as_ref()
+        .and_then(|v| v["Expiration"].as_f64())
+        .unwrap_or(f64::INFINITY)
+        .min((signed_at.timestamp() + expires) as f64);
+    if expiration <= chrono::Utc::now().timestamp_millis() as f64 / 1000.0 {
+        return Err(denied());
+    }
+    let evidence = json!({"Identity":caller.identity,"Credential":credential,"Expiration":expiration,"AccessKeyId":key});
+    Ok(Some((caller, evidence)))
 }
 
 fn one_header<'a>(headers: &'a HeaderMap, name: &str) -> Result<Option<&'a str>, Error> {
     let mut values = headers.get_all(name).iter();
     let value = values
         .next()
-        .map(|value| value.to_str().map_err(|_| http::forbidden()))
+        .map(|value| value.to_str().map_err(|_| super::denied()))
         .transpose()?;
     if values.next().is_some() {
-        return Err(http::forbidden());
+        return Err(super::denied());
     }
     Ok(value)
 }

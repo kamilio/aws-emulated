@@ -3,6 +3,7 @@ use axum::{
     extract::{ConnectInfo, State as AxumState},
     http::{HeaderName, HeaderValue, Version},
 };
+use sha2::{Digest, Sha256};
 use std::net::SocketAddr;
 
 pub(super) struct State {
@@ -113,9 +114,17 @@ async fn invoke(
         return Ok(response);
     }
     let result = async {
-    let caller = super::signature::verify(&state.store, &ctx, method, uri, headers, &body)?;
+    let mut caller = crate::lambda_url_identity::signature::verify(&state.store, &ctx, method, uri, headers, &format!("{:x}",Sha256::digest(&body)),
+        #[cfg(feature = "discovery")] state.runtimes.services.as_ref()).await?;
+    if let Some((_identity,evidence))=&mut caller {
+        #[cfg(feature = "discovery")]
+        {evidence["Policies"]=crate::lambda_url_identity::policies_discovered(&state.store,_identity,&evidence["Credential"],state.runtimes.services.as_ref()).await?;}
+        if evidence["Expiration"].as_f64().is_none_or(|time|time<=chrono::Utc::now().timestamp_millis() as f64/1000.0) {return Err(forbidden());}
+    }
     let (function, code, _) = {
         let db = state.store.lock()?;
+        let current:Option<String>=db.query_row("SELECT document FROM lambda_urls WHERE id=?1",[&state.id],|r|r.get(0)).optional()?;
+        if current.map(|v|serde_json::from_str::<Value>(&v)).transpose()?.as_ref()!=Some(&config) {return Err(forbidden());}
         super::authorization::authorize(&db, &ctx, &name, &qualifier, required(&config, "AuthType")?, caller.as_ref(), peer.ip())?;
         load(&db, &ctx, &name, &qualifier, true)?
     };
@@ -139,7 +148,7 @@ async fn invoke(
     );
     let mut event = json!({"version":"2.0","routeKey":"$default","rawPath":uri.path(),"rawQueryString":uri.query().unwrap_or_default(),"headers":request_headers,"requestContext":{"accountId":ctx.account,"apiId":state.id,"domainName":url.host_str().expect("host"),"domainPrefix":state.id,"http":{"method":method.as_str(),"path":percent_encoding::percent_decode_str(uri.path()).decode_utf8_lossy(),"protocol":format!("{version:?}"),"sourceIp":peer.ip().to_string(),"userAgent":headers.get("user-agent").and_then(|v|v.to_str().ok()).unwrap_or("")},"requestId":request_id,"routeKey":"$default","stage":"$default","time":now.format("%d/%b/%Y:%H:%M:%S %z").to_string(),"timeEpoch":now.timestamp_millis()},"isBase64Encoded":false});
     if config["AuthType"] == "AWS_IAM" {
-        let caller = caller.as_ref().expect("authenticated caller");
+        let (caller,_) = caller.as_ref().expect("authenticated caller");
         let identity = caller.identity.as_ref().expect("caller identity");
         event["requestContext"]["authorizer"] = json!({"iam":{"accessKey":caller.access_key,"accountId":caller.account,"userArn":identity["Arn"],"userId":identity["UserId"]}});
     }

@@ -1,0 +1,171 @@
+#[cfg(all(feature = "lambda", feature = "discovery"))]
+use super::denied;
+use crate::{Context, Error};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::{Value, json};
+
+pub(crate) fn snapshot(db: &Connection, caller: &Context, id: &str) -> Result<Value, Error> {
+    let mut policies = Vec::new();
+    let mut boundary = Value::Null;
+    let mut selected = Value::Null;
+    if let Some(entity) = entity(db, caller, id)? {
+        collect(db, caller, &entity, &mut policies)?;
+        if let Some(groups) = entity["Groups"].as_array() {
+            for group in groups {
+                let name = group
+                    .as_str()
+                    .ok_or_else(|| Error::internal("Invalid IAM group"))?;
+                let value:Option<String>=db.query_row("SELECT document FROM iam_resources WHERE account=?1 AND partition=?2 AND kind='Group' AND name=?3",params![caller.account,caller.partition(),name],|r|r.get(0)).optional()?;
+                if let Some(value) = value {
+                    collect(db, caller, &serde_json::from_str(&value)?, &mut policies)?;
+                }
+            }
+        }
+        if let Some(arn) = entity["PermissionsBoundary"]["PermissionsBoundaryArn"].as_str() {
+            boundary = managed(db, caller, arn)?;
+        }
+        selected = json!({});
+        for key in ["Arn", "UserId", "RoleId", "UserName", "RoleName", "Tags"] {
+            if let Some(value) = entity.get(key) {
+                selected[key] = value.clone();
+            }
+        }
+    }
+    Ok(json!({"IdentityId":id,"Entity":selected,"Policies":policies,"Boundary":boundary}))
+}
+
+fn table(db: &Connection, name: &str) -> Result<bool, Error> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+        [name],
+        |r| r.get(0),
+    )?)
+}
+fn required<'a>(value: &'a Value, key: &str) -> Result<&'a str, Error> {
+    value[key]
+        .as_str()
+        .ok_or_else(|| Error::internal(format!("Invalid IAM policy {key}")))
+}
+fn entity(db: &Connection, caller: &Context, id: &str) -> Result<Option<Value>, Error> {
+    if !table(db, "iam_resources")? {
+        return Ok(None);
+    }
+    let value:Option<String>=db.query_row("SELECT document FROM iam_resources WHERE account=?1 AND partition=?2 AND kind IN ('User','Role') AND (json_extract(document,'$.UserId')=?3 OR json_extract(document,'$.RoleId')=?3)",params![caller.account,caller.partition(),id],|r|r.get(0)).optional()?;
+    Ok(value.map(|s| serde_json::from_str(&s)).transpose()?)
+}
+fn managed(db: &Connection, caller: &Context, arn: &str) -> Result<Value, Error> {
+    if let Some(path) = arn.strip_prefix(&format!("arn:{}:iam::aws:policy/", caller.partition())) {
+        return crate::iam_catalog::catalog()
+            .get(path)
+            .and_then(|v| v.get("Document"))
+            .cloned()
+            .ok_or_else(|| Error::unsupported("Unknown AWS managed policy"));
+    }
+    let value:Option<String>=db.query_row("SELECT document FROM iam_resources WHERE account=?1 AND partition=?2 AND kind='Policy' AND json_extract(document,'$.Arn')=?3",params![caller.account,caller.partition(),arn],|r|r.get(0)).optional()?;
+    let value: Value =
+        serde_json::from_str(&value.ok_or_else(|| Error::internal("Missing attached policy"))?)?;
+    let version = required(&value, "DefaultVersionId")?;
+    Ok(serde_json::from_str(required(
+        &value["Versions"][version],
+        "Document",
+    )?)?)
+}
+fn collect(
+    db: &Connection,
+    caller: &Context,
+    entity: &Value,
+    policies: &mut Vec<Value>,
+) -> Result<(), Error> {
+    if let Some(inline) = entity["InlinePolicies"].as_object() {
+        for value in inline.values() {
+            policies.push(serde_json::from_str(
+                value
+                    .as_str()
+                    .ok_or_else(|| Error::internal("Invalid inline policy"))?,
+            )?);
+        }
+    }
+    if let Some(attached) = entity["AttachedPolicies"].as_array() {
+        for arn in attached {
+            policies.push(managed(
+                db,
+                caller,
+                arn.as_str()
+                    .ok_or_else(|| Error::internal("Invalid policy ARN"))?,
+            )?);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(feature = "lambda", feature = "discovery"))]
+pub(crate) async fn policies_discovered(
+    store: &crate::Store,
+    caller: &Context,
+    credential: &Value,
+    services: Option<&crate::discovery::Discovery>,
+) -> Result<Value, Error> {
+    let identity = caller.identity.as_ref().ok_or_else(denied)?;
+    let id = if credential["SessionType"] == "Federation" {
+        credential["IssuerId"]
+            .as_str()
+            .ok_or_else(|| Error::unsupported("Federation issuer ID is missing"))?
+    } else {
+        required(identity, "UserId")?
+            .split(':')
+            .next()
+            .expect("identity ID")
+    };
+    // Local account-root identities have no IAM policy catalog to consult.
+    if id == caller.account {
+        return Ok(Value::Null);
+    }
+    let owner = {
+        let db = store.lock()?;
+        let saved:Option<String>=db.query_row("SELECT source FROM lambda_url_identities WHERE account=?1 AND partition=?2 AND id=?3",params![caller.account,caller.partition(),id],|r|r.get(0)).optional()?;
+        match saved {
+            Some(owner) => owner,
+            None => {
+                let owner = if entity(&db, caller, id)?.is_some() || services.is_none() {
+                    "local"
+                } else {
+                    "iam"
+                };
+                db.execute("INSERT INTO lambda_url_identities(account,partition,id,source) VALUES(?1,?2,?3,?4)",params![caller.account,caller.partition(),id,owner])?;
+                owner.to_owned()
+            }
+        }
+    };
+    if owner == "local" {
+        return Ok(Value::Null);
+    }
+    let result = services
+        .ok_or_else(denied)?
+        .json(
+            caller,
+            "iam",
+            "AwsEmulatedIam.GetFunctionUrlPolicies",
+            &json!({"IdentityId":id}),
+        )
+        .await
+        .map_err(|_| denied())?;
+    if result["IdentityId"] != id
+        || !result["Policies"].is_array()
+        || !(result["Boundary"].is_null() || result["Boundary"].is_object())
+    {
+        return Err(denied());
+    }
+    let selected = &result["Entity"];
+    if !selected.is_null() {
+        let prefix = format!("arn:{}:iam::{}:", caller.partition(), caller.account);
+        if !selected.is_object()
+            || (selected["UserId"] != id && selected["RoleId"] != id)
+            || selected["Arn"]
+                .as_str()
+                .is_none_or(|v| !v.starts_with(&prefix))
+        {
+            return Err(denied());
+        }
+    }
+    Ok(result)
+}

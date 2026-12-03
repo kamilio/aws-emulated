@@ -162,3 +162,49 @@ pub async fn verify_msk_token(store: &Store, ctx: &Context, input: &Value) -> Re
     .await
     .map_err(|_| rejected("Invalid MSK authentication token"))
 }
+
+/// Verify a Function URL request at its key owner; payload bytes stay in Lambda.
+#[cfg(any(feature = "iam", feature = "sts"))]
+pub async fn verify_function_url_request(
+    store: &Store,
+    ctx: &Context,
+    input: &Value,
+) -> Result<Value, Error> {
+    let field = |key| {
+        input[key]
+            .as_str()
+            .ok_or_else(crate::lambda_url_identity::denied)
+    };
+    let method = field("Method")?
+        .parse()
+        .map_err(|_| crate::lambda_url_identity::denied())?;
+    let uri = field("Uri")?
+        .parse()
+        .map_err(|_| crate::lambda_url_identity::denied())?;
+    let mut headers = HeaderMap::new();
+    let values: Vec<(String, String)> = serde_json::from_value(input["Headers"].clone())
+        .map_err(|_| crate::lambda_url_identity::denied())?;
+    for (name, value) in values {
+        let name: axum::http::HeaderName = name
+            .parse()
+            .map_err(|_| crate::lambda_url_identity::denied())?;
+        headers.append(
+            name,
+            value
+                .parse()
+                .map_err(|_| crate::lambda_url_identity::denied())?,
+        );
+    }
+    crate::lambda_url_identity::signature::verify(
+        store,
+        ctx,
+        &method,
+        &uri,
+        &headers,
+        field("PayloadHash")?,
+        None,
+    )
+    .await?
+    .map(|(_, evidence)| evidence)
+    .ok_or_else(crate::lambda_url_identity::denied)
+}
