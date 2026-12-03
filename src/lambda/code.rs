@@ -6,6 +6,7 @@ pub(super) fn decode(
     ctx: &Context,
     input: &Value,
     package: &str,
+    image: Option<&[u8]>,
 ) -> Result<Vec<u8>, Error> {
     if input
         .get("SourceKMSKeyArn")
@@ -33,7 +34,9 @@ pub(super) fn decode(
     }
     if package == "Image" {
         let uri = required(input, "ImageUri")?;
-        return super::image::resolve(db, ctx, uri);
+        return image
+            .map(|bytes| Ok(bytes.to_vec()))
+            .unwrap_or_else(|| super::image::resolve(db, ctx, uri));
     }
     if package != "Zip" {
         return Err(invalid("PackageType must be Zip or Image"));

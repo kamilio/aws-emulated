@@ -13,19 +13,7 @@ pub(super) fn resolve(db: &Connection, ctx: &Context, uri: &str) -> Result<Vec<u
                 ))
             }
         })?;
-        let config = &image["ImageConfiguration"];
-        if config["os"] != "linux" || config["architecture"] != "amd64" {
-            return Err(invalid("Lambda currently requires a Linux x86_64 image"));
-        }
-        if config["config"]
-            .get("Volumes")
-            .is_some_and(|v| !v.is_null() && v.as_object().is_none_or(|v| !v.is_empty()))
-        {
-            return Err(invalid(
-                "Lambda image-declared Docker volumes are unsupported",
-            ));
-        }
-        Ok(serde_json::to_vec(&image)?)
+        validate(image)
     }
     #[cfg(not(feature = "ecr"))]
     {
@@ -34,6 +22,123 @@ pub(super) fn resolve(db: &Connection, ctx: &Context, uri: &str) -> Result<Vec<u
             "Lambda image deployment requires the ecr feature",
         ))
     }
+}
+
+#[cfg(any(feature = "ecr", feature = "discovery"))]
+fn validate(image: Value) -> Result<Vec<u8>, Error> {
+    if image["SourceDigest"] != image["Digest"] {
+        return Err(invalid("Lambda images must use a single-platform manifest"));
+    }
+    let config = &image["ImageConfiguration"];
+    if config["os"] != "linux" || config["architecture"] != "amd64" {
+        return Err(invalid("Lambda currently requires a Linux x86_64 image"));
+    }
+    if config["config"]
+        .get("Volumes")
+        .is_some_and(|v| !v.is_null() && v.as_object().is_none_or(|v| !v.is_empty()))
+    {
+        return Err(invalid(
+            "Lambda image-declared Docker volumes are unsupported",
+        ));
+    }
+    Ok(serde_json::to_vec(&image)?)
+}
+
+#[cfg(feature = "discovery")]
+pub(super) async fn prepare(
+    store: &Store,
+    ctx: &Context,
+    method: &Method,
+    parts: &[String],
+    query: &std::collections::BTreeMap<String, String>,
+    input: &Value,
+    services: Option<&crate::discovery::Discovery>,
+) -> Result<Option<(Vec<u8>, Option<String>)>, Error> {
+    let creating = *method == Method::POST && parts == ["2015-03-31", "functions"];
+    let updating = *method == Method::PUT
+        && parts.len() == 4
+        && parts[0] == "2015-03-31"
+        && parts[1] == "functions"
+        && parts[3] == "code";
+    if !creating && !updating || input["DryRun"] == true {
+        return Ok(None);
+    }
+    let revision = {
+        let db = store.lock()?;
+        if creating {
+            if input["PackageType"] != "Image" {
+                return Ok(None);
+            }
+            let name = required(input, "FunctionName")?;
+            validate_name(name)?;
+            if exists(&db, ctx, name, "$LATEST")? {
+                return Err(conflict("Function already exists"));
+            }
+            let local: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='ecr_repositories')",
+                [],
+                |r| r.get(0),
+            )?;
+            if local {
+                return Ok(None);
+            }
+            None
+        } else {
+            let (name, version) =
+                super::resolve(ctx, &parts[2], query.get("Qualifier").map(String::as_str))?;
+            if version != "$LATEST" {
+                return Err(invalid("Published versions cannot be modified"));
+            }
+            let (config, code, _) = super::load(&db, ctx, &name, "$LATEST", false)?;
+            super::revision(&config, input.get("RevisionId").and_then(Value::as_str))?;
+            if config["PackageType"] != "Image"
+                || serde_json::from_slice::<Value>(&code)?["Owner"] != "ecr"
+            {
+                return Ok(None);
+            }
+            Some(required(&config, "RevisionId")?.to_owned())
+        }
+    };
+    let source = if creating { &input["Code"] } else { input };
+    let uri = required(source, "ImageUri")?;
+    let services = services.ok_or_else(|| {
+        Error::unsupported("Independent Lambda images require ECR service discovery")
+    })?;
+    let image = services
+        .json(
+            ctx,
+            "ecr",
+            "AwsEmulatedEcr.ResolveImage",
+            &json!({"ImageUri":uri,"Architecture":"amd64"}),
+        )
+        .await
+        .map_err(|error| {
+            if error.status.is_server_error() {
+                error
+            } else {
+                invalid(&format!(
+                    "ECR image could not be resolved: {}",
+                    error.message
+                ))
+            }
+        })?;
+    let prefix = format!(
+        "arn:{}:ecr:{}:{}:repository/",
+        ctx.partition(),
+        ctx.region,
+        ctx.account
+    );
+    if image["Owner"] != "ecr"
+        || image["ImageUri"] != uri
+        || image["Architecture"] != "amd64"
+        || !image["RepositoryArn"]
+            .as_str()
+            .is_some_and(|v| v.starts_with(&prefix))
+        || !image["Repository"].as_i64().is_some_and(|v| v > 0)
+    {
+        return Err(Error::internal("Invalid discovered ECR image"));
+    }
+    Ok(Some((validate(image)?, revision)))
 }
 
 pub(super) fn configure(input: &Value, config: &mut Value) -> Result<(), Error> {
@@ -131,8 +236,9 @@ pub(super) async fn load(
     image: &Value,
     owner: &str,
     cache: &tokio::sync::Mutex<std::collections::BTreeMap<String, String>>,
+    #[cfg(feature = "discovery")] services: Option<&crate::discovery::Discovery>,
 ) -> Result<String, Error> {
-    #[cfg(feature = "ecr")]
+    #[cfg(any(feature = "ecr", feature = "discovery"))]
     {
         crate::container_image::load_image(
             docker,
@@ -141,11 +247,11 @@ pub(super) async fn load(
             &format!("aws-emulated-lambda-{owner}"),
             cache,
             #[cfg(feature = "discovery")]
-            None,
+            services,
         )
         .await
     }
-    #[cfg(not(feature = "ecr"))]
+    #[cfg(not(any(feature = "ecr", feature = "discovery")))]
     {
         let _ = (docker, store, image, owner, cache);
         Err(Error::unsupported(

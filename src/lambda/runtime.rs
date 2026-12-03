@@ -808,7 +808,9 @@ impl Runtimes {
                 #[cfg(any(feature="logs", feature="discovery"))]
                 if self.logging_enabled() {running.source=Some(logs::Source::register(self.docker.clone(),self.store.clone(),running.native.as_ref().expect("native runtime").directory.join("output.log").display().to_string(),ctx.clone(),log_group.clone(),log_stream.clone(),"lambda_native_log_sources",self.discovered_logs)?);}
             } else {
-            let image = if image_package { image::load(&self.docker,&self.store,&deployment,&self.owner,&self.images).await? }
+            let image = if image_package { image::load(&self.docker,&self.store,&deployment,&self.owner,&self.images,
+                #[cfg(feature="discovery")] self.services.as_ref(),
+            ).await? }
                 else if let Some(version) = runtime.strip_prefix("python") { format!("public.ecr.aws/lambda/python:{version}") } else { format!("public.ecr.aws/lambda/nodejs:{}",runtime.trim_start_matches("nodejs").trim_end_matches(".x")) };
             let mut args = vec!["create".into(),"--name".into(),name.clone(),"--label".into(),format!("aws-emulated.lambda.owner={}",self.owner),"--network".into(),"host".into(),"--user".into(),
                 "1000:1000".into(),"--tmpfs".into(),format!("/tmp:rw,nosuid,size={}m",config["EphemeralStorage"]["Size"]),"--memory".into(),format!("{}m",config["MemorySize"]),"--memory-swap".into(),format!("{}m",config["MemorySize"]),"--log-driver".into(),"local".into(),"--log-opt".into(),"max-size=1m".into(),"--log-opt".into(),"max-file=2".into()];

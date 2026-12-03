@@ -252,7 +252,16 @@ pub async fn handle(
             )
             .await;
         }
-        let response = dispatch(store, &ctx, method, uri, &body)?;
+        let response = dispatch(
+            store,
+            &ctx,
+            method,
+            uri,
+            &body,
+            #[cfg(feature = "discovery")]
+            runtimes.services.as_ref(),
+        )
+        .await?;
         if parts.len() >= 3
             && parts[0] == "2015-03-31"
             && parts[1] == "functions"
@@ -307,12 +316,13 @@ fn path_parts(uri: &Uri) -> Result<Vec<String>, Error> {
         .collect()
 }
 
-fn dispatch(
+async fn dispatch(
     store: &Store,
     ctx: &Context,
     method: &Method,
     uri: &Uri,
     body: &[u8],
+    #[cfg(feature = "discovery")] services: Option<&crate::discovery::Discovery>,
 ) -> Result<Response, Error> {
     let parts = path_parts(uri)?;
     let query: std::collections::BTreeMap<String, String> =
@@ -325,6 +335,10 @@ fn dispatch(
         serde_json::from_slice(body)
             .map_err(|_| Error::new("InvalidRequestContentException", "Invalid JSON request"))?
     };
+    #[cfg(feature = "discovery")]
+    let prepared = image::prepare(store, ctx, method, &parts, &query, &input, services).await?;
+    #[cfg(not(feature = "discovery"))]
+    let prepared: Option<(Vec<u8>, Option<String>)> = None;
     let mut db = store.lock()?;
     if parts.as_slice() == ["2016-08-19", "account-settings"] && *method == Method::GET {
         return concurrency::account_settings(&db, ctx);
@@ -364,6 +378,7 @@ fn dispatch(
                     ctx,
                     &input["Code"],
                     input["PackageType"].as_str().unwrap_or("Zip"),
+                    prepared.as_ref().map(|(code, _)| code.as_slice()),
                 )?;
                 let config = configuration(&db, ctx, name, &input, None, &code)?;
                 let tags = input.get("Tags").cloned().unwrap_or(json!({}));
@@ -587,6 +602,9 @@ fn dispatch(
                 return Err(invalid("Published versions cannot be modified"));
             }
             revision(&config, input.get("RevisionId").and_then(Value::as_str))?;
+            if let Some((_, Some(expected))) = &prepared {
+                revision(&config, Some(expected))?;
+            }
             if action == "code" {
                 if input["DryRun"].as_bool() == Some(true) {
                     return Err(Error::unsupported("Lambda UpdateFunctionCode DryRun"));
@@ -596,6 +614,7 @@ fn dispatch(
                     ctx,
                     &input,
                     config["PackageType"].as_str().unwrap_or("Zip"),
+                    prepared.as_ref().map(|(code, _)| code.as_slice()),
                 )?;
                 config = configuration(&db, ctx, &name, &input, Some(&config), &code)?;
             } else {

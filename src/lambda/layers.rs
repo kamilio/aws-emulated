@@ -302,7 +302,7 @@ fn publish(db: &Connection, ctx: &Context, name: &str, input: &Value) -> Result<
     }) {
         return Err(invalid("Invalid layer content"));
     }
-    let code = code::decode(db, ctx, &input["Content"], "Zip")?;
+    let code = code::decode(db, ctx, &input["Content"], "Zip", None)?;
     let size = code::uncompressed_size(&code)?;
     let number:i64=db.query_row("SELECT COALESCE(MAX(version),0)+1 FROM lambda_layers WHERE account=?1 AND region=?2 AND name=?3",params![ctx.account,ctx.region,name],|r|r.get(0))?;
     let arn = arn(ctx, &ctx.account, name);
