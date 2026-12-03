@@ -5,6 +5,10 @@ terraform {
   }
 }
 variable "endpoint" { type = string }
+variable "service_endpoints" {
+  type    = map(string)
+  default = {}
+}
 variable "value" { default = "development" }
 provider "aws" {
   region                      = "us-east-1"
@@ -15,10 +19,10 @@ provider "aws" {
   skip_requesting_account_id  = true
   s3_use_path_style           = true
   endpoints {
-    s3     = var.endpoint
-    kms    = var.endpoint
-    lambda = var.endpoint
-    sts    = var.endpoint
+    s3     = lookup(var.service_endpoints, "s3", var.endpoint)
+    kms    = lookup(var.service_endpoints, "kms", var.endpoint)
+    lambda = lookup(var.service_endpoints, "lambda", var.endpoint)
+    sts    = lookup(var.service_endpoints, "sts", var.endpoint)
   }
   default_tags { tags = { Environment = "local" } }
 }

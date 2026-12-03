@@ -4,6 +4,14 @@ terraform {
   }
 }
 variable "endpoint" { type = string }
+variable "service_endpoints" {
+  type    = map(string)
+  default = {}
+}
+variable "layer_source" {
+  type    = object({ bucket = string, key = string, version = string })
+  default = null
+}
 provider "aws" {
   region                      = "us-east-1"
   access_key                  = "test"
@@ -12,13 +20,16 @@ provider "aws" {
   skip_metadata_api_check     = true
   skip_requesting_account_id  = true
   endpoints {
-    lambda = var.endpoint
-    sts    = var.endpoint
+    lambda = lookup(var.service_endpoints, "lambda", var.endpoint)
+    sts    = lookup(var.service_endpoints, "sts", var.endpoint)
   }
 }
 resource "aws_lambda_layer_version" "dependencies" {
   layer_name               = "terraform-dependencies"
-  filename                 = "layer.zip"
+  filename                 = var.layer_source == null ? "layer.zip" : null
+  s3_bucket                = try(var.layer_source.bucket, null)
+  s3_key                   = try(var.layer_source.key, null)
+  s3_object_version        = try(var.layer_source.version, null)
   source_code_hash         = filebase64sha256("layer.zip")
   compatible_runtimes      = ["python3.11"]
   compatible_architectures = ["x86_64"]
