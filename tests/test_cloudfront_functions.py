@@ -330,3 +330,21 @@ def test_remote_admission_blocks_store_deletion_without_holding_source_lock(serv
     finally:
         release.set(); pool.shutdown(); publish(tmp_path, services.endpoints)
         server.shutdown(); server.server_close(); thread.join(timeout=5)
+
+
+def test_aws_cli_function_code_and_version_headers(catalogs, tmp_path):
+    from test_logs_cli import cli
+    cf, _, _, _, _ = catalogs
+    source = tmp_path / 'function.js'; source.write_bytes(CODE)
+    created = json.loads(cli(cf.meta.endpoint_url, 'cloudfront', 'create-function', '--name', 'cli-function',
+                             '--function-config', json.dumps(config()), '--function-code', 'fileb://' + str(source)))
+    source.write_bytes(b'updated through AWS CLI\x00\xff')
+    updated = json.loads(cli(cf.meta.endpoint_url, 'cloudfront', 'update-function', '--name', 'cli-function',
+                             '--if-match', created['ETag'], '--function-config', json.dumps(config()), '--function-code', 'fileb://' + str(source)))
+    assert updated['ETag'] != created['ETag']
+    cli(cf.meta.endpoint_url, 'cloudfront', 'publish-function', '--name', 'cli-function', '--if-match', updated['ETag'])
+    download = tmp_path / 'download.js'
+    cli(cf.meta.endpoint_url, 'cloudfront', 'get-function', '--name', 'cli-function', '--stage', 'LIVE', str(download))
+    assert download.read_bytes() == source.read_bytes() == code(cf, name='cli-function', stage='LIVE')
+    cli(cf.meta.endpoint_url, 'cloudfront', 'delete-function', '--name', 'cli-function', '--if-match', updated['ETag'])
+    failure('NoSuchFunctionExists', cf.describe_function, Name='cli-function')
