@@ -1974,6 +1974,8 @@ async fn dispatch(
         #[cfg(feature = "iam")]
         "AwsEmulatedIam" if matches!(request.action.as_str(), "AcquireListenerCertificates" | "GetListenerCertificates" | "GetListenerCertificateNames" | "ReleaseListenerCertificates") => aws_mock::iam::listener_certificates::handle(&app.store, &context, &request.action, &request.input),
         #[cfg(feature = "iam")]
+        "AwsEmulatedIam" if matches!(request.action.as_str(), "AcquireMskServiceRole" | "ReleaseMskServiceRole") => aws_mock::iam::msk_roles::handle(&app.store, &context, &request.action, &request.input),
+        #[cfg(feature = "iam")]
         "AwsEmulatedIam" if matches!(request.action.as_str(), "AcquireCacheServiceRole" | "ReleaseCacheServiceRole") => aws_mock::iam::cache_roles::handle(&app.store, &context, &request.action, &request.input),
         #[cfg(feature = "iam")]
         "AwsEmulatedIam" if matches!(request.action.as_str(), "AcquireRdsServiceRole" | "ReleaseRdsServiceRole") => aws_mock::iam::rds_roles::handle(&app.store, &context, &request.action, &request.input),

@@ -1177,6 +1177,10 @@ impl Store {
             CREATE TABLE IF NOT EXISTS msk_networks (
                 arn TEXT PRIMARY KEY, account TEXT NOT NULL, region TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS msk_roles (
+                arn TEXT PRIMARY KEY, account TEXT NOT NULL, region TEXT NOT NULL,
+                role_id TEXT, role_arn TEXT
+            );
             CREATE TABLE IF NOT EXISTS msk_cluster_policies (
                 cluster_arn TEXT PRIMARY KEY REFERENCES msk_clusters(arn) ON DELETE CASCADE,
                 version TEXT NOT NULL,
@@ -1500,6 +1504,7 @@ impl Store {
                 document TEXT NOT NULL,
                 PRIMARY KEY(account,partition,kind,name)
             );
+            CREATE TABLE IF NOT EXISTS iam_msk_roles(partition TEXT NOT NULL, account TEXT NOT NULL, region TEXT NOT NULL, owner TEXT NOT NULL, role_id TEXT NOT NULL, role_arn TEXT NOT NULL, released INTEGER NOT NULL, PRIMARY KEY(partition,account,region,owner));
             CREATE TABLE IF NOT EXISTS iam_cache_roles(partition TEXT NOT NULL, account TEXT NOT NULL, region TEXT NOT NULL, token TEXT NOT NULL, owner TEXT NOT NULL, role_id TEXT NOT NULL, role_arn TEXT NOT NULL, released INTEGER NOT NULL, PRIMARY KEY(partition,account,region,token));
             CREATE TABLE IF NOT EXISTS iam_rds_roles(partition TEXT NOT NULL, account TEXT NOT NULL, region TEXT NOT NULL, token TEXT NOT NULL, owner TEXT NOT NULL, role_id TEXT NOT NULL, role_arn TEXT NOT NULL, released INTEGER NOT NULL, PRIMARY KEY(partition,account,region,token));
             CREATE TABLE IF NOT EXISTS iam_listener_certificates (

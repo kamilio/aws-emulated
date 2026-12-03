@@ -27,6 +27,7 @@ use tokio::process::{Child, Command};
 
 pub(super) mod logging;
 mod network;
+mod role;
 pub(super) mod metrics;
 mod operations;
 mod policy;
@@ -682,6 +683,9 @@ async fn remove_cluster(app: &App, arn: &str) -> Result<(), Error> {
     app.store
         .lock()?
         .execute("DELETE FROM msk_clusters WHERE arn=?1", [arn])?;
+    if let Err(error) = role::release(app, arn).await {
+        tracing::warn!(%arn,%error,"Deleted MSK cluster retains role cleanup intent");
+    }
     Ok(())
 }
 
@@ -733,16 +737,74 @@ async fn create_cluster(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<
         });
     }
     let mut prepared = input.clone();
-    let result = match network::prepare(app, ctx, &arn, &mut prepared).await {
-        Ok(()) => create_registered(app, ctx, &prepared, &arn, count, encryption, &remote_logs),
-        Err(error) => Err(error),
-    };
-    if result.is_err()
-        && let Err(error) = network::release(app, &arn).await
-    {
-        tracing::warn!(%arn,%error,"Failed MSK creation retains network cleanup intent");
+    let result = async {
+        network::prepare(app, ctx, &arn, &mut prepared).await?;
+        validate_admission(
+            app,
+            &*app.store.lock()?,
+            ctx,
+            &mut prepared,
+            count,
+            &remote_logs,
+        )?;
+        role::prepare(app, ctx, &arn).await?;
+        create_registered(app, ctx, &prepared, &arn, count, encryption, &remote_logs)
+    }
+    .await;
+    if result.is_err() {
+        if let Err(error) = network::release(app, &arn).await {
+            tracing::warn!(%arn,%error,"Failed MSK creation retains network cleanup intent");
+        }
+        if let Err(error) = role::release(app, &arn).await {
+            tracing::warn!(%arn,%error,"Failed MSK creation retains role cleanup intent");
+        }
     }
     result
+}
+
+fn validate_admission(
+    app: &App,
+    db: &Connection,
+    ctx: &Context,
+    info: &mut Value,
+    count: usize,
+    remote_logs: &[&str],
+) -> Result<Value, Error> {
+    let serverless = info.get("serverless").is_some();
+    #[cfg(not(feature = "ec2"))]
+    let _ = count;
+    if !serverless {
+        required(info, "kafkaVersion")?;
+    }
+    logging::validate(db, ctx, info, app.services.is_some(), remote_logs)?;
+    if cfg!(feature = "ec2") || app.services.is_none() {
+        #[cfg(feature = "ec2")]
+        if serverless {
+            serverless::validate(db, ctx, &mut info["serverless"])?;
+        } else {
+            let subnets = info["brokerNodeGroupInfo"]["clientSubnets"]
+                .as_array()
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| bad("clientSubnets is required"))?;
+            if !count.is_multiple_of(subnets.len()) {
+                return Err(bad("Broker count must be a multiple of the subnet count"));
+            }
+            let groups = info["brokerNodeGroupInfo"]["securityGroups"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            validate_network(db, ctx, subnets, groups)?;
+        }
+        #[cfg(not(feature = "ec2"))]
+        return Err(Error::new(
+            "ServiceDisabled",
+            "MSK requires an EC2 endpoint in service discovery",
+        ));
+    }
+    if !serverless {
+        aws_mock::msk_storage::initialize(info)?;
+    }
+    configuration_properties(db, ctx, info.get("configurationInfo"))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -767,35 +829,7 @@ fn create_registered(
         let mut db = app.store.lock()?;
         let tx = db.transaction()?;
         let mut info = input.clone();
-        logging::validate(&tx, ctx, input, app.services.is_some(), remote_logs)?;
-        if cfg!(feature = "ec2") || app.services.is_none() {
-            #[cfg(feature = "ec2")]
-            if serverless {
-                serverless::validate(&tx, ctx, &mut info["serverless"])?;
-            } else {
-                let subnets = input["brokerNodeGroupInfo"]["clientSubnets"]
-                    .as_array()
-                    .filter(|v| !v.is_empty())
-                    .ok_or_else(|| bad("clientSubnets is required"))?;
-                if !count.is_multiple_of(subnets.len()) {
-                    return Err(bad("Broker count must be a multiple of the subnet count"));
-                }
-                let groups = input["brokerNodeGroupInfo"]["securityGroups"]
-                    .as_array()
-                    .map(Vec::as_slice)
-                    .unwrap_or_default();
-                validate_network(&tx, ctx, subnets, groups)?;
-            }
-            #[cfg(not(feature = "ec2"))]
-            return Err(Error::new(
-                "ServiceDisabled",
-                "MSK requires an EC2 endpoint in service discovery",
-            ));
-        }
-        if !serverless {
-            aws_mock::msk_storage::initialize(&mut info)?;
-        }
-        let properties = configuration_properties(&tx, ctx, input.get("configurationInfo"))?;
+        let properties = validate_admission(app, &tx, ctx, &mut info, count, remote_logs)?;
         let mut listeners = Vec::new();
         let mut allocate = |bind| -> Result<u16, Error> {
             let listener = TcpListener::bind((bind, 0)).map_err(runtime_error)?;
@@ -860,7 +894,13 @@ fn create_registered(
             info["tags"] = json!({});
         }
         #[cfg(feature = "iam")]
-        aws_mock::iam::ensure_service_linked_role(&tx, ctx, "kafka.amazonaws.com", None)?;
+        if !tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM msk_roles WHERE arn=?1)",
+            [&arn],
+            |r| r.get::<_, bool>(0),
+        )? {
+            aws_mock::iam::ensure_service_linked_role(&tx, ctx, "kafka.amazonaws.com", None)?;
+        }
         tx.execute("INSERT INTO msk_clusters(account,region,arn,name,info,brokers) VALUES (?1,?2,?3,?4,?5,?6)",params![ctx.account,ctx.region,arn,name,info.to_string(),serde_json::to_string(&brokers)?])?;
         logging::bind(&tx, &arn, remote_logs)?;
         if !serverless {
@@ -1816,6 +1856,9 @@ pub async fn monitor(app: std::sync::Weak<App>) {
         }
         if let Err(error) = network::cleanup(&app).await {
             tracing::warn!(%error,"Cannot reconcile MSK network ownership");
+        }
+        if let Err(error) = role::reconcile(&app).await {
+            tracing::warn!(%error,"Cannot reconcile MSK service-linked role ownership");
         }
         let deleting = (|| {
             let db = app.store.lock()?;

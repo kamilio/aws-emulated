@@ -262,6 +262,7 @@ fn usage(db: &Connection, ctx: &Context, role: &Value) -> Result<Vec<Value>, Err
     let remote_table = match role["ServiceLinkedRole"].as_str() {
         Some("rds.amazonaws.com") => Some("iam_rds_roles"),
         Some("elasticache.amazonaws.com") => Some("iam_cache_roles"),
+        Some("kafka.amazonaws.com") => Some("iam_msk_roles"),
         _ => None,
     };
     if let Some(table) = remote_table {
@@ -274,6 +275,12 @@ fn usage(db: &Connection, ctx: &Context, role: &Value) -> Result<Vec<Value>, Err
             regions.entry(region).or_default().push(owner);
         }
     }
+    let msk_roles = table == "msk_clusters"
+        && db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='msk_roles')",
+            [],
+            |r| r.get::<_, bool>(0),
+        )?;
     if exists {
         let mut statement = db.prepare(query)?;
         for row in statement.query_map([&ctx.account], |r| {
@@ -292,6 +299,15 @@ fn usage(db: &Connection, ctx: &Context, role: &Value) -> Result<Vec<Value>, Err
             let document: Value = serde_json::from_str(&document)?;
             if matches!(table, "rds_resources" | "elasticache_resources")
                 && document["Local"].get("ServiceRoleToken").is_some()
+            {
+                continue;
+            }
+            if msk_roles
+                && db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM msk_roles WHERE arn=?1)",
+                    [required(&document, "clusterArn")?],
+                    |r| r.get::<_, bool>(0),
+                )?
             {
                 continue;
             }
