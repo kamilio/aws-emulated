@@ -41,8 +41,49 @@ pub async fn deliver(store: &Store, services: &Discovery) -> Result<(), Error> {
             identity: None,
             access_key: String::new(),
         };
+        let mut ids = vec![id];
         let result = async {
-            let events: Value = serde_json::from_str(&raw)?;
+            let mut events: Vec<Value> = serde_json::from_str(&raw)?;
+            // Viewer traffic can enqueue one record per request. Coalesce adjacent
+            // batches of the same stream instead of limiting it to one per tick.
+            // Retain row IDs for acknowledgement: concurrent appends are never deleted.
+            {
+                let db = store.lock()?;
+                let mut query = db.prepare("SELECT id,events,available,recreate_destination,create_stream
+                    FROM native_log_deliveries WHERE account=?1 AND region=?2 AND log_group=?3 AND log_stream=?4 AND id>?5
+                    ORDER BY id LIMIT 9999")?;
+                let mut rows = query.query(params![ctx.account, ctx.region, group, stream, id])?;
+                let footprint = |events: &[Value]| events.iter().map(|e| e["message"].as_str().unwrap_or_default().len() + 26).sum::<usize>();
+                // Do not let a later malformed/future batch prevent an earlier
+                // valid batch from being acknowledged, or repeatedly replay it.
+                let mergeable = |events: &[Value]| !events.is_empty() && events.iter().all(|e|
+                    e["message"].as_str().is_some_and(|message| !message.is_empty())
+                    && e["timestamp"].as_i64().is_some_and(|time| (now - 14 * 86_400_000..=now + 7_200_000).contains(&time)));
+                let can_merge = mergeable(&events);
+                let mut size = footprint(&events);
+                let mut first = events.iter().filter_map(|e| e["timestamp"].as_i64()).min().unwrap_or(now);
+                let mut last = events.iter().filter_map(|e| e["timestamp"].as_i64()).max().unwrap_or(now);
+                while let Some(row) = rows.next()? {
+                    if !can_merge || row.get::<_, i64>(2)? > now || row.get::<_, bool>(3)? != recreate_destination || row.get::<_, bool>(4)? != create_stream {
+                        break;
+                    }
+                    let raw: String = row.get(1)?;
+                    let Ok(next) = serde_json::from_str::<Vec<Value>>(&raw) else { break };
+                    if !mergeable(&next) { break; }
+                    let next_size = footprint(&next);
+                    let begin = next.iter().filter_map(|e| e["timestamp"].as_i64()).min().unwrap_or(first).min(first);
+                    let end = next.iter().filter_map(|e| e["timestamp"].as_i64()).max().unwrap_or(last).max(last);
+                    if events.len() + next.len() > 10000 || size + next_size > 1_048_576 || end.saturating_sub(begin) > 86_400_000 {
+                        break;
+                    }
+                    first = begin;
+                    last = end;
+                    size += next_size;
+                    ids.push(row.get::<_, i64>(0)?);
+                    events.extend(next);
+                }
+            }
+            events.sort_by_key(|event| event["timestamp"].as_i64());
             for (enabled, action, input) in [
                 (recreate_destination, "CreateLogGroup", json!({"logGroupName":group})),
                 (recreate_destination || create_stream, "CreateLogStream", json!({"logGroupName":group,"logStreamName":stream})),
@@ -67,17 +108,27 @@ pub async fn deliver(store: &Store, services: &Discovery) -> Result<(), Error> {
             Ok(()) => {
                 // A concurrent monitoring update can retarget this saved batch.
                 // An acknowledgement from the old group must not delete it.
-                store.lock()?.execute(
-                    "DELETE FROM native_log_deliveries WHERE id=?1 AND log_group=?2",
-                    params![id, group],
-                )?;
+                let db = store.lock()?;
+                let tx = db.unchecked_transaction()?;
+                for id in ids {
+                    tx.execute(
+                        "DELETE FROM native_log_deliveries WHERE id=?1 AND log_group=?2",
+                        params![id, group],
+                    )?;
+                }
+                tx.commit()?;
             }
             Err(error) => {
                 let delay = (1_i64 << attempts.min(5)) * 1000;
-                store.lock()?.execute(
-                    "UPDATE native_log_deliveries SET attempts=attempts+1,available=?2 WHERE id=?1 AND log_group=?3",
-                    params![id, chrono::Utc::now().timestamp_millis() + delay, group],
-                )?;
+                let db = store.lock()?;
+                let tx = db.unchecked_transaction()?;
+                for id in ids {
+                    tx.execute(
+                        "UPDATE native_log_deliveries SET attempts=attempts+1,available=?2 WHERE id=?1 AND log_group=?3",
+                        params![id, chrono::Utc::now().timestamp_millis() + delay, group],
+                    )?;
+                }
+                tx.commit()?;
                 tracing::warn!(%error, %group, %stream, "Independent native log delivery will retry");
             }
         }

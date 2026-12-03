@@ -89,7 +89,6 @@ def test_outage_deletion_crash_and_capture_without_discovery(services):
         services('logs')
         time.sleep(.4); assert pending(database) == 2 and not records(logs, dist)
         source.kill(); source.wait(timeout=10); services('cloudfront')
-        assert len(until(lambda: records(logs, dist))) == 1
         until(lambda: len(records(logs, dist)) == 2 and pending(database) == 0)
         assert [r['path'] for r in records(logs, dist)] == ['/outage', '/without-discovery']
 
