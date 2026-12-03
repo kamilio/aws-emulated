@@ -6,11 +6,13 @@ terraform {
 }
 variable "endpoint" { default = "http://127.0.0.1:4566" }
 variable "service_endpoints" {
-  type = map(string)
+  type    = map(string)
   default = {}
 }
 variable "greeting" { default = "version-one" }
 variable "capacity" { default = 1 }
+variable "verify_roles" { default = false }
+variable "custom_role" { default = false }
 provider "aws" {
   region                      = "us-east-1"
   access_key                  = "test"
@@ -21,6 +23,7 @@ provider "aws" {
   endpoints {
     autoscaling = lookup(var.service_endpoints, "autoscaling", var.endpoint)
     ec2         = lookup(var.service_endpoints, "ec2", var.endpoint)
+    iam         = lookup(var.service_endpoints, "iam", var.endpoint)
     sts         = lookup(var.service_endpoints, "sts", var.endpoint)
   }
   default_tags { tags = { Environment = "local" } }
@@ -76,7 +79,18 @@ resource "aws_launch_template" "app" {
   }
   tags = { Name = "local-launch-template" }
 }
+resource "aws_iam_service_linked_role" "custom" {
+  count            = var.verify_roles ? 1 : 0
+  aws_service_name = "autoscaling.amazonaws.com"
+  custom_suffix    = "terraform-local"
+}
+data "aws_iam_role" "default" {
+  count      = var.verify_roles ? 1 : 0
+  name       = "AWSServiceRoleForAutoScaling"
+  depends_on = [aws_autoscaling_group.app]
+}
 resource "aws_autoscaling_group" "app" {
+  service_linked_role_arn   = var.verify_roles ? (var.custom_role ? aws_iam_service_linked_role.custom[0].arn : "arn:aws:iam::000000000000:role/aws-service-role/autoscaling.amazonaws.com/AWSServiceRoleForAutoScaling") : null
   name                      = "terraform-local-asg"
   min_size                  = 0
   max_size                  = 3
@@ -100,3 +114,6 @@ resource "aws_autoscaling_group" "app" {
 output "group_name" { value = aws_autoscaling_group.app.name }
 output "template_id" { value = aws_launch_template.app.id }
 output "version" { value = aws_launch_template.app.latest_version }
+
+output "default_role_id" { value = var.verify_roles ? data.aws_iam_role.default[0].unique_id : null }
+output "custom_role_arn" { value = var.verify_roles ? aws_iam_service_linked_role.custom[0].arn : null }

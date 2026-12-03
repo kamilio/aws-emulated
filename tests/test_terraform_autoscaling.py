@@ -6,7 +6,11 @@ from pathlib import Path
 
 import pytest
 from test_autoscaling import client,wait_for
-from test_discovered_logs import services
+from test_discovered_logs import services,until
+from test_autoscaling_discovered_role import ROLE,usage
+from test_iam_service_linked import delete
+from test_rds_discovered_network import count
+from test_sns import client as aws_client
 from test_instances import AMI,ec2_client,vm_tools,wait_application
 
 
@@ -22,10 +26,11 @@ def test_terraform_asg_actual_guests_versions_capacity_restart_and_destroy(emula
         binary=os.environ.get('AWS_MOCK_AUTOSCALING_BINARY')
         if not binary:pytest.skip('Set AWS_MOCK_AUTOSCALING_BINARY')
         ep,ee,_=services('ec2',*vmargs)
-        process,endpoint,_=emulator('--service-endpoints',str(tmp_path/'endpoints.json'),executable=binary)
+        ip,ie,_=services('iam')
+        process,endpoint,database=emulator('--service-endpoints',str(tmp_path/'endpoints.json'),executable=binary)
     else:
-        process,endpoint,_=emulator(*vmargs,executable=binary);ee=endpoint
-    ec2=ec2_client(ee);api=client(endpoint)
+        process,endpoint,database=emulator(*vmargs,executable=binary);ee=ie=endpoint
+    ec2=ec2_client(ee);api=client(endpoint);iam=aws_client(ie,'iam')
     work=tmp_path/'terraform';shutil.copytree('tests/terraform/autoscaling',work)
     if version!='6.70.0':
         main=work/'main.tf';main.write_text(main.read_text().replace('= 6.70.0','= '+version))
@@ -40,10 +45,16 @@ def test_terraform_asg_actual_guests_versions_capacity_restart_and_destroy(emula
     def application(iid):
         info=ec2.describe_instances(InstanceIds=[iid])['Reservations'][0]['Instances'][0]
         return wait_application(info['PublicIpAddress'],ec2,iid).strip()
-    variables=['-var=endpoint='+endpoint]
-    if independent:variables+=['-var=service_endpoints='+json.dumps({'ec2':ee,'autoscaling':endpoint})]
+    variables=['-var=endpoint='+endpoint,'-var=verify_roles=true','-var=custom_role=false']
+    if independent:variables+=['-var=service_endpoints='+json.dumps({'ec2':ee,'iam':ie,'autoscaling':endpoint})]
     run('init','-lockfile=readonly');run('apply','-auto-approve',*variables)
     first=output();assert first['version']==1
+    identity=iam.get_role(RoleName=ROLE)['Role']['RoleId'];assert first['default_role_id']==identity
+    def role(expected):
+        group=api.describe_auto_scaling_groups(AutoScalingGroupNames=[first['group_name']])['AutoScalingGroups'][0]
+        assert group['ServiceLinkedRoleARN']==expected
+        usage(iam,[group['AutoScalingGroupARN']],expected.rsplit('/',1)[1])
+    default=iam.get_role(RoleName=ROLE)['Role']['Arn'];role(default)
     initial=members(first['group_name'],1)[0]['InstanceId']
     assert application(initial)=='version-one'
     assert 'No changes' in run('plan','-detailed-exitcode',*variables)
@@ -54,7 +65,7 @@ def test_terraform_asg_actual_guests_versions_capacity_restart_and_destroy(emula
     # instruction to update a template's default version. Reconcile only those.
     run('plan','-out=import.tfplan',*variables)
     plan=json.loads(subprocess.check_output([terraform,'show','-json','import.tfplan'],cwd=work))
-    changes={r['address']:r['change'] for r in plan['resource_changes'] if r['change']['actions']!=['no-op']}
+    changes={r['address']:r['change'] for r in plan['resource_changes'] if r['mode']=='managed' and r['change']['actions']!=['no-op']}
     assert set(changes)=={'aws_autoscaling_group.app','aws_launch_template.app'},changes
     allowed={
         'aws_autoscaling_group.app':{'force_delete','force_delete_warm_pool','ignore_failed_scaling_activities','wait_for_capacity_timeout','capacity_reservation_specification'},
@@ -71,9 +82,12 @@ def test_terraform_asg_actual_guests_versions_capacity_restart_and_destroy(emula
     assert members(first['group_name'],1)[0]['InstanceId']==initial
     assert ec2.describe_launch_templates(LaunchTemplateIds=[first['template_id']])['LaunchTemplates'][0]['LatestVersionNumber']==1
     assert 'No changes' in run('plan','-detailed-exitcode',*variables)
+    variables[2]='-var=custom_role=true'
     variables+=['-var=greeting=version-two','-var=capacity=2']
     run('apply','-auto-approve',*variables);second=output()
     assert second['template_id']==first['template_id'] and second['version']==2
+    role(first['custom_role_arn'])
+    if independent:until(lambda:count(database,'autoscaling_roles')==1)
     current=members(first['group_name'],2)
     assert initial in {i['InstanceId'] for i in current}
     assert {application(i['InstanceId']) for i in current}=={'version-one','version-two'}
@@ -81,14 +95,22 @@ def test_terraform_asg_actual_guests_versions_capacity_restart_and_destroy(emula
     process.kill();process.wait(timeout=10);emulator(executable=binary)
     if independent:
         ep.kill();ep.wait(timeout=15);services('ec2',*vmargs)
+        ip.kill();ip.wait(timeout=15);services('iam')
     assert {i['InstanceId'] for i in members(first['group_name'],2)}=={i['InstanceId'] for i in current}
     for item in current:assert application(item['InstanceId']) in ['version-one','version-two']
     assert 'No changes' in run('plan','-detailed-exitcode',*variables)
+    assert iam.get_role(RoleName=ROLE)['Role']['RoleId']==identity
+    role(first['custom_role_arn'])
+    variables[2]='-var=custom_role=false'
     variables[-1]='-var=capacity=1'
     run('apply','-auto-approve',*variables)
     assert len(members(first['group_name'],1))==1
+    role(default)
     assert 'No changes' in run('plan','-detailed-exitcode',*variables)
     run('destroy','-auto-approve',*variables)
     assert api.describe_auto_scaling_groups()['AutoScalingGroups']==[]
     assert ec2.describe_volumes()['Volumes']==[]
     assert ec2.describe_network_interfaces()['NetworkInterfaces']==[]
+
+    if independent:until(lambda:count(database,'autoscaling_roles')==0)
+    assert delete(iam,ROLE)[1]['Status']=='SUCCEEDED'
