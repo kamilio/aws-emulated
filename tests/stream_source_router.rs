@@ -28,6 +28,8 @@ async fn independent_source(kind: &str) {
     let database = directory.join("state.sqlite");
     let mut arn = Value::Null;
     let mut identity = Value::Null;
+    let reader = uuid::Uuid::new_v4().to_string();
+    let mut pin = Value::Null;
     let prefix = if kind == "kinesis" {
         "AwsEmulatedKinesis"
     } else {
@@ -119,6 +121,45 @@ async fn independent_source(kind: &str) {
                 records[0]["Record"]["dynamodb"]["NewImage"]["pk"]["S"],
                 "payload"
             );
+        }
+        let pinned = successful(
+            address,
+            &format!("{prefix}.GetPipeSource"),
+            json!({"SourceARN":arn,"Reader":reader,"StartingPosition":"LATEST"}),
+        )
+        .await;
+        if restart {
+            assert_eq!(pinned, pin);
+            successful(
+                address,
+                &format!("{prefix}.ReleasePipeSource"),
+                json!({"SourceARN":arn,"Reader":reader}),
+            )
+            .await;
+            let (status, _) = request(
+                address,
+                &format!("{prefix}.GetPipeSource"),
+                json!({"SourceARN":arn,"Reader":reader,"StartingPosition":"LATEST"}),
+            )
+            .await;
+            assert_eq!(status, 400);
+        } else {
+            pin = pinned;
+            if kind == "kinesis" {
+                successful(
+                    address,
+                    "Kinesis_20131202.PutRecord",
+                    json!({"StreamName":"events","PartitionKey":"same","Data":"YWZ0ZXItcGlu"}),
+                )
+                .await;
+            } else {
+                successful(
+                    address,
+                    "DynamoDB_20120810.PutItem",
+                    json!({"TableName":"events","Item":{"pk":{"S":"after-pin"}}}),
+                )
+                .await;
+            }
         }
         let mut wrong = input;
         wrong["Source"] = json!(uuid::Uuid::new_v4().to_string());

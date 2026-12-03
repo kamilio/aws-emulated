@@ -246,6 +246,9 @@ def test_kinesis_resharding_drains_parent_before_children(stream):
     result = bodies(s, url, 3)
     assert result[0] == 'parent' and set(result[1:]) == {'child-0', 'child-1'}
     until(lambda: any(d['finished'] for d in shards(s)))
+    s.source.merge_shards(StreamName='events', ShardToMerge=children[0]['ShardId'], AdjacentShardToMerge=children[1]['ShardId'])
+    s.write('merged')
+    assert bodies(s, url, 1) == ['merged']
     s.restart()
     assert not s.sqs.receive_message(QueueUrl=url, WaitTimeSeconds=1).get('Messages')
 
@@ -374,3 +377,93 @@ def test_stream_validation_and_immutable_start_position(stream):
     assert response.status_code == 400 and 'Starting position cannot be updated' in response.text, response.text
     s.api.update_pipe(Name='pipe', RoleArn=ROLE, SourceParameters={s.key: {'BatchSize': 5}})
     assert s.api.describe_pipe(Name='pipe')['SourceParameters'][s.key]['StartingPosition'] == 'LATEST'
+
+
+def test_kinesis_timestamp_and_source_replacement(stream):
+    s = stream
+    if s.kind != 'kinesis': pytest.skip('Kinesis timestamps and immutable stream ARN')
+    url, target = queue(s.sqs, 'target')
+    old = s.write('old')
+    with sqlite3.connect(s.source_database) as db: db.execute('UPDATE kinesis_records SET arrival=? WHERE seq=?', (time.time()-120, old))
+    seq = s.write('new')
+    start(s, target, StartingPosition='AT_TIMESTAMP', StartingPositionTimestamp=time.time()-60)
+    assert bodies(s, url, 1) == ['new']; settled(s, seq)
+    s.api.stop_pipe(Name='pipe')
+    s.source.delete_stream(StreamName='events', EnforceConsumerDeletion=True)
+    create_stream(s.source, 'events', count=1); s.write('replacement')
+    s.api.start_pipe(Name='pipe')
+    until(lambda: 'replaced' in s.api.describe_pipe(Name='pipe').get('StateReason', ''))
+    assert not s.sqs.receive_message(QueueUrl=url).get('Messages')
+    s.api.delete_pipe(Name='pipe')
+    start(s, target)
+    assert bodies(s, url, 1) == ['replacement']
+
+
+def test_independent_encrypted_kinesis_source_recovers_key_outage(services):
+    key_process, endpoint, _ = services('kms'); kms = client(endpoint, 'kms')
+    source_process, endpoint, source_database = services('kinesis'); source = client(endpoint, 'kinesis')
+    pipe_process, endpoint, database = services('pipes'); api = client(endpoint)
+    _, endpoint, _ = services('sqs'); sqs = client(endpoint, 'sqs')
+    key = kms.create_key()['KeyMetadata']['Arn']
+    arn = create_stream(source, 'events', count=1)['StreamARN']
+    source.start_stream_encryption(StreamName='events', EncryptionType='KMS', KeyId=key)
+    secret = 'private-pipes-stream-payload'
+    source.put_record(StreamName='events', PartitionKey='same', Data=json.dumps({'value': secret}).encode())
+    kms.disable_key(KeyId=key)
+    url, target = queue(sqs, 'target')
+    create(api, arn, target, SourceParameters={'KinesisStreamParameters': {'StartingPosition': 'TRIM_HORIZON'}},
+           TargetParameters={'InputTemplate': '<$.data.value>'})
+    until(lambda: api.describe_pipe(Name='pipe').get('StateReason'))
+    assert not sqs.receive_message(QueueUrl=url).get('Messages')
+    for process, service in [(source_process, 'kinesis'), (pipe_process, 'pipes'), (key_process, 'kms')]:
+        process.kill(); process.wait(timeout=10); services(service)
+    kms.enable_key(KeyId=key)
+    assert receive(sqs, url)[0]['Body'] == secret
+    for path in [database, source_database]:
+        assert secret.encode() not in path.read_bytes()
+        assert base64.b64encode(secret.encode()) not in path.read_bytes()
+    with sqlite3.connect(database) as db:
+        assert not db.execute("SELECT name FROM sqlite_master WHERE name IN ('kms_keys','kinesis_records')").fetchall()
+
+
+def test_templates_decode_source_payload_once_and_preserve_enriched_data(services):
+    from test_lambda import deployment
+    _, endpoint, _ = services('pipes'); api = client(endpoint)
+    _, endpoint, _ = services('sqs'); sqs = client(endpoint, 'sqs')
+    _, endpoint, _ = services('lambda', '--docker', '/usr/bin/false'); functions = client(endpoint, 'lambda')
+    source_url, source = queue(sqs, 'source'); target_url, target = queue(sqs, 'target')
+    create(api, source, target, TargetParameters={'InputTemplate': '{"nested": "<$.body.value.inner>", "literal": <$.body.value>}'})
+    sqs.send_message(QueueUrl=source_url, MessageBody=json.dumps({'value': '{"inner":"application-text"}'}))
+    assert json.loads(receive(sqs, target_url)[0]['Body']) == {'nested': '', 'literal': '{"inner":"application-text"}'}
+    api.delete_pipe(Name='pipe')
+    function = functions.create_function(FunctionName='enrich', Runtime='python3.12', Handler='app.handler', Role=ROLE,
+        Code={'ZipFile': deployment('def handler(event, context):\n return {"data":"eyJ4IjoxfQ=="}\n')})['FunctionArn']
+    create(api, source, target, Enrichment=function, TargetParameters={'InputTemplate': '<$.data>'})
+    sqs.send_message(QueueUrl=source_url, MessageBody='application base64')
+    assert receive(sqs, target_url)[0]['Body'] == 'eyJ4IjoxfQ=='
+
+
+def test_kinesis_lambda_batches_respect_six_mib_envelope(services):
+    from test_lambda import deployment
+    _, endpoint, _ = services('pipes'); api = client(endpoint)
+    _, endpoint, _ = services('kinesis'); source = client(endpoint, 'kinesis')
+    _, endpoint, _ = services('sqs'); sqs = client(endpoint, 'sqs')
+    _, endpoint, _ = services('lambda', '--docker', '/usr/bin/false'); functions = client(endpoint, 'lambda')
+    audit, _ = queue(sqs, 'audit')
+    code = '''import boto3,json,os
+def handler(event, context):
+ boto3.client('sqs').send_message(QueueUrl=os.environ['AUDIT'],MessageBody=json.dumps({'count':len(event['Records']), 'bytes':len(json.dumps(event).encode())}))
+ return {}
+'''
+    target = functions.create_function(FunctionName='target', Runtime='python3.12', Handler='app.handler', Role=ROLE,
+        Code={'ZipFile': deployment(code)}, Environment={'Variables': {'AUDIT': audit}})['FunctionArn']
+    arn = create_stream(source, 'events', count=1)['StreamARN']
+    for index in range(6): source.put_record(StreamName='events', PartitionKey='same', Data=json.dumps({'index': index, 'padding': 'x'*900000}).encode())
+    create(api, arn, target, SourceParameters={'KinesisStreamParameters': {'StartingPosition': 'TRIM_HORIZON', 'BatchSize': 100, 'MaximumBatchingWindowInSeconds': 1}})
+    summaries = []
+    def complete():
+        summaries.extend(json.loads(message['Body']) for message in receive(sqs, audit))
+        return sum(batch['count'] for batch in summaries) >= 6
+    until(complete)
+    assert [batch['count'] for batch in summaries] == [5, 1]
+    assert all(batch['bytes'] <= 6*1024*1024 for batch in summaries)
