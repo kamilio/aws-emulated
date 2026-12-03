@@ -2,6 +2,10 @@ terraform {
   required_providers { aws = { source = "hashicorp/aws", version = "= 6.74.0" } }
 }
 variable "endpoint" { type = string }
+variable "service_endpoints" {
+  type    = map(string)
+  default = {}
+}
 variable "listener_port" { type = number }
 variable "backend_ports" { type = list(number) }
 variable "blue_weight" { default = 1 }
@@ -16,9 +20,10 @@ provider "aws" {
   skip_metadata_api_check     = true
   skip_requesting_account_id  = true
   endpoints {
-    ec2   = var.endpoint
+    iam   = lookup(var.service_endpoints, "iam", var.endpoint)
+    ec2   = lookup(var.service_endpoints, "ec2", var.endpoint)
     elbv2 = var.endpoint
-    sts   = var.endpoint
+    sts   = lookup(var.service_endpoints, "sts", var.endpoint)
   }
 }
 resource "aws_vpc" "app" { cidr_block = "10.82.0.0/16" }
@@ -107,3 +112,10 @@ output "balancer" { value = aws_lb.app.arn }
 output "groups" { value = aws_lb_target_group.app[*].arn }
 output "listener" { value = aws_lb_listener.app.arn }
 output "rule" { value = aws_lb_listener_rule.green.arn }
+
+data "aws_iam_role" "service" {
+  count      = contains(keys(var.service_endpoints), "iam") ? 1 : 0
+  name       = "AWSServiceRoleForElasticLoadBalancing"
+  depends_on = [aws_lb.app]
+}
+output "service_role_arn" { value = try(data.aws_iam_role.service[0].arn, null) }
