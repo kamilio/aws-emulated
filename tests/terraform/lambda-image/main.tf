@@ -5,6 +5,10 @@ terraform {
   }
 }
 variable "endpoint" { type = string }
+variable "service_endpoints" {
+  type    = map(string)
+  default = {}
+}
 variable "repository" { type = string }
 variable "digest" { type = string }
 variable "command" { default = "app.handler" }
@@ -17,9 +21,9 @@ provider "aws" {
   skip_metadata_api_check     = true
   skip_requesting_account_id  = true
   endpoints {
-    ecr    = var.endpoint
-    lambda = var.endpoint
-    sts    = var.endpoint
+    ecr    = lookup(var.service_endpoints, "ecr", var.endpoint)
+    lambda = lookup(var.service_endpoints, "lambda", var.endpoint)
+    sts    = lookup(var.service_endpoints, "sts", var.endpoint)
   }
   default_tags { tags = { ManagedBy = "Terraform" } }
 }
