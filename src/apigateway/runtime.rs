@@ -1,15 +1,13 @@
 use super::*;
-#[cfg(feature = "lambda")]
 mod authorizer;
 mod aws;
 mod cognito;
 mod compression;
-#[cfg(feature = "lambda")]
+mod lambda_backend;
 mod lambda_custom;
 mod mapping;
 mod request_validation;
 mod template;
-#[cfg(feature = "lambda")]
 use base64::engine::general_purpose::STANDARD;
 use std::{collections::BTreeMap, net::SocketAddr, time::Duration};
 const LIMIT: usize = 10 * 1024 * 1024;
@@ -115,10 +113,8 @@ pub async fn invoke_discovered(
             if defined["authorizationType"]=="COGNITO_USER_POOLS" {
                 request.authorization=Some(cognito::authorize(store,&request,config,defined).await?);
             } else {
-                #[cfg(feature="lambda")]
-                { request.authorization=Some(authorizer::authorize(store,runtimes,&request,config).await?); }
-                #[cfg(not(feature="lambda"))]
-                { return Err(failure(StatusCode::INTERNAL_SERVER_ERROR,"Lambda module is disabled")); }
+                request.authorization=Some(authorizer::authorize(store,#[cfg(feature="lambda")] runtimes,&request,config,
+                    #[cfg(feature="discovery")] services).await?);
             }
         }
         request.api_key=usage::admit(store,&request,defined,snapshot["api"]["apiKeySource"].as_str().unwrap_or("HEADER"))?;
@@ -133,20 +129,16 @@ pub async fn invoke_discovered(
             match integration["type"].as_str(){
                 Some("HTTP_PROXY"|"HTTP")=>http(&request,&snapshot["api"],defined,integration,target).await,
                 Some("AWS") if target.split(':').nth(4)==Some("lambda")=>{
-                    #[cfg(feature="lambda")]
-                    {lambda_custom::invoke(store,runtimes,&request,&snapshot["api"],defined,integration,&target).await}
-                    #[cfg(not(feature="lambda"))]
-                    {Err(failure(StatusCode::NOT_IMPLEMENTED,"Lambda module is disabled"))}
+                    lambda_custom::invoke(store,#[cfg(feature="lambda")] runtimes,&request,&snapshot["api"],defined,integration,&target,
+                        #[cfg(feature="discovery")] services).await
                 }
                 Some("AWS")=>{
                     aws::invoke(store,#[cfg(feature="sqs")] messages,&request,&snapshot["api"],defined,integration,&target,
                         #[cfg(feature="discovery")] services).await
                 }
                 Some("AWS_PROXY")=>{
-                    #[cfg(feature="lambda")]
-                    {lambda(store,runtimes,&request,&snapshot["api"],&target).await}
-                    #[cfg(not(feature="lambda"))]
-                    {Err(failure(StatusCode::NOT_IMPLEMENTED,"Lambda module is disabled"))}
+                    lambda(store,#[cfg(feature="lambda")] runtimes,&request,&snapshot["api"],&target,
+                        #[cfg(feature="discovery")] services).await
                 }
                 _=>Err(gateway()),
             }
@@ -433,13 +425,13 @@ fn binary(api: &Value, media: &str) -> bool {
                 })
         })
 }
-#[cfg(feature = "lambda")]
 async fn lambda(
     store: &Store,
-    runtimes: &std::sync::Arc<crate::lambda::Runtimes>,
+    #[cfg(feature = "lambda")] runtimes: &std::sync::Arc<crate::lambda::Runtimes>,
     request: &Request<'_>,
     api: &Value,
     target: &str,
+    #[cfg(feature = "discovery")] services: Option<&crate::discovery::Discovery>,
 ) -> Result<Response, Error> {
     let mut event = event(request)?;
     let encoded = binary(
@@ -468,29 +460,17 @@ async fn lambda(
             "Lambda invocation exceeds 6 MiB",
         ));
     }
-    let invocation = {
-        let db = store.lock()?;
-        crate::lambda::ServiceInvocation::prepare(
-            &db,
-            &request.ctx,
-            &json!({"FunctionName":validation::lambda_arn(target)?,"Payload":event}),
-            None,
-        )
-        .map_err(|error| {
-            tracing::warn!(%error,"REST API Lambda preparation failed");
-            gateway()
-        })?
-    };
-    let runtimes = runtimes.clone();
-    let id = request.id.to_owned();
-    // Let accepted functions finish and deliver logs even if the gateway times out.
-    let output = tokio::spawn(async move { invocation.invoke(&runtimes, &id).await })
-        .await
-        .map_err(|_| gateway())?
-        .map_err(|error| {
-            tracing::warn!(%error,"REST API Lambda invocation failed");
-            gateway()
-        })?;
+    let output = lambda_backend::invoke(
+        store, #[cfg(feature = "lambda")] runtimes, request, &request.ctx,
+        &json!({"FunctionName":validation::lambda_arn(target)?,"Payload":event}),
+        #[cfg(feature = "discovery")] services,
+    ).await.map_err(|error| {
+        tracing::warn!(%error,"REST API Lambda invocation failed");
+        if error.status == StatusCode::NOT_IMPLEMENTED { error } else { gateway() }
+    })?;
+    if output.get("FunctionError").is_some() {
+        return Err(gateway());
+    }
     let mut payload = output["Payload"].clone();
     let accept = request
         .headers
@@ -505,7 +485,6 @@ async fn lambda(
     }
     crate::gateway::lambda_response(&payload, "1.0")
 }
-#[cfg(feature = "lambda")]
 fn event(request: &Request<'_>) -> Result<Value, Error> {
     let mut headers = BTreeMap::<String, Vec<String>>::new();
     for name in request.headers.keys() {

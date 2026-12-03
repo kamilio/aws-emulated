@@ -65,7 +65,7 @@ eventbridge = ["dep:croner", "dep:base64", "dep:chrono", "dep:sha2", "dep:regex"
 
 stepfunctions = ["dep:base64", "dep:chrono", "dep:sha2", "dep:regex", "dep:serde_json_path"]
 
-apigateway = ["dep:flate2", "dep:quick-xml", "dep:velocity", "dep:java-compat", "dep:serde_json_path", "dep:jsonschema", "dep:base64", "dep:chrono", "dep:percent-encoding", "dep:reqwest", "dep:serde_yaml_ng", "dep:regex", "dep:ring"]
+apigateway = ["serde_json/arbitrary_precision", "dep:sha2", "dep:flate2", "dep:quick-xml", "dep:velocity", "dep:java-compat", "dep:serde_json_path", "dep:jsonschema", "dep:base64", "dep:chrono", "dep:percent-encoding", "dep:reqwest", "dep:serde_yaml_ng", "dep:regex", "dep:ring"]
 
 apigatewayv2 = ["dep:base64", "dep:chrono", "dep:percent-encoding", "dep:reqwest", "dep:serde_yaml_ng", "dep:ring"]
 

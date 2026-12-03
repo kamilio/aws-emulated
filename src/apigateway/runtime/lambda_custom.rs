@@ -3,12 +3,13 @@ use super::*;
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn invoke(
     store: &Store,
-    runtimes: &std::sync::Arc<crate::lambda::Runtimes>,
+    #[cfg(feature = "lambda")] runtimes: &std::sync::Arc<crate::lambda::Runtimes>,
     request: &Request<'_>,
     api: &Value,
     method: &Value,
     integration: &Value,
     target: &str,
+    #[cfg(feature = "discovery")] services: Option<&crate::discovery::Discovery>,
 ) -> Result<Response, Error> {
     let arn = validation::lambda_arn(target)?;
     let (_, _, headers, body) =
@@ -48,24 +49,10 @@ pub(super) async fn invoke(
             input[field] = json!(value);
         }
     }
-    let invocation = {
-        let db = store.lock()?;
-        crate::lambda::ServiceInvocation::prepare(&db, &context, &input, None)
-            .map_err(|_| rejected())?
-    };
-    let output = if invocation.asynchronous {
-        invocation
-            .enqueue(&*store.lock()?, request.id)
-            .map_err(|_| rejected())?
-    } else {
-        let runtimes = runtimes.clone();
-        let id = request.id.to_owned();
-        // Accepted synchronous functions continue after the gateway's timeout.
-        tokio::spawn(async move { invocation.invoke_response(&runtimes, &id).await })
-            .await
-            .map_err(|_| gateway())?
-            .map_err(|_| rejected())?
-    };
+    let output = lambda_backend::invoke(
+        store, #[cfg(feature = "lambda")] runtimes, request, &context, &input,
+        #[cfg(feature = "discovery")] services,
+    ).await.map_err(|error| if error.status == StatusCode::NOT_IMPLEMENTED { error } else { rejected() })?;
     let body = output
         .get("Payload")
         .map(serde_json::to_vec)

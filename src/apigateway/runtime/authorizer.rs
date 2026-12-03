@@ -9,9 +9,10 @@ fn invalid_response() -> Error {
 
 pub(super) async fn authorize(
     store: &Store,
-    runtimes: &std::sync::Arc<crate::lambda::Runtimes>,
+    #[cfg(feature = "lambda")] runtimes: &std::sync::Arc<crate::lambda::Runtimes>,
     request: &Request<'_>,
     config: &Value,
+    #[cfg(feature = "discovery")] services: Option<&crate::discovery::Discovery>,
 ) -> Result<Value, Error> {
     let ttl = config["authorizerResultTtlInSeconds"]
         .as_i64()
@@ -85,35 +86,19 @@ pub(super) async fn authorize(
             value.as_str().unwrap_or_default(),
         );
     }
-    let invocation = {
-        let db = store.lock()?;
-        crate::lambda::ServiceInvocation::prepare(
-            &db,
-            &request.ctx,
-            &json!({"FunctionName":validation::lambda_arn(&uri)?,"Payload":event}),
-            None,
-        )
-        .map_err(|_| invalid_response())?
-    };
-    let runtimes = runtimes.clone();
-    let id = request.id.to_owned();
+    let input = json!({"FunctionName":validation::lambda_arn(&uri)?,"Payload":event});
     let output = tokio::time::timeout(
         Duration::from_secs(29),
-        tokio::spawn(async move { invocation.invoke(&runtimes, &id).await }),
-    )
-    .await
-    .map_err(|_| invalid_response())?
-    .map_err(|_| invalid_response())?
-    .map_err(|error| {
-        if serde_json::from_str::<Value>(&error.message)
-            .ok()
-            .is_some_and(|v| v["errorMessage"] == "Unauthorized")
-        {
+        lambda_backend::invoke(store, #[cfg(feature = "lambda")] runtimes, request, &request.ctx, &input,
+            #[cfg(feature = "discovery")] services),
+    ).await.map_err(|_| invalid_response())?.map_err(|_| invalid_response())?;
+    if output.get("FunctionError").is_some() {
+        return Err(if output["Payload"]["errorMessage"] == "Unauthorized" {
             unauthorized()
         } else {
             invalid_response()
-        }
-    })?;
+        });
+    }
     let value = &output["Payload"];
     let result = crate::gateway::authorizer_response(value, &arn, false, true);
     if (result.is_ok()

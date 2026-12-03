@@ -34,6 +34,7 @@ fn local_backend(db: &Connection, api: &str, service: &str) -> Result<bool, Erro
         "sqs" => "queues",
         "dynamodb" => "dynamodb_tables",
         "states" => "stepfunctions_machines",
+        "lambda" => "lambda_functions",
         _ => return Err(invalid("Unsupported AWS backend")),
     };
     let local: bool = db.query_row(

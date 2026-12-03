@@ -449,6 +449,13 @@ fn deployment_control(
                             .get("methodIntegration")
                             .ok_or_else(|| invalid("No integration defined for method"))?;
                         validation::integration(integration, defined)?;
+                        if defined["authorizationType"] == "CUSTOM"
+                            || integration["type"] == "AWS_PROXY"
+                            || (integration["type"] == "AWS"
+                                && integration["uri"].as_str().is_some_and(|uri| uri.split(':').nth(4) == Some("lambda")))
+                        {
+                            local_backend(db, aid, "lambda")?;
+                        }
                         if integration["type"] == "AWS"
                             && let Some(uri) = integration["uri"].as_str()
                             && uri.split(':').nth(4) != Some("lambda")
