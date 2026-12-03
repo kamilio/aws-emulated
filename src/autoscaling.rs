@@ -512,10 +512,12 @@ fn handle_checked(
         "CreateAutoScalingGroup" | "DescribeLoadBalancerTargetGroups"
     ) && !catalog::unchanged(&tx, ctx, checked)?
     {
-        return Err(Error::new(
+        let mut error = Error::new(
             "ResourceContention",
-            "Auto Scaling group changed during EC2 lookup; retry the request",
-        ));
+            "Auto Scaling group changed during dependency lookup; retry the request",
+        );
+        error.status = axum::http::StatusCode::INTERNAL_SERVER_ERROR;
+        return Err(error);
     }
     protect_managed(&tx, ctx, action, input)?;
     let result = match action {

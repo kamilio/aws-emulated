@@ -121,7 +121,8 @@ def test_remote_preflight_does_not_overwrite_concurrent_group_changes(independen
         assert group(api)['DefaultCooldown']==300
         api.create_or_update_tags(Tags=[{'ResourceId':'workers','ResourceType':'auto-scaling-group','Key':'Concurrent','Value':'kept','PropagateAtLaunch':True}])
         release.set()
-        with pytest.raises(ClientError,match='ResourceContention'):pending.result(timeout=10)
+        with pytest.raises(ClientError,match='ResourceContention') as failure:pending.result(timeout=10)
+        assert failure.value.response['ResponseMetadata']['HTTPStatusCode']==500
     assert group(api)['DefaultCooldown']==300
     assert any(tag['Key']=='Concurrent' for tag in group(api)['Tags'])
 
