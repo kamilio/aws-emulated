@@ -301,3 +301,45 @@ def test_legacy_distribution_acquires_owner_without_changing_etag(services,servi
     with pytest.raises(ClientError):delete()
     changed=update(api,identifier,Enabled=False)
     api.delete_distribution(Id=identifier,IfMatch=changed['ETag']);delete()
+
+
+@pytest.mark.parametrize('claimed',['true','TRUE','True','1','false','FALSE','0','','yes','2'])
+def test_xml_default_certificate_boolean_forms(services,claimed):
+    _,front,_=services('cloudfront')
+    body=f'''<DistributionConfig><CallerReference>boolean</CallerReference><Comment></Comment><Enabled>false</Enabled>
+<Origins><Quantity>1</Quantity><Items><Origin><Id>app</Id><DomainName>127.0.0.1</DomainName><CustomOriginConfig><HTTPPort>8080</HTTPPort><HTTPSPort>443</HTTPSPort><OriginProtocolPolicy>http-only</OriginProtocolPolicy></CustomOriginConfig></Origin></Items></Origins>
+<DefaultCacheBehavior><TargetOriginId>app</TargetOriginId><ViewerProtocolPolicy>allow-all</ViewerProtocolPolicy></DefaultCacheBehavior>
+<ViewerCertificate><CloudFrontDefaultCertificate>{claimed}</CloudFrontDefaultCertificate><MinimumProtocolVersion>TLSv1.3_2025</MinimumProtocolVersion></ViewerCertificate></DistributionConfig>'''
+    response=requests.post(front+'/2020-05-31/distribution',data=body,timeout=10)
+    if claimed in ['yes','2']:
+        assert response.status_code==400 and '<Code>InvalidArgument</Code>' in response.text
+    else:
+        assert response.status_code==201,response.text
+        minimum='TLSv1' if claimed.lower() in ['true','1'] else 'TLSv1.3_2025'
+        assert f'<MinimumProtocolVersion>{minimum}</MinimumProtocolVersion>' in response.text
+
+
+@pytest.mark.parametrize('service',['acm','iam'])
+def test_named_certificate_must_cover_every_alias(services,service):
+    _,endpoint,_=services(service);cert=aws(endpoint,service)
+    pair=certificate('*.example.test')
+    if service=='acm':
+        identity=cert.import_certificate(**material(pair))['CertificateArn']
+        delete=lambda:cert.delete_certificate(CertificateArn=identity)
+    else:
+        identity=upload(cert,pair=pair)['ServerCertificateMetadata']['ServerCertificateId']
+        delete=lambda:cert.delete_server_certificate(ServerCertificateName='application')
+    _,front,database=services('cloudfront');api=client(front)
+    cfg=config();cfg['ViewerCertificate']=viewer(service,identity)
+    for aliases in [['example.test'],['deep.app.example.test'],['app.example.test','wrong.local']]:
+        cfg['Aliases']={'Quantity':len(aliases),'Items':aliases}
+        failure('InvalidViewerCertificate',api.create_distribution,DistributionConfig=cfg)
+        assert references(database,'1=1')==0
+    cfg['Aliases']={'Quantity':2,'Items':['APP.Example.Test','localhost']}
+    created=api.create_distribution(DistributionConfig=cfg);identifier=created['Distribution']['Id']
+    failure('InvalidViewerCertificate',update,api=api,identifier=identifier,Aliases={'Quantity':1,'Items':['wrong.example.net']})
+    assert api.get_distribution(Id=identifier)['ETag']==created['ETag']
+    assert references(database)==1
+    with pytest.raises(ClientError):delete()
+    changed=update(api,identifier,Enabled=False,Aliases={'Quantity':1,'Items':['*.example.test']})
+    api.delete_distribution(Id=identifier,IfMatch=changed['ETag']);delete()

@@ -1,6 +1,7 @@
 //! Distribution certificate ownership. Only references, never remote private keys, are persisted.
 use super::*;
 use crate::discovery::Discovery;
+use x509_parser::prelude::*;
 
 fn invalid_certificate(message: impl Into<String>) -> Error {
     Error::new("InvalidViewerCertificate", message)
@@ -70,6 +71,47 @@ pub(super) fn normalize(cert: &mut Value, update: bool) -> Result<(), Error> {
     }
     if default {
         cert["MinimumProtocolVersion"] = json!("TLSv1");
+    }
+    Ok(())
+}
+fn check_names(response: &Value, aliases: &[Value]) -> Result<(), Error> {
+    if aliases.is_empty() {
+        return Ok(());
+    }
+    let material = response["materials"]
+        .as_object()
+        .filter(|v| v.len() == 1)
+        .and_then(|v| v.values().next())
+        .ok_or_else(|| {
+            invalid_certificate("The certificate owner did not return a single identity")
+        })?;
+    let key =
+        crate::certificates::certified_key(material).map_err(|e| invalid_certificate(e.message))?;
+    let (_, leaf) = X509Certificate::from_der(&key.cert[0])
+        .map_err(|_| invalid_certificate("Invalid certificate"))?;
+    let names = leaf
+        .subject_alternative_name()
+        .map_err(|_| invalid_certificate("Invalid certificate subject alternative names"))?;
+    let covers = |alias: &Value| {
+        let alias = alias.as_str().unwrap_or_default();
+        names.as_ref().is_some_and(|names| {
+            names.value.general_names.iter().any(|name| {
+                let GeneralName::DNSName(name) = name else {
+                    return false;
+                };
+                name.eq_ignore_ascii_case(alias)
+                    || name.strip_prefix("*.").is_some_and(|suffix| {
+                        alias.split_once('.').is_some_and(|(label, rest)| {
+                            !label.is_empty() && rest.eq_ignore_ascii_case(suffix)
+                        })
+                    })
+            })
+        })
+    };
+    if !aliases.iter().all(covers) {
+        return Err(invalid_certificate(
+            "The certificate must cover every distribution alias in its subject alternative names",
+        ));
     }
     Ok(())
 }
@@ -202,6 +244,7 @@ impl Reference {
 pub(super) struct Acquisition<'a> {
     store: &'a Store,
     reference: Reference,
+    aliases: Vec<Value>,
 }
 impl Drop for Acquisition<'_> {
     fn drop(&mut self) {
@@ -215,14 +258,16 @@ impl Acquisition<'_> {
     pub fn token(&self) -> &str {
         &self.reference.token
     }
-    fn result(result: Result<Value, Error>) -> Result<(), Error> {
-        result.map(|_| ()).map_err(|e| {
-            if e.status.is_server_error() || e.code == "ServiceDisabled" {
-                e
-            } else {
-                invalid_certificate(e.message)
-            }
-        })
+    fn result(&self, result: Result<Value, Error>) -> Result<(), Error> {
+        result
+            .and_then(|value| check_names(&value, &self.aliases))
+            .map_err(|e| {
+                if e.status.is_server_error() || e.code == "ServiceDisabled" {
+                    e
+                } else {
+                    invalid_certificate(e.message)
+                }
+            })
     }
     pub fn acquire_local(&self) -> Result<(), Error> {
         if self.reference.owner != "local" {
@@ -231,13 +276,13 @@ impl Acquisition<'_> {
                 "Use handle_discovered for a remote certificate owner",
             ));
         }
-        Self::result(
+        self.result(
             self.reference
                 .local(self.store, "AcquireListenerCertificates"),
         )
     }
     pub async fn acquire(&self, discovery: Option<&Discovery>) -> Result<(), Error> {
-        Self::result(
+        self.result(
             self.reference
                 .call(self.store, discovery, "AcquireListenerCertificates")
                 .await,
@@ -297,7 +342,11 @@ pub(super) fn prepare<'a>(
         owner,
     };
     db.execute("INSERT INTO cloudfront_certificates VALUES(?1,?2,?3,?4,?5,?6,?7,'preparing',unixepoch()+30)",params![reference.token,ctx.partition(),reference.account,reference.distribution,reference.service,reference.identity,reference.owner])?;
-    Ok(Some(Acquisition { store, reference }))
+    Ok(Some(Acquisition {
+        store,
+        reference,
+        aliases: items(&write.config["Aliases"]).to_vec(),
+    }))
 }
 pub(super) fn release(db: &Connection, ctx: &Context, id: &str) -> Result<(), Error> {
     db.execute("UPDATE cloudfront_certificates SET state='release' WHERE partition=?1 AND account=?2 AND distribution=?3 AND state IN ('bound','legacy')",params![ctx.partition(),ctx.account,id])?;
@@ -341,21 +390,28 @@ fn legacy(store: &Store) -> Result<Vec<Reference>, Error> {
     let db = store.lock()?;
     Ok(db.prepare("SELECT token,account,distribution,service,identity,owner FROM cloudfront_certificates WHERE state='legacy'")?.query_map([],|r|Ok(Reference{token:r.get(0)?,account:r.get(1)?,distribution:r.get(2)?,service:r.get(3)?,identity:r.get(4)?,owner:r.get(5)?}))?.collect::<Result<Vec<_>,_>>()?)
 }
-fn adopted(store: &Store, token: &str) -> Result<(), Error> {
-    store.lock()?.execute(
+fn adopted(store: &Store, reference: &Reference, response: &Value) -> Result<(), Error> {
+    let db = store.lock()?;
+    let row: Option<String> = db.query_row("SELECT document FROM cloudfront_distributions WHERE partition='aws' AND account=?1 AND id=?2",params![reference.account,reference.distribution],|r|r.get(0)).optional()?;
+    if let Some(row) = row {
+        let doc: Value = serde_json::from_str(&row)?;
+        check_names(response, items(&doc["DistributionConfig"]["Aliases"]))?;
+    }
+    let token = &reference.token;
+    db.execute(
         "UPDATE cloudfront_certificates SET state='bound' WHERE token=?1 AND state='legacy'",
         [token],
     )?;
     Ok(())
 }
 pub(super) fn reconcile_local(store: &Store) -> Result<(), Error> {
+    let mut failed = None;
     for reference in legacy(store)? {
         if reference.owner == "local"
-            && reference
-                .local(store, "AcquireListenerCertificates")
-                .is_ok()
+            && let Ok(response) = reference.local(store, "AcquireListenerCertificates")
+            && let Err(error) = adopted(store, &reference, &response)
         {
-            adopted(store, &reference.token)?;
+            failed = Some(error);
         }
     }
     for reference in pending(store)? {
@@ -367,6 +423,9 @@ pub(super) fn reconcile_local(store: &Store) -> Result<(), Error> {
             forget(store, &reference.token)?;
         }
     }
+    if let Some(error) = failed {
+        return Err(error);
+    }
     Ok(())
 }
 /// Release replaced/deleted certificates and interrupted acquisitions. Retry periodically after outages.
@@ -377,7 +436,11 @@ pub async fn reconcile(store: &Store, discovery: Option<&Discovery>) -> Result<(
             .call(store, discovery, "AcquireListenerCertificates")
             .await
         {
-            Ok(_) => adopted(store, &reference.token)?,
+            Ok(response) => {
+                if let Err(error) = adopted(store, &reference, &response) {
+                    failed = Some(error);
+                }
+            }
             Err(error) => failed = Some(error),
         }
     }
