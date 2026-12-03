@@ -194,6 +194,18 @@ pub(super) async fn handle(
             return handle_inner(store, ctx, action, input, None, Some(&prepared));
         }
 
+        {
+            let _change = store.eks_scaling.lock().await;
+            let local = {
+                let db = store.lock()?;
+                nodegroups::load(&db, ctx, required(input, "clusterName")?, required(input, "nodegroupName")?)?.1["scalingOwner"] != "remote"
+            };
+            // Local configuration retains ordinary EKS validation. The runtime
+            // admits the role before allocating workers for the requested capacity.
+            if local {
+                return handle_inner(store, ctx, action, input, None, Some(&prepared));
+            }
+        }
         return run(
             store,
             ctx,

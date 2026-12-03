@@ -195,3 +195,26 @@ def test_terraform_workers_with_local_scaling_and_independent_iam(runtime, emula
               restart_iam=restart_iam, restart_sts=restart_sts)
     until(lambda: not records(database, 'SELECT token FROM autoscaling_roles'))
     assert delete(client(iam_endpoint, 'iam'), ROLE)[1]['Status'] == 'SUCCEEDED'
+
+
+def test_inactive_group_update_keeps_eks_error_without_acquiring_role(emulator, services, tmp_path):
+    from test_eks import network, rejects
+    _, iam_endpoint, iam_database = services('iam')
+    _, endpoint, database = start(emulator, '--service-endpoints', str(tmp_path/'endpoints.json'), '--docker', '/nonexistent/eks-role-validation')
+    api = client(endpoint)
+    cluster = network(endpoint)
+    api.create_cluster(**cluster)
+    wait(api, 'FAILED')
+    execute(database, "UPDATE eks_clusters SET document=json_set(document,'$.status','ACTIVE')")
+    iam = client(iam_endpoint, 'iam')
+    role = iam.create_role(RoleName='workers', AssumeRolePolicyDocument='{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"ec2.amazonaws.com"},"Action":"sts:AssumeRole"}]}')['Role']['Arn']
+    iam.create_role(RoleName=ROLE, AssumeRolePolicyDocument='{"Version":"2012-10-17","Statement":[]}')
+    api.create_nodegroup(clusterName='app', nodegroupName='workers', nodeRole=role, subnets=cluster['resourcesVpcConfig']['subnetIds'], scalingConfig={'minSize':0,'maxSize':3,'desiredSize':1})
+    rejects(api.update_nodegroup_config, 'ResourceInUseException', clusterName='app', nodegroupName='workers', scalingConfig={'desiredSize':2})
+    assert not records(database, 'SELECT name FROM autoscaling_groups')
+    assert not records(iam_database, 'SELECT token FROM iam_autoscaling_roles WHERE released=0')
+    execute(database, "UPDATE eks_nodegroups SET document=json_set(document,'$.status','ACTIVE')")
+    update = dict(clusterName='app', nodegroupName='workers', scalingConfig={'desiredSize':2}, clientRequestToken='configuration')
+    first = api.update_nodegroup_config(**update)['update']
+    assert api.update_nodegroup_config(**update)['update']['id'] == first['id']
+    assert not records(database, 'SELECT name FROM autoscaling_groups')
