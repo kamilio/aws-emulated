@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import json
 import socket
@@ -11,6 +12,7 @@ import pytest
 import requests
 from websockets.sync.server import serve
 from websockets.sync.client import connect
+from websockets.asyncio.client import connect as async_connect
 from websockets.exceptions import ConnectionClosed, InvalidStatus
 
 from test_elbv2 import client, network, free_port
@@ -178,21 +180,30 @@ def test_websocket_tls_frontend_and_backend_restart(balanced, emulator, tmp_path
         group = api.create_target_group(Name='secure-websocket', Protocol='HTTPS', Port=port, VpcId=w['vpc'], TargetType='ip', HealthCheckPath='/health')['TargetGroups'][0]['TargetGroupArn']
         api.register_targets(TargetGroupArn=group, Targets=[{'Id': '127.0.0.1'}])
         api.modify_listener(ListenerArn=w['listener']['ListenerArn'], Protocol='HTTPS', SslPolicy=POLICY, Certificates=[{'CertificateArn': arn}], DefaultActions=[{'Type': 'forward', 'TargetGroupArn': group}])
-        url = w['url'].replace('http:', 'https:')
-        for restart in [False, True]:
-            if restart:
-                w['process'].kill(); w['process'].wait(timeout=10); emulator()
-            with ws(url, ssl=trusted, server_hostname='app.local') as connection:
-                metadata = json.loads(connection.recv(timeout=5))
-                assert metadata['backend'] == 'secure' and metadata['headers']['x-forwarded-proto'] == 'https'
-                connection.send(b'tls binary'); assert connection.recv(timeout=5) == b'tls binary'
-        with ws(url, ssl=trusted, server_hostname='app.local') as connection:
-            connection.recv(timeout=5)
-            api.modify_listener(ListenerArn=w['listener']['ListenerArn'], Protocol='HTTP')
-            connection.send('existing TLS'); assert connection.recv(timeout=5) == 'existing TLS'
-            replacement_port = free_port()
-            api.modify_listener(ListenerArn=w['listener']['ListenerArn'], Port=replacement_port)
-            with pytest.raises(ConnectionClosed): connection.recv(timeout=4)
+        url = w['url'].replace('http:', 'wss:') + '/socket?EIO=4&transport=websocket'
+        # The synchronous client can stall in its TLS reader thread during the handshake.
+        def encrypted():
+            return async_connect(url, ssl=trusted, server_hostname='app.local', proxy=None,
+                                 open_timeout=5, close_timeout=1, ping_interval=None, subprotocols=['echo'])
+        async def exercise():
+            for restart in [False, True]:
+                if restart:
+                    w['process'].kill(); w['process'].wait(timeout=10); emulator()
+                async with encrypted() as connection:
+                    metadata = json.loads(await asyncio.wait_for(connection.recv(), 5))
+                    assert metadata['backend'] == 'secure' and metadata['headers']['x-forwarded-proto'] == 'https'
+                    await connection.send(b'tls binary')
+                    assert await asyncio.wait_for(connection.recv(), 5) == b'tls binary'
+            async with encrypted() as connection:
+                await asyncio.wait_for(connection.recv(), 5)
+                api.modify_listener(ListenerArn=w['listener']['ListenerArn'], Protocol='HTTP')
+                await connection.send('existing TLS')
+                assert await asyncio.wait_for(connection.recv(), 5) == 'existing TLS'
+                replacement_port = free_port()
+                api.modify_listener(ListenerArn=w['listener']['ListenerArn'], Port=replacement_port)
+                with pytest.raises(ConnectionClosed): await asyncio.wait_for(connection.recv(), 4)
+            return replacement_port
+        replacement_port = asyncio.run(exercise())
         with ws(f'http://{w["lb"]["DNSName"]}:{replacement_port}') as connection:
             assert json.loads(connection.recv(timeout=5))['backend'] == 'secure'
 
