@@ -42,7 +42,7 @@ pub(super) async fn acquire(
     services: Option<&Discovery>,
 ) -> Result<(), Error> {
     let token = required(&document["Local"], "ServiceRoleToken")?;
-    let owner = required(document, "DBInstanceArn")?;
+    let owner = required(document, if document.get("DBClusterArn").is_some() {"DBClusterArn"} else {"DBInstanceArn"})?;
     let result = discovery(services)?
         .json(
             ctx,
@@ -79,7 +79,7 @@ impl Databases {
         let rows = {
             let db = store.lock()?;
             let adopt = selected(&db, services)?;
-            let mut query = db.prepare("SELECT account,region,document FROM rds_resources WHERE kind='db' AND json_extract(document,'$.Local.ServiceRoleId') IS NULL AND (?1 OR json_extract(document,'$.Local.ServiceRoleToken') IS NOT NULL) AND json_extract(document,'$.DBInstanceStatus')!='deleting'")?;
+            let mut query = db.prepare("SELECT account,region,document FROM rds_resources WHERE kind IN ('db','cluster') AND json_extract(document,'$.Local.ServiceRoleId') IS NULL AND (?1 OR json_extract(document,'$.Local.ServiceRoleToken') IS NOT NULL) AND COALESCE(json_extract(document,'$.DBInstanceStatus'),json_extract(document,'$.Status'))!='deleting'")?;
             query
                 .query_map([adopt], |r| {
                     Ok((
@@ -101,6 +101,9 @@ impl Databases {
                 access_key: String::new(),
             };
             let previous: Value = serde_json::from_str(&raw)?;
+            let cluster = previous.get("DBClusterIdentifier").is_some();
+            let kind = if cluster {"cluster"} else {"db"};
+            let name_key = if cluster {"DBClusterIdentifier"} else {"DBInstanceIdentifier"};
             let result = async {
                 let mut document = {
                     let mut db = store.lock()?;
@@ -108,8 +111,8 @@ impl Databases {
                     let mut current = match load(
                         &tx,
                         &ctx,
-                        "db",
-                        required(&previous, "DBInstanceIdentifier")?,
+                        kind,
+                        required(&previous, name_key)?,
                     ) {
                         Ok(value) => value,
                         Err(error) if error.status == StatusCode::NOT_FOUND => return Ok(()),
@@ -117,7 +120,7 @@ impl Databases {
                     };
                     if current["Local"]["Id"] != previous["Local"]["Id"]
                         || current["Local"].get("ServiceRoleId").is_some()
-                        || current["DBInstanceStatus"] == "deleting"
+                        || current[if cluster {"Status"} else {"DBInstanceStatus"}] == "deleting"
                     {
                         return Ok(());
                     }
@@ -126,8 +129,8 @@ impl Databases {
                         save(
                             &tx,
                             &ctx,
-                            "db",
-                            required(&current, "DBInstanceIdentifier")?,
+                            kind,
+                            required(&current, name_key)?,
                             &current,
                         )?;
                     }
@@ -135,7 +138,7 @@ impl Databases {
                     current
                 };
                 acquire(&ctx, &mut document, services).await?;
-                save_instance(store, &ctx, &document)
+                save(&*store.lock()?, &ctx, kind, required(&document, name_key)?, &document)
             }
             .await;
             if let Err(error) = result {
@@ -150,7 +153,7 @@ impl Databases {
         let _operation = self.children.lock().await;
         let pending = {
             let db = store.lock()?;
-            let mut query=db.prepare("SELECT token,account,region FROM rds_roles o WHERE NOT EXISTS(SELECT 1 FROM rds_resources r WHERE r.account=o.account AND r.region=o.region AND r.kind='db' AND json_extract(r.document,'$.Local.ServiceRoleToken')=o.token)")?;
+            let mut query=db.prepare("SELECT token,account,region FROM rds_roles o WHERE NOT EXISTS(SELECT 1 FROM rds_resources r WHERE r.account=o.account AND r.region=o.region AND r.kind IN ('db','cluster') AND json_extract(r.document,'$.Local.ServiceRoleToken')=o.token)")?;
             query
                 .query_map([], |r| {
                     Ok((

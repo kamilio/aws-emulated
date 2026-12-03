@@ -23,16 +23,18 @@ pub(super) fn archive(
         return Ok(());
     }
     let id = required(&document["Local"], "Id")?;
+    let cluster = document.get("DBClusterIdentifier").is_some();
     let archive = databases.root.with_extension("rds-logs");
     private_directory(&archive).map_err(runtime_error)?;
     store.lock()?.execute(
-        "INSERT INTO rds_log_sources(account,region,instance,name,archived) VALUES(?1,?2,?3,?4,1)
+        "INSERT INTO rds_log_sources(account,region,instance,name,archived,kind) VALUES(?1,?2,?3,?4,1,?5)
          ON CONFLICT(account,region,instance) DO UPDATE SET archived=1",
         params![
             ctx.account,
             ctx.region,
             id,
-            required(document, "DBInstanceIdentifier")?
+            required(document, if cluster {"DBClusterIdentifier"} else {"DBInstanceIdentifier"})?,
+            if cluster {"cluster"} else {"instance"}
         ],
     )?;
     fs::rename(current, archive.join(format!("{id}.log"))).map_err(runtime_error)?;
@@ -59,7 +61,7 @@ impl Databases {
         let rows = {
             let db = store.lock()?;
             let mut stmt =
-                db.prepare("SELECT account,region,document FROM rds_resources WHERE kind='db'")?;
+                db.prepare("SELECT account,region,document FROM rds_resources WHERE kind IN ('db','cluster')")?;
             stmt.query_map([], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
@@ -79,15 +81,17 @@ impl Databases {
             };
             let result = (|| -> Result<(), Error> {
                 let document: Value = serde_json::from_str(&raw)?;
+                let cluster = document.get("DBClusterIdentifier").is_some();
                 sync(
                     store,
                     discovered,
                     &ctx,
                     required(&document["Local"], "Id")?,
-                    required(&document, "DBInstanceIdentifier")?,
+                    required(&document, if cluster {"DBClusterIdentifier"} else {"DBInstanceIdentifier"})?,
+                    if cluster {"cluster"} else {"instance"},
                     &path(self, &document)?,
                     matches!(
-                        text(&document, "DBInstanceStatus"),
+                        text(&document, if cluster {"Status"} else {"DBInstanceStatus"}),
                         Some("stopped" | "failed")
                     ),
                 )?;
@@ -99,20 +103,21 @@ impl Databases {
         }
         let archived = {
             let db = store.lock()?;
-            let mut stmt = db.prepare("SELECT s.account,s.region,s.instance,s.name FROM rds_log_sources s
+            let mut stmt = db.prepare("SELECT s.account,s.region,s.instance,s.name,s.kind FROM rds_log_sources s
                 WHERE s.archived=1 AND NOT EXISTS(SELECT 1 FROM rds_resources r WHERE r.account=s.account
-                AND r.region=s.region AND r.kind='db' AND r.name=s.name AND json_extract(r.document,'$.Local.Id')=s.instance)")?;
+                AND r.region=s.region AND r.kind IN ('db','cluster') AND r.name=s.name AND json_extract(r.document,'$.Local.Id')=s.instance)")?;
             stmt.query_map([], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
                     row.get::<_, String>(2)?,
                     row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
                 ))
             })?
             .collect::<Result<Vec<_>, _>>()?
         };
-        for (account, region, id, name) in archived {
+        for (account, region, id, name, kind) in archived {
             let ctx = Context {
                 account,
                 region,
@@ -126,7 +131,7 @@ impl Databases {
                     .root
                     .with_extension("rds-logs")
                     .join(format!("{id}.log"));
-                if sync(store, discovered, &ctx, &id, &name, &file, true)? {
+                if sync(store, discovered, &ctx, &id, &name, &kind, &file, true)? {
                     match fs::remove_file(file) {
                         Ok(()) => {}
                         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -146,12 +151,14 @@ impl Databases {
 }
 
 #[cfg(any(feature = "logs", feature = "discovery"))]
+#[allow(clippy::too_many_arguments)]
 fn sync(
     store: &Store,
     discovered: bool,
     ctx: &Context,
     id: &str,
     name: &str,
+    kind: &str,
     path: &Path,
     stopped: bool,
 ) -> Result<bool, Error> {
@@ -185,14 +192,14 @@ fn sync(
     crate::native_logs::write(
         &tx,
         ctx,
-        &format!("/aws/rds/instance/{name}/postgresql"),
+        &format!("/aws/rds/{kind}/{name}/postgresql"),
         id,
         &events,
         discovered,
     )?;
-    tx.execute("INSERT INTO rds_log_sources(account,region,instance,name,file_identity,offset) VALUES(?1,?2,?3,?4,?5,?6)
+    tx.execute("INSERT INTO rds_log_sources(account,region,instance,name,file_identity,offset,kind) VALUES(?1,?2,?3,?4,?5,?6,?7)
         ON CONFLICT(account,region,instance) DO UPDATE SET file_identity=excluded.file_identity,offset=excluded.offset",
-        params![ctx.account,ctx.region,id,name,identity,i64::try_from(offset+consumed as u64).map_err(runtime_error)?])?;
+        params![ctx.account,ctx.region,id,name,identity,i64::try_from(offset+consumed as u64).map_err(runtime_error)?,kind])?;
     tx.commit()?;
     drop(db);
     crate::native_logs::reclaim_output(path, &metadata, offset + consumed as u64);

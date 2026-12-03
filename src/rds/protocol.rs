@@ -87,6 +87,10 @@ fn write(out: &mut String, key: &str, value: &Value) {
         Value::Array(values) => {
             let item = match key {
                 "DBInstances" => "DBInstance",
+                "DBClusters" => "DBCluster",
+                "DBClusterMembers" => "DBClusterMember",
+                "AvailabilityZones" => "AvailabilityZone",
+                "AssociatedRoles" => "DBClusterRole",
                 "DBSnapshots" => "DBSnapshot",
                 "DBSnapshotAttributes" => "DBSnapshotAttribute",
                 "AttributeValues" => "AttributeValue",

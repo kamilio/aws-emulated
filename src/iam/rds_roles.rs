@@ -22,12 +22,12 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
     }
     let owner = required(input, "Owner")?;
     let prefix = format!(
-        "arn:{}:rds:{}:{}:db:",
+        "arn:{}:rds:{}:{}:",
         ctx.partition(),
         ctx.region,
         ctx.account
     );
-    if owner.strip_prefix(&prefix).is_none_or(|name| {
+    if owner.strip_prefix(&prefix).and_then(|v| v.strip_prefix("db:").or_else(||v.strip_prefix("cluster:"))).is_none_or(|name| {
         name.is_empty()
             || name.len() > 63
             || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')

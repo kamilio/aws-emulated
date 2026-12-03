@@ -1,0 +1,708 @@
+//! Aurora PostgreSQL cluster catalogs backed by their own native SQL process.
+use super::*;
+
+pub(super) fn is_action(action: &str) -> bool {
+    matches!(
+        action,
+        "CreateDBCluster"
+            | "DescribeDBClusters"
+            | "ModifyDBCluster"
+            | "DeleteDBCluster"
+            | "StopDBCluster"
+            | "StartDBCluster"
+            | "RebootDBCluster"
+            | "EnableHttpEndpoint"
+            | "DisableHttpEndpoint"
+    )
+}
+fn cluster_name(ctx: &Context, value: &str) -> Result<String, Error> {
+    let value = if value.starts_with("arn:") {
+        let (kind, id) = resource(ctx, value)?;
+        if kind != "cluster" {
+            return Err(invalid("Expected a DB cluster ARN"));
+        }
+        id
+    } else {
+        value
+    };
+    let name = name(&json!({"DBClusterIdentifier":value}), "DBClusterIdentifier")?;
+    if name.len() > 63 {
+        return Err(invalid("DBClusterIdentifier cannot exceed 63 characters"));
+    }
+    Ok(name)
+}
+fn state_error(message: &str) -> Error {
+    Error::new("InvalidDBClusterStateFault", message)
+}
+fn boolean(input: &Value, key: &str, default: bool) -> Result<bool, Error> {
+    match text(input, key) {
+        None => Ok(default),
+        Some("true") => Ok(true),
+        Some("false") => Ok(false),
+        _ => Err(invalid(format!("{key} must be true or false"))),
+    }
+}
+fn persist(store: &Store, ctx: &Context, doc: &Value) -> Result<(), Error> {
+    save(
+        &*store.lock()?,
+        ctx,
+        "cluster",
+        required(doc, "DBClusterIdentifier")?,
+        doc,
+    )
+}
+fn create(
+    db: &Connection,
+    runtime: &Databases,
+    ctx: &Context,
+    input: &Value,
+    version: &str,
+    prepared: Option<&network::Prepared>,
+) -> Result<Value, Error> {
+    network::recheck(db, ctx, prepared)?;
+    let name = cluster_name(ctx, required(input, "DBClusterIdentifier")?)?;
+    absent(db, ctx, "cluster", &name)?;
+    if required(input, "Engine")? != "aurora-postgresql" {
+        return Err(Error::unsupported(
+            "Native clusters currently require aurora-postgresql",
+        ));
+    }
+    if text(input, "EngineVersion")
+        .is_some_and(|v| v != version && Some(v) != version.split('.').next())
+    {
+        return Err(invalid(format!(
+            "The installed PostgreSQL engine version is {version}"
+        )));
+    }
+    for (key, value) in input
+        .as_object()
+        .ok_or_else(|| invalid("Expected Query fields"))?
+    {
+        let field = key.split('.').next().unwrap_or(key);
+        match field {
+            "Action"
+            | "Version"
+            | "DBClusterIdentifier"
+            | "Engine"
+            | "EngineVersion"
+            | "MasterUsername"
+            | "MasterUserPassword"
+            | "DatabaseName"
+            | "Port"
+            | "Tags"
+            | "DBSubnetGroupName"
+            | "VpcSecurityGroupIds"
+            | "AvailabilityZones"
+            | "DeletionProtection"
+            | "CopyTagsToSnapshot"
+            | "EnableHttpEndpoint"
+            | "PreferredBackupWindow"
+            | "PreferredMaintenanceWindow" => {}
+            "EngineMode" if value == "provisioned" => {}
+            "BackupRetentionPeriod" if value == "0" => {}
+            "StorageEncrypted"
+            | "EnableIAMDatabaseAuthentication"
+            | "ManageMasterUserPassword"
+            | "EnableGlobalWriteForwarding"
+            | "EnableLocalWriteForwarding"
+                if value == "false" => {}
+            "NetworkType" if value == "IPV4" => {}
+            "EngineLifecycleSupport" if value == "open-source-rds-extended-support-disabled" => {}
+            "DBClusterParameterGroupName" if value == "default.aurora-postgresql16" => {}
+            _ => return Err(Error::unsupported(&format!("RDS CreateDBCluster {field}"))),
+        }
+    }
+    let username = required(input, "MasterUsername")?;
+    if username.len() > 63
+        || !username.as_bytes()[0].is_ascii_alphabetic()
+        || !username
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        || matches!(
+            username.to_ascii_lowercase().as_str(),
+            "rdsadmin" | "public"
+        )
+    {
+        return Err(invalid("Invalid PostgreSQL master username"));
+    }
+    master_password(input)?;
+    let database = text(input, "DatabaseName").unwrap_or("postgres");
+    if database.is_empty()
+        || database.len() > 63
+        || !database.as_bytes()[0].is_ascii_alphabetic()
+        || !database
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        || matches!(database, "template0" | "template1")
+    {
+        return Err(invalid("Invalid DatabaseName"));
+    }
+    let port = if let Some(port) = text(input, "Port") {
+        port.parse::<u16>()
+            .ok()
+            .filter(|p| *p >= 1150)
+            .ok_or_else(|| invalid("Port must be 1150 to 65535"))?
+    } else {
+        TcpListener::bind((runtime.bind, 0))
+            .map_err(runtime_error)?
+            .local_addr()
+            .map_err(runtime_error)?
+            .port()
+    };
+    let mut doc = json!({"DBClusterIdentifier":name,"DBClusterArn":arn(ctx,"cluster",&name),"DbClusterResourceId":format!("cluster-{}",uuid::Uuid::new_v4().simple().to_string().to_uppercase()),
+        "Status":"creating","Engine":"aurora-postgresql","EngineVersion":version,"EngineMode":"provisioned","MasterUsername":username,"DatabaseName":database,
+        "Endpoint":runtime.host,"ReaderEndpoint":runtime.host,"Port":port,"HostedZoneId":"LOCAL","DBClusterMembers":[],"VpcSecurityGroups":[],"AvailabilityZones":[],
+        "DBClusterParameterGroup":"default.aurora-postgresql16","BackupRetentionPeriod":0,"AllocatedStorage":1,"StorageEncrypted":false,"IAMDatabaseAuthenticationEnabled":false,"MultiAZ":false,
+        "PreferredBackupWindow":text(input,"PreferredBackupWindow").unwrap_or("00:00-00:30"),"PreferredMaintenanceWindow":text(input,"PreferredMaintenanceWindow").unwrap_or("sun:01:00-sun:01:30"),
+        "AssociatedRoles":[],"EnabledCloudwatchLogsExports":[],"PendingModifiedValues":{},"NetworkType":"IPV4","ClusterCreateTime":chrono::Utc::now().to_rfc3339(),"Tags":tags(input)?,
+        "Local":{"Id":uuid::Uuid::new_v4().to_string(),"Parameters":parameters::defaults()}});
+    if input.get("DatabaseName").is_none() {
+        doc.as_object_mut().unwrap().remove("DatabaseName");
+    }
+    for (source, target) in [
+        ("DeletionProtection", "DeletionProtection"),
+        ("CopyTagsToSnapshot", "CopyTagsToSnapshot"),
+        ("EnableHttpEndpoint", "HttpEndpointEnabled"),
+    ] {
+        doc[target] = json!(boolean(input, source, false)?);
+    }
+    if let Some(v) = input.get("EngineLifecycleSupport") {
+        doc["EngineLifecycleSupport"] = v.clone();
+    }
+    let requested_zones = members(input, "AvailabilityZones")?
+        .into_values()
+        .map(|v| Ok(required(&v, "Value")?.to_owned()))
+        .collect::<Result<Vec<_>, Error>>()?;
+    if let Some(group) = text(input, "DBSubnetGroupName") {
+        let group = load(db, ctx, "subgrp", &group.to_ascii_lowercase())?;
+        if group["Local"]["NetworkSource"] == "ec2" && prepared.is_none() {
+            return Err(Error::new(
+                "ServiceDisabled",
+                "The subnet group requires EC2 discovery",
+            ));
+        }
+        let mut fields = json!({});
+        for (i, subnet) in group["Subnets"]
+            .as_array()
+            .ok_or_else(|| runtime_error("Invalid subnet group"))?
+            .iter()
+            .enumerate()
+        {
+            fields[format!("SubnetIds.SubnetIdentifier.{}", i + 1)] =
+                subnet["SubnetIdentifier"].clone();
+        }
+        subnets(db, ctx, &fields, prepared)?;
+        let zones = group["Subnets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|s| s["SubnetAvailabilityZone"]["Name"].as_str())
+            .collect::<BTreeSet<_>>();
+        if requested_zones.iter().any(|z| !zones.contains(z.as_str())) {
+            return Err(invalid("AvailabilityZones must belong to the subnet group"));
+        }
+        doc["AvailabilityZones"] = if requested_zones.is_empty() {
+            json!(zones)
+        } else {
+            json!(requested_zones)
+        };
+        doc["DBSubnetGroup"] = group["DBSubnetGroupName"].clone();
+        doc["Local"]["SubnetGroup"] = group.clone();
+        for id in members(input, "VpcSecurityGroupIds")?.into_values() {
+            let id = required(&id, "Value")?;
+            let resource = network::resource(db, ctx, "security-group", id, prepared)?;
+            if resource["vpcId"] != group["VpcId"] {
+                return Err(invalid("Security group must belong to the cluster VPC"));
+            }
+            doc["VpcSecurityGroups"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"VpcSecurityGroupId":id,"Status":"active"}));
+        }
+    } else {
+        if !members(input, "VpcSecurityGroupIds")?.is_empty() {
+            return Err(invalid("VpcSecurityGroupIds require a DBSubnetGroupName"));
+        }
+        if requested_zones.iter().any(|z| !z.starts_with(&ctx.region)) {
+            return Err(invalid(
+                "AvailabilityZones must belong to the cluster region",
+            ));
+        }
+        doc["AvailabilityZones"] = if requested_zones.is_empty() {
+            json!([
+                format!("{}a", ctx.region),
+                format!("{}b", ctx.region),
+                format!("{}c", ctx.region)
+            ])
+        } else {
+            json!(requested_zones)
+        };
+    }
+    if let Some(token) = prepared.and_then(|p| p.token.as_ref()) {
+        doc["Local"]["NetworkToken"] = json!(token);
+    }
+    Ok(doc)
+}
+
+async fn password(
+    runtime: &Databases,
+    store: &Store,
+    ctx: &Context,
+    doc: &mut Value,
+) -> Result<(), Error> {
+    let path = runtime.directory(doc)?.join("password.sql");
+    if doc["Local"]["PasswordPending"] == true {
+        let sql = fs::read_to_string(&path).map_err(runtime_error)?;
+        runtime
+            .sql(
+                &runtime.directory(doc)?.join("pgdata"),
+                native_port(doc)?,
+                &sql,
+            )
+            .await?;
+        doc["Local"]
+            .as_object_mut()
+            .unwrap()
+            .remove("PasswordPending");
+        persist(store, ctx, doc)?;
+    }
+    match fs::remove_file(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(runtime_error(e)),
+    }
+    Ok(())
+}
+async fn finish(
+    runtime: &Databases,
+    store: &Store,
+    ctx: &Context,
+    live: &mut HashMap<String, Child>,
+    doc: &mut Value,
+) -> Result<(), Error> {
+    let status = required(doc, "Status")?.to_owned();
+    let id = required(&doc["Local"], "Id")?.to_owned();
+    if matches!(status.as_str(), "deleting" | "stopping" | "rebooting")
+        && let Some(mut child) = live.remove(&id)
+    {
+        stop_child(&mut child).await;
+    }
+    if status == "deleting" {
+        logging::archive(runtime, store, ctx, doc)?;
+        runtime.remove(doc).await?;
+        store.lock()?.execute("DELETE FROM rds_resources WHERE account=?1 AND region=?2 AND kind='cluster' AND name=?3",params![ctx.account,ctx.region,required(doc,"DBClusterIdentifier")?])?;
+        return Ok(());
+    }
+    if status == "stopping" {
+        doc["Status"] = json!("stopped");
+        return persist(store, ctx, doc);
+    }
+    if status == "stopped" {
+        return Ok(());
+    }
+    if let Err(error) = runtime.start(live, doc).await {
+        doc["Status"] = json!("failed");
+        persist(store, ctx, doc)?;
+        return Err(error);
+    }
+    doc["Status"] = json!("available");
+    doc["Local"]["Initialized"] = json!(true);
+    persist(store, ctx, doc)?;
+    password(runtime, store, ctx, doc).await
+}
+pub(super) async fn recover(
+    runtime: &Databases,
+    store: &Store,
+    live: &mut HashMap<String, Child>,
+) -> Result<(), Error> {
+    let rows = {
+        let db = store.lock()?;
+        let mut q =
+            db.prepare("SELECT account,region,document FROM rds_resources WHERE kind='cluster'")?;
+        q.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?
+    };
+    for (account, region, raw) in rows {
+        let ctx = Context {
+            account,
+            region,
+            endpoint: String::new(),
+            identity: None,
+            access_key: String::new(),
+        };
+        let mut doc: Value = serde_json::from_str(&raw)?;
+        if let Err(error) = finish(runtime, store, &ctx, live, &mut doc).await {
+            tracing::warn!(%error,"Native cluster recovery failed; data and endpoint are retained");
+        }
+    }
+    Ok(())
+}
+pub(super) async fn delete_pending(
+    runtime: &Databases,
+    store: &Store,
+    live: &mut HashMap<String, Child>,
+) -> Result<(), Error> {
+    let rows = {
+        let db = store.lock()?;
+        let mut q=db.prepare("SELECT account,region,document FROM rds_resources WHERE kind='cluster' AND (json_extract(document,'$.Status') IN ('creating','starting','stopping','rebooting','deleting') OR json_extract(document,'$.Local.PasswordPending')=1)")?;
+        q.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?
+    };
+    for (account, region, raw) in rows {
+        let ctx = Context {
+            account,
+            region,
+            endpoint: String::new(),
+            identity: None,
+            access_key: String::new(),
+        };
+        let mut doc = serde_json::from_str(&raw)?;
+        if let Err(error) = finish(runtime, store, &ctx, live, &mut doc).await {
+            tracing::warn!(%error,"Native cluster operation will retry");
+        }
+    }
+    Ok(())
+}
+fn describe(
+    store: &Store,
+    ctx: &Context,
+    input: &Value,
+    mut live: Option<&mut HashMap<String, Child>>,
+) -> Result<Value, Error> {
+    let db = store.lock()?;
+    let mut docs = if let Some(id) = text(input, "DBClusterIdentifier") {
+        vec![load(&db, ctx, "cluster", &cluster_name(ctx, id)?)?]
+    } else {
+        list(&db, ctx, "cluster")?
+    };
+    for filter in members(input, "Filters")?.into_values() {
+        let filter_name = required(&filter, "Name")?;
+        if !matches!(
+            filter_name,
+            "db-cluster-id" | "db-cluster-resource-id" | "engine"
+        ) {
+            return Err(invalid("Unsupported DB cluster filter"));
+        }
+        let values = members(&filter, "Values")?
+            .into_values()
+            .map(|v| Ok(required(&v, "Value")?.to_owned()))
+            .collect::<Result<Vec<_>, Error>>()?;
+        if values.is_empty() {
+            return Err(invalid("Filter Values cannot be empty"));
+        }
+        docs.retain(|d| {
+            values.iter().any(|v| match filter_name {
+                "db-cluster-id" => {
+                    d["DBClusterIdentifier"] == v.to_ascii_lowercase() || d["DBClusterArn"] == *v
+                }
+                "db-cluster-resource-id" => d["DbClusterResourceId"] == *v,
+                _ => d["Engine"] == *v,
+            })
+        });
+    }
+    for doc in &mut docs {
+        if doc["Status"] == "available"
+            && let Some(live) = live.as_mut()
+        {
+            let running = match live.get_mut(required(&doc["Local"], "Id")?) {
+                Some(child) => child.try_wait().map_err(runtime_error)?.is_none(),
+                None => false,
+            };
+            if !running {
+                doc["Status"] = json!("failed");
+                save(
+                    &db,
+                    ctx,
+                    "cluster",
+                    required(doc, "DBClusterIdentifier")?,
+                    doc,
+                )?;
+            }
+        }
+    }
+    page(
+        ctx,
+        "DescribeDBClusters",
+        input,
+        "DBClusters",
+        docs.into_iter().map(public).collect(),
+    )
+}
+pub(super) async fn dispatch(
+    store: &Store,
+    runtime: &Databases,
+    ctx: &Context,
+    action: &str,
+    input: &Value,
+    #[cfg(feature = "discovery")] services: Option<&crate::discovery::Discovery>,
+) -> Result<Value, Error> {
+    if action == "DescribeDBClusters" {
+        let mut live = runtime.children.try_lock().ok();
+        return describe(store, ctx, input, live.as_deref_mut());
+    }
+    if runtime.pglite.is_some() {
+        return Err(Error::unsupported("Native clusters require PostgreSQL"));
+    }
+    let mut live = runtime.children.lock().await;
+    let result = async {
+        if action == "CreateDBCluster" {
+            let version = runtime.version().await?;
+            #[cfg(feature = "discovery")]
+            let prepared = network::prepare(store, ctx, action, input, services).await?;
+            #[cfg(not(feature = "discovery"))]
+            let prepared: Option<network::Prepared> = None;
+            #[cfg(feature = "discovery")]
+            let remote_role = role::selected(&*store.lock()?, services)?;
+            let mut doc = {
+                let mut db = store.lock()?;
+                let tx = db.transaction()?;
+                #[cfg_attr(not(feature = "discovery"), allow(unused_mut))]
+                let mut doc = create(&tx, runtime, ctx, input, &version, prepared.as_ref())?;
+                #[cfg(feature = "discovery")]
+                if remote_role {
+                    role::prepare(&tx, ctx, &mut doc)?;
+                }
+                tx.commit()?;
+                doc
+            };
+            #[cfg(feature = "discovery")]
+            if remote_role {
+                role::acquire(ctx, &mut doc, services).await?;
+            }
+            let directory = runtime.directory(&doc)?;
+            private_directory(&directory).map_err(runtime_error)?;
+            let sql = native_bootstrap(
+                required(&doc, "MasterUsername")?,
+                text(&doc, "DatabaseName").unwrap_or("postgres"),
+                master_password(input)?,
+            );
+            private_write(&directory.join("bootstrap.sql"), sql.as_bytes())?;
+            let admission = (|| -> Result<(), Error> {
+                let mut db = store.lock()?;
+                let tx = db.transaction()?;
+                network::recheck(&tx, ctx, prepared.as_ref())?;
+                absent(&tx, ctx, "cluster", required(&doc, "DBClusterIdentifier")?)?;
+                if let Some(previous) = doc["Local"].get("SubnetGroup") {
+                    let current = load(&tx, ctx, "subgrp", required(previous, "DBSubnetGroupName")?)?;
+                    if current["Local"]["Id"] != previous["Local"]["Id"]
+                        || current["Subnets"] != previous["Subnets"]
+                        || current["VpcId"] != previous["VpcId"]
+                    {
+                        return Err(Error::new("InvalidDBSubnetGroupStateFault", "Subnet group changed during cluster creation; retry the request"));
+                    }
+                    if doc["Local"].get("NetworkToken").is_none() {
+                        // IAM acquisition releases SQLite; local EC2 resources can be
+                        // deleted while it is in flight, before this cluster owns them.
+                        for subnet in previous["Subnets"].as_array().unwrap() {
+                            let subnet = network::resource(&tx, ctx, "subnet", required(subnet, "SubnetIdentifier")?, None)?;
+                            if subnet["vpcId"] != previous["VpcId"] { return Err(invalid("Subnet VPC changed during cluster creation")); }
+                        }
+                        for group in doc["VpcSecurityGroups"].as_array().unwrap() {
+                            let group = network::resource(&tx, ctx, "security-group", required(group, "VpcSecurityGroupId")?, None)?;
+                            if group["vpcId"] != previous["VpcId"] { return Err(invalid("Security group VPC changed during cluster creation")); }
+                        }
+                    }
+                }
+                #[cfg(feature = "iam")]
+                if doc["Local"].get("ServiceRoleToken").is_none() {
+                    crate::iam::ensure_service_linked_role(&tx, ctx, "rds.amazonaws.com", None)?;
+                }
+                save(
+                    &tx,
+                    ctx,
+                    "cluster",
+                    required(&doc, "DBClusterIdentifier")?,
+                    &doc,
+                )?;
+                tx.commit()?;
+                Ok(())
+            })();
+            if let Err(error) = admission {
+                fs::remove_dir_all(directory).map_err(runtime_error)?;
+                return Err(error);
+            }
+            finish(runtime, store, ctx, &mut live, &mut doc).await?;
+            return Ok(json!({"DBCluster":public(doc)}));
+        }
+        if action != "ModifyDBCluster" {
+            for key in input
+                .as_object()
+                .ok_or_else(|| invalid("Expected Query fields"))?
+                .keys()
+            {
+                match (action, key.as_str()) {
+                    (_, "Action" | "Version") => {}
+                    ("EnableHttpEndpoint" | "DisableHttpEndpoint", "ResourceArn") => {}
+                    (
+                        "DeleteDBCluster" | "StopDBCluster" | "StartDBCluster" | "RebootDBCluster",
+                        "DBClusterIdentifier",
+                    ) => {}
+                    ("DeleteDBCluster", "SkipFinalSnapshot" | "FinalDBSnapshotIdentifier") => {}
+                    ("DeleteDBCluster", "DeleteAutomatedBackups") => {
+                        boolean(input, key, true)?;
+                    }
+                    _ => return Err(Error::unsupported(&format!("RDS {action} {key}"))),
+                }
+            }
+        }
+        let http = matches!(action, "EnableHttpEndpoint" | "DisableHttpEndpoint");
+        let name = cluster_name(
+            ctx,
+            required(
+                input,
+                if http {
+                    "ResourceArn"
+                } else {
+                    "DBClusterIdentifier"
+                },
+            )?,
+        )?;
+        let mut doc = load(&*store.lock()?, ctx, "cluster", &name).map_err(|mut e| {
+            if http && e.code == "DBClusterNotFoundFault" {
+                e.code = "ResourceNotFoundFault".into();
+            }
+            e
+        })?;
+        if http {
+            if doc["Status"] != "available" {
+                return Err(Error::new(
+                    "InvalidResourceStateFault",
+                    "Cluster must be available",
+                ));
+            }
+            doc["HttpEndpointEnabled"] = json!(action == "EnableHttpEndpoint");
+            persist(store, ctx, &doc)?;
+            return Ok(
+                json!({"ResourceArn":doc["DBClusterArn"],"HttpEndpointEnabled":doc["HttpEndpointEnabled"]}),
+            );
+        }
+        if action == "ModifyDBCluster" {
+            if !matches!(text(&doc, "Status"), Some("available" | "stopped")) {
+                return Err(state_error("Cluster must be available or stopped"));
+            }
+            for (key, value) in input
+                .as_object()
+                .ok_or_else(|| invalid("Expected Query fields"))?
+            {
+                match key.as_str() {
+                    "Action" | "Version" | "DBClusterIdentifier" | "MasterUserPassword" => {}
+                    "ApplyImmediately" | "AllowMajorVersionUpgrade" => {
+                        boolean(input, key, false)?;
+                    }
+                    "DeletionProtection" | "CopyTagsToSnapshot" => {
+                        doc[key] = json!(boolean(input, key, false)?)
+                    }
+                    "EnableHttpEndpoint" => {
+                        doc["HttpEndpointEnabled"] = json!(boolean(input, key, false)?)
+                    }
+                    "PreferredBackupWindow" | "PreferredMaintenanceWindow" => {
+                        doc[key] = json!(required(input, key)?)
+                    }
+                    "BackupRetentionPeriod" if value == "0" => {}
+                    "EngineVersion"
+                        if *value == doc["EngineVersion"]
+                            || value.as_str()
+                                == doc["EngineVersion"]
+                                    .as_str()
+                                    .and_then(|v| v.split('.').next()) => {}
+                    "EngineLifecycleSupport"
+                        if value == "open-source-rds-extended-support-disabled" =>
+                    {
+                        doc[key] = value.clone()
+                    }
+                    "DBClusterParameterGroupName" if *value == doc["DBClusterParameterGroup"] => {}
+                    "ManageMasterUserPassword"
+                    | "EnableIAMDatabaseAuthentication"
+                    | "EnableGlobalWriteForwarding"
+                    | "EnableLocalWriteForwarding"
+                        if value == "false" => {}
+                    _ => return Err(Error::unsupported(&format!("RDS ModifyDBCluster {key}"))),
+                }
+            }
+            if input.get("MasterUserPassword").is_some() {
+                if doc["Status"] != "available" {
+                    return Err(state_error("Password changes require an available cluster"));
+                }
+                if doc["Local"]["PasswordPending"] == true {
+                    return Err(state_error("A password update is still pending"));
+                }
+                let sql = format!(
+                    "ALTER ROLE {} PASSWORD {};",
+                    identifier(required(&doc, "MasterUsername")?),
+                    quote(master_password(input)?)
+                );
+                let path = runtime.directory(&doc)?.join("password.sql");
+                private_write(&path, sql.as_bytes())?;
+                doc["Local"]["PasswordPending"] = json!(true);
+                if let Err(error) = persist(store, ctx, &doc) {
+                    let _ = fs::remove_file(path);
+                    return Err(error);
+                }
+                password(runtime, store, ctx, &mut doc).await?;
+            } else {
+                persist(store, ctx, &doc)?;
+            }
+            return Ok(json!({"DBCluster":public(doc)}));
+        }
+        if action == "DeleteDBCluster" {
+            if doc["DeletionProtection"] == true {
+                return Err(Error::new(
+                    "InvalidParameterCombination",
+                    "Disable deletion protection before deleting the cluster",
+                ));
+            }
+            if !boolean(input, "SkipFinalSnapshot", false)?
+                || input.get("FinalDBSnapshotIdentifier").is_some()
+            {
+                return Err(Error::unsupported(
+                    "Cluster final snapshots are not implemented",
+                ));
+            }
+            if !doc["DBClusterMembers"]
+                .as_array()
+                .is_some_and(Vec::is_empty)
+            {
+                return Err(state_error("Delete the cluster instances first"));
+            }
+            doc["Status"] = json!("deleting");
+        } else {
+            let valid = match action {
+                "StopDBCluster" | "RebootDBCluster" => doc["Status"] == "available",
+                "StartDBCluster" => matches!(text(&doc, "Status"), Some("stopped" | "failed")),
+                _ => false,
+            };
+            if !valid {
+                return Err(state_error(
+                    "Cluster is not in a valid state for this operation",
+                ));
+            }
+            doc["Status"] = json!(match action {
+                "StopDBCluster" => "stopping",
+                "StartDBCluster" => "starting",
+                _ => "rebooting",
+            });
+        }
+        persist(store, ctx, &doc)?;
+        finish(runtime, store, ctx, &mut live, &mut doc).await?;
+        Ok(json!({"DBCluster":public(doc)}))
+    }.await;
+    #[cfg(feature = "discovery")]
+    if matches!(action, "CreateDBCluster" | "DeleteDBCluster")
+        && let Err(error) = network::cleanup(store, services).await
+    {
+        tracing::warn!(%error,"Cluster network cleanup will retry");
+    }
+    result
+}

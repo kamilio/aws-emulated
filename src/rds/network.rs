@@ -74,7 +74,7 @@ pub(super) async fn prepare(
 ) -> Result<Option<Prepared>, Error> {
     let creation = matches!(
         action,
-        "CreateDBInstance" | "RestoreDBInstanceFromDBSnapshot"
+        "CreateDBInstance" | "RestoreDBInstanceFromDBSnapshot" | "CreateDBCluster"
     );
     if !creation && !matches!(action, "CreateDBSubnetGroup" | "ModifyDBSubnetGroup") {
         return Ok(None);
@@ -132,7 +132,8 @@ pub(super) async fn prepare(
             .into_values()
             .map(|v| Ok(required(&v, "Value")?.to_owned()))
             .collect::<Result<_, Error>>()?;
-        let owner = arn(ctx, "db", &name(input, "DBInstanceIdentifier")?);
+        let cluster = action == "CreateDBCluster";
+        let owner = arn(ctx, if cluster {"cluster"} else {"db"}, &name(input, if cluster {"DBClusterIdentifier"} else {"DBInstanceIdentifier"})?);
         let token = uuid::Uuid::new_v4().to_string();
         // The runtime's operation lock spans this intent through instance commit.
         // Cleanup can therefore distinguish interrupted creation from active work.
@@ -210,7 +211,7 @@ pub(super) async fn cleanup(
 ) -> Result<(), Error> {
     let pending = {
         let db = store.lock()?;
-        let mut q=db.prepare("SELECT token,account,region FROM rds_networks n WHERE NOT EXISTS(SELECT 1 FROM rds_resources r WHERE r.account=n.account AND r.region=n.region AND r.kind='db' AND json_extract(r.document,'$.Local.NetworkToken')=n.token)")?;
+        let mut q=db.prepare("SELECT token,account,region FROM rds_networks n WHERE NOT EXISTS(SELECT 1 FROM rds_resources r WHERE r.account=n.account AND r.region=n.region AND r.kind IN ('db','cluster') AND json_extract(r.document,'$.Local.NetworkToken')=n.token)")?;
         q.query_map([], |r| {
             Ok((
                 r.get::<_, String>(0)?,

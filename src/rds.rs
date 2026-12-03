@@ -52,6 +52,24 @@ fn handle_checked(
     let tx = db.transaction()?;
     network::recheck(&tx, ctx, prepared)?;
     let result = match action {
+        "DescribeGlobalClusters" => {
+            // Regional clusters have no global membership. Global cluster creation
+            // remains unsupported; Terraform reads this catalog for ordinary clusters.
+            if let Some(limit) = text(input, "MaxRecords").filter(|s| !s.trim().is_empty())
+                && !limit.trim().parse::<usize>().is_ok_and(|n| (20..=100).contains(&n))
+            {
+                return Err(invalid("MaxRecords must be 20 to 100"));
+            }
+            if let Some(id) = text(input, "GlobalClusterIdentifier").filter(|s| !s.trim().is_empty()) {
+                let mut error = Error::new("GlobalClusterNotFoundFault", format!("Global cluster '{id}' not found"));
+                error.status = StatusCode::NOT_FOUND;
+                return Err(error);
+            }
+            if text(input, "Marker").is_some_and(|s| !s.trim().is_empty()) {
+                return Err(invalid("The request token is invalid."));
+            }
+            json!({"GlobalClusters":[]})
+        }
         "DescribeDBSnapshots" | "DescribeDBSnapshotAttributes" => {
             snapshots::describe(&tx, ctx, action, input)?
         }
@@ -278,6 +296,8 @@ fn load(db: &Connection, ctx: &Context, kind: &str, name: &str) -> Result<Value,
                 "DBParameterGroupNotFound"
             } else if kind == "snapshot" {
                 "DBSnapshotNotFound"
+            } else if kind == "cluster" {
+                "DBClusterNotFoundFault"
             } else if kind == "db" {
                 "DBInstanceNotFound"
             } else {
@@ -306,6 +326,8 @@ fn absent(db: &Connection, ctx: &Context, kind: &str, name: &str) -> Result<(), 
                 "DBParameterGroupAlreadyExists"
             } else if kind == "snapshot" {
                 "DBSnapshotAlreadyExists"
+            } else if kind == "cluster" {
+                "DBClusterAlreadyExistsFault"
             } else if kind == "db" {
                 "DBInstanceAlreadyExists"
             } else {
@@ -330,7 +352,7 @@ fn save(
 fn public(mut document: Value) -> Value {
     if let Some(map) = document.as_object_mut() {
         if let Some(tags) = map.remove("Tags")
-            && map.contains_key("DBInstanceIdentifier")
+            && (map.contains_key("DBInstanceIdentifier") || map.contains_key("DBClusterIdentifier"))
             && let Some(tags) = tags.as_object()
         {
             map.insert(
@@ -366,7 +388,7 @@ fn resource<'a>(ctx: &Context, value: &'a str) -> Result<(&'a str, &'a str), Err
         .strip_prefix(&prefix)
         .and_then(|v| v.split_once(':'))
         .ok_or_else(|| invalid("Resource ARN does not belong to this account and region"))?;
-    if !matches!(kind, "pg" | "subgrp" | "db" | "snapshot") || name.is_empty() {
+    if !matches!(kind, "pg" | "subgrp" | "db" | "cluster" | "snapshot") || name.is_empty() {
         return Err(invalid("Unsupported RDS resource ARN"));
     }
     Ok((kind, name))
@@ -534,6 +556,9 @@ fn invalid(message: impl Into<String>) -> Error {
 }
 
 fn check_group_use(db: &Connection, ctx: &Context, kind: &str, name: &str) -> Result<(), Error> {
+    if kind == "subgrp" && list(db, ctx, "cluster")?.iter().any(|cluster| cluster["DBSubnetGroup"] == name) {
+        return Err(Error::new("InvalidDBSubnetGroupStateFault", "A DB cluster uses this group"));
+    }
     for instance in list(db, ctx, "db")? {
         let referenced = if kind == "pg" {
             instance["DBParameterGroups"]

@@ -22,12 +22,12 @@ pub(crate) async fn handle(
     }
     let owner = required(input, "owner")?;
     let prefix = format!(
-        "arn:{}:rds:{}:{}:db:",
+        "arn:{}:rds:{}:{}:",
         ctx.partition(),
         ctx.region,
         ctx.account
     );
-    if owner.strip_prefix(&prefix).is_none_or(|v| {
+    if owner.strip_prefix(&prefix).and_then(|v| v.strip_prefix("db:").or_else(||v.strip_prefix("cluster:"))).is_none_or(|v| {
         v.is_empty() || v.len() > 63 || !v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
     }) {
         return Err(invalid(

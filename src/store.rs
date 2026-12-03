@@ -665,6 +665,10 @@ impl Store {
             name TEXT NOT NULL, file_identity TEXT NOT NULL DEFAULT '', offset INTEGER NOT NULL DEFAULT 0,
             archived INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(account,region,instance)
         );")?;
+        #[cfg(feature = "rds")]
+        if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('rds_log_sources') WHERE name='kind')", [], |r|r.get::<_,bool>(0))? {
+            connection.execute_batch("ALTER TABLE rds_log_sources ADD COLUMN kind TEXT NOT NULL DEFAULT 'instance'")?;
+        }
         #[cfg(all(feature = "discovery", any(feature = "cloudfront", feature = "eks", feature = "ecs", feature = "lambda", feature = "ec2", feature = "msk", feature = "rds", feature = "elasticache")))]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS native_log_deliveries (
             id INTEGER PRIMARY KEY AUTOINCREMENT, account TEXT NOT NULL, region TEXT NOT NULL,

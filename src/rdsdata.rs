@@ -102,7 +102,9 @@ async fn target(
     discover: bool,
     #[cfg(feature = "rds")] databases: Option<&crate::rds::Databases>,
 ) -> Result<Value, Error> {
-    scoped(ctx, arn, "rds", "db")?;
+    if scoped(ctx, arn, "rds", "db").is_err() {
+        scoped(ctx, arn, "rds", "cluster")?;
+    }
     let local = owner(store, ctx, "rds", arn, discover)?;
     let request = json!({"ResourceArn":arn});
     let result = if local {
@@ -125,7 +127,7 @@ async fn target(
     let result = result.map_err(|e| {
         if matches!(
             e.code.as_str(),
-            "DBInstanceNotFound" | "DBInstanceNotFoundFault"
+            "DBInstanceNotFound" | "DBInstanceNotFoundFault" | "DBClusterNotFoundFault"
         ) {
             invalid("resourceArn does not resolve to a local RDS resource")
         } else {

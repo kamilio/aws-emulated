@@ -22,6 +22,7 @@ mod remote_credentials;
 mod role;
 
 mod logging;
+mod clusters;
 mod pglite;
 mod snapshots;
 
@@ -59,14 +60,15 @@ impl Databases {
     /// Resolve a native SQL endpoint without exposing administrator credentials or private keys.
     pub fn data_api_target(&self, store: &Store, ctx: &Context, input: &Value) -> Result<Value, Error> {
         let requested = required(input, "ResourceArn")?;
-        let prefix = format!("arn:{}:rds:{}:{}:db:", ctx.partition(), ctx.region, ctx.account);
-        let id = requested.strip_prefix(&prefix).filter(|id| !id.is_empty() && !id.contains(':'))
-            .ok_or_else(|| Error::new("BadRequestException", "resourceArn must identify an RDS instance in this account and region"))?;
-        let document = load(&*store.lock()?, ctx, "db", id)?;
-        if document["DBInstanceArn"] != requested || document["Engine"] != "postgres" {
+        let (kind, id) = resource(ctx, requested)?;
+        if !matches!(kind, "db" | "cluster") { return Err(invalid("resourceArn must name an RDS database")); }
+        let document = load(&*store.lock()?, ctx, kind, id)?;
+        let cluster = kind == "cluster";
+        let arn_field = if cluster {"DBClusterArn"} else {"DBInstanceArn"};
+        if document[arn_field] != requested || document["Engine"] != if cluster {"aurora-postgresql"} else {"postgres"} {
             return Err(Error::new("BadRequestException", "Unsupported Data API database"));
         }
-        if document["DBInstanceStatus"] != "available" {
+        if document[if cluster {"Status"} else {"DBInstanceStatus"}] != "available" {
             return Err(Error::new("DatabaseUnavailableException", "The database is not available"));
         }
         if self.pglite.is_some() {
@@ -76,8 +78,8 @@ impl Databases {
             if self.bind.is_ipv6() {"::1".to_owned()} else {"127.0.0.1".to_owned()}
         } else {self.bind.to_string()};
         let ca = fs::read_to_string(self.root.join("ca.crt")).map_err(runtime_error)?;
-        Ok(json!({"ResourceArn":requested,"ResourceId":document["DbiResourceId"],"Database":document["DBName"],
-            "Address":address,"Port":document["Endpoint"]["Port"],"ServerName":self.host,"CertificateAuthority":ca}))
+        Ok(json!({"ResourceArn":requested,"ResourceId":document[if cluster {"DbClusterResourceId"} else {"DbiResourceId"}],"Database":document[if cluster {"DatabaseName"} else {"DBName"}],
+            "Address":address,"Port":native_port(&document)?,"ServerName":self.host,"CertificateAuthority":ca}))
     }
     fn directory(&self, document: &Value) -> Result<PathBuf, Error> {
         let id = required(&document["Local"], "Id")?;
@@ -219,6 +221,7 @@ impl Databases {
                 save_instance(store, &ctx, &document)?;
             }
         }
+        clusters::recover(self, store, &mut live).await?;
         snapshots::recover(store, self).await?;
         Ok(())
     }
@@ -332,10 +335,8 @@ impl Databases {
                 })?
                 .collect::<Result<Vec<_>, _>>()?
         };
-        if rows.is_empty() {
-            return Ok(());
-        }
         let mut live = self.children.lock().await;
+        clusters::delete_pending(self, store, &mut live).await?;
         for (account, region, name) in rows {
             let ctx = Context {
                 account,
@@ -406,8 +407,10 @@ impl Databases {
         let data = directory.join("pgdata");
         snapshots::seed(self, document).await?;
         if !data.join("PG_VERSION").exists() {
-            if document["DBInstanceStatus"] != "creating"
-                || !directory.join("bootstrap.sql").exists()
+            let initializing = document["DBInstanceStatus"] == "creating"
+                || (document.get("DBClusterIdentifier").is_some()
+                    && document["Local"]["Initialized"] != true);
+            if !initializing || !directory.join("bootstrap.sql").exists()
             {
                 return Err(runtime_error(
                     "PostgreSQL data directory is missing; refusing to initialize over a saved instance",
@@ -424,7 +427,13 @@ impl Databases {
         }
         // The old postmaster can still be shutting down after its parent died.
         for _ in 0..200 {
-            if !data.join("postmaster.pid").exists() {
+            let pid_file = data.join("postmaster.pid");
+            if !pid_file.exists() {
+                break;
+            }
+            let pid = fs::read_to_string(&pid_file).ok().and_then(|text| text.lines().next()?.parse::<i32>().ok()).filter(|pid| *pid > 0);
+            if pid.is_some_and(|pid| nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None) == Err(nix::errno::Errno::ESRCH)) {
+                // PostgreSQL itself validates and removes the dead owner's stale lock file.
                 break;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -471,9 +480,7 @@ impl Databases {
                 if self
                     .sql(
                         &data,
-                        document["Endpoint"]["Port"]
-                            .as_u64()
-                            .expect("database port"),
+                        native_port(document)?,
                         "SELECT 1;\n",
                     )
                     .await
@@ -484,9 +491,7 @@ impl Databases {
                         let sql = fs::read_to_string(&bootstrap).map_err(runtime_error)?;
                         self.sql(
                             &data,
-                            document["Endpoint"]["Port"]
-                                .as_u64()
-                                .expect("database port"),
+                            native_port(document)?,
                             &sql,
                         )
                         .await?;
@@ -512,7 +517,7 @@ impl Databases {
         let mut config = format!(
             "listen_addresses = {}\nport = {}\nunix_socket_directories = '.'\npassword_encryption = 'scram-sha-256'\nssl = on\nssl_cert_file = '../server.crt'\nssl_key_file = '../server.key'\nlog_min_error_statement = panic\n",
             quote(&self.bind.to_string()),
-            document["Endpoint"]["Port"]
+            native_port(document)?
         );
         for (name, value) in settings
             .as_object()
@@ -703,13 +708,16 @@ pub async fn dispatch_discovered(
     if databases.pglite.is_some() {
         pglite::validate(action, input)?;
     }
+    if clusters::is_action(action) {
+        return clusters::dispatch(store, databases, ctx, action, input, #[cfg(feature = "discovery")] services).await;
+    }
     if action == "DescribeDBInstances" {
         let mut live = databases.children.try_lock().ok();
         return describe_instances(store, ctx, action, input, live.as_deref_mut());
     }
     if matches!(
         action,
-        "DescribeDBSnapshots" | "DescribeDBSnapshotAttributes" | "ListTagsForResource"
+        "DescribeDBSnapshots" | "DescribeDBSnapshotAttributes" | "ListTagsForResource" | "DescribeGlobalClusters"
     ) {
         return handle(store, ctx, action, input);
     }
@@ -1652,6 +1660,10 @@ fn save_instance(store: &Store, ctx: &Context, document: &Value) -> Result<(), E
         required(document, "DBInstanceIdentifier")?,
         document,
     )
+}
+fn native_port(document: &Value) -> Result<u64, Error> {
+    document["Port"].as_u64().or_else(|| document["Endpoint"]["Port"].as_u64())
+        .filter(|port| *port > 0 && *port <= 65535).ok_or_else(|| runtime_error("Invalid native database port"))
 }
 fn quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))

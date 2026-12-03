@@ -593,13 +593,13 @@ pub fn check_rds_dependency(
         [],
         |r| r.get(0),
     )?;
-    let local = catalog && db.query_row("SELECT EXISTS(SELECT 1 FROM rds_resources, json_each(json_extract(document,?3)) WHERE account=?1 AND region=?2 AND kind='db' AND json_extract(document,'$.Local.NetworkToken') IS NULL AND json_extract(json_each.value,?4)=?5)",params![ctx.account,ctx.region,path,format!("$.{field}"),id],|r|r.get::<_,bool>(0))?;
+    let local = catalog && db.query_row("SELECT EXISTS(SELECT 1 FROM rds_resources, json_each(json_extract(document,CASE WHEN kind='cluster' AND ?3='$.DBSubnetGroup.Subnets' THEN '$.Local.SubnetGroup.Subnets' ELSE ?3 END)) WHERE account=?1 AND region=?2 AND kind IN ('db','cluster') AND json_extract(document,'$.Local.NetworkToken') IS NULL AND json_extract(json_each.value,?4)=?5)",params![ctx.account,ctx.region,path,format!("$.{field}"),id],|r|r.get::<_,bool>(0))?;
     let key = if field == "SubnetIdentifier" { "subnets" } else { "groups" };
     let remote: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM ec2_rds_networks,json_each(request,?3) WHERE account=?1 AND region=?2 AND released=0 AND json_each.value=?4)",params![ctx.account,ctx.region,format!("$.{key}"),id],|r|r.get(0))?;
     if local || remote {
         return Err(Error::new(
             "DependencyViolation",
-            "An RDS instance uses this resource",
+            "An RDS database uses this resource",
         ));
     }
     Ok(())

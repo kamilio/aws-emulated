@@ -238,7 +238,7 @@ fn usage(db: &Connection, ctx: &Context, role: &Value) -> Result<Vec<Value>, Err
         ),
         "rds.amazonaws.com" => (
             "rds_resources",
-            "SELECT region,document FROM rds_resources WHERE account=?1 AND kind='db'",
+            "SELECT region,document FROM rds_resources WHERE account=?1 AND kind IN ('db','cluster')",
             "DBInstanceArn",
         ),
         "kafka.amazonaws.com" => (
@@ -332,7 +332,7 @@ fn usage(db: &Connection, ctx: &Context, role: &Value) -> Result<Vec<Value>, Err
             regions
                 .entry(region)
                 .or_default()
-                .push(required(&document, field)?.into());
+                .push(required(&document, if table == "rds_resources" && document.get("DBClusterArn").is_some() {"DBClusterArn"} else {field})?.into());
         }
     }
     Ok(regions
