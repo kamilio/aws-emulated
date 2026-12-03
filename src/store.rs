@@ -15,6 +15,8 @@ pub struct Store {
     pub(crate) eks_scaling: tokio::sync::Mutex<()>,
     #[cfg(all(feature = "ecs", feature = "discovery"))]
     pub(crate) ecs_balancers: tokio::sync::Mutex<()>,
+    #[cfg(all(feature = "ecs", feature = "discovery"))]
+    pub(crate) ecs_roles: tokio::sync::Mutex<()>,
     #[cfg(feature = "autoscaling")]
     pub autoscaling_targets: tokio::sync::Mutex<()>,
     #[cfg(feature = "kinesis")]
@@ -203,6 +205,13 @@ impl Store {
             CREATE TABLE IF NOT EXISTS ecs_tasks (account TEXT NOT NULL,region TEXT NOT NULL,cluster TEXT NOT NULL,arn TEXT PRIMARY KEY,document TEXT NOT NULL,internal TEXT NOT NULL);
             CREATE INDEX IF NOT EXISTS ecs_task_scope ON ecs_tasks(account,region,cluster);
             CREATE TABLE IF NOT EXISTS ecs_requests (account TEXT NOT NULL,region TEXT NOT NULL,cluster TEXT NOT NULL,token TEXT NOT NULL,fingerprint TEXT NOT NULL,tasks TEXT NOT NULL,expires REAL NOT NULL,PRIMARY KEY(account,region,cluster,token));")?;
+        #[cfg(feature = "ecs")]
+        {
+            connection.execute_batch("CREATE TABLE IF NOT EXISTS ecs_cluster_roles(token TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,owner TEXT NOT NULL,role_id TEXT);")?;
+            if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('ecs_clusters') WHERE name='role_token')", [], |r|r.get::<_,bool>(0))? {
+                connection.execute("ALTER TABLE ecs_clusters ADD COLUMN role_token TEXT", [])?;
+            }
+        }
         #[cfg(feature = "ecs")]
         if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('ecs_task_definitions') WHERE name='image_source')", [], |r| r.get::<_,bool>(0))? {
             connection.execute("ALTER TABLE ecs_task_definitions ADD COLUMN image_source TEXT NOT NULL DEFAULT 'local'", [])?;
@@ -1504,6 +1513,7 @@ impl Store {
                 document TEXT NOT NULL,
                 PRIMARY KEY(account,partition,kind,name)
             );
+            CREATE TABLE IF NOT EXISTS iam_ecs_roles(partition TEXT NOT NULL,account TEXT NOT NULL,region TEXT NOT NULL,token TEXT NOT NULL,owner TEXT NOT NULL,role_id TEXT NOT NULL,role_arn TEXT NOT NULL,released INTEGER NOT NULL,PRIMARY KEY(partition,account,region,token));
             CREATE TABLE IF NOT EXISTS iam_msk_roles(partition TEXT NOT NULL, account TEXT NOT NULL, region TEXT NOT NULL, owner TEXT NOT NULL, role_id TEXT NOT NULL, role_arn TEXT NOT NULL, released INTEGER NOT NULL, PRIMARY KEY(partition,account,region,owner));
             CREATE TABLE IF NOT EXISTS iam_cache_roles(partition TEXT NOT NULL, account TEXT NOT NULL, region TEXT NOT NULL, token TEXT NOT NULL, owner TEXT NOT NULL, role_id TEXT NOT NULL, role_arn TEXT NOT NULL, released INTEGER NOT NULL, PRIMARY KEY(partition,account,region,token));
             CREATE TABLE IF NOT EXISTS iam_rds_roles(partition TEXT NOT NULL, account TEXT NOT NULL, region TEXT NOT NULL, token TEXT NOT NULL, owner TEXT NOT NULL, role_id TEXT NOT NULL, role_arn TEXT NOT NULL, released INTEGER NOT NULL, PRIMARY KEY(partition,account,region,token));
@@ -1880,6 +1890,8 @@ impl Store {
             eks_scaling: tokio::sync::Mutex::new(()),
             #[cfg(all(feature = "ecs", feature = "discovery"))]
             ecs_balancers: tokio::sync::Mutex::new(()),
+            #[cfg(all(feature = "ecs", feature = "discovery"))]
+            ecs_roles: tokio::sync::Mutex::new(()),
             #[cfg(feature = "kinesis")]
             kinesis_shutting_down: std::sync::atomic::AtomicBool::new(false),
             #[cfg(all(feature = "apigatewayv2", feature = "discovery"))]

@@ -6,6 +6,7 @@ pub mod eks_node_roles;
 pub mod rds_roles;
 pub mod cache_roles;
 pub mod msk_roles;
+pub mod ecs_roles;
 pub mod listener_certificates;
 mod policies;
 mod service_linked;

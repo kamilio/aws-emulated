@@ -26,13 +26,17 @@ mod network;
 mod protection;
 mod restart;
 mod runtime;
+#[cfg(feature = "discovery")]
+mod role;
+#[cfg(feature = "discovery")]
+pub use role::reconcile as reconcile_roles;
 mod secrets;
 pub(crate) mod services;
 mod volumes;
 pub use runtime::Tasks;
 
 pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
-    handle_checked(store, ctx, action, input, &[], false, None, None)
+    handle_checked(store, ctx, action, input, &[], false, None, None, None)
 }
 #[cfg(feature = "discovery")]
 pub async fn handle_discovered(
@@ -42,10 +46,14 @@ pub async fn handle_discovered(
     input: &Value,
     services: Option<&crate::discovery::Discovery>,
 ) -> Result<Value, Error> {
+    if action == "CreateCluster" {
+        return role::create(store, ctx, input, services).await;
+    }
+    let _role_operation = if action == "DeleteCluster" { Some(store.ecs_roles.lock().await) } else { None };
     let zones = discovery::check(store, ctx, action, input, services).await?;
     let network = network::check(store, ctx, action, input, services).await?;
     let balancers = balancers::discovered::check(store, ctx, action, input, network.as_ref(), services).await?;
-    handle_checked(store, ctx, action, input, &zones, services.is_some(), network.as_ref(), balancers.as_ref().map(|v| &v.checked))
+    handle_checked(store, ctx, action, input, &zones, services.is_some(), network.as_ref(), balancers.as_ref().map(|v| &v.checked), None)
 }
 fn handle_checked(
     store: &Store,
@@ -56,6 +64,7 @@ fn handle_checked(
     discovery: bool,
     network: Option<&Value>,
     balancers: Option<&Value>,
+    role_token: Option<&str>,
 ) -> Result<Value, Error> {
     if !input.is_object() {
         return Err(invalid("Expected a JSON object"));
@@ -71,27 +80,24 @@ fn handle_checked(
     let tx = db.transaction()?;
     let result = match action {
         "CreateCluster" => {
-            let name = input.get("clusterName").map_or(Ok("default"), |v| {
-                v.as_str()
-                    .ok_or_else(|| invalid("clusterName must be a string"))
-            })?;
-            valid_name(name, 255)?;
+            let name = cluster_name(input)?;
             let arn = arn(ctx, "cluster", name);
+            let bound: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM ecs_clusters WHERE account=?1 AND region=?2 AND arn=?3 AND json_extract(document,'$.status')='ACTIVE' AND role_token IS NOT NULL)",params![ctx.account,ctx.region,arn],|r|r.get(0))?;
             #[cfg(feature = "iam")]
-            crate::iam::ensure_service_linked_role(&tx, ctx, "ecs.amazonaws.com", None)?;
+            if role_token.is_none() && !bound {
+                crate::iam::ensure_service_linked_role(&tx, ctx, "ecs.amazonaws.com", None)?;
+            }
             if let Some(existing) = load_cluster(&tx, ctx, name)?
                 && existing["status"] == "ACTIVE"
             {
+                if role_token.is_some() && !bound {
+                    tx.execute("UPDATE ecs_clusters SET role_token=?1 WHERE account=?2 AND region=?3 AND arn=?4",params![role_token,ctx.account,ctx.region,arn])?;
+                }
                 json!({"cluster":existing})
             } else {
-                let mut cluster = json!({"clusterArn":arn,"clusterName":name,"status":"ACTIVE",
-                    "registeredContainerInstancesCount":0,"runningTasksCount":0,"pendingTasksCount":0,"activeServicesCount":0,
-                    "settings":[],"capacityProviders":[],"defaultCapacityProviderStrategy":[],"tags":[]});
-                update_cluster(&mut cluster, input)?;
-                if let Some(value) = input.get("tags") {
-                    cluster["tags"] = tags(value)?;
-                }
+                let cluster = new_cluster(ctx, input)?;
                 save_cluster(&tx, ctx, &cluster)?;
+                tx.execute("UPDATE ecs_clusters SET role_token=?1 WHERE account=?2 AND region=?3 AND arn=?4",params![role_token,ctx.account,ctx.region,arn])?;
                 json!({"cluster":cluster})
             }
         }
@@ -256,6 +262,7 @@ fn handle_checked(
             )?;
             cluster["status"] = json!("INACTIVE");
             save_cluster(&tx, ctx, &cluster)?;
+            tx.execute("UPDATE ecs_clusters SET role_token=NULL WHERE account=?1 AND region=?2 AND arn=?3",params![ctx.account,ctx.region,required(&cluster,"clusterArn")?])?;
             json!({"cluster":cluster})
         }
         "UpdateTaskProtection" | "GetTaskProtection" => protection::handle(&tx, ctx, action, input)?,
@@ -369,6 +376,22 @@ fn handle_checked(
     Ok(result)
 }
 
+fn cluster_name(input: &Value) -> Result<&str, Error> {
+    let name = input.get("clusterName").map_or(Ok("default"), |v| {
+        v.as_str().ok_or_else(|| invalid("clusterName must be a string"))
+    })?;
+    valid_name(name, 255)?;
+    Ok(name)
+}
+fn new_cluster(ctx: &Context, input: &Value) -> Result<Value, Error> {
+    let name=cluster_name(input)?;
+    let mut cluster=json!({"clusterArn":arn(ctx,"cluster",name),"clusterName":name,"status":"ACTIVE",
+        "registeredContainerInstancesCount":0,"runningTasksCount":0,"pendingTasksCount":0,"activeServicesCount":0,
+        "settings":[],"capacityProviders":[],"defaultCapacityProviderStrategy":[],"tags":[]});
+    update_cluster(&mut cluster,input)?;
+    if let Some(value)=input.get("tags") { cluster["tags"]=tags(value)?; }
+    Ok(cluster)
+}
 fn update_cluster(cluster: &mut Value, input: &Value) -> Result<(), Error> {
     if let Some(settings) = input.get("settings") {
         let settings = settings

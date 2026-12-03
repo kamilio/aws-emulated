@@ -64,7 +64,7 @@ impl Tasks {
         action: &str,
         input: &Value,
     ) -> Result<Value, Error> {
-        if matches!(action, "CreateService" | "UpdateService") {
+        if matches!(action, "CreateCluster" | "DeleteCluster" | "CreateService" | "UpdateService") {
             super::handle_discovered(&self.store, ctx, action, input, self.discovered.as_ref())
                 .await
         } else {

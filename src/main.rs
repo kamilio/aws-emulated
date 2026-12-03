@@ -875,6 +875,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         })
     };
     #[cfg(feature = "ecs")]
+    let ecs_role_monitor = {
+        let app = Arc::downgrade(&app);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                let Some(app) = app.upgrade() else { break };
+                if let Err(error) = aws_mock::ecs::reconcile_roles(&app.store, app.services.as_ref()).await {
+                    tracing::warn!(%error,"ECS role ownership will retry");
+                }
+            }
+        })
+    };
+    #[cfg(feature = "ecs")]
     let ecs_metrics_monitor = {
         let app = Arc::downgrade(&app);
         tokio::spawn(async move {
@@ -1383,6 +1398,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     #[cfg(feature = "ecs")]
     {
+        ecs_role_monitor.abort();
+        let _ = ecs_role_monitor.await;
         ecs_metrics_monitor.abort();
         ecs_metrics_delivery.abort();
         let _ = ecs_metrics_monitor.await;
@@ -1973,6 +1990,8 @@ async fn dispatch(
         "AwsEmulatedEks" if request.action == "GetSigningKeys" => aws_mock::eks::signing_keys(&app.store, &request.input),
         #[cfg(feature = "iam")]
         "AwsEmulatedIam" if matches!(request.action.as_str(), "AcquireListenerCertificates" | "GetListenerCertificates" | "GetListenerCertificateNames" | "ReleaseListenerCertificates") => aws_mock::iam::listener_certificates::handle(&app.store, &context, &request.action, &request.input),
+        #[cfg(feature = "iam")]
+        "AwsEmulatedIam" if matches!(request.action.as_str(), "AcquireEcsServiceRole" | "ReleaseEcsServiceRole") => aws_mock::iam::ecs_roles::handle(&app.store, &context, &request.action, &request.input),
         #[cfg(feature = "iam")]
         "AwsEmulatedIam" if matches!(request.action.as_str(), "AcquireMskServiceRole" | "ReleaseMskServiceRole") => aws_mock::iam::msk_roles::handle(&app.store, &context, &request.action, &request.input),
         #[cfg(feature = "iam")]
