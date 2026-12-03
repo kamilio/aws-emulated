@@ -5,17 +5,31 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from test_discovered_logs import services
 from test_rds import client
 from test_rds_instances import postgres, sql
 
 pytestmark = pytest.mark.skipif(os.environ.get('AWS_MOCK_TEST_RDS') != '1', reason='Set AWS_MOCK_TEST_RDS=1 for native PostgreSQL integration')
 
 
+@pytest.mark.parametrize('independent',[False,True],ids=['combined','independent'])
 @pytest.mark.parametrize('version', ['6.70.0', '6.74.0'])
 @pytest.mark.parametrize('managed', [False, True], ids=['write-only', 'managed'])
-def test_published_rds_module_sql_password_import_update_restart_destroy(emulator, postgres, tmp_path, managed, version):
+def test_published_rds_module_sql_password_import_update_restart_destroy(emulator, services, postgres, tmp_path, managed, version, independent):
     binary = os.environ.get('AWS_MOCK_RDS_MODULE_BINARY')
-    process, endpoint, state = emulator('--postgres-bin', str(postgres), executable=binary)
+    if independent:
+        names=['ec2','kms','secretsmanager','sts','rds']
+        for name in names:
+            process,endpoint,state=services(name,*(['--postgres-bin',str(postgres)] if name=='rds' else []))
+        def restart():
+            services.stop()
+            for name in names:services(name,*(['--postgres-bin',str(postgres)] if name=='rds' else []))
+        secrets_endpoint=services.endpoints['secretsmanager']
+    else:
+        process,endpoint,state=emulator('--postgres-bin',str(postgres),executable=binary)
+        secrets_endpoint=endpoint
+        def restart():emulator.stop();emulator(executable=binary)
+
     api = client(endpoint)
     terraform = str(Path('.tools/terraform').resolve())
     work = tmp_path / 'terraform'
@@ -28,6 +42,7 @@ def test_published_rds_module_sql_password_import_update_restart_destroy(emulato
         lock.write_text((Path('tests/terraform/provider-compatibility') / (version + '.lock.hcl')).read_text() + '\n' +
                         original[original.index('provider "registry.terraform.io/hashicorp/random"'):])
     variables = ['-var=endpoint=' + endpoint, '-var=manage_password=' + str(managed).lower()]
+    if independent:variables+=['-var=service_endpoints='+json.dumps(services.endpoints)]
     password = 'local-module-password'
     def run(*args):
         result = subprocess.run([terraform, args[0], '-input=false', '-no-color', *args[1:]], cwd=work, text=True, capture_output=True, timeout=240, env=dict(os.environ, TF_VAR_password=password))
@@ -41,7 +56,7 @@ def test_published_rds_module_sql_password_import_update_restart_destroy(emulato
     run('apply', '-auto-approve', *variables)
     assert 'No changes' in run('plan', '-detailed-exitcode', *variables)
     first = outputs(); database = instance()
-    secrets = client(endpoint, 'secretsmanager')
+    secrets = client(secrets_endpoint, 'secretsmanager')
     if managed:
         assert first['secret_arn'] == database['MasterUserSecret']['SecretArn']
         password = json.loads(secrets.get_secret_value(SecretId=first['secret_arn'])['SecretString'])['password']
@@ -70,7 +85,7 @@ def test_published_rds_module_sql_password_import_update_restart_destroy(emulato
         assert 'password authentication failed' in sql(postgres, database, state, 'SELECT 1;', password=old_password, success=False)
         assert 'No changes' in run('plan', '-detailed-exitcode', *variables)
     assert password not in (work / 'terraform.tfstate').read_text()
-    process.kill(); process.wait(timeout=15); emulator(executable=binary)
+    restart()
     assert 'No changes' in run('plan', '-detailed-exitcode', *variables)
     assert sql(postgres, database, state, 'SELECT name FROM items;', password=password) == 'module data'
     address = 'module.database.module.db_instance.aws_db_instance.this[0]'
@@ -115,7 +130,7 @@ def test_published_rds_module_sql_password_import_update_restart_destroy(emulato
     assert 'password authentication failed' in sql(postgres, database, state, 'SELECT 1;', password=previous, success=False)
     assert password not in (work / 'terraform.tfstate').read_text()
     assert 'No changes' in run('plan', '-detailed-exitcode', *variables)
-    emulator.stop(); emulator(executable=binary)
+    restart()
     assert 'No changes' in run('plan', '-detailed-exitcode', *variables)
     assert sql(postgres, database, state, 'SELECT name FROM items;', password=password) == 'module data'
     run('destroy', '-auto-approve', *variables)
@@ -123,3 +138,7 @@ def test_published_rds_module_sql_password_import_update_restart_destroy(emulato
     if managed: assert not secrets.list_secrets()['SecretList']
     assert not api.describe_db_subnet_groups()['DBSubnetGroups']
     assert not list(state.with_suffix('.rds').glob('*/pgdata'))
+    if independent:
+        import sqlite3
+        with sqlite3.connect(state) as db:
+            assert not db.execute("SELECT 1 FROM sqlite_master WHERE name IN ('secrets','kms_keys','ec2_resources')").fetchone()

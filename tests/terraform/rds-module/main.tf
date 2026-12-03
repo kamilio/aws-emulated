@@ -6,6 +6,10 @@ terraform {
   }
 }
 variable "endpoint" { type = string }
+variable "service_endpoints" {
+  type    = map(string)
+  default = {}
+}
 variable "environment" { default = "development" }
 variable "statement_timeout" { default = "1000" }
 variable "password_version" { default = 1 }
@@ -22,11 +26,11 @@ provider "aws" {
   skip_credentials_validation = true
   skip_metadata_api_check     = true
   endpoints {
-    ec2            = var.endpoint
+    ec2            = lookup(var.service_endpoints, "ec2", var.endpoint)
     rds            = var.endpoint
-    sts            = var.endpoint
-    secretsmanager = var.endpoint
-    kms            = var.endpoint
+    sts            = lookup(var.service_endpoints, "sts", var.endpoint)
+    secretsmanager = lookup(var.service_endpoints, "secretsmanager", var.endpoint)
+    kms            = lookup(var.service_endpoints, "kms", var.endpoint)
   }
   default_tags { tags = { ManagedBy = "Terraform" } }
 }
