@@ -6,7 +6,7 @@ use std::{
 
 pub struct Store {
     #[cfg(feature = "pipes")]
-    pub(crate) pipes_worker: tokio::sync::Mutex<()>,
+    pub(crate) pipes_inflight: Mutex<std::collections::HashSet<String>>,
     #[cfg(all(feature = "eks", feature = "discovery"))]
     pub(crate) eks_networks: tokio::sync::Mutex<()>,
     #[cfg(all(feature = "eks", feature = "discovery"))]
@@ -1823,7 +1823,7 @@ impl Store {
         }
         Ok(Self {
             #[cfg(feature = "pipes")]
-            pipes_worker: tokio::sync::Mutex::new(()),
+            pipes_inflight: Mutex::new(std::collections::HashSet::new()),
             #[cfg(all(feature = "eks", feature = "discovery"))]
             eks_networks: tokio::sync::Mutex::new(()),
             #[cfg(all(feature = "eks", feature = "discovery"))]

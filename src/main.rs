@@ -720,18 +720,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     #[cfg(feature = "pipes")]
     let pipes_worker = {
-        let pipes_endpoint = format!("http://{}", SocketAddr::new(if address.ip().is_unspecified() { std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST) } else { address.ip() }, address.port()));
-        let app = Arc::downgrade(&app);
-        tokio::spawn(async move {
-            let mut interval = tokio::time::interval(std::time::Duration::from_millis(100));
-            loop {
-                interval.tick().await;
-                let Some(app) = app.upgrade() else { break; };
-                if let Err(error) = aws_mock::pipes::tick(&app.store, &pipes_endpoint, app.services.as_ref()).await {
-                    tracing::error!(%error, "Pipes delivery failed");
-                }
-            }
-        })
+        let pipes_endpoint = format!(
+            "http://{}",
+            SocketAddr::new(
+                if address.ip().is_unspecified() {
+                    std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+                } else {
+                    address.ip()
+                },
+                address.port(),
+            )
+        );
+        aws_mock::pipes::worker(&app.store, &pipes_endpoint, app.services.clone())
     };
     #[cfg(feature = "scheduler")]
     let scheduler_worker = {

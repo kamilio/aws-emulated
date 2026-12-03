@@ -8,7 +8,7 @@ use axum::{
     http::{HeaderMap, Method, StatusCode, Uri},
     response::{IntoResponse, Response},
 };
-pub use delivery::tick;
+pub use delivery::{tick, worker};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
@@ -137,21 +137,9 @@ pub fn router(
 ) -> Result<axum::Router, Box<dyn std::error::Error>> {
     use axum::extract::{DefaultBodyLimit, State};
     use std::sync::Arc;
-    let runtime = tokio::runtime::Handle::try_current()?;
+    tokio::runtime::Handle::try_current()?;
     let store = Arc::new(Store::open(data.as_ref())?);
-    let weak = Arc::downgrade(&store);
-    runtime.spawn(async move {
-        let mut interval = tokio::time::interval(std::time::Duration::from_millis(100));
-        loop {
-            interval.tick().await;
-            let Some(store) = weak.upgrade() else {
-                break;
-            };
-            if let Err(error) = tick(&store, "", Some(&services)).await {
-                tracing::error!(%error,"Pipes delivery failed");
-            }
-        }
-    });
+    worker(&store, "", Some(services));
     Ok(axum::Router::new()
         .fallback(
             |State(store): State<Arc<Store>>,

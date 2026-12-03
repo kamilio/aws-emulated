@@ -298,3 +298,138 @@ def test_aws_cli_and_validation_rollback(services):
         assert 'Description' not in api.describe_pipe(Name='cli')
     cli(endpoint, 'pipes', 'delete-pipe', '--name', 'cli')
     assert api.list_pipes()['Pipes'] == []
+
+
+def test_slow_enrichment_keeps_receipts_and_other_pipes_progress(services):
+    _, endpoint, database = services('pipes'); api = client(endpoint)
+    _, endpoint, _ = services('sqs'); sqs = client(endpoint, 'sqs')
+    _, endpoint, _ = services('lambda'); functions = client(endpoint, 'lambda')
+    src_url, src = queue(sqs, 'slow-source'); dst_url, dst = queue(sqs, 'slow-target')
+    fast_url, fast = queue(sqs, 'fast-source'); out_url, out = queue(sqs, 'fast-target')
+    audit_url, _ = queue(sqs, 'audit')
+    code = '''import boto3,time
+def handler(event, context):
+ boto3.client('sqs').send_message(QueueUrl=%r, MessageBody='started')
+ time.sleep(32)
+ return event
+''' % audit_url
+    function = functions.create_function(FunctionName='slow', Runtime='python3.12', Handler='app.handler', Role=ROLE, Timeout=40,
+                    Code={'ZipFile': deployment(code)}, Environment={'Variables': {'AWS_ENDPOINT_URL_SQS': sqs.meta.endpoint_url}})['FunctionArn']
+    create(api, src, dst, name='slow', Enrichment=function, TargetParameters={'InputTemplate': '<$.body>'})
+    create(api, fast, out, name='fast', TargetParameters={'InputTemplate': '<$.body>'})
+    sqs.send_message(QueueUrl=src_url, MessageBody='slow-work')
+    assert receive(sqs, audit_url)[0]['Body'] == 'started'
+    for value in ['first', 'second']:
+        sqs.send_message(QueueUrl=fast_url, MessageBody=value)
+        assert receive(sqs, out_url, timeout=3)[0]['Body'] == value
+    time.sleep(30)
+    # The original visibility was 30 seconds. Heartbeats must keep this receipt
+    # unavailable while the slow invocation is still running.
+    assert not sqs.receive_message(QueueUrl=src_url).get('Messages')
+    assert receive(sqs, dst_url, timeout=10)[0]['Body'] == 'slow-work'
+    assert not sqs.receive_message(QueueUrl=audit_url).get('Messages')
+    until(lambda: not any(b['messages'] or b['done'] for b in pending(database)))
+
+
+def test_remote_bindings_survive_module_addition_and_missing_discovery(services, emulator, tmp_path):
+    standalone = os.environ.get('AWS_MOCK_PIPES_BINARY')
+    combined = os.environ.get('AWS_MOCK_PIPES_COMBINED_BINARY')
+    if not standalone or not combined: pytest.skip('Set standalone and combined Pipes executables')
+    _, endpoint, _ = services('sqs'); sqs = client(endpoint, 'sqs')
+    path = tmp_path / 'endpoints.json'
+    process, endpoint, database = emulator('--service-endpoints', str(path), executable=standalone)
+    api = client(endpoint)
+    src_url, src = queue(sqs, 'source'); dst_url, dst = queue(sqs, 'target')
+    create(api, src, dst, TargetParameters={'InputTemplate': '<$.body>'})
+    sqs.send_message(QueueUrl=src_url, MessageBody='before-upgrade')
+    assert receive(sqs, dst_url)[0]['Body'] == 'before-upgrade'
+    process.kill(); process.wait(timeout=10)
+    process, _, _ = emulator('--service-endpoints', str(tmp_path/'missing.json'), executable=combined)
+    local = client(endpoint, 'sqs')
+    local_src, _ = queue(local, 'source'); local_dst, _ = queue(local, 'target')
+    local.send_message(QueueUrl=local_src, MessageBody='local-must-stay')
+    sqs.send_message(QueueUrl=src_url, MessageBody='remote-pending')
+    until(lambda: bool(api.describe_pipe(Name='pipe').get('StateReason')))
+    assert not local.receive_message(QueueUrl=local_dst).get('Messages')
+    assert not sqs.receive_message(QueueUrl=dst_url).get('Messages')
+    process.kill(); process.wait(timeout=10)
+    emulator('--service-endpoints', str(path), executable=combined)
+    assert receive(sqs, dst_url)[0]['Body'] == 'remote-pending'
+    assert receive(local, local_src)[0]['Body'] == 'local-must-stay'
+    with sqlite3.connect(database) as db:
+        bindings = json.loads(db.execute('SELECT bindings FROM pipes').fetchone()[0])
+    assert bindings['Source'] == bindings['Target'] == 'remote'
+
+
+def test_local_binding_does_not_fall_back_after_module_removal(services, emulator, tmp_path):
+    standalone = os.environ.get('AWS_MOCK_PIPES_BINARY')
+    combined = os.environ.get('AWS_MOCK_PIPES_COMBINED_BINARY')
+    if not standalone or not combined: pytest.skip('Set standalone and combined Pipes executables')
+    _, other, _ = services('sqs'); other = client(other, 'sqs')
+    foreign_src, _ = queue(other, 'source'); foreign_dst, _ = queue(other, 'target')
+    path = tmp_path / 'endpoints.json'
+    process, endpoint, database = emulator('--service-endpoints', str(path), executable=combined)
+    api = client(endpoint); sqs = client(endpoint, 'sqs')
+    src_url, src = queue(sqs, 'source'); dst_url, dst = queue(sqs, 'target')
+    create(api, src, dst, TargetParameters={'InputTemplate': '<$.body>'})
+    sqs.send_message(QueueUrl=src_url, MessageBody='local')
+    assert receive(sqs, dst_url)[0]['Body'] == 'local'
+    api.stop_pipe(Name='pipe')
+    sqs.send_message(QueueUrl=src_url, MessageBody='preserved-local')
+    process.kill(); process.wait(timeout=10)
+    process, _, _ = emulator(executable=standalone)
+    api.start_pipe(Name='pipe')
+    other.send_message(QueueUrl=foreign_src, MessageBody='foreign')
+    until(lambda: 'disabled' in api.describe_pipe(Name='pipe').get('StateReason', '').lower())
+    assert not other.receive_message(QueueUrl=foreign_dst).get('Messages')
+    process.kill(); process.wait(timeout=10)
+    emulator(executable=combined)
+    assert receive(sqs, dst_url)[0]['Body'] == 'preserved-local'
+    assert receive(other, foreign_src)[0]['Body'] == 'foreign'
+
+
+def test_s3_paths_are_not_claimed_by_pipes(emulator):
+    binary = os.environ.get('AWS_MOCK_PIPES_COMBINED_BINARY')
+    if not binary: pytest.skip('Set AWS_MOCK_PIPES_COMBINED_BINARY')
+    _, endpoint, _ = emulator(executable=binary)
+    s3 = client(endpoint, 's3')
+    s3.create_bucket(Bucket='tags')
+    key = 'arn:aws:pipes:us-east-1:000000000000:pipe/looks-like-a-route'
+    s3.put_object(Bucket='tags', Key=key, Body=b'S3 object')
+    assert s3.get_object(Bucket='tags', Key=key)['Body'].read() == b'S3 object'
+
+
+def test_failed_record_redrives_without_replaying_successful_record(stack):
+    api, sqs, database, _ = stack
+    dead_url, dead = queue(sqs, 'dead')
+    src_url, src = queue(sqs, 'source', RedrivePolicy=json.dumps({'deadLetterTargetArn': dead, 'maxReceiveCount': 2}))
+    dst_url, dst = queue(sqs, 'target')
+    create(api, src, dst, DesiredState='STOPPED', TargetParameters={'InputTemplate': '<$.body.value>',
+           'SqsQueueParameters': {'MessageGroupId': '$.body.group'}})
+    sqs.send_message(QueueUrl=src_url, MessageBody=json.dumps({'value': 'success', 'group': 'valid'}))
+    sqs.send_message(QueueUrl=src_url, MessageBody=json.dumps({'value': 'poison'}))
+    api.start_pipe(Name='pipe')
+    assert receive(sqs, dst_url)[0]['Body'] == 'success'
+    assert json.loads(receive(sqs, dead_url)[0]['Body']) == {'value': 'poison'}
+    until(lambda: not any(b['messages'] for b in pending(database)))
+    assert not sqs.receive_message(QueueUrl=dst_url).get('Messages')
+
+
+def test_failed_receive_checkpoint_does_not_deliver_or_discard(services):
+    process, endpoint, database = services('pipes'); api = client(endpoint)
+    _, endpoint, source_db = services('sqs'); sqs = client(endpoint, 'sqs')
+    src_url, src = queue(sqs, 'source'); dst_url, dst = queue(sqs, 'target')
+    with sqlite3.connect(database) as db:
+        db.execute("CREATE TRIGGER reject_batch BEFORE UPDATE ON pipe_batches WHEN json_array_length(NEW.document,'$.messages')>0 BEGIN SELECT RAISE(FAIL,'receive checkpoint refused'); END")
+    create(api, src, dst, TargetParameters={'InputTemplate': '<$.body>'})
+    sqs.send_message(QueueUrl=src_url, MessageBody='receipt-survives')
+    until(lambda: 'receive checkpoint refused' in (database.parent / 'server.log').read_text())
+    assert not sqs.receive_message(QueueUrl=dst_url).get('Messages')
+    with sqlite3.connect(source_db) as db:
+        receipt = db.execute('SELECT receipt FROM messages JOIN queues ON messages.queue=queues.id WHERE queues.name=?', ('source',)).fetchone()[0]
+    assert receipt
+    process.kill(); process.wait(timeout=10)
+    with sqlite3.connect(database) as db: db.execute('DROP TRIGGER reject_batch')
+    sqs.change_message_visibility(QueueUrl=src_url, ReceiptHandle=receipt, VisibilityTimeout=0)
+    services('pipes')
+    assert receive(sqs, dst_url)[0]['Body'] == 'receipt-survives'

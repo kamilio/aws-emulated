@@ -10,6 +10,20 @@ struct Batch {
     ctx: Context,
     document: Value,
 }
+// A cancelled tick releases its claims. Receipts and acknowledgements remain
+// durable; a subsequent tick can immediately resume them, including after crash.
+struct Claim<'a> {
+    store: &'a Store,
+    pipe: String,
+}
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut claimed) = self.store.pipes_inflight.lock() {
+            claimed.remove(&self.pipe);
+        }
+    }
+}
+
 struct Client<'a> {
     http: reqwest::Client,
     services: Option<&'a Discovery>,
@@ -540,17 +554,29 @@ async fn deliver(
     }
     Ok(())
 }
-/// Process due batches once. Run periodically; concurrent callers are serialized.
+/// Process unclaimed due batches once. Concurrent ticks never own the same pipe.
 /// Cross-process deliveries are at least once when an acknowledgement is lost.
 pub async fn tick(
     store: &Store,
     endpoint: &str,
     services: Option<&Discovery>,
 ) -> Result<usize, Error> {
-    let Ok(_worker) = store.pipes_worker.try_lock() else {
-        return Ok(0);
+    let client = Client {
+        http: reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(2))
+            .timeout(Duration::from_secs(5))
+            .build()
+            .map_err(network)?,
+        services,
+        endpoint,
     };
     let batches = {
+        let mut claimed = store
+            .pipes_inflight
+            .lock()
+            .map_err(|_| Error::internal("Pipes worker lock poisoned"))?;
         let mut db = store.lock()?;
         let tx = db.transaction()?;
         {
@@ -571,7 +597,7 @@ pub async fn tick(
         }
         let mut out = Vec::new();
         {
-            let mut q=tx.prepare("SELECT id,pipe,account,region,document FROM pipe_batches WHERE coalesce(json_extract(document,'$.retry_at'),0)<=?1 LIMIT 100")?;
+            let mut q=tx.prepare("SELECT id,pipe,account,region,document FROM pipe_batches WHERE coalesce(json_extract(document,'$.retry_at'),0)<=?1")?;
             for row in q.query_map([now()], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
@@ -582,6 +608,9 @@ pub async fn tick(
                 ))
             })? {
                 let (id, pipe, account, region, document) = row?;
+                if claimed.contains(&pipe) {
+                    continue;
+                }
                 out.push(Batch {
                     id,
                     pipe,
@@ -594,24 +623,26 @@ pub async fn tick(
                     },
                     document: serde_json::from_str(&document)?,
                 });
+                if out.len() == 100 {
+                    break;
+                }
             }
         }
         tx.commit()?;
-        out
-    };
-    let client = Client {
-        http: reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(2))
-            .timeout(Duration::from_secs(5))
-            .build()
-            .map_err(network)?,
-        services,
-        endpoint,
+        out.into_iter()
+            .map(|b| {
+                claimed.insert(b.pipe.clone());
+                let claim = Claim {
+                    store,
+                    pipe: b.pipe.clone(),
+                };
+                (b, claim)
+            })
+            .collect::<Vec<_>>()
     };
     let count = batches.len();
-    let results=futures_util::future::join_all(batches.into_iter().map(|mut b|{let client=&client;async move{
+    let results=futures_util::future::join_all(batches.into_iter().map(|(mut b, claim)|{let client=&client;async move{
+        let _claim=claim;
         let result=run(store,client,&mut b).await;
         if let Err(error)=result {
             tracing::debug!(%error,pipe=%b.pipe,"Pipe batch will retry");
@@ -626,4 +657,35 @@ pub async fn tick(
         r?;
     }
     Ok(count)
+}
+
+/// Start independent polling for each pipe. Dropping every store owner stops the
+/// worker; aborting the returned handle also cancels outstanding tick futures.
+pub fn worker(
+    store: &std::sync::Arc<Store>,
+    endpoint: &str,
+    services: Option<Discovery>,
+) -> tokio::task::JoinHandle<()> {
+    let store = std::sync::Arc::downgrade(store);
+    let endpoint = endpoint.to_owned();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_millis(100));
+        let mut running = tokio::task::JoinSet::new();
+        loop {
+            tokio::select! {
+                _=interval.tick()=>{
+                    let Some(store)=store.upgrade() else { break; };
+                    let endpoint=endpoint.clone();let services=services.clone();
+                    running.spawn(async move { tick(&store,&endpoint,services.as_ref()).await });
+                }
+                Some(result)=running.join_next(), if !running.is_empty()=>{
+                    match result {
+                        Ok(Ok(_))=>{},
+                        Ok(Err(error))=>tracing::error!(%error,"Pipes delivery failed"),
+                        Err(error)=>tracing::error!(%error,"Pipes worker failed"),
+                    }
+                }
+            }
+        }
+    })
 }
