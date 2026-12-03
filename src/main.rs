@@ -718,6 +718,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         })
     };
+    #[cfg(feature = "pipes")]
+    let pipes_worker = {
+        let pipes_endpoint = format!("http://{}", SocketAddr::new(if address.ip().is_unspecified() { std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST) } else { address.ip() }, address.port()));
+        let app = Arc::downgrade(&app);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_millis(100));
+            loop {
+                interval.tick().await;
+                let Some(app) = app.upgrade() else { break; };
+                if let Err(error) = aws_mock::pipes::tick(&app.store, &pipes_endpoint, app.services.as_ref()).await {
+                    tracing::error!(%error, "Pipes delivery failed");
+                }
+            }
+        })
+    };
     #[cfg(feature = "scheduler")]
     let scheduler_worker = {
         let app = Arc::downgrade(&app);
@@ -1293,6 +1308,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         firehose_worker.abort();
         let _ = firehose_worker.await;
     }
+    #[cfg(feature = "pipes")]
+    pipes_worker.abort();
+    #[cfg(feature = "pipes")]
+    let _ = pipes_worker.await;
     #[cfg(feature = "scheduler")]
     scheduler_worker.abort();
     #[cfg(feature = "scheduler")]
@@ -1414,6 +1433,7 @@ fn service_names() -> impl Iterator<Item = &'static str> {
         ("cloudwatch", cfg!(feature = "cloudwatch")),
         ("events", cfg!(feature = "eventbridge")),
         ("scheduler", cfg!(feature = "scheduler")),
+        ("pipes", cfg!(feature = "pipes")),
         ("states", cfg!(feature = "stepfunctions")),
         ("rds", cfg!(feature = "rds")),
         ("elasticache", cfg!(feature = "elasticache")),
@@ -1662,6 +1682,10 @@ async fn dispatch(
         && !matches!(headers.get("x-amz-target").and_then(|v| v.to_str().ok()), Some("AwsEmulatedEks.GetSigningKeys" | "AwsEmulatedEks.GetWorkerConsole"))
     {
         return aws_mock::eks::http(&app.clusters, &context, &method, &uri, &headers, body).await;
+    }
+    #[cfg(feature = "pipes")]
+    if aws_mock::pipes::is_request(&uri, &headers) {
+        return aws_mock::pipes::http(&app.store, &context, &method, &uri, &headers, body);
     }
     #[cfg(feature = "appconfigdata")]
     if aws_mock::appconfigdata::is_request(&uri, &headers) {

@@ -21,7 +21,8 @@ name = "sqs"
 required-features = ["sqs"]
 
 [features]
-default = ["appconfigdata", "appconfig", "xray", "eks", "firehose", "ses", "scheduler", "cognito", "servicediscovery", "applicationautoscaling", "ecr", "ecs", "cli", "s3", "sqs", "ec2", "autoscaling", "elbv2", "acm", "route53", "elasticache", "msk", "sts", "kms", "secretsmanager", "iam", "ssm", "sns", "dynamodb", "kinesis", "lambda", "logs", "rds", "cloudwatch", "eventbridge", "stepfunctions", "apigatewayv2", "apigateway"]
+default = ["pipes", "appconfigdata", "appconfig", "xray", "eks", "firehose", "ses", "scheduler", "cognito", "servicediscovery", "applicationautoscaling", "ecr", "ecs", "cli", "s3", "sqs", "ec2", "autoscaling", "elbv2", "acm", "route53", "elasticache", "msk", "sts", "kms", "secretsmanager", "iam", "ssm", "sns", "dynamodb", "kinesis", "lambda", "logs", "rds", "cloudwatch", "eventbridge", "stepfunctions", "apigatewayv2", "apigateway"]
+pipes = ["discovery", "dep:base64", "dep:chrono", "dep:percent-encoding", "dep:regex", "dep:bigdecimal", "dep:ipnet", "dep:futures-util", "serde_json/arbitrary_precision"]
 appconfigdata = ["discovery", "dep:base64"]
 appconfig = ["serde_json/arbitrary_precision", "dep:base64", "dep:chrono", "dep:percent-encoding"]
 xray = ["dep:base64", "dep:sha2"]

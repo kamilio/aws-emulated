@@ -37,7 +37,7 @@ pub mod dns;
 mod docker;
 #[cfg(any(feature = "iam", feature = "lambda"))]
 mod iam_catalog;
-#[cfg(any(feature = "sqs", all(feature = "lambda", feature = "discovery")))]
+#[cfg(any(feature = "pipes", feature = "sqs", all(feature = "lambda", feature = "discovery")))]
 mod sqs_event;
 #[cfg(any(feature = "lambda", feature = "kinesis", feature = "dynamodb"))]
 pub mod stream_source;
@@ -48,6 +48,9 @@ pub use store::Store;
 
 #[cfg(any(feature = "cli", feature = "sqs", feature = "apigateway"))]
 pub mod protocol;
+
+#[cfg(feature = "pipes")]
+pub mod pipes;
 
 #[cfg(feature = "appconfigdata")]
 pub mod appconfigdata;
@@ -160,7 +163,7 @@ pub mod elasticache;
 #[cfg(feature = "kinesis")]
 pub mod kinesis;
 
-#[cfg(any(feature = "eventbridge", feature = "lambda"))]
+#[cfg(any(feature = "pipes", feature = "eventbridge", feature = "lambda"))]
 mod event_pattern;
 
 #[cfg(feature = "ecs")]

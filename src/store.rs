@@ -5,6 +5,8 @@ use std::{
 };
 
 pub struct Store {
+    #[cfg(feature = "pipes")]
+    pub(crate) pipes_worker: tokio::sync::Mutex<()>,
     #[cfg(all(feature = "eks", feature = "discovery"))]
     pub(crate) eks_networks: tokio::sync::Mutex<()>,
     #[cfg(all(feature = "eks", feature = "discovery"))]
@@ -40,6 +42,12 @@ impl Store {
         connection.pragma_update(None, "journal_mode", "WAL")?;
         connection.pragma_update(None, "foreign_keys", true)?;
         connection.busy_timeout(std::time::Duration::from_secs(5))?;
+        #[cfg(feature = "pipes")]
+        connection.execute_batch("CREATE TABLE IF NOT EXISTS pipes(
+            id TEXT NOT NULL UNIQUE,account TEXT NOT NULL,region TEXT NOT NULL,name TEXT NOT NULL,
+            document TEXT NOT NULL,bindings TEXT NOT NULL,next REAL NOT NULL DEFAULT 0,PRIMARY KEY(account,region,name));
+            CREATE TABLE IF NOT EXISTS pipe_batches(id TEXT PRIMARY KEY,pipe TEXT NOT NULL UNIQUE,
+            account TEXT NOT NULL,region TEXT NOT NULL,document TEXT NOT NULL);")?;
         #[cfg(feature = "appconfigdata")]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS appconfig_sessions(
             token TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,document TEXT NOT NULL,expires REAL NOT NULL);
@@ -1814,6 +1822,8 @@ impl Store {
             connection.execute("UPDATE s3_buckets SET configuration=json_set(configuration,'$.kms_source',?1) WHERE json_type(configuration,'$.kms_source') IS NULL", [if local { "local" } else { "kms" }])?;
         }
         Ok(Self {
+            #[cfg(feature = "pipes")]
+            pipes_worker: tokio::sync::Mutex::new(()),
             #[cfg(all(feature = "eks", feature = "discovery"))]
             eks_networks: tokio::sync::Mutex::new(()),
             #[cfg(all(feature = "eks", feature = "discovery"))]

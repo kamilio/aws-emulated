@@ -1433,7 +1433,7 @@ pub(crate) fn receive_matching(
     input: &Value,
     accept: impl FnMut(&Value) -> bool,
 ) -> Result<Value, Error> {
-    receive_matching_prepared(store, ctx, input, accept, None)
+    receive_matching_prepared(store, ctx, input, accept, None, None)
 }
 
 fn receive_matching_prepared(
@@ -1442,6 +1442,7 @@ fn receive_matching_prepared(
     input: &Value,
     mut accept: impl FnMut(&Value) -> bool,
     prepared: Option<&encryption::Decryption>,
+    identity: Option<&str>,
 ) -> Result<Value, Error> {
     let mut db = store.lock()?;
     let tx = db.transaction()?;
@@ -1454,6 +1455,7 @@ fn receive_matching_prepared(
         replay,
         rows,
     } = selection(&tx, ctx, input)?;
+    lambda::check_identity(&queue, identity)?;
     tx.execute(
         "DELETE FROM messages WHERE queue=?1 AND expires<=?2",
         params![queue.id, time],

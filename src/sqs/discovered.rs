@@ -334,7 +334,7 @@ async fn receive(
         let mut result = Err(encryption::changed());
         for _ in 0..3 {
             let prepared = prepare_receive(store, ctx, input, services).await?;
-            result = receive_matching_prepared(store, ctx, input, |_| true, Some(&prepared));
+            result = receive_matching_prepared(store, ctx, input, |_| true, Some(&prepared), None);
             if !matches!(&result,Err(error) if error.code=="RequestThrottled") {
                 break;
             }

@@ -84,6 +84,7 @@ impl Discovery {
                 "events" => &["EVENTBRIDGE"],
                 "states" => &["SFN"],
                 "scheduler" => &["SCHEDULER"],
+                "pipes" => &["PIPES"],
                 "dynamodb" => &["DYNAMODB", "DYNAMODB_STREAMS"],
                 "kinesis" => &["KINESIS"],
                 "firehose" => &["FIREHOSE"],

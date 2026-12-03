@@ -1,0 +1,629 @@
+use super::*;
+use crate::discovery::Discovery;
+use base64::{Engine, engine::general_purpose::STANDARD};
+use std::time::Duration;
+
+#[derive(Clone)]
+struct Batch {
+    id: String,
+    pipe: String,
+    ctx: Context,
+    document: Value,
+}
+struct Client<'a> {
+    http: reqwest::Client,
+    services: Option<&'a Discovery>,
+    endpoint: &'a str,
+}
+impl Client<'_> {
+    fn endpoint(&self, b: &Batch, slot: &str) -> Result<url::Url, Error> {
+        let service = service(&b.ctx, required(&b.document["config"], slot)?)?;
+        if b.document["bindings"][slot] == "local" {
+            if !local(service) {
+                return Err(Error::new(
+                    "ServiceDisabled",
+                    format!("Locally bound {service} module is disabled"),
+                ));
+            }
+            Discovery::local_endpoint(self.endpoint)
+        } else {
+            self.services
+                .ok_or_else(|| {
+                    Error::new(
+                        "ServiceDisabled",
+                        "Pipe dependency discovery is unavailable",
+                    )
+                })?
+                .endpoint(service)
+        }
+    }
+    fn request(&self, b: &Batch, slot: &str) -> Result<reqwest::RequestBuilder, Error> {
+        let service = service(&b.ctx, required(&b.document["config"], slot)?)?;
+        Ok(self.http.post(self.endpoint(b,slot)?).header("authorization",format!("AWS4-HMAC-SHA256 Credential={}/19700101/{}/{service}/aws4_request, SignedHeaders=host, Signature=local",b.ctx.account,b.ctx.region)))
+    }
+    async fn json(
+        &self,
+        b: &Batch,
+        slot: &str,
+        target: &str,
+        input: &Value,
+    ) -> Result<Value, Error> {
+        let response = self
+            .request(b, slot)?
+            .header("content-type", "application/x-amz-json-1.0")
+            .header("x-amz-target", target)
+            .json(input)
+            .timeout(Duration::from_secs(
+                if target == "AWSStepFunctions.StartSyncExecution" {
+                    310
+                } else {
+                    5
+                },
+            ))
+            .send()
+            .await
+            .map_err(network)?;
+        let status = response.status();
+        let body: Value = response.json().await.map_err(network)?;
+        if !status.is_success() {
+            return Err(remote(status, &body));
+        }
+        Ok(body)
+    }
+    async fn source(&self, b: &Batch, action: &str, mut input: Value) -> Result<Value, Error> {
+        input["SourceARN"] = b.document["config"]["Source"].clone();
+        if let Some(identity) = b.document["bindings"].get("SourceIdentity") {
+            input["SourceIdentity"] = identity.clone();
+        }
+        self.json(b, "Source", &format!("AwsEmulatedSqs.{action}"), &input)
+            .await
+    }
+    async fn lambda(
+        &self,
+        b: &Batch,
+        slot: &str,
+        payload: String,
+        asynchronous: bool,
+    ) -> Result<Value, Error> {
+        let arn = required(&b.document["config"], slot)?;
+        let mut url = self.endpoint(b, slot)?;
+        url.set_path(&format!(
+            "/2015-03-31/functions/{}/invocations",
+            percent_encoding::utf8_percent_encode(arn, percent_encoding::NON_ALPHANUMERIC)
+        ));
+        let mut request = self.request(b, slot)?.build().map_err(network)?;
+        *request.url_mut() = url;
+        let response = self
+            .http
+            .execute({
+                *request.body_mut() = Some(payload.into());
+                request
+                    .headers_mut()
+                    .insert("content-type", "application/json".parse().unwrap());
+                request.headers_mut().insert(
+                    "x-amz-invocation-type",
+                    if asynchronous {
+                        "Event"
+                    } else {
+                        "RequestResponse"
+                    }
+                    .parse()
+                    .unwrap(),
+                );
+                *request.timeout_mut() = Some(Duration::from_secs(910));
+                request
+            })
+            .await
+            .map_err(network)?;
+        let status = response.status();
+        let failed = response.headers().contains_key("x-amz-function-error");
+        let body = response.bytes().await.map_err(network)?;
+        if !status.is_success() {
+            return Err(remote(
+                status,
+                &serde_json::from_slice(&body).unwrap_or(json!({})),
+            ));
+        }
+        if failed {
+            return Err(Error::new(
+                "TargetInvocationFailed",
+                "Lambda returned FunctionError",
+            ));
+        }
+        if body.is_empty() {
+            Ok(Value::Null)
+        } else {
+            Ok(serde_json::from_slice(&body)
+                .unwrap_or_else(|_| json!(String::from_utf8_lossy(&body))))
+        }
+    }
+    async fn target(&self, b: &Batch, event: &Value) -> Result<(), Error> {
+        let config = &b.document["config"];
+        let arn = required(config, "Target")?;
+        let params = &config["TargetParameters"];
+        let payload = transform::input(
+            params,
+            event,
+            b.document["started"].as_f64().unwrap_or_else(now),
+        );
+        match service(&b.ctx, arn)? {
+            "sqs" => {
+                let url=self.json(b,"Target","AmazonSQS.GetQueueUrl",&json!({"QueueName":arn.rsplit(':').next().unwrap(),"QueueOwnerAWSAccountId":b.ctx.account})).await?;
+                let mut input = json!({"QueueUrl":url["QueueUrl"],"MessageBody":payload});
+                for key in ["MessageGroupId", "MessageDeduplicationId"] {
+                    if let Some(v) = params["SqsQueueParameters"].get(key) {
+                        input[key] = transform::dynamic(v, event)?;
+                    }
+                }
+                self.json(b, "Target", "AmazonSQS.SendMessage", &input)
+                    .await?;
+            }
+            "sns" => {
+                self.json(
+                    b,
+                    "Target",
+                    "AwsEmulatedSns.PublishServiceEvent",
+                    &json!({"TopicArn":arn,"Message":payload,"ChainDepth":0}),
+                )
+                .await?;
+            }
+            "lambda" => {
+                self.lambda(
+                    b,
+                    "Target",
+                    payload,
+                    params["LambdaFunctionParameters"]["InvocationType"] == "FIRE_AND_FORGET",
+                )
+                .await?;
+            }
+            "states" => {
+                let sync = params["StepFunctionStateMachineParameters"]["InvocationType"]
+                    == "REQUEST_RESPONSE";
+                let result = self
+                    .json(
+                        b,
+                        "Target",
+                        if sync {
+                            "AWSStepFunctions.StartSyncExecution"
+                        } else {
+                            "AWSStepFunctions.StartExecution"
+                        },
+                        &json!({"stateMachineArn":arn,"input":payload}),
+                    )
+                    .await?;
+                if sync && result["status"] != "SUCCEEDED" {
+                    return Err(Error::new(
+                        "TargetInvocationFailed",
+                        "State machine execution failed",
+                    ));
+                }
+            }
+            "kinesis" => {
+                let key =
+                    transform::dynamic(&params["KinesisStreamParameters"]["PartitionKey"], event)?;
+                self.json(
+                    b,
+                    "Target",
+                    "Kinesis_20131202.PutRecord",
+                    &json!({"StreamARN":arn,"PartitionKey":key,"Data":STANDARD.encode(payload)}),
+                )
+                .await?;
+            }
+            "events" => {
+                let mut entry = json!({"EventBusName":arn,"Detail":payload,"Source":"aws.pipes","DetailType":"PipeEvent"});
+                for key in ["Source", "DetailType"] {
+                    if let Some(v) = params["EventBridgeEventBusParameters"].get(key) {
+                        entry[key] = transform::dynamic(v, event)?;
+                    }
+                }
+                for key in ["Resources", "Time"] {
+                    if let Some(v) = params["EventBridgeEventBusParameters"].get(key) {
+                        entry[key] = v.clone();
+                    }
+                }
+                let result = self
+                    .json(
+                        b,
+                        "Target",
+                        "AWSEvents.PutEvents",
+                        &json!({"Entries":[entry]}),
+                    )
+                    .await?;
+                if result["FailedEntryCount"].as_u64().unwrap_or(0) > 0 {
+                    return Err(Error::new(
+                        "TargetInvocationFailed",
+                        result["Entries"].to_string(),
+                    ));
+                }
+            }
+            _ => return Err(invalid("Unsupported target")),
+        }
+        Ok(())
+    }
+}
+fn network(e: reqwest::Error) -> Error {
+    Error::internal(format!("Pipe service request failed: {e}"))
+}
+fn remote(status: StatusCode, v: &Value) -> Error {
+    let mut e = Error::new(
+        v["__type"]
+            .as_str()
+            .unwrap_or("ServiceRequestFailed")
+            .rsplit('#')
+            .next()
+            .unwrap(),
+        v["message"]
+            .as_str()
+            .or(v["Message"].as_str())
+            .unwrap_or("Pipe service request failed"),
+    );
+    e.status = status;
+    e
+}
+fn receipts(messages: &[Value]) -> Value {
+    json!(
+        messages
+            .iter()
+            .map(|m| {
+                let mut m = m.clone();
+                m.as_object_mut().unwrap().remove("Body");
+                m
+            })
+            .collect::<Vec<_>>()
+    )
+}
+fn active(store: &Store, b: &Batch) -> Result<bool, Error> {
+    Ok(store.lock()?.query_row("SELECT EXISTS(SELECT 1 FROM pipes WHERE id=?1 AND json_extract(document,'$.CurrentState')='RUNNING')",[&b.pipe],|r|r.get(0))?)
+}
+fn save(store: &Store, b: &Batch) -> Result<(), Error> {
+    // Deletion may have requested release while the worker was awaiting a service.
+    store.lock()?.execute("UPDATE pipe_batches SET document=json_set(?2,'$.release',CASE WHEN json_extract(document,'$.release') THEN json('true') ELSE json_extract(?2,'$.release') END) WHERE id=?1",params![b.id,b.document.to_string()])?;
+    Ok(())
+}
+fn remove(store: &Store, b: &Batch) -> Result<(), Error> {
+    store
+        .lock()?
+        .execute("DELETE FROM pipe_batches WHERE id=?1", [&b.id])?;
+    Ok(())
+}
+async fn settle_done(store: &Store, client: &Client<'_>, b: &mut Batch) -> Result<(), Error> {
+    if b.document["done"].as_array().unwrap().is_empty() {
+        return Ok(());
+    }
+    client
+        .source(
+            b,
+            "SettleLambdaMessages",
+            json!({"Messages":b.document["done"],"Retained":[]}),
+        )
+        .await?;
+    b.document["done"] = json!([]);
+    save(store, b)
+}
+async fn release(store: &Store, client: &Client<'_>, b: &mut Batch) -> Result<(), Error> {
+    settle_done(store, client, b).await?;
+    let ids: Vec<_> = b.document["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["MessageId"].clone())
+        .collect();
+    if !ids.is_empty() {
+        client
+            .source(
+                b,
+                "SettleLambdaMessages",
+                json!({"Messages":b.document["messages"],"Retained":ids,"VisibilityTimeout":0}),
+            )
+            .await?;
+    }
+    remove(store, b)
+}
+fn done(store: &Store, b: &mut Batch, ids: &[Value]) -> Result<(), Error> {
+    let messages = std::mem::take(b.document["messages"].as_array_mut().unwrap());
+    let mut retained = Vec::new();
+    for m in messages {
+        if ids.contains(&m["MessageId"]) {
+            b.document["done"].as_array_mut().unwrap().push(m);
+        } else {
+            retained.push(m);
+        }
+    }
+    b.document["messages"] = json!(retained);
+    save(store, b)
+}
+async fn run(store: &Store, client: &Client<'_>, b: &mut Batch) -> Result<(), Error> {
+    settle_done(store, client, b).await?;
+    if b.document["release"] == true || !active(store, b)? {
+        return release(store, client, b).await;
+    }
+    if b.document["bindings"].get("SourceIdentity").is_none() {
+        let source = client.source(b, "GetLambdaSource", json!({})).await?;
+        let identity = required(&source, "SourceIdentity")?;
+        b.document["bindings"]["SourceIdentity"] = json!(identity);
+        let mut db = store.lock()?;
+        let tx = db.transaction()?;
+        tx.execute(
+            "UPDATE pipes SET bindings=json_set(bindings,'$.SourceIdentity',?2) WHERE id=?1",
+            params![b.pipe, identity],
+        )?;
+        tx.execute(
+            "UPDATE pipe_batches SET document=?2 WHERE id=?1",
+            params![b.id, b.document.to_string()],
+        )?;
+        tx.commit()?;
+    }
+    if b.document["messages"].as_array().unwrap().is_empty() && !b.document["started"].is_null() {
+        return remove(store, b);
+    }
+    let result = client
+        .source(
+            b,
+            "ReadLambdaMessages",
+            json!({"Messages":b.document["messages"]}),
+        )
+        .await?;
+    let mut messages = result["Messages"]
+        .as_array()
+        .cloned()
+        .ok_or_else(|| Error::internal("Invalid source receipt response"))?;
+    if messages.is_empty() && !b.document["started"].is_null() {
+        return remove(store, b);
+    }
+    b.document["messages"] = receipts(&messages);
+    save(store, b)?;
+    if messages.is_empty() {
+        b.document["started"] = Value::Null;
+    }
+    let config = b.document["config"].clone();
+    let batch = config["SourceParameters"]["SqsQueueParameters"]["BatchSize"]
+        .as_u64()
+        .unwrap_or(10) as usize;
+    let window = config["SourceParameters"]["SqsQueueParameters"]["MaximumBatchingWindowInSeconds"]
+        .as_u64()
+        .unwrap_or(0) as f64;
+    let mut full = false;
+    while messages.len() < batch && !full {
+        if !active(store, b)? {
+            return release(store, client, b).await;
+        }
+        if window > 0.0
+            && b.document["started"]
+                .as_f64()
+                .is_some_and(|t| now() - t >= window)
+        {
+            break;
+        }
+        let bytes = messages
+            .iter()
+            .map(|m| {
+                crate::sqs_event::record(m, config["Source"].as_str().unwrap(), &b.ctx.region)
+                    .to_string()
+                    .len()
+                    + 1
+            })
+            .sum::<usize>()
+            + 14;
+        let result=client.source(b,"ReceiveLambdaMessages",json!({"Bytes":(6*1024*1024usize).saturating_sub(bytes),"MaxNumberOfMessages":(batch-messages.len()).min(10),"VisibilityTimeout":window as u64+30})).await?;
+        full = result["Full"] == true;
+        let received = result["Messages"].as_array().cloned().unwrap_or_default();
+        let empty = received.is_empty();
+        for m in received {
+            let event =
+                crate::sqs_event::record(&m, config["Source"].as_str().unwrap(), &b.ctx.region);
+            if transform::matches(&config, &event)? {
+                messages.push(m);
+            } else {
+                let receipt = receipts(&[m]);
+                b.document["done"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(receipt[0].clone());
+            }
+        }
+        if !messages.is_empty() && b.document["started"].is_null() {
+            b.document["started"] = json!(now());
+        }
+        b.document["messages"] = receipts(&messages);
+        save(store, b)?;
+        settle_done(store, client, b).await?;
+        if empty {
+            break;
+        }
+    }
+    if messages.is_empty() {
+        return remove(store, b);
+    }
+    if !full
+        && messages.len() < batch
+        && window > 0.0
+        && now() - b.document["started"].as_f64().unwrap() < window
+    {
+        return Ok(());
+    }
+    if !active(store, b)? {
+        return release(store, client, b).await;
+    }
+    let events: Vec<_> = messages
+        .iter()
+        .map(|m| crate::sqs_event::record(m, config["Source"].as_str().unwrap(), &b.ctx.region))
+        .collect();
+    let outcome = {
+        let heartbeat = b.clone();
+        let send = deliver(store, client, b, &events);
+        tokio::pin!(send);
+        loop {
+            tokio::select! {
+                result=&mut send=>break result,
+                _=tokio::time::sleep(Duration::from_secs(5))=>{
+                    let ids:Vec<_>=messages.iter().map(|m|m["MessageId"].clone()).collect();
+                    // Receipt ownership and explicit user visibility changes remain authoritative.
+                    if let Err(error)=client.source(&heartbeat,"SettleLambdaMessages",json!({"Messages":receipts(&messages),"Retained":ids,"VisibilityTimeout":30})).await {tracing::debug!(%error,"Pipe source heartbeat will retry");}
+                }
+            }
+        }
+    };
+    if let Err(error) = outcome {
+        b.document["release"] = json!(true);
+        save(store, b)?;
+        return Err(error);
+    }
+    let ids: Vec<_> = messages.iter().map(|m| m["MessageId"].clone()).collect();
+    done(store, b, &ids)?;
+    settle_done(store, client, b).await?;
+    remove(store, b)
+}
+async fn deliver(
+    store: &Store,
+    client: &Client<'_>,
+    b: &mut Batch,
+    events: &[Value],
+) -> Result<(), Error> {
+    let config = b.document["config"].clone();
+    let target = service(&b.ctx, required(&config, "Target")?)?;
+    let enriched = if config["Enrichment"].as_str().is_some_and(|s| !s.is_empty()) {
+        Some(
+            client
+                .lambda(
+                    b,
+                    "Enrichment",
+                    transform::input(
+                        &config["EnrichmentParameters"],
+                        &json!(events),
+                        b.document["started"].as_f64().unwrap(),
+                    ),
+                    false,
+                )
+                .await?,
+        )
+    } else {
+        None
+    };
+    if let Some(v) = enriched {
+        if v.is_null()
+            || v.as_str() == Some("")
+            || v.as_array().is_some_and(Vec::is_empty)
+            || v.as_object().is_some_and(serde_json::Map::is_empty)
+        {
+            return Ok(());
+        }
+        if matches!(target, "sqs" | "sns" | "events") && v.is_array() {
+            let values = v.as_array().unwrap();
+            if values.len() > 10 {
+                return Err(invalid(
+                    "An enrichment may fan out to at most ten target events",
+                ));
+            }
+            for event in values {
+                if !active(store, b)? {
+                    return Err(Error::new("PipeStopped", "Pipe stopped during delivery"));
+                }
+                client.target(b, event).await?;
+            }
+        } else {
+            if !active(store, b)? {
+                return Err(Error::new("PipeStopped", "Pipe stopped during delivery"));
+            }
+            client.target(b, &v).await?;
+        }
+    } else if target == "lambda" {
+        client.target(b, &json!({"Records":events})).await?;
+    } else {
+        for event in events {
+            if !active(store, b)? {
+                return Err(Error::new("PipeStopped", "Pipe stopped during delivery"));
+            }
+            client.target(b, event).await?;
+            done(store, b, &[event["messageId"].clone()])?;
+            settle_done(store, client, b).await?;
+        }
+    }
+    Ok(())
+}
+/// Process due batches once. Run periodically; concurrent callers are serialized.
+/// Cross-process deliveries are at least once when an acknowledgement is lost.
+pub async fn tick(
+    store: &Store,
+    endpoint: &str,
+    services: Option<&Discovery>,
+) -> Result<usize, Error> {
+    let Ok(_worker) = store.pipes_worker.try_lock() else {
+        return Ok(0);
+    };
+    let batches = {
+        let mut db = store.lock()?;
+        let tx = db.transaction()?;
+        {
+            let mut q=tx.prepare("SELECT id,account,region,document,bindings FROM pipes WHERE next<=?1 AND json_extract(document,'$.CurrentState')='RUNNING' AND NOT EXISTS(SELECT 1 FROM pipe_batches WHERE pipe=pipes.id) ORDER BY next LIMIT 100")?;
+            for row in q.query_map([now()], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                ))
+            })? {
+                let (pipe, account, region, config, bindings) = row?;
+                let document = json!({"config":serde_json::from_str::<Value>(&config)?,"bindings":serde_json::from_str::<Value>(&bindings)?,"messages":[],"done":[],"started":null,"release":false,"retry_at":0});
+                tx.execute("INSERT INTO pipe_batches(id,pipe,account,region,document) VALUES(?1,?2,?3,?4,?5)",params![uuid::Uuid::new_v4().to_string(),pipe,account,region,document.to_string()])?;
+            }
+        }
+        let mut out = Vec::new();
+        {
+            let mut q=tx.prepare("SELECT id,pipe,account,region,document FROM pipe_batches WHERE coalesce(json_extract(document,'$.retry_at'),0)<=?1 LIMIT 100")?;
+            for row in q.query_map([now()], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                ))
+            })? {
+                let (id, pipe, account, region, document) = row?;
+                out.push(Batch {
+                    id,
+                    pipe,
+                    ctx: Context {
+                        account,
+                        region,
+                        endpoint: endpoint.into(),
+                        identity: None,
+                        access_key: String::new(),
+                    },
+                    document: serde_json::from_str(&document)?,
+                });
+            }
+        }
+        tx.commit()?;
+        out
+    };
+    let client = Client {
+        http: reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(2))
+            .timeout(Duration::from_secs(5))
+            .build()
+            .map_err(network)?,
+        services,
+        endpoint,
+    };
+    let count = batches.len();
+    let results=futures_util::future::join_all(batches.into_iter().map(|mut b|{let client=&client;async move{
+        let result=run(store,client,&mut b).await;
+        if let Err(error)=result {
+            tracing::debug!(%error,pipe=%b.pipe,"Pipe batch will retry");
+            let db=store.lock()?;
+            db.execute("DELETE FROM pipe_batches WHERE id=?1 AND json_array_length(document,'$.messages')=0 AND json_array_length(document,'$.done')=0",[&b.id])?;
+            db.execute("UPDATE pipe_batches SET document=json_set(document,'$.retry_at',?2) WHERE id=?1",params![b.id,now()+1.0])?;
+            db.execute("UPDATE pipes SET next=?2,document=json_set(document,'$.StateReason',?3) WHERE id=?1",params![b.pipe,now()+1.0,error.message])?;
+        }else{store.lock()?.execute("UPDATE pipes SET next=?2,document=json_remove(document,'$.StateReason') WHERE id=?1",params![b.pipe,now()+0.1])?;}
+        Ok::<(),Error>(())
+    }})).await;
+    for r in results {
+        r?;
+    }
+    Ok(count)
+}

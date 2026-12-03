@@ -12,6 +12,10 @@ fn handle_prepared(
     input: &Value,
     prepared: Option<&encryption::Decryption>,
 ) -> Result<Value, Error> {
+    let identity = input
+        .get("SourceIdentity")
+        .map(|_| required(input, "SourceIdentity"))
+        .transpose()?;
     let arn = required(input, "SourceARN")?;
     let prefix = format!(
         "arn:{}:sqs:{}:{}:",
@@ -54,16 +58,20 @@ fn handle_prepared(
                 true
             },
             prepared,
+            identity,
         )?;
         result["Full"] = json!(full);
         return Ok(result);
     }
     let mut db = store.lock()?;
     let tx = db.transaction()?;
+    if identity.is_some() {
+        check_identity(&queue_by_name(&tx, ctx, name)?, identity)?;
+    }
     let result = match action {
         "GetLambdaSource" => {
             let queue = queue_by_name(&tx, ctx, name)?;
-            json!({"SourceARN":arn,"Attributes":queue.attributes})
+            json!({"SourceARN":arn,"SourceIdentity":queue.identity,"Attributes":queue.attributes})
         }
         "ReadLambdaMessages" => {
             json!({"Messages":live_lambda_receipts_prepared(&tx, arn, messages(input)?,prepared)?})
@@ -196,4 +204,16 @@ pub async fn handle_discovered(
         }
     }
     Err(encryption::changed())
+}
+
+// Optional immutable resource guard for independent consumers. Public SQS callers
+// and existing Lambda readers retain their current behavior when it is absent.
+pub(super) fn check_identity(queue: &Queue, expected: Option<&str>) -> Result<(), Error> {
+    if expected.is_some_and(|identity| identity != queue.identity) {
+        return Err(Error::new(
+            "SourceIdentityChanged",
+            "The queue was replaced; recreate the consumer to bind to the new queue",
+        ));
+    }
+    Ok(())
 }
