@@ -2,6 +2,7 @@ mod alarms;
 mod catalog;
 mod policies;
 mod refreshes;
+pub(crate) mod role;
 mod runtime;
 mod schedules;
 mod target_catalog;
@@ -376,13 +377,6 @@ fn configure(
     if let Some(role) = input.get("ServiceLinkedRoleARN") {
         group["ServiceLinkedRoleARN"] = role.clone();
     }
-    #[cfg(feature = "iam")]
-    aws_mock::iam::ensure_service_linked_role(
-        db,
-        ctx,
-        "autoscaling.amazonaws.com",
-        Some(required(group, "ServiceLinkedRoleARN")?),
-    )?;
     if let Some(context) = input.get("Context") {
         group["Context"] = context.clone();
     }
@@ -489,6 +483,7 @@ pub(crate) async fn handle(
     };
     let mut checked = catalog::prepare(app, ctx, action, input).await?;
     target_catalog::prepare(app, ctx, action, input, &mut checked).await?;
+    role::prepare(app, ctx, action, input, &mut checked).await?;
     let result = handle_checked(app, ctx, action, input, &checked)?;
     if let Some(token) = result["_AlarmUpdate"].as_str() {
         alarms::update(app, ctx, token).await
@@ -498,6 +493,33 @@ pub(crate) async fn handle(
         Ok(result)
     }
 }
+fn new_group(
+    db: &Connection,
+    ctx: &Context,
+    input: &Value,
+    checked: &Value,
+) -> Result<Value, Error> {
+    let name = required(input, "AutoScalingGroupName")?;
+    if name.len() > 255 || name.chars().any(char::is_control) || name.starts_with("arn:") {
+        return Err(invalid("Invalid AutoScalingGroupName"));
+    }
+    if db.query_row("SELECT EXISTS(SELECT 1 FROM autoscaling_groups WHERE account=?1 AND region=?2 AND name=?3)",params![ctx.account,ctx.region,name],|r|r.get::<_,bool>(0))? {
+        return Err(Error::new(
+            "AlreadyExists",
+            "Auto Scaling group already exists",
+        ));
+    }
+    let mut group = json!({"AutoScalingGroupName":name,"AutoScalingGroupARN":checked["current"]["AutoScalingGroupARN"],"CreatedTime":chrono::Utc::now().to_rfc3339(),"Instances":[],"SuspendedProcesses":[],"EnabledMetrics":[],"LoadBalancerNames":[],"TargetGroupARNs":[],"TerminationPolicies":["Default"],"Tags":[],"CapacityRebalance":false,"ServiceLinkedRoleARN":format!("arn:{}:iam::{}:role/aws-service-role/autoscaling.amazonaws.com/AWSServiceRoleForAutoScaling",ctx.partition(),ctx.account)});
+    configure(db, ctx, &mut group, input, true, checked)?;
+    group["Tags"] = json!(
+        members(input, "Tags")
+            .iter()
+            .map(|v| tag(v, name))
+            .collect::<Result<Vec<_>, _>>()?
+    );
+    Ok(group)
+}
+
 fn handle_checked(
     app: &App,
     ctx: &Context,
@@ -542,27 +564,12 @@ fn handle_checked(
             schedules::handle(&tx, ctx, action, input)?
         }
         "CreateAutoScalingGroup" => {
-            let name = required(input, "AutoScalingGroupName")?;
-            if name.len() > 255 || name.chars().any(char::is_control) || name.starts_with("arn:") {
-                return Err(invalid("Invalid AutoScalingGroupName"));
-            }
-            if tx.query_row("SELECT EXISTS(SELECT 1 FROM autoscaling_groups WHERE account=?1 AND region=?2 AND name=?3)",params![ctx.account,ctx.region,name],|r|r.get::<_,bool>(0))? {
-                return Err(Error::new(
-                    "AlreadyExists",
-                    "Auto Scaling group already exists",
-                ));
-            }
-            let mut group = json!({"AutoScalingGroupName":name,"AutoScalingGroupARN":checked["current"]["AutoScalingGroupARN"],"CreatedTime":chrono::Utc::now().to_rfc3339(),"Instances":[],"SuspendedProcesses":[],"EnabledMetrics":[],"LoadBalancerNames":[],"TargetGroupARNs":[],"TerminationPolicies":["Default"],"Tags":[],"CapacityRebalance":false,"ServiceLinkedRoleARN":format!("arn:{}:iam::{}:role/aws-service-role/autoscaling.amazonaws.com/AWSServiceRoleForAutoScaling",ctx.partition(),ctx.account)});
-            configure(&tx, ctx, &mut group, input, true, checked)?;
-            group["Tags"] = json!(
-                members(input, "Tags")
-                    .iter()
-                    .map(|v| tag(v, name))
-                    .collect::<Result<Vec<_>, _>>()?
-            );
+            let group = new_group(&tx, ctx, input, checked)?;
+            role::local(&tx, ctx, &group, checked)?;
             let mut internal = json!({"memberTimes":{},"nextAttempt":0,"createdWithTargets":group["TargetGroupARNs"],"ec2Generation":checked["generation"],"ec2Owner":if checked["remote"]==true {json!("remote")} else {Value::Null}});
             target_catalog::bind(&mut internal, checked);
             save(&tx, ctx, &group, &internal)?;
+            role::bind(&tx, ctx, &group, checked)?;
             json!({})
         }
         "DescribeAutoScalingGroups" => {
@@ -615,6 +622,8 @@ fn handle_checked(
                 "UpdateAutoScalingGroup" => {
                     refreshes::validate_update(&tx, ctx, name, input)?;
                     configure(&tx, ctx, &mut group, input, false, checked)?;
+                    role::local(&tx, ctx, &group, checked)?;
+                    role::bind(&tx, ctx, &group, checked)?;
                     target_catalog::bind(&mut internal, checked);
                 }
                 "SetDesiredCapacity" => {

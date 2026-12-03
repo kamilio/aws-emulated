@@ -264,6 +264,7 @@ fn usage(db: &Connection, ctx: &Context, role: &Value) -> Result<Vec<Value>, Err
         Some("elasticache.amazonaws.com") => Some("iam_cache_roles"),
         Some("kafka.amazonaws.com") => Some("iam_msk_roles"),
         Some("ecs.amazonaws.com") => Some("iam_ecs_roles"),
+        Some("autoscaling.amazonaws.com") => Some("iam_autoscaling_roles"),
         Some("elasticloadbalancing.amazonaws.com") => Some("iam_elbv2_roles"),
         _ => None,
     };
@@ -284,6 +285,7 @@ fn usage(db: &Connection, ctx: &Context, role: &Value) -> Result<Vec<Value>, Err
             |r| r.get::<_, bool>(0),
         )?;
     let elbv2_roles = table == "elbv2_resources" && db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='elbv2_roles')",[],|r|r.get::<_,bool>(0))?;
+    let autoscaling_roles = table == "autoscaling_groups" && db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('autoscaling_groups') WHERE name='role_token')",[],|r|r.get::<_,bool>(0))?;
     let ecs_roles = table == "ecs_clusters" && db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('ecs_clusters') WHERE name='role_token')",[],|r|r.get::<_,bool>(0))?;
     if exists {
         let mut statement = db.prepare(query)?;
@@ -317,6 +319,7 @@ fn usage(db: &Connection, ctx: &Context, role: &Value) -> Result<Vec<Value>, Err
             }
             if elbv2_roles && db.query_row("SELECT EXISTS(SELECT 1 FROM elbv2_roles WHERE arn=?1)",[required(&document,"LoadBalancerArn")?],|r|r.get::<_,bool>(0))? { continue; }
             if ecs_roles && db.query_row("SELECT role_token IS NOT NULL FROM ecs_clusters WHERE account=?1 AND region=?2 AND arn=?3",params![ctx.account,region,required(&document,"clusterArn")?],|r|r.get::<_,bool>(0))? { continue; }
+            if autoscaling_roles && db.query_row("SELECT role_token IS NOT NULL FROM autoscaling_groups WHERE account=?1 AND region=?2 AND name=?3",params![ctx.account,region,required(&document,"AutoScalingGroupName")?],|r|r.get::<_,bool>(0))? { continue; }
             if table == "autoscaling_groups" && document["ServiceLinkedRoleARN"] != role["Arn"] {
                 continue;
             }

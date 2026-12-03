@@ -1005,6 +1005,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(feature = "autoscaling")]
     let autoscaling_monitor = tokio::spawn(autoscaling::monitor(Arc::downgrade(&app)));
     #[cfg(feature = "autoscaling")]
+    let autoscaling_role_monitor = tokio::spawn(autoscaling::role::monitor(Arc::downgrade(&app)));
+    #[cfg(feature = "autoscaling")]
     let autoscaling_alarm_cleanup = tokio::spawn(autoscaling::monitor_alarm_cleanup(Arc::downgrade(&app)));
     #[cfg(feature = "msk")]
     let broker_monitor = tokio::spawn(msk::monitor(Arc::downgrade(&app)));
@@ -1288,8 +1290,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(feature = "autoscaling")]
     {
         autoscaling_monitor.abort();
+        autoscaling_role_monitor.abort();
         autoscaling_alarm_cleanup.abort();
         let _ = autoscaling_monitor.await;
+        let _ = autoscaling_role_monitor.await;
         let _ = autoscaling_alarm_cleanup.await;
     }
     #[cfg(feature = "ec2")]
@@ -1995,6 +1999,8 @@ async fn dispatch(
         #[cfg(feature = "iam")]
         "AwsEmulatedIam" if matches!(request.action.as_str(), "AcquireListenerCertificates" | "GetListenerCertificates" | "GetListenerCertificateNames" | "ReleaseListenerCertificates") => aws_mock::iam::listener_certificates::handle(&app.store, &context, &request.action, &request.input),
         #[cfg(feature = "iam")]
+        "AwsEmulatedIam" if matches!(request.action.as_str(), "AcquireAutoScalingServiceRole" | "ReleaseAutoScalingServiceRole") => aws_mock::iam::autoscaling_roles::handle(&app.store, &context, &request.action, &request.input),
+        #[cfg(feature = "iam")]
         "AwsEmulatedIam" if matches!(request.action.as_str(), "AcquireElbv2ServiceRole" | "ReleaseElbv2ServiceRole") => aws_mock::iam::elbv2_roles::handle(&app.store, &context, &request.action, &request.input),
         #[cfg(feature = "iam")]
         "AwsEmulatedIam" if matches!(request.action.as_str(), "AcquireEcsServiceRole" | "ReleaseEcsServiceRole") => aws_mock::iam::ecs_roles::handle(&app.store, &context, &request.action, &request.input),
@@ -2035,7 +2041,7 @@ async fn dispatch(
         #[cfg(feature = "cloudwatch")]
         "AwsEmulatedCloudWatch" if matches!(request.action.as_str(), "GetAutoScalingPolicyAlarms" | "DeleteAutoScalingPolicyActions") => aws_mock::cloudwatch::alarms::service_scaling_policy(&app.store, &context, &request.action, &request.input),
         #[cfg(feature = "autoscaling")]
-        "AwsEmulatedAutoScaling" if matches!(request.action.as_str(), "ReserveEksScaling" | "FinishEksScaling") => aws_mock::eks_scaling::handle(&app.store, &context, &request.action, &request.input),
+        "AwsEmulatedAutoScaling" if matches!(request.action.as_str(), "ReserveEksScaling" | "FinishEksScaling") => autoscaling::role::managed(&app, &context, &request.action, &request.input).await,
         #[cfg(feature = "autoscaling")]
         "AwsEmulatedAutoScaling" if request.action == "GetInstanceMetricState" => autoscaling::instance_metric_state(&app.store, &context, &request.input),
         #[cfg(feature = "autoscaling")]

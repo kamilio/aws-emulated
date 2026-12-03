@@ -411,6 +411,7 @@ impl Store {
         );
         CREATE TABLE IF NOT EXISTS autoscaling_eks_owners(account TEXT NOT NULL,region TEXT NOT NULL,owner TEXT NOT NULL,group_name TEXT NOT NULL,released INTEGER NOT NULL,PRIMARY KEY(account,region,owner));
         CREATE TABLE IF NOT EXISTS autoscaling_eks_requests(account TEXT NOT NULL,region TEXT NOT NULL,token TEXT NOT NULL,owner TEXT NOT NULL,sequence INTEGER NOT NULL,response TEXT NOT NULL,finished INTEGER NOT NULL,PRIMARY KEY(account,region,owner));
+        CREATE TABLE IF NOT EXISTS autoscaling_roles(token TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,owner TEXT NOT NULL,role_arn TEXT NOT NULL,role_id TEXT);
         CREATE TABLE IF NOT EXISTS autoscaling_groups (
             account TEXT NOT NULL,region TEXT NOT NULL,name TEXT NOT NULL,document TEXT NOT NULL,internal TEXT NOT NULL,
             PRIMARY KEY(account,region,name)
@@ -440,6 +441,11 @@ impl Store {
             PRIMARY KEY(account,region,group_name,name),
             FOREIGN KEY(account,region,group_name) REFERENCES autoscaling_groups(account,region,name) ON DELETE CASCADE
         );")?;
+        #[cfg(feature = "autoscaling")]
+        if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('autoscaling_groups') WHERE name='role_token')", [], |r| r.get::<_,bool>(0))? {
+            connection.execute_batch("ALTER TABLE autoscaling_groups ADD COLUMN role_token TEXT")?;
+        }
+
         #[cfg(feature = "autoscaling")]
         if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('autoscaling_policies') WHERE name='remote_cloudwatch')", [], |r|r.get::<_,bool>(0))? {
             connection.execute_batch("ALTER TABLE autoscaling_policies ADD COLUMN remote_cloudwatch INTEGER NOT NULL DEFAULT 0;")?;
@@ -1514,6 +1520,7 @@ impl Store {
                 document TEXT NOT NULL,
                 PRIMARY KEY(account,partition,kind,name)
             );
+            CREATE TABLE IF NOT EXISTS iam_autoscaling_roles(partition TEXT NOT NULL,account TEXT NOT NULL,region TEXT NOT NULL,token TEXT NOT NULL,owner TEXT NOT NULL,role_id TEXT NOT NULL,role_arn TEXT NOT NULL,released INTEGER NOT NULL,PRIMARY KEY(partition,account,region,token));
             CREATE TABLE IF NOT EXISTS iam_ecs_roles(partition TEXT NOT NULL,account TEXT NOT NULL,region TEXT NOT NULL,token TEXT NOT NULL,owner TEXT NOT NULL,role_id TEXT NOT NULL,role_arn TEXT NOT NULL,released INTEGER NOT NULL,PRIMARY KEY(partition,account,region,token));
             CREATE TABLE IF NOT EXISTS iam_elbv2_roles(partition TEXT NOT NULL, account TEXT NOT NULL, region TEXT NOT NULL, owner TEXT NOT NULL, role_id TEXT NOT NULL, role_arn TEXT NOT NULL, released INTEGER NOT NULL, PRIMARY KEY(partition,account,region,owner));
             CREATE TABLE IF NOT EXISTS iam_msk_roles(partition TEXT NOT NULL, account TEXT NOT NULL, region TEXT NOT NULL, owner TEXT NOT NULL, role_id TEXT NOT NULL, role_arn TEXT NOT NULL, released INTEGER NOT NULL, PRIMARY KEY(partition,account,region,owner));
