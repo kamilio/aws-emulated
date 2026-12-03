@@ -6,7 +6,7 @@ terraform {
 }
 variable "endpoint" { type = string }
 variable "service_endpoints" {
-  type = map(string)
+  type    = map(string)
   default = {}
 }
 variable "environment" { default = "development" }
@@ -20,6 +20,7 @@ provider "aws" {
   skip_metadata_api_check     = true
   skip_requesting_account_id  = true
   endpoints {
+    iam = lookup(var.service_endpoints, "iam", var.endpoint)
     ec2 = lookup(var.service_endpoints, "ec2", var.endpoint)
     rds = var.endpoint
     sts = lookup(var.service_endpoints, "sts", var.endpoint)
@@ -91,3 +92,11 @@ resource "aws_db_instance" "database" {
 }
 output "database_endpoint" { value = aws_db_instance.database.endpoint }
 output "database_arn" { value = aws_db_instance.database.arn }
+
+# AWS creates this shared role when the first database is provisioned.
+data "aws_iam_role" "database" {
+  count      = contains(keys(var.service_endpoints), "iam") ? 1 : 0
+  name       = "AWSServiceRoleForRDS"
+  depends_on = [aws_db_instance.database]
+}
+output "service_role_arn" { value = try(data.aws_iam_role.database[0].arn, null) }

@@ -5,7 +5,9 @@ from pathlib import Path
 
 import pytest
 import requests
-from test_discovered_logs import services
+from test_discovered_logs import services, until
+from test_iam_service_linked import delete
+from test_rds_discovered_network import count
 from test_rds import client, error
 from test_rds_instances import postgres, sql
 
@@ -19,8 +21,10 @@ def test_terraform_postgres_sql_restart_update_destroy(emulator, services, postg
     if independent:
         target,ec2_endpoint,_=services('ec2')
         services('sts')
+        iam_process,iam_endpoint,_=services('iam')
         process,endpoint,state=services('rds','--postgres-bin',str(postgres))
         def restart():
+            iam_process.kill();iam_process.wait(timeout=15);services('iam')
             target.kill();target.wait(timeout=15);services('ec2')
             process.kill();process.wait(timeout=15);services('rds','--postgres-bin',str(postgres))
     else:
@@ -47,6 +51,13 @@ def test_terraform_postgres_sql_restart_update_destroy(emulator, services, postg
     instance = api.describe_db_instances(DBInstanceIdentifier='local-postgres')['DBInstances'][0]
     assert instance['DBSubnetGroup']['DBSubnetGroupName'] == 'local-database'
     assert len(instance['VpcSecurityGroups']) == 1
+    if independent:
+        iam=client(iam_endpoint,'iam')
+        role=iam.get_role(RoleName='AWSServiceRoleForRDS')['Role']
+        assert subprocess.check_output([terraform,'output','-raw','service_role_arn'],cwd=work,text=True)==role['Arn']
+        result=delete(iam,'AWSServiceRoleForRDS')[1]
+        assert result['Status']=='FAILED'
+        assert result['Reason']['RoleUsageList']==[{'Region':'us-east-1','Resources':[instance['DBInstanceArn']]}]
     ec2=client(ec2_endpoint,'ec2')
     error('DependencyViolation', ec2.delete_subnet, SubnetId=instance['DBSubnetGroup']['Subnets'][0]['SubnetIdentifier'])
     error('DependencyViolation', ec2.delete_security_group, GroupId=instance['VpcSecurityGroups'][0]['VpcSecurityGroupId'])
@@ -62,9 +73,10 @@ def test_terraform_postgres_sql_restart_update_destroy(emulator, services, postg
     if independent:
         import sqlite3
         with sqlite3.connect(state) as db:
-            assert not db.execute("SELECT 1 FROM sqlite_master WHERE name='ec2_resources'").fetchone()
+            assert not db.execute("SELECT 1 FROM sqlite_master WHERE name IN ('ec2_resources','iam_resources')").fetchone()
 
     restart()
+    if independent:assert iam.get_role(RoleName='AWSServiceRoleForRDS')['Role']['RoleId']==role['RoleId']
     assert 'No changes' in run('plan', '-detailed-exitcode', *variables)
     assert sql(postgres, instance, state, 'SELECT name FROM items;', password='terraform-local-password') == 'Terraform SQL'
     variables += ['-var=max_connections=120', '-var=log_statement=all', '-var=database_password=rotated-terraform-password', '-var=database_protected=true']
@@ -73,7 +85,6 @@ def test_terraform_postgres_sql_restart_update_destroy(emulator, services, postg
     assert sql(postgres, instance, state, 'SELECT name FROM items;', password='rotated-terraform-password') == 'Terraform SQL'
     assert sql(postgres, instance, state, 'SHOW max_connections; SHOW log_statement;', password='rotated-terraform-password') == '100\nall'
     if logging_enabled:
-        from test_rds_logs import until
         from test_logs import client as logs_client
         logs = logs_client(endpoint)
         group = '/aws/rds/instance/local-postgres/postgresql'
@@ -97,3 +108,7 @@ def test_terraform_postgres_sql_restart_update_destroy(emulator, services, postg
     assert api.describe_db_instances()['DBInstances'] == []
     assert api.describe_db_subnet_groups()['DBSubnetGroups'] == []
     assert client(ec2_endpoint, 'ec2').describe_subnets(Filters=[{'Name':'default-for-az','Values':['false']}])['Subnets'] == []
+    if independent:
+        until(lambda:count(state,'rds_roles')==0)
+        assert iam.get_role(RoleName='AWSServiceRoleForRDS')['Role']['RoleId']==role['RoleId']
+        assert delete(iam,'AWSServiceRoleForRDS')[1]['Status']=='SUCCEEDED'
