@@ -103,6 +103,7 @@ impl Discovery {
                 "ses" => &["SES", "SESV2"],
                 "xray" => &["XRAY"],
                 "appconfig" => &["APPCONFIG"],
+                "appconfigdata" => &["APPCONFIGDATA"],
                 _ => continue,
             };
             let raw = value

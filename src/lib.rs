@@ -49,6 +49,9 @@ pub use store::Store;
 #[cfg(any(feature = "cli", feature = "sqs", feature = "apigateway"))]
 pub mod protocol;
 
+#[cfg(feature = "appconfigdata")]
+pub mod appconfigdata;
+
 #[cfg(feature = "appconfig")]
 pub mod appconfig;
 

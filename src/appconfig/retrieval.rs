@@ -79,3 +79,83 @@ pub(super) fn legacy(
     );
     Ok(response)
 }
+
+/// The management catalog stays authoritative for resource identity and active bytes.
+/// Polling tokens live in AppConfigData; these operations never consume them.
+pub(super) fn data(
+    db: &Connection,
+    ctx: &Context,
+    action: &str,
+    input: &Value,
+) -> Result<Value, Error> {
+    let owner: String = db.query_row("SELECT owner FROM appconfig_owner WHERE id=1", [], |r| {
+        r.get(0)
+    })?;
+    if let Some(expected) = input.get("Owner") {
+        if expected.as_str() != Some(owner.as_str()) {
+            return Err(conflict("AppConfig catalog identity changed"));
+        }
+    }
+    if action == "AwsEmulatedAppConfig.ResolveConfiguration" {
+        let app = resolve(
+            db,
+            ctx,
+            "application",
+            "",
+            required(input, "ApplicationIdentifier")?,
+        )?;
+        let parent = path("application", "", id(&app));
+        let env = resolve(
+            db,
+            ctx,
+            "environment",
+            &parent,
+            required(input, "EnvironmentIdentifier")?,
+        )?;
+        let profile = resolve(
+            db,
+            ctx,
+            "configurationprofile",
+            &parent,
+            required(input, "ConfigurationProfileIdentifier")?,
+        )?;
+        return Ok(
+            json!({"Owner":owner,"ApplicationId":id(&app),"EnvironmentId":id(&env),"ConfigurationProfileId":id(&profile)}),
+        );
+    }
+    if action != "AwsEmulatedAppConfig.ReadConfiguration" {
+        return Err(Error::unsupported(action));
+    }
+    required(input, "Owner")?;
+    let app = path("application", "", required(input, "ApplicationId")?);
+    get(db, ctx, &app)?;
+    let env = path("environment", &app, required(input, "EnvironmentId")?);
+    get(db, ctx, &env)?;
+    let profile_path = path(
+        "configurationprofile",
+        &app,
+        required(input, "ConfigurationProfileId")?,
+    );
+    let profile = get(db, ctx, &profile_path)?;
+    let version:Option<String>=db.query_row("SELECT version FROM appconfig_active WHERE account=?1 AND region=?2 AND environment=?3 AND profile=?4",params![ctx.account,ctx.region,env,profile_path],|r|r.get(0)).optional()?;
+    let mut result = json!({"Owner":owner,"Version":null,"Content":"","ContentType":"application/octet-stream","VersionLabel":""});
+    if let Some(version) = version {
+        if input["LastVersion"].as_str() == Some(version.as_str()) {
+            return Ok(result);
+        }
+        let (metadata, bytes) = match versions::read(db, ctx, &profile_path, &version) {
+            Ok(v) => v,
+            Err(e) if e.code == "ResourceNotFoundException" => return Ok(result),
+            Err(e) => return Err(e),
+        };
+        result["Version"] = json!(version);
+        result["ContentType"] = metadata["ContentType"].clone();
+        result["VersionLabel"] = metadata
+            .get("VersionLabel")
+            .cloned()
+            .unwrap_or_else(|| json!(metadata["VersionNumber"].to_string()));
+        result["Content"] =
+            json!(base64::engine::general_purpose::STANDARD.encode(content(&profile, bytes)));
+    }
+    Ok(result)
+}

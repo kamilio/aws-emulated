@@ -1429,6 +1429,7 @@ fn service_names() -> impl Iterator<Item = &'static str> {
         ("ses", cfg!(feature = "ses")),
         ("xray", cfg!(feature = "xray")),
         ("appconfig", cfg!(feature = "appconfig")),
+        ("appconfigdata", cfg!(feature = "appconfigdata")),
         ("ec2", cfg!(feature = "ec2")),
         ("autoscaling", cfg!(feature = "autoscaling")),
         ("elasticloadbalancing", cfg!(feature = "elbv2")),
@@ -1661,6 +1662,10 @@ async fn dispatch(
         && !matches!(headers.get("x-amz-target").and_then(|v| v.to_str().ok()), Some("AwsEmulatedEks.GetSigningKeys" | "AwsEmulatedEks.GetWorkerConsole"))
     {
         return aws_mock::eks::http(&app.clusters, &context, &method, &uri, &headers, body).await;
+    }
+    #[cfg(feature = "appconfigdata")]
+    if aws_mock::appconfigdata::is_request(&uri, &headers) {
+        return aws_mock::appconfigdata::http(&app.store, &context, &method, &uri, &headers, body, app.services.as_ref()).await;
     }
     #[cfg(feature = "appconfig")]
     if aws_mock::appconfig::is_request(&uri, &headers) {

@@ -222,7 +222,21 @@ pub fn http(
             })
             .collect::<Result<_, _>>()?;
         let p: Vec<&str> = pieces.iter().map(String::as_str).collect();
-        let result = dispatch(&tx, &ctx, method, &p, &q, headers, &body)?;
+        let result = match header(headers, "x-amz-target") {
+            Some(
+                "AwsEmulatedAppConfig.ResolveConfiguration"
+                | "AwsEmulatedAppConfig.ReadConfiguration",
+            ) if *method == Method::POST => json_response(
+                200,
+                retrieval::data(
+                    &tx,
+                    &ctx,
+                    header(headers, "x-amz-target").unwrap(),
+                    &input(&body)?,
+                )?,
+            ),
+            _ => dispatch(&tx, &ctx, method, &p, &q, headers, &body)?,
+        };
         tx.commit()?;
         Ok::<_, Error>(result)
     })();
@@ -352,4 +366,18 @@ pub fn router(
         )
         .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
         .with_state(store))
+}
+
+#[cfg(feature = "appconfigdata")]
+pub(crate) fn configuration(
+    store: &Store,
+    ctx: &Context,
+    action: &str,
+    input: &Value,
+) -> Result<Value, Error> {
+    let mut db = store.lock()?;
+    let tx = db.transaction()?;
+    let result = retrieval::data(&tx, ctx, action, input)?;
+    tx.commit()?;
+    Ok(result)
 }

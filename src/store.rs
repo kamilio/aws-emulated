@@ -40,6 +40,13 @@ impl Store {
         connection.pragma_update(None, "journal_mode", "WAL")?;
         connection.pragma_update(None, "foreign_keys", true)?;
         connection.busy_timeout(std::time::Duration::from_secs(5))?;
+        #[cfg(feature = "appconfigdata")]
+        connection.execute_batch("CREATE TABLE IF NOT EXISTS appconfig_sessions(
+            token TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,document TEXT NOT NULL,expires REAL NOT NULL);
+            CREATE INDEX IF NOT EXISTS appconfig_sessions_expiry ON appconfig_sessions(expires);")?;
+        #[cfg(feature = "appconfig")]
+        connection.execute_batch("CREATE TABLE IF NOT EXISTS appconfig_owner(id INTEGER PRIMARY KEY CHECK(id=1),owner TEXT NOT NULL);
+            INSERT OR IGNORE INTO appconfig_owner(id,owner) VALUES(1,lower(hex(randomblob(16))));")?;
         #[cfg(feature = "appconfig")]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS appconfig_resources(
             account TEXT NOT NULL,region TEXT NOT NULL,path TEXT NOT NULL,parent TEXT,kind TEXT NOT NULL,document TEXT NOT NULL,tags TEXT NOT NULL,sequence INTEGER NOT NULL DEFAULT 0,
