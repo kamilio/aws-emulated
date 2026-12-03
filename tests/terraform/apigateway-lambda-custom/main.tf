@@ -4,6 +4,10 @@ terraform {
   }
 }
 variable "endpoint" { type = string }
+variable "service_endpoints" {
+  type    = map(string)
+  default = {}
+}
 variable "environment" { default = "development" }
 provider "aws" {
   region                      = "us-east-1"
@@ -14,9 +18,9 @@ provider "aws" {
   skip_requesting_account_id  = true
   endpoints {
     apigateway = var.endpoint
-    lambda     = var.endpoint
-    iam        = var.endpoint
-    sts        = var.endpoint
+    lambda     = lookup(var.service_endpoints, "lambda", var.endpoint)
+    iam        = lookup(var.service_endpoints, "iam", var.endpoint)
+    sts        = lookup(var.service_endpoints, "sts", var.endpoint)
   }
 }
 resource "aws_iam_role" "function" {

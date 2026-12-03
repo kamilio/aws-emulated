@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 import requests
 from test_apigateway import start
+from test_discovered_logs import services
 from test_lambda_runtime import deployment
 from test_sns import client
 
@@ -19,14 +20,25 @@ def handler(event,context):
 '''
 
 
+@pytest.mark.parametrize('independent_gateway',[False,True])
 @pytest.mark.parametrize('provider_version',['6.74.0','5.100.0'])
-def test_terraform_custom_lambda_import_alias_update_restart_destroy(emulator,tmp_path,provider_version):
-    terraform=str(Path('.tools/terraform').resolve());process,endpoint,_=start(emulator)
+def test_terraform_custom_lambda_import_alias_update_restart_destroy(emulator,services,tmp_path,provider_version,independent_gateway):
+    terraform=str(Path('.tools/terraform').resolve())
+    if independent_gateway:
+        processes={service:services(service)[0] for service in ['iam','sts','lambda','apigateway']}
+        endpoint=services.endpoints['apigateway'];lambda_endpoint=services.endpoints['lambda']
+        def restart():
+            for service,child in processes.items():
+                child.kill();child.wait(timeout=10);services(service)
+    else:
+        process,endpoint,_=start(emulator);lambda_endpoint=endpoint
+        def restart():process.kill();process.wait(timeout=10);start(emulator)
     work=tmp_path/'terraform';shutil.copytree('tests/terraform/apigateway-lambda-custom',work,ignore=shutil.ignore_patterns('.terraform','terraform.tfstate*'))
     (work/'function.zip').write_bytes(deployment(SOURCE))
     if provider_version!='6.74.0':
         config=work/'main.tf';config.write_text(config.read_text().replace('= 6.74.0','= '+provider_version));(work/'.terraform.lock.hcl').unlink()
     variables=['-var=endpoint='+endpoint]
+    if independent_gateway:variables+=['-var=service_endpoints='+json.dumps(services.endpoints)]
     def run(*args,variables_enabled=True):
         result=subprocess.run([terraform,*args,'-input=false','-no-color',*(variables if variables_enabled else [])],cwd=work,text=True,capture_output=True,timeout=180)
         assert result.returncode==0,result.stdout+result.stderr
@@ -50,7 +62,7 @@ def test_terraform_custom_lambda_import_alias_update_restart_destroy(emulator,tm
     variables+=['-var=environment=updated'];run('apply','-auto-approve');second=outputs()
     assert first['alias']==second['alias'] and first['version']!=second['version'] and first['deployment']!=second['deployment']
     call('updated',second['version'])
-    process.kill();process.wait(timeout=10);start(emulator);call('updated',second['version'])
+    restart();call('updated',second['version'])
     assert 'No changes' in run('plan','-detailed-exitcode')
     run('destroy','-auto-approve')
-    assert client(endpoint,'apigateway').get_rest_apis()['items']==[] and client(endpoint,'lambda').list_functions()['Functions']==[]
+    assert client(endpoint,'apigateway').get_rest_apis()['items']==[] and client(lambda_endpoint,'lambda').list_functions()['Functions']==[]

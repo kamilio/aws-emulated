@@ -4,6 +4,10 @@ terraform {
   }
 }
 variable "endpoint" { type = string }
+variable "service_endpoints" {
+  type    = map(string)
+  default = {}
+}
 variable "backend" { type = string }
 variable "environment" { default = "development" }
 variable "authorizer_type" { default = "TOKEN" }
@@ -17,8 +21,9 @@ provider "aws" {
   skip_requesting_account_id  = true
   endpoints {
     apigateway = var.endpoint
-    lambda     = var.endpoint
-    sts        = var.endpoint
+    iam        = lookup(var.service_endpoints, "iam", var.endpoint)
+    lambda     = lookup(var.service_endpoints, "lambda", var.endpoint)
+    sts        = lookup(var.service_endpoints, "sts", var.endpoint)
   }
   default_tags { tags = { Project = "rest-gateway" } }
 }
@@ -85,9 +90,13 @@ output "discovered_api" { value = data.aws_api_gateway_rest_api.application.id }
 output "discovered_resource" { value = data.aws_api_gateway_resource.proxy.id }
 output "endpoint" { value = "${var.endpoint}/_aws/apigateway-rest/${aws_api_gateway_rest_api.application.id}/${aws_api_gateway_stage.release.stage_name}" }
 
+resource "aws_iam_role" "function" {
+  name               = "rest-authorizer-function"
+  assume_role_policy = jsonencode({ Version = "2012-10-17", Statement = [{ Effect = "Allow", Principal = { Service = "lambda.amazonaws.com" }, Action = "sts:AssumeRole" }] })
+}
 resource "aws_lambda_function" "auth" {
   function_name    = "terraform-rest-authorizer"
-  role             = "arn:aws:iam::000000000000:role/lambda-role"
+  role             = aws_iam_role.function.arn
   runtime          = "python3.11"
   handler          = "app.handler"
   filename         = "function.zip"
