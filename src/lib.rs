@@ -156,7 +156,7 @@ mod event_pattern;
 #[cfg(feature = "ecs")]
 pub mod ecs;
 
-#[cfg(feature = "ec2")]
+#[cfg(any(feature = "ec2", feature = "eks"))]
 pub mod ec2_catalog;
 #[cfg(feature = "ec2")]
 mod ec2_dns;

@@ -1,5 +1,6 @@
 //! Shared persistent EC2 resource and network address operations.
 pub mod ipv6;
+pub mod eks;
 pub mod types;
 use crate::{Context, Error};
 use ipnet::Ipv4Net;
@@ -478,6 +479,10 @@ pub fn check_eks_dependency(
     field: &str,
     id: &str,
 ) -> Result<(), Error> {
+    let remote: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='ec2_eks_networks')", [], |r| r.get(0))?;
+    if remote && db.query_row("SELECT EXISTS(SELECT 1 FROM ec2_eks_networks,json_each(response,?3) WHERE account=?1 AND region=?2 AND released=0 AND json_each.value=?4)",params![ctx.account,ctx.region,format!("$.config.{field}"),id],|r|r.get::<_,bool>(0))? {
+        return Err(Error::new("DependencyViolation", "An independent EKS cluster uses this resource"));
+    }
     let exists: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='eks_clusters')",
         [],
@@ -911,6 +916,7 @@ pub fn save_instance_attributes(
     db.execute("UPDATE ec2_resources SET attributes=?1 WHERE account=?2 AND region=?3 AND kind='instance' AND id=?4",params![attrs.to_string(),ctx.account,ctx.region,id])?;
     Ok(())
 }
+#[cfg(feature = "ec2")]
 pub async fn forward_port(
     store: &crate::Store,
     ctx: &Context,

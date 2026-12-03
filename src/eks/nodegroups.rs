@@ -268,6 +268,10 @@ pub(super) fn handle(
             Err(e) if e.code == "ResourceNotFoundException" => {}
             Err(e) => return Err(e),
         }
+        let local: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='autoscaling_groups')", [], |r| r.get(0))?;
+        if cluster_internal.get("networkOwner").is_some() || !local || !security::local(db)? {
+            return Err(Error::unsupported("Managed EKS workers require colocated EC2 and Auto Scaling"));
+        }
         let role = required(input, "nodeRole")?;
         if !role.starts_with(&format!(
             "arn:{}:iam::{}:role/",

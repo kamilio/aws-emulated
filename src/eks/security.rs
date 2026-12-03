@@ -2,88 +2,17 @@
 use super::*;
 use crate::ec2_catalog as ec2;
 
-fn owned(db: &Connection, ctx: &Context, id: &str, internal: &Value) -> Result<Value, Error> {
-    let group = ec2::load(db, ctx, "security-group", id)?;
-    let matches: bool = db.query_row("SELECT COALESCE(json_extract(attributes,'$.eksCluster')=?4,0) FROM ec2_resources WHERE account=?1 AND region=?2 AND kind='security-group' AND id=?3",params![ctx.account,ctx.region,id,internal["id"].as_str()],|r|r.get(0))?;
-    if !matches {
-        return Err(Error::internal("Cluster security group ownership mismatch"));
-    }
-    Ok(group)
-}
+pub(super) use crate::ec2_catalog::eks::{ensure, remove};
 
-pub(super) fn ensure(
-    db: &Connection,
-    ctx: &Context,
-    doc: &mut Value,
-    internal: &Value,
-) -> Result<(), Error> {
-    let name = required(doc, "name")?.to_owned();
-    let vpc = required(&doc["resourcesVpcConfig"], "vpcId")?.to_owned();
-    let mut group = if let Some(id) = doc["resourcesVpcConfig"]["clusterSecurityGroupId"].as_str() {
-        owned(db, ctx, id, internal)?
-    } else {
-        ec2::load(db, ctx, "vpc", &vpc)?;
-        let suffix = uuid::Uuid::new_v4().as_u128() % 10_000_000_000;
-        let group_name = format!("eks-cluster-sg-{name}-{suffix:010}");
-        let id = ec2::create_group(
-            db,
-            ctx,
-            &group_name,
-            "EKS created security group applied to ENI that is attached to EKS Control Plane master nodes, as well as any managed workloads.",
-            &vpc,
-            json!([]),
-        )?;
-        db.execute("UPDATE ec2_resources SET attributes=json_set(attributes,'$.eksCluster',?4) WHERE account=?1 AND region=?2 AND kind='security-group' AND id=?3",params![ctx.account,ctx.region,id,internal["id"].as_str()])?;
-        doc["resourcesVpcConfig"]["clusterSecurityGroupId"] = json!(id);
-        ec2::load(db, ctx, "security-group", &id)?
-    };
-    let id = required(&group, "groupId")?.to_owned();
-    let defaults = json!([{"key":"Name","value":group["groupName"]},{"key":"aws:eks:cluster-name","value":name},{"key":format!("kubernetes.io/cluster/{name}"),"value":"owned"}]);
-    let tags = group["tagSet"]
-        .as_array_mut()
-        .ok_or_else(|| Error::internal("Invalid cluster security group tags"))?;
-    for tag in defaults.as_array().expect("tags") {
-        tags.retain(|old| old["key"] != tag["key"]);
-        tags.push(tag.clone());
-    }
-    ec2::save(db, ctx, "security-group", &id, &group)?;
-    let rules = ec2::list(db, ctx, "security-group-rule")?;
-    for egress in [false, true] {
-        if !rules.iter().any(|rule| {
-            rule["groupId"] == id
-                && rule["isEgress"] == egress
-                && rule["ipProtocol"] == "-1"
-                && rule["referencedGroupInfo"]["groupId"] == id
-                && rule["referencedGroupInfo"]["userId"] == ctx.account
-        }) {
-            let rule_id = ec2::new_id("sgr");
-            let rule = json!({"securityGroupRuleId":rule_id,"groupId":id,"groupOwnerId":ctx.account,"isEgress":egress,"ipProtocol":"-1","description":"Allows EFA traffic, which is not matched by CIDR rules.","referencedGroupInfo":{"groupId":id,"userId":ctx.account,"vpcId":vpc},"tagSet":[]});
-            ec2::save(db, ctx, "security-group-rule", &rule_id, &rule)?;
-        }
-    }
-    Ok(())
-}
-
-pub(super) fn remove(
-    db: &Connection,
-    ctx: &Context,
-    doc: &Value,
-    internal: &Value,
-) -> Result<(), Error> {
-    let Some(id) = doc["resourcesVpcConfig"]["clusterSecurityGroupId"].as_str() else {
-        return Ok(());
-    };
-    match owned(db, ctx, id, internal) {
-        Ok(_) => ec2::delete_group(db, ctx, id),
-        Err(error) if error.code == "InvalidGroup.NotFound" => Ok(()),
-        Err(error) => Err(error),
-    }
+pub(super) fn local(db: &Connection) -> Result<bool, Error> {
+    Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='ec2_resources')", [], |r| r.get(0))?)
 }
 
 /// Upgrade older cluster and worker metadata without replacing native pods or nodes.
 pub(crate) fn migrate(db: &Connection) -> Result<(), Error> {
+    if !local(db)? { return Ok(()); }
     let tx = db.unchecked_transaction()?;
-    let rows = tx.prepare("SELECT account,region,document,internal FROM eks_clusters WHERE json_extract(document,'$.resourcesVpcConfig.clusterSecurityGroupId') IS NULL AND json_extract(document,'$.status')!='DELETING'")?.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?)))?.collect::<Result<Vec<_>,_>>()?;
+    let rows = tx.prepare("SELECT account,region,document,internal FROM eks_clusters WHERE json_extract(document,'$.resourcesVpcConfig.clusterSecurityGroupId') IS NULL AND json_extract(document,'$.status')!='DELETING' AND json_extract(internal,'$.networkOwner') IS NULL")?.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?)))?.collect::<Result<Vec<_>,_>>()?;
     for (account, region, raw, internal) in rows {
         let ctx = Context {
             account: account.clone(),

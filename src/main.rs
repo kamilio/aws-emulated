@@ -1949,6 +1949,11 @@ async fn dispatch(
         #[cfg(feature = "elbv2")]
         "AwsEmulatedElbv2" if request.action == "GetGatewayListener" => aws_mock::elbv2_catalog::gateway_listener_discovered(&app.store, &context, &request.input, app.services.as_ref()).await,
         #[cfg(feature = "ec2")]
+        "AwsEmulatedEc2" if matches!(request.action.as_str(), "AcquireEksNetwork" | "EnsureEksNetwork" | "ReleaseEksNetwork") => {
+            let _operation = app.store.ec2_operations.lock().await;
+            aws_mock::ec2_catalog::eks::handle(&app.store, &context, &request.action, &request.input)
+        },
+        #[cfg(feature = "ec2")]
         "AwsEmulatedEc2" if matches!(request.action.as_str(), "AcquireGatewayNetwork" | "ReleaseGatewayNetwork" | "ResolveGatewayTarget") => ec2::gateway_network::handle(&app, &context, &request.action, &request.input).await,
         #[cfg(feature = "ec2")]
         "AwsEmulatedEc2" if matches!(request.action.as_str(), "AcquireLoadBalancerNetwork" | "ReleaseLoadBalancerNetwork" | "ValidateLoadBalancerTargets" | "ResolveLoadBalancerTarget") => ec2::elbv2_network::handle(&app, &context, &request.action, &request.input).await,

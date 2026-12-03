@@ -561,6 +561,8 @@ impl Clusters {
     /// Reconcile persisted admission and recover owned runtimes after a process crash.
     pub async fn tick(&self) -> Result<(), Error> {
         let _tick = self.tick.lock().await;
+        #[cfg(feature = "discovery")]
+        super::network::cleanup(&self.store, self.services.as_ref()).await?;
         let rows = {
             let db = self.store.lock()?;
             let mut statement =
@@ -600,8 +602,6 @@ impl Clusters {
                     tracing::warn!(%error,%name,"EKS cleanup will retry");
                     continue;
                 }
-                let mut db = self.store.lock()?;
-                let tx = db.transaction()?;
                 let ctx = Context {
                     account: account.clone(),
                     region: region.clone(),
@@ -609,12 +609,27 @@ impl Clusters {
                     identity: None,
                     access_key: account.clone(),
                 };
-                if let Err(error) = super::security::remove(&tx, &ctx, &doc, &internal) {
+                let remote = if let Some(owner) = internal["networkOwner"].as_str() {
+                    #[cfg(feature = "discovery")]
+                    {
+                        match self.services.as_ref() {
+                            Some(services) => super::network::release(services, &ctx, owner).await,
+                            None => Err(Error::new("ServiceDisabled", "Restore discovery to release the EKS network")),
+                        }
+                    }
+                    #[cfg(not(feature = "discovery"))]
+                    { let _ = owner; Err(Error::new("ServiceDisabled", "Restore discovery to release the EKS network")) }
+                } else { Ok(()) };
+                let mut db = self.store.lock()?;
+                let tx = db.transaction()?;
+                let removed = remote.and_then(|()| if internal.get("networkOwner").is_some() { Ok(()) } else { super::security::remove(&tx, &ctx, &doc, &internal) });
+                if let Err(error) = removed {
                     tracing::warn!(%error,%name,"EKS security group cleanup will retry");
                     tx.rollback()?;
                     db.execute("UPDATE eks_clusters SET document=json_set(document,'$.health.issues',json(?1)) WHERE account=?2 AND region=?3 AND name=?4 AND json_extract(internal,'$.id')=?5",params![json!([{"code":if error.code == "DependencyViolation" {"ConfigurationConflict"} else {"InternalFailure"},"message":error.message,"resourceIds":[doc["resourcesVpcConfig"]["clusterSecurityGroupId"]]}]).to_string(),account,region,name,internal["id"].as_str()])?;
                     continue;
                 }
+                tx.execute("DELETE FROM eks_networks WHERE id=?1", [internal["networkOwner"].as_str()])?;
                 tx.execute("DELETE FROM eks_clusters WHERE account=?1 AND region=?2 AND name=?3 AND json_extract(internal,'$.id')=?4 AND json_extract(document,'$.status')='DELETING'",params![account,region,name,internal["id"].as_str()])?;
                 tx.commit()?;
                 continue;

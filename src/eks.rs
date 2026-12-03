@@ -17,6 +17,8 @@ mod discovered;
 pub use discovered::handle as handle_discovered;
 mod auth;
 mod compute;
+#[cfg(feature = "discovery")]
+mod network;
 mod nodegroups;
 mod oidc;
 mod runtime;
@@ -143,63 +145,12 @@ fn save(db: &Connection, ctx: &Context, doc: &Value) -> Result<(), Error> {
     )?;
     Ok(())
 }
-fn network(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
-    fields(
-        input,
-        &[
-            "subnetIds",
-            "securityGroupIds",
-            "endpointPublicAccess",
-            "endpointPrivateAccess",
-            "publicAccessCidrs",
-        ],
-    )?;
-    let ids = strings(&input["subnetIds"], 2, 16)?;
-    let groups = input.get("securityGroupIds").cloned().unwrap_or(json!([]));
-    let mut vpc = String::new();
-    let mut zones = BTreeSet::new();
-    for id in &ids {
-        let subnet = crate::ec2_catalog::load(db, ctx, "subnet", id)
-            .map_err(|_| invalid(format!("Subnet {id} does not exist")))?;
-        let current = required(&subnet, "vpcId")?;
-        if !vpc.is_empty() && vpc != current {
-            return Err(invalid("Subnets must belong to one VPC"));
-        }
-        vpc = current.to_owned();
-        zones.insert(required(&subnet, "availabilityZone")?.to_owned());
-    }
-    if zones.len() < 2 {
-        return Err(invalid("Subnets must span at least two availability zones"));
-    }
-    for id in strings(&groups, 0, 5)? {
-        let group = crate::ec2_catalog::load(db, ctx, "security-group", id)
-            .map_err(|_| invalid(format!("Security group {id} does not exist")))?;
-        if group["vpcId"] != vpc {
-            return Err(invalid("Security groups must belong to the cluster VPC"));
-        }
-    }
-    let public = boolean(input, "endpointPublicAccess", true)?;
-    let private = boolean(input, "endpointPrivateAccess", false)?;
-    if !public || private {
-        return Err(Error::unsupported("EKS private endpoint access"));
-    }
-    let cidrs = input
-        .get("publicAccessCidrs")
-        .cloned()
-        .unwrap_or(json!(["0.0.0.0/0"]));
-    if cidrs != json!(["0.0.0.0/0"]) {
-        return Err(Error::unsupported("EKS endpoint CIDR filtering"));
-    }
-    Ok(
-        json!({"subnetIds":ids,"securityGroupIds":groups,"vpcId":vpc,"endpointPublicAccess":public,"endpointPrivateAccess":private,"publicAccessCidrs":cidrs}),
-    )
-}
 
 /// Persistent admission; Docker operations are performed by `Clusters::tick`.
 pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
-    handle_inner(store, ctx, action, input, None)
+    handle_inner(store, ctx, action, input, None, None)
 }
-fn handle_inner(store: &Store, ctx: &Context, action: &str, input: &Value, principal: Option<&str>) -> Result<Value, Error> {
+fn handle_inner(store: &Store, ctx: &Context, action: &str, input: &Value, principal: Option<&str>, prepared: Option<&Value>) -> Result<Value, Error> {
     if !input.is_object() {
         return Err(invalid("Expected a JSON object"));
     }
@@ -326,7 +277,14 @@ fn handle_inner(store: &Store, ctx: &Context, action: &str, input: &Value, princ
                     return Err(Error::unsupported("EKS Auto Mode storage"));
                 }
             }
-            let vpc = network(&tx, ctx, &input["resourcesVpcConfig"])?;
+            let vpc = if let Some(prepared) = prepared {
+                prepared["config"].clone()
+            } else {
+                if !security::local(&tx)? {
+                    return Err(Error::new("ServiceDisabled", "EKS creation requires local EC2 or service discovery"));
+                }
+                crate::ec2_catalog::eks::validate(&tx, ctx, &input["resourcesVpcConfig"])?
+            };
             let mut kube = input
                 .get("kubernetesNetworkConfig")
                 .cloned()
@@ -358,7 +316,11 @@ fn handle_inner(store: &Store, ctx: &Context, action: &str, input: &Value, princ
                     "serviceIpv4Cidr must be a private IPv4 network with prefix /12 through /24",
                 ));
             }
-            let vpc_doc = crate::ec2_catalog::load(&tx, ctx, "vpc", required(&vpc, "vpcId")?)?;
+            let vpc_doc = if let Some(prepared) = prepared {
+                json!({"cidrBlock":prepared["vpcCidr"]})
+            } else {
+                crate::ec2_catalog::load(&tx, ctx, "vpc", required(&vpc, "vpcId")?)?
+            };
             let vpc_net: ipnet::Ipv4Net = required(&vpc_doc, "cidrBlock")?
                 .parse()
                 .map_err(|_| invalid("Invalid VPC CIDR"))?;
@@ -430,7 +392,7 @@ fn handle_inner(store: &Store, ctx: &Context, action: &str, input: &Value, princ
             ) {
                 return Err(invalid("Invalid supportType"));
             }
-            let uuid = uuid::Uuid::new_v4().simple().to_string();
+            let uuid = prepared.and_then(|v| v["id"].as_str()).map(str::to_owned).unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
             let bytes = uuid::Uuid::new_v4().into_bytes();
             let address = format!("127.208.{}.{}:6443", bytes[0], 1 + bytes[1] % 254);
             let arn = format!(
@@ -446,8 +408,12 @@ fn handle_inner(store: &Store, ctx: &Context, action: &str, input: &Value, princ
                 }
             }
             let creator = auth::principal(&tx, ctx)?;
-            let internal = json!({"id":uuid,"address":address,"token":input["clientRequestToken"],"request":request,"deadline":now()+600.0,"authSecret":uuid::Uuid::new_v4().simple().to_string(),"creator":{"arn":creator["arn"],"id":creator["id"]}});
-            security::ensure(&tx, ctx, &mut doc, &internal)?;
+            let mut internal = json!({"id":uuid,"address":address,"token":input["clientRequestToken"],"request":request,"deadline":now()+600.0,"authSecret":uuid::Uuid::new_v4().simple().to_string(),"creator":{"arn":creator["arn"],"id":creator["id"]}});
+            if prepared.is_some() {
+                internal["networkOwner"] = json!(uuid);
+            } else {
+                security::ensure(&tx, ctx, &mut doc, &internal)?;
+            }
             tx.execute("INSERT INTO eks_clusters(account,region,name,document,internal) VALUES(?1,?2,?3,?4,?5)",params![ctx.account,ctx.region,id,doc.to_string(),internal.to_string()])?;
             access::bootstrap(&tx, ctx, &doc, &internal)?;
             json!({"cluster":doc})
@@ -607,7 +573,14 @@ fn handle_inner(store: &Store, ctx: &Context, action: &str, input: &Value, princ
                 }
                 parameters.push(json!({"type":"AuthenticationMode","value":mode}));
             }
-            security::ensure(&tx, ctx, &mut doc, &internal)?;
+            if internal.get("networkOwner").is_some() {
+                let prepared = prepared.ok_or_else(|| Error::new("ServiceDisabled", "Restore discovery to update the EKS network owner"))?;
+                if prepared["id"] != internal["id"] {
+                    return Err(in_use("Cluster was replaced while validating its network"));
+                }
+            } else {
+                security::ensure(&tx, ctx, &mut doc, &internal)?;
+            }
             save(&tx, ctx, &doc)?;
             let update = json!({"id":uuid::Uuid::new_v4().to_string(),"status":"Successful","type":if input.get("accessConfig").is_some() {"AccessConfigUpdate"} else {"DeletionProtectionUpdate"},"createdAt":now(),"params":parameters,"errors":[]});
             tx.execute("INSERT INTO eks_updates(account,region,cluster,id,token,request,document) VALUES(?1,?2,?3,?4,?5,?6,?7)",params![ctx.account,ctx.region,doc["name"].as_str(),update["id"].as_str(),token,input.to_string(),update.to_string()])?;

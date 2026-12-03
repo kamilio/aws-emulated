@@ -9,6 +9,10 @@ pub async fn handle(
     input: &Value,
     services: Option<&Discovery>,
 ) -> Result<Value, Error> {
+    if let Some(services) = services {
+        if action == "CreateCluster" { return network::create(store, ctx, input, services).await; }
+        if action == "UpdateClusterConfig" { return network::update(store, ctx, input, services).await; }
+    }
     let Some(services) = services.filter(|_| action == "CreateAccessEntry") else {
         return super::handle(store, ctx, action, input);
     };
@@ -74,5 +78,5 @@ pub async fn handle(
         .ok_or_else(|| Error::internal("Missing IAM principal ID"))?;
     // Keep the stable ID and authority binding in the entry transaction. IAM can
     // change after this snapshot; a recreated principal must not inherit access.
-    handle_inner(store, ctx, action, input, Some(id))
+    handle_inner(store, ctx, action, input, Some(id), None)
 }
