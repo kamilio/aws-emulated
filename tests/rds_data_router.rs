@@ -46,7 +46,8 @@ async fn embedded_router_uses_native_sql_and_independent_catalogs() {
     if std::env::var("AWS_MOCK_TEST_RDS").as_deref() != Ok("1") {
         return;
     }
-    for cluster in [false, true] {
+    for target in ["db", "cluster", "member"] {
+        let cluster = target != "db";
         let root = std::env::current_dir()
             .unwrap()
             .join(".work")
@@ -121,9 +122,31 @@ async fn embedded_router_uses_native_sql_and_independent_catalogs() {
             }),
             "{response}"
         );
+        if target == "member" {
+            discovery
+                .query(
+                    &ctx,
+                    "rds",
+                    &[
+                        ("Action", "CreateDBInstance"),
+                        ("Version", "2014-10-31"),
+                        ("DBInstanceIdentifier", "embedded-member"),
+                        ("DBClusterIdentifier", "embedded"),
+                        ("Engine", "aurora-postgresql"),
+                        ("DBInstanceClass", "db.t3.medium"),
+                    ],
+                )
+                .await
+                .unwrap();
+        }
         let resource = format!(
-            "arn:aws:rds:us-east-1:000000000000:{}:embedded",
-            if cluster { "cluster" } else { "db" }
+            "arn:aws:rds:us-east-1:000000000000:{}:{}",
+            if target == "cluster" { "cluster" } else { "db" },
+            if target == "member" {
+                "embedded-member"
+            } else {
+                "embedded"
+            }
         );
         let secret = discovery.json(&ctx,"secretsmanager","secretsmanager.CreateSecret",&json!({"Name":"embedded","SecretString":json!({"username":"developer","password":"embedded-password"}).to_string()})).await.unwrap();
         let state = root.join("data.sqlite");
@@ -158,6 +181,21 @@ async fn embedded_router_uses_native_sql_and_independent_catalogs() {
             }
             server.abort();
             let _ = server.await;
+        }
+        if target == "member" {
+            discovery
+                .query(
+                    &ctx,
+                    "rds",
+                    &[
+                        ("Action", "DeleteDBInstance"),
+                        ("Version", "2014-10-31"),
+                        ("DBInstanceIdentifier", "embedded-member"),
+                        ("SkipFinalSnapshot", "true"),
+                    ],
+                )
+                .await
+                .unwrap();
         }
         discovery
             .query(

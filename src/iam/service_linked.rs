@@ -238,7 +238,7 @@ fn usage(db: &Connection, ctx: &Context, role: &Value) -> Result<Vec<Value>, Err
         ),
         "rds.amazonaws.com" => (
             "rds_resources",
-            "SELECT region,document FROM rds_resources WHERE account=?1 AND kind IN ('db','cluster')",
+            "SELECT region,document FROM rds_resources WHERE account=?1 AND kind IN ('db','cluster') AND (kind='cluster' OR json_extract(document,'$.DBClusterIdentifier') IS NULL)",
             "DBInstanceArn",
         ),
         "kafka.amazonaws.com" => (

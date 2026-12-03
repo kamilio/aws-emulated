@@ -68,6 +68,9 @@ pub(super) async fn dispatch(
         let tx = db.transaction()?;
         absent(&tx, ctx, "snapshot", &name)?;
         let source = load(&tx, ctx, "db", &source)?;
+        if source.get("DBClusterIdentifier").is_some() {
+            return Err(Error::new("InvalidParameterCombination", "Use a cluster snapshot for an Aurora member"));
+        }
         if source["DBInstanceStatus"] != "available" {
             return Err(Error::new(
                 "InvalidDBInstanceState",

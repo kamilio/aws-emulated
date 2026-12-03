@@ -1,0 +1,536 @@
+//! Aurora members own stable TCP listeners; their cluster owns PostgreSQL and its data.
+use super::*;
+use tokio::{
+    net::TcpStream,
+    task::{JoinHandle, JoinSet},
+};
+
+pub(super) struct Relay {
+    task: JoinHandle<()>,
+}
+impl Drop for Relay {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+fn state_error(message: &str) -> Error {
+    Error::new("InvalidDBInstanceState", message)
+}
+pub(super) fn parent(db: &Connection, ctx: &Context, doc: &Value) -> Result<Value, Error> {
+    let cluster = load(db, ctx, "cluster", required(doc, "DBClusterIdentifier")?)?;
+    if cluster["Local"]["Id"] != doc["Local"]["ClusterId"] {
+        return Err(state_error("The original DB cluster no longer exists"));
+    }
+    Ok(cluster)
+}
+pub(super) fn handles(
+    db: &Connection,
+    ctx: &Context,
+    action: &str,
+    input: &Value,
+) -> Result<bool, Error> {
+    if action == "CreateDBInstance" {
+        return Ok(input.get("DBClusterIdentifier").is_some());
+    }
+    if !matches!(
+        action,
+        "ModifyDBInstance"
+            | "DeleteDBInstance"
+            | "StopDBInstance"
+            | "StartDBInstance"
+            | "RebootDBInstance"
+    ) {
+        return Ok(false);
+    }
+    Ok(load(
+        db,
+        ctx,
+        "db",
+        &instance_name(ctx, required(input, "DBInstanceIdentifier")?)?,
+    )?
+    .get("DBClusterIdentifier")
+    .is_some())
+}
+pub(super) fn running(runtime: &Databases, doc: &Value) -> Result<bool, Error> {
+    Ok(runtime
+        .relays
+        .lock()
+        .map_err(runtime_error)?
+        .get(required(&doc["Local"], "Id")?)
+        .is_some_and(|relay| !relay.task.is_finished()))
+}
+fn start(runtime: &Databases, doc: &Value, cluster: &Value) -> Result<(), Error> {
+    let mut relays = runtime.relays.lock().map_err(runtime_error)?;
+    let id = required(&doc["Local"], "Id")?;
+    if relays
+        .get(id)
+        .is_some_and(|relay| !relay.task.is_finished())
+    {
+        return Ok(());
+    }
+    let listener =
+        TcpListener::bind((runtime.bind, native_port(doc)? as u16)).map_err(runtime_error)?;
+    listener.set_nonblocking(true).map_err(runtime_error)?;
+    let listener = tokio::net::TcpListener::from_std(listener).map_err(runtime_error)?;
+    let address = if runtime.bind.is_unspecified() {
+        if runtime.bind.is_ipv6() {
+            "::1".parse::<IpAddr>().unwrap()
+        } else {
+            "127.0.0.1".parse().unwrap()
+        }
+    } else {
+        runtime.bind
+    };
+    let target = (address, native_port(cluster)? as u16);
+    let task = tokio::spawn(async move {
+        let mut connections = JoinSet::new();
+        loop {
+            tokio::select! {
+                _ = connections.join_next(), if !connections.is_empty() => {},
+                accepted = listener.accept() => {
+                    let Ok((mut client, _)) = accepted else { break };
+                    connections.spawn(async move {
+                        if let Ok(Ok(mut upstream)) = tokio::time::timeout(Duration::from_secs(2), TcpStream::connect(target)).await {
+                            let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+                        }
+                    });
+                }
+            }
+        }
+    });
+    relays.insert(id.to_owned(), Relay { task });
+    Ok(())
+}
+async fn stop(runtime: &Databases, id: &str) -> Result<(), Error> {
+    let relay = runtime.relays.lock().map_err(runtime_error)?.remove(id);
+    if let Some(mut relay) = relay {
+        relay.task.abort();
+        let _ = (&mut relay.task).await;
+    }
+    Ok(())
+}
+pub(super) async fn stop_all(runtime: &Databases) {
+    let relays = std::mem::take(
+        &mut *runtime
+            .relays
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()),
+    );
+    for (_, mut relay) in relays {
+        relay.task.abort();
+        let _ = (&mut relay.task).await;
+    }
+}
+fn tier(input: &Value, default: u64) -> Result<u64, Error> {
+    text(input, "PromotionTier")
+        .map(|value| {
+            value
+                .parse::<u64>()
+                .ok()
+                .filter(|value| *value <= 15)
+                .ok_or_else(|| invalid("PromotionTier must be 0 to 15"))
+        })
+        .unwrap_or(Ok(default))
+}
+fn membership(db: &Connection, ctx: &Context, doc: &Value, deleting: bool) -> Result<(), Error> {
+    let mut cluster = parent(db, ctx, doc)?;
+    let name = required(doc, "DBInstanceIdentifier")?;
+    let values = cluster["DBClusterMembers"]
+        .as_array_mut()
+        .ok_or_else(|| runtime_error("Invalid cluster membership"))?;
+    if deleting {
+        values.retain(|member| member["DBInstanceIdentifier"] != name);
+    } else if let Some(member) = values
+        .iter_mut()
+        .find(|member| member["DBInstanceIdentifier"] == name)
+    {
+        member["PromotionTier"] = doc["PromotionTier"].clone();
+    } else {
+        values.push(json!({"DBInstanceIdentifier":name,"IsClusterWriter":values.is_empty(),"PromotionTier":doc["PromotionTier"],"DBClusterParameterGroupStatus":"in-sync"}));
+    }
+    if !values.is_empty() && !values.iter().any(|value| value["IsClusterWriter"] == true) {
+        values[0]["IsClusterWriter"] = json!(true);
+    }
+    save(
+        db,
+        ctx,
+        "cluster",
+        required(&cluster, "DBClusterIdentifier")?,
+        &cluster,
+    )
+}
+fn create(
+    db: &Connection,
+    runtime: &Databases,
+    ctx: &Context,
+    input: &Value,
+) -> Result<Value, Error> {
+    let name = name(input, "DBInstanceIdentifier")?;
+    if name.len() > 63 {
+        return Err(invalid("DBInstanceIdentifier cannot exceed 63 characters"));
+    }
+    absent(db, ctx, "db", &name)?;
+    let cluster = load(
+        db,
+        ctx,
+        "cluster",
+        &clusters::cluster_name(ctx, required(input, "DBClusterIdentifier")?)?,
+    )?;
+    if cluster["Status"] != "available" {
+        return Err(Error::new(
+            "InvalidDBClusterStateFault",
+            "Cluster must be available",
+        ));
+    }
+    if input.get("MasterUsername").is_some() || input.get("MasterUserPassword").is_some() {
+        return Err(Error::new(
+            "InvalidParameterCombination",
+            "Set master credentials on the DB cluster",
+        ));
+    }
+    if required(input, "Engine")? != "aurora-postgresql" {
+        return Err(invalid("Engine must match the DB cluster"));
+    }
+    if text(input, "EngineVersion").is_some_and(|v| {
+        cluster["EngineVersion"] != v
+            && cluster["EngineVersion"]
+                .as_str()
+                .and_then(|s| s.split('.').next())
+                != Some(v)
+    }) {
+        return Err(invalid("EngineVersion must match the DB cluster"));
+    }
+    let class = required(input, "DBInstanceClass")?;
+    if !class.starts_with("db.") {
+        return Err(invalid("DBInstanceClass must start with db."));
+    }
+    for (key, value) in input
+        .as_object()
+        .ok_or_else(|| invalid("Expected Query fields"))?
+    {
+        match key.split('.').next().unwrap_or(key) {
+            "Action"
+            | "Version"
+            | "DBInstanceIdentifier"
+            | "DBClusterIdentifier"
+            | "DBInstanceClass"
+            | "Engine"
+            | "EngineVersion"
+            | "Tags"
+            | "PromotionTier"
+            | "AvailabilityZone"
+            | "PubliclyAccessible"
+            | "AutoMinorVersionUpgrade"
+            | "CopyTagsToSnapshot"
+            | "PreferredMaintenanceWindow" => {}
+            "DBSubnetGroupName" if *value == cluster["DBSubnetGroup"] => {}
+            "DBParameterGroupName" if value == "default.aurora-postgresql16" => {}
+            "MonitoringInterval" if value == "0" => {}
+            "EnablePerformanceInsights"
+            | "MultiAZ"
+            | "StorageEncrypted"
+            | "EnableIAMDatabaseAuthentication"
+                if value == "false" => {}
+            _ => {
+                return Err(Error::unsupported(&format!(
+                    "Aurora CreateDBInstance {key}"
+                )));
+            }
+        }
+    }
+    let zone = text(input, "AvailabilityZone")
+        .unwrap_or_else(|| cluster["AvailabilityZones"][0].as_str().unwrap_or(""));
+    if !cluster["AvailabilityZones"]
+        .as_array()
+        .is_some_and(|zones| zones.iter().any(|value| value == zone))
+    {
+        return Err(invalid("AvailabilityZone must belong to the cluster"));
+    }
+    let port = TcpListener::bind((runtime.bind, 0))
+        .map_err(runtime_error)?
+        .local_addr()
+        .map_err(runtime_error)?
+        .port();
+    let mut doc = json!({"DBInstanceIdentifier":name,"DBInstanceArn":arn(ctx,"db",&name),"DbiResourceId":format!("db-{}",uuid::Uuid::new_v4().simple().to_string().to_uppercase()),
+        "DBInstanceStatus":"creating","DBClusterIdentifier":cluster["DBClusterIdentifier"],"DBInstanceClass":class,"Engine":cluster["Engine"],"EngineVersion":cluster["EngineVersion"],
+        "MasterUsername":cluster["MasterUsername"],"Endpoint":{"Address":runtime.host,"Port":port,"HostedZoneId":"LOCAL"},"AvailabilityZone":zone,"PromotionTier":tier(input,1)?,
+        "DBParameterGroups":[{"DBParameterGroupName":"default.aurora-postgresql16","ParameterApplyStatus":"in-sync"}],"VpcSecurityGroups":cluster["VpcSecurityGroups"],"DBSecurityGroups":[],"OptionGroupMemberships":[],
+        "PendingModifiedValues":{},"ReadReplicaDBInstanceIdentifiers":[],"ReadReplicaDBClusterIdentifiers":[],"MultiAZ":false,"AllocatedStorage":1,"StorageType":"aurora","StorageEncrypted":false,
+        "IAMDatabaseAuthenticationEnabled":false,"PerformanceInsightsEnabled":false,"MonitoringInterval":0,"NetworkType":"IPV4","LicenseModel":"postgresql-license","InstanceCreateTime":chrono::Utc::now().to_rfc3339(),
+        "PreferredMaintenanceWindow":text(input,"PreferredMaintenanceWindow").map(Value::from).unwrap_or_else(||cluster["PreferredMaintenanceWindow"].clone()),"PreferredBackupWindow":cluster["PreferredBackupWindow"],"BackupRetentionPeriod":cluster["BackupRetentionPeriod"],"Tags":tags(input)?,
+        "Local":{"Id":uuid::Uuid::new_v4().to_string(),"ClusterId":cluster["Local"]["Id"]}});
+    for (key, default) in [
+        ("PubliclyAccessible", false),
+        ("AutoMinorVersionUpgrade", true),
+        ("CopyTagsToSnapshot", false),
+    ] {
+        doc[key] = json!(clusters::boolean(input, key, default)?);
+    }
+    if let Some(database) = cluster.get("DatabaseName") {
+        doc["DBName"] = database.clone();
+    }
+    if let Some(group) = cluster["Local"].get("SubnetGroup") {
+        doc["DBSubnetGroup"] = public(group.clone());
+    }
+    for key in [
+        "NetworkToken",
+        "ServiceRoleToken",
+        "ServiceRoleId",
+        "ServiceRoleArn",
+    ] {
+        if let Some(value) = cluster["Local"].get(key) {
+            doc["Local"][key] = value.clone();
+        }
+    }
+    save(db, ctx, "db", &name, &doc)?;
+    membership(db, ctx, &doc, false)?;
+    Ok(doc)
+}
+async fn finish(
+    runtime: &Databases,
+    store: &Store,
+    ctx: &Context,
+    live: &mut HashMap<String, Child>,
+    doc: &mut Value,
+) -> Result<(), Error> {
+    let id = required(&doc["Local"], "Id")?.to_owned();
+    if doc["DBInstanceStatus"] == "deleting" {
+        stop(runtime, &id).await?;
+        let mut db = store.lock()?;
+        let tx = db.transaction()?;
+        membership(&tx, ctx, doc, true)?;
+        tx.execute(
+            "DELETE FROM rds_resources WHERE account=?1 AND region=?2 AND kind='db' AND name=?3",
+            params![
+                ctx.account,
+                ctx.region,
+                required(doc, "DBInstanceIdentifier")?
+            ],
+        )?;
+        tx.commit()?;
+        return Ok(());
+    }
+    let cluster = parent(&*store.lock()?, ctx, doc)?;
+    if cluster["Status"] == "stopped" || cluster["Status"] == "stopping" {
+        stop(runtime, &id).await?;
+        doc["DBInstanceStatus"] = json!("stopped");
+        return save_instance(store, ctx, doc);
+    }
+    if cluster["Status"] != "available" {
+        return Err(state_error("Cluster is not available"));
+    }
+    if doc["DBInstanceStatus"] == "rebooting" {
+        stop(runtime, &id).await?;
+    }
+    runtime.start(live, &cluster).await?;
+    if let Err(error) = start(runtime, doc, &cluster) {
+        doc["DBInstanceStatus"] = json!("failed");
+        save_instance(store, ctx, doc)?;
+        return Err(error);
+    }
+    doc["DBInstanceStatus"] = json!("available");
+    save_instance(store, ctx, doc)
+}
+pub(super) async fn stop_cluster(
+    runtime: &Databases,
+    store: &Store,
+    ctx: &Context,
+    cluster: &Value,
+    status: &str,
+) -> Result<(), Error> {
+    let docs = list(&*store.lock()?, ctx, "db")?;
+    for mut doc in docs
+        .into_iter()
+        .filter(|doc| doc["Local"]["ClusterId"] == cluster["Local"]["Id"])
+    {
+        stop(runtime, required(&doc["Local"], "Id")?).await?;
+        if doc["DBInstanceStatus"] != "deleting" {
+            doc["DBInstanceStatus"] = json!(status);
+            save_instance(store, ctx, &doc)?;
+        }
+    }
+    Ok(())
+}
+pub(super) async fn start_cluster(
+    runtime: &Databases,
+    store: &Store,
+    ctx: &Context,
+    live: &mut HashMap<String, Child>,
+    cluster: &Value,
+) -> Result<(), Error> {
+    let docs = list(&*store.lock()?, ctx, "db")?;
+    let mut failure = None;
+    for mut doc in docs
+        .into_iter()
+        .filter(|doc| doc["Local"]["ClusterId"] == cluster["Local"]["Id"])
+    {
+        if let Err(error) = finish(runtime, store, ctx, live, &mut doc).await {
+            if failure.is_none() {
+                failure = Some(error);
+            }
+        }
+    }
+    failure.map_or(Ok(()), Err)
+}
+pub(super) async fn reconcile(
+    runtime: &Databases,
+    store: &Store,
+    live: &mut HashMap<String, Child>,
+    recovering: bool,
+) -> Result<(), Error> {
+    let rows = {
+        let db = store.lock()?;
+        let mut q=db.prepare("SELECT account,region,document FROM rds_resources WHERE kind='db' AND json_extract(document,'$.DBClusterIdentifier') IS NOT NULL AND (?1 OR json_extract(document,'$.DBInstanceStatus') IN ('creating','rebooting','deleting','failed'))")?;
+        q.query_map([recovering], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?
+    };
+    for (account, region, raw) in rows {
+        let ctx = Context {
+            account,
+            region,
+            endpoint: String::new(),
+            identity: None,
+            access_key: String::new(),
+        };
+        let mut doc = serde_json::from_str(&raw)?;
+        if let Err(error) = finish(runtime, store, &ctx, live, &mut doc).await {
+            tracing::warn!(%error,"Aurora member recovery will retry");
+        }
+    }
+    Ok(())
+}
+pub(super) async fn dispatch(
+    store: &Store,
+    runtime: &Databases,
+    ctx: &Context,
+    live: &mut HashMap<String, Child>,
+    action: &str,
+    input: &Value,
+) -> Result<Value, Error> {
+    if action == "CreateDBInstance" {
+        let mut doc = {
+            let mut db = store.lock()?;
+            let tx = db.transaction()?;
+            let doc = create(&tx, runtime, ctx, input)?;
+            tx.commit()?;
+            doc
+        };
+        finish(runtime, store, ctx, live, &mut doc).await?;
+        return Ok(json!({"DBInstance":public(doc)}));
+    }
+    let name = instance_name(ctx, required(input, "DBInstanceIdentifier")?)?;
+    let mut doc = load(&*store.lock()?, ctx, "db", &name)?;
+    let mut cluster = parent(&*store.lock()?, ctx, &doc)?;
+    if matches!(action, "StopDBInstance" | "StartDBInstance") {
+        return Err(state_error(
+            "Use StopDBCluster or StartDBCluster for a cluster member",
+        ));
+    }
+    if action == "ModifyDBInstance" {
+        if doc["DBInstanceStatus"] != "available" || cluster["Status"] != "available" {
+            return Err(state_error("Member and cluster must be available"));
+        }
+        let promotion = tier(input, doc["PromotionTier"].as_u64().unwrap_or(1))?;
+        for (key, value) in input
+            .as_object()
+            .ok_or_else(|| invalid("Expected Query fields"))?
+        {
+            match key.as_str() {
+                "Action" | "Version" | "DBInstanceIdentifier" | "PromotionTier" => {}
+                "ApplyImmediately" | "AllowMajorVersionUpgrade" => {
+                    clusters::boolean(input, key, false)?;
+                }
+                "DBInstanceClass" if value.as_str().is_some_and(|v| v.starts_with("db.")) => {
+                    doc[key] = value.clone()
+                }
+                "PubliclyAccessible" | "AutoMinorVersionUpgrade" | "CopyTagsToSnapshot" => {
+                    doc[key] = json!(clusters::boolean(input, key, false)?)
+                }
+                "PreferredMaintenanceWindow" => doc[key] = json!(required(input, key)?),
+                "DBParameterGroupName" if value == "default.aurora-postgresql16" => {}
+                "MonitoringInterval" if value == "0" => {}
+                "EnablePerformanceInsights" if value == "false" => {}
+                "EngineVersion"
+                    if *value == cluster["EngineVersion"]
+                        || value.as_str()
+                            == cluster["EngineVersion"]
+                                .as_str()
+                                .and_then(|v| v.split('.').next()) => {}
+                _ => {
+                    return Err(Error::unsupported(&format!(
+                        "Aurora ModifyDBInstance {key}"
+                    )));
+                }
+            }
+        }
+        doc["PromotionTier"] = json!(promotion);
+        let mut db = store.lock()?;
+        let tx = db.transaction()?;
+        save(&tx, ctx, "db", &name, &doc)?;
+        membership(&tx, ctx, &doc, false)?;
+        tx.commit()?;
+        return Ok(json!({"DBInstance":public(doc)}));
+    }
+    for key in input
+        .as_object()
+        .ok_or_else(|| invalid("Expected Query fields"))?
+        .keys()
+    {
+        match (action, key.as_str()) {
+            (_, "Action" | "Version" | "DBInstanceIdentifier") => {}
+            ("DeleteDBInstance", "SkipFinalSnapshot" | "DeleteAutomatedBackups") => {
+                clusters::boolean(input, key, false)?;
+            }
+            ("RebootDBInstance", "ForceFailover") if !clusters::boolean(input, key, false)? => {}
+            _ => return Err(Error::unsupported(&format!("Aurora {action} {key}"))),
+        }
+    }
+    if action == "RebootDBInstance" {
+        if cluster["Status"] != "available" {
+            return Err(state_error("Cluster must be available"));
+        }
+        if matches!(
+            text(&doc, "DBInstanceStatus"),
+            Some("creating" | "deleting")
+        ) {
+            return Err(state_error("Member is not ready to reboot"));
+        }
+        let writer = cluster["DBClusterMembers"]
+            .as_array()
+            .is_some_and(|members| {
+                members.iter().any(|member| {
+                    member["DBInstanceIdentifier"] == name && member["IsClusterWriter"] == true
+                })
+            });
+        doc["DBInstanceStatus"] = json!("rebooting");
+        if writer {
+            cluster["Status"] = json!("rebooting");
+            {
+                let mut db = store.lock()?;
+                let tx = db.transaction()?;
+                save(&tx, ctx, "db", &name, &doc)?;
+                save(
+                    &tx,
+                    ctx,
+                    "cluster",
+                    required(&cluster, "DBClusterIdentifier")?,
+                    &cluster,
+                )?;
+                tx.commit()?;
+            }
+            clusters::finish(runtime, store, ctx, live, &mut cluster).await?;
+            return Ok(json!({"DBInstance":public(load(&*store.lock()?,ctx,"db",&name)?)}));
+        }
+    } else {
+        doc["DBInstanceStatus"] = json!("deleting");
+    }
+    save_instance(store, ctx, &doc)?;
+    finish(runtime, store, ctx, live, &mut doc).await?;
+    Ok(json!({"DBInstance":public(doc)}))
+}

@@ -79,7 +79,7 @@ impl Databases {
         let rows = {
             let db = store.lock()?;
             let adopt = selected(&db, services)?;
-            let mut query = db.prepare("SELECT account,region,document FROM rds_resources WHERE kind IN ('db','cluster') AND json_extract(document,'$.Local.ServiceRoleId') IS NULL AND (?1 OR json_extract(document,'$.Local.ServiceRoleToken') IS NOT NULL) AND COALESCE(json_extract(document,'$.DBInstanceStatus'),json_extract(document,'$.Status'))!='deleting'")?;
+            let mut query = db.prepare("SELECT account,region,document FROM rds_resources WHERE kind IN ('db','cluster') AND (kind='cluster' OR json_extract(document,'$.DBClusterIdentifier') IS NULL) AND json_extract(document,'$.Local.ServiceRoleId') IS NULL AND (?1 OR json_extract(document,'$.Local.ServiceRoleToken') IS NOT NULL) AND COALESCE(json_extract(document,'$.DBInstanceStatus'),json_extract(document,'$.Status'))!='deleting'")?;
             query
                 .query_map([adopt], |r| {
                     Ok((

@@ -15,7 +15,7 @@ pub(super) fn is_action(action: &str) -> bool {
             | "DisableHttpEndpoint"
     )
 }
-fn cluster_name(ctx: &Context, value: &str) -> Result<String, Error> {
+pub(super) fn cluster_name(ctx: &Context, value: &str) -> Result<String, Error> {
     let value = if value.starts_with("arn:") {
         let (kind, id) = resource(ctx, value)?;
         if kind != "cluster" {
@@ -34,7 +34,7 @@ fn cluster_name(ctx: &Context, value: &str) -> Result<String, Error> {
 fn state_error(message: &str) -> Error {
     Error::new("InvalidDBClusterStateFault", message)
 }
-fn boolean(input: &Value, key: &str, default: bool) -> Result<bool, Error> {
+pub(super) fn boolean(input: &Value, key: &str, default: bool) -> Result<bool, Error> {
     match text(input, key) {
         None => Ok(default),
         Some("true") => Ok(true),
@@ -273,7 +273,7 @@ async fn password(
     }
     Ok(())
 }
-async fn finish(
+pub(super) async fn finish(
     runtime: &Databases,
     store: &Store,
     ctx: &Context,
@@ -282,6 +282,23 @@ async fn finish(
 ) -> Result<(), Error> {
     let status = required(doc, "Status")?.to_owned();
     let id = required(&doc["Local"], "Id")?.to_owned();
+    if matches!(
+        status.as_str(),
+        "stopped" | "stopping" | "rebooting" | "deleting"
+    ) {
+        members::stop_cluster(
+            runtime,
+            store,
+            ctx,
+            doc,
+            if status == "rebooting" {
+                "rebooting"
+            } else {
+                "stopped"
+            },
+        )
+        .await?;
+    }
     if matches!(status.as_str(), "deleting" | "stopping" | "rebooting")
         && let Some(mut child) = live.remove(&id)
     {
@@ -308,7 +325,8 @@ async fn finish(
     doc["Status"] = json!("available");
     doc["Local"]["Initialized"] = json!(true);
     persist(store, ctx, doc)?;
-    password(runtime, store, ctx, doc).await
+    password(runtime, store, ctx, doc).await?;
+    members::start_cluster(runtime, store, ctx, live, doc).await
 }
 pub(super) async fn recover(
     runtime: &Databases,

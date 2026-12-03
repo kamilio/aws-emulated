@@ -23,6 +23,7 @@ mod role;
 
 mod logging;
 mod clusters;
+mod members;
 mod pglite;
 mod snapshots;
 
@@ -34,6 +35,7 @@ pub struct Databases {
     bind: IpAddr,
     host: String,
     children: Mutex<HashMap<String, Child>>,
+    relays: std::sync::Mutex<HashMap<String, members::Relay>>,
 }
 impl Databases {
     pub fn new(
@@ -55,6 +57,7 @@ impl Databases {
             bind,
             host: host.trim_matches(['[', ']']).to_owned(),
             children: Mutex::new(HashMap::new()),
+            relays: std::sync::Mutex::new(HashMap::new()),
         })
     }
     /// Resolve a native SQL endpoint without exposing administrator credentials or private keys.
@@ -64,8 +67,10 @@ impl Databases {
         if !matches!(kind, "db" | "cluster") { return Err(invalid("resourceArn must name an RDS database")); }
         let document = load(&*store.lock()?, ctx, kind, id)?;
         let cluster = kind == "cluster";
+        let member = !cluster && document.get("DBClusterIdentifier").is_some();
+        let parent = if member { Some(members::parent(&*store.lock()?, ctx, &document)?) } else { None };
         let arn_field = if cluster {"DBClusterArn"} else {"DBInstanceArn"};
-        if document[arn_field] != requested || document["Engine"] != if cluster {"aurora-postgresql"} else {"postgres"} {
+        if document[arn_field] != requested || document["Engine"] != if cluster || member {"aurora-postgresql"} else {"postgres"} {
             return Err(Error::new("BadRequestException", "Unsupported Data API database"));
         }
         if document[if cluster {"Status"} else {"DBInstanceStatus"}] != "available" {
@@ -78,7 +83,7 @@ impl Databases {
             if self.bind.is_ipv6() {"::1".to_owned()} else {"127.0.0.1".to_owned()}
         } else {self.bind.to_string()};
         let ca = fs::read_to_string(self.root.join("ca.crt")).map_err(runtime_error)?;
-        Ok(json!({"ResourceArn":requested,"ResourceId":document[if cluster {"DbClusterResourceId"} else {"DbiResourceId"}],"Database":document[if cluster {"DatabaseName"} else {"DBName"}],
+        Ok(json!({"ResourceArn":requested,"ResourceId":parent.as_ref().map(|p|&p["DbClusterResourceId"]).unwrap_or(&document[if cluster {"DbClusterResourceId"} else {"DbiResourceId"}]),"Database":document[if cluster {"DatabaseName"} else {"DBName"}],
             "Address":address,"Port":native_port(&document)?,"ServerName":self.host,"CertificateAuthority":ca}))
     }
     fn directory(&self, document: &Value) -> Result<PathBuf, Error> {
@@ -118,7 +123,7 @@ impl Databases {
         let rows = {
             let db = store.lock()?;
             let mut query =
-                db.prepare("SELECT account,region,document FROM rds_resources WHERE kind='db'")?;
+                db.prepare("SELECT account,region,document FROM rds_resources WHERE kind='db' AND json_extract(document,'$.DBClusterIdentifier') IS NULL")?;
             query
                 .query_map([], |r| {
                     Ok((
@@ -222,6 +227,7 @@ impl Databases {
             }
         }
         clusters::recover(self, store, &mut live).await?;
+        members::reconcile(self, store, &mut live, true).await?;
         snapshots::recover(store, self).await?;
         Ok(())
     }
@@ -324,7 +330,7 @@ impl Databases {
     pub async fn delete_pending(&self, store: &Store) -> Result<(), Error> {
         let rows = {
             let db = store.lock()?;
-            let mut query = db.prepare("SELECT account,region,name FROM rds_resources WHERE kind='db' AND json_extract(document,'$.DBInstanceStatus')='deleting'")?;
+            let mut query = db.prepare("SELECT account,region,name FROM rds_resources WHERE kind='db' AND json_extract(document,'$.DBClusterIdentifier') IS NULL AND json_extract(document,'$.DBInstanceStatus')='deleting'")?;
             query
                 .query_map([], |r| {
                     Ok((
@@ -337,6 +343,7 @@ impl Databases {
         };
         let mut live = self.children.lock().await;
         clusters::delete_pending(self, store, &mut live).await?;
+        members::reconcile(self, store, &mut live, false).await?;
         for (account, region, name) in rows {
             let ctx = Context {
                 account,
@@ -376,6 +383,7 @@ impl Databases {
         delete_instance(store, ctx, document)
     }
     pub async fn stop_all(&self) {
+        members::stop_all(self).await;
         self.stop_children(&mut *self.children.lock().await).await;
     }
     async fn stop_children(&self, live: &mut HashMap<String, Child>) {
@@ -713,7 +721,7 @@ pub async fn dispatch_discovered(
     }
     if action == "DescribeDBInstances" {
         let mut live = databases.children.try_lock().ok();
-        return describe_instances(store, ctx, action, input, live.as_deref_mut());
+        return describe_instances(store, databases, ctx, action, input, live.as_deref_mut());
     }
     if matches!(
         action,
@@ -722,6 +730,8 @@ pub async fn dispatch_discovered(
         return handle(store, ctx, action, input);
     }
     let mut live = databases.children.lock().await;
+    let member = members::handles(&*store.lock()?, ctx, action, input)?;
+    if member { return members::dispatch(store, databases, ctx, &mut live, action, input).await; }
     #[cfg(feature = "discovery")]
     let prepared = network::prepare(store, ctx, action, input, services).await?;
     #[cfg(not(feature = "discovery"))]
@@ -1734,6 +1744,7 @@ fn replace_configuration(path: &Path, data: &[u8]) -> Result<(), Error> {
 
 fn describe_instances(
     store: &Store,
+    runtime: &Databases,
     ctx: &Context,
     action: &str,
     input: &Value,
@@ -1766,6 +1777,7 @@ fn describe_instances(
                     d["DBInstanceIdentifier"] == v.to_lowercase() || d["DBInstanceArn"] == *v
                 }
                 "dbi-resource-id" => d["DbiResourceId"] == *v,
+                "db-cluster-id" => d["DBClusterIdentifier"] == v.to_lowercase() || d["DBClusterIdentifier"].as_str().is_some_and(|name| arn(ctx,"cluster",name)==*v),
                 "engine" => d["Engine"] == *v,
                 _ => false,
             })
@@ -1775,7 +1787,10 @@ fn describe_instances(
         let Some(live) = live.as_mut() else { break };
         if document["DBInstanceStatus"] == "available" {
             let id = required(&document["Local"], "Id")?;
-            let running = if let Some(child) = live.get_mut(id) {
+            let running = if document.get("DBClusterIdentifier").is_some() {
+                members::running(runtime, document)?
+                    && match live.get_mut(required(&document["Local"],"ClusterId")?) { Some(child) => child.try_wait().map_err(runtime_error)?.is_none(), None => false }
+            } else if let Some(child) = live.get_mut(id) {
                 child.try_wait().map_err(runtime_error)?.is_none()
             } else {
                 false
