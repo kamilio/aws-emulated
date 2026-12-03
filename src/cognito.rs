@@ -5,7 +5,22 @@ use serde_json::{Value, json};
 
 /// Private local IPC returns only this issuer's published verification keys.
 pub fn signing_keys(store: &Store, input: &Value) -> Result<Value, Error> {
-    Ok(crate::cognito_catalog::keys(store, required(input, "Issuer")?)?.unwrap_or(Value::Null))
+    let issuer = required(input, "Issuer")?;
+    if input.get("UserPoolArn").is_some() {
+        // A scoped consumer such as REST Gateway needs the owner as well as
+        // the public issuer. Read ownership and keys in one SQLite snapshot.
+        let arn = required(input, "UserPoolArn")?;
+        let keys: Option<String> = store.lock()?.query_row(
+            "SELECT k.jwks FROM cognito_issuers k JOIN cognito_resources p ON p.id=k.pool_id AND p.kind='pool' WHERE k.issuer=?1 AND json_extract(p.document,'$.Arn')=?2",
+            params![issuer, arn], |r| r.get(0),
+        ).optional()?;
+        return keys.map(|value| {
+            let mut keys: Value = serde_json::from_str(&value)?;
+            keys["UserPoolArn"] = json!(arn);
+            Ok(keys)
+        }).transpose().map(|value| value.unwrap_or(Value::Null));
+    }
+    Ok(crate::cognito_catalog::keys(store, issuer)?.unwrap_or(Value::Null))
 }
 mod auth;
 mod clients;

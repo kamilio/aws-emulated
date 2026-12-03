@@ -111,7 +111,7 @@ pub async fn invoke_discovered(
             let config=snapshot["authorizers"].as_array().and_then(|v|v.iter().find(|v|v["id"]==defined["authorizerId"]))
                 .ok_or_else(||failure(StatusCode::INTERNAL_SERVER_ERROR,"Authorizer is unavailable"))?;
             if defined["authorizationType"]=="COGNITO_USER_POOLS" {
-                request.authorization=Some(cognito::authorize(store,&request,config,defined).await?);
+                request.authorization=Some(cognito::authorize(store,&request,config,defined,#[cfg(feature="discovery")] services).await?);
             } else {
                 request.authorization=Some(authorizer::authorize(store,#[cfg(feature="lambda")] runtimes,&request,config,
                     #[cfg(feature="discovery")] services).await?);

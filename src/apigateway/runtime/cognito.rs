@@ -9,6 +9,7 @@ pub(super) async fn authorize(
     request: &Request<'_>,
     config: &Value,
     method: &Value,
+    #[cfg(feature = "discovery")] services: Option<&crate::discovery::Discovery>,
 ) -> Result<Value, Error> {
     let source = required(config, "identitySource")?
         .strip_prefix("method.request.header.")
@@ -19,7 +20,10 @@ pub(super) async fn authorize(
     }
     let jwt = Jwt::parse(headers[0].to_str().map_err(|_| unauthorized())?)?;
     let issuer = jwt.claims["iss"].as_str().ok_or_else(unauthorized)?;
-    let mut accepted = false;
+    if !matches!(jwt.claims["token_use"].as_str(), Some("id" | "access")) {
+        return Err(unauthorized());
+    }
+    let mut accepted = None;
     for provider in config["providerARNs"].as_array().into_iter().flatten() {
         let mut arn = provider.as_str().ok_or_else(unauthorized)?.to_owned();
         for (key, value) in request.stage["variables"].as_object().into_iter().flatten() {
@@ -32,25 +36,69 @@ pub(super) async fn authorize(
         if crate::cognito_catalog::issuer(region, pool) != issuer {
             continue;
         }
-        // A local pool's ARN includes its owner. The issuer URL alone omits the account.
-        let db = store.lock()?;
-        let exists:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='cognito_resources')",[],|r|r.get(0))?;
-        if exists {
-            let owner:Option<String>=db.query_row("SELECT account FROM cognito_resources WHERE kind='pool' AND region=?1 AND id=?2",params![region,pool],|r|r.get(0)).optional()?;
-            if owner.is_some_and(|v| v != account) {
-                continue;
+        // Bind native verification on its first use. Without discovery or a
+        // saved binding, retain the existing local/public-issuer lookup.
+        let remote = {
+            let db = store.lock()?;
+            let bound: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM rest_gateway_backends WHERE api=?1 AND service='cognito-idp')",
+                [request.aid], |r| r.get(0),
+            )?;
+            #[cfg(feature = "discovery")]
+            let discovered = services.is_some();
+            #[cfg(not(feature = "discovery"))]
+            let discovered = false;
+            if bound || discovered {
+                !local_backend(&db, request.aid, "cognito-idp")?
+            } else {
+                false
             }
+        };
+        if remote {
+            #[cfg(feature = "discovery")]
+            {
+                let mut context = request.ctx.clone();
+                context.region = region.into();
+                context.account = account.into();
+                let keys = services
+                    .ok_or_else(unauthorized)?
+                    .json(
+                        &context,
+                        "cognito-idp",
+                        "AwsEmulatedCognito.GetSigningKeys",
+                        &json!({"Issuer":issuer,"UserPoolArn":arn}),
+                    )
+                    .await
+                    .map_err(|_| unauthorized())?;
+                if keys.is_null() {
+                    continue;
+                }
+                // Older owners return unscoped keys and ignore UserPoolArn.
+                // Require their explicit scope acknowledgement before trusting them.
+                if keys["UserPoolArn"] != arn {
+                    return Err(unauthorized());
+                }
+                accepted = Some(keys);
+            }
+            #[cfg(not(feature = "discovery"))]
+            return Err(unauthorized());
+        } else {
+            // The issuer URL alone omits the account, so match the known owner.
+            {
+                let db = store.lock()?;
+                let exists:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='cognito_resources')",[],|r|r.get(0))?;
+                if exists {
+                    let owner:Option<String>=db.query_row("SELECT account FROM cognito_resources WHERE kind='pool' AND region=?1 AND id=?2",params![region,pool],|r|r.get(0)).optional()?;
+                    if owner.is_some_and(|v| v != account) {
+                        continue;
+                    }
+                }
+            }
+            accepted = Some(keys(store, issuer).await.map_err(|_| unauthorized())?);
         }
-        accepted = true;
         break;
     }
-    if !accepted {
-        return Err(unauthorized());
-    }
-    if !matches!(jwt.claims["token_use"].as_str(), Some("id" | "access")) {
-        return Err(unauthorized());
-    }
-    let keys = keys(store, issuer).await.map_err(|_| unauthorized())?;
+    let keys = accepted.ok_or_else(unauthorized)?;
     jwt.verify(&keys, &["RS256"])?;
     if let Some(pattern) = config["identityValidationExpression"]
         .as_str()
