@@ -4,6 +4,10 @@ terraform {
   }
 }
 variable "endpoint" { type = string }
+variable "service_endpoints" {
+  type    = map(string)
+  default = {}
+}
 variable "environment" { default = "development" }
 variable "idle_timeout" { default = 0 }
 provider "aws" {
@@ -14,9 +18,9 @@ provider "aws" {
   skip_metadata_api_check     = true
   skip_requesting_account_id  = true
   endpoints {
-    ec2         = var.endpoint
+    ec2         = lookup(var.service_endpoints, "ec2", var.endpoint)
     elasticache = var.endpoint
-    sts         = var.endpoint
+    sts         = lookup(var.service_endpoints, "sts", var.endpoint)
   }
   default_tags { tags = { ManagedBy = "Terraform" } }
 }
