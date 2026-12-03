@@ -31,7 +31,12 @@ def test_native_managed_workers_with_independent_scaling(runtime,emulator,servic
     services.endpoints.update(dict.fromkeys(['ec2','eks','iam'],endpoint));publish(tmp_path,services.endpoints)
     process.kill();process.wait(timeout=15)
     process,_,_=start(emulator,'--service-endpoints',str(tmp_path/'endpoints.json'))
-    lifecycle((process,endpoint,database,owner),emulator,tmp_path,scaling_client(scaling_endpoint))
+    iam=client(endpoint,'iam')
+    lifecycle((process,endpoint,database,owner),emulator,tmp_path,scaling_client(scaling_endpoint),iam=iam)
+    from test_rds_discovered_network import count
+    from test_iam_service_linked import delete
+    until(lambda:count(scaling_db,'autoscaling_roles')==0)
+    assert delete(iam,'AWSServiceRoleForAutoScaling')[1]['Status']=='SUCCEEDED'
     with sqlite3.connect(database) as db:
         assert not db.execute("SELECT name FROM sqlite_master WHERE name='autoscaling_groups'").fetchall()
         assert db.execute('SELECT count(*) FROM eks_scaling_tasks').fetchone()[0]==0

@@ -12,7 +12,7 @@ def test_managed_compute_lifecycle_and_ownership(runtime, emulator, tmp_path):
     lifecycle(runtime, emulator, tmp_path)
 
 
-def lifecycle(runtime, emulator, tmp_path, scaling=None, ec2_endpoint=None, ec2_database=None):
+def lifecycle(runtime, emulator, tmp_path, scaling=None, ec2_endpoint=None, ec2_database=None, iam=None):
     process, endpoint, database, owner = runtime
     api, admin, server, request = setup(endpoint, tmp_path, ec2_endpoint)
     ec2 = client(ec2_endpoint or endpoint, 'ec2')
@@ -29,6 +29,10 @@ def lifecycle(runtime, emulator, tmp_path, scaling=None, ec2_endpoint=None, ec2_
         value = asg()
         workers = nodes(admin, server, 'workers')
         return value if len(value['Instances']) == count and all(i['LifecycleState'] == 'InService' for i in value['Instances']) and len(workers) == count and {n['spec']['providerID'].rsplit('/',1)[-1] for n in workers} == {i['InstanceId'] for i in value['Instances']} else None
+    if iam is not None:
+        from test_autoscaling_discovered_role import ROLE, usage
+        identity=iam.get_role(RoleName=ROLE)['Role']['RoleId']
+        usage(iam,[asg()['AutoScalingGroupARN']])
     first = eventually(lambda: capacity(1))['Instances'][0]['InstanceId']
     node = nodes(admin, server, 'workers')[0]
     native = next(n for n in docker('ps','--filter','label=aws-emulated.eks.owner='+owner,'--format','{{.Names}}').split() if json.loads(docker('inspect',n))[0]['Config']['Hostname'] == node['metadata']['name'])
@@ -77,6 +81,9 @@ def lifecycle(runtime, emulator, tmp_path, scaling=None, ec2_endpoint=None, ec2_
     assert json.loads(docker('inspect',native))[0]['State']['Running'] is False
     process.kill(); process.wait(timeout=15); process, _, _ = start(emulator)
     assert instance(first)['State']['Name'] == 'stopped'
+    if iam is not None:
+        assert iam.get_role(RoleName=ROLE)['Role']['RoleId']==identity
+        usage(iam,[asg()['AutoScalingGroupARN']])
     time.sleep(3)
     assert json.loads(docker('inspect',native))[0]['State']['Running'] is False
     ec2.start_instances(InstanceIds=[first])
