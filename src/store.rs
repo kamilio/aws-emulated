@@ -332,6 +332,8 @@ impl Store {
             account TEXT NOT NULL,region TEXT NOT NULL,policy TEXT NOT NULL,
             PRIMARY KEY(account,region,policy)
         );
+        CREATE TABLE IF NOT EXISTS autoscaling_eks_owners(account TEXT NOT NULL,region TEXT NOT NULL,owner TEXT NOT NULL,group_name TEXT NOT NULL,released INTEGER NOT NULL,PRIMARY KEY(account,region,owner));
+        CREATE TABLE IF NOT EXISTS autoscaling_eks_requests(account TEXT NOT NULL,region TEXT NOT NULL,token TEXT NOT NULL,owner TEXT NOT NULL,sequence INTEGER NOT NULL,response TEXT NOT NULL,finished INTEGER NOT NULL,PRIMARY KEY(account,region,owner));
         CREATE TABLE IF NOT EXISTS autoscaling_groups (
             account TEXT NOT NULL,region TEXT NOT NULL,name TEXT NOT NULL,document TEXT NOT NULL,internal TEXT NOT NULL,
             PRIMARY KEY(account,region,name)
