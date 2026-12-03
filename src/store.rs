@@ -786,6 +786,14 @@ impl Store {
             );",
         )?;
         #[cfg(feature = "lambda")]
+        for table in ["lambda_functions", "lambda_layers"] {
+            if !connection.query_row(&format!("SELECT EXISTS(SELECT 1 FROM pragma_table_info('{table}') WHERE name='s3_source')"), [], |r| r.get::<_, bool>(0))? {
+                let local: bool = connection.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='s3_buckets')", [], |r| r.get(0))?;
+                let owner = if local { "local" } else { "s3" };
+                connection.execute(&format!("ALTER TABLE {table} ADD COLUMN s3_source TEXT NOT NULL DEFAULT '{owner}'"), [])?;
+            }
+        }
+        #[cfg(feature = "lambda")]
         connection.execute("UPDATE lambda_functions SET configuration=json_set(configuration,'$.LoggingConfig',json_object('LogFormat','Text','LogGroup','/aws/lambda/'||name)) WHERE json_type(configuration,'$.LoggingConfig') IS NULL", [])?;
         #[cfg(feature = "lambda")]
         lambda_targets(&connection)?;

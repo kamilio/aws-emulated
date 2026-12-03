@@ -1,6 +1,93 @@
 use super::*;
 
 impl Discovery {
+    /// Fetch an immutable deployment snapshot from the owning S3 service.
+    #[cfg(feature = "lambda")]
+    pub(crate) async fn s3_deployment(
+        &self,
+        ctx: &Context,
+        bucket: &str,
+        key: &str,
+        version: Option<&str>,
+    ) -> Result<Vec<u8>, Error> {
+        let mut request = self
+            .request(ctx, "s3")?
+            .header("x-amz-expected-bucket-owner", &ctx.account)
+            .header("x-aws-emulated-source-region", &ctx.region)
+            .build()
+            .map_err(|e| Error::internal(e.to_string()))?;
+        *request.method_mut() = reqwest::Method::GET;
+        request
+            .url_mut()
+            .path_segments_mut()
+            .map_err(|_| Error::internal("Invalid S3 endpoint"))?
+            .clear()
+            .push(bucket)
+            .push(key);
+        if let Some(version) = version {
+            request
+                .url_mut()
+                .query_pairs_mut()
+                .append_pair("versionId", version);
+        }
+        let mut response = self
+            .client
+            .execute(request)
+            .await
+            .map_err(|e| Error::internal(format!("Calling local s3: {e}")))?;
+        let status = response.status();
+        let limit = if status == reqwest::StatusCode::OK {
+            128 * 1024 * 1024
+        } else {
+            64 * 1024
+        };
+        if response
+            .content_length()
+            .is_some_and(|size| size > limit as u64)
+        {
+            return Err(Error::new(
+                "InvalidParameterValueException",
+                "S3 deployment response exceeds the size limit",
+            ));
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|e| Error::internal(format!("Reading local s3: {e}")))?
+        {
+            if bytes.len() + chunk.len() > limit {
+                return Err(Error::new(
+                    "InvalidParameterValueException",
+                    "S3 deployment response exceeds the size limit",
+                ));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        if status == reqwest::StatusCode::OK {
+            return Ok(bytes);
+        }
+        let text = String::from_utf8_lossy(&bytes);
+        let document = roxmltree::Document::parse(&text).ok();
+        let field = |name| {
+            document.as_ref().and_then(|doc| {
+                doc.descendants()
+                    .find(|n| n.has_tag_name(name))
+                    .and_then(|n| n.text())
+            })
+        };
+        let mut error = Error::new(
+            field("Code").unwrap_or("InternalError"),
+            field("Message").unwrap_or("Local S3 deployment read failed"),
+        );
+        error.status = if status.is_success() {
+            reqwest::StatusCode::INTERNAL_SERVER_ERROR
+        } else {
+            status
+        };
+        Err(error)
+    }
+
     pub async fn s3_bucket(&self, ctx: &Context, bucket: &str) -> Result<(), Error> {
         let mut request = self
             .request(ctx, "s3")?

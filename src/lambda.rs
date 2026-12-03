@@ -336,7 +336,10 @@ async fn dispatch(
             .map_err(|_| Error::new("InvalidRequestContentException", "Invalid JSON request"))?
     };
     #[cfg(feature = "discovery")]
-    let prepared = image::prepare(store, ctx, method, &parts, &query, &input, services).await?;
+    let prepared = match image::prepare(store, ctx, method, &parts, &query, &input, services).await? {
+        Some(image) => Some(image),
+        None => code::prepare_s3(store, ctx, method, &parts, &query, &input, services).await?,
+    };
     #[cfg(not(feature = "discovery"))]
     let prepared: Option<(Vec<u8>, Option<String>)> = None;
     let mut db = store.lock()?;
@@ -346,7 +349,15 @@ async fn dispatch(
     if parts.first().is_some_and(|p| p == "2018-10-31")
         && parts.get(1).is_some_and(|p| p == "layers")
     {
-        return layers::handle(&mut db, ctx, method, &parts, &query, &input);
+        return layers::handle(
+            &mut db,
+            ctx,
+            method,
+            &parts,
+            &query,
+            &input,
+            prepared.map(|(code, _)| code),
+        );
     }
     if parts.first().is_some_and(|part| part == "2015-03-31")
         && parts
@@ -378,13 +389,14 @@ async fn dispatch(
                     ctx,
                     &input["Code"],
                     input["PackageType"].as_str().unwrap_or("Zip"),
-                    prepared.as_ref().map(|(code, _)| code.as_slice()),
+                    prepared.map(|(code, _)| code),
                 )?;
                 let config = configuration(&db, ctx, name, &input, None, &code)?;
                 let tags = input.get("Tags").cloned().unwrap_or(json!({}));
                 validate_tags(&tags)?;
                 let tx = db.transaction()?;
                 save(&tx, ctx, &config, &code, &tags)?;
+                tx.execute("UPDATE lambda_functions SET s3_source=?4 WHERE account=?1 AND region=?2 AND name=?3 AND version='$LATEST'", params![ctx.account,ctx.region,name,code::s3_owner(&tx)?])?;
                 let config = if input["Publish"].as_bool() == Some(true) {
                     publish(&tx, ctx, name, &input)?
                 } else {
@@ -614,7 +626,7 @@ async fn dispatch(
                     ctx,
                     &input,
                     config["PackageType"].as_str().unwrap_or("Zip"),
-                    prepared.as_ref().map(|(code, _)| code.as_slice()),
+                    prepared.map(|(code, _)| code),
                 )?;
                 config = configuration(&db, ctx, &name, &input, Some(&config), &code)?;
             } else {
@@ -915,6 +927,7 @@ fn publish(db: &Connection, ctx: &Context, name: &str, input: &Value) -> Result<
         config["Description"] = description.clone();
     }
     save(db, ctx, &config, &code, &tags)?;
+    db.execute("UPDATE lambda_functions SET s3_source=(SELECT s3_source FROM lambda_functions WHERE account=?1 AND region=?2 AND name=?3 AND version='$LATEST') WHERE account=?1 AND region=?2 AND name=?3 AND version=?4", params![ctx.account,ctx.region,name,next.to_string()])?;
     Ok(config)
 }
 

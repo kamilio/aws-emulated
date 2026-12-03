@@ -36,6 +36,15 @@ fn name<'a>(ctx: &Context, raw: &'a str) -> Result<(&'a str, String), Error> {
     }
     Ok((name, account))
 }
+pub(super) fn s3_owner(db: &Connection, ctx: &Context, raw: &str) -> Result<String, Error> {
+    let (name, account) = name(ctx, raw)?;
+    if account != ctx.account {
+        return Err(invalid("Layer changes require the owning account"));
+    }
+    db.query_row("SELECT s3_source FROM lambda_layers WHERE account=?1 AND region=?2 AND name=?3 ORDER BY version DESC LIMIT 1", params![account,ctx.region,name], |r|r.get(0))
+        .optional()?.map(Ok).unwrap_or_else(||code::s3_owner(db).map(str::to_owned))
+}
+
 fn version(raw: &str) -> Result<i64, Error> {
     raw.parse::<i64>()
         .ok()
@@ -115,6 +124,7 @@ pub(super) fn handle(
     parts: &[String],
     query: &BTreeMap<String, String>,
     input: &Value,
+    prepared: Option<Vec<u8>>,
 ) -> Result<Response, Error> {
     if parts.len() == 2 && *method == Method::GET {
         if query.get("find").is_some_and(|v| v == "LayerVersion") {
@@ -140,7 +150,7 @@ pub(super) fn handle(
         return match *method {
             Method::POST => {
                 let tx = db.transaction()?;
-                let document = publish(&tx, ctx, name, input)?;
+                let document = publish(&tx, ctx, name, input, prepared)?;
                 tx.commit()?;
                 Ok((StatusCode::CREATED, axum::Json(response(ctx, document))).into_response())
             }
@@ -191,7 +201,13 @@ pub(super) fn handle(
     }
     Err(Error::unsupported("Lambda layer operation"))
 }
-fn publish(db: &Connection, ctx: &Context, name: &str, input: &Value) -> Result<Value, Error> {
+fn publish(
+    db: &Connection,
+    ctx: &Context,
+    name: &str,
+    input: &Value,
+    prepared: Option<Vec<u8>>,
+) -> Result<Value, Error> {
     let fields = input
         .as_object()
         .ok_or_else(|| invalid("Expected layer parameters"))?;
@@ -302,7 +318,7 @@ fn publish(db: &Connection, ctx: &Context, name: &str, input: &Value) -> Result<
     }) {
         return Err(invalid("Invalid layer content"));
     }
-    let code = code::decode(db, ctx, &input["Content"], "Zip", None)?;
+    let code = code::decode(db, ctx, &input["Content"], "Zip", prepared)?;
     let size = code::uncompressed_size(&code)?;
     let number:i64=db.query_row("SELECT COALESCE(MAX(version),0)+1 FROM lambda_layers WHERE account=?1 AND region=?2 AND name=?3",params![ctx.account,ctx.region,name],|r|r.get(0))?;
     let arn = arn(ctx, &ctx.account, name);
@@ -317,7 +333,7 @@ fn publish(db: &Connection, ctx: &Context, name: &str, input: &Value) -> Result<
             doc[field] = v.clone();
         }
     }
-    db.execute("INSERT INTO lambda_layers(account,region,name,version,document,code,uncompressed) VALUES(?1,?2,?3,?4,?5,?6,?7)",params![ctx.account,ctx.region,name,number,doc.to_string(),code,size])?;
+    db.execute("INSERT INTO lambda_layers(account,region,name,version,document,code,uncompressed,s3_source) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",params![ctx.account,ctx.region,name,number,doc.to_string(),code,size,s3_owner(db,ctx,name)?])?;
     Ok(doc)
 }
 fn list(
