@@ -53,6 +53,10 @@ impl Store {
             CREATE TABLE IF NOT EXISTS eks_nodegroup_nodes(account TEXT NOT NULL,region TEXT NOT NULL,cluster TEXT NOT NULL,nodegroup TEXT NOT NULL,id TEXT NOT NULL,document TEXT NOT NULL,PRIMARY KEY(account,region,cluster,nodegroup,id),FOREIGN KEY(account,region,cluster,nodegroup) REFERENCES eks_nodegroups(account,region,cluster,name) ON DELETE CASCADE);
             CREATE TABLE IF NOT EXISTS eks_nodegroup_updates(account TEXT NOT NULL,region TEXT NOT NULL,cluster TEXT NOT NULL,nodegroup TEXT NOT NULL,id TEXT NOT NULL,token TEXT,request TEXT NOT NULL,document TEXT NOT NULL,PRIMARY KEY(account,region,cluster,nodegroup,id),UNIQUE(account,region,cluster,nodegroup,token),FOREIGN KEY(account,region,cluster,nodegroup) REFERENCES eks_nodegroups(account,region,cluster,name) ON DELETE CASCADE);
             CREATE TABLE IF NOT EXISTS eks_access_entries(account TEXT NOT NULL,region TEXT NOT NULL,cluster TEXT NOT NULL,principal TEXT NOT NULL,document TEXT NOT NULL,internal TEXT NOT NULL,PRIMARY KEY(account,region,cluster,principal),FOREIGN KEY(account,region,cluster) REFERENCES eks_clusters(account,region,name) ON DELETE CASCADE);")?;
+        #[cfg(feature = "eks")]
+        if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('eks_log_sources') WHERE name='exports')", [], |r|r.get::<_,bool>(0))? {
+            connection.execute_batch("ALTER TABLE eks_log_sources ADD COLUMN exports TEXT NOT NULL DEFAULT '{}'")?;
+        }
         #[cfg(feature = "ecr")]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS ecr_repositories (
             id INTEGER PRIMARY KEY AUTOINCREMENT,account TEXT NOT NULL,region TEXT NOT NULL,name TEXT NOT NULL,

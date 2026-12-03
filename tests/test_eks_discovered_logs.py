@@ -102,6 +102,7 @@ def test_old_workers_keep_identity_and_local_log_ownership(runtime,emulator,serv
     process,_,_=emulator('--service-endpoints',str(tmp_path/'endpoints.json'),executable=full)
     emit(native['Id'],'eks-local-after-discovery')
     until(lambda:any('eks-local-after-discovery' in e['message'] for e in events(local,group)))
+    assert sum('eks-before-logging-upgrade' in e['message'] for e in events(local,group))==1
     assert client(le,'logs').describe_log_groups()['logGroups']==[]
     assert records(database,"SELECT json_extract(internal,'$.logOwner') FROM eks_clusters")==[('local',)]
     api.delete_nodegroup(clusterName='app',nodegroupName='workers');group_wait(api,status='DELETED')
@@ -110,7 +111,8 @@ def test_old_workers_keep_identity_and_local_log_ownership(runtime,emulator,serv
 
 
 @pytest.mark.parametrize('version',['6.74.0','5.100.0'])
-def test_terraform_workers_with_independent_logs(runtime,emulator,services,tmp_path,version):
+@pytest.mark.parametrize('control_logs',[False,True],ids=['runtime','control'])
+def test_terraform_workers_with_independent_logs(runtime,emulator,services,tmp_path,version,control_logs):
     from test_terraform_eks_nodegroups import lifecycle
     process,endpoint,database,owner=runtime
     ec2,ee,_=services('ec2');scaling,se,_=services('autoscaling');iam,ie,_=services('iam');sts,te,_=services('sts');logs,le,_=services('logs')
@@ -119,7 +121,7 @@ def test_terraform_workers_with_independent_logs(runtime,emulator,services,tmp_p
     process,_,_=start(emulator,'--service-endpoints',str(tmp_path/'endpoints.json'))
     def restart(service,process):
         process.kill();process.wait(timeout=15);services(service)
-    lifecycle((process,endpoint,database,owner),emulator,tmp_path,version,se,lambda:restart('autoscaling',scaling),ee,lambda:restart('ec2',ec2),ie,te,lambda:restart('iam',iam),lambda:restart('sts',sts),le,lambda:restart('logs',logs))
+    lifecycle((process,endpoint,database,owner),emulator,tmp_path,version,se,lambda:restart('autoscaling',scaling),ee,lambda:restart('ec2',ec2),ie,te,lambda:restart('iam',iam),lambda:restart('sts',sts),le,lambda:restart('logs',logs),control_logs=control_logs)
     assert not records(database,"SELECT name FROM sqlite_master WHERE name IN ('logs_groups','iam_resources','ec2_resources','autoscaling_groups','local_credentials')")
     assert records(database,'SELECT count(*) FROM eks_log_sources')==[(0,)]
     until(lambda:pending(database)==0)

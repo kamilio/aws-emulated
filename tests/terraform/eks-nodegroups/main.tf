@@ -13,6 +13,10 @@ variable "label" { default = "initial" }
 variable "desired" { default = 1 }
 variable "worker_tag" { default = "initial" }
 variable "manage_logs" { default = false }
+variable "control_plane_logs" {
+  type    = set(string)
+  default = []
+}
 provider "aws" {
   region                      = "us-east-1"
   access_key                  = "000000000000"
@@ -48,10 +52,11 @@ resource "aws_cloudwatch_log_group" "runtime" {
   tags              = { stage = var.label }
 }
 resource "aws_eks_cluster" "app" {
-  depends_on = [aws_cloudwatch_log_group.runtime]
-  name       = "app"
-  role_arn   = "arn:aws:iam::000000000000:role/cluster"
-  version    = "1.35"
+  depends_on                = [aws_cloudwatch_log_group.runtime]
+  enabled_cluster_log_types = var.control_plane_logs
+  name                      = "app"
+  role_arn                  = "arn:aws:iam::000000000000:role/cluster"
+  version                   = "1.35"
   vpc_config {
     subnet_ids         = aws_subnet.app[*].id
     security_group_ids = [aws_security_group.app.id]

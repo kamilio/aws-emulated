@@ -223,9 +223,10 @@ impl Clusters {
             required(internal, "authSecret")?
         );
         let config = json!({"apiVersion":"v1","kind":"Config","clusters":[{"name":"local","cluster":{"server":callback}}],"users":[],"contexts":[{"name":"local","context":{"cluster":"local"}}],"current-context":"local"});
+        let audit = super::logging::enabled(&doc["logging"], "audit");
         let revision = format!(
             "{:x}",
-            Sha256::digest(format!("oidc-v1:{config}").as_bytes())
+            Sha256::digest(format!("oidc-v1:{config}{}", if audit {":audit-v1"} else {""}).as_bytes())
         );
         let network = format!("{name}-network");
         self.ensure_network(&network, id).await?;
@@ -261,7 +262,7 @@ impl Clusters {
                 .parse()
                 .map_err(|_| Error::internal("Invalid saved service CIDR"))?;
             let dns = std::net::Ipv4Addr::from(u32::from(net.network()) + 10).to_string();
-            self.command(&[
+            let mut arguments: Vec<String> = [
                 "create",
                 "--name",
                 &name,
@@ -279,6 +280,8 @@ impl Clusters {
                 "host.docker.internal:host-gateway",
                 "--label",
                 &format!("aws-emulated.eks.auth={revision}"),
+                "--label",
+                &format!("aws-emulated.eks.audit={audit}"),
                 "--label",
                 &labels[0],
                 "--label",
@@ -330,7 +333,11 @@ impl Clusters {
                     .split(':')
                     .next()
                     .expect("address"),
-            ])
+            ].into_iter().map(str::to_owned).collect();
+            if audit {
+                arguments.extend(["--kube-apiserver-arg", "audit-policy-file=/etc/rancher/k3s/aws-emulated-audit.yaml", "--kube-apiserver-arg", "audit-log-path=-", "--kube-apiserver-arg", "audit-log-mode=blocking", "--kube-apiserver-arg", "audit-log-truncate-enabled=true", "--kube-apiserver-arg", "audit-log-truncate-max-event-size=245760"].into_iter().map(str::to_owned));
+            }
+            self.command(&arguments.iter().map(String::as_str).collect::<Vec<_>>())
             .await?;
         }
         if self
@@ -345,6 +352,9 @@ impl Clusters {
                 "kind":"AuthenticationConfiguration",
                 "anonymous":{"enabled":true,"conditions":[{"path":"/.well-known/openid-configuration"},{"path":"/openid/v1/jwks"}]}
             })).await?;
+            if audit {
+                self.copy_config(&name, "rancher/k3s/aws-emulated-audit.yaml", &super::logging::audit_policy()).await?;
+            }
             self.command(&["start", &name]).await?;
             // A restarted server has a new network namespace. Recreate the
             // owned helper so it joins that namespace, including after a crash.
@@ -669,6 +679,12 @@ impl Clusters {
                     }
                     // Merge only runtime fields, preserving concurrent tags, deletion and updates.
                     self.store.lock()?.execute("UPDATE eks_clusters SET document=json_set(document,'$.status','ACTIVE','$.endpoint',?1,'$.certificateAuthority',json(?2),'$.health.issues',json('[]'),'$.identity.oidc.issuer',?1),internal=json_set(internal,'$.kubeconfig',json(?3),'$.oidcKeys',json(?8)) WHERE account=?4 AND region=?5 AND name=?6 AND json_extract(internal,'$.id')=?7 AND json_extract(document,'$.status') IN ('CREATING','ACTIVE')",params![config["clusters"][0]["cluster"]["server"].as_str(),json!({"data":config["clusters"][0]["cluster"]["certificate-authority-data"]}).to_string(),config.to_string(),account,region,name,internal["id"].as_str(),keys.to_string()])?;
+                    let db = self.store.lock()?;
+                    let current: String = db.query_row("SELECT document FROM eks_clusters WHERE account=?1 AND region=?2 AND name=?3 AND json_extract(internal,'$.id')=?4",params![account,region,name,internal["id"].as_str()],|r|r.get(0))?;
+                    let current: Value = serde_json::from_str(&current)?;
+                    if current["status"] == "ACTIVE" && current["logging"] == doc["logging"] {
+                        db.execute("UPDATE eks_updates SET document=json_set(document,'$.status','Successful') WHERE account=?1 AND region=?2 AND cluster=?3 AND json_extract(document,'$.type')='LoggingUpdate' AND json_extract(document,'$.status')='InProgress'",params![account,region,name])?;
+                    }
                 }
                 Ok(None) => {
                     self.store.lock()?.execute("UPDATE eks_clusters SET document=json_set(document,'$.health.issues',json(?1)) WHERE account=?2 AND region=?3 AND name=?4 AND json_extract(internal,'$.id')=?5 AND json_extract(document,'$.status')='ACTIVE'",params![json!([{"code":"ClusterUnreachable","message":"Kubernetes API or controllers are not ready"}]).to_string(),account,region,name,internal["id"].as_str()])?;

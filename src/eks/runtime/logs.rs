@@ -6,6 +6,7 @@ impl Clusters {
         &self,
         cluster: &Value,
         container: &str,
+        native: &Value,
         nodegroup: Option<&str>,
         finalize: bool,
     ) -> Result<(), Error> {
@@ -13,7 +14,7 @@ impl Clusters {
         let discovered = self.services.is_some();
         #[cfg(not(feature = "discovery"))]
         let discovered = false;
-        let (account, region, name, owner): (String,String,String,Option<String>) = self.store.lock()?.query_row("SELECT account,region,name,json_extract(internal,'$.logOwner') FROM eks_clusters WHERE json_extract(internal,'$.id')=?1",[required(cluster,"id")?],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
+        let (account, region, name, owner, logging): (String,String,String,Option<String>,String) = self.store.lock()?.query_row("SELECT account,region,name,json_extract(internal,'$.logOwner'),COALESCE(json_extract(document,'$.logging'),'{}') FROM eks_clusters WHERE json_extract(internal,'$.id')=?1",[required(cluster,"id")?],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?;
         if owner.is_none() && !discovered && !cfg!(feature = "logs") {
             return Ok(());
         }
@@ -25,7 +26,9 @@ impl Clusters {
             ));
         }
         #[cfg(not(any(feature = "logs", feature = "discovery")))]
-        let _ = (account, region, name, nodegroup, finalize, container);
+        let _ = (
+            account, region, name, nodegroup, finalize, container, native, logging,
+        );
         #[cfg(any(feature = "logs", feature = "discovery"))]
         {
             let group = match nodegroup {
@@ -41,11 +44,13 @@ impl Clusters {
                 },
                 container.rsplit('-').next().expect("container")
             );
+            let logging: Value = serde_json::from_str(&logging)?;
+            let exports = json!({"api":super::super::logging::enabled(&logging,"api"),"audit":native["Config"]["Labels"]["aws-emulated.eks.audit"] == "true"});
             {
                 let mut db = self.store.lock()?;
                 let tx = db.transaction()?;
                 tx.execute("UPDATE eks_clusters SET internal=json_set(internal,'$.logOwner',?1) WHERE json_extract(internal,'$.id')=?2 AND json_extract(internal,'$.logOwner') IS NULL",params![if remote {"remote"}else{"local"},cluster["id"].as_str()])?;
-                tx.execute("INSERT OR IGNORE INTO eks_log_sources(container,cluster,account,region,log_group,log_stream,cursors) VALUES(?1,?2,?3,?4,?5,?6,'{}')",params![container,cluster["id"].as_str(),account,region,group,stream])?;
+                tx.execute("INSERT INTO eks_log_sources(container,cluster,account,region,log_group,log_stream,cursors,exports) VALUES(?1,?2,?3,?4,?5,?6,'{}',?7) ON CONFLICT(container) DO UPDATE SET exports=excluded.exports",params![container,cluster["id"].as_str(),account,region,group,stream,exports.to_string()])?;
                 tx.commit()?;
             }
             crate::container_logs::Source::restore(
@@ -78,7 +83,7 @@ impl Clusters {
             if native["State"]["Running"] == true {
                 self.command(&["stop", "--time", "10", container]).await?;
             }
-            self.capture_logs(cluster, container, nodegroup, true)
+            self.capture_logs(cluster, container, &native, nodegroup, true)
                 .await?;
         }
         Ok(())
@@ -96,8 +101,14 @@ impl Clusters {
             .inspect("container", &name, required(cluster, "id")?)
             .await?
         {
-            self.capture_logs(cluster, &name, None, native["State"]["Running"] != true)
-                .await?;
+            self.capture_logs(
+                cluster,
+                &name,
+                &native,
+                None,
+                native["State"]["Running"] != true,
+            )
+            .await?;
         }
         let workers = {
             let db = self.store.lock()?;
@@ -120,6 +131,7 @@ impl Clusters {
                 self.capture_logs(
                     cluster,
                     &name,
+                    &native,
                     Some(group_name),
                     native["State"]["Running"] != true,
                 )
@@ -131,14 +143,45 @@ impl Clusters {
 }
 
 #[cfg(any(feature = "logs", feature = "discovery"))]
-pub(crate) fn redact(db: &Connection, container: &str, events: &mut [Value]) -> Result<(), Error> {
-    let secret:Option<String>=db.query_row("SELECT json_extract(c.internal,'$.authSecret') FROM eks_clusters c JOIN eks_log_sources s ON json_extract(c.internal,'$.id')=s.cluster WHERE s.container=?1",[container],|r|r.get(0)).optional()?.flatten();
+pub(crate) fn route(
+    db: &Connection,
+    container: &str,
+    events: &mut Vec<Value>,
+) -> Result<Vec<(String, Vec<Value>)>, Error> {
+    let (secret, exports, stream): (Option<String>, String, String) = db.query_row("SELECT json_extract(c.internal,'$.authSecret'),s.exports,s.log_stream FROM eks_clusters c JOIN eks_log_sources s ON json_extract(c.internal,'$.id')=s.cluster WHERE s.container=?1",[container],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
     if let Some(secret) = secret.filter(|v| !v.is_empty()) {
-        for event in events {
+        for event in events.iter_mut() {
             if let Some(message) = event["message"].as_str() {
                 event["message"] = json!(message.replace(&secret, "[REDACTED]"));
             }
         }
     }
-    Ok(())
+    let Some(id) = stream.strip_prefix("k3s-server-") else {
+        return Ok(Vec::new());
+    };
+    let exports: Value = serde_json::from_str(&exports)?;
+    let mut audit = Vec::new();
+    events.retain(|event| {
+        let record = event["message"]
+            .as_str()
+            .and_then(|message| serde_json::from_str::<Value>(message).ok());
+        if record.is_some_and(|record| {
+            record["apiVersion"] == "audit.k8s.io/v1" && record["kind"] == "Event"
+        }) {
+            if exports["audit"] == true {
+                audit.push(event.clone());
+            }
+            false
+        } else {
+            true
+        }
+    });
+    let mut routed = Vec::new();
+    if exports["api"] == true {
+        routed.push((format!("kube-apiserver-{id}"), events.clone()));
+    }
+    if !audit.is_empty() {
+        routed.push((format!("kube-apiserver-audit-{id}"), audit));
+    }
+    Ok(routed)
 }

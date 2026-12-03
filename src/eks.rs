@@ -28,8 +28,9 @@ mod scaling;
 mod nodegroups;
 mod oidc;
 mod runtime;
+mod logging;
 #[cfg(any(feature = "logs", feature = "discovery"))]
-pub(crate) use runtime::logs::redact;
+pub(crate) use runtime::logs::route;
 pub(crate) mod security;
 mod wire;
 pub use runtime::Clusters;
@@ -361,34 +362,7 @@ fn handle_inner(store: &Store, ctx: &Context, action: &str, input: &Value, princ
             if !boolean(input, "bootstrapSelfManagedAddons", true)? {
                 return Err(Error::unsupported("EKS disabling bootstrap addons"));
             }
-            let logging = input
-                .get("logging")
-                .cloned()
-                .unwrap_or(json!({"clusterLogging":[]}));
-            fields(&logging, &["clusterLogging"])?;
-            for entry in logging["clusterLogging"]
-                .as_array()
-                .ok_or_else(|| invalid("clusterLogging must be an array"))?
-            {
-                fields(entry, &["types", "enabled"])?;
-                let types = entry.get("types").cloned().unwrap_or(json!([]));
-                let types = strings(&types, 0, 5)?;
-                if types.iter().any(|value| {
-                    ![
-                        "api",
-                        "audit",
-                        "authenticator",
-                        "controllerManager",
-                        "scheduler",
-                    ]
-                    .contains(value)
-                }) {
-                    return Err(invalid("Invalid control plane log type"));
-                }
-                if boolean(entry, "enabled", false)? && !types.is_empty() {
-                    return Err(Error::unsupported("EKS control plane log export"));
-                }
-            }
+            let logging = logging::merge(&Value::Null, &input.get("logging").cloned().unwrap_or(json!({})))?;
             let upgrade = input
                 .get("upgradePolicy")
                 .cloned()
@@ -527,17 +501,18 @@ fn handle_inner(store: &Store, ctx: &Context, action: &str, input: &Value, princ
                     "clientRequestToken",
                     "deletionProtection",
                     "accessConfig",
+                    "logging",
                 ],
             )?;
             let (mut doc, internal) = cluster(&tx, ctx, required(input, "name")?)?;
-            if input.get("deletionProtection").is_none() && input.get("accessConfig").is_none() {
+            if input.get("deletionProtection").is_none() && input.get("accessConfig").is_none() && input.get("logging").is_none() {
                 return Err(invalid("No configuration update supplied"));
             }
             let protection = boolean(input, "deletionProtection", false)?;
             if doc["status"] != "ACTIVE"
                 && !(doc["status"] == "FAILED"
                     && !protection
-                    && input.get("accessConfig").is_none())
+                    && input.get("accessConfig").is_none() && input.get("logging").is_none())
             {
                 return Err(in_use("Cluster is not active"));
             }
@@ -557,6 +532,17 @@ fn handle_inner(store: &Store, ctx: &Context, action: &str, input: &Value, princ
                 }
             }
             let mut parameters = vec![];
+            let mut logging_pending = false;
+            if let Some(config) = input.get("logging") {
+                let pending: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM eks_updates WHERE account=?1 AND region=?2 AND cluster=?3 AND json_extract(document,'$.type')='LoggingUpdate' AND json_extract(document,'$.status')='InProgress')",params![ctx.account,ctx.region,doc["name"].as_str()],|r|r.get(0))?;
+                if pending { return Err(in_use("A logging update is in progress")); }
+                let next = logging::merge(&doc["logging"], config)?;
+                let previous = logging::merge(&Value::Null, &doc["logging"])?;
+                if next == previous { return Err(invalid("No changes needed for the logging config provided")); }
+                logging_pending = logging::enabled(&next,"audit") != logging::enabled(&previous,"audit");
+                doc["logging"] = next;
+                parameters.push(json!({"type":"ClusterLogging","value":doc["logging"].to_string()}));
+            }
             if input.get("deletionProtection").is_some() {
                 doc["deletionProtection"] = json!(protection);
                 parameters
@@ -590,7 +576,7 @@ fn handle_inner(store: &Store, ctx: &Context, action: &str, input: &Value, princ
                 security::ensure(&tx, ctx, &mut doc, &internal)?;
             }
             save(&tx, ctx, &doc)?;
-            let update = json!({"id":uuid::Uuid::new_v4().to_string(),"status":"Successful","type":if input.get("accessConfig").is_some() {"AccessConfigUpdate"} else {"DeletionProtectionUpdate"},"createdAt":now(),"params":parameters,"errors":[]});
+            let update = json!({"id":uuid::Uuid::new_v4().to_string(),"status":if logging_pending {"InProgress"} else {"Successful"},"type":if input.get("logging").is_some() {"LoggingUpdate"} else if input.get("accessConfig").is_some() {"AccessConfigUpdate"} else {"DeletionProtectionUpdate"},"createdAt":now(),"params":parameters,"errors":[]});
             tx.execute("INSERT INTO eks_updates(account,region,cluster,id,token,request,document) VALUES(?1,?2,?3,?4,?5,?6,?7)",params![ctx.account,ctx.region,doc["name"].as_str(),update["id"].as_str(),token,input.to_string(),update.to_string()])?;
             json!({"update":update})
         }

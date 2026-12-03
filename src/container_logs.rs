@@ -259,9 +259,11 @@ impl Source {
         }
         #[cfg(feature = "eks")]
         if self.table == "eks_log_sources" {
-            crate::eks::redact(&tx, &self.container, &mut events)?;
+            for (stream, events) in crate::eks::route(&tx, &self.container, &mut events)? {
+                self.write(&tx, &stream, &events)?;
+            }
         }
-        self.write(&tx, &events)?;
+        self.write(&tx, &self.stream, &events)?;
         tx.execute(
             &format!("UPDATE {} SET cursors=?2 WHERE container=?1", self.table),
             params![self.container, Value::Object(cursors).to_string()],
@@ -315,7 +317,7 @@ impl Source {
             pending.extend(chunk);
             let mut events = Vec::new();
             drain_events(&mut events, timestamp, &mut pending, finalize && count == 0);
-            self.write(&tx, &events)?;
+            self.write(&tx, &self.stream, &events)?;
             tx.execute("UPDATE lambda_native_log_sources SET cursors=?2 WHERE container=?1",
                 params![self.container, json!({"offset":offset + count as u64,"pending":BASE64.encode(pending),"timestamp":timestamp}).to_string()])?;
             tx.commit()?;
@@ -353,11 +355,11 @@ impl Source {
     pub(crate) fn event(&self, timestamp: i64, message: &str) -> Result<(), Error> {
         let mut db = self.store.lock()?;
         let tx = db.transaction()?;
-        self.write(&tx, &[json!({"timestamp":timestamp,"message":message})])?;
+        self.write(&tx, &self.stream, &[json!({"timestamp":timestamp,"message":message})])?;
         tx.commit()?;
         Ok(())
     }
-    fn write(&self, db: &Connection, events: &[Value]) -> Result<(), Error> {
+    fn write(&self, db: &Connection, stream: &str, events: &[Value]) -> Result<(), Error> {
         if events.is_empty() {
             return Ok(());
         }
@@ -369,7 +371,7 @@ impl Source {
                 ("CreateLogGroup", json!({"logGroupName":self.group})),
                 (
                     "CreateLogStream",
-                    json!({"logGroupName":self.group,"logStreamName":self.stream}),
+                    json!({"logGroupName":self.group,"logStreamName":stream}),
                 ),
             ] {
                 if let Err(error) = crate::logs::dispatch(db, &self.ctx, action, &input)
@@ -400,7 +402,7 @@ impl Source {
                     #[cfg(feature = "discovery")]
                     db.execute(
                         "INSERT INTO native_log_deliveries(account,region,log_group,log_stream,events,recreate_destination) VALUES(?1,?2,?3,?4,?5,?6)",
-                        params![self.ctx.account, self.ctx.region, self.group, self.stream, serde_json::to_string(&events[start..index])?, self.recreate_destination],
+                        params![self.ctx.account, self.ctx.region, self.group, stream, serde_json::to_string(&events[start..index])?, self.recreate_destination],
                     )?;
                     #[cfg(not(feature = "discovery"))]
                     return Err(Error::new(
@@ -414,7 +416,7 @@ impl Source {
                             db,
                             &self.ctx,
                             "PutLogEvents",
-                            &json!({"logGroupName":self.group,"logStreamName":self.stream,"logEvents":&events[start..index]}),
+                            &json!({"logGroupName":self.group,"logStreamName":stream,"logEvents":&events[start..index]}),
                         )?;
                         if result.get("rejectedLogEventsInfo").is_some() {
                             tracing::warn!(group=%self.group, "Container logs outside the ingestion/retention window were discarded");
