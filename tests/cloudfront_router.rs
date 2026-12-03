@@ -178,3 +178,137 @@ async fn synchronous_cloudfront_handler_protects_local_acm_certificates() {
     drop(store);
     std::fs::remove_dir_all(directory).unwrap();
 }
+
+#[tokio::test]
+async fn embedded_viewer_owns_tls_connections_and_retains_its_identity() {
+    use aws_mock::{Context, Store};
+    use axum::http::{Method, Uri};
+    use std::{
+        net::{IpAddr, Ipv4Addr},
+        sync::Arc,
+    };
+    use tokio_rustls::rustls::{
+        self,
+        pki_types::{CertificateDer, ServerName, pem::PemObject},
+    };
+    let directory = std::env::current_dir()
+        .unwrap()
+        .join(".work")
+        .join(format!("cloudfront-https-{}", uuid::Uuid::new_v4()));
+    let path = directory.join("state.sqlite");
+    let store = Arc::new(Store::open(&path).unwrap());
+    let ctx = Context {
+        account: "000000000000".into(),
+        region: "us-east-1".into(),
+        endpoint: String::new(),
+        identity: None,
+        access_key: String::new(),
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let origin = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            axum::Router::new().fallback(|| async { "embedded HTTPS" }),
+        )
+        .await
+        .unwrap()
+    });
+    let config = format!(
+        "<DistributionConfig><CallerReference>https</CallerReference><Comment></Comment><Enabled>true</Enabled><Origins><Quantity>1</Quantity><Items><Origin><Id>app</Id><DomainName>127.0.0.1</DomainName><CustomOriginConfig><HTTPPort>{port}</HTTPPort><HTTPSPort>443</HTTPSPort><OriginProtocolPolicy>http-only</OriginProtocolPolicy></CustomOriginConfig></Origin></Items></Origins><DefaultCacheBehavior><TargetOriginId>app</TargetOriginId><ViewerProtocolPolicy>https-only</ViewerProtocolPolicy></DefaultCacheBehavior></DistributionConfig>"
+    );
+    let response = aws_mock::cloudfront::handle(
+        &store,
+        &ctx,
+        &Method::POST,
+        &"/2020-05-31/distribution".parse::<Uri>().unwrap(),
+        &HeaderMap::new(),
+        Bytes::from(config),
+    );
+    assert_eq!(response.status(), 201);
+    let raw = to_bytes(response.into_body(), 1_000_000).await.unwrap();
+    let doc = roxmltree::Document::parse(std::str::from_utf8(&raw).unwrap()).unwrap();
+    let id = doc
+        .root_element()
+        .children()
+        .find(|n| n.has_tag_name("Id"))
+        .unwrap()
+        .text()
+        .unwrap();
+    let name = format!("{}.cloudfront.localhost", id.to_ascii_lowercase());
+    let mut previous = None;
+    for _ in 0..2 {
+        let viewer =
+            aws_mock::cloudfront::bind_viewer(store.clone(), None, IpAddr::V4(Ipv4Addr::LOCALHOST))
+                .await
+                .unwrap();
+        if let Some(address) = previous {
+            assert_eq!(address, viewer.address)
+        }
+        previous = Some(viewer.address);
+        let response = aws_mock::cloudfront::handle(
+            &store,
+            &ctx,
+            &Method::GET,
+            &"/_aws/cloudfront/ca.pem".parse::<Uri>().unwrap(),
+            &HeaderMap::new(),
+            Bytes::new(),
+        );
+        let pem = to_bytes(response.into_body(), 1_000_000).await.unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        for cert in CertificateDer::pem_slice_iter(&pem) {
+            roots.add(cert.unwrap()).unwrap();
+        }
+        let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+        let stream = tokio::net::TcpStream::connect(viewer.address)
+            .await
+            .unwrap();
+        let stream = tokio_rustls::TlsConnector::from(Arc::new(config))
+            .connect(ServerName::try_from(name.clone()).unwrap(), stream)
+            .await
+            .unwrap();
+        let (mut sender, connection) =
+            hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream))
+                .await
+                .unwrap();
+        let connection = tokio::spawn(connection);
+        let response = sender
+            .send_request(
+                Request::builder()
+                    .uri("/object")
+                    .header("host", &name)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(
+            to_bytes(Body::new(response.into_body()), 1000)
+                .await
+                .unwrap(),
+            "embedded HTTPS"
+        );
+        drop(viewer);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(2), connection)
+                .await
+                .is_ok()
+        );
+        assert!(
+            tokio::net::TcpStream::connect(previous.unwrap())
+                .await
+                .is_err()
+        );
+    }
+    origin.abort();
+    let _ = origin.await;
+    drop(store);
+    std::fs::remove_dir_all(directory).unwrap();
+}

@@ -72,7 +72,12 @@ def test_independent_certificate_lifecycle_restart_and_no_private_keys(services,
     assert references(database)==1
     with sqlite3.connect(database) as db:
         assert not db.execute("SELECT name FROM sqlite_master WHERE name IN ('iam_resources','acm_certificates')").fetchall()
-        assert 'PRIVATE KEY' not in '\n'.join(db.iterdump())
+        dump='\n'.join(db.iterdump())
+        with sqlite3.connect(owner_db) as owner_state:
+            query="SELECT json_extract(material,'$.PrivateKey') FROM acm_certificates" if service=='acm' else "SELECT json_extract(document,'$.Material.PrivateKey') FROM iam_resources WHERE kind='ServerCertificate'"
+            private_keys=[row[0] for row in owner_state.execute(query)]
+        assert private_keys and all(json.dumps(key)[1:-1] not in dump for key in private_keys)
+        assert 'PRIVATE KEY' not in str(db.execute('SELECT * FROM cloudfront_certificates').fetchall())
     default={'CloudFrontDefaultCertificate':True,'MinimumProtocolVersion':'TLSv1.3_2025'}
     changed=update(api,identifier,ViewerCertificate=default,Enabled=False)
     assert changed['Distribution']['DistributionConfig']['ViewerCertificate']['MinimumProtocolVersion']=='TLSv1'
@@ -104,6 +109,8 @@ def test_rejected_admission_and_source_write_do_not_leave_references(services,se
     ({'IAMCertificateId':'missing'},'InvalidViewerCertificate'),
     ({'CloudFrontDefaultCertificate':True,'MinimumProtocolVersion':'SSLv9'},'InvalidMinimumProtocolVersion'),
     ({'CloudFrontDefaultCertificate':True,'SSLSupportMethod':'unknown'},'InvalidArgument'),
+    ({'CloudFrontDefaultCertificate':True,'MinimumProtocolVersion':' TLSv1.3_2025'},'InvalidMinimumProtocolVersion'),
+    ({'CloudFrontDefaultCertificate':True,'SSLSupportMethod':' sni-only '},'InvalidArgument'),
     ({'IAMCertificateId':'missing','MinimumProtocolVersion':'SSLv3','SSLSupportMethod':'sni-only'},'InvalidProtocolSettings'),
     (viewer('acm','arn:aws:acm:eu-west-1:000000000000:certificate/missing'),'InvalidViewerCertificate'),
     (viewer('acm','arn:aws:acm:us-east-1:111111111111:certificate/missing'),'InvalidViewerCertificate'),

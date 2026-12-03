@@ -126,7 +126,13 @@ fn forwards(behavior: &Value, cache: &Value, origin: &Value, category: &str, nam
         _ => boolean(&legacy["QueryString"]).unwrap_or(false),
     }
 }
-fn select(
+pub(super) fn default_host(doc: &Value, host: &str) -> bool {
+    let id = text(doc, "Id").to_ascii_lowercase();
+    host == text(doc, "DomainName")
+        || host == format!("{id}.cloudfront.localhost")
+        || host == format!("{id}.cloudfront.localhost.floci.io")
+}
+pub(super) fn select(
     store: &Store,
     uri: &Uri,
     headers: &HeaderMap,
@@ -173,11 +179,7 @@ fn select(
                 0
             }
         } else {
-            let id = text(&doc, "Id").to_ascii_lowercase();
-            if host == text(&doc, "DomainName")
-                || host == format!("{id}.cloudfront.localhost")
-                || host == format!("{id}.cloudfront.localhost.floci.io")
-            {
+            if default_host(&doc, &host) {
                 usize::MAX
             } else {
                 items(&doc["DistributionConfig"]["Aliases"])
@@ -247,6 +249,15 @@ pub async fn middleware_discovered(
         Ok(Some(value)) => value,
         Err(error) => return super::respond(Err(error)),
     };
+    viewer_request(&store, services.as_ref(), selected, request, false).await
+}
+pub(super) async fn viewer_request(
+    store: &Store,
+    services: Option<&crate::discovery::Discovery>,
+    selected: (Value, String, String),
+    request: Request<Body>,
+    https: bool,
+) -> Response {
     let (parts, body) = request.into_parts();
     let peer = parts
         .extensions
@@ -263,14 +274,15 @@ pub async fn middleware_discovered(
         }
     };
     match serve(
-        &store,
-        services.as_ref(),
+        store,
+        services,
         selected,
         &parts.method,
         &parts.uri,
         &parts.headers,
         body,
         peer,
+        https,
     )
     .await
     {
@@ -293,7 +305,11 @@ pub async fn request(
         Err(e) => return Some(super::respond(Err(e))),
     };
     Some(
-        match serve(store, None, selected, method, uri, headers, body, peer).await {
+        match serve(
+            store, None, selected, method, uri, headers, body, peer, false,
+        )
+        .await
+        {
             Ok(r) => r,
             Err(e) => super::respond(Err(e)),
         },
@@ -309,6 +325,7 @@ async fn serve(
     headers: &HeaderMap,
     body: Bytes,
     peer: Option<SocketAddr>,
+    https: bool,
 ) -> Result<Response, Error> {
     let config = &doc["DistributionConfig"];
     if !boolean(&config["Enabled"])? {
@@ -365,18 +382,24 @@ async fn serve(
         ));
     }
     match text(behavior, "ViewerProtocolPolicy") {
-        "https-only" => {
+        "https-only" if !https => {
             return Err(error(
                 "AccessDenied",
                 "HTTPS is required",
                 StatusCode::FORBIDDEN,
             ));
         }
-        "redirect-to-https" => {
+        "redirect-to-https" if !https => {
             let host = headers
                 .get("host")
                 .and_then(|h| h.to_str().ok())
                 .unwrap_or(text(&doc, "DomainName"));
+            let host = super::tls::redirect_host(
+                store,
+                &doc,
+                host,
+                uri.path().starts_with("/_cloudfront/"),
+            )?;
             let query = uri.query().map(|q| format!("?{q}")).unwrap_or_default();
             return Ok((
                 if matches!(*method, Method::GET | Method::HEAD) {
@@ -608,7 +631,8 @@ async fn serve(
             .await?
         } else {
             let custom = &origin["CustomOriginConfig"];
-            let tls = text(custom, "OriginProtocolPolicy") == "https-only";
+            let tls = text(custom, "OriginProtocolPolicy") == "https-only"
+                || https && text(custom, "OriginProtocolPolicy") == "match-viewer";
             let port = number(&custom[if tls { "HTTPSPort" } else { "HTTPPort" }])
                 .unwrap_or(if tls { 443 } else { 80 }) as u16;
             let domain = text(origin, "DomainName");
@@ -627,14 +651,15 @@ async fn serve(
                     .map_err(|e| e.to_string())?;
                 if tls {
                     use tokio_rustls::rustls;
+                    let roots = super::tls::origin_roots(store, services, &ctx)
+                        .await
+                        .map_err(|e| e.message)?;
                     let config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
                         rustls::crypto::ring::default_provider(),
                     ))
                     .with_safe_default_protocol_versions()
                     .map_err(|e| e.to_string())?
-                    .with_root_certificates(rustls::RootCertStore {
-                        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
-                    })
+                    .with_root_certificates(roots)
                     .with_no_client_auth();
                     let name = rustls::pki_types::ServerName::try_from(domain.to_owned())
                         .map_err(|e| e.to_string())?;

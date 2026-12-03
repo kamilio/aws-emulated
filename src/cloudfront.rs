@@ -6,7 +6,9 @@ pub use certificates::reconcile as reconcile_certificates;
 pub(crate) mod origins;
 mod policies;
 mod serving;
+mod tls;
 pub use serving::{middleware, middleware_discovered, request as serve};
+pub use tls::{Viewer, bind as bind_viewer};
 mod xml;
 use crate::{Context, Error, Store};
 use axum::{
@@ -85,7 +87,12 @@ pub fn is_request(uri: &Uri, headers: &HeaderMap) -> bool {
                 .find(|(k, _)| k == "X-Amz-Credential")
                 .and_then(|(_, v)| v.split('/').nth(3).map(str::to_owned))
         });
-    service.is_none_or(|s| s == "cloudfront") && uri.path().starts_with("/2020-05-31/")
+    service.is_none_or(|s| s == "cloudfront")
+        && (uri.path().starts_with("/2020-05-31/")
+            || matches!(
+                uri.path(),
+                "/_aws/cloudfront/viewer" | "/_aws/cloudfront/ca.pem"
+            ))
 }
 
 pub struct Output {
@@ -129,6 +136,9 @@ pub fn handle(
     headers: &HeaderMap,
     body: Bytes,
 ) -> Response {
+    if let Some(response) = tls::metadata(store, method, uri) {
+        return response;
+    }
     let result = (|| {
         let (ctx, root, input, query) = request_input(store, ctx, uri, headers, &body)?;
         let write = control::Write::prepare(
@@ -179,6 +189,9 @@ pub async fn handle_discovered(
     body: Bytes,
     discovery: Option<&crate::discovery::Discovery>,
 ) -> Response {
+    if let Some(response) = tls::metadata(store, method, uri) {
+        return response;
+    }
     let result = async {
         let (ctx, root, input, query) = request_input(store, ctx, uri, headers, &body)?;
         let write = control::Write::prepare(

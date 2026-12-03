@@ -7,7 +7,10 @@ fn invalid_certificate(message: impl Into<String>) -> Error {
     Error::new("InvalidViewerCertificate", message)
 }
 pub(super) fn normalize(cert: &mut Value, update: bool) -> Result<(), Error> {
-    let member = |key| text(cert, key).trim();
+    let member = |key| {
+        let value = text(cert, key);
+        if value.trim().is_empty() { "" } else { value }
+    };
     let default = match cert.get("CloudFrontDefaultCertificate") {
         Some(Value::Bool(value)) => *value,
         Some(Value::String(value)) => match value.trim().to_ascii_lowercase().as_str() {
@@ -457,4 +460,31 @@ pub async fn reconcile(store: &Store, discovery: Option<&Discovery>) -> Result<(
         return Err(error);
     }
     Ok(())
+}
+
+/// Read the live identity from the owner selected when this configuration was admitted.
+pub(super) async fn viewer_material(
+    store: &Store,
+    discovery: Option<&Discovery>,
+    ctx: &Context,
+    doc: &Value,
+) -> Result<Option<Value>, Error> {
+    let Some((service, identity)) = selected(&doc["DistributionConfig"]["ViewerCertificate"])
+    else {
+        return Ok(None);
+    };
+    let reference: Option<Reference> = store.lock()?.query_row("SELECT token,account,distribution,service,identity,owner FROM cloudfront_certificates WHERE partition=?1 AND account=?2 AND distribution=?3 AND service=?4 AND identity=?5 AND state='bound'",params![ctx.partition(),ctx.account,text(doc,"Id"),service,identity],|r|Ok(Reference{token:r.get(0)?,account:r.get(1)?,distribution:r.get(2)?,service:r.get(3)?,identity:r.get(4)?,owner:r.get(5)?})).optional()?;
+    let reference =
+        reference.ok_or_else(|| invalid_certificate("Certificate ownership is not ready"))?;
+    let response = reference
+        .call(store, discovery, "GetListenerCertificates")
+        .await?;
+    check_names(&response, items(&doc["DistributionConfig"]["Aliases"]))?;
+    response["materials"]
+        .as_object()
+        .filter(|v| v.len() == 1)
+        .and_then(|v| v.values().next())
+        .cloned()
+        .map(Some)
+        .ok_or_else(|| invalid_certificate("The certificate owner returned no identity"))
 }

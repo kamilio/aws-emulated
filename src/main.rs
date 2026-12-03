@@ -130,6 +130,8 @@ enum Command {
 }
 
 struct App {
+    #[cfg(feature = "cloudfront")]
+    cloudfront_address: SocketAddr,
     #[cfg_attr(
         not(any(
             feature = "s3", feature = "sns", feature = "ecs", feature = "lambda", feature = "ec2", feature = "rds", feature = "elasticache"
@@ -305,7 +307,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .as_ref()
         .map(aws_mock::discovery::Discovery::new)
         .transpose()?;
+    #[cfg(feature = "cloudfront")]
+    let cloudfront_viewer = aws_mock::cloudfront::bind_viewer(store.clone(),services.clone(),address.ip()).await?;
     let app = Arc::new(App {
+        #[cfg(feature = "cloudfront")]
+        cloudfront_address: cloudfront_viewer.address,
         #[cfg(feature = "eks")]
         clusters,
         #[cfg(feature = "ecs")]
@@ -1238,6 +1244,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 } else {
                     response
                 };
+                #[cfg(feature = "cloudfront")]
+                let response = { let mut response=response; response["cloudfront_https_address"]=serde_json::json!(_app.cloudfront_address.to_string()); response };
                 axum::Json(response)
             }),
         )
@@ -1325,6 +1333,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     #[cfg(feature = "cloudfront")]
     {
+        drop(cloudfront_viewer);
         cloudfront_certificate_monitor.abort();
         let _ = cloudfront_certificate_monitor.await;
     }
