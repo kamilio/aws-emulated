@@ -185,5 +185,10 @@ pub(super) async fn handle(
         .await;
     }
     let _change = store.eks_scaling.lock().await;
+    if action == "CreateNodegroup"
+        && let Some(services) = services
+    {
+        return super::compute_remote::create(store, ctx, input, services).await;
+    }
     handle_inner(store, ctx, action, input, None, services.map(|_| &prepared))
 }

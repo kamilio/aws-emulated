@@ -2,7 +2,7 @@
 use super::*;
 use crate::ec2_catalog::eks_workers as workers;
 use crate::eks_scaling::activity;
-pub(super) use workers::{instance, ready, terminate};
+pub(super) use workers::terminate;
 
 pub(super) fn scaling_group(
     db: &Connection,
@@ -108,15 +108,19 @@ pub(super) fn provision(
     }
     let group_id = required(internal, "id")?;
     let group_name = format!("eks-{}-{group_id}", required(doc, "nodegroupName")?);
-    let cluster_group = cluster(db, ctx, required(doc, "clusterName")?)?.0["resourcesVpcConfig"]["clusterSecurityGroupId"].clone();
-    let compute = workers::provision(
-        db,
-        ctx,
-        doc,
-        internal,
-        &cluster_group,
-        super::runtime::IMAGE,
-    )?;
+    let compute = if internal["computeOwner"] == "remote" {
+        internal["computeResources"].clone()
+    } else {
+        let cluster_group = cluster(db, ctx, required(doc, "clusterName")?)?.0["resourcesVpcConfig"]["clusterSecurityGroupId"].clone();
+        workers::provision(
+            db,
+            ctx,
+            doc,
+            internal,
+            &cluster_group,
+            super::runtime::IMAGE,
+        )?
+    };
     let template_id = &compute["template"];
     let image_id = &compute["image"];
     let template_name = format!("eks-{group_id}");
@@ -181,12 +185,32 @@ pub(super) fn allocate(
     internal: &Value,
     node: &mut Value,
 ) -> Result<(), Error> {
-    let cluster_group = cluster(db, ctx, required(doc, "clusterName")?)?.0["resourcesVpcConfig"]["clusterSecurityGroupId"].clone();
     let launch_tags = scaling_group(db, ctx, internal)?
         .map(|(group, _)| group["Tags"].clone())
-        .unwrap_or(Value::Null);
+        .unwrap_or(json!([]));
+    if internal["computeOwner"] == "remote" {
+        if node.get("computeRequest").is_none() {
+            node["computeOwner"] = internal["id"].clone();
+            node["computeRequest"] = json!({"ordinal":node["ordinal"],"tags":launch_tags.as_array().into_iter().flatten().map(|v|json!({"Key":v["Key"],"Value":v["Value"],"PropagateAtLaunch":v["PropagateAtLaunch"]})).collect::<Vec<_>>()});
+        }
+        return Ok(());
+    }
+    let cluster_group = cluster(db, ctx, required(doc, "clusterName")?)?.0["resourcesVpcConfig"]["clusterSecurityGroupId"].clone();
     workers::allocate(db, ctx, doc, internal, node, &cluster_group, &launch_tags)
 }
+pub(super) fn instance(db: &Connection, ctx: &Context, node: &Value) -> Result<Value, Error> {
+    if let Some(owner) = node["computeOwner"].as_str() {
+        let raw:String=db.query_row("SELECT internal FROM eks_nodegroups WHERE account=?1 AND region=?2 AND json_extract(internal,'$.id')=?3",params![ctx.account,ctx.region,owner],|r|r.get(0))?;
+        let group: Value = serde_json::from_str(&raw)?;
+        let instance = &group["computeSnapshot"][required(node, "id")?]["instance"];
+        if instance["instanceId"].is_null() || instance["instanceId"] != node["instanceId"] {
+            return Err(Error::internal("Independent worker snapshot is missing"));
+        }
+        return Ok(instance.clone());
+    }
+    workers::instance(db, ctx, node)
+}
+
 pub(super) fn members(
     db: &Connection,
     ctx: &Context,
@@ -212,6 +236,9 @@ pub(super) fn members(
     let mut members = vec![];
     for raw in rows {
         let node: Value = serde_json::from_str(&raw)?;
+        if node.get("instanceId").is_none() {
+            continue;
+        }
         let instance = instance(db, ctx, &node)?;
         let previous = old.iter().find(|m| m["InstanceId"] == node["instanceId"]);
         let member = json!({"InstanceId":node["instanceId"],"InstanceType":instance["instanceType"],"AvailabilityZone":instance["placement"]["availabilityZone"],"LifecycleState":if node["state"]=="DELETING"{"Terminating"}else if node["state"]=="ACTIVE"{"InService"}else{"Pending"},"HealthStatus":previous.map(|p|p["HealthStatus"].clone()).unwrap_or(json!("Healthy")),"ProtectedFromScaleIn":previous.map(|p|p["ProtectedFromScaleIn"].clone()).unwrap_or(asg["NewInstancesProtectedFromScaleIn"].clone()),"LaunchTemplate":asg["LaunchTemplate"]});
@@ -274,6 +301,16 @@ pub(super) fn delete_group(
             return Ok(false);
         }
     }
-    workers::delete_group(db, ctx, internal)?;
+    if internal["computeOwner"] == "remote" {
+        if internal["computeReleased"] != true {
+            return Ok(false);
+        }
+        db.execute(
+            "DELETE FROM eks_compute_owners WHERE id=?1",
+            [internal["id"].as_str()],
+        )?;
+    } else {
+        workers::delete_group(db, ctx, internal)?;
+    }
     Ok(true)
 }

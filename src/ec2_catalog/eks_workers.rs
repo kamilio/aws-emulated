@@ -7,6 +7,9 @@ use crate::{Context, Error};
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 
+pub const IMAGE: &str =
+    "rancher/k3s@sha256:10464930d9bad0c06aef9830e84cd4019c24ed44d5eab594efb7416119097248";
+
 fn invalid(message: &str) -> Error {
     Error::new("InvalidParameterException", message)
 }
@@ -191,7 +194,7 @@ pub fn begin_restart(
     request: &str,
     started: &str,
 ) -> Result<bool, Error> {
-    let saved = db.execute("UPDATE ec2_resources SET attributes=json_set(attributes,'$.restartStartedAt',?1) WHERE account=?2 AND region=?3 AND kind='instance' AND id=?4 AND json_extract(attributes,'$.restartRequested')=?5",params![started,ctx.account,ctx.region,node["instanceId"].as_str(),request])?;
+    let saved = db.execute("UPDATE ec2_resources SET attributes=json_set(attributes,'$.restartStartedAt',?1) WHERE account=?2 AND region=?3 AND kind='instance' AND id=?4 AND json_extract(attributes,'$.restartRequested')=?5 AND (json_extract(attributes,'$.restartStartedAt') IS NULL OR json_extract(attributes,'$.restartStartedAt')=?1)",params![started,ctx.account,ctx.region,node["instanceId"].as_str(),request])?;
     Ok(saved != 0)
 }
 pub fn finish_restart(

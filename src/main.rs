@@ -1654,7 +1654,7 @@ async fn dispatch(
     }
     #[cfg(feature = "eks")]
     if aws_mock::eks::is_request(&uri, &headers)
-        && headers.get("x-amz-target").and_then(|v| v.to_str().ok()) != Some("AwsEmulatedEks.GetSigningKeys")
+        && !matches!(headers.get("x-amz-target").and_then(|v| v.to_str().ok()), Some("AwsEmulatedEks.GetSigningKeys" | "AwsEmulatedEks.GetWorkerConsole"))
     {
         return aws_mock::eks::http(&app.clusters, &context, &method, &uri, &headers, body).await;
     }
@@ -1887,6 +1887,8 @@ async fn dispatch(
         #[cfg(feature = "cognito")]
         "AwsEmulatedCognito" if request.action == "GetSigningKeys" => aws_mock::cognito::signing_keys(&app.store, &request.input),
         #[cfg(feature = "eks")]
+        "AwsEmulatedEks" if request.action == "GetWorkerConsole" => app.clusters.service_worker_console(&context,&request.input).await,
+        #[cfg(feature = "eks")]
         "AwsEmulatedEks" if request.action == "GetSigningKeys" => aws_mock::eks::signing_keys(&app.store, &request.input),
         #[cfg(feature = "iam")]
         "AwsEmulatedIam" if request.action == "GetWebIdentityProvider" => aws_mock::iam::web_identity_provider(&app.store, &context, &request.input),
@@ -1950,6 +1952,11 @@ async fn dispatch(
         "AwsEmulatedElbv2" if matches!(request.action.as_str(), "AcquireEcsTargets" | "GetEcsTargets" | "ReleaseEcsTargets" | "RegisterEcsTaskTargets" | "GetEcsTaskTargets" | "ReleaseEcsTaskTargets") => elbv2::ecs::handle(&app, &context, &request.action, &request.input),
         #[cfg(feature = "elbv2")]
         "AwsEmulatedElbv2" if request.action == "GetGatewayListener" => aws_mock::elbv2_catalog::gateway_listener_discovered(&app.store, &context, &request.input, app.services.as_ref()).await,
+        #[cfg(feature = "ec2")]
+        "AwsEmulatedEc2" if matches!(request.action.as_str(), "AcquireEksCompute" | "ReleaseEksCompute" | "ReadEksCompute" | "AllocateEksWorker" | "ReleaseEksWorker" | "ReadEksWorker" | "CheckpointEksWorker") => {
+            let _operation = app.store.ec2_operations.lock().await;
+            aws_mock::ec2_catalog::eks_compute::handle(&app.store, &context, &request.action, &request.input)
+        },
         #[cfg(feature = "ec2")]
         "AwsEmulatedEc2" if matches!(request.action.as_str(), "AcquireEksNetwork" | "EnsureEksNetwork" | "ReleaseEksNetwork") => {
             let _operation = app.store.ec2_operations.lock().await;

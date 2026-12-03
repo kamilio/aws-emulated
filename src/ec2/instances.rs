@@ -527,19 +527,23 @@ pub async fn handle(
     action: &str,
     input: &Value,
 ) -> Result<Value, Error> {
-    #[cfg(feature = "eks")]
     if action == "GetConsoleOutput" {
         let id = required(input, "InstanceId")?;
-        let owned = {
-            let db = app.store.lock()?;
-            load(&db, ctx, "instance", id)?;
-            attributes(&db, ctx, id)?["runtime"] == "eks"
+        let (instance,attrs) = {
+            let db=app.store.lock()?;
+            (load(&db,ctx,"instance",id)?,attributes(&db,ctx,id)?)
         };
-        if owned {
-            let content = app.clusters.worker_console(ctx, id).await?;
-            return Ok(
-                json!({"instanceId":id,"timestamp":chrono::Utc::now().to_rfc3339(),"output":base64::engine::general_purpose::STANDARD.encode(content)}),
-            );
+        if attrs["runtime"] == "eks" && attrs["eksOwner"] == "remote" {
+            let output=if instance["instanceState"]["name"]=="terminated" { json!("") } else {
+                app.services.as_ref().ok_or_else(||Error::new("ServiceDisabled","Restore discovery for the EKS worker runtime"))?
+                    .json(ctx,"eks","AwsEmulatedEks.GetWorkerConsole",&json!({"owner":attrs["groupId"],"node":attrs["nodeId"],"instanceId":id})).await?["output"].clone()
+            };
+            return Ok(json!({"instanceId":id,"timestamp":chrono::Utc::now().to_rfc3339(),"output":output}));
+        }
+        #[cfg(feature = "eks")]
+        if attrs["runtime"] == "eks" {
+            let content=app.clusters.worker_console(ctx,id).await?;
+            return Ok(json!({"instanceId":id,"timestamp":chrono::Utc::now().to_rfc3339(),"output":base64::engine::general_purpose::STANDARD.encode(content)}));
         }
     }
     match action {
@@ -1026,7 +1030,8 @@ async fn transition(
             .collect::<Result<Vec<_>, Error>>()?
     };
     for (instance, attrs) in &instances {
-        if attrs["runtime"] == "eks" && !cfg!(feature = "eks") {
+        if attrs["runtime"] == "eks" && !cfg!(feature = "eks")
+            && !aws_mock::ec2_catalog::eks_compute::owns(&*app.store.lock()?,ctx,text(instance,"instanceId"))? {
             return Err(Error::unsupported("EKS worker runtime is not enabled"));
         }
         if attrs["runtime"] == "eks"

@@ -16,20 +16,12 @@ impl Clusters {
     pub async fn worker_console(&self, ctx: &Context, instance_id: &str) -> Result<Vec<u8>, Error> {
         let (cluster, group, node) = {
             let db = self.store.lock()?;
-            let attrs = crate::ec2_catalog::instance_attributes(&db, ctx, instance_id)?;
-            if crate::ec2_catalog::load(&db, ctx, "instance", instance_id)?["instanceState"]["name"]
-                == "terminated"
-            {
+            let row:Option<(String,String,String)>=db.query_row("SELECT cluster,nodegroup,document FROM eks_nodegroup_nodes WHERE account=?1 AND region=?2 AND json_extract(document,'$.instanceId')=?3",params![ctx.account,ctx.region,instance_id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
+            let Some((cluster_name, group_name, raw)) = row else {
                 return Ok(vec![]);
-            }
-            let (_, cluster) = super::super::cluster(&db, ctx, required(&attrs, "cluster")?)?;
-            let (_, group) = nodegroups::load(
-                &db,
-                ctx,
-                required(&attrs, "cluster")?,
-                required(&attrs, "nodegroup")?,
-            )?;
-            let raw: String = db.query_row("SELECT document FROM eks_nodegroup_nodes WHERE account=?1 AND region=?2 AND cluster=?3 AND nodegroup=?4 AND id=?5",params![ctx.account,ctx.region,attrs["cluster"].as_str(),attrs["nodegroup"].as_str(),attrs["nodeId"].as_str()],|r|r.get(0))?;
+            };
+            let (_, cluster) = super::super::cluster(&db, ctx, &cluster_name)?;
+            let (_, group) = nodegroups::load(&db, ctx, &cluster_name, &group_name)?;
             (cluster, group, serde_json::from_str::<Value>(&raw)?)
         };
         let name = self.worker_name(&cluster, &node);
@@ -60,6 +52,94 @@ impl Clusters {
             bytes.drain(..bytes.len() - 65536);
         }
         Ok(bytes)
+    }
+    pub async fn service_worker_console(
+        &self,
+        ctx: &Context,
+        input: &Value,
+    ) -> Result<Value, Error> {
+        let id = required(input, "instanceId")?;
+        let owner = required(input, "owner")?;
+        let node = required(input, "node")?;
+        let owned:bool=self.store.lock()?.query_row("SELECT EXISTS(SELECT 1 FROM eks_nodegroup_nodes n JOIN eks_nodegroups g ON n.account=g.account AND n.region=g.region AND n.cluster=g.cluster AND n.nodegroup=g.name WHERE n.account=?1 AND n.region=?2 AND n.id=?3 AND json_extract(n.document,'$.instanceId')=?4 AND json_extract(n.document,'$.computeOwner')=?5 AND json_extract(g.internal,'$.id')=?5 AND json_extract(g.internal,'$.computeOwner')='remote')",params![ctx.account,ctx.region,node,id,owner],|r|r.get(0))?;
+        if !owned {
+            return Err(Error::new(
+                "ResourceNotFoundException",
+                "Independent worker is not owned here",
+            ));
+        }
+        Ok(
+            json!({"output":base64::engine::general_purpose::STANDARD.encode(self.worker_console(ctx,id).await?)}),
+        )
+    }
+    async fn worker_state(&self, ctx: &Context, node: &Value) -> Result<(Value, Value), Error> {
+        if node.get("computeOwner").is_some() {
+            #[cfg(feature = "discovery")]
+            {
+                let state = super::super::compute_remote::worker(
+                    ctx,
+                    node,
+                    "ReadEksWorker",
+                    json!({}),
+                    self.services.as_ref(),
+                )
+                .await?;
+                if state["instance"]["instanceId"] != node["instanceId"]
+                    || state["attributes"]["nodeId"] != node["id"]
+                    || state["attributes"]["groupId"] != node["computeOwner"]
+                {
+                    return Err(Error::internal("Independent worker state mismatch"));
+                }
+                return Ok((state["instance"].clone(), state["attributes"].clone()));
+            }
+            #[cfg(not(feature = "discovery"))]
+            return Err(Error::new(
+                "ServiceDisabled",
+                "Restore discovery for the managed EC2 owner",
+            ));
+        }
+        let db = self.store.lock()?;
+        Ok((
+            compute::instance(&db, ctx, node)?,
+            crate::ec2_catalog::instance_attributes(&db, ctx, required(node, "instanceId")?)?,
+        ))
+    }
+    async fn worker_checkpoint(
+        &self,
+        ctx: &Context,
+        node: &Value,
+        operation: &str,
+        restart: &str,
+        started: &str,
+    ) -> Result<bool, Error> {
+        if node.get("computeOwner").is_some() {
+            #[cfg(feature = "discovery")]
+            {
+                let result = super::super::compute_remote::worker(
+                    ctx,
+                    node,
+                    "CheckpointEksWorker",
+                    json!({"operation":operation,"restart":restart,"started":started}),
+                    self.services.as_ref(),
+                )
+                .await?;
+                return Ok(result["applied"] == true);
+            }
+            #[cfg(not(feature = "discovery"))]
+            return Err(Error::new(
+                "ServiceDisabled",
+                "Restore discovery for the managed EC2 owner",
+            ));
+        }
+        let db = self.store.lock()?;
+        match operation {
+            "ready" => eks_workers::ready(&db, ctx, node)?,
+            "stopped" => eks_workers::stopped(&db, ctx, node)?,
+            "begin_restart" => return eks_workers::begin_restart(&db, ctx, node, restart, started),
+            "finish_restart" => eks_workers::finish_restart(&db, ctx, node, restart)?,
+            _ => return Err(Error::internal("Invalid worker checkpoint")),
+        }
+        Ok(true)
     }
     async fn worker_object(
         &self,
@@ -105,13 +185,23 @@ impl Clusters {
         api: &reqwest::Client,
         server: &str,
     ) -> Result<bool, Error> {
-        let (instance, attrs) = {
-            let db = self.store.lock()?;
-            (
-                compute::instance(&db, ctx, node)?,
-                crate::ec2_catalog::instance_attributes(&db, ctx, required(node, "instanceId")?)?,
+        #[cfg(feature = "discovery")]
+        let allocated = if node.get("computeOwner").is_some() && node.get("instanceId").is_none() {
+            Some(
+                super::super::compute_remote::allocate(
+                    &self.store,
+                    ctx,
+                    node,
+                    self.services.as_ref(),
+                )
+                .await?,
             )
+        } else {
+            None
         };
+        #[cfg(feature = "discovery")]
+        let node = allocated.as_ref().unwrap_or(node);
+        let (instance, attrs) = self.worker_state(ctx, node).await?;
         let container = self.worker_name(cluster, node);
         match instance["instanceState"]["name"].as_str() {
             Some("stopping" | "stopped") => {
@@ -126,7 +216,7 @@ impl Clusters {
                         self.command(&["stop", "--time", "10", &container]).await?;
                     }
                 }
-                eks_workers::stopped(&*self.store.lock()?, ctx, node)?;
+                self.worker_checkpoint(ctx, node, "stopped", "", "").await?;
                 return Ok(false);
             }
             Some("shutting-down" | "terminated") => return Ok(false),
@@ -142,13 +232,9 @@ impl Clusters {
                 let started = required(&native["State"], "StartedAt")?;
                 let baseline = attrs["restartStartedAt"].as_str().unwrap_or(started);
                 if attrs["restartStartedAt"].is_null() {
-                    let saved = eks_workers::begin_restart(
-                        &*self.store.lock()?,
-                        ctx,
-                        node,
-                        request,
-                        started,
-                    )?;
+                    let saved = self
+                        .worker_checkpoint(ctx, node, "begin_restart", request, started)
+                        .await?;
                     if !saved {
                         return Ok(false);
                     }
@@ -161,7 +247,8 @@ impl Clusters {
                         .await?;
                 }
             }
-            eks_workers::finish_restart(&*self.store.lock()?, ctx, node, request)?;
+            self.worker_checkpoint(ctx, node, "finish_restart", request, "")
+                .await?;
         }
 
         let volume = format!("{container}-data");
@@ -372,7 +459,7 @@ impl Clusters {
             self.store.lock()?.execute("UPDATE eks_nodegroup_nodes SET document=json_set(document,'$.state','ACTIVE','$.appliedGeneration',?1,'$.appliedLabels',json(?2),'$.appliedTaints',json(?3),'$.kubernetesUid',?4) WHERE account=?5 AND region=?6 AND cluster=?7 AND nodegroup=?8 AND id=?9 AND json_extract(document,'$.state')!='DELETING'",params![generation,Value::Object(managed).to_string(),json!(taints).to_string(),current["metadata"]["uid"].as_str(),ctx.account,ctx.region,doc["clusterName"].as_str(),doc["nodegroupName"].as_str(),node["id"].as_str()])?;
         }
         if node.get("instanceId").is_some() {
-            compute::ready(&*self.store.lock()?, ctx, node)?;
+            self.worker_checkpoint(ctx, node, "ready", "", "").await?;
         }
         Ok(true)
     }
@@ -681,7 +768,7 @@ impl Clusters {
                 let db = self.store.lock()?;
                 nodegroups::load(&db, ctx, cluster_name, group_name)?.1
             };
-            if internal["scalingOwner"] == "remote" {
+            if internal["scalingOwner"] == "remote" || internal["computeOwner"] == "remote" {
                 return Err(Error::new(
                     "ServiceDisabled",
                     "Restore discovery to reconcile the managed Auto Scaling owner",
@@ -816,6 +903,19 @@ impl Clusters {
         }
         for (document, _) in rows {
             let snapshot: Value = serde_json::from_str(&document)?;
+            #[cfg(feature = "discovery")]
+            if let Err(error) = super::super::compute_remote::refresh(
+                &self.store,
+                ctx,
+                cluster_name,
+                required(&snapshot, "nodegroupName")?,
+                self.services.as_ref(),
+            )
+            .await
+            {
+                tracing::warn!(%error,"EKS compute state will retry");
+                continue;
+            }
             let plan = match self
                 .scaling_change(
                     ctx,
@@ -852,9 +952,25 @@ impl Clusters {
                 };
                 match result {
                     Ok(true) if node["state"] == "DELETING" => {
+                        if node.get("computeOwner").is_some() {
+                            #[cfg(feature = "discovery")]
+                            super::super::compute_remote::worker(
+                                ctx,
+                                node,
+                                "ReleaseEksWorker",
+                                json!({}),
+                                self.services.as_ref(),
+                            )
+                            .await?;
+                            #[cfg(not(feature = "discovery"))]
+                            return Err(Error::new(
+                                "ServiceDisabled",
+                                "Restore discovery for the managed EC2 owner",
+                            ));
+                        }
                         let mut db = self.store.lock()?;
                         let tx = db.transaction()?;
-                        if node.get("instanceId").is_some() {
+                        if node.get("instanceId").is_some() && node.get("computeOwner").is_none() {
                             compute::terminate(&tx, ctx, node)?;
                         }
                         tx.execute("DELETE FROM eks_nodegroup_nodes WHERE account=?1 AND region=?2 AND cluster=?3 AND nodegroup=?4 AND id=?5 AND json_extract(document,'$.state')='DELETING'",params![ctx.account,ctx.region,cluster_name,group_name,node["id"].as_str()])?;

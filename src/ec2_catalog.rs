@@ -2,6 +2,8 @@
 pub mod ipv6;
 pub mod eks;
 pub mod eks_workers;
+#[cfg(feature = "ec2")]
+pub mod eks_compute;
 pub mod types;
 use crate::{Context, Error};
 use ipnet::Ipv4Net;
@@ -480,6 +482,10 @@ pub fn check_eks_dependency(
     field: &str,
     id: &str,
 ) -> Result<(), Error> {
+    let workers: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='ec2_eks_compute')", [], |r|r.get(0))?;
+    if workers && db.query_row("SELECT EXISTS(SELECT 1 FROM ec2_eks_compute WHERE account=?1 AND region=?2 AND released=0 AND ((?3='subnetIds' AND EXISTS(SELECT 1 FROM json_each(request,'$.subnets') WHERE value=?4)) OR (?3='securityGroupIds' AND json_extract(response,'$.clusterGroup')=?4)))",params![ctx.account,ctx.region,field,id],|r|r.get::<_,bool>(0))? {
+        return Err(Error::new("DependencyViolation", "An independent EKS worker group uses this resource"));
+    }
     let remote: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='ec2_eks_networks')", [], |r| r.get(0))?;
     if remote && db.query_row("SELECT EXISTS(SELECT 1 FROM ec2_eks_networks,json_each(response,?3) WHERE account=?1 AND region=?2 AND released=0 AND json_each.value=?4)",params![ctx.account,ctx.region,format!("$.config.{field}"),id],|r|r.get::<_,bool>(0))? {
         return Err(Error::new("DependencyViolation", "An independent EKS cluster uses this resource"));

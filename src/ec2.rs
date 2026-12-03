@@ -115,7 +115,7 @@ fn protect_managed(app: &App, ctx: &Context, action: &str, input: &Value) -> Res
             "SELECT EXISTS(SELECT 1 FROM ec2_resources WHERE account=?1 AND region=?2 AND json_extract(attributes,'$.runtime')='eks' AND (id=?3 OR json_extract(document,'$.launchTemplateName')=?3 OR json_extract(document,'$.attachment.attachmentId')=?3))",
             params![ctx.account,input["SourceRegion"].as_str().unwrap_or(&ctx.region),value],|r|r.get(0))?;
         if owned {
-            if cfg!(feature = "eks")
+            if (cfg!(feature = "eks") || aws_mock::ec2_catalog::eks_compute::owns(&db,ctx,value)?)
                 && matches!(
                     action,
                     "StartInstances" | "StopInstances" | "RebootInstances" | "TerminateInstances"

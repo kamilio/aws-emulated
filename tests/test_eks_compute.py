@@ -12,10 +12,11 @@ def test_managed_compute_lifecycle_and_ownership(runtime, emulator, tmp_path):
     lifecycle(runtime, emulator, tmp_path)
 
 
-def lifecycle(runtime, emulator, tmp_path, scaling=None):
+def lifecycle(runtime, emulator, tmp_path, scaling=None, ec2_endpoint=None, ec2_database=None):
     process, endpoint, database, owner = runtime
-    api, admin, server, request = setup(endpoint, tmp_path)
-    ec2 = client(endpoint, 'ec2')
+    api, admin, server, request = setup(endpoint, tmp_path, ec2_endpoint)
+    ec2 = client(ec2_endpoint or endpoint, 'ec2')
+    compute_database = ec2_database or database
     scaling = scaling or client(endpoint, 'autoscaling')
     api.create_nodegroup(**request)
     group = group_wait(api)
@@ -83,13 +84,13 @@ def lifecycle(runtime, emulator, tmp_path, scaling=None):
     group_wait(api)
     assert nodes(admin,server,'workers')[0]['metadata']['uid'] == node['metadata']['uid']
     old_start = json.loads(docker('inspect',native))[0]['State']['StartedAt']
-    with sqlite3.connect(database) as db:
+    with sqlite3.connect(compute_database) as db:
         db.execute("CREATE TRIGGER fail_worker_reboot BEFORE UPDATE OF attributes ON ec2_resources WHEN json_extract(OLD.attributes,'$.restartRequested') IS NOT NULL AND json_extract(NEW.attributes,'$.restartRequested') IS NULL BEGIN SELECT RAISE(FAIL,'injected reboot completion failure'); END")
     ec2.reboot_instances(InstanceIds=[first])
     restarted = eventually(lambda: (info := json.loads(docker('inspect',native))[0])['State']['StartedAt'] != old_start and info['State']['StartedAt'])
     time.sleep(5)
     assert json.loads(docker('inspect',native))[0]['State']['StartedAt'] == restarted
-    with sqlite3.connect(database) as db: db.execute('DROP TRIGGER fail_worker_reboot')
+    with sqlite3.connect(compute_database) as db: db.execute('DROP TRIGGER fail_worker_reboot')
     group_wait(api)
     assert nodes(admin,server,'workers')[0]['metadata']['uid'] == node['metadata']['uid']
     pod_wait(admin,server,'app')
@@ -110,12 +111,12 @@ def lifecycle(runtime, emulator, tmp_path, scaling=None):
     assert eventually(lambda: capacity(1))['Instances'][0]['InstanceId'] == first
     assert instance(second)['State']['Name'] == 'terminated'
     # A termination completion checkpoint failure must be retried without leaks.
-    with sqlite3.connect(database) as db:
+    with sqlite3.connect(compute_database) as db:
         db.execute("CREATE TRIGGER fail_worker_termination BEFORE UPDATE OF document ON ec2_resources WHEN NEW.kind='instance' AND json_extract(NEW.document,'$.instanceState.name')='terminated' BEGIN SELECT RAISE(FAIL,'injected worker termination failure'); END")
     ec2.terminate_instances(InstanceIds=[first])
     eventually(lambda: not docker('ps','-aq','--filter','name=^/'+native+'$').strip())
     assert instance(first)['State']['Name'] == 'shutting-down'
-    with sqlite3.connect(database) as db: db.execute('DROP TRIGGER fail_worker_termination')
+    with sqlite3.connect(compute_database) as db: db.execute('DROP TRIGGER fail_worker_termination')
     replacement = eventually(lambda: capacity(1))['Instances'][0]['InstanceId']
     assert replacement != first
     assert instance(first)['State']['Name'] == 'terminated'

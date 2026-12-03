@@ -17,8 +17,7 @@ use tokio::{
 mod admission;
 mod nodes;
 
-pub(super) const IMAGE: &str =
-    "rancher/k3s@sha256:10464930d9bad0c06aef9830e84cd4019c24ed44d5eab594efb7416119097248";
+pub(super) use crate::ec2_catalog::eks_workers::IMAGE;
 const SOCAT: &str =
     "alpine/socat@sha256:beb4a68d9e4fe6b0f21ea774a0fde6c31f580dde6368939ed70100c5385b015e";
 
@@ -566,6 +565,8 @@ impl Clusters {
             let _change = self.store.eks_scaling.lock().await;
             super::scaling::recover(&self.store,self.services.as_ref()).await?;
         }
+        #[cfg(feature = "discovery")]
+        super::compute_remote::cleanup(&self.store, self.services.as_ref()).await?;
         #[cfg(feature = "discovery")]
         super::network::cleanup(&self.store, self.services.as_ref()).await?;
         let rows = {

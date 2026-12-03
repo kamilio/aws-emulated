@@ -270,11 +270,18 @@ pub(super) fn handle(
             Err(e) => return Err(e),
         }
         let local: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='autoscaling_groups')", [], |r| r.get(0))?;
-        if cluster_internal.get("networkOwner").is_some() || !security::local(db)? {
-            return Err(Error::unsupported("Managed EKS workers require colocated EC2"));
+        let remote = cluster_internal.get("networkOwner").is_some() || !security::local(db)?;
+        if remote && prepared.is_none_or(|v| v["computeOwner"] != "remote") {
+            return Err(Error::new(
+                "ServiceDisabled",
+                "Managed EKS workers require local EC2 or discovery",
+            ));
         }
         if !local && prepared.is_none_or(|v| v["scalingOwner"] != "remote") {
-            return Err(Error::new("ServiceDisabled", "Managed EKS workers require local Auto Scaling or discovery"));
+            return Err(Error::new(
+                "ServiceDisabled",
+                "Managed EKS workers require local Auto Scaling or discovery",
+            ));
         }
         let role = required(input, "nodeRole")?;
         if !role.starts_with(&format!(
@@ -287,13 +294,20 @@ pub(super) fn handle(
         access::identity(db, ctx, role)?;
         let subnets = strings(&input["subnets"], 1, 16)?;
         let mut zones = vec![];
-        for id in &subnets {
-            let subnet = crate::ec2_catalog::load(db, ctx, "subnet", id)
-                .map_err(|_| invalid("Node group subnet does not exist"))?;
-            if subnet["vpcId"] != cluster["resourcesVpcConfig"]["vpcId"] {
-                return Err(invalid("Node group subnets must be in the cluster VPC"));
+        if remote {
+            zones = serde_json::from_value(prepared.expect("prepared")["zones"].clone())?;
+            if zones.len() != subnets.len() {
+                return Err(Error::internal("Invalid EC2 worker zones"));
             }
-            zones.push(required(&subnet, "availabilityZone")?.to_owned());
+        } else {
+            for id in &subnets {
+                let subnet = crate::ec2_catalog::load(db, ctx, "subnet", id)
+                    .map_err(|_| invalid("Node group subnet does not exist"))?;
+                if subnet["vpcId"] != cluster["resourcesVpcConfig"]["vpcId"] {
+                    return Err(invalid("Node group subnets must be in the cluster VPC"));
+                }
+                zones.push(required(&subnet, "availabilityZone")?.to_owned());
+            }
         }
         let version = input
             .get("version")
@@ -348,7 +362,11 @@ pub(super) fn handle(
             None,
         )?;
         let config = update_config(&input.get("updateConfig").cloned().unwrap_or(json!({})))?;
-        let uuid = uuid::Uuid::new_v4().simple().to_string();
+        let uuid = if remote {
+            required(prepared.expect("prepared"), "id")?.to_owned()
+        } else {
+            uuid::Uuid::new_v4().simple().to_string()
+        };
         let arn = format!(
             "arn:{}:eks:{}:{}:nodegroup/{cluster_name}/{group_name}/{uuid}",
             ctx.partition(),
@@ -361,7 +379,14 @@ pub(super) fn handle(
             doc["nodeRepairConfig"] = value.clone();
         }
         let mut internal = json!({"id":uuid,"generation":1,"nextOrdinal":0,"zones":zones,"token":input["clientRequestToken"],"request":request,"deadline":now()+600.0});
-        if !local { internal["scalingOwner"] = json!("remote"); }
+        if !local {
+            internal["scalingOwner"] = json!("remote");
+        }
+        if remote {
+            internal["computeOwner"] = json!("remote");
+            internal["computeResources"] = prepared.expect("prepared")["compute"].clone();
+            internal["computeSnapshot"] = json!({});
+        }
         db.execute("INSERT INTO eks_nodegroups(account,region,cluster,name,document,internal) VALUES(?1,?2,?3,?4,?5,?6)",params![ctx.account,ctx.region,cluster_name,group_name,doc.to_string(),internal.to_string()])?;
         db.execute("UPDATE eks_clusters SET internal=json_set(internal,'$.managedCompute',json('true')) WHERE account=?1 AND region=?2 AND name=?3",params![ctx.account,ctx.region,cluster_name])?;
         return Ok(json!({"nodegroup":doc}));
@@ -403,8 +428,13 @@ pub(super) fn handle(
             )
         }
         "UpdateNodegroupConfig" => {
-            if internal["scalingOwner"] == "remote" && prepared.is_none_or(|v| v["scalingOwner"] != "remote") {
-                return Err(Error::new("ServiceDisabled", "Use discovery to update the managed Auto Scaling owner"));
+            if internal["scalingOwner"] == "remote"
+                && prepared.is_none_or(|v| v["scalingOwner"] != "remote")
+            {
+                return Err(Error::new(
+                    "ServiceDisabled",
+                    "Use discovery to update the managed Auto Scaling owner",
+                ));
             }
 
             fields(

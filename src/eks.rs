@@ -18,6 +18,8 @@ pub use discovered::handle as handle_discovered;
 mod auth;
 mod compute;
 #[cfg(feature = "discovery")]
+mod compute_remote;
+#[cfg(feature = "discovery")]
 mod network;
 #[cfg(feature = "discovery")]
 mod scaling;

@@ -36,9 +36,9 @@ def group_wait(api, name='workers', status='ACTIVE', timeout=240):
     return eventually(check, timeout)
 
 
-def setup(endpoint, tmp_path):
+def setup(endpoint, tmp_path, ec2_endpoint=None):
     api = client(endpoint)
-    request = network(endpoint)
+    request = network(ec2_endpoint or endpoint)
     api.create_cluster(**request)
     wait(api, 'ACTIVE')
     admin, server = kubernetes(endpoint, tmp_path)
