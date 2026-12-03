@@ -16,6 +16,8 @@ use tokio::{
 
 #[cfg(all(feature = "secretsmanager", feature = "kms"))]
 mod credentials;
+#[cfg(feature = "discovery")]
+mod remote_credentials;
 
 mod logging;
 mod pglite;
@@ -109,6 +111,14 @@ impl Databases {
                 identity: None,
                 access_key: String::new(),
             };
+            if document["Local"]["DisableManagedSecret"] != true {
+                let path = self.directory(&document)?.join("unmanaged-password.sql");
+                match fs::remove_file(path) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(runtime_error(error)),
+                }
+            }
             if document["DBInstanceStatus"] == "deleting" {
                 if let Err(error) = self
                     .complete_deletion(store, &ctx, &mut live, &mut document)
@@ -119,7 +129,9 @@ impl Databases {
                 continue;
             }
             #[cfg(all(feature = "secretsmanager", feature = "kms"))]
-            if let Some(arn) = document["MasterUserSecret"]["SecretArn"].as_str() {
+            if document["Local"].get("SecretToken").is_none()
+                && let Some(arn) = document["MasterUserSecret"]["SecretArn"].as_str()
+            {
                 crate::secretsmanager::schedule_rds_rotation(&*store.lock()?, &ctx, arn)?;
             }
             if document["DBInstanceStatus"] == "stopping" {
@@ -132,6 +144,7 @@ impl Databases {
             ) || (document["DBInstanceStatus"] == "failed"
                 && document["Local"]["Initialized"] == true)
             {
+                let creating = document["DBInstanceStatus"] == "creating";
                 if let Err(error) = self.start(&mut live, &document).await {
                     if document["DBInstanceStatus"] == "creating" {
                         tracing::warn!(%error, "Interrupted PostgreSQL creation could not be recovered");
@@ -142,9 +155,17 @@ impl Databases {
                     self.stop_children(&mut live).await;
                     return Err(error);
                 }
-                document["DBInstanceStatus"] = json!("available");
+                document["DBInstanceStatus"] = json!(if creating
+                    && document["Local"].get("SecretToken").is_some()
+                    && document["Local"].get("PendingSecretVersion").is_some()
+                {
+                    "creating"
+                } else {
+                    "available"
+                });
                 #[cfg(all(feature = "secretsmanager", feature = "kms"))]
-                if document["Local"].get("PendingSecretVersion").is_some()
+                if document["Local"].get("SecretToken").is_none()
+                    && document["Local"].get("PendingSecretVersion").is_some()
                     && let Err(error) = self.rotate_credentials(store, &ctx, &mut document).await
                 {
                     tracing::warn!(%error, "Pending RDS rotation will retry after startup");
@@ -160,6 +181,7 @@ impl Databases {
                 }
                 if document.get("MasterUserSecret").is_some()
                     && document["Local"].get("PendingSecretVersion").is_none()
+                    && document["Local"]["DisableManagedSecret"] != true
                 {
                     document["MasterUserSecret"]["SecretStatus"] = json!("active");
                 }
@@ -194,11 +216,21 @@ impl Databases {
             .expect("local instance")
             .remove("RestoreSnapshotId");
         #[cfg(all(feature = "secretsmanager", feature = "kms"))]
-        if document["Local"].get("PendingSecretVersion").is_some() {
+        if document["Local"].get("SecretToken").is_none()
+            && document["Local"].get("PendingSecretVersion").is_some()
+        {
             self.rotate_credentials(store, ctx, document).await?;
         }
-        if document.get("MasterUserSecret").is_some() {
+        if document.get("MasterUserSecret").is_some()
+            && document["Local"].get("PendingSecretVersion").is_none()
+            && document["Local"]["DisableManagedSecret"] != true
+        {
             document["MasterUserSecret"]["SecretStatus"] = json!("active");
+        }
+        if document["Local"].get("SecretToken").is_some()
+            && document["Local"].get("PendingSecretVersion").is_some()
+        {
+            document["DBInstanceStatus"] = json!("creating");
         }
         parameters::applied(document);
         save_instance(store, ctx, document)?;
@@ -683,7 +715,13 @@ pub async fn dispatch_discovered(
                 ));
             }
             let version = databases.version().await?;
-            let (mut document, sql) = {
+            #[cfg(feature = "discovery")]
+            let remote = text(input, "ManageMasterUserPassword") == Some("true")
+                && remote_credentials::selected(&*store.lock()?, services)?;
+            #[cfg(not(feature = "discovery"))]
+            let remote = false;
+            #[cfg_attr(not(feature = "discovery"), allow(unused_mut))]
+            let (mut document, mut sql) = {
                 let mut db = store.lock()?;
                 let tx = db.transaction()?;
                 let snapshot = if action == "RestoreDBInstanceFromDBSnapshot" {
@@ -699,19 +737,57 @@ pub async fn dispatch_discovered(
                     &version,
                     snapshot.as_ref(),
                     prepared.as_ref(),
+                    remote,
                 )?;
-                save(
-                    &tx,
-                    ctx,
-                    "db",
-                    required(&result.0, "DBInstanceIdentifier")?,
-                    &result.0,
-                )?;
-                #[cfg(feature = "iam")]
-                crate::iam::ensure_service_linked_role(&tx, ctx, "rds.amazonaws.com", None)?;
+                if remote {
+                    tx.execute(
+                        "INSERT INTO rds_credentials(token,account,region) VALUES(?1,?2,?3)",
+                        params![
+                            required(&result.0["Local"], "SecretToken")?,
+                            ctx.account,
+                            ctx.region
+                        ],
+                    )?;
+                } else {
+                    save(
+                        &tx,
+                        ctx,
+                        "db",
+                        required(&result.0, "DBInstanceIdentifier")?,
+                        &result.0,
+                    )?;
+                    #[cfg(feature = "iam")]
+                    crate::iam::ensure_service_linked_role(&tx, ctx, "rds.amazonaws.com", None)?;
+                }
                 tx.commit()?;
                 result
             };
+            #[cfg(feature = "discovery")]
+            if remote {
+                let password = remote_credentials::acquire(
+                    ctx,
+                    &mut document,
+                    text(input, "MasterUserSecretKmsKeyId"),
+                    services,
+                )
+                .await?;
+                if action == "CreateDBInstance" {
+                    sql = native_bootstrap(
+                        required(&document, "MasterUsername")?,
+                        text(&document, "DBName").unwrap_or("postgres"),
+                        &password,
+                    );
+                }
+                let mut db = store.lock()?;
+                let tx = db.transaction()?;
+                network::recheck(&tx, ctx, prepared.as_ref())?;
+                let name = required(&document, "DBInstanceIdentifier")?;
+                absent(&tx, ctx, "db", name)?;
+                save(&tx, ctx, "db", name, &document)?;
+                #[cfg(feature = "iam")]
+                crate::iam::ensure_service_linked_role(&tx, ctx, "rds.amazonaws.com", None)?;
+                tx.commit()?;
+            }
             if action == "RestoreDBInstanceFromDBSnapshot" {
                 return Ok(json!({"DBInstance":public(document)}));
             }
@@ -724,6 +800,12 @@ pub async fn dispatch_discovered(
             databases
                 .complete_creation(store, ctx, &mut live, &mut document)
                 .await?;
+            #[cfg(feature = "discovery")]
+            if remote {
+                databases
+                    .rotate_remote_credentials(store, ctx, &mut document, services)
+                    .await?;
+            }
             Ok(json!({"DBInstance":public(document)}))
         }
         "ModifyDBInstance" => {
@@ -836,6 +918,23 @@ pub async fn dispatch_discovered(
                 } else {
                     Some(master_password(input)?)
                 };
+                #[cfg(feature = "discovery")]
+                if document["Local"].get("SecretToken").is_some()
+                    || (enabled && remote_credentials::selected(&*store.lock()?, services)?)
+                {
+                    databases
+                        .change_remote_credentials(
+                            store,
+                            ctx,
+                            &mut document,
+                            enabled,
+                            password,
+                            text(input, "MasterUserSecretKmsKeyId"),
+                            services,
+                        )
+                        .await?;
+                    return Ok(json!({"DBInstance":public(document)}));
+                }
                 #[cfg(all(feature = "secretsmanager", feature = "kms"))]
                 {
                     databases
@@ -882,6 +981,13 @@ pub async fn dispatch_discovered(
                         "InvalidDBInstanceState",
                         "Password rotation requires an available instance",
                     ));
+                }
+                #[cfg(feature = "discovery")]
+                if document["Local"].get("SecretToken").is_some() {
+                    databases
+                        .rotate_remote_credentials(store, ctx, &mut document, services)
+                        .await?;
+                    return Ok(json!({"DBInstance":public(document)}));
                 }
                 #[cfg(all(feature = "secretsmanager", feature = "kms"))]
                 {
@@ -1064,6 +1170,7 @@ fn create(
     version: &str,
     snapshot: Option<&Value>,
     prepared: Option<&network::Prepared>,
+    remote: bool,
 ) -> Result<(Value, String), Error> {
     network::recheck(db, ctx, prepared)?;
     let name = name(input, "DBInstanceIdentifier")?;
@@ -1316,6 +1423,10 @@ fn create(
     if let Some(token) = prepared.and_then(|value| value.token.as_ref()) {
         document["Local"]["NetworkToken"] = json!(token);
     }
+    if remote {
+        document["Local"]["SecretToken"] = json!(uuid::Uuid::new_v4().to_string());
+        document["Local"]["PendingSecretVersion"] = json!(uuid::Uuid::new_v4().to_string());
+    }
     if let Some(snapshot) = snapshot {
         document["Local"]["RestoreSnapshotId"] = snapshot["Local"]["Id"].clone();
         if snapshot["Local"]["DBName"].as_str().is_none() {
@@ -1335,7 +1446,7 @@ fn create(
                 Err(error) => return Err(error),
             };
         }
-        if managed {
+        if managed && !remote {
             #[cfg(all(feature = "secretsmanager", feature = "kms"))]
             {
                 let (secret, pending) = crate::secretsmanager::prepare_rds_management(
@@ -1353,6 +1464,9 @@ fn create(
                 "RDS-managed credentials require the secretsmanager and kms features",
             ));
         }
+        return Ok((document, String::new()));
+    }
+    if remote {
         return Ok((document, String::new()));
     }
     let password = if managed {
@@ -1388,16 +1502,20 @@ fn create(
         );
         return Ok((document, sql));
     }
-    let sql = format!(
+    let sql = native_bootstrap(username, database, &password);
+    Ok((document, sql))
+}
+fn native_bootstrap(username: &str, database: &str, password: &str) -> String {
+    format!(
         "SELECT format('CREATE ROLE %I LOGIN CREATEDB CREATEROLE', {user}) WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname={user})\n\\gexec\nALTER ROLE {identifier} PASSWORD {password};\nSELECT format('CREATE DATABASE %I OWNER %I', {database}, {user}) WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname={database})\n\\gexec\nALTER DATABASE {db_identifier} OWNER TO {identifier};\n",
         user = quote(username),
         identifier = identifier(username),
         password = quote(&password),
         database = quote(database),
         db_identifier = identifier(database)
-    );
-    Ok((document, sql))
+    )
 }
+
 fn master_password(input: &Value) -> Result<&str, Error> {
     let password = required(input, "MasterUserPassword")?;
     if !(8..=128).contains(&password.len())
@@ -1423,7 +1541,9 @@ fn instance_name(ctx: &Context, value: &str) -> Result<String, Error> {
     }
 }
 fn delete_managed_secret(db: &Connection, ctx: &Context, document: &Value) -> Result<(), Error> {
-    if let Some(secret) = document["MasterUserSecret"]["SecretArn"].as_str() {
+    if document["Local"].get("SecretToken").is_none()
+        && let Some(secret) = document["MasterUserSecret"]["SecretArn"].as_str()
+    {
         // Cleanup also works after removing Secrets Manager and KMS from the build.
         db.execute("DELETE FROM secrets WHERE arn=?1 AND account=?2 AND region=?3 AND json_extract(document,'$.OwningService')='rds'", params![secret,ctx.account,ctx.region])?;
     }

@@ -12,10 +12,23 @@ pub async fn handle(
     input: &Value,
     services: Option<&Discovery>,
 ) -> Result<Value, Error> {
-    if cfg!(feature = "kms") || services.is_none() {
+    // RDS-owned bindings keep their KMS owner when modules are added or removed.
+    let remote_rds = {
+        let db = store.lock()?;
+        if action == "GetSecretValue" {
+            let secret = load(&db, ctx, required(input, "SecretId")?)?;
+            rds::key_source(&db, ctx, required(&secret, "ARN")?)? == Some(true)
+        } else if action == "BatchGetSecretValue" {
+            db.query_row("SELECT EXISTS(SELECT 1 FROM secret_rds_owners WHERE account=?1 AND region=?2 AND released=0 AND remote_kms=1)",params![ctx.account,ctx.region],|r|r.get::<_,bool>(0))?
+        } else {
+            false
+        }
+    };
+    if !remote_rds && (cfg!(feature = "kms") || services.is_none()) {
         return super::handle(store, ctx, action, input);
     }
-    let services = services.expect("discovery checked");
+    let services = services
+        .ok_or_else(|| Error::new("ServiceDisabled", "RDS-owned secret requires KMS discovery"))?;
     let mut result = match action {
         "CreateSecret" | "PutSecretValue" | "UpdateSecret" => {
             write(store, ctx, action, input, services)
@@ -99,11 +112,24 @@ async fn get(
     services: &Discovery,
 ) -> Result<Value, Error> {
     for _ in 0..3 {
-        let (secret, id, version) = {
+        let (secret, id, version, local) = {
             let db = store.lock()?;
-            select_value(&db, ctx, input)?
+            let (secret, id, version) = select_value(&db, ctx, input)?;
+            let source = rds::key_source(&db, ctx, required(&secret, "ARN")?)?;
+            let local = source == Some(false) || (source.is_none() && cfg!(feature = "kms"));
+            (secret, id, version, local)
         };
-        let value = read_value(ctx, required(&secret, "ARN")?, &id, &version, services).await?;
+        let value = if local {
+            super::read_value(
+                &*store.lock()?,
+                ctx,
+                required(&secret, "ARN")?,
+                &id,
+                &version,
+            )?
+        } else {
+            read_value(ctx, required(&secret, "ARN")?, &id, &version, services).await?
+        };
         let mut db = store.lock()?;
         let tx = db.transaction()?;
         let (mut current, selected_id, selected) = select_value(&tx, ctx, input)?;
@@ -126,7 +152,7 @@ async fn get(
     ))
 }
 
-async fn read_value(
+pub(super) async fn read_value(
     ctx: &Context,
     arn: &str,
     id: &str,
@@ -193,7 +219,11 @@ fn write_allowed(secret: &Value) -> Result<(), Error> {
     Ok(())
 }
 
-async fn resolve_key(ctx: &Context, id: &Value, services: &Discovery) -> Result<String, Error> {
+pub(super) async fn resolve_key(
+    ctx: &Context,
+    id: &Value,
+    services: &Discovery,
+) -> Result<String, Error> {
     let id = id
         .as_str()
         .ok_or_else(|| invalid("KmsKeyId must be a string"))?;
@@ -220,7 +250,7 @@ async fn resolve_key(ctx: &Context, id: &Value, services: &Discovery) -> Result<
     Ok(required(key, "Arn")?.to_owned())
 }
 
-async fn encrypted_value(
+pub(super) async fn encrypted_value(
     ctx: &Context,
     secret: &Value,
     id: &str,

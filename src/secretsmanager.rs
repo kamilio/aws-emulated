@@ -1,6 +1,10 @@
 //! Persistent local Secrets Manager values, versions, and staging labels.
 mod batch;
 #[cfg(feature = "discovery")]
+mod rds;
+#[cfg(feature = "discovery")]
+pub use rds::handle as handle_rds;
+#[cfg(feature = "discovery")]
 mod discovered;
 #[cfg(feature = "discovery")]
 pub use discovered::handle as handle_discovered;

@@ -401,6 +401,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if let Err(error) = app.databases.copy_pending(&app.store).await {
                     tracing::warn!(%error, "RDS snapshot copy reconciliation failed");
                 }
+                if let Err(error) = app.databases.reconcile_credentials(&app.store, app.services.as_ref()).await {
+                    tracing::warn!(%error, "RDS remote credential reconciliation will retry");
+                }
                 if let Err(error) = app.databases.cleanup_networks(&app.store, app.services.as_ref()).await {
                     tracing::warn!(%error, "RDS network cleanup will retry");
                 }
@@ -1906,6 +1909,8 @@ async fn dispatch(
             )
             .await
         }
+        #[cfg(feature = "secretsmanager")]
+        "AwsEmulatedSecretsManager" => secretsmanager::handle_rds(&app.store, &context, &request.action, &request.input, app.services.as_ref()).await,
         #[cfg(feature = "secretsmanager")]
         "secretsmanager" => {
             secretsmanager::handle_discovered(&app.store, &context, &request.action, &request.input, app.services.as_ref()).await

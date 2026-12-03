@@ -130,7 +130,7 @@ impl Databases {
         let _live = self.children.lock().await;
         let rows = {
             let db = store.lock()?;
-            let mut query = db.prepare("SELECT r.account,r.region,r.document FROM rds_resources r JOIN secrets s ON s.arn=json_extract(r.document,'$.MasterUserSecret.SecretArn') AND s.account=r.account AND s.region=r.region WHERE r.kind='db' AND json_extract(r.document,'$.DBInstanceStatus')='available' AND (json_extract(r.document,'$.Local.PendingSecretVersion') IS NOT NULL OR json_extract(s.document,'$.NextRotationDate')<=?1)")?;
+            let mut query = db.prepare("SELECT r.account,r.region,r.document FROM rds_resources r JOIN secrets s ON s.arn=json_extract(r.document,'$.MasterUserSecret.SecretArn') AND s.account=r.account AND s.region=r.region WHERE r.kind='db' AND json_extract(r.document,'$.Local.SecretToken') IS NULL AND json_extract(r.document,'$.DBInstanceStatus')='available' AND (json_extract(r.document,'$.Local.PendingSecretVersion') IS NOT NULL OR json_extract(s.document,'$.NextRotationDate')<=?1)")?;
             query
                 .query_map([chrono::Utc::now().timestamp() as f64], |r| {
                     Ok((
