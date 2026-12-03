@@ -349,7 +349,8 @@ async fn serve(
         .strip_prefix("/_cloudfront/")
         .map(|s| s.find('/').map(|i| &s[i..]).unwrap_or("/"))
         .unwrap_or(uri.path());
-    let normalized = normalize(raw);
+    let decoded = percent_encoding::percent_decode_str(raw).decode_utf8_lossy();
+    let normalized = normalize(&decoded);
     let behavior = items(&config["CacheBehaviors"])
         .iter()
         .find(|b| {

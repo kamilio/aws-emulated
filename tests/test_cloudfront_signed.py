@@ -169,6 +169,7 @@ def test_actual_signed_requests_rotation_and_restart(emulator, origin, kind, alg
     assert fetch(endpoint, dist, path)[0] == 403
     assert request({**values, 'Signature': 'invalid'})[0] == 403
     assert request({**values, 'Hash-Algorithm': 'MD5'})[0] == 403
+    assert request({**values, 'Expires': '0' + values['Expires']})[0] == 403
     assert request({**values, 'Key-Pair-Id': 'unknown'})[0] == 403
     assert len(seen) == before
     process.kill(); process.wait(timeout=10); emulator()
@@ -269,3 +270,37 @@ def test_legacy_dangling_group_remains_readable_and_repairable(emulator, origin)
     current['DistributionConfig']['DefaultCacheBehavior']['TrustedKeyGroups'] = {'Enabled': False, 'Quantity': 0}
     api.update_distribution(Id=dist,IfMatch=current['ETag'],DistributionConfig=current['DistributionConfig'])
     assert fetch(endpoint,dist,'/private')[0] == 200
+
+
+def test_encoded_paths_cannot_bypass_private_behavior(emulator, origin):
+    _, endpoint, _ = emulator(); api = client(endpoint); private = private_key()
+    port, seen = origin; key, owner, dist = provision(api, port, private)
+    current = api.get_distribution_config(Id=dist); cfg = current['DistributionConfig']
+    protected = copy.deepcopy(cfg['DefaultCacheBehavior']); protected['PathPattern'] = '/private/*'
+    cfg['DefaultCacheBehavior']['TrustedKeyGroups'] = {'Enabled': False, 'Quantity': 0}
+    cfg['CacheBehaviors'] = {'Quantity': 1, 'Items': [protected]}
+    api.update_distribution(Id=dist,IfMatch=current['ETag'],DistributionConfig=cfg)
+    for path in ['/private/asset', '/private%2Fasset', '/%70rivate/asset', '/public/../private/asset', '/public/%2e%2e/private/asset']:
+        before = len(seen)
+        assert fetch(endpoint,dist,path)[0] == 403, path
+        assert len(seen) == before
+        values = signed(private,key,endpoint+path)
+        assert fetch(endpoint,dist,path,values=values)[0] == 200
+        assert seen[-1][1] == path
+    assert fetch(endpoint,dist,'/public/asset')[0] == 200
+
+
+def test_aws_cli_public_key_and_group_lifecycle(emulator, tmp_path):
+    from test_logs_cli import cli
+    _, endpoint, _ = emulator()
+    key_config = tmp_path / 'public-key.json'
+    key_config.write_text(json.dumps({'CallerReference': 'cli', 'Name': 'cli', 'EncodedKey': public_pem(private_key()), 'Comment': 'cli'}))
+    key = json.loads(cli(endpoint,'cloudfront','create-public-key','--public-key-config','file://' + str(key_config)))
+    identifier = key['PublicKey']['Id']
+    group_config = tmp_path / 'key-group.json'; group_config.write_text(json.dumps({'Name': 'cli', 'Items': [identifier], 'Comment': 'cli'}))
+    created = json.loads(cli(endpoint,'cloudfront','create-key-group','--key-group-config','file://' + str(group_config)))
+    group_id = created['KeyGroup']['Id']
+    assert json.loads(cli(endpoint,'cloudfront','get-key-group-config','--id',group_id))['KeyGroupConfig']['Items'] == [identifier]
+    assert json.loads(cli(endpoint,'cloudfront','list-public-keys'))['PublicKeyList']['Items'][0]['Id'] == identifier
+    cli(endpoint,'cloudfront','delete-key-group','--id',group_id,'--if-match',created['ETag'])
+    cli(endpoint,'cloudfront','delete-public-key','--id',identifier,'--if-match',key['ETag'])

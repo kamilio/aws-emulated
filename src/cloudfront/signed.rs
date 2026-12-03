@@ -263,9 +263,6 @@ pub(super) fn verify(
     let policy = match (values.get("Policy"), values.get("Expires")) {
         (Some(policy), None) => decode(policy)?,
         (None, Some(expires)) => {
-            let expires: i64 = expires
-                .parse()
-                .map_err(|_| denied("Invalid Expires value"))?;
             format!("{{\"Statement\":[{{\"Resource\":{},\"Condition\":{{\"DateLessThan\":{{\"AWS:EpochTime\":{expires}}}}}}}]}}",serde_json::to_string(&resource)?).into_bytes()
         }
         _ => return Err(denied("Supply exactly one of Policy or Expires")),
