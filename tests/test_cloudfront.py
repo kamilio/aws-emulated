@@ -137,3 +137,161 @@ def test_distribution_rejects_malformed_xml_without_writes(emulator):
         response = requests.post(endpoint + '/2020-05-31/distribution', data=body, timeout=10)
         assert response.status_code == 400 and '<Code>InvalidArgument</Code>' in response.text
     assert api.list_distributions()['DistributionList']['Quantity'] == 0
+
+
+def cache_policy(api, name='cache'):
+    return api.create_cache_policy(CachePolicyConfig={
+        'Name': name, 'MinTTL': 0, 'DefaultTTL': 0, 'MaxTTL': 0,
+        'ParametersInCacheKeyAndForwardedToOrigin': {
+            'EnableAcceptEncodingGzip': False,
+            'HeadersConfig': {'HeaderBehavior': 'whitelist', 'Headers': {'Quantity': 1, 'Items': ['X-Cache']}},
+            'CookiesConfig': {'CookieBehavior': 'whitelist', 'Cookies': {'Quantity': 1, 'Items': ['cache']}},
+            'QueryStringsConfig': {'QueryStringBehavior': 'whitelist', 'QueryStrings': {'Quantity': 1, 'Items': ['cache']}}}})
+
+
+def test_policy_lifecycle_references_pagination_scope_and_restart(emulator):
+    process, endpoint, _ = emulator(); api = client(endpoint)
+    created = [cache_policy(api, 'cache-' + str(n)) for n in range(3)]
+    policy = created[0]['CachePolicy']; identifier = policy['Id']
+    rows = []; marker = ''
+    while True:
+        page = api.list_cache_policies(Type='custom', MaxItems='1', Marker=marker)['CachePolicyList']
+        rows += page.get('Items', [])
+        marker = page.get('NextMarker')
+        if not marker: break
+    assert {r['CachePolicy']['Id'] for r in rows} == {p['CachePolicy']['Id'] for p in created}
+    failure('CachePolicyAlreadyExists', cache_policy, api=api, name='cache-0')
+    failure('NoSuchCachePolicy', client(endpoint, key='222222222222').get_cache_policy, Id=identifier)
+    c = config(); c['DefaultCacheBehavior']['CachePolicyId'] = identifier; c['DefaultCacheBehavior'].pop('ForwardedValues')
+    dist = api.create_distribution(DistributionConfig=c)
+    failure('CachePolicyInUse', api.delete_cache_policy, Id=identifier, IfMatch=created[0]['ETag'])
+    current = api.get_cache_policy_config(Id=identifier)
+    assert current['CachePolicyConfig'] == policy['CachePolicyConfig']
+    current['CachePolicyConfig']['Comment'] = 'updated & persisted'
+    updated = api.update_cache_policy(Id=identifier, IfMatch=current['ETag'], CachePolicyConfig=current['CachePolicyConfig'])
+    failure('InvalidIfMatchVersion', api.delete_cache_policy, Id=identifier, IfMatch=current['ETag'])
+    process.kill(); process.wait(timeout=10); emulator()
+    assert api.get_cache_policy(Id=identifier)['CachePolicy'] == updated['CachePolicy']
+    c['Enabled'] = False; c['DefaultCacheBehavior'].pop('CachePolicyId'); c['DefaultCacheBehavior']['ForwardedValues'] = config()['DefaultCacheBehavior']['ForwardedValues']
+    revised = api.update_distribution(Id=dist['Distribution']['Id'], IfMatch=dist['ETag'], DistributionConfig=c)
+    api.delete_distribution(Id=dist['Distribution']['Id'], IfMatch=revised['ETag'])
+    api.delete_cache_policy(Id=identifier, IfMatch=updated['ETag'])
+    failure('NoSuchCachePolicy', api.get_cache_policy, Id=identifier)
+
+
+@pytest.fixture
+def origin():
+    import http.server
+    import threading
+    seen = []
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = 'HTTP/1.1'
+        def do_GET(self):
+            body = self.rfile.read(int(self.headers.get('Content-Length', 0)))
+            seen.append((self.command, self.path, dict(self.headers), body))
+            payload = b'origin\x00\xff' + self.path.encode() + body
+            redirect = self.path.startswith('/redirect')
+            self.send_response(302 if redirect else 206 if 'Range' in self.headers else 200)
+            self.send_header('Content-Type', 'application/octet-stream')
+            self.send_header('Content-Length', str(len(payload)))
+            self.send_header('X-Origin', 'present')
+            self.send_header('X-Remove', 'gone')
+            self.send_header('Set-Cookie', 'one=1')
+            self.send_header('Set-Cookie', 'two=2')
+            self.send_header('Connection', 'X-Hop')
+            self.send_header('X-Hop', 'must not escape')
+            if redirect: self.send_header('Location', '/must-not-follow')
+            self.end_headers()
+            if self.command != 'HEAD': self.wfile.write(payload)
+        do_HEAD = do_POST = do_PUT = do_PATCH = do_DELETE = do_OPTIONS = do_GET
+        def log_message(self, *args): pass
+    server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True); thread.start()
+    yield server.server_port, seen
+    server.shutdown(); server.server_close(); thread.join(timeout=5)
+
+
+def test_real_origin_binary_methods_raw_paths_headers_and_restart(emulator, origin):
+    import http.client
+    port, seen = origin
+    process, endpoint, _ = emulator(); api = client(endpoint)
+    c = config(port=port); c['DefaultRootObject'] = 'index.html'
+    c['Aliases'] = {'Quantity': 1, 'Items': ['app.example.test']}
+    c['DefaultCacheBehavior']['AllowedMethods'] = {'Quantity': 7, 'Items': ['GET', 'HEAD', 'OPTIONS', 'POST', 'PUT', 'PATCH', 'DELETE']}
+    c['Origins']['Items'][0]['CustomHeaders'] = {'Quantity': 1, 'Items': [{'HeaderName': 'X-Override', 'HeaderValue': 'origin value'}]}
+    created = api.create_distribution(DistributionConfig=c); doc = created['Distribution']
+    base = endpoint + '/_cloudfront/' + doc['Id']
+    assert requests.get(base + '/', timeout=10).content == b'origin\x00\xff/index.html'
+    assert requests.get(endpoint + '/asset', headers={'Host': doc['DomainName']}, timeout=10).content.endswith(b'/asset')
+    response = requests.post(base + '/upload?x=1&x=two%2Fthree', data=b'\x00\xffpayload', headers={'Authorization': 'Bearer app-token', 'Cookie': 'a=1; b=2', 'X-Override': 'viewer', 'Content-Type': 'application/custom', 'Connection': 'X-Secret-Hop', 'X-Secret-Hop': 'secret'}, timeout=10)
+    assert response.content == b'origin\x00\xff/upload?x=1&x=two%2Fthree\x00\xffpayload'
+    method, path, headers, body = seen[-1]; headers = {k.lower(): v for k,v in headers.items()}
+    assert method == 'POST' and headers['authorization'] == 'Bearer app-token'
+    assert headers['cookie'] == 'a=1; b=2' and headers['x-override'] == 'origin value'
+    assert headers['user-agent'] == 'Amazon CloudFront' and 'x-secret-hop' not in headers
+    assert headers['content-type'] == 'application/custom' and body == b'\x00\xffpayload'
+    assert 'X-Hop' not in response.headers and response.raw.headers.getlist('Set-Cookie') == ['one=1', 'two=2']
+    # http.client preserves literal dot segments, unlike requests' URL normalization.
+    conn = http.client.HTTPConnection(endpoint.removeprefix('http://'))
+    conn.request('GET', '/a//b/../c%2Fd?raw=%2b', headers={'Host': 'app.example.test'})
+    response = conn.getresponse(); assert response.status == 200 and response.read().endswith(b'/a//b/../c%2Fd?raw=%2b'); conn.close()
+    redirect = requests.get(base + '/redirect', allow_redirects=False, timeout=10)
+    assert redirect.status_code == 302 and redirect.headers['Location'] == '/must-not-follow'
+    assert requests.get(base + '/range', headers={'Range': 'bytes=0-3'}, timeout=10).status_code == 206
+    head = requests.head(base + '/head', timeout=10); assert head.status_code == 200 and head.content == b'' and int(head.headers['Content-Length']) > 0
+    process.kill(); process.wait(timeout=10); emulator()
+    assert requests.get(base + '/after', timeout=10).content.endswith(b'/after')
+
+
+def test_policy_union_origin_routing_and_response_headers(emulator, origin):
+    port, seen = origin
+    _, endpoint, _ = emulator(); api = client(endpoint)
+    cache = cache_policy(api)['CachePolicy']['Id']
+    origin_policy = api.create_origin_request_policy(OriginRequestPolicyConfig={'Name': 'origin',
+        'HeadersConfig': {'HeaderBehavior': 'whitelist', 'Headers': {'Quantity': 1, 'Items': ['X-Origin']}},
+        'CookiesConfig': {'CookieBehavior': 'whitelist', 'Cookies': {'Quantity': 1, 'Items': ['origin']}},
+        'QueryStringsConfig': {'QueryStringBehavior': 'whitelist', 'QueryStrings': {'Quantity': 1, 'Items': ['origin']}}})['OriginRequestPolicy']['Id']
+    response_policy = api.create_response_headers_policy(ResponseHeadersPolicyConfig={'Name': 'response',
+        'CustomHeadersConfig': {'Quantity': 2, 'Items': [{'Header': 'X-Policy', 'Value': 'applied', 'Override': True}, {'Header': 'X-Origin', 'Value': 'preserved', 'Override': False}]},
+        'RemoveHeadersConfig': {'Quantity': 1, 'Items': [{'Header': 'X-Remove'}]},
+        'SecurityHeadersConfig': {'ContentTypeOptions': {'Override': True}}})['ResponseHeadersPolicy']['Id']
+    c = config(port=port); second = copy.deepcopy(c['Origins']['Items'][0]); second.update(Id='assets', OriginPath='/static')
+    c['Origins'] = {'Quantity': 2, 'Items': [c['Origins']['Items'][0], second]}
+    behavior = {'PathPattern': '/assets/*', 'TargetOriginId': 'assets', 'ViewerProtocolPolicy': 'allow-all', 'CachePolicyId': cache,
+                'OriginRequestPolicyId': origin_policy, 'ResponseHeadersPolicyId': response_policy}
+    c['CacheBehaviors'] = {'Quantity': 1, 'Items': [behavior]}
+    dist = api.create_distribution(DistributionConfig=c)['Distribution']
+    response = requests.get(endpoint + '/_cloudfront/' + dist['Id'] + '/assets/a?cache=one%2Ftwo&drop=secret&origin=2&cache=3', headers={'X-Cache': 'cache', 'X-Origin': 'origin', 'X-Drop': 'secret', 'Cookie': 'cache=1; drop=secret; origin=2'}, timeout=10)
+    assert response.content.endswith(b'/static/assets/a?cache=one%2Ftwo&origin=2&cache=3')
+    headers = {k.lower(): v for k,v in seen[-1][2].items()}
+    assert headers['x-cache'] == 'cache' and headers['x-origin'] == 'origin' and 'x-drop' not in headers
+    assert headers['cookie'] == 'cache=1; origin=2'
+    assert response.headers['X-Policy'] == 'applied' and response.headers['X-Origin'] == 'present'
+    assert 'X-Remove' not in response.headers and response.headers['X-Content-Type-Options'] == 'nosniff'
+    failure('OriginRequestPolicyInUse', api.delete_origin_request_policy, Id=origin_policy, IfMatch=api.get_origin_request_policy(Id=origin_policy)['ETag'])
+    failure('ResponseHeadersPolicyInUse', api.delete_response_headers_policy, Id=response_policy, IfMatch=api.get_response_headers_policy(Id=response_policy)['ETag'])
+
+
+def test_viewer_restrictions_alias_precedence_and_origin_failure(emulator, origin):
+    port, seen = origin
+    _, endpoint, _ = emulator(); api = client(endpoint)
+    wild = config('wild', port=port); wild['Aliases'] = {'Quantity': 1, 'Items': ['*.example.test']}; wild['DefaultRootObject'] = 'wild.html'
+    exact = config('exact', port=port); exact['Aliases'] = {'Quantity': 1, 'Items': ['app.example.test']}; exact['DefaultRootObject'] = 'exact.html'
+    api.create_distribution(DistributionConfig=wild)
+    dist = api.create_distribution(DistributionConfig=exact)
+    assert requests.get(endpoint + '/', headers={'Host': 'app.example.test'}, timeout=10).content.endswith(b'/exact.html')
+    assert requests.get(endpoint + '/', headers={'Host': 'other.example.test'}, timeout=10).content.endswith(b'/wild.html')
+    base = endpoint + '/_cloudfront/' + dist['Distribution']['Id']
+    assert requests.post(base + '/', data=b'no', timeout=10).status_code == 403
+    for policy, status in [('redirect-to-https', 301), ('https-only', 403)]:
+        current = api.get_distribution_config(Id=dist['Distribution']['Id']); current['DistributionConfig']['DefaultCacheBehavior']['ViewerProtocolPolicy'] = policy
+        api.update_distribution(Id=dist['Distribution']['Id'], IfMatch=current['ETag'], DistributionConfig=current['DistributionConfig'])
+        response = requests.get(base + '/a?b=c', allow_redirects=False, timeout=10)
+        assert response.status_code == status
+    assert len(seen) == 2
+    current = api.get_distribution_config(Id=dist['Distribution']['Id']); current['DistributionConfig']['Enabled'] = False
+    api.update_distribution(Id=dist['Distribution']['Id'], IfMatch=current['ETag'], DistributionConfig=current['DistributionConfig'])
+    assert requests.get(base + '/', timeout=10).status_code == 403
+    failed = config('failed', port=1)
+    failed = api.create_distribution(DistributionConfig=failed)['Distribution']['Id']
+    assert requests.get(endpoint + '/_cloudfront/' + failed + '/', timeout=10).status_code == 502

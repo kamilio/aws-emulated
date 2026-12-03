@@ -81,6 +81,7 @@ impl Discovery {
                 "cognito-idp" => &["COGNITO_IDENTITY_PROVIDER"],
                 "logs" => &["CLOUDWATCH_LOGS"],
                 "cloudwatch" => &["CLOUDWATCH"],
+                "cloudfront" => &["CLOUDFRONT"],
                 "events" => &["EVENTBRIDGE"],
                 "states" => &["SFN"],
                 "scheduler" => &["SCHEDULER"],

@@ -274,6 +274,7 @@ dependencies = [
  "url",
  "uuid",
  "velocity-rs",
+ "webpki-roots",
  "x509-parser",
  "zip",
  "zstd",

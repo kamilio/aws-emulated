@@ -1,5 +1,8 @@
 //! CloudFront management and local origin delivery.
 mod control;
+mod policies;
+mod serving;
+pub use serving::request as serve;
 mod xml;
 use crate::{Context, Error, Store};
 use axum::{
@@ -51,7 +54,7 @@ fn etag() -> String {
 fn identifier(prefix: &str) -> String {
     format!(
         "{prefix}{}",
-        &uuid::Uuid::new_v4().simple().to_string()[..13].to_uppercase()
+        uuid::Uuid::new_v4().simple().to_string()[..13].to_uppercase()
     )
 }
 
@@ -189,6 +192,11 @@ pub fn router(
              uri: Uri,
              headers: HeaderMap,
              body: Bytes| async move {
+                if let Some(response) =
+                    serve(&store, &method, &uri, &headers, body.clone(), None).await
+                {
+                    return response;
+                }
                 let ctx = Context::from_request(&headers, &uri, "");
                 handle(&store, &ctx, &method, &uri, &headers, body)
             },

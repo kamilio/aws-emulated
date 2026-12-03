@@ -1742,6 +1742,8 @@ async fn dispatch(
         )
         .await;
     }
+    #[cfg(feature = "cloudfront")]
+    if let Some(response) = aws_mock::cloudfront::serve(&app.store, &method, &uri, &headers, body.clone(), Some(_peer)).await {return response;}
     let mut context = protocol::Context::from_request(&headers, &uri, &app.endpoint);
     if let Err(error) = context.resolve_credentials_discovered(&app.store, app.services.as_ref(), &headers, &uri).await {
         return credential_error(&method, &uri, &headers, &body, error);

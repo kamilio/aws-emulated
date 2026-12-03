@@ -1,0 +1,704 @@
+use super::*;
+use axum::{
+    body::Body,
+    http::{HeaderName, HeaderValue, Request},
+};
+use std::net::SocketAddr;
+use std::time::Duration;
+
+fn matches(pattern: &str, value: &str) -> bool {
+    let (p, v) = (pattern.as_bytes(), value.as_bytes());
+    let (mut i, mut j, mut star, mut next) = (0, 0, None, 0);
+    while j < v.len() {
+        if i < p.len() && (p[i] == b'?' || p[i] == v[j]) {
+            i += 1;
+            j += 1;
+        } else if i < p.len() && p[i] == b'*' {
+            star = Some(i);
+            i += 1;
+            next = j;
+        } else if let Some(s) = star {
+            next += 1;
+            j = next;
+            i = s + 1;
+        } else {
+            return false;
+        }
+    }
+    while i < p.len() && p[i] == b'*' {
+        i += 1;
+    }
+    i == p.len()
+}
+fn normalize(path: &str) -> String {
+    let mut parts = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            _ => parts.push(part),
+        }
+    }
+    let mut out = format!("/{}", parts.join("/"));
+    if out != "/" && (path.ends_with('/') || path.ends_with("/.") || path.ends_with("/..")) {
+        out.push('/');
+    }
+    out
+}
+fn hop(name: &str, headers: &HeaderMap) -> bool {
+    matches!(
+        name,
+        "connection"
+            | "keep-alive"
+            | "proxy-connection"
+            | "proxy-authenticate"
+            | "proxy-authorization"
+            | "te"
+            | "trailer"
+            | "transfer-encoding"
+            | "upgrade"
+    ) || headers
+        .get_all("connection")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .any(|s| s.trim().eq_ignore_ascii_case(name))
+}
+fn selects(config: &Value, category: &str, name: &str) -> bool {
+    let (key, mode, values) = match category {
+        "headers" => ("HeadersConfig", "HeaderBehavior", "Headers"),
+        "cookies" => ("CookiesConfig", "CookieBehavior", "Cookies"),
+        _ => ("QueryStringsConfig", "QueryStringBehavior", "QueryStrings"),
+    };
+    let selected = items(&config[key][values])
+        .iter()
+        .filter_map(Value::as_str)
+        .any(|v| {
+            if category == "headers" {
+                v.eq_ignore_ascii_case(name)
+            } else {
+                v == name
+            }
+        });
+    match text(&config[key], mode) {
+        "all" | "allViewer" | "allViewerAndWhitelistCloudFront" => true,
+        "whitelist" => selected,
+        "allExcept" => !selected,
+        _ => false,
+    }
+}
+fn forwards(behavior: &Value, cache: &Value, origin: &Value, category: &str, name: &str) -> bool {
+    if !text(behavior, "CachePolicyId").is_empty() {
+        return selects(
+            &cache["ParametersInCacheKeyAndForwardedToOrigin"],
+            category,
+            name,
+        ) || selects(origin, category, name);
+    }
+    let legacy = &behavior["ForwardedValues"];
+    match category {
+        "headers" => {
+            !matches!(
+                name,
+                "accept"
+                    | "accept-charset"
+                    | "accept-language"
+                    | "authorization"
+                    | "host"
+                    | "referer"
+                    | "user-agent"
+                    | "x-http-method-override"
+            ) || items(&legacy["Headers"])
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|v| v == "*" || v.eq_ignore_ascii_case(name))
+        }
+        "cookies" => {
+            text(&legacy["Cookies"], "Forward") == "all"
+                || text(&legacy["Cookies"], "Forward") == "whitelist"
+                    && items(&legacy["Cookies"]["WhitelistedNames"])
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .any(|p| matches(p, name))
+        }
+        _ => boolean(&legacy["QueryString"]).unwrap_or(false),
+    }
+}
+fn select(
+    store: &Store,
+    uri: &Uri,
+    headers: &HeaderMap,
+) -> Result<Option<(Value, String, String)>, Error> {
+    let auth = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    if auth.contains("/cloudfront/aws4_request")
+        || auth.starts_with("AWS ")
+        || auth.contains("/s3/aws4_request")
+        || url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes()).any(|(k, v)| {
+            k == "AWSAccessKeyId" || k == "X-Amz-Credential" && v.split('/').nth(3) == Some("s3")
+        })
+    {
+        return Ok(None);
+    }
+    let explicit = uri
+        .path()
+        .strip_prefix("/_cloudfront/")
+        .map(|s| s.split_once('/').unwrap_or((s, "")));
+    let host = headers
+        .get("host")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .split(':')
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    let db = store.lock()?;
+    let mut stmt = db.prepare("SELECT partition,account,document FROM cloudfront_distributions")?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+        ))
+    })?;
+    let mut selected = None;
+    let mut score = 0;
+    let mut ambiguous = false;
+    for row in rows {
+        let (partition, account, document) = row?;
+        let doc: Value = serde_json::from_str(&document)?;
+        let rank = if let Some((id, _)) = explicit {
+            if text(&doc, "Id") == id {
+                usize::MAX
+            } else {
+                0
+            }
+        } else {
+            let id = text(&doc, "Id").to_ascii_lowercase();
+            if host == text(&doc, "DomainName")
+                || host == format!("{id}.cloudfront.localhost")
+                || host == format!("{id}.cloudfront.localhost.floci.io")
+            {
+                usize::MAX
+            } else {
+                items(&doc["DistributionConfig"]["Aliases"])
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(|s| s.to_ascii_lowercase())
+                    .filter_map(|alias| {
+                        if alias == host {
+                            Some(usize::MAX)
+                        } else {
+                            alias
+                                .strip_prefix('*')
+                                .filter(|suffix| {
+                                    host.len() > suffix.len() && host.ends_with(suffix)
+                                })
+                                .map(str::len)
+                        }
+                    })
+                    .max()
+                    .unwrap_or(0)
+            }
+        };
+        if rank > 0 && rank == score {
+            ambiguous = true;
+        }
+        if rank > score {
+            ambiguous = false;
+            score = rank;
+            selected = Some((doc, partition, account));
+        }
+    }
+    if ambiguous {
+        return Err(error(
+            "Conflict",
+            "The viewer host matches multiple distributions",
+            StatusCode::CONFLICT,
+        ));
+    }
+    if explicit.is_some() && selected.is_none() {
+        return Err(error(
+            "NoSuchDistribution",
+            "Distribution does not exist",
+            StatusCode::NOT_FOUND,
+        ));
+    }
+    Ok(selected)
+}
+/// Serve a distribution domain, alias, or /_cloudfront/{id}/path before AWS API credential routing.
+pub async fn request(
+    store: &Store,
+    method: &Method,
+    uri: &Uri,
+    headers: &HeaderMap,
+    body: Bytes,
+    peer: Option<SocketAddr>,
+) -> Option<Response> {
+    let selected = match select(store, uri, headers) {
+        Ok(None) => return None,
+        Ok(Some(v)) => v,
+        Err(e) => return Some(super::respond(Err(e))),
+    };
+    Some(
+        match serve(store, selected, method, uri, headers, body, peer).await {
+            Ok(r) => r,
+            Err(e) => super::respond(Err(e)),
+        },
+    )
+}
+async fn serve(
+    store: &Store,
+    (doc, partition, account): (Value, String, String),
+    method: &Method,
+    uri: &Uri,
+    headers: &HeaderMap,
+    body: Bytes,
+    peer: Option<SocketAddr>,
+) -> Result<Response, Error> {
+    let config = &doc["DistributionConfig"];
+    if !boolean(&config["Enabled"])? {
+        return Err(error(
+            "AccessDenied",
+            "Distribution is disabled",
+            StatusCode::FORBIDDEN,
+        ));
+    }
+    let raw = uri
+        .path()
+        .strip_prefix("/_cloudfront/")
+        .map(|s| s.find('/').map(|i| &s[i..]).unwrap_or("/"))
+        .unwrap_or(uri.path());
+    let normalized = normalize(raw);
+    let behavior = items(&config["CacheBehaviors"])
+        .iter()
+        .find(|b| {
+            matches(
+                text(b, "PathPattern").trim_start_matches('/'),
+                normalized.trim_start_matches('/'),
+            )
+        })
+        .unwrap_or(&config["DefaultCacheBehavior"]);
+    for key in ["TrustedKeyGroups", "TrustedSigners"] {
+        if boolean(&behavior[key]["Enabled"]).unwrap_or(false) {
+            return Err(error(
+                "AccessDenied",
+                "Signed CloudFront content is not implemented",
+                StatusCode::FORBIDDEN,
+            ));
+        }
+    }
+    if !matches!(
+        text(&config["Restrictions"]["GeoRestriction"], "RestrictionType"),
+        "" | "none"
+    ) {
+        return Err(error(
+            "AccessDenied",
+            "Geographic restrictions are not implemented",
+            StatusCode::FORBIDDEN,
+        ));
+    }
+    let allowed = items(&behavior["AllowedMethods"]);
+    if if allowed.is_empty() {
+        !matches!(*method, Method::GET | Method::HEAD)
+    } else {
+        !allowed.iter().any(|v| v.as_str() == Some(method.as_str()))
+    } {
+        return Err(error(
+            "AccessDenied",
+            "Method is not allowed by this cache behavior",
+            StatusCode::FORBIDDEN,
+        ));
+    }
+    match text(behavior, "ViewerProtocolPolicy") {
+        "https-only" => {
+            return Err(error(
+                "AccessDenied",
+                "HTTPS is required",
+                StatusCode::FORBIDDEN,
+            ));
+        }
+        "redirect-to-https" => {
+            let host = headers
+                .get("host")
+                .and_then(|h| h.to_str().ok())
+                .unwrap_or(text(&doc, "DomainName"));
+            let query = uri.query().map(|q| format!("?{q}")).unwrap_or_default();
+            return Ok((
+                if matches!(*method, Method::GET | Method::HEAD) {
+                    StatusCode::MOVED_PERMANENTLY
+                } else {
+                    StatusCode::TEMPORARY_REDIRECT
+                },
+                [("location", format!("https://{host}{raw}{query}"))],
+            )
+                .into_response());
+        }
+        _ => {}
+    }
+    let origin = items(&config["Origins"])
+        .iter()
+        .find(|o| text(o, "Id") == text(behavior, "TargetOriginId"))
+        .ok_or_else(|| Error::unsupported("Origin group delivery"))?;
+    if origin.get("S3OriginConfig").is_some() || !text(origin, "OriginAccessControlId").is_empty() {
+        return Err(Error::unsupported("S3 origin authorization"));
+    }
+    let ctx = Context {
+        account,
+        region: match partition.as_str() {
+            "aws-cn" => "cn-north-1",
+            "aws-us-gov" => "us-gov-west-1",
+            _ => "us-east-1",
+        }
+        .into(),
+        endpoint: String::new(),
+        identity: None,
+        access_key: String::new(),
+    };
+    let (cache, origin_policy, response_policy) = {
+        let db = store.lock()?;
+        (
+            policies::config(&db, &ctx, "cache-policy", text(behavior, "CachePolicyId"))?,
+            policies::config(
+                &db,
+                &ctx,
+                "origin-request-policy",
+                text(behavior, "OriginRequestPolicyId"),
+            )?,
+            policies::config(
+                &db,
+                &ctx,
+                "response-headers-policy",
+                text(behavior, "ResponseHeadersPolicyId"),
+            )?,
+        )
+    };
+    let forward =
+        |category: &str, name: &str| forwards(behavior, &cache, &origin_policy, category, name);
+    let query = uri
+        .query()
+        .unwrap_or_default()
+        .split('&')
+        .filter(|entry| !entry.is_empty())
+        .filter(|entry| {
+            let name = entry.split('=').next().unwrap_or_default();
+            let name = url::form_urlencoded::parse(format!("{name}=").as_bytes())
+                .next()
+                .map(|(k, _)| k.into_owned())
+                .unwrap_or_default();
+            forward("query", &name)
+        })
+        .collect::<Vec<_>>()
+        .join("&");
+    let path = if normalized == "/" && !text(config, "DefaultRootObject").is_empty() {
+        format!(
+            "/{}",
+            text(config, "DefaultRootObject").trim_start_matches('/')
+        )
+    } else {
+        raw.into()
+    };
+    let path = format!(
+        "{}{path}{}",
+        text(origin, "OriginPath").trim_end_matches('/'),
+        if query.is_empty() {
+            String::new()
+        } else {
+            format!("?{query}")
+        }
+    );
+    let mut outgoing = HeaderMap::new();
+    let uncached = matches!(
+        *method,
+        Method::POST | Method::PUT | Method::PATCH | Method::DELETE
+    ) || *method == Method::OPTIONS
+        && !items(&behavior["AllowedMethods"]["CachedMethods"])
+            .iter()
+            .any(|m| m == "OPTIONS");
+    for (name, value) in headers {
+        let key = name.as_str();
+        if hop(key, headers)
+            || matches!(
+                key,
+                "content-length"
+                    | "cookie"
+                    | "expect"
+                    | "x-amz-cf-id"
+                    | "x-real-ip"
+                    | "x-forwarded-proto"
+            )
+            || key.starts_with("cloudfront-")
+            || key.starts_with("x-edge-")
+        {
+            continue;
+        }
+        if forward("headers", key)
+            || key == "authorization" && uncached
+            || key == "content-type" && uncached
+            || matches!(key, "range" | "if-range")
+                && headers.contains_key("range")
+                && matches!(*method, Method::GET | Method::HEAD)
+        {
+            outgoing.append(name, value.clone());
+        }
+    }
+    let cookies = headers
+        .get_all("cookie")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .map(str::trim)
+        .filter(|v| {
+            v.split_once('=')
+                .is_some_and(|(name, _)| forward("cookies", name))
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    if !cookies.is_empty() {
+        insert(&mut outgoing, "cookie", &cookies, true)?;
+    }
+    if !outgoing.contains_key("user-agent") {
+        insert(&mut outgoing, "user-agent", "Amazon CloudFront", true)?;
+    }
+    insert(&mut outgoing, "x-amz-cf-id", &etag(), true)?;
+    insert(&mut outgoing, "via", "1.1 aws-emulated (CloudFront)", true)?;
+    if let Some(peer) = peer {
+        let old = headers
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default();
+        insert(
+            &mut outgoing,
+            "x-forwarded-for",
+            &format!(
+                "{}{}",
+                if old.is_empty() {
+                    String::new()
+                } else {
+                    format!("{old}, ")
+                },
+                peer.ip()
+            ),
+            true,
+        )?;
+    }
+    for row in items(&origin["CustomHeaders"]) {
+        insert(
+            &mut outgoing,
+            required(row, "HeaderName")?,
+            text(row, "HeaderValue"),
+            true,
+        )?;
+    }
+    let custom = &origin["CustomOriginConfig"];
+    let tls = text(custom, "OriginProtocolPolicy") == "https-only";
+    let port = number(&custom[if tls { "HTTPSPort" } else { "HTTPPort" }]).unwrap_or(if tls {
+        443
+    } else {
+        80
+    }) as u16;
+    let domain = text(origin, "DomainName");
+    if !outgoing.contains_key("host") {
+        insert(&mut outgoing, "host", &format!("{domain}:{port}"), true)?;
+    }
+    let mut request = Request::builder()
+        .method(method.clone())
+        .uri(path)
+        .body(Body::from(body))
+        .map_err(|_| invalid("Invalid origin request path"))?;
+    *request.headers_mut() = outgoing;
+    let result = tokio::time::timeout(Duration::from_secs(30), async {
+        let stream = tokio::net::TcpStream::connect((domain, port))
+            .await
+            .map_err(|e| e.to_string())?;
+        if tls {
+            use tokio_rustls::rustls;
+            let config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+                rustls::crypto::ring::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .map_err(|e| e.to_string())?
+            .with_root_certificates(rustls::RootCertStore {
+                roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+            })
+            .with_no_client_auth();
+            let name = rustls::pki_types::ServerName::try_from(domain.to_owned())
+                .map_err(|e| e.to_string())?;
+            let stream = tokio_rustls::TlsConnector::from(std::sync::Arc::new(config))
+                .connect(name, stream)
+                .await
+                .map_err(|e| e.to_string())?;
+            send(stream, request).await
+        } else {
+            send(stream, request).await
+        }
+    })
+    .await
+    .map_err(|_| {
+        error(
+            "OriginTimeout",
+            "Origin did not respond",
+            StatusCode::GATEWAY_TIMEOUT,
+        )
+    })?
+    .map_err(|message| error("OriginConnectError", &message, StatusCode::BAD_GATEWAY))?;
+    let (mut parts, body) = result.into_parts();
+    let remove: Vec<_> = parts
+        .headers
+        .keys()
+        .filter(|k| hop(k.as_str(), &parts.headers))
+        .cloned()
+        .collect();
+    for key in remove {
+        parts.headers.remove(key);
+    }
+    response_headers(&response_policy, headers, &mut parts.headers)?;
+    insert(&mut parts.headers, "x-cache", "Miss from cloudfront", true)?;
+    insert(&mut parts.headers, "x-amz-cf-id", &etag(), true)?;
+    Ok(Response::from_parts(parts, Body::new(body)))
+}
+async fn send<S>(
+    stream: S,
+    request: Request<Body>,
+) -> Result<hyper::Response<hyper::body::Incoming>, String>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let (mut sender, connection) =
+        hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream))
+            .await
+            .map_err(|e| e.to_string())?;
+    tokio::spawn(async move {
+        if let Err(e) = connection.await {
+            tracing::debug!("CloudFront origin connection: {e}");
+        }
+    });
+    sender
+        .send_request(request)
+        .await
+        .map_err(|e| e.to_string())
+}
+fn insert(headers: &mut HeaderMap, name: &str, value: &str, replace: bool) -> Result<(), Error> {
+    let name = HeaderName::try_from(name).map_err(|_| invalid("Invalid header name"))?;
+    if replace || !headers.contains_key(&name) {
+        headers.insert(
+            name,
+            HeaderValue::try_from(value).map_err(|_| invalid("Invalid header value"))?,
+        );
+    }
+    Ok(())
+}
+fn response_headers(
+    policy: &Value,
+    viewer: &HeaderMap,
+    headers: &mut HeaderMap,
+) -> Result<(), Error> {
+    for row in items(&policy["RemoveHeadersConfig"]) {
+        headers.remove(text(row, "Header"));
+    }
+    for row in items(&policy["CustomHeadersConfig"]) {
+        insert(
+            headers,
+            text(row, "Header"),
+            text(row, "Value"),
+            boolean(&row["Override"])?,
+        )?;
+    }
+    let security = &policy["SecurityHeadersConfig"];
+    for (key, name, field) in [
+        (
+            "ContentSecurityPolicy",
+            "content-security-policy",
+            "ContentSecurityPolicy",
+        ),
+        ("FrameOptions", "x-frame-options", "FrameOption"),
+        ("ReferrerPolicy", "referrer-policy", "ReferrerPolicy"),
+    ] {
+        if let Some(config) = security.get(key) {
+            insert(
+                headers,
+                name,
+                text(config, field),
+                boolean(&config["Override"])?,
+            )?;
+        }
+    }
+    if let Some(config) = security.get("ContentTypeOptions") {
+        insert(
+            headers,
+            "x-content-type-options",
+            "nosniff",
+            boolean(&config["Override"])?,
+        )?;
+    }
+    if let Some(config) = security.get("StrictTransportSecurity") {
+        let value = format!(
+            "max-age={}{}{}",
+            number(&config["AccessControlMaxAgeSec"]).unwrap_or(0),
+            if boolean(&config["IncludeSubdomains"]).unwrap_or(false) {
+                "; includeSubDomains"
+            } else {
+                ""
+            },
+            if boolean(&config["Preload"]).unwrap_or(false) {
+                "; preload"
+            } else {
+                ""
+            }
+        );
+        insert(
+            headers,
+            "strict-transport-security",
+            &value,
+            boolean(&config["Override"])?,
+        )?;
+    }
+    if let Some(cors) = policy.get("CorsConfig") {
+        let replace = boolean(&cors["OriginOverride"])?;
+        let origin = viewer
+            .get("origin")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default();
+        let allowed = items(&cors["AccessControlAllowOrigins"]);
+        if let Some(value) = allowed
+            .iter()
+            .filter_map(Value::as_str)
+            .find(|s| *s == "*" || *s == origin)
+        {
+            insert(headers, "access-control-allow-origin", value, replace)?;
+        }
+        for (field, name) in [
+            ("AccessControlAllowMethods", "access-control-allow-methods"),
+            ("AccessControlAllowHeaders", "access-control-allow-headers"),
+            (
+                "AccessControlExposeHeaders",
+                "access-control-expose-headers",
+            ),
+        ] {
+            if let Some(list) = cors.get(field) {
+                insert(
+                    headers,
+                    name,
+                    &items(list)
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    replace,
+                )?;
+            }
+        }
+        if boolean(&cors["AccessControlAllowCredentials"]).unwrap_or(false) {
+            insert(headers, "access-control-allow-credentials", "true", replace)?;
+        }
+        if let Some(age) = number(&cors["AccessControlMaxAgeSec"]) {
+            insert(headers, "access-control-max-age", &age.to_string(), replace)?;
+        }
+    }
+    Ok(())
+}

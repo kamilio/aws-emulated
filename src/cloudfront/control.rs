@@ -10,13 +10,18 @@ pub(super) fn load(db: &Connection, ctx: &Context, id: &str) -> Result<(Value, S
             StatusCode::NOT_FOUND,
         )
     })?;
-    Ok((serde_json::from_str(&document)?, version))
+    let mut document: Value = serde_json::from_str(&document)?;
+    defaults(
+        &mut document["DistributionConfig"],
+        json!({"OriginGroups":{"Quantity":0}}),
+    );
+    Ok((document, version))
 }
 fn save(db: &Connection, ctx: &Context, doc: &Value, version: &str) -> Result<(), Error> {
     db.execute("UPDATE cloudfront_distributions SET document=?1,etag=?2 WHERE partition=?3 AND account=?4 AND id=?5", params![doc.to_string(), version, ctx.partition(), ctx.account, text(doc,"Id")])?;
     Ok(())
 }
-fn all(db: &Connection, ctx: &Context) -> Result<Vec<Value>, Error> {
+pub(super) fn all(db: &Connection, ctx: &Context) -> Result<Vec<Value>, Error> {
     let mut statement = db.prepare("SELECT document FROM cloudfront_distributions WHERE partition=?1 AND account=?2 ORDER BY id")?;
     statement
         .query_map(params![ctx.partition(), ctx.account], |r| {
@@ -25,7 +30,7 @@ fn all(db: &Connection, ctx: &Context) -> Result<Vec<Value>, Error> {
         .map(|r| Ok(serde_json::from_str(&r?)?))
         .collect()
 }
-fn check_match(headers: &HeaderMap, version: &str) -> Result<(), Error> {
+pub(super) fn check_match(headers: &HeaderMap, version: &str) -> Result<(), Error> {
     if headers.get("if-match").and_then(|h| h.to_str().ok()) != Some(version) {
         return Err(Error::new(
             "InvalidIfMatchVersion",
@@ -34,15 +39,15 @@ fn check_match(headers: &HeaderMap, version: &str) -> Result<(), Error> {
     }
     Ok(())
 }
-fn quantity(v: &Value) -> Result<(), Error> {
+pub(super) fn quantity(v: &Value) -> Result<(), Error> {
     if let Some(map) = v.as_object() {
-        if let Some(q) = map.get("Quantity") {
-            if number(q) != Some(items(v).len() as u64) {
-                return Err(Error::new(
-                    "InconsistentQuantities",
-                    "Quantity does not match Items",
-                ));
-            }
+        if let Some(q) = map.get("Quantity")
+            && number(q) != Some(items(v).len() as u64)
+        {
+            return Err(Error::new(
+                "InconsistentQuantities",
+                "Quantity does not match Items",
+            ));
         }
         for value in map.values() {
             quantity(value)?;
@@ -54,7 +59,7 @@ fn quantity(v: &Value) -> Result<(), Error> {
     }
     Ok(())
 }
-fn defaults(v: &mut Value, values: Value) {
+pub(super) fn defaults(v: &mut Value, values: Value) {
     for (k, value) in values.as_object().expect("defaults object") {
         if v.get(k).is_none() {
             v[k] = value.clone();
@@ -94,6 +99,31 @@ fn normalize(
                 "Each origin requires exactly one origin configuration",
             ));
         }
+        for row in items(&origin["CustomHeaders"]) {
+            let name = required(row, "HeaderName")?;
+            let lower = name.to_ascii_lowercase();
+            if name.parse::<axum::http::HeaderName>().is_err()
+                || text(row, "HeaderValue")
+                    .parse::<axum::http::HeaderValue>()
+                    .is_err()
+                || matches!(
+                    lower.as_str(),
+                    "host"
+                        | "content-length"
+                        | "connection"
+                        | "transfer-encoding"
+                        | "trailer"
+                        | "te"
+                        | "upgrade"
+                        | "proxy-authorization"
+                        | "proxy-authenticate"
+                )
+                || lower.starts_with("x-amz-")
+                || lower.starts_with("x-edge-")
+            {
+                return Err(invalid("Invalid origin custom header"));
+            }
+        }
         if let Some(custom) = origin.get("CustomOriginConfig") {
             if !matches!(
                 text(custom, "OriginProtocolPolicy"),
@@ -128,6 +158,15 @@ fn normalize(
             "allow-all" | "https-only" | "redirect-to-https"
         ) {
             return Err(invalid("Invalid ViewerProtocolPolicy"));
+        }
+        for (field, kind) in [
+            ("CachePolicyId", "cache-policy"),
+            ("OriginRequestPolicyId", "origin-request-policy"),
+            ("ResponseHeadersPolicyId", "response-headers-policy"),
+        ] {
+            if !text(behavior, field).is_empty() {
+                policies::load(db, ctx, kind, text(behavior, field))?;
+            }
         }
         let methods = items(&behavior["AllowedMethods"]);
         if !methods.is_empty() {
@@ -172,7 +211,7 @@ fn normalize(
     }
     defaults(
         config,
-        json!({"Aliases":{"Quantity":0},"DefaultRootObject":"","CacheBehaviors":{"Quantity":0},"CustomErrorResponses":{"Quantity":0},"PriceClass":"PriceClass_All","ViewerCertificate":{"CloudFrontDefaultCertificate":true,"MinimumProtocolVersion":"TLSv1"},"Restrictions":{"GeoRestriction":{"RestrictionType":"none","Quantity":0}},"WebACLId":"","HttpVersion":"http2","IsIPV6Enabled":true,"Staging":false,"Logging":{"Enabled":false,"IncludeCookies":false,"Bucket":"","Prefix":""}}),
+        json!({"Aliases":{"Quantity":0},"DefaultRootObject":"","OriginGroups":{"Quantity":0},"CacheBehaviors":{"Quantity":0},"CustomErrorResponses":{"Quantity":0},"PriceClass":"PriceClass_All","ViewerCertificate":{"CloudFrontDefaultCertificate":true,"MinimumProtocolVersion":"TLSv1"},"Restrictions":{"GeoRestriction":{"RestrictionType":"none","Quantity":0}},"WebACLId":"","HttpVersion":"http2","IsIPV6Enabled":true,"Staging":false,"Logging":{"Enabled":false,"IncludeCookies":false,"Bucket":"","Prefix":""}}),
     );
     Ok(())
 }
@@ -198,7 +237,7 @@ fn tags(v: &Value) -> Result<Value, Error> {
     }
     Ok(Value::Object(result))
 }
-fn page(rows: Vec<Value>, query: &Value) -> Result<Value, Error> {
+pub(super) fn page(rows: Vec<Value>, query: &Value) -> Result<Value, Error> {
     let max = query
         .get("MaxItems")
         .map(number)
@@ -248,6 +287,12 @@ pub(super) fn dispatch(
         .strip_prefix("/2020-05-31/")
         .ok_or_else(|| Error::unsupported(path))?;
     let segments: Vec<_> = path.split('/').collect();
+    if matches!(
+        segments[0],
+        "cache-policy" | "origin-request-policy" | "response-headers-policy"
+    ) {
+        return policies::dispatch(db, ctx, method, &segments, query, headers, root, input);
+    }
     match (method.as_str(), segments.as_slice()) {
         ("POST", ["distribution"]) => {
             let tagged = query.get("WithTags").is_some();
@@ -391,6 +436,7 @@ pub(super) fn dispatch(
         _ => Err(Error::unsupported(path)),
     }
 }
+#[allow(clippy::too_many_arguments)]
 fn invalidations(
     db: &Connection,
     ctx: &Context,

@@ -287,6 +287,7 @@ impl Store {
         }
         #[cfg(feature = "cloudfront")]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS cloudfront_distributions(partition TEXT NOT NULL,account TEXT NOT NULL,id TEXT NOT NULL,reference TEXT NOT NULL,document TEXT NOT NULL,etag TEXT NOT NULL,tags TEXT NOT NULL,PRIMARY KEY(partition,account,id),UNIQUE(partition,account,reference));
+            CREATE TABLE IF NOT EXISTS cloudfront_policies(partition TEXT NOT NULL,account TEXT NOT NULL,kind TEXT NOT NULL,id TEXT NOT NULL,name TEXT NOT NULL,document TEXT NOT NULL,etag TEXT NOT NULL,PRIMARY KEY(partition,account,kind,id),UNIQUE(partition,account,kind,name));
             CREATE TABLE IF NOT EXISTS cloudfront_invalidations(partition TEXT NOT NULL,account TEXT NOT NULL,distribution TEXT NOT NULL,id TEXT NOT NULL,document TEXT NOT NULL,PRIMARY KEY(partition,account,distribution,id));")?;
         #[cfg(feature = "route53")]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS route53_zones (id TEXT PRIMARY KEY,account TEXT NOT NULL,name TEXT NOT NULL,reference TEXT NOT NULL,document TEXT NOT NULL,internal TEXT NOT NULL,UNIQUE(account,reference));
