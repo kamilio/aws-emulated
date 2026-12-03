@@ -20,6 +20,7 @@ pub(super) fn control(
     ctx: &Context,
     action: &str,
     input: &Value,
+    discovered: bool,
 ) -> Result<Value, Error> {
     let pool_id = required(input, "UserPoolId")?;
     let mut pool = load(db, ctx, "pool", pool_id)?;
@@ -60,7 +61,7 @@ pub(super) fn control(
                 create(db, ctx, &mut pool, input, password, "FORCE_CHANGE_PASSWORD")?
             };
             if input["MessageAction"] != "SUPPRESS" {
-                verification::invitation(db, ctx, &pool, &user, input, password)?;
+                verification::invitation(db, ctx, &pool, &user, input, password, discovered)?;
             }
             Ok(json!({"User":user}))
         }

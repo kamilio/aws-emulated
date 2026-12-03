@@ -612,6 +612,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         })
     };
+    #[cfg(feature = "cognito")]
+    let cognito_emails = {
+        let app = Arc::downgrade(&app);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                let Some(app) = app.upgrade() else { break };
+                if let Err(error) = aws_mock::cognito::deliver_emails(&app.store, app.services.as_ref()).await {
+                    tracing::warn!(code=%error.code,"Cognito email delivery will retry");
+                }
+            }
+        })
+    };
     #[cfg(feature = "secretsmanager")]
     let secret_replication = {
         let app = Arc::downgrade(&app);
@@ -1282,6 +1297,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         secret_replication.abort();
         let _ = secret_replication.await;
     }
+    #[cfg(feature = "cognito")]
+    {
+        cognito_emails.abort();
+        let _ = cognito_emails.await;
+    }
     #[cfg(feature = "apigatewayv2")]
     {
         gateway_networks.abort();
@@ -1544,13 +1564,14 @@ async fn dispatch(
         };
     }
     #[cfg(feature = "cognito")]
-    if let Some(response) = aws_mock::cognito::http_request(
+    if let Some(response) = aws_mock::cognito::http_request_discovered(
         app.store.clone(),
         &method,
         &uri,
         &headers,
         &body,
         &app.endpoint,
+        app.services.as_ref(),
     )
     .await
     {
@@ -1868,11 +1889,12 @@ async fn dispatch(
         "ssm" => ssm::handle_discovered(&app.store, &context, &request.action, &request.input, app.services.as_ref()).await,
         #[cfg(feature = "cognito")]
         "cognito-idp" => {
-            aws_mock::cognito::dispatch(
+            aws_mock::cognito::dispatch_discovered(
                 app.store.clone(),
                 context.clone(),
                 request.action.clone(),
                 request.input.clone(),
+                app.services.as_ref(),
             )
             .await
         }
@@ -1922,6 +1944,8 @@ async fn dispatch(
         "autoscaling" => autoscaling::handle(&app, &context, &request.action, &request.input).await,
         #[cfg(feature = "ec2")]
         "ec2" => ec2::handle(&app, &context, &request.action, &request.input).await,
+        #[cfg(feature = "ses")]
+        "AwsEmulatedSes" if request.action == "DeliverCognitoEmail" => aws_mock::ses::deliver_cognito_email(&app.store, &context, &request.input),
         #[cfg(feature = "cognito")]
         "AwsEmulatedCognito" if request.action == "GetSigningKeys" => aws_mock::cognito::signing_keys(&app.store, &request.input),
         #[cfg(feature = "eks")]

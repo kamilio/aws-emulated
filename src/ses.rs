@@ -1,5 +1,7 @@
 //! Persistent SES identities, templates and captured local mail.
 mod wire;
+mod cognito;
+pub use cognito::deliver as deliver_cognito_email;
 use crate::{Context, Error, Store};
 use base64::{
     Engine,

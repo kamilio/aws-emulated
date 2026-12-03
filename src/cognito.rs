@@ -14,11 +14,14 @@ pub fn signing_keys(store: &Store, input: &Value) -> Result<Value, Error> {
             "SELECT k.jwks FROM cognito_issuers k JOIN cognito_resources p ON p.id=k.pool_id AND p.kind='pool' WHERE k.issuer=?1 AND json_extract(p.document,'$.Arn')=?2",
             params![issuer, arn], |r| r.get(0),
         ).optional()?;
-        return keys.map(|value| {
-            let mut keys: Value = serde_json::from_str(&value)?;
-            keys["UserPoolArn"] = json!(arn);
-            Ok(keys)
-        }).transpose().map(|value| value.unwrap_or(Value::Null));
+        return keys
+            .map(|value| {
+                let mut keys: Value = serde_json::from_str(&value)?;
+                keys["UserPoolArn"] = json!(arn);
+                Ok(keys)
+            })
+            .transpose()
+            .map(|value| value.unwrap_or(Value::Null));
     }
     Ok(crate::cognito_catalog::keys(store, issuer)?.unwrap_or(Value::Null))
 }
@@ -29,12 +32,15 @@ mod domains;
 mod groups;
 mod hosted;
 mod http;
-pub use http::request as http_request;
+pub use http::{request as http_request, request_discovered as http_request_discovered};
+mod email;
 mod oauth;
 mod pools;
 mod resource_servers;
 mod users;
 mod verification;
+#[cfg(feature = "discovery")]
+pub use email::deliver as deliver_emails;
 
 /// Open an independently selectable Cognito JSON endpoint.
 pub fn router(
@@ -102,10 +108,31 @@ pub fn router(
 }
 
 pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
+    let (value, queued) = handle_checked(store, ctx, action, input, false)?;
+    if !queued.is_empty() {
+        return Err(Error::new(
+            "CodeDeliveryFailureException",
+            "Email delivery requires the discovery worker",
+        ));
+    }
+    Ok(value)
+}
+fn handle_checked(
+    store: &Store,
+    ctx: &Context,
+    action: &str,
+    input: &Value,
+    discovered: bool,
+) -> Result<(Value, Vec<i64>), Error> {
     let mut db = store.lock()?;
     let tx = db.transaction()?;
+    let previous: i64 = tx.query_row(
+        "SELECT COALESCE(MAX(id),0) FROM cognito_email_outbox",
+        [],
+        |r| r.get(0),
+    )?;
     let result = if verification::handles(action) {
-        let result = verification::control(&tx, ctx, action, input);
+        let result = verification::control(&tx, ctx, action, input, discovered);
         if result.as_ref().is_err_and(|e| {
             matches!(
                 e.code.as_str(),
@@ -114,13 +141,13 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
         }) {
             // Wrong attempts and expired-code removal must persist despite the API error.
             tx.commit()?;
-            return result;
+            return result.map(|value| (value, Vec::new()));
         }
         result
     } else if auth::handles(action) {
         auth::control(&tx, ctx, action, input)
     } else if users::handles(action) {
-        users::control(&tx, ctx, action, input)
+        users::control(&tx, ctx, action, input, discovered)
     } else if domains::handles(action) {
         domains::control(&tx, ctx, action, input)
     } else if resource_servers::handles(action) {
@@ -132,8 +159,12 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
     } else {
         pools::control(&tx, ctx, action, input)
     }?;
+    let queued = tx
+        .prepare("SELECT id FROM cognito_email_outbox WHERE id>?1 ORDER BY id")?
+        .query_map([previous], |r| r.get(0))?
+        .collect::<Result<Vec<_>, _>>()?;
     tx.commit()?;
-    Ok(result)
+    Ok((result, queued))
 }
 fn escape(value: &str) -> String {
     value
@@ -282,7 +313,52 @@ pub async fn dispatch(
     action: String,
     input: Value,
 ) -> Result<Value, Error> {
-    tokio::task::spawn_blocking(move || handle(&store, &ctx, &action, &input))
-        .await
-        .map_err(|_| Error::internal("Cognito request worker failed"))?
+    dispatch_discovered(
+        store,
+        ctx,
+        action,
+        input,
+        #[cfg(feature = "discovery")]
+        None,
+    )
+    .await
+}
+
+pub async fn dispatch_discovered(
+    store: std::sync::Arc<Store>,
+    ctx: Context,
+    action: String,
+    input: Value,
+    #[cfg(feature = "discovery")] services: Option<&crate::discovery::Discovery>,
+) -> Result<Value, Error> {
+    #[cfg(feature = "discovery")]
+    let discovered = services.is_some();
+    #[cfg(not(feature = "discovery"))]
+    let discovered = false;
+    let source = store.clone();
+    let (output, queued) = tokio::task::spawn_blocking(move || {
+        handle_checked(&source, &ctx, &action, &input, discovered)
+    })
+    .await
+    .map_err(|_| Error::internal("Cognito request worker failed"))??;
+    for id in queued {
+        #[cfg(feature = "discovery")]
+        email::deliver_one(&store, services, id)
+            .await
+            .map_err(|_| {
+                Error::new(
+                    "CodeDeliveryFailureException",
+                    "Email delivery is pending; the valid message will be retried",
+                )
+            })?;
+        #[cfg(not(feature = "discovery"))]
+        {
+            let _ = id;
+            return Err(Error::new(
+                "CodeDeliveryFailureException",
+                "Email delivery requires service discovery",
+            ));
+        }
+    }
+    Ok(output)
 }

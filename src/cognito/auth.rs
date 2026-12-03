@@ -45,6 +45,7 @@ pub(super) fn control(
                 ctx,
                 "AdminDeleteUser",
                 &json!({"UserPoolId":authenticated.pool["Id"],"Username":authenticated.user["Username"]}),
+                false,
             ),
             _ => {
                 let saved = private(db, ctx, "user", &authenticated.user_id)?;

@@ -311,6 +311,7 @@ impl Store {
         connection.execute_batch("CREATE TABLE IF NOT EXISTS ses_resources(account TEXT NOT NULL,region TEXT NOT NULL,kind TEXT NOT NULL,name TEXT NOT NULL,document TEXT NOT NULL,created REAL NOT NULL,PRIMARY KEY(account,region,kind,name));
             CREATE TABLE IF NOT EXISTS ses_messages(id TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,document TEXT NOT NULL);
             CREATE INDEX IF NOT EXISTS ses_message_scope ON ses_messages(account,region);
+            CREATE TABLE IF NOT EXISTS ses_cognito_receipts(account TEXT NOT NULL,region TEXT NOT NULL,id TEXT NOT NULL,digest TEXT NOT NULL,response TEXT NOT NULL,PRIMARY KEY(account,region,id));
             CREATE TABLE IF NOT EXISTS ses_send_stats(account TEXT NOT NULL,region TEXT NOT NULL,period INTEGER NOT NULL,recipients INTEGER NOT NULL,PRIMARY KEY(account,region,period));")?;
         #[cfg(feature = "acm")]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS acm_certificates (account TEXT NOT NULL,region TEXT NOT NULL,arn TEXT NOT NULL,document TEXT NOT NULL,material TEXT NOT NULL,tags TEXT NOT NULL,PRIMARY KEY(account,region,arn));
@@ -1360,7 +1361,9 @@ impl Store {
                 CREATE INDEX IF NOT EXISTS cognito_sessions_expiry ON cognito_sessions(expires);
                 CREATE TABLE IF NOT EXISTS cognito_issuers(issuer TEXT PRIMARY KEY,pool_id TEXT NOT NULL,jwks TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS cognito_group_users(pool_id TEXT NOT NULL,group_name TEXT NOT NULL,user_id TEXT NOT NULL,PRIMARY KEY(pool_id,group_name,user_id));
-                CREATE INDEX IF NOT EXISTS cognito_group_users_user ON cognito_group_users(user_id);")?;
+                CREATE INDEX IF NOT EXISTS cognito_group_users_user ON cognito_group_users(user_id);
+                CREATE TABLE IF NOT EXISTS cognito_email_backends(pool_id TEXT PRIMARY KEY,remote INTEGER NOT NULL);
+                CREATE TABLE IF NOT EXISTS cognito_email_outbox(id INTEGER PRIMARY KEY AUTOINCREMENT,delivery_id TEXT NOT NULL UNIQUE,account TEXT NOT NULL,region TEXT NOT NULL,pool_id TEXT NOT NULL,user_id TEXT NOT NULL,purpose TEXT NOT NULL,guard TEXT NOT NULL,document TEXT NOT NULL,attempts INTEGER NOT NULL DEFAULT 0,next_attempt REAL NOT NULL DEFAULT 0);")?;
         }
         #[cfg(feature = "secretsmanager")]
         connection.execute_batch(

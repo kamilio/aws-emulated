@@ -8,6 +8,9 @@ use axum::{
 use std::{collections::BTreeMap, sync::Arc};
 
 pub fn is_request(method: &Method, uri: &Uri, headers: &HeaderMap, body: &[u8]) -> bool {
+    if headers.get("x-amz-target").is_some_and(|value| value == "AwsEmulatedSes.DeliverCognitoEmail") {
+        return false;
+    }
     let credential = headers
         .get("authorization")
         .and_then(|h| h.to_str().ok())

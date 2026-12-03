@@ -12,6 +12,28 @@ pub async fn request(
     body: &[u8],
     endpoint: &str,
 ) -> Option<Response> {
+    request_discovered(
+        store,
+        method,
+        uri,
+        headers,
+        body,
+        endpoint,
+        #[cfg(feature = "discovery")]
+        None,
+    )
+    .await
+}
+
+pub async fn request_discovered(
+    store: std::sync::Arc<Store>,
+    method: &Method,
+    uri: &Uri,
+    headers: &HeaderMap,
+    body: &[u8],
+    endpoint: &str,
+    #[cfg(feature = "discovery")] services: Option<&crate::discovery::Discovery>,
+) -> Option<Response> {
     if headers
         .get("authorization")
         .and_then(|h| h.to_str().ok())
@@ -93,7 +115,15 @@ pub async fn request(
                 match serde_json::from_slice::<Value>(body) {
                     Ok(input) => {
                         let ctx = Context::from_request(headers, uri, endpoint);
-                        super::dispatch(store, ctx, action.to_owned(), input).await
+                        super::dispatch_discovered(
+                            store,
+                            ctx,
+                            action.to_owned(),
+                            input,
+                            #[cfg(feature = "discovery")]
+                            services,
+                        )
+                        .await
                     }
                     Err(_) => Err(invalid("Invalid JSON request")),
                 }
