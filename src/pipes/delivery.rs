@@ -4,11 +4,11 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use std::time::Duration;
 
 #[derive(Clone)]
-struct Batch {
-    id: String,
-    pipe: String,
-    ctx: Context,
-    document: Value,
+pub(super) struct Batch {
+    pub(super) id: String,
+    pub(super) pipe: String,
+    pub(super) ctx: Context,
+    pub(super) document: Value,
 }
 // A cancelled tick releases its claims. Receipts and acknowledgements remain
 // durable; a subsequent tick can immediately resume them, including after crash.
@@ -24,7 +24,7 @@ impl Drop for Claim<'_> {
     }
 }
 
-struct Client<'a> {
+pub(super) struct Client<'a> {
     http: reqwest::Client,
     services: Option<&'a Discovery>,
     endpoint: &'a str,
@@ -92,6 +92,34 @@ impl Client<'_> {
         self.json(b, "Source", &format!("AwsEmulatedSqs.{action}"), &input)
             .await
     }
+    pub(super) async fn stream(
+        &self,
+        b: &Batch,
+        action: &str,
+        mut input: Value,
+    ) -> Result<Value, Error> {
+        input["SourceARN"] = b.document["config"]["Source"].clone();
+        input["Reader"] = json!(b.pipe);
+        if let Some(identity) = b.document["bindings"].get("SourceIdentity") {
+            input["Source"] = identity.clone();
+        }
+        let prefix = if required(&b.document["config"], "Source")?.contains(":dynamodb:") {
+            "AwsEmulatedDynamoDb"
+        } else {
+            "AwsEmulatedKinesis"
+        };
+        self.json(b, "Source", &format!("{prefix}.{action}"), &input)
+            .await
+    }
+    pub(super) async fn dead_letter(&self, b: &Batch, event: &Value) -> Result<(), Error> {
+        let arn = dead_letter(&b.document["config"])
+            .ok_or_else(|| invalid("Pipe has no dead-letter queue"))?;
+        let mut target = b.clone();
+        target.document["config"]["Target"] = json!(arn);
+        target.document["config"]["TargetParameters"] = json!({});
+        target.document["bindings"]["Target"] = b.document["bindings"]["DeadLetter"].clone();
+        self.target(&target, event).await
+    }
     async fn lambda(
         &self,
         b: &Batch,
@@ -151,7 +179,7 @@ impl Client<'_> {
                 .unwrap_or_else(|_| json!(String::from_utf8_lossy(&body))))
         }
     }
-    async fn target(&self, b: &Batch, event: &Value) -> Result<(), Error> {
+    pub(super) async fn target(&self, b: &Batch, event: &Value) -> Result<(), Error> {
         let config = &b.document["config"];
         let arn = required(config, "Target")?;
         let params = &config["TargetParameters"];
@@ -286,7 +314,7 @@ fn receipts(messages: &[Value]) -> Value {
             .collect::<Vec<_>>()
     )
 }
-fn active(store: &Store, b: &Batch) -> Result<bool, Error> {
+pub(super) fn active(store: &Store, b: &Batch) -> Result<bool, Error> {
     Ok(store.lock()?.query_row("SELECT EXISTS(SELECT 1 FROM pipes WHERE id=?1 AND json_extract(document,'$.CurrentState')='RUNNING')",[&b.pipe],|r|r.get(0))?)
 }
 fn save(store: &Store, b: &Batch) -> Result<(), Error> {
@@ -294,7 +322,7 @@ fn save(store: &Store, b: &Batch) -> Result<(), Error> {
     store.lock()?.execute("UPDATE pipe_batches SET document=json_set(?2,'$.release',CASE WHEN json_extract(document,'$.release') THEN json('true') ELSE json_extract(?2,'$.release') END) WHERE id=?1",params![b.id,b.document.to_string()])?;
     Ok(())
 }
-fn remove(store: &Store, b: &Batch) -> Result<(), Error> {
+pub(super) fn remove(store: &Store, b: &Batch) -> Result<(), Error> {
     store
         .lock()?
         .execute("DELETE FROM pipe_batches WHERE id=?1", [&b.id])?;
@@ -487,67 +515,76 @@ async fn run(store: &Store, client: &Client<'_>, b: &mut Batch) -> Result<(), Er
     settle_done(store, client, b).await?;
     remove(store, b)
 }
+pub(super) fn batched(config: &Value) -> bool {
+    config["Enrichment"].as_str().is_some_and(|s| !s.is_empty())
+        || config["Target"]
+            .as_str()
+            .is_some_and(|s| s.contains(":lambda:"))
+}
+
+pub(super) async fn payloads(
+    client: &Client<'_>,
+    b: &Batch,
+    events: &[Value],
+) -> Result<Vec<Value>, Error> {
+    let config = &b.document["config"];
+    let target = service(&b.ctx, required(config, "Target")?)?;
+    if config["Enrichment"].as_str().is_some_and(|s| !s.is_empty()) {
+        let v = client
+            .lambda(
+                b,
+                "Enrichment",
+                transform::input(
+                    &config["EnrichmentParameters"],
+                    &json!(events),
+                    b.document["started"].as_f64().unwrap(),
+                ),
+                false,
+            )
+            .await?;
+        if v.is_null()
+            || v.as_str() == Some("")
+            || v.as_array().is_some_and(Vec::is_empty)
+            || v.as_object().is_some_and(serde_json::Map::is_empty)
+        {
+            return Ok(Vec::new());
+        }
+        if target == "lambda" {
+            return Ok(vec![if v.is_array() { v } else { json!([v]) }]);
+        }
+        if target == "states" {
+            return Ok(vec![v]);
+        }
+        if let Some(values) = v.as_array() {
+            if values.len() > 10 {
+                return Err(invalid(
+                    "An enrichment may fan out to at most ten target events",
+                ));
+            }
+            return Ok(values.clone());
+        }
+        return Ok(vec![v]);
+    }
+    if target == "lambda" {
+        Ok(vec![json!({"Records":events})])
+    } else {
+        Ok(events.to_vec())
+    }
+}
 async fn deliver(
     store: &Store,
     client: &Client<'_>,
     b: &mut Batch,
     events: &[Value],
 ) -> Result<(), Error> {
-    let config = b.document["config"].clone();
-    let target = service(&b.ctx, required(&config, "Target")?)?;
-    let enriched = if config["Enrichment"].as_str().is_some_and(|s| !s.is_empty()) {
-        Some(
-            client
-                .lambda(
-                    b,
-                    "Enrichment",
-                    transform::input(
-                        &config["EnrichmentParameters"],
-                        &json!(events),
-                        b.document["started"].as_f64().unwrap(),
-                    ),
-                    false,
-                )
-                .await?,
-        )
-    } else {
-        None
-    };
-    if let Some(v) = enriched {
-        if v.is_null()
-            || v.as_str() == Some("")
-            || v.as_array().is_some_and(Vec::is_empty)
-            || v.as_object().is_some_and(serde_json::Map::is_empty)
-        {
-            return Ok(());
+    let batched = batched(&b.document["config"]);
+    let events = payloads(client, b, events).await?;
+    for event in events {
+        if !active(store, b)? {
+            return Err(Error::new("PipeStopped", "Pipe stopped during delivery"));
         }
-        if matches!(target, "sqs" | "sns" | "events") && v.is_array() {
-            let values = v.as_array().unwrap();
-            if values.len() > 10 {
-                return Err(invalid(
-                    "An enrichment may fan out to at most ten target events",
-                ));
-            }
-            for event in values {
-                if !active(store, b)? {
-                    return Err(Error::new("PipeStopped", "Pipe stopped during delivery"));
-                }
-                client.target(b, event).await?;
-            }
-        } else {
-            if !active(store, b)? {
-                return Err(Error::new("PipeStopped", "Pipe stopped during delivery"));
-            }
-            client.target(b, &v).await?;
-        }
-    } else if target == "lambda" {
-        client.target(b, &json!({"Records":events})).await?;
-    } else {
-        for event in events {
-            if !active(store, b)? {
-                return Err(Error::new("PipeStopped", "Pipe stopped during delivery"));
-            }
-            client.target(b, event).await?;
+        client.target(b, &event).await?;
+        if !batched {
             done(store, b, &[event["messageId"].clone()])?;
             settle_done(store, client, b).await?;
         }
@@ -643,11 +680,12 @@ pub async fn tick(
     let count = batches.len();
     let results=futures_util::future::join_all(batches.into_iter().map(|(mut b, claim)|{let client=&client;async move{
         let _claim=claim;
-        let result=run(store,client,&mut b).await;
+        let stream = service(&b.ctx,required(&b.document["config"],"Source")?)? != "sqs";
+        let result=if stream { super::streams::run(store,client,&mut b).await }else{run(store,client,&mut b).await};
         if let Err(error)=result {
             tracing::debug!(%error,pipe=%b.pipe,"Pipe batch will retry");
             let db=store.lock()?;
-            db.execute("DELETE FROM pipe_batches WHERE id=?1 AND json_array_length(document,'$.messages')=0 AND json_array_length(document,'$.done')=0",[&b.id])?;
+            if !stream { db.execute("DELETE FROM pipe_batches WHERE id=?1 AND json_array_length(document,'$.messages')=0 AND json_array_length(document,'$.done')=0",[&b.id])?; }
             db.execute("UPDATE pipe_batches SET document=json_set(document,'$.retry_at',?2) WHERE id=?1",params![b.id,now()+1.0])?;
             db.execute("UPDATE pipes SET next=?2,document=json_set(document,'$.StateReason',?3) WHERE id=?1",params![b.pipe,now()+1.0,error.message])?;
         }else{store.lock()?.execute("UPDATE pipes SET next=?2,document=json_remove(document,'$.StateReason') WHERE id=?1",params![b.pipe,now()+0.1])?;}

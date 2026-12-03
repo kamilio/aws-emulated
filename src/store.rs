@@ -47,7 +47,11 @@ impl Store {
             id TEXT NOT NULL UNIQUE,account TEXT NOT NULL,region TEXT NOT NULL,name TEXT NOT NULL,
             document TEXT NOT NULL,bindings TEXT NOT NULL,next REAL NOT NULL DEFAULT 0,PRIMARY KEY(account,region,name));
             CREATE TABLE IF NOT EXISTS pipe_batches(id TEXT PRIMARY KEY,pipe TEXT NOT NULL UNIQUE,
-            account TEXT NOT NULL,region TEXT NOT NULL,document TEXT NOT NULL);")?;
+            account TEXT NOT NULL,region TEXT NOT NULL,document TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS pipe_stream_shards(pipe TEXT NOT NULL REFERENCES pipes(id) ON DELETE CASCADE,
+            shard TEXT NOT NULL,document TEXT NOT NULL,PRIMARY KEY(pipe,shard));")?;
+        #[cfg(any(feature="kinesis",feature="dynamodb"))]
+        connection.execute_batch("CREATE TABLE IF NOT EXISTS stream_source_pins(reader TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,arn TEXT NOT NULL,request TEXT NOT NULL,snapshot TEXT);")?;
         #[cfg(feature = "appconfigdata")]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS appconfig_sessions(
             token TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,document TEXT NOT NULL,expires REAL NOT NULL);

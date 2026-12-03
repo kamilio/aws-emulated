@@ -1984,7 +1984,7 @@ async fn dispatch(
         #[cfg(feature = "route53")]
         "AwsEmulatedRoute53" if request.action == "ApplyCloudMap" => aws_mock::route53::apply_cloudmap(&app.store, &context, &request.input, app.services.as_ref()).await,
         #[cfg(feature = "kinesis")]
-        "AwsEmulatedKinesis" if matches!(request.action.as_str(), "GetLambdaSource" | "ReadLambdaSource") => aws_mock::stream_source::handle_discovered(&app.store, &context, "kinesis", &request.action, &request.input, app.services.as_ref()).await,
+        "AwsEmulatedKinesis" if matches!(request.action.as_str(), "GetLambdaSource" | "ReadLambdaSource" | "GetPipeSource" | "ReleasePipeSource") => aws_mock::stream_source::handle_discovered(&app.store, &context, "kinesis", &request.action, &request.input, app.services.as_ref()).await,
         #[cfg(feature = "dynamodb")]
         "AwsEmulatedDynamoDb" => aws_mock::stream_source::handle(&app.store, &context, "dynamodb", &request.action, &request.input),
         #[cfg(feature = "kinesis")]

@@ -60,17 +60,92 @@ fn validate(ctx: &Context, v: &Value) -> Result<(), Error> {
     {
         return Err(invalid("Description must be text of at most 512 bytes"));
     }
-    if service(ctx, required(v, "Source")?)? != "sqs" {
-        return Err(invalid("This build currently supports SQS pipe sources"));
+    let source = service(ctx, required(v, "Source")?)?;
+    if !matches!(source, "sqs" | "kinesis" | "dynamodb") {
+        return Err(invalid("Unsupported pipe source"));
     }
+    let source_kind = match source {
+        "kinesis" => "KinesisStreamParameters",
+        "dynamodb" => "DynamoDBStreamParameters",
+        _ => "SqsQueueParameters",
+    };
     let target = service(ctx, required(v, "Target")?)?;
+    if target == "dynamodb" {
+        return Err(invalid("DynamoDB Streams is a source, not a target"));
+    }
     if v["Source"] == v["Target"] {
         return Err(invalid("Source and target must differ"));
     }
     if let Some(p) = v.get("SourceParameters") {
-        fields(p, &["SqsQueueParameters", "FilterCriteria"])?;
-        if let Some(q) = p.get("SqsQueueParameters") {
-            fields(q, &["BatchSize", "MaximumBatchingWindowInSeconds"])?;
+        fields(p, &[source_kind, "FilterCriteria"])?;
+        if let Some(q) = p.get(source_kind) {
+            if source == "sqs" {
+                fields(q, &["BatchSize", "MaximumBatchingWindowInSeconds"])?;
+            } else {
+                fields(
+                    q,
+                    &[
+                        "BatchSize",
+                        "MaximumBatchingWindowInSeconds",
+                        "StartingPosition",
+                        "StartingPositionTimestamp",
+                        "DeadLetterConfig",
+                        "MaximumRecordAgeInSeconds",
+                        "MaximumRetryAttempts",
+                        "ParallelizationFactor",
+                        "OnPartialBatchItemFailure",
+                    ],
+                )?;
+                let position = if q.get("StartingPosition").is_some() {
+                    required(q, "StartingPosition")?
+                } else {
+                    "TRIM_HORIZON"
+                };
+                if !matches!(position, "TRIM_HORIZON" | "LATEST" | "AT_TIMESTAMP")
+                    || (source == "dynamodb" && position == "AT_TIMESTAMP")
+                {
+                    return Err(invalid("Invalid StartingPosition"));
+                }
+                if position == "AT_TIMESTAMP" {
+                    if q["StartingPositionTimestamp"]
+                        .as_f64()
+                        .is_none_or(|t| !t.is_finite() || t < 0.0 || t > now())
+                    {
+                        return Err(invalid("Invalid StartingPositionTimestamp"));
+                    }
+                } else if q.get("StartingPositionTimestamp").is_some() {
+                    return Err(invalid("StartingPositionTimestamp requires AT_TIMESTAMP"));
+                }
+                number(q, "ParallelizationFactor", 1, 10)?;
+                for (key, max) in [
+                    ("MaximumRecordAgeInSeconds", 604800),
+                    ("MaximumRetryAttempts", 10000),
+                ] {
+                    if q.get(key)
+                        .is_some_and(|v| v.as_i64().is_none_or(|n| n < -1 || n > max))
+                    {
+                        return Err(invalid(format!("Invalid {key}")));
+                    }
+                }
+                if q.get("OnPartialBatchItemFailure")
+                    .is_some_and(|v| v != "AUTOMATIC_BISECT")
+                {
+                    return Err(invalid("Invalid OnPartialBatchItemFailure"));
+                }
+                if let Some(dlq) = q.get("DeadLetterConfig") {
+                    fields(dlq, &["Arn"])?;
+                    if let Some(arn) = dlq.get("Arn") {
+                        if service(
+                            ctx,
+                            arn.as_str()
+                                .ok_or_else(|| invalid("Invalid dead-letter ARN"))?,
+                        )? != "sqs"
+                        {
+                            return Err(invalid("Pipes dead letters require SQS"));
+                        }
+                    }
+                }
+            }
             number(q, "BatchSize", 1, 10000)?;
             number(q, "MaximumBatchingWindowInSeconds", 0, 300)?;
         }
@@ -211,6 +286,19 @@ fn bindings(ctx: &Context, v: &Value, old: Option<(&Value, &Value)>) -> Result<V
                 })
             };
         }
+    }
+    if let Some(arn) = dead_letter(v) {
+        b["DeadLetter"] = if let Some((_, bindings)) =
+            old.filter(|(previous, _)| dead_letter(previous) == Some(arn))
+        {
+            bindings["DeadLetter"].clone()
+        } else {
+            json!(if !ctx.endpoint.is_empty() && local(service(ctx, arn)?) {
+                "local"
+            } else {
+                "remote"
+            })
+        };
     }
     if let Some((_, bindings)) = old {
         if let Some(identity) = bindings.get("SourceIdentity") {
@@ -449,6 +537,9 @@ pub(super) fn dispatch(
     match (method.as_str(), suffix) {
         ("GET", None) => return Ok(v),
         ("DELETE", None) => {
+            if service(ctx, required(&v, "Source")?)? != "sqs" {
+                db.execute("INSERT OR IGNORE INTO pipe_batches(id,pipe,account,region,document) VALUES(?1,?2,?3,?4,?5)",params![uuid::Uuid::new_v4().to_string(),id,ctx.account,ctx.region,json!({"config":v,"bindings":old_bindings,"release":true,"retry_at":0}).to_string()])?;
+            }
             db.execute("UPDATE pipe_batches SET document=json_set(document,'$.release',json('true')) WHERE pipe=?1",[&id])?;
             db.execute("DELETE FROM pipes WHERE id=?1", [id])?;
             v["CurrentState"] = json!("DELETING");
@@ -480,6 +571,27 @@ pub(super) fn dispatch(
         ("POST", Some("start")) => v["DesiredState"] = json!("RUNNING"),
         ("POST", Some("stop")) => v["DesiredState"] = json!("STOPPED"),
         _ => return Err(missing()),
+    }
+    if method == Method::PUT
+        && service(ctx, required(&v, "Source")?)? != "sqs"
+        && input.get("SourceParameters").is_some()
+    {
+        let key = if v["Source"].as_str().unwrap().contains(":kinesis:") {
+            "KinesisStreamParameters"
+        } else {
+            "DynamoDBStreamParameters"
+        };
+        if v["SourceParameters"].get(key).is_none() {
+            v["SourceParameters"][key] = json!({});
+        }
+        for field in ["StartingPosition", "StartingPositionTimestamp"] {
+            if input["SourceParameters"][key].get(field).is_some() {
+                return Err(invalid("Starting position cannot be updated"));
+            }
+            if let Some(value) = old["SourceParameters"][key].get(field) {
+                v["SourceParameters"][key][field] = value.clone();
+            }
+        }
     }
     validate(ctx, &v)?;
     v["CurrentState"] = v["DesiredState"].clone();

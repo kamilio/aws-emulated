@@ -148,11 +148,73 @@ pub(crate) fn handle_prepared(
     if arn.split(':').nth(2) != Some(service) || !matches!(service, "kinesis" | "dynamodb") {
         return Err(invalid("Invalid stream source service"));
     }
-    if !matches!(action, "GetLambdaSource" | "ReadLambdaSource") {
+    if !matches!(
+        action,
+        "GetLambdaSource" | "ReadLambdaSource" | "GetPipeSource" | "ReleasePipeSource"
+    ) {
         return Err(Error::unsupported("Stream source operation"));
     }
     let mut db = store.lock()?;
     let tx = db.transaction()?;
+    let pin = matches!(action, "GetPipeSource" | "ReleasePipeSource");
+    if pin
+        && ((service == "kinesis" && !cfg!(feature = "kinesis"))
+            || (service == "dynamodb" && !cfg!(feature = "dynamodb")))
+    {
+        return Err(Error::unsupported("Source service is disabled"));
+    }
+    let reader = if pin {
+        let reader = required(input, "Reader")?;
+        uuid::Uuid::parse_str(reader).map_err(|_| invalid("Invalid pipe reader"))?;
+        let prefix = format!(
+            "arn:{}:{service}:{}:{}:",
+            ctx.partition(),
+            ctx.region,
+            ctx.account
+        );
+        if !arn.starts_with(&prefix) {
+            return Err(invalid("Invalid pipe source scope"));
+        }
+        Some(reader)
+    } else {
+        None
+    };
+    let request = json!([
+        input["StartingPosition"],
+        input["StartingPositionTimestamp"]
+    ])
+    .to_string();
+    let previous: Option<(String, String, String, String, Option<String>)> = if let Some(reader) =
+        reader
+    {
+        tx.query_row(
+            "SELECT account,region,arn,request,snapshot FROM stream_source_pins WHERE reader=?1",
+            [reader],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .optional()?
+    } else {
+        None
+    };
+    if let Some((account, region, source, _, _)) = &previous {
+        if account != &ctx.account || region != &ctx.region || source != arn {
+            return Err(invalid("Pipe reader belongs to a different source scope"));
+        }
+    }
+    if action == "ReleasePipeSource" {
+        // Keep a tombstone so a delayed initialization cannot resurrect a deleted pipe's pin.
+        tx.execute("INSERT INTO stream_source_pins(reader,account,region,arn,request,snapshot) VALUES(?1,?2,?3,?4,'',NULL) ON CONFLICT(reader) DO UPDATE SET snapshot=NULL",params![reader,ctx.account,ctx.region,arn])?;
+        tx.commit()?;
+        return Ok(json!({}));
+    }
+    if let Some((_, _, _, old, snapshot)) = &previous {
+        if snapshot.is_none() {
+            return Err(invalid("Pipe source reader was released"));
+        }
+        if old != &request {
+            return Err(invalid("Pipe starting position cannot be changed"));
+        }
+    }
     #[cfg(feature = "dynamodb")]
     if service == "dynamodb" {
         crate::dynamodb::streams::prune(&tx)?;
@@ -162,7 +224,7 @@ pub(crate) fn handle_prepared(
         Source::Kinesis(_) => "kinesis_source_identities",
         Source::DynamoDb(_) => "dynamodb_source_identities",
     };
-    if action == "GetLambdaSource" {
+    if matches!(action, "GetLambdaSource" | "GetPipeSource") {
         tx.execute(
             &format!("INSERT OR IGNORE INTO {table}(stream,identity) VALUES(?1,?2)"),
             params![source.id(), uuid::Uuid::new_v4().to_string()],
@@ -182,6 +244,14 @@ pub(crate) fn handle_prepared(
             "Source stream was replaced; recreate the event-source mapping",
         ));
     }
+    if let Some((_, _, _, _, Some(snapshot))) = previous {
+        let snapshot: Value = serde_json::from_str(&snapshot)?;
+        if snapshot["Source"] != identity {
+            return Err(invalid("Source stream was replaced; recreate the pipe"));
+        }
+        tx.commit()?;
+        return Ok(snapshot);
+    }
     let shards = match &source {
         Source::Kinesis(id) => {
             let mut stmt = tx.prepare("SELECT document,closed IS NOT NULL FROM kinesis_shards WHERE stream=?1 ORDER BY shard")?;
@@ -196,7 +266,7 @@ pub(crate) fn handle_prepared(
             description["StreamStatus"] == "DISABLED",
         )],
     };
-    let result = if action == "GetLambdaSource" {
+    let result = if matches!(action, "GetLambdaSource" | "GetPipeSource") {
         let position = input["StartingPosition"].as_str().unwrap_or("TRIM_HORIZON");
         if !matches!(position, "TRIM_HORIZON" | "LATEST" | "AT_TIMESTAMP")
             || (service == "dynamodb" && position == "AT_TIMESTAMP")
@@ -329,6 +399,9 @@ pub(crate) fn handle_prepared(
         }
         json!({"Source":identity,"ShardId":shard,"Closed":closed,"Records":records,"Next":next,"Admitted":admitted})
     };
+    if let Some(reader) = reader {
+        tx.execute("INSERT INTO stream_source_pins(reader,account,region,arn,request,snapshot) VALUES(?1,?2,?3,?4,?5,?6)",params![reader,ctx.account,ctx.region,arn,request,result.to_string()])?;
+    }
     tx.commit()?;
     Ok(result)
 }

@@ -116,7 +116,7 @@ pub fn http(
             .is_some_and(|v| v.starts_with("AwsEmulatedKinesis."))
         {
             return Ok(respond(
-                if matches!(action, "GetLambdaSource" | "ReadLambdaSource") {
+                if matches!(action, "GetLambdaSource" | "ReadLambdaSource" | "GetPipeSource" | "ReleasePipeSource") {
                     crate::stream_source::handle(store, &ctx, "kinesis", action, &input)
                 } else {
                     source::handle(store, &ctx, action, &input)
@@ -757,7 +757,7 @@ pub async fn http_discovered(
         let mut ctx = ctx.clone();
         ctx.resolve_credentials_discovered(store, services, headers, uri).await?;
         if private {
-            let value = if matches!(action, "GetLambdaSource" | "ReadLambdaSource") {
+            let value = if matches!(action, "GetLambdaSource" | "ReadLambdaSource" | "GetPipeSource" | "ReleasePipeSource") {
                 crate::stream_source::handle_discovered(
                     store, &ctx, "kinesis", action, &input, services,
                 )

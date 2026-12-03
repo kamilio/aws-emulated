@@ -1,4 +1,5 @@
 use super::*;
+use base64::{Engine, engine::general_purpose::STANDARD};
 use std::sync::LazyLock;
 static PATH: LazyLock<regex::Regex> =
     LazyLock::new(|| regex::Regex::new(r"^\$(?:\.[\w/-]+|\[(?:\d+|\*)\])*$").unwrap());
@@ -12,17 +13,28 @@ pub(super) fn validate_dynamic(value: &str) -> Result<(), Error> {
     }
     Ok(())
 }
-fn decoded(value: Value, key: &str) -> Value {
-    if key == "body" {
-        if let Some(text) = value.as_str() {
-            if let Ok(v) = serde_json::from_str::<Value>(text) {
-                if v.is_object() || v.is_array() {
-                    return v;
-                }
-            }
+fn decoded(value: Value, key: &str, container: &Value) -> Value {
+    let Some(text) = value.as_str() else {
+        return value;
+    };
+    if !matches!(key, "body" | "data" | "key" | "value") {
+        return value;
+    }
+    let text = if key == "data" && container["eventSource"] == "aws:kinesis" {
+        STANDARD
+            .decode(text)
+            .ok()
+            .and_then(|v| String::from_utf8(v).ok())
+            .unwrap_or_else(|| text.to_owned())
+    } else {
+        text.to_owned()
+    };
+    if let Ok(v) = serde_json::from_str::<Value>(&text) {
+        if v.is_object() || v.is_array() {
+            return v;
         }
     }
-    value
+    json!(text)
 }
 fn path(event: &Value, path: &str) -> Option<Value> {
     if !PATH.is_match(path) {
@@ -30,12 +42,17 @@ fn path(event: &Value, path: &str) -> Option<Value> {
     }
     let mut values = vec![event.clone()];
     let mut wildcard = false;
+    let mut source_decoded = false;
     for c in SEGMENT.captures_iter(path) {
         let mut next = Vec::new();
         for value in values {
             if let Some(key) = c.get(1) {
                 if let Some(v) = value.get(key.as_str()) {
-                    next.push(decoded(v.clone(), key.as_str()));
+                    next.push(if source_decoded {
+                        v.clone()
+                    } else {
+                        decoded(v.clone(), key.as_str(), &value)
+                    });
                 }
             } else if &c[2] == "*" {
                 wildcard = true;
@@ -45,6 +62,11 @@ fn path(event: &Value, path: &str) -> Option<Value> {
             } else if let Some(v) = c[2].parse::<usize>().ok().and_then(|i| value.get(i)) {
                 next.push(v.clone());
             }
+        }
+        if c.get(1)
+            .is_some_and(|k| matches!(k.as_str(), "body" | "data" | "key" | "value"))
+        {
+            source_decoded = true;
         }
         values = next;
     }
@@ -127,32 +149,39 @@ pub(super) fn matches(config: &Value, event: &Value) -> Result<bool, Error> {
         return Ok(true);
     };
     let mut event = event.clone();
-    let body = decoded(event["body"].clone(), "body");
-    let parsed = body.is_object() || body.is_array();
-    event["body"] = body;
+    let field = if event["eventSource"] == "aws:kinesis" {
+        "data"
+    } else {
+        "body"
+    };
+    let body = decoded(event[field].clone(), field, &event);
+    let parsed = event["eventSource"] == "aws:dynamodb" || body.is_object() || body.is_array();
+    if event.get(field).is_some() {
+        event[field] = body;
+    }
     for filter in filters {
         let pattern = crate::event_pattern::parse(required(filter, "Pattern")?)?;
-        if match_pattern(&pattern, &event, parsed) {
+        if match_pattern(&pattern, &event, parsed, field) {
             return Ok(true);
         }
     }
     Ok(false)
 }
-fn match_pattern(pattern: &Value, event: &Value, parsed: bool) -> bool {
+fn match_pattern(pattern: &Value, event: &Value, parsed: bool, field: &str) -> bool {
     if !parsed {
-        if pattern
-            .as_object()
-            .unwrap()
-            .iter()
-            .any(|(k, v)| k.starts_with("body.") || (k == "body" && v.is_object()))
-        {
+        if pattern.as_object().unwrap().iter().any(|(k, v)| {
+            k.strip_prefix(field).is_some_and(|s| s.starts_with('.'))
+                || (k == field && v.is_object())
+        }) {
             return false;
         }
         if let Some(branches) = pattern["$or"].as_array() {
             let mut rest = pattern.clone();
             rest.as_object_mut().unwrap().remove("$or");
             return crate::event_pattern::matches(&rest, event)
-                && branches.iter().any(|b| match_pattern(b, event, false));
+                && branches
+                    .iter()
+                    .any(|b| match_pattern(b, event, false, field));
         }
     }
     crate::event_pattern::matches(pattern, event)

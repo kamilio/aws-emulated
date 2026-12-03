@@ -1,6 +1,7 @@
 //! EventBridge Pipes with durable SQS consumption and independent target services.
 mod control;
 mod delivery;
+mod streams;
 mod transform;
 use crate::{Context, Error, Store};
 use axum::{
@@ -50,6 +51,7 @@ fn local(service: &str) -> bool {
         "sns" => cfg!(feature = "sns"),
         "events" => cfg!(feature = "eventbridge"),
         "kinesis" => cfg!(feature = "kinesis"),
+        "dynamodb" => cfg!(feature = "dynamodb"),
         "states" => cfg!(feature = "stepfunctions"),
         _ => false,
     }
@@ -73,6 +75,11 @@ fn service<'a>(ctx: &Context, arn: &'a str) -> Result<&'a str, Error> {
         "states" => p[5].starts_with("stateMachine:"),
         "events" => p[5].starts_with("event-bus/"),
         "kinesis" => p[5].starts_with("stream/") && !p[5][7..].contains('/'),
+        "dynamodb" => {
+            p[5].starts_with("table/")
+                && p[5].split('/').count() == 4
+                && p[5].split('/').nth(2) == Some("stream")
+        }
         _ => false,
     };
     if !valid {
@@ -165,4 +172,16 @@ pub fn router(
         )
         .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
         .with_state(state))
+}
+
+fn source_parameters(v: &Value) -> &Value {
+    let key = match v["Source"].as_str().unwrap_or_default().split(':').nth(2) {
+        Some("kinesis") => "KinesisStreamParameters",
+        Some("dynamodb") => "DynamoDBStreamParameters",
+        _ => "SqsQueueParameters",
+    };
+    &v["SourceParameters"][key]
+}
+fn dead_letter(v: &Value) -> Option<&str> {
+    source_parameters(v)["DeadLetterConfig"]["Arn"].as_str()
 }
