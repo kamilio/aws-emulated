@@ -6,10 +6,11 @@ terraform {
 }
 variable "endpoint" { type = string }
 variable "service_endpoints" {
-  type = map(string)
+  type    = map(string)
   default = {}
 }
 variable "capacity" { default = 2 }
+variable "verify_roles" { default = false }
 variable "environment" { default = "development" }
 provider "aws" {
   region                      = "us-east-1"
@@ -21,6 +22,7 @@ provider "aws" {
   endpoints {
     applicationautoscaling = lookup(var.service_endpoints, "application-autoscaling", var.endpoint)
     ecs                    = var.endpoint
+    iam                    = lookup(var.service_endpoints, "iam", var.endpoint)
   }
   default_tags { tags = { ManagedBy = "Terraform" } }
 }
@@ -80,3 +82,10 @@ resource "aws_appautoscaling_scheduled_action" "app" {
     max_capacity = var.capacity + 1
   }
 }
+
+data "aws_iam_role" "scaling" {
+  count      = var.verify_roles ? 1 : 0
+  name       = "AWSServiceRoleForApplicationAutoScaling_ECSService"
+  depends_on = [aws_appautoscaling_target.app]
+}
+output "scaling_role_id" { value = var.verify_roles ? data.aws_iam_role.scaling[0].unique_id : null }

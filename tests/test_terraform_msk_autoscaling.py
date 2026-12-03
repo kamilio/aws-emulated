@@ -16,6 +16,9 @@ from test_msk_autoscaling import scope, volume, wait
 from test_msk_configuration_updates import broker_state, send
 from test_msk_tls import active, kafka_roundtrip, settings
 from test_msk_discovered_logs import start
+from test_applicationautoscaling_discovered_role import usage
+from test_iam_service_linked import delete
+from test_rds_discovered_network import count
 
 
 @pytest.mark.parametrize('version', ['6.70.0', '6.74.0'])
@@ -28,9 +31,10 @@ def test_published_module_storage_autoscaling_import_update_restart_destroy(emul
         cp,ce,cd=services('cloudwatch')
         arguments=['--service-endpoints',str(tmp_path/'endpoints.json')]
     if mode=='services':
+        ip,ie,_=services('iam');iam=client(ie,'iam')
         ep,ee,_=services('ec2')
         process,endpoint,database=start(services)
-        sp,se,_=services('application-autoscaling')
+        sp,se,sd=services('application-autoscaling')
     else:
         process, endpoint, database = emulator(*arguments,executable=binary)
     if mode=='independent':
@@ -67,6 +71,9 @@ def test_published_module_storage_autoscaling_import_update_restart_destroy(emul
     assert volume(kafka, arn) == 10
     target = scaling.describe_scalable_targets(ServiceNamespace='kafka')['ScalableTargets'][0]
     assert target['ResourceId'] == arn and target['MaxCapacity'] == 30
+    if mode=='services':
+        role='AWSServiceRoleForApplicationAutoScaling_KafkaCluster'
+        identity=iam.get_role(RoleName=role)['Role']['RoleId'];usage(iam,[target['ScalableTargetARN']],role)
     assert scaling.list_tags_for_resource(ResourceARN=target['ScalableTargetARN'])['Tags'] == {'Environment': 'development', 'ManagedBy': 'Terraform'}
     cw.put_metric_data(Namespace='AWS/Kafka', MetricData=[{'MetricName': 'KafkaDataLogsDiskUsed',
         'Dimensions': [{'Name': 'Cluster Name', 'Value': 'kafka-module'}], 'Value': 10000, 'Unit': 'Percent',
@@ -94,14 +101,21 @@ def test_published_module_storage_autoscaling_import_update_restart_destroy(emul
     if mode=='services':
         sp.kill();sp.wait(timeout=15);services('application-autoscaling')
         ep.kill();ep.wait(timeout=15);services('ec2')
+        ip.kill();ip.wait(timeout=15);services('iam')
         start(services)
     else:emulator(executable=binary)
     active(kafka, arn)
     assert 'No changes' in run('plan', '-detailed-exitcode')
     assert volume(kafka, arn) == 20
+    if mode=='services':
+        assert iam.get_role(RoleName=role)['Role']['RoleId']==identity;usage(iam,[target['ScalableTargetARN']],role)
     send(config, 'terraform-autoscale', b'after restart')
     run('destroy', '-auto-approve')
     assert kafka.list_clusters()['ClusterInfoList'] == []
     assert scaling.describe_scalable_targets(ServiceNamespace='kafka')['ScalableTargets'] == []
     assert scaling.describe_scaling_policies(ServiceNamespace='kafka')['ScalingPolicies'] == []
     until(lambda:not cw.describe_alarms()['MetricAlarms'])
+
+    if mode=='services':
+        until(lambda:count(sd,'application_scaling_roles')==0)
+        assert delete(iam,role)[1]['Status']=='SUCCEEDED'
