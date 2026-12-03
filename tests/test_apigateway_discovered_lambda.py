@@ -201,7 +201,10 @@ def test_lambda_backend_ownership_survives_module_changes(services,emulator,tmp_
         if redeploy:deploy(api,fields['restApiId'])
         response=post(endpoint,fields,{})
         assert response.status_code==(501 if local else 201),response.text
-        if not local:assert response.json()=='remote'
+        if local:
+            assert response.headers['x-amzn-errortype']=='GatewayException'
+            assert response.json()=={'message':'Lambda module is disabled'}
+        else:assert response.json()=='remote'
     with sqlite3.connect(database) as db:assert db.execute('SELECT remote FROM rest_gateway_backends').fetchall()==[(int(not local),)]
     process.kill();process.wait(timeout=10);emulator(executable=combined if local else bare)
     assert post(endpoint,fields,{}).json()==('local' if local else 'remote')

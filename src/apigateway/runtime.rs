@@ -466,7 +466,7 @@ async fn lambda(
         #[cfg(feature = "discovery")] services,
     ).await.map_err(|error| {
         tracing::warn!(%error,"REST API Lambda invocation failed");
-        if error.status == StatusCode::NOT_IMPLEMENTED { error } else { gateway() }
+        if error.status == StatusCode::NOT_IMPLEMENTED && error.code == "GatewayException" { error } else { gateway() }
     })?;
     if output.get("FunctionError").is_some() {
         return Err(gateway());

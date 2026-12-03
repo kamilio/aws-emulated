@@ -52,7 +52,7 @@ pub(super) async fn invoke(
     let output = lambda_backend::invoke(
         store, #[cfg(feature = "lambda")] runtimes, request, &context, &input,
         #[cfg(feature = "discovery")] services,
-    ).await.map_err(|error| if error.status == StatusCode::NOT_IMPLEMENTED { error } else { rejected() })?;
+    ).await.map_err(|error| if error.status == StatusCode::NOT_IMPLEMENTED && error.code == "GatewayException" { error } else { rejected() })?;
     let body = output
         .get("Payload")
         .map(serde_json::to_vec)

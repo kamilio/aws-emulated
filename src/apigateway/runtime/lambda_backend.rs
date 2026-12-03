@@ -26,12 +26,18 @@ pub(super) async fn invoke(
                 .map_err(|_| gateway())?;
         }
         #[cfg(not(feature = "lambda"))]
-        return Err(Error::unsupported("Local Lambda module is disabled"));
+        return Err(failure(
+            StatusCode::NOT_IMPLEMENTED,
+            "Lambda module is disabled",
+        ));
     }
     #[cfg(not(feature = "discovery"))]
     {
         let _ = (context, input);
-        Err(Error::unsupported("Service discovery is disabled"))
+        Err(failure(
+            StatusCode::NOT_IMPLEMENTED,
+            "Service discovery is disabled",
+        ))
     }
     #[cfg(feature = "discovery")]
     {
