@@ -410,6 +410,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if let Err(error) = aws_mock::cloudfront::reconcile_certificates(&app.store, app.services.as_ref()).await {
                     tracing::warn!(%error, "CloudFront certificate cleanup will retry");
                 }
+                if let Err(error) = aws_mock::cloudfront::reconcile_functions(&app.store, app.services.as_ref()).await {
+                    tracing::warn!(%error, "CloudFront function store cleanup will retry");
+                }
             }
         })
     };

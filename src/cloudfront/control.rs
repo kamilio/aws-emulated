@@ -218,7 +218,7 @@ fn normalize(
     certificates::normalize(&mut config["ViewerCertificate"], id.is_some())?;
     Ok(())
 }
-fn tags(v: &Value) -> Result<Value, Error> {
+pub(super) fn tags(v: &Value) -> Result<Value, Error> {
     let mut result = serde_json::Map::new();
     for tag in items(v) {
         let key = required(tag, "Key")?;

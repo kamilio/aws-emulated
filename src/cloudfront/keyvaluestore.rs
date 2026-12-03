@@ -63,12 +63,12 @@ fn invoke_local(
         Err(disabled())
     }
 }
-pub(super) fn local(
+pub(super) fn call_local(
     store: &Store,
     ctx: &Context,
     action: &str,
     input: &Value,
-) -> Result<Output, Error> {
+) -> Result<Value, Error> {
     let (source, owner) = match saved(store)? {
         Some(binding) => binding,
         None => bind(store, "local", &local_owner(store)?)?,
@@ -76,15 +76,15 @@ pub(super) fn local(
     if source != "local" {
         return Err(disabled());
     }
-    output(action, invoke_local(store, ctx, &owner, action, input)?)
+    invoke_local(store, ctx, &owner, action, input)
 }
-pub(super) async fn dispatch(
+pub(super) async fn call(
     store: &Store,
     ctx: &Context,
     services: Option<&Discovery>,
     action: &str,
     input: &Value,
-) -> Result<Output, Error> {
+) -> Result<Value, Error> {
     let (source, owner) = match saved(store)? {
         Some(binding) => binding,
         None => {
@@ -119,7 +119,24 @@ pub(super) async fn dispatch(
         }
         _ => return Err(Error::internal("Invalid key value store catalog binding")),
     };
-    output(action, value)
+    Ok(value)
+}
+pub(super) fn local(
+    store: &Store,
+    ctx: &Context,
+    action: &str,
+    input: &Value,
+) -> Result<Output, Error> {
+    output(action, call_local(store, ctx, action, input)?)
+}
+pub(super) async fn dispatch(
+    store: &Store,
+    ctx: &Context,
+    services: Option<&Discovery>,
+    action: &str,
+    input: &Value,
+) -> Result<Output, Error> {
+    output(action, call(store, ctx, services, action, input).await?)
 }
 fn output(action: &str, value: Value) -> Result<Output, Error> {
     Ok(match action {

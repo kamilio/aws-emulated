@@ -12,6 +12,8 @@ use serde_json::{Value, json};
 pub(crate) fn migrate(db: &Connection) -> Result<(), Error> {
     db.execute_batch("CREATE TABLE IF NOT EXISTS cloudfront_kvs_meta(id INTEGER PRIMARY KEY CHECK(id=1),owner TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS cloudfront_kvs_stores(partition TEXT NOT NULL,account TEXT NOT NULL,id TEXT NOT NULL,name TEXT NOT NULL,document TEXT NOT NULL,PRIMARY KEY(partition,account,id),UNIQUE(partition,account,name));")?;
+    db.execute_batch("CREATE TABLE IF NOT EXISTS cloudfront_kvs_functions(token TEXT PRIMARY KEY,partition TEXT NOT NULL,account TEXT NOT NULL,arn TEXT NOT NULL,function TEXT NOT NULL,identity TEXT NOT NULL,released INTEGER NOT NULL);
+        CREATE INDEX IF NOT EXISTS cloudfront_kvs_function_store ON cloudfront_kvs_functions(partition,account,arn,released);")?;
     db.execute(
         "INSERT OR IGNORE INTO cloudfront_kvs_meta(id,owner) VALUES(1,?1)",
         [version()],
@@ -177,6 +179,7 @@ pub fn control(
         ));
     }
     let output = match action {
+        "AcquireFunction" | "ReleaseFunction" => function_reference(&tx, ctx, action, input)?,
         "Create" => {
             let name = input["Name"]
                 .as_str()
@@ -254,10 +257,19 @@ pub fn control(
                 .as_str()
                 .ok_or_else(|| control_invalid("Name is required"))?;
             let mut doc = document(&tx, ctx, "name", name, true)?;
-            if action != "Describe" {
+            if action == "Update" {
                 control_etag(&doc, input)?;
             }
             if action == "Delete" {
+                let referenced: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM cloudfront_kvs_functions WHERE partition=?1 AND account=?2 AND arn=?3 AND released=0)",params![ctx.partition(),ctx.account,doc["ARN"].as_str().unwrap()],|r|r.get(0))?;
+                if referenced {
+                    return Err(error(
+                        "CannotDeleteEntityWhileInUse",
+                        "Key value store is associated with a function",
+                        StatusCode::CONFLICT,
+                    ));
+                }
+                control_etag(&doc, input)?;
                 tx.execute("DELETE FROM cloudfront_kvs_stores WHERE partition=?1 AND account=?2 AND name=?3",params![ctx.partition(),ctx.account,name])?;
                 json!({})
             } else {
@@ -322,6 +334,69 @@ pub fn control(
     };
     tx.commit()?;
     Ok(output)
+}
+// Release receipts fence delayed acquisitions, including release-before-acquire after cancellation.
+fn function_reference(
+    db: &Connection,
+    ctx: &Context,
+    action: &str,
+    input: &Value,
+) -> Result<Value, Error> {
+    let token = string(input, "Token")?;
+    let identity = string(input, "Identity")?;
+    if uuid::Uuid::parse_str(token).is_err() || uuid::Uuid::parse_str(identity).is_err() {
+        return Err(control_invalid("Invalid function admission identity"));
+    }
+    let function = string(input, "Function")?;
+    function
+        .strip_prefix(&format!(
+            "arn:{}:cloudfront::{}:function/",
+            ctx.partition(),
+            ctx.account
+        ))
+        .filter(|n| {
+            !n.is_empty()
+                && n.len() <= 64
+                && n.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        })
+        .ok_or_else(|| control_invalid("Function must belong to this account and partition"))?;
+    let arn = string(input, "KeyValueStoreARN")?;
+    let store_id = id(ctx, arn, true)?;
+    let existing:Option<(String,String,String,String,String,bool)> = db.query_row("SELECT partition,account,arn,function,identity,released FROM cloudfront_kvs_functions WHERE token=?1",[token],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?))).optional()?;
+    if let Some((partition, account, saved_arn, saved_function, saved_identity, released)) =
+        existing
+    {
+        if partition != ctx.partition()
+            || account != ctx.account
+            || saved_arn != arn
+            || saved_function != function
+            || saved_identity != identity
+        {
+            return Err(control_invalid(
+                "Function admission token belongs to a different resource",
+            ));
+        }
+        if action == "AcquireFunction" && released {
+            return Err(error(
+                "OperationAborted",
+                "Function admission was already released",
+                StatusCode::CONFLICT,
+            ));
+        }
+    }
+    if action == "AcquireFunction" {
+        document(db, ctx, "id", store_id, true)?;
+        let count:i64=db.query_row("SELECT count(DISTINCT identity) FROM cloudfront_kvs_functions WHERE partition=?1 AND account=?2 AND arn=?3 AND released=0 AND identity!=?4",params![ctx.partition(),ctx.account,arn,identity],|r|r.get(0))?;
+        if count >= 10 {
+            return Err(Error::new(
+                "TooManyFunctionsAssociatedToKeyValueStore",
+                "A store can be associated with at most 10 functions",
+            ));
+        }
+    }
+    db.execute("INSERT INTO cloudfront_kvs_functions VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(token) DO UPDATE SET released=excluded.released",params![token,ctx.partition(),ctx.account,arn,function,identity,action=="ReleaseFunction"])?;
+    Ok(json!({"Token":token,"Identity":identity,"Function":function,"KeyValueStoreARN":arn}))
 }
 fn size(doc: &Value) -> Value {
     let items = doc["Items"].as_object().unwrap();

@@ -2,6 +2,8 @@
 mod access;
 pub(crate) mod certificates;
 mod control;
+pub(crate) mod functions;
+pub use functions::reconcile as reconcile_functions;
 pub(crate) mod keyvaluestore;
 pub use certificates::reconcile as reconcile_certificates;
 pub(crate) mod origins;
@@ -101,8 +103,9 @@ pub struct Output {
     status: StatusCode,
     root: &'static str,
     value: Value,
-    etag: Option<String>,
+    etag: Option<(&'static str, String)>,
     location: Option<String>,
+    body: Option<Bytes>,
 }
 impl Output {
     fn new(root: &'static str, value: Value) -> Self {
@@ -112,10 +115,11 @@ impl Output {
             value,
             etag: None,
             location: None,
+            body: None,
         }
     }
     fn version(mut self, etag: String) -> Self {
-        self.etag = Some(etag);
+        self.etag = Some(("etag", etag));
         self
     }
     fn created(mut self, location: String) -> Self {
@@ -143,6 +147,10 @@ pub fn handle(
     }
     let result = (|| {
         let (ctx, root, input, query) = request_input(store, ctx, uri, headers, &body)?;
+        if let Some(request) = functions::request(method, uri, headers, &root, &input, &query)? {
+            return functions::local(store, &ctx, request);
+        }
+
         if let Some((action, input)) =
             keyvaluestore::request(method, uri, headers, &root, &input, &query)?
         {
@@ -201,6 +209,10 @@ pub async fn handle_discovered(
     }
     let result = async {
         let (ctx, root, input, query) = request_input(store, ctx, uri, headers, &body)?;
+        if let Some(request) = functions::request(method, uri, headers, &root, &input, &query)? {
+            return functions::dispatch(store, &ctx, discovery, request).await;
+        }
+
         if let Some((action, input)) =
             keyvaluestore::request(method, uri, headers, &root, &input, &query)?
         {
@@ -291,21 +303,31 @@ pub fn respond(result: Result<Output, Error>) -> Response {
             json!({"Error":{"Type":"Sender","Code":e.code,"Message":e.message},"RequestId":etag()}),
         )
     });
-    let body = if out.root.is_empty() {
-        String::new()
+    let content_type = if out.body.is_some() {
+        "application/octet-stream"
     } else {
-        xml::encode(out.root, &out.value)
+        "text/xml"
     };
+    let body = out.body.unwrap_or_else(|| {
+        if out.root.is_empty() {
+            Bytes::new()
+        } else {
+            Bytes::from(xml::encode(out.root, &out.value))
+        }
+    });
     let mut response = (
         out.status,
-        [("content-type", "text/xml"), ("x-amzn-requestid", &etag())],
+        [
+            ("content-type", content_type),
+            ("x-amzn-requestid", &etag()),
+        ],
         body,
     )
         .into_response();
-    if let Some(v) = out.etag {
+    if let Some((name, v)) = out.etag {
         response
             .headers_mut()
-            .insert("etag", v.parse().expect("generated etag"));
+            .insert(name, v.parse().expect("generated etag"));
     }
     if let Some(v) = out.location {
         response

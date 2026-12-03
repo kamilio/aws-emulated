@@ -376,3 +376,142 @@ async fn embedded_viewer_owns_tls_connections_and_retains_its_identity() {
     drop(store);
     std::fs::remove_dir_all(directory).unwrap();
 }
+
+#[tokio::test]
+async fn embedded_functions_preserve_published_binary_code() {
+    use aws_mock::{Context, Store};
+    use axum::http::Method;
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let directory = std::env::current_dir()
+        .unwrap()
+        .join(".work")
+        .join(format!("cloudfront-functions-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let database = directory.join("state.sqlite");
+    let code = b"function handler(event) { return event.request; }\0\xff";
+    let store = Store::open(&database).unwrap();
+    let ctx = Context {
+        account: "000000000000".into(),
+        region: "us-east-1".into(),
+        endpoint: String::new(),
+        identity: None,
+        access_key: String::new(),
+    };
+    let body = format!(
+        "<CreateFunctionRequest><Name>embedded</Name><FunctionConfig><Comment></Comment><Runtime>cloudfront-js-2.0</Runtime></FunctionConfig><FunctionCode>{}</FunctionCode></CreateFunctionRequest>",
+        STANDARD.encode(code)
+    );
+    let response = aws_mock::cloudfront::handle(
+        &store,
+        &ctx,
+        &Method::POST,
+        &"/2020-05-31/function".parse().unwrap(),
+        &HeaderMap::new(),
+        Bytes::from(body),
+    );
+    assert_eq!(response.status(), 201);
+    let development = response.headers()["etag"].to_str().unwrap().to_owned();
+    let mut headers = HeaderMap::new();
+    headers.insert("if-match", development.parse().unwrap());
+    let response = aws_mock::cloudfront::handle(
+        &store,
+        &ctx,
+        &Method::POST,
+        &"/2020-05-31/function/embedded/publish".parse().unwrap(),
+        &headers,
+        Bytes::new(),
+    );
+    assert_eq!(response.status(), 200);
+    let live = response.headers()["etag"].to_str().unwrap().to_owned();
+    assert_ne!(development, live);
+    drop(store);
+    for _ in 0..2 {
+        let router = aws_mock::cloudfront::router(&database).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        for (stage, etag) in [("DEVELOPMENT", &development), ("LIVE", &live)] {
+            let (status, headers, body) = request(
+                address,
+                "GET",
+                &format!("/2020-05-31/function/embedded?Stage={stage}"),
+                "",
+            )
+            .await;
+            assert_eq!(status, 200);
+            assert_eq!(headers["content-type"], "application/octet-stream");
+            assert_eq!(headers["etag"], etag.as_str());
+            assert_eq!(body.as_ref(), code);
+        }
+        server.abort();
+        let _ = server.await;
+    }
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[cfg(feature = "cloudfrontkeyvaluestore")]
+#[tokio::test]
+async fn synchronous_functions_protect_and_release_local_key_value_stores() {
+    use aws_mock::{Context, Store, cloudfrontkeyvaluestore as kvs};
+    use axum::http::Method;
+    use serde_json::json;
+    let directory = std::env::current_dir().unwrap().join(".work").join(format!(
+        "cloudfront-function-store-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&directory).unwrap();
+    let store = Store::open(&directory.join("state.sqlite")).unwrap();
+    let ctx = Context {
+        account: "000000000000".into(),
+        region: "us-east-1".into(),
+        endpoint: String::new(),
+        identity: None,
+        access_key: String::new(),
+    };
+    let owner = kvs::catalog(&store).unwrap();
+    let created =
+        kvs::control(&store, &ctx, &owner, "Create", &json!({"Name":"embedded"})).unwrap();
+    let arn = created["Document"]["ARN"].as_str().unwrap();
+    let input = format!(
+        "<CreateFunctionRequest><Name>embedded</Name><FunctionCode>Y29kZQ==</FunctionCode><FunctionConfig><Comment></Comment><Runtime>cloudfront-js-2.0</Runtime><KeyValueStoreAssociations><Quantity>1</Quantity><Items><KeyValueStoreAssociation><KeyValueStoreARN>{arn}</KeyValueStoreARN></KeyValueStoreAssociation></Items></KeyValueStoreAssociations></FunctionConfig></CreateFunctionRequest>"
+    );
+    let response = aws_mock::cloudfront::handle(
+        &store,
+        &ctx,
+        &Method::POST,
+        &"/2020-05-31/function".parse().unwrap(),
+        &HeaderMap::new(),
+        Bytes::from(input),
+    );
+    assert_eq!(response.status(), 201);
+    let mut headers = HeaderMap::new();
+    headers.insert("if-match", response.headers()["etag"].clone());
+    let deletion = json!({"Name":"embedded","IfMatch":created["ETag"]});
+    assert_eq!(
+        kvs::control(&store, &ctx, &owner, "Delete", &deletion)
+            .unwrap_err()
+            .code,
+        "CannotDeleteEntityWhileInUse"
+    );
+    let response = aws_mock::cloudfront::handle(
+        &store,
+        &ctx,
+        &Method::POST,
+        &"/2020-05-31/function/embedded/publish".parse().unwrap(),
+        &headers,
+        Bytes::new(),
+    );
+    assert_eq!(response.status(), 200);
+    let response = aws_mock::cloudfront::handle(
+        &store,
+        &ctx,
+        &Method::DELETE,
+        &"/2020-05-31/function/embedded".parse().unwrap(),
+        &headers,
+        Bytes::new(),
+    );
+    assert_eq!(response.status(), 204);
+    kvs::control(&store, &ctx, &owner, "Delete", &deletion).unwrap();
+    drop(store);
+    std::fs::remove_dir_all(directory).unwrap();
+}
