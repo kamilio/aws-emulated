@@ -130,7 +130,18 @@ pub fn http(
     );
     response
 }
+struct HttpState {
+    store: std::sync::Arc<Store>,
+    worker: tokio::task::JoinHandle<()>,
+}
+impl Drop for HttpState {
+    fn drop(&mut self) {
+        self.worker.abort();
+    }
+}
+
 /// Embed the service and its delivery worker. Dependencies resolve through discovery.
+/// Dropping all router clones cancels polling, preserving pending source receipts.
 pub fn router(
     data: impl AsRef<std::path::Path>,
     services: crate::discovery::Discovery,
@@ -139,18 +150,19 @@ pub fn router(
     use std::sync::Arc;
     tokio::runtime::Handle::try_current()?;
     let store = Arc::new(Store::open(data.as_ref())?);
-    worker(&store, "", Some(services));
+    let worker = worker(&store, "", Some(services));
+    let state = Arc::new(HttpState { store, worker });
     Ok(axum::Router::new()
         .fallback(
-            |State(store): State<Arc<Store>>,
+            |State(state): State<Arc<HttpState>>,
              method: Method,
              uri: Uri,
              headers: HeaderMap,
              body: Bytes| async move {
                 let ctx = Context::from_request(&headers, &uri, "");
-                http(&store, &ctx, &method, &uri, &headers, body)
+                http(&state.store, &ctx, &method, &uri, &headers, body)
             },
         )
         .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
-        .with_state(store))
+        .with_state(state))
 }

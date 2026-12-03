@@ -659,8 +659,9 @@ pub async fn tick(
     Ok(count)
 }
 
-/// Start independent polling for each pipe. Dropping every store owner stops the
-/// worker; aborting the returned handle also cancels outstanding tick futures.
+/// Start independent polling for each pipe. Abort the returned handle to cancel
+/// outstanding ticks and release their claims. Other services may finish calls
+/// they have already accepted.
 pub fn worker(
     store: &std::sync::Arc<Store>,
     endpoint: &str,
