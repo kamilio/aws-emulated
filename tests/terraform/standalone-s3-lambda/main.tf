@@ -43,7 +43,7 @@ resource "aws_lambda_function" "app" {
   timeout          = 10
   memory_size      = 256
   environment {
-    variables = { AWS_ENDPOINT_URL_S3 = local.endpoints.s3, APP_ENVIRONMENT = var.environment }
+    variables = { APP_ENVIRONMENT = var.environment }
   }
   logging_config {
     log_format = "Text"
