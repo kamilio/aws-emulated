@@ -5,6 +5,10 @@ terraform {
   }
 }
 variable "endpoint" { type = string }
+variable "service_endpoints" {
+  type = map(string)
+  default = {}
+}
 variable "repository" { type = string }
 variable "digest" { type = string }
 provider "aws" {
@@ -14,9 +18,9 @@ provider "aws" {
   skip_credentials_validation = true
   skip_metadata_api_check     = true
   endpoints {
-    ecr = var.endpoint
-    ecs = var.endpoint
-    sts = var.endpoint
+    ecr = lookup(var.service_endpoints, "ecr", var.endpoint)
+    ecs = lookup(var.service_endpoints, "ecs", var.endpoint)
+    sts = lookup(var.service_endpoints, "sts", var.endpoint)
   }
 }
 data "aws_ecr_repository" "app" { name = var.repository }
