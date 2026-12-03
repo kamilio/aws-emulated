@@ -81,8 +81,11 @@ pub(crate) async fn handle(
         let current = required(&subnet, "vpcId")?;
         if vpc.as_deref().is_some_and(|v| v != current) {
             return Err(Error::new(
-                "InvalidParameterValue",
-                "All subnets must belong to the same VPC",
+                "InvalidSubnet",
+                format!(
+                    "Subnets {} and {id} are not in the same VPC.",
+                    subnets[0].as_str().expect("validated subnet")
+                ),
             ));
         }
         vpc = Some(current.to_owned());

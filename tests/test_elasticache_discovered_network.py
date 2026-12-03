@@ -31,8 +31,8 @@ def test_subnet_validation_scope_metadata_only_changes_and_restart(services,tmp_
     # One availability zone is valid for ElastiCache subnet groups.
     subnet_group(api,[ids[0]],'single');api.delete_cache_subnet_group(CacheSubnetGroupName='single')
     _,other,_=network(ec2,'10.94')
-    for selected in [[ids[0],ids[0]],[ids[0],other[1]],['subnet-00000000000000000']]:
-        error('InvalidParameterValue',lambda:subnet_group(api,selected,'invalid'))
+    for selected,code in [([ids[0],ids[0]],'InvalidParameterValue'),([ids[0],other[1]],'InvalidSubnet'),(['subnet-00000000000000000'],'InvalidParameterValue')]:
+        error(code,lambda:subnet_group(api,selected,'invalid'))
     for scoped in [client(api.meta.endpoint_url,'elasticache',region='eu-west-1'),client(api.meta.endpoint_url,'elasticache',account='111111111111')]:
         error('InvalidParameterValue',lambda:subnet_group(scoped,ids))
     publish(tmp_path,{'elasticache':api.meta.endpoint_url})
@@ -46,6 +46,30 @@ def test_subnet_validation_scope_metadata_only_changes_and_restart(services,tmp_
     assert api.describe_cache_subnet_groups()['CacheSubnetGroups'][0]['CacheSubnetGroupDescription']=='offline description'
     api.modify_cache_subnet_group(CacheSubnetGroupName='cache',SubnetIds=ids)
     api.delete_cache_subnet_group(CacheSubnetGroupName='cache')
+
+
+@pytest.mark.parametrize('independent',[False,True])
+def test_cross_vpc_subnet_errors_preserve_group_and_network_ownership(emulator,services,independent):
+    if independent:
+        _,endpoint,database=services('ec2')
+        _,api,_=owner(services)
+    else:
+        _,endpoint,database=emulator('--redis-server',str(runtime()))
+        api=client(endpoint,'elasticache')
+    ec2=client(endpoint,'ec2')
+    _,ids,_=network(ec2);_,other,_=network(ec2,'10.94')
+    group=subnet_group(api,ids[:2])
+    selected=[ids[0],other[0]]
+    message=f'Subnets {selected[0]} and {selected[1]} are not in the same VPC.'
+    response=error('InvalidSubnet',lambda:subnet_group(api,selected,'invalid'))
+    assert response['Error']['Message']==message
+    response=error('InvalidSubnet',api.modify_cache_subnet_group,CacheSubnetGroupName='cache',CacheSubnetGroupDescription='must not persist',SubnetIds=selected)
+    assert response['Error']['Message']==message
+    assert api.describe_cache_subnet_groups()['CacheSubnetGroups']==[group]
+    request={'token':str(uuid.uuid4()),'owner':group['ARN'].replace(':subnetgroup:',':cluster:'),'subnets':selected,'groups':[]}
+    response=ipc(endpoint,'AcquireCacheNetwork',request,account=group['ARN'].split(':')[4])
+    assert response.status_code==400 and response.json()['__type']=='InvalidSubnet',response.text
+    assert count(database,'ec2_cache_networks')==0
 
 
 def test_subnet_lookup_rechecks_replacement_and_preserves_tags(services,tmp_path):

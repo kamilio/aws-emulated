@@ -94,7 +94,13 @@ fn handle_checked(
                     let subnet = network::resource(&tx, ctx, "subnet", id, prepared)?;
                     let current = required(&subnet, "vpcId")?;
                     if vpc.as_deref().is_some_and(|v| v != current) {
-                        return Err(invalid("Subnets must belong to one VPC"));
+                        return Err(Error::new(
+                            "InvalidSubnet",
+                            format!(
+                                "Subnets {} and {id} are not in the same VPC.",
+                                required(&subnets[0], "SubnetIdentifier")?
+                            ),
+                        ));
                     }
                     vpc = Some(current.to_owned());
                     subnets.push(json!({"SubnetIdentifier":id,"SubnetAvailabilityZone":{"Name":subnet["availabilityZone"]},"SupportedNetworkTypes":["ipv4"]}));
