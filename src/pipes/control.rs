@@ -74,7 +74,10 @@ fn validate(ctx: &Context, v: &Value) -> Result<(), Error> {
         return Err(invalid("ManagedStreamingKafkaParameters is required"));
     }
     let target = service(ctx, required(v, "Target")?)?;
-    if matches!(target, "dynamodb" | "kafka") {
+    if !matches!(
+        target,
+        "sqs" | "sns" | "lambda" | "states" | "events" | "kinesis"
+    ) {
         return Err(invalid("Unsupported pipe target"));
     }
     if v["Source"] == v["Target"] {
@@ -91,11 +94,21 @@ fn validate(ctx: &Context, v: &Value) -> Result<(), Error> {
                     &[
                         "TopicName",
                         "ConsumerGroupID",
+                        "Credentials",
                         "StartingPosition",
                         "BatchSize",
                         "MaximumBatchingWindowInSeconds",
                     ],
                 )?;
+                if let Some(credentials) = q.get("Credentials") {
+                    fields(credentials, &["SaslScram512Auth"])?;
+                    if service(ctx, required(credentials, "SaslScram512Auth")?)? != "secretsmanager"
+                    {
+                        return Err(invalid(
+                            "SCRAM credentials must reference a Secrets Manager secret",
+                        ));
+                    }
+                }
                 let topic = required(q, "TopicName")?;
                 if topic.len() > 249
                     || matches!(topic, "." | "..")
@@ -330,6 +343,19 @@ fn bindings(ctx: &Context, v: &Value, old: Option<(&Value, &Value)>) -> Result<V
             bindings["DeadLetter"].clone()
         } else {
             json!(if !ctx.endpoint.is_empty() && local(service(ctx, arn)?) {
+                "local"
+            } else {
+                "remote"
+            })
+        };
+    }
+    if let Some(arn) = scram_secret(v) {
+        b["Credentials"] = if let Some((_, bindings)) =
+            old.filter(|(previous, _)| scram_secret(previous) == Some(arn))
+        {
+            bindings["Credentials"].clone()
+        } else {
+            json!(if !ctx.endpoint.is_empty() && local("secretsmanager") {
                 "local"
             } else {
                 "remote"
@@ -577,6 +603,9 @@ pub(super) fn dispatch(
                 db.execute("INSERT OR IGNORE INTO pipe_batches(id,pipe,account,region,document) VALUES(?1,?2,?3,?4,?5)",params![uuid::Uuid::new_v4().to_string(),id,ctx.account,ctx.region,json!({"config":v,"bindings":old_bindings,"release":true,"retry_at":0}).to_string()])?;
             }
             if service(ctx, required(&v, "Source")?)? == "kafka" {
+                // Cleanup authenticates with the latest credentials, even when
+                // an older delivery driver still owns a pending target snapshot.
+                db.execute("UPDATE pipe_batches SET document=json_set(document,'$.config',json(?2),'$.bindings',json(?3)) WHERE pipe=?1",params![id,v.to_string(),old_bindings.to_string()])?;
                 let mut q=db.prepare("SELECT shard,json_extract(document,'$.after') FROM pipe_stream_shards WHERE pipe=?1")?;
                 let positions = q
                     .query_map([&id], |r| {

@@ -127,26 +127,40 @@ pub async fn handle(
     {
         return Ok(json!({}));
     }
+    let credentials = input
+        .get("Credentials")
+        .map(|v| {
+            Ok::<_, Error>((
+                text(v, "Username")?.to_owned(),
+                text(v, "Password")?.to_owned(),
+            ))
+        })
+        .transpose()?;
+    let fields: &[&str] = if credentials.is_some() {
+        &["backend_scram"]
+    } else {
+        &["backend", "backend_tls", "backend_iam"]
+    };
     let source = source::lambda_source(&*store.lock()?, ctx, arn)?;
     let ports = source["Brokers"]
         .as_array()
         .ok_or_else(|| invalid("Invalid MSK brokers"))?
         .iter()
         .map(|broker| {
-            ["backend", "backend_tls", "backend_iam"]
-                .into_iter()
+            fields
+                .iter()
                 .find_map(|field| {
-                    broker[field]
+                    broker[*field]
                         .as_u64()
                         .and_then(|v| u16::try_from(v).ok())
                         .filter(|v| *v != 0)
                 })
-                .ok_or_else(|| invalid("MSK Pipes require an unauthenticated, TLS or IAM listener"))
+                .ok_or_else(|| invalid("MSK cluster has no listener for the pipe authentication"))
         })
         .collect::<Result<Vec<_>, _>>()?;
     let client = Client {
         ports: &ports,
-        credentials: None,
+        credentials,
     };
     let metadata = match client.metadata_optional(topic).await? {
         Some(metadata) => metadata,

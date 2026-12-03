@@ -267,7 +267,17 @@ async fn shard_tick(
     let mut b = driver.clone();
     b.document["config"] = config.clone();
     b.document["bindings"] = doc["pending"]["bindings"].clone();
-    let result=client.stream(&b,"ReadLambdaSource",json!({"After":after,"ShardId":shard,"Limit":batch,"FilterThrough":doc["pending"]["through"],"Admitted":doc["pending"]["admitted"],"End":doc["pending"]["end"]})).await?;
+    // Authentication follows the current source configuration; delivery keeps
+    // the admitted batch's original target, filters and transformation settings.
+    let source = if config["Source"]
+        .as_str()
+        .is_some_and(|s| s.contains(":kafka:"))
+    {
+        driver
+    } else {
+        &b
+    };
+    let result=client.stream(source,"ReadLambdaSource",json!({"After":after,"ShardId":shard,"Limit":batch,"FilterThrough":doc["pending"]["through"],"Admitted":doc["pending"]["admitted"],"End":doc["pending"]["end"]})).await?;
     let records = result["Records"]
         .as_array()
         .ok_or_else(|| Error::internal("Invalid source records"))?;

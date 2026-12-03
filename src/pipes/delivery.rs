@@ -132,8 +132,60 @@ impl Client<'_> {
         } else {
             "AwsEmulatedKinesis"
         };
+        if kafka && action != "ReleasePipeSource" && scram_secret(&b.document["config"]).is_some() {
+            match self.scram_credentials(b).await {
+                Ok(credentials) => input["Credentials"] = credentials,
+                Err(error) if action == "CommitPipeSource" => {
+                    // A deleted cluster has no offsets left to acknowledge. Let
+                    // MSK confirm that without a secret; a live cluster rejects
+                    // these missing credentials instead of using another listener.
+                    input["Credentials"] = json!({});
+                    return self
+                        .json(b, "Source", &format!("{prefix}.{action}"), &input)
+                        .await
+                        .map_err(|_| error);
+                }
+                Err(error) => return Err(error),
+            }
+        }
         self.json(b, "Source", &format!("{prefix}.{action}"), &input)
             .await
+    }
+    async fn scram_credentials(&self, b: &Batch) -> Result<Value, Error> {
+        let arn = scram_secret(&b.document["config"])
+            .ok_or_else(|| invalid("Missing SCRAM secret ARN"))?;
+        let mut secret = b.clone();
+        secret.document["config"]["Credentials"] = json!(arn);
+        let value = self
+            .json(
+                &secret,
+                "Credentials",
+                "secretsmanager.GetSecretValue",
+                &json!({"SecretId":arn}),
+            )
+            .await?;
+        let invalid_secret =
+            || invalid("SCRAM secret must contain nonempty username and password fields");
+        let data: Value =
+            serde_json::from_str(value["SecretString"].as_str().ok_or_else(invalid_secret)?)
+                .map_err(|_| invalid_secret())?;
+        let username = match &data["username"] {
+            Value::String(v) => v.clone(),
+            Value::Number(v) => v.to_string(),
+            _ => return Err(invalid_secret()),
+        };
+        let password = match &data["password"] {
+            Value::String(v) => v.clone(),
+            Value::Bool(v) => v.to_string(),
+            _ => return Err(invalid_secret()),
+        };
+        if username.trim().is_empty()
+            || password.trim().is_empty()
+            || username.chars().any(char::is_control)
+        {
+            return Err(invalid_secret());
+        }
+        Ok(json!({"Username":username,"Password":password}))
     }
     pub(super) async fn dead_letter(&self, b: &Batch, event: &Value) -> Result<(), Error> {
         let arn = dead_letter(&b.document["config"])

@@ -53,6 +53,7 @@ fn local(service: &str) -> bool {
         "kinesis" => cfg!(feature = "kinesis"),
         "dynamodb" => cfg!(feature = "dynamodb"),
         "kafka" => cfg!(feature = "msk"),
+        "secretsmanager" => cfg!(feature = "secretsmanager"),
         "states" => cfg!(feature = "stepfunctions"),
         _ => false,
     }
@@ -73,6 +74,7 @@ fn service<'a>(ctx: &Context, arn: &'a str) -> Result<&'a str, Error> {
     let valid = match p[2] {
         "sqs" | "sns" => !p[5].contains(':') && !p[5].contains('/'),
         "lambda" => p[5].starts_with("function:"),
+        "secretsmanager" => p[5].strip_prefix("secret:").is_some_and(|s| !s.is_empty()),
         "states" => p[5].starts_with("stateMachine:"),
         "events" => p[5].starts_with("event-bus/"),
         "kinesis" => p[5].starts_with("stream/") && !p[5][7..].contains('/'),
@@ -191,4 +193,9 @@ fn source_parameters(v: &Value) -> &Value {
 }
 fn dead_letter(v: &Value) -> Option<&str> {
     source_parameters(v)["DeadLetterConfig"]["Arn"].as_str()
+}
+
+fn scram_secret(v: &Value) -> Option<&str> {
+    v["SourceParameters"]["ManagedStreamingKafkaParameters"]["Credentials"]["SaslScram512Auth"]
+        .as_str()
 }

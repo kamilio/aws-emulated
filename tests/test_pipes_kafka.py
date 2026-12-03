@@ -20,7 +20,11 @@ from test_msk_tls import active, settings
 def kafka(services, tmp_path, request):
     kp, endpoint, kd = start_msk(services)
     mode=getattr(request,'param','tls')
-    if mode=='iam':
+    if mode.startswith('scram'):
+        from test_msk_scram import create as create_scram
+        services('kms');sprocess,se,_=services('secretsmanager')
+        api,arn=create_scram(endpoint,anonymous=mode=='scram-mixed',ec2_endpoint=services.endpoints['ec2'])
+    elif mode=='iam':
         from test_msk_iam import create as create_iam
         api,arn=create_iam(endpoint,ec2_endpoint=services.endpoints['ec2'])
     elif mode=='serverless':
@@ -34,7 +38,14 @@ def kafka(services, tmp_path, request):
             from test_msk_serverless import active as serverless_active
             _,endpoints=serverless_active(api,arn)
         else:endpoints,_=active(api,arn)
-        if mode in ['iam','serverless']:
+        s.endpoints=endpoints
+        if mode.startswith('scram'):
+            from test_msk_scram import create_secret, authenticated, wait_access
+            s.secret=create_secret(se,kms_endpoint=services.endpoints['kms'])
+            s.secrets=client(se,'secretsmanager');s.secret_process=sprocess
+            assert api.batch_associate_scram_secret(ClusterArn=arn,SecretArnList=[s.secret])['UnprocessedScramSecrets']==[]
+            s.config=authenticated(endpoints,kd);wait_access(s.config)
+        elif mode in ['iam','serverless']:
             from test_msk_iam import oauth_config
             s.config=oauth_config(endpoints,kd)
         else:s.config = settings(endpoints['BootstrapBrokerStringTls'], kd.with_suffix('.msk')/'ca.crt')
@@ -45,7 +56,7 @@ def kafka(services, tmp_path, request):
         yield s
     finally:
         if s.kp.poll() is not None: s.kp, _, _ = start_msk(services); active(api, arn)
-        api.delete_cluster(ClusterArn=arn)
+        if api.list_clusters_v2()['ClusterInfoList']: api.delete_cluster(ClusterArn=arn)
         until(lambda: not api.list_clusters_v2()['ClusterInfoList'], timeout=30)
 
 
