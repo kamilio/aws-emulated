@@ -7,6 +7,7 @@ import subprocess
 import pytest
 from test_rds import client
 from test_discovered_logs import services
+from test_service_discovery import publish
 from test_msk_discovered_logs import arguments
 from test_msk_tls import active, kafka_roundtrip, settings
 from test_msk_configuration_updates import broker_state
@@ -23,10 +24,21 @@ def test_terraform_independent_log_destinations_import_update_restart_destroy(em
     lifecycle(emulator, tmp_path, version, services)
 
 
-def lifecycle(emulator, tmp_path, version, services=None):
+@pytest.mark.parametrize('version', ['5.100.0', '6.74.0'])
+def test_terraform_local_log_destinations_with_independent_kms(emulator, tmp_path, version, services):
+    lifecycle(emulator, tmp_path, version, services, independent_kms=True)
+
+
+def lifecycle(emulator, tmp_path, version, services=None, independent_kms=False):
     binary = os.environ.get('AWS_MOCK_MSK_BINARY')
     processes = {}
-    if services:
+    if independent_kms:
+        for service in ['ec2', 'kms', 'logs', 'iam', 'sts']:
+            processes[service]=services(service)[0]
+        process,endpoint,database=emulator('--service-endpoints',str(tmp_path/'endpoints.json'),executable=binary)
+        services.endpoints.update(dict.fromkeys(['kafka','s3','firehose'],endpoint))
+        publish(tmp_path,services.endpoints);endpoints=services.endpoints
+    elif services:
         for service in ['ec2', 'kafka', 's3', 'firehose', 'logs', 'iam', 'sts']:
             process, endpoint, database = services(service, *(arguments() if service == 'kafka' else []))
             processes[service] = process
@@ -40,9 +52,10 @@ def lifecycle(emulator, tmp_path, version, services=None):
     terraform=str(Path('.tools/terraform').resolve());work=tmp_path/'terraform'
     shutil.copytree('tests/terraform/msk-tls',work,ignore=shutil.ignore_patterns('.terraform','terraform.tfstate*'))
     main=work/'main.tf';source=main.read_text().replace('= 6.70.0','= '+version)
-    source=source.replace('  endpoints {','  endpoints {\n    s3 = lookup(var.service_endpoints, "s3", var.endpoint)\n    firehose = lookup(var.service_endpoints, "firehose", var.endpoint)\n    iam = lookup(var.service_endpoints, "iam", var.endpoint)')
+    source=source.replace('  endpoints {','  endpoints {\n    s3 = lookup(var.service_endpoints, "s3", var.endpoint)\n    firehose = lookup(var.service_endpoints, "firehose", var.endpoint)\n    iam = lookup(var.service_endpoints, "iam", var.endpoint)\n    kms = lookup(var.service_endpoints, "kms", var.endpoint)')
     source=source.replace('  skip_requesting_account_id  = true','  skip_requesting_account_id  = true\n  s3_use_path_style = true')
-    source=source.replace('  tags = { Environment = var.environment }','''  logging_info {
+    source=source.replace('  tags = { Environment = var.environment }','''  depends_on = [aws_s3_bucket_server_side_encryption_configuration.logs]
+  logging_info {
     broker_logs {
       s3 {
         enabled = var.logging_enabled
@@ -60,6 +73,23 @@ def lifecycle(emulator, tmp_path, version, services=None):
     shutil.copyfile(Path('tests/terraform/provider-compatibility')/(version+'.lock.hcl'),work/'.terraform.lock.hcl')
     (work/'logging.tf').write_text('''variable "log_prefix" { default = "initial" }
 variable "logging_enabled" { default = true }
+variable "encrypt_logs" { default = false }
+resource "aws_kms_key" "logs" {
+  count                   = var.encrypt_logs ? 1 : 0
+  description             = "MSK logs: ${var.log_prefix}"
+  deletion_window_in_days = 7
+}
+resource "aws_s3_bucket_server_side_encryption_configuration" "logs" {
+  for_each = var.encrypt_logs ? { direct = aws_s3_bucket.direct.id, forwarded = aws_s3_bucket.forwarded.id } : {}
+  bucket   = each.value
+  rule {
+    apply_server_side_encryption_by_default {
+      sse_algorithm     = "aws:kms"
+      kms_master_key_id = aws_kms_key.logs[0].arn
+    }
+  }
+}
+output "log_key_arn" { value = try(aws_kms_key.logs[0].arn, null) }
 resource "aws_s3_bucket" "direct" {
   bucket = "broker-direct"
   force_destroy = true
@@ -74,7 +104,10 @@ resource "aws_iam_role" "delivery" {
 }
 resource "aws_iam_role_policy" "delivery" {
   role = aws_iam_role.delivery.id
-  policy = jsonencode({ Version = "2012-10-17", Statement = [{ Action = ["s3:GetBucketLocation", "s3:ListBucket", "s3:PutObject"], Effect = "Allow", Resource = [aws_s3_bucket.forwarded.arn, "${aws_s3_bucket.forwarded.arn}/*"] }] })
+  policy = jsonencode({ Version = "2012-10-17", Statement = concat(
+    [{ Action = ["s3:GetBucketLocation", "s3:ListBucket", "s3:PutObject"], Effect = "Allow", Resource = [aws_s3_bucket.forwarded.arn, "${aws_s3_bucket.forwarded.arn}/*"] }],
+    var.encrypt_logs ? [{ Action = ["kms:GenerateDataKey", "kms:Decrypt"], Effect = "Allow", Resource = [aws_kms_key.logs[0].arn] }] : []
+  ) })
 }
 resource "aws_kinesis_firehose_delivery_stream" "logs" {
   name = "terraform-broker-logs"
@@ -91,6 +124,7 @@ resource "aws_kinesis_firehose_delivery_stream" "logs" {
 ''')
     variables=['-var=endpoint='+endpoint,'-var=log_prefix=initial','-var=logging_enabled=true']
     if services: variables.append('-var=service_endpoints='+json.dumps(services.endpoints))
+    if independent_kms:variables.append('-var=encrypt_logs=true')
     def run(*args):
         result=subprocess.run([terraform,args[0],'-input=false','-no-color',*(variables if args[0]!='init' else []),*args[1:]],cwd=work,text=True,capture_output=True,timeout=240)
         assert result.returncode==0,result.stdout+result.stderr
@@ -103,7 +137,17 @@ resource "aws_kinesis_firehose_delivery_stream" "logs" {
     kafka_roundtrip(config,'logged-terraform',b'Terraform native logging')
     original=broker_state(database)
     append(database,arn,b'from Terraform logging\n')
-    for bucket in ['broker-direct','broker-firehose']:wait_s3(s3,bucket,b'from Terraform logging\n')
+    for bucket in ['broker-direct','broker-firehose']:
+        objects=wait_s3(s3,bucket,b'from Terraform logging\n')
+        if independent_kms:
+            key,= [key for key,body in objects.items() if b'from Terraform logging\n' in body]
+            assert s3.head_object(Bucket=bucket,Key=key)['SSEKMSKeyId']==output['log_key_arn']['value']
+    if independent_kms:
+        for name,bucket in [('direct','broker-direct'),('forwarded','broker-firehose')]:
+            address=f'aws_s3_bucket_server_side_encryption_configuration.logs["{name}"]'
+            subprocess.run([terraform,'state','rm',address],cwd=work,check=True,capture_output=True)
+            run('import',address,bucket)
+            assert 'No changes' in run('plan','-detailed-exitcode')
     subprocess.check_call([terraform,'state','rm','aws_msk_cluster.app'],cwd=work,stdout=subprocess.DEVNULL)
     run('import','aws_msk_cluster.app',arn)
     assert 'No changes' in run('plan','-detailed-exitcode')
@@ -111,7 +155,12 @@ resource "aws_kinesis_firehose_delivery_stream" "logs" {
     assert broker_state(database)==original
     append(database,arn,b'new Terraform prefix\n');wait_s3(s3,'broker-direct',b'new Terraform prefix\n',prefix='changed/')
     assert 'No changes' in run('plan','-detailed-exitcode')
-    if services:
+    if independent_kms:
+        process.kill();process.wait(timeout=15)
+        for service,child in processes.items():
+            child.kill();child.wait(timeout=15);services(service)
+        emulator(executable=binary)
+    elif services:
         for service, process in processes.items():
             process.kill(); process.wait(timeout=15)
             services(service, *(arguments() if service == 'kafka' else []))
