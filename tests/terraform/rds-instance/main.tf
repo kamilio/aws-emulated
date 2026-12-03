@@ -5,6 +5,10 @@ terraform {
   }
 }
 variable "endpoint" { type = string }
+variable "service_endpoints" {
+  type = map(string)
+  default = {}
+}
 variable "environment" { default = "development" }
 variable "max_connections" { default = "100" }
 variable "log_statement" { default = "none" }
@@ -16,9 +20,9 @@ provider "aws" {
   skip_metadata_api_check     = true
   skip_requesting_account_id  = true
   endpoints {
-    ec2 = var.endpoint
+    ec2 = lookup(var.service_endpoints, "ec2", var.endpoint)
     rds = var.endpoint
-    sts = var.endpoint
+    sts = lookup(var.service_endpoints, "sts", var.endpoint)
   }
   default_tags { tags = { ManagedBy = "Terraform" } }
 }
