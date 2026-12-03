@@ -401,6 +401,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if let Err(error) = app.databases.copy_pending(&app.store).await {
                     tracing::warn!(%error, "RDS snapshot copy reconciliation failed");
                 }
+                if let Err(error) = app.databases.cleanup_networks(&app.store, app.services.as_ref()).await {
+                    tracing::warn!(%error, "RDS network cleanup will retry");
+                }
                 if let Err(error) = app.databases.restore_pending(&app.store).await {
                     tracing::warn!(%error, "RDS snapshot restore reconciliation failed");
                 }
@@ -1837,12 +1840,13 @@ async fn dispatch(
         }
         #[cfg(feature = "rds")]
         "rds" => {
-            rds::dispatch(
+            rds::dispatch_discovered(
                 &app.store,
                 &app.databases,
                 &context,
                 &request.action,
                 &request.input,
+                app.services.as_ref(),
             )
             .await
         }
@@ -2040,6 +2044,8 @@ async fn dispatch(
             let _operation = app.store.ec2_operations.lock().await;
             aws_mock::ec2_catalog::eks::handle(&app.store, &context, &request.action, &request.input)
         },
+        #[cfg(feature = "ec2")]
+        "AwsEmulatedEc2" if matches!(request.action.as_str(), "AcquireRdsNetwork" | "ReleaseRdsNetwork") => ec2::rds_network::handle(&app, &context, &request.action, &request.input).await,
         #[cfg(feature = "ec2")]
         "AwsEmulatedEc2" if matches!(request.action.as_str(), "AcquireGatewayNetwork" | "ReleaseGatewayNetwork" | "ResolveGatewayTarget") => ec2::gateway_network::handle(&app, &context, &request.action, &request.input).await,
         #[cfg(feature = "ec2")]

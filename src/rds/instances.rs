@@ -614,6 +614,35 @@ pub async fn dispatch(
     action: &str,
     input: &Value,
 ) -> Result<Value, Error> {
+    dispatch_discovered(
+        store,
+        databases,
+        ctx,
+        action,
+        input,
+        #[cfg(feature = "discovery")]
+        None,
+    )
+    .await
+}
+
+pub async fn dispatch_discovered(
+    store: &Store,
+    databases: &Databases,
+    ctx: &Context,
+    action: &str,
+    input: &Value,
+    #[cfg(feature = "discovery")] services: Option<&crate::discovery::Discovery>,
+) -> Result<Value, Error> {
+    if matches!(
+        action,
+        "CreateDBSubnetGroup" | "ModifyDBSubnetGroup" | "DeleteDBSubnetGroup"
+    ) {
+        #[cfg(feature = "discovery")]
+        return handle_discovered(store, ctx, action, input, services).await;
+        #[cfg(not(feature = "discovery"))]
+        return handle(store, ctx, action, input);
+    }
     if databases.pglite.is_some() {
         pglite::validate(action, input)?;
     }
@@ -628,7 +657,11 @@ pub async fn dispatch(
         return handle(store, ctx, action, input);
     }
     let mut live = databases.children.lock().await;
-    match action {
+    #[cfg(feature = "discovery")]
+    let prepared = network::prepare(store, ctx, action, input, services).await?;
+    #[cfg(not(feature = "discovery"))]
+    let prepared: Option<network::Prepared> = None;
+    let result = match action {
         "CreateDBSnapshot" | "DeleteDBSnapshot" | "CopyDBSnapshot" => {
             snapshots::dispatch(store, databases, ctx, action, input).await
         }
@@ -658,7 +691,15 @@ pub async fn dispatch(
                 } else {
                     None
                 };
-                let result = create(&tx, databases, ctx, input, &version, snapshot.as_ref())?;
+                let result = create(
+                    &tx,
+                    databases,
+                    ctx,
+                    input,
+                    &version,
+                    snapshot.as_ref(),
+                    prepared.as_ref(),
+                )?;
                 save(
                     &tx,
                     ctx,
@@ -993,6 +1034,25 @@ pub async fn dispatch(
             Ok(json!({"DBInstance":public(document)}))
         }
         _ => handle(store, ctx, action, input),
+    };
+    drop(live);
+    #[cfg(feature = "discovery")]
+    if let Err(error) = databases.cleanup_networks(store, services).await {
+        tracing::warn!(%error, "RDS network cleanup will retry");
+    }
+    result
+}
+
+impl Databases {
+    /// Release reservations left by deleted databases or interrupted creation.
+    #[cfg(feature = "discovery")]
+    pub async fn cleanup_networks(
+        &self,
+        store: &Store,
+        services: Option<&crate::discovery::Discovery>,
+    ) -> Result<(), Error> {
+        let _live = self.children.lock().await;
+        network::cleanup(store, services).await
     }
 }
 
@@ -1003,7 +1063,9 @@ fn create(
     input: &Value,
     version: &str,
     snapshot: Option<&Value>,
+    prepared: Option<&network::Prepared>,
 ) -> Result<(Value, String), Error> {
+    network::recheck(db, ctx, prepared)?;
     let name = name(input, "DBInstanceIdentifier")?;
     if name.len() > 63 {
         return Err(invalid("DBInstanceIdentifier cannot exceed 63 characters"));
@@ -1215,7 +1277,13 @@ fn create(
             fields[format!("SubnetIds.SubnetIdentifier.{}", i + 1)] =
                 subnet["SubnetIdentifier"].clone();
         }
-        subnets(db, ctx, &fields)?;
+        if group["Local"]["NetworkSource"] == "ec2" && prepared.is_none() {
+            return Err(Error::new(
+                "ServiceDisabled",
+                "The subnet group requires EC2 discovery",
+            ));
+        }
+        subnets(db, ctx, &fields, prepared)?;
         let requested = text(input, "AvailabilityZone");
         let zones: Vec<_> = group["Subnets"]
             .as_array()
@@ -1236,10 +1304,7 @@ fn create(
     for group in security_groups.into_values() {
         let id = required(&group, "Value")?;
         let vpc = required(&document["DBSubnetGroup"], "VpcId")?;
-        let resource:Option<String>=db.query_row("SELECT document FROM ec2_resources WHERE account=?1 AND region=?2 AND kind='security-group' AND id=?3",params![ctx.account,ctx.region,id],|r|r.get(0)).optional()?;
-        let resource: Value = serde_json::from_str(
-            &resource.ok_or_else(|| invalid("Security group does not exist"))?,
-        )?;
+        let resource = network::resource(db, ctx, "security-group", id, prepared)?;
         if resource["vpcId"] != vpc {
             return Err(invalid("Security group must belong to the database VPC"));
         }
@@ -1247,6 +1312,9 @@ fn create(
             .as_array_mut()
             .expect("security groups")
             .push(json!({"VpcSecurityGroupId":id,"Status":"active"}));
+    }
+    if let Some(token) = prepared.and_then(|value| value.token.as_ref()) {
+        document["Local"]["NetworkToken"] = json!(token);
     }
     if let Some(snapshot) = snapshot {
         document["Local"]["RestoreSnapshotId"] = snapshot["Local"]["Id"].clone();

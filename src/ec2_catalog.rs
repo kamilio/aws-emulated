@@ -593,11 +593,10 @@ pub fn check_rds_dependency(
         [],
         |r| r.get(0),
     )?;
-    if !catalog {
-        return Ok(());
-    }
-    let exists:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM rds_resources, json_each(json_extract(document,?3)) WHERE account=?1 AND region=?2 AND kind='db' AND json_extract(json_each.value,?4)=?5)",params![ctx.account,ctx.region,path,format!("$.{field}"),id],|r|r.get(0))?;
-    if exists {
+    let local = catalog && db.query_row("SELECT EXISTS(SELECT 1 FROM rds_resources, json_each(json_extract(document,?3)) WHERE account=?1 AND region=?2 AND kind='db' AND json_extract(json_each.value,?4)=?5)",params![ctx.account,ctx.region,path,format!("$.{field}"),id],|r|r.get::<_,bool>(0))?;
+    let key = if field == "SubnetIdentifier" { "subnets" } else { "groups" };
+    let remote: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM ec2_rds_networks,json_each(request,?3) WHERE account=?1 AND region=?2 AND released=0 AND json_each.value=?4)",params![ctx.account,ctx.region,format!("$.{key}"),id],|r|r.get(0))?;
+    if local || remote {
         return Err(Error::new(
             "DependencyViolation",
             "An RDS instance uses this resource",

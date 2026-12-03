@@ -7,7 +7,8 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 mod instances;
-pub use instances::{Databases, dispatch};
+mod network;
+pub use instances::{Databases, dispatch, dispatch_discovered};
 mod parameters;
 mod protocol;
 mod snapshots;
@@ -15,8 +16,36 @@ pub use protocol::{respond, router};
 
 /// Handle an RDS Query action. Input keys retain the AWS form field names.
 pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
+    handle_checked(store, ctx, action, input, None)
+}
+
+/// Validate network references through their independently owned EC2 service.
+#[cfg(feature = "discovery")]
+pub async fn handle_discovered(
+    store: &Store,
+    ctx: &Context,
+    action: &str,
+    input: &Value,
+    services: Option<&crate::discovery::Discovery>,
+) -> Result<Value, Error> {
+    let prepared = if matches!(action, "CreateDBSubnetGroup" | "ModifyDBSubnetGroup") {
+        network::prepare(store, ctx, action, input, services).await?
+    } else {
+        None
+    };
+    handle_checked(store, ctx, action, input, prepared.as_ref())
+}
+
+fn handle_checked(
+    store: &Store,
+    ctx: &Context,
+    action: &str,
+    input: &Value,
+    prepared: Option<&network::Prepared>,
+) -> Result<Value, Error> {
     let mut db = store.lock()?;
     let tx = db.transaction()?;
+    network::recheck(&tx, ctx, prepared)?;
     let result = match action {
         "DescribeDBSnapshots" | "DescribeDBSnapshotAttributes" => {
             snapshots::describe(&tx, ctx, action, input)?
@@ -34,7 +63,16 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                 document["DBSubnetGroupDescription"] =
                     json!(description(input, "DBSubnetGroupDescription")?);
             }
-            let (vpc, subnets) = subnets(&tx, ctx, input)?;
+            if document.get("Local").is_none() {
+                document["Local"] = json!({"Id":uuid::Uuid::new_v4().to_string(),"NetworkSource":if prepared.is_some() {"ec2"} else {"local"}});
+            }
+            if document["Local"]["NetworkSource"] == "ec2" && prepared.is_none() {
+                return Err(Error::new(
+                    "ServiceDisabled",
+                    "The subnet group requires EC2 discovery",
+                ));
+            }
+            let (vpc, subnets) = subnets(&tx, ctx, input, prepared)?;
             document["VpcId"] = json!(vpc);
             document["Subnets"] = json!(subnets);
             document["SubnetGroupStatus"] = json!("Complete");
@@ -169,7 +207,12 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
     Ok(result)
 }
 
-fn subnets(db: &Connection, ctx: &Context, input: &Value) -> Result<(String, Vec<Value>), Error> {
+fn subnets(
+    db: &Connection,
+    ctx: &Context,
+    input: &Value,
+    prepared: Option<&network::Prepared>,
+) -> Result<(String, Vec<Value>), Error> {
     let ids = members(input, "SubnetIds")?;
     if ids.is_empty() {
         return Err(invalid("SubnetIds is required"));
@@ -180,11 +223,6 @@ fn subnets(db: &Connection, ctx: &Context, input: &Value) -> Result<(String, Vec
             "At most 20 subnets are supported",
         ));
     }
-    let exists: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='ec2_resources')",
-        [],
-        |r| r.get(0),
-    )?;
     let mut vpc = None;
     let mut zones = BTreeSet::new();
     let mut seen = BTreeSet::new();
@@ -194,17 +232,7 @@ fn subnets(db: &Connection, ctx: &Context, input: &Value) -> Result<(String, Vec
         if !seen.insert(id.to_owned()) {
             continue;
         }
-        let document: Option<String> = if exists {
-            db.query_row("SELECT document FROM ec2_resources WHERE account=?1 AND region=?2 AND kind='subnet' AND id=?3",params![ctx.account,ctx.region,id],|r|r.get(0)).optional()?
-        } else {
-            None
-        };
-        let subnet: Value = serde_json::from_str(&document.ok_or_else(|| {
-            Error::new(
-                "InvalidSubnet",
-                "Subnet does not exist in this account and region",
-            )
-        })?)?;
+        let subnet = network::resource(db, ctx, "subnet", id, prepared)?;
         let subnet_vpc = required(&subnet, "vpcId")?.to_owned();
         if vpc.as_ref().is_some_and(|v| v != &subnet_vpc) {
             return Err(Error::new(
