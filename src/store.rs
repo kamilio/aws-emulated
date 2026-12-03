@@ -608,7 +608,7 @@ impl Store {
             connection.execute("ALTER TABLE s3_uploads ADD COLUMN algorithm_explicit INTEGER NOT NULL DEFAULT 1", [])?;
         }
         #[cfg(feature = "elasticache")]
-        connection.execute_batch("CREATE TABLE IF NOT EXISTS elasticache_resources (account TEXT NOT NULL,region TEXT NOT NULL,kind TEXT NOT NULL,name TEXT NOT NULL,document TEXT NOT NULL,PRIMARY KEY(account,region,kind,name));")?;
+        connection.execute_batch("CREATE TABLE IF NOT EXISTS elasticache_resources (account TEXT NOT NULL,region TEXT NOT NULL,kind TEXT NOT NULL,name TEXT NOT NULL,document TEXT NOT NULL,PRIMARY KEY(account,region,kind,name)); CREATE TABLE IF NOT EXISTS elasticache_networks(token TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL);")?;
         #[cfg(feature = "rds")]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS rds_resources (account TEXT NOT NULL, region TEXT NOT NULL, kind TEXT NOT NULL, name TEXT NOT NULL, document TEXT NOT NULL, PRIMARY KEY(account,region,kind,name)); CREATE TABLE IF NOT EXISTS rds_networks(token TEXT PRIMARY KEY, account TEXT NOT NULL, region TEXT NOT NULL);")?;
         #[cfg(feature = "elasticache")]
@@ -1262,6 +1262,7 @@ impl Store {
             );
             CREATE TABLE IF NOT EXISTS ec2_profile_credentials(token TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,instance TEXT NOT NULL,source TEXT NOT NULL,request TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS ec2_elbv2_networks(account TEXT NOT NULL,region TEXT NOT NULL,token TEXT NOT NULL,owner TEXT NOT NULL,request TEXT NOT NULL,response TEXT NOT NULL,released INTEGER NOT NULL,PRIMARY KEY(account,region,token));
+            CREATE TABLE IF NOT EXISTS ec2_cache_networks(account TEXT NOT NULL,region TEXT NOT NULL,token TEXT NOT NULL,owner TEXT NOT NULL,request TEXT NOT NULL,response TEXT NOT NULL,released INTEGER NOT NULL,PRIMARY KEY(account,region,token));
             CREATE TABLE IF NOT EXISTS ec2_rds_networks(account TEXT NOT NULL,region TEXT NOT NULL,token TEXT NOT NULL,owner TEXT NOT NULL,request TEXT NOT NULL,response TEXT NOT NULL,released INTEGER NOT NULL,PRIMARY KEY(account,region,token));
             CREATE TABLE IF NOT EXISTS ec2_gateway_networks(account TEXT NOT NULL,region TEXT NOT NULL,owner TEXT NOT NULL,request TEXT NOT NULL,response TEXT NOT NULL,released INTEGER NOT NULL,PRIMARY KEY(account,region,owner));
             CREATE TABLE IF NOT EXISTS ec2_ecs_networks(account TEXT NOT NULL,region TEXT NOT NULL,task TEXT NOT NULL,request TEXT NOT NULL,response TEXT NOT NULL,released INTEGER NOT NULL,PRIMARY KEY(account,region,task));

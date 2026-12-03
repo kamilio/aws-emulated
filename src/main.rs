@@ -955,6 +955,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             loop {
                 interval.tick().await;
                 let Some(app) = app.upgrade() else { break };
+                if let Err(error) = app.caches.cleanup_networks(&app.store, app.services.as_ref()).await {
+                    tracing::warn!(%error,"ElastiCache network cleanup will retry");
+                }
                 if let Err(error) = app.caches.tick(&app.store).await {
                     tracing::error!(%error,"Cache reconciliation failed");
                 }
@@ -1829,12 +1832,13 @@ async fn dispatch(
     let result = match request.service.as_str() {
         #[cfg(feature = "elasticache")]
         "elasticache" => {
-            aws_mock::elasticache::dispatch(
+            aws_mock::elasticache::dispatch_discovered(
                 &app.store,
                 &app.caches,
                 &context,
                 &request.action,
                 &request.input,
+                app.services.as_ref(),
             )
             .await
         }
@@ -2044,6 +2048,8 @@ async fn dispatch(
             let _operation = app.store.ec2_operations.lock().await;
             aws_mock::ec2_catalog::eks::handle(&app.store, &context, &request.action, &request.input)
         },
+        #[cfg(feature = "ec2")]
+        "AwsEmulatedEc2" if matches!(request.action.as_str(), "AcquireCacheNetwork" | "ReleaseCacheNetwork") => ec2::cache_network::handle(&app, &context, &request.action, &request.input).await,
         #[cfg(feature = "ec2")]
         "AwsEmulatedEc2" if matches!(request.action.as_str(), "AcquireRdsNetwork" | "ReleaseRdsNetwork") => ec2::rds_network::handle(&app, &context, &request.action, &request.input).await,
         #[cfg(feature = "ec2")]

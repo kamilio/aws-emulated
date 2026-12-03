@@ -617,11 +617,10 @@ pub fn check_elasticache_dependency(
         [],
         |r| r.get(0),
     )?;
-    if !table {
-        return Ok(());
-    }
-    let used: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM elasticache_resources, json_each(json_extract(document,?3)) WHERE account=?1 AND region=?2 AND kind='cluster' AND CASE WHEN ?4='$' THEN json_each.value ELSE json_extract(json_each.value,?4) END = ?5)",params![ctx.account,ctx.region,path,field,id],|r|r.get(0))?;
-    if used {
+    let local = table && db.query_row("SELECT EXISTS(SELECT 1 FROM elasticache_resources, json_each(json_extract(document,?3)) WHERE account=?1 AND region=?2 AND kind='cluster' AND json_extract(document,'$.Local.NetworkToken') IS NULL AND CASE WHEN ?4='$' THEN json_each.value ELSE json_extract(json_each.value,?4) END = ?5)",params![ctx.account,ctx.region,path,field,id],|r|r.get::<_,bool>(0))?;
+    let key=if field=="$" {"subnets"} else {"groups"};
+    let remote:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM ec2_cache_networks,json_each(request,?3) WHERE account=?1 AND region=?2 AND released=0 AND json_each.value=?4)",params![ctx.account,ctx.region,format!("$.{key}"),id],|r|r.get(0))?;
+    if local || remote {
         return Err(Error::new(
             "DependencyViolation",
             "Resource is in use by a cache cluster",

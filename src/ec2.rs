@@ -17,6 +17,7 @@ pub(crate) mod instances;
 mod ipv6;
 mod keypairs;
 pub(crate) mod rds_network;
+pub(crate) mod cache_network;
 mod metadata;
 pub(crate) mod msk_network;
 pub(crate) mod ecs_network;

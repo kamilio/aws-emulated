@@ -419,6 +419,7 @@ pub(super) async fn dispatch(
     ctx: &Context,
     action: &str,
     input: &Value,
+    prepared: Option<&network::Prepared>,
 ) -> Result<Value, Error> {
     match action {
         "CreateReplicationGroup" => {
@@ -426,7 +427,7 @@ pub(super) async fn dispatch(
             let mut group = {
                 let mut db = store.lock()?;
                 let tx = db.transaction()?;
-                let mut group = create(&tx, ctx, input)?;
+                let mut group = create(&tx, ctx, input, prepared)?;
                 super::rbac::create(&tx, ctx, &mut group, input)?;
                 save(
                     &tx,
@@ -591,7 +592,12 @@ pub(super) async fn dispatch(
         _ => Err(Error::unsupported(action)),
     }
 }
-fn create(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
+fn create(
+    db: &Connection,
+    ctx: &Context,
+    input: &Value,
+    prepared: Option<&network::Prepared>,
+) -> Result<Value, Error> {
     let id = name(input, "ReplicationGroupId")?;
     if id.len() > 40 {
         return Err(invalid("ReplicationGroupId must not exceed 40 characters"));
@@ -701,7 +707,7 @@ fn create(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error>
         let cluster = format!("{id}-{:03}", index + 1);
         base["CacheClusterId"] = json!(cluster);
         base["PreferredAvailabilityZone"] = json!(zone);
-        let mut doc = runtime::create(db, ctx, &base)?;
+        let mut doc = runtime::create(db, ctx, &base, prepared)?;
         doc["ReplicationGroupId"] = json!(id);
         nodes.push(json!({"CacheClusterId":cluster,"CacheNodeId":"0001","ReadEndpoint":doc["CacheNodes"][0]["Endpoint"],"PreferredAvailabilityZone":zone,"CurrentRole":if index==0{"primary"}else{"replica"}}));
         save(db, ctx, "cluster", &cluster, &doc)?;

@@ -9,20 +9,49 @@ mod auth;
 mod automatic;
 mod client;
 mod endpoints;
+mod network;
 mod rbac;
 mod replication;
 mod runtime;
 mod scaling;
 mod snapshots;
 mod transport;
-pub use runtime::{Caches, dispatch};
+pub use runtime::{Caches, dispatch, dispatch_discovered};
 mod protocol;
 pub use protocol::{respond, router};
 
 /// Handle configuration operations; cluster execution uses `dispatch` and `Caches`.
 pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
+    handle_checked(store, ctx, action, input, None)
+}
+
+/// Resolve subnet references through their independently owned EC2 service.
+#[cfg(feature = "discovery")]
+pub async fn handle_discovered(
+    store: &Store,
+    ctx: &Context,
+    action: &str,
+    input: &Value,
+    services: Option<&crate::discovery::Discovery>,
+) -> Result<Value, Error> {
+    let prepared = if matches!(action, "CreateCacheSubnetGroup" | "ModifyCacheSubnetGroup") {
+        network::prepare(store, ctx, action, input, services).await?
+    } else {
+        None
+    };
+    handle_checked(store, ctx, action, input, prepared.as_ref())
+}
+
+fn handle_checked(
+    store: &Store,
+    ctx: &Context,
+    action: &str,
+    input: &Value,
+    prepared: Option<&network::Prepared>,
+) -> Result<Value, Error> {
     let mut db = store.lock()?;
     let tx = db.transaction()?;
+    network::recheck(&tx, ctx, prepared)?;
     let result = match action {
         "DescribeSnapshots" => snapshots::describe(&tx, ctx, input)?,
         "CreateCacheSubnetGroup" | "ModifyCacheSubnetGroup" => {
@@ -45,6 +74,15 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                     .keys()
                     .any(|k| k.starts_with("SubnetIds."))
             {
+                if doc.get("Local").is_none() {
+                    doc["Local"] = json!({"Id":uuid::Uuid::new_v4().to_string(),"NetworkSource":if prepared.is_some() {"ec2"} else {"local"}});
+                }
+                if doc["Local"]["NetworkSource"] == "ec2" && prepared.is_none() {
+                    return Err(Error::new(
+                        "ServiceDisabled",
+                        "The subnet group requires EC2 discovery",
+                    ));
+                }
                 let mut subnets = vec![];
                 let mut vpc = None;
                 let mut seen = BTreeSet::new();
@@ -53,7 +91,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                     if !seen.insert(id.to_owned()) {
                         return Err(invalid("Duplicate subnet"));
                     }
-                    let subnet = network(&tx, ctx, "subnet", id)?;
+                    let subnet = network::resource(&tx, ctx, "subnet", id, prepared)?;
                     let current = required(&subnet, "vpcId")?;
                     if vpc.as_deref().is_some_and(|v| v != current) {
                         return Err(invalid("Subnets must belong to one VPC"));
@@ -348,24 +386,6 @@ fn parameter_change(
         }
     }
     Ok(json!({"CacheParameterGroupName":name}))
-}
-fn network(db: &Connection, ctx: &Context, kind: &str, id: &str) -> Result<Value, Error> {
-    let table: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='ec2_resources')",
-        [],
-        |r| r.get(0),
-    )?;
-    let value: Option<String> = if table {
-        db.query_row("SELECT document FROM ec2_resources WHERE account=?1 AND region=?2 AND kind=?3 AND id=?4",params![ctx.account,ctx.region,kind,id],|r|r.get(0)).optional()?
-    } else {
-        None
-    };
-    serde_json::from_str(&value.ok_or_else(|| {
-        invalid(format!(
-            "EC2 {kind} {id} does not exist in this account and region"
-        ))
-    })?)
-    .map_err(Into::into)
 }
 fn load(db: &Connection, ctx: &Context, kind: &str, name: &str) -> Result<Value, Error> {
     if kind == "user" && name == "default" {

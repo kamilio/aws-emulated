@@ -640,6 +640,73 @@ pub async fn dispatch(
     action: &str,
     input: &Value,
 ) -> Result<Value, Error> {
+    dispatch_discovered(
+        store,
+        caches,
+        ctx,
+        action,
+        input,
+        #[cfg(feature = "discovery")]
+        None,
+    )
+    .await
+}
+
+pub async fn dispatch_discovered(
+    store: &Store,
+    caches: &Caches,
+    ctx: &Context,
+    action: &str,
+    input: &Value,
+    #[cfg(feature = "discovery")] services: Option<&crate::discovery::Discovery>,
+) -> Result<Value, Error> {
+    if matches!(
+        action,
+        "CreateCacheSubnetGroup" | "ModifyCacheSubnetGroup" | "DeleteCacheSubnetGroup"
+    ) {
+        #[cfg(feature = "discovery")]
+        return handle_discovered(store, ctx, action, input, services).await;
+        #[cfg(not(feature = "discovery"))]
+        return handle(store, ctx, action, input);
+    }
+    let result = dispatch_checked(
+        store,
+        caches,
+        ctx,
+        action,
+        input,
+        #[cfg(feature = "discovery")]
+        services,
+    )
+    .await;
+    #[cfg(feature = "discovery")]
+    if let Err(error) = caches.cleanup_networks(store, services).await {
+        tracing::warn!(%error,"ElastiCache network cleanup will retry");
+    }
+    result
+}
+
+impl Caches {
+    /// Release EC2 references left by deleted caches or interrupted creation.
+    #[cfg(feature = "discovery")]
+    pub async fn cleanup_networks(
+        &self,
+        store: &Store,
+        services: Option<&crate::discovery::Discovery>,
+    ) -> Result<(), Error> {
+        let _live = self.children.lock().await;
+        network::cleanup(store, services).await
+    }
+}
+
+async fn dispatch_checked(
+    store: &Store,
+    caches: &Caches,
+    ctx: &Context,
+    action: &str,
+    input: &Value,
+    #[cfg(feature = "discovery")] services: Option<&crate::discovery::Discovery>,
+) -> Result<Value, Error> {
     let mut live = caches.children.lock().await;
     if let Err(error) = caches.refresh(store, &mut live).await {
         if error.code != "CacheRuntimeError" {
@@ -647,6 +714,10 @@ pub async fn dispatch(
         }
         tracing::warn!(%error, "Cache parameter application remains pending");
     }
+    #[cfg(feature = "discovery")]
+    let prepared = network::prepare(store, ctx, action, input, services).await?;
+    #[cfg(not(feature = "discovery"))]
+    let prepared: Option<network::Prepared> = None;
     if matches!(
         action,
         "CreateSnapshot" | "DescribeSnapshots" | "CopySnapshot" | "DeleteSnapshot"
@@ -663,7 +734,16 @@ pub async fn dispatch(
             | "IncreaseReplicaCount"
             | "DecreaseReplicaCount"
     ) {
-        return super::replication::dispatch(store, caches, &mut live, ctx, action, input).await;
+        return super::replication::dispatch(
+            store,
+            caches,
+            &mut live,
+            ctx,
+            action,
+            input,
+            prepared.as_ref(),
+        )
+        .await;
     }
     if matches!(
         action,
@@ -684,7 +764,7 @@ pub async fn dispatch(
             let mut doc = {
                 let mut db = store.lock()?;
                 let tx = db.transaction()?;
-                let doc = create(&tx, ctx, input)?;
+                let doc = create(&tx, ctx, input, prepared.as_ref())?;
                 save(&tx, ctx, "cluster", required(&doc, "CacheClusterId")?, &doc)?;
                 tx.commit()?;
                 doc
@@ -842,7 +922,13 @@ pub async fn dispatch(
         _ => handle(store, ctx, action, input),
     }
 }
-pub(super) fn create(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
+pub(super) fn create(
+    db: &Connection,
+    ctx: &Context,
+    input: &Value,
+    prepared: Option<&network::Prepared>,
+) -> Result<Value, Error> {
+    network::recheck(db, ctx, prepared)?;
     let name = name(input, "CacheClusterId")?;
     absent(db, ctx, "cluster", &name)?;
     if required(input, "Engine")? != "redis" {
@@ -950,11 +1036,17 @@ pub(super) fn create(db: &Connection, ctx: &Context, input: &Value) -> Result<Va
     if let Some(subnet_group) = text(input, "CacheSubnetGroupName") {
         let subnet_group = subnet_group.to_lowercase();
         let group = load(db, ctx, "subnetgroup", &subnet_group)?;
+        if group["Local"]["NetworkSource"] == "ec2" && prepared.is_none() {
+            return Err(Error::new(
+                "ServiceDisabled",
+                "The subnet group requires EC2 discovery",
+            ));
+        }
         let subnets = group["Subnets"].as_array().expect("subnets");
         let mut ids = vec![];
         for subnet in subnets {
             let id = required(subnet, "SubnetIdentifier")?;
-            network(db, ctx, "subnet", id)?;
+            network::resource(db, ctx, "subnet", id, prepared)?;
             ids.push(id.to_owned());
         }
         if let Some(zone) = text(input, "PreferredAvailabilityZone") {
@@ -980,13 +1072,16 @@ pub(super) fn create(db: &Connection, ctx: &Context, input: &Value) -> Result<Va
         if !seen.insert(id.to_owned()) {
             return Err(invalid("Duplicate security group"));
         }
-        let group = network(db, ctx, "security-group", id)?;
+        let group = network::resource(db, ctx, "security-group", id, prepared)?;
         if vpc.as_deref() != group["vpcId"].as_str() {
             return Err(invalid(
                 "Security groups require a subnet group in the same VPC",
             ));
         }
         groups.push(json!({"SecurityGroupId":id,"Status":"active"}));
+    }
+    if let Some(token) = prepared.and_then(|p| p.token.as_ref()) {
+        doc["Local"]["NetworkToken"] = json!(token);
     }
     doc["SecurityGroups"] = json!(groups);
     doc["CacheNodes"][0]["CustomerAvailabilityZone"] = doc["PreferredAvailabilityZone"].clone();
