@@ -244,7 +244,7 @@ def test_adding_ec2_does_not_rebind_remote_subnet_groups(services,emulator,postg
     import os
     binary=os.environ.get('AWS_MOCK_RDS_EC2_BINARY')
     if not binary:pytest.skip('Set AWS_MOCK_RDS_EC2_BINARY')
-    _,endpoint,_=services('ec2');ec2=client(endpoint,'ec2')
+    _,endpoint,ec2db=services('ec2');ec2=client(endpoint,'ec2')
     process,endpoint,database=emulator('--postgres-bin',str(postgres),'--service-endpoints',str(tmp_path/'endpoints.json'),executable=os.environ['AWS_MOCK_RDS_BINARY']);api=client(endpoint)
     _,ids,sg=network(ec2);subnet_group(api,ids[:2])
     process.terminate();process.wait(timeout=15)
@@ -252,6 +252,14 @@ def test_adding_ec2_does_not_rebind_remote_subnet_groups(services,emulator,postg
     api=client(combined_endpoint)
     instance=create(api,DBSubnetGroupName='database',VpcSecurityGroupIds=[sg])
     assert sql(postgres,instance,database,'SELECT 42;')=='42'
+    # Equal IDs in independent catalogs must not transfer a database's ownership.
+    with sqlite3.connect(ec2db) as db:
+        columns=[r[1] for r in db.execute('PRAGMA table_info(ec2_resources)')]
+        row=db.execute("SELECT * FROM ec2_resources WHERE id=?",[sg]).fetchone()
+    with sqlite3.connect(database) as db:
+        db.execute(f"INSERT INTO ec2_resources({','.join(columns)}) VALUES({','.join('?' for _ in columns)})",row)
+    client(combined_endpoint,'ec2').delete_security_group(GroupId=sg)
+    error('DependencyViolation',ec2.delete_security_group,GroupId=sg)
     api.delete_db_instance(DBInstanceIdentifier='application',SkipFinalSnapshot=True)
 
 
