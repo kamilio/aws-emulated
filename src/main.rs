@@ -388,6 +388,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let load_balancer_network_monitor = tokio::spawn(elbv2::network_catalog::reconcile(Arc::downgrade(&app)));
     #[cfg(feature = "elbv2")]
     let load_balancer_role_monitor = tokio::spawn(elbv2::role::monitor(Arc::downgrade(&app)));
+    #[cfg(feature = "cloudfront")]
+    let cloudfront_certificate_monitor = {
+        let app = Arc::downgrade(&app);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                let Some(app) = app.upgrade() else { break };
+                if let Err(error) = aws_mock::cloudfront::reconcile_certificates(&app.store, app.services.as_ref()).await {
+                    tracing::warn!(%error, "CloudFront certificate cleanup will retry");
+                }
+            }
+        })
+    };
     #[cfg(feature = "rds")]
     let rds_restore_monitor = {
         let app = Arc::downgrade(&app);
@@ -1308,6 +1323,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let _ = notification_worker.await;
         let _ = notification_http_worker.await;
     }
+    #[cfg(feature = "cloudfront")]
+    {
+        cloudfront_certificate_monitor.abort();
+        let _ = cloudfront_certificate_monitor.await;
+    }
     #[cfg(feature = "elbv2")]
     {
         load_balancer_monitor.abort();
@@ -1820,7 +1840,7 @@ async fn dispatch(
     }
     #[cfg(feature = "cloudfront")]
     if aws_mock::cloudfront::is_request(&uri, &headers) {
-        return aws_mock::cloudfront::handle(&app.store, &context, &method, &uri, &headers, body);
+        return aws_mock::cloudfront::handle_discovered(&app.store, &context, &method, &uri, &headers, body, app.services.as_ref()).await;
     }
     #[cfg(feature = "route53")]
     if aws_mock::route53::is_request(&uri, &headers) {

@@ -1,6 +1,8 @@
 //! CloudFront management and local origin delivery.
 mod access;
+pub(crate) mod certificates;
 mod control;
+pub use certificates::reconcile as reconcile_certificates;
 pub(crate) mod origins;
 mod policies;
 mod serving;
@@ -127,28 +129,134 @@ pub fn handle(
     headers: &HeaderMap,
     body: Bytes,
 ) -> Response {
-    let mut ctx = ctx.clone();
-    respond((|| {
-        ctx.resolve_credentials(store, headers, uri)?;
-        let (root, input) = xml::decode(&body)?;
-        let query = url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes())
-            .map(|(k, v)| (k.into_owned(), json!(v)))
-            .collect();
-        let mut db = store.lock()?;
-        let tx = db.transaction()?;
-        let out = control::dispatch(
-            &tx,
+    let result = (|| {
+        let (ctx, root, input, query) = request_input(store, ctx, uri, headers, &body)?;
+        let write = control::Write::prepare(
+            &*store.lock()?,
             &ctx,
             method,
             uri.path(),
-            &Value::Object(query),
+            &query,
+            headers,
+            &root,
+            &input,
+        )?;
+        let admission = write
+            .as_ref()
+            .map(|write| certificates::prepare(store, &ctx, write))
+            .transpose()?
+            .flatten();
+        if let Some(admission) = &admission {
+            admission.acquire_local()?;
+        }
+        commit(
+            store,
+            &ctx,
+            method,
+            uri,
             headers,
             &root,
             input,
+            query,
+            write,
+            admission.as_ref().map(|a| a.token()),
+        )
+    })();
+    if *method != Method::GET
+        && let Err(error) = certificates::reconcile_local(store)
+    {
+        tracing::warn!(%error, "CloudFront certificate cleanup will retry");
+    }
+    respond(result)
+}
+#[allow(clippy::too_many_arguments)]
+pub async fn handle_discovered(
+    store: &Store,
+    ctx: &Context,
+    method: &Method,
+    uri: &Uri,
+    headers: &HeaderMap,
+    body: Bytes,
+    discovery: Option<&crate::discovery::Discovery>,
+) -> Response {
+    let result = async {
+        let (ctx, root, input, query) = request_input(store, ctx, uri, headers, &body)?;
+        let write = control::Write::prepare(
+            &*store.lock()?,
+            &ctx,
+            method,
+            uri.path(),
+            &query,
+            headers,
+            &root,
+            &input,
         )?;
-        tx.commit()?;
-        Ok(out)
-    })())
+        let admission = write
+            .as_ref()
+            .map(|write| certificates::prepare(store, &ctx, write))
+            .transpose()?
+            .flatten();
+        if let Some(admission) = &admission {
+            admission.acquire(discovery).await?;
+        }
+        commit(
+            store,
+            &ctx,
+            method,
+            uri,
+            headers,
+            &root,
+            input,
+            query,
+            write,
+            admission.as_ref().map(|a| a.token()),
+        )
+    }
+    .await;
+    if *method != Method::GET
+        && let Err(error) = reconcile_certificates(store, discovery).await
+    {
+        tracing::warn!(%error, "CloudFront certificate cleanup will retry");
+    }
+    respond(result)
+}
+fn request_input(
+    store: &Store,
+    ctx: &Context,
+    uri: &Uri,
+    headers: &HeaderMap,
+    body: &[u8],
+) -> Result<(Context, String, Value, Value), Error> {
+    let mut ctx = ctx.clone();
+    ctx.resolve_credentials(store, headers, uri)?;
+    let (root, input) = xml::decode(body)?;
+    let query = url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes())
+        .map(|(k, v)| (k.into_owned(), json!(v)))
+        .collect();
+    Ok((ctx, root, input, Value::Object(query)))
+}
+#[allow(clippy::too_many_arguments)]
+fn commit(
+    store: &Store,
+    ctx: &Context,
+    method: &Method,
+    uri: &Uri,
+    headers: &HeaderMap,
+    root: &str,
+    input: Value,
+    query: Value,
+    write: Option<control::Write>,
+    token: Option<&str>,
+) -> Result<Output, Error> {
+    let mut db = store.lock()?;
+    let tx = db.transaction()?;
+    let out = if let Some(write) = write {
+        write.save(&tx, ctx, token)?
+    } else {
+        control::dispatch(&tx, ctx, method, uri.path(), &query, headers, root, input)?
+    };
+    tx.commit()?;
+    Ok(out)
 }
 pub fn respond(result: Result<Output, Error>) -> Response {
     let out = result.unwrap_or_else(|e| Output {
@@ -195,7 +303,7 @@ pub fn router(
              headers: HeaderMap,
              body: Bytes| async move {
                 let ctx = Context::from_request(&headers, &uri, "");
-                handle(&store, &ctx, &method, &uri, &headers, body)
+                handle_discovered(&store, &ctx, &method, &uri, &headers, body, None).await
             },
         )
         .layer(axum::extract::DefaultBodyLimit::max(128 * 1024 * 1024))

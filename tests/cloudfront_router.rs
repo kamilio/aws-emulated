@@ -106,3 +106,75 @@ async fn embedded_cloudfront_serves_real_origin_and_preserves_state() {
     assert!(origin.await.unwrap_err().is_cancelled());
     std::fs::remove_dir_all(directory).unwrap();
 }
+
+#[cfg(feature = "acm")]
+#[tokio::test]
+async fn synchronous_cloudfront_handler_protects_local_acm_certificates() {
+    use aws_mock::{Context, Store};
+    use axum::http::{Method, Uri};
+    use serde_json::json;
+    let directory = std::env::current_dir()
+        .unwrap()
+        .join(".work")
+        .join(format!("cloudfront-sync-{}", uuid::Uuid::new_v4()));
+    let store = Store::open(&directory.join("state.sqlite")).unwrap();
+    let ctx = Context {
+        account: "000000000000".into(),
+        region: "us-east-1".into(),
+        endpoint: String::new(),
+        identity: None,
+        access_key: String::new(),
+    };
+    let cert = aws_mock::acm::handle(
+        &store,
+        &ctx,
+        "RequestCertificate",
+        &json!({"DomainName":"app.local","ValidationMethod":"DNS"}),
+    )
+    .unwrap();
+    let arn = cert["CertificateArn"].as_str().unwrap();
+    let config = format!(
+        "<DistributionConfig><CallerReference>certificate</CallerReference><Comment></Comment><Enabled>false</Enabled><Origins><Quantity>1</Quantity><Items><Origin><Id>app</Id><DomainName>127.0.0.1</DomainName><CustomOriginConfig><HTTPPort>8080</HTTPPort><HTTPSPort>443</HTTPSPort><OriginProtocolPolicy>http-only</OriginProtocolPolicy></CustomOriginConfig></Origin></Items></Origins><DefaultCacheBehavior><TargetOriginId>app</TargetOriginId><ViewerProtocolPolicy>allow-all</ViewerProtocolPolicy></DefaultCacheBehavior><ViewerCertificate><ACMCertificateArn>{arn}</ACMCertificateArn><MinimumProtocolVersion>TLSv1.2_2021</MinimumProtocolVersion><SSLSupportMethod>sni-only</SSLSupportMethod></ViewerCertificate></DistributionConfig>"
+    );
+    let response = aws_mock::cloudfront::handle(
+        &store,
+        &ctx,
+        &Method::POST,
+        &"/2020-05-31/distribution".parse::<Uri>().unwrap(),
+        &HeaderMap::new(),
+        Bytes::from(config),
+    );
+    assert_eq!(response.status(), 201);
+    let version = response.headers()["etag"].clone();
+    let body = to_bytes(response.into_body(), 1_000_000).await.unwrap();
+    let xml = roxmltree::Document::parse(std::str::from_utf8(&body).unwrap()).unwrap();
+    let id = xml
+        .root_element()
+        .children()
+        .find(|n| n.has_tag_name("Id"))
+        .unwrap()
+        .text()
+        .unwrap();
+    assert_eq!(
+        aws_mock::acm::handle(&store, &ctx, "DeleteCertificate", &cert)
+            .unwrap_err()
+            .code,
+        "ResourceInUseException"
+    );
+    let mut headers = HeaderMap::new();
+    headers.insert("if-match", version);
+    let response = aws_mock::cloudfront::handle(
+        &store,
+        &ctx,
+        &Method::DELETE,
+        &format!("/2020-05-31/distribution/{id}")
+            .parse::<Uri>()
+            .unwrap(),
+        &headers,
+        Bytes::new(),
+    );
+    assert_eq!(response.status(), 204);
+    aws_mock::acm::handle(&store, &ctx, "DeleteCertificate", &cert).unwrap();
+    drop(store);
+    std::fs::remove_dir_all(directory).unwrap();
+}

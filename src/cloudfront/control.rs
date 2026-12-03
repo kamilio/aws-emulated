@@ -215,6 +215,7 @@ fn normalize(
         config,
         json!({"Aliases":{"Quantity":0},"DefaultRootObject":"","OriginGroups":{"Quantity":0},"CacheBehaviors":{"Quantity":0},"CustomErrorResponses":{"Quantity":0},"PriceClass":"PriceClass_All","ViewerCertificate":{"CloudFrontDefaultCertificate":true,"MinimumProtocolVersion":"TLSv1"},"Restrictions":{"GeoRestriction":{"RestrictionType":"none","Quantity":0}},"WebACLId":"","HttpVersion":"http2","IsIPV6Enabled":true,"Staging":false,"Logging":{"Enabled":false,"IncludeCookies":false,"Bucket":"","Prefix":""}}),
     );
+    certificates::normalize(&mut config["ViewerCertificate"], id.is_some())?;
     Ok(())
 }
 fn tags(v: &Value) -> Result<Value, Error> {
@@ -274,6 +275,117 @@ fn summary(doc: Value) -> Value {
     }
     row
 }
+pub(super) struct Write {
+    pub id: String,
+    pub config: Value,
+    version: Option<String>,
+    tags: Value,
+}
+impl Write {
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare(
+        db: &Connection,
+        ctx: &Context,
+        method: &Method,
+        path: &str,
+        query: &Value,
+        headers: &HeaderMap,
+        root: &str,
+        input: &Value,
+    ) -> Result<Option<Self>, Error> {
+        let Some(path) = path.strip_prefix("/2020-05-31/") else {
+            return Ok(None);
+        };
+        let segments: Vec<_> = path.split('/').collect();
+        let (id, mut config, version, initial_tags) = match (method.as_str(), segments.as_slice()) {
+            ("POST", ["distribution"]) => {
+                let tagged = query.get("WithTags").is_some();
+                if root
+                    != if tagged {
+                        "DistributionConfigWithTags"
+                    } else {
+                        "DistributionConfig"
+                    }
+                {
+                    return Err(invalid("Expected distribution configuration"));
+                }
+                let config = if tagged {
+                    input["DistributionConfig"].clone()
+                } else {
+                    input.clone()
+                };
+                (identifier("E"), config, None, tags(&input["Tags"])?)
+            }
+            ("PUT", ["distribution", id, "config"]) => {
+                let (doc, version) = load(db, ctx, id)?;
+                check_match(headers, &version)?;
+                if root != "DistributionConfig" {
+                    return Err(invalid("Expected DistributionConfig"));
+                }
+                if input["CallerReference"] != doc["DistributionConfig"]["CallerReference"] {
+                    return Err(invalid("CallerReference cannot be changed"));
+                }
+                ((*id).to_owned(), input.clone(), Some(version), Value::Null)
+            }
+            _ => return Ok(None),
+        };
+        normalize(db, ctx, version.as_ref().map(|_| id.as_str()), &mut config)?;
+        let write = Self {
+            id,
+            config,
+            version,
+            tags: initial_tags,
+        };
+        write.check(db, ctx)?;
+        Ok(Some(write))
+    }
+    fn check(&self, db: &Connection, ctx: &Context) -> Result<(), Error> {
+        if let Some(version) = &self.version {
+            if load(db, ctx, &self.id)?.1 != *version {
+                return Err(Error::new("InvalidIfMatchVersion", "The distribution changed during certificate validation"));
+            }
+        } else if db.query_row("SELECT EXISTS(SELECT 1 FROM cloudfront_distributions WHERE partition=?1 AND account=?2 AND reference=?3)",params![ctx.partition(),ctx.account,required(&self.config,"CallerReference")?],|r|r.get::<_,bool>(0))? {
+            return Err(error("DistributionAlreadyExists","CallerReference has already been used",StatusCode::CONFLICT));
+        }
+        Ok(())
+    }
+    pub fn save(
+        mut self,
+        db: &Connection,
+        ctx: &Context,
+        token: Option<&str>,
+    ) -> Result<Output, Error> {
+        self.check(db, ctx)?;
+        normalize(
+            db,
+            ctx,
+            self.version.as_ref().map(|_| self.id.as_str()),
+            &mut self.config,
+        )?;
+        certificates::bind(db, ctx, &self.id, token)?;
+        let version = etag();
+        if self.version.is_some() {
+            let (mut doc, _) = load(db, ctx, &self.id)?;
+            doc["DistributionConfig"] = self.config;
+            doc["LastModifiedTime"] = json!(now());
+            save(db, ctx, &doc, &version)?;
+            return Ok(Output::new("Distribution", doc).version(version));
+        }
+        let id = &self.id;
+        let domain = if ctx.partition() == "aws-cn" {
+            "cloudfront.cn"
+        } else {
+            "cloudfront.net"
+        };
+        let doc = json!({"Id":id,"ARN":format!("arn:{}:cloudfront::{}:distribution/{id}",ctx.partition(),ctx.account),"Status":"Deployed","LastModifiedTime":now(),"InProgressInvalidationBatches":0,"DomainName":format!("{}.{domain}",id.to_ascii_lowercase()),"ActiveTrustedSigners":{"Enabled":false,"Quantity":0},"ActiveTrustedKeyGroups":{"Enabled":false,"Quantity":0},"DistributionConfig":self.config});
+        db.execute("INSERT INTO cloudfront_distributions(partition,account,id,reference,document,etag,tags) VALUES(?1,?2,?3,?4,?5,?6,?7)",params![ctx.partition(),ctx.account,id,required(&doc["DistributionConfig"],"CallerReference")?,doc.to_string(),version,self.tags.to_string()])?;
+        origins::bind(db, ctx, &doc)?;
+        Ok(Output::new("Distribution", doc)
+            .version(version)
+            .created(format!("/2020-05-31/distribution/{id}")))
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn dispatch(
     db: &Connection,
@@ -302,40 +414,6 @@ pub(super) fn dispatch(
         return access::dispatch(db, ctx, method, &segments, query, headers, root, input);
     }
     match (method.as_str(), segments.as_slice()) {
-        ("POST", ["distribution"]) => {
-            let tagged = query.get("WithTags").is_some();
-            if root
-                != if tagged {
-                    "DistributionConfigWithTags"
-                } else {
-                    "DistributionConfig"
-                }
-            {
-                return Err(invalid("Expected distribution configuration"));
-            }
-            let mut config = if tagged {
-                input["DistributionConfig"].clone()
-            } else {
-                input.clone()
-            };
-            normalize(db, ctx, None, &mut config)?;
-            let initial_tags = tags(&input["Tags"])?;
-            let reference = required(&config, "CallerReference")?;
-            if db.query_row("SELECT EXISTS(SELECT 1 FROM cloudfront_distributions WHERE partition=?1 AND account=?2 AND reference=?3)",params![ctx.partition(),ctx.account,reference],|r|r.get::<_,bool>(0))? { return Err(error("DistributionAlreadyExists","CallerReference has already been used",StatusCode::CONFLICT)); }
-            let id = identifier("E");
-            let version = etag();
-            let domain = if ctx.partition() == "aws-cn" {
-                "cloudfront.cn"
-            } else {
-                "cloudfront.net"
-            };
-            let doc = json!({"Id":id,"ARN":format!("arn:{}:cloudfront::{}:distribution/{id}",ctx.partition(),ctx.account),"Status":"Deployed","LastModifiedTime":now(),"InProgressInvalidationBatches":0,"DomainName":format!("{}.{domain}",id.to_ascii_lowercase()),"ActiveTrustedSigners":{"Enabled":false,"Quantity":0},"ActiveTrustedKeyGroups":{"Enabled":false,"Quantity":0},"DistributionConfig":config});
-            db.execute("INSERT INTO cloudfront_distributions(partition,account,id,reference,document,etag,tags) VALUES(?1,?2,?3,?4,?5,?6,?7)",params![ctx.partition(),ctx.account,id,reference,doc.to_string(),version,initial_tags.to_string()])?;
-            origins::bind(db, ctx, &doc)?;
-            Ok(Output::new("Distribution", doc)
-                .version(version)
-                .created(format!("/2020-05-31/distribution/{id}")))
-        }
         ("GET", ["distribution"]) => Ok(Output::new(
             "DistributionList",
             page(all(db, ctx)?.into_iter().map(summary).collect(), query)?,
@@ -351,23 +429,6 @@ pub(super) fn dispatch(
                     .version(version),
             )
         }
-        ("PUT", ["distribution", id, "config"]) => {
-            let (mut doc, version) = load(db, ctx, id)?;
-            check_match(headers, &version)?;
-            if root != "DistributionConfig" {
-                return Err(invalid("Expected DistributionConfig"));
-            }
-            let mut config = input;
-            if config["CallerReference"] != doc["DistributionConfig"]["CallerReference"] {
-                return Err(invalid("CallerReference cannot be changed"));
-            }
-            normalize(db, ctx, Some(id), &mut config)?;
-            doc["DistributionConfig"] = config;
-            doc["LastModifiedTime"] = json!(now());
-            let version = etag();
-            save(db, ctx, &doc, &version)?;
-            Ok(Output::new("Distribution", doc).version(version))
-        }
         ("DELETE", ["distribution", id]) => {
             let (doc, version) = load(db, ctx, id)?;
             check_match(headers, &version)?;
@@ -378,6 +439,7 @@ pub(super) fn dispatch(
                     StatusCode::CONFLICT,
                 ));
             }
+            certificates::release(db, ctx, id)?;
             db.execute("DELETE FROM cloudfront_s3_origins WHERE partition=?1 AND account=?2 AND distribution=?3",params![ctx.partition(),ctx.account,id])?;
             db.execute("DELETE FROM cloudfront_invalidations WHERE partition=?1 AND account=?2 AND distribution=?3",params![ctx.partition(),ctx.account,id])?;
             db.execute(
