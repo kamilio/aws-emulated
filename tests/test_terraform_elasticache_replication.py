@@ -7,7 +7,9 @@ import pytest
 from test_elasticache import runtime, redis
 from test_elasticache_replication import ready, primary, write_and_replicate, kill_node
 from test_sns import client
-from test_discovered_logs import services
+from test_discovered_logs import services, until
+from test_iam_service_linked import delete
+from test_rds_discovered_network import count
 
 
 @pytest.mark.parametrize('independent,provider_version',[(False,'6.70.0'),(True,'6.74.0'),(True,'5.100.0')])
@@ -18,9 +20,11 @@ def test_terraform_replication_group_real_traffic_failover_update_restart_destro
     if independent:
         target,ec2_endpoint,_=services('ec2')
         services('sts')
+        iam_process,iam_endpoint,_=services('iam')
         log_process,logs_endpoint,_=services('logs')
         process,endpoint,database=services('elasticache','--redis-server',str(runtime()))
         def restart():
+            iam_process.kill();iam_process.wait(timeout=15);services('iam')
             target.kill();target.wait(timeout=15);services('ec2')
             process.kill();process.wait(timeout=15);services('elasticache','--redis-server',str(runtime()))
             log_process.kill();log_process.wait(timeout=15);services('logs')
@@ -48,6 +52,14 @@ def test_terraform_replication_group_real_traffic_failover_update_restart_destro
     name = outputs['group']['value']
     group = ready(api, name)
     writer, reader = [group['NodeGroups'][0][field] for field in ('PrimaryEndpoint', 'ReaderEndpoint')]
+    if independent:
+        iam=client(iam_endpoint,'iam')
+        role=iam.get_role(RoleName='AWSServiceRoleForElastiCache')['Role']
+        assert outputs['service_role_arn']['value']==role['Arn']
+        result=delete(iam,'AWSServiceRoleForElastiCache')[1]
+        assert result['Status']=='FAILED'
+        assert result['Reason']['RoleUsageList']==[{'Region':'us-east-1','Resources':[group['ARN']]}]
+
     assert outputs['primary']['value'] == writer['Address']
     assert outputs['reader']['value'] == reader['Address']
     assert set(outputs['members']['value']) == set(group['MemberClusters'])
@@ -91,6 +103,7 @@ def test_terraform_replication_group_real_traffic_failover_update_restart_destro
     write_and_replicate(writer, 'after-failover')
     current_primary = primary(group)
     restart()
+    if independent:assert iam.get_role(RoleName='AWSServiceRoleForElastiCache')['Role']['RoleId']==role['RoleId']
     group = ready(api, name)
     assert primary(group) == current_primary
     assert 'No changes' in run('plan', '-detailed-exitcode')
@@ -124,7 +137,7 @@ def test_terraform_replication_group_real_traffic_failover_update_restart_destro
     if independent:
         import sqlite3
         with sqlite3.connect(database) as db:
-            assert not db.execute("SELECT 1 FROM sqlite_master WHERE name='ec2_resources'").fetchone()
+            assert not db.execute("SELECT 1 FROM sqlite_master WHERE name IN ('ec2_resources','iam_resources')").fetchone()
             assert db.execute('SELECT count(*) FROM elasticache_networks').fetchone()[0]==1
     run('destroy', '-auto-approve')
     assert api.describe_replication_groups()['ReplicationGroups'] == []
@@ -132,3 +145,7 @@ def test_terraform_replication_group_real_traffic_failover_update_restart_destro
     assert api.describe_cache_subnet_groups()['CacheSubnetGroups'] == []
     assert client(ec2_endpoint, 'ec2').describe_subnets(Filters=[{'Name':'default-for-az','Values':['false']}])['Subnets'] == []
     assert list(database.with_suffix('.elasticache').iterdir()) == []
+    if independent:
+        until(lambda:count(database,'elasticache_roles')==0)
+        assert iam.get_role(RoleName='AWSServiceRoleForElastiCache')['Role']['RoleId']==role['RoleId']
+        assert delete(iam,'AWSServiceRoleForElastiCache')[1]['Status']=='SUCCEEDED'

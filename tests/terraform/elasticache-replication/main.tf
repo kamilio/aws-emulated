@@ -18,6 +18,7 @@ provider "aws" {
   skip_metadata_api_check     = true
   skip_requesting_account_id  = true
   endpoints {
+    iam         = lookup(var.service_endpoints, "iam", var.endpoint)
     ec2         = lookup(var.service_endpoints, "ec2", var.endpoint)
     elasticache = var.endpoint
     sts         = lookup(var.service_endpoints, "sts", var.endpoint)
@@ -72,3 +73,10 @@ output "group" { value = aws_elasticache_replication_group.cache.id }
 output "primary" { value = aws_elasticache_replication_group.cache.primary_endpoint_address }
 output "reader" { value = aws_elasticache_replication_group.cache.reader_endpoint_address }
 output "members" { value = aws_elasticache_replication_group.cache.member_clusters }
+
+data "aws_iam_role" "cache" {
+  count      = contains(keys(var.service_endpoints), "iam") ? 1 : 0
+  name       = "AWSServiceRoleForElastiCache"
+  depends_on = [aws_elasticache_replication_group.cache]
+}
+output "service_role_arn" { value = try(data.aws_iam_role.cache[0].arn, null) }
