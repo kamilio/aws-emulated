@@ -11,6 +11,7 @@ pub(super) fn is_action(action: &str) -> bool {
             | "StopDBCluster"
             | "StartDBCluster"
             | "RebootDBCluster"
+            | "FailoverDBCluster"
             | "EnableHttpEndpoint"
             | "DisableHttpEndpoint"
     )
@@ -564,9 +565,10 @@ pub(super) async fn dispatch(
                     (_, "Action" | "Version") => {}
                     ("EnableHttpEndpoint" | "DisableHttpEndpoint", "ResourceArn") => {}
                     (
-                        "DeleteDBCluster" | "StopDBCluster" | "StartDBCluster" | "RebootDBCluster",
+                        "DeleteDBCluster" | "StopDBCluster" | "StartDBCluster" | "RebootDBCluster" | "FailoverDBCluster",
                         "DBClusterIdentifier",
                     ) => {}
+                    ("FailoverDBCluster", "TargetDBInstanceIdentifier") => {}
                     ("DeleteDBCluster", "SkipFinalSnapshot" | "FinalDBSnapshotIdentifier") => {}
                     ("DeleteDBCluster", "DeleteAutomatedBackups") => {
                         boolean(input, key, true)?;
@@ -605,6 +607,42 @@ pub(super) async fn dispatch(
             return Ok(
                 json!({"ResourceArn":doc["DBClusterArn"],"HttpEndpointEnabled":doc["HttpEndpointEnabled"]}),
             );
+        }
+        if action == "FailoverDBCluster" {
+            if doc["Status"] != "available"
+                || !match live.get_mut(required(&doc["Local"], "Id")?) {
+                    Some(child) => child.try_wait().map_err(runtime_error)?.is_none(),
+                    None => false,
+                }
+            {
+                return Err(state_error("Cluster must be available to fail over"));
+            }
+            let values = doc["DBClusterMembers"]
+                .as_array()
+                .ok_or_else(|| runtime_error("Invalid cluster membership"))?;
+            let reader = values.iter().find(|member| member["IsClusterWriter"] == false)
+                .ok_or_else(|| state_error("Cluster has no reader instance to fail over to"))?;
+            let target = match text(input, "TargetDBInstanceIdentifier").filter(|value| !value.trim().is_empty()) {
+                Some(value) => instance_name(ctx, value)?,
+                None => required(reader, "DBInstanceIdentifier")?.to_owned(),
+            };
+            if !values.iter().any(|member| member["DBInstanceIdentifier"] == target && member["IsClusterWriter"] == false) {
+                return Err(Error::new("InvalidDBInstanceState", "Target must be a reader in this cluster"));
+            }
+            let member = load(&*store.lock()?, ctx, "db", &target)?;
+            if member["Local"]["ClusterId"] != doc["Local"]["Id"]
+                || member["DBInstanceStatus"] != "available"
+                || !members::running(runtime, &member)?
+            {
+                return Err(Error::new("InvalidDBInstanceState", "Target member must be available"));
+            }
+            for member in doc["DBClusterMembers"].as_array_mut().unwrap() {
+                member["IsClusterWriter"] = json!(member["DBInstanceIdentifier"] == target);
+            }
+            // Members share PostgreSQL. Switching the writer changes which member's
+            // reboot controls that backend; their existing SQL connections stay live.
+            persist(store, ctx, &doc)?;
+            return Ok(json!({"DBCluster":public(doc)}));
         }
         if action == "ModifyDBCluster" {
             if !matches!(text(&doc, "Status"), Some("available" | "stopped")) {
