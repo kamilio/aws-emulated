@@ -43,6 +43,10 @@ async fn embedded_router_serves_api_and_registry() {
         catalog["repositories"],
         serde_json::json!(["000000000000/us-east-1/embedded"])
     );
+    let body = serde_json::json!({"ImageUri":format!("{address}/000000000000/us-east-1/embedded:missing"),"Architecture":"amd64"}).to_string();
+    let (status, missing) = request(address, format!("POST / HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\nX-Amz-Target: AwsEmulatedEcr.ResolveImage\r\nContent-Length: {}\r\n\r\n{body}", body.len())).await;
+    assert_eq!(status, 400);
+    assert_eq!(missing["__type"], "ImageNotFoundException");
     task.abort();
     assert!(task.await.unwrap_err().is_cancelled());
     std::fs::remove_dir_all(directory).unwrap();

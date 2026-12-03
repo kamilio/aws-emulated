@@ -9,10 +9,10 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
 mod blobs;
-#[cfg(any(feature = "lambda", feature = "ecs"))]
 mod deployment;
-#[cfg(any(feature = "lambda", feature = "ecs"))]
-pub(crate) use deployment::{deployment, load_image};
+pub use deployment::workload;
+#[cfg(any(feature = "ecs", feature = "lambda"))]
+pub(crate) use deployment::{deployment, deployment_chunk};
 mod images;
 mod lifecycle;
 pub use lifecycle::expire;
@@ -60,11 +60,24 @@ pub fn router(
                         .headers
                         .get("x-amz-target")
                         .and_then(|v| v.to_str().ok())
-                        .and_then(|v| v.strip_prefix("AmazonEC2ContainerRegistry_V20150921."))
+                        .and_then(|v| {
+                            v.strip_prefix("AmazonEC2ContainerRegistry_V20150921.")
+                                .or_else(|| v.strip_prefix("AwsEmulatedEcr."))
+                        })
                         .ok_or_else(|| Error::new("InvalidAction", "Missing ECR action"))?;
                     let mut ctx = Context::from_request(&parts.headers, &parts.uri, &endpoint);
                     ctx.resolve_credentials(&store, &parts.headers, &parts.uri)?;
-                    handle(&store, &ctx, action, &serde_json::from_slice(&bytes)?)
+                    let input = serde_json::from_slice(&bytes)?;
+                    if parts
+                        .headers
+                        .get("x-amz-target")
+                        .and_then(|v| v.to_str().ok())
+                        .is_some_and(|v| v.starts_with("AwsEmulatedEcr."))
+                    {
+                        workload(&store, &ctx, action, &input)
+                    } else {
+                        handle(&store, &ctx, action, &input)
+                    }
                 })();
                 let mut response = match result {
                     Ok(value) => axum::Json(value).into_response(),

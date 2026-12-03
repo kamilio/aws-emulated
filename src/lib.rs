@@ -185,3 +185,6 @@ pub mod firehose;
 
 #[cfg(feature = "eks")]
 pub mod eks;
+
+#[cfg(any(feature="ecs", all(feature="lambda",feature="ecr")))]
+mod container_image;

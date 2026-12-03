@@ -878,7 +878,7 @@ impl Tasks {
                         if state.is_none() {
                             if matches!(
                                 error.code.as_str(),
-                                "DockerOperationTimedOut" | "TaskImageModuleUnavailable" | "ServiceDisabled"
+                                "DockerOperationTimedOut" | "TaskImageModuleUnavailable" | "TaskImageStateUnavailable" | "ServiceDisabled"
                             ) {
                                 return Err(error);
                             }
@@ -1425,7 +1425,7 @@ impl Tasks {
                     "linux/amd64"
                 }
             });
-        let local_image = images::pin(self, arn, container, internal)?;
+        let local_image = images::pin(self, arn, container, internal).await?;
         if let Some(image) = &local_image {
             config["Image"] = json!(images::load(self, image).await?);
             config["Labels"]["aws-emulated.ecs.image-digest"] = image

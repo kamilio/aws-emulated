@@ -134,12 +134,14 @@ pub(super) async fn load(
 ) -> Result<String, Error> {
     #[cfg(feature = "ecr")]
     {
-        crate::ecr::load_image(
+        crate::container_image::load_image(
             docker,
             store,
             image,
             &format!("aws-emulated-lambda-{owner}"),
             cache,
+            #[cfg(feature = "discovery")]
+            None,
         )
         .await
     }

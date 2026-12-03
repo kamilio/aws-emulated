@@ -1814,6 +1814,8 @@ async fn dispatch(
         "AwsEmulatedApplicationAutoScaling" if request.action == "ExecuteAlarmActions" => aws_mock::applicationautoscaling::execute_alarm_actions_discovered(&app.store, app.services.as_ref(), &context, &request.input).await,
         #[cfg(feature = "ecs")]
         "AwsEmulatedEcs" if matches!(request.action.as_str(), "ReadScalingService" | "ApplyScalingCapacity" | "ReleaseScalingTarget") => aws_mock::ecs::scaling_capacity(&app.store, &context, &request.action, &request.input),
+        #[cfg(feature = "ecr")]
+        "AwsEmulatedEcr" => aws_mock::ecr::workload(&app.store,&context,&request.action,&request.input),
         #[cfg(feature = "ecs")]
         "ecs" => app.tasks.handle_discovered(&context, &request.action, &request.input).await,
         #[cfg(feature = "dynamodb")]

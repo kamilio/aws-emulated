@@ -139,6 +139,10 @@ impl Store {
             CREATE INDEX IF NOT EXISTS ecs_task_scope ON ecs_tasks(account,region,cluster);
             CREATE TABLE IF NOT EXISTS ecs_requests (account TEXT NOT NULL,region TEXT NOT NULL,cluster TEXT NOT NULL,token TEXT NOT NULL,fingerprint TEXT NOT NULL,tasks TEXT NOT NULL,expires REAL NOT NULL,PRIMARY KEY(account,region,cluster,token));")?;
         #[cfg(feature = "ecs")]
+        if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('ecs_task_definitions') WHERE name='image_source')", [], |r| r.get::<_,bool>(0))? {
+            connection.execute("ALTER TABLE ecs_task_definitions ADD COLUMN image_source TEXT NOT NULL DEFAULT 'local'", [])?;
+        }
+        #[cfg(feature = "ecs")]
         if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('ecs_task_definitions') WHERE name='secret_sources')", [], |r| r.get::<_, bool>(0))? {
             connection.execute("ALTER TABLE ecs_task_definitions ADD COLUMN secret_sources TEXT NOT NULL DEFAULT '{}'", [])?;
         }

@@ -33,6 +33,7 @@ pub(super) fn handle(
             secrets::bind(db, &value)?;
             credentials::bind(db, &value)?;
             network::bind(db, &value)?;
+            images::bind(db, &value)?;
             let tags = value
                 .as_object_mut()
                 .expect("definition")

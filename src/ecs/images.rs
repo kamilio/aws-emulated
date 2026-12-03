@@ -1,7 +1,23 @@
 use super::*;
 use runtime::Tasks;
 
-fn local_registry(ctx: &Context, image: &str) -> bool {
+pub(super) fn bind(db: &Connection, definition: &Value) -> Result<(), Error> {
+    let local: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='ecr_repositories')",
+        [],
+        |r| r.get(0),
+    )?;
+    db.execute(
+        "UPDATE ecs_task_definitions SET image_source=?1 WHERE arn=?2",
+        params![
+            if local { "local" } else { "ecr" },
+            required(definition, "taskDefinitionArn")?
+        ],
+    )?;
+    Ok(())
+}
+
+fn local_registry(ctx: &Context, image: &str, independent: bool) -> bool {
     let Ok(url) = url::Url::parse(&format!("http://{image}")) else {
         return false;
     };
@@ -14,8 +30,13 @@ fn local_registry(ctx: &Context, image: &str) -> bool {
     let Ok(endpoint) = url::Url::parse(&ctx.endpoint) else {
         return false;
     };
-    url.host_str() == endpoint.host_str()
-        && url.port().or(endpoint.port_or_known_default()) == endpoint.port_or_known_default()
+    let host_matches = url.host_str() == endpoint.host_str();
+    let local_host = matches!(url.host(),Some(url::Host::Ipv4(ip)) if ip.is_loopback())
+        || matches!(url.host(),Some(url::Host::Ipv6(ip)) if ip.is_loopback())
+        || host == "localhost";
+    (host_matches || independent && local_host)
+        && (independent
+            || url.port().or(endpoint.port_or_known_default()) == endpoint.port_or_known_default())
         && url
             .path()
             .trim_start_matches('/')
@@ -24,7 +45,7 @@ fn local_registry(ctx: &Context, image: &str) -> bool {
             .is_some_and(|part| part.len() == 12 && part.bytes().all(|b| b.is_ascii_digit()))
 }
 
-pub(super) fn pin(
+pub(super) async fn pin(
     tasks: &Tasks,
     arn: &str,
     container: &Value,
@@ -39,18 +60,94 @@ pub(super) fn pin(
         identity: None,
     };
     let uri = required(container, "image")?;
-    if !local_registry(&ctx, uri) {
+    let source: String = tasks.store.lock()?.query_row(
+        "SELECT image_source FROM ecs_task_definitions WHERE arn=?1",
+        [required(&internal["definition"], "taskDefinitionArn")?],
+        |r| r.get(0),
+    )?;
+    let remote = source == "ecr";
+    if !local_registry(&ctx, uri, remote) {
         return Ok(None);
     }
-    #[cfg(not(feature = "ecr"))]
-    {
-        let _ = tasks;
-        Err(Error::new(
+    #[cfg(any(feature = "ecr", feature = "discovery"))]
+    let platform = if internal["definition"]["runtimePlatform"]["cpuArchitecture"] == "ARM64" {
+        "arm64"
+    } else {
+        "amd64"
+    };
+    let prepared = if remote {
+        #[cfg(not(feature = "discovery"))]
+        return Err(Error::new(
             "TaskImageModuleUnavailable",
-            "Local ECS image startup requires the ECR module",
-        ))
-    }
-    #[cfg(feature = "ecr")]
+            "Independent ECR images require service discovery",
+        ));
+        #[cfg(feature = "discovery")]
+        {
+            let saved = {
+                let db = tasks.store.lock()?;
+                let (raw, doc): (String, String) = db.query_row(
+                    "SELECT internal,document FROM ecs_tasks WHERE arn=?1",
+                    [arn],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+                let saved: Value = serde_json::from_str(&raw)?;
+                let task: Value = serde_json::from_str(&doc)?;
+                let name = required(container, "name")?;
+                if let Some(image) = saved["images"].get(name) {
+                    return Ok(Some(image.clone()));
+                }
+                if container["versionConsistency"] != "disabled"
+                    && let Some(service) = saved["serviceArn"].as_str()
+                {
+                    let raw: String = db.query_row(
+                        "SELECT internal FROM ecs_services WHERE arn=?1",
+                        [service],
+                        |r| r.get(0),
+                    )?;
+                    let state: Value = serde_json::from_str(&raw)?;
+                    state["images"][task["startedBy"].as_str().unwrap_or_default()]
+                        .get(name)
+                        .cloned()
+                } else {
+                    None
+                }
+            };
+            let image = match saved {
+                Some(image) => image,
+                None => {
+                    let image = crate::container_image::ecr(
+                        tasks.discovered.as_ref(),
+                        &ctx,
+                        "ResolveImage",
+                        &json!({"ImageUri":uri,"Architecture":platform}),
+                    )
+                    .await?;
+                    let prefix = format!(
+                        "arn:{}:ecr:{}:{}:repository/",
+                        ctx.partition(),
+                        ctx.region,
+                        ctx.account
+                    );
+                    if image["Owner"] != "ecr"
+                        || image["ImageUri"] != uri
+                        || image["Architecture"] != platform
+                        || image["ImageConfiguration"]["os"] != "linux"
+                        || image["ImageConfiguration"]["architecture"] != platform
+                        || !image["RepositoryArn"]
+                            .as_str()
+                            .is_some_and(|v| v.starts_with(&prefix))
+                        || !image["Repository"].as_i64().is_some_and(|v| v > 0)
+                    {
+                        return Err(Error::internal("Invalid discovered ECR image"));
+                    }
+                    image
+                }
+            };
+            Some(image)
+        }
+    } else {
+        None
+    };
     {
         let mut db = tasks.store.lock()?;
         let tx = db.transaction()?;
@@ -61,15 +158,16 @@ pub(super) fn pin(
         )?;
         let mut saved: Value = serde_json::from_str(&saved)?;
         let task: Value = serde_json::from_str(&task)?;
+        if task["desiredStatus"] != "RUNNING" || saved["cleaned"] == true {
+            return Err(Error::new(
+                "TaskImageStateUnavailable",
+                "Task was stopped during image resolution",
+            ));
+        }
         let name = required(container, "name")?;
         if let Some(image) = saved["images"].get(name) {
             return Ok(Some(image.clone()));
         }
-        let platform = if internal["definition"]["runtimePlatform"]["cpuArchitecture"] == "ARM64" {
-            "arm64"
-        } else {
-            "amd64"
-        };
         let service = if container["versionConsistency"] != "disabled"
             && let Some(service) = saved["serviceArn"].as_str()
         {
@@ -88,7 +186,20 @@ pub(super) fn pin(
             .and_then(|(_, s)| s["images"][deployment].get(name))
         {
             Some(image) => image.clone(),
-            None => crate::ecr::deployment(&tx, &ctx, uri, Some(platform))?,
+            None if remote => {
+                prepared.ok_or_else(|| Error::internal("Missing discovered ECR image"))?
+            }
+            None => {
+                #[cfg(feature = "ecr")]
+                {
+                    crate::ecr::deployment(&tx, &ctx, uri, Some(platform))?
+                }
+                #[cfg(not(feature = "ecr"))]
+                return Err(Error::new(
+                    "TaskImageModuleUnavailable",
+                    "Local ECS image startup requires the ECR module",
+                ));
+            }
         };
         for field in ["ImageConfiguration", "ImageUri", "ResolvedImageUri", "Size"] {
             image.as_object_mut().expect("image").remove(field);
@@ -146,25 +257,16 @@ pub(super) fn pin(
 }
 
 pub(super) async fn load(tasks: &Tasks, image: &Value) -> Result<String, Error> {
-    #[cfg(feature = "ecr")]
-    {
-        crate::ecr::load_image(
-            &tasks.docker,
-            &tasks.store,
-            image,
-            &format!("aws-emulated-ecs-{}", tasks.owner),
-            &tasks.images,
-        )
-        .await
-    }
-    #[cfg(not(feature = "ecr"))]
-    {
-        let _ = (tasks, image);
-        Err(Error::new(
-            "TaskImageModuleUnavailable",
-            "Local ECS image startup requires the ECR module",
-        ))
-    }
+    crate::container_image::load_image(
+        &tasks.docker,
+        &tasks.store,
+        image,
+        &format!("aws-emulated-ecs-{}", tasks.owner),
+        &tasks.images,
+        #[cfg(feature = "discovery")]
+        tasks.discovered.as_ref(),
+    )
+    .await
 }
 
 pub(super) async fn cleanup(tasks: &Tasks, task: &Value) -> Result<(), Error> {

@@ -144,6 +144,7 @@ pub(crate) fn deployment(
     )
 }
 
+#[cfg(any(feature = "ecs", feature = "lambda"))]
 pub(crate) fn deployment_chunk(
     store: &Store,
     repository: i64,
@@ -166,160 +167,77 @@ pub(crate) fn deployment_chunk(
         })
 }
 
-async fn archive(
-    store: &Store,
-    image: &Value,
-    tag: &str,
-    mut stdin: tokio::process::ChildStdin,
-) -> Result<(), Error> {
-    use tokio::io::AsyncWriteExt;
-    fn header(name: &str, size: u64) -> Result<[u8; 512], Error> {
-        let mut header = tar::Header::new_gnu();
-        header
-            .set_path(name)
-            .map_err(|e| Error::internal(e.to_string()))?;
-        header.set_size(size);
-        header.set_mode(0o644);
-        header.set_uid(0);
-        header.set_gid(0);
-        header.set_mtime(0);
-        header.set_cksum();
-        Ok(*header.as_bytes())
-    }
-    let io = |e: std::io::Error| Error::internal(format!("Image transfer failed: {e}"));
-    let manifest: Value = serde_json::from_str(required(image, "Manifest")?)?;
-    let config = required(&manifest["config"], "digest")?;
-    let layers = manifest["layers"]
-        .as_array()
-        .ok_or_else(|| invalid("Missing image layers"))?;
-    let path = |digest: &str| format!("blobs/sha256/{}", digest.trim_start_matches("sha256:"));
-    let docker_manifest = serde_json::to_vec(
-        &json!([{"Config":path(config),"RepoTags":[tag],"Layers":layers.iter().map(|v|path(v["digest"].as_str().expect("layer digest"))).collect::<Vec<_>>()}]),
-    )?;
-    stdin
-        .write_all(&header("manifest.json", docker_manifest.len() as u64)?)
-        .await
-        .map_err(io)?;
-    stdin.write_all(&docker_manifest).await.map_err(io)?;
-    stdin
-        .write_all(&[0; 512][..(512 - docker_manifest.len() % 512) % 512])
-        .await
-        .map_err(io)?;
-    let repository = image["Repository"]
-        .as_i64()
-        .ok_or_else(|| invalid("Missing image repository"))?;
-    let mut copied = std::collections::BTreeSet::new();
-    for descriptor in std::iter::once(&manifest["config"]).chain(layers.iter()) {
-        let digest = required(descriptor, "digest")?;
-        if !copied.insert(digest) {
-            continue;
+/// Scoped immutable image reads for separately running workload services.
+pub fn workload(store: &Store, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
+    let db = store.lock()?;
+    if action == "ResolveImage" {
+        let architecture = required(input, "Architecture")?;
+        if !matches!(architecture, "amd64" | "arm64") {
+            return Err(invalid("Invalid image architecture"));
         }
-        let length = descriptor["size"]
-            .as_u64()
-            .ok_or_else(|| invalid("Invalid image layer size"))?;
-        stdin
-            .write_all(&header(&path(digest), length)?)
-            .await
-            .map_err(io)?;
-        let mut offset = 0;
-        while offset < length {
-            let bytes = deployment_chunk(store, repository, digest, offset as i64)?;
-            if bytes.is_empty() || offset + bytes.len() as u64 > length {
-                return Err(invalid("Image layer bytes do not match the manifest"));
-            }
-            offset += bytes.len() as u64;
-            stdin.write_all(&bytes).await.map_err(io)?;
-        }
-        stdin
-            .write_all(&[0; 512][..((512 - length % 512) % 512) as usize])
-            .await
-            .map_err(io)?;
-    }
-    stdin.write_all(&[0; 1024]).await.map_err(io)?;
-    stdin.shutdown().await.map_err(io)
-}
-
-pub(crate) async fn load_image(
-    docker: &std::path::Path,
-    store: &Store,
-    image: &Value,
-    namespace: &str,
-    cache: &tokio::sync::Mutex<std::collections::BTreeMap<String, String>>,
-) -> Result<String, Error> {
-    use std::process::Stdio;
-    use tokio::process::Command;
-    let available: bool = store.lock()?.query_row(
-            "SELECT EXISTS(SELECT 1 FROM ecr_images WHERE repository=?1 AND digest=?2) AND EXISTS(SELECT 1 FROM ecr_images WHERE repository=?1 AND digest=?3)",
-            params![image["Repository"].as_i64(), required(image, "Digest")?,image["SourceDigest"].as_str().unwrap_or(required(image,"Digest")?)],
+        let mut image = deployment(&db, ctx, required(input, "ImageUri")?, Some(architecture))?;
+        let document: String = db.query_row(
+            "SELECT document FROM ecr_repositories WHERE id=?1",
+            [image["Repository"].as_i64()],
             |r| r.get(0),
         )?;
-    if !available {
-        return Err(invalid("The deployed ECR image is no longer available"));
+        image["RepositoryArn"] = serde_json::from_str::<Value>(&document)?["repositoryArn"].clone();
+        image["Architecture"] = json!(architecture);
+        image["Owner"] = json!("ecr");
+        return Ok(image);
     }
-    let tag = format!(
-        "{namespace}:{}",
-        required(image, "Digest")?.trim_start_matches("sha256:")
+    if !matches!(action, "ValidateImage" | "ReadImageChunk") {
+        return Err(Error::unsupported(action));
+    }
+    let arn = required(input, "RepositoryArn")?;
+    let prefix = format!(
+        "arn:{}:ecr:{}:{}:repository/",
+        ctx.partition(),
+        ctx.region,
+        ctx.account
     );
-    let mut cache = cache.lock().await;
-    let transfer = async {
-        let inspect = Command::new(docker)
-            .args(["image", "inspect", "--format", "{{.Id}}", &tag])
-            .kill_on_drop(true)
-            .output()
-            .await
-            .map_err(|e| Error::internal(format!("Unable to inspect cached image: {e}")))?;
-        if inspect.status.success()
-            && let Some(expected) = cache.get(&tag)
-        {
-            if String::from_utf8_lossy(&inspect.stdout).trim() != expected {
-                return Err(Error::internal(
-                    "Owned container image tag points to an unexpected image",
-                ));
-            }
-            return Ok(tag);
-        }
-        let mut child = Command::new(docker)
-            .arg("load")
-            .kill_on_drop(true)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| Error::internal(format!("Unable to load image: {e}")))?;
-        let stdin = child.stdin.take().expect("piped stdin");
-        let write = archive(store, image, &tag, stdin);
-        let wait = async {
-            child
-                .wait_with_output()
-                .await
-                .map_err(|e| Error::internal(format!("Image load failed: {e}")))
-        };
-        let (_, output) = tokio::try_join!(write, wait)?;
-        if !output.status.success() {
-            return Err(Error::internal(format!(
-                "Docker image load failed: {}",
-                String::from_utf8_lossy(&output.stderr)
-                    .chars()
-                    .take(2048)
-                    .collect::<String>()
-            )));
-        }
-        // Docker's classic store reports a config digest; its containerd store reports
-        // a manifest/index digest. Record the identity returned by this successful load.
-        let inspect = Command::new(docker)
-            .args(["image", "inspect", "--format", "{{.Id}}", &tag])
-            .kill_on_drop(true)
-            .output()
-            .await
-            .map_err(|e| Error::internal(format!("Unable to inspect loaded image: {e}")))?;
-        let id = String::from_utf8_lossy(&inspect.stdout).trim().to_owned();
-        if !inspect.status.success() || !id.starts_with("sha256:") {
-            return Err(Error::internal("Docker did not retain the loaded image"));
-        }
-        cache.insert(tag.clone(), id);
-        Ok(tag)
-    };
-    tokio::time::timeout(std::time::Duration::from_secs(300), transfer)
-        .await
-        .map_err(|_| Error::internal("Docker image load timed out"))?
+    let name = arn
+        .strip_prefix(&prefix)
+        .filter(|s| repository_name(s))
+        .ok_or_else(|| {
+            invalid("Image repository must belong to the caller account, region and partition")
+        })?;
+    let (id, _) = repository(&db, ctx, name)?;
+    if input["Repository"].as_i64() != Some(id) {
+        return Err(invalid("The image repository was replaced"));
+    }
+    let selected = required(input, "Digest")?;
+    let source = required(input, "SourceDigest")?;
+    if !valid_digest(selected) || !valid_digest(source) {
+        return Err(invalid("Invalid image digest"));
+    }
+    images::read(&db, id, source)?;
+    let (_, _, raw) = images::read(&db, id, selected)?;
+    if action == "ValidateImage" {
+        return Ok(json!({}));
+    }
+    let manifest: Value = serde_json::from_str(&raw)?;
+    let digest = required(input, "LayerDigest")?;
+    let descriptor = std::iter::once(&manifest["config"])
+        .chain(manifest["layers"].as_array().into_iter().flatten())
+        .find(|v| v["digest"] == digest)
+        .ok_or_else(|| invalid("Layer does not belong to the pinned image"))?;
+    let offset = input["Offset"]
+        .as_i64()
+        .filter(|v| *v >= 0 && (*v as u64) < descriptor["size"].as_u64().unwrap_or(0))
+        .ok_or_else(|| invalid("Invalid image layer offset"))?;
+    let bytes: Vec<u8> = db
+        .query_row(
+            "SELECT data FROM ecr_blob_chunks WHERE repository=?1 AND digest=?2 AND offset=?3",
+            params![id, digest, offset],
+            |r| r.get(0),
+        )
+        .optional()?
+        .ok_or_else(|| {
+            Error::new(
+                "ImageNotFoundException",
+                "ECR image layer is no longer available",
+            )
+        })?;
+    Ok(json!({"Offset":offset,"Data":STANDARD.encode(bytes)}))
 }
