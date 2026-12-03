@@ -495,6 +495,10 @@ impl Store {
             id TEXT PRIMARY KEY, account TEXT NOT NULL, region TEXT NOT NULL, document TEXT NOT NULL
         );
         CREATE INDEX IF NOT EXISTS apigateway_scope ON apigateway_apis(account,region,id);
+        CREATE TABLE IF NOT EXISTS apigateway_lambda_backends (
+            api TEXT PRIMARY KEY REFERENCES apigateway_apis(id) ON DELETE CASCADE,
+            remote INTEGER NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS apigateway_vpc_links(id TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,vpc TEXT NOT NULL,document TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS apigateway_networks(id TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,owner TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS apigateway_remote_listeners(arn TEXT PRIMARY KEY);

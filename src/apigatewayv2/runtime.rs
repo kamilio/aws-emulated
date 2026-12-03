@@ -1,33 +1,24 @@
 use super::*;
-#[cfg(feature = "lambda")]
 mod authorizer;
-#[cfg(feature = "lambda")]
 mod lambda;
 mod proxy;
 use std::{collections::BTreeMap, net::SocketAddr, time::Duration};
 
 const LIMIT: usize = 10 * 1024 * 1024;
 struct Request<'a> {
-    #[cfg_attr(not(feature = "lambda"), allow(dead_code))]
     ctx: Context,
-    #[cfg_attr(not(feature = "lambda"), allow(dead_code))]
     api: String,
     stage: Value,
-    #[cfg_attr(not(feature = "lambda"), allow(dead_code))]
     route: Value,
     parameters: BTreeMap<String, String>,
-    #[cfg_attr(not(feature = "lambda"), allow(dead_code))]
     authorization: Option<Value>,
-    #[cfg_attr(not(feature = "lambda"), allow(dead_code))]
     raw_path: &'a str,
-    #[cfg_attr(not(feature = "lambda"), allow(dead_code))]
     route_path: &'a str,
     peer: SocketAddr,
     method: &'a Method,
     uri: &'a Uri,
     headers: &'a HeaderMap,
     body: Bytes,
-    #[cfg_attr(not(feature = "lambda"), allow(dead_code))]
     id: String,
 }
 #[allow(clippy::too_many_arguments)]
@@ -92,10 +83,8 @@ pub async fn invoke_discovered(
             let result = if route["authorizationType"] == "JWT" {
                 authorizers::authorize(store,config,route,headers,uri).await
             } else {
-                #[cfg(feature = "lambda")]
-                { authorizer::authorize(store,runtimes,&request,config).await }
-                #[cfg(not(feature = "lambda"))]
-                { Err(failure(StatusCode::NOT_IMPLEMENTED,"Lambda module is disabled")) }
+                authorizer::authorize(store,#[cfg(feature="lambda")] runtimes,&request,config,
+                    #[cfg(feature="discovery")] services).await
             };
             match result {
                 Ok(value) => request.authorization = Some(value),
@@ -123,10 +112,8 @@ pub async fn invoke_discovered(
                     proxy::invoke(store,&request,&integration,root.as_deref()).await
                 },
                 Some("AWS_PROXY") => {
-                    #[cfg(feature = "lambda")]
-                    { lambda::invoke(store,runtimes,&request,&integration).await }
-                    #[cfg(not(feature = "lambda"))]
-                    { Err(failure(StatusCode::NOT_IMPLEMENTED,"Lambda module is disabled")) }
+                    lambda::invoke(store,#[cfg(feature="lambda")] runtimes,&request,&integration,
+                        #[cfg(feature="discovery")] services).await
                 }
                 _ => Err(failure(StatusCode::NOT_IMPLEMENTED,"Unsupported integration")),
             }

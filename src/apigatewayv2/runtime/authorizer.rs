@@ -10,9 +10,10 @@ fn unauthorized() -> Error {
 
 pub(super) async fn authorize(
     store: &Store,
-    runtimes: &std::sync::Arc<crate::lambda::Runtimes>,
+    #[cfg(feature = "lambda")] runtimes: &std::sync::Arc<crate::lambda::Runtimes>,
     request: &Request<'_>,
     config: &Value,
+    #[cfg(feature = "discovery")] services: Option<&crate::discovery::Discovery>,
 ) -> Result<Value, Error> {
     let sources = identities(request, config)?;
     let version = required(config, "authorizerPayloadFormatVersion")?;
@@ -67,30 +68,24 @@ pub(super) async fn authorize(
         event["identitySource"] = json!(sources.join(","));
         event["authorizationToken"] = json!(sources.join(","));
     }
-    let invocation = {
-        let db = store.lock()?;
-        crate::lambda::ServiceInvocation::prepare(&db,&request.ctx,&json!({"FunctionName":validation::lambda_arn(required(config,"authorizerUri")?)?,"Payload":event}),None)
-            .map_err(|_|invalid_response())?
-    };
-    let runtimes = runtimes.clone();
-    let id = request.id.clone();
+    if event.to_string().len() > 6 * 1024 * 1024 {
+        return Err(invalid_response());
+    }
+    let input = json!({"FunctionName":validation::lambda_arn(required(config,"authorizerUri")?)?,"Payload":event});
     let output = tokio::time::timeout(
         Duration::from_secs(10),
-        tokio::spawn(async move { invocation.invoke(&runtimes, &id).await }),
-    )
-    .await
-    .map_err(|_| invalid_response())?
-    .map_err(|_| invalid_response())?
-    .map_err(|error| {
-        if serde_json::from_str::<Value>(&error.message)
-            .ok()
-            .is_some_and(|v| v["errorMessage"] == "Unauthorized")
-        {
+        lambda::invoke_function(store, #[cfg(feature = "lambda")] runtimes, request, &input,
+            #[cfg(feature = "discovery")] services),
+    ).await.map_err(|_| invalid_response())?.map_err(|error| {
+        if error.status == StatusCode::NOT_IMPLEMENTED && error.code == "GatewayException" { error } else { invalid_response() }
+    })?;
+    if output.get("FunctionError").is_some() {
+        return Err(if output["Payload"]["errorMessage"] == "Unauthorized" {
             unauthorized()
         } else {
             invalid_response()
-        }
-    })?;
+        });
+    }
     let value = &output["Payload"];
     let result = evaluate(value, config, &arn);
     // Denials are valid responses too; errors are never cached. Reevaluate cached

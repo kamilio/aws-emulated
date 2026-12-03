@@ -1,19 +1,16 @@
 //! Shared transport and Lambda proxy response handling for API Gateway services.
-#[cfg(any(feature = "lambda", feature = "apigateway"))]
 mod authorizer;
+mod invocation;
+pub(crate) use invocation::invoke as invoke_lambda;
 pub(crate) mod jwt;
 use crate::Error;
-#[cfg(any(feature = "lambda", feature = "apigateway"))]
 pub(crate) use authorizer::authorizer_response;
-#[cfg(any(feature = "lambda", feature = "apigateway"))]
 use axum::http::HeaderValue;
 use axum::{
     http::{HeaderMap, HeaderName, StatusCode},
     response::{IntoResponse, Response},
 };
-#[cfg(any(feature = "lambda", feature = "apigateway"))]
 use base64::{Engine, engine::general_purpose::STANDARD};
-#[cfg(any(feature = "lambda", feature = "apigateway"))]
 use serde_json::Value;
 const LIMIT: usize = 10 * 1024 * 1024;
 fn failure(status: StatusCode, message: &str) -> Error {
@@ -68,7 +65,6 @@ pub(crate) async fn forward(request: reqwest::RequestBuilder) -> Result<Response
     Ok((status, headers, body).into_response())
 }
 
-#[cfg(any(feature = "lambda", feature = "apigateway"))]
 pub(crate) fn lambda_response(value: &Value, version: &str) -> Result<Response, Error> {
     if version == "2.0" && value.get("statusCode").is_none() {
         let body = value

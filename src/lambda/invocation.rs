@@ -3,16 +3,16 @@ use super::*;
 /// A validated service invocation prepared before releasing the database lock.
 pub(crate) struct Invocation {
     ctx: Context,
-    #[cfg(any(feature = "stepfunctions", feature = "apigateway"))]
+    #[cfg(any(feature = "stepfunctions", feature = "apigateway", feature = "apigatewayv2"))]
     name: String,
-    #[cfg(any(feature = "stepfunctions", feature = "apigateway"))]
+    #[cfg(any(feature = "stepfunctions", feature = "apigateway", feature = "apigatewayv2"))]
     qualifier: String,
     config: Value,
     code: Vec<u8>,
     payload: Bytes,
     context: Option<String>,
     logs: bool,
-    #[cfg(any(feature = "stepfunctions", feature = "apigateway"))]
+    #[cfg(any(feature = "stepfunctions", feature = "apigateway", feature = "apigatewayv2"))]
     pub asynchronous: bool,
 }
 impl Invocation {
@@ -91,24 +91,24 @@ impl Invocation {
             .transpose()?;
         Ok(Self {
             ctx: ctx.clone(),
-            #[cfg(any(feature = "stepfunctions", feature = "apigateway"))]
+            #[cfg(any(feature = "stepfunctions", feature = "apigateway", feature = "apigatewayv2"))]
             name,
-            #[cfg(any(feature = "stepfunctions", feature = "apigateway"))]
+            #[cfg(any(feature = "stepfunctions", feature = "apigateway", feature = "apigatewayv2"))]
             qualifier,
             config,
             code,
             payload: payload.into(),
             context,
             logs,
-            #[cfg(any(feature = "stepfunctions", feature = "apigateway"))]
+            #[cfg(any(feature = "stepfunctions", feature = "apigateway", feature = "apigatewayv2"))]
             asynchronous: invocation_type == "Event",
         })
     }
-    #[cfg(any(feature = "stepfunctions", feature = "apigateway"))]
+    #[cfg(any(feature = "stepfunctions", feature = "apigateway", feature = "apigatewayv2"))]
     pub fn version(&self) -> &str {
         self.config["Version"].as_str().expect("version")
     }
-    #[cfg(any(feature = "stepfunctions", feature = "apigateway"))]
+    #[cfg(any(feature = "stepfunctions", feature = "apigateway", feature = "apigatewayv2"))]
     pub fn enqueue(&self, db: &Connection, request_id: &str) -> Result<Value, Error> {
         events::enqueue(
             db,
@@ -123,7 +123,7 @@ impl Invocation {
             json!({"StatusCode":202,"SdkHttpMetadata":{"HttpStatusCode":202},"SdkResponseMetadata":{"RequestId":request_id}}),
         )
     }
-    #[cfg(any(feature = "stepfunctions", feature = "apigatewayv2"))]
+    #[cfg(feature = "stepfunctions")]
     pub async fn invoke(self, runtimes: &Runtimes, request_id: &str) -> Result<Value, Error> {
         let result = self.invoke_response(runtimes, request_id).await?;
         if result.get("FunctionError").is_some() {

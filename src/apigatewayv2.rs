@@ -24,6 +24,21 @@ pub use runtime::invoke;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
+// Each HTTP API retains its function owner across deployments and feature changes.
+fn local_lambda(db: &Connection, api: &str) -> Result<bool, Error> {
+    if let Some(remote) = db.query_row(
+        "SELECT remote FROM apigateway_lambda_backends WHERE api=?1", [api], |r| r.get::<_,bool>(0),
+    ).optional()? {
+        return Ok(!remote);
+    }
+    let local: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='lambda_functions')",
+        [], |r| r.get(0),
+    )?;
+    db.execute("INSERT INTO apigateway_lambda_backends(api,remote) VALUES(?1,?2)",params![api,!local])?;
+    Ok(local)
+}
+
 pub fn is_request(uri: &Uri, headers: &HeaderMap) -> bool {
     let credential = headers
         .get("authorization")

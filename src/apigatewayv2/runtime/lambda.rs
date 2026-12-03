@@ -3,9 +3,10 @@ use base64::engine::general_purpose::STANDARD;
 
 pub(super) async fn invoke(
     store: &Store,
-    runtimes: &std::sync::Arc<crate::lambda::Runtimes>,
+    #[cfg(feature = "lambda")] runtimes: &std::sync::Arc<crate::lambda::Runtimes>,
     request: &Request<'_>,
     integration: &Value,
+    #[cfg(feature = "discovery")] services: Option<&crate::discovery::Discovery>,
 ) -> Result<Response, Error> {
     let version = integration["payloadFormatVersion"]
         .as_str()
@@ -18,32 +19,36 @@ pub(super) async fn invoke(
         ));
     }
     let arn = validation::lambda_arn(required(integration, "integrationUri")?)?;
-    let invocation = {
-        let db = store.lock()?;
-        crate::lambda::ServiceInvocation::prepare(
-            &db,
-            &request.ctx,
-            &json!({"FunctionName":arn,"Payload":event}),
-            None,
-        )
-        .map_err(|error| {
-            tracing::warn!(%error,"API Gateway Lambda preparation failed");
-            gateway()
-        })?
-    };
-    // API Gateway's deadline does not cancel a Lambda invocation. Keep the runtime's
-    // own timeout, response handling and log completion active after a 504.
-    let runtimes = runtimes.clone();
-    let request_id = request.id.clone();
-    let output = tokio::spawn(async move { invocation.invoke(&runtimes, &request_id).await })
-        .await
-        .map_err(|_| gateway())?
-        .map_err(|error| {
-            tracing::warn!(%error, "API Gateway Lambda integration failed");
-            gateway()
-        })?;
+    let output = invoke_function(store, #[cfg(feature = "lambda")] runtimes, request,
+        &json!({"FunctionName":arn,"Payload":event}), #[cfg(feature = "discovery")] services,
+    ).await.map_err(|error| {
+        tracing::warn!(%error,"API Gateway Lambda integration failed");
+        if error.status == StatusCode::NOT_IMPLEMENTED && error.code == "GatewayException" { error } else { gateway() }
+    })?;
+    if output.get("FunctionError").is_some() {
+        return Err(gateway());
+    }
     crate::gateway::lambda_response(&output["Payload"], version)
 }
+pub(super) async fn invoke_function(
+    store: &Store,
+    #[cfg(feature = "lambda")] runtimes: &std::sync::Arc<crate::lambda::Runtimes>,
+    request: &Request<'_>,
+    input: &Value,
+    #[cfg(feature = "discovery")] services: Option<&crate::discovery::Discovery>,
+) -> Result<Value, Error> {
+    #[cfg(all(not(feature = "lambda"), feature = "discovery"))]
+    if services.is_none() {
+        return Err(failure(
+            StatusCode::NOT_IMPLEMENTED,
+            "Lambda module is disabled",
+        ));
+    }
+    let local = local_lambda(&*store.lock()?, &request.api)?;
+    crate::gateway::invoke_lambda(store, #[cfg(feature = "lambda")] runtimes,
+        local, &request.id, &request.ctx, input, #[cfg(feature = "discovery")] services).await
+}
+
 pub(super) fn event(request: &Request<'_>, version: &str) -> Value {
     let mut headers = BTreeMap::<String, Vec<String>>::new();
     for name in request.headers.keys() {

@@ -438,9 +438,13 @@ fn snapshot(db: &Connection, api_id: &str) -> Result<Value, Error> {
         [api_id],
         |r| r.get(0),
     )?;
-    Ok(
-        json!({"api":serde_json::from_str::<Value>(&doc)?,"routes":resources(db,api_id,"routes")?.into_iter().map(|(_,v)|v).collect::<Vec<_>>(),"integrations":resources(db,api_id,"integrations")?.into_iter().map(|(_,v)|v).collect::<Vec<_>>(),"authorizers":resources(db,api_id,"authorizers")?.into_iter().map(|(_,v)|v).collect::<Vec<_>>()}),
-    )
+    let value = json!({"api":serde_json::from_str::<Value>(&doc)?,"routes":resources(db,api_id,"routes")?.into_iter().map(|(_,v)|v).collect::<Vec<_>>(),"integrations":resources(db,api_id,"integrations")?.into_iter().map(|(_,v)|v).collect::<Vec<_>>(),"authorizers":resources(db,api_id,"authorizers")?.into_iter().map(|(_,v)|v).collect::<Vec<_>>()});
+    if value["integrations"].as_array().expect("integrations").iter().any(|v| v["integrationType"] == "AWS_PROXY")
+        || value["routes"].as_array().expect("routes").iter().any(|v| v["authorizationType"] == "CUSTOM")
+    {
+        local_lambda(db, api_id)?;
+    }
+    Ok(value)
 }
 pub(super) fn auto_deploy(db: &Connection, api: &str) -> Result<(), Error> {
     let stages = resources(db, api, "stages")?

@@ -67,7 +67,7 @@ stepfunctions = ["dep:base64", "dep:chrono", "dep:sha2", "dep:regex", "dep:serde
 
 apigateway = ["serde_json/arbitrary_precision", "dep:sha2", "dep:flate2", "dep:quick-xml", "dep:velocity", "dep:java-compat", "dep:serde_json_path", "dep:jsonschema", "dep:base64", "dep:chrono", "dep:percent-encoding", "dep:reqwest", "dep:serde_yaml_ng", "dep:regex", "dep:ring"]
 
-apigatewayv2 = ["dep:base64", "dep:chrono", "dep:percent-encoding", "dep:reqwest", "dep:serde_yaml_ng", "dep:ring"]
+apigatewayv2 = ["serde_json/arbitrary_precision", "dep:sha2", "dep:base64", "dep:chrono", "dep:percent-encoding", "dep:reqwest", "dep:serde_yaml_ng", "dep:ring"]
 
 [dependencies]
 velocity = { package = "velocity-rs", version = "0.1.0", optional = true }
