@@ -4,6 +4,10 @@ terraform {
   }
 }
 variable "endpoint" { type = string }
+variable "service_endpoints" {
+  type    = map(string)
+  default = {}
+}
 variable "environment" { default = "development" }
 provider "aws" {
   region                      = "us-east-1"
@@ -14,13 +18,18 @@ provider "aws" {
   skip_requesting_account_id  = true
   endpoints {
     apigatewayv2 = var.endpoint
-    lambda       = var.endpoint
-    sts          = var.endpoint
+    lambda       = lookup(var.service_endpoints, "lambda", var.endpoint)
+    sts          = lookup(var.service_endpoints, "sts", var.endpoint)
+    iam          = lookup(var.service_endpoints, "iam", var.endpoint)
   }
+}
+resource "aws_iam_role" "function" {
+  name               = "http-gateway-function"
+  assume_role_policy = jsonencode({ Version = "2012-10-17", Statement = [{ Effect = "Allow", Principal = { Service = "lambda.amazonaws.com" }, Action = "sts:AssumeRole" }] })
 }
 resource "aws_lambda_function" "app" {
   function_name    = "terraform-gateway-function"
-  role             = "arn:aws:iam::000000000000:role/lambda-role"
+  role             = aws_iam_role.function.arn
   runtime          = "python3.11"
   handler          = "app.handler"
   filename         = "function.zip"
@@ -68,3 +77,7 @@ resource "aws_lambda_permission" "gateway" {
 output "endpoint" { value = aws_apigatewayv2_api.app.api_endpoint }
 output "version" { value = aws_lambda_function.app.version }
 output "alias" { value = aws_lambda_alias.live.arn }
+
+output "api" { value = aws_apigatewayv2_api.app.id }
+output "integration" { value = aws_apigatewayv2_integration.app.id }
+output "route" { value = aws_apigatewayv2_route.app.id }

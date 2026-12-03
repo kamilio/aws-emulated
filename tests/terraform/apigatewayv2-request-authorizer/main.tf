@@ -4,6 +4,10 @@ terraform {
   }
 }
 variable "endpoint" { type = string }
+variable "service_endpoints" {
+  type    = map(string)
+  default = {}
+}
 variable "backend" { type = string }
 variable "ttl" { default = 300 }
 provider "aws" {
@@ -15,13 +19,18 @@ provider "aws" {
   skip_requesting_account_id  = true
   endpoints {
     apigatewayv2 = var.endpoint
-    lambda       = var.endpoint
-    sts          = var.endpoint
+    lambda       = lookup(var.service_endpoints, "lambda", var.endpoint)
+    sts          = lookup(var.service_endpoints, "sts", var.endpoint)
+    iam          = lookup(var.service_endpoints, "iam", var.endpoint)
   }
+}
+resource "aws_iam_role" "function" {
+  name               = "http-gateway-function"
+  assume_role_policy = jsonencode({ Version = "2012-10-17", Statement = [{ Effect = "Allow", Principal = { Service = "lambda.amazonaws.com" }, Action = "sts:AssumeRole" }] })
 }
 resource "aws_lambda_function" "auth" {
   function_name    = "terraform-request-authorizer"
-  role             = "arn:aws:iam::000000000000:role/lambda-role"
+  role             = aws_iam_role.function.arn
   runtime          = "python3.11"
   handler          = "app.handler"
   filename         = "function.zip"
