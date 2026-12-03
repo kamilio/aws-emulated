@@ -31,6 +31,7 @@ fn member(parent: &str, key: &str) -> Option<&'static str> {
         "Tags" => "Tag",
         "TagKeys" => "Key",
         "Paths" => "Path",
+        "KeyValueStoreList" => "KeyValueStore",
         "DistributionList" => "DistributionSummary",
         "InvalidationList" => "InvalidationSummary",
         "CachePolicyList" => "CachePolicySummary",

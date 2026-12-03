@@ -214,3 +214,6 @@ pub mod cloudfront;
 
 #[cfg(feature = "cloudfront")]
 mod websocket;
+
+#[cfg(feature = "cloudfrontkeyvaluestore")]
+pub mod cloudfrontkeyvaluestore;

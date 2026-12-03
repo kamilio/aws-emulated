@@ -1571,6 +1571,7 @@ fn service_names() -> impl Iterator<Item = &'static str> {
         ("kms", cfg!(feature = "kms")),
         ("acm", cfg!(feature = "acm")),
         ("cloudfront", cfg!(feature = "cloudfront")),
+        ("cloudfront-keyvaluestore", cfg!(feature = "cloudfrontkeyvaluestore")),
         ("route53", cfg!(feature = "route53")),
         ("servicediscovery", cfg!(feature = "servicediscovery")),
         ("iam", cfg!(feature = "iam")),
@@ -1850,6 +1851,10 @@ async fn dispatch(
         return aws_mock::servicediscovery::http_discovered(
             &app.store, &context, &method, &uri, &headers, body, app.services.as_ref(),
         ).await;
+    }
+    #[cfg(feature = "cloudfrontkeyvaluestore")]
+    if aws_mock::cloudfrontkeyvaluestore::is_request(&uri, &headers) {
+        return aws_mock::cloudfrontkeyvaluestore::http(&app.store, &context, &method, &uri, &headers, body);
     }
     #[cfg(feature = "cloudfront")]
     if aws_mock::cloudfront::is_request(&uri, &headers) {

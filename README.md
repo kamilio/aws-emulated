@@ -29,7 +29,7 @@ AWS Emulated gives those interactions a persistent local environment. Restart it
 
 | Workload | Services to bring along |
 | --- | --- |
-| Objects and application data | S3, DynamoDB, RDS / PostgreSQL, ElastiCache / Redis |
+| Objects and application data | S3, DynamoDB, RDS / PostgreSQL, ElastiCache / Redis, CloudFront KeyValueStore |
 | Queues and streams | SQS, SNS, MSK / Kafka, Kinesis, Firehose |
 | Application compute | EC2, Lambda, ECS, EKS, ECR, Auto Scaling |
 | APIs and event flows | CloudFront, API Gateway, EventBridge, Pipes, Scheduler, Step Functions |

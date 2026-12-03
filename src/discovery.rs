@@ -82,6 +82,7 @@ impl Discovery {
                 "logs" => &["CLOUDWATCH_LOGS"],
                 "cloudwatch" => &["CLOUDWATCH"],
                 "cloudfront" => &["CLOUDFRONT"],
+                "cloudfront-keyvaluestore" => &["CLOUDFRONT_KEYVALUESTORE"],
                 "events" => &["EVENTBRIDGE"],
                 "states" => &["SFN"],
                 "scheduler" => &["SCHEDULER"],
@@ -114,7 +115,12 @@ impl Discovery {
             let mut url = crate::discovery::Discovery::local_endpoint(raw)?;
             // Workloads reach the emulator host through their configured callback address.
             // Each service must listen on an interface reachable from that network.
-            url.set_host(Some(host))
+            // KeyValueStore SDKs prepend the account even for custom endpoints.
+            // Native loopback workloads need a hostname whose subdomains also resolve locally.
+            let sdk_host = if service == "cloudfront-keyvaluestore" && matches!(host, "127.0.0.1" | "localhost") {
+                "localhost.floci.io"
+            } else { host };
+            url.set_host(Some(sdk_host))
                 .map_err(|_| Error::internal("Invalid workload callback host"))?;
             for id in ids {
                 values.insert(

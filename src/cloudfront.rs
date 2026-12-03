@@ -2,6 +2,7 @@
 mod access;
 pub(crate) mod certificates;
 mod control;
+pub(crate) mod keyvaluestore;
 pub use certificates::reconcile as reconcile_certificates;
 pub(crate) mod origins;
 mod policies;
@@ -142,6 +143,11 @@ pub fn handle(
     }
     let result = (|| {
         let (ctx, root, input, query) = request_input(store, ctx, uri, headers, &body)?;
+        if let Some((action, input)) =
+            keyvaluestore::request(method, uri, headers, &root, &input, &query)?
+        {
+            return keyvaluestore::local(store, &ctx, action, &input);
+        }
         let write = control::Write::prepare(
             &*store.lock()?,
             &ctx,
@@ -195,6 +201,11 @@ pub async fn handle_discovered(
     }
     let result = async {
         let (ctx, root, input, query) = request_input(store, ctx, uri, headers, &body)?;
+        if let Some((action, input)) =
+            keyvaluestore::request(method, uri, headers, &root, &input, &query)?
+        {
+            return keyvaluestore::dispatch(store, &ctx, discovery, action, &input).await;
+        }
         let write = control::Write::prepare(
             &*store.lock()?,
             &ctx,
