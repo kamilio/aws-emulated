@@ -620,15 +620,14 @@ fn finish_read(
 pub(crate) fn create_rds_secret(
     db: &Connection,
     ctx: &Context,
-    resource_id: &str,
-    username: &str,
+    instance: &Value,
     key_id: Option<&str>,
 ) -> Result<(Value, String), Error> {
     let key = match key_id {
         Some(id) => resolve_key(db, ctx, id)?,
         None => crate::kms::default_service_key(db, ctx, "secretsmanager")?,
     };
-    let name = format!("rds!{resource_id}");
+    let name = format!("rds!{}", required(instance, "DbiResourceId")?);
     let arn = format!(
         "arn:{}:secretsmanager:{}:{}:secret:{}-{}",
         ctx.partition(),
@@ -637,7 +636,7 @@ pub(crate) fn create_rds_secret(
         name,
         &uuid::Uuid::new_v4().simple().to_string()[..6]
     );
-    let mut secret = json!({"ARN":arn,"Name":name,"CreatedDate":now(),"LastChangedDate":now(),"RotationEnabled":true,"RotationRules":{"AutomaticallyAfterDays":7},"NextRotationDate":now()+604800.0,"OwningService":"rds","KmsKeyId":key,"Tags":[]});
+    let mut secret = json!({"ARN":arn,"Name":name,"CreatedDate":now(),"LastChangedDate":now(),"RotationEnabled":true,"RotationRules":{"AutomaticallyAfterDays":7},"NextRotationDate":now()+604800.0,"OwningService":"rds","KmsKeyId":key,"Description":format!("Managed RDS master user secret for {}",required(instance,"DBInstanceIdentifier")?),"Tags":[{"Key":"aws:rds:primaryDBInstanceArn","Value":instance["DBInstanceArn"]},{"Key":"aws:secretsmanager:owningService","Value":"rds"}]});
     db.execute(
         "INSERT INTO secrets(arn,account,region,name,document) VALUES(?1,?2,?3,?4,?5)",
         params![arn, ctx.account, ctx.region, name, secret.to_string()],
@@ -647,11 +646,14 @@ pub(crate) fn create_rds_secret(
         uuid::Uuid::new_v4().simple(),
         uuid::Uuid::new_v4().simple()
     );
+    let mut credentials = crate::rds::secret_connection(instance);
+    credentials["username"] = instance["MasterUsername"].clone();
+    credentials["password"] = json!(password);
     put_version(
         db,
         ctx,
         &mut secret,
-        &json!({"SecretString":json!({"username":username,"password":password}).to_string()}),
+        &json!({"SecretString":credentials.to_string()}),
     )?;
     Ok((
         json!({"SecretArn":arn,"SecretStatus":"creating","KmsKeyId":key}),
@@ -664,11 +666,10 @@ pub(crate) fn create_rds_secret(
 pub(crate) fn prepare_rds_management(
     db: &Connection,
     ctx: &Context,
-    resource_id: &str,
-    username: &str,
+    instance: &Value,
     key_id: Option<&str>,
 ) -> Result<(Value, String), Error> {
-    let (secret, _) = create_rds_secret(db, ctx, resource_id, username, key_id)?;
+    let (secret, _) = create_rds_secret(db, ctx, instance, key_id)?;
     let arn = required(&secret, "SecretArn")?;
     let mut values = versions(db, arn)?;
     let (id, version) = values
@@ -686,7 +687,7 @@ pub(crate) fn prepare_rds_rotation(
     db: &Connection,
     ctx: &Context,
     arn: &str,
-    username: &str,
+    instance: &Value,
     pending: Option<&str>,
     supplied_password: Option<&str>,
 ) -> Result<(String, String), Error> {
@@ -703,7 +704,7 @@ pub(crate) fn prepare_rds_rotation(
             .ok_or_else(|| not_found("Pending RDS secret version is missing"))?;
         let value = read_value(db, ctx, arn, id, &version)?;
         let credentials: Value = serde_json::from_str(required(&value, "SecretString")?)?;
-        if credentials["username"] != username {
+        if credentials["username"] != instance["MasterUsername"] {
             return Err(Error::internal(
                 "Pending RDS secret username does not match the database",
             ));
@@ -717,11 +718,14 @@ pub(crate) fn prepare_rds_rotation(
             uuid::Uuid::new_v4().simple()
         )
     });
+    let mut credentials = crate::rds::secret_connection(instance);
+    credentials["username"] = instance["MasterUsername"].clone();
+    credentials["password"] = json!(password);
     let result = put_version(
         db,
         ctx,
         &mut secret,
-        &json!({"SecretString":json!({"username":username,"password":password}).to_string(),"VersionStages":["AWSPENDING"]}),
+        &json!({"SecretString":credentials.to_string(),"VersionStages":["AWSPENDING"]}),
     )?;
     Ok((required(&result, "VersionId")?.into(), password))
 }

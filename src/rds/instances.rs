@@ -1396,6 +1396,9 @@ fn create(
             .port()
     };
     let mut document = json!({"DBInstanceIdentifier":name,"DBInstanceArn":arn(ctx,"db",&name),"DbiResourceId":format!("db-{}",uuid::Uuid::new_v4().simple().to_string().to_uppercase()),"DBInstanceStatus":"creating","DBInstanceClass":class,"Engine":"postgres","EngineVersion":version,"MasterUsername":username,"DBName":database,"AllocatedStorage":storage,"StorageType":storage_type,"StorageEncrypted":false,"BackupRetentionPeriod":0,"MultiAZ":false,"Endpoint":{"Address":runtime.host,"Port":port,"HostedZoneId":"LOCAL"},"DBParameterGroups":[{"DBParameterGroupName":group,"ParameterApplyStatus":"in-sync"}],"VpcSecurityGroups":[],"DBSecurityGroups":[],"OptionGroupMemberships":[],"PendingModifiedValues":{},"ReadReplicaDBInstanceIdentifiers":[],"ReadReplicaDBClusterIdentifiers":[],"IAMDatabaseAuthenticationEnabled":false,"PerformanceInsightsEnabled":false,"MonitoringInterval":0,"LicenseModel":"postgresql-license","NetworkType":"IPV4","MaxAllocatedStorage":0,"InstanceCreateTime":chrono::Utc::now().to_rfc3339(),"PreferredBackupWindow":text(input,"PreferredBackupWindow").unwrap_or("00:00-00:30"),"PreferredMaintenanceWindow":text(input,"PreferredMaintenanceWindow").unwrap_or("sun:01:00-sun:01:30"),"Tags":tags(input)?,"Local":{"Id":uuid::Uuid::new_v4().to_string(),"Parameters":settings}});
+    if snapshot.is_none() && input.get("DBName").is_none() {
+        document.as_object_mut().expect("instance").remove("DBName");
+    }
     if let Some(value) = input.get("EngineLifecycleSupport") {
         document["EngineLifecycleSupport"] = value.clone();
     }
@@ -1509,8 +1512,7 @@ fn bootstrap(
                 let (secret, pending) = crate::secretsmanager::prepare_rds_management(
                     db,
                     ctx,
-                    required(document, "DbiResourceId")?,
-                    &username,
+                    document,
                     text(input, "MasterUserSecretKmsKeyId"),
                 )?;
                 document["MasterUserSecret"] = secret;
@@ -1529,8 +1531,7 @@ fn bootstrap(
             let (secret, password) = crate::secretsmanager::create_rds_secret(
                 db,
                 ctx,
-                required(document, "DbiResourceId")?,
-                &username,
+                document,
                 text(input, "MasterUserSecretKmsKeyId"),
             )?;
             document["MasterUserSecret"] = secret;

@@ -14,6 +14,11 @@ mod protocol;
 mod snapshots;
 pub use protocol::{respond, router};
 
+#[cfg(any(feature = "discovery", all(feature = "secretsmanager", feature = "kms")))]
+pub(crate) fn secret_connection(instance: &Value) -> Value {
+    json!({"engine":instance["Engine"],"host":instance["Endpoint"]["Address"],"port":instance["Endpoint"]["Port"],"dbname":instance["DBName"].as_str().unwrap_or(""),"dbInstanceIdentifier":instance["DBInstanceIdentifier"]})
+}
+
 /// Handle an RDS Query action. Input keys retain the AWS form field names.
 pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
     handle_checked(store, ctx, action, input, None)

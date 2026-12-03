@@ -49,6 +49,7 @@ pub(super) async fn acquire(
     discovery: Option<&Discovery>,
 ) -> Result<String, Error> {
     let mut request = json!({"Token":document["Local"]["SecretToken"],"VersionId":document["Local"]["PendingSecretVersion"],"Owner":document["DBInstanceArn"],"ResourceId":document["DbiResourceId"],"Username":document["MasterUsername"]});
+    request["Connection"] = super::super::secret_connection(document);
     if let Some(key) = key {
         request["KmsKeyId"] = json!(key);
     }
@@ -117,7 +118,8 @@ impl Databases {
             document["MasterUserSecret"]["SecretStatus"] = json!("rotating");
             save_instance(store, ctx, document)?;
         }
-        let request = request(document);
+        let mut request = request(document);
+        request["Connection"] = super::super::secret_connection(document);
         let result = call(ctx, "PrepareRdsRotation", &request, discovery).await?;
         let password = required(&result, "Password")?;
         self.sql(

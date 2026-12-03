@@ -86,6 +86,26 @@ async fn read(
     result["Password"] = json!(required(&credentials, "password")?);
     Ok(result)
 }
+// Older owners omitted connection metadata; keep their immutable versions readable.
+fn connection(input: &Value, owner: &str) -> Result<Value, Error> {
+    let Some(value) = input.get("Connection") else {
+        return Ok(json!({}));
+    };
+    let name = owner.rsplit(':').next().expect("owner");
+    if value["engine"] != "postgres"
+        || value["dbInstanceIdentifier"] != name
+        || value["host"].as_str().is_none_or(str::is_empty)
+        || value["port"]
+            .as_u64()
+            .is_none_or(|port| !(1150..=65535).contains(&port))
+        || value["dbname"].as_str().is_none()
+        || value.as_object().is_none_or(|fields| fields.len() != 5)
+    {
+        return Err(invalid("Invalid RDS secret connection metadata"));
+    }
+    Ok(value.clone())
+}
+
 async fn encrypt(
     store: &Store,
     ctx: &Context,
@@ -94,14 +114,17 @@ async fn encrypt(
     remote: bool,
     discovery: Option<&Discovery>,
     username: &str,
+    connection: &Value,
 ) -> Result<Value, Error> {
     let password = format!(
         "{}{}",
         uuid::Uuid::new_v4().simple(),
         uuid::Uuid::new_v4().simple()
     );
-    let mut value =
-        json!({"SecretString":json!({"username":username,"password":password}).to_string()});
+    let mut credentials = connection.clone();
+    credentials["username"] = json!(username);
+    credentials["password"] = json!(password);
+    let mut value = json!({"SecretString":credentials.to_string()});
     if remote {
         value = discovered::encrypted_value(ctx, secret, id, &value, services(discovery)?).await?;
     } else {
@@ -165,6 +188,7 @@ pub async fn handle(
             {
                 return Err(invalid("Invalid RDS username"));
             }
+            let connection = connection(input, owner)?;
             let previous = receipt(&*store.lock()?, ctx, token)?;
             if let Some((request, _, _, released)) = previous {
                 if released {
@@ -211,8 +235,18 @@ pub async fn handle(
                 name,
                 &token.replace('-', "")[..6]
             );
-            let secret = json!({"ARN":arn,"Name":name,"CreatedDate":now(),"LastChangedDate":now(),"RotationEnabled":true,"RotationRules":{"AutomaticallyAfterDays":7},"NextRotationDate":now()+604800.0,"OwningService":"rds","KmsKeyId":key,"Tags":[]});
-            let version = encrypt(store, ctx, &secret, id, remote, discovery, username).await?;
+            let secret = json!({"ARN":arn,"Name":name,"CreatedDate":now(),"LastChangedDate":now(),"RotationEnabled":true,"RotationRules":{"AutomaticallyAfterDays":7},"NextRotationDate":now()+604800.0,"OwningService":"rds","KmsKeyId":key,"Description":format!("Managed RDS master user secret for {}",owner.strip_prefix(&prefix).expect("validated owner")),"Tags":[{"Key":"aws:rds:primaryDBInstanceArn","Value":owner},{"Key":"aws:secretsmanager:owningService","Value":"rds"}]});
+            let version = encrypt(
+                store,
+                ctx,
+                &secret,
+                id,
+                remote,
+                discovery,
+                username,
+                &connection,
+            )
+            .await?;
             {
                 let mut db = store.lock()?;
                 let tx = db.transaction()?;
@@ -239,7 +273,7 @@ pub async fn handle(
             read(store, ctx, token, id, discovery).await
         }
         "PrepareRdsRotation" => {
-            let (secret, remote, existing, username) = {
+            let (secret, remote, existing, username, connection) = {
                 let db = store.lock()?;
                 let (secret, remote) = owned(&db, ctx, token)?;
                 let existing = load_version(&db, required(&secret, "ARN")?, id)?.is_some();
@@ -250,11 +284,28 @@ pub async fn handle(
                     remote,
                     existing,
                     required(&request, "Username")?.to_owned(),
+                    connection(
+                        if input.get("Connection").is_some() {
+                            input
+                        } else {
+                            &request
+                        },
+                        required(&request, "Owner")?,
+                    )?,
                 )
             };
             if !existing {
-                let version =
-                    encrypt(store, ctx, &secret, id, remote, discovery, &username).await?;
+                let version = encrypt(
+                    store,
+                    ctx,
+                    &secret,
+                    id,
+                    remote,
+                    discovery,
+                    &username,
+                    &connection,
+                )
+                .await?;
                 let mut db = store.lock()?;
                 let tx = db.transaction()?;
                 let (current, _) = owned(&tx, ctx, token)?;

@@ -18,7 +18,7 @@ impl Databases {
                 &tx,
                 ctx,
                 &arn,
-                &username,
+                document,
                 document["Local"]["PendingSecretVersion"].as_str(),
                 None,
             )?;
@@ -90,13 +90,8 @@ impl Databases {
             let mut db = store.lock()?;
             let tx = db.transaction()?;
             let pending = if enabled {
-                let (secret, id) = crate::secretsmanager::prepare_rds_management(
-                    &tx,
-                    ctx,
-                    required(document, "DbiResourceId")?,
-                    required(document, "MasterUsername")?,
-                    key_id,
-                )?;
+                let (secret, id) =
+                    crate::secretsmanager::prepare_rds_management(&tx, ctx, document, key_id)?;
                 document["MasterUserSecret"] = secret;
                 id
             } else {
@@ -104,7 +99,7 @@ impl Databases {
                     &tx,
                     ctx,
                     required(&document["MasterUserSecret"], "SecretArn")?,
-                    required(document, "MasterUsername")?,
+                    document,
                     None,
                     password,
                 )?;
