@@ -9,6 +9,10 @@ pub use discovered::handle as handle_discovered;
 mod ecs;
 #[cfg(all(feature = "sts", feature = "discovery"))]
 pub use ecs::handle as ecs_credentials;
+#[cfg(all(feature = "sts", feature = "discovery"))]
+mod ec2;
+#[cfg(all(feature = "sts", feature = "discovery"))]
+pub use ec2::handle as ec2_credentials;
 use crate::{Context, Error, Store};
 use axum::http::StatusCode;
 use base64::{Engine, engine::general_purpose::STANDARD};

@@ -1395,6 +1395,9 @@ impl Store {
         #[cfg(feature = "sts")]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS sts_remote_roles(arn TEXT PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS sts_issuer_sources(issuer TEXT PRIMARY KEY,service TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS sts_ec2_credentials(
+                token TEXT PRIMARY KEY,instance TEXT NOT NULL,request TEXT,key TEXT,released INTEGER NOT NULL DEFAULT 0
+            );
             CREATE TABLE IF NOT EXISTS sts_ecs_credentials(
                 task TEXT PRIMARY KEY,role TEXT,role_id TEXT,key TEXT,released INTEGER NOT NULL DEFAULT 0
             );")?;
