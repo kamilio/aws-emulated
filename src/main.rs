@@ -1,3 +1,7 @@
+#[cfg(feature = "elbv2")]
+mod websocket;
+#[cfg(feature = "elbv2")]
+use aws_mock::Error;
 #[cfg(feature = "autoscaling")]
 mod autoscaling;
 #[cfg(feature = "ec2")]

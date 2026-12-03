@@ -255,9 +255,13 @@ pub(super) async fn viewer_request(
     store: &Store,
     services: Option<&crate::discovery::Discovery>,
     selected: (Value, String, String),
-    request: Request<Body>,
+    mut request: Request<Body>,
     https: bool,
 ) -> Response {
+    let upgrade = match super::websocket::Upgrade::take(&mut request) {
+        Ok(upgrade) => upgrade,
+        Err(error) => return super::respond(Err(error)),
+    };
     let (parts, body) = request.into_parts();
     let peer = parts
         .extensions
@@ -273,6 +277,9 @@ pub(super) async fn viewer_request(
             )));
         }
     };
+    if upgrade.is_some() && !body.is_empty() {
+        return super::respond(Err(invalid("WebSocket handshakes must not contain a body")));
+    }
     match serve(
         store,
         services,
@@ -283,6 +290,7 @@ pub(super) async fn viewer_request(
         body,
         peer,
         https,
+        upgrade,
     )
     .await
     {
@@ -306,7 +314,7 @@ pub async fn request(
     };
     Some(
         match serve(
-            store, None, selected, method, uri, headers, body, peer, false,
+            store, None, selected, method, uri, headers, body, peer, false, None,
         )
         .await
         {
@@ -326,6 +334,7 @@ async fn serve(
     body: Bytes,
     peer: Option<SocketAddr>,
     https: bool,
+    upgrade: Option<super::websocket::Upgrade>,
 ) -> Result<Response, Error> {
     let config = &doc["DistributionConfig"];
     if !boolean(&config["Enabled"])? {
@@ -623,7 +632,7 @@ async fn serve(
             true,
         )?;
     }
-    let result =
+    let mut result =
         if origin.get("S3OriginConfig").is_some() {
             origins::read(
                 store, services, &ctx, &doc, origin, method, &path, &outgoing, headers,
@@ -638,6 +647,10 @@ async fn serve(
             let domain = text(origin, "DomainName");
             if !outgoing.contains_key("host") {
                 insert(&mut outgoing, "host", &format!("{domain}:{port}"), true)?;
+            }
+            if upgrade.is_some() {
+                insert(&mut outgoing, "connection", "upgrade", true)?;
+                insert(&mut outgoing, "upgrade", "websocket", true)?;
             }
             let mut request = Request::builder()
                 .method(method.clone())
@@ -683,6 +696,19 @@ async fn serve(
             .map_err(|message| error("OriginConnectError", &message, StatusCode::BAD_GATEWAY))?;
             result.map(Body::new)
         };
+    let tunnel = if result.status() == StatusCode::SWITCHING_PROTOCOLS {
+        let incoming = upgrade.ok_or_else(|| {
+            error(
+                "OriginConnectError",
+                "Unexpected origin upgrade",
+                StatusCode::BAD_GATEWAY,
+            )
+        })?;
+        crate::websocket::validate_response(headers, result.headers())?;
+        Some((incoming, hyper::upgrade::on(&mut result)))
+    } else {
+        None
+    };
     let (mut parts, body) = result.into_parts();
     let remove: Vec<_> = parts
         .headers
@@ -693,15 +719,24 @@ async fn serve(
     for key in remove {
         parts.headers.remove(key);
     }
-    response_headers(
-        &response_policy,
-        text(behavior, "ResponseHeadersPolicyId"),
-        method,
-        headers,
-        &mut parts.headers,
-    )?;
+    if tunnel.is_some() {
+        insert(&mut parts.headers, "connection", "upgrade", true)?;
+        insert(&mut parts.headers, "upgrade", "websocket", true)?;
+        parts.headers.remove("content-length");
+    } else {
+        response_headers(
+            &response_policy,
+            text(behavior, "ResponseHeadersPolicyId"),
+            method,
+            headers,
+            &mut parts.headers,
+        )?;
+    }
     insert(&mut parts.headers, "x-cache", "Miss from cloudfront", true)?;
     insert(&mut parts.headers, "x-amz-cf-id", &etag(), true)?;
+    if let Some((incoming, outgoing)) = tunnel {
+        incoming.relay(outgoing);
+    }
     Ok(Response::from_parts(parts, body))
 }
 pub(super) async fn send<S>(
@@ -716,7 +751,7 @@ where
             .await
             .map_err(|e| e.to_string())?;
     tokio::spawn(async move {
-        if let Err(e) = connection.await {
+        if let Err(e) = connection.with_upgrades().await {
             tracing::debug!("CloudFront origin connection: {e}");
         }
     });

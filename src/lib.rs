@@ -211,3 +211,6 @@ mod container_image;
 
 #[cfg(feature = "cloudfront")]
 pub mod cloudfront;
+
+#[cfg(feature = "cloudfront")]
+mod websocket;

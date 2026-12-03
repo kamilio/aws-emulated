@@ -22,7 +22,7 @@ required-features = ["sqs"]
 
 [features]
 default = ["cloudfront", "pipes", "appconfigdata", "appconfig", "xray", "eks", "firehose", "ses", "scheduler", "cognito", "servicediscovery", "applicationautoscaling", "ecr", "ecs", "cli", "s3", "sqs", "ec2", "autoscaling", "elbv2", "acm", "route53", "elasticache", "msk", "sts", "kms", "secretsmanager", "iam", "ssm", "sns", "dynamodb", "kinesis", "lambda", "logs", "rds", "cloudwatch", "eventbridge", "stepfunctions", "apigatewayv2", "apigateway"]
-cloudfront = ["dep:rcgen", "hyper-util/server-auto", "axum/http2", "dep:x509-parser", "discovery", "dep:roxmltree", "dep:chrono", "dep:hyper", "dep:hyper-util", "dep:tokio-rustls", "dep:webpki-roots"]
+cloudfront = ["dep:sha1", "dep:base64", "dep:rcgen", "hyper-util/server-auto", "axum/http2", "dep:x509-parser", "discovery", "dep:roxmltree", "dep:chrono", "dep:hyper", "dep:hyper-util", "dep:tokio-rustls", "dep:webpki-roots"]
 pipes = ["discovery", "dep:base64", "dep:chrono", "dep:percent-encoding", "dep:regex", "dep:bigdecimal", "dep:ipnet", "dep:futures-util", "serde_json/arbitrary_precision"]
 appconfigdata = ["discovery", "dep:base64"]
 appconfig = ["serde_json/arbitrary_precision", "dep:base64", "dep:chrono", "dep:percent-encoding"]

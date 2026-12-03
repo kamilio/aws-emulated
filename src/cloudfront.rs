@@ -7,6 +7,7 @@ pub(crate) mod origins;
 mod policies;
 mod serving;
 mod tls;
+mod websocket;
 pub use serving::{middleware, middleware_discovered, request as serve};
 pub use tls::{Viewer, bind as bind_viewer};
 mod xml;

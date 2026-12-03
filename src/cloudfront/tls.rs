@@ -260,7 +260,9 @@ async fn connection(
         })
         .await??;
     let http2 = stream.get_ref().1.alpn_protocol() == Some(b"h2");
+    let (closed, closing) = tokio::sync::watch::channel(());
     let service = hyper::service::service_fn(move |mut request: Request<hyper::body::Incoming>| {
+        let closing = closing.clone();
         let store = store.clone();
         let services = services.clone();
         let name = name.clone();
@@ -321,6 +323,7 @@ async fn connection(
                 request
                     .extensions_mut()
                     .insert(axum::extract::ConnectInfo(peer));
+                request.extensions_mut().insert(closing);
                 Ok(serving::viewer_request(
                     &store,
                     services.as_ref(),
@@ -342,8 +345,10 @@ async fn connection(
         builder.http1_only()
     };
     builder
-        .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
+        .serve_connection_with_upgrades(hyper_util::rt::TokioIo::new(stream), service)
         .await?;
+    // Keep upgraded sockets owned by this connection; dropping Viewer cancels their relay.
+    closed.closed().await;
     Ok(())
 }
 #[derive(Debug)]

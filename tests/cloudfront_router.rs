@@ -183,10 +183,12 @@ async fn synchronous_cloudfront_handler_protects_local_acm_certificates() {
 async fn embedded_viewer_owns_tls_connections_and_retains_its_identity() {
     use aws_mock::{Context, Store};
     use axum::http::{Method, Uri};
+    use axum::response::IntoResponse;
     use std::{
         net::{IpAddr, Ipv4Addr},
         sync::Arc,
     };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio_rustls::rustls::{
         self,
         pki_types::{CertificateDer, ServerName, pem::PemObject},
@@ -209,7 +211,27 @@ async fn embedded_viewer_owns_tls_connections_and_retains_its_identity() {
     let origin = tokio::spawn(async move {
         axum::serve(
             listener,
-            axum::Router::new().fallback(|| async { "embedded HTTPS" }),
+            axum::Router::new().fallback(|mut request: Request<Body>| async move {
+                if request.headers().contains_key("upgrade") {
+                    let upgrade = hyper::upgrade::on(&mut request);
+                    tokio::spawn(async move {
+                        let stream = hyper_util::rt::TokioIo::new(upgrade.await.unwrap());
+                        let (mut reader, mut writer) = tokio::io::split(stream);
+                        let _ = tokio::io::copy(&mut reader, &mut writer).await;
+                    });
+                    (
+                        axum::http::StatusCode::SWITCHING_PROTOCOLS,
+                        [
+                            ("connection", "upgrade"),
+                            ("upgrade", "websocket"),
+                            ("sec-websocket-accept", "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="),
+                        ],
+                    )
+                        .into_response()
+                } else {
+                    "embedded HTTPS".into_response()
+                }
+            }),
         )
         .await
         .unwrap()
@@ -237,7 +259,7 @@ async fn embedded_viewer_owns_tls_connections_and_retains_its_identity() {
         .unwrap();
     let name = format!("{}.cloudfront.localhost", id.to_ascii_lowercase());
     let mut previous = None;
-    for _ in 0..2 {
+    for websocket in [false, true] {
         let viewer =
             aws_mock::cloudfront::bind_viewer(store.clone(), None, IpAddr::V4(Ipv4Addr::LOCALHOST))
                 .await
@@ -277,7 +299,7 @@ async fn embedded_viewer_owns_tls_connections_and_retains_its_identity() {
             hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream))
                 .await
                 .unwrap();
-        let connection = tokio::spawn(connection);
+        let connection = tokio::spawn(connection.with_upgrades());
         let response = sender
             .send_request(
                 Request::builder()
@@ -295,7 +317,49 @@ async fn embedded_viewer_owns_tls_connections_and_retains_its_identity() {
                 .unwrap(),
             "embedded HTTPS"
         );
+        let upgraded = if websocket {
+            let mut response = sender
+                .send_request(
+                    Request::builder()
+                        .uri("/socket")
+                        .header("host", &name)
+                        .header("connection", "upgrade")
+                        .header("upgrade", "websocket")
+                        .header("sec-websocket-version", "13")
+                        .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 101);
+            let mut socket =
+                hyper_util::rt::TokioIo::new(hyper::upgrade::on(&mut response).await.unwrap());
+            socket.write_all(b"upgraded").await.unwrap();
+            let mut bytes = [0; 8];
+            tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                socket.read_exact(&mut bytes),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(&bytes, b"upgraded");
+            Some(socket)
+        } else {
+            None
+        };
         drop(viewer);
+        if let Some(mut socket) = upgraded {
+            let result =
+                tokio::time::timeout(std::time::Duration::from_secs(2), socket.read(&mut [0; 1]))
+                    .await
+                    .unwrap();
+            assert!(
+                matches!(result, Ok(0) | Err(_)),
+                "viewer left its tunnel alive"
+            );
+        }
         assert!(
             tokio::time::timeout(std::time::Duration::from_secs(2), connection)
                 .await

@@ -386,7 +386,7 @@ async fn invoke(
     Extension(scheme): Extension<axum::http::uri::Scheme>,
     mut request: axum::extract::Request,
 ) -> Response {
-    let websocket = match super::websocket::requested(&request) {
+    let websocket = match crate::websocket::requested(&request) {
         Ok(value) => value,
         Err(error) => return (error.status, error.message).into_response(),
     };
@@ -723,7 +723,7 @@ async fn serve(
                             "Unexpected target upgrade",
                         ));
                     }
-                    super::websocket::validate_response(headers, upstream.headers())?;
+                    crate::websocket::validate_response(headers, upstream.headers())?;
                 }
                 let mut response_headers = upstream.headers().clone();
                 let remove = response_headers
