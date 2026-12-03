@@ -62,7 +62,7 @@ fn listeners(db: &Connection, ctx: &Context, arn: &str) -> Result<Vec<(String, V
     if !exists {
         return Ok(Vec::new());
     }
-    let mut statement = db.prepare("SELECT arn,document FROM elbv2_resources WHERE account=?1 AND kind='listener' AND EXISTS(SELECT 1 FROM json_each(document,'$.Certificates') WHERE json_extract(value,'$.CertificateArn')=?2)")?;
+    let mut statement = db.prepare("SELECT arn,document FROM elbv2_resources WHERE account=?1 AND kind='listener' AND COALESCE(json_extract(internal,'$.iamCertificateOwner'),'local')!='remote' AND EXISTS(SELECT 1 FROM json_each(document,'$.Certificates') WHERE json_extract(value,'$.CertificateArn')=?2)")?;
     statement
         .query_map(params![ctx.account, arn], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
@@ -219,6 +219,8 @@ pub(super) fn handle(
             Ok(json!({}))
         }
         "DeleteServerCertificate" => {
+            let referenced: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM iam_listener_certificates r,json_each(r.identities) i WHERE r.partition=?1 AND r.account=?2 AND r.released=0 AND i.value=?3)",params![ctx.partition(),ctx.account,document["ServerCertificateMetadata"]["ServerCertificateId"].as_str()],|r|r.get(0))?;
+            if referenced { return Err(conflict("The server certificate is attached to a load balancer listener")); }
             if !listeners(
                 db,
                 ctx,

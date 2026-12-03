@@ -220,9 +220,9 @@ def test_saved_local_certificate_catalog_never_rebinds(independent,emulator):
 
 
 @contextmanager
-def delayed_acquisition(services,tmp_path):
+def delayed_acquisition(services,tmp_path,service='acm'):
     accepted,release=threading.Event(),threading.Event()
-    calls=[];destination=services.endpoints['acm']
+    calls=[];destination=services.endpoints[service]
     class Handler(BaseHTTPRequestHandler):
         def log_message(self,*args):pass
         def do_POST(self):
@@ -235,7 +235,7 @@ def delayed_acquisition(services,tmp_path):
             self.end_headers();self.wfile.write(response.content)
     server=ThreadingHTTPServer(('127.0.0.1',0),Handler)
     thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
-    publish(tmp_path,dict(services.endpoints,acm=f'http://127.0.0.1:{server.server_port}'))
+    publish(tmp_path,dict(services.endpoints,**{service:f'http://127.0.0.1:{server.server_port}'}))
     try:yield accepted,release,calls
     finally:
         release.set();server.shutdown();server.server_close();thread.join(timeout=5)

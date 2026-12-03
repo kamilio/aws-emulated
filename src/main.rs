@@ -1891,6 +1891,8 @@ async fn dispatch(
         #[cfg(feature = "eks")]
         "AwsEmulatedEks" if request.action == "GetSigningKeys" => aws_mock::eks::signing_keys(&app.store, &request.input),
         #[cfg(feature = "iam")]
+        "AwsEmulatedIam" if matches!(request.action.as_str(), "AcquireListenerCertificates" | "GetListenerCertificates" | "GetListenerCertificateNames" | "ReleaseListenerCertificates") => aws_mock::iam::listener_certificates::handle(&app.store, &context, &request.action, &request.input),
+        #[cfg(feature = "iam")]
         "AwsEmulatedIam" if matches!(request.action.as_str(), "AcquireEksNodeRole" | "ReleaseEksNodeRole") => aws_mock::iam::eks_node_roles::handle(&app.store, &context, &request.action, &request.input),
         #[cfg(feature = "iam")]
         "AwsEmulatedIam" if request.action == "GetWebIdentityProvider" => aws_mock::iam::web_identity_provider(&app.store, &context, &request.input),

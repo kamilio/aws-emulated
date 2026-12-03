@@ -80,11 +80,16 @@ pub(super) fn policies(ctx: &Context, input: &Value) -> Result<Value, Error> {
 fn identity(db: &Connection, ctx: &Context, arn: &str, checked: &Value) -> Result<CertifiedKey, Error> {
     let missing = || Error::new("CertificateNotFound", "The specified certificate does not exist.");
     if arn.starts_with(&format!("arn:{}:iam::{}:server-certificate/", ctx.partition(), ctx.account)) {
-        let exists: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='iam_resources')", [], |row| row.get(0))?;
-        if !exists { return Err(missing()); }
-        let row: Option<String> = db.query_row("SELECT document FROM iam_resources WHERE account=?1 AND partition=?2 AND kind='ServerCertificate' AND name=?3", params![ctx.account, ctx.partition(), arn.rsplit('/').next().unwrap_or_default()], |row| row.get(0)).optional()?;
-        let document: Value = serde_json::from_str(&row.ok_or_else(missing)?)?;
-        if document["ServerCertificateMetadata"]["Arn"] != arn { return Err(missing()); }
+        let document = if checked["iamRemote"] == true {
+            json!({"Material":checked["materials"].get(arn).ok_or_else(missing)?})
+        } else {
+            let exists: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='iam_resources')", [], |row| row.get(0))?;
+            if !exists { return Err(missing()); }
+            let row: Option<String> = db.query_row("SELECT document FROM iam_resources WHERE account=?1 AND partition=?2 AND kind='ServerCertificate' AND name=?3", params![ctx.account, ctx.partition(), arn.rsplit('/').next().unwrap_or_default()], |row| row.get(0)).optional()?;
+            let document: Value = serde_json::from_str(&row.ok_or_else(missing)?)?;
+            if document["ServerCertificateMetadata"]["Arn"] != arn { return Err(missing()); }
+            document
+        };
         let key = aws_mock::elbv2_catalog::certified_key(&document["Material"])
             .map_err(|e| Error::new("UnsupportedCertificate", e.message))?;
         let (_, leaf) = X509Certificate::from_der(&key.cert[0])
@@ -92,7 +97,7 @@ fn identity(db: &Connection, ctx: &Context, arn: &str, checked: &Value) -> Resul
         if !leaf.validity().is_valid() { return Err(Error::new("UnsupportedCertificate", "Certificate is expired or not yet valid")); }
         return Ok(key);
     }
-    if checked.is_object() {
+    if checked["acmRemote"] == true {
         let material = checked["materials"].get(arn).ok_or_else(missing)?;
         return aws_mock::elbv2_catalog::certified_key(material).map_err(certificate_error);
     }
@@ -103,8 +108,8 @@ fn identity(db: &Connection, ctx: &Context, arn: &str, checked: &Value) -> Resul
 }
 pub(super) fn certificate_error(e: Error) -> Error {
     match e.code.as_str() {
-        "ResourceNotFoundException" => Error::new("CertificateNotFound", "The specified certificate does not exist."),
-        "ValidationException" => Error::new("UnsupportedCertificate", e.message),
+        "ResourceNotFoundException" | "NoSuchEntity" => Error::new("CertificateNotFound", "The specified certificate does not exist."),
+        "ValidationException" | "ValidationError" => Error::new("UnsupportedCertificate", e.message),
         _ => e,
     }
 }

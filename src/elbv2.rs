@@ -200,5 +200,20 @@ pub(crate) async fn handle(
         if checked.is_null() { checked = json!({}); }
         checked["certificates"] = certificates;
     }
-    control::handle(app, ctx, action, &input, &checked)
+    let result = control::handle(app, ctx, action, &input, &checked);
+    if result.is_ok() {
+        let scope = match action {
+            "DeleteLoadBalancer" => input["LoadBalancerArn"].as_str(),
+            "DeleteListener" => input["ListenerArn"].as_str(),
+            _ => checked["certificates"]["owner"].as_str(),
+        };
+        // Terraform may delete an IAM certificate immediately after its attachment.
+        // Release committed orphan references before replying; outages remain queued.
+        if let Some(scope) = scope {
+            if let Err(error) = certificate_catalog::release(app, Some(scope)).await {
+                tracing::warn!(%error, "Listener certificate release will retry");
+            }
+        }
+    }
+    result
 }

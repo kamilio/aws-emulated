@@ -296,6 +296,10 @@ impl Store {
         );
         CREATE INDEX IF NOT EXISTS elbv2_target_cookie_expiry ON elbv2_target_cookies(expires);")?;
         #[cfg(feature = "elbv2")]
+        if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('elbv2_certificates') WHERE name='service')", [], |r|r.get::<_,bool>(0))? {
+            connection.execute_batch("ALTER TABLE elbv2_certificates ADD COLUMN service TEXT NOT NULL DEFAULT 'acm'")?;
+        }
+        #[cfg(feature = "elbv2")]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS elbv2_request_counts (
             account TEXT NOT NULL,region TEXT NOT NULL,load_balancer TEXT NOT NULL,target_group TEXT NOT NULL,
             lb_kind TEXT NOT NULL DEFAULT 'loadbalancer' CHECK(lb_kind='loadbalancer'),
@@ -1411,6 +1415,11 @@ impl Store {
                 name TEXT NOT NULL COLLATE NOCASE,
                 document TEXT NOT NULL,
                 PRIMARY KEY(account,partition,kind,name)
+            );
+            CREATE TABLE IF NOT EXISTS iam_listener_certificates (
+                partition TEXT NOT NULL, account TEXT NOT NULL, region TEXT NOT NULL, token TEXT NOT NULL,
+                owner TEXT NOT NULL, request TEXT NOT NULL, identities TEXT NOT NULL, released INTEGER NOT NULL,
+                PRIMARY KEY(partition,account,region,token)
             );
             CREATE TABLE IF NOT EXISTS iam_eks_node_roles (
                 partition TEXT NOT NULL, account TEXT NOT NULL, region TEXT NOT NULL,
