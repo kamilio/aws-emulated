@@ -287,3 +287,22 @@ def test_rbac_validation_and_native_permissions_survive_remote_admission(service
     until(lambda:count(database,'elasticache_roles')==0)
     api.delete_user_group(UserGroupId='applications');api.delete_user(UserId='app');api.delete_user(UserId='disabled')
     assert delete(iam,ROLE)[1]['Status']=='SUCCEEDED'
+
+
+@pytest.mark.parametrize('kind',['cluster','replicationgroup'])
+def test_account_role_collision_does_not_starve_other_adoptions(services,kind):
+    cp,ce,database=services('elasticache','--redis-server',str(runtime()))
+    apis=[client(ce,'elasticache',account=a) for a in ['111111111111','222222222222']]
+    resources=[make(api,kind) for api in apis]
+    for resource in resources:assert redis(node(resource),'SET','kept','isolated')==b'OK'
+    cp.kill();cp.wait(timeout=15);_,ie,state=services('iam')
+    bad=client(ie,account='111111111111');good=client(ie,account='222222222222')
+    bad.create_role(RoleName=ROLE,AssumeRolePolicyDocument='{"Version":"2012-10-17","Statement":[]}')
+    services('elasticache','--redis-server',str(runtime()))
+    until(lambda:count(state,'iam_cache_roles',"account='222222222222' AND released=0")==1,timeout=4)
+    usage(good,[resources[1]])
+    assert count(state,'iam_cache_roles',"account='111111111111' AND released=0")==0
+    for api,resource in zip(apis,resources):
+        assert redis(node(resource),'GET','kept')==b'isolated';remove(api,kind)
+    until(lambda:count(database,'elasticache_roles')==0)
+    assert delete(good,ROLE)[1]['Status']=='SUCCEEDED';bad.delete_role(RoleName=ROLE)

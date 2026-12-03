@@ -372,3 +372,24 @@ def test_upgrade_adds_role_ownership_without_changing_existing_broker_data(servi
     role_guard(iam,[arn]);api.delete_cluster(ClusterArn=arn)
     until(lambda:count(kd,'msk_roles')==0)
     assert delete(iam,ROLE)[1]['Status']=='SUCCEEDED'
+
+
+def test_account_role_collision_does_not_starve_other_adoptions(services):
+    _,ee,_=services('ec2');kp,ke,kd=services('kafka',*arguments())
+    apis=[];arns=[];configs=[]
+    for account in ['111111111111','222222222222']:
+        subnets,sg=network(client(ee,'ec2',account=account));api=client(ke,'kafka',account=account)
+        arn=create(api,subnets,sg);endpoints,_=active(api,arn)
+        config=settings(endpoints['BootstrapBrokerStringTls'],kd.with_suffix('.msk')/'ca.crt')
+        kafka_roundtrip(config,'adoption',b'isolated');apis.append(api);arns.append(arn);configs.append(config)
+    kp.kill();kp.wait(timeout=15);_,ie,idb=services('iam')
+    bad=client(ie,'iam',account='111111111111');good=client(ie,'iam',account='222222222222')
+    bad.create_role(RoleName=ROLE,AssumeRolePolicyDocument='{"Version":"2012-10-17","Statement":[]}')
+    services('kafka',*arguments())
+    until(lambda:count(idb,'iam_msk_roles',"account='222222222222' AND released=0")==1,timeout=4)
+    role_guard(good,[arns[1]])
+    assert count(idb,'iam_msk_roles',"account='111111111111' AND released=0")==0
+    for api,arn,config in zip(apis,arns,configs):
+        active(api,arn);read(config,'adoption',b'isolated');api.delete_cluster(ClusterArn=arn)
+    until(lambda:count(kd,'msk_roles')==0)
+    assert delete(good,ROLE)[1]['Status']=='SUCCEEDED';bad.delete_role(RoleName=ROLE)

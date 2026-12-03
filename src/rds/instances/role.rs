@@ -139,8 +139,12 @@ impl Databases {
             }
             .await;
             if let Err(error) = result {
+                // An account's role collision must not starve unrelated owners.
+                let account_error = error.code == "InvalidInput";
                 failure = Some(error);
-                break;
+                if !account_error {
+                    break;
+                }
             }
         }
         let _operation = self.children.lock().await;

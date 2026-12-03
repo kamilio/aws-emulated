@@ -290,3 +290,21 @@ def test_interrupted_adoption_retries_same_reference_after_restart(emulator, ser
     usage(iam, [instance]); remove(api)
     until(lambda: count(database, 'rds_roles') == 0)
     assert delete(iam, ROLE)[1]['Status'] == 'SUCCEEDED'
+
+
+def test_account_role_collision_does_not_starve_other_adoptions(services,postgres):
+    rp,re,database=services('rds','--postgres-bin',str(postgres))
+    apis=[client(re,'rds',account=a) for a in ['111111111111','222222222222']]
+    instances=[create(api) for api in apis]
+    for instance in instances:sql(postgres,instance,database,"CREATE TABLE saved(value text); INSERT INTO saved VALUES ('isolated');")
+    rp.kill();rp.wait(timeout=15);_,ie,state=services('iam')
+    bad=client(ie,account='111111111111');good=client(ie,account='222222222222')
+    bad.create_role(RoleName=ROLE,AssumeRolePolicyDocument='{"Version":"2012-10-17","Statement":[]}')
+    services('rds','--postgres-bin',str(postgres))
+    until(lambda:count(state,'iam_rds_roles',"account='222222222222' AND released=0")==1,timeout=4)
+    usage(good,[instances[1]])
+    assert count(state,'iam_rds_roles',"account='111111111111' AND released=0")==0
+    for api,instance in zip(apis,instances):
+        assert sql(postgres,instance,database,'SELECT value FROM saved;')=='isolated';remove(api)
+    until(lambda:count(database,'rds_roles')==0)
+    assert delete(good,ROLE)[1]['Status']=='SUCCEEDED';bad.delete_role(RoleName=ROLE)
