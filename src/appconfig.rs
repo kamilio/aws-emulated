@@ -1,5 +1,6 @@
 //! Persistent AppConfig applications, hosted configurations and deployments.
 mod deployments;
+mod feature_flags;
 mod resources;
 mod retrieval;
 mod versions;
@@ -288,7 +289,7 @@ fn dispatch(
     }
     if p.len() == 6 && p[2] == "environments" && p[4] == "configurations" && *method == Method::GET
     {
-        return retrieval::legacy(db, ctx, p[1], p[3], p[5], q);
+        return retrieval::legacy(db, ctx, p[1], p[3], p[5], q, header(headers, "accept"));
     }
     let app = resolve(db, ctx, "application", "", p[1])?;
     let app_path = path("application", "", id(&app));

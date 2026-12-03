@@ -158,12 +158,24 @@ pub async fn poll(
     token: &str,
     services: Option<&Discovery>,
 ) -> Result<Response, Error> {
+    poll_with_accept(store, ctx, token, None, services).await
+}
+async fn poll_with_accept(
+    store: &Store,
+    ctx: &Context,
+    token: &str,
+    accept: Option<&str>,
+    services: Option<&Discovery>,
+) -> Result<Response, Error> {
     if token.is_empty() || token.len() > 8192 || token.chars().any(char::is_whitespace) {
         return Err(token_error("Corrupted", "Token not valid"));
     }
     let (mut saved, original) = session(store, ctx, token)?;
     let mut request = saved["Binding"].clone();
     request["LastVersion"] = saved["LastVersion"].clone();
+    if let Some(accept) = accept {
+        request["Accept"] = json!(accept);
+    }
     let resolved = catalog(
         store,
         ctx,
@@ -270,7 +282,14 @@ pub async fn http(
                     .find(|(k, _)| k == "configuration_token")
                     .map(|(_, v)| v.into_owned())
                     .ok_or_else(|| invalid("configuration_token is required"))?;
-                poll(store, &ctx, &token, services).await
+                poll_with_accept(
+                    store,
+                    &ctx,
+                    &token,
+                    headers.get("accept").and_then(|v| v.to_str().ok()),
+                    services,
+                )
+                .await
             }
             _ => Err(Error::unsupported("AppConfigData route")),
         }

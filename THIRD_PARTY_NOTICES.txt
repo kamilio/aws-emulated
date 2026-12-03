@@ -14,6 +14,10 @@ The X-Ray filter grammar, graph aggregation and trace-retention behavior
 reference Floci revision 5e0ab8d7b78b393e4a414b9c1ae60a71caeb6844.
 The Floci MIT license below also applies to that reference.
 
+The AppConfig feature-flag Ion encoding references FeatureFlagIonEncoder at
+Floci revision 5e0ab8d7b78b393e4a414b9c1ae60a71caeb6844. The Floci MIT license
+below also applies to that reference.
+
 MIT License
 
 Copyright (c) 2025 Floci and its contributors.

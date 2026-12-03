@@ -1,28 +1,33 @@
 use super::*;
-fn content(profile: &Value, bytes: Vec<u8>) -> Vec<u8> {
+fn content(
+    profile: &Value,
+    bytes: Vec<u8>,
+    content_type: &str,
+    accept: Option<&str>,
+) -> (Vec<u8>, String) {
+    let unchanged = |bytes| (bytes, content_type.to_owned());
     if profile["Type"] != "AWS.AppConfig.FeatureFlags" {
-        return bytes;
+        return unchanged(bytes);
     }
     let Ok(document) = serde_json::from_slice::<Value>(&bytes) else {
-        return bytes;
+        return unchanged(bytes);
     };
+    if feature_flags::accepts(accept) {
+        if let Some(ion) = feature_flags::encode(&document) {
+            return (ion, feature_flags::CONTENT_TYPE.to_owned());
+        }
+    }
     let Some(values) = document["values"].as_object() else {
-        return bytes;
+        return unchanged(bytes);
     };
     let mut out = json!({});
     for (key, flag) in values {
-        if !flag.is_object() || flag.get("_variants").is_some() || !flag["enabled"].is_boolean() {
-            return bytes;
-        }
-        if flag["enabled"] == false {
-            out[key] = json!({"enabled":false});
-        } else {
-            out[key] = flag.clone();
-            out[key].as_object_mut().unwrap().remove("_createdAt");
-            out[key].as_object_mut().unwrap().remove("_updatedAt");
-        }
+        let Some(flag) = feature_flags::basic(flag) else {
+            return unchanged(bytes);
+        };
+        out[key] = flag;
     }
-    out.to_string().into_bytes()
+    unchanged(out.to_string().into_bytes())
 }
 pub(super) fn legacy(
     db: &Connection,
@@ -31,6 +36,7 @@ pub(super) fn legacy(
     env: &str,
     profile: &str,
     q: &Query,
+    accept: Option<&str>,
 ) -> Result<Response, Error> {
     let client = query(q, "client_id").ok_or_else(|| invalid("client_id is required"))?;
     for name in [app, env, profile, client] {
@@ -62,10 +68,12 @@ pub(super) fn legacy(
     let mut response = if cached == Some(version.as_str()) {
         empty()
     } else {
-        let mut response = content(&profile, bytes).into_response();
+        let (bytes, content_type) =
+            content(&profile, bytes, required(&metadata, "ContentType")?, accept);
+        let mut response = bytes.into_response();
         response.headers_mut().insert(
             "content-type",
-            required(&metadata, "ContentType")?
+            content_type
                 .parse()
                 .map_err(|_| Error::internal("Invalid stored ContentType"))?,
         );
@@ -149,13 +157,18 @@ pub(super) fn data(
             Err(e) => return Err(e),
         };
         result["Version"] = json!(version);
-        result["ContentType"] = metadata["ContentType"].clone();
+        let (bytes, content_type) = content(
+            &profile,
+            bytes,
+            required(&metadata, "ContentType")?,
+            input["Accept"].as_str(),
+        );
+        result["ContentType"] = json!(content_type);
         result["VersionLabel"] = metadata
             .get("VersionLabel")
             .cloned()
             .unwrap_or_else(|| json!(metadata["VersionNumber"].to_string()));
-        result["Content"] =
-            json!(base64::engine::general_purpose::STANDARD.encode(content(&profile, bytes)));
+        result["Content"] = json!(base64::engine::general_purpose::STANDARD.encode(bytes));
     }
     Ok(result)
 }
