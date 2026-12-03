@@ -4,6 +4,10 @@ terraform {
   }
 }
 variable "endpoint" { type = string }
+variable "service_endpoints" {
+  type    = map(string)
+  default = {}
+}
 variable "environment" { default = "development" }
 variable "secondary" { default = false }
 provider "aws" {
@@ -14,10 +18,10 @@ provider "aws" {
   skip_metadata_api_check     = true
   skip_requesting_account_id  = true
   endpoints {
-    apigateway = var.endpoint
-    sqs        = var.endpoint
-    iam        = var.endpoint
-    sts        = var.endpoint
+    apigateway = lookup(var.service_endpoints, "apigateway", var.endpoint)
+    sqs        = lookup(var.service_endpoints, "sqs", var.endpoint)
+    iam        = lookup(var.service_endpoints, "iam", var.endpoint)
+    sts        = lookup(var.service_endpoints, "sts", var.endpoint)
   }
 }
 data "aws_caller_identity" "current" {}

@@ -12,7 +12,7 @@ from test_sns import client
 
 
 def start(emulator):
-    return emulator(executable=os.environ.get('AWS_MOCK_APIGATEWAY_BINARY'))
+    return emulator(executable=os.environ.get('AWS_MOCK_APIGATEWAY_COMBINED_BINARY') or os.environ.get('AWS_MOCK_APIGATEWAY_BINARY'))
 
 
 def setup(api, target):
