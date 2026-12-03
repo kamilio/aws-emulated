@@ -243,7 +243,7 @@ fn in_use(db: &Connection, ctx: &Context, arn: &str) -> Result<Vec<String>, Erro
             }
         }
     }
-    let mut stmt = db.prepare("SELECT DISTINCT json_extract(request,'$.loadBalancerArn') FROM acm_elbv2_references, json_each(request,'$.certificates') WHERE account=?1 AND region=?2 AND released=0 AND json_each.value=?3")?;
+    let mut stmt = db.prepare("SELECT DISTINCT COALESCE(json_extract(request,'$.loadBalancerArn'),owner) FROM acm_elbv2_references, json_each(request,'$.certificates') WHERE account=?1 AND region=?2 AND released=0 AND json_each.value=?3")?;
     for row in stmt.query_map(params![ctx.account,ctx.region,arn], |r| r.get::<_,String>(0))? {
         let lb = row?;
         if !result.contains(&lb) { result.push(lb); }
@@ -366,7 +366,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
             if !in_use(&tx, ctx, arn)?.is_empty() {
                 return Err(Error::new(
                     "ResourceInUseException",
-                    "Certificate is attached to a load balancer",
+                    "Certificate is attached to an AWS resource",
                 ));
             }
             tx.execute(

@@ -220,7 +220,7 @@ pub(super) fn handle(
         }
         "DeleteServerCertificate" => {
             let referenced: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM iam_listener_certificates r,json_each(r.identities) i WHERE r.partition=?1 AND r.account=?2 AND r.released=0 AND i.value=?3)",params![ctx.partition(),ctx.account,document["ServerCertificateMetadata"]["ServerCertificateId"].as_str()],|r|r.get(0))?;
-            if referenced { return Err(conflict("The server certificate is attached to a load balancer listener")); }
+            if referenced { return Err(conflict("The server certificate is attached to an AWS resource")); }
             if !listeners(
                 db,
                 ctx,
@@ -229,7 +229,7 @@ pub(super) fn handle(
             .is_empty()
             {
                 return Err(conflict(
-                    "The server certificate is attached to a load balancer listener",
+                    "The server certificate is attached to an AWS resource",
                 ));
             }
             remove(db, ctx, KIND, name)?;

@@ -61,10 +61,21 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
         ctx.region,
         ctx.account
     );
+    let distribution = owner
+        .strip_prefix(&format!(
+            "arn:{}:cloudfront::{}:distribution/",
+            ctx.partition(),
+            ctx.account
+        ))
+        .is_some_and(|id| !id.is_empty() && id.bytes().all(|v| v.is_ascii_alphanumeric()));
     let suffix = owner
         .strip_prefix(&format!("{prefix}listener/"))
-        .filter(|v| v.starts_with("app/") || v.starts_with("net/"))
-        .ok_or_else(|| invalid("Listener owner must match caller account and region"))?;
+        .filter(|v| v.starts_with("app/") || v.starts_with("net/"));
+    if suffix.is_none() && !distribution || distribution && ctx.region != "us-east-1" {
+        return Err(invalid(
+            "Certificate owner must be a listener in this region or a CloudFront distribution in us-east-1",
+        ));
+    }
     if token.len() != 32 || !token.bytes().all(|v| v.is_ascii_hexdigit()) {
         return Err(invalid("Invalid certificate reference token"));
     }
@@ -108,45 +119,70 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
     if action != "AcquireListenerCertificates" {
         return Err(invalid("Certificate reference is unavailable"));
     }
-    if suffix
-        .rsplit_once('/')
-        .map(|(v, _)| format!("{prefix}loadbalancer/{v}"))
-        .as_deref()
-        != Some(required(input, "loadBalancerArn")?)
+    if let Some(suffix) = suffix
+        && suffix
+            .rsplit_once('/')
+            .map(|(v, _)| format!("{prefix}loadbalancer/{v}"))
+            .as_deref()
+            != Some(required(input, "loadBalancerArn")?)
     {
         return Err(invalid("Listener does not belong to this load balancer"));
     }
-    let certs = input["certificates"]
-        .as_array()
-        .filter(|v| !v.is_empty() && v.len() <= 26)
-        .ok_or_else(|| invalid("One to 26 certificates are required"))?;
+    let certs = input[if distribution {
+        "certificateIds"
+    } else {
+        "certificates"
+    }]
+    .as_array()
+    .filter(|v| {
+        if distribution {
+            v.len() == 1
+        } else {
+            !v.is_empty() && v.len() <= 26
+        }
+    })
+    .ok_or_else(|| invalid("One to 26 certificates are required"))?;
     let prefix = format!(
         "arn:{}:iam::{}:server-certificate/",
         ctx.partition(),
         ctx.account
     );
     let mut identities = serde_json::Map::new();
-    for arn in certs {
-        let arn = arn
+    for selected in certs {
+        let selected = selected
             .as_str()
-            .filter(|v| v.starts_with(&prefix))
-            .ok_or_else(|| {
-                invalid("Certificate must identify IAM in this account and partition")
-            })?;
-        let doc = load(
-            &tx,
-            ctx,
-            "ServerCertificate",
-            arn.rsplit('/').next().unwrap_or_default(),
-        )?;
-        if doc["ServerCertificateMetadata"]["Arn"] != arn {
-            return Err(Error::new(
-                "CertificateNotFound",
-                "The exact IAM certificate ARN does not exist",
-            ));
-        }
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| invalid("Invalid certificate identity"))?;
+        let doc = if distribution {
+            let row: Option<String> = tx.query_row("SELECT document FROM iam_resources WHERE partition=?1 AND account=?2 AND kind='ServerCertificate' AND json_extract(document,'$.ServerCertificateMetadata.ServerCertificateId')=?3",params![ctx.partition(),ctx.account,selected],|r|r.get(0)).optional()?;
+            serde_json::from_str(&row.ok_or_else(|| {
+                Error::new(
+                    "CertificateNotFound",
+                    "The IAM certificate ID does not exist",
+                )
+            })?)?
+        } else {
+            if !selected.starts_with(&prefix) {
+                return Err(invalid(
+                    "Certificate must identify IAM in this account and partition",
+                ));
+            }
+            let doc = load(
+                &tx,
+                ctx,
+                "ServerCertificate",
+                selected.rsplit('/').next().unwrap_or_default(),
+            )?;
+            if doc["ServerCertificateMetadata"]["Arn"] != selected {
+                return Err(Error::new(
+                    "CertificateNotFound",
+                    "The exact IAM certificate ARN does not exist",
+                ));
+            }
+            doc
+        };
         identities.insert(
-            arn.to_owned(),
+            selected.to_owned(),
             doc["ServerCertificateMetadata"]["ServerCertificateId"].clone(),
         );
     }

@@ -50,10 +50,21 @@ pub fn service(store: &Store, ctx: &Context, action: &str, input: &Value) -> Res
         ctx.region,
         ctx.account
     );
+    let distribution = owner
+        .strip_prefix(&format!(
+            "arn:{}:cloudfront::{}:distribution/",
+            ctx.partition(),
+            ctx.account
+        ))
+        .is_some_and(|id| !id.is_empty() && id.bytes().all(|v| v.is_ascii_alphanumeric()));
     let suffix = owner
         .strip_prefix(&format!("{prefix}listener/"))
-        .filter(|s| s.starts_with("app/") || s.starts_with("net/"))
-        .ok_or_else(|| invalid("Listener owner must match caller account and region"))?;
+        .filter(|v| v.starts_with("app/") || v.starts_with("net/"));
+    if suffix.is_none() && !distribution || distribution && ctx.region != "us-east-1" {
+        return Err(invalid(
+            "Certificate owner must be a listener in this region or a CloudFront distribution in us-east-1",
+        ));
+    }
     if token.len() != 32 || !token.bytes().all(|c| c.is_ascii_hexdigit()) {
         return Err(invalid("Invalid certificate reference token"));
     }
@@ -95,14 +106,22 @@ pub fn service(store: &Store, ctx: &Context, action: &str, input: &Value) -> Res
     if action == "GetListenerCertificates" {
         return Err(invalid("Certificate reference is unavailable"));
     }
-    let lb = required(input, "loadBalancerArn")?;
-    if suffix
-        .rsplit_once('/')
-        .map(|(v, _)| format!("{prefix}loadbalancer/{v}"))
-        .as_deref()
-        != Some(lb)
+    if let Some(suffix) = suffix {
+        if suffix
+            .rsplit_once('/')
+            .map(|(v, _)| format!("{prefix}loadbalancer/{v}"))
+            .as_deref()
+            != Some(required(input, "loadBalancerArn")?)
+        {
+            return Err(invalid("Listener does not belong to this load balancer"));
+        }
+    } else if input["certificates"]
+        .as_array()
+        .is_none_or(|certs| certs.len() != 1)
     {
-        return Err(invalid("Listener does not belong to this load balancer"));
+        return Err(invalid(
+            "A CloudFront distribution requires one certificate",
+        ));
     }
     let response = material(&tx, ctx, input)?;
     tx.execute("INSERT INTO acm_elbv2_references(account,region,token,owner,request,released) VALUES(?1,?2,?3,?4,?5,0)",params![ctx.account,ctx.region,token,owner,input.to_string()])?;
