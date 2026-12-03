@@ -277,3 +277,20 @@ def test_native_http_logs_and_tasks_survive_iam_outage_and_source_restart(indepe
     services('iam');until(lambda:count(s.database,'ecs_cluster_roles')==0)
     assert s.iam.get_role(RoleName=ROLE)['Role']['RoleId']==role['RoleId']
     assert delete(s.iam,ROLE)[1]['Status']=='SUCCEEDED';empty(s.owner)
+
+
+def test_one_account_role_collision_does_not_block_other_account_adoption(services):
+    ep,ee,edb=services('ecs',*ARGS)
+    bad=client(ee,'ecs',account='111111111111');good=client(ee,'ecs',account='222222222222')
+    bad.create_cluster(clusterName='app');arn=good.create_cluster(clusterName='app')['cluster']['clusterArn']
+    ep.kill();ep.wait(timeout=15)
+    _,ie,idb=services('iam');bad_iam=client(ie,'iam',account='111111111111');good_iam=client(ie,'iam',account='222222222222')
+    bad_iam.create_role(RoleName=ROLE,Path='/aws-service-role/ecs.amazonaws.com/',AssumeRolePolicyDocument='{"Version":"2012-10-17","Statement":[]}')
+    services('ecs',*ARGS)
+    until(lambda:count(idb,'iam_ecs_roles',"account='222222222222' AND released=0")==1,timeout=4)
+    usage(good_iam,[arn])
+    assert count(idb,'iam_ecs_roles',"account='111111111111' AND released=0")==0
+    bad.delete_cluster(cluster='app');good.delete_cluster(cluster='app')
+    until(lambda:count(edb,'ecs_cluster_roles')==0)
+    assert delete(good_iam,ROLE)[1]['Status']=='SUCCEEDED'
+    bad_iam.delete_role(RoleName=ROLE)

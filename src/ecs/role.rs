@@ -178,8 +178,13 @@ pub async fn reconcile(store: &Store, services: Option<&Discovery>) -> Result<()
             acquire(store,&ctx,&token,&owner,services).await
         }.await;
         if let Err(error) = result {
+            // A reserved-name collision belongs to this account, not every
+            // cluster waiting for adoption. Transport failures still end the pass.
+            let account_error = error.code == "InvalidInput";
             failure = Some(error);
-            break;
+            if !account_error {
+                break;
+            }
         }
     }
     let orphans = {
