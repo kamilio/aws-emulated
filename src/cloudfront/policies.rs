@@ -1,5 +1,17 @@
 use super::*;
 
+// AWS-managed IDs and settings from the pinned Floci catalog and AWS Developer Guide.
+fn managed(kind: &str) -> &'static [Value] {
+    static CATALOG: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| {
+        serde_json::from_str(include_str!("managed.json"))
+            .expect("valid managed CloudFront policies")
+    });
+    CATALOG[kind]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+}
+
 fn names(kind: &str) -> Option<(&'static str, &'static str, &'static str)> {
     match kind {
         "cache-policy" => Some(("CachePolicy", "CachePolicyConfig", "CachePolicyList")),
@@ -23,6 +35,9 @@ pub(super) fn load(
     id: &str,
 ) -> Result<(Value, String), Error> {
     let (name, _, _) = names(kind).ok_or_else(|| Error::unsupported(kind))?;
+    if let Some(policy) = managed(kind).iter().find(|policy| text(policy, "Id") == id) {
+        return Ok((policy.clone(), "E23ZP02F085DFQ".into()));
+    }
     let row:Option<(String,String)>=db.query_row("SELECT document,etag FROM cloudfront_policies WHERE partition=?1 AND account=?2 AND kind=?3 AND id=?4",params![ctx.partition(),ctx.account,kind,id],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
     let (doc, version) = row.ok_or_else(|| {
         error(
@@ -160,10 +175,26 @@ pub(super) fn dispatch(
                 etag()
             };
             if updating {
+                if managed(kind).iter().any(|policy| text(policy, "Id") == id) {
+                    return Err(Error::new(
+                        "IllegalUpdate",
+                        "AWS managed policies cannot be updated",
+                    ));
+                }
                 let (_, version) = load(db, ctx, kind, &id)?;
                 control::check_match(headers, &version)?;
             }
             validate(kind, &mut input)?;
+            if managed(kind)
+                .iter()
+                .any(|policy| text(&policy[config_key], "Name") == text(&input, "Name"))
+            {
+                return Err(error(
+                    &format!("{name}AlreadyExists"),
+                    "A managed policy with that name exists",
+                    StatusCode::CONFLICT,
+                ));
+            }
             if db.query_row("SELECT EXISTS(SELECT 1 FROM cloudfront_policies WHERE partition=?1 AND account=?2 AND kind=?3 AND name=?4 AND id<>?5)",params![ctx.partition(),ctx.account,kind,text(&input,"Name"),id],|r|r.get::<_,bool>(0))? {return Err(error(&format!("{name}AlreadyExists"),"A policy with that name exists",StatusCode::CONFLICT));}
             let version = etag();
             let doc = json!({"Id":id,"LastModifiedTime":now(),config_key:input});
@@ -181,23 +212,28 @@ pub(super) fn dispatch(
                 return Err(invalid("Type must be custom or managed"));
             }
             let mut stmt=db.prepare("SELECT document FROM cloudfront_policies WHERE partition=?1 AND account=?2 AND kind=?3 ORDER BY id")?;
-            let rows = stmt
+            let mut rows = stmt
                 .query_map(params![ctx.partition(), ctx.account, kind], |r| {
                     r.get::<_, String>(0)
                 })?
                 .map(|r| Ok(serde_json::from_str(&r?)?))
                 .collect::<Result<Vec<Value>, Error>>()?;
-            let mut page = control::page(
-                if kind_filter == "managed" {
-                    vec![]
-                } else {
-                    rows
-                },
-                query,
-            )?;
+            if kind_filter == "managed" {
+                rows.clear();
+            }
+            if kind_filter != "custom" {
+                rows.extend(managed(kind).iter().cloned());
+            }
+            rows.sort_by(|a, b| text(a, "Id").cmp(text(b, "Id")));
+            let mut page = control::page(rows, query)?;
             if let Some(rows) = page["Items"].as_array_mut() {
                 for row in rows {
-                    *row = json!({"Type":"custom",name:row.clone()});
+                    let kind = if managed(kind).iter().any(|policy| policy["Id"] == row["Id"]) {
+                        "managed"
+                    } else {
+                        "custom"
+                    };
+                    *row = json!({"Type":kind,name:row.clone()});
                 }
             }
             page.as_object_mut().unwrap().remove("Marker");
@@ -213,6 +249,12 @@ pub(super) fn dispatch(
             Ok(Output::new(config_key, doc[config_key].clone()).version(version))
         }
         ("DELETE", [id]) => {
+            if managed(kind).iter().any(|policy| text(policy, "Id") == *id) {
+                return Err(Error::new(
+                    "IllegalDelete",
+                    "AWS managed policies cannot be deleted",
+                ));
+            }
             let (_, version) = load(db, ctx, kind, id)?;
             control::check_match(headers, &version)?;
             for doc in control::all(db, ctx)? {

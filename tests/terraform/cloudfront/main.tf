@@ -7,6 +7,7 @@ terraform {
 variable "endpoint" { default = "http://127.0.0.1:4566" }
 variable "origin_port" { type = number }
 variable "revision" { default = "one" }
+variable "managed" { default = false }
 provider "aws" {
   region                      = "us-east-1"
   access_key                  = "test"
@@ -73,9 +74,9 @@ resource "aws_cloudfront_distribution" "app" {
     viewer_protocol_policy     = "allow-all"
     allowed_methods            = ["GET", "HEAD", "OPTIONS", "PUT", "POST", "PATCH", "DELETE"]
     cached_methods             = ["GET", "HEAD"]
-    cache_policy_id            = aws_cloudfront_cache_policy.app.id
-    origin_request_policy_id   = aws_cloudfront_origin_request_policy.app.id
-    response_headers_policy_id = aws_cloudfront_response_headers_policy.app.id
+    cache_policy_id            = var.managed ? data.aws_cloudfront_cache_policy.managed.id : aws_cloudfront_cache_policy.app.id
+    origin_request_policy_id   = var.managed ? data.aws_cloudfront_origin_request_policy.managed.id : aws_cloudfront_origin_request_policy.app.id
+    response_headers_policy_id = var.managed ? data.aws_cloudfront_response_headers_policy.managed.id : aws_cloudfront_response_headers_policy.app.id
   }
   restrictions {
     geo_restriction { restriction_type = "none" }
@@ -93,3 +94,13 @@ output "cache_id" { value = aws_cloudfront_cache_policy.app.id }
 output "selected_cache_arn" { value = data.aws_cloudfront_cache_policy.selected.arn }
 output "origin_id" { value = aws_cloudfront_origin_request_policy.app.id }
 output "response_id" { value = aws_cloudfront_response_headers_policy.app.id }
+
+data "aws_cloudfront_cache_policy" "managed" {
+  name = "Managed-CachingOptimized"
+}
+data "aws_cloudfront_origin_request_policy" "managed" {
+  name = "Managed-AllViewerExceptHostHeader"
+}
+data "aws_cloudfront_response_headers_policy" "managed" {
+  name = "Managed-SecurityHeadersPolicy"
+}

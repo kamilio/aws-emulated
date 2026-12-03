@@ -18,6 +18,10 @@ The AppConfig feature-flag Ion encoding references FeatureFlagIonEncoder at
 Floci revision 5e0ab8d7b78b393e4a414b9c1ae60a71caeb6844. The Floci MIT license
 below also applies to that reference.
 
+The CloudFront managed policy catalog in src/cloudfront/managed.json references
+Floci revision 5e0ab8d7b78b393e4a414b9c1ae60a71caeb6844 and the AWS CloudFront
+Developer Guide. The Floci MIT license below also applies to that catalog.
+
 MIT License
 
 Copyright (c) 2025 Floci and its contributors.

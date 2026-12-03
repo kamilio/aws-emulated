@@ -28,10 +28,14 @@ def test_terraform_cloudfront_origin_import_update_restart_destroy(emulator, tmp
     run('init', '-lockfile=readonly'); run('apply', '-auto-approve')
     initial = outputs(); identifier = initial['distribution_id']
     assert initial['selected_cache_arn'].endswith('/' + initial['cache_id'])
-    def traffic(revision):
+    def traffic(revision, managed=False):
         result = requests.post(endpoint + '/_cloudfront/' + identifier + '/upload?keep=1&keep=2', data=b'\x00\xffterraform', headers={'X-Application': 'forwarded', 'Cookie': 'session=local'}, timeout=10)
         assert result.content == b'origin\x00\xff/upload?keep=1&keep=2\x00\xffterraform'
-        assert result.headers['X-Revision'] == revision
+        if managed:
+            assert 'X-Revision' not in result.headers
+            assert result.headers['X-Frame-Options']=='SAMEORIGIN'
+            assert result.headers['X-XSS-Protection']=='1; mode=block'
+        else:assert result.headers['X-Revision'] == revision
         assert result.headers['X-Content-Type-Options'] == 'nosniff'
         headers = {k.lower(): v for k,v in seen[-1][2].items()}
         assert headers['x-application'] == 'forwarded' and headers['cookie'] == 'session=local'
@@ -43,9 +47,15 @@ def test_terraform_cloudfront_origin_import_update_restart_destroy(emulator, tmp
     assert 'No changes' in run('plan', '-detailed-exitcode')
     variables.append('-var=revision=two'); run('apply', '-auto-approve')
     assert outputs() == initial; traffic('two')
+    variables.append('-var=managed=true');run('apply','-auto-approve')
+    assert outputs()==initial;traffic('two',managed=True)
+    behavior=api.get_distribution(Id=identifier)['Distribution']['DistributionConfig']['DefaultCacheBehavior']
+    assert behavior['CachePolicyId']=='658327ea-f89d-4fab-a63d-7e88639e58f6'
+    assert behavior['OriginRequestPolicyId']=='b689b0a8-53d0-40ab-baf2-68738e2966ac'
+    assert behavior['ResponseHeadersPolicyId']=='67f7725c-6f97-4210-82d7-5512b31e9d03'
     process.kill(); process.wait(timeout=10); emulator()
-    assert 'No changes' in run('plan', '-detailed-exitcode'); traffic('two')
+    assert 'No changes' in run('plan', '-detailed-exitcode'); traffic('two',managed=True)
     run('destroy', '-auto-approve')
     assert api.list_distributions()['DistributionList']['Quantity'] == 0
     for method, key in [('list_cache_policies','CachePolicyList'), ('list_origin_request_policies','OriginRequestPolicyList'), ('list_response_headers_policies','ResponseHeadersPolicyList')]:
-        assert getattr(api,method)()[key]['Quantity'] == 0
+        assert getattr(api,method)(Type='custom')[key]['Quantity'] == 0

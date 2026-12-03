@@ -1,0 +1,638 @@
+{
+  "cache-policy": [
+    {
+      "Id": "2e54312d-136d-493c-8eb9-b001f22f67d2",
+      "LastModifiedTime": "1970-01-01T00:00:00Z",
+      "CachePolicyConfig": {
+        "Name": "Managed-Amplify",
+        "Comment": "",
+        "MinTTL": 2,
+        "MaxTTL": 600,
+        "DefaultTTL": 2,
+        "ParametersInCacheKeyAndForwardedToOrigin": {
+          "EnableAcceptEncodingGzip": true,
+          "EnableAcceptEncodingBrotli": true,
+          "HeadersConfig": {
+            "HeaderBehavior": "whitelist",
+            "Headers": {
+              "Quantity": 3,
+              "Items": [
+                "Authorization",
+                "CloudFront-Viewer-Country",
+                "Host"
+              ]
+            }
+          },
+          "CookiesConfig": {
+            "CookieBehavior": "all"
+          },
+          "QueryStringsConfig": {
+            "QueryStringBehavior": "all"
+          }
+        }
+      }
+    },
+    {
+      "Id": "4135ea2d-6df8-44a3-9df3-4b5a84be39ad",
+      "LastModifiedTime": "1970-01-01T00:00:00Z",
+      "CachePolicyConfig": {
+        "Name": "Managed-CachingDisabled",
+        "Comment": "",
+        "MinTTL": 0,
+        "MaxTTL": 0,
+        "DefaultTTL": 0,
+        "ParametersInCacheKeyAndForwardedToOrigin": {
+          "EnableAcceptEncodingGzip": false,
+          "EnableAcceptEncodingBrotli": false,
+          "HeadersConfig": {
+            "HeaderBehavior": "none"
+          },
+          "CookiesConfig": {
+            "CookieBehavior": "none"
+          },
+          "QueryStringsConfig": {
+            "QueryStringBehavior": "none"
+          }
+        }
+      }
+    },
+    {
+      "Id": "658327ea-f89d-4fab-a63d-7e88639e58f6",
+      "LastModifiedTime": "1970-01-01T00:00:00Z",
+      "CachePolicyConfig": {
+        "Name": "Managed-CachingOptimized",
+        "Comment": "",
+        "MinTTL": 1,
+        "MaxTTL": 31536000,
+        "DefaultTTL": 86400,
+        "ParametersInCacheKeyAndForwardedToOrigin": {
+          "EnableAcceptEncodingGzip": true,
+          "EnableAcceptEncodingBrotli": true,
+          "HeadersConfig": {
+            "HeaderBehavior": "none"
+          },
+          "CookiesConfig": {
+            "CookieBehavior": "none"
+          },
+          "QueryStringsConfig": {
+            "QueryStringBehavior": "none"
+          }
+        }
+      }
+    },
+    {
+      "Id": "b2884449-e4de-46a7-ac36-70bc7f1ddd6d",
+      "LastModifiedTime": "1970-01-01T00:00:00Z",
+      "CachePolicyConfig": {
+        "Name": "Managed-CachingOptimizedForUncompressedObjects",
+        "Comment": "",
+        "MinTTL": 1,
+        "MaxTTL": 31536000,
+        "DefaultTTL": 86400,
+        "ParametersInCacheKeyAndForwardedToOrigin": {
+          "EnableAcceptEncodingGzip": false,
+          "EnableAcceptEncodingBrotli": false,
+          "HeadersConfig": {
+            "HeaderBehavior": "none"
+          },
+          "CookiesConfig": {
+            "CookieBehavior": "none"
+          },
+          "QueryStringsConfig": {
+            "QueryStringBehavior": "none"
+          }
+        }
+      }
+    },
+    {
+      "Id": "08627262-05a9-4f76-9ded-b50ca2e3a84f",
+      "LastModifiedTime": "1970-01-01T00:00:00Z",
+      "CachePolicyConfig": {
+        "Name": "Managed-Elemental-MediaPackage",
+        "Comment": "",
+        "MinTTL": 0,
+        "MaxTTL": 31536000,
+        "DefaultTTL": 86400,
+        "ParametersInCacheKeyAndForwardedToOrigin": {
+          "EnableAcceptEncodingGzip": true,
+          "EnableAcceptEncodingBrotli": false,
+          "HeadersConfig": {
+            "HeaderBehavior": "whitelist",
+            "Headers": {
+              "Quantity": 1,
+              "Items": [
+                "Origin"
+              ]
+            }
+          },
+          "CookiesConfig": {
+            "CookieBehavior": "none"
+          },
+          "QueryStringsConfig": {
+            "QueryStringBehavior": "whitelist",
+            "QueryStrings": {
+              "Quantity": 4,
+              "Items": [
+                "aws.manifestfilter",
+                "start",
+                "end",
+                "m"
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "Id": "83da9c7e-98b4-4e11-a168-04f0df8e2c65",
+      "LastModifiedTime": "1970-01-01T00:00:00Z",
+      "CachePolicyConfig": {
+        "Name": "Managed-UseOriginCacheControlHeaders",
+        "Comment": "",
+        "MinTTL": 0,
+        "MaxTTL": 31536000,
+        "DefaultTTL": 0,
+        "ParametersInCacheKeyAndForwardedToOrigin": {
+          "EnableAcceptEncodingGzip": true,
+          "EnableAcceptEncodingBrotli": true,
+          "HeadersConfig": {
+            "HeaderBehavior": "whitelist",
+            "Headers": {
+              "Quantity": 5,
+              "Items": [
+                "Host",
+                "Origin",
+                "X-HTTP-Method-Override",
+                "X-HTTP-Method",
+                "X-Method-Override"
+              ]
+            }
+          },
+          "CookiesConfig": {
+            "CookieBehavior": "all"
+          },
+          "QueryStringsConfig": {
+            "QueryStringBehavior": "none"
+          }
+        }
+      }
+    },
+    {
+      "Id": "4cc15a8a-d715-48a4-82b8-cc0b614638fe",
+      "LastModifiedTime": "1970-01-01T00:00:00Z",
+      "CachePolicyConfig": {
+        "Name": "Managed-UseOriginCacheControlHeaders-QueryStrings",
+        "Comment": "",
+        "MinTTL": 0,
+        "MaxTTL": 31536000,
+        "DefaultTTL": 0,
+        "ParametersInCacheKeyAndForwardedToOrigin": {
+          "EnableAcceptEncodingGzip": true,
+          "EnableAcceptEncodingBrotli": true,
+          "HeadersConfig": {
+            "HeaderBehavior": "whitelist",
+            "Headers": {
+              "Quantity": 5,
+              "Items": [
+                "Host",
+                "Origin",
+                "X-HTTP-Method-Override",
+                "X-HTTP-Method",
+                "X-Method-Override"
+              ]
+            }
+          },
+          "CookiesConfig": {
+            "CookieBehavior": "all"
+          },
+          "QueryStringsConfig": {
+            "QueryStringBehavior": "all"
+          }
+        }
+      }
+    }
+  ],
+  "origin-request-policy": [
+    {
+      "Id": "216adef6-5c7f-47e4-b989-5492eafa07d3",
+      "LastModifiedTime": "1970-01-01T00:00:00Z",
+      "OriginRequestPolicyConfig": {
+        "Name": "Managed-AllViewer",
+        "Comment": "Includes all values (headers, cookies, and query strings) from the viewer request",
+        "HeadersConfig": {
+          "HeaderBehavior": "allViewer"
+        },
+        "CookiesConfig": {
+          "CookieBehavior": "all"
+        },
+        "QueryStringsConfig": {
+          "QueryStringBehavior": "all"
+        }
+      }
+    },
+    {
+      "Id": "33f36d7e-f396-46d9-90e0-52428a34d9dc",
+      "LastModifiedTime": "1970-01-01T00:00:00Z",
+      "OriginRequestPolicyConfig": {
+        "Name": "Managed-AllViewerAndCloudFrontHeaders-2022-06",
+        "Comment": "Includes all values from the viewer request and all CloudFront headers released through June 2022",
+        "HeadersConfig": {
+          "HeaderBehavior": "allViewerAndWhitelistCloudFront",
+          "Headers": {
+            "Quantity": 21,
+            "Items": [
+              "CloudFront-Forwarded-Proto",
+              "CloudFront-Is-Android-Viewer",
+              "CloudFront-Is-Desktop-Viewer",
+              "CloudFront-Is-IOS-Viewer",
+              "CloudFront-Is-Mobile-Viewer",
+              "CloudFront-Is-SmartTV-Viewer",
+              "CloudFront-Is-Tablet-Viewer",
+              "CloudFront-Viewer-Address",
+              "CloudFront-Viewer-ASN",
+              "CloudFront-Viewer-City",
+              "CloudFront-Viewer-Country",
+              "CloudFront-Viewer-Country-Name",
+              "CloudFront-Viewer-Country-Region",
+              "CloudFront-Viewer-Country-Region-Name",
+              "CloudFront-Viewer-Http-Version",
+              "CloudFront-Viewer-Latitude",
+              "CloudFront-Viewer-Longitude",
+              "CloudFront-Viewer-Metro-Code",
+              "CloudFront-Viewer-Postal-Code",
+              "CloudFront-Viewer-Time-Zone",
+              "CloudFront-Viewer-TLS"
+            ]
+          }
+        },
+        "CookiesConfig": {
+          "CookieBehavior": "all"
+        },
+        "QueryStringsConfig": {
+          "QueryStringBehavior": "all"
+        }
+      }
+    },
+    {
+      "Id": "b689b0a8-53d0-40ab-baf2-68738e2966ac",
+      "LastModifiedTime": "1970-01-01T00:00:00Z",
+      "OriginRequestPolicyConfig": {
+        "Name": "Managed-AllViewerExceptHostHeader",
+        "Comment": "Includes all values from the viewer request except the Host header",
+        "HeadersConfig": {
+          "HeaderBehavior": "allExcept",
+          "Headers": {
+            "Quantity": 1,
+            "Items": [
+              "Host"
+            ]
+          }
+        },
+        "CookiesConfig": {
+          "CookieBehavior": "all"
+        },
+        "QueryStringsConfig": {
+          "QueryStringBehavior": "all"
+        }
+      }
+    },
+    {
+      "Id": "59781a5b-3903-41f3-afcb-af62929ccde1",
+      "LastModifiedTime": "1970-01-01T00:00:00Z",
+      "OriginRequestPolicyConfig": {
+        "Name": "Managed-CORS-CustomOrigin",
+        "Comment": "Includes the header that enables CORS requests when the origin is a custom origin",
+        "HeadersConfig": {
+          "HeaderBehavior": "whitelist",
+          "Headers": {
+            "Quantity": 1,
+            "Items": [
+              "Origin"
+            ]
+          }
+        },
+        "CookiesConfig": {
+          "CookieBehavior": "none"
+        },
+        "QueryStringsConfig": {
+          "QueryStringBehavior": "none"
+        }
+      }
+    },
+    {
+      "Id": "88a5eaf4-2fd4-4709-b370-b4c650ea3fcf",
+      "LastModifiedTime": "1970-01-01T00:00:00Z",
+      "OriginRequestPolicyConfig": {
+        "Name": "Managed-CORS-S3Origin",
+        "Comment": "Includes the headers that enable CORS requests when the origin is an Amazon S3 bucket",
+        "HeadersConfig": {
+          "HeaderBehavior": "whitelist",
+          "Headers": {
+            "Quantity": 3,
+            "Items": [
+              "Origin",
+              "Access-Control-Request-Headers",
+              "Access-Control-Request-Method"
+            ]
+          }
+        },
+        "CookiesConfig": {
+          "CookieBehavior": "none"
+        },
+        "QueryStringsConfig": {
+          "QueryStringBehavior": "none"
+        }
+      }
+    },
+    {
+      "Id": "775133bc-15f2-49f9-abea-afb2e0bf67d2",
+      "LastModifiedTime": "1970-01-01T00:00:00Z",
+      "OriginRequestPolicyConfig": {
+        "Name": "Managed-Elemental-MediaTailor-PersonalizedManifests",
+        "Comment": "For use with an origin that is an AWS Elemental MediaTailor endpoint",
+        "HeadersConfig": {
+          "HeaderBehavior": "whitelist",
+          "Headers": {
+            "Quantity": 5,
+            "Items": [
+              "Origin",
+              "Access-Control-Request-Headers",
+              "Access-Control-Request-Method",
+              "User-Agent",
+              "X-Forwarded-For"
+            ]
+          }
+        },
+        "CookiesConfig": {
+          "CookieBehavior": "none"
+        },
+        "QueryStringsConfig": {
+          "QueryStringBehavior": "all"
+        }
+      }
+    },
+    {
+      "Id": "bf0718e1-ba1e-49d1-88b1-f726733018ae",
+      "LastModifiedTime": "1970-01-01T00:00:00Z",
+      "OriginRequestPolicyConfig": {
+        "Name": "Managed-HostHeaderOnly",
+        "Comment": "Includes only the Host header from the viewer request",
+        "HeadersConfig": {
+          "HeaderBehavior": "whitelist",
+          "Headers": {
+            "Quantity": 1,
+            "Items": [
+              "Host"
+            ]
+          }
+        },
+        "CookiesConfig": {
+          "CookieBehavior": "none"
+        },
+        "QueryStringsConfig": {
+          "QueryStringBehavior": "none"
+        }
+      }
+    },
+    {
+      "Id": "acba4595-bd28-49b8-b9fe-13317c0390fa",
+      "LastModifiedTime": "1970-01-01T00:00:00Z",
+      "OriginRequestPolicyConfig": {
+        "Name": "Managed-UserAgentRefererHeaders",
+        "Comment": "Includes only the User-Agent and Referer headers",
+        "HeadersConfig": {
+          "HeaderBehavior": "whitelist",
+          "Headers": {
+            "Quantity": 2,
+            "Items": [
+              "User-Agent",
+              "Referer"
+            ]
+          }
+        },
+        "CookiesConfig": {
+          "CookieBehavior": "none"
+        },
+        "QueryStringsConfig": {
+          "QueryStringBehavior": "none"
+        }
+      }
+    }
+  ],
+  "response-headers-policy": [
+    {
+      "Id": "e61eb60c-9c35-4d20-a928-2b84e02af89c",
+      "LastModifiedTime": "1970-01-01T00:00:00Z",
+      "ResponseHeadersPolicyConfig": {
+        "Name": "Managed-CORS-and-SecurityHeadersPolicy",
+        "Comment": "Allows all origins for simple CORS requests, and adds security headers",
+        "SecurityHeadersConfig": {
+          "ContentTypeOptions": {
+            "Override": true
+          },
+          "FrameOptions": {
+            "FrameOption": "SAMEORIGIN",
+            "Override": false
+          },
+          "ReferrerPolicy": {
+            "ReferrerPolicy": "strict-origin-when-cross-origin",
+            "Override": false
+          },
+          "StrictTransportSecurity": {
+            "AccessControlMaxAgeSec": 31536000,
+            "Override": false
+          },
+          "XSSProtection": {
+            "Protection": true,
+            "ModeBlock": true,
+            "Override": false
+          }
+        },
+        "CorsConfig": {
+          "AccessControlAllowCredentials": false,
+          "OriginOverride": false,
+          "AccessControlAllowOrigins": {
+            "Quantity": 1,
+            "Items": [
+              "*"
+            ]
+          },
+          "AccessControlAllowHeaders": {
+            "Quantity": 0,
+            "Items": []
+          },
+          "AccessControlAllowMethods": {
+            "Quantity": 0,
+            "Items": []
+          },
+          "AccessControlExposeHeaders": {
+            "Quantity": 0,
+            "Items": []
+          }
+        }
+      }
+    },
+    {
+      "Id": "5cc3b908-e619-4b99-88e5-2cf7f45965bd",
+      "LastModifiedTime": "1970-01-01T00:00:00Z",
+      "ResponseHeadersPolicyConfig": {
+        "Name": "Managed-CORS-With-Preflight",
+        "Comment": "Allows all origins for CORS requests, including preflight requests",
+        "CorsConfig": {
+          "AccessControlAllowCredentials": false,
+          "OriginOverride": false,
+          "AccessControlAllowOrigins": {
+            "Quantity": 1,
+            "Items": [
+              "*"
+            ]
+          },
+          "AccessControlAllowHeaders": {
+            "Quantity": 0,
+            "Items": []
+          },
+          "AccessControlAllowMethods": {
+            "Quantity": 7,
+            "Items": [
+              "GET",
+              "HEAD",
+              "PUT",
+              "POST",
+              "PATCH",
+              "DELETE",
+              "OPTIONS"
+            ]
+          },
+          "AccessControlExposeHeaders": {
+            "Quantity": 1,
+            "Items": [
+              "*"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "Id": "eaab4381-ed33-4a86-88ca-d9558dc6cd63",
+      "LastModifiedTime": "1970-01-01T00:00:00Z",
+      "ResponseHeadersPolicyConfig": {
+        "Name": "Managed-CORS-with-preflight-and-SecurityHeadersPolicy",
+        "Comment": "Allows all origins for CORS requests, including preflight requests, and adds security headers",
+        "SecurityHeadersConfig": {
+          "ContentTypeOptions": {
+            "Override": true
+          },
+          "FrameOptions": {
+            "FrameOption": "SAMEORIGIN",
+            "Override": false
+          },
+          "ReferrerPolicy": {
+            "ReferrerPolicy": "strict-origin-when-cross-origin",
+            "Override": false
+          },
+          "StrictTransportSecurity": {
+            "AccessControlMaxAgeSec": 31536000,
+            "Override": false
+          },
+          "XSSProtection": {
+            "Protection": true,
+            "ModeBlock": true,
+            "Override": false
+          }
+        },
+        "CorsConfig": {
+          "AccessControlAllowCredentials": false,
+          "OriginOverride": false,
+          "AccessControlAllowOrigins": {
+            "Quantity": 1,
+            "Items": [
+              "*"
+            ]
+          },
+          "AccessControlAllowHeaders": {
+            "Quantity": 0,
+            "Items": []
+          },
+          "AccessControlAllowMethods": {
+            "Quantity": 7,
+            "Items": [
+              "GET",
+              "HEAD",
+              "PUT",
+              "POST",
+              "PATCH",
+              "DELETE",
+              "OPTIONS"
+            ]
+          },
+          "AccessControlExposeHeaders": {
+            "Quantity": 1,
+            "Items": [
+              "*"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "Id": "67f7725c-6f97-4210-82d7-5512b31e9d03",
+      "LastModifiedTime": "1970-01-01T00:00:00Z",
+      "ResponseHeadersPolicyConfig": {
+        "Name": "Managed-SecurityHeadersPolicy",
+        "Comment": "Adds a set of security headers to every response",
+        "SecurityHeadersConfig": {
+          "ContentTypeOptions": {
+            "Override": true
+          },
+          "FrameOptions": {
+            "FrameOption": "SAMEORIGIN",
+            "Override": false
+          },
+          "ReferrerPolicy": {
+            "ReferrerPolicy": "strict-origin-when-cross-origin",
+            "Override": false
+          },
+          "StrictTransportSecurity": {
+            "AccessControlMaxAgeSec": 31536000,
+            "Override": false
+          },
+          "XSSProtection": {
+            "Protection": true,
+            "ModeBlock": true,
+            "Override": false
+          }
+        }
+      }
+    },
+    {
+      "Id": "60669652-455b-4ae9-85a4-c4c02393f86c",
+      "LastModifiedTime": "1970-01-01T00:00:00Z",
+      "ResponseHeadersPolicyConfig": {
+        "Name": "Managed-SimpleCORS",
+        "Comment": "Allows all origins for simple CORS requests",
+        "CorsConfig": {
+          "AccessControlAllowCredentials": false,
+          "OriginOverride": false,
+          "AccessControlAllowOrigins": {
+            "Quantity": 1,
+            "Items": [
+              "*"
+            ]
+          },
+          "AccessControlAllowHeaders": {
+            "Quantity": 0,
+            "Items": []
+          },
+          "AccessControlAllowMethods": {
+            "Quantity": 0,
+            "Items": []
+          },
+          "AccessControlExposeHeaders": {
+            "Quantity": 0,
+            "Items": []
+          }
+        }
+      }
+    }
+  ]
+}

@@ -440,7 +440,21 @@ async fn serve(
                 .next()
                 .map(|(k, _)| k.into_owned())
                 .unwrap_or_default();
-            forward("query", &name)
+            let restricted_s3 = origin.get("S3OriginConfig").is_some()
+                && matches!(
+                    text(behavior, "OriginRequestPolicyId"),
+                    "216adef6-5c7f-47e4-b989-5492eafa07d3"
+                        | "33f36d7e-f396-46d9-90e0-52428a34d9dc"
+                        | "b689b0a8-53d0-40ab-baf2-68738e2966ac"
+                        | "775133bc-15f2-49f9-abea-afb2e0bf67d2"
+                )
+                && matches!(
+                    name.as_str(),
+                    "response-content-type"
+                        | "response-content-disposition"
+                        | "response-content-encoding"
+                );
+            !restricted_s3 && forward("query", &name)
         })
         .collect::<Vec<_>>()
         .join("&");
@@ -654,7 +668,13 @@ async fn serve(
     for key in remove {
         parts.headers.remove(key);
     }
-    response_headers(&response_policy, headers, &mut parts.headers)?;
+    response_headers(
+        &response_policy,
+        text(behavior, "ResponseHeadersPolicyId"),
+        method,
+        headers,
+        &mut parts.headers,
+    )?;
     insert(&mut parts.headers, "x-cache", "Miss from cloudfront", true)?;
     insert(&mut parts.headers, "x-amz-cf-id", &etag(), true)?;
     Ok(Response::from_parts(parts, body))
@@ -692,6 +712,8 @@ fn insert(headers: &mut HeaderMap, name: &str, value: &str, replace: bool) -> Re
 }
 fn response_headers(
     policy: &Value,
+    policy_id: &str,
+    method: &Method,
     viewer: &HeaderMap,
     headers: &mut HeaderMap,
 ) -> Result<(), Error> {
@@ -733,6 +755,22 @@ fn response_headers(
             boolean(&config["Override"])?,
         )?;
     }
+    if let Some(config) = security.get("XSSProtection") {
+        let protection = boolean(&config["Protection"])?;
+        let mut value = if protection { "1" } else { "0" }.to_string();
+        if protection && boolean(&config["ModeBlock"]).unwrap_or(false) {
+            value.push_str("; mode=block");
+        } else if protection && !text(config, "ReportUri").is_empty() {
+            value.push_str("; report=");
+            value.push_str(text(config, "ReportUri"));
+        }
+        insert(
+            headers,
+            "x-xss-protection",
+            &value,
+            boolean(&config["Override"])?,
+        )?;
+    }
     if let Some(config) = security.get("StrictTransportSecurity") {
         let value = format!(
             "max-age={}{}{}",
@@ -762,13 +800,28 @@ fn response_headers(
             .and_then(|v| v.to_str().ok())
             .unwrap_or_default();
         let allowed = items(&cors["AccessControlAllowOrigins"]);
-        if let Some(value) = allowed
+        let Some(value) = allowed
             .iter()
             .filter_map(Value::as_str)
             .find(|s| *s == "*" || *s == origin)
+        else {
+            return Ok(());
+        };
+        if origin.is_empty()
+            || !replace
+                && headers
+                    .keys()
+                    .any(|name| name.as_str().starts_with("access-control-"))
         {
-            insert(headers, "access-control-allow-origin", value, replace)?;
+            return Ok(());
         }
+        insert(headers, "access-control-allow-origin", value, replace)?;
+        let preflight =
+            *method == Method::OPTIONS && viewer.contains_key("access-control-request-method");
+        let managed_preflight = matches!(
+            policy_id,
+            "5cc3b908-e619-4b99-88e5-2cf7f45965bd" | "eaab4381-ed33-4a86-88ca-d9558dc6cd63"
+        );
         for (field, name) in [
             ("AccessControlAllowMethods", "access-control-allow-methods"),
             ("AccessControlAllowHeaders", "access-control-allow-headers"),
@@ -777,7 +830,10 @@ fn response_headers(
                 "access-control-expose-headers",
             ),
         ] {
-            if let Some(list) = cors.get(field) {
+            if let Some(list) = cors.get(field)
+                && (preflight || field == "AccessControlExposeHeaders" && !managed_preflight)
+                && !items(list).is_empty()
+            {
                 insert(
                     headers,
                     name,
@@ -793,7 +849,7 @@ fn response_headers(
         if boolean(&cors["AccessControlAllowCredentials"]).unwrap_or(false) {
             insert(headers, "access-control-allow-credentials", "true", replace)?;
         }
-        if let Some(age) = number(&cors["AccessControlMaxAgeSec"]) {
+        if preflight && let Some(age) = number(&cors["AccessControlMaxAgeSec"]) {
             insert(headers, "access-control-max-age", &age.to_string(), replace)?;
         }
     }
