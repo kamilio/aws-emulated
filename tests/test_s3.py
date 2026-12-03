@@ -403,3 +403,29 @@ def test_presigned_s3_service_takes_precedence_over_query_operation_names(bucket
         assert response.status_code == 501, response.text
         assert '<Error><Code>NotImplemented</Code>' in response.text
     assert s3.get_object(Bucket=bucket, Key='query-routing')['Body'].read() == b'signed S3 object'
+
+
+def test_response_overrides_preserve_object_metadata_versions_and_ranges(emulator):
+    import datetime
+    _,endpoint,_=emulator()
+    api=boto3.client('s3',endpoint_url=endpoint,region_name='us-east-1',aws_access_key_id='test',aws_secret_access_key='test',config=Config(signature_version='s3v4',s3={'addressing_style':'path'},retries={'max_attempts':0}))
+    api.create_bucket(Bucket='response-overrides')
+    api.put_bucket_versioning(Bucket='response-overrides',VersioningConfiguration={'Status':'Enabled'})
+    version=api.put_object(Bucket='response-overrides',Key='asset',Body=b'original',ContentType='text/plain',CacheControl='max-age=60')['VersionId']
+    api.put_object(Bucket='response-overrides',Key='asset',Body=b'new',ContentType='application/octet-stream')
+    fields=dict(Bucket='response-overrides',Key='asset',VersionId=version,ResponseContentType='application/custom',ResponseContentLanguage='pl',ResponseContentEncoding='identity',ResponseContentDisposition='attachment; filename="asset.bin"',ResponseCacheControl='no-store',ResponseExpires=datetime.datetime(2030,1,1,tzinfo=datetime.timezone.utc))
+    expected={'content-type':'application/custom','content-language':'pl','content-encoding':'identity','content-disposition':'attachment; filename="asset.bin"','cache-control':'no-store','expires':'Tue, 01 Jan 2030 00:00:00 GMT'}
+    for method in [api.get_object,api.head_object]:
+        result=method(**fields,Range='bytes=1-3')
+        assert result['ResponseMetadata']['HTTPStatusCode']==206
+        assert result['ContentRange']=='bytes 1-3/8'
+        assert all(result['ResponseMetadata']['HTTPHeaders'][k]==v for k,v in expected.items())
+        if 'Body' in result:assert result['Body'].read()==b'rig'
+    response=requests.get(api.generate_presigned_url('get_object',Params=fields),timeout=10)
+    assert response.content==b'original' and all(response.headers[k]==v for k,v in expected.items())
+    original=api.head_object(Bucket='response-overrides',Key='asset',VersionId=version)
+    assert original['ContentType']=='text/plain' and original['CacheControl']=='max-age=60'
+    assert api.get_object(Bucket='response-overrides',Key='asset')['Body'].read()==b'new'
+    malicious={**fields,'ResponseContentType':'text/plain\r\nX-Injected: yes'}
+    response=requests.get(api.generate_presigned_url('get_object',Params=malicious),timeout=10)
+    assert response.status_code==400 and 'X-Injected' not in response.headers

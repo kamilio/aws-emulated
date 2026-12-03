@@ -1415,6 +1415,19 @@ fn object_operation(
             result.push((key.as_str(), value.clone()));
         }
     }
+    for (parameter, header) in [
+        ("response-cache-control", "cache-control"),
+        ("response-content-disposition", "content-disposition"),
+        ("response-content-encoding", "content-encoding"),
+        ("response-content-language", "content-language"),
+        ("response-content-type", "content-type"),
+        ("response-expires", "expires"),
+    ] {
+        if let Some(value) = query.get(parameter) {
+            result.retain(|(name, _)| *name != header);
+            result.push((header, value.clone()));
+        }
+    }
     let mut status = StatusCode::OK;
     let data = if let Some((start, end)) = selected {
         status = StatusCode::PARTIAL_CONTENT;
