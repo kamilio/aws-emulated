@@ -8,6 +8,10 @@ variable "endpoint" {
   type    = string
   default = "http://127.0.0.1:4566"
 }
+variable "service_endpoints" {
+  type    = map(string)
+  default = {}
+}
 variable "content" {
   type    = string
   default = "Local encrypted application data"
@@ -25,9 +29,9 @@ provider "aws" {
   skip_requesting_account_id  = true
   s3_use_path_style           = true
   endpoints {
-    s3  = var.endpoint
-    kms = var.endpoint
-    sts = var.endpoint
+    s3  = lookup(var.service_endpoints, "s3", var.endpoint)
+    kms = lookup(var.service_endpoints, "kms", var.endpoint)
+    sts = lookup(var.service_endpoints, "sts", var.endpoint)
   }
 }
 resource "aws_kms_key" "app" {
