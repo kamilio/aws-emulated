@@ -5,6 +5,7 @@ terraform {
 }
 variable "endpoints" { type = map(string) }
 variable "revision" { default = "one" }
+variable "scram" { default = false }
 provider "aws" {
   region                      = "us-east-1"
   access_key                  = "test"
@@ -12,11 +13,13 @@ provider "aws" {
   skip_credentials_validation = true
   skip_metadata_api_check     = true
   endpoints {
-    ec2   = var.endpoints["ec2"]
-    kafka = var.endpoints["kafka"]
-    pipes = var.endpoints["pipes"]
-    sqs   = var.endpoints["sqs"]
-    sts   = var.endpoints["sts"]
+    ec2            = var.endpoints["ec2"]
+    kafka          = var.endpoints["kafka"]
+    pipes          = var.endpoints["pipes"]
+    sqs            = var.endpoints["sqs"]
+    sts            = var.endpoints["sts"]
+    kms            = lookup(var.endpoints, "kms", null)
+    secretsmanager = lookup(var.endpoints, "secretsmanager", null)
   }
 }
 resource "aws_vpc" "app" { cidr_block = "10.92.0.0/16" }
@@ -39,6 +42,13 @@ resource "aws_msk_cluster" "app" {
     security_groups = [aws_security_group.app.id]
     instance_type   = "kafka.t3.small"
   }
+  dynamic "client_authentication" {
+    for_each = var.scram ? [true] : []
+    content {
+      sasl { scram = true }
+      unauthenticated = false
+    }
+  }
   encryption_info {
     encryption_in_transit {
       client_broker = "TLS"
@@ -47,11 +57,32 @@ resource "aws_msk_cluster" "app" {
   }
   tags = { Revision = var.revision }
 }
+resource "aws_kms_key" "scram" {
+  count = var.scram ? 1 : 0
+}
+resource "aws_secretsmanager_secret" "scram" {
+  for_each                = var.scram ? toset(["one", "two"]) : toset([])
+  name                    = "AmazonMSK_pipes_${each.key}"
+  kms_key_id              = aws_kms_key.scram[0].arn
+  recovery_window_in_days = 0
+}
+resource "aws_secretsmanager_secret_version" "scram" {
+  for_each      = var.scram ? toset(["one", "two"]) : toset([])
+  secret_id     = aws_secretsmanager_secret.scram[each.key].id
+  secret_string = jsonencode({ username = each.key, password = "${each.key}-terraform-scram-password" })
+}
+resource "aws_msk_scram_secret_association" "app" {
+  count           = var.scram ? 1 : 0
+  cluster_arn     = aws_msk_cluster.app.arn
+  secret_arn_list = [for secret in aws_secretsmanager_secret.scram : secret.arn]
+  depends_on      = [aws_secretsmanager_secret_version.scram]
+}
 resource "aws_sqs_queue" "target" {
   name = "pipe-target"
   tags = { Revision = var.revision }
 }
 resource "aws_pipes_pipe" "events" {
+  depends_on    = [aws_msk_scram_secret_association.app]
   name          = "kafka-events"
   description   = "Kafka events ${var.revision}"
   role_arn      = "arn:aws:iam::000000000000:role/pipes"
@@ -63,6 +94,10 @@ resource "aws_pipes_pipe" "events" {
       filter { pattern = jsonencode({ value = { kind = ["keep"] } }) }
     }
     managed_streaming_kafka_parameters {
+      dynamic "credentials" {
+        for_each = var.scram ? [true] : []
+        content { sasl_scram_512_auth = aws_secretsmanager_secret.scram[var.revision].arn }
+      }
       topic_name                         = "events"
       consumer_group_id                  = "terraform-pipes"
       starting_position                  = "TRIM_HORIZON"
@@ -78,3 +113,5 @@ resource "aws_pipes_pipe" "events" {
 output "cluster" { value = aws_msk_cluster.app.arn }
 output "target" { value = aws_sqs_queue.target.id }
 output "pipe" { value = aws_pipes_pipe.events.name }
+
+output "secrets" { value = var.scram ? { for name, secret in aws_secretsmanager_secret.scram : name => secret.arn } : null }
