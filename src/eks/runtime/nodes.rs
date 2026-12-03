@@ -141,7 +141,7 @@ impl Clusters {
         }
         Ok(true)
     }
-    async fn worker_object(
+    pub(super) async fn worker_object(
         &self,
         kind: &str,
         name: &str,
@@ -167,7 +167,7 @@ impl Clusters {
         }
         Ok(result)
     }
-    fn worker_name(&self, cluster: &Value, node: &Value) -> String {
+    pub(super) fn worker_name(&self, cluster: &Value, node: &Value) -> String {
         format!(
             "{}-node-{}",
             self.container(cluster),
@@ -294,6 +294,9 @@ impl Clusters {
                 "--hostname",
                 required(node, "name")?,
                 "--privileged",
+                "--log-driver", "local",
+                "--log-opt", "max-size=1m",
+                "--log-opt", "max-file=2",
                 "--network",
                 &format!("{}-network", self.container(cluster)),
                 "--label",
@@ -553,8 +556,10 @@ impl Clusters {
             .await?
             .is_some()
         {
+            self.finish_logs(cluster, &container, Some(required(&group["request"], "nodegroupName")?)).await?;
             self.command(&["rm", "-fv", &container]).await?;
         }
+        self.forget_logs(&container)?;
         let response = api
             .delete(format!("{server}/api/v1/nodes/{name}"))
             .json(&json!({"apiVersion":"v1","kind":"DeleteOptions"}))

@@ -257,6 +257,10 @@ impl Source {
             }
             events.retain(|event| event["message"] != "");
         }
+        #[cfg(feature = "eks")]
+        if self.table == "eks_log_sources" {
+            crate::eks::redact(&tx, &self.container, &mut events)?;
+        }
         self.write(&tx, &events)?;
         tx.execute(
             &format!("UPDATE {} SET cursors=?2 WHERE container=?1", self.table),

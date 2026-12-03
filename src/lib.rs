@@ -1,7 +1,7 @@
 //! Persistent AWS service modules. Disable default features to select services.
 #[cfg(all(
     any(feature = "logs", feature = "discovery"),
-    any(feature = "lambda", feature = "ecs")
+    any(feature = "lambda", feature = "ecs", feature = "eks")
 ))]
 mod container_logs;
 mod context;
@@ -28,7 +28,7 @@ mod certificates;
 pub mod dns;
 #[cfg(any(
     feature = "ecs",
-    all(feature = "lambda", any(feature = "logs", feature = "discovery"))
+    all(any(feature = "lambda", feature = "eks"), any(feature = "logs", feature = "discovery"))
 ))]
 mod docker;
 #[cfg(any(feature = "iam", feature = "lambda"))]

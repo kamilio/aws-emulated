@@ -42,6 +42,7 @@ impl Store {
         connection.busy_timeout(std::time::Duration::from_secs(5))?;
         #[cfg(feature = "eks")]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS eks_scaling_tasks(token TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,owner TEXT NOT NULL UNIQUE,sequence INTEGER NOT NULL,result TEXT);
+            CREATE TABLE IF NOT EXISTS eks_log_sources(container TEXT PRIMARY KEY,cluster TEXT NOT NULL,account TEXT NOT NULL,region TEXT NOT NULL,log_group TEXT NOT NULL,log_stream TEXT NOT NULL,cursors TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS eks_role_owners(id TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS eks_compute_owners(id TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS eks_networks(id TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL);
@@ -553,18 +554,18 @@ impl Store {
             name TEXT NOT NULL, file_identity TEXT NOT NULL DEFAULT '', offset INTEGER NOT NULL DEFAULT 0,
             archived INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(account,region,instance)
         );")?;
-        #[cfg(all(feature = "discovery", any(feature = "ecs", feature = "lambda", feature = "ec2", feature = "msk", feature = "rds", feature = "elasticache")))]
+        #[cfg(all(feature = "discovery", any(feature = "eks", feature = "ecs", feature = "lambda", feature = "ec2", feature = "msk", feature = "rds", feature = "elasticache")))]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS native_log_deliveries (
             id INTEGER PRIMARY KEY AUTOINCREMENT, account TEXT NOT NULL, region TEXT NOT NULL,
             log_group TEXT NOT NULL, log_stream TEXT NOT NULL, events TEXT NOT NULL,
             attempts INTEGER NOT NULL DEFAULT 0, available INTEGER NOT NULL DEFAULT 0
         );
         CREATE INDEX IF NOT EXISTS native_log_delivery_stream ON native_log_deliveries(account,region,log_group,log_stream,id);")?;
-        #[cfg(all(feature = "discovery", any(feature = "ecs", feature = "lambda", feature = "ec2", feature = "msk", feature = "rds", feature = "elasticache")))]
+        #[cfg(all(feature = "discovery", any(feature = "eks", feature = "ecs", feature = "lambda", feature = "ec2", feature = "msk", feature = "rds", feature = "elasticache")))]
         if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('native_log_deliveries') WHERE name='recreate_destination')", [], |r|r.get::<_,bool>(0))? {
             connection.execute_batch("ALTER TABLE native_log_deliveries ADD COLUMN recreate_destination INTEGER NOT NULL DEFAULT 1")?;
         }
-        #[cfg(all(feature = "discovery", any(feature = "ecs", feature = "lambda", feature = "ec2", feature = "msk", feature = "rds", feature = "elasticache")))]
+        #[cfg(all(feature = "discovery", any(feature = "eks", feature = "ecs", feature = "lambda", feature = "ec2", feature = "msk", feature = "rds", feature = "elasticache")))]
         if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('native_log_deliveries') WHERE name='create_stream')", [], |r|r.get::<_,bool>(0))? {
             connection.execute_batch("ALTER TABLE native_log_deliveries ADD COLUMN create_stream INTEGER NOT NULL DEFAULT 0")?;
         }

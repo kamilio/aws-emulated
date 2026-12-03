@@ -28,6 +28,8 @@ mod scaling;
 mod nodegroups;
 mod oidc;
 mod runtime;
+#[cfg(any(feature = "logs", feature = "discovery"))]
+pub(crate) use runtime::logs::redact;
 pub(crate) mod security;
 mod wire;
 pub use runtime::Clusters;

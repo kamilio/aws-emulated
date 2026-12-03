@@ -16,6 +16,7 @@ use tokio::{
 
 mod admission;
 mod nodes;
+pub(crate) mod logs;
 
 pub(super) use crate::ec2_catalog::eks_workers::IMAGE;
 const SOCAT: &str =
@@ -247,7 +248,9 @@ impl Clusters {
             if self.inspect("container", &forward, id).await?.is_some() {
                 self.command(&["rm", "-fv", &forward]).await?;
             }
+            self.finish_logs(internal, &name, None).await?;
             self.command(&["rm", "-fv", &name]).await?;
+            self.forget_logs(&name)?;
         }
         if self.inspect("container", &name, id).await?.is_none() {
             if self.inspect("container", &forward, id).await?.is_some() {
@@ -265,6 +268,9 @@ impl Clusters {
                 "--hostname",
                 &format!("eks-{}", &id[..12]),
                 "--privileged",
+                "--log-driver", "local",
+                "--log-opt", "max-size=1m",
+                "--log-opt", "max-file=2",
                 "--network",
                 &network,
                 "--network-alias",
@@ -544,8 +550,12 @@ impl Clusters {
         let name = self.container(internal);
         for container in [format!("{name}-forward"), name.clone()] {
             if self.inspect("container", &container, id).await?.is_some() {
+                if container == name {
+                    self.finish_logs(internal, &container, None).await?;
+                }
                 self.command(&["rm", "-fv", &container]).await?;
             }
+            self.forget_logs(&container)?;
         }
         let volume = format!("{name}-data");
         if self.inspect("volume", &volume, id).await?.is_some() {
@@ -601,6 +611,9 @@ impl Clusters {
                 };
                 internal["creator"] = json!({"arn":format!("arn:{}:iam::{account}:root",ctx.partition()),"id":account});
                 self.store.lock()?.execute("UPDATE eks_clusters SET internal=json_set(internal,'$.authSecret',?1,'$.creator',json(?2)) WHERE account=?3 AND region=?4 AND name=?5 AND json_extract(internal,'$.id')=?6",params![internal["authSecret"].as_str(),internal["creator"].to_string(),account,region,name,internal["id"].as_str()])?;
+            }
+            if let Err(error) = self.collect_logs(&internal).await {
+                tracing::warn!(%error,%name,"EKS runtime log capture will retry");
             }
             if doc["status"] == "FAILED" {
                 continue;

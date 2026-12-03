@@ -8,6 +8,7 @@ pub use credentials::resolve as resolve_credential;
 pub use credentials::verify_eks_token;
 
 #[cfg(any(
+    feature = "eks",
     feature = "lambda",
     feature = "ecs",
     feature = "ec2",
@@ -17,6 +18,7 @@ pub use credentials::verify_eks_token;
 ))]
 mod logs;
 #[cfg(any(
+    feature = "eks",
     feature = "lambda",
     feature = "ecs",
     feature = "ec2",
