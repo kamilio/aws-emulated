@@ -1,20 +1,36 @@
 import json
+import os
 import shutil
 import subprocess
 from pathlib import Path
+
+import pytest
 
 from test_acm import certificate, material
 from test_elbv2 import free_port
 from test_elbv2_tls import request
 from test_sns import client
+from test_discovered_logs import services, until
 
 
-def test_terraform_iam_certificates_import_rename_tags_tls_restart_destroy(emulator, tmp_path):
-    process, endpoint, _ = emulator()
-    api = client(endpoint, 'iam')
+@pytest.mark.parametrize('independent,version',[(False,'6.74.0'),(True,'6.74.0'),(True,'5.100.0')],ids=['combined','independent-6','independent-5'])
+def test_terraform_iam_certificates_import_rename_tags_tls_restart_destroy(emulator, services, tmp_path, independent, version):
+    owners = {}
+    if independent:
+        binary = os.environ.get('AWS_MOCK_ELBV2_CERTIFICATE_BINARY')
+        if not binary:pytest.skip('Set AWS_MOCK_ELBV2_CERTIFICATE_BINARY')
+        for service in ['iam','ec2']:owners[service] = services(service)
+        arguments = ('--service-endpoints',str(tmp_path/'endpoints.json'))
+    else:
+        binary = None
+        arguments = ()
+    process, endpoint, database = emulator(*arguments,executable=binary)
+    api = client(owners['iam'][1] if independent else endpoint, 'iam')
     terraform = shutil.which('terraform') or str(Path('.tools/terraform').resolve())
     work = tmp_path / 'terraform'
     shutil.copytree('tests/terraform/iam-certificates', work, ignore=shutil.ignore_patterns('.terraform', 'terraform.tfstate*'))
+    main = work / 'main.tf'; main.write_text(main.read_text().replace('= 6.74.0','= '+version))
+    shutil.copyfile('tests/terraform/provider-compatibility/'+version+'.lock.hcl',work/'.terraform.lock.hcl')
     root = certificate('Terraform IAM root', ca=True)
     serials = {}
     for name in ['app', 'secure']:
@@ -25,6 +41,7 @@ def test_terraform_iam_certificates_import_rename_tags_tls_restart_destroy(emula
             (work / filename).write_bytes(values[field])
     port = free_port()
     variables = ['-var=endpoint=' + endpoint, f'-var=listener_port={port}']
+    if independent:variables += ['-var=service_endpoints='+json.dumps({service:value[1] for service,value in owners.items()} | {'elbv2':endpoint})]
     def run(*args, use_variables=True):
         result = subprocess.run([terraform, *args, '-input=false', '-no-color', *(variables if use_variables else [])],
                                 cwd=work, text=True, capture_output=True, timeout=180)
@@ -65,9 +82,17 @@ def test_terraform_iam_certificates_import_rename_tags_tls_restart_destroy(emula
     second = output(); verify(second, 'two')
     assert second['ids'] == first['ids'] and second['certificates'] != first['certificates']
     assert second['listener'] == first['listener']
-    process.kill(); process.wait(timeout=10); emulator()
+    process.kill(); process.wait(timeout=10); emulator(*arguments,executable=binary)
+    if independent:
+        for service, (owner, _, _) in owners.items():
+            owner.kill();owner.wait(timeout=10);services(service)
+            verify(second, 'two')
     verify(second, 'two')
     assert 'No changes' in run('plan', '-detailed-exitcode')
     run('destroy', '-auto-approve')
     assert api.list_server_certificates()['ServerCertificateMetadataList'] == []
+    if independent:
+        from test_scheduler import records
+        until(lambda:records(database,'SELECT count(*) FROM elbv2_certificates')==[(0,)])
+        assert records(owners['iam'][2],'SELECT count(*) FROM iam_listener_certificates WHERE released=0')==[(0,)]
     assert client(endpoint, 'elbv2').describe_load_balancers()['LoadBalancers'] == []
