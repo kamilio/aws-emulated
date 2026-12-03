@@ -611,3 +611,90 @@ async fn embedded_cloudfront_verifies_persisted_trusted_keys() {
     let _ = origin.await;
     std::fs::remove_dir_all(directory).unwrap();
 }
+
+#[tokio::test]
+async fn embedded_origin_group_and_custom_error_page_survive_restart() {
+    let directory = std::env::current_dir()
+        .unwrap()
+        .join(".work")
+        .join(format!("cloudfront-failover-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let database = directory.join("state.sqlite");
+    let primary = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let primary_port = primary.local_addr().unwrap().port();
+    let first = tokio::spawn(async move {
+        axum::serve(
+            primary,
+            axum::Router::new().fallback(|| async {
+                (
+                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                    "primary unavailable",
+                )
+            }),
+        )
+        .await
+        .unwrap();
+    });
+    let secondary = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let secondary_port = secondary.local_addr().unwrap().port();
+    let second = tokio::spawn(async move {
+        axum::serve(
+            secondary,
+            axum::Router::new().fallback(|uri: axum::http::Uri| async move {
+                if uri.path() == "/errors/index" {
+                    (axum::http::StatusCode::OK, "fallback page")
+                } else {
+                    (axum::http::StatusCode::NOT_FOUND, "secondary missing")
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    });
+    let origin = |id: &str, port: u16| {
+        format!(
+            "<Origin><Id>{id}</Id><DomainName>127.0.0.1</DomainName><CustomOriginConfig><HTTPPort>{port}</HTTPPort><HTTPSPort>443</HTTPSPort><OriginProtocolPolicy>http-only</OriginProtocolPolicy></CustomOriginConfig></Origin>"
+        )
+    };
+    let config = format!(
+        "<DistributionConfig><CallerReference>failover</CallerReference><Comment></Comment><Enabled>true</Enabled><Origins><Quantity>2</Quantity><Items>{}{}</Items></Origins><OriginGroups><Quantity>1</Quantity><Items><OriginGroup><Id>available</Id><FailoverCriteria><StatusCodes><Quantity>1</Quantity><Items><StatusCode>503</StatusCode></Items></StatusCodes></FailoverCriteria><Members><Quantity>2</Quantity><Items><OriginGroupMember><OriginId>primary</OriginId></OriginGroupMember><OriginGroupMember><OriginId>secondary</OriginId></OriginGroupMember></Items></Members></OriginGroup></Items></OriginGroups><DefaultCacheBehavior><TargetOriginId>available</TargetOriginId><ViewerProtocolPolicy>allow-all</ViewerProtocolPolicy></DefaultCacheBehavior><CustomErrorResponses><Quantity>1</Quantity><Items><CustomErrorResponse><ErrorCode>404</ErrorCode><ResponseCode>200</ResponseCode><ResponsePagePath>/errors/index</ResponsePagePath></CustomErrorResponse></Items></CustomErrorResponses></DistributionConfig>",
+        origin("primary", primary_port),
+        origin("secondary", secondary_port)
+    );
+    let mut id = String::new();
+    for restart in [false, true] {
+        let router = aws_mock::cloudfront::router(&database).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        if !restart {
+            let (status, _, body) =
+                request(address, "POST", "/2020-05-31/distribution", &config).await;
+            assert_eq!(status, 201);
+            let xml = roxmltree::Document::parse(std::str::from_utf8(&body).unwrap()).unwrap();
+            id = xml
+                .root_element()
+                .children()
+                .find(|n| n.has_tag_name("Id"))
+                .unwrap()
+                .text()
+                .unwrap()
+                .to_owned();
+        }
+        let (status, _, body) =
+            request(address, "GET", &format!("/_cloudfront/{id}/missing"), "").await;
+        assert_eq!(status, 200);
+        assert_eq!(body, "fallback page");
+        let (status, _, body) =
+            request(address, "HEAD", &format!("/_cloudfront/{id}/missing"), "").await;
+        assert_eq!(status, 200);
+        assert!(body.is_empty());
+        server.abort();
+        let _ = server.await;
+    }
+    first.abort();
+    let _ = first.await;
+    second.abort();
+    let _ = second.await;
+    std::fs::remove_dir_all(directory).unwrap();
+}
