@@ -284,14 +284,13 @@ pub(super) fn handle(
             ));
         }
         let role = required(input, "nodeRole")?;
-        if !role.starts_with(&format!(
-            "arn:{}:iam::{}:role/",
-            ctx.partition(),
-            ctx.account
-        )) {
-            return Err(invalid("nodeRole must be an IAM role in this account"));
+        validate_role(ctx, role)?;
+        let remote_role = prepared.is_some_and(|v| v["roleOwner"] == "remote");
+        if remote_role {
+            required(prepared.expect("prepared"), "roleId")?;
+        } else {
+            access::identity(db, ctx, role)?;
         }
-        access::identity(db, ctx, role)?;
         let subnets = strings(&input["subnets"], 1, 16)?;
         let mut zones = vec![];
         if remote {
@@ -362,7 +361,7 @@ pub(super) fn handle(
             None,
         )?;
         let config = update_config(&input.get("updateConfig").cloned().unwrap_or(json!({})))?;
-        let uuid = if remote {
+        let uuid = if remote || remote_role {
             required(prepared.expect("prepared"), "id")?.to_owned()
         } else {
             uuid::Uuid::new_v4().simple().to_string()
@@ -379,6 +378,14 @@ pub(super) fn handle(
             doc["nodeRepairConfig"] = value.clone();
         }
         let mut internal = json!({"id":uuid,"generation":1,"nextOrdinal":0,"zones":zones,"token":input["clientRequestToken"],"request":request,"deadline":now()+600.0});
+        if remote_role {
+            internal["roleOwner"] = json!("remote");
+            internal["roleId"] = prepared.expect("prepared")["roleId"].clone();
+            db.execute(
+                "INSERT OR IGNORE INTO eks_remote_principals(arn) VALUES(?1)",
+                [role],
+            )?;
+        }
         if !local {
             internal["scalingOwner"] = json!("remote");
         }
@@ -600,4 +607,15 @@ pub(super) fn tag(
     }
     save(db, ctx, &doc, &internal)?;
     Ok(json!({}))
+}
+
+pub(super) fn validate_role(ctx: &Context, role: &str) -> Result<(), Error> {
+    if !role.starts_with(&format!(
+        "arn:{}:iam::{}:role/",
+        ctx.partition(),
+        ctx.account
+    )) {
+        return Err(invalid("nodeRole must be an IAM role in this account"));
+    }
+    access::validate_principal(ctx, role)
 }

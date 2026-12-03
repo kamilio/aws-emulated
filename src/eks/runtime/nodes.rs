@@ -916,6 +916,19 @@ impl Clusters {
                 tracing::warn!(%error,"EKS compute state will retry");
                 continue;
             }
+            #[cfg(feature = "discovery")]
+            if let Err(error) = super::super::roles::refresh(
+                &self.store,
+                ctx,
+                cluster_name,
+                required(&snapshot, "nodegroupName")?,
+                self.services.as_ref(),
+            )
+            .await
+            {
+                tracing::warn!(%error,"EKS node role cleanup will retry");
+                continue;
+            }
             let plan = match self
                 .scaling_change(
                     ctx,

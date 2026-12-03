@@ -42,6 +42,7 @@ impl Store {
         connection.busy_timeout(std::time::Duration::from_secs(5))?;
         #[cfg(feature = "eks")]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS eks_scaling_tasks(token TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,owner TEXT NOT NULL UNIQUE,sequence INTEGER NOT NULL,result TEXT);
+            CREATE TABLE IF NOT EXISTS eks_role_owners(id TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS eks_compute_owners(id TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS eks_networks(id TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS eks_remote_principals(arn TEXT PRIMARY KEY);

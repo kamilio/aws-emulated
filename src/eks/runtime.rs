@@ -568,6 +568,8 @@ impl Clusters {
         #[cfg(feature = "discovery")]
         super::compute_remote::cleanup(&self.store, self.services.as_ref()).await?;
         #[cfg(feature = "discovery")]
+        super::roles::cleanup(&self.store, self.services.as_ref()).await?;
+        #[cfg(feature = "discovery")]
         super::network::cleanup(&self.store, self.services.as_ref()).await?;
         let rows = {
             let db = self.store.lock()?;

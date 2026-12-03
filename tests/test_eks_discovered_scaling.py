@@ -14,7 +14,7 @@ import pytest
 from botocore.config import Config
 
 from test_discovered_logs import services, until
-from test_eks import runtime, start, client, wait
+from test_eks import runtime, start, client, wait, rejects
 from test_eks_compute import lifecycle
 from test_eks_nodegroups import setup, group_wait, nodes
 from test_scheduler import records, execute
@@ -170,8 +170,9 @@ def test_existing_combined_workers_keep_local_scaling_after_upgrade(runtime,emul
     iid=original['Instances'][0]['InstanceId']
     ec2=client(endpoint,'ec2')
     instance=ec2.describe_instances(InstanceIds=[iid])['Reservations'][0]['Instances'][0]
-    _,se,_=services('autoscaling');_,ee,_=services('ec2')
-    services.endpoints.update(dict.fromkeys(['eks','iam','sts'],endpoint));publish(tmp_path,services.endpoints)
+    _,se,_=services('autoscaling');_,ee,_=services('ec2');_,ie,idb=services('iam')
+    local_role=client(endpoint,'iam').get_role(RoleName='workers')['Role']['RoleId']
+    services.endpoints.update(dict.fromkeys(['eks','sts'],endpoint));publish(tmp_path,services.endpoints)
     process.kill();process.wait(timeout=15)
     process,_,_=emulator('--service-endpoints',str(tmp_path/'endpoints.json'),executable=full)
     api.update_nodegroup_config(clusterName='app',nodegroupName='workers',scalingConfig={'maxSize':2})
@@ -188,6 +189,12 @@ def test_existing_combined_workers_keep_local_scaling_after_upgrade(runtime,emul
     assert scaling_client(se).describe_auto_scaling_groups()['AutoScalingGroups']==[]
     assert not records(database,'SELECT token FROM eks_scaling_tasks')
     assert not records(database,'SELECT id FROM eks_compute_owners')
+    assert not records(database,'SELECT id FROM eks_role_owners')
+    assert records(database,"SELECT json_extract(internal,'$.roleOwner') FROM eks_nodegroups")==[(None,)]
+    assert client(endpoint,'iam').get_role(RoleName='workers')['Role']['RoleId']==local_role
+    rejects(client(endpoint,'iam').delete_role,'DeleteConflict',RoleName='workers')
+    assert client(ie,'iam').list_roles()['Roles']==[]
+    assert records(idb,'SELECT count(*) FROM iam_eks_node_roles')==[(0,)]
     assert records(database,"SELECT json_extract(internal,'$.computeOwner') FROM eks_nodegroups")==[(None,)]
     assert records(database,"SELECT json_extract(internal,'$.scalingOwner') FROM eks_nodegroups")==[(None,)]
     api.delete_nodegroup(clusterName='app',nodegroupName='workers');group_wait(api,status='DELETED')

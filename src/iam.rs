@@ -232,7 +232,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                         .is_some_and(|role| role.eq_ignore_ascii_case(name))
                 });
                 let exists:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='eks_nodegroups')",[],|r|r.get(0))?;
-                if exists && tx.query_row("SELECT EXISTS(SELECT 1 FROM eks_nodegroups WHERE account=?1 AND json_extract(document,'$.nodeRole')=?2)",params![ctx.account,entity["Arn"].as_str()],|r|r.get::<_,bool>(0))? {
+                if exists && tx.query_row("SELECT EXISTS(SELECT 1 FROM eks_nodegroups WHERE account=?1 AND json_extract(document,'$.nodeRole')=?2 AND COALESCE(json_extract(internal,'$.roleOwner'),'')!='remote')",params![ctx.account,entity["Arn"].as_str()],|r|r.get::<_,bool>(0))? {
                     return Err(conflict("An EKS node group uses this role"));
                 }
             }

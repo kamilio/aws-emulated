@@ -36,14 +36,14 @@ def group_wait(api, name='workers', status='ACTIVE', timeout=240):
     return eventually(check, timeout)
 
 
-def setup(endpoint, tmp_path, ec2_endpoint=None):
+def setup(endpoint, tmp_path, ec2_endpoint=None, iam_endpoint=None):
     api = client(endpoint)
     request = network(ec2_endpoint or endpoint)
     api.create_cluster(**request)
     wait(api, 'ACTIVE')
     admin, server = kubernetes(endpoint, tmp_path)
     trust = json.dumps({'Version':'2012-10-17', 'Statement':[{'Effect':'Allow', 'Principal':{'Service':'ec2.amazonaws.com'}, 'Action':'sts:AssumeRole'}]})
-    role = client(endpoint, 'iam').create_role(RoleName='workers', Path='/eks/', AssumeRolePolicyDocument=trust)['Role']['Arn']
+    role = client(iam_endpoint or endpoint, 'iam').create_role(RoleName='workers', Path='/eks/', AssumeRolePolicyDocument=trust)['Role']['Arn']
     group = dict(clusterName='app', nodegroupName='workers', nodeRole=role, subnets=request['resourcesVpcConfig']['subnetIds'], scalingConfig={'minSize':0, 'maxSize':3, 'desiredSize':1})
     return api, admin, server, group
 

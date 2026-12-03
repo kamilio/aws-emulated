@@ -135,7 +135,7 @@ def test_released_token_fences_late_acquisition_and_replays_are_scoped(services)
 
 
 @contextmanager
-def delayed_ec2(services,tmp_path,ee,action):
+def delayed_ec2(services,tmp_path,ee,action,service="ec2"):
     accepted,release=threading.Event(),threading.Event()
     class Handler(BaseHTTPRequestHandler):
         def log_message(self,*args):pass
@@ -151,7 +151,7 @@ def delayed_ec2(services,tmp_path,ee,action):
             except (BrokenPipeError,ConnectionResetError):pass
     proxy=ThreadingHTTPServer(('127.0.0.1',0),Handler)
     thread=threading.Thread(target=proxy.serve_forever,daemon=True);thread.start()
-    publish(tmp_path,dict(services.endpoints,ec2=f'http://127.0.0.1:{proxy.server_port}'))
+    publish(tmp_path,dict(services.endpoints,**{service:f'http://127.0.0.1:{proxy.server_port}'}))
     try:yield accepted,release
     finally:
         release.set();proxy.shutdown();proxy.server_close();thread.join(timeout=5)

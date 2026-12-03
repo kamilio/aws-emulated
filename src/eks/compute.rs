@@ -312,5 +312,14 @@ pub(super) fn delete_group(
     } else {
         workers::delete_group(db, ctx, internal)?;
     }
+    if internal["roleOwner"] == "remote" {
+        if internal["roleReleased"] != true {
+            return Ok(false);
+        }
+        db.execute(
+            "DELETE FROM eks_role_owners WHERE id=?1",
+            [internal["id"].as_str()],
+        )?;
+    }
     Ok(true)
 }

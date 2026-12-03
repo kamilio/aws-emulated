@@ -20,6 +20,8 @@ mod compute;
 #[cfg(feature = "discovery")]
 mod compute_remote;
 #[cfg(feature = "discovery")]
+mod roles;
+#[cfg(feature = "discovery")]
 mod network;
 #[cfg(feature = "discovery")]
 mod scaling;

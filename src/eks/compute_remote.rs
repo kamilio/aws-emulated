@@ -16,8 +16,8 @@ pub(super) async fn create(
     ctx: &Context,
     input: &Value,
     discovery: &Discovery,
+    mut prepared: Value,
 ) -> Result<Value, Error> {
-    let prepared = json!({"scalingOwner":"remote"});
     let cluster_internal = {
         let db = store.lock()?;
         let (_, internal) = cluster(&db, ctx, required(input, "clusterName")?)?;
@@ -28,7 +28,10 @@ pub(super) async fn create(
         }
         internal
     };
-    let owner = uuid::Uuid::new_v4().simple().to_string();
+    let owner = prepared["id"]
+        .as_str()
+        .map(str::to_owned)
+        .unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
     store.lock()?.execute(
         "INSERT INTO eks_compute_owners(id,account,region) VALUES(?1,?2,?3)",
         params![owner, ctx.account, ctx.region],
@@ -43,10 +46,16 @@ pub(super) async fn create(
         )
         .await
     {
-        Ok(mut prepared) => {
-            if prepared["id"] != owner {
+        Ok(compute) => {
+            if compute["id"] != owner {
                 Err(Error::internal("EC2 returned another compute owner"))
             } else {
+                prepared.as_object_mut().expect("prepared").extend(
+                    compute
+                        .as_object()
+                        .ok_or_else(|| Error::internal("Invalid compute response"))?
+                        .clone(),
+                );
                 prepared["computeOwner"] = json!("remote");
                 prepared["scalingOwner"] = json!("remote");
                 handle_inner(store, ctx, "CreateNodegroup", input, None, Some(&prepared))
