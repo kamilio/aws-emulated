@@ -6,9 +6,11 @@ from pathlib import Path
 
 import pytest
 import requests
+from cryptography import x509
 
 from test_acm import certificate, material
 from test_cloudfront import client, origin
+from test_cloudfront_https import details, fetch
 from test_discovered_logs import services
 from test_sns import client as aws
 
@@ -41,10 +43,16 @@ def test_terraform_cloudfront_certificate_lifecycle(emulator,services,tmp_path,o
     run('init','-lockfile=readonly');run('apply','-auto-approve')
     initial=outputs();identifier=initial['distribution_id']
     assert acm.describe_certificate(CertificateArn=initial['acm_arn'])['Certificate']['InUseBy']==[initial['distribution_arn']]
-    def traffic():
-        result=requests.get(endpoints['cloudfront']+'/_cloudfront/'+identifier+'/object?from=terraform',timeout=10)
-        assert result.content==b'origin\x00\xff/object?from=terraform'
-    traffic();assert 'No changes' in run('plan','-detailed-exitcode')
+    tls_port,default_ca=details(endpoints['cloudfront'])
+    def traffic(kind):
+        name=identifier.lower()+'.cloudfront.localhost' if kind=='default' else 'app.local'
+        ca=default_ca if kind=='default' else material(root)['Certificate'].decode()
+        status,_,body,peer=fetch(tls_port,name,ca,path='/object?from=terraform')
+        assert status==200 and body==b'origin\x00\xff/object?from=terraform'
+        if kind!='default':assert peer.serial_number==x509.load_pem_x509_certificate(value['Certificate']).serial_number
+        result=requests.get(endpoints['cloudfront']+'/_cloudfront/'+identifier+'/object?from=terraform',allow_redirects=False,timeout=10)
+        assert result.status_code==301 and result.headers['Location']==f'https://{identifier.lower()}.cloudfront.localhost:{tls_port}/object?from=terraform'
+    traffic('acm');assert 'No changes' in run('plan','-detailed-exitcode')
     subprocess.check_call([terraform,'state','rm','aws_cloudfront_distribution.app'],cwd=work,stdout=subprocess.DEVNULL)
     run('import','aws_cloudfront_distribution.app',identifier)
     assert 'No changes' in run('plan','-detailed-exitcode')
@@ -55,8 +63,9 @@ def test_terraform_cloudfront_certificate_lifecycle(emulator,services,tmp_path,o
     if independent:
         for name,(process,_,_) in running.items():process.kill();process.wait(timeout=10);services(name)
     else:process.kill();process.wait(timeout=10);emulator(executable=binary)
-    traffic();assert 'No changes' in run('plan','-detailed-exitcode')
-    variables+=['-var=certificate=default'];run('apply','-auto-approve')
+    assert details(endpoints['cloudfront'])==(tls_port,default_ca)
+    traffic('iam');assert 'No changes' in run('plan','-detailed-exitcode')
+    variables+=['-var=certificate=default'];run('apply','-auto-approve');traffic('default')
     assert api.get_distribution(Id=identifier)['Distribution']['DistributionConfig']['ViewerCertificate']['CloudFrontDefaultCertificate']
     assert 'No changes' in run('plan','-detailed-exitcode')
     run('destroy','-auto-approve')

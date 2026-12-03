@@ -260,3 +260,66 @@ def test_https_streams_independent_encrypted_s3_objects_and_ranges(services):
         assert {k.lower():v for k,v in headers.items()}['content-range']==f'bytes 2-9/{len(body)}'
     with connect(port,name,root) as sock:
         status,_,data=send(sock,name,'/index.html',method='HEAD');assert status==200 and data==b''
+
+
+@pytest.mark.parametrize('service',['acm','iam'])
+@pytest.mark.parametrize('local',[False,True])
+def test_live_tls_preserves_owner_across_module_changes(services,emulator,tmp_path,origin,service,local):
+    single=os.environ['AWS_MOCK_CLOUDFRONT_BINARY'];full=os.environ.get('AWS_MOCK_CLOUDFRONT_FULL_BINARY')
+    if not full:pytest.skip('Set AWS_MOCK_CLOUDFRONT_FULL_BINARY to cli,cloudfront,acm,iam')
+    owner,owner_endpoint,_=services(service)
+    process,endpoint,_=emulator('--service-endpoints',str(tmp_path/'endpoints.json'),executable=full if local else single)
+    certs=aws(endpoint if local else owner_endpoint,service)
+    root=certificate('module root',ca=True);pair=certificate(issuer=root);ca=material(root)['Certificate'].decode()
+    if service=='acm':identity=certs.import_certificate(**material(pair,[root]))['CertificateArn']
+    else:identity=upload(certs,pair=pair,chain=[root])['ServerCertificateMetadata']['ServerCertificateId']
+    api=client(endpoint);origin_port,_=origin
+    cfg=config(port=origin_port);cfg.update(ViewerCertificate=viewer(service,identity),Aliases={'Quantity':1,'Items':['app.local']})
+    api.create_distribution(DistributionConfig=cfg);port,default_ca=details(endpoint)
+    assert fetch(port,'app.local',ca)[3].serial_number==pair[0].serial_number
+    process.kill();process.wait(timeout=10)
+    process,_,_=emulator(executable=single if local else full)
+    assert details(endpoint)==(port,default_ca)
+    if local:
+        with pytest.raises((ssl.SSLError,OSError)):connect(port,'app.local',ca)
+        process.kill();process.wait(timeout=10);emulator(executable=full)
+        assert fetch(port,'app.local',ca)[3].serial_number==pair[0].serial_number
+    else:
+        assert fetch(port,'app.local',ca)[3].serial_number==pair[0].serial_number
+        owner.kill();owner.wait(timeout=10)
+        with pytest.raises((ssl.SSLError,OSError)):connect(port,'app.local',ca)
+        services(service)
+        assert fetch(port,'app.local',ca)[3].serial_number==pair[0].serial_number
+
+
+def test_stack_launcher_discovers_certificate_owner_and_preserves_https_port(tmp_path,origin):
+    binaries={name:os.environ.get('AWS_MOCK_'+name.upper()+'_BINARY') for name in ['cloudfront','acm']}
+    if not all(binaries.values()):pytest.skip('Standalone CloudFront and ACM executables are required')
+    command=[binaries['cloudfront'],'stack','--data-dir',str(tmp_path/'stack')]
+    for name,binary in binaries.items():command+=['--service',name+'='+binary]
+    announcement=tmp_path/'stack'/'endpoints.json';origin_port,_=origin
+    root=certificate('stack root',ca=True);pair=certificate(issuer=root);ca=material(root)['Certificate'].decode()
+    previous=None
+    for restart in [False,True]:
+        with (tmp_path/'launcher.log').open('a') as output:
+            process=subprocess.Popen(command,stdout=output,stderr=output,env={**os.environ,'AWS_MOCK_DOCKER':'/nonexistent/cloudfront-docker'})
+        try:
+            def ready():
+                assert process.poll() is None,(tmp_path/'launcher.log').read_text()
+                if announcement.exists():
+                    data=json.loads(announcement.read_text())
+                    if data['pid']==process.pid:return data['services']
+            endpoints=until(ready)
+            assert set(endpoints)==set(binaries)
+            port,default_ca=details(endpoints['cloudfront'])
+            if restart:assert (endpoints,port,default_ca)==previous
+            else:
+                previous=endpoints,port,default_ca
+                certs=aws(endpoints['acm'],'acm');identity=certs.import_certificate(**material(pair,[root]))['CertificateArn']
+                cfg=config(port=origin_port);cfg.update(ViewerCertificate=viewer('acm',identity),Aliases={'Quantity':1,'Items':['app.local']})
+                client(endpoints['cloudfront']).create_distribution(DistributionConfig=cfg)
+            assert len({port,*(urlparse(endpoint).port for endpoint in endpoints.values())})==3
+            assert fetch(port,'app.local',ca)[3].serial_number==pair[0].serial_number
+        finally:
+            process.terminate();assert process.wait(timeout=20)==0
+        assert not announcement.exists()

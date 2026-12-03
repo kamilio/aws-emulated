@@ -41,7 +41,7 @@ resource "aws_iam_server_certificate" "app" {
 resource "aws_cloudfront_distribution" "app" {
   enabled = true
   comment = var.revision
-  aliases = ["app.local"]
+  aliases = var.certificate == "default" ? [] : ["app.local"]
   origin {
     domain_name = "127.0.0.1"
     origin_id   = "app"
@@ -54,7 +54,7 @@ resource "aws_cloudfront_distribution" "app" {
   }
   default_cache_behavior {
     target_origin_id       = "app"
-    viewer_protocol_policy = "allow-all"
+    viewer_protocol_policy = "redirect-to-https"
     allowed_methods        = ["GET", "HEAD"]
     cached_methods         = ["GET", "HEAD"]
     forwarded_values {
