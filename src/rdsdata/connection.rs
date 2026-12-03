@@ -1,0 +1,102 @@
+use super::*;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpStream,
+};
+use tokio_postgres::{Client, Config, NoTls, config::SslMode};
+use tokio_rustls::{
+    TlsConnector,
+    rustls::{
+        ClientConfig, RootCertStore,
+        pki_types::{CertificateDer, ServerName, pem::PemObject},
+    },
+};
+
+pub(super) struct Connection {
+    pub client: Client,
+    target: Value,
+    driver: tokio::task::JoinHandle<()>,
+}
+impl Drop for Connection {
+    fn drop(&mut self) {
+        self.driver.abort();
+    }
+}
+fn unavailable(message: impl ToString) -> Error {
+    let mut e = Error::new("DatabaseUnavailableException", message.to_string());
+    e.status = StatusCode::SERVICE_UNAVAILABLE;
+    e
+}
+async fn transport(target: &Value) -> Result<tokio_rustls::client::TlsStream<TcpStream>, Error> {
+    let address = required(target, "Address")?
+        .parse::<std::net::IpAddr>()
+        .map_err(|_| unavailable("Invalid native database address"))?;
+    let port = target["Port"]
+        .as_u64()
+        .and_then(|v| u16::try_from(v).ok())
+        .filter(|v| *v > 0)
+        .ok_or_else(|| unavailable("Invalid native database port"))?;
+    let mut stream = TcpStream::connect((address, port))
+        .await
+        .map_err(unavailable)?;
+    stream
+        .write_all(&[0, 0, 0, 8, 4, 210, 22, 47])
+        .await
+        .map_err(unavailable)?;
+    if stream.read_u8().await.map_err(unavailable)? != b'S' {
+        return Err(unavailable("Native database refused TLS"));
+    }
+    let certificate =
+        CertificateDer::from_pem_slice(required(target, "CertificateAuthority")?.as_bytes())
+            .map_err(unavailable)?;
+    let mut roots = RootCertStore::empty();
+    roots.add(certificate).map_err(unavailable)?;
+    let config = ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let name =
+        ServerName::try_from(required(target, "ServerName")?.to_owned()).map_err(unavailable)?;
+    TlsConnector::from(Arc::new(config))
+        .connect(name, stream)
+        .await
+        .map_err(unavailable)
+}
+impl Connection {
+    pub async fn open(target: Value, credentials: &Value, database: &str) -> Result<Self, Error> {
+        tokio::time::timeout(Duration::from_secs(5),async {
+            let stream=transport(&target).await?;
+            let mut config=Config::new();
+            config.user(required(credentials,"username")?).password(required(credentials,"password")?).dbname(database).application_name("aws-emulated-rds-data").ssl_mode(SslMode::Disable);
+            let (client,driver)=config.connect_raw(stream,NoTls).await.map_err(database_error)?;
+            let driver=tokio::spawn(async move{let _=driver.await;});
+            let connection=Self {client,target,driver};
+            connection.client.batch_execute("SET statement_timeout='45s'; SET idle_in_transaction_session_timeout='180s'; SET standard_conforming_strings=on; SET timezone='UTC';").await.map_err(database_error)?;
+            Ok(connection)
+        }).await.map_err(|_|unavailable("Timed out connecting to the native database"))?
+    }
+    pub async fn cancel(&self) {
+        let _ = tokio::time::timeout(Duration::from_secs(5), async {
+            let stream = transport(&self.target).await?;
+            self.client
+                .cancel_token()
+                .cancel_query_raw(stream, NoTls)
+                .await
+                .map_err(database_error)
+        })
+        .await;
+    }
+}
+pub(super) fn database_error(error: tokio_postgres::Error) -> Error {
+    if let Some(db) = error.as_db_error() {
+        let code = match db.code().code() {
+            "57014" => "StatementTimeoutException",
+            "53300" | "57P01" | "57P03" => "DatabaseUnavailableException",
+            _ => "DatabaseErrorException",
+        };
+        return Error::new(
+            code,
+            format!("{}; SQLSTATE: {}", db.message(), db.code().code()),
+        );
+    }
+    unavailable("The native database connection failed")
+}

@@ -98,6 +98,7 @@ impl Discovery {
                 "secretsmanager" => &["SECRETS_MANAGER"],
                 "kms" => &["KMS"],
                 "rds" => &["RDS"],
+                "rds-data" => &["RDS_DATA"],
                 "elasticache" => &["ELASTICACHE"],
                 "kafka" => &["KAFKA"],
                 "route53" => &["ROUTE_53"],

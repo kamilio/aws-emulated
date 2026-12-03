@@ -648,6 +648,8 @@ impl Store {
         }
         #[cfg(feature = "elasticache")]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS elasticache_resources (account TEXT NOT NULL,region TEXT NOT NULL,kind TEXT NOT NULL,name TEXT NOT NULL,document TEXT NOT NULL,PRIMARY KEY(account,region,kind,name)); CREATE TABLE IF NOT EXISTS elasticache_networks(token TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL); CREATE TABLE IF NOT EXISTS elasticache_roles(token TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL);")?;
+        #[cfg(feature = "rdsdata")]
+        connection.execute_batch("CREATE TABLE IF NOT EXISTS rdsdata_owners(account TEXT NOT NULL,region TEXT NOT NULL,service TEXT NOT NULL,arn TEXT NOT NULL,local INTEGER NOT NULL,PRIMARY KEY(account,region,service,arn));")?;
         #[cfg(feature = "rds")]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS rds_resources (account TEXT NOT NULL, region TEXT NOT NULL, kind TEXT NOT NULL, name TEXT NOT NULL, document TEXT NOT NULL, PRIMARY KEY(account,region,kind,name)); CREATE TABLE IF NOT EXISTS rds_networks(token TEXT PRIMARY KEY, account TEXT NOT NULL, region TEXT NOT NULL); CREATE TABLE IF NOT EXISTS rds_credentials(token TEXT PRIMARY KEY, account TEXT NOT NULL, region TEXT NOT NULL); CREATE TABLE IF NOT EXISTS rds_roles(token TEXT PRIMARY KEY, account TEXT NOT NULL, region TEXT NOT NULL);")?;
         #[cfg(feature = "elasticache")]

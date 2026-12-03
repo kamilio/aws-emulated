@@ -166,6 +166,8 @@ struct App {
     caches: aws_mock::elasticache::Caches,
     #[cfg(feature = "rds")]
     databases: rds::Databases,
+    #[cfg(feature = "rdsdata")]
+    rds_data: Arc<aws_mock::rdsdata::DataApi>,
     #[cfg(feature = "lambda")]
     functions: Arc<lambda::Runtimes>,
     #[cfg(feature = "ecs")]
@@ -335,6 +337,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         functions,
         #[cfg(feature = "elasticache")]
         caches: aws_mock::elasticache::Caches::new(args.redis_server, &args.data)?,
+        #[cfg(feature = "rdsdata")]
+        rds_data: Arc::new(aws_mock::rdsdata::DataApi::default()),
         #[cfg(feature = "rds")]
         databases: rds::Databases::new(
             args.postgres_bin.unwrap_or_default(),
@@ -416,6 +420,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if let Err(error) = aws_mock::cloudfront::reconcile_functions(&app.store, app.services.as_ref()).await {
                     tracing::warn!(%error, "CloudFront function store cleanup will retry");
                 }
+            }
+        })
+    };
+    #[cfg(feature = "rdsdata")]
+    let rds_data_monitor = {
+        let app = Arc::downgrade(&app);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
+            loop {
+                interval.tick().await;
+                let Some(app) = app.upgrade() else { break };
+                app.rds_data.cleanup();
             }
         })
     };
@@ -1536,6 +1552,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         rds_credentials_monitor.abort();
         let _ = rds_credentials_monitor.await;
     }
+    #[cfg(feature = "rdsdata")]
+    {
+        rds_data_monitor.abort();
+        let _ = rds_data_monitor.await;
+    }
     #[cfg(feature = "rds")]
     {
         rds_restore_monitor.abort();
@@ -1573,6 +1594,7 @@ fn service_names() -> impl Iterator<Item = &'static str> {
         ("pipes", cfg!(feature = "pipes")),
         ("states", cfg!(feature = "stepfunctions")),
         ("rds", cfg!(feature = "rds")),
+        ("rds-data", cfg!(feature = "rdsdata")),
         ("elasticache", cfg!(feature = "elasticache")),
         ("kms", cfg!(feature = "kms")),
         ("acm", cfg!(feature = "acm")),
@@ -1858,6 +1880,10 @@ async fn dispatch(
             &app.store, &context, &method, &uri, &headers, body, app.services.as_ref(),
         ).await;
     }
+    #[cfg(feature = "rdsdata")]
+    if aws_mock::rdsdata::is_request(&uri, &headers) {
+        return app.rds_data.http(&app.store, &context, &method, &uri, &headers, body, app.services.as_ref(), #[cfg(feature = "rds")] Some(&app.databases)).await;
+    }
     #[cfg(feature = "cloudfrontkeyvaluestore")]
     if aws_mock::cloudfrontkeyvaluestore::is_request(&uri, &headers) {
         return aws_mock::cloudfrontkeyvaluestore::http(&app.store, &context, &method, &uri, &headers, body);
@@ -1951,6 +1977,8 @@ async fn dispatch(
     }
     tracing::debug!(service = %request.service, action = %request.action, region = %context.region, "AWS request");
     let result = match request.service.as_str() {
+        #[cfg(feature = "rds")]
+        "AwsEmulatedRds" if request.action == "DataApiTarget" => app.databases.data_api_target(&app.store, &context, &request.input),
         #[cfg(feature = "elasticache")]
         "elasticache" => {
             aws_mock::elasticache::dispatch_discovered(

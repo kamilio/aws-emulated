@@ -21,7 +21,7 @@ name = "sqs"
 required-features = ["sqs"]
 
 [features]
-default = ["cloudfrontkeyvaluestore", "cloudfront", "pipes", "appconfigdata", "appconfig", "xray", "eks", "firehose", "ses", "scheduler", "cognito", "servicediscovery", "applicationautoscaling", "ecr", "ecs", "cli", "s3", "sqs", "ec2", "autoscaling", "elbv2", "acm", "route53", "elasticache", "msk", "sts", "kms", "secretsmanager", "iam", "ssm", "sns", "dynamodb", "kinesis", "lambda", "logs", "rds", "cloudwatch", "eventbridge", "stepfunctions", "apigatewayv2", "apigateway"]
+default = ["rdsdata", "cloudfrontkeyvaluestore", "cloudfront", "pipes", "appconfigdata", "appconfig", "xray", "eks", "firehose", "ses", "scheduler", "cognito", "servicediscovery", "applicationautoscaling", "ecr", "ecs", "cli", "s3", "sqs", "ec2", "autoscaling", "elbv2", "acm", "route53", "elasticache", "msk", "sts", "kms", "secretsmanager", "iam", "ssm", "sns", "dynamodb", "kinesis", "lambda", "logs", "rds", "cloudwatch", "eventbridge", "stepfunctions", "apigatewayv2", "apigateway"]
 cloudfrontkeyvaluestore = ["dep:base64", "dep:chrono", "dep:percent-encoding"]
 cloudfront = ["dep:flate2", "dep:rsa", "dep:p256", "dep:sha2", "sha1/oid", "sha2/oid", "dep:percent-encoding", "dep:sha1", "dep:base64", "dep:rcgen", "hyper-util/server-auto", "axum/http2", "dep:x509-parser", "discovery", "dep:roxmltree", "dep:chrono", "dep:hyper", "dep:hyper-util", "dep:tokio-rustls", "dep:webpki-roots"]
 pipes = ["discovery", "dep:base64", "dep:chrono", "dep:percent-encoding", "dep:regex", "dep:bigdecimal", "dep:ipnet", "dep:futures-util", "serde_json/arbitrary_precision"]
@@ -58,6 +58,7 @@ kinesis = ["dep:base64", "dep:md-5", "dep:ciborium", "dep:crc", "dep:futures-uti
 dynamodb = ["dep:chrono", "dep:base64", "dep:bigdecimal", "dep:crc", "dep:sha2"]
 lambda = ["dep:bytes", "dep:kafka-protocol", "dep:lz4", "dep:zstd", "dep:snap", "dep:flate2", "dep:ring", "dep:nix","kafka-protocol?/gzip", "kafka-protocol?/snappy", "kafka-protocol?/lz4", "kafka-protocol?/zstd", "serde_json/arbitrary_precision", "dep:bigdecimal", "dep:regex", "dep:hyper", "dep:hyper-util", "dep:ipnet", "dep:hmac", "dep:base64", "dep:chrono", "dep:sha2", "dep:percent-encoding", "dep:zip", "dep:tar", "tokio/process"]
 
+rdsdata = ["discovery", "dep:tokio-postgres", "dep:bytes", "dep:base64", "dep:chrono", "dep:tokio-rustls", "dep:futures-util"]
 rds = ["dep:base64", "dep:quick-xml", "dep:chrono", "dep:nix", "tokio/process"]
 logs = ["dep:flate2", "dep:sha2", "dep:base64", "dep:chrono", "dep:regex", "dep:bigdecimal", "serde_json/arbitrary_precision"]
 
@@ -72,6 +73,7 @@ apigateway = ["serde_json/arbitrary_precision", "dep:sha2", "dep:flate2", "dep:q
 apigatewayv2 = ["serde_json/arbitrary_precision", "dep:sha2", "dep:base64", "dep:chrono", "dep:percent-encoding", "dep:reqwest", "dep:serde_yaml_ng", "dep:ring"]
 
 [dependencies]
+tokio-postgres = { version = "0.7", features = ["with-chrono-0_4"], optional = true }
 webpki-roots = { version = "1", optional = true }
 velocity = { package = "velocity-rs", version = "0.1.0", optional = true }
 java-compat = { package = "java-compat-rs", version = "0.1.0", optional = true }

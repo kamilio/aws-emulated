@@ -114,6 +114,8 @@ pub mod logs;
 
 #[cfg(feature = "rds")]
 pub mod rds;
+#[cfg(feature = "rdsdata")]
+pub mod rdsdata;
 
 #[cfg(any(feature = "rds", feature = "msk", feature = "elasticache"))]
 pub mod tls;

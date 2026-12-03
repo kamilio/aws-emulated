@@ -56,6 +56,29 @@ impl Databases {
             children: Mutex::new(HashMap::new()),
         })
     }
+    /// Resolve a native SQL endpoint without exposing administrator credentials or private keys.
+    pub fn data_api_target(&self, store: &Store, ctx: &Context, input: &Value) -> Result<Value, Error> {
+        let requested = required(input, "ResourceArn")?;
+        let prefix = format!("arn:{}:rds:{}:{}:db:", ctx.partition(), ctx.region, ctx.account);
+        let id = requested.strip_prefix(&prefix).filter(|id| !id.is_empty() && !id.contains(':'))
+            .ok_or_else(|| Error::new("BadRequestException", "resourceArn must identify an RDS instance in this account and region"))?;
+        let document = load(&*store.lock()?, ctx, "db", id)?;
+        if document["DBInstanceArn"] != requested || document["Engine"] != "postgres" {
+            return Err(Error::new("BadRequestException", "Unsupported Data API database"));
+        }
+        if document["DBInstanceStatus"] != "available" {
+            return Err(Error::new("DatabaseUnavailableException", "The database is not available"));
+        }
+        if self.pglite.is_some() {
+            return Err(Error::new("BadRequestException", "The Data API requires native PostgreSQL"));
+        }
+        let address = if self.bind.is_unspecified() {
+            if self.bind.is_ipv6() {"::1".to_owned()} else {"127.0.0.1".to_owned()}
+        } else {self.bind.to_string()};
+        let ca = fs::read_to_string(self.root.join("ca.crt")).map_err(runtime_error)?;
+        Ok(json!({"ResourceArn":requested,"ResourceId":document["DbiResourceId"],"Database":document["DBName"],
+            "Address":address,"Port":document["Endpoint"]["Port"],"ServerName":self.host,"CertificateAuthority":ca}))
+    }
     fn directory(&self, document: &Value) -> Result<PathBuf, Error> {
         let id = required(&document["Local"], "Id")?;
         uuid::Uuid::parse_str(id)
