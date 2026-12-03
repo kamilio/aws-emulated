@@ -95,7 +95,9 @@ pub(super) async fn invoke(
                     "Expected an AWS service request object",
                 ))
             } else {
-                if service == "sqs" && parsed.input.get("QueueUrl").is_none() && uri.path() != "/" {
+                let implicit_queue =
+                    service == "sqs" && parsed.input.get("QueueUrl").is_none() && uri.path() != "/";
+                if implicit_queue {
                     parsed.input["QueueUrl"] = json!(uri.path());
                 }
                 if !local {
@@ -126,6 +128,11 @@ pub(super) async fn invoke(
                         ] {
                             headers.remove(name);
                         }
+                        let body = if implicit_queue && !parsed.query {
+                            serde_json::to_vec(&parsed.input)?
+                        } else {
+                            body
+                        };
                         let client = reqwest::Client::builder()
                             .no_proxy()
                             .redirect(reqwest::redirect::Policy::none())

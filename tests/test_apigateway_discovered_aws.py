@@ -135,7 +135,8 @@ def test_destination_outage_missing_discovery_and_invalid_endpoint_fail_closed(g
 @pytest.mark.parametrize('mode',['remote','local','legacy'])
 def test_backend_ownership_survives_module_changes_and_redeployment(services,emulator,tmp_path,mode):
     local=mode!='remote'
-    bare=os.environ['AWS_MOCK_APIGATEWAY_BINARY'];combined=os.environ['AWS_MOCK_APIGATEWAY_COMBINED_BINARY']
+    bare=os.environ.get('AWS_MOCK_APIGATEWAY_BINARY');combined=os.environ.get('AWS_MOCK_APIGATEWAY_COMBINED_BINARY')
+    if not bare or not combined:pytest.skip('Set standalone and combined gateway binaries')
     _,remote_endpoint,_=services('sqs');remote=client(remote_endpoint,'sqs');remote_queue=remote.create_queue(QueueName='ownership')['QueueUrl']
     original=os.environ.get('AWS_MOCK_APIGATEWAY_LEGACY_BINARY') if mode=='legacy' else combined if local else bare
     if not original:pytest.skip('Set AWS_MOCK_APIGATEWAY_LEGACY_BINARY')
@@ -173,3 +174,16 @@ def test_failed_deployment_rolls_back_backend_ownership(gateway,services):
         db.execute('DROP TRIGGER fail_deployment')
     deploy(api,fields['restApiId'])
     assert post(endpoint,fields,{}).status_code==502
+
+
+def test_sqs_json_path_defaults_queue_and_preserves_explicit_override(gateway,services):
+    _,endpoint,_,api=gateway;_,queue_endpoint,_=services('sqs');sqs=client(queue_endpoint,'sqs')
+    first=sqs.create_queue(QueueName='first')['QueueUrl'];second=sqs.create_queue(QueueName='second')['QueueUrl']
+    fields=sqs_setup(api,'arn:aws:apigateway:us-east-1:sqs:path/000000000000/first','$input.body',json_protocol=True)
+    api.update_integration(**fields,patchOperations=[{'op':'add','path':'/requestParameters/integration.request.header.X-Amz-Target','value':"'AmazonSQS.SendMessage'"}]);deploy(api,fields['restApiId'])
+    response=post(endpoint,fields,{'MessageBody':'implicit queue'})
+    assert response.status_code==200,response.text
+    assert sqs.receive_message(QueueUrl=first)['Messages'][0]['Body']=='implicit queue'
+    response=post(endpoint,fields,{'QueueUrl':second,'MessageBody':'explicit queue'})
+    assert response.status_code==200,response.text
+    assert sqs.receive_message(QueueUrl=second)['Messages'][0]['Body']=='explicit queue'
