@@ -16,7 +16,7 @@ from botocore.config import Config
 from test_discovered_logs import services, until
 from test_eks import runtime, start, client, wait
 from test_eks_compute import lifecycle
-from test_eks_nodegroups import setup, group_wait
+from test_eks_nodegroups import setup, group_wait, nodes
 from test_scheduler import records, execute
 from test_service_discovery import publish
 
@@ -161,21 +161,34 @@ def test_existing_combined_workers_keep_local_scaling_after_upgrade(runtime,emul
     process,endpoint,database,_=runtime
     process.kill();process.wait(timeout=15)
     process,_,_=emulator(executable=old)
-    api,_,_,request=setup(endpoint,tmp_path);request['scalingConfig']['desiredSize']=0
+    api,admin,server,request=setup(endpoint,tmp_path)
     api.create_nodegroup(**request);group=group_wait(api)
     name=group['resources']['autoScalingGroups'][0]['name']
     local=scaling_client(endpoint)
     original=local.describe_auto_scaling_groups(AutoScalingGroupNames=[name])['AutoScalingGroups'][0]
-    _,se,_=services('autoscaling')
-    services.endpoints.update(dict.fromkeys(['ec2','eks','iam','sts'],endpoint));publish(tmp_path,services.endpoints)
+    native=nodes(admin,server,'workers')[0]
+    iid=original['Instances'][0]['InstanceId']
+    ec2=client(endpoint,'ec2')
+    instance=ec2.describe_instances(InstanceIds=[iid])['Reservations'][0]['Instances'][0]
+    _,se,_=services('autoscaling');_,ee,_=services('ec2')
+    services.endpoints.update(dict.fromkeys(['eks','iam','sts'],endpoint));publish(tmp_path,services.endpoints)
     process.kill();process.wait(timeout=15)
     process,_,_=emulator('--service-endpoints',str(tmp_path/'endpoints.json'),executable=full)
     api.update_nodegroup_config(clusterName='app',nodegroupName='workers',scalingConfig={'maxSize':2})
     assert group_wait(api)['scalingConfig']['maxSize']==2
     current=local.describe_auto_scaling_groups(AutoScalingGroupNames=[name])['AutoScalingGroups'][0]
     assert current['AutoScalingGroupARN']==original['AutoScalingGroupARN'] and current['MaxSize']==2
+    assert current['LaunchTemplate']==original['LaunchTemplate']
+    assert [i['InstanceId'] for i in current['Instances']]==[iid]
+    assert nodes(admin,server,'workers')[0]['metadata']['uid']==native['metadata']['uid']
+    current_instance=ec2.describe_instances(InstanceIds=[iid])['Reservations'][0]['Instances'][0]
+    for field in ['ImageId','NetworkInterfaces','BlockDeviceMappings']:
+        assert current_instance[field]==instance[field]
+    assert client(ee,'ec2').describe_instances()['Reservations']==[]
     assert scaling_client(se).describe_auto_scaling_groups()['AutoScalingGroups']==[]
     assert not records(database,'SELECT token FROM eks_scaling_tasks')
+    assert not records(database,'SELECT id FROM eks_compute_owners')
+    assert records(database,"SELECT json_extract(internal,'$.computeOwner') FROM eks_nodegroups")==[(None,)]
     assert records(database,"SELECT json_extract(internal,'$.scalingOwner') FROM eks_nodegroups")==[(None,)]
     api.delete_nodegroup(clusterName='app',nodegroupName='workers');group_wait(api,status='DELETED')
     api.delete_cluster(name='app');wait(api,'DELETED')
