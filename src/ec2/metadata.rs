@@ -2,6 +2,9 @@ use super::*;
 use axum::http::{HeaderMap, Method, Uri};
 use base64::Engine;
 
+mod discovered;
+pub(super) use discovered::{cleanup, control as control_discovered, prepare, retire};
+
 const ASSOCIATION: &str = "iam-instance-profile-association";
 fn profile(
     db: &Connection,
@@ -37,15 +40,28 @@ pub(super) fn attach(
     ctx: &Context,
     instance: &mut Value,
     input: &Value,
+    prepared: Option<&Value>,
 ) -> Result<(), Error> {
     let name = input["IamInstanceProfile.Name"].as_str();
     let arn = input["IamInstanceProfile.Arn"].as_str();
     if name.is_none() && arn.is_none() {
         return Ok(());
     }
-    let profile = profile(db, ctx, name, arn)?;
-    association(db, ctx, instance, &profile, None)?;
+    let profile = selected_profile(db, ctx, name, arn, prepared)?;
+    association(db, ctx, instance, &profile, None, prepared)?;
     Ok(())
+}
+fn selected_profile(
+    db: &Connection,
+    ctx: &Context,
+    name: Option<&str>,
+    arn: Option<&str>,
+    prepared: Option<&Value>,
+) -> Result<Value, Error> {
+    if let Some(prepared) = prepared.filter(|v| v["iamSource"] == "iam") {
+        return Ok(prepared["profile"].clone());
+    }
+    profile(db, ctx, name, arn)
 }
 fn association(
     db: &Connection,
@@ -53,15 +69,19 @@ fn association(
     instance: &mut Value,
     profile: &Value,
     id: Option<&str>,
+    prepared: Option<&Value>,
 ) -> Result<Value, Error> {
     let reference = json!({"arn":profile["Arn"],"id":profile["InstanceProfileId"]});
     instance["iamInstanceProfile"] = reference.clone();
     let id = id.map(str::to_owned).unwrap_or_else(|| new_id("iip-assoc"));
     let document = json!({"associationId":id,"instanceId":instance["instanceId"],"iamInstanceProfile":reference,"state":"associated","timestamp":chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis,true)});
+    discovered::retire(db, ctx, required(instance, "instanceId")?)?;
     save(db, ctx, ASSOCIATION, &id, &document)?;
+    discovered::save_binding(db, ctx, &id, prepared)?;
     Ok(document)
 }
 pub(super) fn clear(db: &Connection, ctx: &Context, instance: &str) -> Result<(), Error> {
+    discovered::retire(db, ctx, instance)?;
     db.execute("DELETE FROM ec2_resources WHERE account=?1 AND region=?2 AND kind=?3 AND json_extract(document,'$.instanceId')=?4",params![ctx.account,ctx.region,ASSOCIATION,instance])?;
     Ok(())
 }
@@ -80,6 +100,7 @@ pub(super) fn control(
     ctx: &Context,
     action: &str,
     input: &Value,
+    prepared: Option<&Value>,
 ) -> Result<Value, Error> {
     if action == "DescribeIamInstanceProfileAssociations" {
         let ids = values(input, "AssociationId");
@@ -169,11 +190,12 @@ pub(super) fn control(
                 "Instance already has an instance profile",
             ));
         }
-        let profile = profile(
+        let profile = selected_profile(
             db,
             ctx,
             input["IamInstanceProfile.Name"].as_str(),
             input["IamInstanceProfile.Arn"].as_str(),
+            prepared,
         )?;
         association(
             db,
@@ -181,6 +203,7 @@ pub(super) fn control(
             &mut instance,
             &profile,
             old.as_ref().map(|v| text(v, "associationId")),
+            prepared,
         )?
     };
     save(db, ctx, "instance", &id, &instance)?;
@@ -245,7 +268,12 @@ pub(super) fn resolver_addresses(attrs: &Value) -> Vec<&str> {
     addresses
 }
 
-pub(super) fn vendor(app: &App, db: &Connection, instance: &Value, attrs: &Value) -> Result<String, Error> {
+pub(super) fn vendor(
+    app: &App,
+    db: &Connection,
+    instance: &Value,
+    attrs: &Value,
+) -> Result<String, Error> {
     let host = if app.api_address.ip().is_loopback() || app.api_address.ip().is_unspecified() {
         text(attrs, "gateway")
             .parse()
@@ -376,12 +404,15 @@ fn plain(value: impl Into<String>) -> Response {
     ([("content-type", "text/plain")], value.into()).into_response()
 }
 
-pub(crate) fn request(
+pub(crate) async fn request(
     app: &App,
     method: &Method,
     uri: &Uri,
     headers: &HeaderMap,
 ) -> Option<Response> {
+    if let Some(response) = discovered::request(app, method, uri, headers).await {
+        return Some(response);
+    }
     let path = uri.path().strip_prefix("/__aws_mock/ec2/")?;
     let parts = path.splitn(4, '/').collect::<Vec<_>>();
     if parts.len() != 4 || parts[2] != "imds" {
@@ -401,21 +432,12 @@ pub(crate) fn request(
         let mut instance: Value = serde_json::from_str(&row.2)?;
         aws_mock::ec2_catalog::refresh_dns(&tx, &ctx, "instance", &mut instance)?;
         let mut attrs: Value = serde_json::from_str(&row.3)?;
-        if attrs["seedToken"] != parts[1] {
-            return Err(missing());
-        }
-        if !matches!(
-            text(&instance["instanceState"], "name"),
-            "running" | "pending"
-        ) || instance["metadataOptions"]["httpEndpoint"] != "enabled"
-        {
-            return Err(fail(StatusCode::FORBIDDEN, "Metadata endpoint is disabled"));
-        }
         let now = chrono::Utc::now().timestamp();
         let decoded = percent_encoding::percent_decode_str(parts[3])
             .decode_utf8()
             .map_err(|_| missing())?;
         let path = decoded.strip_prefix("latest/").ok_or_else(missing)?;
+        authorize(&instance, &attrs, parts[1], method, headers, path)?;
         let response = if path == "api/token" && *method == Method::PUT {
             if headers.contains_key("x-forwarded-for") {
                 return Err(fail(
@@ -452,34 +474,64 @@ pub(crate) fn request(
             );
             response
         } else {
-            if *method != Method::GET && *method != Method::HEAD {
-                return Err(fail(StatusCode::METHOD_NOT_ALLOWED, "Method not allowed"));
-            }
-            if let Some(token) = headers.get("x-aws-ec2-metadata-token") {
-                let token = token.to_str().map_err(|_| unauthorized())?;
-                if attrs["metadataTokens"][token]
-                    .as_i64()
-                    .is_none_or(|v| v <= now)
-                {
-                    return Err(unauthorized());
-                }
-            } else if instance["metadataOptions"]["httpTokens"] == "required" {
-                return Err(unauthorized());
-            }
             content(&tx, &ctx, &instance, &mut attrs, path)?
         };
         tx.execute("UPDATE ec2_resources SET attributes=?4 WHERE account=?1 AND region=?2 AND kind='instance' AND id=?3",params![ctx.account,ctx.region,parts[0],attrs.to_string()])?;
         tx.commit()?;
         Ok(response)
     })();
+    Some(response(result, method))
+}
+fn response(result: Result<Response, Error>, method: &Method) -> Response {
     let mut response = result.unwrap_or_else(|e| {
         (e.status, [("content-type", "text/plain")], e.message).into_response()
     });
+    response
+        .headers_mut()
+        .insert("cache-control", "no-store".parse().expect("header"));
     if *method == Method::HEAD {
         *response.body_mut() = axum::body::Body::empty();
     }
-    Some(response)
+    response
 }
+fn authorize(
+    instance: &Value,
+    attrs: &Value,
+    seed: &str,
+    method: &Method,
+    headers: &HeaderMap,
+    path: &str,
+) -> Result<(), Error> {
+    if attrs["seedToken"] != seed {
+        return Err(missing());
+    }
+    if !matches!(
+        text(&instance["instanceState"], "name"),
+        "running" | "pending"
+    ) || instance["metadataOptions"]["httpEndpoint"] != "enabled"
+    {
+        return Err(fail(StatusCode::FORBIDDEN, "Metadata endpoint is disabled"));
+    }
+    if path == "api/token" && *method == Method::PUT {
+        return Ok(());
+    }
+    if *method != Method::GET && *method != Method::HEAD {
+        return Err(fail(StatusCode::METHOD_NOT_ALLOWED, "Method not allowed"));
+    }
+    if let Some(token) = headers.get("x-aws-ec2-metadata-token") {
+        let token = token.to_str().map_err(|_| unauthorized())?;
+        if attrs["metadataTokens"][token]
+            .as_i64()
+            .is_none_or(|v| v <= chrono::Utc::now().timestamp())
+        {
+            return Err(unauthorized());
+        }
+    } else if instance["metadataOptions"]["httpTokens"] == "required" {
+        return Err(unauthorized());
+    }
+    Ok(())
+}
+
 fn content(
     db: &Connection,
     ctx: &Context,

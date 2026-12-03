@@ -1188,6 +1188,7 @@ impl Store {
                 attributes TEXT NOT NULL DEFAULT '{}',
                 PRIMARY KEY(account, region, kind, id)
             );
+            CREATE TABLE IF NOT EXISTS ec2_profile_credentials(token TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,instance TEXT NOT NULL,source TEXT NOT NULL,request TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS ec2_elbv2_networks(account TEXT NOT NULL,region TEXT NOT NULL,token TEXT NOT NULL,owner TEXT NOT NULL,request TEXT NOT NULL,response TEXT NOT NULL,released INTEGER NOT NULL,PRIMARY KEY(account,region,token));
             CREATE TABLE IF NOT EXISTS ec2_gateway_networks(account TEXT NOT NULL,region TEXT NOT NULL,owner TEXT NOT NULL,request TEXT NOT NULL,response TEXT NOT NULL,released INTEGER NOT NULL,PRIMARY KEY(account,region,owner));
             CREATE TABLE IF NOT EXISTS ec2_ecs_networks(account TEXT NOT NULL,region TEXT NOT NULL,task TEXT NOT NULL,request TEXT NOT NULL,response TEXT NOT NULL,released INTEGER NOT NULL,PRIMARY KEY(account,region,task));

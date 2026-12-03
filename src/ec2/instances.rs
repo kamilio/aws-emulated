@@ -98,7 +98,9 @@ impl Instances {
         if current.exists() {
             current
         } else {
-            self.root.with_extension("ec2-logs").join(format!("{id}.log"))
+            self.root
+                .with_extension("ec2-logs")
+                .join(format!("{id}.log"))
         }
     }
 
@@ -551,6 +553,11 @@ pub async fn handle(
         action if snapshots::handles(action) => snapshots::handle(app, ctx, action, input).await,
         action if volumes::handles(action) => volumes::handle(app, ctx, action, input).await,
         "RunInstances" => run(app, ctx, input).await,
+        "AssociateIamInstanceProfile"
+        | "ReplaceIamInstanceProfileAssociation"
+        | "DisassociateIamInstanceProfile" => {
+            super::metadata::control_discovered(app, ctx, action, input).await
+        }
         "ModifyInstanceAttribute"
         | "ModifyInstanceCpuOptions"
         | "ModifyInstanceCreditSpecification"
@@ -655,6 +662,7 @@ async fn run(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<Value, Erro
         .decode(input["UserData"].as_str().unwrap_or_default())
         .map_err(|_| invalid("Invalid base64 user data"))?;
     let user_data = String::from_utf8(user_data).map_err(|_| invalid("User data must be UTF-8"))?;
+    let profile = super::metadata::prepare(app, ctx, input, None).await?;
     let (instance, attrs) = {
         let mut db = app.store.lock()?;
         let tx = db.transaction()?;
@@ -854,7 +862,7 @@ async fn run(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<Value, Erro
         instance["metadataOptions"] =
             super::metadata::options(&Value::Null, input, "MetadataOptions.")?;
         super::metadata::validate_tags(&instance)?;
-        super::metadata::attach(&tx, ctx, &mut instance, input)?;
+        super::metadata::attach(&tx, ctx, &mut instance, input, profile.as_ref())?;
         if public || elastic.is_some() {
             instance["ipAddress"] = json!(local_address);
             aws_mock::ec2_catalog::refresh_dns(&tx, ctx, "instance", &mut instance)?;
@@ -1035,6 +1043,16 @@ async fn transition(
             return Err(Error::unsupported("EKS worker runtime is not enabled"));
         }
         if attrs["runtime"] == "eks"
+            && !cfg!(feature = "eks")
+            && !aws_mock::ec2_catalog::eks_compute::owns(
+                &*app.store.lock()?,
+                ctx,
+                text(instance, "instanceId"),
+            )?
+        {
+            return Err(Error::unsupported("EKS worker runtime is not enabled"));
+        }
+        if attrs["runtime"] == "eks"
             && matches!(action, "StartInstances" | "StopInstances")
             && matches!(
                 instance["instanceState"]["name"].as_str(),
@@ -1159,6 +1177,7 @@ async fn transition(
                 if terminating {
                     finish_termination(app, &tx, ctx, id, &mut instance)?;
                 } else {
+                    super::metadata::retire(&tx, ctx, id)?;
                     instance["instanceState"] = state(80, "stopped");
                     save(&tx, ctx, "instance", id, &instance)?;
                 }
@@ -1305,7 +1324,7 @@ fn read_or_modify(app: &App, ctx: &Context, action: &str, input: &Value) -> Resu
     let tx = db.transaction()?;
     let result = match action {
         action if super::metadata::handles(action) => {
-            super::metadata::control(&tx, ctx, action, input)?
+            super::metadata::control(&tx, ctx, action, input, None)?
         }
         "MonitorInstances" | "UnmonitorInstances" => {
             if !values(input, "MetricCategoryId").is_empty() {
@@ -2042,8 +2061,11 @@ pub async fn restore(app: &Arc<App>) -> Result<(), Error> {
             }
             "stopping" => {
                 instance["instanceState"] = state(80, "stopped");
-                let db = app.store.lock()?;
+                let mut connection = app.store.lock()?;
+                let db = connection.transaction()?;
+                super::metadata::retire(&db, &ctx, &id)?;
                 save(&db, &ctx, "instance", &id, &instance)?;
+                db.commit()?;
             }
             "shutting-down" => {
                 transition(
@@ -2158,7 +2180,8 @@ pub async fn monitor(app: Weak<App>) {
         };
         for (id, status) in exited {
             let result = (|| -> Result<(), Error> {
-                let db = app.store.lock()?;
+                let mut connection = app.store.lock()?;
+                let db = connection.transaction()?;
                 let value:Option<(String,String,String)>=db.query_row("SELECT account,region,document FROM ec2_resources WHERE kind='instance' AND id=?1",[&id],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?))).optional()?;
                 let Some((account, region, document)) = value else {
                     return Ok(());
@@ -2167,20 +2190,17 @@ pub async fn monitor(app: Weak<App>) {
                 if instance["instanceState"]["name"] == "running" {
                     instance["instanceState"] = state(80, "stopped");
                     instance["stateReason"] = json!({"code":if status.success(){"Client.InstanceInitiatedShutdown"}else{"Client.InternalError"},"message":format!("QEMU exited: {status}")});
-                    save(
-                        &db,
-                        &Context {
-                            identity: None,
-                            access_key: String::new(),
-                            account,
-                            region,
-                            endpoint: app.endpoint.clone(),
-                        },
-                        "instance",
-                        &id,
-                        &instance,
-                    )?;
+                    let ctx = Context {
+                        identity: None,
+                        access_key: String::new(),
+                        account,
+                        region,
+                        endpoint: app.endpoint.clone(),
+                    };
+                    super::metadata::retire(&db, &ctx, &id)?;
+                    save(&db, &ctx, "instance", &id, &instance)?;
                 }
+                db.commit()?;
                 Ok(())
             })();
             if let Err(error) = result {
@@ -2190,6 +2210,10 @@ pub async fn monitor(app: Weak<App>) {
         #[cfg(any(feature = "logs", feature = "discovery"))]
         if let Err(error) = logging::tick(&app) {
             tracing::warn!(%error, "EC2 console log delivery will retry");
+        }
+        drop(_operation);
+        if let Err(error) = super::metadata::cleanup(&app).await {
+            tracing::warn!(%error,"EC2 credential cleanup will retry");
         }
     }
 }

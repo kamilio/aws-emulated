@@ -12,6 +12,7 @@ import requests
 from botocore.exceptions import ClientError
 from test_instances import AMI, vm_tools, ec2_client
 from test_sns import client
+from test_discovered_logs import services
 
 APP = '''import json, os, sys, urllib.request, urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -68,10 +69,18 @@ def error(code,method,**kwargs):
     assert caught.value.response['Error']['Code']==code,caught.value
 
 
-def test_guest_imdsv2_sdk_credentials_live_profiles_and_restart(emulator,vm_tools):
+@pytest.mark.parametrize('independent',[False,True],ids=['combined','independent'])
+def test_guest_imdsv2_sdk_credentials_live_profiles_and_restart(emulator,vm_tools,services,tmp_path,independent):
     qemu,qemu_img,image=vm_tools
-    process,endpoint,database=emulator('--qemu',qemu,'--qemu-img',qemu_img,'--ec2-image',f'{AMI}={image}')
-    ec2,iam,s3=ec2_client(endpoint),client(endpoint,'iam'),client(endpoint,'s3')
+    binary=os.environ.get('AWS_MOCK_EC2_CREDENTIALS_BINARY') if independent else None
+    if independent and not binary:pytest.skip('Set AWS_MOCK_EC2_CREDENTIALS_BINARY to cli,ec2')
+    arguments=('--qemu',qemu,'--qemu-img',qemu_img,'--ec2-image',f'{AMI}={image}')
+    if independent:
+        _,ie,_=services('iam');_,se,issuer_database=services('sts');_,s3e,_=services('s3')
+        arguments+=('--service-endpoints',str(tmp_path/'endpoints.json'))
+    process,endpoint,database=emulator(*arguments,executable=binary)
+    if not independent:ie=se=s3e=endpoint;issuer_database=database
+    ec2,iam,s3=ec2_client(endpoint),client(ie,'iam'),client(s3e,'s3')
     first,role=profile(iam,'first-instance-role');second,_=profile(iam,'second-instance-role')
     denied,_=profile(iam,'denied-instance-role',service='lambda.amazonaws.com')
     s3.create_bucket(Bucket='guest-sdk');s3.put_object(Bucket='guest-sdk',Key='sdk.zip',Body=sdk_archive())
@@ -80,7 +89,8 @@ def test_guest_imdsv2_sdk_credentials_live_profiles_and_restart(emulator,vm_tool
     ec2.modify_subnet_attribute(SubnetId=subnet,MapPublicIpOnLaunch={'Value':True})
     group=ec2.create_security_group(GroupName='metadata-guest',Description='Guest test application',VpcId=vpc)['GroupId']
     ec2.authorize_security_group_ingress(GroupId=group,IpPermissions=[{'IpProtocol':'tcp','FromPort':8080,'ToPort':8080,'IpRanges':[{'CidrIp':'127.0.0.0/8'}]}])
-    guest_endpoint='http://10.93.0.1:'+str(urlsplit(endpoint).port)
+    guest_endpoint='http://10.93.0.1:'+str(urlsplit(se).port)
+    sdk_endpoint='http://10.93.0.1:'+str(urlsplit(s3e).port)
     application='ENDPOINT='+repr(guest_endpoint)+'\n'+APP
     script='''#!/bin/sh
 set -eu
@@ -105,7 +115,7 @@ WantedBy=multi-user.target
 UNIT
 systemctl daemon-reload
 systemctl enable --now app.service
-'''.replace('SDK_URL',repr(guest_endpoint+'/guest-sdk/sdk.zip')).replace('APPLICATION_SOURCE',application)
+'''.replace('SDK_URL',repr(sdk_endpoint+'/guest-sdk/sdk.zip')).replace('APPLICATION_SOURCE',application)
     instance=ec2.run_instances(ImageId=AMI,MinCount=1,MaxCount=1,InstanceType='t3.micro',SubnetId=subnet,SecurityGroupIds=[group],UserData=script,IamInstanceProfile={'Arn':first['Arn']},MetadataOptions={'HttpTokens':'required','InstanceMetadataTags':'enabled'},TagSpecifications=[{'ResourceType':'instance','Tags':[{'Key':'Name','Value':'local-guest'},{'Key':'plus+tag','Value':'value'}]}])['Instances'][0]
     iid=instance['InstanceId'];base='http://'+instance['PublicIpAddress']+':8080'
     session=requests.Session();session.trust_env=False
@@ -163,12 +173,12 @@ systemctl enable --now app.service
         ec2.modify_instance_metadata_options(InstanceId=iid,HttpEndpoint='enabled',HttpTokens='optional',HttpPutResponseHopLimit=2)
         assert metadata()['body']==iid
         assert session.get(base+'/sync',timeout=10).json()['synced']
-        process.kill();process.wait(timeout=10);emulator();ready()
+        process.kill();process.wait(timeout=10);emulator(executable=binary);ready()
         assert session.get(base+'/sdk',timeout=10).json()['Arn'].endswith('/first-instance-role/'+iid)
         fresh=token();headers={'X-aws-ec2-metadata-token':fresh}
         before=json.loads(metadata(role_path+'first-instance-role',headers=headers)['body'])
         # Force the server-side refresh window without waiting for six hours.
-        with sqlite3.connect(database) as db:
+        with sqlite3.connect(issuer_database) as db:
             db.execute("UPDATE local_credentials SET document=json_set(document,'$.Expiration',?) WHERE id=?",(int(time.time())+100,before['AccessKeyId']))
         after=json.loads(metadata(role_path+'first-instance-role',headers=headers)['body'])
         assert after['AccessKeyId']!=before['AccessKeyId']

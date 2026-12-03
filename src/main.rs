@@ -1540,7 +1540,7 @@ async fn dispatch(
         return response;
     }
     #[cfg(feature = "ec2")]
-    if let Some(response) = ec2::metadata_request(&app, &method, &uri, &headers) {
+    if let Some(response) = ec2::metadata_request(&app, &method, &uri, &headers).await {
         return response;
     }
     #[cfg(feature = "ec2")]
