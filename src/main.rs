@@ -401,6 +401,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if let Err(error) = app.databases.copy_pending(&app.store).await {
                     tracing::warn!(%error, "RDS snapshot copy reconciliation failed");
                 }
+                if let Err(error) = app.databases.reconcile_roles(&app.store, app.services.as_ref()).await {
+                    tracing::warn!(%error, "RDS service-linked role reconciliation will retry");
+                }
                 if let Err(error) = app.databases.reconcile_credentials(&app.store, app.services.as_ref()).await {
                     tracing::warn!(%error, "RDS remote credential reconciliation will retry");
                 }
@@ -1967,6 +1970,8 @@ async fn dispatch(
         "AwsEmulatedEks" if request.action == "GetSigningKeys" => aws_mock::eks::signing_keys(&app.store, &request.input),
         #[cfg(feature = "iam")]
         "AwsEmulatedIam" if matches!(request.action.as_str(), "AcquireListenerCertificates" | "GetListenerCertificates" | "GetListenerCertificateNames" | "ReleaseListenerCertificates") => aws_mock::iam::listener_certificates::handle(&app.store, &context, &request.action, &request.input),
+        #[cfg(feature = "iam")]
+        "AwsEmulatedIam" if matches!(request.action.as_str(), "AcquireRdsServiceRole" | "ReleaseRdsServiceRole") => aws_mock::iam::rds_roles::handle(&app.store, &context, &request.action, &request.input),
         #[cfg(feature = "iam")]
         "AwsEmulatedIam" if matches!(request.action.as_str(), "AcquireEksNodeRole" | "ReleaseEksNodeRole") => aws_mock::iam::eks_node_roles::handle(&app.store, &context, &request.action, &request.input),
         #[cfg(feature = "iam")]

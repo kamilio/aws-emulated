@@ -18,6 +18,8 @@ use tokio::{
 mod credentials;
 #[cfg(feature = "discovery")]
 mod remote_credentials;
+#[cfg(feature = "discovery")]
+mod role;
 
 mod logging;
 mod pglite;
@@ -720,6 +722,10 @@ pub async fn dispatch_discovered(
                 && remote_credentials::selected(&*store.lock()?, services)?;
             #[cfg(not(feature = "discovery"))]
             let remote = false;
+            #[cfg(feature = "discovery")]
+            let remote_role = role::selected(&*store.lock()?, services)?;
+            #[cfg(not(feature = "discovery"))]
+            let remote_role = false;
             #[cfg_attr(not(feature = "discovery"), allow(unused_mut))]
             let (mut document, mut sql) = {
                 let mut db = store.lock()?;
@@ -729,7 +735,7 @@ pub async fn dispatch_discovered(
                 } else {
                     None
                 };
-                let result = create(
+                let mut document = create(
                     &tx,
                     databases,
                     ctx,
@@ -743,25 +749,38 @@ pub async fn dispatch_discovered(
                     tx.execute(
                         "INSERT INTO rds_credentials(token,account,region) VALUES(?1,?2,?3)",
                         params![
-                            required(&result.0["Local"], "SecretToken")?,
+                            required(&document["Local"], "SecretToken")?,
                             ctx.account,
                             ctx.region
                         ],
                     )?;
-                } else {
+                }
+                #[cfg(feature = "discovery")]
+                if remote_role {
+                    role::prepare(&tx, ctx, &mut document)?;
+                }
+                let sql = if !remote && !remote_role {
+                    let sql = bootstrap(&tx, databases, ctx, input, &mut document)?;
                     save(
                         &tx,
                         ctx,
                         "db",
-                        required(&result.0, "DBInstanceIdentifier")?,
-                        &result.0,
+                        required(&document, "DBInstanceIdentifier")?,
+                        &document,
                     )?;
                     #[cfg(feature = "iam")]
                     crate::iam::ensure_service_linked_role(&tx, ctx, "rds.amazonaws.com", None)?;
-                }
+                    sql
+                } else {
+                    String::new()
+                };
                 tx.commit()?;
-                result
+                (document, sql)
             };
+            #[cfg(feature = "discovery")]
+            if remote_role {
+                role::acquire(ctx, &mut document, services).await?;
+            }
             #[cfg(feature = "discovery")]
             if remote {
                 let password = remote_credentials::acquire(
@@ -778,14 +797,28 @@ pub async fn dispatch_discovered(
                         &password,
                     );
                 }
+            }
+            #[cfg(feature = "discovery")]
+            if remote || remote_role {
                 let mut db = store.lock()?;
                 let tx = db.transaction()?;
                 network::recheck(&tx, ctx, prepared.as_ref())?;
                 let name = required(&document, "DBInstanceIdentifier")?;
                 absent(&tx, ctx, "db", name)?;
-                save(&tx, ctx, "db", name, &document)?;
+                if !remote {
+                    sql = bootstrap(&tx, databases, ctx, input, &mut document)?;
+                }
+                save(
+                    &tx,
+                    ctx,
+                    "db",
+                    required(&document, "DBInstanceIdentifier")?,
+                    &document,
+                )?;
                 #[cfg(feature = "iam")]
-                crate::iam::ensure_service_linked_role(&tx, ctx, "rds.amazonaws.com", None)?;
+                if !remote_role {
+                    crate::iam::ensure_service_linked_role(&tx, ctx, "rds.amazonaws.com", None)?;
+                }
                 tx.commit()?;
             }
             if action == "RestoreDBInstanceFromDBSnapshot" {
@@ -1175,7 +1208,7 @@ fn create(
     snapshot: Option<&Value>,
     prepared: Option<&network::Prepared>,
     remote: bool,
-) -> Result<(Value, String), Error> {
+) -> Result<Value, Error> {
     network::recheck(db, ctx, prepared)?;
     let name = name(input, "DBInstanceIdentifier")?;
     if name.len() > 63 {
@@ -1303,6 +1336,9 @@ fn create(
         return Err(invalid(
             "MasterUserSecretKmsKeyId requires ManageMasterUserPassword=true",
         ));
+    }
+    if !managed && snapshot.is_none() {
+        master_password(input)?;
     }
     // PostgreSQL restore ignores DBName; all captured databases keep their names.
     let database = if let Some(snapshot) = snapshot {
@@ -1450,14 +1486,31 @@ fn create(
                 Err(error) => return Err(error),
             };
         }
-        if managed && !remote {
+    }
+    Ok(document)
+}
+
+// Keep local credential creation in the same transaction as instance admission.
+#[cfg_attr(not(all(feature = "secretsmanager", feature = "kms")), allow(unused_variables))]
+fn bootstrap(
+    db: &Connection,
+    runtime: &Databases,
+    ctx: &Context,
+    input: &Value,
+    document: &mut Value,
+) -> Result<String, Error> {
+    let username = required(document, "MasterUsername")?.to_owned();
+    let database = text(document, "DBName").unwrap_or("postgres").to_owned();
+    let managed = text(input, "ManageMasterUserPassword") == Some("true");
+    if document["Local"].get("RestoreSnapshotId").is_some() {
+        if managed {
             #[cfg(all(feature = "secretsmanager", feature = "kms"))]
             {
                 let (secret, pending) = crate::secretsmanager::prepare_rds_management(
                     db,
                     ctx,
-                    required(&document, "DbiResourceId")?,
-                    username,
+                    required(document, "DbiResourceId")?,
+                    &username,
                     text(input, "MasterUserSecretKmsKeyId"),
                 )?;
                 document["MasterUserSecret"] = secret;
@@ -1468,10 +1521,7 @@ fn create(
                 "RDS-managed credentials require the secretsmanager and kms features",
             ));
         }
-        return Ok((document, String::new()));
-    }
-    if remote {
-        return Ok((document, String::new()));
+        return Ok(String::new());
     }
     let password = if managed {
         #[cfg(all(feature = "secretsmanager", feature = "kms"))]
@@ -1479,8 +1529,8 @@ fn create(
             let (secret, password) = crate::secretsmanager::create_rds_secret(
                 db,
                 ctx,
-                required(&document, "DbiResourceId")?,
-                username,
+                required(document, "DbiResourceId")?,
+                &username,
                 text(input, "MasterUserSecretKmsKeyId"),
             )?;
             document["MasterUserSecret"] = secret;
@@ -1496,25 +1546,25 @@ fn create(
     // The application master is not a PostgreSQL superuser and cannot read host files.
     if runtime.pglite.is_some() {
         document["Local"]["Backend"] = json!("pglite");
-        document["Endpoint"]["Address"] = json!(runtime.directory(&document)?.join("socket"));
+        document["Endpoint"]["Address"] = json!(runtime.directory(document)?.join("socket"));
         document["Endpoint"]["Port"] = json!(0);
         let sql = format!(
             "DO $bootstrap$ BEGIN IF NOT EXISTS(SELECT FROM pg_roles WHERE rolname={user}) THEN CREATE ROLE {identifier} LOGIN CREATEDB CREATEROLE; END IF; END $bootstrap$; ALTER ROLE {identifier} PASSWORD {password};",
-            user = quote(username),
-            identifier = identifier(username),
+            user = quote(&username),
+            identifier = identifier(&username),
             password = quote(&password)
         );
-        return Ok((document, sql));
+        return Ok(sql);
     }
-    let sql = native_bootstrap(username, database, &password);
-    Ok((document, sql))
+    let sql = native_bootstrap(&username, &database, &password);
+    Ok(sql)
 }
 fn native_bootstrap(username: &str, database: &str, password: &str) -> String {
     format!(
         "SELECT format('CREATE ROLE %I LOGIN CREATEDB CREATEROLE', {user}) WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname={user})\n\\gexec\nALTER ROLE {identifier} PASSWORD {password};\nSELECT format('CREATE DATABASE %I OWNER %I', {database}, {user}) WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname={database})\n\\gexec\nALTER DATABASE {db_identifier} OWNER TO {identifier};\n",
         user = quote(username),
         identifier = identifier(username),
-        password = quote(&password),
+        password = quote(password),
         database = quote(database),
         db_identifier = identifier(database)
     )

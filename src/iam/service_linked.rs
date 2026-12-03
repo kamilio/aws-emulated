@@ -258,35 +258,47 @@ fn usage(db: &Connection, ctx: &Context, role: &Value) -> Result<Vec<Value>, Err
         [table],
         |r| r.get(0),
     )?;
-    if !exists {
-        return Ok(vec![]);
-    }
     let mut regions: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut statement = db.prepare(query)?;
-    for row in statement.query_map([&ctx.account], |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-    })? {
-        let (region, document) = row?;
-        if (Context {
-            region: region.clone(),
-            ..ctx.clone()
-        })
-        .partition()
-            != ctx.partition()
-        {
-            continue;
+    if role["ServiceLinkedRole"] == "rds.amazonaws.com" {
+        let mut statement=db.prepare("SELECT region,owner FROM iam_rds_roles WHERE partition=?1 AND account=?2 AND role_id=?3 AND released=0")?;
+        for row in statement.query_map(
+            params![ctx.partition(), ctx.account, required(role, "RoleId")?],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )? {
+            let (region, owner) = row?;
+            regions.entry(region).or_default().push(owner);
         }
-        let document: Value = serde_json::from_str(&document)?;
-        if table == "autoscaling_groups" && document["ServiceLinkedRoleARN"] != role["Arn"] {
-            continue;
+    }
+    if exists {
+        let mut statement = db.prepare(query)?;
+        for row in statement.query_map([&ctx.account], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })? {
+            let (region, document) = row?;
+            if (Context {
+                region: region.clone(),
+                ..ctx.clone()
+            })
+            .partition()
+                != ctx.partition()
+            {
+                continue;
+            }
+            let document: Value = serde_json::from_str(&document)?;
+            if table == "rds_resources" && document["Local"].get("ServiceRoleToken").is_some() {
+                continue;
+            }
+            if table == "autoscaling_groups" && document["ServiceLinkedRoleARN"] != role["Arn"] {
+                continue;
+            }
+            if table == "application_scaling_targets" && document["RoleARN"] != role["Arn"] {
+                continue;
+            }
+            regions
+                .entry(region)
+                .or_default()
+                .push(required(&document, field)?.into());
         }
-        if table == "application_scaling_targets" && document["RoleARN"] != role["Arn"] {
-            continue;
-        }
-        regions
-            .entry(region)
-            .or_default()
-            .push(required(&document, field)?.into());
     }
     Ok(regions
         .into_iter()
