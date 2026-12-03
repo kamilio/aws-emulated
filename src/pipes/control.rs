@@ -61,17 +61,21 @@ fn validate(ctx: &Context, v: &Value) -> Result<(), Error> {
         return Err(invalid("Description must be text of at most 512 bytes"));
     }
     let source = service(ctx, required(v, "Source")?)?;
-    if !matches!(source, "sqs" | "kinesis" | "dynamodb") {
+    if !matches!(source, "sqs" | "kinesis" | "dynamodb" | "kafka") {
         return Err(invalid("Unsupported pipe source"));
     }
     let source_kind = match source {
         "kinesis" => "KinesisStreamParameters",
         "dynamodb" => "DynamoDBStreamParameters",
+        "kafka" => "ManagedStreamingKafkaParameters",
         _ => "SqsQueueParameters",
     };
+    if source == "kafka" && !v["SourceParameters"][source_kind].is_object() {
+        return Err(invalid("ManagedStreamingKafkaParameters is required"));
+    }
     let target = service(ctx, required(v, "Target")?)?;
-    if target == "dynamodb" {
-        return Err(invalid("DynamoDB Streams is a source, not a target"));
+    if matches!(target, "dynamodb" | "kafka") {
+        return Err(invalid("Unsupported pipe target"));
     }
     if v["Source"] == v["Target"] {
         return Err(invalid("Source and target must differ"));
@@ -81,6 +85,38 @@ fn validate(ctx: &Context, v: &Value) -> Result<(), Error> {
         if let Some(q) = p.get(source_kind) {
             if source == "sqs" {
                 fields(q, &["BatchSize", "MaximumBatchingWindowInSeconds"])?;
+            } else if source == "kafka" {
+                fields(
+                    q,
+                    &[
+                        "TopicName",
+                        "ConsumerGroupID",
+                        "StartingPosition",
+                        "BatchSize",
+                        "MaximumBatchingWindowInSeconds",
+                    ],
+                )?;
+                let topic = required(q, "TopicName")?;
+                if topic.len() > 249
+                    || matches!(topic, "." | "..")
+                    || !topic
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+                {
+                    return Err(invalid("Invalid Kafka topic"));
+                }
+                if q.get("ConsumerGroupID").is_some_and(|v| {
+                    v.as_str().is_none_or(|s| {
+                        s.is_empty() || s.len() > 200 || s.chars().any(char::is_control)
+                    })
+                }) {
+                    return Err(invalid("Invalid Kafka consumer group"));
+                }
+                if q.get("StartingPosition")
+                    .is_some_and(|v| v != "LATEST" && v != "TRIM_HORIZON")
+                {
+                    return Err(invalid("Invalid Kafka starting position"));
+                }
             } else {
                 fields(
                     q,
@@ -540,6 +576,15 @@ pub(super) fn dispatch(
             if service(ctx, required(&v, "Source")?)? != "sqs" {
                 db.execute("INSERT OR IGNORE INTO pipe_batches(id,pipe,account,region,document) VALUES(?1,?2,?3,?4,?5)",params![uuid::Uuid::new_v4().to_string(),id,ctx.account,ctx.region,json!({"config":v,"bindings":old_bindings,"release":true,"retry_at":0}).to_string()])?;
             }
+            if service(ctx, required(&v, "Source")?)? == "kafka" {
+                let mut q=db.prepare("SELECT shard,json_extract(document,'$.after') FROM pipe_stream_shards WHERE pipe=?1")?;
+                let positions = q
+                    .query_map([&id], |r| {
+                        Ok(json!({"ShardId":r.get::<_,String>(0)?,"After":r.get::<_,i64>(1)?}))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+                db.execute("UPDATE pipe_batches SET document=json_set(document,'$.positions',json(?2)) WHERE pipe=?1",params![id,json!(positions).to_string()])?;
+            }
             db.execute("UPDATE pipe_batches SET document=json_set(document,'$.release',json('true')) WHERE pipe=?1",[&id])?;
             db.execute("DELETE FROM pipes WHERE id=?1", [id])?;
             v["CurrentState"] = json!("DELETING");
@@ -578,13 +623,20 @@ pub(super) fn dispatch(
     {
         let key = if v["Source"].as_str().unwrap().contains(":kinesis:") {
             "KinesisStreamParameters"
+        } else if v["Source"].as_str().unwrap().contains(":kafka:") {
+            "ManagedStreamingKafkaParameters"
         } else {
             "DynamoDBStreamParameters"
         };
         if v["SourceParameters"].get(key).is_none() {
             v["SourceParameters"][key] = json!({});
         }
-        for field in ["StartingPosition", "StartingPositionTimestamp"] {
+        let immutable: &[&str] = if key == "ManagedStreamingKafkaParameters" {
+            &["StartingPosition", "TopicName", "ConsumerGroupID"]
+        } else {
+            &["StartingPosition", "StartingPositionTimestamp"]
+        };
+        for &field in immutable {
             if input["SourceParameters"][key].get(field).is_some() {
                 return Err(invalid("Starting position cannot be updated"));
             }

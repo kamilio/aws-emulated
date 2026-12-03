@@ -20,7 +20,9 @@ fn decoded(value: Value, key: &str, container: &Value) -> Value {
     if !matches!(key, "body" | "data" | "key" | "value") {
         return value;
     }
-    let text = if key == "data" && container["eventSource"] == "aws:kinesis" {
+    let text = if (key == "data" && container["eventSource"] == "aws:kinesis")
+        || (matches!(key, "key" | "value") && container["eventSource"] == "aws:kafka")
+    {
         STANDARD
             .decode(text)
             .ok()
@@ -149,40 +151,47 @@ pub(super) fn matches(config: &Value, event: &Value) -> Result<bool, Error> {
         return Ok(true);
     };
     let mut event = event.clone();
-    let field = if event["eventSource"] == "aws:kinesis" {
-        "data"
-    } else {
-        "body"
+    let fields: &[&str] = match event["eventSource"].as_str() {
+        Some("aws:kafka") => &["key", "value"],
+        Some("aws:kinesis") => &["data"],
+        _ => &["body"],
     };
-    let body = decoded(event[field].clone(), field, &event);
-    let parsed = event["eventSource"] == "aws:dynamodb" || body.is_object() || body.is_array();
-    if event.get(field).is_some() {
-        event[field] = body;
+    let mut parsed = Vec::new();
+    for &field in fields {
+        let value = decoded(event[field].clone(), field, &event);
+        parsed.push((
+            field,
+            event["eventSource"] == "aws:dynamodb" || value.is_object() || value.is_array(),
+        ));
+        if event.get(field).is_some() {
+            event[field] = value;
+        }
     }
     for filter in filters {
         let pattern = crate::event_pattern::parse(required(filter, "Pattern")?)?;
-        if match_pattern(&pattern, &event, parsed, field) {
+        if match_pattern(&pattern, &event, &parsed) {
             return Ok(true);
         }
     }
     Ok(false)
 }
-fn match_pattern(pattern: &Value, event: &Value, parsed: bool, field: &str) -> bool {
-    if !parsed {
-        if pattern.as_object().unwrap().iter().any(|(k, v)| {
-            k.strip_prefix(field).is_some_and(|s| s.starts_with('.'))
-                || (k == field && v.is_object())
-        }) {
-            return false;
-        }
-        if let Some(branches) = pattern["$or"].as_array() {
-            let mut rest = pattern.clone();
-            rest.as_object_mut().unwrap().remove("$or");
-            return crate::event_pattern::matches(&rest, event)
-                && branches
-                    .iter()
-                    .any(|b| match_pattern(b, event, false, field));
-        }
+fn match_pattern(pattern: &Value, event: &Value, parsed: &[(&str, bool)]) -> bool {
+    if pattern.as_object().unwrap().iter().any(|(key, value)| {
+        parsed.iter().any(|(field, valid)| {
+            !valid
+                && (key.strip_prefix(field).is_some_and(|s| s.starts_with('.'))
+                    || (key == field && value.is_object()))
+        })
+    }) {
+        return false;
+    }
+    if let Some(branches) = pattern["$or"].as_array() {
+        let mut rest = pattern.clone();
+        rest.as_object_mut().unwrap().remove("$or");
+        return crate::event_pattern::matches(&rest, event)
+            && branches
+                .iter()
+                .any(|branch| match_pattern(branch, event, parsed));
     }
     crate::event_pattern::matches(pattern, event)
 }

@@ -48,6 +48,27 @@ fn add_shards(db: &Connection, b: &Batch, metadata: &Value, initial: bool) -> Re
     Ok(())
 }
 async fn cleanup(store: &Store, client: &Client<'_>, b: &Batch) -> Result<(), Error> {
+    if b.document["config"]["Source"]
+        .as_str()
+        .is_some_and(|s| s.contains(":kafka:"))
+    {
+        let saved: Option<String> = store
+            .lock()?
+            .query_row(
+                "SELECT document FROM pipe_batches WHERE id=?1",
+                [&b.id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(saved) = saved {
+            let saved: Value = serde_json::from_str(&saved)?;
+            for position in saved["positions"].as_array().into_iter().flatten() {
+                client
+                    .stream(b, "CommitPipeSource", position.clone())
+                    .await?;
+            }
+        }
+    }
     client.stream(b, "ReleasePipeSource", json!({})).await?;
     remove(store, b)
 }
@@ -83,6 +104,12 @@ pub(super) async fn run(store: &Store, client: &Client<'_>, b: &mut Batch) -> Re
     };
     b.document["config"] = serde_json::from_str(&config)?;
     b.document["bindings"] = serde_json::from_str(&bindings)?;
+    if b.document["config"]["Source"]
+        .as_str()
+        .is_some_and(|s| s.contains(":kafka:"))
+    {
+        acknowledge(store, client, b).await?;
+    }
     if !active(store, b)? {
         return retire(store, client, b).await;
     }
@@ -119,7 +146,14 @@ pub(super) async fn run(store: &Store, client: &Client<'_>, b: &mut Batch) -> Re
         let mut db = store.lock()?;
         let tx = db.transaction()?;
         if exists(&tx, b)? {
-            add_shards(&tx, b, &metadata, false)?;
+            add_shards(
+                &tx,
+                b,
+                &metadata,
+                b.document["config"]["Source"]
+                    .as_str()
+                    .is_some_and(|s| s.contains(":kafka:")),
+            )?;
         }
         let rows = {
             let mut q=tx.prepare("SELECT shard,document FROM pipe_stream_shards WHERE pipe=?1 AND json_extract(document,'$.finished')=0 ORDER BY shard")?;
@@ -166,7 +200,29 @@ pub(super) async fn run(store: &Store, client: &Client<'_>, b: &mut Batch) -> Re
     if let Some(error) = failure {
         return Err(error);
     }
+    if b.document["config"]["Source"]
+        .as_str()
+        .is_some_and(|s| s.contains(":kafka:"))
+    {
+        acknowledge(store, client, b).await?;
+    }
     retire(store, client, b).await
+}
+async fn acknowledge(store: &Store, client: &Client<'_>, b: &Batch) -> Result<(), Error> {
+    let positions = {
+        let db = store.lock()?;
+        let mut q = db.prepare(
+            "SELECT shard,json_extract(document,'$.after') FROM pipe_stream_shards WHERE pipe=?1",
+        )?;
+        q.query_map([&b.pipe], |r| {
+            Ok(json!({"ShardId":r.get::<_,String>(0)?,"After":r.get::<_,i64>(1)?}))
+        })?
+        .collect::<Result<Vec<_>, _>>()?
+    };
+    for position in positions {
+        client.stream(b, "CommitPipeSource", position).await?;
+    }
+    Ok(())
 }
 fn event(record: &Value, config: &Value) -> Value {
     let mut event = record["Record"].clone();
@@ -229,6 +285,9 @@ async fn shard_tick(
             .ok_or_else(|| Error::internal("Invalid record sequence"))?;
         let value = event(record, &config);
         let size = value.to_string().len() + 1;
+        if selected.is_empty() && size + 14 > 6 * 1024 * 1024 {
+            return Err(invalid("Stream record exceeds the 6 MiB Pipes event limit"));
+        }
         if !selected.is_empty() && bytes + size > 6 * 1024 * 1024 {
             full = true;
             break;
@@ -249,6 +308,12 @@ async fn shard_tick(
         {
             bytes += size;
             selected.push((seq, record["Arrival"].as_f64().unwrap_or_else(now), value));
+        }
+    }
+    if !full {
+        if let Some(scanned) = result["ScannedThrough"].as_i64() {
+            doc["pending"]["through"] =
+                json!(doc["pending"]["through"].as_i64().unwrap().max(scanned));
         }
     }
     if selected.is_empty() {

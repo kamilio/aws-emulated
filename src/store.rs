@@ -5,6 +5,8 @@ use std::{
 };
 
 pub struct Store {
+    #[cfg(feature = "msk")]
+    pub(crate) msk_pipe_inflight: Mutex<std::collections::HashSet<String>>,
     #[cfg(feature = "pipes")]
     pub(crate) pipes_inflight: Mutex<std::collections::HashSet<String>>,
     #[cfg(all(feature = "eks", feature = "discovery"))]
@@ -42,6 +44,8 @@ impl Store {
         connection.pragma_update(None, "journal_mode", "WAL")?;
         connection.pragma_update(None, "foreign_keys", true)?;
         connection.busy_timeout(std::time::Duration::from_secs(5))?;
+        #[cfg(feature = "msk")]
+        connection.execute_batch("CREATE TABLE IF NOT EXISTS msk_pipe_sources(reader TEXT PRIMARY KEY, account TEXT NOT NULL, region TEXT NOT NULL, arn TEXT NOT NULL, request TEXT NOT NULL, document TEXT);")?;
         #[cfg(feature = "pipes")]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS pipes(
             id TEXT NOT NULL UNIQUE,account TEXT NOT NULL,region TEXT NOT NULL,name TEXT NOT NULL,
@@ -1828,6 +1832,8 @@ impl Store {
         Ok(Self {
             #[cfg(feature = "pipes")]
             pipes_inflight: Mutex::new(std::collections::HashSet::new()),
+            #[cfg(feature = "msk")]
+            msk_pipe_inflight: Mutex::new(std::collections::HashSet::new()),
             #[cfg(all(feature = "eks", feature = "discovery"))]
             eks_networks: tokio::sync::Mutex::new(()),
             #[cfg(all(feature = "eks", feature = "discovery"))]

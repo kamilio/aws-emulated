@@ -70,6 +70,8 @@ impl Client<'_> {
             .timeout(Duration::from_secs(
                 if target == "AWSStepFunctions.StartSyncExecution" {
                     310
+                } else if target.starts_with("AwsEmulatedKafka.") {
+                    60
                 } else {
                     5
                 },
@@ -103,7 +105,29 @@ impl Client<'_> {
         if let Some(identity) = b.document["bindings"].get("SourceIdentity") {
             input["Source"] = identity.clone();
         }
-        let prefix = if required(&b.document["config"], "Source")?.contains(":dynamodb:") {
+        let kafka = required(&b.document["config"], "Source")?.contains(":kafka:");
+        let action = if kafka {
+            let p = source_parameters(&b.document["config"]);
+            input["TopicName"] = p["TopicName"].clone();
+            input["ConsumerGroupID"] = p
+                .get("ConsumerGroupID")
+                .cloned()
+                .unwrap_or_else(|| json!(format!("aws-emulated-pipes-{}", b.pipe)));
+            input["StartingPosition"] = p
+                .get("StartingPosition")
+                .cloned()
+                .unwrap_or(json!("LATEST"));
+            match action {
+                "GetLambdaSource" => "DescribePipeSource",
+                "ReadLambdaSource" => "ReadPipeSource",
+                other => other,
+            }
+        } else {
+            action
+        };
+        let prefix = if kafka {
+            "AwsEmulatedKafka"
+        } else if required(&b.document["config"], "Source")?.contains(":dynamodb:") {
             "AwsEmulatedDynamoDb"
         } else {
             "AwsEmulatedKinesis"

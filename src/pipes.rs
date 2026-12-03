@@ -52,6 +52,7 @@ fn local(service: &str) -> bool {
         "events" => cfg!(feature = "eventbridge"),
         "kinesis" => cfg!(feature = "kinesis"),
         "dynamodb" => cfg!(feature = "dynamodb"),
+        "kafka" => cfg!(feature = "msk"),
         "states" => cfg!(feature = "stepfunctions"),
         _ => false,
     }
@@ -75,6 +76,11 @@ fn service<'a>(ctx: &Context, arn: &'a str) -> Result<&'a str, Error> {
         "states" => p[5].starts_with("stateMachine:"),
         "events" => p[5].starts_with("event-bus/"),
         "kinesis" => p[5].starts_with("stream/") && !p[5][7..].contains('/'),
+        "kafka" => {
+            p[5].starts_with("cluster/")
+                && p[5].split('/').count() == 3
+                && p[5].split('/').all(|s| !s.is_empty())
+        }
         "dynamodb" => {
             p[5].starts_with("table/")
                 && p[5].split('/').count() == 4
@@ -178,6 +184,7 @@ fn source_parameters(v: &Value) -> &Value {
     let key = match v["Source"].as_str().unwrap_or_default().split(':').nth(2) {
         Some("kinesis") => "KinesisStreamParameters",
         Some("dynamodb") => "DynamoDBStreamParameters",
+        Some("kafka") => "ManagedStreamingKafkaParameters",
         _ => "SqsQueueParameters",
     };
     &v["SourceParameters"][key]

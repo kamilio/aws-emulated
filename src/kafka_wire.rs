@@ -1,9 +1,13 @@
 //! Kafka requests and native consumers shared by MSK, Lambda and Firehose.
-#[cfg(any(feature = "lambda", feature = "firehose"))]
+#[cfg(any(feature = "lambda", feature = "firehose", feature = "msk"))]
 pub(crate) mod client;
-#[cfg(any(feature = "lambda", feature = "firehose"))]
+#[cfg(any(feature = "lambda", feature = "firehose", feature = "msk"))]
 pub(crate) mod codec;
-#[cfg(any(feature = "lambda", all(feature = "msk", feature = "firehose")))]
+#[cfg(feature = "msk")]
+pub mod pipes;
+#[cfg(any(feature = "lambda", feature = "msk"))]
+pub(crate) mod records;
+#[cfg(any(feature = "lambda", feature = "msk"))]
 mod scram;
 #[cfg(feature = "msk")]
 pub mod source;

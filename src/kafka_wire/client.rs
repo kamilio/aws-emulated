@@ -55,10 +55,19 @@ impl Client<'_> {
         .map_err(|_| failure("Request timed out"))?
     }
 
+    #[cfg(any(feature="lambda", feature="firehose"))]
     pub(crate) async fn metadata(
         &self,
         topic: &str,
     ) -> Result<metadata_response::MetadataResponseTopic, Error> {
+        self.metadata_optional(topic)
+            .await?
+            .ok_or_else(|| failure("Topic does not exist"))
+    }
+    pub(crate) async fn metadata_optional(
+        &self,
+        topic: &str,
+    ) -> Result<Option<metadata_response::MetadataResponseTopic>, Error> {
         let mut last = None;
         for (index, _) in self.ports.iter().enumerate() {
             let value = MetadataRequest::default()
@@ -74,6 +83,9 @@ impl Client<'_> {
                         .into_iter()
                         .find(|v| v.name.as_ref().is_some_and(|v| v.as_str() == topic))
                         .ok_or_else(|| failure("Topic missing from metadata"))?;
+                    if topic.error_code == 3 {
+                        return Ok(None);
+                    }
                     check(topic.error_code)?;
                     for partition in &topic.partitions {
                         check(partition.error_code)?;
@@ -81,7 +93,7 @@ impl Client<'_> {
                     if topic.topic_id.is_nil() {
                         return Err(failure("Broker did not provide a topic ID"));
                     }
-                    return Ok(topic);
+                    return Ok(Some(topic));
                 }
                 Err(error) => last = Some(error),
             }
@@ -110,7 +122,7 @@ impl Client<'_> {
         }
         Err(last.unwrap_or_else(|| failure("No group coordinator available")))
     }
-    #[cfg(feature = "lambda")]
+    #[cfg(any(feature = "lambda", feature = "msk"))]
     pub(crate) async fn committed(
         &self,
         group: &str,

@@ -1,4 +1,5 @@
-use super::super::super::*;
+use crate::Error;
+use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use bytes::{Buf, Bytes};
 use kafka_protocol::{
@@ -6,6 +7,7 @@ use kafka_protocol::{
     protocol::buf::ByteBuf,
     records::{RecordBatchDecoder, TimestampType},
 };
+use serde_json::{Value, json};
 
 fn failure(error: impl std::fmt::Display) -> Error {
     Error::new("KafkaOperationFailed", format!("Kafka records: {error}"))
@@ -37,7 +39,7 @@ fn nullable(buf: &mut Bytes) -> Result<Option<Bytes>, Error> {
 
 // Kafka permits repeated header names. Decode the record fields directly because
 // kafka-protocol's Record representation stores headers in a map and loses them.
-pub(super) fn decode(
+pub(crate) fn decode(
     partition: &PartitionData,
     topic: &str,
     start: i64,

@@ -2034,6 +2034,8 @@ async fn dispatch(
         #[cfg(feature = "sqs")]
         "AwsEmulatedSqs" => aws_mock::sqs::lambda::handle_discovered(&app.store, &context, &request.action, &request.input,app.services.as_ref()).await,
         #[cfg(feature = "msk")]
+        "AwsEmulatedKafka" if matches!(request.action.as_str(), "GetPipeSource" | "DescribePipeSource" | "ReadPipeSource" | "CommitPipeSource" | "ReleasePipeSource") => aws_mock::kafka_wire::pipes::handle(&app.store, &context, &request.action, &request.input).await,
+        #[cfg(feature = "msk")]
         "AwsEmulatedKafka" if request.action == "GetLambdaSource" => aws_mock::kafka_wire::source::lambda(&app.store, &context, &request.input),
         #[cfg(feature = "msk")]
         "AwsEmulatedKafka" if request.action == "GetFirehoseSource" => aws_mock::kafka_wire::source::handle(&app.store, &context, &request.input),
