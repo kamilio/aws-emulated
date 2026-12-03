@@ -16,6 +16,9 @@ pub use protocol::{respond, router};
 
 #[cfg(any(feature = "discovery", all(feature = "secretsmanager", feature = "kms")))]
 pub(crate) fn secret_connection(instance: &Value) -> Value {
+    if instance.get("DBClusterArn").is_some() {
+        return json!({"engine":"aurora-postgresql","host":instance["Endpoint"],"port":instance["Port"],"dbname":instance["DatabaseName"].as_str().unwrap_or(""),"dbClusterIdentifier":instance["DBClusterIdentifier"]});
+    }
     json!({"engine":instance["Engine"],"host":instance["Endpoint"]["Address"],"port":instance["Endpoint"]["Port"],"dbname":instance["DBName"].as_str().unwrap_or(""),"dbInstanceIdentifier":instance["DBInstanceIdentifier"]})
 }
 

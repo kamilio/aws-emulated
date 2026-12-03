@@ -82,7 +82,7 @@ fn create(
         .ok_or_else(|| invalid("Expected Query fields"))?
     {
         let field = key.split('.').next().unwrap_or(key);
-        if snapshot.is_some() && matches!(field, "MasterUsername" | "MasterUserPassword") {
+        if snapshot.is_some() && matches!(field, "MasterUsername" | "MasterUserPassword" | "ManageMasterUserPassword" | "MasterUserSecretKmsKeyId") {
             return Err(invalid(format!("{field} cannot be specified during snapshot restore")));
         }
         match field {
@@ -94,6 +94,7 @@ fn create(
             | "EngineVersion"
             | "MasterUsername"
             | "MasterUserPassword"
+            | "MasterUserSecretKmsKeyId"
             | "DatabaseName"
             | "Port"
             | "Tags"
@@ -109,13 +110,13 @@ fn create(
             "BackupRetentionPeriod" if value == "0" => {}
             "StorageEncrypted"
             | "EnableIAMDatabaseAuthentication"
-            | "ManageMasterUserPassword"
             | "EnableGlobalWriteForwarding"
             | "EnableLocalWriteForwarding"
                 if value == "false" => {}
             "NetworkType" if value == "IPV4" => {}
             "EngineLifecycleSupport" if value == "open-source-rds-extended-support-disabled" => {}
             "DBClusterParameterGroupName" => {}
+            "ManageMasterUserPassword" => { boolean(input, field, false)?; }
             _ => return Err(Error::unsupported(&format!("RDS CreateDBCluster {field}"))),
         }
     }
@@ -132,7 +133,14 @@ fn create(
     {
         return Err(invalid("Invalid PostgreSQL master username"));
     }
-    if snapshot.is_none() { master_password(input)?; }
+    let managed = boolean(input, "ManageMasterUserPassword", false)?;
+    if managed && input.get("MasterUserPassword").is_some() {
+        return Err(invalid("MasterUserPassword cannot be supplied with ManageMasterUserPassword=true"));
+    }
+    if !managed && input.get("MasterUserSecretKmsKeyId").is_some() {
+        return Err(invalid("MasterUserSecretKmsKeyId requires ManageMasterUserPassword=true"));
+    }
+    if !managed && snapshot.is_none() { master_password(input)?; }
     let database = text(input, "DatabaseName")
         .or_else(|| snapshot.and_then(|doc| text(&doc["Local"], "DatabaseName")))
         .unwrap_or("postgres");
@@ -330,7 +338,11 @@ pub(super) async fn finish(
     if status == "deleting" {
         logging::archive(runtime, store, ctx, doc)?;
         runtime.remove(doc).await?;
-        store.lock()?.execute("DELETE FROM rds_resources WHERE account=?1 AND region=?2 AND kind='cluster' AND name=?3",params![ctx.account,ctx.region,required(doc,"DBClusterIdentifier")?])?;
+        let mut db = store.lock()?;
+        let tx = db.transaction()?;
+        delete_managed_secret(&tx, ctx, doc)?;
+        tx.execute("DELETE FROM rds_resources WHERE account=?1 AND region=?2 AND kind='cluster' AND name=?3",params![ctx.account,ctx.region,required(doc,"DBClusterIdentifier")?])?;
+        tx.commit()?;
         return Ok(());
     }
     if status == "stopping" {
@@ -353,12 +365,23 @@ pub(super) async fn finish(
         }
     }
     parameters::applied(doc);
-    doc["Status"] = json!("available");
     doc["Local"]["Initialized"] = json!(true);
     doc["Local"].as_object_mut().unwrap().remove("RestoreSnapshotId");
+    if doc["Local"].get("SecretToken").is_none() && doc["Local"].get("PendingSecretVersion").is_some() {
+        persist(store, ctx, doc)?;
+        #[cfg(all(feature = "secretsmanager", feature = "kms"))]
+        runtime.rotate_credentials(store, ctx, doc).await?;
+        #[cfg(not(all(feature = "secretsmanager", feature = "kms")))]
+        return Err(Error::unsupported("Pending local credentials require Secrets Manager and KMS"));
+    }
+    if doc.get("MasterUserSecret").is_some() && doc["Local"].get("PendingSecretVersion").is_none() && doc["Local"]["DisableManagedSecret"] != true {
+        doc["MasterUserSecret"]["SecretStatus"] = json!("active");
+    }
+    doc["Status"] = json!(if status == "creating" && doc["Local"].get("SecretToken").is_some() && doc["Local"].get("PendingSecretVersion").is_some() { "creating" } else { "available" });
     persist(store, ctx, doc)?;
     password(runtime, store, ctx, doc).await?;
-    members::start_cluster(runtime, store, ctx, live, doc).await
+    if doc["Status"] == "available" { members::start_cluster(runtime, store, ctx, live, doc).await?; }
+    Ok(())
 }
 pub(super) async fn recover(
     runtime: &Databases,
@@ -387,6 +410,16 @@ pub(super) async fn recover(
             access_key: String::new(),
         };
         let mut doc: Value = serde_json::from_str(&raw)?;
+        if doc["Local"]["DisableManagedSecret"] != true {
+            match fs::remove_file(runtime.directory(&doc)?.join("unmanaged-password.sql")) {
+                Ok(()) => {}, Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
+                Err(error) => return Err(runtime_error(error)),
+            }
+        }
+        #[cfg(all(feature = "secretsmanager", feature = "kms"))]
+        if doc["Local"].get("SecretToken").is_none() && let Some(arn) = doc["MasterUserSecret"]["SecretArn"].as_str() {
+            crate::secretsmanager::schedule_rds_rotation(&*store.lock()?, &ctx, arn)?;
+        }
         if let Err(error) = finish(runtime, store, &ctx, live, &mut doc).await {
             tracing::warn!(%error,"Native cluster recovery failed; data and endpoint are retained");
         }
@@ -529,6 +562,10 @@ pub(super) async fn dispatch(
             #[cfg(not(feature = "discovery"))]
             let prepared: Option<network::Prepared> = None;
             #[cfg(feature = "discovery")]
+            let remote = text(input, "ManageMasterUserPassword") == Some("true") && remote_credentials::selected(&*store.lock()?, services)?;
+            #[cfg(not(feature = "discovery"))]
+            let remote = false;
+            #[cfg(feature = "discovery")]
             let remote_role = role::selected(&*store.lock()?, services)?;
             let mut doc = {
                 let mut db = store.lock()?;
@@ -539,6 +576,11 @@ pub(super) async fn dispatch(
                 if remote_role {
                     role::prepare(&tx, ctx, &mut doc)?;
                 }
+                if remote {
+                    doc["Local"]["SecretToken"] = json!(uuid::Uuid::new_v4().to_string());
+                    doc["Local"]["PendingSecretVersion"] = json!(uuid::Uuid::new_v4().to_string());
+                    tx.execute("INSERT INTO rds_credentials(token,account,region) VALUES(?1,?2,?3)", params![required(&doc["Local"], "SecretToken")?,ctx.account,ctx.region])?;
+                }
                 tx.commit()?;
                 doc
             };
@@ -546,16 +588,17 @@ pub(super) async fn dispatch(
             if remote_role {
                 role::acquire(ctx, &mut doc, services).await?;
             }
+            #[cfg_attr(not(feature = "discovery"), allow(unused_mut))]
+            let mut sql = String::new();
+            #[cfg(feature = "discovery")]
+            if remote {
+                let password = remote_credentials::acquire(ctx, &mut doc, text(input, "MasterUserSecretKmsKeyId"), services).await?;
+                if snapshot.is_none() {
+                    sql = native_bootstrap(required(&doc,"MasterUsername")?, text(&doc,"DatabaseName").unwrap_or("postgres"), &password);
+                }
+            }
             let directory = runtime.directory(&doc)?;
             private_directory(&directory).map_err(runtime_error)?;
-            if snapshot.is_none() {
-                let sql = native_bootstrap(
-                    required(&doc, "MasterUsername")?,
-                    text(&doc, "DatabaseName").unwrap_or("postgres"),
-                    master_password(input)?,
-                );
-                private_write(&directory.join("bootstrap.sql"), sql.as_bytes())?;
-            }
             let admission = (|| -> Result<(), Error> {
                 let mut db = store.lock()?;
                 let tx = db.transaction()?;
@@ -594,6 +637,8 @@ pub(super) async fn dispatch(
                 if doc["Local"].get("ServiceRoleToken").is_none() {
                     crate::iam::ensure_service_linked_role(&tx, ctx, "rds.amazonaws.com", None)?;
                 }
+                let sql = if remote { sql.clone() } else { bootstrap(&tx, runtime, ctx, input, &mut doc)? };
+                if !sql.is_empty() { private_write(&directory.join("bootstrap.sql"), sql.as_bytes())?; }
                 save(
                     &tx,
                     ctx,
@@ -610,6 +655,8 @@ pub(super) async fn dispatch(
             }
             if snapshot.is_none() {
                 finish(runtime, store, ctx, &mut live, &mut doc).await?;
+                #[cfg(feature = "discovery")]
+                if remote { runtime.rotate_remote_credentials(store, ctx, &mut doc, services).await?; }
             }
             return Ok(json!({"DBCluster":public(doc)}));
         }
@@ -747,15 +794,20 @@ pub(super) async fn dispatch(
                             parameters::status(&mut doc);
                         }
                     }
-                    "ManageMasterUserPassword"
-                    | "EnableIAMDatabaseAuthentication"
+                    "ManageMasterUserPassword" | "RotateMasterUserPassword" => { boolean(input, key, false)?; }
+                    "MasterUserSecretKmsKeyId" => {}
+                    "EnableIAMDatabaseAuthentication"
                     | "EnableGlobalWriteForwarding"
                     | "EnableLocalWriteForwarding"
                         if value == "false" => {}
                     _ => return Err(Error::unsupported(&format!("RDS ModifyDBCluster {key}"))),
                 }
             }
+            if modify_credentials(store, runtime, ctx, input, &mut doc, #[cfg(feature = "discovery")] services).await? {
+                return Ok(json!({"DBCluster":public(doc)}));
+            }
             if input.get("MasterUserPassword").is_some() {
+                if doc.get("MasterUserSecret").is_some() { return Err(invalid("The master password is managed by RDS")); }
                 if doc["Status"] != "available" {
                     return Err(state_error("Password changes require an available cluster"));
                 }

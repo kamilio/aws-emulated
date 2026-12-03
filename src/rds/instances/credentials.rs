@@ -27,8 +27,19 @@ impl Databases {
             save(
                 &tx,
                 ctx,
-                "db",
-                required(document, "DBInstanceIdentifier")?,
+                if document.get("DBClusterArn").is_some() {
+                    "cluster"
+                } else {
+                    "db"
+                },
+                required(
+                    document,
+                    if document.get("DBClusterArn").is_some() {
+                        "DBClusterIdentifier"
+                    } else {
+                        "DBInstanceIdentifier"
+                    },
+                )?,
                 document,
             )?;
             tx.commit()?;
@@ -36,9 +47,7 @@ impl Databases {
         };
         self.sql(
             &self.directory(document)?.join("pgdata"),
-            document["Endpoint"]["Port"]
-                .as_u64()
-                .ok_or_else(|| runtime_error("Invalid database port"))?,
+            native_port(document)?,
             &format!(
                 "ALTER ROLE {} PASSWORD {};",
                 identifier(&username),
@@ -69,8 +78,19 @@ impl Databases {
         save(
             &tx,
             ctx,
-            "db",
-            required(document, "DBInstanceIdentifier")?,
+            if document.get("DBClusterArn").is_some() {
+                "cluster"
+            } else {
+                "db"
+            },
+            required(
+                document,
+                if document.get("DBClusterArn").is_some() {
+                    "DBClusterIdentifier"
+                } else {
+                    "DBInstanceIdentifier"
+                },
+            )?,
             document,
         )?;
         tx.commit()?;
@@ -111,8 +131,19 @@ impl Databases {
             save(
                 &tx,
                 ctx,
-                "db",
-                required(document, "DBInstanceIdentifier")?,
+                if document.get("DBClusterArn").is_some() {
+                    "cluster"
+                } else {
+                    "db"
+                },
+                required(
+                    document,
+                    if document.get("DBClusterArn").is_some() {
+                        "DBClusterIdentifier"
+                    } else {
+                        "DBInstanceIdentifier"
+                    },
+                )?,
                 document,
             )?;
             tx.commit()?;
@@ -125,7 +156,7 @@ impl Databases {
         let _live = self.children.lock().await;
         let rows = {
             let db = store.lock()?;
-            let mut query = db.prepare("SELECT r.account,r.region,r.document FROM rds_resources r JOIN secrets s ON s.arn=json_extract(r.document,'$.MasterUserSecret.SecretArn') AND s.account=r.account AND s.region=r.region WHERE r.kind='db' AND json_extract(r.document,'$.Local.SecretToken') IS NULL AND json_extract(r.document,'$.DBInstanceStatus')='available' AND (json_extract(r.document,'$.Local.PendingSecretVersion') IS NOT NULL OR json_extract(s.document,'$.NextRotationDate')<=?1)")?;
+            let mut query = db.prepare("SELECT r.account,r.region,r.document FROM rds_resources r JOIN secrets s ON s.arn=json_extract(r.document,'$.MasterUserSecret.SecretArn') AND s.account=r.account AND s.region=r.region WHERE r.kind IN ('db','cluster') AND json_extract(r.document,'$.Local.SecretToken') IS NULL AND COALESCE(json_extract(r.document,'$.DBInstanceStatus'),json_extract(r.document,'$.Status'))='available' AND (json_extract(r.document,'$.Local.PendingSecretVersion') IS NOT NULL OR json_extract(s.document,'$.NextRotationDate')<=?1)")?;
             query
                 .query_map([chrono::Utc::now().timestamp() as f64], |r| {
                     Ok((

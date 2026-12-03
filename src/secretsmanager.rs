@@ -627,7 +627,8 @@ pub(crate) fn create_rds_secret(
         Some(id) => resolve_key(db, ctx, id)?,
         None => crate::kms::default_service_key(db, ctx, "secretsmanager")?,
     };
-    let name = format!("rds!{}", required(instance, "DbiResourceId")?);
+    let cluster = instance.get("DBClusterArn").is_some();
+    let name = format!("rds!{}", required(instance, if cluster { "DbClusterResourceId" } else { "DbiResourceId" })?);
     let arn = format!(
         "arn:{}:secretsmanager:{}:{}:secret:{}-{}",
         ctx.partition(),
@@ -636,7 +637,7 @@ pub(crate) fn create_rds_secret(
         name,
         &uuid::Uuid::new_v4().simple().to_string()[..6]
     );
-    let mut secret = json!({"ARN":arn,"Name":name,"CreatedDate":now(),"LastChangedDate":now(),"RotationEnabled":true,"RotationRules":{"AutomaticallyAfterDays":7},"NextRotationDate":now()+604800.0,"OwningService":"rds","KmsKeyId":key,"Description":format!("Managed RDS master user secret for {}",required(instance,"DBInstanceIdentifier")?),"Tags":[{"Key":"aws:rds:primaryDBInstanceArn","Value":instance["DBInstanceArn"]},{"Key":"aws:secretsmanager:owningService","Value":"rds"}]});
+    let mut secret = json!({"ARN":arn,"Name":name,"CreatedDate":now(),"LastChangedDate":now(),"RotationEnabled":true,"RotationRules":{"AutomaticallyAfterDays":7},"NextRotationDate":now()+604800.0,"OwningService":"rds","KmsKeyId":key,"Description":format!("Managed RDS master user secret for {}",required(instance,if cluster {"DBClusterIdentifier"} else {"DBInstanceIdentifier"})?),"Tags":[{"Key":if cluster {"aws:rds:primaryDBClusterArn"} else {"aws:rds:primaryDBInstanceArn"},"Value":instance[if cluster {"DBClusterArn"} else {"DBInstanceArn"}]},{"Key":"aws:secretsmanager:owningService","Value":"rds"}]});
     db.execute(
         "INSERT INTO secrets(arn,account,region,name,document) VALUES(?1,?2,?3,?4,?5)",
         params![arn, ctx.account, ctx.region, name, secret.to_string()],

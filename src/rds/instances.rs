@@ -168,7 +168,7 @@ impl Databases {
             }
             if document["DBInstanceStatus"] == "stopping" {
                 document["DBInstanceStatus"] = json!("stopped");
-                save_instance(store, &ctx, &document)?;
+                save_database(store, &ctx, &document)?;
             }
             if matches!(
                 text(&document, "DBInstanceStatus"),
@@ -181,7 +181,7 @@ impl Databases {
                     if document["DBInstanceStatus"] == "creating" {
                         tracing::warn!(%error, "Interrupted PostgreSQL creation could not be recovered");
                         document["DBInstanceStatus"] = json!("failed");
-                        save_instance(store, &ctx, &document)?;
+                        save_database(store, &ctx, &document)?;
                         continue;
                     }
                     self.stop_children(&mut live).await;
@@ -223,7 +223,7 @@ impl Databases {
                     .expect("local instance")
                     .remove("RestoreSnapshotId");
                 parameters::applied(&mut document);
-                save_instance(store, &ctx, &document)?;
+                save_database(store, &ctx, &document)?;
             }
         }
         clusters::recover(self, store, &mut live).await?;
@@ -240,7 +240,7 @@ impl Databases {
     ) -> Result<(), Error> {
         if let Err(error) = self.start(live, document).await {
             document["DBInstanceStatus"] = json!("failed");
-            save_instance(store, ctx, document)?;
+            save_database(store, ctx, document)?;
             return Err(error);
         }
         document["DBInstanceStatus"] = json!("available");
@@ -267,7 +267,7 @@ impl Databases {
             document["DBInstanceStatus"] = json!("creating");
         }
         parameters::applied(document);
-        save_instance(store, ctx, document)?;
+        save_database(store, ctx, document)?;
         Ok(())
     }
     /// Finish accepted snapshot restores. Embedders should call this periodically.
@@ -865,7 +865,7 @@ pub async fn dispatch_discovered(
             if !sql.is_empty() {
                 private_write(&directory.join("bootstrap.sql"), sql.as_bytes())?;
             }
-            save_instance(store, ctx, &document)?;
+            save_database(store, ctx, &document)?;
             databases
                 .complete_creation(store, ctx, &mut live, &mut document)
                 .await?;
@@ -948,127 +948,8 @@ pub async fn dispatch_discovered(
                     _ => return Err(Error::unsupported(&format!("RDS ModifyDBInstance {key}"))),
                 }
             }
-            let managed = document.get("MasterUserSecret").is_some();
-            let requested_management = text(input, "ManageMasterUserPassword").map(|v| v == "true");
-            if requested_management == Some(true) && input.get("MasterUserPassword").is_some() {
-                return Err(invalid(
-                    "MasterUserPassword cannot be supplied with ManageMasterUserPassword=true",
-                ));
-            }
-            if input.get("MasterUserSecretKmsKeyId").is_some()
-                && (managed || requested_management != Some(true))
-            {
-                return Err(invalid(
-                    "MasterUserSecretKmsKeyId can only be set when enabling password management",
-                ));
-            }
-            if requested_management.is_some()
-                && document["Local"].get("PendingSecretVersion").is_some()
-            {
-                return Err(Error::new(
-                    "InvalidDBInstanceState",
-                    "A managed password update is still in progress",
-                ));
-            }
-            if let Some(enabled) = requested_management.filter(|enabled| *enabled != managed) {
-                if document["DBInstanceStatus"] != "available" {
-                    return Err(Error::new(
-                        "InvalidDBInstanceState",
-                        "Changing password management requires an available instance",
-                    ));
-                }
-                if text(input, "RotateMasterUserPassword") == Some("true") {
-                    return Err(invalid(
-                        "Cannot rotate the secret while changing password management",
-                    ));
-                }
-                let password = if enabled {
-                    None
-                } else {
-                    Some(master_password(input)?)
-                };
-                #[cfg(feature = "discovery")]
-                if document["Local"].get("SecretToken").is_some()
-                    || (enabled && remote_credentials::selected(&*store.lock()?, services)?)
-                {
-                    databases
-                        .change_remote_credentials(
-                            store,
-                            ctx,
-                            &mut document,
-                            enabled,
-                            password,
-                            text(input, "MasterUserSecretKmsKeyId"),
-                            services,
-                        )
-                        .await?;
-                    return Ok(json!({"DBInstance":public(document)}));
-                }
-                #[cfg(all(feature = "secretsmanager", feature = "kms"))]
-                {
-                    databases
-                        .change_credential_management(
-                            store,
-                            ctx,
-                            &mut document,
-                            enabled,
-                            password,
-                            text(input, "MasterUserSecretKmsKeyId"),
-                        )
-                        .await?;
-                    return Ok(json!({"DBInstance":public(document)}));
-                }
-                #[cfg(not(all(feature = "secretsmanager", feature = "kms")))]
-                {
-                    let _ = password;
-                    return Err(Error::unsupported(
-                        "Changing RDS password management requires the secretsmanager and kms features",
-                    ));
-                }
-            }
-            if text(input, "RotateMasterUserPassword") == Some("true") {
-                if document["Local"]["DisableManagedSecret"] == true {
-                    return Err(Error::new(
-                        "InvalidDBInstanceState",
-                        "Disabling password management is still in progress",
-                    ));
-                }
-                if document.get("MasterUserSecret").is_none() {
-                    return Err(invalid(
-                        "RotateMasterUserPassword requires an RDS-managed secret",
-                    ));
-                }
-                if text(input, "ApplyImmediately") != Some("true")
-                    || input.get("MasterUserPassword").is_some()
-                {
-                    return Err(invalid(
-                        "Managed password rotation requires ApplyImmediately=true and no MasterUserPassword",
-                    ));
-                }
-                if document["DBInstanceStatus"] != "available" {
-                    return Err(Error::new(
-                        "InvalidDBInstanceState",
-                        "Password rotation requires an available instance",
-                    ));
-                }
-                #[cfg(feature = "discovery")]
-                if document["Local"].get("SecretToken").is_some() {
-                    databases
-                        .rotate_remote_credentials(store, ctx, &mut document, services)
-                        .await?;
-                    return Ok(json!({"DBInstance":public(document)}));
-                }
-                #[cfg(all(feature = "secretsmanager", feature = "kms"))]
-                {
-                    databases
-                        .rotate_credentials(store, ctx, &mut document)
-                        .await?;
-                    return Ok(json!({"DBInstance":public(document)}));
-                }
-                #[cfg(not(all(feature = "secretsmanager", feature = "kms")))]
-                return Err(Error::unsupported(
-                    "RDS-managed rotation requires the secretsmanager and kms features",
-                ));
+            if modify_credentials(store, databases, ctx, input, &mut document, #[cfg(feature = "discovery")] services).await? {
+                return Ok(json!({"DBInstance":public(document)}));
             }
             if input.get("MasterUserPassword").is_some() {
                 if document.get("MasterUserSecret").is_some() {
@@ -1096,7 +977,7 @@ pub async fn dispatch_discovered(
                     )
                     .await?;
             }
-            save_instance(store, ctx, &document)?;
+            save_database(store, ctx, &document)?;
             Ok(json!({"DBInstance":public(document)}))
         }
         "StopDBInstance" | "StartDBInstance" | "RebootDBInstance" | "DeleteDBInstance" => {
@@ -1180,7 +1061,7 @@ pub async fn dispatch_discovered(
                 "RebootDBInstance" => "rebooting",
                 _ => "deleting",
             });
-            save_instance(store, ctx, &document)?;
+            save_database(store, ctx, &document)?;
             let id = required(&document["Local"], "Id")?.to_owned();
             if let Some(mut child) = live.remove(&id) {
                 stop_child(&mut child).await;
@@ -1192,15 +1073,15 @@ pub async fn dispatch_discovered(
                     } else {
                         "failed"
                     });
-                    save_instance(store, ctx, &document)?;
+                    save_database(store, ctx, &document)?;
                     return Err(error);
                 }
                 document["DBInstanceStatus"] = json!("available");
                 parameters::applied(&mut document);
-                save_instance(store, ctx, &document)?;
+                save_database(store, ctx, &document)?;
             } else if action == "StopDBInstance" {
                 document["DBInstanceStatus"] = json!("stopped");
-                save_instance(store, ctx, &document)?;
+                save_database(store, ctx, &document)?;
             } else {
                 databases
                     .complete_deletion(store, ctx, &mut live, &mut document)
@@ -1523,6 +1404,152 @@ fn create(
     Ok(document)
 }
 
+#[cfg_attr(not(any(feature = "discovery", all(feature = "secretsmanager", feature = "kms"))), allow(unused_variables))]
+async fn modify_credentials(
+    store: &Store,
+    databases: &Databases,
+    ctx: &Context,
+    input: &Value,
+    document: &mut Value,
+    #[cfg(feature = "discovery")] services: Option<&crate::discovery::Discovery>,
+) -> Result<bool, Error> {
+    let cluster = document.get("DBClusterArn").is_some();
+    let status_key = if cluster {
+        "Status"
+    } else {
+        "DBInstanceStatus"
+    };
+    let state_error = if cluster {
+        "InvalidDBClusterStateFault"
+    } else {
+        "InvalidDBInstanceState"
+    };
+    let managed = document.get("MasterUserSecret").is_some();
+    let requested_management = text(input, "ManageMasterUserPassword").map(|v| v == "true");
+    if requested_management == Some(true) && input.get("MasterUserPassword").is_some() {
+        return Err(invalid(
+            "MasterUserPassword cannot be supplied with ManageMasterUserPassword=true",
+        ));
+    }
+    // Cluster modification ignores the creation-only key once management is enabled.
+    // Terraform resends it when reconciling an imported cluster.
+    if input.get("MasterUserSecretKmsKeyId").is_some()
+        && !(requested_management == Some(true) && !managed || cluster && managed)
+    {
+        return Err(invalid(
+            "MasterUserSecretKmsKeyId can only be set when enabling password management",
+        ));
+    }
+    if requested_management.is_some()
+        && (document["Local"].get("PendingSecretVersion").is_some()
+            || document["Local"]["PasswordPending"] == true)
+    {
+        return Err(Error::new(
+            state_error,
+            "A managed password update is still in progress",
+        ));
+    }
+    if let Some(enabled) = requested_management.filter(|enabled| *enabled != managed) {
+        if document[status_key] != "available" {
+            return Err(Error::new(
+                state_error,
+                "Changing password management requires an available database",
+            ));
+        }
+        if text(input, "RotateMasterUserPassword") == Some("true") {
+            return Err(invalid(
+                "Cannot rotate the secret while changing password management",
+            ));
+        }
+        let password = if enabled {
+            None
+        } else {
+            Some(master_password(input)?)
+        };
+        #[cfg(feature = "discovery")]
+        if document["Local"].get("SecretToken").is_some()
+            || (enabled && remote_credentials::selected(&*store.lock()?, services)?)
+        {
+            databases
+                .change_remote_credentials(
+                    store,
+                    ctx,
+                    document,
+                    enabled,
+                    password,
+                    text(input, "MasterUserSecretKmsKeyId"),
+                    services,
+                )
+                .await?;
+            return Ok(true);
+        }
+        #[cfg(all(feature = "secretsmanager", feature = "kms"))]
+        {
+            databases
+                .change_credential_management(
+                    store,
+                    ctx,
+                    document,
+                    enabled,
+                    password,
+                    text(input, "MasterUserSecretKmsKeyId"),
+                )
+                .await?;
+            return Ok(true);
+        }
+        #[cfg(not(all(feature = "secretsmanager", feature = "kms")))]
+        {
+            let _ = password;
+            return Err(Error::unsupported(
+                "Changing RDS password management requires the secretsmanager and kms features",
+            ));
+        }
+    }
+    if text(input, "RotateMasterUserPassword") == Some("true") {
+        if document["Local"]["DisableManagedSecret"] == true {
+            return Err(Error::new(
+                state_error,
+                "Disabling password management is still in progress",
+            ));
+        }
+        if document.get("MasterUserSecret").is_none() {
+            return Err(invalid(
+                "RotateMasterUserPassword requires an RDS-managed secret",
+            ));
+        }
+        if text(input, "ApplyImmediately") != Some("true")
+            || input.get("MasterUserPassword").is_some()
+        {
+            return Err(invalid(
+                "Managed password rotation requires ApplyImmediately=true and no MasterUserPassword",
+            ));
+        }
+        if document[status_key] != "available" {
+            return Err(Error::new(
+                state_error,
+                "Password rotation requires an available database",
+            ));
+        }
+        #[cfg(feature = "discovery")]
+        if document["Local"].get("SecretToken").is_some() {
+            databases
+                .rotate_remote_credentials(store, ctx, document, services)
+                .await?;
+            return Ok(true);
+        }
+        #[cfg(all(feature = "secretsmanager", feature = "kms"))]
+        {
+            databases.rotate_credentials(store, ctx, document).await?;
+            return Ok(true);
+        }
+        #[cfg(not(all(feature = "secretsmanager", feature = "kms")))]
+        return Err(Error::unsupported(
+            "RDS-managed rotation requires the secretsmanager and kms features",
+        ));
+    }
+    Ok(false)
+}
+
 // Keep local credential creation in the same transaction as instance admission.
 #[cfg_attr(not(all(feature = "secretsmanager", feature = "kms")), allow(unused_variables))]
 fn bootstrap(
@@ -1533,7 +1560,7 @@ fn bootstrap(
     document: &mut Value,
 ) -> Result<String, Error> {
     let username = required(document, "MasterUsername")?.to_owned();
-    let database = text(document, "DBName").unwrap_or("postgres").to_owned();
+    let database = text(document, "DBName").or_else(|| text(document, "DatabaseName")).unwrap_or("postgres").to_owned();
     let managed = text(input, "ManageMasterUserPassword") == Some("true");
     if document["Local"].get("RestoreSnapshotId").is_some() {
         if managed {
@@ -1651,15 +1678,12 @@ fn delete_instance(store: &Store, ctx: &Context, document: &Value) -> Result<(),
     Ok(())
 }
 
-fn save_instance(store: &Store, ctx: &Context, document: &Value) -> Result<(), Error> {
-    save(
-        &*store.lock()?,
-        ctx,
-        "db",
-        required(document, "DBInstanceIdentifier")?,
-        document,
-    )
+fn save_database(store: &Store, ctx: &Context, document: &Value) -> Result<(), Error> {
+    let cluster = document.get("DBClusterArn").is_some();
+    save(&*store.lock()?, ctx, if cluster { "cluster" } else { "db" },
+        required(document, if cluster { "DBClusterIdentifier" } else { "DBInstanceIdentifier" })?, document)
 }
+
 fn native_port(document: &Value) -> Result<u64, Error> {
     document["Port"].as_u64().or_else(|| document["Endpoint"]["Port"].as_u64())
         .filter(|port| *port > 0 && *port <= 65535).ok_or_else(|| runtime_error("Invalid native database port"))

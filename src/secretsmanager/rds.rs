@@ -92,8 +92,18 @@ fn connection(input: &Value, owner: &str) -> Result<Value, Error> {
         return Ok(json!({}));
     };
     let name = owner.rsplit(':').next().expect("owner");
-    if value["engine"] != "postgres"
-        || value["dbInstanceIdentifier"] != name
+    let cluster = owner.split(':').nth(5) == Some("cluster");
+    if value["engine"]
+        != if cluster {
+            "aurora-postgresql"
+        } else {
+            "postgres"
+        }
+        || value[if cluster {
+            "dbClusterIdentifier"
+        } else {
+            "dbInstanceIdentifier"
+        }] != name
         || value["host"].as_str().is_none_or(str::is_empty)
         || value["port"]
             .as_u64()
@@ -160,18 +170,23 @@ pub async fn handle(
     match action {
         "AcquireRdsSecret" => {
             let resource = required(input, "ResourceId")?;
-            if !resource.starts_with("db-")
-                || resource.len() != 35
-                || !resource[3..].bytes().all(|b| b.is_ascii_hexdigit())
+            let cluster = resource.starts_with("cluster-");
+            let resource_prefix = if cluster { "cluster-" } else { "db-" };
+            if !resource.starts_with(resource_prefix)
+                || resource.len() != resource_prefix.len() + 32
+                || !resource[resource_prefix.len()..]
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit())
             {
                 return Err(invalid("Invalid RDS resource ID"));
             }
             let owner = required(input, "Owner")?;
             let prefix = format!(
-                "arn:{}:rds:{}:{}:db:",
+                "arn:{}:rds:{}:{}:{}:",
                 ctx.partition(),
                 ctx.region,
-                ctx.account
+                ctx.account,
+                if cluster { "cluster" } else { "db" }
             );
             if owner.strip_prefix(&prefix).is_none_or(|name| {
                 name.is_empty()
@@ -181,7 +196,7 @@ pub async fn handle(
                 return Err(invalid("RDS owner must belong to this account and region"));
             }
             let username = required(input, "Username")?;
-            if username.len() > 16
+            if username.len() > if cluster { 63 } else { 16 }
                 || !username
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b == b'_')
@@ -235,7 +250,7 @@ pub async fn handle(
                 name,
                 &token.replace('-', "")[..6]
             );
-            let secret = json!({"ARN":arn,"Name":name,"CreatedDate":now(),"LastChangedDate":now(),"RotationEnabled":true,"RotationRules":{"AutomaticallyAfterDays":7},"NextRotationDate":now()+604800.0,"OwningService":"rds","KmsKeyId":key,"Description":format!("Managed RDS master user secret for {}",owner.strip_prefix(&prefix).expect("validated owner")),"Tags":[{"Key":"aws:rds:primaryDBInstanceArn","Value":owner},{"Key":"aws:secretsmanager:owningService","Value":"rds"}]});
+            let secret = json!({"ARN":arn,"Name":name,"CreatedDate":now(),"LastChangedDate":now(),"RotationEnabled":true,"RotationRules":{"AutomaticallyAfterDays":7},"NextRotationDate":now()+604800.0,"OwningService":"rds","KmsKeyId":key,"Description":format!("Managed RDS master user secret for {}",owner.strip_prefix(&prefix).expect("validated owner")),"Tags":[{"Key":if cluster {"aws:rds:primaryDBClusterArn"} else {"aws:rds:primaryDBInstanceArn"},"Value":owner},{"Key":"aws:secretsmanager:owningService","Value":"rds"}]});
             let version = encrypt(
                 store,
                 ctx,

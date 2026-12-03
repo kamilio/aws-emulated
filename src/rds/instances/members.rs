@@ -315,7 +315,7 @@ async fn finish(
     if cluster["Status"] == "stopped" || cluster["Status"] == "stopping" {
         stop(runtime, &id).await?;
         doc["DBInstanceStatus"] = json!("stopped");
-        return save_instance(store, ctx, doc);
+        return save_database(store, ctx, doc);
     }
     if cluster["Status"] != "available" {
         return Err(state_error("Cluster is not available"));
@@ -326,11 +326,11 @@ async fn finish(
     runtime.start(live, &cluster).await?;
     if let Err(error) = start(runtime, doc, &cluster) {
         doc["DBInstanceStatus"] = json!("failed");
-        save_instance(store, ctx, doc)?;
+        save_database(store, ctx, doc)?;
         return Err(error);
     }
     doc["DBInstanceStatus"] = json!("available");
-    save_instance(store, ctx, doc)
+    save_database(store, ctx, doc)
 }
 pub(super) async fn stop_cluster(
     runtime: &Databases,
@@ -347,7 +347,7 @@ pub(super) async fn stop_cluster(
         stop(runtime, required(&doc["Local"], "Id")?).await?;
         if doc["DBInstanceStatus"] != "deleting" {
             doc["DBInstanceStatus"] = json!(status);
-            save_instance(store, ctx, &doc)?;
+            save_database(store, ctx, &doc)?;
         }
     }
     Ok(())
@@ -532,7 +532,7 @@ pub(super) async fn dispatch(
     } else {
         doc["DBInstanceStatus"] = json!("deleting");
     }
-    save_instance(store, ctx, &doc)?;
+    save_database(store, ctx, &doc)?;
     finish(runtime, store, ctx, live, &mut doc).await?;
     Ok(json!({"DBInstance":public(doc)}))
 }

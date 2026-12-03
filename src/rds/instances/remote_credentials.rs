@@ -48,7 +48,8 @@ pub(super) async fn acquire(
     key: Option<&str>,
     discovery: Option<&Discovery>,
 ) -> Result<String, Error> {
-    let mut request = json!({"Token":document["Local"]["SecretToken"],"VersionId":document["Local"]["PendingSecretVersion"],"Owner":document["DBInstanceArn"],"ResourceId":document["DbiResourceId"],"Username":document["MasterUsername"]});
+    let cluster = document.get("DBClusterArn").is_some();
+    let mut request = json!({"Token":document["Local"]["SecretToken"],"VersionId":document["Local"]["PendingSecretVersion"],"Owner":document[if cluster { "DBClusterArn" } else { "DBInstanceArn" }],"ResourceId":document[if cluster { "DbClusterResourceId" } else { "DbiResourceId" }],"Username":document["MasterUsername"]});
     request["Connection"] = super::super::secret_connection(document);
     if let Some(key) = key {
         request["KmsKeyId"] = json!(key);
@@ -83,9 +84,7 @@ impl Databases {
             let sql = fs::read_to_string(&path).map_err(runtime_error)?;
             self.sql(
                 &self.directory(document)?.join("pgdata"),
-                document["Endpoint"]["Port"]
-                    .as_u64()
-                    .ok_or_else(|| runtime_error("Invalid database port"))?,
+                native_port(document)?,
                 &sql,
             )
             .await?;
@@ -109,14 +108,14 @@ impl Databases {
                 .as_object_mut()
                 .expect("database")
                 .remove("MasterUserSecret");
-            save_instance(store, ctx, document)?;
+            save_database(store, ctx, document)?;
             fs::remove_file(path).map_err(runtime_error)?;
             return Ok(());
         }
         if document["Local"].get("PendingSecretVersion").is_none() {
             document["Local"]["PendingSecretVersion"] = json!(uuid::Uuid::new_v4().to_string());
             document["MasterUserSecret"]["SecretStatus"] = json!("rotating");
-            save_instance(store, ctx, document)?;
+            save_database(store, ctx, document)?;
         }
         let mut request = request(document);
         request["Connection"] = super::super::secret_connection(document);
@@ -124,9 +123,7 @@ impl Databases {
         let password = required(&result, "Password")?;
         self.sql(
             &self.directory(document)?.join("pgdata"),
-            document["Endpoint"]["Port"]
-                .as_u64()
-                .ok_or_else(|| runtime_error("Invalid database port"))?,
+            native_port(document)?,
             &format!(
                 "ALTER ROLE {} PASSWORD {};",
                 identifier(required(document, "MasterUsername")?),
@@ -141,10 +138,15 @@ impl Databases {
         document["Local"]["NextSecretRotation"] = json!(next);
         clear(document, &["PendingSecretVersion"]);
         document["MasterUserSecret"]["SecretStatus"] = json!("active");
-        if document["DBInstanceStatus"] == "creating" {
-            document["DBInstanceStatus"] = json!("available");
+        let status = if document.get("DBClusterArn").is_some() {
+            "Status"
+        } else {
+            "DBInstanceStatus"
+        };
+        if document[status] == "creating" {
+            document[status] = json!("available");
         }
-        save_instance(store, ctx, document)
+        save_database(store, ctx, document)
     }
 
     pub(super) async fn change_remote_credentials(
@@ -182,7 +184,11 @@ impl Databases {
             if disabling {
                 if fs::read_to_string(&path).map_err(runtime_error)? != sql {
                     return Err(Error::new(
-                        "InvalidDBInstanceState",
+                        if document.get("DBClusterArn").is_some() {
+                            "InvalidDBClusterStateFault"
+                        } else {
+                            "InvalidDBInstanceState"
+                        },
                         "A different password-management change is still in progress",
                     ));
                 }
@@ -192,7 +198,7 @@ impl Databases {
             document["Local"]["DisableManagedSecret"] = json!(true);
         }
         document["MasterUserSecret"]["SecretStatus"] = json!("rotating");
-        if let Err(error) = save_instance(store, ctx, document) {
+        if let Err(error) = save_database(store, ctx, document) {
             if !enabled && !disabling {
                 let _ = fs::remove_file(self.directory(document)?.join("unmanaged-password.sql"));
             }
@@ -211,7 +217,7 @@ impl Databases {
     ) -> Result<(), Error> {
         let rows = {
             let db = store.lock()?;
-            let mut query=db.prepare("SELECT account,region,document FROM rds_resources WHERE kind='db' AND json_extract(document,'$.Local.SecretToken') IS NOT NULL AND json_extract(document,'$.DBInstanceStatus') IN ('available','creating','failed') AND (json_extract(document,'$.Local.PendingSecretVersion') IS NOT NULL OR json_extract(document,'$.Local.DisableManagedSecret')=1 OR json_extract(document,'$.Local.NextSecretRotation')<=?1)")?;
+            let mut query=db.prepare("SELECT account,region,document FROM rds_resources WHERE kind IN ('db','cluster') AND json_extract(document,'$.Local.SecretToken') IS NOT NULL AND COALESCE(json_extract(document,'$.DBInstanceStatus'),json_extract(document,'$.Status')) IN ('available','creating','failed') AND (json_extract(document,'$.Local.PendingSecretVersion') IS NOT NULL OR json_extract(document,'$.Local.DisableManagedSecret')=1 OR json_extract(document,'$.Local.NextSecretRotation')<=?1)")?;
             query
                 .query_map([chrono::Utc::now().timestamp() as f64], |r| {
                     Ok((
@@ -235,11 +241,24 @@ impl Databases {
             // cannot queue one network timeout per database ahead of user actions.
             let mut live = self.children.lock().await;
             let original: Value = serde_json::from_str(&raw)?;
+            let cluster = original.get("DBClusterArn").is_some();
+            let status = if cluster {
+                "Status"
+            } else {
+                "DBInstanceStatus"
+            };
             let mut document = match load(
                 &*store.lock()?,
                 &ctx,
-                "db",
-                required(&original, "DBInstanceIdentifier")?,
+                if cluster { "cluster" } else { "db" },
+                required(
+                    &original,
+                    if cluster {
+                        "DBClusterIdentifier"
+                    } else {
+                        "DBInstanceIdentifier"
+                    },
+                )?,
             ) {
                 Ok(document) => document,
                 Err(error) if error.status == StatusCode::NOT_FOUND => continue,
@@ -248,7 +267,7 @@ impl Databases {
             if document["Local"]["Id"] != original["Local"]["Id"]
                 || document["Local"].get("SecretToken").is_none()
                 || !matches!(
-                    text(&document, "DBInstanceStatus"),
+                    text(&document, status),
                     Some("available" | "creating" | "failed")
                 )
                 || (document["Local"].get("PendingSecretVersion").is_none()
@@ -266,16 +285,21 @@ impl Databases {
                             call(&ctx, "ReadRdsSecret", &request(&document), discovery).await?;
                         let sql = native_bootstrap(
                             required(&document, "MasterUsername")?,
-                            text(&document, "DBName").unwrap_or("postgres"),
+                            text(&document, if cluster { "DatabaseName" } else { "DBName" })
+                                .unwrap_or("postgres"),
                             required(&result, "Password")?,
                         );
                         let directory = self.directory(&document)?;
                         private_directory(&directory).map_err(runtime_error)?;
                         private_write(&directory.join("bootstrap.sql"), sql.as_bytes())?;
                     }
-                    document["DBInstanceStatus"] = json!("creating");
-                    self.complete_creation(store, &ctx, &mut live, &mut document)
-                        .await?;
+                    document[status] = json!("creating");
+                    if cluster {
+                        clusters::finish(self, store, &ctx, &mut live, &mut document).await?;
+                    } else {
+                        self.complete_creation(store, &ctx, &mut live, &mut document)
+                            .await?;
+                    }
                 }
                 self.rotate_remote_credentials(store, &ctx, &mut document, discovery)
                     .await
@@ -290,7 +314,7 @@ impl Databases {
         let _operation = self.children.lock().await;
         let pending = {
             let db = store.lock()?;
-            let mut query=db.prepare("SELECT token,account,region FROM rds_credentials c WHERE NOT EXISTS(SELECT 1 FROM rds_resources r WHERE r.account=c.account AND r.region=c.region AND r.kind='db' AND json_extract(r.document,'$.Local.SecretToken')=c.token)")?;
+            let mut query=db.prepare("SELECT token,account,region FROM rds_credentials c WHERE NOT EXISTS(SELECT 1 FROM rds_resources r WHERE r.account=c.account AND r.region=c.region AND r.kind IN ('db','cluster') AND json_extract(r.document,'$.Local.SecretToken')=c.token)")?;
             query
                 .query_map([], |r| {
                     Ok((
