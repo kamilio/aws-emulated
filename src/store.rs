@@ -40,6 +40,17 @@ impl Store {
         connection.pragma_update(None, "journal_mode", "WAL")?;
         connection.pragma_update(None, "foreign_keys", true)?;
         connection.busy_timeout(std::time::Duration::from_secs(5))?;
+        #[cfg(feature = "appconfig")]
+        connection.execute_batch("CREATE TABLE IF NOT EXISTS appconfig_resources(
+            account TEXT NOT NULL,region TEXT NOT NULL,path TEXT NOT NULL,parent TEXT,kind TEXT NOT NULL,document TEXT NOT NULL,tags TEXT NOT NULL,sequence INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY(account,region,path),FOREIGN KEY(account,region,parent) REFERENCES appconfig_resources(account,region,path) ON DELETE CASCADE);
+            CREATE TABLE IF NOT EXISTS appconfig_versions(account TEXT NOT NULL,region TEXT NOT NULL,profile TEXT NOT NULL,number INTEGER NOT NULL,document TEXT NOT NULL,content BLOB NOT NULL,
+            PRIMARY KEY(account,region,profile,number),FOREIGN KEY(account,region,profile) REFERENCES appconfig_resources(account,region,path) ON DELETE CASCADE);
+            CREATE TABLE IF NOT EXISTS appconfig_deployments(account TEXT NOT NULL,region TEXT NOT NULL,environment TEXT NOT NULL,number INTEGER NOT NULL,profile TEXT NOT NULL,document TEXT NOT NULL,tags TEXT NOT NULL,
+            PRIMARY KEY(account,region,environment,number),FOREIGN KEY(account,region,environment) REFERENCES appconfig_resources(account,region,path) ON DELETE CASCADE);
+            CREATE TABLE IF NOT EXISTS appconfig_active(account TEXT NOT NULL,region TEXT NOT NULL,environment TEXT NOT NULL,profile TEXT NOT NULL,version TEXT NOT NULL,
+            PRIMARY KEY(account,region,environment,profile),FOREIGN KEY(account,region,environment) REFERENCES appconfig_resources(account,region,path) ON DELETE CASCADE,
+            FOREIGN KEY(account,region,profile) REFERENCES appconfig_resources(account,region,path) ON DELETE CASCADE);")?;
         #[cfg(feature = "eks")]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS eks_scaling_tasks(token TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,owner TEXT NOT NULL UNIQUE,sequence INTEGER NOT NULL,result TEXT);
             CREATE TABLE IF NOT EXISTS eks_log_sources(container TEXT PRIMARY KEY,cluster TEXT NOT NULL,account TEXT NOT NULL,region TEXT NOT NULL,log_group TEXT NOT NULL,log_stream TEXT NOT NULL,cursors TEXT NOT NULL);

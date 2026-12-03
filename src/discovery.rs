@@ -102,6 +102,7 @@ impl Discovery {
                 "apigatewayv2" => &["APIGATEWAYV2"],
                 "ses" => &["SES", "SESV2"],
                 "xray" => &["XRAY"],
+                "appconfig" => &["APPCONFIG"],
                 _ => continue,
             };
             let raw = value
