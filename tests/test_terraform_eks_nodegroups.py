@@ -13,7 +13,7 @@ def test_terraform_managed_workers_lifecycle(runtime, emulator, tmp_path, versio
     lifecycle(runtime,emulator,tmp_path,version)
 
 
-def lifecycle(runtime,emulator,tmp_path,version,scaling_endpoint=None,restart_scaling=None,ec2_endpoint=None,restart_ec2=None,iam_endpoint=None,sts_endpoint=None,restart_iam=None,restart_sts=None):
+def lifecycle(runtime,emulator,tmp_path,version,scaling_endpoint=None,restart_scaling=None,ec2_endpoint=None,restart_ec2=None,iam_endpoint=None,sts_endpoint=None,restart_iam=None,restart_sts=None,logs_endpoint=None,restart_logs=None):
     process, endpoint, _, _ = runtime
     work = tmp_path/'terraform'
     shutil.copytree('tests/terraform/eks-nodegroups',work,ignore=shutil.ignore_patterns('.terraform','terraform.tfstate*'))
@@ -24,8 +24,9 @@ def lifecycle(runtime,emulator,tmp_path,version,scaling_endpoint=None,restart_sc
         lock.write_text(Path('tests/terraform/provider-compatibility/5.100.0.lock.hcl').read_text()+'\nprovider "registry.terraform.io/hashicorp/kubernetes"'+kubernetes_lock)
     terraform = str(Path('.tools/terraform').resolve())
     variables = ['-var=endpoint='+endpoint]
-    endpoints = {key:value for key,value in [('autoscaling',scaling_endpoint),('ec2',ec2_endpoint),('iam',iam_endpoint),('sts',sts_endpoint)] if value}
+    endpoints = {key:value for key,value in [('autoscaling',scaling_endpoint),('ec2',ec2_endpoint),('iam',iam_endpoint),('sts',sts_endpoint),('logs',logs_endpoint)] if value}
     if endpoints:variables += ['-var=service_endpoints='+json.dumps(endpoints)]
+    if logs_endpoint:variables += ['-var=manage_logs=true']
     def run(*args):
         result = subprocess.run([terraform,args[0],'-input=false','-no-color',*(variables if args[0]!='init' else []),*args[1:]],cwd=work,text=True,capture_output=True,timeout=600)
         assert result.returncode == 0,result.stdout+result.stderr
@@ -34,6 +35,18 @@ def lifecycle(runtime,emulator,tmp_path,version,scaling_endpoint=None,restart_sc
         return {k:v['value'] for k,v in json.loads(subprocess.check_output([terraform,'output','-json'],cwd=work)).items()}
     run('init','-lockfile=readonly'); run('apply','-auto-approve')
     before = outputs()
+    if logs_endpoint:
+        from test_discovered_logs import events, until
+        logs = client(logs_endpoint,'logs')
+        log_groups = ['/aws/eks/app/cluster','/aws/eks/app/nodegroup/workers']
+        for group in log_groups:
+            until(lambda:events(logs,group),timeout=60)
+        retained_event = events(logs,log_groups[0])[0]['eventId']
+        for key in ['cluster','nodegroup/workers']:
+            address = 'aws_cloudwatch_log_group.runtime['+json.dumps(key)+']'
+            subprocess.check_call([terraform,'state','rm',address],cwd=work,stdout=subprocess.DEVNULL)
+            run('import',address,'/aws/eks/app/'+key)
+        assert 'No changes' in run('plan','-detailed-exitcode')
     assert before['nodegroups'] == ['workers']
     assert len(before['worker_instance_ids']) == 1
     assert before['worker_asg'].startswith('eks-workers-')
@@ -87,6 +100,10 @@ def lifecycle(runtime,emulator,tmp_path,version,scaling_endpoint=None,restart_sc
     assert all(n['metadata']['labels']['stage']=='updated' for n in current)
     assert all({'key':'dedicated','value':'updated','effect':'NoSchedule'} in n['spec']['taints'] for n in current)
     after = outputs()
+    if logs_endpoint:
+        assert all(g['retentionInDays']==7 for g in logs.describe_log_groups()['logGroups'])
+        for group in log_groups:
+            assert logs.list_tags_log_group(logGroupName=group)['tags']['stage']=='updated'
     assert len(after['worker_instance_ids']) == 2
     worker_groups(after['worker_instance_ids'])
     assert {'Key':'application','Value':'updated'} in ec2.describe_security_groups(GroupIds=[cluster_group])['SecurityGroups'][0]['Tags']
@@ -112,7 +129,7 @@ def lifecycle(runtime,emulator,tmp_path,version,scaling_endpoint=None,restart_sc
     assert 'No changes' in run('plan','-detailed-exitcode')
     workload_identity(eventually(workload))
     uid = eventually(workload)['metadata']['uid']
-    for restart_owner in [restart_scaling,restart_ec2,restart_iam,restart_sts]:
+    for restart_owner in [restart_scaling,restart_ec2,restart_iam,restart_sts,restart_logs]:
         if restart_owner:
             restart_owner()
             assert 'No changes' in run('plan','-detailed-exitcode')
@@ -121,7 +138,11 @@ def lifecycle(runtime,emulator,tmp_path,version,scaling_endpoint=None,restart_sc
     assert 'No changes' in run('plan','-detailed-exitcode')
     assert eventually(workload)['metadata']['uid'] == uid
     group_tag('updated')
+    if logs_endpoint:
+        assert retained_event in {e['eventId'] for e in events(logs,log_groups[0])}
+        for group in log_groups:assert events(logs,group)
     run('destroy','-auto-approve')
     assert api.list_clusters()['clusters'] == []
     assert asg.describe_tags(Filters=filters)['Tags'] == []
     assert not ec2.describe_security_groups(Filters=[{'Name':'group-id','Values':[cluster_group]}])['SecurityGroups']
+    if logs_endpoint:assert logs.describe_log_groups()['logGroups']==[]

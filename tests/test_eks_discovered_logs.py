@@ -3,6 +3,8 @@ import json
 import os
 import subprocess
 
+import pytest
+
 from test_discovered_logs import services, events, pending, until
 from test_eks import runtime, start, client, docker, wait
 from test_eks_discovered_roles import independent
@@ -105,3 +107,19 @@ def test_old_workers_keep_identity_and_local_log_ownership(runtime,emulator,serv
     api.delete_nodegroup(clusterName='app',nodegroupName='workers');group_wait(api,status='DELETED')
     api.delete_cluster(name='app');wait(api,'DELETED')
     assert events(local,group)
+
+
+@pytest.mark.parametrize('version',['6.74.0','5.100.0'])
+def test_terraform_workers_with_independent_logs(runtime,emulator,services,tmp_path,version):
+    from test_terraform_eks_nodegroups import lifecycle
+    process,endpoint,database,owner=runtime
+    ec2,ee,_=services('ec2');scaling,se,_=services('autoscaling');iam,ie,_=services('iam');sts,te,_=services('sts');logs,le,_=services('logs')
+    services.endpoints['eks']=endpoint;publish(tmp_path,services.endpoints)
+    process.kill();process.wait(timeout=15)
+    process,_,_=start(emulator,'--service-endpoints',str(tmp_path/'endpoints.json'))
+    def restart(service,process):
+        process.kill();process.wait(timeout=15);services(service)
+    lifecycle((process,endpoint,database,owner),emulator,tmp_path,version,se,lambda:restart('autoscaling',scaling),ee,lambda:restart('ec2',ec2),ie,te,lambda:restart('iam',iam),lambda:restart('sts',sts),le,lambda:restart('logs',logs))
+    assert not records(database,"SELECT name FROM sqlite_master WHERE name IN ('logs_groups','iam_resources','ec2_resources','autoscaling_groups','local_credentials')")
+    assert records(database,'SELECT count(*) FROM eks_log_sources')==[(0,)]
+    until(lambda:pending(database)==0)

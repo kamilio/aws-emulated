@@ -12,6 +12,7 @@ variable "service_endpoints" {
 variable "label" { default = "initial" }
 variable "desired" { default = 1 }
 variable "worker_tag" { default = "initial" }
+variable "manage_logs" { default = false }
 provider "aws" {
   region                      = "us-east-1"
   access_key                  = "000000000000"
@@ -21,11 +22,12 @@ provider "aws" {
   skip_requesting_account_id  = true
   default_tags { tags = { project = "local-kubernetes" } }
   endpoints {
-    autoscaling = lookup(var.service_endpoints, "autoscaling", var.endpoint)
-    ec2         = lookup(var.service_endpoints, "ec2", var.endpoint)
-    eks         = lookup(var.service_endpoints, "eks", var.endpoint)
-    sts         = lookup(var.service_endpoints, "sts", var.endpoint)
-    iam         = lookup(var.service_endpoints, "iam", var.endpoint)
+    autoscaling    = lookup(var.service_endpoints, "autoscaling", var.endpoint)
+    ec2            = lookup(var.service_endpoints, "ec2", var.endpoint)
+    eks            = lookup(var.service_endpoints, "eks", var.endpoint)
+    sts            = lookup(var.service_endpoints, "sts", var.endpoint)
+    iam            = lookup(var.service_endpoints, "iam", var.endpoint)
+    cloudwatchlogs = lookup(var.service_endpoints, "logs", var.endpoint)
   }
 }
 resource "aws_vpc" "app" { cidr_block = "10.80.0.0/16" }
@@ -39,10 +41,17 @@ resource "aws_security_group" "app" {
   name   = "eks"
   vpc_id = aws_vpc.app.id
 }
+resource "aws_cloudwatch_log_group" "runtime" {
+  for_each          = var.manage_logs ? toset(["cluster", "nodegroup/workers"]) : toset([])
+  name              = "/aws/eks/app/${each.key}"
+  retention_in_days = var.label == "initial" ? 1 : 7
+  tags              = { stage = var.label }
+}
 resource "aws_eks_cluster" "app" {
-  name     = "app"
-  role_arn = "arn:aws:iam::000000000000:role/cluster"
-  version  = "1.35"
+  depends_on = [aws_cloudwatch_log_group.runtime]
+  name       = "app"
+  role_arn   = "arn:aws:iam::000000000000:role/cluster"
+  version    = "1.35"
   vpc_config {
     subnet_ids         = aws_subnet.app[*].id
     security_group_ids = [aws_security_group.app.id]
