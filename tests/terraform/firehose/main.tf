@@ -13,6 +13,7 @@ variable "environment" { default = "development" }
 variable "compression" { default = "GZIP" }
 variable "kinesis_source" { default = false }
 variable "shard_count" { default = 1 }
+variable "encrypt" { default = false }
 provider "aws" {
   region                      = "us-east-1"
   access_key                  = "test"
@@ -25,12 +26,18 @@ provider "aws" {
     sns              = lookup(var.service_endpoints, "sns", var.endpoint)
     cloudwatchevents = lookup(var.service_endpoints, "events", var.endpoint)
     s3               = lookup(var.service_endpoints, "s3", var.endpoint)
+    kms              = lookup(var.service_endpoints, "kms", var.endpoint)
     firehose         = lookup(var.service_endpoints, "firehose", var.endpoint)
     kinesis          = lookup(var.service_endpoints, "kinesis", var.endpoint)
     iam              = lookup(var.service_endpoints, "iam", var.endpoint)
     sts              = lookup(var.service_endpoints, "sts", var.endpoint)
   }
   default_tags { tags = { ManagedBy = "Terraform" } }
+}
+resource "aws_kms_key" "delivery" {
+  count                   = var.encrypt ? 1 : 0
+  description             = "Firehose S3 encryption"
+  deletion_window_in_days = 7
 }
 resource "aws_s3_bucket" "events" {
   bucket        = "terraform-firehose-events"
@@ -46,8 +53,11 @@ resource "aws_iam_role" "delivery" {
 resource "aws_iam_role_policy" "delivery" {
   role = aws_iam_role.delivery.id
   policy = jsonencode({
-    Version   = "2012-10-17"
-    Statement = [{ Action = ["s3:GetBucketLocation", "s3:ListBucket", "s3:PutObject"], Effect = "Allow", Resource = [aws_s3_bucket.events.arn, "${aws_s3_bucket.events.arn}/*"] }]
+    Version = "2012-10-17"
+    Statement = concat(
+      [{ Action = ["s3:GetBucketLocation", "s3:ListBucket", "s3:PutObject"], Effect = "Allow", Resource = [aws_s3_bucket.events.arn, "${aws_s3_bucket.events.arn}/*"] }],
+      var.encrypt ? [{ Action = ["kms:GenerateDataKey", "kms:Decrypt"], Effect = "Allow", Resource = [aws_kms_key.delivery[0].arn] }] : []
+    )
   })
 }
 resource "aws_kinesis_stream" "source" {
@@ -80,6 +90,7 @@ resource "aws_kinesis_firehose_delivery_stream" "events" {
   extended_s3_configuration {
     role_arn            = aws_iam_role.delivery.arn
     bucket_arn          = aws_s3_bucket.events.arn
+    kms_key_arn         = var.encrypt ? aws_kms_key.delivery[0].arn : null
     buffering_size      = 1
     buffering_interval  = 1
     compression_format  = var.compression
