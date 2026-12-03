@@ -111,7 +111,10 @@ async fn forward(
             Err(error) => return Err(error),
         };
         if let Some(auth) = &mut authentication {
-            match auth.handle(&frame)? {
+            match tokio::time::timeout_at(auth.deadline(), auth.handle(&frame))
+                .await
+                .map_err(|_| iam::denied())??
+            {
                 sasl::Frame::Forward => {}
                 sasl::Frame::Reply(bytes) => {
                     write_frame(&mut *client.lock().await, &bytes).await?;

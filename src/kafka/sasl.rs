@@ -39,12 +39,12 @@ impl Authentication {
         self.deadline
     }
 
-    pub fn handle(&mut self, frame: &Bytes) -> io::Result<Frame> {
+    pub async fn handle(&mut self, frame: &Bytes) -> io::Result<Frame> {
         if Instant::now() >= self.deadline {
             return Err(iam::denied());
         }
         if self.legacy && self.mechanism.is_some() {
-            let (_, response) = self.authenticate(frame)?;
+            let (_, response) = self.authenticate(frame).await?;
             return Ok(Frame::Reply(response));
         }
         if frame.len() < 4 {
@@ -102,7 +102,7 @@ impl Authentication {
                 return Err(iam::denied());
             }
             let error = if self.mechanism.is_none() { 34 } else { 58 };
-            let result = self.authenticate(&request.auth_bytes);
+            let result = self.authenticate(&request.auth_bytes).await;
             let response = match &result {
                 Ok((lifetime, bytes)) => SaslAuthenticateResponse::default()
                     .with_auth_bytes(bytes.clone())
@@ -125,9 +125,9 @@ impl Authentication {
         Ok(Frame::Forward)
     }
 
-    fn authenticate(&mut self, payload: &[u8]) -> io::Result<(i64, Bytes)> {
+    async fn authenticate(&mut self, payload: &[u8]) -> io::Result<(i64, Bytes)> {
         let mechanism = self.mechanism.as_deref().ok_or_else(iam::denied)?;
-        let session = self.iam.authenticate(mechanism, payload)?;
+        let session = self.iam.authenticate(mechanism, payload).await?;
         if self
             .session
             .as_ref()

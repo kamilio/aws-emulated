@@ -142,3 +142,23 @@ pub async fn verify_eks_token(store: &Store, ctx: &Context, input: &Value) -> Re
     caller.endpoint = field("Endpoint")?.into();
     crate::eks_identity::verify(store, &caller, field("ClusterName")?, field("Token")?, None).await
 }
+
+/// Private Kafka authentication callback verifies only the receiving owner's keys.
+#[cfg(any(feature = "iam", feature = "sts"))]
+pub async fn verify_msk_token(store: &Store, ctx: &Context, input: &Value) -> Result<Value, Error> {
+    let field = |key| {
+        input[key]
+            .as_str()
+            .ok_or_else(|| rejected("Invalid MSK verification request"))
+    };
+    crate::msk_identity::verify(
+        store,
+        ctx,
+        field("Host")?,
+        field("Mechanism")?,
+        field("Payload")?.as_bytes(),
+        None,
+    )
+    .await
+    .map_err(|_| rejected("Invalid MSK authentication token"))
+}

@@ -300,6 +300,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         })
     };
+    let services = args
+        .service_endpoints
+        .as_ref()
+        .map(aws_mock::discovery::Discovery::new)
+        .transpose()?;
     let app = Arc::new(App {
         #[cfg(feature = "eks")]
         clusters,
@@ -328,10 +333,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             endpoint.host().expect("endpoint host").to_string(),
         )?
         .with_pglite(args.pglite_server)?,
-        services: args
-            .service_endpoints
-            .map(aws_mock::discovery::Discovery::new)
-            .transpose()?,
+        services: services.clone(),
         store: store.clone(),
         endpoint: endpoint.as_str().trim_end_matches('/').to_owned(),
         #[cfg(feature = "sqs")]
@@ -345,6 +347,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .host()
                 .expect("validated endpoint host")
                 .to_string(),
+            services.clone(),
         )?,
         #[cfg(feature = "ec2")]
         instances: ec2::instances::Instances::new(
@@ -1904,6 +1907,8 @@ async fn dispatch(
         "AwsEmulatedCredentials" if request.action == "Resolve" => aws_mock::discovery::resolve_credential(&app.store, &context, &request.input),
         #[cfg(any(feature = "iam", feature = "sts"))]
         "AwsEmulatedCredentials" if request.action == "VerifyEksToken" => aws_mock::discovery::verify_eks_token(&app.store, &context, &request.input).await,
+        #[cfg(any(feature = "iam", feature = "sts"))]
+        "AwsEmulatedCredentials" if request.action == "VerifyMskToken" => aws_mock::discovery::verify_msk_token(&app.store, &context, &request.input).await,
         #[cfg(feature = "sns")]
         "AwsEmulatedSns" if request.action == "PublishServiceEvent" => aws_mock::sns::publish_service_event(&app.store, &context, &request.input),
         #[cfg(feature = "cloudwatch")]

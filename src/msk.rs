@@ -68,6 +68,7 @@ pub struct Brokers {
     http: reqwest::Client,
     stopping: tokio::sync::Mutex<()>,
     scram_changes: tokio::sync::Mutex<()>,
+    services: Option<aws_mock::discovery::Discovery>,
 }
 
 impl Brokers {
@@ -76,10 +77,12 @@ impl Brokers {
         root: PathBuf,
         bind: IpAddr,
         host: String,
+        services: Option<aws_mock::discovery::Discovery>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         fs::create_dir_all(&root)?;
         Ok(Self {
             executable,
+            services,
             bind,
             host,
             root: fs::canonicalize(root)?,
@@ -158,8 +161,9 @@ impl Brokers {
                     .map_err(runtime_error)?;
                 let count = Arc::clone(&count);
                 let acceptor = if encrypted { tls.clone() } else { None };
-                let iam =
-                    iam.then(|| crate::kafka::iam::Iam::new(Arc::clone(store), arn, &self.host));
+                let iam = iam.then(|| {
+                    crate::kafka::iam::Iam::new(Arc::clone(store), arn, &self.host, self.services.clone())
+                });
                 proxies.spawn(async move {
                     crate::kafka::serve(listener, backend, count, acceptor, iam).await;
                 });

@@ -5,6 +5,8 @@
 ))]
 mod container_logs;
 mod context;
+#[cfg(any(feature = "msk", all(feature = "discovery", any(feature = "iam", feature = "sts"))))]
+pub mod msk_identity;
 #[cfg(any(feature = "eks", all(feature = "discovery", any(feature = "iam", feature = "sts"))))]
 mod eks_identity;
 #[cfg(any(
