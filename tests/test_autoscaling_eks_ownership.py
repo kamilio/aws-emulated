@@ -44,6 +44,10 @@ def test_public_reads_mutation_contention_and_restart(services,account,region):
         return response.json()
     first=call('ReserveEksScaling',request)
     assert len(api.describe_auto_scaling_groups()['AutoScalingGroups'])==1
+    # Unsupported launch/refresh changes fail without consulting an absent EC2 owner.
+    for operation,arguments in [(api.start_instance_refresh,{}),(api.update_auto_scaling_group,{'VPCZoneIdentifier':'subnet-other'})]:
+        with pytest.raises(ClientError) as error:operation(AutoScalingGroupName=name,**arguments)
+        assert error.value.response['Error']['Code']=='NotImplemented'
     for operation,arguments in [
         (api.set_desired_capacity,dict(DesiredCapacity=2)),
         (api.update_auto_scaling_group,dict(DefaultCooldown=42)),

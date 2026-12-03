@@ -9,6 +9,9 @@ pub async fn handle(
     input: &Value,
     services: Option<&Discovery>,
 ) -> Result<Value, Error> {
+    if matches!(action, "CreateNodegroup" | "UpdateNodegroupConfig" | "DeleteNodegroup") {
+        return scaling::handle(store,ctx,action,input,services).await;
+    }
     if let Some(services) = services {
         if action == "CreateCluster" { return network::create(store, ctx, input, services).await; }
         if action == "UpdateClusterConfig" { return network::update(store, ctx, input, services).await; }

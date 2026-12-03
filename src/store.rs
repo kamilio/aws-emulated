@@ -7,6 +7,8 @@ use std::{
 pub struct Store {
     #[cfg(all(feature = "eks", feature = "discovery"))]
     pub(crate) eks_networks: tokio::sync::Mutex<()>,
+    #[cfg(all(feature = "eks", feature = "discovery"))]
+    pub(crate) eks_scaling: tokio::sync::Mutex<()>,
     #[cfg(all(feature = "ecs", feature = "discovery"))]
     pub(crate) ecs_balancers: tokio::sync::Mutex<()>,
     #[cfg(feature = "autoscaling")]
@@ -39,7 +41,8 @@ impl Store {
         connection.pragma_update(None, "foreign_keys", true)?;
         connection.busy_timeout(std::time::Duration::from_secs(5))?;
         #[cfg(feature = "eks")]
-        connection.execute_batch("CREATE TABLE IF NOT EXISTS eks_networks(id TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL);
+        connection.execute_batch("CREATE TABLE IF NOT EXISTS eks_scaling_tasks(token TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,owner TEXT NOT NULL UNIQUE,sequence INTEGER NOT NULL,result TEXT);
+            CREATE TABLE IF NOT EXISTS eks_networks(id TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS eks_remote_principals(arn TEXT PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS eks_clusters(account TEXT NOT NULL,region TEXT NOT NULL,name TEXT NOT NULL,document TEXT NOT NULL,internal TEXT NOT NULL,PRIMARY KEY(account,region,name));
             CREATE TABLE IF NOT EXISTS eks_updates(account TEXT NOT NULL,region TEXT NOT NULL,cluster TEXT NOT NULL,id TEXT NOT NULL,token TEXT,request TEXT NOT NULL,document TEXT NOT NULL,PRIMARY KEY(account,region,cluster,id),UNIQUE(account,region,cluster,token),FOREIGN KEY(account,region,cluster) REFERENCES eks_clusters(account,region,name) ON DELETE CASCADE);
@@ -1755,6 +1758,8 @@ impl Store {
         Ok(Self {
             #[cfg(all(feature = "eks", feature = "discovery"))]
             eks_networks: tokio::sync::Mutex::new(()),
+            #[cfg(all(feature = "eks", feature = "discovery"))]
+            eks_scaling: tokio::sync::Mutex::new(()),
             #[cfg(all(feature = "ecs", feature = "discovery"))]
             ecs_balancers: tokio::sync::Mutex::new(()),
             #[cfg(feature = "kinesis")]

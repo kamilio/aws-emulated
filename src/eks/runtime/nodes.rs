@@ -1,6 +1,16 @@
 use super::*;
 use crate::eks::{compute, nodegroups};
 
+struct Plan {
+    doc: Value,
+    group: Value,
+    asg_internal: Value,
+    nodes: Vec<Value>,
+    desired: u64,
+    capacity_missing: bool,
+    group_deleting: bool,
+}
+
 impl Clusters {
     pub async fn worker_console(&self, ctx: &Context, instance_id: &str) -> Result<Vec<u8>, Error> {
         let (cluster, group, node) = {
@@ -488,6 +498,267 @@ impl Clusters {
         }
         Ok(true)
     }
+    fn plan_nodegroup(
+        &self,
+        ctx: &Context,
+        cluster_name: &str,
+        snapshot: &Value,
+    ) -> Result<Option<Plan>, Error> {
+        let (doc, group, asg, asg_internal) = {
+            let mut db = self.store.lock()?;
+            let tx = db.transaction()?;
+            let (mut doc, mut group) = nodegroups::load(
+                &tx,
+                ctx,
+                cluster_name,
+                required(&snapshot, "nodegroupName")?,
+            )?;
+            compute::provision(&tx, ctx, &mut doc, &mut group)?;
+            let (asg, asg_internal) =
+                compute::scaling_group(&tx, ctx, &group)?.unwrap_or((Value::Null, Value::Null));
+            if asg.is_object() && doc["status"] != "DELETING" && asg_internal["deleting"] != true {
+                for (aws, eks) in [
+                    ("MinSize", "minSize"),
+                    ("MaxSize", "maxSize"),
+                    ("DesiredCapacity", "desiredSize"),
+                ] {
+                    doc["scalingConfig"][eks] = asg[aws].clone();
+                }
+                tx.execute("UPDATE eks_nodegroups SET document=json_set(document,'$.scalingConfig',json(?1)) WHERE account=?2 AND region=?3 AND cluster=?4 AND name=?5",params![doc["scalingConfig"].to_string(),ctx.account,ctx.region,cluster_name,doc["nodegroupName"].as_str()])?;
+            }
+            tx.commit()?;
+            (doc, group, asg, asg_internal)
+        };
+        let group_name = required(&doc, "nodegroupName")?;
+        let generation = group["generation"].as_i64().unwrap_or(0);
+        if doc["status"] == "CREATE_FAILED" {
+            return Ok(None);
+        }
+        let group_deleting = doc["status"] == "DELETING" || asg_internal["deleting"] == true;
+        let capacity_missing = group.get("compute").is_some() && asg.is_null();
+        let desired = if group_deleting || capacity_missing {
+            0
+        } else {
+            doc["scalingConfig"]["desiredSize"].as_u64().unwrap_or(0)
+        };
+        let nodes = {
+            let mut db = self.store.lock()?;
+            let tx = db.transaction()?;
+            let (current, current_internal) = nodegroups::load(&tx, ctx, cluster_name, group_name)?;
+            let latest = compute::scaling_group(&tx, ctx, &current_internal)?
+                .unwrap_or((Value::Null, Value::Null));
+            if current_internal["id"] != group["id"]
+                || current_internal["generation"] != generation
+                || latest.0 != asg
+                || latest.1 != asg_internal
+            {
+                return Ok(None);
+            }
+            let mut statement=tx.prepare("SELECT document FROM eks_nodegroup_nodes WHERE account=?1 AND region=?2 AND cluster=?3 AND nodegroup=?4 ORDER BY json_extract(document,'$.ordinal')")?;
+            let nodes = statement
+                .query_map(
+                    params![ctx.account, ctx.region, cluster_name, group_name],
+                    |r| r.get::<_, String>(0),
+                )?
+                .collect::<Result<Vec<_>, _>>()?;
+            drop(statement);
+            let mut nodes = nodes
+                .iter()
+                .map(|s| serde_json::from_str::<Value>(s))
+                .collect::<Result<Vec<_>, _>>()?;
+            for node in &mut nodes {
+                if node.get("instanceId").is_none() && group.get("compute").is_some() {
+                    compute::allocate(&tx, ctx, &doc, &group, node)?;
+                    node["appliedGeneration"] = json!(0);
+                    tx.execute("UPDATE eks_nodegroup_nodes SET document=?1 WHERE account=?2 AND region=?3 AND cluster=?4 AND nodegroup=?5 AND id=?6",params![node.to_string(),ctx.account,ctx.region,cluster_name,group_name,node["id"].as_str()])?;
+                }
+                if node.get("instanceId").is_some() && node["state"] != "DELETING" {
+                    let instance = compute::instance(&tx, ctx, node)?;
+                    let unhealthy = asg["Instances"].as_array().into_iter().flatten().any(|m| {
+                        m["InstanceId"] == node["instanceId"] && m["HealthStatus"] == "Unhealthy"
+                    });
+                    if matches!(
+                        instance["instanceState"]["name"].as_str(),
+                        Some("shutting-down" | "terminated")
+                    ) || (!compute::suspended(&asg, "ReplaceUnhealthy")
+                        && !compute::suspended(&asg, "Terminate")
+                        && (unhealthy || instance["instanceState"]["name"] == "stopped"))
+                    {
+                        node["state"] = json!("DELETING");
+                        node["deleteDeadline"] = json!(now());
+                        tx.execute("UPDATE eks_nodegroup_nodes SET document=?1 WHERE account=?2 AND region=?3 AND cluster=?4 AND nodegroup=?5 AND id=?6",params![node.to_string(),ctx.account,ctx.region,cluster_name,group_name,node["id"].as_str()])?;
+                    }
+                }
+            }
+            let live = nodes.iter().filter(|v| v["state"] != "DELETING").count() as u64;
+            if live < desired
+                && !compute::suspended(&asg, "Launch")
+                && asg_internal["nextAttempt"].as_f64().unwrap_or(0.0) <= now()
+            {
+                let id = uuid::Uuid::new_v4().simple().to_string();
+                let ordinal = current_internal["nextOrdinal"].as_i64().unwrap_or(0);
+                let mut node = json!({"id":id,"name":format!("eks-node-{}",&id[..20]),"ordinal":ordinal,"state":"CREATING","deadline":now()+600.0,"appliedGeneration":0,"appliedLabels":{},"appliedTaints":[]});
+                compute::allocate(&tx, ctx, &doc, &group, &mut node)?;
+                tx.execute("INSERT INTO eks_nodegroup_nodes(account,region,cluster,nodegroup,id,document) VALUES(?1,?2,?3,?4,?5,?6)",params![ctx.account,ctx.region,cluster_name,group_name,id,node.to_string()])?;
+                tx.execute("UPDATE eks_nodegroups SET internal=json_set(internal,'$.nextOrdinal',?1) WHERE account=?2 AND region=?3 AND cluster=?4 AND name=?5",params![ordinal+1,ctx.account,ctx.region,cluster_name,group_name])?;
+                nodes.push(node);
+            } else if live > desired && (group_deleting || !compute::suspended(&asg, "Terminate")) {
+                let mut remaining = live - desired;
+                let newest = asg["TerminationPolicies"][0] == "NewestInstance";
+                let mut candidates = nodes
+                    .iter_mut()
+                    .filter(|v| v["state"] != "DELETING")
+                    .collect::<Vec<_>>();
+                if newest {
+                    candidates.reverse();
+                }
+                for node in candidates {
+                    if remaining == 0 {
+                        break;
+                    }
+                    if !group_deleting
+                        && asg["Instances"].as_array().into_iter().flatten().any(|m| {
+                            m["InstanceId"] == node["instanceId"]
+                                && m["ProtectedFromScaleIn"] == true
+                        })
+                    {
+                        continue;
+                    }
+                    node["state"] = json!("DELETING");
+                    node["deleteDeadline"] =
+                        json!(now() + if group_deleting { 300.0 } else { 900.0 });
+                    tx.execute("UPDATE eks_nodegroup_nodes SET document=?1 WHERE account=?2 AND region=?3 AND cluster=?4 AND nodegroup=?5 AND id=?6",params![node.to_string(),ctx.account,ctx.region,cluster_name,group_name,node["id"].as_str()])?;
+                    remaining -= 1;
+                }
+            }
+            // A deletion admitted after the snapshot is handled on the next tick.
+            if current["status"] == "DELETING" && doc["status"] != "DELETING" {
+                return Ok(None);
+            }
+            compute::members(&tx, ctx, &doc, &group)?;
+            tx.commit()?;
+            nodes
+        };
+        Ok(Some(Plan {
+            doc,
+            group,
+            asg_internal,
+            nodes,
+            desired,
+            capacity_missing,
+            group_deleting,
+        }))
+    }
+    async fn scaling_change<T>(
+        &self,
+        ctx: &Context,
+        cluster_name: &str,
+        group_name: &str,
+        operation: impl FnOnce() -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        #[cfg(feature = "discovery")]
+        {
+            super::super::scaling::run(
+                &self.store,
+                ctx,
+                cluster_name,
+                group_name,
+                self.services.as_ref(),
+                operation,
+            )
+            .await
+        }
+        #[cfg(not(feature = "discovery"))]
+        {
+            let internal = {
+                let db = self.store.lock()?;
+                nodegroups::load(&db, ctx, cluster_name, group_name)?.1
+            };
+            if internal["scalingOwner"] == "remote" {
+                return Err(Error::new(
+                    "ServiceDisabled",
+                    "Restore discovery to reconcile the managed Auto Scaling owner",
+                ));
+            }
+            operation()
+        }
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn finish_nodegroup(
+        &self,
+        ctx: &Context,
+        cluster_name: &str,
+        plan: &Plan,
+        ready: u64,
+        remaining: u64,
+        mut issue: Option<Value>,
+        fatal: bool,
+    ) -> Result<(), Error> {
+        let doc = &plan.doc;
+        let group = &plan.group;
+        let asg_internal = &plan.asg_internal;
+        let desired = plan.desired;
+        let capacity_missing = plan.capacity_missing;
+        let group_deleting = plan.group_deleting;
+        let group_name = required(doc, "nodegroupName")?;
+        let generation = group["generation"].as_i64().unwrap_or(0);
+        let mut db = self.store.lock()?;
+        let tx = db.transaction()?;
+        let (current, current_internal) = nodegroups::load(&tx, ctx, cluster_name, group_name)?;
+        if current_internal["generation"] != generation || current_internal["id"] != group["id"] {
+            return Ok(());
+        }
+        compute::members(&tx, ctx, &doc, &group)?;
+        if current["status"] == "DELETING" && remaining == 0 {
+            if compute::delete_group(&tx, ctx, &group)? {
+                tx.execute("DELETE FROM eks_nodegroups WHERE account=?1 AND region=?2 AND cluster=?3 AND name=?4",params![ctx.account,ctx.region,cluster_name,group_name])?;
+            }
+        } else {
+            let complete = !capacity_missing
+                && !group_deleting
+                && ready == desired
+                && remaining == desired
+                && issue.is_none();
+            if asg_internal["deleting"] == true && remaining == 0 {
+                compute::remove_scaling(&tx, ctx, group)?;
+            }
+            if capacity_missing || asg_internal["deleting"] == true {
+                issue = Some(
+                    json!({"code":"AutoScalingGroupNotFound","message":"The managed Auto Scaling group is unavailable","resourceIds":[group["compute"]["group"]]}),
+                );
+            }
+            let failed = fatal
+                || now() > group["deadline"].as_f64().unwrap_or(f64::MAX)
+                    && matches!(current["status"].as_str(), Some("CREATING" | "UPDATING"));
+            let status = if current["status"] == "DELETING" {
+                "DELETING"
+            } else if complete {
+                "ACTIVE"
+            } else if failed && current["status"] == "CREATING" {
+                "CREATE_FAILED"
+            } else if failed || matches!(current["status"].as_str(), Some("ACTIVE" | "DEGRADED")) {
+                "DEGRADED"
+            } else {
+                current["status"].as_str().unwrap_or("CREATING")
+            };
+            let issues = if complete {
+                json!([])
+            } else {
+                json!([issue.unwrap_or_else(||json!({"code":"NodeCreationFailure","message":"Managed Kubernetes workers are not ready","resourceIds":[]}))])
+            };
+            tx.execute("UPDATE eks_nodegroups SET document=json_set(document,'$.status',?1,'$.health.issues',json(?2)) WHERE account=?3 AND region=?4 AND cluster=?5 AND name=?6",params![status,issues.to_string(),ctx.account,ctx.region,cluster_name,group_name])?;
+            if current["status"] == "UPDATING" && (complete || failed) {
+                let errors = if complete {
+                    json!([])
+                } else {
+                    json!([{"errorCode":"NodeCreationFailure","errorMessage":"Managed workers did not reach the requested configuration"}])
+                };
+                tx.execute("UPDATE eks_nodegroup_updates SET document=json_set(document,'$.status',?1,'$.errors',json(?2)) WHERE account=?3 AND region=?4 AND cluster=?5 AND nodegroup=?6 AND id=?7",params![if complete {"Successful"} else {"Failed"},errors.to_string(),ctx.account,ctx.region,cluster_name,group_name,current_internal["update"].as_str()])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
     pub(super) async fn reconcile_nodegroups(
         &self,
         ctx: &Context,
@@ -538,154 +809,33 @@ impl Clusters {
         }
         for (document, _) in rows {
             let snapshot: Value = serde_json::from_str(&document)?;
-            let (doc, group, asg, asg_internal) = {
-                let mut db = self.store.lock()?;
-                let tx = db.transaction()?;
-                let (mut doc, mut group) = nodegroups::load(
-                    &tx,
+            let plan = match self
+                .scaling_change(
                     ctx,
                     cluster_name,
                     required(&snapshot, "nodegroupName")?,
-                )?;
-                compute::provision(&tx, ctx, &mut doc, &mut group)?;
-                let (asg, asg_internal) =
-                    compute::scaling_group(&tx, ctx, &group)?.unwrap_or((Value::Null, Value::Null));
-                if asg.is_object()
-                    && doc["status"] != "DELETING"
-                    && asg_internal["deleting"] != true
-                {
-                    for (aws, eks) in [
-                        ("MinSize", "minSize"),
-                        ("MaxSize", "maxSize"),
-                        ("DesiredCapacity", "desiredSize"),
-                    ] {
-                        doc["scalingConfig"][eks] = asg[aws].clone();
-                    }
-                    tx.execute("UPDATE eks_nodegroups SET document=json_set(document,'$.scalingConfig',json(?1)) WHERE account=?2 AND region=?3 AND cluster=?4 AND name=?5",params![doc["scalingConfig"].to_string(),ctx.account,ctx.region,cluster_name,doc["nodegroupName"].as_str()])?;
+                    || self.plan_nodegroup(ctx, cluster_name, &snapshot),
+                )
+                .await
+            {
+                Ok(plan) => plan,
+                Err(error) => {
+                    tracing::warn!(%error,group=%snapshot["nodegroupName"],"EKS worker planning will retry");
+                    continue;
                 }
-                tx.commit()?;
-                (doc, group, asg, asg_internal)
             };
-            let group_name = required(&doc, "nodegroupName")?;
-            let generation = group["generation"].as_i64().unwrap_or(0);
-            if doc["status"] == "CREATE_FAILED" {
+            let Some(plan) = plan else {
                 continue;
-            }
-            let group_deleting = doc["status"] == "DELETING" || asg_internal["deleting"] == true;
-            let capacity_missing = group.get("compute").is_some() && asg.is_null();
-            let desired = if group_deleting || capacity_missing {
-                0
-            } else {
-                doc["scalingConfig"]["desiredSize"].as_u64().unwrap_or(0)
             };
-            let nodes = {
-                let mut db = self.store.lock()?;
-                let tx = db.transaction()?;
-                let (current, current_internal) =
-                    nodegroups::load(&tx, ctx, cluster_name, group_name)?;
-                let latest = compute::scaling_group(&tx, ctx, &current_internal)?
-                    .unwrap_or((Value::Null, Value::Null));
-                if current_internal["id"] != group["id"]
-                    || current_internal["generation"] != generation
-                    || latest.0 != asg
-                    || latest.1 != asg_internal
-                {
-                    continue;
-                }
-                let mut statement=tx.prepare("SELECT document FROM eks_nodegroup_nodes WHERE account=?1 AND region=?2 AND cluster=?3 AND nodegroup=?4 ORDER BY json_extract(document,'$.ordinal')")?;
-                let nodes = statement
-                    .query_map(
-                        params![ctx.account, ctx.region, cluster_name, group_name],
-                        |r| r.get::<_, String>(0),
-                    )?
-                    .collect::<Result<Vec<_>, _>>()?;
-                drop(statement);
-                let mut nodes = nodes
-                    .iter()
-                    .map(|s| serde_json::from_str::<Value>(s))
-                    .collect::<Result<Vec<_>, _>>()?;
-                for node in &mut nodes {
-                    if node.get("instanceId").is_none() && group.get("compute").is_some() {
-                        compute::allocate(&tx, ctx, &doc, &group, node)?;
-                        node["appliedGeneration"] = json!(0);
-                        tx.execute("UPDATE eks_nodegroup_nodes SET document=?1 WHERE account=?2 AND region=?3 AND cluster=?4 AND nodegroup=?5 AND id=?6",params![node.to_string(),ctx.account,ctx.region,cluster_name,group_name,node["id"].as_str()])?;
-                    }
-                    if node.get("instanceId").is_some() && node["state"] != "DELETING" {
-                        let instance = compute::instance(&tx, ctx, node)?;
-                        let unhealthy =
-                            asg["Instances"].as_array().into_iter().flatten().any(|m| {
-                                m["InstanceId"] == node["instanceId"]
-                                    && m["HealthStatus"] == "Unhealthy"
-                            });
-                        if matches!(
-                            instance["instanceState"]["name"].as_str(),
-                            Some("shutting-down" | "terminated")
-                        ) || (!compute::suspended(&asg, "ReplaceUnhealthy")
-                            && !compute::suspended(&asg, "Terminate")
-                            && (unhealthy || instance["instanceState"]["name"] == "stopped"))
-                        {
-                            node["state"] = json!("DELETING");
-                            node["deleteDeadline"] = json!(now());
-                            tx.execute("UPDATE eks_nodegroup_nodes SET document=?1 WHERE account=?2 AND region=?3 AND cluster=?4 AND nodegroup=?5 AND id=?6",params![node.to_string(),ctx.account,ctx.region,cluster_name,group_name,node["id"].as_str()])?;
-                        }
-                    }
-                }
-                let live = nodes.iter().filter(|v| v["state"] != "DELETING").count() as u64;
-                if live < desired
-                    && !compute::suspended(&asg, "Launch")
-                    && asg_internal["nextAttempt"].as_f64().unwrap_or(0.0) <= now()
-                {
-                    let id = uuid::Uuid::new_v4().simple().to_string();
-                    let ordinal = current_internal["nextOrdinal"].as_i64().unwrap_or(0);
-                    let mut node = json!({"id":id,"name":format!("eks-node-{}",&id[..20]),"ordinal":ordinal,"state":"CREATING","deadline":now()+600.0,"appliedGeneration":0,"appliedLabels":{},"appliedTaints":[]});
-                    compute::allocate(&tx, ctx, &doc, &group, &mut node)?;
-                    tx.execute("INSERT INTO eks_nodegroup_nodes(account,region,cluster,nodegroup,id,document) VALUES(?1,?2,?3,?4,?5,?6)",params![ctx.account,ctx.region,cluster_name,group_name,id,node.to_string()])?;
-                    tx.execute("UPDATE eks_nodegroups SET internal=json_set(internal,'$.nextOrdinal',?1) WHERE account=?2 AND region=?3 AND cluster=?4 AND name=?5",params![ordinal+1,ctx.account,ctx.region,cluster_name,group_name])?;
-                    nodes.push(node);
-                } else if live > desired
-                    && (group_deleting || !compute::suspended(&asg, "Terminate"))
-                {
-                    let mut remaining = live - desired;
-                    let newest = asg["TerminationPolicies"][0] == "NewestInstance";
-                    let mut candidates = nodes
-                        .iter_mut()
-                        .filter(|v| v["state"] != "DELETING")
-                        .collect::<Vec<_>>();
-                    if newest {
-                        candidates.reverse();
-                    }
-                    for node in candidates {
-                        if remaining == 0 {
-                            break;
-                        }
-                        if !group_deleting
-                            && asg["Instances"].as_array().into_iter().flatten().any(|m| {
-                                m["InstanceId"] == node["instanceId"]
-                                    && m["ProtectedFromScaleIn"] == true
-                            })
-                        {
-                            continue;
-                        }
-                        node["state"] = json!("DELETING");
-                        node["deleteDeadline"] =
-                            json!(now() + if group_deleting { 300.0 } else { 900.0 });
-                        tx.execute("UPDATE eks_nodegroup_nodes SET document=?1 WHERE account=?2 AND region=?3 AND cluster=?4 AND nodegroup=?5 AND id=?6",params![node.to_string(),ctx.account,ctx.region,cluster_name,group_name,node["id"].as_str()])?;
-                        remaining -= 1;
-                    }
-                }
-                // A deletion admitted after the snapshot is handled on the next tick.
-                if current["status"] == "DELETING" && doc["status"] != "DELETING" {
-                    continue;
-                }
-                compute::members(&tx, ctx, &doc, &group)?;
-                tx.commit()?;
-                nodes
-            };
+            let doc = &plan.doc;
+            let group = &plan.group;
+            let nodes = &plan.nodes;
+            let group_name = required(doc, "nodegroupName")?;
             let mut ready = 0;
             let mut remaining = 0;
             let mut issue = None;
             let mut fatal = false;
-            for node in &nodes {
+            for node in nodes {
                 let result = if node["state"] == "DELETING" {
                     self.cleanup_worker(cluster, &group, node, &api, server)
                         .await
@@ -728,66 +878,14 @@ impl Clusters {
                     }
                 }
             }
-            let mut db = self.store.lock()?;
-            let tx = db.transaction()?;
-            let (current, current_internal) = nodegroups::load(&tx, ctx, cluster_name, group_name)?;
-            if current_internal["generation"] != generation || current_internal["id"] != group["id"]
+            if let Err(error) = self
+                .scaling_change(ctx, cluster_name, group_name, || {
+                    self.finish_nodegroup(ctx, cluster_name, &plan, ready, remaining, issue, fatal)
+                })
+                .await
             {
-                continue;
+                tracing::warn!(%error,%group_name,"EKS worker checkpoint will retry");
             }
-            compute::members(&tx, ctx, &doc, &group)?;
-            if current["status"] == "DELETING" && remaining == 0 {
-                compute::delete_group(&tx, ctx, &group)?;
-                tx.execute("DELETE FROM eks_nodegroups WHERE account=?1 AND region=?2 AND cluster=?3 AND name=?4",params![ctx.account,ctx.region,cluster_name,group_name])?;
-            } else {
-                let complete = !capacity_missing
-                    && !group_deleting
-                    && ready == desired
-                    && remaining == desired
-                    && issue.is_none();
-                if asg_internal["deleting"] == true && remaining == 0 {
-                    tx.execute(
-                        "DELETE FROM autoscaling_groups WHERE account=?1 AND region=?2 AND name=?3",
-                        params![ctx.account, ctx.region, group["compute"]["group"].as_str()],
-                    )?;
-                }
-                if capacity_missing || asg_internal["deleting"] == true {
-                    issue = Some(
-                        json!({"code":"AutoScalingGroupNotFound","message":"The managed Auto Scaling group is unavailable","resourceIds":[group["compute"]["group"]]}),
-                    );
-                }
-                let failed = fatal
-                    || now() > group["deadline"].as_f64().unwrap_or(f64::MAX)
-                        && matches!(current["status"].as_str(), Some("CREATING" | "UPDATING"));
-                let status = if current["status"] == "DELETING" {
-                    "DELETING"
-                } else if complete {
-                    "ACTIVE"
-                } else if failed && current["status"] == "CREATING" {
-                    "CREATE_FAILED"
-                } else if failed
-                    || matches!(current["status"].as_str(), Some("ACTIVE" | "DEGRADED"))
-                {
-                    "DEGRADED"
-                } else {
-                    current["status"].as_str().unwrap_or("CREATING")
-                };
-                let issues = if complete {
-                    json!([])
-                } else {
-                    json!([issue.unwrap_or_else(||json!({"code":"NodeCreationFailure","message":"Managed Kubernetes workers are not ready","resourceIds":[]}))])
-                };
-                tx.execute("UPDATE eks_nodegroups SET document=json_set(document,'$.status',?1,'$.health.issues',json(?2)) WHERE account=?3 AND region=?4 AND cluster=?5 AND name=?6",params![status,issues.to_string(),ctx.account,ctx.region,cluster_name,group_name])?;
-                if current["status"] == "UPDATING" && (complete || failed) {
-                    let errors = if complete {
-                        json!([])
-                    } else {
-                        json!([{"errorCode":"NodeCreationFailure","errorMessage":"Managed workers did not reach the requested configuration"}])
-                    };
-                    tx.execute("UPDATE eks_nodegroup_updates SET document=json_set(document,'$.status',?1,'$.errors',json(?2)) WHERE account=?3 AND region=?4 AND cluster=?5 AND nodegroup=?6 AND id=?7",params![if complete {"Successful"} else {"Failed"},errors.to_string(),ctx.account,ctx.region,cluster_name,group_name,current_internal["update"].as_str()])?;
-                }
-            }
-            tx.commit()?;
         }
         Ok(())
     }

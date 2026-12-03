@@ -1,6 +1,7 @@
 //! EC2 and Auto Scaling resources owned by real managed Kubernetes workers.
 use super::*;
 use crate::ec2_catalog as ec2;
+use crate::eks_scaling::activity;
 
 fn attributes(db: &Connection, ctx: &Context, kind: &str, id: &str) -> Result<Value, Error> {
     let raw: String = db.query_row(
@@ -27,6 +28,32 @@ pub(super) fn scaling_group(
     ctx: &Context,
     internal: &Value,
 ) -> Result<Option<(Value, Value)>, Error> {
+    if internal.get("compute").is_none() {
+        return Ok(None);
+    }
+    if internal["scalingOwner"] == "remote" {
+        let pending: Option<Option<String>> = db
+            .query_row(
+                "SELECT result FROM eks_scaling_tasks WHERE owner=?1",
+                [internal["id"].as_str()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let snapshot = if let Some(Some(pending)) = pending {
+            let pending: Value = serde_json::from_str(&pending)?;
+            json!([pending["group"], pending["internal"]])
+        } else {
+            let raw: Option<String> = db.query_row("SELECT json_extract(internal,'$.scalingSnapshot') FROM eks_nodegroups WHERE account=?1 AND region=?2 AND json_extract(internal,'$.id')=?3",params![ctx.account,ctx.region,internal["id"].as_str()],|r|r.get(0))?;
+            raw.map(|v| serde_json::from_str(&v))
+                .transpose()?
+                .unwrap_or(Value::Null)
+        };
+        return if snapshot.is_null() {
+            Ok(None)
+        } else {
+            Ok(Some((snapshot[0].clone(), snapshot[1].clone())))
+        };
+    }
     let row:Option<(String,String)>=db.query_row("SELECT document,internal FROM autoscaling_groups WHERE account=?1 AND region=?2 AND name=?3",params![ctx.account,ctx.region,internal["compute"]["group"].as_str()],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
     row.map(|(doc, attrs)| {
         let attrs: Value = serde_json::from_str(&attrs)?;
@@ -38,7 +65,55 @@ pub(super) fn scaling_group(
     .transpose()
 }
 fn save_group(db: &Connection, ctx: &Context, doc: &Value, internal: &Value) -> Result<(), Error> {
+    if internal["eks"]["remote"] == true {
+        return queue(
+            db,
+            &internal["eks"]["groupId"],
+            &json!({"group":doc,"internal":internal}),
+        );
+    }
     db.execute("UPDATE autoscaling_groups SET document=?1,internal=?2 WHERE account=?3 AND region=?4 AND name=?5",params![doc.to_string(),internal.to_string(),ctx.account,ctx.region,doc["AutoScalingGroupName"].as_str()])?;
+    Ok(())
+}
+fn queue(db: &Connection, owner: &Value, result: &Value) -> Result<(), Error> {
+    if db.execute(
+        "UPDATE eks_scaling_tasks SET result=?1 WHERE owner=?2",
+        params![result.to_string(), owner.as_str()],
+    )? != 1
+    {
+        return Err(Error::new(
+            "ServiceDisabled",
+            "Restore discovery to change the managed Auto Scaling owner",
+        ));
+    }
+    Ok(())
+}
+pub(super) fn remove_scaling(
+    db: &Connection,
+    ctx: &Context,
+    internal: &Value,
+) -> Result<(), Error> {
+    if let Some((doc, attrs)) = scaling_group(db, ctx, internal)? {
+        if doc["Instances"] != json!([]) {
+            return Err(in_use("Managed workers still exist"));
+        }
+        if internal["scalingOwner"] == "remote" {
+            queue(
+                db,
+                &internal["id"],
+                &json!({"group":doc,"internal":attrs,"delete":true}),
+            )?;
+        } else {
+            db.execute(
+                "DELETE FROM autoscaling_groups WHERE account=?1 AND region=?2 AND name=?3",
+                params![
+                    ctx.account,
+                    ctx.region,
+                    internal["compute"]["group"].as_str()
+                ],
+            )?;
+        }
+    }
     Ok(())
 }
 pub(super) fn provision(
@@ -57,7 +132,7 @@ pub(super) fn provision(
     let image_id = ec2::new_id("ami");
     let created = chrono::Utc::now().to_rfc3339();
     let caller = format!("arn:{}:iam::{}:root", ctx.partition(), ctx.account);
-    let owner = json!({"runtime":"eks","cluster":doc["clusterName"],"nodegroup":doc["nodegroupName"],"groupId":group_id});
+    let mut owner = json!({"runtime":"eks","cluster":doc["clusterName"],"nodegroup":doc["nodegroupName"],"groupId":group_id});
     // This local image is backed by the pinned k3s container image, not an
     // Amazon Linux disk. It cannot be launched by the QEMU instance backend.
     let image = json!({"imageId":image_id,"imageState":"available","name":format!("aws-emulated-eks-{group_id}"),"description":"Managed k3s container runtime","imageLocation":super::runtime::IMAGE,"imageOwnerId":ctx.account,"isPublic":false,"architecture":"x86_64","virtualizationType":"hvm","hypervisor":"xen","rootDeviceType":"ebs","rootDeviceName":"/dev/xvda","imageType":"machine","creationDate":created,"enaSupport":false,"blockDeviceMapping":[{"deviceName":"/dev/xvda","ebs":{"volumeSize":doc["diskSize"],"volumeType":"gp3","deleteOnTermination":true,"encrypted":false}}],"tagSet":[]});
@@ -71,11 +146,20 @@ pub(super) fn provision(
     persist(db, ctx, "launch-template", &template_id, &template, &attrs)?;
     let tags = json!([{"Key":format!("kubernetes.io/cluster/{}",required(doc,"clusterName")?),"Value":"owned","ResourceId":group_name,"ResourceType":"auto-scaling-group","PropagateAtLaunch":true},{"Key":"eks:cluster-name","Value":doc["clusterName"],"ResourceId":group_name,"ResourceType":"auto-scaling-group","PropagateAtLaunch":true},{"Key":"eks:nodegroup-name","Value":doc["nodegroupName"],"ResourceId":group_name,"ResourceType":"auto-scaling-group","PropagateAtLaunch":true}]);
     let asg = json!({"AutoScalingGroupName":group_name,"AutoScalingGroupARN":format!("arn:{}:autoscaling:{}:{}:autoScalingGroup:{}:autoScalingGroupName/{group_name}",ctx.partition(),ctx.region,ctx.account,uuid::Uuid::new_v4()),"CreatedTime":created,"MinSize":doc["scalingConfig"]["minSize"],"MaxSize":doc["scalingConfig"]["maxSize"],"DesiredCapacity":doc["scalingConfig"]["desiredSize"],"VPCZoneIdentifier":doc["subnets"].as_array().expect("subnets").iter().map(|v|v.as_str().expect("subnet")).collect::<Vec<_>>().join(","),"AvailabilityZones":internal["zones"],"LaunchTemplate":{"LaunchTemplateId":template_id,"LaunchTemplateName":template_name,"Version":"1"},"Instances":[],"SuspendedProcesses":[],"EnabledMetrics":[],"LoadBalancerNames":[],"TargetGroupARNs":[],"TerminationPolicies":["Default"],"Tags":tags,"CapacityRebalance":false,"HealthCheckType":"EC2","HealthCheckGracePeriod":0,"DefaultCooldown":300,"NewInstancesProtectedFromScaleIn":false,"AvailabilityZoneDistribution":{"CapacityDistributionStrategy":"balanced-best-effort"},"ServiceLinkedRoleARN":format!("arn:{}:iam::{}:role/aws-service-role/autoscaling.amazonaws.com/AWSServiceRoleForAutoScaling",ctx.partition(),ctx.account)});
+    if internal["scalingOwner"] == "remote" {
+        owner["remote"] = json!(true);
+    }
     #[cfg(feature = "iam")]
-    crate::iam::ensure_service_linked_role(db, ctx, "autoscaling.amazonaws.com", None)?;
+    if internal["scalingOwner"] != "remote" {
+        crate::iam::ensure_service_linked_role(db, ctx, "autoscaling.amazonaws.com", None)?;
+    }
     let asg_internal =
         json!({"eks":owner,"memberTimes":{},"nextAttempt":0,"createdWithTargets":[]});
-    db.execute("INSERT INTO autoscaling_groups(account,region,name,document,internal) VALUES(?1,?2,?3,?4,?5)",params![ctx.account,ctx.region,group_name,asg.to_string(),asg_internal.to_string()])?;
+    if internal["scalingOwner"] == "remote" {
+        internal["scalingCreate"] = json!({"group":asg,"internal":asg_internal});
+    } else {
+        db.execute("INSERT INTO autoscaling_groups(account,region,name,document,internal) VALUES(?1,?2,?3,?4,?5)",params![ctx.account,ctx.region,group_name,asg.to_string(),asg_internal.to_string()])?;
+    }
     internal["compute"] = json!({"group":group_name,"template":template_id,"image":image_id});
     doc["resources"] = json!({"autoScalingGroups":[{"name":group_name}]});
     db.execute("UPDATE eks_nodegroups SET document=?1,internal=?2 WHERE account=?3 AND region=?4 AND cluster=?5 AND name=?6",params![doc.to_string(),internal.to_string(),ctx.account,ctx.region,doc["clusterName"].as_str(),doc["nodegroupName"].as_str()])?;
@@ -267,12 +351,16 @@ pub(super) fn members(
         if member["LifecycleState"] == "InService"
             && previous.is_none_or(|v| v["LifecycleState"] != "InService")
         {
-            activity(db, ctx, &asg, member, "launch")?;
+            if internal["scalingOwner"] != "remote" {
+                activity(db, ctx, &asg, member, "launch")?;
+            }
         }
     }
     for member in &old {
         if !new_ids.contains(&member["InstanceId"]) {
-            activity(db, ctx, &asg, member, "terminate")?;
+            if internal["scalingOwner"] != "remote" {
+                activity(db, ctx, &asg, member, "terminate")?;
+            }
         }
     }
     if let Some(times) = attrs["memberTimes"].as_object_mut() {
@@ -281,20 +369,11 @@ pub(super) fn members(
     asg["Instances"] = json!(members);
     save_group(db, ctx, &asg, &attrs)
 }
-fn activity(
+pub(super) fn delete_group(
     db: &Connection,
     ctx: &Context,
-    asg: &Value,
-    member: &Value,
-    operation: &str,
-) -> Result<(), Error> {
-    let id = uuid::Uuid::new_v4().to_string();
-    let stamp = chrono::Utc::now().to_rfc3339();
-    let doc = json!({"ActivityId":id,"AutoScalingGroupName":asg["AutoScalingGroupName"],"AutoScalingGroupARN":asg["AutoScalingGroupARN"],"Description":format!("Managed worker {operation}: {}",member["InstanceId"].as_str().unwrap_or_default()),"Cause":"Reconciling managed Kubernetes capacity","StartTime":stamp,"EndTime":stamp,"StatusCode":"Successful","Progress":100,"Details":json!({"Availability Zone":member["AvailabilityZone"]}).to_string()});
-    db.execute("INSERT INTO autoscaling_activities(id,account,region,group_name,document) VALUES(?1,?2,?3,?4,?5)",params![id,ctx.account,ctx.region,asg["AutoScalingGroupName"].as_str(),doc.to_string()])?;
-    Ok(())
-}
-pub(super) fn delete_group(db: &Connection, ctx: &Context, internal: &Value) -> Result<(), Error> {
+    internal: &Value,
+) -> Result<bool, Error> {
     if let Some((asg, attrs)) = scaling_group(db, ctx, internal)? {
         if attrs["eks"]["groupId"] != internal["id"] {
             return Err(Error::internal("Managed scaling group ownership mismatch"));
@@ -302,14 +381,10 @@ pub(super) fn delete_group(db: &Connection, ctx: &Context, internal: &Value) -> 
         if asg["Instances"].as_array().is_some_and(|v| !v.is_empty()) {
             return Err(in_use("Managed workers still exist"));
         }
-        db.execute(
-            "DELETE FROM autoscaling_groups WHERE account=?1 AND region=?2 AND name=?3",
-            params![
-                ctx.account,
-                ctx.region,
-                internal["compute"]["group"].as_str()
-            ],
-        )?;
+        remove_scaling(db, ctx, internal)?;
+        if internal["scalingOwner"] == "remote" {
+            return Ok(false);
+        }
     }
     for (kind, key) in [("launch-template", "template"), ("image", "image")] {
         if let Some(id) = internal["compute"][key].as_str() {
@@ -322,5 +397,5 @@ pub(super) fn delete_group(db: &Connection, ctx: &Context, internal: &Value) -> 
             }
         }
     }
-    Ok(())
+    Ok(true)
 }

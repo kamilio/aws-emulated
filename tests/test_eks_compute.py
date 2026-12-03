@@ -9,10 +9,14 @@ from test_eks_nodegroups import eventually, group_wait, nodes, pod, pod_wait, se
 
 
 def test_managed_compute_lifecycle_and_ownership(runtime, emulator, tmp_path):
+    lifecycle(runtime, emulator, tmp_path)
+
+
+def lifecycle(runtime, emulator, tmp_path, scaling=None):
     process, endpoint, database, owner = runtime
     api, admin, server, request = setup(endpoint, tmp_path)
     ec2 = client(endpoint, 'ec2')
-    scaling = client(endpoint, 'autoscaling')
+    scaling = scaling or client(endpoint, 'autoscaling')
     api.create_nodegroup(**request)
     group = group_wait(api)
     asg_name = group['resources']['autoScalingGroups'][0]['name']

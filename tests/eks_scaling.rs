@@ -304,3 +304,32 @@ fn pending_handoff_survives_owner_restart() {
     }
     std::fs::remove_dir_all(directory).unwrap();
 }
+
+#[test]
+fn failed_reservation_rolls_back_group_owner_and_receipt() {
+    with_store(|store, ctx, _| {
+        let mut input = request(1);
+        input["create"] = create(ctx);
+        for table in ["autoscaling_eks_owners", "autoscaling_eks_requests"] {
+            store.lock().unwrap().execute_batch(&format!("CREATE TRIGGER fail BEFORE INSERT ON {table} BEGIN SELECT RAISE(ABORT,'injected reserve failure'); END;")).unwrap();
+            assert!(handle(store, ctx, "ReserveEksScaling", &input).is_err());
+            for table in [
+                "autoscaling_groups",
+                "autoscaling_eks_owners",
+                "autoscaling_eks_requests",
+            ] {
+                assert_eq!(count(store, table), 0);
+            }
+            store
+                .lock()
+                .unwrap()
+                .execute_batch("DROP TRIGGER fail")
+                .unwrap();
+        }
+        assert!(
+            handle(store, ctx, "ReserveEksScaling", &input)
+                .unwrap()
+                .is_array()
+        );
+    });
+}

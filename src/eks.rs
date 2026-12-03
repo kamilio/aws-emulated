@@ -19,6 +19,8 @@ mod auth;
 mod compute;
 #[cfg(feature = "discovery")]
 mod network;
+#[cfg(feature = "discovery")]
+mod scaling;
 mod nodegroups;
 mod oidc;
 mod runtime;
@@ -162,9 +164,9 @@ fn handle_inner(store: &Store, ctx: &Context, action: &str, input: &Value, princ
         | "ListNodegroups"
         | "UpdateNodegroupConfig"
         | "UpdateNodegroupVersion"
-        | "DeleteNodegroup" => nodegroups::handle(&tx, ctx, action, input)?,
+        | "DeleteNodegroup" => nodegroups::handle(&tx, ctx, action, input, prepared)?,
         "DescribeUpdate" | "ListUpdates" if input.get("nodegroupName").is_some() => {
-            nodegroups::handle(&tx, ctx, action, input)?
+            nodegroups::handle(&tx, ctx, action, input, prepared)?
         }
         "ListUpdates" => {
             let id = required(input, "name")?;

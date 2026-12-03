@@ -191,6 +191,7 @@ pub(super) fn handle(
     ctx: &Context,
     action: &str,
     input: &Value,
+    prepared: Option<&Value>,
 ) -> Result<Value, Error> {
     let cluster_name = input["clusterName"]
         .as_str()
@@ -269,8 +270,11 @@ pub(super) fn handle(
             Err(e) => return Err(e),
         }
         let local: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='autoscaling_groups')", [], |r| r.get(0))?;
-        if cluster_internal.get("networkOwner").is_some() || !local || !security::local(db)? {
-            return Err(Error::unsupported("Managed EKS workers require colocated EC2 and Auto Scaling"));
+        if cluster_internal.get("networkOwner").is_some() || !security::local(db)? {
+            return Err(Error::unsupported("Managed EKS workers require colocated EC2"));
+        }
+        if !local && prepared.is_none_or(|v| v["scalingOwner"] != "remote") {
+            return Err(Error::new("ServiceDisabled", "Managed EKS workers require local Auto Scaling or discovery"));
         }
         let role = required(input, "nodeRole")?;
         if !role.starts_with(&format!(
@@ -356,7 +360,8 @@ pub(super) fn handle(
             repair(value)?;
             doc["nodeRepairConfig"] = value.clone();
         }
-        let internal = json!({"id":uuid,"generation":1,"nextOrdinal":0,"zones":zones,"token":input["clientRequestToken"],"request":request,"deadline":now()+600.0});
+        let mut internal = json!({"id":uuid,"generation":1,"nextOrdinal":0,"zones":zones,"token":input["clientRequestToken"],"request":request,"deadline":now()+600.0});
+        if !local { internal["scalingOwner"] = json!("remote"); }
         db.execute("INSERT INTO eks_nodegroups(account,region,cluster,name,document,internal) VALUES(?1,?2,?3,?4,?5,?6)",params![ctx.account,ctx.region,cluster_name,group_name,doc.to_string(),internal.to_string()])?;
         db.execute("UPDATE eks_clusters SET internal=json_set(internal,'$.managedCompute',json('true')) WHERE account=?1 AND region=?2 AND name=?3",params![ctx.account,ctx.region,cluster_name])?;
         return Ok(json!({"nodegroup":doc}));
@@ -398,6 +403,10 @@ pub(super) fn handle(
             )
         }
         "UpdateNodegroupConfig" => {
+            if internal["scalingOwner"] == "remote" && prepared.is_none_or(|v| v["scalingOwner"] != "remote") {
+                return Err(Error::new("ServiceDisabled", "Use discovery to update the managed Auto Scaling owner"));
+            }
+
             fields(
                 input,
                 &[

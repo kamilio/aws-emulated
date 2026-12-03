@@ -562,6 +562,11 @@ impl Clusters {
     pub async fn tick(&self) -> Result<(), Error> {
         let _tick = self.tick.lock().await;
         #[cfg(feature = "discovery")]
+        {
+            let _change = self.store.eks_scaling.lock().await;
+            super::scaling::recover(&self.store,self.services.as_ref()).await?;
+        }
+        #[cfg(feature = "discovery")]
         super::network::cleanup(&self.store, self.services.as_ref()).await?;
         let rows = {
             let db = self.store.lock()?;
