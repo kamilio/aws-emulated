@@ -1,6 +1,7 @@
 mod acl;
 mod chunked;
 pub mod cloudfront;
+pub(crate) mod cloudfront_logs;
 mod control;
 mod cors;
 mod encryption;
@@ -138,6 +139,10 @@ fn handle_prepared(
     prepared: Option<&encryption::Prepared>,
 ) -> Response {
     let mut ctx = ctx.clone();
+    if *method == Method::POST && header(headers,"x-amz-target") == cloudfront_logs::TARGET {
+        if let Err(error)=ctx.resolve_credentials(store,headers,uri) {return error.json_response();}
+        return cloudfront_logs::handle(store,&ctx,&body);
+    }
     if cloudfront::is_request(method,uri) {
         if let Err(error)=ctx.resolve_credentials(store,headers,uri) {return error_response(error);}
         return cloudfront::handle(store,&ctx,&body);

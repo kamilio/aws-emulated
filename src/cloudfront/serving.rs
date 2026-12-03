@@ -224,6 +224,9 @@ pub(super) fn select(
             StatusCode::NOT_FOUND,
         ));
     }
+    if let Some((doc, partition, account)) = &mut selected {
+        standard_logs::snapshot(&db, doc, partition, account)?;
+    }
     Ok(selected)
 }
 /// Route viewer requests before API routes such as /health.
@@ -251,7 +254,7 @@ pub async fn middleware_discovered(
     viewer_request(&store, services.as_ref(), selected, request, false).await
 }
 pub(super) async fn viewer_request(
-    store: &Store,
+    store: &std::sync::Arc<Store>,
     services: Option<&crate::discovery::Discovery>,
     selected: (Value, String, String),
     request: Request<Body>,
@@ -261,10 +264,23 @@ pub(super) async fn viewer_request(
         .extensions()
         .get::<axum::extract::ConnectInfo<SocketAddr>>()
         .map(|peer| peer.0);
+    let standard = standard_logs::Record::new(
+        &selected,
+        request.method(),
+        request.uri(),
+        request.headers(),
+        peer,
+        https,
+        request.version(),
+    );
     let record =
         super::logging::Record::new(&selected, request.method(), request.uri(), peer, https);
     let response = viewer_response(store, services, selected, request, peer, https).await;
-    record.finish(store, response)
+    let response = record.finish(store, response);
+    match standard {
+        Some(record) => record.finish(store, response),
+        None => response,
+    }
 }
 async fn viewer_response(
     store: &Store,
@@ -324,6 +340,15 @@ pub async fn request(
         Ok(Some(v)) => v,
         Err(e) => return Some(super::respond(Err(e))),
     };
+    let standard = standard_logs::Record::new(
+        &selected,
+        method,
+        uri,
+        headers,
+        peer,
+        false,
+        axum::http::Version::HTTP_11,
+    );
     let record = super::logging::Record::new(&selected, method, uri, peer, false);
     let response = match serve(
         store, None, selected, method, uri, headers, body, peer, false, None,
@@ -333,7 +358,11 @@ pub async fn request(
         Ok(response) => response,
         Err(error) => super::respond(Err(error)),
     };
-    Some(record.finish(store, response))
+    let response = record.finish(store, response);
+    Some(match standard {
+        Some(record) => record.finish_borrowed(store, response),
+        None => response,
+    })
 }
 #[allow(clippy::too_many_arguments)]
 async fn serve(

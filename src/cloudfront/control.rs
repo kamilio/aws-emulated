@@ -295,6 +295,7 @@ fn normalize(
         config,
         json!({"Aliases":{"Quantity":0},"DefaultRootObject":"","OriginGroups":{"Quantity":0},"CacheBehaviors":{"Quantity":0},"CustomErrorResponses":{"Quantity":0},"PriceClass":"PriceClass_All","ViewerCertificate":{"CloudFrontDefaultCertificate":true,"MinimumProtocolVersion":"TLSv1"},"Restrictions":{"GeoRestriction":{"RestrictionType":"none","Quantity":0}},"WebACLId":"","HttpVersion":"http2","IsIPV6Enabled":true,"Staging":false,"Logging":{"Enabled":false,"IncludeCookies":false,"Bucket":"","Prefix":""}}),
     );
+    standard_logs::normalize(&mut config["Logging"])?;
     certificates::normalize(&mut config["ViewerCertificate"], id.is_some())?;
     Ok(())
 }
@@ -434,6 +435,7 @@ impl Write {
         db: &Connection,
         ctx: &Context,
         token: Option<&str>,
+        logging: Option<&Value>,
     ) -> Result<Output, Error> {
         self.check(db, ctx)?;
         normalize(
@@ -443,6 +445,7 @@ impl Write {
             &mut self.config,
         )?;
         certificates::bind(db, ctx, &self.id, token)?;
+        standard_logs::bind(db, ctx, &self.id, logging)?;
         let version = etag();
         if self.version.is_some() {
             let (mut doc, _) = load(db, ctx, &self.id)?;
@@ -525,6 +528,7 @@ pub(super) fn dispatch(
                 ));
             }
             certificates::release(db, ctx, id)?;
+            db.execute("DELETE FROM cloudfront_log_targets WHERE partition=?1 AND account=?2 AND distribution=?3",params![ctx.partition(),ctx.account,id])?;
             db.execute("DELETE FROM cloudfront_s3_origins WHERE partition=?1 AND account=?2 AND distribution=?3",params![ctx.partition(),ctx.account,id])?;
             db.execute("DELETE FROM cloudfront_invalidations WHERE partition=?1 AND account=?2 AND distribution=?3",params![ctx.partition(),ctx.account,id])?;
             db.execute(

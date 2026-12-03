@@ -297,3 +297,37 @@ pub(super) fn ownership(owner: &str, config: &Value, body: &[u8]) -> Result<(), 
     }
     Ok(())
 }
+
+fn stored(owner: &str, config: &Value) -> Result<Vec<Grant>, Error> {
+    config["acl"]
+        .as_str()
+        .map(|raw| parse(owner, raw.as_bytes()))
+        .unwrap_or_else(|| Ok(vec![owner_grant(owner)]))
+}
+pub(super) fn has_full_control(owner: &str, config: &Value, id: &str) -> Result<bool, Error> {
+    Ok(stored(owner, config)?
+        .iter()
+        .any(|g| g.kind == "CanonicalUser" && g.value == id && g.permission == "FULL_CONTROL"))
+}
+pub(super) fn can_grant(owner: &str, config: &Value, id: &str) -> Result<(), Error> {
+    let grants = stored(owner, config)?;
+    if grants.len() >= 100
+        && !grants
+            .iter()
+            .any(|g| g.kind == "CanonicalUser" && g.value == id && g.permission == "FULL_CONTROL")
+    {
+        return Err(invalid("ACLs allow at most 100 grants"));
+    }
+    Ok(())
+}
+pub(super) fn add_full_control(owner: &str, config: &Value, id: &str) -> Result<String, Error> {
+    can_grant(owner, config, id)?;
+    let mut grants = stored(owner, config)?;
+    if !grants
+        .iter()
+        .any(|g| g.kind == "CanonicalUser" && g.value == id && g.permission == "FULL_CONTROL")
+    {
+        grants.push(grant("CanonicalUser", id, "FULL_CONTROL")?);
+    }
+    Ok(render(owner, &grants))
+}

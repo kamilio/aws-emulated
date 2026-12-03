@@ -300,6 +300,8 @@ impl Store {
         crate::cloudfront::origins::migrate(&connection)?;
         #[cfg(feature = "cloudfront")]
         crate::cloudfront::certificates::migrate(&connection)?;
+        #[cfg(feature = "cloudfront")]
+        crate::cloudfront::standard_logs::migrate(&connection)?;
         #[cfg(feature = "route53")]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS route53_zones (id TEXT PRIMARY KEY,account TEXT NOT NULL,name TEXT NOT NULL,reference TEXT NOT NULL,document TEXT NOT NULL,internal TEXT NOT NULL,UNIQUE(account,reference));
             CREATE TABLE IF NOT EXISTS route53_records (zone TEXT NOT NULL REFERENCES route53_zones(id) ON DELETE CASCADE,name TEXT NOT NULL,kind TEXT NOT NULL,identifier TEXT NOT NULL DEFAULT '',document TEXT NOT NULL,PRIMARY KEY(zone,name,kind,identifier));
@@ -568,6 +570,7 @@ impl Store {
                 configuration TEXT NOT NULL
             );
             UPDATE s3_buckets SET region='eu-west-1' WHERE region='EU';
+            UPDATE s3_buckets SET configuration=json_set(configuration,'$.identity',lower(hex(randomblob(16)))) WHERE json_type(configuration,'$.identity') IS NULL;
             CREATE TABLE IF NOT EXISTS s3_objects (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 bucket TEXT NOT NULL REFERENCES s3_buckets(name) ON DELETE CASCADE,

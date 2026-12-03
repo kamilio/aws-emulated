@@ -19,6 +19,9 @@ pub async fn handle(
         return response;
     }
     let ctx = &resolved;
+    if *method == Method::POST && header(headers,"x-amz-target") == cloudfront_logs::TARGET {
+        return cloudfront_logs::handle_discovered(store,services,ctx,&body).await;
+    }
     if cloudfront::is_request(method,uri) {return cloudfront::handle_discovered(store,services,ctx,&body).await;}
 
     let query: BTreeMap<String, String> =

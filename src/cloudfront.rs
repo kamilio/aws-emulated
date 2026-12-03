@@ -5,7 +5,9 @@ mod control;
 pub(crate) mod functions;
 mod keys;
 mod logging;
+pub(crate) mod standard_logs;
 pub use functions::reconcile as reconcile_functions;
+pub use standard_logs::deliver as deliver_standard_logs;
 pub(crate) mod keyvaluestore;
 pub use certificates::reconcile as reconcile_certificates;
 pub(crate) mod origins;
@@ -170,6 +172,11 @@ pub fn handle(
             &root,
             &input,
         )?;
+        let logging = write
+            .as_ref()
+            .map(|write| standard_logs::prepare_local(store, &ctx, write))
+            .transpose()?
+            .flatten();
         let admission = write
             .as_ref()
             .map(|write| certificates::prepare(store, &ctx, write))
@@ -188,6 +195,7 @@ pub fn handle(
             input,
             query,
             write,
+            logging.as_ref(),
             admission.as_ref().map(|a| a.token()),
         )
     })();
@@ -232,6 +240,11 @@ pub async fn handle_discovered(
             &root,
             &input,
         )?;
+        let logging = if let Some(write) = &write {
+            standard_logs::prepare(store, discovery, &ctx, write).await?
+        } else {
+            None
+        };
         let admission = write
             .as_ref()
             .map(|write| certificates::prepare(store, &ctx, write))
@@ -250,6 +263,7 @@ pub async fn handle_discovered(
             input,
             query,
             write,
+            logging.as_ref(),
             admission.as_ref().map(|a| a.token()),
         )
     }
@@ -287,12 +301,13 @@ fn commit(
     input: Value,
     query: Value,
     write: Option<control::Write>,
+    logging: Option<&Value>,
     token: Option<&str>,
 ) -> Result<Output, Error> {
     let mut db = store.lock()?;
     let tx = db.transaction()?;
     let out = if let Some(write) = write {
-        write.save(&tx, ctx, token)?
+        write.save(&tx, ctx, token, logging)?
     } else {
         control::dispatch(&tx, ctx, method, uri.path(), &query, headers, root, input)?
     };
