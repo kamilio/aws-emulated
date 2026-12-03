@@ -4,6 +4,10 @@ terraform {
   }
 }
 variable "endpoint" { type = string }
+variable "service_endpoints" {
+  type    = map(string)
+  default = {}
+}
 variable "backend" { type = string }
 variable "issuer" { type = string }
 variable "audience" { default = "application" }
@@ -17,7 +21,7 @@ provider "aws" {
   skip_requesting_account_id  = true
   endpoints {
     apigatewayv2 = var.endpoint
-    sts          = var.endpoint
+    sts          = lookup(var.service_endpoints, "sts", var.endpoint)
   }
 }
 resource "aws_apigatewayv2_api" "app" {

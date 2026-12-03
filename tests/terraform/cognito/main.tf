@@ -5,6 +5,10 @@ terraform {
   }
 }
 variable "endpoint" { type = string }
+variable "service_endpoints" {
+  type    = map(string)
+  default = {}
+}
 variable "environment" { default = "development" }
 variable "token_minutes" { default = 60 }
 variable "extra_schema" { default = false }
@@ -15,8 +19,8 @@ provider "aws" {
   skip_credentials_validation = true
   skip_metadata_api_check     = true
   endpoints {
-    cognitoidp = var.endpoint
-    sts        = var.endpoint
+    cognitoidp = lookup(var.service_endpoints, "cognito-idp", var.endpoint)
+    sts        = lookup(var.service_endpoints, "sts", var.endpoint)
   }
   default_tags { tags = { ManagedBy = "Terraform" } }
 }

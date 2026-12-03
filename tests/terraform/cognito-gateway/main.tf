@@ -5,19 +5,25 @@ terraform {
   }
 }
 variable "endpoint" { type = string }
+variable "service_endpoints" {
+  type    = map(string)
+  default = {}
+}
 variable "backend" { type = string }
 variable "scope" { default = "aws.cognito.signin.user.admin" }
 module "identity" {
-  source   = "../cognito"
-  endpoint = var.endpoint
+  source            = "../cognito"
+  endpoint          = var.endpoint
+  service_endpoints = var.service_endpoints
 }
 module "gateway" {
-  source   = "../apigatewayv2-jwt"
-  endpoint = var.endpoint
-  backend  = var.backend
-  issuer   = "https://${module.identity.endpoint}"
-  audience = module.identity.client
-  scopes   = [var.scope]
+  source            = "../apigatewayv2-jwt"
+  endpoint          = var.endpoint
+  service_endpoints = var.service_endpoints
+  backend           = var.backend
+  issuer            = "https://${module.identity.endpoint}"
+  audience          = module.identity.client
+  scopes            = [var.scope]
 }
 output "identity" {
   value = {
