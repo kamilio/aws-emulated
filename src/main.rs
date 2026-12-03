@@ -1019,8 +1019,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let instance_monitor = tokio::spawn(ec2::instances::monitor(Arc::downgrade(&app)));
     #[cfg(feature = "autoscaling")]
     let autoscaling_monitor = tokio::spawn(autoscaling::monitor(Arc::downgrade(&app)));
-    #[cfg(feature = "autoscaling")]
-    let autoscaling_role_monitor = tokio::spawn(autoscaling::role::monitor(Arc::downgrade(&app)));
+    #[cfg(any(feature = "autoscaling", feature = "eks"))]
+    let autoscaling_role_monitor = {
+        let app = Arc::downgrade(&app);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                let Some(app) = app.upgrade() else { return };
+                if let Err(error) = aws_mock::autoscaling_role::reconcile(&app.store, app.services.as_ref()).await {
+                    tracing::warn!(%error,"Auto Scaling IAM ownership will retry");
+                }
+            }
+        })
+    };
     #[cfg(feature = "autoscaling")]
     let autoscaling_alarm_cleanup = tokio::spawn(autoscaling::monitor_alarm_cleanup(Arc::downgrade(&app)));
     #[cfg(feature = "msk")]
@@ -1305,11 +1318,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(feature = "autoscaling")]
     {
         autoscaling_monitor.abort();
-        autoscaling_role_monitor.abort();
         autoscaling_alarm_cleanup.abort();
         let _ = autoscaling_monitor.await;
-        let _ = autoscaling_role_monitor.await;
         let _ = autoscaling_alarm_cleanup.await;
+    }
+    #[cfg(any(feature = "autoscaling", feature = "eks"))]
+    {
+        autoscaling_role_monitor.abort();
+        let _ = autoscaling_role_monitor.await;
     }
     #[cfg(feature = "ec2")]
     instance_monitor.abort();

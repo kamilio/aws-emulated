@@ -86,11 +86,31 @@ pub(super) async fn run<T>(
     let owner = {
         let db = store.lock()?;
         let (_, internal) = nodegroups::load(&db, ctx, cluster_name, name)?;
-        if internal["scalingOwner"] != "remote" {
-            drop(db);
-            return operation();
+        if internal["scalingOwner"] == "remote" {
+            Some(required(&internal, "id")?.to_owned())
+        } else {
+            None
         }
-        required(&internal, "id")?.to_owned()
+    };
+    let Some(owner) = owner else {
+        let _admission = store.autoscaling_targets.lock().await;
+        let group = {
+            let mut db = store.lock()?;
+            let tx = db.transaction()?;
+            let (mut doc, mut internal) = nodegroups::load(&tx, ctx, cluster_name, name)?;
+            compute::provision(&tx, ctx, &mut doc, &mut internal)?;
+            let group = if doc["status"] == "DELETING" {
+                None
+            } else {
+                internal["compute"]["group"].as_str().map(str::to_owned)
+            };
+            tx.commit()?;
+            group
+        };
+        if let Some(group) = group {
+            crate::autoscaling_role::adopt(store, services, ctx, &group).await?;
+        }
+        return operation();
     };
     finish(store, ctx, &owner, services).await?;
     let internal = {

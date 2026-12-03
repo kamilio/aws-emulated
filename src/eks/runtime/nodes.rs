@@ -769,15 +769,21 @@ impl Clusters {
         }
         #[cfg(not(feature = "discovery"))]
         {
-            let internal = {
+            let (doc, internal) = {
                 let db = self.store.lock()?;
-                nodegroups::load(&db, ctx, cluster_name, group_name)?.1
+                nodegroups::load(&db, ctx, cluster_name, group_name)?
             };
             if internal["scalingOwner"] == "remote" || internal["computeOwner"] == "remote" {
                 return Err(Error::new(
                     "ServiceDisabled",
                     "Restore discovery to reconcile the managed Auto Scaling owner",
                 ));
+            }
+            if doc["status"] != "DELETING" && let Some(name) = internal["compute"]["group"].as_str() {
+                let pending = self.store.lock()?.query_row("SELECT EXISTS(SELECT 1 FROM autoscaling_groups g LEFT JOIN autoscaling_roles r ON r.token=g.role_token WHERE g.account=?1 AND g.region=?2 AND g.name=?3 AND g.role_token IS NOT NULL AND r.role_id IS NULL AND json_extract(g.internal,'$.deleting') IS NOT 1)",params![ctx.account,ctx.region,name],|r|r.get::<_,bool>(0))?;
+                if pending {
+                    return Err(Error::new("ServiceDisabled", "Restore discovery to acquire the managed Auto Scaling role"));
+                }
             }
             operation()
         }
@@ -1029,5 +1035,92 @@ impl Clusters {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(all(test, feature = "autoscaling", not(feature = "discovery")))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn removing_discovery_preserves_pending_role_admission_and_allows_cleanup() {
+        let directory = std::env::current_dir()
+            .unwrap()
+            .join(".work")
+            .join(format!("eks-role-{}", uuid::Uuid::new_v4()));
+        let path = directory.join("state.sqlite");
+        let store = Arc::new(Store::open(&path).unwrap());
+        let ctx = Context::from_request(&axum::http::HeaderMap::new(), &"/".parse().unwrap(), "");
+        {
+            let db = store.lock().unwrap();
+            db.execute(
+                "INSERT INTO eks_clusters VALUES(?1,?2,'app','{}','{}')",
+                params![ctx.account, ctx.region],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO eks_nodegroups VALUES(?1,?2,'app','workers',?3,?4)",
+                params![
+                    ctx.account,
+                    ctx.region,
+                    json!({"status":"CREATING"}).to_string(),
+                    json!({"compute":{"group":"managed"}}).to_string()
+                ],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO autoscaling_groups VALUES(?1,?2,'managed','{}','{}','assignment')",
+                params![ctx.account, ctx.region],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO autoscaling_roles VALUES('assignment',?1,?2,'owner','role',NULL)",
+                params![ctx.account, ctx.region],
+            )
+            .unwrap();
+        }
+        let clusters =
+            Clusters::new(store.clone(), "unused-docker".into(), &path, String::new()).unwrap();
+        let blocked = clusters
+            .scaling_change(&ctx, "app", "workers", || -> Result<(), Error> {
+                panic!("Workers started before role admission")
+            })
+            .await;
+        assert_eq!(blocked.unwrap_err().code, "ServiceDisabled");
+        store
+            .lock()
+            .unwrap()
+            .execute("UPDATE autoscaling_roles SET role_id='confirmed'", [])
+            .unwrap();
+        assert_eq!(
+            clusters
+                .scaling_change(&ctx, "app", "workers", || Ok("running"))
+                .await
+                .unwrap(),
+            "running"
+        );
+        store
+            .lock()
+            .unwrap()
+            .execute("UPDATE autoscaling_roles SET role_id=NULL", [])
+            .unwrap();
+        store
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE eks_nodegroups SET document=json_set(document,'$.status','DELETING')",
+                [],
+            )
+            .unwrap();
+        assert_eq!(
+            clusters
+                .scaling_change(&ctx, "app", "workers", || Ok("cleanup"))
+                .await
+                .unwrap(),
+            "cleanup"
+        );
+        drop(clusters);
+        drop(store);
+        std::fs::remove_dir_all(directory).unwrap();
     }
 }

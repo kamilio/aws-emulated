@@ -17,7 +17,7 @@ pub struct Store {
     pub(crate) ecs_balancers: tokio::sync::Mutex<()>,
     #[cfg(all(feature = "ecs", feature = "discovery"))]
     pub(crate) ecs_roles: tokio::sync::Mutex<()>,
-    #[cfg(feature = "autoscaling")]
+    #[cfg(any(feature = "autoscaling", feature = "eks"))]
     pub autoscaling_targets: tokio::sync::Mutex<()>,
     #[cfg(all(feature = "applicationautoscaling", feature = "discovery"))]
     pub(crate) application_scaling_roles: tokio::sync::Mutex<()>,
@@ -414,7 +414,6 @@ impl Store {
         );
         CREATE TABLE IF NOT EXISTS autoscaling_eks_owners(account TEXT NOT NULL,region TEXT NOT NULL,owner TEXT NOT NULL,group_name TEXT NOT NULL,released INTEGER NOT NULL,PRIMARY KEY(account,region,owner));
         CREATE TABLE IF NOT EXISTS autoscaling_eks_requests(account TEXT NOT NULL,region TEXT NOT NULL,token TEXT NOT NULL,owner TEXT NOT NULL,sequence INTEGER NOT NULL,response TEXT NOT NULL,finished INTEGER NOT NULL,PRIMARY KEY(account,region,owner));
-        CREATE TABLE IF NOT EXISTS autoscaling_roles(token TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,owner TEXT NOT NULL,role_arn TEXT NOT NULL,role_id TEXT);
         CREATE TABLE IF NOT EXISTS autoscaling_groups (
             account TEXT NOT NULL,region TEXT NOT NULL,name TEXT NOT NULL,document TEXT NOT NULL,internal TEXT NOT NULL,
             PRIMARY KEY(account,region,name)
@@ -444,9 +443,12 @@ impl Store {
             PRIMARY KEY(account,region,group_name,name),
             FOREIGN KEY(account,region,group_name) REFERENCES autoscaling_groups(account,region,name) ON DELETE CASCADE
         );")?;
-        #[cfg(feature = "autoscaling")]
-        if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('autoscaling_groups') WHERE name='role_token')", [], |r| r.get::<_,bool>(0))? {
-            connection.execute_batch("ALTER TABLE autoscaling_groups ADD COLUMN role_token TEXT")?;
+        #[cfg(any(feature = "autoscaling", feature = "eks"))]
+        if connection.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='autoscaling_groups')", [], |r| r.get::<_,bool>(0))? {
+            connection.execute_batch("CREATE TABLE IF NOT EXISTS autoscaling_roles(token TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,owner TEXT NOT NULL,role_arn TEXT NOT NULL,role_id TEXT);")?;
+            if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('autoscaling_groups') WHERE name='role_token')", [], |r| r.get::<_,bool>(0))? {
+                connection.execute_batch("ALTER TABLE autoscaling_groups ADD COLUMN role_token TEXT")?;
+            }
         }
 
         #[cfg(feature = "autoscaling")]
@@ -1909,7 +1911,7 @@ impl Store {
             kinesis_shutting_down: std::sync::atomic::AtomicBool::new(false),
             #[cfg(all(feature = "apigatewayv2", feature = "discovery"))]
             gateway_networks: tokio::sync::Mutex::new(()),
-            #[cfg(feature = "autoscaling")]
+            #[cfg(any(feature = "autoscaling", feature = "eks"))]
             autoscaling_targets: tokio::sync::Mutex::new(()),
             #[cfg(all(feature = "applicationautoscaling", feature = "discovery"))]
             application_scaling_roles: tokio::sync::Mutex::new(()),
