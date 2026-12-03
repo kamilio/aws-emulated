@@ -553,9 +553,7 @@ impl Databases {
             return Err(Error::unsupported("PGlite parameter group changes"));
         }
         let data = self.directory(document)?.join("pgdata");
-        let port = document["Endpoint"]["Port"]
-            .as_u64()
-            .ok_or_else(|| runtime_error("Invalid database port"))?;
+        let port = native_port(document)?;
         let before = self
             .sql(&data, port, "SELECT pg_conf_load_time()::text;")
             .await?;
@@ -577,25 +575,22 @@ impl Databases {
         Err(runtime_error("PostgreSQL configuration reload timed out"))
     }
     async fn reload_pending(&self, store: &Store, ctx: &Context) -> Result<(), Error> {
-        let instances = list(&*store.lock()?, ctx, "db")?;
         let mut failure = None;
-        for mut instance in instances {
-            if instance["Local"]["ReloadPending"] != true
-                || instance["DBInstanceStatus"] != "available"
-            {
-                continue;
-            }
-            match self.reload(&instance).await {
-                Ok(()) => parameters::applied(&mut instance),
-                Err(error) => {
-                    instance["DBParameterGroups"][0]["ParameterApplyStatus"] =
-                        json!("failed-to-apply");
-                    if failure.is_none() {
-                        failure = Some(error);
+        for (kind, id_key, status_key) in [("db", "DBInstanceIdentifier", "DBInstanceStatus"), ("cluster", "DBClusterIdentifier", "Status")] {
+            let instances = list(&*store.lock()?, ctx, kind)?;
+            for mut instance in instances {
+                if instance["Local"]["ReloadPending"] != true || instance[status_key] != "available" {
+                    continue;
+                }
+                match self.reload(&instance).await {
+                    Ok(()) => parameters::applied(&mut instance),
+                    Err(error) => {
+                        parameters::set_status(&mut instance, "failed-to-apply");
+                        if failure.is_none() { failure = Some(error); }
                     }
                 }
+                save(&*store.lock()?, ctx, kind, required(&instance, id_key)?, &instance)?;
             }
-            save_instance(store, ctx, &instance)?;
         }
         failure.map_or(Ok(()), Err)
     }
@@ -740,7 +735,7 @@ pub async fn dispatch_discovered(
         "CreateDBSnapshot" | "DeleteDBSnapshot" | "CopyDBSnapshot" | "CreateDBClusterSnapshot" | "DeleteDBClusterSnapshot" | "CopyDBClusterSnapshot" => {
             snapshots::dispatch(store, databases, ctx, action, input).await
         }
-        "ModifyDBParameterGroup" | "ResetDBParameterGroup" => {
+        "ModifyDBParameterGroup" | "ResetDBParameterGroup" | "ModifyDBClusterParameterGroup" | "ResetDBClusterParameterGroup" => {
             let result = {
                 let mut db = store.lock()?;
                 let tx = db.transaction()?;
@@ -1415,13 +1410,7 @@ fn create(
     if runtime.pglite.is_some() && group != default_group {
         return Err(Error::unsupported("PGlite custom parameter groups"));
     }
-    let mut settings = super::parameters::defaults();
-    for (name, parameter) in parameters["Parameters"]
-        .as_object()
-        .ok_or_else(|| runtime_error("Invalid parameter group"))?
-    {
-        settings.insert(name.clone(), parameter.clone());
-    }
+    let settings = super::parameters::settings(&parameters)?;
     let port = if runtime.pglite.is_some() {
         0
     } else if let Some(port) = text(input, "Port") {

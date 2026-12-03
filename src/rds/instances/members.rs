@@ -151,6 +151,7 @@ fn membership(db: &Connection, ctx: &Context, doc: &Value, deleting: bool) -> Re
     if !values.is_empty() && !values.iter().any(|value| value["IsClusterWriter"] == true) {
         values[0]["IsClusterWriter"] = json!(true);
     }
+    parameters::status(&mut cluster);
     save(
         db,
         ctx,
@@ -510,6 +511,7 @@ pub(super) async fn dispatch(
             });
         doc["DBInstanceStatus"] = json!("rebooting");
         if writer {
+            parameters::reboot(&mut cluster)?;
             cluster["Status"] = json!("rebooting");
             {
                 let mut db = store.lock()?;

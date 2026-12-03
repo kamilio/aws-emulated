@@ -115,7 +115,7 @@ fn create(
                 if value == "false" => {}
             "NetworkType" if value == "IPV4" => {}
             "EngineLifecycleSupport" if value == "open-source-rds-extended-support-disabled" => {}
-            "DBClusterParameterGroupName" if value == "default.aurora-postgresql16" => {}
+            "DBClusterParameterGroupName" => {}
             _ => return Err(Error::unsupported(&format!("RDS CreateDBCluster {field}"))),
         }
     }
@@ -163,13 +163,16 @@ fn create(
             .map_err(runtime_error)?
             .port()
     };
+    let group_name = text(input, "DBClusterParameterGroupName").unwrap_or("default.aurora-postgresql16").to_lowercase();
+    let group = load(db, ctx, "cluster-pg", &group_name)?;
+    let settings = parameters::settings(&group)?;
     let mut doc = json!({"DBClusterIdentifier":name,"DBClusterArn":arn(ctx,"cluster",&name),"DbClusterResourceId":format!("cluster-{}",uuid::Uuid::new_v4().simple().to_string().to_uppercase()),
         "Status":"creating","Engine":"aurora-postgresql","EngineVersion":version,"EngineMode":"provisioned","MasterUsername":username,"DatabaseName":database,
         "Endpoint":runtime.host,"ReaderEndpoint":runtime.host,"Port":port,"HostedZoneId":"LOCAL","DBClusterMembers":[],"VpcSecurityGroups":[],"AvailabilityZones":[],
-        "DBClusterParameterGroup":"default.aurora-postgresql16","BackupRetentionPeriod":0,"AllocatedStorage":1,"StorageEncrypted":false,"IAMDatabaseAuthenticationEnabled":false,"MultiAZ":false,
+        "DBClusterParameterGroup":group_name,"BackupRetentionPeriod":0,"AllocatedStorage":1,"StorageEncrypted":false,"IAMDatabaseAuthenticationEnabled":false,"MultiAZ":false,
         "PreferredBackupWindow":text(input,"PreferredBackupWindow").unwrap_or("00:00-00:30"),"PreferredMaintenanceWindow":text(input,"PreferredMaintenanceWindow").unwrap_or("sun:01:00-sun:01:30"),
         "AssociatedRoles":[],"EnabledCloudwatchLogsExports":[],"PendingModifiedValues":{},"NetworkType":"IPV4","ClusterCreateTime":chrono::Utc::now().to_rfc3339(),"Tags":tags(input)?,
-        "Local":{"Id":uuid::Uuid::new_v4().to_string(),"Parameters":parameters::defaults()}});
+        "Local":{"Id":uuid::Uuid::new_v4().to_string(),"Parameters":settings}});
     if input.get("DatabaseName").is_none() && snapshot.is_none_or(|doc| doc["Local"]["DatabaseName"].is_null()) {
         doc.as_object_mut().unwrap().remove("DatabaseName");
     }
@@ -342,6 +345,14 @@ pub(super) async fn finish(
         persist(store, ctx, doc)?;
         return Err(error);
     }
+    if doc["Local"]["ReloadPending"] == true {
+        if let Err(error) = runtime.reload(doc).await {
+            parameters::set_status(doc, "failed-to-apply");
+            persist(store, ctx, doc)?;
+            return Err(error);
+        }
+    }
+    parameters::applied(doc);
     doc["Status"] = json!("available");
     doc["Local"]["Initialized"] = json!(true);
     doc["Local"].as_object_mut().unwrap().remove("RestoreSnapshotId");
@@ -389,7 +400,7 @@ pub(super) async fn delete_pending(
 ) -> Result<(), Error> {
     let rows = {
         let db = store.lock()?;
-        let mut q=db.prepare("SELECT account,region,document FROM rds_resources WHERE kind='cluster' AND (json_extract(document,'$.Status') IN ('creating','starting','stopping','rebooting','deleting') OR json_extract(document,'$.Local.PasswordPending')=1)")?;
+        let mut q=db.prepare("SELECT account,region,document FROM rds_resources WHERE kind='cluster' AND (json_extract(document,'$.Status') IN ('creating','starting','stopping','rebooting','deleting') OR json_extract(document,'$.Local.PasswordPending')=1 OR (json_extract(document,'$.Status')='available' AND json_extract(document,'$.Local.ReloadPending')=1))")?;
         q.query_map([], |r| {
             Ok((
                 r.get::<_, String>(0)?,
@@ -555,6 +566,8 @@ pub(super) async fn dispatch(
                         return Err(Error::new("InvalidDBClusterSnapshotStateFault", "Original restore snapshot is no longer available"));
                     }
                 }
+                let group = load(&tx, ctx, "cluster-pg", required(&doc, "DBClusterParameterGroup")?)?;
+                doc["Local"]["Parameters"] = json!(parameters::settings(&group)?);
                 absent(&tx, ctx, "cluster", required(&doc, "DBClusterIdentifier")?)?;
                 if let Some(previous) = doc["Local"].get("SubnetGroup") {
                     let current = load(&tx, ctx, "subgrp", required(previous, "DBSubnetGroupName")?)?;
@@ -723,7 +736,17 @@ pub(super) async fn dispatch(
                     {
                         doc[key] = value.clone()
                     }
-                    "DBClusterParameterGroupName" if *value == doc["DBClusterParameterGroup"] => {}
+                    "DBClusterParameterGroupName" => {
+                        let name = required(input, key)?.to_lowercase();
+                        let group = load(&*store.lock()?, ctx, "cluster-pg", &name)?;
+                        if doc["DBClusterParameterGroup"] != name {
+                            doc["DBClusterParameterGroup"] = json!(name);
+                            doc["Local"]["PendingParameters"] = json!(parameters::settings(&group)?
+                                .into_iter().filter(|(key, value)| doc["Local"]["Parameters"][key]["ParameterValue"] != value["ParameterValue"])
+                                .collect::<BTreeMap<_,_>>());
+                            parameters::status(&mut doc);
+                        }
+                    }
                     "ManageMasterUserPassword"
                     | "EnableIAMDatabaseAuthentication"
                     | "EnableGlobalWriteForwarding"
@@ -800,6 +823,9 @@ pub(super) async fn dispatch(
                 return Err(state_error(
                     "Cluster is not in a valid state for this operation",
                 ));
+            }
+            if matches!(action, "StartDBCluster" | "RebootDBCluster") {
+                parameters::reboot(&mut doc)?;
             }
             doc["Status"] = json!(match action {
                 "StopDBCluster" => "stopping",

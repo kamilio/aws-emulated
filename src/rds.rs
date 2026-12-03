@@ -102,40 +102,48 @@ fn handle_checked(
             save(&tx, ctx, "subgrp", &name, &document)?;
             json!({"DBSubnetGroup":public(document)})
         }
-        "CreateDBParameterGroup" => {
-            let name = name(input, "DBParameterGroupName")?;
-            parameters::family(required(input, "DBParameterGroupFamily")?)?;
-            absent(&tx, ctx, "pg", &name)?;
-            let document = json!({"DBParameterGroupName":name,"DBParameterGroupFamily":required(input,"DBParameterGroupFamily")?,"Description":description(input,"Description")?,"DBParameterGroupArn":arn(ctx,"pg",&name),"Tags":tags(input)?,"Parameters":{}});
-            save(&tx, ctx, "pg", &name, &document)?;
-            json!({"DBParameterGroup":public(document)})
+        "CreateDBParameterGroup" | "CreateDBClusterParameterGroup" => {
+            let cluster = action == "CreateDBClusterParameterGroup";
+            let kind = if cluster { "cluster-pg" } else { "pg" };
+            let key = if cluster { "DBClusterParameterGroup" } else { "DBParameterGroup" };
+            let name = name(input, &format!("{key}Name"))?;
+            parameters::family(required(input, "DBParameterGroupFamily")?, cluster)?;
+            absent(&tx, ctx, kind, &name)?;
+            let document = json!({(format!("{key}Name")):name,"DBParameterGroupFamily":required(input,"DBParameterGroupFamily")?,"Description":description(input,"Description")?,(format!("{key}Arn")):arn(ctx,kind,&name),"Tags":tags(input)?,"Parameters":{}});
+            save(&tx, ctx, kind, &name, &document)?;
+            json!({(key):public(document)})
         }
-        "CopyDBParameterGroup" => {
-            let source = required(input, "SourceDBParameterGroupIdentifier")?;
+        "CopyDBParameterGroup" | "CopyDBClusterParameterGroup" => {
+            let kind = if action == "CopyDBClusterParameterGroup" { "cluster-pg" } else { "pg" };
+            let key = if kind == "cluster-pg" { "DBClusterParameterGroup" } else { "DBParameterGroup" };
+            let source = required(input, &format!("Source{key}Identifier"))?;
             let source = if source.starts_with("arn:") {
-                let (kind, name) = resource(ctx, source)?;
-                if kind != "pg" {
+                let (source_kind, name) = resource(ctx, source)?;
+                if source_kind != kind {
                     return Err(invalid("Expected a parameter group ARN"));
                 }
                 name
             } else {
                 source
             };
-            let mut document = load(&tx, ctx, "pg", &source.to_lowercase())?;
-            let name = name(input, "TargetDBParameterGroupIdentifier")?;
-            absent(&tx, ctx, "pg", &name)?;
-            document["DBParameterGroupName"] = json!(name);
-            document["DBParameterGroupArn"] = json!(arn(ctx, "pg", &name));
+            if kind == "cluster-pg" { mutable(source)?; }
+            let mut document = load(&tx, ctx, kind, &source.to_lowercase())?;
+            let name = name(input, &format!("Target{key}Identifier"))?;
+            absent(&tx, ctx, kind, &name)?;
+            document[format!("{key}Name")] = json!(name);
+            document[format!("{key}Arn")] = json!(arn(ctx, kind, &name));
             document["Description"] =
-                json!(description(input, "TargetDBParameterGroupDescription")?);
+                json!(description(input, &format!("Target{key}Description"))?);
             document["Tags"] = json!(tags(input)?);
-            save(&tx, ctx, "pg", &name, &document)?;
-            json!({"DBParameterGroup":public(document)})
+            save(&tx, ctx, kind, &name, &document)?;
+            json!({(key):public(document)})
         }
-        "DescribeDBSubnetGroups" | "DescribeDBParameterGroups" => {
+        "DescribeDBSubnetGroups" | "DescribeDBParameterGroups" | "DescribeDBClusterParameterGroups" => {
             no_filters(input)?;
             let (kind, key) = if action == "DescribeDBSubnetGroups" {
                 ("subgrp", "DBSubnetGroup")
+            } else if action == "DescribeDBClusterParameterGroups" {
+                ("cluster-pg", "DBClusterParameterGroup")
             } else {
                 ("pg", "DBParameterGroup")
             };
@@ -143,6 +151,9 @@ fn handle_checked(
                 vec![load(&tx, ctx, kind, &name.to_lowercase())?]
             } else {
                 let mut values = list(&tx, ctx, kind)?;
+                if kind == "cluster-pg" {
+                    values.push(parameters::default_group(ctx, "aurora-postgresql16"));
+                }
                 if kind == "pg" {
                     values.push(parameters::default_group(ctx, "postgres16"));
                     values.push(parameters::default_group(ctx, "postgres19"));
@@ -163,15 +174,17 @@ fn handle_checked(
                 values.into_iter().map(public).collect(),
             )?
         }
-        "DeleteDBSubnetGroup" | "DeleteDBParameterGroup" => {
+        "DeleteDBSubnetGroup" | "DeleteDBParameterGroup" | "DeleteDBClusterParameterGroup" => {
             let (kind, key) = if action == "DeleteDBSubnetGroup" {
                 ("subgrp", "DBSubnetGroupName")
+            } else if action == "DeleteDBClusterParameterGroup" {
+                ("cluster-pg", "DBClusterParameterGroupName")
             } else {
                 ("pg", "DBParameterGroupName")
             };
             let name = required(input, key)?.to_lowercase();
             load(&tx, ctx, kind, &name)?;
-            if kind == "pg" {
+            if matches!(kind, "pg" | "cluster-pg") {
                 mutable(&name)?;
             }
             check_group_use(&tx, ctx, kind, &name)?;
@@ -181,16 +194,17 @@ fn handle_checked(
             )?;
             json!({})
         }
-        "DescribeDBParameters" | "DescribeEngineDefaultParameters" => {
+        "DescribeDBParameters" | "DescribeEngineDefaultParameters" | "DescribeDBClusterParameters" | "DescribeEngineDefaultClusterParameters" => {
             parameters::handle(&tx, ctx, action, input)?
         }
-        "ModifyDBParameterGroup" | "ResetDBParameterGroup" => {
+        "ModifyDBParameterGroup" | "ResetDBParameterGroup" | "ModifyDBClusterParameterGroup" | "ResetDBClusterParameterGroup" => {
+            let cluster = action.contains("DBCluster");
             // The configuration-only router has no runtime manager to reload instances.
             check_group_use(
                 &tx,
                 ctx,
-                "pg",
-                &required(input, "DBParameterGroupName")?.to_lowercase(),
+                if cluster { "cluster-pg" } else { "pg" },
+                &required(input, if cluster { "DBClusterParameterGroupName" } else { "DBParameterGroupName" })?.to_lowercase(),
             )?;
             parameters::handle(&tx, ctx, action, input)?
         }
@@ -201,7 +215,7 @@ fn handle_checked(
             let mut current: BTreeMap<String, String> =
                 serde_json::from_value(document["Tags"].clone())?;
             if action == "AddTagsToResource" {
-                if kind == "pg" {
+                if matches!(kind, "pg" | "cluster-pg") {
                     mutable(name)?;
                 }
                 current.extend(tags(input)?);
@@ -209,7 +223,7 @@ fn handle_checked(
                     return Err(invalid("A resource can have at most 50 tags"));
                 }
             } else if action == "RemoveTagsFromResource" {
-                if kind == "pg" {
+                if matches!(kind, "pg" | "cluster-pg") {
                     mutable(name)?;
                 }
                 for key in members(input, "TagKeys")?.into_values() {
@@ -289,10 +303,13 @@ fn load(db: &Connection, ctx: &Context, kind: &str, name: &str) -> Result<Value,
             name.strip_prefix("default.").unwrap(),
         ));
     }
+    if kind == "cluster-pg" && name == "default.aurora-postgresql16" {
+        return Ok(parameters::default_group(ctx, "aurora-postgresql16"));
+    }
     let document: Option<String> = db.query_row("SELECT document FROM rds_resources WHERE account=?1 AND region=?2 AND kind=?3 AND name=?4",params![ctx.account,ctx.region,kind,name],|r|r.get(0)).optional()?;
     let document = document.ok_or_else(|| {
         let mut error = Error::new(
-            if kind == "pg" {
+            if matches!(kind, "pg" | "cluster-pg") {
                 "DBParameterGroupNotFound"
             } else if kind == "cluster-snapshot" {
                 "DBClusterSnapshotNotFoundFault"
@@ -324,7 +341,7 @@ fn list(db: &Connection, ctx: &Context, kind: &str) -> Result<Vec<Value>, Error>
 fn absent(db: &Connection, ctx: &Context, kind: &str, name: &str) -> Result<(), Error> {
     match load(db, ctx, kind, name) {
         Ok(_) => Err(Error::new(
-            if kind == "pg" {
+            if matches!(kind, "pg" | "cluster-pg") {
                 "DBParameterGroupAlreadyExists"
             } else if kind == "cluster-snapshot" {
                 "DBClusterSnapshotAlreadyExistsFault"
@@ -392,7 +409,7 @@ fn resource<'a>(ctx: &Context, value: &'a str) -> Result<(&'a str, &'a str), Err
         .strip_prefix(&prefix)
         .and_then(|v| v.split_once(':'))
         .ok_or_else(|| invalid("Resource ARN does not belong to this account and region"))?;
-    if !matches!(kind, "pg" | "subgrp" | "db" | "cluster" | "snapshot" | "cluster-snapshot") || name.is_empty() {
+    if !matches!(kind, "pg" | "cluster-pg" | "subgrp" | "db" | "cluster" | "snapshot" | "cluster-snapshot") || name.is_empty() {
         return Err(invalid("Unsupported RDS resource ARN"));
     }
     Ok((kind, name))
@@ -560,6 +577,12 @@ fn invalid(message: impl Into<String>) -> Error {
 }
 
 fn check_group_use(db: &Connection, ctx: &Context, kind: &str, name: &str) -> Result<(), Error> {
+    if kind == "cluster-pg" {
+        if list(db, ctx, "cluster")?.iter().any(|cluster| cluster["DBClusterParameterGroup"] == name) {
+            return Err(Error::new("InvalidDBParameterGroupState", "A DB cluster uses this group"));
+        }
+        return Ok(());
+    }
     if kind == "subgrp" && list(db, ctx, "cluster")?.iter().any(|cluster| cluster["DBSubnetGroup"] == name) {
         return Err(Error::new("InvalidDBSubnetGroupStateFault", "A DB cluster uses this group"));
     }

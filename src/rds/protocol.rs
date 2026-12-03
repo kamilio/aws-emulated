@@ -100,6 +100,7 @@ fn write(out: &mut String, key: &str, value: &Value) {
                 "DBSubnetGroups" => "DBSubnetGroup",
                 "Subnets" => "Subnet",
                 "DBParameterGroups" => "DBParameterGroup",
+                "DBClusterParameterGroups" => "DBClusterParameterGroup",
                 "Parameters" => "Parameter",
                 "TagList" => "Tag",
                 _ => "member",

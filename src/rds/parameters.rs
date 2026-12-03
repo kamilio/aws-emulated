@@ -1,15 +1,22 @@
 use super::*;
 
-pub(super) fn family(value: &str) -> Result<(), Error> {
-    if !matches!(value, "postgres16" | "postgres19") {
+pub(super) fn family(value: &str, cluster: bool) -> Result<(), Error> {
+    if if cluster {
+        value != "aurora-postgresql16"
+    } else {
+        !matches!(value, "postgres16" | "postgres19")
+    } {
         return Err(invalid(
-            "Only postgres16 and postgres19 parameter group families are supported",
+            "Parameter group family must match a supported PostgreSQL engine",
         ));
     }
     Ok(())
 }
 pub(super) fn default_group(ctx: &Context, family: &str) -> Value {
     let name = format!("default.{family}");
+    if family == "aurora-postgresql16" {
+        return json!({"DBClusterParameterGroupName":name,"DBParameterGroupFamily":family,"Description":format!("Default parameter group for {family}"),"DBClusterParameterGroupArn":arn(ctx,"cluster-pg",&name),"Tags":{},"Parameters":{}});
+    }
     json!({"DBParameterGroupName":name,"DBParameterGroupFamily":family,"Description":format!("Default parameter group for {family}"),"DBParameterGroupArn":arn(ctx,"pg",&name),"Tags":{},"Parameters":{}})
 }
 
@@ -34,9 +41,19 @@ pub(super) fn handle(
     action: &str,
     input: &Value,
 ) -> Result<Value, Error> {
-    if action == "DescribeEngineDefaultParameters" {
+    let cluster = action.contains("Cluster");
+    let kind = if cluster { "cluster-pg" } else { "pg" };
+    let key = if cluster {
+        "DBClusterParameterGroupName"
+    } else {
+        "DBParameterGroupName"
+    };
+    if matches!(
+        action,
+        "DescribeEngineDefaultParameters" | "DescribeEngineDefaultClusterParameters"
+    ) {
         no_filters(input)?;
-        family(required(input, "DBParameterGroupFamily")?)?;
+        family(required(input, "DBParameterGroupFamily")?, cluster)?;
         let mut result = page(
             ctx,
             action,
@@ -47,9 +64,12 @@ pub(super) fn handle(
         result["DBParameterGroupFamily"] = json!(required(input, "DBParameterGroupFamily")?);
         return Ok(json!({"EngineDefaults":result}));
     }
-    let name = required(input, "DBParameterGroupName")?.to_lowercase();
-    let mut document = load(db, ctx, "pg", &name)?;
-    if action == "DescribeDBParameters" {
+    let name = required(input, key)?.to_lowercase();
+    let mut document = load(db, ctx, kind, &name)?;
+    if matches!(
+        action,
+        "DescribeDBParameters" | "DescribeDBClusterParameters"
+    ) {
         no_filters(input)?;
         let source = text(input, "Source");
         if source.is_some_and(|s| !matches!(s, "user" | "system" | "engine-default")) {
@@ -74,7 +94,7 @@ pub(super) fn handle(
         );
     }
     mutable(&name)?;
-    let reset = action == "ResetDBParameterGroup";
+    let reset = action.starts_with("Reset");
     let reset_all = match text(input, "ResetAllParameters") {
         None | Some("false") => false,
         Some("true") => true,
@@ -116,7 +136,17 @@ pub(super) fn handle(
             .get(name)
             .cloned()
             .ok_or_else(|| invalid(format!("Unsupported local PostgreSQL parameter {name}")))?;
-        let method = required(&parameter, "ApplyMethod")?;
+        let method = match text(&parameter, "ApplyMethod") {
+            Some(method) => method,
+            None if cluster => {
+                if value["ApplyType"] == "static" {
+                    "pending-reboot"
+                } else {
+                    "immediate"
+                }
+            }
+            None => required(&parameter, "ApplyMethod")?,
+        };
         if !matches!(method, "immediate" | "pending-reboot")
             || (value["ApplyType"] == "static" && method != "pending-reboot")
         {
@@ -137,12 +167,16 @@ pub(super) fn handle(
         changes.insert(name.to_owned(), (value.clone(), method == "immediate"));
         parameters.insert(name.to_owned(), value);
     }
-    save(db, ctx, "pg", &name, &document)?;
-    for mut instance in list(db, ctx, "db")? {
-        if !instance["DBParameterGroups"]
-            .as_array()
-            .is_some_and(|groups| groups.iter().any(|g| g["DBParameterGroupName"] == name))
-        {
+    save(db, ctx, kind, &name, &document)?;
+    for mut instance in list(db, ctx, if cluster { "cluster" } else { "db" })? {
+        let attached = if cluster {
+            instance["DBClusterParameterGroup"] == name
+        } else {
+            instance["DBParameterGroups"]
+                .as_array()
+                .is_some_and(|groups| groups.iter().any(|g| g["DBParameterGroupName"] == name))
+        };
+        if !attached {
             continue;
         }
         if !instance["Local"]["PendingParameters"].is_object() {
@@ -155,8 +189,13 @@ pub(super) fn handle(
                     .as_object_mut()
                     .expect("pending parameters")
                     .remove(key);
-                instance["Local"]["ReloadPending"] =
-                    json!(instance["DBInstanceStatus"] == "available");
+                instance["Local"]["ReloadPending"] = json!(
+                    instance[if cluster {
+                        "Status"
+                    } else {
+                        "DBInstanceStatus"
+                    }] == "available"
+                );
             } else if instance["Local"]["Parameters"][key]["ParameterValue"]
                 == value["ParameterValue"]
             {
@@ -172,12 +211,19 @@ pub(super) fn handle(
         save(
             db,
             ctx,
-            "db",
-            required(&instance, "DBInstanceIdentifier")?,
+            if cluster { "cluster" } else { "db" },
+            required(
+                &instance,
+                if cluster {
+                    "DBClusterIdentifier"
+                } else {
+                    "DBInstanceIdentifier"
+                },
+            )?,
             &instance,
         )?;
     }
-    Ok(json!({"DBParameterGroupName":name}))
+    Ok(json!({(key):name}))
 }
 fn validate(parameter: &Value, value: &str) -> Result<(), Error> {
     let allowed = required(parameter, "AllowedValues")?;
@@ -206,17 +252,28 @@ fn validate(parameter: &Value, value: &str) -> Result<(), Error> {
 // Effective settings persist independently of deferred settings, so restarting the
 // emulator does not implicitly apply a pending-reboot API change.
 pub(super) fn status(instance: &mut Value) {
-    instance["DBParameterGroups"][0]["ParameterApplyStatus"] =
-        json!(if instance["Local"]["ReloadPending"] == true {
-            "applying"
-        } else if instance["Local"]["PendingParameters"]
-            .as_object()
-            .is_some_and(|p| !p.is_empty())
-        {
-            "pending-reboot"
-        } else {
-            "in-sync"
-        });
+    let state = if instance["Local"]["ReloadPending"] == true {
+        "applying"
+    } else if instance["Local"]["PendingParameters"]
+        .as_object()
+        .is_some_and(|p| !p.is_empty())
+    {
+        "pending-reboot"
+    } else {
+        "in-sync"
+    };
+    set_status(instance, state);
+}
+pub(super) fn set_status(instance: &mut Value, state: &str) {
+    if instance.get("DBClusterArn").is_some() {
+        if let Some(members) = instance["DBClusterMembers"].as_array_mut() {
+            for member in members {
+                member["DBClusterParameterGroupStatus"] = json!(state);
+            }
+        }
+    } else {
+        instance["DBParameterGroups"][0]["ParameterApplyStatus"] = json!(state);
+    }
 }
 pub(super) fn applied(instance: &mut Value) {
     instance["Local"]["ReloadPending"] = json!(false);
@@ -238,4 +295,16 @@ pub(super) fn reboot(instance: &mut Value) -> Result<(), Error> {
     }
     status(instance);
     Ok(())
+}
+
+pub(super) fn settings(group: &Value) -> Result<BTreeMap<String, Value>, Error> {
+    let mut values = defaults();
+    values.extend(
+        group["Parameters"]
+            .as_object()
+            .ok_or_else(|| Error::internal("Invalid parameter group state"))?
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone())),
+    );
+    Ok(values)
 }
