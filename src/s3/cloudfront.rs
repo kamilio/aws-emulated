@@ -100,6 +100,7 @@ fn conditions_match(statement: &Value, context: &BTreeMap<String, String>) -> bo
 }
 #[allow(clippy::too_many_arguments)]
 fn authorize(
+    db: &Connection,
     ctx: &Context,
     input: &Value,
     viewer: Option<&Context>,
@@ -107,7 +108,7 @@ fn authorize(
     region: &str,
     config: &Value,
     key: &str,
-    version: bool,
+    version: Option<&str>,
 ) -> Result<(), Error> {
     let mut bucket_ctx = ctx.clone();
     bucket_ctx.region = region.into();
@@ -179,7 +180,7 @@ fn authorize(
         .as_array()
         .cloned()
         .unwrap_or_else(|| vec![policy["Statement"].clone()]);
-    let action = if version {
+    let action = if version.is_some() {
         "s3:getobjectversion"
     } else {
         "s3:getobject"
@@ -246,7 +247,23 @@ fn authorize(
     {
         return Err(denied());
     }
-    if allowed { Ok(()) } else { Err(denied()) }
+    if !allowed {
+        return Err(denied());
+    }
+    if matches!(kind, "anonymous" | "oai")
+        && value(input, "Method") == "GET"
+        && load_object(db, value(input, "Bucket"), key, version, false, None)?.is_some_and(
+            |object| {
+                object
+                    .headers
+                    .get("x-amz-server-side-encryption")
+                    .is_some_and(|v| v == "aws:kms")
+            },
+        )
+    {
+        return Err(denied());
+    }
+    Ok(())
 }
 fn headers(input: &Value) -> Result<HeaderMap, Error> {
     let mut out = HeaderMap::new();
@@ -299,7 +316,7 @@ fn source(input: &Value) -> Result<(Method, Uri, String, BTreeMap<String, String
         return Err(invalid("Expected an origin-relative path"));
     }
     let key = decode(uri.path().strip_prefix('/').unwrap_or_default())?;
-    if key.is_empty() || value(input, "Bucket").is_empty() {
+    if value(input, "Bucket").is_empty() {
         return Err(invalid("An S3 object is required"));
     }
     let query = url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes())
@@ -370,6 +387,7 @@ fn execute(
         return cors::preflight(&config, &headers);
     }
     authorize(
+        &tx,
         ctx,
         input,
         viewer,
@@ -377,7 +395,7 @@ fn execute(
         &region,
         &config,
         &key,
-        query.contains_key("versionId"),
+        query.get("versionId").map(String::as_str),
     )?;
     if let Some(prepared) = prepared {
         prepared.check(&tx)?;
@@ -402,6 +420,12 @@ fn execute(
                 .is_none_or(|(a, b)| {
                     a.is_empty() && b.is_empty()
                         || !a.bytes().chain(b.bytes()).all(|b| b.is_ascii_digit())
+                        || (!a.is_empty() && a.parse::<u64>().is_err())
+                        || (!b.is_empty() && b.parse::<u64>().is_err())
+                        || a.parse::<u64>()
+                            .ok()
+                            .zip(b.parse::<u64>().ok())
+                            .is_some_and(|(a, b)| a > b)
                 });
         if invalid
             || !if_range.is_empty()
@@ -468,6 +492,7 @@ pub async fn read(
             let (owner, region, config) = bucket(&db, input)?;
             if method != Method::OPTIONS {
                 authorize(
+                    &db,
                     ctx,
                     input,
                     viewer.as_ref().map(|v| &v.0),
@@ -475,7 +500,7 @@ pub async fn read(
                     &region,
                     &config,
                     &key,
-                    query.contains_key("versionId"),
+                    query.get("versionId").map(String::as_str),
                 )?;
             }
             (owner, region, config)
@@ -483,6 +508,7 @@ pub async fn read(
         let mut source_ctx = ctx.clone();
         source_ctx.account = owner;
         source_ctx.region = region;
+        source_ctx.endpoint = "http://localhost".into();
         let mut uri = url::Url::parse("http://localhost/").unwrap();
         uri.path_segments_mut()
             .unwrap()

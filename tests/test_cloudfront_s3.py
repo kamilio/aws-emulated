@@ -95,6 +95,9 @@ def test_s3_oac_policy_conditions_denies_ranges_cors_and_restart(emulator):
     assert requests.get(target,headers={'If-None-Match':current['ETag']},timeout=10).status_code == 304
     assert requests.get(target,headers={'Range':'bytes=1-3','If-Range':'"old"'},timeout=10).content == b'current\x00\xff'
     assert requests.get(target,headers={'Range':'bytes=1-2,4-5'},timeout=10).content == b'current\x00\xff'
+    for invalid_range in ['bytes=4-1','bytes=18446744073709551616-','bytes=0-18446744073709551616']:
+        response=requests.get(target,headers={'Range':invalid_range},timeout=10)
+        assert response.status_code==200 and response.content==b'current\x00\xff'
     assert requests.get(target,headers={'Range':'bytes=999-'},timeout=10).status_code == 416
     assert requests.get(target+'?versionId='+old,timeout=10).content == b'old\x00\xff'
     policy(objects,bucket,allow,grant(bucket,'*',effect='Deny'))
@@ -163,3 +166,100 @@ def test_s3_origin_cross_account_requires_explicit_policy(emulator):
     assert requests.get(target,timeout=10).content==b'shared'
     other=distribution(client(endpoint,key='333333333333'),'shared-assets',reference='other')
     assert requests.get(url(endpoint,other),timeout=10).status_code==403
+
+
+def test_remote_origin_owner_survives_adding_local_s3(emulator,services,tmp_path):
+    combined=os.environ.get('AWS_MOCK_CLOUDFRONT_S3_BINARY');independent=os.environ.get('AWS_MOCK_CLOUDFRONT_BINARY')
+    if not combined or not independent: pytest.skip('Separate and combined CloudFront binaries are required')
+    sp,se,_=services('s3');remote=s3(se)
+    cp,ce,cd=emulator('--service-endpoints',str(tmp_path/'endpoints.json'),executable=independent)
+    api=client(ce);remote.create_bucket(Bucket='retained-origin');remote.put_object(Bucket='retained-origin',Key='index.html',Body=b'remote')
+    access=oac(api);created=distribution(api,'retained-origin',access=access['OriginAccessControl']['Id'])
+    allow=grant('retained-origin',{'Service':'cloudfront.amazonaws.com'},created['Distribution']['ARN']);policy(remote,'retained-origin',allow)
+    target=url(ce,created);assert requests.get(target,timeout=10).content==b'remote'
+    cp.kill();cp.wait(timeout=10);cp,_,_=emulator(executable=combined)
+    local=s3(ce);local.create_bucket(Bucket='retained-origin');local.put_object(Bucket='retained-origin',Key='index.html',Body=b'local');policy(local,'retained-origin',allow)
+    c=created['Distribution']['DistributionConfig'];c['Comment']='keep remote'
+    changed=api.update_distribution(Id=created['Distribution']['Id'],IfMatch=created['ETag'],DistributionConfig=c)
+    assert requests.get(target,timeout=10).content==b'remote'
+    sp.kill();sp.wait(timeout=10);assert requests.get(target,timeout=10).status_code==502
+    services('s3');assert requests.get(target,timeout=10).content==b'remote'
+    cp.kill();cp.wait(timeout=10);emulator(executable=independent)
+    assert requests.get(target,timeout=10).content==b'remote'
+    with sqlite3.connect(cd) as db:assert db.execute('SELECT owner FROM cloudfront_s3_origins').fetchall()==[('remote',)]
+
+
+def test_local_origin_owner_survives_removal_and_failed_binding_write(emulator,services,tmp_path):
+    combined=os.environ.get('AWS_MOCK_CLOUDFRONT_S3_BINARY');independent=os.environ.get('AWS_MOCK_CLOUDFRONT_BINARY')
+    if not combined or not independent:pytest.skip('Separate and combined CloudFront binaries are required')
+    _,se,_=services('s3');remote=s3(se)
+    cp,ce,cd=emulator('--service-endpoints',str(tmp_path/'endpoints.json'),executable=combined)
+    api=client(ce);local=s3(ce)
+    for objects,body in [(local,b'local'),(remote,b'remote')]:
+        objects.create_bucket(Bucket='local-origin');objects.put_object(Bucket='local-origin',Key='index.html',Body=body)
+        policy(objects,'local-origin',grant('local-origin','*'))
+    created=distribution(api,'local-origin');target=url(ce,created)
+    response=requests.get(target,timeout=10);assert response.content==b'local',response.text
+    with sqlite3.connect(cd) as db:db.execute("CREATE TRIGGER reject_origin_write BEFORE UPDATE ON cloudfront_s3_origins BEGIN SELECT RAISE(ABORT,'injected origin binding failure'); END")
+    bad=copy.deepcopy(created['Distribution']['DistributionConfig']);bad['Origins']['Items'][0]['DomainName']='another.s3.amazonaws.com'
+    failure('InternalError',api.update_distribution,Id=created['Distribution']['Id'],IfMatch=created['ETag'],DistributionConfig=bad)
+    assert api.get_distribution(Id=created['Distribution']['Id'])['ETag']==created['ETag']
+    assert requests.get(target,timeout=10).content==b'local'
+    with sqlite3.connect(cd) as db:db.execute('DROP TRIGGER reject_origin_write')
+    cp.kill();cp.wait(timeout=10);cp,_,_=emulator(executable=independent)
+    assert requests.get(target,timeout=10).status_code==400
+    c=created['Distribution']['DistributionConfig'];c['Comment']='preserve local owner'
+    api.update_distribution(Id=created['Distribution']['Id'],IfMatch=created['ETag'],DistributionConfig=c)
+    assert requests.get(target,timeout=10).status_code==400
+    cp.kill();cp.wait(timeout=10);emulator(executable=combined)
+    assert requests.get(target,timeout=10).content==b'local'
+    with sqlite3.connect(cd) as db:assert db.execute('SELECT owner FROM cloudfront_s3_origins').fetchall()==[('local',)]
+
+
+def test_independent_encrypted_origin_rechecks_policy_and_recovers_kms(services):
+    kp,ke,_=services('kms');_,se,sd=services('s3');_,ce,_=services('cloudfront')
+    kms=boto3.client('kms',endpoint_url=ke,region_name='us-west-2',aws_access_key_id='test',aws_secret_access_key='test',config=Config(retries={'max_attempts':0}))
+    key=kms.create_key()['KeyMetadata']['Arn'];objects=s3(se,region='us-west-2');api=client(ce)
+    objects.create_bucket(Bucket='encrypted-origin',CreateBucketConfiguration={'LocationConstraint':'us-west-2'})
+    objects.put_bucket_encryption(Bucket='encrypted-origin',ServerSideEncryptionConfiguration={'Rules':[{'ApplyServerSideEncryptionByDefault':{'SSEAlgorithm':'aws:kms','KMSMasterKeyID':key}}]})
+    objects.put_object(Bucket='encrypted-origin',Key='index.html',Body=b'encrypted\x00\xff')
+    access=oac(api);created=distribution(api,'encrypted-origin',access=access['OriginAccessControl']['Id']);target=url(ce,created)
+    allow=grant('encrypted-origin',{'Service':'cloudfront.amazonaws.com'},created['Distribution']['ARN']);policy(objects,'encrypted-origin',allow)
+    assert requests.get(target,timeout=10).content==b'encrypted\x00\xff'
+    assert requests.get(target,headers={'Range':'bytes=-2'},timeout=10).content==b'\x00\xff'
+    objects.put_object(Bucket='encrypted-origin',Key='folder/object +%.bin',Body=b'nested encrypted')
+    assert requests.get(url(ce,created,'/folder/object%20%2B%25.bin'),timeout=10).content==b'nested encrypted'
+    with sqlite3.connect(sd) as db:assert b'encrypted\x00\xff' not in db.execute("SELECT body FROM s3_objects WHERE bucket='encrypted-origin'").fetchone()[0]
+    kp.kill();kp.wait(timeout=10)
+    assert requests.get(target,timeout=10).status_code>=400
+    policy(objects,'encrypted-origin',allow,grant('encrypted-origin','*',effect='Deny'))
+    assert requests.get(target,timeout=10).status_code==403
+    policy(objects,'encrypted-origin',allow)
+    assert requests.head(target,timeout=10).status_code==200
+    services('kms');assert requests.get(target,timeout=10).content==b'encrypted\x00\xff'
+    kms.disable_key(KeyId=key);assert requests.get(target,timeout=10).status_code>=400
+    kms.enable_key(KeyId=key);assert requests.get(target,timeout=10).content==b'encrypted\x00\xff'
+    identity=api.create_cloud_front_origin_access_identity(CloudFrontOriginAccessIdentityConfig={'CallerReference':'encrypted-legacy','Comment':'legacy'})
+    iid=identity['CloudFrontOriginAccessIdentity']['Id']
+    legacy=distribution(api,'encrypted-origin',identity='origin-access-identity/cloudfront/'+iid,reference='legacy-encrypted')
+    policy(objects,'encrypted-origin',grant('encrypted-origin','*'))
+    assert requests.get(url(ce,legacy),timeout=10).status_code==403
+    anonymous=distribution(api,'encrypted-origin',reference='anonymous-encrypted')
+    assert requests.get(url(ce,anonymous),timeout=10).status_code==403
+    objects.put_object(Bucket='encrypted-origin',Key='index.html',Body=b'ordinary',ServerSideEncryption='AES256')
+    assert requests.get(url(ce,legacy),timeout=10).content==b'ordinary'
+    assert requests.get(url(ce,anonymous),timeout=10).content==b'ordinary'
+
+
+def test_origin_without_default_root_does_not_list_bucket(emulator):
+    _,endpoint,_=emulator();api=client(endpoint);objects=s3(endpoint)
+    objects.create_bucket(Bucket='root-origin');objects.put_object(Bucket='root-origin',Key='private.txt',Body=b'private')
+    access=oac(api);created=distribution(api,'root-origin',access=access['OriginAccessControl']['Id'])
+    config=created['Distribution']['DistributionConfig'];config['DefaultRootObject']=''
+    api.update_distribution(Id=created['Distribution']['Id'],IfMatch=created['ETag'],DistributionConfig=config)
+    target=url(endpoint,created)
+    assert requests.get(target,timeout=10).status_code==403
+    policy(objects,'root-origin',grant('root-origin',{'Service':'cloudfront.amazonaws.com'},created['Distribution']['ARN']))
+    response=requests.get(target,timeout=10)
+    assert response.status_code==404 and '<Code>NoSuchKey</Code>' in response.text
+    assert 'private.txt' not in response.text
