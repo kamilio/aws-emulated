@@ -252,7 +252,7 @@ pub(super) fn object(
         return Err(invalid("Conflicting Object Lock subresources"));
     }
     let version = query.get("versionId").map(String::as_str);
-    let mut object = load_object(db, bucket, key, version, false)?
+    let mut object = load_object(db, bucket, key, version, false, None)?
         .filter(|o| !o.deleted)
         .ok_or_else(|| {
             s3_error(

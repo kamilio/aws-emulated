@@ -1,8 +1,84 @@
 use super::*;
+use aes_gcm::{
+    Aes256Gcm, KeyInit,
+    aead::{Aead, AeadCore, OsRng, Payload},
+};
+use sha2::Sha256;
+#[cfg(feature = "discovery")]
+mod discovered;
+#[cfg(feature = "discovery")]
+pub(super) use discovered::prepare;
+
+#[derive(Default)]
+pub(super) struct Prepared {
+    buckets: BTreeMap<String, Value>,
+    resolved: Option<(String, String)>,
+    write: Option<DataKey>,
+    reads: BTreeMap<[u8; 32], [u8; 32]>,
+}
+
+struct DataKey {
+    arn: String,
+    context: Value,
+    wrapped: Vec<u8>,
+    plaintext: [u8; 32],
+}
+
+fn changed() -> Error {
+    s3_error(
+        StatusCode::CONFLICT,
+        "OperationAborted",
+        "S3 encryption source changed; retry the request",
+    )
+}
+
+impl Prepared {
+    pub(super) fn check(&self, db: &Connection) -> Result<(), Error> {
+        for (bucket, expected) in &self.buckets {
+            let current: Option<String> = db
+                .query_row(
+                    "SELECT configuration FROM s3_buckets WHERE name=?1",
+                    [bucket],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let current: Value = current
+                .map(|value| serde_json::from_str(&value))
+                .transpose()?
+                .ok_or_else(changed)?;
+            if ["identity", "encryption", "kms_source"]
+                .iter()
+                .any(|field| current[field] != expected[field])
+            {
+                return Err(changed());
+            }
+        }
+        Ok(())
+    }
+}
+
+fn remote(config: &Value) -> bool {
+    config["kms_source"] == "kms"
+}
+
+pub(super) fn owner(db: &Connection) -> Result<&'static str, Error> {
+    let local: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='kms_keys')",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(if local { "local" } else { "kms" })
+}
+
+fn unavailable() -> Error {
+    Error::new(
+        "ServiceDisabled",
+        "Independent S3 encryption requires KMS discovery",
+    )
+}
 
 pub(super) const CONTEXT: &str = "x-amz-server-side-encryption-context";
 
-#[cfg(feature = "kms")]
 fn identity(db: &Connection, bucket: &str) -> Result<Context, Error> {
     let (account, region) = db.query_row(
         "SELECT account,region FROM s3_buckets WHERE name=?1",
@@ -18,19 +94,13 @@ fn identity(db: &Connection, bucket: &str) -> Result<Context, Error> {
     })
 }
 
-#[cfg(feature = "kms")]
+#[cfg(any(feature = "kms", feature = "discovery"))]
 fn relay(mut error: Error) -> Error {
     error.code = format!("KMS.{}", error.code);
     error
 }
 
-#[cfg_attr(not(feature = "kms"), allow(unused_variables))]
-pub(super) fn headers(
-    db: &Connection,
-    bucket: &str,
-    request: &HeaderMap,
-    config: &Value,
-) -> Result<BTreeMap<String, String>, Error> {
+fn settings(request: &HeaderMap, config: &Value) -> Result<BTreeMap<String, String>, Error> {
     if request.keys().any(|name| {
         name.as_str()
             .starts_with("x-amz-server-side-encryption-customer-")
@@ -57,15 +127,14 @@ pub(super) fn headers(
     {
         return Err(invalid("A KMS key requires explicit aws:kms encryption"));
     }
+    let configured = |name| configuration.as_ref().and_then(|doc| text(doc, name));
     let algorithm = if explicit.is_empty() {
-        configuration
-            .as_ref()
-            .and_then(|doc| text(doc, "SSEAlgorithm"))
-            .unwrap_or("AES256")
+        configured("SSEAlgorithm").unwrap_or("AES256")
     } else {
         explicit
     };
-    let result = BTreeMap::from([("x-amz-server-side-encryption".into(), algorithm.to_owned())]);
+    let mut result =
+        BTreeMap::from([("x-amz-server-side-encryption".into(), algorithm.to_owned())]);
     if algorithm == "AES256" {
         if additional.is_some() {
             return Err(invalid("Additional encryption context requires SSE-KMS"));
@@ -75,63 +144,87 @@ pub(super) fn headers(
     if algorithm != "aws:kms" {
         return Err(Error::unsupported("S3 encryption algorithm"));
     }
-    #[cfg(feature = "kms")]
-    {
-        let mut result = result;
-        let key = request
-            .get("x-amz-server-side-encryption-aws-kms-key-id")
-            .and_then(|h| h.to_str().ok())
-            .or_else(|| {
-                explicit
-                    .is_empty()
-                    .then(|| {
-                        configuration
-                            .as_ref()
-                            .and_then(|doc| text(doc, "KMSMasterKeyID"))
-                    })
-                    .flatten()
-            })
-            .unwrap_or("alias/aws/s3");
-        let ctx = identity(db, bucket)?;
-        let alias_arn = format!(
-            "arn:{}:kms:{}:{}:alias/aws/s3",
-            ctx.partition(),
-            ctx.region,
-            ctx.account
-        );
-        let key = if key == "alias/aws/s3" || key == alias_arn {
-            crate::kms::default_service_key(db, &ctx, "s3")
-        } else {
-            crate::kms::key_arn(db, &ctx, key)
-        }
-        .map_err(relay)?;
-        if let Some(additional) = additional {
-            result.insert(CONTEXT.into(), additional.into());
-        }
-        result.insert("x-amz-server-side-encryption-aws-kms-key-id".into(), key);
-        let bucket_key = request
-            .get("x-amz-server-side-encryption-bucket-key-enabled")
-            .and_then(|h| h.to_str().ok())
-            .or_else(|| {
-                configuration
-                    .as_ref()
-                    .and_then(|doc| text(doc, "BucketKeyEnabled"))
-            })
-            .unwrap_or("false");
-        if !matches!(bucket_key, "true" | "false") {
-            return Err(invalid("Invalid BucketKeyEnabled value"));
-        }
-        result.insert(
-            "x-amz-server-side-encryption-bucket-key-enabled".into(),
-            bucket_key.into(),
-        );
-        Ok(result)
+    let key = request
+        .get("x-amz-server-side-encryption-aws-kms-key-id")
+        .and_then(|h| h.to_str().ok())
+        .or_else(|| {
+            explicit
+                .is_empty()
+                .then(|| configured("KMSMasterKeyID"))
+                .flatten()
+        })
+        .unwrap_or("alias/aws/s3");
+    result.insert(
+        "x-amz-server-side-encryption-aws-kms-key-id".into(),
+        key.into(),
+    );
+    if let Some(additional) = additional {
+        result.insert(CONTEXT.into(), additional.into());
     }
-    #[cfg(not(feature = "kms"))]
-    Err(Error::unsupported("S3 SSE-KMS requires the kms feature"))
+    let bucket_key = request
+        .get("x-amz-server-side-encryption-bucket-key-enabled")
+        .and_then(|h| h.to_str().ok())
+        .or_else(|| configured("BucketKeyEnabled"))
+        .unwrap_or("false");
+    if !matches!(bucket_key, "true" | "false") {
+        return Err(invalid("Invalid BucketKeyEnabled value"));
+    }
+    result.insert(
+        "x-amz-server-side-encryption-bucket-key-enabled".into(),
+        bucket_key.into(),
+    );
+    Ok(result)
 }
 
-#[cfg(feature = "kms")]
+#[cfg_attr(not(feature = "kms"), allow(unused_variables))]
+pub(super) fn headers(
+    db: &Connection,
+    bucket: &str,
+    request: &HeaderMap,
+    config: &Value,
+    prepared: Option<&Prepared>,
+) -> Result<BTreeMap<String, String>, Error> {
+    let mut result = settings(request, config)?;
+    let Some(key) = result.get("x-amz-server-side-encryption-aws-kms-key-id") else {
+        return Ok(result);
+    };
+    let resolved = if remote(config) {
+        let (requested, resolved) = prepared
+            .and_then(|p| p.resolved.as_ref())
+            .ok_or_else(unavailable)?;
+        if requested != key {
+            return Err(changed());
+        }
+        resolved.clone()
+    } else {
+        #[cfg(feature = "kms")]
+        {
+            let ctx = identity(db, bucket)?;
+            let alias = format!(
+                "arn:{}:kms:{}:{}:alias/aws/s3",
+                ctx.partition(),
+                ctx.region,
+                ctx.account
+            );
+            if key == "alias/aws/s3" || *key == alias {
+                crate::kms::default_service_key(db, &ctx, "s3")
+            } else {
+                crate::kms::key_arn(db, &ctx, key)
+            }
+            .map_err(relay)?
+        }
+        #[cfg(not(feature = "kms"))]
+        return Err(Error::unsupported(
+            "Local S3 SSE-KMS requires the kms feature",
+        ));
+    };
+    result.insert(
+        "x-amz-server-side-encryption-aws-kms-key-id".into(),
+        resolved,
+    );
+    Ok(result)
+}
+
 fn context(
     ctx: &Context,
     bucket: &str,
@@ -162,12 +255,49 @@ pub(super) fn encode(
     key: &str,
     headers: &BTreeMap<String, String>,
     body: &[u8],
+    prepared: Option<&Prepared>,
 ) -> Result<Option<Vec<u8>>, Error> {
     if headers
         .get("x-amz-server-side-encryption")
         .is_none_or(|value| value != "aws:kms")
     {
         return Ok(None);
+    }
+    let config: String = db.query_row(
+        "SELECT configuration FROM s3_buckets WHERE name=?1",
+        [bucket],
+        |r| r.get(0),
+    )?;
+    if remote(&serde_json::from_str(&config)?) {
+        let prepared = prepared
+            .and_then(|p| p.write.as_ref())
+            .ok_or_else(unavailable)?;
+        let ctx = identity(db, bucket)?;
+        let context = context(&ctx, bucket, key, headers)?;
+        if headers.get("x-amz-server-side-encryption-aws-kms-key-id") != Some(&prepared.arn)
+            || context != prepared.context
+        {
+            return Err(changed());
+        }
+        let mut envelope = b"S3K1".to_vec();
+        envelope.extend_from_slice(&(prepared.wrapped.len() as u32).to_be_bytes());
+        envelope.extend_from_slice(&prepared.wrapped);
+        let mut aad = envelope.clone();
+        aad.extend(serde_json::to_vec(&context)?);
+        let nonce = Aes256Gcm::generate_nonce(&mut OsRng);
+        let cipher = Aes256Gcm::new_from_slice(&prepared.plaintext).expect("data key length");
+        let encrypted = cipher
+            .encrypt(
+                &nonce,
+                Payload {
+                    msg: body,
+                    aad: &aad,
+                },
+            )
+            .map_err(|_| Error::internal("S3 encryption failed"))?;
+        envelope.extend_from_slice(&nonce);
+        envelope.extend(encrypted);
+        return Ok(Some(envelope));
     }
     #[cfg(feature = "kms")]
     {
@@ -190,12 +320,48 @@ pub(super) fn decode(
     key: &str,
     headers: &BTreeMap<String, String>,
     body: Vec<u8>,
+    prepared: Option<&Prepared>,
 ) -> Result<Vec<u8>, Error> {
     if headers
         .get("x-amz-server-side-encryption")
         .is_none_or(|value| value != "aws:kms")
     {
         return Ok(body);
+    }
+    let config: String = db.query_row(
+        "SELECT configuration FROM s3_buckets WHERE name=?1",
+        [bucket],
+        |r| r.get(0),
+    )?;
+    if remote(&serde_json::from_str(&config)?) {
+        let wrapped = wrapped(&body)?;
+        let ctx = identity(db, bucket)?;
+        let context = context(&ctx, bucket, key, headers)?;
+        let arn = headers
+            .get("x-amz-server-side-encryption-aws-kms-key-id")
+            .ok_or_else(|| Error::internal("Missing stored KMS key ID"))?;
+        let id = data_key_id(arn, &context, wrapped)?;
+        let key = prepared
+            .ok_or_else(unavailable)?
+            .reads
+            .get(&id)
+            .ok_or_else(changed)?;
+        let offset = 8 + wrapped.len();
+        if body.len() < offset + 28 {
+            return Err(invalid_ciphertext());
+        }
+        let mut aad = body[..offset].to_vec();
+        aad.extend(serde_json::to_vec(&context)?);
+        let cipher = Aes256Gcm::new_from_slice(key).expect("data key length");
+        return cipher
+            .decrypt(
+                body[offset..offset + 12].into(),
+                Payload {
+                    msg: &body[offset + 12..],
+                    aad: &aad,
+                },
+            )
+            .map_err(|_| invalid_ciphertext());
     }
     #[cfg(feature = "kms")]
     {
@@ -228,4 +394,32 @@ fn extra_context(raw: &str) -> Result<Value, Error> {
         ));
     }
     Ok(value)
+}
+
+fn invalid_ciphertext() -> Error {
+    Error::new(
+        "KMS.InvalidCiphertextException",
+        "S3 ciphertext or encryption context is invalid",
+    )
+}
+
+fn wrapped(body: &[u8]) -> Result<&[u8], Error> {
+    if body.len() < 8 || !body.starts_with(b"S3K1") {
+        return Err(invalid_ciphertext());
+    }
+    let size = u32::from_be_bytes(body[4..8].try_into().expect("envelope length")) as usize;
+    if size == 0 || size > 6144 || body.len() < 8 + size {
+        return Err(invalid_ciphertext());
+    }
+    Ok(&body[8..8 + size])
+}
+
+fn data_key_id(arn: &str, context: &Value, wrapped: &[u8]) -> Result<[u8; 32], Error> {
+    let mut hash = Sha256::new();
+    hash.update(arn.as_bytes());
+    hash.update([0]);
+    hash.update(serde_json::to_vec(context)?);
+    hash.update([0]);
+    hash.update(wrapped);
+    Ok(hash.finalize().into())
 }

@@ -521,7 +521,7 @@ pub fn expire(store: &Store) -> Result<usize, Error> {
                     }
                 }
                 if due && count < 1000 {
-                    if let Some(object) = load_object(&tx, &bucket, &key, Some(version), false)? {
+                    if let Some(object) = load_object(&tx, &bucket, &key, Some(version), false, None)? {
                         match object_lock::protect(&object, false) {
                             Ok(()) => {}
                             Err(error) if error.code == "AccessDenied" => continue,

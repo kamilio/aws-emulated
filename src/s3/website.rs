@@ -372,7 +372,7 @@ fn object(
             "Anonymous website reads require an unconditional public bucket policy",
         ));
     }
-    let object = load_object(db, bucket, key, None, false)?
+    let object = load_object(db, bucket, key, None, false, None)?
         .filter(|o| !o.deleted)
         .ok_or_else(|| {
             s3_error(
@@ -411,6 +411,7 @@ fn object(
         headers,
         config,
         &[],
+        None,
     )
 }
 pub(super) fn dispatch(
@@ -495,7 +496,7 @@ pub(super) fn dispatch(
             if error.status == StatusCode::NOT_FOUND && !path.is_empty() && !path.ends_with('/') {
                 let candidate = format!("{path}/{index}");
                 if public(&config, bucket, &region, &candidate)
-                    && load_object(&db, bucket, &candidate, None, false)?
+                    && load_object(&db, bucket, &candidate, None, false, None)?
                         .is_some_and(|o| !o.deleted)
                 {
                     let mut location = format!("{origin}/{}/", encoded_key(&path));

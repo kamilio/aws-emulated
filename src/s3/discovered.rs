@@ -28,7 +28,32 @@ pub async fn handle(
         || query.contains_key("lifecycle")
         || control::is_request(uri, headers)
     {
-        return super::handle(store, ctx, method, uri, headers, body);
+        let prepared = async {
+            expire(store)?;
+            let (headers, body) = if header(headers, "content-encoding").split(',').any(|value| value.trim().eq_ignore_ascii_case("aws-chunked")) {
+                let (headers, body) = chunked::decode(headers, &body)?;
+                (headers, Bytes::from(body))
+            } else { (headers.clone(), body) };
+            let prepared = encryption::prepare(store, services, ctx, method, uri, &headers, &body).await?;
+            Ok::<_, Error>((headers, body, prepared))
+        }.await;
+        return match prepared {
+            Ok((headers, body, prepared)) => super::handle_prepared(store, ctx, method, uri, &headers, body, Some(&prepared)),
+            Err(error) => {
+                let mut response = error_response(error);
+                let config = (|| {
+                    let path = decode(uri.path().strip_prefix('/').unwrap_or_default())?;
+                    let (bucket, _) = bucket_key(ctx, &path, headers)?;
+                    let (_, config) = bucket_configuration(&*store.lock()?, ctx, bucket, headers)?;
+                    Ok::<_, Error>(config)
+                })();
+                if let Ok(config) = config {
+                    if let Err(error) = cors::apply(&config, method, headers, &mut response) { response = error_response(error); }
+                }
+                if *method == Method::HEAD { *response.body_mut() = axum::body::Body::empty(); }
+                response
+            }
+        };
     }
     let path = match decode(uri.path().strip_prefix('/').unwrap_or_default()) {
         Ok(path) => path,

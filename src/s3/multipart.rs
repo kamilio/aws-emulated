@@ -1,15 +1,15 @@
 use super::*;
 
-struct Upload {
+pub(super) struct Upload {
     key: String,
-    headers: BTreeMap<String, String>,
+    pub(super) headers: BTreeMap<String, String>,
     tags: String,
     algorithm: String,
     algorithm_explicit: bool,
     checksum_type: String,
 }
 
-fn load(db: &Connection, bucket: &str, key: &str, id: &str) -> Result<Upload, Error> {
+pub(super) fn load(db: &Connection, bucket: &str, key: &str, id: &str) -> Result<Upload, Error> {
     let row=db.query_row("SELECT key,headers,tags,algorithm,checksum_type,algorithm_explicit FROM s3_uploads WHERE bucket=?1 AND id=?2 AND key=?3",params![bucket,id,key],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,bool>(5)?))).optional()?.ok_or_else(||s3_error(StatusCode::NOT_FOUND,"NoSuchUpload","The specified multipart upload does not exist"))?;
     Ok(Upload {
         key: row.0,
@@ -31,9 +31,10 @@ pub(super) fn object(
     headers: &HeaderMap,
     config: &Value,
     body: &[u8],
+    prepared: Option<&encryption::Prepared>,
 ) -> Result<Response, Error> {
     if query.contains_key("uploads") && method == Method::POST {
-        let metadata = metadata(db, bucket, headers, config)?;
+        let metadata = metadata(db, bucket, headers, config, prepared)?;
         let tags = tag_header(header(headers, "x-amz-tagging"))?;
         let algorithm = match header(headers, "x-amz-checksum-algorithm") {
             "" => "crc64nvme",
@@ -107,7 +108,7 @@ pub(super) fn object(
     if method == Method::PUT {
         let copied = headers
             .contains_key("x-amz-copy-source")
-            .then(|| copy_source(db, bucket, headers))
+            .then(|| copy_source(db, bucket, headers, true, prepared))
             .transpose()?;
         let body = if let Some(source) = &copied {
             if let Some(range) = headers.get("x-amz-copy-source-range") {
@@ -177,7 +178,7 @@ pub(super) fn object(
             ));
         }
         let etag = format!("\"{:x}\"", Md5::digest(body));
-        let encrypted = encryption::encode(db, bucket, key, &upload.headers, body)?;
+        let encrypted = encryption::encode(db, bucket, key, &upload.headers, body, prepared)?;
         let modified = now();
         db.execute("INSERT INTO s3_upload_parts(upload_id,number,body,etag,checksum,modified,size) VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(upload_id,number) DO UPDATE SET body=excluded.body,etag=excluded.etag,checksum=excluded.checksum,modified=excluded.modified,size=excluded.size",params![id,part,encrypted.as_deref().unwrap_or(body),etag,checksum,modified,body.len() as i64])?;
         let mut response = if let Some(source) = &copied {
@@ -252,7 +253,7 @@ pub(super) fn object(
     if requested.is_empty() || requested.len() > 10000 {
         return Err(invalid("CompleteMultipartUpload requires 1 to 10000 parts"));
     }
-    let existing = load_object(db, bucket, key, None, false)?;
+    let existing = load_object(db, bucket, key, None, false, None)?;
     conditions(headers, existing.as_ref().filter(|o| !o.deleted), false)?;
     let mut data = Vec::new();
     let mut part_checksums = Vec::new();
@@ -286,7 +287,7 @@ pub(super) fn object(
                     "The specified part does not exist",
                 )
             })?;
-        let body = encryption::decode(db, bucket, key, &upload.headers, body)?;
+        let body = encryption::decode(db, bucket, key, &upload.headers, body, prepared)?;
         if child_text(*entry, "ETag")
             .is_none_or(|value| value.trim_matches('"') != etag.trim_matches('"'))
         {
@@ -403,6 +404,7 @@ pub(super) fn object(
         &stored,
         &upload.tags,
         modified,
+        prepared,
     )?;
     let object_id = db.last_insert_rowid();
     for (number, size, checksum) in &parts {

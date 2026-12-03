@@ -159,7 +159,7 @@ pub(super) async fn prepare_s3(
             (owner, Some(required(&config, "RevisionId")?.to_owned()))
         }
     };
-    if owner == "local" {
+    if owner == "local" && (!cfg!(feature = "s3") || services.is_none()) {
         return Ok(None);
     }
     validate_source(source)?;
@@ -172,6 +172,14 @@ pub(super) async fn prepare_s3(
     let services = services.ok_or_else(|| {
         Error::unsupported("Independent Lambda S3 deployments require service discovery")
     })?;
+    #[cfg(feature = "s3")]
+    if owner == "local" {
+        let bytes =
+            crate::s3::deployment_object_discovered(store, ctx, bucket, key, version, services)
+                .await
+                .map_err(s3_error)?;
+        return Ok(Some((bytes, expected)));
+    }
     let bytes = services
         .s3_deployment(ctx, bucket, key, version)
         .await

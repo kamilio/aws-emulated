@@ -118,6 +118,18 @@ pub fn handle(
     headers: &HeaderMap,
     body: Bytes,
 ) -> Response {
+    handle_prepared(store, ctx, method, uri, headers, body, None)
+}
+
+fn handle_prepared(
+    store: &Store,
+    ctx: &Context,
+    method: &Method,
+    uri: &Uri,
+    headers: &HeaderMap,
+    body: Bytes,
+    prepared: Option<&encryption::Prepared>,
+) -> Response {
     let mut ctx = ctx.clone();
     let website_bucket = website::bucket(uri, headers);
     let result = if let Some(bucket) = website_bucket {
@@ -129,10 +141,11 @@ pub fn handle(
                 .split(',')
                 .any(|value| value.trim().eq_ignore_ascii_case("aws-chunked"))
             {
-                chunked::decode(headers, &body)
-                    .and_then(|(headers, body)| dispatch(store, &ctx, method, uri, &headers, &body))
+                chunked::decode(headers, &body).and_then(|(headers, body)| {
+                    dispatch(store, &ctx, method, uri, &headers, &body, prepared)
+                })
             } else {
-                dispatch(store, &ctx, method, uri, headers, &body)
+                dispatch(store, &ctx, method, uri, headers, &body, prepared)
             }
         })
     };
@@ -169,6 +182,7 @@ fn dispatch(
     uri: &Uri,
     headers: &HeaderMap,
     body: &[u8],
+    prepared: Option<&encryption::Prepared>,
 ) -> Result<Response, Error> {
     if control::is_request(uri, headers) {
         return control::dispatch(store, ctx, method, uri, headers, body);
@@ -238,7 +252,7 @@ fn dispatch(
             } else {
                 &location
             };
-            let mut configuration = json!({"identity":uuid::Uuid::new_v4().to_string()});
+            let mut configuration = json!({"identity":uuid::Uuid::new_v4().to_string(), "kms_source":encryption::owner(&tx)?});
             if !body.is_empty() {
                 let document = xml(body)?;
                 if document.descendants().any(|n| n.has_tag_name("Tags")) {
@@ -273,7 +287,9 @@ fn dispatch(
                 &tx, ctx, method, bucket, &region, &query, headers, &config, body,
             )
         } else {
-            object_operation(&tx, method, bucket, key, &query, headers, &config, body)
+            prepared.map_or(Ok(()), |prepared| prepared.check(&tx)).and_then(|()| {
+                object_operation(&tx, method, bucket, key, &query, headers, &config, body, prepared)
+            })
         };
         let mut response = match operation {
             Ok(response) => response,
@@ -633,13 +649,14 @@ fn load_object(
     key: &str,
     version: Option<&str>,
     data: bool,
+    prepared: Option<&encryption::Prepared>,
 ) -> Result<Option<Object>, Error> {
     let row = db.query_row("SELECT version,deleted,CASE WHEN ?4 THEN body ELSE x'' END,COALESCE(size,length(body)),modified,etag,headers,tags FROM s3_objects WHERE bucket=?1 AND key=?2 AND (?3 IS NULL OR version=?3) ORDER BY id DESC LIMIT 1",params![bucket,key,version,data],|r|Ok((r.get::<_,String>(0)?,r.get::<_,bool>(1)?,r.get::<_,Vec<u8>>(2)?,r.get::<_,i64>(3)? as usize,r.get::<_,i64>(4)?,r.get::<_,String>(5)?,r.get::<_,String>(6)?,r.get::<_,String>(7)?))).optional()?;
     row.map(
         |(version, deleted, body, size, modified, etag, headers, tags)| {
             let headers = serde_json::from_str(&headers)?;
             let body = if data && !deleted {
-                encryption::decode(db, bucket, key, &headers, body)?
+                encryption::decode(db, bucket, key, &headers, body, prepared)?
             } else {
                 body
             };
@@ -712,6 +729,7 @@ pub(crate) fn put_lambda_failure(
         &headers,
         &config,
         body,
+        None,
     )?;
     Ok(())
 }
@@ -765,6 +783,7 @@ pub(crate) fn put_delivery_object(
         &headers,
         &config,
         body,
+        None,
     )?;
     Ok(())
 }
@@ -826,7 +845,63 @@ pub(crate) fn deployment_object(
             "The deployment bucket must be in the function's region",
         ));
     }
-    let object = load_object(db, bucket, key, version, true)?
+    let object = load_object(db, bucket, key, version, true, None)?
+        .filter(|object| !object.deleted)
+        .ok_or_else(|| {
+            s3_error(
+                StatusCode::NOT_FOUND,
+                if version.is_some() {
+                    "NoSuchVersion"
+                } else {
+                    "NoSuchKey"
+                },
+                "The deployment object does not exist or is a delete marker",
+            )
+        })?;
+    Ok(object.body)
+}
+
+#[cfg(all(feature = "lambda", feature = "discovery"))]
+pub(crate) async fn deployment_object_discovered(
+    store: &Store,
+    ctx: &Context,
+    bucket: &str,
+    key: &str,
+    version: Option<&str>,
+    services: &crate::discovery::Discovery,
+) -> Result<Vec<u8>, Error> {
+    let mut uri = url::Url::parse("http://localhost/").expect("local origin");
+    uri.path_segments_mut()
+        .expect("HTTP URL")
+        .clear()
+        .push(bucket)
+        .push(key);
+    if let Some(version) = version {
+        uri.query_pairs_mut().append_pair("versionId", version);
+    }
+    let uri: Uri = uri
+        .as_str()
+        .parse()
+        .map_err(|_| invalid("Invalid deployment source"))?;
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "x-amz-expected-bucket-owner",
+        ctx.account
+            .parse()
+            .map_err(|_| invalid("Invalid source account"))?,
+    );
+    headers.insert(
+        "x-aws-emulated-source-region",
+        ctx.region
+            .parse()
+            .map_err(|_| invalid("Invalid source region"))?,
+    );
+    let prepared =
+        encryption::prepare(store, services, ctx, &Method::GET, &uri, &headers, &[]).await?;
+    let db = store.lock()?;
+    prepared.check(&db)?;
+    destination_bucket(&db, ctx, bucket)?;
+    let object = load_object(&db, bucket, key, version, true, Some(&prepared))?
         .filter(|object| !object.deleted)
         .ok_or_else(|| {
             s3_error(
@@ -852,6 +927,7 @@ fn object_operation(
     headers: &HeaderMap,
     config: &Value,
     body: &[u8],
+    prepared: Option<&encryption::Prepared>,
 ) -> Result<Response, Error> {
     if key.len() > 1024 {
         return Err(s3_error(
@@ -887,7 +963,7 @@ fn object_operation(
     }
     let version = query.get("versionId").map(String::as_str);
     if query.contains_key("uploads") || query.contains_key("uploadId") {
-        return multipart::object(db, method, bucket, key, query, headers, config, body);
+        return multipart::object(db, method, bucket, key, query, headers, config, body, prepared);
     }
     if query.contains_key("part-number-marker") || query.contains_key("max-parts") {
         return Err(Error::unsupported("S3 object part query"));
@@ -912,7 +988,7 @@ fn object_operation(
         })
         .transpose()?;
     if method == Method::DELETE && !query.contains_key("tagging") {
-        let existing = load_object(db, bucket, key, version, false)?;
+        let existing = load_object(db, bucket, key, version, false, None)?;
         conditions(headers, existing.as_ref().filter(|o| !o.deleted), false)?;
         let (id, marker) = delete_object(
             db,
@@ -936,12 +1012,12 @@ fn object_operation(
         if version.is_some() {
             return Err(invalid("A new object cannot specify versionId"));
         }
-        let existing = load_object(db, bucket, key, None, false)?;
+        let existing = load_object(db, bucket, key, None, false, None)?;
         conditions(headers, existing.as_ref().filter(|o| !o.deleted), false)?;
-        let mut stored_headers = metadata(db, bucket, headers, config)?;
+        let mut stored_headers = metadata(db, bucket, headers, config, prepared)?;
         let mut tags = tag_header(header(headers, "x-amz-tagging"))?;
         let copy = !header(headers, "x-amz-copy-source").is_empty();
-        let source = copy.then(|| copy_source(db, bucket, headers)).transpose()?;
+        let source = copy.then(|| copy_source(db, bucket, headers, true, prepared)).transpose()?;
         let data = if let Some(source) = &source {
             if header(headers, "x-amz-metadata-directive") != "REPLACE" {
                 stored_headers.retain(|name, _| {
@@ -1034,6 +1110,7 @@ fn object_operation(
             &stored_headers,
             &tags,
             modified,
+            prepared,
         )?;
         notifications::emit(
             db,
@@ -1098,7 +1175,7 @@ fn object_operation(
         && !query.contains_key("attributes");
     let ranged = requested_part.is_some() || !header(headers, "range").is_empty();
     let mut object =
-        load_object(db, bucket, key, version, read_data && !ranged)?.ok_or_else(|| {
+        load_object(db, bucket, key, version, read_data && !ranged, prepared)?.ok_or_else(|| {
             s3_error(
                 StatusCode::NOT_FOUND,
                 if version.is_some() {
@@ -1121,7 +1198,7 @@ fn object_operation(
             params![bucket, key, object.version],
             |r| r.get::<_, Vec<u8>>(0),
         )?;
-        object.body = encryption::decode(db, bucket, key, &object.headers, body)?;
+        object.body = encryption::decode(db, bucket, key, &object.headers, body, prepared)?;
     }
     if object.deleted {
         let status = if version.is_some() {
@@ -1284,10 +1361,7 @@ fn object_operation(
     response(status, &result, data)
 }
 
-fn copy_source(db: &Connection, bucket: &str, headers: &HeaderMap) -> Result<Object, Error> {
-    if headers.contains_key("x-amz-copy-source-server-side-encryption-customer-algorithm") {
-        return Err(Error::unsupported("S3 customer encryption"));
-    }
+fn copy_location(headers: &HeaderMap) -> Result<(String, String, Option<String>), Error> {
     let encoded = header(headers, "x-amz-copy-source");
     let (path, query) = encoded.split_once('?').unwrap_or((encoded, ""));
     let path = decode(path)?;
@@ -1295,6 +1369,18 @@ fn copy_source(db: &Connection, bucket: &str, headers: &HeaderMap) -> Result<Obj
         .trim_start_matches('/')
         .split_once('/')
         .ok_or_else(|| invalid("Invalid copy source"))?;
+    let version = url::form_urlencoded::parse(query.as_bytes())
+        .find(|(key, _)| key == "versionId")
+        .map(|(_, value)| value.into_owned());
+    Ok((source_bucket.into(), source_key.into(), version))
+}
+
+fn copy_source(db: &Connection, bucket: &str, headers: &HeaderMap, data: bool, prepared: Option<&encryption::Prepared>) -> Result<Object, Error> {
+    if headers.contains_key("x-amz-copy-source-server-side-encryption-customer-algorithm") {
+        return Err(Error::unsupported("S3 customer encryption"));
+    }
+    let (source_bucket, source_key, version) = copy_location(headers)?;
+    let (source_bucket, source_key) = (source_bucket.as_str(), source_key.as_str());
     let same_account: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM s3_buckets WHERE name=?1 AND account=(SELECT account FROM s3_buckets WHERE name=?2))",params![source_bucket,bucket],|r|r.get(0))?;
     if !same_account {
         return Err(s3_error(
@@ -1317,10 +1403,7 @@ fn copy_source(db: &Connection, bucket: &str, headers: &HeaderMap) -> Result<Obj
             ));
         }
     }
-    let version = url::form_urlencoded::parse(query.as_bytes())
-        .find(|(key, _)| key == "versionId")
-        .map(|(_, value)| value.into_owned());
-    let source = load_object(db, source_bucket, source_key, version.as_deref(), true)?
+    let source = load_object(db, source_bucket, source_key, version.as_deref(), data, prepared)?
         .filter(|object| !object.deleted)
         .ok_or_else(|| {
             s3_error(
@@ -1359,6 +1442,7 @@ fn metadata(
     bucket: &str,
     headers: &HeaderMap,
     config: &Value,
+    prepared: Option<&encryption::Prepared>,
 ) -> Result<BTreeMap<String, String>, Error> {
     let mut stored: BTreeMap<String, String> = headers
         .iter()
@@ -1393,7 +1477,7 @@ fn metadata(
     stored
         .entry("content-type".into())
         .or_insert_with(|| "binary/octet-stream".into());
-    stored.extend(encryption::headers(db, bucket, headers, config)?);
+    stored.extend(encryption::headers(db, bucket, headers, config, prepared)?);
     Ok(stored)
 }
 
@@ -1408,6 +1492,7 @@ fn write_object(
     headers: &BTreeMap<String, String>,
     tags: &str,
     modified: i64,
+    prepared: Option<&encryption::Prepared>,
 ) -> Result<String, Error> {
     let enabled = config["versioning"].as_str().is_some_and(|value| {
         roxmltree::Document::parse(value)
@@ -1426,7 +1511,7 @@ fn write_object(
             params![bucket, key],
         )?;
     }
-    let encrypted = encryption::encode(db, bucket, key, headers, body)?;
+    let encrypted = encryption::encode(db, bucket, key, headers, body, prepared)?;
     db.execute("INSERT INTO s3_objects(bucket,key,version,deleted,body,modified,etag,headers,tags,size) VALUES(?1,?2,?3,0,?4,?5,?6,?7,?8,?9)",params![bucket,key,version,encrypted.as_deref().unwrap_or(body),modified,etag,serde_json::to_string(headers)?,tags,body.len() as i64])?;
     Ok(version)
 }
@@ -1447,7 +1532,7 @@ fn delete_object(
         "ObjectRemoved:Delete"
     };
     if let Some(version) = version {
-        let existing = load_object(db, bucket, key, Some(version), false)?;
+        let existing = load_object(db, bucket, key, Some(version), false, None)?;
         if let Some(object) = &existing {
             object_lock::protect(object, bypass)?;
         }
@@ -1473,6 +1558,7 @@ fn delete_object(
             &BTreeMap::new(),
             "<TagSet/>",
             now(),
+            None,
         )?;
         db.execute(
             "UPDATE s3_objects SET deleted=1 WHERE bucket=?1 AND key=?2 AND version=?3",

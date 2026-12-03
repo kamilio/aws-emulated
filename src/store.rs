@@ -1741,6 +1741,11 @@ impl Store {
             connection.execute("ALTER TABLE lambda_events ADD COLUMN dead_letter TEXT", [])?;
         }
 
+        #[cfg(feature = "s3")]
+        {
+            let local: bool = connection.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='kms_keys')", [], |r| r.get(0))?;
+            connection.execute("UPDATE s3_buckets SET configuration=json_set(configuration,'$.kms_source',?1) WHERE json_type(configuration,'$.kms_source') IS NULL", [if local { "local" } else { "kms" }])?;
+        }
         Ok(Self {
             #[cfg(all(feature = "ecs", feature = "discovery"))]
             ecs_balancers: tokio::sync::Mutex::new(()),
