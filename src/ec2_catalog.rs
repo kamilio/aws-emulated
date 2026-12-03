@@ -1,6 +1,7 @@
 //! Shared persistent EC2 resource and network address operations.
 pub mod ipv6;
 pub mod eks;
+pub mod eks_workers;
 pub mod types;
 use crate::{Context, Error};
 use ipnet::Ipv4Net;

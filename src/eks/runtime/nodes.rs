@@ -1,4 +1,5 @@
 use super::*;
+use crate::ec2_catalog::eks_workers;
 use crate::eks::{compute, nodegroups};
 
 struct Plan {
@@ -125,7 +126,7 @@ impl Clusters {
                         self.command(&["stop", "--time", "10", &container]).await?;
                     }
                 }
-                self.store.lock()?.execute("UPDATE ec2_resources SET document=json_set(document,'$.instanceState',json('{\"code\":80,\"name\":\"stopped\"}')) WHERE account=?1 AND region=?2 AND kind='instance' AND id=?3 AND json_extract(document,'$.instanceState.name')='stopping'",params![ctx.account,ctx.region,node["instanceId"].as_str()])?;
+                eks_workers::stopped(&*self.store.lock()?, ctx, node)?;
                 return Ok(false);
             }
             Some("shutting-down" | "terminated") => return Ok(false),
@@ -141,8 +142,14 @@ impl Clusters {
                 let started = required(&native["State"], "StartedAt")?;
                 let baseline = attrs["restartStartedAt"].as_str().unwrap_or(started);
                 if attrs["restartStartedAt"].is_null() {
-                    let saved=self.store.lock()?.execute("UPDATE ec2_resources SET attributes=json_set(attributes,'$.restartStartedAt',?1) WHERE account=?2 AND region=?3 AND kind='instance' AND id=?4 AND json_extract(attributes,'$.restartRequested')=?5",params![started,ctx.account,ctx.region,node["instanceId"].as_str(),request])?;
-                    if saved == 0 {
+                    let saved = eks_workers::begin_restart(
+                        &*self.store.lock()?,
+                        ctx,
+                        node,
+                        request,
+                        started,
+                    )?;
+                    if !saved {
                         return Ok(false);
                     }
                 }
@@ -154,7 +161,7 @@ impl Clusters {
                         .await?;
                 }
             }
-            self.store.lock()?.execute("UPDATE ec2_resources SET attributes=json_remove(attributes,'$.restartRequested','$.restartStartedAt') WHERE account=?1 AND region=?2 AND kind='instance' AND id=?3 AND json_extract(attributes,'$.restartRequested')=?4",params![ctx.account,ctx.region,node["instanceId"].as_str(),request])?;
+            eks_workers::finish_restart(&*self.store.lock()?, ctx, node, request)?;
         }
 
         let volume = format!("{container}-data");
