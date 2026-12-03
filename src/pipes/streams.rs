@@ -255,7 +255,8 @@ async fn shard_tick(
     doc: &mut Value,
 ) -> Result<(), Error> {
     let after = doc["after"].as_i64().unwrap();
-    if doc["pending"].is_null() {
+    let fresh = doc["pending"].is_null();
+    if fresh {
         doc["pending"] = json!({"config":driver.document["config"],"bindings":driver.document["bindings"],"through":after,"admitted":[],"end":null,"started":null,"attempts":0,"retry_at":0});
     }
     let config = doc["pending"]["config"].clone();
@@ -278,6 +279,22 @@ async fn shard_tick(
         &b
     };
     let result=client.stream(source,"ReadLambdaSource",json!({"After":after,"ShardId":shard,"Limit":batch,"FilterThrough":doc["pending"]["through"],"Admitted":doc["pending"]["admitted"],"End":doc["pending"]["end"]})).await?;
+    if fresh {
+        // Reads can span a configuration update. A batch with no admitted
+        // records must retry with that configuration before advancing offsets
+        // or saving a target/filter snapshot. Existing batches keep their owner.
+        let revision: Option<f64> = store
+            .lock()?
+            .query_row(
+                "SELECT json_extract(document,'$.LastModifiedTime') FROM pipes WHERE id=?1",
+                [&driver.pipe],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if revision != driver.document["config"]["LastModifiedTime"].as_f64() {
+            return Ok(());
+        }
+    }
     let records = result["Records"]
         .as_array()
         .ok_or_else(|| Error::internal("Invalid source records"))?;

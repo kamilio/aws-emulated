@@ -217,3 +217,17 @@ def test_scram_credentials_require_a_scram_listener(kafka,services):
     empty(s,url)
     s.api.update_pipe(Name='pipe',RoleArn=ROLE,SourceParameters={'ManagedStreamingKafkaParameters':{'BatchSize':1}})
     assert values(s,url)==[b'cannot bypass SCRAM']
+
+
+@pytest.mark.parametrize('kafka',['scram'],indirect=True)
+def test_configuration_update_during_fresh_source_read_applies_to_new_records(kafka,services):
+    from test_autoscaling_discovered_tracking import cw_delay
+    s=kafka;old,old_target=queue(s.sqs,'old');new,new_target=queue(s.sqs,'new')
+    with cw_delay(s,services,'ReadPipeSource',service='kafka',before=True,first_only=True) as (entered,release,_):
+        attach(s,old_target,**credentials(s.secret))
+        assert entered.wait(10)
+        s.api.update_pipe(Name='pipe',RoleArn=ROLE,Target=new_target)
+        send(s,b'published after update')
+        release.set()
+        assert values(s,new)==[b'published after update'];empty(s,old)
+        until(lambda:committed(s)=={0:1,1:0})

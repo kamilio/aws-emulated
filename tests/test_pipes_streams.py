@@ -467,3 +467,18 @@ def handler(event, context):
     until(complete)
     assert [batch['count'] for batch in summaries] == [5, 1]
     assert all(batch['bytes'] <= 6*1024*1024 for batch in summaries)
+
+
+def test_configuration_update_during_fresh_source_read_applies_to_new_records(stream,services):
+    from test_autoscaling_discovered_tracking import cw_delay
+    s=stream
+    if not s.independent:pytest.skip('Independent source read race')
+    old,old_target=queue(s.sqs,'old');new,new_target=queue(s.sqs,'new')
+    with cw_delay(s,services,'ReadLambdaSource',service=s.kind,before=True,first_only=True) as (entered,release,_):
+        start(s,old_target)
+        assert entered.wait(10)
+        s.api.update_pipe(Name='pipe',RoleArn=ROLE,Target=new_target)
+        seq=s.write('published after update')
+        release.set()
+        assert bodies(s,new,1)==['published after update'];settled(s,seq)
+        assert not s.sqs.receive_message(QueueUrl=old,WaitTimeSeconds=1).get('Messages')
