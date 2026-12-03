@@ -5,6 +5,10 @@ terraform {
   }
 }
 variable "endpoint" { type = string }
+variable "service_endpoints" {
+  type    = map(string)
+  default = {}
+}
 variable "links" { default = false }
 provider "aws" {
   region                      = "us-east-1"
@@ -14,8 +18,8 @@ provider "aws" {
   skip_metadata_api_check     = true
   endpoints {
     cognitoidp = var.endpoint
-    ses        = var.endpoint
-    sts        = var.endpoint
+    ses        = lookup(var.service_endpoints, "ses", var.endpoint)
+    sts        = lookup(var.service_endpoints, "sts", var.endpoint)
   }
 }
 resource "aws_ses_domain_identity" "app" { domain = "identity.example.test" }
