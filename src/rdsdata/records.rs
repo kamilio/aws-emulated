@@ -119,8 +119,8 @@ pub(super) fn validate(kind: &Type) -> Result<(), Error> {
         Ok(())
     } else {
         Err(unsupported(format!(
-            "Unsupported result type {}; cast it to text",
-            kind.name()
+            "The result contains the unsupported data type {}.",
+            kind.name().to_ascii_uppercase()
         )))
     }
 }
@@ -204,8 +204,8 @@ fn field(kind: &Type, bytes: &[u8]) -> Result<Value, Error> {
         _ if matches!(kind.kind(), Kind::Enum(_)) => json!({"stringValue":utf8(bytes)?}),
         _ => {
             return Err(unsupported(format!(
-                "Unsupported result type {}; cast it to text",
-                kind.name()
+                "The result contains the unsupported data type {}.",
+                kind.name().to_ascii_uppercase()
             )));
         }
     })

@@ -180,8 +180,10 @@ def test_sql_transaction_escape_and_failed_commit(database):
 
 def test_parameters_comments_empty_results_and_database_names(database):
     api, request = database['api'], database['request']
-    for statement in ["SELECT point(1,2) WHERE false", "SELECT NULL::interval", "SELECT ARRAY[]::bytea[]"]:
-        failure('UnsupportedResultException', api.execute_statement, **request, sql=statement)
+    for statement, name in [("SELECT point(1,2) WHERE false", "POINT"), ("SELECT NULL::interval", "INTERVAL"), ("SELECT money(2)", "MONEY")]:
+        response = failure('UnsupportedResultException', api.execute_statement, **request, sql=statement)
+        assert response['Error']['Message'] == f'The result contains the unsupported data type {name}.'
+    failure('UnsupportedResultException', api.execute_statement, **request, sql='SELECT ARRAY[]::bytea[]')
     failure('ValidationException', api.execute_statement, **request, sql='SELECT 1; /*separator*/ SELECT 2')
     failure('BadRequestException', api.execute_statement, **request, sql='SELECT :missing')
     failure('BadRequestException', api.execute_statement, **request, sql='SELECT :name', parameters=[{'name': 'name', 'value': {'longValue': 1}}, {'name': 'name', 'value': {'longValue': 2}}])
