@@ -222,12 +222,11 @@ pub fn control(
                 .get("MaxItems")
                 .map(|v| {
                     v.as_str()
-                        .and_then(|s| s.parse::<usize>().ok())
-                        .or_else(|| v.as_u64().map(|n| n as usize))
+                        .and_then(|s| s.parse::<i32>().ok())
+                        .or_else(|| v.as_i64().and_then(|n| i32::try_from(n).ok()))
                 })
                 .unwrap_or(Some(100))
-                .filter(|n| (1..=1000).contains(n))
-                .ok_or_else(|| control_invalid("MaxItems must be between 1 and 1000"))?;
+                .ok_or_else(|| control_invalid("MaxItems must be an integer"))?;
             let marker = input["Marker"].as_str().unwrap_or("");
             let status = input["Status"].as_str().unwrap_or("");
             let mut stmt=tx.prepare("SELECT document FROM cloudfront_kvs_stores WHERE partition=?1 AND account=?2 AND name>?3 ORDER BY name")?;
@@ -239,8 +238,10 @@ pub fn control(
                     rows.push(summary(&serde_json::from_str::<Value>(&raw?)?));
                 }
             }
-            let more = rows.len() > max;
-            rows.truncate(max);
+            let more = max > 0 && rows.len() > max as usize;
+            if more {
+                rows.truncate(max as usize);
+            }
             let next = if more {
                 rows.last().unwrap()["Name"].as_str().unwrap_or("")
             } else {
@@ -357,12 +358,13 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
         "ListKeys" => {
             max = input
                 .get("MaxResults")
+                .filter(|v| !v.is_null())
                 .map(Value::as_u64)
                 .unwrap_or(Some(10))
                 .filter(|n| (1..=50).contains(n))
                 .ok_or_else(|| invalid("MaxResults must be between 1 and 50"))?
                 as usize;
-            if input.get("NextToken").is_some() {
+            if input.get("NextToken").is_some_and(|v| !v.is_null()) {
                 string(input, "NextToken")?;
             }
         }
@@ -371,7 +373,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                 "PutKey" => puts.push((key(input)?, string(input, "Value")?)),
                 "DeleteKey" => deletes.push(key(input)?),
                 _ => {
-                    if let Some(values) = input.get("Puts") {
+                    if let Some(values) = input.get("Puts").filter(|v| !v.is_null()) {
                         for row in values
                             .as_array()
                             .ok_or_else(|| invalid("Puts must be a list"))?
@@ -379,7 +381,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                             puts.push((key(row)?, string(row, "Value")?));
                         }
                     }
-                    if let Some(values) = input.get("Deletes") {
+                    if let Some(values) = input.get("Deletes").filter(|v| !v.is_null()) {
                         for row in values
                             .as_array()
                             .ok_or_else(|| invalid("Deletes must be a list"))?
@@ -424,7 +426,10 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
             out
         }
         "ListKeys" => {
-            let after = match input.get("NextToken") {
+            let after = match input
+                .get("NextToken")
+                .filter(|v| !v.is_null() && v.as_str() != Some(""))
+            {
                 None => None,
                 Some(value) => {
                     let token = value
@@ -627,7 +632,9 @@ pub fn http(
         if action == "UpdateKeys" && body.len() > 3 * 1024 * 1024 {
             return Err(invalid("Request exceeds 3 MiB"));
         }
-        let mut input = if body.is_empty() {
+        let mut input = if !matches!(action, "PutKey" | "UpdateKeys")
+            || body.iter().all(u8::is_ascii_whitespace)
+        {
             json!({})
         } else {
             serde_json::from_slice::<Value>(&body).map_err(|_| invalid("Malformed JSON"))?

@@ -110,12 +110,16 @@ def test_scope_pagination_and_failed_batches(catalogs):
     pages = list(cf.get_paginator('list_key_value_stores').paginate(PaginationConfig={'PageSize': '2'}))
     assert [x['Name'] for p in pages for x in p['KeyValueStoreList']['Items']] == ['app-0', 'app-1', 'app-2', 'app-3']
     assert cf.list_key_value_stores(Status='PROVISIONING')['KeyValueStoreList']['Quantity'] == 0
+    for max_items in ['0', '-1', '1001', '2147483647']:
+        assert cf.list_key_value_stores(MaxItems=max_items)['KeyValueStoreList']['Quantity'] == 4
+
     arn = stores[0]; etag = describe(kvs, arn)['ETag']
     keys = ['a', 'b', 'c', 'd', 'e', 'f', 'x/y', '🦀', '\ue000']
     etag = kvs.update_keys(KvsARN=arn, IfMatch=etag, Puts=[{'Key': k, 'Value': k} for k in keys])['ETag']
     rows = [r for p in kvs.get_paginator('list_keys').paginate(KvsARN=arn, PaginationConfig={'PageSize': 2}) for r in p['Items']]
     assert [r['Key'] for r in rows] == sorted(keys, key=lambda k: k.encode('utf-16-be'))
     page = kvs.list_keys(KvsARN=arn, MaxResults=1)
+    assert kvs.list_keys(KvsARN=arn, MaxResults=1, NextToken='')['Items'] == page['Items']
     failure('ValidationException', kvs.list_keys, KvsARN=stores[1], NextToken=page['NextToken'])
     etag = kvs.delete_key(KvsARN=arn, Key='a', IfMatch=etag)['ETag']
     assert kvs.list_keys(KvsARN=arn, NextToken=page['NextToken'], MaxResults=1)['Items'][0]['Key'] == 'b'
@@ -171,6 +175,21 @@ def test_cli_sigv4a_and_wire_validation(catalogs):
         response = requests.get(path.rsplit('/', 1)[0] + '?' + args, timeout=5)
         assert response.status_code == 400
     failure('InvalidArgument', cf.create_key_value_store, Name='imported', ImportSource={'SourceType': 'S3', 'SourceARN': 'arn:aws:s3:::local/import.json'})
+    # Read/delete operations do not consume a JSON body; optional null lists are absent.
+    response = requests.get(path, data='not JSON', timeout=5)
+    assert response.status_code == 200 and response.json()['Value'] == 'actual'
+    for body in ['{"Puts":null,"Deletes":null}', ' \t\r\n']:
+        current = describe(kvs, arn)
+        response = requests.post(path.rsplit('/', 1)[0], data=body, headers={'If-Match': current['ETag']}, timeout=5)
+        assert response.status_code == 200 and response.headers['ETag'] != current['ETag'], response.text
+    current = describe(kvs, arn)
+    response = requests.post(path.rsplit('/', 1)[0], data=' ' * (3 * 1024 * 1024 + 1), headers={'If-Match': current['ETag']}, timeout=5)
+    assert response.status_code == 400 and response.json()['__type'] == 'ValidationException'
+    assert describe(kvs, arn) == current
+    response = requests.delete(path, data='not JSON', headers={'If-Match': current['ETag']}, timeout=5)
+    assert response.status_code == 200, response.text
+    failure('ResourceNotFoundException', kvs.get_key, KvsARN=arn, Key='path')
+
 
 
 def test_independent_catalog_outages_and_replacement(services, tmp_path):
