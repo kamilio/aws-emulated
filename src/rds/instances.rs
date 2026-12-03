@@ -1141,11 +1141,15 @@ pub async fn dispatch_discovered(
         }
         _ => handle(store, ctx, action, input),
     };
-    drop(live);
     #[cfg(feature = "discovery")]
-    if let Err(error) = databases.cleanup_networks(store, services).await {
+    if matches!(
+        action,
+        "CreateDBInstance" | "RestoreDBInstanceFromDBSnapshot" | "DeleteDBInstance"
+    ) && let Err(error) = network::cleanup(store, services).await
+    {
         tracing::warn!(%error, "RDS network cleanup will retry");
     }
+    drop(live);
     result
 }
 

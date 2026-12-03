@@ -346,3 +346,18 @@ def test_local_key_owner_does_not_fall_back_to_discovered_kms(emulator,services,
     assert credentials(secrets,arn)[0]!=first
     api.delete_db_instance(DBInstanceIdentifier='managed',SkipFinalSnapshot=True)
     until(lambda:released(secrets))
+
+
+def test_slow_secret_owner_does_not_block_user_actions_behind_every_rotation(services,postgres,tmp_path):
+    (_,api,rd),(_,secrets,sd),_=owners(services,postgres)
+    instances={name:create(api,name=name) for name in ['first','second','third']}
+    arn=instances['third']['MasterUserSecret']['SecretArn'];initial=credentials(secrets,arn)
+    with intercepted(services,tmp_path,'PrepareRdsRotation','delay') as (accepted,release),ThreadPoolExecutor() as pool:
+        with sqlite3.connect(rd) as db:db.execute("UPDATE rds_resources SET document=json_set(document,'$.Local.NextSecretRotation',0) WHERE kind='db'")
+        assert accepted.wait(5)
+        future=pool.submit(api.stop_db_instance,DBInstanceIdentifier='third')
+        try:assert future.result(timeout=8)['DBInstance']['DBInstanceStatus']=='stopped'
+        finally:release.set()
+    assert credentials(secrets,arn)==initial
+    for name in instances:api.delete_db_instance(DBInstanceIdentifier=name,SkipFinalSnapshot=True)
+    until(lambda:released(secrets))

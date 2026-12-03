@@ -207,7 +207,6 @@ impl Databases {
         store: &Store,
         discovery: Option<&Discovery>,
     ) -> Result<(), Error> {
-        let mut live = self.children.lock().await;
         let rows = {
             let db = store.lock()?;
             let mut query=db.prepare("SELECT account,region,document FROM rds_resources WHERE kind='db' AND json_extract(document,'$.Local.SecretToken') IS NOT NULL AND json_extract(document,'$.DBInstanceStatus') IN ('available','creating','failed') AND (json_extract(document,'$.Local.PendingSecretVersion') IS NOT NULL OR json_extract(document,'$.Local.DisableManagedSecret')=1 OR json_extract(document,'$.Local.NextSecretRotation')<=?1)")?;
@@ -230,7 +229,34 @@ impl Databases {
                 identity: None,
                 access_key: String::new(),
             };
-            let mut document: Value = serde_json::from_str(&raw)?;
+            // Yield the runtime lock between instances so an unavailable owner
+            // cannot queue one network timeout per database ahead of user actions.
+            let mut live = self.children.lock().await;
+            let original: Value = serde_json::from_str(&raw)?;
+            let mut document = match load(
+                &*store.lock()?,
+                &ctx,
+                "db",
+                required(&original, "DBInstanceIdentifier")?,
+            ) {
+                Ok(document) => document,
+                Err(error) if error.status == StatusCode::NOT_FOUND => continue,
+                Err(error) => return Err(error),
+            };
+            if document["Local"]["Id"] != original["Local"]["Id"]
+                || document["Local"].get("SecretToken").is_none()
+                || !matches!(
+                    text(&document, "DBInstanceStatus"),
+                    Some("available" | "creating" | "failed")
+                )
+                || (document["Local"].get("PendingSecretVersion").is_none()
+                    && document["Local"]["DisableManagedSecret"] != true
+                    && document["Local"]["NextSecretRotation"]
+                        .as_f64()
+                        .is_none_or(|next| next > chrono::Utc::now().timestamp() as f64))
+            {
+                continue;
+            }
             let result = async {
                 if document["Local"]["Initialized"] != true {
                     if document["Local"].get("RestoreSnapshotId").is_none() {
@@ -259,6 +285,7 @@ impl Databases {
                 }
             }
         }
+        let _operation = self.children.lock().await;
         let pending = {
             let db = store.lock()?;
             let mut query=db.prepare("SELECT token,account,region FROM rds_credentials c WHERE NOT EXISTS(SELECT 1 FROM rds_resources r WHERE r.account=c.account AND r.region=c.region AND r.kind='db' AND json_extract(r.document,'$.Local.SecretToken')=c.token)")?;
