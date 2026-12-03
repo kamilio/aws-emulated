@@ -5,6 +5,10 @@ terraform {
   }
 }
 variable "endpoint" { type = string }
+variable "service_endpoints" {
+  type    = map(string)
+  default = {}
+}
 variable "listener_port" { type = number }
 variable "tls_port" { type = number }
 variable "backend_port" { type = number }
@@ -19,8 +23,9 @@ provider "aws" {
   skip_metadata_api_check     = true
   skip_requesting_account_id  = true
   endpoints {
-    acm   = var.endpoint
-    ec2   = var.endpoint
+    acm   = lookup(var.service_endpoints, "acm", var.endpoint)
+    iam   = lookup(var.service_endpoints, "iam", var.endpoint)
+    ec2   = lookup(var.service_endpoints, "ec2", var.endpoint)
     elbv2 = var.endpoint
   }
   default_tags { tags = { Environment = "local" } }
@@ -93,3 +98,10 @@ output "lb" { value = aws_lb.app.arn }
 output "group" { value = aws_lb_target_group.app.arn }
 output "tcp" { value = aws_lb_listener.tcp.arn }
 output "tls" { value = aws_lb_listener.tls.arn }
+
+data "aws_iam_role" "service" {
+  count      = contains(keys(var.service_endpoints), "iam") ? 1 : 0
+  name       = "AWSServiceRoleForElasticLoadBalancing"
+  depends_on = [aws_lb.app]
+}
+output "service_role_arn" { value = try(data.aws_iam_role.service[0].arn, null) }
