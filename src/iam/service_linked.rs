@@ -259,8 +259,13 @@ fn usage(db: &Connection, ctx: &Context, role: &Value) -> Result<Vec<Value>, Err
         |r| r.get(0),
     )?;
     let mut regions: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    if role["ServiceLinkedRole"] == "rds.amazonaws.com" {
-        let mut statement=db.prepare("SELECT region,owner FROM iam_rds_roles WHERE partition=?1 AND account=?2 AND role_id=?3 AND released=0")?;
+    let remote_table = match role["ServiceLinkedRole"].as_str() {
+        Some("rds.amazonaws.com") => Some("iam_rds_roles"),
+        Some("elasticache.amazonaws.com") => Some("iam_cache_roles"),
+        _ => None,
+    };
+    if let Some(table) = remote_table {
+        let mut statement=db.prepare(&format!("SELECT region,owner FROM {table} WHERE partition=?1 AND account=?2 AND role_id=?3 AND released=0"))?;
         for row in statement.query_map(
             params![ctx.partition(), ctx.account, required(role, "RoleId")?],
             |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
@@ -285,7 +290,9 @@ fn usage(db: &Connection, ctx: &Context, role: &Value) -> Result<Vec<Value>, Err
                 continue;
             }
             let document: Value = serde_json::from_str(&document)?;
-            if table == "rds_resources" && document["Local"].get("ServiceRoleToken").is_some() {
+            if matches!(table, "rds_resources" | "elasticache_resources")
+                && document["Local"].get("ServiceRoleToken").is_some()
+            {
                 continue;
             }
             if table == "autoscaling_groups" && document["ServiceLinkedRoleARN"] != role["Arn"] {

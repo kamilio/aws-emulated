@@ -420,15 +420,63 @@ pub(super) async fn dispatch(
     action: &str,
     input: &Value,
     prepared: Option<&network::Prepared>,
+    #[cfg(feature = "discovery")] services: Option<&crate::discovery::Discovery>,
 ) -> Result<Value, Error> {
     match action {
         "CreateReplicationGroup" => {
             caches.version().await?;
-            let mut group = {
+            #[cfg(feature = "discovery")]
+            let remote_role = role::selected(&*store.lock()?, services)?;
+            #[cfg(not(feature = "discovery"))]
+            let remote_role = false;
+            let (mut group, clusters) = {
                 let mut db = store.lock()?;
                 let tx = db.transaction()?;
-                let mut group = create(&tx, ctx, input, prepared)?;
-                super::rbac::create(&tx, ctx, &mut group, input)?;
+                let (mut group, mut clusters) = create(&tx, ctx, input, prepared)?;
+                super::rbac::create(&tx, ctx, &mut group, &mut clusters, input)?;
+                if remote_role {
+                    #[cfg(feature = "discovery")]
+                    role::prepare(&tx, ctx, &mut group)?;
+                } else {
+                    #[cfg(feature = "iam")]
+                    crate::iam::ensure_service_linked_role(
+                        &tx,
+                        ctx,
+                        "elasticache.amazonaws.com",
+                        None,
+                    )?;
+                    for doc in &clusters {
+                        save(&tx, ctx, "cluster", required(doc, "CacheClusterId")?, doc)?;
+                    }
+                    save(
+                        &tx,
+                        ctx,
+                        "replicationgroup",
+                        required(&group, "ReplicationGroupId")?,
+                        &group,
+                    )?;
+                }
+                tx.commit()?;
+                (group, clusters)
+            };
+            #[cfg(feature = "discovery")]
+            if remote_role {
+                role::acquire(ctx, &mut group, services).await?;
+                let mut db = store.lock()?;
+                let tx = db.transaction()?;
+                network::recheck(&tx, ctx, prepared)?;
+                absent(
+                    &tx,
+                    ctx,
+                    "replicationgroup",
+                    required(&group, "ReplicationGroupId")?,
+                )?;
+                for mut doc in clusters {
+                    let name = required(&doc, "CacheClusterId")?.to_owned();
+                    absent(&tx, ctx, "cluster", &name)?;
+                    doc["Local"]["ServiceRoleToken"] = group["Local"]["ServiceRoleToken"].clone();
+                    save(&tx, ctx, "cluster", &name, &doc)?;
+                }
                 save(
                     &tx,
                     ctx,
@@ -437,8 +485,9 @@ pub(super) async fn dispatch(
                     &group,
                 )?;
                 tx.commit()?;
-                group
-            };
+            }
+            #[cfg(not(feature = "discovery"))]
+            let _ = clusters;
             let result = async {
                 bind_endpoints(caches, &group).await?;
                 for name in cluster_names(&group)? {
@@ -597,7 +646,7 @@ fn create(
     ctx: &Context,
     input: &Value,
     prepared: Option<&network::Prepared>,
-) -> Result<Value, Error> {
+) -> Result<(Value, Vec<Value>), Error> {
     let id = name(input, "ReplicationGroupId")?;
     if id.len() > 40 {
         return Err(invalid("ReplicationGroupId must not exceed 40 characters"));
@@ -703,6 +752,7 @@ fn create(
     }
     let mut clusters = vec![];
     let mut nodes = vec![];
+    let mut documents = vec![];
     for (index, zone) in zones.into_iter().enumerate() {
         let cluster = format!("{id}-{:03}", index + 1);
         base["CacheClusterId"] = json!(cluster);
@@ -710,18 +760,19 @@ fn create(
         let mut doc = runtime::create(db, ctx, &base, prepared)?;
         doc["ReplicationGroupId"] = json!(id);
         nodes.push(json!({"CacheClusterId":cluster,"CacheNodeId":"0001","ReadEndpoint":doc["CacheNodes"][0]["Endpoint"],"PreferredAvailabilityZone":zone,"CurrentRole":if index==0{"primary"}else{"replica"}}));
-        save(db, ctx, "cluster", &cluster, &doc)?;
+        documents.push(doc);
         clusters.push(cluster);
     }
-    let first = load(db, ctx, "cluster", &clusters[0])?;
+    let first = &documents[0];
     let port = first["CacheNodes"][0]["Endpoint"]["Port"]
         .as_u64()
         .expect("port") as u16;
     let primary = json!({"Address":allocate_address(port)?,"Port":port});
     let reader = json!({"Address":allocate_address(port)?,"Port":port});
-    Ok(
+    Ok((
         json!({"ReplicationGroupId":id,"Description":description,"ARN":arn(ctx,"replicationgroup",&id),"Status":"creating","PendingModifiedValues":{},"MemberClusters":clusters,"NodeGroups":[{"NodeGroupId":"0001","Status":"creating","PrimaryEndpoint":primary,"ReaderEndpoint":reader,"NodeGroupMembers":nodes}],"SnapshottingClusterId":clusters[0],"AutomaticFailover":if failover{"enabled"}else{"disabled"},"MultiAZ":if multi{"enabled"}else{"disabled"},"SnapshotRetentionLimit":first["SnapshotRetentionLimit"],"SnapshotWindow":first["SnapshotWindow"],"ClusterEnabled":false,"CacheNodeType":first["CacheNodeType"],"AuthTokenEnabled":first["AuthTokenEnabled"],"TransitEncryptionEnabled":first["TransitEncryptionEnabled"],"TransitEncryptionMode":first["TransitEncryptionMode"],"AtRestEncryptionEnabled":false,"MemberClustersOutpostArns":[],"UserGroupIds":[],"LogDeliveryConfigurations":[],"ReplicationGroupCreateTime":chrono::Utc::now().to_rfc3339(),"DataTiering":"disabled","AutoMinorVersionUpgrade":first["AutoMinorVersionUpgrade"],"NetworkType":"ipv4","IpDiscovery":"ipv4","ClusterMode":"disabled","Engine":"redis","Tags":tags(input)?,"Local":{"Primary":clusters[0]}}),
-    )
+        documents,
+    ))
 }
 fn modify(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
     let id = required(input, "ReplicationGroupId")?.to_lowercase();
@@ -734,9 +785,15 @@ fn modify(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error>
     }
     if !boolean(input, "ApplyImmediately", false)?
         && input.as_object().expect("query").keys().any(|key| {
-            matches!(key.as_str(), "AutomaticFailoverEnabled" | "AuthToken" | "AuthTokenUpdateStrategy"
-                | "RemoveUserGroups" | "TransitEncryptionEnabled" | "TransitEncryptionMode")
-                || key.starts_with("UserGroupIdsToAdd.member.")
+            matches!(
+                key.as_str(),
+                "AutomaticFailoverEnabled"
+                    | "AuthToken"
+                    | "AuthTokenUpdateStrategy"
+                    | "RemoveUserGroups"
+                    | "TransitEncryptionEnabled"
+                    | "TransitEncryptionMode"
+            ) || key.starts_with("UserGroupIdsToAdd.member.")
                 || key.starts_with("UserGroupIdsToRemove.member.")
         })
     {
@@ -809,7 +866,9 @@ fn modify(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error>
                 let name = required(input, key)?.to_lowercase();
                 load(db, ctx, "cluster", &name)?;
                 if !clusters.iter().any(|doc| doc["CacheClusterId"] == name) {
-                    return Err(invalid("SnapshottingClusterId must be a member of this replication group"));
+                    return Err(invalid(
+                        "SnapshottingClusterId must be a member of this replication group",
+                    ));
                 }
                 group[key] = json!(name);
                 group["Local"][key] = json!(name);

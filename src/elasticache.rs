@@ -13,6 +13,8 @@ mod network;
 mod rbac;
 mod replication;
 mod runtime;
+#[cfg(feature = "discovery")]
+mod role;
 mod scaling;
 mod snapshots;
 mod transport;

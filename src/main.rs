@@ -964,6 +964,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if let Err(error) = app.caches.cleanup_networks(&app.store, app.services.as_ref()).await {
                     tracing::warn!(%error,"ElastiCache network cleanup will retry");
                 }
+                if let Err(error) = app.caches.reconcile_roles(&app.store, app.services.as_ref()).await {
+                    tracing::warn!(%error,"ElastiCache service-linked role reconciliation will retry");
+                }
                 if let Err(error) = app.caches.tick(&app.store).await {
                     tracing::error!(%error,"Cache reconciliation failed");
                 }
@@ -1970,6 +1973,8 @@ async fn dispatch(
         "AwsEmulatedEks" if request.action == "GetSigningKeys" => aws_mock::eks::signing_keys(&app.store, &request.input),
         #[cfg(feature = "iam")]
         "AwsEmulatedIam" if matches!(request.action.as_str(), "AcquireListenerCertificates" | "GetListenerCertificates" | "GetListenerCertificateNames" | "ReleaseListenerCertificates") => aws_mock::iam::listener_certificates::handle(&app.store, &context, &request.action, &request.input),
+        #[cfg(feature = "iam")]
+        "AwsEmulatedIam" if matches!(request.action.as_str(), "AcquireCacheServiceRole" | "ReleaseCacheServiceRole") => aws_mock::iam::cache_roles::handle(&app.store, &context, &request.action, &request.input),
         #[cfg(feature = "iam")]
         "AwsEmulatedIam" if matches!(request.action.as_str(), "AcquireRdsServiceRole" | "ReleaseRdsServiceRole") => aws_mock::iam::rds_roles::handle(&app.store, &context, &request.action, &request.input),
         #[cfg(feature = "iam")]

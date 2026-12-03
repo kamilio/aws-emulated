@@ -742,6 +742,8 @@ async fn dispatch_checked(
             action,
             input,
             prepared.as_ref(),
+            #[cfg(feature = "discovery")]
+            services,
         )
         .await;
     }
@@ -761,14 +763,42 @@ async fn dispatch_checked(
     match action {
         "CreateCacheCluster" => {
             caches.version().await?;
+            #[cfg(feature = "discovery")]
+            let remote_role = role::selected(&*store.lock()?, services)?;
+            #[cfg(not(feature = "discovery"))]
+            let remote_role = false;
             let mut doc = {
                 let mut db = store.lock()?;
                 let tx = db.transaction()?;
-                let doc = create(&tx, ctx, input, prepared.as_ref())?;
-                save(&tx, ctx, "cluster", required(&doc, "CacheClusterId")?, &doc)?;
+                #[cfg_attr(not(feature = "discovery"), allow(unused_mut))]
+                let mut doc = create(&tx, ctx, input, prepared.as_ref())?;
+                if remote_role {
+                    #[cfg(feature = "discovery")]
+                    role::prepare(&tx, ctx, &mut doc)?;
+                } else {
+                    #[cfg(feature = "iam")]
+                    crate::iam::ensure_service_linked_role(
+                        &tx,
+                        ctx,
+                        "elasticache.amazonaws.com",
+                        None,
+                    )?;
+                    save(&tx, ctx, "cluster", required(&doc, "CacheClusterId")?, &doc)?;
+                }
                 tx.commit()?;
                 doc
             };
+            #[cfg(feature = "discovery")]
+            if remote_role {
+                role::acquire(ctx, &mut doc, services).await?;
+                let mut db = store.lock()?;
+                let tx = db.transaction()?;
+                network::recheck(&tx, ctx, prepared.as_ref())?;
+                let name = required(&doc, "CacheClusterId")?;
+                absent(&tx, ctx, "cluster", name)?;
+                save(&tx, ctx, "cluster", name, &doc)?;
+                tx.commit()?;
+            }
             if let Err(error) = caches.start(store, &mut live, &doc).await {
                 doc["CacheClusterStatus"] = json!("failed");
                 save_cluster(store, &doc)?;
@@ -1085,8 +1115,6 @@ pub(super) fn create(
     }
     doc["SecurityGroups"] = json!(groups);
     doc["CacheNodes"][0]["CustomerAvailabilityZone"] = doc["PreferredAvailabilityZone"].clone();
-    #[cfg(feature = "iam")]
-    crate::iam::ensure_service_linked_role(db, ctx, "elasticache.amazonaws.com", None)?;
     Ok(doc)
 }
 pub(super) fn window(value: &str, weekly: bool) -> Result<(), Error> {

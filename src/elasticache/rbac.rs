@@ -622,6 +622,7 @@ pub(super) fn create(
     db: &Connection,
     ctx: &Context,
     group: &mut Value,
+    clusters: &mut [Value],
     input: &Value,
 ) -> Result<(), Error> {
     let ids = ids(input, "UserGroupIds")?;
@@ -636,16 +637,9 @@ pub(super) fn create(
         ));
     }
     group["UserGroupIds"] = json!(ids);
-    let mut clusters = super::replication::cluster_names(group)?
-        .iter()
-        .map(|name| load(db, ctx, "cluster", name))
-        .collect::<Result<Vec<_>, _>>()?;
-    prepare_nodes(group, &mut clusters);
+    prepare_nodes(group, clusters);
     group["Status"] = json!("creating");
     group["NodeGroups"][0]["Status"] = json!("creating");
-    for doc in clusters {
-        save(db, ctx, "cluster", required(&doc, "CacheClusterId")?, &doc)?;
-    }
     Ok(())
 }
 pub(super) fn modify(
