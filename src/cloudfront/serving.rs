@@ -135,13 +135,7 @@ fn select(
         .get("authorization")
         .and_then(|v| v.to_str().ok())
         .unwrap_or_default();
-    if auth.contains("/cloudfront/aws4_request")
-        || auth.starts_with("AWS ")
-        || auth.contains("/s3/aws4_request")
-        || url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes()).any(|(k, v)| {
-            k == "AWSAccessKeyId" || k == "X-Amz-Credential" && v.split('/').nth(3) == Some("s3")
-        })
-    {
+    if auth.contains("/cloudfront/aws4_request") {
         return Ok(None);
     }
     let explicit = uri
@@ -237,6 +231,17 @@ pub async fn middleware(
     request: Request<Body>,
     next: axum::middleware::Next,
 ) -> Response {
+    middleware_discovered(axum::extract::State((store, None)), request, next).await
+}
+/// Viewer middleware with independently discovered origin services.
+pub async fn middleware_discovered(
+    axum::extract::State((store, services)): axum::extract::State<(
+        std::sync::Arc<Store>,
+        Option<crate::discovery::Discovery>,
+    )>,
+    request: Request<Body>,
+    next: axum::middleware::Next,
+) -> Response {
     let selected = match select(&store, request.uri(), request.headers()) {
         Ok(None) => return next.run(request).await,
         Ok(Some(value)) => value,
@@ -259,6 +264,7 @@ pub async fn middleware(
     };
     match serve(
         &store,
+        services.as_ref(),
         selected,
         &parts.method,
         &parts.uri,
@@ -287,14 +293,16 @@ pub async fn request(
         Err(e) => return Some(super::respond(Err(e))),
     };
     Some(
-        match serve(store, selected, method, uri, headers, body, peer).await {
+        match serve(store, None, selected, method, uri, headers, body, peer).await {
             Ok(r) => r,
             Err(e) => super::respond(Err(e)),
         },
     )
 }
+#[allow(clippy::too_many_arguments)]
 async fn serve(
     store: &Store,
+    services: Option<&crate::discovery::Discovery>,
     (doc, partition, account): (Value, String, String),
     method: &Method,
     uri: &Uri,
@@ -386,8 +394,8 @@ async fn serve(
         .iter()
         .find(|o| text(o, "Id") == text(behavior, "TargetOriginId"))
         .ok_or_else(|| Error::unsupported("Origin group delivery"))?;
-    if origin.get("S3OriginConfig").is_some() || !text(origin, "OriginAccessControlId").is_empty() {
-        return Err(Error::unsupported("S3 origin authorization"));
+    if origin.get("S3OriginConfig").is_none() && !text(origin, "OriginAccessControlId").is_empty() {
+        return Err(Error::unsupported("Custom-origin access control signing"));
     }
     let ctx = Context {
         account,
@@ -578,58 +586,64 @@ async fn serve(
             true,
         )?;
     }
-    let custom = &origin["CustomOriginConfig"];
-    let tls = text(custom, "OriginProtocolPolicy") == "https-only";
-    let port = number(&custom[if tls { "HTTPSPort" } else { "HTTPPort" }]).unwrap_or(if tls {
-        443
-    } else {
-        80
-    }) as u16;
-    let domain = text(origin, "DomainName");
-    if !outgoing.contains_key("host") {
-        insert(&mut outgoing, "host", &format!("{domain}:{port}"), true)?;
-    }
-    let mut request = Request::builder()
-        .method(method.clone())
-        .uri(path)
-        .body(Body::from(body))
-        .map_err(|_| invalid("Invalid origin request path"))?;
-    *request.headers_mut() = outgoing;
-    let result = tokio::time::timeout(Duration::from_secs(30), async {
-        let stream = tokio::net::TcpStream::connect((domain, port))
-            .await
-            .map_err(|e| e.to_string())?;
-        if tls {
-            use tokio_rustls::rustls;
-            let config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
-                rustls::crypto::ring::default_provider(),
-            ))
-            .with_safe_default_protocol_versions()
-            .map_err(|e| e.to_string())?
-            .with_root_certificates(rustls::RootCertStore {
-                roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
-            })
-            .with_no_client_auth();
-            let name = rustls::pki_types::ServerName::try_from(domain.to_owned())
-                .map_err(|e| e.to_string())?;
-            let stream = tokio_rustls::TlsConnector::from(std::sync::Arc::new(config))
-                .connect(name, stream)
-                .await
-                .map_err(|e| e.to_string())?;
-            send(stream, request).await
+    let result =
+        if origin.get("S3OriginConfig").is_some() {
+            origins::read(
+                store, services, &ctx, &doc, origin, method, &path, &outgoing, headers,
+            )
+            .await?
         } else {
-            send(stream, request).await
-        }
-    })
-    .await
-    .map_err(|_| {
-        error(
-            "OriginTimeout",
-            "Origin did not respond",
-            StatusCode::GATEWAY_TIMEOUT,
-        )
-    })?
-    .map_err(|message| error("OriginConnectError", &message, StatusCode::BAD_GATEWAY))?;
+            let custom = &origin["CustomOriginConfig"];
+            let tls = text(custom, "OriginProtocolPolicy") == "https-only";
+            let port = number(&custom[if tls { "HTTPSPort" } else { "HTTPPort" }])
+                .unwrap_or(if tls { 443 } else { 80 }) as u16;
+            let domain = text(origin, "DomainName");
+            if !outgoing.contains_key("host") {
+                insert(&mut outgoing, "host", &format!("{domain}:{port}"), true)?;
+            }
+            let mut request = Request::builder()
+                .method(method.clone())
+                .uri(path)
+                .body(Body::from(body))
+                .map_err(|_| invalid("Invalid origin request path"))?;
+            *request.headers_mut() = outgoing;
+            let result = tokio::time::timeout(Duration::from_secs(30), async {
+                let stream = tokio::net::TcpStream::connect((domain, port))
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if tls {
+                    use tokio_rustls::rustls;
+                    let config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+                        rustls::crypto::ring::default_provider(),
+                    ))
+                    .with_safe_default_protocol_versions()
+                    .map_err(|e| e.to_string())?
+                    .with_root_certificates(rustls::RootCertStore {
+                        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+                    })
+                    .with_no_client_auth();
+                    let name = rustls::pki_types::ServerName::try_from(domain.to_owned())
+                        .map_err(|e| e.to_string())?;
+                    let stream = tokio_rustls::TlsConnector::from(std::sync::Arc::new(config))
+                        .connect(name, stream)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    send(stream, request).await
+                } else {
+                    send(stream, request).await
+                }
+            })
+            .await
+            .map_err(|_| {
+                error(
+                    "OriginTimeout",
+                    "Origin did not respond",
+                    StatusCode::GATEWAY_TIMEOUT,
+                )
+            })?
+            .map_err(|message| error("OriginConnectError", &message, StatusCode::BAD_GATEWAY))?;
+            result.map(Body::new)
+        };
     let (mut parts, body) = result.into_parts();
     let remove: Vec<_> = parts
         .headers
@@ -643,9 +657,9 @@ async fn serve(
     response_headers(&response_policy, headers, &mut parts.headers)?;
     insert(&mut parts.headers, "x-cache", "Miss from cloudfront", true)?;
     insert(&mut parts.headers, "x-amz-cf-id", &etag(), true)?;
-    Ok(Response::from_parts(parts, Body::new(body)))
+    Ok(Response::from_parts(parts, body))
 }
-async fn send<S>(
+pub(super) async fn send<S>(
     stream: S,
     request: Request<Body>,
 ) -> Result<hyper::Response<hyper::body::Incoming>, String>

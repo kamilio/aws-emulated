@@ -1,4 +1,5 @@
 mod chunked;
+pub mod cloudfront;
 mod control;
 mod cors;
 mod encryption;
@@ -136,6 +137,10 @@ fn handle_prepared(
     prepared: Option<&encryption::Prepared>,
 ) -> Response {
     let mut ctx = ctx.clone();
+    if cloudfront::is_request(method,uri) {
+        if let Err(error)=ctx.resolve_credentials(store,headers,uri) {return error_response(error);}
+        return cloudfront::handle(store,&ctx,&body);
+    }
     let website_bucket = website::bucket(uri, headers);
     let result = if let Some(bucket) = website_bucket {
         expire(store).and_then(|_| website::dispatch(store, &ctx, bucket, method, uri, headers))

@@ -19,6 +19,7 @@ pub(super) fn load(db: &Connection, ctx: &Context, id: &str) -> Result<(Value, S
 }
 fn save(db: &Connection, ctx: &Context, doc: &Value, version: &str) -> Result<(), Error> {
     db.execute("UPDATE cloudfront_distributions SET document=?1,etag=?2 WHERE partition=?3 AND account=?4 AND id=?5", params![doc.to_string(), version, ctx.partition(), ctx.account, text(doc,"Id")])?;
+    origins::bind(db, ctx, doc)?;
     Ok(())
 }
 pub(super) fn all(db: &Connection, ctx: &Context) -> Result<Vec<Value>, Error> {
@@ -87,6 +88,7 @@ fn normalize(
         if !ids.insert(required(origin, "Id")?) {
             return Err(invalid("Duplicate origin Id"));
         }
+        access::validate(db, ctx, origin)?;
         let domain = required(origin, "DomainName")?;
         if domain.contains(['/', ' ', '\r', '\n']) {
             return Err(invalid("Invalid origin domain name"));
@@ -293,6 +295,12 @@ pub(super) fn dispatch(
     ) {
         return policies::dispatch(db, ctx, method, &segments, query, headers, root, input);
     }
+    if matches!(
+        segments[0],
+        "origin-access-control" | "origin-access-identity"
+    ) {
+        return access::dispatch(db, ctx, method, &segments, query, headers, root, input);
+    }
     match (method.as_str(), segments.as_slice()) {
         ("POST", ["distribution"]) => {
             let tagged = query.get("WithTags").is_some();
@@ -323,6 +331,7 @@ pub(super) fn dispatch(
             };
             let doc = json!({"Id":id,"ARN":format!("arn:{}:cloudfront::{}:distribution/{id}",ctx.partition(),ctx.account),"Status":"Deployed","LastModifiedTime":now(),"InProgressInvalidationBatches":0,"DomainName":format!("{}.{domain}",id.to_ascii_lowercase()),"ActiveTrustedSigners":{"Enabled":false,"Quantity":0},"ActiveTrustedKeyGroups":{"Enabled":false,"Quantity":0},"DistributionConfig":config});
             db.execute("INSERT INTO cloudfront_distributions(partition,account,id,reference,document,etag,tags) VALUES(?1,?2,?3,?4,?5,?6,?7)",params![ctx.partition(),ctx.account,id,reference,doc.to_string(),version,initial_tags.to_string()])?;
+            origins::bind(db, ctx, &doc)?;
             Ok(Output::new("Distribution", doc)
                 .version(version)
                 .created(format!("/2020-05-31/distribution/{id}")))
@@ -369,6 +378,7 @@ pub(super) fn dispatch(
                     StatusCode::CONFLICT,
                 ));
             }
+            db.execute("DELETE FROM cloudfront_s3_origins WHERE partition=?1 AND account=?2 AND distribution=?3",params![ctx.partition(),ctx.account,id])?;
             db.execute("DELETE FROM cloudfront_invalidations WHERE partition=?1 AND account=?2 AND distribution=?3",params![ctx.partition(),ctx.account,id])?;
             db.execute(
                 "DELETE FROM cloudfront_distributions WHERE partition=?1 AND account=?2 AND id=?3",

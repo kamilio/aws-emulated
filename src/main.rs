@@ -1241,8 +1241,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     ));
     #[cfg(feature = "cloudfront")]
     let router = router.layer(axum::middleware::from_fn_with_state(
-        app.store.clone(),
-        aws_mock::cloudfront::middleware,
+        (app.store.clone(), app.services.clone()),
+        aws_mock::cloudfront::middleware_discovered,
     ));
     endpoints::write(&address_path, &serde_json::json!(address))?;
     if let Some(publication) = &publication {

@@ -19,6 +19,8 @@ pub async fn handle(
         return response;
     }
     let ctx = &resolved;
+    if cloudfront::is_request(method,uri) {return cloudfront::handle_discovered(store,services,ctx,&body).await;}
+
     let query: BTreeMap<String, String> =
         url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes())
             .into_owned()

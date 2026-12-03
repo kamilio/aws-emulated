@@ -1,8 +1,10 @@
 //! CloudFront management and local origin delivery.
+mod access;
 mod control;
+pub(crate) mod origins;
 mod policies;
 mod serving;
-pub use serving::{middleware, request as serve};
+pub use serving::{middleware, middleware_discovered, request as serve};
 mod xml;
 use crate::{Context, Error, Store};
 use axum::{
