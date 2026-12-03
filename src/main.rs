@@ -1904,6 +1904,8 @@ async fn dispatch(
         #[cfg(feature = "sts")]
         "AwsEmulatedSts" if matches!(request.action.as_str(), "GetEc2InstanceCredentials" | "ReleaseEc2InstanceCredentials") => aws_mock::sts::ec2_credentials(&app.store, &context, &request.action, &request.input, app.services.as_ref()).await,
         #[cfg(feature = "sts")]
+        "AwsEmulatedSts" if matches!(request.action.as_str(), "GetLambdaRuntimeCredentials" | "ReleaseLambdaRuntimeCredentials") => aws_mock::sts::lambda_credentials(&app.store, &context, &request.action, &request.input, app.services.as_ref()).await,
+        #[cfg(feature = "sts")]
         "AwsEmulatedSts" => aws_mock::sts::ecs_credentials(&app.store, &context, &request.action, &request.input, app.services.as_ref()).await,
         #[cfg(any(feature = "iam", feature = "sts"))]
         "AwsEmulatedCredentials" if request.action == "Resolve" => aws_mock::discovery::resolve_credential(&app.store, &context, &request.input),

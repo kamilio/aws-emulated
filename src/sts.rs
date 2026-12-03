@@ -13,6 +13,10 @@ pub use ecs::handle as ecs_credentials;
 mod ec2;
 #[cfg(all(feature = "sts", feature = "discovery"))]
 pub use ec2::handle as ec2_credentials;
+#[cfg(feature = "sts")]
+mod lambda;
+#[cfg(feature = "sts")]
+pub use lambda::handle as lambda_credentials;
 use crate::{Context, Error, Store};
 use axum::http::StatusCode;
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -357,11 +361,7 @@ pub(crate) fn service_credentials(
     issue(db, &mut session, 21600)
 }
 
-#[cfg(any(
-    feature = "ec2",
-    feature = "ecs",
-    all(feature = "sts", feature = "discovery")
-))]
+#[cfg(any(feature = "ec2", feature = "ecs", feature = "sts"))]
 fn service_session(
     ctx: &Context,
     role: &Value,

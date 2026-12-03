@@ -1400,6 +1400,9 @@ impl Store {
             CREATE TABLE IF NOT EXISTS sts_ec2_credentials(
                 token TEXT PRIMARY KEY,instance TEXT NOT NULL,request TEXT,key TEXT,released INTEGER NOT NULL DEFAULT 0
             );
+            CREATE TABLE IF NOT EXISTS sts_lambda_credentials(
+                token TEXT PRIMARY KEY,function TEXT NOT NULL,request TEXT,key TEXT,released INTEGER NOT NULL DEFAULT 0
+            );
             CREATE TABLE IF NOT EXISTS sts_ecs_credentials(
                 task TEXT PRIMARY KEY,role TEXT,role_id TEXT,key TEXT,released INTEGER NOT NULL DEFAULT 0
             );")?;
