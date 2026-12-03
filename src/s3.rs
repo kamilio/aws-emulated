@@ -2,8 +2,11 @@ mod chunked;
 mod control;
 mod cors;
 mod encryption;
-#[cfg(all(any(feature = "firehose", feature = "lambda"), feature = "discovery"))]
-pub(crate) use encryption::Prepared as PreparedEncryption;
+#[cfg(any(
+    feature = "msk",
+    all(any(feature = "firehose", feature = "lambda"), feature = "discovery")
+))]
+pub use encryption::Prepared as PreparedEncryption;
 mod lifecycle;
 pub use lifecycle::expire;
 #[cfg(feature = "discovery")]
@@ -808,8 +811,12 @@ fn delivery_headers(encoding: Option<&str>, kms: Option<&str>) -> Result<HeaderM
     Ok(headers)
 }
 
-#[cfg(all(any(feature = "firehose", feature = "lambda"), feature = "discovery"))]
-pub(crate) async fn prepare_delivery_object(
+/// Prepare encryption for a local S3 delivery before starting its checkpoint transaction.
+#[cfg(all(
+    any(feature = "firehose", feature = "lambda", feature = "msk"),
+    feature = "discovery"
+))]
+pub async fn prepare_delivery_object(
     store: &Store,
     services: &crate::discovery::Discovery,
     ctx: &Context,
@@ -846,6 +853,19 @@ pub fn put_msk_logs(
     key: &str,
     body: &[u8],
 ) -> Result<(), Error> {
+    put_msk_logs_prepared(db, ctx, bucket, key, body, None)
+}
+
+/// Write broker output with previously prepared encryption in the caller's transaction.
+#[cfg(feature = "msk")]
+pub fn put_msk_logs_prepared(
+    db: &Connection,
+    ctx: &Context,
+    bucket: &str,
+    key: &str,
+    body: &[u8],
+    prepared: Option<&PreparedEncryption>,
+) -> Result<(), Error> {
     use std::io::Write;
     let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
     gzip.write_all(body)
@@ -853,7 +873,9 @@ pub fn put_msk_logs(
     let compressed = gzip
         .finish()
         .map_err(|error| Error::internal(error.to_string()))?;
-    put_delivery_object(db, ctx, bucket, key, &compressed, Some("gzip"), None, None)
+    put_delivery_object(
+        db, ctx, bucket, key, &compressed, Some("gzip"), None, prepared,
+    )
 }
 
 // Lambda copies the selected object into its own deployment storage. Reuse the

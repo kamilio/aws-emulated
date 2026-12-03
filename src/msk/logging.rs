@@ -354,7 +354,7 @@ pub(super) async fn update(app: &App, ctx: &Context, input: &Value) -> Result<Va
     Ok(json!({"clusterArn":arn,"clusterOperationArn":operation_arn}))
 }
 
-pub(super) fn tick(app: &App) -> Result<(), Error> {
+pub(super) async fn tick(app: &App) -> Result<(), Error> {
     let arns = {
         let db = app.store.lock()?;
         let mut statement = db.prepare("SELECT arn FROM msk_clusters WHERE json_extract(info,'$.state')!='DELETING' AND (?1 OR json_extract(info,'$.loggingInfo.brokerLogs') IS NOT NULL)")?;
@@ -366,7 +366,7 @@ pub(super) fn tick(app: &App) -> Result<(), Error> {
     };
     for arn in arns {
         for &kind in KINDS.iter().filter(|kind| available(app, kind)) {
-            if let Err(error) = sync(app, &arn, kind, false) {
+            if let Err(error) = sync(app, &arn, kind, false).await {
                 tracing::warn!(%arn,%kind,%error,"MSK broker log delivery will retry");
             }
         }
@@ -374,7 +374,7 @@ pub(super) fn tick(app: &App) -> Result<(), Error> {
     Ok(())
 }
 
-pub(super) fn flush(app: &App, arn: &str) -> Result<(), Error> {
+pub(super) async fn flush(app: &App, arn: &str) -> Result<(), Error> {
     let info: Value = {
         let db = app.store.lock()?;
         let raw: String =
@@ -404,7 +404,7 @@ pub(super) fn flush(app: &App, arn: &str) -> Result<(), Error> {
             continue;
         }
         loop {
-            match sync(app, arn, kind, true) {
+            match sync(app, arn, kind, true).await {
                 Ok(true) => {}
                 Ok(false) => break,
                 Err(error) => {
@@ -417,110 +417,194 @@ pub(super) fn flush(app: &App, arn: &str) -> Result<(), Error> {
     failure.map_or(Ok(()), Err)
 }
 
-fn sync(app: &App, arn: &str, kind: &str, finalize: bool) -> Result<bool, Error> {
+struct Batch {
+    broker: usize,
+    identity: String,
+    saved: Option<(String, String, i64)>,
+    offset: i64,
+    bytes: Vec<u8>,
+    events: Vec<Value>,
+}
+
+async fn sync(app: &App, arn: &str, kind: &str, finalize: bool) -> Result<bool, Error> {
     use std::io::{Read, Seek, SeekFrom};
     const LIMIT: usize = 256 * 1024;
+    let (ctx, info, target, remote, source, batches) = {
+        let db = app.store.lock()?;
+        let row: Option<(String, String, String, String)> = db
+            .query_row(
+                "SELECT account,region,info,brokers FROM msk_clusters WHERE arn=?1",
+                [arn],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let Some((account, region, info, brokers)) = row.clone() else {
+            return Ok(false);
+        };
+        let info: Value = serde_json::from_str(&info)?;
+        let Some(target) = destination(app, &info, kind) else {
+            return Ok(false);
+        };
+        let remote = is_remote(&db, arn, kind)?;
+        if remote && app.services.is_none() {
+            return Err(Error::new(
+                "ServiceDisabled",
+                "Restore discovery for MSK broker logs",
+            ));
+        }
+        let brokers: Vec<Broker> = serde_json::from_str(&brokers)?;
+        let ctx = Context {
+            account,
+            region,
+            endpoint: app.endpoint.clone(),
+            identity: None,
+            access_key: String::new(),
+        };
+        let finalize = finalize || info["state"] == "FAILED";
+        let mut batches = Vec::new();
+        for broker in 0..brokers.len() {
+            let path = app
+                .brokers
+                .directory(arn)
+                .join(broker.to_string())
+                .join("broker.log");
+            let mut file = match std::fs::File::open(path) {
+                Ok(file) => file,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(super::runtime_error(error)),
+            };
+            let metadata = file.metadata().map_err(super::runtime_error)?;
+            let identity = format!("{}:{}", metadata.dev(), metadata.ino());
+            let saved: Option<(String,String,i64)> = db.query_row("SELECT destination,file_identity,offset FROM msk_log_sources WHERE cluster_arn=?1 AND broker=?2 AND kind=?3",params![arn,broker as i64,kind],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
+            let offset = saved
+                .as_ref()
+                .filter(|(old_target, old_identity, offset)| {
+                    old_target == &target
+                        && old_identity == &identity
+                        && *offset >= 0
+                        && *offset as u64 <= metadata.len()
+                })
+                .map(|(_, _, offset)| *offset)
+                .unwrap_or(0);
+            file.seek(SeekFrom::Start(offset as u64))
+                .map_err(super::runtime_error)?;
+            let mut bytes = Vec::new();
+            file.take(LIMIT as u64)
+                .read_to_end(&mut bytes)
+                .map_err(super::runtime_error)?;
+            let mut consumed = 0;
+            let mut events = Vec::new();
+            let now = chrono::Utc::now().timestamp_millis();
+            while consumed < bytes.len() && events.len() < 1000 {
+                let remaining = &bytes[consumed..];
+                let (end, delimiter) = if let Some(end) = remaining.iter().position(|b| *b == b'\n')
+                {
+                    (end, 1)
+                } else if finalize || remaining.len() == LIMIT {
+                    let mut end = remaining.len();
+                    if (!finalize || offset as u64 + (bytes.len() as u64) < metadata.len())
+                        && let Some(start) = remaining.iter().rposition(|b| b & 0xc0 != 0x80)
+                    {
+                        let width = match remaining[start] {
+                            0xc2..=0xdf => 2,
+                            0xe0..=0xef => 3,
+                            0xf0..=0xf4 => 4,
+                            _ => 1,
+                        };
+                        if end - start < width {
+                            end = start;
+                        }
+                    }
+                    (end, 0)
+                } else {
+                    break;
+                };
+                if end + delimiter == 0 {
+                    break;
+                }
+                let message = String::from_utf8_lossy(&remaining[..end]);
+                if !message.is_empty() {
+                    events.push(json!({"timestamp":now,"message":message}));
+                }
+                consumed += end + delimiter;
+            }
+            if consumed == 0 {
+                continue;
+            }
+            bytes.truncate(consumed);
+            batches.push(Batch {
+                broker,
+                identity,
+                saved,
+                offset,
+                bytes,
+                events,
+            });
+        }
+        (ctx, info, target, remote, row, batches)
+    };
+    if batches.is_empty() {
+        return Ok(false);
+    }
+    #[cfg(feature = "s3")]
+    let mut encryption = std::collections::BTreeMap::new();
+    #[cfg(feature = "s3")]
+    if kind == "s3" && !remote {
+        if let Some(services) = &app.services {
+            let config = &info["loggingInfo"]["brokerLogs"][kind];
+            for batch in &batches {
+                let key = s3_key(
+                    &ctx,
+                    arn,
+                    batch.broker,
+                    config["prefix"].as_str().unwrap_or(""),
+                )?;
+                let prepared = aws_mock::s3::prepare_delivery_object(
+                    &app.store,
+                    services,
+                    &ctx,
+                    required(config, "bucket")?,
+                    &key,
+                    Some("gzip"),
+                    None,
+                )
+                .await?;
+                encryption.insert(batch.broker, (key, prepared));
+            }
+        }
+    }
     let mut db = app.store.lock()?;
     let tx = db.transaction()?;
-    let row: Option<(String, String, String, String)> = tx
+    let current: Option<(String, String, String, String)> = tx
         .query_row(
             "SELECT account,region,info,brokers FROM msk_clusters WHERE arn=?1",
             [arn],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()?;
-    let Some((account, region, info, brokers)) = row else {
+    if current.is_none() {
         return Ok(false);
-    };
-    let info: Value = serde_json::from_str(&info)?;
-    let Some(target) = destination(app, &info, kind) else {
-        return Ok(false);
-    };
-    let remote = is_remote(&tx, arn, kind)?;
-    if remote && app.services.is_none() {
-        return Err(Error::new(
-            "ServiceDisabled",
-            "Restore discovery for MSK broker logs",
-        ));
     }
-    let brokers: Vec<Broker> = serde_json::from_str(&brokers)?;
-    let ctx = Context {
-        account,
-        region,
-        endpoint: app.endpoint.clone(),
-        identity: None,
-        access_key: String::new(),
-    };
-    let finalize = finalize || info["state"] == "FAILED";
-    let mut changed = false;
-    for broker in 0..brokers.len() {
-        let path = app
-            .brokers
-            .directory(arn)
-            .join(broker.to_string())
-            .join("broker.log");
-        let mut file = match std::fs::File::open(path) {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(super::runtime_error(error)),
-        };
-        let metadata = file.metadata().map_err(super::runtime_error)?;
-        let identity = format!("{}:{}", metadata.dev(), metadata.ino());
-        let saved: Option<(String,String,i64)> = tx.query_row("SELECT destination,file_identity,offset FROM msk_log_sources WHERE cluster_arn=?1 AND broker=?2 AND kind=?3",params![arn,broker as i64,kind],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
-        let offset = saved
-            .filter(|(old_target, old_identity, offset)| {
-                old_target == &target
-                    && old_identity == &identity
-                    && *offset >= 0
-                    && *offset as u64 <= metadata.len()
-            })
-            .map(|(_, _, offset)| offset)
-            .unwrap_or(0);
-        file.seek(SeekFrom::Start(offset as u64))
-            .map_err(super::runtime_error)?;
-        let mut bytes = Vec::new();
-        file.take(LIMIT as u64)
-            .read_to_end(&mut bytes)
-            .map_err(super::runtime_error)?;
-        let mut consumed = 0;
-        let mut events = Vec::new();
-        let now = chrono::Utc::now().timestamp_millis();
-        while consumed < bytes.len() && events.len() < 1000 {
-            let remaining = &bytes[consumed..];
-            let (end, delimiter) = if let Some(end) = remaining.iter().position(|b| *b == b'\n') {
-                (end, 1)
-            } else if finalize || remaining.len() == LIMIT {
-                let mut end = remaining.len();
-                if (!finalize || offset as u64 + (bytes.len() as u64) < metadata.len())
-                    && let Some(start) = remaining.iter().rposition(|b| b & 0xc0 != 0x80)
-                {
-                    let width = match remaining[start] {
-                        0xc2..=0xdf => 2,
-                        0xe0..=0xef => 3,
-                        0xf0..=0xf4 => 4,
-                        _ => 1,
-                    };
-                    if end - start < width {
-                        end = start;
-                    }
-                }
-                (end, 0)
-            } else {
-                break;
-            };
-            if end + delimiter == 0 {
-                break;
-            }
-            let message = String::from_utf8_lossy(&remaining[..end]);
-            if !message.is_empty() {
-                events.push(json!({"timestamp":now,"message":message}));
-            }
-            consumed += end + delimiter;
+    if current != source || is_remote(&tx, arn, kind)? != remote {
+        return Err(Error::internal("MSK log source changed; retry capture"));
+    }
+    for batch in batches {
+        let Batch {
+            broker,
+            identity,
+            saved,
+            offset,
+            bytes,
+            events,
+        } = batch;
+        let current: Option<(String, String, i64)> = tx.query_row(
+            "SELECT destination,file_identity,offset FROM msk_log_sources WHERE cluster_arn=?1 AND broker=?2 AND kind=?3",
+            params![arn,broker as i64,kind], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)),
+        ).optional()?;
+        if current != saved {
+            return Err(Error::internal("MSK log checkpoint changed; retry capture"));
         }
-        if consumed == 0 {
-            continue;
-        }
-        changed = true;
+        let consumed = bytes.len();
         if kind != "cloudWatchLogs" || !events.is_empty() {
             if remote {
                 discovered::enqueue(&tx, &ctx, arn, broker, kind, &target, &bytes[..consumed])?;
@@ -582,15 +666,26 @@ fn sync(app: &App, arn: &str, kind: &str, finalize: bool) -> Result<bool, Error>
                     #[cfg(feature = "s3")]
                     "s3" => {
                         let config = &info["loggingInfo"]["brokerLogs"][kind];
-                        let key =
-                            s3_key(&ctx, arn, broker, config["prefix"].as_str().unwrap_or(""))?;
-                        aws_mock::s3::put_msk_logs(
-                            &tx,
-                            &ctx,
-                            required(config, "bucket")?,
-                            &key,
-                            &bytes[..consumed],
-                        )?;
+                        if let Some((key, prepared)) = encryption.get(&broker) {
+                            aws_mock::s3::put_msk_logs_prepared(
+                                &tx,
+                                &ctx,
+                                required(config, "bucket")?,
+                                key,
+                                &bytes,
+                                Some(prepared),
+                            )?;
+                        } else {
+                            let key =
+                                s3_key(&ctx, arn, broker, config["prefix"].as_str().unwrap_or(""))?;
+                            aws_mock::s3::put_msk_logs(
+                                &tx,
+                                &ctx,
+                                required(config, "bucket")?,
+                                &key,
+                                &bytes,
+                            )?;
+                        }
                     }
                     #[cfg(feature = "firehose")]
                     "firehose" => {
@@ -607,7 +702,7 @@ fn sync(app: &App, arn: &str, kind: &str, finalize: bool) -> Result<bool, Error>
         tx.execute("INSERT INTO msk_log_sources(cluster_arn,broker,kind,destination,file_identity,offset) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(cluster_arn,broker,kind) DO UPDATE SET destination=excluded.destination,file_identity=excluded.file_identity,offset=excluded.offset",params![arn,broker as i64,kind,target,identity,offset+consumed as i64])?;
     }
     tx.commit()?;
-    Ok(changed)
+    Ok(true)
 }
 
 fn s3_key(ctx: &Context, arn: &str, broker: usize, prefix: &str) -> Result<String, Error> {

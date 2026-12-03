@@ -669,7 +669,7 @@ async fn remove_cluster(app: &App, arn: &str) -> Result<(), Error> {
         return Ok(());
     }
     app.brokers.stop(arn).await;
-    logging::flush(app, arn)?;
+    logging::flush(app, arn).await?;
     network::release(app, arn).await?;
     let directory = app.brokers.directory(arn);
     if directory.exists() {
@@ -1834,7 +1834,7 @@ pub async fn monitor(app: std::sync::Weak<App>) {
             }
             Err(error) => tracing::warn!(%error,"Cannot read pending MSK deletions"),
         }
-        if let Err(error) = logging::tick(&app) {
+        if let Err(error) = logging::tick(&app).await {
             tracing::warn!(%error,"Cannot collect MSK broker logs");
         }
     }
