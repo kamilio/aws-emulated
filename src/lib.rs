@@ -183,6 +183,8 @@ mod aws_schedule;
 #[cfg(feature = "firehose")]
 pub mod firehose;
 
+#[cfg(any(feature = "eks", feature = "autoscaling"))]
+pub mod eks_scaling;
 #[cfg(feature = "eks")]
 pub mod eks;
 

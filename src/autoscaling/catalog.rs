@@ -159,6 +159,13 @@ pub(super) async fn prepare(
             load(&db, ctx, name)?
         }
     };
+    if internal["eks"].is_object() {
+        let db = app.store.lock()?;
+        protect_managed(&db, ctx, action, input)?;
+        return Ok(
+            json!({"current":group,"internal":internal,"refresh":refreshes::active(&db,ctx,text(&group,"AutoScalingGroupName"))?}),
+        );
+    }
     if action == "DescribeLoadBalancerTargetGroups" {
         let refresh = refreshes::active(
             &*app.store.lock()?,

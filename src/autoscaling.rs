@@ -288,6 +288,21 @@ fn configure(
         group["NewInstancesProtectedFromScaleIn"] =
             json!(boolean(input, "NewInstancesProtectedFromScaleIn", false)?);
     }
+    let policies = strings(input, "TerminationPolicies");
+    if !policies.is_empty() {
+        if policies
+            .iter()
+            .any(|p| !matches!(p.as_str(), "Default" | "OldestInstance" | "NewestInstance"))
+        {
+            return Err(Error::unsupported("Termination policy"));
+        }
+        group["TerminationPolicies"] = json!(policies);
+    }
+    // The EKS owner validates and owns the immutable launch/network settings.
+    // protect_managed permits only capacity, cooldown, protection and termination changes.
+    if checked["internal"]["eks"].is_object() {
+        return Ok(());
+    }
     let mut template = json!({});
     for field in ["LaunchTemplateId", "LaunchTemplateName", "Version"] {
         if let Some(value) = input.get(format!("LaunchTemplate.{field}")) {
@@ -353,16 +368,6 @@ fn configure(
         ));
     }
     group["AvailabilityZones"] = json!(zones);
-    let policies = strings(input, "TerminationPolicies");
-    if !policies.is_empty() {
-        if policies
-            .iter()
-            .any(|p| !matches!(p.as_str(), "Default" | "OldestInstance" | "NewestInstance"))
-        {
-            return Err(Error::unsupported("Termination policy"));
-        }
-        group["TerminationPolicies"] = json!(policies);
-    }
     let target_groups = strings(input, "TargetGroupARNs");
     if !target_groups.is_empty() {
         targets::validate(db, ctx, group, &target_groups, checked)?;
@@ -411,7 +416,7 @@ fn protect_managed(
         if !selected {
             continue;
         }
-        if !cfg!(feature = "eks") {
+        if !cfg!(feature = "eks") && attrs["eks"]["remote"] != true {
             return Err(Error::unsupported("EKS worker runtime is not enabled"));
         }
         if !matches!(
@@ -452,6 +457,14 @@ fn protect_managed(
             if integer(input, "MaxSize", group["MaxSize"].as_i64().unwrap_or(0), 1)? > 1000 {
                 return Err(invalid("Managed EKS groups support at most 1000 workers"));
             }
+        }
+        if attrs.get("eksTask").is_some() {
+            let mut error = Error::new(
+                "ResourceContention",
+                "An EKS scaling handoff is in progress; retry after its owner completes recovery",
+            );
+            error.status = axum::http::StatusCode::INTERNAL_SERVER_ERROR;
+            return Err(error);
         }
     }
     Ok(())

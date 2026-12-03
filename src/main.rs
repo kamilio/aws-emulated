@@ -1907,6 +1907,8 @@ async fn dispatch(
         #[cfg(feature = "cloudwatch")]
         "AwsEmulatedCloudWatch" if matches!(request.action.as_str(), "GetAutoScalingPolicyAlarms" | "DeleteAutoScalingPolicyActions") => aws_mock::cloudwatch::alarms::service_scaling_policy(&app.store, &context, &request.action, &request.input),
         #[cfg(feature = "autoscaling")]
+        "AwsEmulatedAutoScaling" if matches!(request.action.as_str(), "ReserveEksScaling" | "FinishEksScaling") => aws_mock::eks_scaling::handle(&app.store, &context, &request.action, &request.input),
+        #[cfg(feature = "autoscaling")]
         "AwsEmulatedAutoScaling" if request.action == "GetInstanceMetricState" => autoscaling::instance_metric_state(&app.store, &context, &request.input),
         #[cfg(feature = "autoscaling")]
         "AwsEmulatedAutoScaling" if request.action == "ExecuteAlarmActions" => aws_mock::autoscaling_policy::execute_discovered_alarm_actions(&app.store, app.services.as_ref(), &context, &request.input).await,
