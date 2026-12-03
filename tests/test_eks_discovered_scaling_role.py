@@ -155,13 +155,25 @@ def test_retained_legacy_catalog_migrates_without_autoscaling_module(emulator, t
     process, _, database = emulator(executable=reduced)
     assert not records(database, "SELECT name FROM sqlite_master WHERE name IN ('autoscaling_groups','autoscaling_roles')")
     process.kill(); process.wait(timeout=15)
-    process, _, _ = start(emulator)
+    from test_autoscaling import network
+    process, endpoint, _ = start(emulator)
+    _, subnet, template = network(client(endpoint, 'ec2'))
+    asg = client(endpoint, 'autoscaling')
+    asg.create_auto_scaling_group(AutoScalingGroupName='retained', MinSize=0, MaxSize=3, DesiredCapacity=0,
+                                 VPCZoneIdentifier=subnet, LaunchTemplate={'LaunchTemplateId':template})
+    before = asg.describe_auto_scaling_groups()['AutoScalingGroups'][0]
+    saved = records(database, 'SELECT name,document,internal FROM autoscaling_groups')
     process.kill(); process.wait(timeout=15)
     execute(database, 'ALTER TABLE autoscaling_groups DROP COLUMN role_token')
     execute(database, 'DROP TABLE autoscaling_roles')
-    emulator(executable=reduced)
+    process, _, _ = emulator(executable=reduced)
+    assert records(database, 'SELECT name,document,internal FROM autoscaling_groups') == saved
     assert records(database, "SELECT name FROM pragma_table_info('autoscaling_groups') WHERE name='role_token'") == [('role_token',)]
     assert records(database, "SELECT name FROM sqlite_master WHERE name='autoscaling_roles'") == [('autoscaling_roles',)]
+    process.kill(); process.wait(timeout=15)
+    start(emulator)
+    assert asg.describe_auto_scaling_groups()['AutoScalingGroups'] == [before]
+    asg.delete_auto_scaling_group(AutoScalingGroupName='retained')
 
 
 @pytest.mark.parametrize('version', ['6.74.0', '5.100.0'])
